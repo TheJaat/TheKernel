@@ -129,6 +129,7 @@ grep -aq '^== end ==$' "$L.clean" || fail "net: the steps did not all run"
 grep -aq '\[nic\] asked to die in the middle of sending frame 200 from now' "$L.clean" || fail "net: nic was not asked to die mid-send"
 grep -aq '\[nic\] dying mid-send, as asked' "$L.clean" || fail "net: nic did not die mid-send (fewer than 200 frames sent?)"
 grep -aq '\[init\] nic ended with code -1000 - restarting it' "$L.clean" || fail "net: init did not restart nic after it was killed"
+grep -aEq '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$' "$L.clean" || fail "net: the card's DMA was not switched off when nic was killed (K77)"
 grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "net: the kernel failed"
 for n in 1 2; do
     cmp -s "$L.got$n" "$BIG" || fail "net: download $n is not BIG byte for byte (curl said: $(cat "$L.curl$n"))"
@@ -146,6 +147,14 @@ for driver in $DRIVERS; do
         || fail "$driver: did not die mid-write three times ($(count "\\[$driver\\] dying mid-write") times)"
     [ "$(count "\\[init\\] $driver ended with code -1000 - restarting it")" = 3 ] \
         || fail "$driver: init did not restart it three times after it was killed"
+    # K77: each kill closed the driver's last bus-master handle, and the
+    # kernel switched the device's DMA off; each new driver, on again.
+    # At least so many: the network card's driver switches its own on
+    # too; only the disk's driver is killed.
+    [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$')" -ge 3 ] \
+        || fail "$driver: its device's DMA was not switched off after each kill (K77)"
+    [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering on, for its driver$')" -ge 4 ] \
+        || fail "$driver: its device's DMA was not switched on for each new driver (K77)"
     for set in $SETS; do
         s=${set%:*}
         has "^killcheck: wrote 12 of 12 files of 8192 bytes" "set $s: killcheck did not write all 12 files once the driver was back"

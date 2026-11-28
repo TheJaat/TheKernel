@@ -19,6 +19,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
     arch::enable_interrupts();
+    crate::tracing::point(abi::trace::kind::SYSCALL, number);
     let result = match number {
         call::EXIT => process::exit_current(args[0] as i64),
         call::DEBUG_WRITE => debug_write(args[0], args[1]),
@@ -53,6 +54,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
         call::PROCESS_LIST => ipc::process_list(args[0], args[1], args[2]),
         call::PROCESS_SPAWN_IMAGE => ipc::spawn_image(args[0], args[1], args[2]),
         call::PROCESS_KILL => ipc::kill(args[0]),
+        call::PROCESS_DEBUG => crate::debug::call(args[0], args[1], args[2], args[3], args[4]),
         call::MEMORY_SIZE => ipc::memory_size(args[0]),
         call::OBJECT_WAIT_UNTIL => ipc::object_wait_until(args[0], args[1], Some(args[2])),
         call::POWER => crate::power::system_power(args[0], args[1]),
@@ -87,6 +89,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
         call::MEMORY_DISCARD => process::discard_memory(args[0], args[1]),
         call::SCHED_SET => ipc::sched_set(args[0], args[1], args[2], args[3]),
         call::SCHED_GET => ipc::sched_get(args[0], args[1], args[2]),
+        call::DEVICE => crate::device::call(args[0], args[1], args[2], args[3]),
         // Taken before dispatch, by the architecture's own code: it
         // changes every register. Here only if that code did not.
         call::SIGNAL_RETURN => Err(Error::UnknownCall),

@@ -59,6 +59,14 @@ pub enum Object {
     /// has none: its power is ACPI's ports.)
     #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
     Power,
+    /// A device the kernel found, which its holder may ask for the
+    /// device's BARs, interrupt and DMA memory (device.rs, K75).
+    Device(Arc<crate::device::Device>),
+    /// A device's permission to do DMA (K77): bus mastering is on while
+    /// one of these is open, anywhere (device.rs). Held, never read:
+    /// what it does is done when the last is dropped.
+    #[allow(dead_code)]
+    BusMaster(Arc<crate::device::BusMaster>),
 }
 
 /// A handle in flight: the object and the rights it travels with.
@@ -208,6 +216,7 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
     }
     drop(state);
     drop(table);
+    crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable[peer(end.end)].wake_all();
     Ok(0)
 }
@@ -244,6 +253,7 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
         drop(table);
         process::copy_to_user(buffer, &message.data)?;
         process::copy_to_user(handles, &handles_to_bytes(&installed))?;
+        crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
         return Ok(length as u64 | (count as u64) << 32);
     }
 }
@@ -409,10 +419,10 @@ fn spawn_from(
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
     let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
     process::start(&loaded, given, argument);
-    // The handle lets its holder wait for the process, and end it; and
-    // pass it on (the shell's `run` relies on it), so that whoever asked
-    // for the program can do both.
-    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::TRANSFER | rights::KILL))
+    // The handle lets its holder wait for the process, end it, and debug
+    // it (K142); and pass it on (the shell's `run` relies on it), so that
+    // whoever asked for the program can do all three.
+    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::TRANSFER | rights::KILL | rights::DEBUG))
 }
 
 /// SCHED_SET's and SCHED_GET's target process: this one (`id` 0), or
@@ -759,7 +769,16 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
         let mut name = [0u8; 16];
         let n = p.name.len().min(16);
         name[..n].copy_from_slice(&p.name.as_bytes()[..n]);
-        let entry = abi::ProcessEntry { pid: p.pid, name, exit_code: p.exit_code(), cpu_ns: p.cpu_ns() };
+        // Memory, threads and handles too, for `top` (K141).
+        let entry = abi::ProcessEntry {
+            pid: p.pid,
+            name,
+            exit_code: p.exit_code(),
+            cpu_ns: p.cpu_ns(),
+            memory: p.account.used() * kernel64::memory::addr::PAGE_SIZE,
+            threads: p.thread_count() as u64,
+            handles: p.handles.lock().len() as u64,
+        };
         words.extend_from_slice(&entry.to_words());
     }
     process::copy_to_user(out, &words_to_bytes(&words))?;
