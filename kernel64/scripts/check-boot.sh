@@ -60,6 +60,7 @@ grep -q "Hello from TheTaaJ" "$LOG"                || fail "no greeting"
 grep -q "resumed after the breakpoint" "$LOG"      || fail "exception path broken"
 grep -q "\[selftest\] memory: all passed" "$LOG"   || fail "memory self-test"
 grep -q "\[selftest\] timer" "$LOG"               || fail "timer self-test"
+grep -q "\[selftest\] late interrupts: 35 ms without any" "$LOG" || fail "late-interrupts self-test (J53): the tick count did not keep the time"
 CPUS=${SMP:-4}
 if [ "$CPUS" -eq 1 ]; then
     grep -q "\[smp\] 1 CPU: no others to start" "$LOG" || fail "one CPU: the kernel did not say there were no others"
@@ -294,9 +295,13 @@ fi
 if [ -n "${EXPECT:-}" ] && echo "$EXPECT" | grep -q "registry"; then
     # The registry was made to crash once. The one init started in its
     # place must have been told everything again: both namespaces are
-    # announced a second time.
-    [ "$(grep -c "^\[registry\] shell may ask for:" "$LOG")" -ge 2 ] || fail "the new registry was not told the shell's namespace"
-    [ "$(grep -c "^\[registry\] fs may ask for:" "$LOG")" -ge 2 ]    || fail "the new registry was not told fs's namespace"
+    # announced a second time. Counted anywhere in a line, not only at
+    # its start: another program's line can be cut in two on the serial
+    # line, its end landing first ("er[registry] fs may ask for: disk",
+    # aarch64-keys-test, journal entry 153, bug 7) - as entry 104 found
+    # for cprimes' answers.
+    [ "$(grep -c "\[registry\] shell may ask for:" "$LOG")" -ge 2 ] || fail "the new registry was not told the shell's namespace"
+    [ "$(grep -c "\[registry\] fs may ask for:" "$LOG")" -ge 2 ]    || fail "the new registry was not told fs's namespace"
 fi
 if [ -n "${EXPECT:-}" ]; then
     # The output of the commands typed: each pattern must appear.

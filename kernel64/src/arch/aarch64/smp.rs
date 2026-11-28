@@ -324,6 +324,8 @@ extern "C" fn secondary_main(index: u64) -> ! {
     unsafe {
         // From here a fault on this CPU is a message, as on the first.
         vectors::init();
+        // PAN, as on the boot CPU (K84).
+        let _ = super::mmu::enable_pan();
         mmu::low_half_off();
         gic::init_here(index as usize);
     }

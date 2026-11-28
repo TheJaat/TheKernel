@@ -4,6 +4,10 @@
 #
 #   usage: fault-test.sh STAGE1_BIN STAGE2_BIN BUILD_DIR [test...]
 #
+# make test64 runs each test as a part of its own, in parallel
+# (fault64-page-test, ...; TheTaaJ's journal entry on splitting the long
+# parts): each has its own cargo target directory, ISO and log.
+#
 # A protection that silently fails to fault is exactly the kind of bug
 # nothing else would notice, so each one gets a boot of its own.
 
@@ -13,12 +17,12 @@ STAGE1=$1
 STAGE2=$2
 BUILD=$3
 shift 3
-TESTS=${*:-page page@20 double rodata nx stack thread-stack init}
+TESTS=${*:-page page-20 double rodata nx stack thread-stack init smep smap}
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
-# A test is a fault-* feature, and after an @ how many CPUs to boot with
-# (otherwise qemu-boot.sh's 4). page@20: the page fault with 20 CPUs, 4
+# A test is a fault-* feature, and after an @ or a last "-" how many
+# CPUs to boot with (otherwise qemu-boot.sh's 4). page-20 (or page@20): the page fault with 20 CPUs, 4
 # more than the kernel uses - which the firmware keeps parked, and which
 # the NMI that stops the other CPUs must not reach: it was a triple
 # fault, and nothing of the report got out (journal entry 119).
@@ -33,18 +37,25 @@ expected() {
         stack)  echo "kernel stack overflow" ;;
         thread-stack) echo "kernel stack overflow \\(hit the guard page at 0xffffd8" ;;
         init)   echo "THE SYSTEM HAS STOPPED: init exited with code 42" ;;
+        smep)   echo "kernel instruction fetch at 0x1000000000: protection violation" ;;
+        smap)   echo "kernel read at 0x1000000000: protection violation" ;;
         *)      echo "unknown fault test '$1'" >&2; exit 2 ;;
     esac
 }
 
 failed=0
 for test in $TESTS; do
-    feature=${test%@*}
-    cpus=
-    [ "$feature" = "$test" ] || cpus=${test#*@}
     name=$(echo "$test" | tr @ -)
+    feature=$name
+    cpus=
+    case $name in
+        *-[0-9]|*-[0-9][0-9]) feature=${name%-*}; cpus=${name##*-} ;;
+    esac
     pattern=$(expected "$feature")
-    target="$HERE/target/fault-$feature"   # separate, so builds don't evict each other
+    # Separate, so builds don't evict each other - and one per test, not
+    # per feature: page and page-20 run at once, and fill-symbols.py
+    # writes into the kernel it was given.
+    target="$HERE/target/fault-$name"
     iso_dir="$BUILD/fault64-$name"
     iso="$BUILD/fault64-$name.iso"
     log="$BUILD/fault64-$name.log"
@@ -60,6 +71,21 @@ for test in $TESTS; do
     xorriso -as mkisofs -R -J -b stage1.bin -iso-level 3 -no-emul-boot \
         -boot-load-size 4 -o "$iso" "$iso_dir" 2>/dev/null
 
+    # Host CPUs: one per emulated CPU (qemu-boot.sh's default), but at
+    # most 4. page-20's machine has 20, and the kernel stops at its first
+    # fault, right after the CPUs start: they sit idle, and the four the
+    # kernel does not use the firmware keeps parked. Asking boot-slots.sh
+    # for 20 of the machine's 23 slots, it held the slots' gate while it
+    # waited for them - three and a half minutes in a race-hunt round -
+    # and every other boot waited behind it (night 5, TheTaaJ's journal
+    # entry on the slots; smp64-test, entry 117, runs alone for this).
+    # SMEP and SMAP (K84): a CPU that has them - QEMU's own default
+    # has neither.
+    cpu_args=
+    case $feature in smep|smap) cpu_args="-cpu max" ;; esac
+    slots=${cpus:-${SMP:-4}}
+    [ "$slots" -le 4 ] || slots=4
+
     # The same limit as an ordinary boot. It was 15 seconds while that
     # was plenty; the firmware and the loader take most of ten before
     # the kernel says a word, and a limit only matters to a boot that
@@ -68,9 +94,9 @@ for test in $TESTS; do
     # In the init test the kernel goes idle first, and init ends after:
     # the boot is over at the stop itself, not at "idle".
     if [ "$feature" = init ]; then
-        FINISHED_ONLY="THE SYSTEM HAS STOPPED" SMP=${cpus:-${SMP:-4}} "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
+        FINISHED_ONLY="THE SYSTEM HAS STOPPED" SMP=${cpus:-${SMP:-4}} SLOTS=$slots QEMU_ARGS="$cpu_args" "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
     else
-        SMP=${cpus:-${SMP:-4}} "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
+        SMP=${cpus:-${SMP:-4}} SLOTS=$slots QEMU_ARGS="$cpu_args" "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
     fi
     # Every one of these ends with the kernel stopped - and it must have
     # said so on the screen too, where a real machine's user would look.

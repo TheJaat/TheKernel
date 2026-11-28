@@ -35,6 +35,19 @@
 /// time (the C library's `time` and `gettimeofday`).
 pub const TICKS_PER_SECOND: u64 = 100;
 
+/// The system log's ring, shared by the kernel and the log service
+/// (TheTaaJ K136).
+pub mod log;
+/// Tracing's per-CPU rings, shared by the kernel and whoever holds the
+/// tracing handle (TheTaaJ K139).
+pub mod trace;
+/// The debugger's call: its operations and why a process stopped
+/// (TheTaaJ K142).
+pub mod debug;
+/// The kernel's symbol table: its format and lookup, shared by the
+/// kernel's backtraces and the profiler (TheTaaJ K140).
+pub mod symbols;
+
 pub mod call {
     /// exit(code) - ends the process. Never returns.
     pub const EXIT: u64 = 0;
@@ -228,10 +241,14 @@ pub mod call {
     /// register as the `signal::Context` at `context` says, the flags
     /// only as far as a program may set them. Does not return.
     pub const SIGNAL_RETURN: u64 = 37;
-    /// alarm(nanoseconds) - SIGALRM to this process that long from now
-    /// (to the tick, rounded up), in place of any alarm it had set; 0
-    /// only cancels. Returns the nanoseconds the earlier one had left,
-    /// or 0. At most ALARM_MAX.
+    /// alarm(nanoseconds, interval, keep) - SIGALRM to this process that
+    /// long from now, in place of any alarm it had set; 0 only cancels.
+    /// Then, if `interval` is not 0, again every `interval` nanoseconds
+    /// (C's setitimer; stepped from the last, so it does not drift). With
+    /// `keep` 1 nothing changes - the other two are ignored - and the call
+    /// only reads (getitimer). Returns the nanoseconds the earlier one had
+    /// left, or 0. Each at most ALARM_MAX. Exact to the nanosecond the
+    /// timer can give since K24 (journal entry 128), to the tick before.
     pub const ALARM: u64 = 38;
     /// random(buffer, length) - fills `length` bytes at `buffer` (at
     /// most RANDOM_MAX) with random bytes from the kernel's generator
@@ -286,6 +303,16 @@ pub mod call {
     /// sched_get(target, id, what) - what SCHED_SET sets, read back; and
     /// sched::THREAD_ID, the calling thread's own number.
     pub const SCHED_GET: u64 = 46;
+    /// sleep_until(nanoseconds) - sleeps until the monotonic clock
+    /// (clock::MONOTONIC) reads at least that: to the nanosecond the
+    /// timer gives, not to the tick (K24, journal entry 128). Interrupted
+    /// if a caught signal or a kill cuts it short; 0 at once if the time
+    /// has passed.
+    pub const SLEEP_UNTIL: u64 = 47;
+    /// process_debug(process, op, a, b, c) - the debugger's call (K142):
+    /// `op` is one of `debug::op`, on a process handle with DEBUG - which
+    /// only whoever started it holds. See `debug`.
+    pub const PROCESS_DEBUG: u64 = 48;
 }
 
 /// SCHED_SET's and SCHED_GET's words (journal entry 124). Priorities run
@@ -1017,7 +1044,11 @@ pub mod rights {
     /// End a process. Whoever started it holds this; a copy of the
     /// handle made without it can only wait.
     pub const KILL: u32 = 1 << 6;
-    pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL;
+    /// Debug a process: stop it, read and write its memory and its
+    /// registers, set breakpoints (K142, `call::PROCESS_DEBUG`). Whoever
+    /// started it holds this, as KILL; a copy made without it cannot.
+    pub const DEBUG: u32 = 1 << 7;
+    pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL | DEBUG;
 }
 
 /// Most bytes in one message.
@@ -1168,6 +1199,52 @@ pub mod display {
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
     /// hid for virtio ones), on a send-only copy of this channel.
     pub const POINTER: u8 = 4;
+    /// Nothing follows. The desktop benchmark (K114): the display times
+    /// one composition of the whole screen, and a window dragged a pixel
+    /// at a time, and prints what they cost. Sent by the shell
+    /// (`display bench`).
+    pub const BENCH: u8 = 5;
+    /// Followed by a count (u32 LE, at most KEYS_MAX): the desktop
+    /// benchmark's key to screen - the display times each of the next
+    /// that many keys from its arrival to the screen showing the
+    /// terminal's echo of it, and prints the median and the worst. Sent
+    /// by the shell (`display keys N`).
+    pub const KEYS: u8 = 6;
+    /// The most keys one KEYS measures.
+    pub const KEYS_MAX: u32 = 200;
+    /// Followed by a key code (u16 LE, Linux's numbering: 42 left Shift,
+    /// 29 left Control, 30 A) and 1 if it went down, 0 if up: every key
+    /// pressed or released, Shift and Control alone included - besides
+    /// the bytes the same key makes for a terminal (K42). Sent by the
+    /// keyboard drivers (kbd, hid, usb) on their copy of this channel.
+    pub const KEY: u8 = 7;
+    pub const KEY_SIZE: usize = 4;
+
+    /// A KEY message.
+    pub fn key_message(code: u16, down: bool) -> [u8; KEY_SIZE] {
+        let code = code.to_le_bytes();
+        [KEY, code[0], code[1], u8::from(down)]
+    }
+
+    /// Followed by a keyboard layout's name (ASCII, 1 to LAYOUT_NAME_MAX
+    /// bytes, "us" or "dvorak"): the characters keys make from now on
+    /// (K116). The display turns every keyboard's keys into characters
+    /// itself, so the layout is chosen there, while running. Sent by the
+    /// shell (`display layout NAME`), which checks the name first.
+    pub const LAYOUT: u8 = 8;
+    pub const LAYOUT_NAME_MAX: usize = 16;
+
+    /// A LAYOUT message and its length; None for a name that is empty,
+    /// too long, or not ASCII.
+    pub fn layout_message(name: &[u8]) -> Option<([u8; 1 + LAYOUT_NAME_MAX], usize)> {
+        if name.is_empty() || name.len() > LAYOUT_NAME_MAX || !name.is_ascii() {
+            return None;
+        }
+        let mut message = [0u8; 1 + LAYOUT_NAME_MAX];
+        message[0] = LAYOUT;
+        message[1..1 + name.len()].copy_from_slice(name);
+        Some((message, 1 + name.len()))
+    }
 
     /// A pointer's report: moved by (x, y) pixels (`absolute` false,
     /// right and down positive), or is at (x, y), each 0..=ABSOLUTE_MAX
@@ -1179,6 +1256,8 @@ pub mod display {
         pub x: i32,
         pub y: i32,
         pub buttons: u8,
+        /// The scroll wheel's clicks, positive away from the user (K46).
+        pub wheel: i8,
     }
 
     /// The range of an absolute position on each axis.
@@ -1186,8 +1265,8 @@ pub mod display {
 
     impl Pointer {
         /// The whole message: POINTER, then whether absolute (0 or 1),
-        /// x and y (i32 LE), the buttons.
-        pub const SIZE: usize = 1 + 1 + 4 + 4 + 1;
+        /// x and y (i32 LE), the buttons, the wheel (i8, K46).
+        pub const SIZE: usize = 1 + 1 + 4 + 4 + 1 + 1;
 
         pub fn to_message(&self) -> [u8; Pointer::SIZE] {
             let mut message = [0u8; Pointer::SIZE];
@@ -1196,6 +1275,7 @@ pub mod display {
             message[2..6].copy_from_slice(&self.x.to_le_bytes());
             message[6..10].copy_from_slice(&self.y.to_le_bytes());
             message[10] = self.buttons;
+            message[11] = self.wheel as u8;
             message
         }
 
@@ -1212,7 +1292,7 @@ pub mod display {
             if absolute && !((0..=ABSOLUTE_MAX).contains(&x) && (0..=ABSOLUTE_MAX).contains(&y)) {
                 return None;
             }
-            Some(Pointer { absolute, x, y, buttons: message[10] })
+            Some(Pointer { absolute, x, y, buttons: message[10], wheel: message[11] as i8 })
         }
     }
 }
@@ -1354,22 +1434,38 @@ pub struct ProcessEntry {
     /// The CPU time its threads have used, in nanoseconds (as
     /// clock::PROCESS_CPU); for an ended process, all it ever used.
     pub cpu_ns: u64,
+    /// The memory charged to it, in bytes: its program's pages, its
+    /// stack, what it reserved and touched, the memory objects it made
+    /// (its account, TheTaaJ K141).
+    pub memory: u64,
+    /// Its threads that have not ended.
+    pub threads: u64,
+    /// The handles it holds.
+    pub handles: u64,
 }
 
 impl ProcessEntry {
-    pub const WORDS: usize = 5;
+    pub const WORDS: usize = 8;
     const RUNNING: u64 = i64::MIN as u64;
 
     pub fn to_words(&self) -> [u64; Self::WORDS] {
         let name = |half: usize| u64::from_le_bytes(self.name[half * 8..half * 8 + 8].try_into().unwrap());
-        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns]
+        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles]
     }
 
     pub fn from_words(w: [u64; Self::WORDS]) -> ProcessEntry {
         let mut name = [0; 16];
         name[..8].copy_from_slice(&w[1].to_le_bytes());
         name[8..].copy_from_slice(&w[2].to_le_bytes());
-        ProcessEntry { pid: w[0], name, exit_code: (w[3] != Self::RUNNING).then_some(w[3] as i64), cpu_ns: w[4] }
+        ProcessEntry {
+            pid: w[0],
+            name,
+            exit_code: (w[3] != Self::RUNNING).then_some(w[3] as i64),
+            cpu_ns: w[4],
+            memory: w[5],
+            threads: w[6],
+            handles: w[7],
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -1676,6 +1772,36 @@ pub mod block {
     /// as soon as it has the data; without this, "written" says nothing
     /// about surviving. Only on the channel that may write.
     pub const FLUSH: u8 = 7;
+    /// Payload: a count of writes, N (u64 LE, 1 to CRASH_MAX). A test
+    /// (K82): answered, and then the driver dies in the middle of the
+    /// Nth WRITE or WRITE_MANY it is asked for from now - after writing
+    /// the first half of a WRITE_MANY's sectors, before answering - as a
+    /// driver killed mid-I/O would. On either channel, as STALL: the
+    /// shell, which may only read the disk, asks; the writes counted are
+    /// fs's.
+    pub const CRASH: u8 = 8;
+    pub const CRASH_MAX: u64 = 1_000_000;
+
+    /// A CRASH request: none for a count of 0 or past CRASH_MAX.
+    pub fn crash_request(writes: u64) -> Option<[u8; REQUEST_SIZE]> {
+        if !(1..=CRASH_MAX).contains(&writes) {
+            return None;
+        }
+        let mut request = [0u8; REQUEST_SIZE];
+        request[0] = CRASH;
+        request[1..].copy_from_slice(&writes.to_le_bytes());
+        Some(request)
+    }
+
+    /// The count a CRASH request carries, if it is one.
+    pub fn crash_count(request: &[u8]) -> Option<u64> {
+        let request: &[u8; REQUEST_SIZE] = request.try_into().ok()?;
+        if request[0] != CRASH {
+            return None;
+        }
+        let writes = u64::from_le_bytes(request[1..].try_into().ok()?);
+        (1..=CRASH_MAX).contains(&writes).then_some(writes)
+    }
 
     pub const OK: u8 = 0;
     /// The disk reported an error.
@@ -1773,6 +1899,33 @@ pub mod nic {
     pub const STALL: u8 = 6;
     /// The pieces so far are of a frame that will not be finished.
     pub const DROP: u8 = 7;
+    /// Payload: a count of frames, N (u64 LE, 1 to CRASH_MAX). A test
+    /// (K82): answered, and then the driver dies in the middle of the
+    /// Nth frame it is given to send from now - the frame whole, not
+    /// yet on the wire - as a driver killed mid-I/O would.
+    pub const CRASH: u8 = 8;
+    pub const CRASH_MAX: u64 = 1_000_000;
+
+    /// A CRASH request: none for a count of 0 or past CRASH_MAX.
+    pub fn crash_request(frames: u64) -> Option<[u8; 9]> {
+        if !(1..=CRASH_MAX).contains(&frames) {
+            return None;
+        }
+        let mut request = [0u8; 9];
+        request[0] = CRASH;
+        request[1..].copy_from_slice(&frames.to_le_bytes());
+        Some(request)
+    }
+
+    /// The count a CRASH request carries, if it is one.
+    pub fn crash_count(request: &[u8]) -> Option<u64> {
+        let request: &[u8; 9] = request.try_into().ok()?;
+        if request[0] != CRASH {
+            return None;
+        }
+        let frames = u64::from_le_bytes(request[1..].try_into().ok()?);
+        (1..=CRASH_MAX).contains(&frames).then_some(frames)
+    }
 
     pub const OK: u8 = 0;
     pub const BAD_REQUEST: u8 = 1;
@@ -2572,7 +2725,7 @@ mod tests {
         let mut name = [0u8; 16];
         name[..7].copy_from_slice(b"cprimes");
         for exit_code in [None, Some(0), Some(-1), Some(i64::MAX)] {
-            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890 };
+            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9 };
             assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
         }
         assert_eq!(super::ProcessEntry::default().name(), "");
@@ -2656,18 +2809,18 @@ mod tests {
     fn a_pointer_message_goes_there_and_back() {
         use crate::display::{self, Pointer, ABSOLUTE_MAX};
         for pointer in [
-            Pointer { absolute: false, x: -256, y: 255, buttons: 1 },
-            Pointer { absolute: false, x: i32::MIN, y: i32::MAX, buttons: 7 },
-            Pointer { absolute: true, x: 0, y: ABSOLUTE_MAX, buttons: 0 },
+            Pointer { absolute: false, x: -256, y: 255, buttons: 1, wheel: 0 },
+            Pointer { absolute: false, x: i32::MIN, y: i32::MAX, buttons: 0x1F, wheel: -128 },
+            Pointer { absolute: true, x: 0, y: ABSOLUTE_MAX, buttons: 0, wheel: 0 },
         ] {
             let message = pointer.to_message();
             assert_eq!(message[0], display::POINTER);
             assert_eq!(Pointer::from_message(&message), Some(pointer));
         }
-        let good = Pointer { absolute: true, x: 5, y: 6, buttons: 2 }.to_message();
-        assert_eq!(Pointer::from_message(&good[..10]), None);
-        let mut longer = [0u8; 12];
-        longer[..11].copy_from_slice(&good);
+        let good = Pointer { absolute: true, x: 5, y: 6, buttons: 2, wheel: 0 }.to_message();
+        assert_eq!(Pointer::from_message(&good[..Pointer::SIZE - 1]), None);
+        let mut longer = [0u8; Pointer::SIZE + 1];
+        longer[..Pointer::SIZE].copy_from_slice(&good);
         assert_eq!(Pointer::from_message(&longer), None);
         let mut wrong = good;
         wrong[0] = display::TEXT;
@@ -2676,10 +2829,78 @@ mod tests {
         wrong[1] = 2;
         assert_eq!(Pointer::from_message(&wrong), None);
         // Absolute, and off the range: refused. Relative: any number.
-        let outside = Pointer { absolute: true, x: ABSOLUTE_MAX + 1, y: 0, buttons: 0 }.to_message();
+        let outside = Pointer { absolute: true, x: ABSOLUTE_MAX + 1, y: 0, buttons: 0, wheel: 0 }.to_message();
         assert_eq!(Pointer::from_message(&outside), None);
-        let outside = Pointer { absolute: true, x: 0, y: -1, buttons: 0 }.to_message();
+        let outside = Pointer { absolute: true, x: 0, y: -1, buttons: 0, wheel: 0 }.to_message();
         assert_eq!(Pointer::from_message(&outside), None);
+    }
+
+    // K42's KEY message, byte for byte as display.rs reads it (KEY, the
+    // code u16 LE, 1 down / 0 up). The night run's coverage floor found
+    // it untested (kernel/abi 86.6% < 87%, 2026-11-28).
+    #[test]
+    fn a_key_message_is_its_code_and_whether_down() {
+        use crate::display::{key_message, KEY, KEY_SIZE};
+        assert_eq!(key_message(42, true), [KEY, 42, 0, 1]);
+        assert_eq!(key_message(29, false), [KEY, 29, 0, 0]);
+        // Codes past 255 (KEY_OK is 352): the high byte second.
+        assert_eq!(key_message(0x0160, true), [KEY, 0x60, 0x01, 1]);
+        assert_eq!(key_message(u16::MAX, false), [KEY, 0xFF, 0xFF, 0]);
+        for (code, down) in [(0u16, false), (30, true), (0x1234, true), (u16::MAX, true)] {
+            let message = key_message(code, down);
+            assert_eq!(message.len(), KEY_SIZE);
+            assert_eq!(message[0], KEY);
+            assert!(message[3] <= 1);
+            assert_eq!(u16::from_le_bytes([message[1], message[2]]), code);
+            assert_eq!(message[3] == 1, down);
+        }
+    }
+
+    #[test]
+    fn a_layout_message_is_its_name() {
+        use crate::display::{layout_message, LAYOUT, LAYOUT_NAME_MAX};
+        let (message, n) = layout_message(b"dvorak").unwrap();
+        assert_eq!(&message[..n], b"\x08dvorak");
+        assert_eq!(message[0], LAYOUT);
+        let longest = [b'x'; LAYOUT_NAME_MAX];
+        assert_eq!(layout_message(&longest).unwrap().1, 1 + LAYOUT_NAME_MAX);
+        assert_eq!(layout_message(&[b'x'; LAYOUT_NAME_MAX + 1]), None);
+        assert_eq!(layout_message(b""), None);
+        assert_eq!(layout_message("\u{e9}".as_bytes()), None);
+    }
+
+    #[test]
+    fn a_crash_request_carries_its_count() {
+        use crate::block::{crash_count, crash_request, CRASH, CRASH_MAX, REQUEST_SIZE, STALL};
+        let request = crash_request(5).unwrap();
+        assert_eq!(request[0], CRASH);
+        assert_eq!(crash_count(&request), Some(5));
+        assert_eq!(crash_count(&crash_request(CRASH_MAX).unwrap()), Some(CRASH_MAX));
+        assert_eq!(crash_request(0), None);
+        assert_eq!(crash_request(CRASH_MAX + 1), None);
+        // Not a CRASH, the wrong length, or a count out of range: none.
+        let mut stall = request;
+        stall[0] = STALL;
+        assert_eq!(crash_count(&stall), None);
+        assert_eq!(crash_count(&request[..REQUEST_SIZE - 1]), None);
+        let mut zero = request;
+        zero[1..].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(crash_count(&zero), None);
+    }
+
+    #[test]
+    fn a_nic_crash_request_carries_its_count() {
+        use crate::nic::{crash_count, crash_request, CRASH, CRASH_MAX, STALL};
+        let request = crash_request(300).unwrap();
+        assert_eq!(request[0], CRASH);
+        assert_eq!(crash_count(&request), Some(300));
+        assert_eq!(crash_count(&crash_request(CRASH_MAX).unwrap()), Some(CRASH_MAX));
+        assert_eq!(crash_request(0), None);
+        assert_eq!(crash_request(CRASH_MAX + 1), None);
+        let mut stall = request;
+        stall[0] = STALL;
+        assert_eq!(crash_count(&stall), None);
+        assert_eq!(crash_count(&request[..8]), None);
     }
 
     #[test]
