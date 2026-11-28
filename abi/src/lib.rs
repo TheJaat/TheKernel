@@ -1194,15 +1194,20 @@ pub const NO_READER: i64 = -1002;
 /// The display service's messages: the first byte says which.
 pub mod display {
     /// Followed by a FramebufferInfo: what to draw on. Sent by init to
-    /// each display it starts, before anything else.
+    /// each display it starts, before anything else - and to each
+    /// terminal (`term`, K115), which works out its window's size and
+    /// cells from the screen's (`gui::terminal`).
     pub const INFO: u8 = 1;
-    /// Followed by terminal bytes to show.
+    /// Followed by terminal bytes to show. Since K115 the display only
+    /// passes them on, in order, to the terminal (`term`), which draws
+    /// them in its window.
     pub const TEXT: u8 = 2;
     /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a
     /// test - the display does nothing for that long, as if stuck.
     pub const STALL: u8 = 3;
-    /// The size of the memory init keeps for the display's text, so
-    /// that it outlives any one display process: 64 KiB.
+    /// The size of the memory init keeps for the terminal's text, so
+    /// that it outlives any one terminal process (`term`, K115; the
+    /// display's own text before it): 64 KiB.
     pub const KEPT_SIZE: u64 = 64 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
@@ -1242,6 +1247,13 @@ pub mod display {
     /// shell (`display layout NAME`), which checks the name first.
     pub const LAYOUT: u8 = 8;
     pub const LAYOUT_NAME_MAX: usize = 16;
+
+    /// Nothing follows. A test (K115): the display passes it on to the
+    /// terminal (`term`), which crashes on it - to show that the screen
+    /// and the other windows stay, and that init starts a new terminal
+    /// with the text as it was. Sent by the shell (`display crash
+    /// terminal`).
+    pub const CRASH_TERMINAL: u8 = 9;
 
     /// A LAYOUT message and its length; None for a name that is empty,
     /// too long, or not ASCII.
