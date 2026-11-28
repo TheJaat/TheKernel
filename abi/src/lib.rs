@@ -1590,8 +1590,8 @@ pub mod device {
     /// BAR `argument` (0 to 5; for a place in memory, 0 is its
     /// registers): a handle to it - I/O ports, or a memory object of it,
     /// mapped uncached - and a `Bar` at `out`. The first BAR asked for
-    /// turns the device's decoding and bus mastering on. A memory BAR
-    /// holding MSI-X structures stops short of the first, whole pages
+    /// turns the device's decoding on (its DMA only BUS_MASTER does). A
+    /// memory BAR holding MSI-X structures stops short of the first, whole pages
     /// only: an interrupt message is a memory write, and whoever could
     /// write the table could make the device write anywhere - unless
     /// the device's interrupt is MSI (asked for first), and MSI-X then
@@ -1612,6 +1612,14 @@ pub mod device {
     /// gets the same memory, and memory the device may still write is
     /// never freed (journal entry 66).
     pub const DMA: u64 = 4;
+    /// The device may do DMA while the handle this returns, or a copy of
+    /// it, is open (K77, TheTaaJ entry NNN): bus mastering is switched on
+    /// with the first, and off when the last closes - its driver ended,
+    /// whatever the way - so that a device whose driver died writes no
+    /// more memory until a new driver asks again. The driver resets its
+    /// device first thing, as it does. A place in memory (virtio-mmio)
+    /// has no such switch: there the handle changes nothing.
+    pub const BUS_MASTER: u64 = 5;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;

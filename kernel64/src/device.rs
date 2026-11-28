@@ -18,7 +18,7 @@
 //! physical memory is the device's to DMA to. Each is set up here, on
 //! request, the same way for every device.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::device::{self as op, Bar};
@@ -50,14 +50,71 @@ pub struct Device {
     interrupt: SpinLock<Option<(u64, &'static InterruptLine)>>,
     /// DMA pages given for it so far, at most op::DMA_PAGES_MAX.
     dma_pages: AtomicU64,
-    /// Whether its decoding and bus mastering are on (PCI).
+    /// Whether its decoding is on (PCI).
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     decoding: AtomicBool,
+    /// The bus-master object its driver holds, if one is alive (K77):
+    /// bus mastering is on exactly while one is.
+    master: SpinLock<Weak<BusMaster>>,
+}
+
+/// While one of these is alive - a driver's handle to it, or a copy -
+/// the device may do DMA (K77, TheTaaJ entry NNN). Every handle shares
+/// one; the last closed, as when its driver ends whatever the way, the
+/// kernel switches bus mastering off, and the device can write memory
+/// no more until a new driver asks again. Until K77 it stayed on from
+/// the first BAR until the machine was switched off.
+pub struct BusMaster {
+    device: Arc<Device>,
+}
+
+impl Drop for BusMaster {
+    fn drop(&mut self) {
+        // Under the device's lock, which `bus_master` holds while it
+        // makes a new one and switches DMA on: a new driver's, made just
+        // as the old one's last handle closed, is then either seen here
+        // (alive: DMA stays on) or made after (and switches it on again).
+        let held = self.device.master.lock();
+        if held.strong_count() == 0 {
+            switch_bus_master(&self.device, false);
+        }
+    }
+}
+
+/// The device's bus-master object: the one alive, or a new one, with
+/// bus mastering switched on.
+fn bus_master(device: &Arc<Device>) -> Arc<BusMaster> {
+    let mut held = device.master.lock();
+    if let Some(alive) = held.upgrade() {
+        return alive;
+    }
+    let made = Arc::new(BusMaster { device: Arc::clone(device) });
+    *held = Arc::downgrade(&made);
+    switch_bus_master(device, true);
+    made
+}
+
+#[cfg(target_arch = "x86_64")]
+fn switch_bus_master(device: &Device, on: bool) {
+    let Bus::Pci(address) = device.bus;
+    crate::devices::bus_master(address, on);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn switch_bus_master(_: &Device, _: bool) {
+    // A virtio place in memory has no such switch: its DMA is the
+    // driver's queues, which the next driver resets.
 }
 
 impl Device {
     pub fn new(bus: Bus) -> Device {
-        Device { bus, interrupt: SpinLock::new(None), dma_pages: AtomicU64::new(0), decoding: AtomicBool::new(false) }
+        Device {
+            bus,
+            interrupt: SpinLock::new(None),
+            dma_pages: AtomicU64::new(0),
+            decoding: AtomicBool::new(false),
+            master: SpinLock::new(Weak::new()),
+        }
     }
 
     /// The kind of interrupt it was given, if any.
@@ -65,7 +122,7 @@ impl Device {
         self.interrupt.lock().map(|(kind, _)| kind)
     }
 
-    /// Turns its decoding and bus mastering on, the first time (PCI).
+    /// Turns its decoding on, the first time (PCI).
     #[cfg(target_arch = "x86_64")]
     pub fn decode(&self, set_up: impl FnOnce()) {
         if !self.decoding.swap(true, Ordering::AcqRel) {
@@ -116,7 +173,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         Object::Device(device) => Arc::clone(device),
         _ => return Err(Error::WrongType),
     };
-    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA) {
+    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER) {
         return Err(Error::TooManyHandles);
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
@@ -137,6 +194,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             crate::process::copy_to_user(out, &physical.to_le_bytes())?;
             insert(Object::Memory(Arc::new(memory)))
         }
+        op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device))),
         _ => Err(Error::InvalidArgument),
     }
 }
