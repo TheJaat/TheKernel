@@ -13,6 +13,8 @@ mod pic;
 mod pit;
 pub mod platform;
 mod port;
+#[cfg(feature = "gdb-stub")]
+pub mod gdb;
 mod serial;
 pub mod smp;
 pub mod syscall;

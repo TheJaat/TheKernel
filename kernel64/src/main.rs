@@ -115,6 +115,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
     logtap::start();
+    // A kernel built for gdb (K198) waits for it here, on COM2.
+    #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+    arch::gdb::wait_at_boot();
     selftest::run();
 
     // Interrupts: find the controllers, set them up, switch on.
@@ -366,6 +369,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
     logtap::start();
+    // A kernel built for gdb (K198) waits for it here, on COM2.
+    #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+    arch::gdb::wait_at_boot();
     selftest::run();
     arch::mmu::selftest();
 
@@ -1072,6 +1078,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     kprintln!();
     kprintln!("*** KERNEL PANIC: {info}");
     backtrace::report(None, None, arch::frame_pointer());
+    // With gdb attached (K198): stopped for it, here, to look around.
+    #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+    if arch::gdb::attached() {
+        kprintln!("[gdb] the kernel panicked: stopped for gdb");
+        // SAFETY: a breakpoint: the exception handler takes it to gdb.
+        unsafe { core::arch::asm!("int3") };
+    }
     // The crash-record test (K188): the machine is reset, so that the
     // next boot - in the same memory - finds these last words.
     #[cfg(all(target_arch = "x86_64", feature = "fault-panic"))]

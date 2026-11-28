@@ -436,6 +436,14 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
     }
     let name = NAMES.get(frame.vector as usize).copied().unwrap_or("unknown");
 
+    // The gdb stub (K198): the kernel's own breakpoints and steps are
+    // gdb's while it is attached.
+    #[cfg(feature = "gdb-stub")]
+    if (frame.vector == BREAKPOINT || frame.vector == 1) && frame.cs & 3 == 0 && super::gdb::attached() {
+        super::gdb::enter(frame);
+        return;
+    }
+
     if frame.vector == BREAKPOINT {
         // A program's, under a debugger (K142): it stops here, at the
         // `int3`'s address (the CPU reports the one after it).
