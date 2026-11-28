@@ -17,7 +17,7 @@ STAGE1=$1
 STAGE2=$2
 BUILD=$3
 shift 3
-TESTS=${*:-page page-20 double rodata nx stack thread-stack init}
+TESTS=${*:-page page-20 double rodata nx stack thread-stack init smep smap}
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -37,6 +37,8 @@ expected() {
         stack)  echo "kernel stack overflow" ;;
         thread-stack) echo "kernel stack overflow \\(hit the guard page at 0xffffd8" ;;
         init)   echo "THE SYSTEM HAS STOPPED: init exited with code 42" ;;
+        smep)   echo "kernel instruction fetch at 0x1000000000: protection violation" ;;
+        smap)   echo "kernel read at 0x1000000000: protection violation" ;;
         *)      echo "unknown fault test '$1'" >&2; exit 2 ;;
     esac
 }
@@ -77,6 +79,10 @@ for test in $TESTS; do
     # waited for them - three and a half minutes in a race-hunt round -
     # and every other boot waited behind it (night 5, TheTaaJ's journal
     # entry on the slots; smp64-test, entry 117, runs alone for this).
+    # SMEP and SMAP (K84): a CPU that has them - QEMU's own default
+    # has neither.
+    cpu_args=
+    case $feature in smep|smap) cpu_args="-cpu max" ;; esac
     slots=${cpus:-${SMP:-4}}
     [ "$slots" -le 4 ] || slots=4
 
@@ -88,9 +94,9 @@ for test in $TESTS; do
     # In the init test the kernel goes idle first, and init ends after:
     # the boot is over at the stop itself, not at "idle".
     if [ "$feature" = init ]; then
-        FINISHED_ONLY="THE SYSTEM HAS STOPPED" SMP=${cpus:-${SMP:-4}} SLOTS=$slots "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
+        FINISHED_ONLY="THE SYSTEM HAS STOPPED" SMP=${cpus:-${SMP:-4}} SLOTS=$slots QEMU_ARGS="$cpu_args" "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
     else
-        SMP=${cpus:-${SMP:-4}} SLOTS=$slots "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
+        SMP=${cpus:-${SMP:-4}} SLOTS=$slots QEMU_ARGS="$cpu_args" "$HERE/scripts/qemu-boot.sh" "$iso" "$log" $LIMIT
     fi
     # Every one of these ends with the kernel stopped - and it must have
     # said so on the screen too, where a real machine's user would look.

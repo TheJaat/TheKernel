@@ -987,6 +987,15 @@ fn run_fault_test() {
         kprintln!("[test] writing to read-only data...");
         test::write_rodata();
     }
+    if cfg!(feature = "fault-smep") {
+        kprintln!("[test] running a program's page (SMEP)...");
+        test::execute_user();
+    }
+    if cfg!(feature = "fault-smap") {
+        kprintln!("[test] reading a program's page (SMAP)...");
+        let value = test::read_user();
+        kprintln!("[test] FAILED: read {value:#x} from a program's page");
+    }
     if cfg!(feature = "fault-nx") {
         kprintln!("[test] executing data...");
         test::execute_data();

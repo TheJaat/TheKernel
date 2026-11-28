@@ -410,6 +410,13 @@ fn is_stack_overflow() -> bool {
 /// Anything else is, for now, fatal: there is no process to kill and no
 /// fault to fix up, so the right move is to say everything and stop.
 extern "C" fn exception_handler(frame: &mut InterruptFrame) {
+    // AC clear (K84): a program may have set it, and with it SMAP would
+    // be off for the kernel until this returns. (`syscall` clears it by
+    // its flag mask.)
+    if super::mmu::smap_on() {
+        // SAFETY: clears one flag; only with SMAP, which has `clac`.
+        unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
+    }
     // `push imm8` sign-extends, so a vector above 127 can arrive as
     // 0xFFFF...FFxx; the low byte is the vector.
     let vector = frame.vector & 0xFF;

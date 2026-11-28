@@ -43,6 +43,8 @@ fault-thread-stack = ["fault-tests"] # overflow a kernel thread's stack
 fault-init = ["fault-tests"]         # init is a program that ends
 fault-null = ["fault-tests"]         # read through a null pointer (AArch64 so far)
 fault-panic = ["fault-tests"]        # panic, reset, and find the crash record (K188)
+fault-smep = ["fault-tests"]         # run a program's page (K84: needs a CPU with SMEP)
+fault-smap = ["fault-tests"]         # read a program's page (K84: needs a CPU with SMAP)
 
 # The gdb stub on COM2 (K198): the kernel waits for gdb at boot, and
 # stops for it at its breakpoints, steps and panics. For debugging the

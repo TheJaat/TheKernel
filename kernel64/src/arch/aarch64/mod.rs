@@ -54,6 +54,13 @@ pub fn init_cpu() {
     unsafe {
         vectors::init();
         context::enable_fpu();
+        // PAN (K84): the kernel touches programs' memory only through
+        // its copies.
+        if mmu::enable_pan() {
+            kprintln!("[memory] PAN on: the kernel touches user memory only through its copies");
+        } else {
+            kprintln!("[memory] PAN off: this CPU does not have it");
+        }
     }
 }
 

@@ -9,6 +9,48 @@ pub(super) const EFER: u32 = 0xC000_0080;
 const EFER_NXE: u64 = 1 << 11;
 const CR0_WP: u64 = 1 << 16;
 const CR4_PGE: u64 = 1 << 7;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+
+/// SMAP is on (K84): the entry to the kernel clears AC (`clac`), which a
+/// program may set to switch SMAP off for the kernel.
+static SMAP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether SMAP is on - for the kernel's entries, to clear AC.
+pub fn smap_on() -> bool {
+    SMAP_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// SMEP and SMAP (K84), if this CPU has them: the kernel cannot run
+/// code from a user page (SMEP), nor read or write one (SMAP) - it
+/// touches programs' memory only through its explicit copies, which go
+/// through the pages' frames in the direct map, never their user
+/// addresses. CPUs started later copy this CPU's CR4 (`control`), and
+/// so have them too. Returns which are on.
+///
+/// # Safety
+/// The kernel must not reach user memory through user addresses.
+pub unsafe fn enable_user_protection() -> (bool, bool) {
+    // CPUID leaf 7, subleaf 0, EBX: bit 7 SMEP, bit 20 SMAP - leaf 7
+    // only if the CPU has it (leaf 0's EAX).
+    let leaf7 = if __cpuid(0).eax >= 7 { core::arch::x86_64::__cpuid_count(7, 0).ebx } else { 0 };
+    let (smep, smap) = (leaf7 & (1 << 7) != 0, leaf7 & (1 << 20) != 0);
+    let mut cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    if smep {
+        cr4 |= CR4_SMEP;
+    }
+    if smap {
+        cr4 |= CR4_SMAP;
+    }
+    asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    if smap {
+        // AC clear from here on, as every entry will leave it.
+        asm!("clac", options(nomem, nostack));
+        SMAP_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    (smep, smap)
+}
 
 pub(super) unsafe fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
@@ -111,6 +153,15 @@ pub fn early_reach() -> core::ops::Range<u64> {
 pub unsafe fn install_kernel_tables(root: u64, no_execute: bool) {
     enable_protection(no_execute);
     activate(root);
+    match enable_user_protection() {
+        (true, true) => kprintln!("[memory] SMEP and SMAP on: the kernel runs no user code and touches user memory only through its copies"),
+        (smep, smap) => kprintln!(
+            "[memory] SMEP {}, SMAP {}: {}",
+            if smep { "on" } else { "off" },
+            if smap { "on" } else { "off" },
+            "this CPU does not have both"
+        ),
+    }
 }
 
 /// Carries over devices mapped before there was a memory manager. On
