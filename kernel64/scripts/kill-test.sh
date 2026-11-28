@@ -18,8 +18,14 @@
 #                                   service answered is said ("acked"),
 #                                   one that failed is tried again
 #
-# with N = 3, 17 and 40, so that the driver dies under different parts
-# of a commit: a file's data, the tree above it, the superblock. Then
+# three times: `disk crash at 0` - the next write to the superblock, a
+# torn one; `disk crash 17` - the 17th write from now, whoever's;
+# `disk crash at 8` - the other superblock slot (TaajFS writes slot A,
+# block 0, and slot B, block 1, in turn, one per commit). At a place, not a
+# count, for the two that matter: since logd writes the system log to
+# the disk in the background (entry 163), the Nth write from now is
+# anyone's, and a count alone no longer lands on the superblock every
+# time (K?-kill-points, TheTaaJ entry NNN). Then
 # `killcheck check` reads every file back in the running system, and
 # after the machine is off the disk image is checked on the host: the
 # volume healthy (tfstool dump), and every acked file exactly as
@@ -62,11 +68,12 @@ for part in net blk ahci nvme usb; do
     rm -f "$LOG.$part" "$LOG.$part.out" "$LOG.$part.clean"
 done
 rm -f "$LOG.net.got1" "$LOG.net.got2" "$LOG.net.curl1" "$LOG.net.curl2"
-SETS="a:3 b:17 c:40"
+# NAME:HOW - HOW is `disk crash`'s argument, commas for spaces.
+SETS="a:at,0 b:17 c:at,8"
 
 steps=""
 for set in $SETS; do
-    steps="$steps $(keys "disk crash ${set#*:}") ret ~ $(keys "with files killcheck write ${set%:*} 12") ret ~~"
+    steps="$steps $(keys "disk crash $(echo "${set#*:}" | tr , ' ')") ret ~ $(keys "with files killcheck write ${set%:*} 12") ret ~~"
 done
 for set in $SETS; do
     steps="$steps $(keys "with files killcheck check ${set%:*} 12") ret ~~"
@@ -142,7 +149,11 @@ for driver in $DRIVERS; do
     has() { grep -aEq "$1" "$L.clean" || fail "$driver: $2"; }
     count() { grep -acE "$1" "$L.clean"; }
     has '^== end ==$' "the steps did not all run"
-    [ "$(count "\\[$driver\\] asked to die in the middle of write")" = 3 ] || fail "$driver: was not asked three times to die mid-write"
+    [ "$(count "\\[$driver\\] asked to die in the middle of (write [0-9]+ from now|the next write to sector)")" = 3 ] || fail "$driver: was not asked three times to die mid-write"
+    # Where the two at a place landed: each superblock slot torn - 4 of
+    # its 8 sectors written.
+    has "\\[$driver\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 0 written" "the superblock's write was not the one it died in"
+    has "\\[$driver\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 8 written" "the other superblock slot's write was not the one it died in"
     [ "$(count "\\[$driver\\] dying mid-write, as asked")" = 3 ] \
         || fail "$driver: did not die mid-write three times ($(count "\\[$driver\\] dying mid-write") times)"
     [ "$(count "\\[init\\] $driver ended with code -1000 - restarting it")" = 3 ] \

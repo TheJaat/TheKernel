@@ -1887,6 +1887,29 @@ pub mod block {
     pub const CRASH: u8 = 8;
     pub const CRASH_MAX: u64 = 1_000_000;
 
+    /// Payload: a sector (u64 LE). The same test as CRASH, at a place,
+    /// not a count: the driver dies in the next WRITE or WRITE_MANY that
+    /// covers this sector, whoever's it is (K?-kill-points, TheTaaJ entry
+    /// NNN). Since logd writes the system log to the disk in the
+    /// background (entry 163), the Nth write from now is anyone's; the
+    /// two superblock slots (sectors 0 and 8), which TaajFS's commits
+    /// write in turn, are where a test can count on dying.
+    pub const CRASH_AT: u8 = 9;
+
+    /// A CRASH_AT request.
+    pub fn crash_at_request(sector: u64) -> [u8; REQUEST_SIZE] {
+        let mut request = [0u8; REQUEST_SIZE];
+        request[0] = CRASH_AT;
+        request[1..].copy_from_slice(&sector.to_le_bytes());
+        request
+    }
+
+    /// The sector a CRASH_AT request names; None if it is not one.
+    pub fn crash_at_sector(request: &[u8]) -> Option<u64> {
+        let request: &[u8; REQUEST_SIZE] = request.try_into().ok()?;
+        (request[0] == CRASH_AT).then(|| u64::from_le_bytes(request[1..].try_into().unwrap_or([0; 8])))
+    }
+
     /// A CRASH request: none for a count of 0 or past CRASH_MAX.
     pub fn crash_request(writes: u64) -> Option<[u8; REQUEST_SIZE]> {
         if !(1..=CRASH_MAX).contains(&writes) {
@@ -2816,6 +2839,17 @@ pub mod net {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_crash_at_request_names_its_sector() {
+        use super::block::{crash_at_request, crash_at_sector, crash_count, crash_request};
+        for sector in [0, 8, 4608, u64::MAX] {
+            assert_eq!(crash_at_sector(&crash_at_request(sector)), Some(sector));
+            assert_eq!(crash_count(&crash_at_request(sector)), None, "not a CRASH");
+        }
+        assert_eq!(crash_at_sector(&crash_request(3).unwrap()), None, "a CRASH is not a CRASH_AT");
+        assert_eq!(crash_at_sector(&[super::block::CRASH_AT]), None, "too short");
+    }
+
     #[test]
     fn a_device_bar_survives_its_bytes() {
         use super::device::{config, Bar};
