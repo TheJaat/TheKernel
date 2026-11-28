@@ -132,9 +132,9 @@ keys() {
 flags() { # flags MACHINE INCLUDE
     case $1 in
         x86_64) echo "--target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
-                     "-fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -isystem $2 -fno-ident" ;;
+                     "-fstack-protector-strong -Xclang -fstack-clash-protection -fno-pic -mno-red-zone -nostdlibinc -isystem $2 -fno-ident" ;;
         aarch64) echo "--target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
-                      "-fno-stack-protector -fno-pic -nostdlibinc -isystem $2 -fno-ident" ;;
+                      "-fstack-protector-strong -Xclang -fstack-clash-protection -fno-pic -nostdlibinc -isystem $2 -fno-ident" ;;
     esac
 }
 OTHER=aarch64
