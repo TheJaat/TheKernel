@@ -1271,6 +1271,14 @@ pub mod display {
         [SIZE, c[0], c[1], r[0], r[1]]
     }
 
+    /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a test
+    /// (K?-lost-key) - the display reads none of its messages for that
+    /// long, keys included, but answers init's pings, so it is not
+    /// replaced. The keyboards' drivers find its queue full, and must
+    /// hold the keys typed meanwhile, not drop them. Sent by the shell
+    /// (`display deaf SECONDS`).
+    pub const DEAF: u8 = 11;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
