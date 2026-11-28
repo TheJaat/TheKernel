@@ -1,6 +1,6 @@
 //! A device handle: one device the kernel found, which its holder may
 //! ask for the device's resources (call::DEVICE, abi::device; K75,
-//! TheTaaJ entry NNN).
+//! TheTaaJ entry 171).
 //!
 //! The kernel hands every device it finds - each PCI function
 //! (devices.rs), each occupied virtio place in memory (mmio_devices.rs)
@@ -82,7 +82,7 @@ impl Device {
             // It has one interrupt, for good, of another kind: none of
             // this one. NotFound, as for a device without it - so that
             // a restarted driver trying its kinds in order (MSI-X, then
-            // MSI) comes to the one it had (TheTaaJ entry NNN, bug 2).
+            // MSI) comes to the one it had (TheTaaJ entry 171, bug 2).
             Some(_) => Err(Error::NotFound),
             None => {
                 let line = make()?;

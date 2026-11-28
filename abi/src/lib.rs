@@ -319,7 +319,7 @@ pub mod call {
     /// one of its resources, `op` one of `device`'s: its configuration
     /// space read, a BAR, its interrupt, DMA memory. The kernel knows no
     /// kind of device: a driver asks for what its device needs (K75,
-    /// TheTaaJ entry NNN; 49, since K142 merged first with 48). WrongType
+    /// TheTaaJ entry 171; 49, since K142 merged first with 48). WrongType
     /// if the handle is not a device.
     pub const DEVICE: u64 = 49;
 }
@@ -1572,7 +1572,7 @@ impl PciDeviceInfo {
 }
 
 /// What a device handle (call::DEVICE) can be asked (K75, TheTaaJ
-/// entry NNN). The kernel hands every PCI function and every virtio
+/// entry 171). The kernel hands every PCI function and every virtio
 /// place it finds to init, the same way: a description and this one
 /// handle. Which driver gets it is init's business, and what the
 /// device needs - which BAR, which kind of interrupt, how much DMA

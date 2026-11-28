@@ -14,7 +14,7 @@
 //! anything is there, and what (`virtio::mmio::identify`).
 //!
 //! Then, as on the PC, every device found is handed to init the same
-//! way (K75, TheTaaJ entry NNN): its description - which virtio kind it
+//! way (K75, TheTaaJ entry 171): its description - which virtio kind it
 //! says it is, which interface, where - and a device handle
 //! (device.rs). Which program drives it is init's choice; that program
 //! asks through the handle for its registers (`bar`) and its interrupt

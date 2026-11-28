@@ -1,7 +1,7 @@
 //! Devices on the PCI bus: found by the kernel, driven from user space.
 //!
 //! The kernel's part is mechanism, the same for every device (K75,
-//! TheTaaJ entry NNN). It scans the bus, logs what is there, sizes each
+//! TheTaaJ entry 171). It scans the bus, logs what is there, sizes each
 //! function's BARs while nothing is using them, and hands every function
 //! to init: its description (where it is, its vendor, device and class)
 //! and a device handle (device.rs). Which program drives it is init's
