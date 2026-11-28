@@ -62,6 +62,14 @@ rm -f "$DISK"
 "$TFSTOOL" put "$DISK" tmptest "$TMP" > /dev/null || fail "cannot put tmptest on the disk"
 "$TFSTOOL" put "$DISK" devtest "$DEV" > /dev/null || fail "cannot put devtest on the disk"
 "$TFSTOOL" put "$DISK" proctest "$PROC" > /dev/null || fail "cannot put proctest on the disk"
+# The shell's cat, for cat /proc/uptime: programs are on the disk, in
+# /bin, since J55 - none of this disk's others is.
+case $ARCH in
+x86_64) USER_TARGET=x86_64-unknown-none ;;
+*) USER_TARGET=aarch64-unknown-none-softfloat ;;
+esac
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/cat "$ROOT/user/target/$USER_TARGET/release/cat" > /dev/null || fail "cannot put cat on the disk"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with programs handles') ret ~~"
 steps="$steps $(keys 'with programs namespace') ret ~~"

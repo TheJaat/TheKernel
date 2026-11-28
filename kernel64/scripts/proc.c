@@ -109,7 +109,8 @@ static void the_machine(void)
     long processes = 0;
     check(slurp("/proc/stat", text, sizeof text) > 0 && sscanf(text, "Processes:\t%ld", &processes) == 1 && processes >= 2, "/proc/stat: at least init and this program");
     FILE *file = fopen("/proc/uptime", "r");
-    check(file != NULL && fscanf(file, "%lf", &up) == 1 && up > 0, "and through stdio");
+    char line[64];
+    check(file != NULL && fgets(line, sizeof line, file) != NULL && sscanf(line, "%lf", &up) == 1 && up > 0, "and through stdio");
     if (file != NULL)
         fclose(file);
 }
