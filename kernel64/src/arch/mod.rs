@@ -17,6 +17,9 @@ pub use self::x86_64::{
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;
 
+#[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+pub use self::x86_64::gdb;
+
 // AArch64 exports only what it has so far. The list grows towards the
 // one above as the port goes on; when the two are the same, nothing
 // outside `arch/` will know which CPU it runs on.

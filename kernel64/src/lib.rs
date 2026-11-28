@@ -29,6 +29,7 @@ pub mod channel;
 pub mod devicetree;
 pub mod elf;
 pub mod fwcfg;
+pub mod gdbstub;
 pub mod gic;
 pub mod hypervisor;
 pub mod ioports;
