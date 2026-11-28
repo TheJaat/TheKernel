@@ -1255,6 +1255,30 @@ pub mod display {
     /// terminal`).
     pub const CRASH_TERMINAL: u8 = 9;
 
+    /// Nothing follows, and one handle comes with it: the sending end of
+    /// a channel for the answer (K44). The terminal says how big it is -
+    /// SIZE, then its columns and rows (u16 LE each), `size_answer` - as
+    /// a Unix terminal answers TIOCGWINSZ. Sent by whoever has the
+    /// screen (the shell's `stty size`, a C program's `ioctl`) to the
+    /// terminal: `term` where there is a screen, the serial port's driver
+    /// where there is not.
+    pub const SIZE: u8 = 10;
+    pub const SIZE_ANSWER: usize = 5;
+
+    /// A terminal's answer to SIZE.
+    pub fn size_answer(columns: u16, rows: u16) -> [u8; SIZE_ANSWER] {
+        let (c, r) = (columns.to_le_bytes(), rows.to_le_bytes());
+        [SIZE, c[0], c[1], r[0], r[1]]
+    }
+
+    /// The columns and rows in an answer to SIZE; None if it is not one.
+    pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
+        match *answer {
+            [SIZE, c0, c1, r0, r1] => Some((u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))),
+            _ => None,
+        }
+    }
+
     /// A LAYOUT message and its length; None for a name that is empty,
     /// too long, or not ASCII.
     pub fn layout_message(name: &[u8]) -> Option<([u8; 1 + LAYOUT_NAME_MAX], usize)> {
@@ -3029,6 +3053,17 @@ mod tests {
         assert_eq!(layout_message(&[b'x'; LAYOUT_NAME_MAX + 1]), None);
         assert_eq!(layout_message(b""), None);
         assert_eq!(layout_message("\u{e9}".as_bytes()), None);
+    }
+
+    #[test]
+    fn a_size_answer_goes_there_and_back() {
+        use crate::display::{size_answer, size_of_answer, SIZE};
+        let answer = size_answer(81, 31);
+        assert_eq!(answer, [SIZE, 81, 0, 31, 0]);
+        assert_eq!(size_of_answer(&answer), Some((81, 31)));
+        assert_eq!(size_of_answer(&size_answer(300, 2)), Some((300, 2)));
+        assert_eq!(size_of_answer(&answer[..4]), None);
+        assert_eq!(size_of_answer(&[SIZE + 1, 81, 0, 31, 0]), None);
     }
 
     #[test]
