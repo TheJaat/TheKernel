@@ -318,7 +318,39 @@ if [ -n "${EXPECT:-}" ]; then
     # program left something behind - a handle the shell or init forgot.
     [ "$(grep -cE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG")" -ge 2 ] \
         || fail "ps did not run twice"
-    if [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -ne 1 ]; then
+    # One difference is no leak: a log write on its way at one `ps` and
+    # not at the other. logd writes the system log every fifth of a
+    # second when there is something new (K136), and typing `ps` is
+    # something new - so either `ps` may find a write passing through
+    # logd, fs and the disk's driver, each holding its part of the
+    # request: logd one handle, fs and the driver two each, two channels
+    # in all (K?-ps-channels: the two tables showed exactly this, once
+    # at the first `ps` and once at the last). That difference, and only
+    # it - the same processes and threads, nobody else's handles changed
+    # - is let through, and said.
+    in_flight=$(tr -d '\r' < "$LOG" | awk '
+        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
+        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
+            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
+        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
+        END {
+            if (n < 2 || sum[1] != sum[n]) exit
+            d = channels[n] - channels[1]
+            if (d != 2 && d != -2) exit
+            s = d / 2; driver = ""
+            for (name in names) {
+                c = handles[n, name] - handles[1, name]
+                if (c == 0) continue
+                if (name == "logd" && c == s) { logd = 1; continue }
+                if (name == "fs" && c == 2 * s) { fs = 1; continue }
+                if (name ~ /^(blk|ahci|nvme|usb)$/ && c == 2 * s && driver == "") { driver = name; continue }
+                exit
+            }
+            if (logd && fs && driver != "") print (s > 0 ? "the last" : "the first") " ps, through logd, fs and " driver
+        }')
+    if [ -n "$in_flight" ]; then
+        echo "check-boot: the channels differ by a log write on its way at $in_flight - not a leak"
+    elif [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -ne 1 ]; then
         # Both tables, so that the log says whose handles changed: the
         # first `ps` and the last, each process with what it holds
         # (K?-ps-channels, TheTaaJ entry 173).
