@@ -321,7 +321,7 @@ if [ -n "${EXPECT:-}" ]; then
     if [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -ne 1 ]; then
         # Both tables, so that the log says whose handles changed: the
         # first `ps` and the last, each process with what it holds
-        # (K?-ps-channels, TheTaaJ entry NNN).
+        # (K?-ps-channels, TheTaaJ entry 173).
         tr -d '\r' < "$LOG" | awk '/PID  NAME +STATE +CPU +HANDLES/ { inside = 1; table = "" }
             inside { table = table $0 "\n" }
             inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ { if (++tables == 1) first = table; last = table; inside = 0 }
