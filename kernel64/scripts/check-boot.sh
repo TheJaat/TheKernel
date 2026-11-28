@@ -29,8 +29,9 @@ if [ "$ARCH" = aarch64 ]; then
     # What is expected of the commands typed is the PC's list. A few
     # lines of it name the PC's drivers: there the serial port's one
     # driver is keyboard and screen both, and the disk's interrupt is
-    # not a message. One line has no counterpart - a new display shows
-    # again the text the old one had; a terminal still has it. And the
+    # not a message. One line has no counterpart - after a new display
+    # the terminal program (`term`, K115) shows its text again; a serial
+    # terminal still has it. And the
     # shell's note of a line it read does not begin a line of this log:
     # here the log is the screen, and the typed line is in front of it.
     # So may the next prompt be in front of what a program started in
@@ -39,7 +40,7 @@ if [ "$ARCH" = aarch64 ]; then
     EXPECT=$(printf '%s' "${EXPECT:-}" | sed \
         -e 's/\\\[display\\\] asked to stall/\\[serial\\] asked to stall/' \
         -e 's/\\\[init\\\] display /\\[init\\] serial /g' \
-        -e 's/\\\[display\\\] the text on the screen was kept: [^;]*/\\[serial\\] serial port ready/' \
+        -e 's/\\\[term\\\] the display was replaced: [^;]*/\\[serial\\] serial port ready/' \
         -e 's/\^\\\[shell\\\] line:/\\[shell\\] line:/g' \
         -e 's/\^forever: yield until stopped/forever: yield until stopped/' \
         -e 's/\\\[kbd\\\] F11/\\[serial\\] F11/' \
