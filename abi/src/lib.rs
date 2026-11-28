@@ -1890,7 +1890,7 @@ pub mod block {
     /// Payload: a sector (u64 LE). The same test as CRASH, at a place,
     /// not a count: the driver dies in the next WRITE or WRITE_MANY that
     /// covers this sector, whoever's it is (K?-kill-points, TheTaaJ entry
-    /// NNN). Since logd writes the system log to the disk in the
+    /// 174). Since logd writes the system log to the disk in the
     /// background (entry 163), the Nth write from now is anyone's; the
     /// two superblock slots (sectors 0 and 8), which TaajFS's commits
     /// write in turn, are where a test can count on dying.

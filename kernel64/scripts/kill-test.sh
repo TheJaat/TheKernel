@@ -25,7 +25,7 @@
 # count, for the two that matter: since logd writes the system log to
 # the disk in the background (entry 163), the Nth write from now is
 # anyone's, and a count alone no longer lands on the superblock every
-# time (K?-kill-points, TheTaaJ entry NNN). Then
+# time (K?-kill-points, TheTaaJ entry 174). Then
 # `killcheck check` reads every file back in the running system, and
 # after the machine is off the disk image is checked on the host: the
 # volume healthy (tfstool dump), and every acked file exactly as
