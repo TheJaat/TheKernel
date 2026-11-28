@@ -1,0 +1,73 @@
+#!/bin/sh
+# ipcbench-test.sh - the IPC benchmark (TheTaaJ K60), run on one CPU and
+# on two, on a PC (under KVM where there is one) and on AArch64
+# (emulated).
+#
+#   usage: ipcbench-test.sh ISO A64_IMAGE DISK LOG IPCBENCH A64_IPCBENCH
+#
+# Each boot runs `with programs ipcbench all`. This checks that every
+# measurement ran and that nothing failed - never how fast: a busy host
+# or an emulated CPU is slower, and that is not a failure. The numbers
+# go to LOG.summary, a table for the journal, printed at the end.
+set -u
+ISO=$1
+A64_IMAGE=$2
+DISK=$3
+LOG=$4
+IPCBENCH=$5
+A64_IPCBENCH=$6
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+
+fail() {
+    echo "FAIL: $1"
+    exit 1
+}
+keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
+disk() { # disk FILE PROGRAM
+    rm -f "$1"
+    "$TFSTOOL" mkfs "$1" 1024 > /dev/null && truncate -s 4M "$1" && "$TFSTOOL" put "$1" ipcbench "$2" > /dev/null || fail "cannot make $1"
+}
+# ~~ waits up to 90 s for the line just entered: well under a second
+# under KVM, many times that emulated.
+STEPS="$(keys 'with programs ipcbench all') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
+
+echo "Booting x86_64 and AArch64 on 1 and 2 CPUs for the IPC benchmark (logs: $LOG.*)..."
+for cpus in 1 2; do
+    disk "$DISK.x86_64.$cpus" "$IPCBENCH"
+    DISK="$DISK.x86_64.$cpus" SMP=$cpus KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64.$cpus" 40 > /dev/null 2>&1 &
+    disk "$DISK.aarch64.$cpus" "$A64_IPCBENCH"
+    SLOTS=$cpus KEYS="$STEPS" QEMU_ARGS="-smp $cpus -drive file=$DISK.aarch64.$cpus,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64.$cpus" 60 > /dev/null 2>&1 &
+done
+wait
+
+SUMMARY=$LOG.summary
+{
+    echo "| Machine | CPUs | Round trip, two programs (median, 99%) | Round trip, two threads | Messages, 1 KiB | Shared memory |"
+    echo "|---|---|---|---|---|---|"
+} > "$SUMMARY"
+for arch in x86_64 aarch64; do
+    for cpus in 1 2; do
+        T=$LOG.$arch.$cpus
+        [ -f "$T" ] || fail "no log $T"
+        tr -d '\r' < "$T" > "$T.text"
+        grep -aq '^== end ==$' "$T.text" || fail "$T: the steps did not all run"
+        grep -aEq 'ipcbench: (could not|no |the round trips|a bulk message)|FAILED|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$T.text" \
+            && fail "$T: $(grep -aE 'ipcbench: (could not|no |the round trips|a bulk)|FAILED|PANIC|EXCEPTION|STOPPED' "$T.text" | head -1)"
+        for what in "round trip, two programs, 16 bytes: median [0-9]+ ns, 99% [0-9]+ ns" \
+            "round trip, two threads, 16 bytes: median [0-9]+ ns, 99% [0-9]+ ns" "messages, 1024 bytes: [0-9]+ MB/s \(8 MiB\)" \
+            "shared memory, 1 MiB at a time: [0-9]+ MB/s \(16 MiB\), every byte checked" "done in [0-9]+ ms"; do
+            grep -aEq "^ipcbench: $what" "$T.text" || fail "$T: no \"ipcbench: $what\""
+        done
+        programs=$(sed -n 's/^ipcbench: round trip, two programs, 16 bytes: median \([0-9]*\) ns, 99% \([0-9]*\) ns.*/\1 ns, \2 ns/p' "$T.text")
+        threads=$(sed -n 's/^ipcbench: round trip, two threads, 16 bytes: median \([0-9]*\) ns, 99% \([0-9]*\) ns.*/\1 ns, \2 ns/p' "$T.text")
+        messages=$(sed -n 's/^ipcbench: messages, 1024 bytes: \([0-9]*\) MB\/s.*/\1 MB\/s/p' "$T.text")
+        shared=$(sed -n 's/^ipcbench: shared memory, 1 MiB at a time: \([0-9]*\) MB\/s.*/\1 MB\/s/p' "$T.text")
+        machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg})" || echo "AArch64 (emulated)")
+        echo "| $machine | $cpus | $programs | $threads | $messages | $shared |" >> "$SUMMARY"
+    done
+done
+cat "$SUMMARY"
+echo "the IPC benchmark: every measurement, on 1 and 2 CPUs, on both machines"
