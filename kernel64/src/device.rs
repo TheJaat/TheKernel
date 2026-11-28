@@ -59,7 +59,7 @@ pub struct Device {
 }
 
 /// While one of these is alive - a driver's handle to it, or a copy -
-/// the device may do DMA (K77, TheTaaJ entry NNN). Every handle shares
+/// the device may do DMA (K77, TheTaaJ entry 172). Every handle shares
 /// one; the last closed, as when its driver ends whatever the way, the
 /// kernel switches bus mastering off, and the device can write memory
 /// no more until a new driver asks again. Until K77 it stayed on from

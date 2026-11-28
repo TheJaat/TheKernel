@@ -1613,7 +1613,7 @@ pub mod device {
     /// never freed (journal entry 66).
     pub const DMA: u64 = 4;
     /// The device may do DMA while the handle this returns, or a copy of
-    /// it, is open (K77, TheTaaJ entry NNN): bus mastering is switched on
+    /// it, is open (K77, TheTaaJ entry 172): bus mastering is switched on
     /// with the first, and off when the last closes - its driver ended,
     /// whatever the way - so that a device whose driver died writes no
     /// more memory until a new driver asks again. The driver resets its
