@@ -208,6 +208,7 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
     }
     drop(state);
     drop(table);
+    crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable[peer(end.end)].wake_all();
     Ok(0)
 }
@@ -244,6 +245,7 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
         drop(table);
         process::copy_to_user(buffer, &message.data)?;
         process::copy_to_user(handles, &handles_to_bytes(&installed))?;
+        crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
         return Ok(length as u64 | (count as u64) << 32);
     }
 }
@@ -346,6 +348,9 @@ fn spawn_from(
     // first, into fresh frames, so that what is checked is what runs.
     // Either way nothing goes through the kernel's heap, which never
     // gives memory back: a 40 MB program would leave it 40 MB bigger.
+    // The priority of whoever made the program file's object, if a
+    // program did (below).
+    let mut inherited = None;
     let loaded = match image {
         None => {
             let (program, file) = name.and_then(crate::programs::find).ok_or(Error::NotFound)?;
@@ -363,6 +368,7 @@ fn spawn_from(
             // The limit of whoever made the file's object: the program
             // that asked for this one (process::load_limited says why).
             let limit = object.account().map(|account| account.limit());
+            inherited = object.maker_priority();
             if Arc::strong_count(&object) == 2 {
                 process::load_limited(program, &*object, limit)
             } else {
@@ -389,16 +395,26 @@ fn spawn_from(
         }
     })?;
 
+    // A child takes the priority of the one who asked for it - its
+    // `nice` (K190, journal entry 130) - the way it takes its memory
+    // limit: from whoever made the program file's object, not from init,
+    // which loads every program. Never above the child's own ceiling (0):
+    // a program at nice 10 starts its children at 10, but the shell, whom
+    // init puts at -5, does not start everything at -5.
+    if let Some(priority) = inherited {
+        loaded.set_sched_priority(priority.clamp(loaded.sched_ceiling(), abi::sched::LOWEST));
+    }
+
     // 3. Nothing fails from here on.
     let mut table = process.handles.lock();
     let handles: Vec<Handle> = pairs.iter().map(|&(h, _)| h).collect();
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
     let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
     process::start(&loaded, given, argument);
-    // The handle lets its holder wait for the process, and end it; and
-    // pass it on (the shell's `run` relies on it), so that whoever asked
-    // for the program can do both.
-    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::TRANSFER | rights::KILL))
+    // The handle lets its holder wait for the process, end it, and debug
+    // it (K142); and pass it on (the shell's `run` relies on it), so that
+    // whoever asked for the program can do all three.
+    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::TRANSFER | rights::KILL | rights::DEBUG))
 }
 
 /// SCHED_SET's and SCHED_GET's target process: this one (`id` 0), or
@@ -602,6 +618,7 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
         return Err(Error::OutOfMemory);
     };
     object.charged_to(Arc::clone(&process.account));
+    object.made_at(process.sched_priority());
     let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), Rights::ALL);
     handle
 }
@@ -744,7 +761,16 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
         let mut name = [0u8; 16];
         let n = p.name.len().min(16);
         name[..n].copy_from_slice(&p.name.as_bytes()[..n]);
-        let entry = abi::ProcessEntry { pid: p.pid, name, exit_code: p.exit_code(), cpu_ns: p.cpu_ns() };
+        // Memory, threads and handles too, for `top` (K141).
+        let entry = abi::ProcessEntry {
+            pid: p.pid,
+            name,
+            exit_code: p.exit_code(),
+            cpu_ns: p.cpu_ns(),
+            memory: p.account.used() * kernel64::memory::addr::PAGE_SIZE,
+            threads: p.thread_count() as u64,
+            handles: p.handles.lock().len() as u64,
+        };
         words.extend_from_slice(&entry.to_words());
     }
     process::copy_to_user(out, &words_to_bytes(&words))?;

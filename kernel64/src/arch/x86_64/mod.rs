@@ -13,6 +13,8 @@ mod pic;
 mod pit;
 pub mod platform;
 mod port;
+#[cfg(feature = "gdb-stub")]
+pub mod gdb;
 mod serial;
 pub mod smp;
 pub mod syscall;
@@ -122,6 +124,12 @@ pub fn rearm_interrupt(_source: u32) {}
 
 pub fn clock_hz() -> u64 {
     platform::tsc_hz()
+}
+
+/// Makes this CPU's timer interrupt by the time `clock()` reads `at`, if
+/// it is set for later (K24). With interrupts off.
+pub fn timer_wake_by(at: u64) {
+    platform::timer_wake_by(at);
 }
 
 /// A random number from the CPU itself - RDSEED, else RDRAND - if it
@@ -276,6 +284,46 @@ pub mod fault_tests {
         // SAFETY: none - this is meant to fault.
         let function: extern "C" fn() = unsafe { core::mem::transmute(address) };
         function();
+    }
+
+    /// A page of a program's - user-accessible, executable, one `ret` in
+    /// it - mapped in the lower half, where programs live, at 64 GiB.
+    /// For SMEP and SMAP (K84): the kernel may neither run it nor touch
+    /// it. Written through its frame in the direct map, as the kernel's
+    /// copies do.
+    fn user_page() -> u64 {
+        use kernel64::memory::addr::{phys_to_virt, VirtAddr};
+        use kernel64::paging::{Flags, PageSize};
+        const AT: u64 = 0x10_0000_0000;
+        crate::mm::with_memory(|tables, frames| {
+            let frame = frames.allocate().expect("a frame for the user page");
+            // SAFETY: a fresh frame, through the direct map.
+            unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0xC3, 4096) };
+            tables.map(VirtAddr::new(AT), frame, PageSize::Size4K, Flags::PRESENT | Flags::WRITABLE | Flags::USER, frames).expect("mapping it");
+        });
+        // On this CPU, with the kernel's own tables - where the page is:
+        // a CPU that last ran a program has that program's in CR3, and
+        // the test would find nothing there, not a protection. No
+        // interrupts from here, so the thread cannot move to another.
+        let _ = super::disable_interrupts();
+        // SAFETY: the kernel's tables, which map all the kernel uses.
+        unsafe { super::mmu::activate(crate::mm::kernel_root()) };
+        AT
+    }
+
+    /// Calls into a program's page: SMEP's fault.
+    pub fn execute_user() {
+        let address = core::hint::black_box(user_page() as *const ());
+        // SAFETY: none - this is meant to fault.
+        let function: extern "C" fn() = unsafe { core::mem::transmute(address) };
+        function();
+    }
+
+    /// Reads a program's page: SMAP's fault.
+    pub fn read_user() -> u8 {
+        let address = core::hint::black_box(user_page() as *const u8);
+        // SAFETY: none - this is meant to fault.
+        unsafe { address.read_volatile() }
     }
 
     /// Recurses until the boot stack runs into its guard page.

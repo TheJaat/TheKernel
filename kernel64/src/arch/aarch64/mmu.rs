@@ -440,3 +440,37 @@ pub fn selftest() {
         second.as_u64()
     );
 }
+
+/// PAN is on (K84): the kernel cannot read or write a program's memory
+/// through its user addresses - only through its explicit copies, which
+/// go through the frames in the direct map.
+static PAN_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turns PAN on for this CPU, if it has it (ID_AA64MMFR1_EL1.PAN), and
+/// clears SCTLR_EL1.SPAN so that every exception taken to the kernel
+/// sets it again - a program cannot leave it off. Every CPU, as its
+/// vectors are installed. Returns whether it is on.
+///
+/// # Safety
+/// The kernel must not reach user memory through user addresses.
+pub unsafe fn enable_pan() -> bool {
+    let features: u64;
+    core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) features, options(nomem, nostack));
+    if (features >> 20) & 0xf == 0 {
+        return false;
+    }
+    let mut sctlr: u64;
+    core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
+    sctlr &= !(1 << 23); // SPAN: 0, PAN set on taking an exception
+    core::arch::asm!("msr sctlr_el1, {}", "isb", in(reg) sctlr, options(nostack));
+    // MSR PAN, #1 - encoded by hand: the assembler takes it only with
+    // the v8.1 extension named.
+    core::arch::asm!(".inst 0xd500419f", options(nomem, nostack));
+    PAN_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Whether PAN is on.
+pub fn pan_on() -> bool {
+    PAN_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
