@@ -3,6 +3,10 @@
 //! The rest of the kernel calls only what is re-exported here, never an
 //! arch module directly. Adding AArch64 means adding `arch/aarch64/`
 //! with the same functions - and nothing outside `arch/` changes.
+//!
+//! What each function must do, what `arch/` may call back, what is still
+//! per CPU outside it, and a checklist for a new CPU: TheTaaJ's
+//! `docs/port-contract.md` (K160).
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
