@@ -38,6 +38,15 @@ pub const TICKS_PER_SECOND: u64 = 100;
 /// The system log's ring, shared by the kernel and the log service
 /// (TheTaaJ K136).
 pub mod log;
+/// Tracing's per-CPU rings, shared by the kernel and whoever holds the
+/// tracing handle (TheTaaJ K139).
+pub mod trace;
+/// The debugger's call: its operations and why a process stopped
+/// (TheTaaJ K142).
+pub mod debug;
+/// The kernel's symbol table: its format and lookup, shared by the
+/// kernel's backtraces and the profiler (TheTaaJ K140).
+pub mod symbols;
 
 pub mod call {
     /// exit(code) - ends the process. Never returns.
@@ -300,14 +309,19 @@ pub mod call {
     /// if a caught signal or a kill cuts it short; 0 at once if the time
     /// has passed.
     pub const SLEEP_UNTIL: u64 = 47;
+    /// process_debug(process, op, a, b, c) - the debugger's call (K142):
+    /// `op` is one of `debug::op`, on a process handle with DEBUG - which
+    /// only whoever started it holds. See `debug`.
+    pub const PROCESS_DEBUG: u64 = 48;
     /// device(handle, op, argument, out) - asks the device a handle
     /// names (a device the kernel found and handed to init: one PCI
     /// function, or one place in memory the device tree describes) for
     /// one of its resources, `op` one of `device`'s: its configuration
     /// space read, a BAR, its interrupt, DMA memory. The kernel knows no
     /// kind of device: a driver asks for what its device needs (K75,
-    /// TheTaaJ entry NNN). WrongType if the handle is not a device.
-    pub const DEVICE: u64 = 48;
+    /// TheTaaJ entry NNN; 49, since K142 merged first with 48). WrongType
+    /// if the handle is not a device.
+    pub const DEVICE: u64 = 49;
 }
 
 /// SCHED_SET's and SCHED_GET's words (journal entry 124). Priorities run
@@ -1039,7 +1053,11 @@ pub mod rights {
     /// End a process. Whoever started it holds this; a copy of the
     /// handle made without it can only wait.
     pub const KILL: u32 = 1 << 6;
-    pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL;
+    /// Debug a process: stop it, read and write its memory and its
+    /// registers, set breakpoints (K142, `call::PROCESS_DEBUG`). Whoever
+    /// started it holds this, as KILL; a copy made without it cannot.
+    pub const DEBUG: u32 = 1 << 7;
+    pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL | DEBUG;
 }
 
 /// Most bytes in one message.
@@ -1425,22 +1443,38 @@ pub struct ProcessEntry {
     /// The CPU time its threads have used, in nanoseconds (as
     /// clock::PROCESS_CPU); for an ended process, all it ever used.
     pub cpu_ns: u64,
+    /// The memory charged to it, in bytes: its program's pages, its
+    /// stack, what it reserved and touched, the memory objects it made
+    /// (its account, TheTaaJ K141).
+    pub memory: u64,
+    /// Its threads that have not ended.
+    pub threads: u64,
+    /// The handles it holds.
+    pub handles: u64,
 }
 
 impl ProcessEntry {
-    pub const WORDS: usize = 5;
+    pub const WORDS: usize = 8;
     const RUNNING: u64 = i64::MIN as u64;
 
     pub fn to_words(&self) -> [u64; Self::WORDS] {
         let name = |half: usize| u64::from_le_bytes(self.name[half * 8..half * 8 + 8].try_into().unwrap());
-        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns]
+        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles]
     }
 
     pub fn from_words(w: [u64; Self::WORDS]) -> ProcessEntry {
         let mut name = [0; 16];
         name[..8].copy_from_slice(&w[1].to_le_bytes());
         name[8..].copy_from_slice(&w[2].to_le_bytes());
-        ProcessEntry { pid: w[0], name, exit_code: (w[3] != Self::RUNNING).then_some(w[3] as i64), cpu_ns: w[4] }
+        ProcessEntry {
+            pid: w[0],
+            name,
+            exit_code: (w[3] != Self::RUNNING).then_some(w[3] as i64),
+            cpu_ns: w[4],
+            memory: w[5],
+            threads: w[6],
+            handles: w[7],
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -2799,7 +2833,7 @@ mod tests {
         let mut name = [0u8; 16];
         name[..7].copy_from_slice(b"cprimes");
         for exit_code in [None, Some(0), Some(-1), Some(i64::MAX)] {
-            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890 };
+            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9 };
             assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
         }
         assert_eq!(super::ProcessEntry::default().name(), "");
