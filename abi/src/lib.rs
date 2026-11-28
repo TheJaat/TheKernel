@@ -1194,15 +1194,20 @@ pub const NO_READER: i64 = -1002;
 /// The display service's messages: the first byte says which.
 pub mod display {
     /// Followed by a FramebufferInfo: what to draw on. Sent by init to
-    /// each display it starts, before anything else.
+    /// each display it starts, before anything else - and to each
+    /// terminal (`term`, K115), which works out its window's size and
+    /// cells from the screen's (`gui::terminal`).
     pub const INFO: u8 = 1;
-    /// Followed by terminal bytes to show.
+    /// Followed by terminal bytes to show. Since K115 the display only
+    /// passes them on, in order, to the terminal (`term`), which draws
+    /// them in its window.
     pub const TEXT: u8 = 2;
     /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a
     /// test - the display does nothing for that long, as if stuck.
     pub const STALL: u8 = 3;
-    /// The size of the memory init keeps for the display's text, so
-    /// that it outlives any one display process: 64 KiB.
+    /// The size of the memory init keeps for the terminal's text, so
+    /// that it outlives any one terminal process (`term`, K115; the
+    /// display's own text before it): 64 KiB.
     pub const KEPT_SIZE: u64 = 64 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
@@ -1242,6 +1247,45 @@ pub mod display {
     /// shell (`display layout NAME`), which checks the name first.
     pub const LAYOUT: u8 = 8;
     pub const LAYOUT_NAME_MAX: usize = 16;
+
+    /// Nothing follows. A test (K115): the display passes it on to the
+    /// terminal (`term`), which crashes on it - to show that the screen
+    /// and the other windows stay, and that init starts a new terminal
+    /// with the text as it was. Sent by the shell (`display crash
+    /// terminal`).
+    pub const CRASH_TERMINAL: u8 = 9;
+
+    /// Nothing follows, and one handle comes with it: the sending end of
+    /// a channel for the answer (K44). The terminal says how big it is -
+    /// SIZE, then its columns and rows (u16 LE each), `size_answer` - as
+    /// a Unix terminal answers TIOCGWINSZ. Sent by whoever has the
+    /// screen (the shell's `stty size`, a C program's `ioctl`) to the
+    /// terminal: `term` where there is a screen, the serial port's driver
+    /// where there is not.
+    pub const SIZE: u8 = 10;
+    pub const SIZE_ANSWER: usize = 5;
+
+    /// A terminal's answer to SIZE.
+    pub fn size_answer(columns: u16, rows: u16) -> [u8; SIZE_ANSWER] {
+        let (c, r) = (columns.to_le_bytes(), rows.to_le_bytes());
+        [SIZE, c[0], c[1], r[0], r[1]]
+    }
+
+    /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a test
+    /// (K?-lost-key) - the display reads none of its messages for that
+    /// long, keys included, but answers init's pings, so it is not
+    /// replaced. The keyboards' drivers find its queue full, and must
+    /// hold the keys typed meanwhile, not drop them. Sent by the shell
+    /// (`display deaf SECONDS`).
+    pub const DEAF: u8 = 11;
+
+    /// The columns and rows in an answer to SIZE; None if it is not one.
+    pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
+        match *answer {
+            [SIZE, c0, c1, r0, r1] => Some((u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))),
+            _ => None,
+        }
+    }
 
     /// A LAYOUT message and its length; None for a name that is empty,
     /// too long, or not ASCII.
@@ -3017,6 +3061,17 @@ mod tests {
         assert_eq!(layout_message(&[b'x'; LAYOUT_NAME_MAX + 1]), None);
         assert_eq!(layout_message(b""), None);
         assert_eq!(layout_message("\u{e9}".as_bytes()), None);
+    }
+
+    #[test]
+    fn a_size_answer_goes_there_and_back() {
+        use crate::display::{size_answer, size_of_answer, SIZE};
+        let answer = size_answer(81, 31);
+        assert_eq!(answer, [SIZE, 81, 0, 31, 0]);
+        assert_eq!(size_of_answer(&answer), Some((81, 31)));
+        assert_eq!(size_of_answer(&size_answer(300, 2)), Some((300, 2)));
+        assert_eq!(size_of_answer(&answer[..4]), None);
+        assert_eq!(size_of_answer(&[SIZE + 1, 81, 0, 31, 0]), None);
     }
 
     #[test]
