@@ -265,7 +265,12 @@ boot() {
     # The highest free frame: below the crash record's 64 KiB, which is
     # at the top of what is free (K188).
     top=$(printf '%x' $((0x40000000 + free * 1048576 - 65536 - 4096)))
-    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($((free - 4))|$((free - 3))|$((free - 2))|$((free - 1))) MiB\), bitmap [0-9]+ KiB at 0x4"
+    # Free: what the tree gives, less the kernel's image (the programs
+    # it starts are in it) and the bitmap - under 8 MiB. (Under 4 until
+    # TheTaaJ's K115 added the terminal, `term`, to the programs: the
+    # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
+    # where 6124 to 6127 were allowed.)
+    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 8)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x4[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
