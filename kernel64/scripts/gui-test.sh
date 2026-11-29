@@ -25,14 +25,36 @@
 #   type + and a               to counter, not the shell: clicks 2
 #   hold b for 1.2 s           repeated by the display (K116): b, then
 #                              about 17 more after half a second; one up
+#   Ctrl+Shift+C               counter copies what it shows, "clicks: 2"
+#                              (K120): the display keeps it
 #   click (600, 500)           on the terminal: the focus goes back to it
 #   echo back                  the shell gets exactly that - no "+a"
+#   echo, Ctrl+Shift+V         counter's text pasted: "echo clicks: 2" (K41)
+#   drag (30, 118) to (103, 118)   "Welcome", the start of the terminal's
+#                              first row, selected; Ctrl+Shift+C copies it,
+#                              and "echo" and a paste make "echo Welcome"
 #   display layout dvorak      then the keys d i j s spc h . s o a v: the
 #                              shell gets "echo dvorak" (K116); and back,
 #                              typed on Dvorak's keys: "display layout us"
+#   display crash wm           the window manager crashes (K?-window-manager):
+#                              init starts it again, and the display tells
+#                              the new one its two windows - so the drag and
+#                              the close box below are the new manager's
 #   drag (100, 90) to (600, 340)   the terminal by its title bar, to (519, 330)
-#   click (430, 162)           counter's close box: it is asked, and closes
+#   click (412, 162)           counter's minimise box (K40): put away, not drawn
+#   click (585, 32)            counter's task bar button, in the band: back,
+#                              on top, with the focus
+#   drag (435, 277) to (495, 317)  counter's grip (K40): asked for 300x150, it
+#                              draws at that size; its close box moves with it
+#   click (490, 162)           counter's close box: it is asked, and closes
 #   echo done                  the focus is the terminal's again
+#   terminal                   another terminal (K?-more-terminals): a
+#                              window with a shell of its own, with the focus
+#   echo two                   run by that shell - another process
+#   drag (1007, 611) to (707, 511)  its grip (K40): 480x312 asked, 39x15 cells
+#   stty size                  that terminal says 39x15
+#   exit                       that shell ends, and its terminal closes
+#   echo three                 the first shell's again
 
 set -u
 ARCH=$1
@@ -105,17 +127,39 @@ if [ "$ARCH" = aarch64 ]; then
 else
     steps="$steps !mouse_move,0,0,1 see:wheel"
 fi
+# Copy (K120): Ctrl+Shift+C while counter has the focus - it copies
+# what it shows; the display keeps it.
+steps="$steps ctrl-shift-c see:copied,9,bytes"
 go 600 500; steps="$steps $MOVES $(click) see:lost,the,focus"
 steps="$steps $(keys 'echo back') ret ~"
+# Paste (K41): into the terminal, after "echo " - the shell gets
+# counter's text as if typed.
+steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
+# The terminal's own selection (K120): the first row is the shell's
+# greeting, "Welcome to TheTaaJ..." - nothing has scrolled yet. Its
+# cells start at (26, 109), 12x20 each: "Welcome" is columns 0 to 6 of
+# row 0, dragged across from (30, 118) to (103, 118).
+go 30 118; steps="$steps $MOVES $(press)"
+go 103 118; steps="$steps $MOVES $(release) ctrl-shift-c see:copied,7,bytes"
+steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
 # The layout (K116): Dvorak, typed on its keys, and back to US.
 # Their keys through key-names.py: `keys` above spells only letters and
 # spaces, and "." and ";" are QEMU's "dot" and "semicolon".
 steps="$steps $(keys 'display layout dvorak') ret ~ $(python3 -I "$HERE/key-names.py" 'dijs h.soav') ret ~"
 steps="$steps $(python3 -I "$HERE/key-names.py" 'hg;rpat patsfk f;') ret ~"
+steps="$steps $(keys 'display crash wm') ret see:told,it,2,windows"
 go 100 90; steps="$steps $MOVES $(press)"
 go 600 340; steps="$steps $MOVES $(release) see:moved,to"
-go 430 162; steps="$steps $MOVES $(click) see:window,2,closed"
+go 412 162; steps="$steps $MOVES $(click) see:window,2,minimised"
+go 585 32; steps="$steps $MOVES $(click) see:window,2,restored"
+go 435 277; steps="$steps $MOVES $(press)"
+go 495 317; steps="$steps $MOVES $(release) see:window,2,resized"
+go 490 162; steps="$steps $MOVES $(click) see:window,2,closed"
 steps="$steps $(keys 'echo done') ret ~"
+steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
+go 1007 611; steps="$steps $MOVES $(press)"
+go 707 511; steps="$steps $MOVES $(release) see:now,39x15 $(keys 'stty size') ret ~"
+steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -159,25 +203,62 @@ said '\[counter\] wheel 1 at \(64, 74\)' "counter was not told the wheel turned 
 said '\[display\] focus: window 1 "terminal"' "the click on the terminal did not give it the focus"
 said '\[counter\] lost the focus' "counter was not told it lost the focus"
 said '\[shell\] line: "echo back"' "the shell did not get exactly the line typed after the focus came back"
+said '\[counter\] copied "clicks: 2"' "counter did not copy what it shows when asked (K120)"
+said '\[display\] copied 9 bytes from window 2 "counter"' "the display did not keep counter's copy (K120)"
+said '\[display\] pasted 9 bytes into window 1' "the display did not paste into the terminal (K41)"
+said '\[shell\] line: "echo clicks: 2"' "counter's text, pasted, did not reach the shell as if typed (K41)"
+said '\[term\] copied 7 bytes' "the terminal did not copy its selection (K120)"
+said '\[shell\] line: "echo Welcome"' "the terminal's selection, pasted, was not \"Welcome\" (K120)"
 grep -aq '\[shell\] line: ".*[+a]echo back' "$LOG" && fail "keys typed into counter reached the shell"
 said '\[display\] keyboard layout: dvorak' "the display did not take the Dvorak layout (K116)"
 said '\[shell\] line: "echo dvorak"' "keys typed on Dvorak did not make \"echo dvorak\" (K116)"
 said '\[display\] keyboard layout: us' "\"display layout us\", typed on Dvorak's keys, did not bring US back (K116)"
+said '\[wm\] asked to crash' "the window manager was not asked to crash"
+said '\[init\] wm ended with code -?[0-9]+ - restarting it' "init did not start the window manager again"
+said '\[display\] a window manager said hello: told it 2 windows' "the new window manager was not told the two windows"
+# The focus stays where it was (the terminal's): a new manager is told
+# the windows, and decides nothing about them.
+sed -n '/a window manager said hello: told it 2 windows/,/window 1 moved to/p' "$LOG" | grep -aq 'focus: window 2' \
+    && fail "the focus moved to counter when the new window manager was told the windows"
 said '\[display\] window 1 moved to \(519, 330\)' "the terminal was not dragged to (519, 330)"
+said '\[display\] window 2 minimised' "counter's minimise box did not put it away (K40)"
+said '\[display\] window 2 restored' "counter's task bar button did not bring it back (K40)"
+said '\[display\] window 2: its program is asked to draw at 300x150' "counter's grip did not ask for 300x150 (K40)"
+said '\[counter\] resized to 300x150' "counter did not draw at its new size (K40)"
+said '\[display\] window 2 resized to 300x150' "counter's window did not take its new size (K40)"
 said '\[display\] window 2: its program is asked to close it' "the close box did not ask counter to close"
 said '\[counter\] closed by its close box' "counter did not hear its close box"
 said '\[display\] window 2 closed' "counter's window did not go"
 said '\[process\] [0-9]+ "counter" exited with code 0' "counter did not end cleanly"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell after counter closed"
+# Another terminal (K?-more-terminals): its own window and shell, the
+# keys going there while it has the focus, and back when it is gone.
+said '\[term\] another terminal 64x20, in window [0-9]+' "\"terminal\" did not open another terminal's window"
+EXTRA=$(grep -aoE '\[term\] another terminal 64x20, in window [0-9]+' "$LOG" | head -n 1 | grep -oE '[0-9]+$')
+said "\\[display\\] focus: window $EXTRA \"terminal\"" "the new terminal did not get the focus"
+said '\[shell\] ready in another terminal \(process [0-9]+\)' "the new terminal's shell did not start"
+FIRST=$(grep -aoE '\[shell\] line: "echo done" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tr -d ')')
+SECOND=$(grep -aoE '\[shell\] line: "echo two" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tr -d ')')
+[ -n "$SECOND" ] || fail "\"echo two\", typed into the new terminal, was not run"
+[ "$SECOND" != "$FIRST" ] || fail "\"echo two\" was run by the first terminal's shell (process $FIRST), not the new one's"
+said "\\[term\\] window $EXTRA: now 39x15" "the new terminal did not take 39x15 cells for its new size (K40)"
+said "\\[display\\] window $EXTRA resized to 480x312" "the new terminal's window did not take its new size (K40)"
+said "\\[term\\] window $EXTRA: told its size, 39x15" "stty size in the new terminal did not say 39x15 (K40)"
+said '\[shell\] exit: this terminal.s shell ends' "\"exit\" did not end the new terminal's shell"
+said "\\[term\\] window $EXTRA: its shell has ended - closing" "the new terminal did not close when its shell ended"
+said "\\[display\\] window $EXTRA closed" "the new terminal's window did not go"
+said "\\[shell\\] line: \"echo three\" \\(process $FIRST\\)" "the keys did not go back to the first shell after the new terminal closed"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
-# what was counter's close box, and nowhere else.
+# where the new terminal's grip was let go (K40), and nowhere else.
 python3 -I "$HERE/check-pixels.py" "$LOG.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
-    "100,90=101C37:the desktop where the terminal was" || fail "the windows are not drawn where they should be"
-python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 430 162 || fail "the arrow is not where the pointer is"
+    "100,90=101C37:the desktop where the terminal was" \
+    "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
+    "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
+python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 707 511 || fail "the arrow is not where the pointer is"
 exit 0
