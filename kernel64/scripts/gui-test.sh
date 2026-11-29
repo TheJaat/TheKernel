@@ -110,6 +110,8 @@ fi
 click() { echo "$(press) $(release)"; }
 
 steps="$(keys 'counter') spc shift-7 ret see:[counter],window"
+# The PS/2 mouse's moves land to the pixel only unaccelerated (K46).
+[ "$ARCH" = aarch64 ] || steps="$(keys 'display accel 0') ret ~ $steps"
 [ "$ARCH" = aarch64 ] && steps="$steps @use,Tablet"
 go 265 247; steps="$steps $MOVES $(click) see:clicks:,1 shift-equal a see:key,a"
 # Shift alone and Control alone (K42): no byte, but the window is told.

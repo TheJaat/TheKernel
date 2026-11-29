@@ -89,7 +89,7 @@ HELD="$(keys 'echo ') !sendkey,a,1000 ret ~"
 # id: it is found where QEMU puts devices without one - after the disk,
 # which qemu-boot.sh adds without one too.)
 HOTPLUG="!device_add,usb-kbd see:keyboard,(0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
-boot pc "$TYPED $HELD $MOUSE" \
+boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
     "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0" &
 boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,drive=stick" &
 boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &

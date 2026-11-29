@@ -1207,8 +1207,9 @@ pub mod display {
     pub const STALL: u8 = 3;
     /// The size of the memory init keeps for the terminal's text, so
     /// that it outlives any one terminal process (`term`, K115; the
-    /// display's own text before it): 64 KiB.
-    pub const KEPT_SIZE: u64 = 64 * 1024;
+    /// display's own text before it): 192 KiB - since K43 each of the
+    /// grid's 320 x 120 cells is a whole character, four bytes.
+    pub const KEPT_SIZE: u64 = 192 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
     /// hid for virtio ones), on a send-only copy of this channel.
@@ -1317,6 +1318,14 @@ pub mod display {
     /// new manager which finds the windows where they were. Sent by the
     /// shell (`display crash wm`), along the terminal's link.
     pub const CRASH_WM: u8 = 14;
+
+    /// One byte follows: the pointer's acceleration (K46), 0 (off: a
+    /// mouse's every count a pixel) to ACCEL_MAX. A tablet is never
+    /// accelerated. Sent by the shell (`display accel LEVEL`), along the
+    /// terminal's link; the tests that click at exact pixels after a
+    /// mouse's moves set 0 first.
+    pub const ACCEL: u8 = 15;
+    pub const ACCEL_MAX: u8 = 3;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
