@@ -1318,6 +1318,14 @@ pub mod display {
     /// shell (`display crash wm`), along the terminal's link.
     pub const CRASH_WM: u8 = 14;
 
+    /// One byte follows: the pointer's acceleration (K46), 0 (off: a
+    /// mouse's every count a pixel) to ACCEL_MAX. A tablet is never
+    /// accelerated. Sent by the shell (`display accel LEVEL`), along the
+    /// terminal's link; the tests that click at exact pixels after a
+    /// mouse's moves set 0 first.
+    pub const ACCEL: u8 = 15;
+    pub const ACCEL_MAX: u8 = 3;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {

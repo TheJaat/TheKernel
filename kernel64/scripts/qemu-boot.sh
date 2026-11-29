@@ -65,6 +65,22 @@ fi
 # (Only drives with a file: an empty CD drive refuses a cache mode.)
 QEMU_ARGS=$(printf '%s' "${QEMU_ARGS:-}" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /if=none/ && $i ~ /file=/ && $i !~ /cache=/) $i = $i ",cache=unsafe"; print }')
 
+# The screen's size. Since entry NNN the BIOS loader takes the size the
+# screen says is its own (its EDID, K39), and QEMU's screen says
+# 1280x800; the tests' clicks and windows are worked out for 1024x768,
+# what the loader always took before. So a BIOS boot's screen says
+# 1024x768 - the loader's choice is still made, from the EDID, on every
+# boot. A test that brings its own screen (-vga), or UEFI (-bios: OVMF
+# chose 1280x800 from the EDID all along), is left as it is.
+SCREEN_ARGS=
+case " ${QEMU_ARGS:-} " in
+    *" -vga "* | *" -bios "*) ;;
+    # (QEMU's own screen, told its size: it stays where it is, 00:02.0.
+    # Named with -vga std: told its size without it, QEMU's BIOS gave
+    # the loader no mode it took, and the boot had no framebuffer.)
+    *) SCREEN_ARGS="-vga std -global VGA.xres=1024 -global VGA.yres=768" ;;
+esac
+
 FINISHED="\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED"
 # FINISHED_ONLY: wait for this instead (a boot that goes idle and then
 # does something more).
@@ -79,7 +95,7 @@ start_qemu() {
     qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M -cdrom "$ISO" -boot d \
         -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
         -monitor "unix:$MONITOR,server,nowait" \
-        -d cpu_reset -D "$LOG.qemu" $DISK_ARGS ${QEMU_ARGS:-} &
+        -d cpu_reset -D "$LOG.qemu" $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
     qemu=$!
 }
 
