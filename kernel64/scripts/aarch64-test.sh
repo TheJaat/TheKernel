@@ -246,6 +246,14 @@ boot() {
             "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 "$DISK_TEST" | sed 's/^/  /'
             "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 "$DISK_TEST" > /dev/null 2>&1 || fail "the disk image is not what the test should have left"
             ;;
+        driven)
+            # A disk the kernel's own test leaves (it takes version 1
+            # places only), driven by init's blk - TheTaaJ's K81 - and,
+            # with no file system on it, never written.
+            need "$log" "\[blk\] virtio disk at 0xa003e00, the modern interface: 6143 sectors \(3071 KiB\)"
+            "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 untouched | sed 's/^/  /'
+            "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 untouched > /dev/null 2>&1 || fail "the disk image changed"
+            ;;
         unrun)
             # A disk no driver is started for: nothing may touch it.
             if grep -aq "\[blk\]" "$log"; then fail "a disk driver ran on a machine with no disk for it"; fi
@@ -265,7 +273,12 @@ boot() {
     # The highest free frame: below the crash record's 64 KiB, which is
     # at the top of what is free (K188).
     top=$(printf '%x' $((0x40000000 + free * 1048576 - 65536 - 4096)))
-    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($((free - 4))|$((free - 3))|$((free - 2))|$((free - 1))) MiB\), bitmap [0-9]+ KiB at 0x4"
+    # Free: what the tree gives, less the kernel's image (the programs
+    # it starts are in it) and the bitmap - under 8 MiB. (Under 4 until
+    # TheTaaJ's K115 added the terminal, `term`, to the programs: the
+    # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
+    # where 6124 to 6127 were allowed.)
+    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 8)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x4[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
@@ -436,11 +449,11 @@ DEVICES=1 DISK_TEST=untouched DISK_IMAGE="$OUT/disk-ro.img" QEMU_ARGS="$(disk di
 # the driver, a program, has answered.
 "$HERE/scripts/dtb-set.py" "$OUT/virt.dtb" "$OUT/level.dtb" virtio_mmio@a003e00 interrupts 0 0x2f 4
 DEVICES=1 DISK_TEST=written DISK_IMAGE="$OUT/disk-level.img" QEMU_ARGS="-dtb $OUT/level.dtb $(disk disk-level)" ALSO="$FOUND \(level\)" job disk-level boot disk-level 1 512 1 2 hvc
-# The same disk on a machine told to offer the newer interface: found,
-# said to have no driver (by init, which picks the drivers: K75),
-# and not touched.
-DEVICES=1 DISK_TEST=unrun DISK_IMAGE="$OUT/modern.img" QEMU_ARGS="-global virtio-mmio.force-legacy=false $(disk modern)" ALSO="\[virtio\] 0xa003e00: block device \(modern interface\), 6143 sectors \(3071 KiB\), interrupt 79 \(edge\)
-\[init\] no driver for the device at 0xa003e00 \(virtio kind 2\): the modern interface - no driver speaks it yet
+# The same disk on a machine told to offer the newer interface: found;
+# not tested by the kernel, whose own test speaks the legacy interface
+# only; driven by blk, which speaks both since TheTaaJ's K81 (until
+# then: no driver for it); and not written.
+DEVICES=1 DISK_TEST=driven DISK_IMAGE="$OUT/modern.img" QEMU_ARGS="-global virtio-mmio.force-legacy=false $(disk modern)" ALSO="\[virtio\] 0xa003e00: block device \(modern interface\), 6143 sectors \(3071 KiB\), interrupt 79 \(edge\)
 \[selftest\] disk: no block device a driver exists for - not run" job modern boot modern 1 512 1 2 hvc
 
 # ---- the faults -------------------------------------------------------
