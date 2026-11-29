@@ -102,6 +102,8 @@ MID="$LOG.mid.ppm"
 rm -f "$MID"
 
 steps="$(keys 'edit note') ret see:window,2,open"
+# The mouse's moves land to the pixel only unaccelerated (K46).
+[ "$ARCH" = aarch64 ] || steps="$(keys 'display accel 0') ret ~ $steps"
 steps="$steps $(keys 'hello tajj') backspace backspace a j ctrl-j"
 steps="$steps $(keys 'secnd line') home right right right o"
 steps="$steps ctrl-s see:note:,22,bytes !screendump,$MID ctrl-q see:window,2,closed"
