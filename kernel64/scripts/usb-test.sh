@@ -140,7 +140,7 @@ for what in 'an input device without the boot protocol \(class 0x03\)' 'a hub \(
 done
 # The stick: started, though the system's disk is the virtio one.
 for machine in pc q35; do
-    has "$LOG.$machine" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 8192 sectors \(4 MiB\) ready$' "the USB stick was not started"
+    has "$LOG.$machine" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 16384 sectors \(8 MiB\) ready$' "the USB stick was not started"
 done
 # Plugged in while running, typed on, pulled out.
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
@@ -160,9 +160,9 @@ grep -aq '^== end ==$' "$S" || fail "$S: the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$S" && fail "$S: the kernel stopped"
 grep -aEq '\[(blk|ahci|nvme)\]' "$S" && fail "$S: another disk driver ran"
 grep -aE '^\[usb\] the disk: ' "$S" && fail "$S: the stick reported an error"
-has "$S" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 8192 sectors \(4 MiB\) ready$' "the stick was not started"
+has "$S" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 16384 sectors \(8 MiB\) ready$' "the stick was not started"
 has "$S" '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the stick"
-step_has info '^disk: 8192 sectors of 512 bytes \(4096 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
+step_has info '^disk: 16384 sectors of 512 bytes \(8192 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
 step_has check '^disk check: all 9 checks passed$' "disk check failed through usb"
 step_has files '^Hello from the host$' "a file on the stick could not be read"
 step_has files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
