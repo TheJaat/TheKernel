@@ -36,6 +36,10 @@
 #   display layout dvorak      then the keys d i j s spc h . s o a v: the
 #                              shell gets "echo dvorak" (K116); and back,
 #                              typed on Dvorak's keys: "display layout us"
+#   display crash wm           the window manager crashes (K?-window-manager):
+#                              init starts it again, and the display tells
+#                              the new one its two windows - so the drag and
+#                              the close box below are the new manager's
 #   drag (100, 90) to (600, 340)   the terminal by its title bar, to (519, 330)
 #   click (430, 162)           counter's close box: it is asked, and closes
 #   echo done                  the focus is the terminal's again
@@ -136,6 +140,7 @@ steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
 # spaces, and "." and ";" are QEMU's "dot" and "semicolon".
 steps="$steps $(keys 'display layout dvorak') ret ~ $(python3 -I "$HERE/key-names.py" 'dijs h.soav') ret ~"
 steps="$steps $(python3 -I "$HERE/key-names.py" 'hg;rpat patsfk f;') ret ~"
+steps="$steps $(keys 'display crash wm') ret see:told,it,2,windows"
 go 100 90; steps="$steps $MOVES $(press)"
 go 600 340; steps="$steps $MOVES $(release) see:moved,to"
 go 430 162; steps="$steps $MOVES $(click) see:window,2,closed"
@@ -195,6 +200,13 @@ grep -aq '\[shell\] line: ".*[+a]echo back' "$LOG" && fail "keys typed into coun
 said '\[display\] keyboard layout: dvorak' "the display did not take the Dvorak layout (K116)"
 said '\[shell\] line: "echo dvorak"' "keys typed on Dvorak did not make \"echo dvorak\" (K116)"
 said '\[display\] keyboard layout: us' "\"display layout us\", typed on Dvorak's keys, did not bring US back (K116)"
+said '\[wm\] asked to crash' "the window manager was not asked to crash"
+said '\[init\] wm ended with code -?[0-9]+ - restarting it' "init did not start the window manager again"
+said '\[display\] a window manager said hello: told it 2 windows' "the new window manager was not told the two windows"
+# The focus stays where it was (the terminal's): a new manager is told
+# the windows, and decides nothing about them.
+sed -n '/a window manager said hello: told it 2 windows/,/window 1 moved to/p' "$LOG" | grep -aq 'focus: window 2' \
+    && fail "the focus moved to counter when the new window manager was told the windows"
 said '\[display\] window 1 moved to \(519, 330\)' "the terminal was not dragged to (519, 330)"
 said '\[display\] window 2: its program is asked to close it' "the close box did not ask counter to close"
 said '\[counter\] closed by its close box' "counter did not hear its close box"
