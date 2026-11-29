@@ -56,10 +56,11 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 rm -f "$DISK"
-# 32 MiB, as the TCC test's: two C libraries and every program, built
-# twice (16 filled up once libc-rust.o carried the C files tcc is not
-# given: tools/build-tcc.sh).
-"$TFSTOOL" mkfs "$DISK" 8192 > /dev/null && truncate -s 32M "$DISK" || fail "cannot make the disk"
+# 64 MiB: two C libraries and every program, built twice (16 filled up
+# once libc-rust.o carried the C files tcc is not given:
+# tools/build-tcc.sh), and since J46 installed once more in /lib and
+# /bin (32 filled up then).
+"$TFSTOOL" mkfs "$DISK" 16384 > /dev/null && truncate -s 64M "$DISK" || fail "cannot make the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-sources.sh" "$DISK" "$ARCH" "$TCC_DIR" || fail "cannot put the sources on the disk"
 for program in make append sh cp mv; do
