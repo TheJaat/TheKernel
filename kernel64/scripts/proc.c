@@ -1,4 +1,4 @@
-/* proc.c - /proc (journal entry NNN, J66): what the kernel says about the
+/* proc.c - /proc (journal entry 188, J66): what the kernel says about the
  * machine and its processes, from a service of its own mounted at /proc;
  * and /proc/self, /proc/self/exe and /proc/self/fd/N from libc.
  * handles-test.sh boots TheTaaJ and runs
