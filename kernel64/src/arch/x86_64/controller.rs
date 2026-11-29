@@ -1,0 +1,63 @@
+//! The PC's interrupt controller and timer, as `arch::irq` asks for them
+//! (TheTaaJ K165): the local APIC, which every interrupt reaches a CPU
+//! through, and the time-stamp counter with the local APIC's timer.
+
+use super::{platform, smp};
+use crate::arch::irq::{CrossCpu, InterruptController, Timer};
+use crate::interrupts::{self, InterruptLine};
+
+pub struct LocalApic;
+pub struct TscAndApicTimer;
+
+pub static CONTROLLER: LocalApic = LocalApic;
+pub static TIMER: TscAndApicTimer = TscAndApicTimer;
+
+impl InterruptController for LocalApic {
+    fn name(&self) -> &'static str {
+        "local APIC"
+    }
+
+    /// None: every device on the PC TheTaaJ drives interrupts with a
+    /// message. The I/O APIC's inputs carry only the PS/2 keyboard and
+    /// mouse, which `platform` routes to their own vectors.
+    fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {
+        None
+    }
+
+    /// A device line, its vector, and the message that raises it on
+    /// this CPU (MSI and MSI-X write the same).
+    fn message(&self) -> Option<(&'static InterruptLine, u64, u32)> {
+        let (n, line) = interrupts::allocate_device_line()?;
+        let (vector, apic) = platform::device_vector(n);
+        let (address, data) = kernel64::pci::msi_message(apic, vector);
+        Some((line, address, data))
+    }
+
+    /// A message is one event, and needs no switching off: nothing.
+    fn rearm(&self, _source: u32) {}
+
+    fn send(&self, cpus: u64, what: CrossCpu) {
+        match what {
+            CrossCpu::Reschedule => smp::poke(cpus),
+            CrossCpu::FlushTlb => smp::send_tlb_flush(cpus),
+        }
+    }
+}
+
+impl Timer for TscAndApicTimer {
+    fn name(&self) -> &'static str {
+        "TSC and local APIC timer"
+    }
+
+    fn now(&self) -> u64 {
+        super::tsc()
+    }
+
+    fn hz(&self) -> u64 {
+        platform::tsc_hz()
+    }
+
+    fn wake_by(&self, at: u64) {
+        platform::timer_wake_by(at);
+    }
+}

@@ -1,6 +1,7 @@
 //! x86_64.
 
 mod apic;
+mod controller;
 pub mod cmos;
 pub mod context;
 mod entry;
@@ -110,26 +111,31 @@ pub fn wait_for_interrupt() {
     unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
 }
 
-/// The clock to measure short times with, and how many of its steps
-/// make a second - by these names on every CPU. Here it is the
-/// time-stamp counter.
-pub fn clock() -> u64 {
-    tsc()
+/// The interrupt controller and the timer, as `arch::irq` has them
+/// (K165): the local APIC; the TSC and the local APIC's timer.
+pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
+    &controller::CONTROLLER
 }
 
-/// Called when a driver waits for an interrupt that was switched off
-/// when it fired. No line on the PC is: every device interrupts with a
-/// message (MSI-X), which is one event and needs no switching off.
-pub fn rearm_interrupt(_source: u32) {}
+pub fn timer() -> &'static dyn crate::arch::irq::Timer {
+    &controller::TIMER
+}
+
+/// The clock to measure short times with, and how many of its steps
+/// make a second - by these names on every CPU: the timer's (here the
+/// time-stamp counter). Not through `timer()`: they are called often.
+pub fn clock() -> u64 {
+    crate::arch::irq::Timer::now(&controller::TIMER)
+}
 
 pub fn clock_hz() -> u64 {
-    platform::tsc_hz()
+    crate::arch::irq::Timer::hz(&controller::TIMER)
 }
 
 /// Makes this CPU's timer interrupt by the time `clock()` reads `at`, if
 /// it is set for later (K24). With interrupts off.
 pub fn timer_wake_by(at: u64) {
-    platform::timer_wake_by(at);
+    crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
 }
 
 /// A random number from the CPU itself - RDSEED, else RDRAND - if it

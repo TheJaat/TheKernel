@@ -144,7 +144,7 @@ impl InterruptLine {
     fn rearm(&self) {
         let source = self.source.load(Ordering::Relaxed);
         if source != 0 {
-            crate::arch::rearm_interrupt(source);
+            crate::arch::interrupt_controller().rearm(source);
         }
     }
 
@@ -195,19 +195,20 @@ pub fn allocate_device_line() -> Option<(usize, &'static InterruptLine)> {
     DEVICES.get(n).map(|line| (n, line))
 }
 
-#[cfg(target_arch = "aarch64")]
-/// A free device line for the interrupt the controller calls `source`
-/// (not 0), which is to be switched off each time it fires.
+/// A free device line for the wired interrupt the controller calls
+/// `source` (not 0), which is to be switched off each time it fires: for
+/// a controller with wired lines (the GIC; arch::irq, K165).
+#[allow(dead_code)] // a controller with none (the PC's) has no use for it
 pub fn allocate_device_line_for(source: u32) -> Option<&'static InterruptLine> {
     let (_, line) = allocate_device_line()?;
     line.source.store(source, Ordering::Relaxed);
     Some(line)
 }
 
-#[cfg(target_arch = "aarch64")]
 /// From the interrupt handler: the controller's interrupt `source`
 /// arrived, and the handler has switched it off. Counts it on its
 /// line; false if no line has that source.
+#[allow(dead_code)] // as allocate_device_line_for
 pub fn source_fired(source: u32) -> bool {
     match DEVICES.iter().find(|line| line.source.load(Ordering::Relaxed) == source) {
         Some(line) => {
