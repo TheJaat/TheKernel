@@ -152,13 +152,14 @@ steps="$steps $(keys 'fileman pics') spc shift-7 ret see:[fileman],window down d
 steps="$steps $(keys 'settings') spc shift-7 ret see:[settings],window ctrl-j see:asked:,Pointer alt-f4 see:[settings],closed"
 steps="$steps $(keys 'echo done') ret ~"
 
+# (Four minutes: the editor's steps, then the applications', K121.)
 echo "Booting $ARCH to type, page through and save files in the editor (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     SCREEN=1 KEYS="$steps" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
 -device ramfb -device virtio-keyboard-device -device virtio-tablet-device" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 120
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 240
 else
-    DISK="$DISK" SMP=1 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 120
+    DISK="$DISK" SMP=1 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 240
 fi
 
 said '\[display\] window 2 "edit note" opened, 924x512 at \(98, 150\)' "the first editor's window is not where the test expects it"
