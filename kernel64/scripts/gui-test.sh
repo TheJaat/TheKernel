@@ -39,6 +39,11 @@
 #   drag (100, 90) to (600, 340)   the terminal by its title bar, to (519, 330)
 #   click (430, 162)           counter's close box: it is asked, and closes
 #   echo done                  the focus is the terminal's again
+#   terminal                   another terminal (K?-more-terminals): a
+#                              window with a shell of its own, with the focus
+#   echo two                   run by that shell - another process
+#   exit                       that shell ends, and its terminal closes
+#   echo three                 the first shell's again
 
 set -u
 ARCH=$1
@@ -135,6 +140,8 @@ go 100 90; steps="$steps $MOVES $(press)"
 go 600 340; steps="$steps $MOVES $(release) see:moved,to"
 go 430 162; steps="$steps $MOVES $(click) see:window,2,closed"
 steps="$steps $(keys 'echo done') ret ~"
+steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
+steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -194,6 +201,20 @@ said '\[counter\] closed by its close box' "counter did not hear its close box"
 said '\[display\] window 2 closed' "counter's window did not go"
 said '\[process\] [0-9]+ "counter" exited with code 0' "counter did not end cleanly"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell after counter closed"
+# Another terminal (K?-more-terminals): its own window and shell, the
+# keys going there while it has the focus, and back when it is gone.
+said '\[term\] another terminal 64x20, in window [0-9]+' "\"terminal\" did not open another terminal's window"
+EXTRA=$(grep -aoE '\[term\] another terminal 64x20, in window [0-9]+' "$LOG" | head -n 1 | grep -oE '[0-9]+$')
+said "\\[display\\] focus: window $EXTRA \"terminal\"" "the new terminal did not get the focus"
+said '\[shell\] ready in another terminal \(process [0-9]+\)' "the new terminal's shell did not start"
+FIRST=$(grep -aoE '\[shell\] line: "echo done" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tr -d ')')
+SECOND=$(grep -aoE '\[shell\] line: "echo two" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tr -d ')')
+[ -n "$SECOND" ] || fail "\"echo two\", typed into the new terminal, was not run"
+[ "$SECOND" != "$FIRST" ] || fail "\"echo two\" was run by the first terminal's shell (process $FIRST), not the new one's"
+said '\[shell\] exit: this terminal.s shell ends' "\"exit\" did not end the new terminal's shell"
+said "\\[term\\] window $EXTRA: its shell has ended - closing" "the new terminal did not close when its shell ended"
+said "\\[display\\] window $EXTRA closed" "the new terminal's window did not go"
+said "\\[shell\\] line: \"echo three\" \\(process $FIRST\\)" "the keys did not go back to the first shell after the new terminal closed"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
