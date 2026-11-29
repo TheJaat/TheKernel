@@ -147,7 +147,7 @@ done
 printf 'a note\n' > "$LOG.note.txt"
 "$TFSTOOL" put "$DISK" pics/note.txt "$LOG.note.txt" > /dev/null || fail "cannot put note.txt on the disk"
 steps="$steps $(keys 'calc') spc shift-7 ret see:[calc],window 1 2 shift-equal 3 shift-8 4 ctrl-j see:12+3*4,=,24 alt-f4 see:[calc],closed"
-steps="$steps $(keys 'view pics/pic.jpg') spc shift-7 ret see:[view],pic.jpg shift-equal see:own,size alt-f4 see:[view],closed"
+steps="$steps $(keys 'view pics') slash $(keys 'pic') dot $(keys 'jpg') spc shift-7 ret see:[view],pic.jpg shift-equal see:own,size alt-f4 see:[view],closed"
 steps="$steps $(keys 'fileman pics') spc shift-7 ret see:[fileman],window down down see:preview,of,pic.jpg delete see:asked:,Remove ctrl-j see:removed alt-f4 see:[fileman],closed"
 steps="$steps $(keys 'settings') spc shift-7 ret see:[settings],window ctrl-j see:asked:,Pointer alt-f4 see:[settings],closed"
 steps="$steps $(keys 'echo done') ret ~"
