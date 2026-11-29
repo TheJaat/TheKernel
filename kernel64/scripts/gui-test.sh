@@ -44,11 +44,15 @@
 #   click (412, 162)           counter's minimise box (K40): put away, not drawn
 #   click (585, 32)            counter's task bar button, in the band: back,
 #                              on top, with the focus
-#   click (430, 162)           counter's close box: it is asked, and closes
+#   drag (435, 277) to (495, 317)  counter's grip (K40): asked for 300x150, it
+#                              draws at that size; its close box moves with it
+#   click (490, 162)           counter's close box: it is asked, and closes
 #   echo done                  the focus is the terminal's again
 #   terminal                   another terminal (K?-more-terminals): a
 #                              window with a shell of its own, with the focus
 #   echo two                   run by that shell - another process
+#   drag (1007, 611) to (707, 511)  its grip (K40): 480x312 asked, 39x15 cells
+#   stty size                  that terminal says 39x15
 #   exit                       that shell ends, and its terminal closes
 #   echo three                 the first shell's again
 
@@ -148,9 +152,13 @@ go 100 90; steps="$steps $MOVES $(press)"
 go 600 340; steps="$steps $MOVES $(release) see:moved,to"
 go 412 162; steps="$steps $MOVES $(click) see:window,2,minimised"
 go 585 32; steps="$steps $MOVES $(click) see:window,2,restored"
-go 430 162; steps="$steps $MOVES $(click) see:window,2,closed"
+go 435 277; steps="$steps $MOVES $(press)"
+go 495 317; steps="$steps $MOVES $(release) see:window,2,resized"
+go 490 162; steps="$steps $MOVES $(click) see:window,2,closed"
 steps="$steps $(keys 'echo done') ret ~"
 steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
+go 1007 611; steps="$steps $MOVES $(press)"
+go 707 511; steps="$steps $MOVES $(release) see:now,39x15 $(keys 'stty size') ret ~"
 steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
@@ -215,6 +223,9 @@ sed -n '/a window manager said hello: told it 2 windows/,/window 1 moved to/p' "
 said '\[display\] window 1 moved to \(519, 330\)' "the terminal was not dragged to (519, 330)"
 said '\[display\] window 2 minimised' "counter's minimise box did not put it away (K40)"
 said '\[display\] window 2 restored' "counter's task bar button did not bring it back (K40)"
+said '\[display\] window 2: its program is asked to draw at 300x150' "counter's grip did not ask for 300x150 (K40)"
+said '\[counter\] resized to 300x150' "counter did not draw at its new size (K40)"
+said '\[display\] window 2 resized to 300x150' "counter's window did not take its new size (K40)"
 said '\[display\] window 2: its program is asked to close it' "the close box did not ask counter to close"
 said '\[counter\] closed by its close box' "counter did not hear its close box"
 said '\[display\] window 2 closed' "counter's window did not go"
@@ -230,6 +241,9 @@ FIRST=$(grep -aoE '\[shell\] line: "echo done" \(process [0-9]+\)' "$LOG" | grep
 SECOND=$(grep -aoE '\[shell\] line: "echo two" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tr -d ')')
 [ -n "$SECOND" ] || fail "\"echo two\", typed into the new terminal, was not run"
 [ "$SECOND" != "$FIRST" ] || fail "\"echo two\" was run by the first terminal's shell (process $FIRST), not the new one's"
+said "\\[term\\] window $EXTRA: now 39x15" "the new terminal did not take 39x15 cells for its new size (K40)"
+said "\\[display\\] window $EXTRA resized to 480x312" "the new terminal's window did not take its new size (K40)"
+said "\\[term\\] window $EXTRA: told its size, 39x15" "stty size in the new terminal did not say 39x15 (K40)"
 said '\[shell\] exit: this terminal.s shell ends' "\"exit\" did not end the new terminal's shell"
 said "\\[term\\] window $EXTRA: its shell has ended - closing" "the new terminal did not close when its shell ended"
 said "\\[display\\] window $EXTRA closed" "the new terminal's window did not go"
@@ -239,12 +253,12 @@ grep -a 'has not answered for' "$LOG" && fail "a service stopped answering durin
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
-# what was counter's close box, and nowhere else.
+# where the new terminal's grip was let go (K40), and nowhere else.
 python3 -I "$HERE/check-pixels.py" "$LOG.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
     "100,90=101C37:the desktop where the terminal was" \
     "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
-python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 430 162 || fail "the arrow is not where the pointer is"
+python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 707 511 || fail "the arrow is not where the pointer is"
 exit 0
