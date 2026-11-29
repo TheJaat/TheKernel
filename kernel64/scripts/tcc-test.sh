@@ -295,8 +295,12 @@ for f in format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math
     FILES="$FILES src/libc/c/$f.o"
     LIBC_OBJECTS=$((LIBC_OBJECTS + 1))
 done
-# libm.o, and the 39 objects of libc/c/libm it was joined from.
-for f in "$ROOT"/libc/c/libm/*.c; do FILES="$FILES src/libc/c/libm/$(basename "${f%.c}").o"; done
+# libm.o, and the objects of libc/c/libm it was joined from: those
+# build.taaj compiles (the newer ones come in libc-rust.o, as clang built
+# them: tools/build-tcc.sh).
+for f in $(awk '/^cd \/src\/libc\/c\/libm/ { on = 1; next } /^cd / { on = 0 } on && /^tcc -c / { for (i = 3; i <= NF; i++) print $i }' "$ROOT/libc/build.taaj"); do
+    FILES="$FILES src/libc/c/libm/${f%.c}.o"
+done
 for p in chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib; do FILES="$FILES src/libc/programs/$p"; done
 FILES="$FILES src/tcc/tcc2 src/tcc/tcc3 src/tcc/lib/libtcc1.a hello3"
 for o in "$TCC_DIR"/helpers/*.o; do FILES="$FILES src/tcc/lib/$(basename "$o")"; done

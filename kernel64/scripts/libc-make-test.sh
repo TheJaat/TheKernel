@@ -135,11 +135,15 @@ sed -e "s|^tcc |$TCC_DIR/cross/taaj-tcc |" -e "s|/src/|$WORK/src/|g" -e "s|/lib/
 (cd "$WORK/src/libc/programs" && "$TCC_DIR/cross/taaj-tcc" -L.. sh.c -o sh) || fail "the cross compiler on the host failed on sh.c"
 
 FILES="src/libc/libc.a"
-for f in "$ROOT"/libc/c/*.c; do
-    case $f in *_test.c) ;; *) FILES="$FILES src/libc/c/$(basename "${f%.c}").o" ;; esac
+# The C files tcc compiles: libc/build.taaj's (the others come in
+# libc-rust.o, as clang built them: tools/build-tcc.sh).
+for f in $(awk '/^cd \/src\/libc\/c$/ { on = 1; next } /^cd / { on = 0 } on && /^tcc -c / { for (i = 3; i <= NF; i++) print $i }' "$ROOT/libc/build.taaj"); do
+    FILES="$FILES src/libc/c/${f%.c}.o"
 done
 FILES="$FILES src/libc/c/libm.o src/libc/c/libm/first.o src/libc/c/libm/second.o"
-for f in "$ROOT"/libc/c/libm/*.c; do FILES="$FILES src/libc/c/libm/$(basename "${f%.c}").o"; done
+for f in $(awk '/^cd \/src\/libc\/c\/libm/ { on = 1; next } /^cd / { on = 0 } on && /^tcc -c / { for (i = 3; i <= NF; i++) print $i }' "$ROOT/libc/build.taaj"); do
+    FILES="$FILES src/libc/c/libm/${f%.c}.o"
+done
 for p in $PROGRAMS; do FILES="$FILES src/libc/programs/$p"; done
 n=0
 for file in $FILES; do
