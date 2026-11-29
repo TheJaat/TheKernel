@@ -32,6 +32,16 @@ HERE=$(dirname "$0")
 # e1000 or e1000e (driven by `e1000`).
 DRIVER=nic
 case "${NIC:-}" in e1000*) DRIVER=e1000 ;; esac
+# VIRTIO_MODERN=1 (TheTaaJ's K81): the virtio disk and card speak only
+# the modern interface (virtio 1.x) - on the PC, devices with their
+# legacy half switched off; on AArch64, places of version 2 - and the
+# drivers must say they speak it.
+MODERN_A64=
+if [ -n "${VIRTIO_MODERN:-}" ]; then
+    NIC=${NIC:-virtio-net-pci,disable-legacy=on}
+    export DISK_DEVICE="virtio-blk-pci,disable-legacy=on"
+    MODERN_A64="-global virtio-mmio.force-legacy=false"
+fi
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -56,7 +66,7 @@ typed() {
 # boot LOG NETDEV KEYS
 boot() {
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$3" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $2 -device virtio-net-device,netdev=n0" \
+        KEYS="$3" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $2 -device virtio-net-device,netdev=n0 $MODERN_A64" \
             "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 60
     else
         DISK="$DISK" SMP=1 KEYS="$3" QEMU_ARGS="-netdev $2 -device ${NIC:-virtio-net-pci},netdev=n0" \
@@ -88,6 +98,10 @@ said() {
 
 # What both boots must show, whoever is on the other side.
 common() {
+    if [ -n "${VIRTIO_MODERN:-}" ]; then
+        said "$1" '\[blk\] virtio disk at .*the modern interface' "the disk was not driven through the modern interface"
+        said "$1" '\[nic\] virtio network card at .*the modern interface' "the card was not driven through the modern interface"
+    fi
     said "$1" '\[net\] this machine is 10\.0\.2\.15/24 on card ..:..:..:..:..:.., with its router at 10\.0\.2\.2' "the network service did not start"
     said "$1" "^56 bytes from 10\.0\.2\.2: seq=1 ttl=$2 time" "the first ping to the router was not answered"
     said "$1" "^56 bytes from 10\.0\.2\.2: seq=2 ttl=$2 time" "the second ping to the router was not answered"
