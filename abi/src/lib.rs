@@ -1279,6 +1279,38 @@ pub mod display {
     /// (`display deaf SECONDS`).
     pub const DEAF: u8 = 11;
 
+    /// Followed by one byte of mode flags (K?-line-discipline): how the
+    /// terminal treats the keys typed - termios's `c_lflag`, its part
+    /// that is here. Sent by whoever has the screen to the terminal
+    /// (`term`, or the serial port's driver): the shell's `stty raw`, a C
+    /// program's `tcsetattr` (J85). The shell sends MODE_DEFAULT again
+    /// after a job in the foreground has ended, as a Unix shell puts the
+    /// terminal back after a program that left it raw.
+    ///
+    ///   MODE_CANONICAL  the terminal edits the line (Backspace, Ctrl+D)
+    ///                   and sends it whole at Enter - ICANON; without
+    ///                   it each key is sent as it comes
+    ///   MODE_ECHO       the terminal shows what is typed - ECHO
+    ///   MODE_SIGNALS    Ctrl+C is not a key: the line is dropped, and
+    ///                   Ctrl+C sent alone, which the shell turns into
+    ///                   SIGINT for the job in the foreground - ISIG
+    pub const MODE: u8 = 12;
+    pub const MODE_CANONICAL: u8 = 1;
+    pub const MODE_ECHO: u8 = 2;
+    pub const MODE_SIGNALS: u8 = 4;
+    /// A terminal's mode when it starts: all three, as a Unix terminal's.
+    pub const MODE_DEFAULT: u8 = MODE_CANONICAL | MODE_ECHO | MODE_SIGNALS;
+
+    /// Nothing follows (K?-line-discipline): the reader of the keys waits
+    /// for the next piece - a line, or in a raw mode a key. Until it
+    /// says so the terminal keeps what is typed, unseen, and edits and
+    /// shows it only then: a command shows up where the shell takes it,
+    /// not in the middle of the output of the one before. Ctrl+C is not
+    /// kept. Sent by the shell to its screen when it waits for a line, or
+    /// for a program that asked for input (abi::stream::WANT). Saying it
+    /// twice is saying it once; a terminal starts as if it had been said.
+    pub const READ: u8 = 13;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
