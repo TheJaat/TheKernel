@@ -35,7 +35,11 @@ keys() {
     echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g'
 }
 
-TYPED="$(keys 'echo pointer') ret ~"
+# The mouse's moves are checked to the pixel, so its acceleration (K46)
+# is off for them; at the end one move at level 2, whose length the
+# rule gives exactly: 20 counts are 4 + (20 - 4) * 2 = 36 pixels.
+TYPED="$(keys 'echo pointer') ret ~ $(keys 'display accel 0') ret see:[display],pointer,acceleration,0"
+FAST="$(keys 'display accel 2') ret see:[display],pointer,acceleration,2"
 echo "Booting $ARCH with a screen and a pointer (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     # The mouse moves by steps and the tablet jumps to places; both move
@@ -44,8 +48,8 @@ if [ "$ARCH" = aarch64 ]; then
     # Buttons go to the device "@use" names (qmp-type.py says why).
     MOVES="@use,Mouse @btn,left @rel,100,50 @btn,right \
 @use,Tablet @abs,16384,8192 @btn,middle @abs,0,0 @btn,right @abs,32767,32767 @btn,left \
-@use,Mouse @rel,-240,-240 @btn,left"
-    WANT="left (512, 384);right (612, 434);middle (511, 191);right (0, 0);left (1023, 767);left (783, 527)"
+@use,Mouse @rel,-240,-240 @btn,left $FAST @rel,20,0 @btn,left"
+    WANT="left (512, 384);right (612, 434);middle (511, 191);right (0, 0);left (1023, 767);left (783, 527);left (819, 527)"
     SCREEN=1 KEYS="$TYPED $MOVES" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
 -device ramfb -device virtio-keyboard-device -device virtio-mouse-device -device virtio-tablet-device" \
         "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 60
@@ -56,8 +60,8 @@ else
     click() { echo "!mouse_button,$1 !mouse_button,0"; }
     far="!mouse_move,120,120"
     back="!mouse_move,-120,-120"
-    MOVES="$(click 1) !mouse_move,100,50 $(click 2) $far $far $far $far $far $far $(click 4) $back $back $(click 1)"
-    WANT="left (512, 384);right (612, 434);middle (1023, 767);left (783, 527)"
+    MOVES="$(click 1) !mouse_move,100,50 $(click 2) $far $far $far $far $far $far $(click 4) $back $back $(click 1) $FAST !mouse_move,20,0 $(click 1)"
+    WANT="left (512, 384);right (612, 434);middle (1023, 767);left (783, 527);left (819, 527)"
     DISK="$DISK" SMP=1 KEYS="$TYPED $MOVES" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 fi
 
@@ -76,6 +80,40 @@ got=$(grep -aoE '\[display\] [a-z]+ button at \([0-9]+, [0-9]+\)' "$LOG" | sed -
 echo "clicks: $got"
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
 python3 -I "$HERE/check-screen.py" "$LOG.ppm" || fail "the screen is not what the display painted"
-python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 783 527 || fail "the arrow is not where the pointer is"
+python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 819 527 || fail "the arrow is not where the pointer is"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
+
+# The screen's own size, and a screen of many pixels (K39, K124): on
+# the PC, a screen whose EDID says it is 2560x1600. The loader takes
+# that mode, not 1024x768; the display lays the desktop out at
+# 1280x800 and shows each of its pixels as a 2x2 square - the
+# terminal where it goes on a 1280x800 screen, a click unaccelerated
+# 100 right and 50 down from the middle at (740, 450) of the desktop,
+# and every 2x2 square of the picture one colour.
+if [ "$ARCH" = x86_64 ]; then
+    BIG="$LOG.big"
+    cp "$DISK" "$BIG.disk" || fail "cannot copy the disk"
+    echo "Booting again with a 2560x1600 screen (log: $BIG)..."
+    DISK="$BIG.disk" SMP=1 KEYS="$(keys 'display accel 0') ret see:[display],pointer,acceleration,0 !mouse_move,100,50 !mouse_button,1 !mouse_button,0 see:left,button !screendump,$BIG.ppm" \
+        QEMU_ARGS="-vga none -device VGA,edid=on,xres=2560,yres=1600,vgamem_mb=32" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$BIG" 60
+    LOG=$BIG
+    said 'framebuffer +2560x1600, 32 bpp' "the loader did not take the screen's own size, 2560x1600"
+    said '\[display\] a screen of many pixels: the desktop is 1280x800, each of its pixels 2x2' "the 2560x1600 screen was not scaled twice"
+    said '\[display\] window 1 "terminal" opened, [0-9]+x[0-9]+ at \(21, 82\)' "the terminal is not where a 1280x800 desktop puts it"
+    said '\[display\] left button at \(740, 450\)' "the click was not at (740, 450) of the desktop"
+    [ -s "$BIG.ppm" ] || fail "no picture of the 2560x1600 screen"
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width, height = map(int, size.split())
+assert (width, height) == (2560, 1600), (width, height)
+row = width * 3
+for y in range(0, height, 2):
+    top, under = pixels[y * row:(y + 1) * row], pixels[(y + 1) * row:(y + 2) * row]
+    if top != under or any(top[x:x + 3] != top[x + 3:x + 6] for x in range(0, row, 6)):
+        sys.exit("the 2x2 squares starting on row %d are not one colour each" % y)
+' "$BIG.ppm" || fail "the 2560x1600 screen is not the desktop doubled"
+fi
 exit 0
