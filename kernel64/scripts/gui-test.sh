@@ -41,9 +41,14 @@
 #                              the new one its two windows - so the drag and
 #                              the close box below are the new manager's
 #   drag (100, 90) to (600, 340)   the terminal by its title bar, to (519, 330)
-#   click (412, 162)           counter's minimise box (K40): put away, not drawn
+#   click (394, 162)           counter's minimise box (K40; left of its
+#                              maximise box since K119): put away, not drawn
 #   click (585, 32)            counter's task bar button, in the band: back,
 #                              on top, with the focus
+#   click (412, 162)           counter's maximise box (K119): moved to the
+#                              panel's foot, (0, 48), and drawn at 1022x696
+#   click (994, 60)            its maximise box there: back at (200, 150),
+#                              240x110
 #   drag (435, 277) to (495, 317)  counter's grip (K40): asked for 300x150, it
 #                              draws at that size; its close box moves with it
 #   click (490, 162)           counter's close box: it is asked, and closes
@@ -55,6 +60,21 @@
 #   stty size                  that terminal says 39x15
 #   exit                       that shell ends, and its terminal closes
 #   echo three                 the first shell's again
+#   click (40, 30), (40, 90)   the panel's menu (K119), its second entry:
+#                              counter, started by the first shell
+#   Alt+Tab, Alt+Tab, Alt+F4   the focus to the terminal and back; counter
+#                              closed by key (K127)
+#   Ctrl+Escape, Escape        the menu opened and closed by key
+#   notify hello from the panel   a notification (K126)
+#   counter attention 2 &      a counter that, two seconds after it opens,
+#                              asks for attention; the terminal clicked
+#                              first, so it has not the focus (K126)
+#   Ctrl+Alt+Delete, l         the system's own screen (K125), the lock:
+#     abc Ctrl+J abc Ctrl+J    a passphrase chosen twice: locked
+#     x Ctrl+J, abc Ctrl+J     not it; it: unlocked - and the shell got none
+#                              of it
+#   display contrast on, display zoom 2, back   high contrast and the
+#                              magnifier (K127)
 
 set -u
 ARCH=$1
@@ -152,8 +172,10 @@ steps="$steps $(python3 -I "$HERE/key-names.py" 'hg;rpat patsfk f;') ret ~"
 steps="$steps $(keys 'display crash wm') ret see:told,it,2,windows"
 go 100 90; steps="$steps $MOVES $(press)"
 go 600 340; steps="$steps $MOVES $(release) see:moved,to"
-go 412 162; steps="$steps $MOVES $(click) see:window,2,minimised"
+go 394 162; steps="$steps $MOVES $(click) see:window,2,minimised"
 go 585 32; steps="$steps $MOVES $(click) see:window,2,restored"
+go 412 162; steps="$steps $MOVES $(click) see:window,2,resized,to,1022x696"
+go 994 60; steps="$steps $MOVES $(click) see:window,2,resized,to,240x110"
 go 435 277; steps="$steps $MOVES $(press)"
 go 495 317; steps="$steps $MOVES $(release) see:window,2,resized"
 go 490 162; steps="$steps $MOVES $(click) see:window,2,closed"
@@ -162,6 +184,23 @@ steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret
 go 1007 611; steps="$steps $MOVES $(press)"
 go 707 511; steps="$steps $MOVES $(release) see:now,39x15 $(keys 'stty size') ret ~"
 steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
+# The panel, the keys, notifications, the lock (K119, K125-K127).
+go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
+go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
+steps="$steps alt-tab see:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
+steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
+steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
+steps="$steps $(keys 'counter attention 2') spc shift-7 ret see:[counter],window"
+go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
+steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
+steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
+steps="$steps $(keys 'display contrast on') ret see:high,contrast,on !screendump,$LOG.contrast.ppm"
+steps="$steps $(keys 'display zoom 2') ret see:[display],zoom,2 !screendump,$LOG.zoom.ppm"
+steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:high,contrast,off"
+# The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
+# pointer back where the picture at the end looks for it.
+steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
+go 707 511; steps="$steps $MOVES"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -250,7 +289,57 @@ said '\[shell\] exit: this terminal.s shell ends' "\"exit\" did not end the new 
 said "\\[term\\] window $EXTRA: its shell has ended - closing" "the new terminal did not close when its shell ended"
 said "\\[display\\] window $EXTRA closed" "the new terminal's window did not go"
 said "\\[shell\\] line: \"echo three\" \\(process $FIRST\\)" "the keys did not go back to the first shell after the new terminal closed"
+# The panel (K119), the keys (K127), notifications and attention (K126),
+# the trusted path (K125), high contrast and the magnifier (K127).
+said '\[display\] menu opened' "a click on the system's name did not open the menu (K119)"
+said '\[display\] menu: start counter, asked of the terminal.s shell' "the menu's second entry did not ask the shell for counter"
+said '\[term\] asked to start counter: passed to the shell' "the terminal did not pass the menu's request on"
+said '\[shell\] the panel asked for counter: "counter &"' "the shell did not start counter for the menu"
+said '\[display\] key for the window manager: Cycle' "Alt+Tab did not reach the window manager"
+said '\[display\] key for the window manager: Close' "Alt+F4 did not reach the window manager"
+[ "$(grep -ac '\[counter\] closed by its close box' "$LOG")" -ge 2 ] || fail "Alt+F4 did not close the menu's counter"
+said '\[display\] key for the window manager: Menu' "Ctrl+Escape did not open the menu"
+said '\[display\] menu closed' "Escape did not close the menu"
+said '\[display\] notification: hello from the panel' "notify's text was not shown (K126)"
+said '\[counter\] asked for attention' "counter did not ask for attention"
+said '\[display\] window [0-9]+ "counter" asks for attention' "the display did not mark counter's button (K126)"
+said "\[display\] Ctrl\+Alt\+Delete: the system's own screen" "Ctrl+Alt+Delete did not bring up the system's screen (K125)"
+said '\[display\] the system.s screen: a passphrase chosen: the screen is locked' "the passphrase chosen twice did not lock the screen"
+said '\[display\] the system.s screen: not the passphrase: still locked' "a wrong passphrase did not keep the screen locked"
+said '\[display\] the system.s screen: unlocked' "the passphrase did not unlock the screen"
+grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
+grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
+said '\[display\] high contrast on' "display contrast on did nothing"
+said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
+# The pictures: the clock in the band (navy digits on amber), the
+# notification's box at the top right under the panel; high contrast's
+# yellow band; the magnifier, every desktop pixel a 2x2 square.
+for picture in panel contrast zoom; do [ -s "$LOG.$picture.ppm" ] || fail "no picture of the screen: $picture"; done
+python3 -I "$HERE/check-pixels.py" "$LOG.panel.ppm" \
+    "636,56=E8A838:the notification's amber edge (K126)" \
+    "640,88=101830:the notification's navy inside" || fail "the notification is not drawn where it should be"
+python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width, height = map(int, size.split())
+navy = bytes([0x10, 0x18, 0x30])
+lit = sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == navy for y in range(16, 48) for x in range(912, 1016))
+sys.exit(0 if lit >= 40 else "the clock has %d navy pixels in the band, not 40 or more" % lit)
+' "$LOG.panel.ppm" || fail "the clock is not in the band (K119)"
+python3 -I "$HERE/check-pixels.py" "$LOG.contrast.ppm" "250,55=FFFF00:the band, yellow in high contrast (K127)" || fail "high contrast did not change the band"
+python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width, height = map(int, size.split())
+row = width * 3
+for y in range(0, height, 2):
+    top, under = pixels[y * row:(y + 1) * row], pixels[(y + 1) * row:(y + 2) * row]
+    if top != under or any(top[x:x + 3] != top[x + 3:x + 6] for x in range(0, row, 6)):
+        sys.exit("the 2x2 squares starting on row %d are not one colour each" % y)
+' "$LOG.zoom.ppm" || fail "zoom 2 did not show every desktop pixel as a 2x2 square (K127)"
 
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
 # The terminal's title bar, amber (it has the focus), where it was
