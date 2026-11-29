@@ -41,6 +41,9 @@
 #                              the new one its two windows - so the drag and
 #                              the close box below are the new manager's
 #   drag (100, 90) to (600, 340)   the terminal by its title bar, to (519, 330)
+#   click (412, 162)           counter's minimise box (K40): put away, not drawn
+#   click (585, 32)            counter's task bar button, in the band: back,
+#                              on top, with the focus
 #   click (430, 162)           counter's close box: it is asked, and closes
 #   echo done                  the focus is the terminal's again
 #   terminal                   another terminal (K?-more-terminals): a
@@ -143,6 +146,8 @@ steps="$steps $(python3 -I "$HERE/key-names.py" 'hg;rpat patsfk f;') ret ~"
 steps="$steps $(keys 'display crash wm') ret see:told,it,2,windows"
 go 100 90; steps="$steps $MOVES $(press)"
 go 600 340; steps="$steps $MOVES $(release) see:moved,to"
+go 412 162; steps="$steps $MOVES $(click) see:window,2,minimised"
+go 585 32; steps="$steps $MOVES $(click) see:window,2,restored"
 go 430 162; steps="$steps $MOVES $(click) see:window,2,closed"
 steps="$steps $(keys 'echo done') ret ~"
 steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
@@ -208,6 +213,8 @@ said '\[display\] a window manager said hello: told it 2 windows' "the new windo
 sed -n '/a window manager said hello: told it 2 windows/,/window 1 moved to/p' "$LOG" | grep -aq 'focus: window 2' \
     && fail "the focus moved to counter when the new window manager was told the windows"
 said '\[display\] window 1 moved to \(519, 330\)' "the terminal was not dragged to (519, 330)"
+said '\[display\] window 2 minimised' "counter's minimise box did not put it away (K40)"
+said '\[display\] window 2 restored' "counter's task bar button did not bring it back (K40)"
 said '\[display\] window 2: its program is asked to close it' "the close box did not ask counter to close"
 said '\[counter\] closed by its close box' "counter did not hear its close box"
 said '\[display\] window 2 closed' "counter's window did not go"
@@ -236,6 +243,8 @@ grep -a 'has not answered for' "$LOG" && fail "a service stopped answering durin
 python3 -I "$HERE/check-pixels.py" "$LOG.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
-    "100,90=101C37:the desktop where the terminal was" || fail "the windows are not drawn where they should be"
+    "100,90=101C37:the desktop where the terminal was" \
+    "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
+    "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
 python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 430 162 || fail "the arrow is not where the pointer is"
 exit 0
