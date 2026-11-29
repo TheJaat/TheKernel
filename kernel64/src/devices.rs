@@ -162,18 +162,28 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
     Ok(handed)
 }
 
-/// Decoding of its registers on, DMA allowed, no pin interrupts - the
-/// first time a BAR or an interrupt is asked for. (K77 will tie bus
-/// mastering to a handle; until then it stays on.)
+/// Decoding of its registers on, no pin interrupts - the first time a
+/// BAR or an interrupt is asked for. Not DMA: that is `bus_master`'s,
+/// while its driver holds a handle for it (K77).
 fn decode(device: &Device, config: &mut Ports, address: Address) {
     device.decode(|| {
         let command = pci::command(config, address);
-        pci::set_command(
-            config,
-            address,
-            command | pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE,
-        );
+        pci::set_command(config, address, command | pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_INTX_DISABLE);
     });
+}
+
+/// Switches the function's bus mastering - whether it may read and
+/// write memory on its own - on or off (device.rs, BusMaster; K77).
+pub fn bus_master(address: Address, on: bool) {
+    let mut config = Ports;
+    let command = pci::command(&mut config, address);
+    let command = if on { command | pci::COMMAND_BUS_MASTER } else { command & !pci::COMMAND_BUS_MASTER };
+    pci::set_command(&mut config, address, command);
+    if on {
+        kprintln!("[pci] {address}: bus mastering on, for its driver");
+    } else {
+        kprintln!("[pci] {address}: bus mastering off - its driver's last handle for it closed");
+    }
 }
 
 /// abi::device::INTERRUPT, the first time: a new line, and the device's
