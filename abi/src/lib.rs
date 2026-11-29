@@ -860,6 +860,20 @@ pub mod stream {
     pub const DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
     /// From the reader: it is waiting for input.
     pub const WANT: u8 = 0x57;
+
+    /// On a shell's keys, from its terminal (K119): start a program, as
+    /// the panel's menu asked - LAUNCH, then the program's name (letters,
+    /// digits, '-', at most LAUNCH_NAME_MAX). Not typed: a key's bytes
+    /// never begin with a zero byte followed by "launch".
+    pub const LAUNCH: &[u8] = b"\0launch\0";
+    pub const LAUNCH_NAME_MAX: usize = 32;
+
+    /// The program a LAUNCH message names; None if it is not one.
+    pub fn launched(message: &[u8]) -> Option<&str> {
+        let name = message.strip_prefix(LAUNCH)?;
+        let ok = !name.is_empty() && name.len() <= LAUNCH_NAME_MAX && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+        ok.then(|| core::str::from_utf8(name).ok()).flatten()
+    }
 }
 
 /// How a program's arguments travel: each one followed by a zero byte.
@@ -1207,8 +1221,9 @@ pub mod display {
     pub const STALL: u8 = 3;
     /// The size of the memory init keeps for the terminal's text, so
     /// that it outlives any one terminal process (`term`, K115; the
-    /// display's own text before it): 64 KiB.
-    pub const KEPT_SIZE: u64 = 64 * 1024;
+    /// display's own text before it): 192 KiB - since K43 each of the
+    /// grid's 320 x 120 cells is a whole character, four bytes.
+    pub const KEPT_SIZE: u64 = 192 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
     /// hid for virtio ones), on a send-only copy of this channel.
@@ -1325,6 +1340,15 @@ pub mod display {
     /// mouse's moves set 0 first.
     pub const ACCEL: u8 = 15;
     pub const ACCEL_MAX: u8 = 3;
+
+    /// One byte follows, 1 or 0 (K127): high contrast on or off - the
+    /// frames, the panel and the menu in black, white and yellow. From
+    /// the shell (`display contrast on|off`), along the terminal's link.
+    pub const CONTRAST: u8 = 16;
+
+    /// One byte follows, 1 to 3 (K127): the magnifier - the desktop round
+    /// the pointer that many times bigger, 1 for none (`display zoom N`).
+    pub const ZOOM: u8 = 17;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -3262,6 +3286,18 @@ mod tests {
     }
 
     use super::init::{Run, BUILT_IN, IMAGE, REPLY};
+
+    #[test]
+    fn a_launch_names_a_program_and_typing_is_not_one() {
+        assert_eq!(super::stream::launched(b"\0launch\0terminal"), Some("terminal"));
+        assert_eq!(super::stream::launched(b"\0launch\0my-app2"), Some("my-app2"));
+        assert_eq!(super::stream::launched(b"terminal\n"), None, "a typed line");
+        assert_eq!(super::stream::launched(b"\0launch\0"), None, "no name");
+        assert_eq!(super::stream::launched(b"\0launch\0rm -rf"), None, "a name is one word");
+        assert_eq!(super::stream::launched(b"\0launch\0a/b"), None);
+        let long = [super::stream::LAUNCH, &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
+        assert_eq!(super::stream::launched(&long), None);
+    }
 
     #[test]
     fn arguments_round_trip() {

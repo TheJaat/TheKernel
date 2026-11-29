@@ -33,6 +33,18 @@
 #     big and a space, Ctrl+S  "hello big taaj", saved (26 bytes)
 #     z, the close box         warned
 #     the close box again      closes, z dropped
+#   edit utf8                  window 5 (J49, K43): a file of three
+#                              lines, the first beyond ASCII -
+#                              "Gr\u00fc\u00dfe \u0416 \u05e9 \u4e2d and more"
+#     Shift+End, Ctrl+Shift+C  the first line selected and copied
+#     Down, Home, Ctrl+Shift+V pasted at the second line's start
+#     Ctrl+Z, Ctrl+Y           the paste undone, and done again
+#     Ctrl+F third Ctrl+J      found on line 3
+#     Ctrl+L 1 Ctrl+J, Ctrl+W  to line 1; long lines wrapped
+#     Ctrl+L 3 Ctrl+J, Shift+End, Ctrl+Shift+X
+#                              line 3 cut
+#     Ctrl+S, Ctrl+Q           saved; read back off the disk
+#   cat utf8                   the terminal draws it, beyond ASCII too
 #   echo done                  the shell has the keys again
 #
 # Ctrl+J and not Enter for a new line in the editor: they are the same
@@ -107,6 +119,19 @@ steps="$steps $(keys 'edit note') ret see:window,4,open"
 go 183 253; steps="$steps $MOVES $(click) $(keys 'big ') ctrl-s see:note:,26,bytes z"
 # Its close box: 14x14 at (1005, 219).
 go 1012 226; steps="$steps $MOVES $(click) see:asked,again $(click) see:window,4,closed"
+# J49 and K43, in window 5 (above). The file is put on the disk here.
+FIRST='Grüße Ж ש 中 and more'
+printf '%s\nsecond line\nthird line' "$FIRST" > "$LOG.utf8"
+"$TFSTOOL" put "$DISK" utf8 "$LOG.utf8" > /dev/null || fail "cannot put utf8 on the disk"
+steps="$steps $(keys 'edit utf8') ret see:[edit],window,5,open"
+steps="$steps shift-end see:selected,from,line,1 ctrl-shift-c see:[edit],copied"
+steps="$steps down see:nothing,selected home ctrl-shift-v see:[edit],pasted"
+steps="$steps ctrl-z see:[edit],undone ctrl-y see:[edit],redone"
+steps="$steps ctrl-f $(keys 'third') ctrl-j see:[edit],found"
+steps="$steps ctrl-l 1 ctrl-j see:went,to,a,line ctrl-w see:[edit],wrapped"
+steps="$steps ctrl-l 3 ctrl-j shift-end see:to,line,3 ctrl-shift-x see:[edit],cut"
+steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
+steps="$steps $(keys 'cat utf8') ret ~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to type, page through and save files in the editor (log: $LOG)..."
@@ -137,7 +162,19 @@ said '\[edit\] saved note: 26 bytes, 2 lines' "the change made after the click w
 said '\[edit\] the close box: unsaved changes, asked again' "the close box with unsaved changes did not warn"
 said '\[edit\] closed by its close box' "the second press of the close box did not close the editor"
 said '\[display\] window 4 closed' "the editor's window did not go"
-[ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 3 ] || fail "edit did not end cleanly three times"
+said '\[edit\] opened utf8: 3 lines, 49 bytes' "edit did not read the UTF-8 file: 3 lines, 49 bytes"
+said '\[edit\] selected from line 1, column 1 to line 1, column 21' "Shift+End did not select the first line: 20 characters"
+said '\[edit\] copied 26 bytes' "the first line was not copied: 26 bytes of UTF-8"
+said '\[edit\] pasted 26 bytes' "the paste did not bring the 26 bytes back"
+said '\[edit\] undone: cursor at line 2, column 1, 3 lines' "Ctrl+Z did not take the paste back"
+said '\[edit\] redone: cursor at line 2, column 21, 3 lines' "Ctrl+Y did not paste again"
+said '\[edit\] found: cursor at line 3, column 6, 3 lines' "Ctrl+F did not find third on line 3"
+said '\[edit\] wrapped: ' "Ctrl+W did not wrap the long lines"
+said '\[edit\] cut 10 bytes' "Ctrl+Shift+X did not cut line 3's 10 bytes"
+said '\[edit\] saved utf8: 65 bytes, 3 lines' "the UTF-8 file was not saved as edited"
+said '\[display\] cut: window 5' "the display did not ask window 5 for a cut"
+said '\[term\] characters beyond ASCII: ' "the terminal did not draw cat's characters beyond ASCII"
+[ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 4 ] || fail "edit did not end cleanly four times"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 
@@ -148,6 +185,9 @@ cmp -s "$LOG.note" "$LOG.note.got" || fail "note on the disk is not what was typ
 seq 300 | sed -e 's/.*/line & of 300/' -e '47s/^/XYZ /' > "$LOG.long"
 "$TFSTOOL" get "$DISK" long > "$LOG.long.got" || fail "long cannot be read off the disk"
 cmp -s "$LOG.long" "$LOG.long.got" || fail "long on the disk is not the file with XYZ on line 47 (see $LOG.long.got)"
+printf '%s\n%ssecond line\n' "$FIRST" "$FIRST" > "$LOG.utf8.want"
+"$TFSTOOL" get "$DISK" utf8 > "$LOG.utf8.got" || fail "utf8 cannot be read off the disk"
+cmp -s "$LOG.utf8.want" "$LOG.utf8.got" || fail "utf8 on the disk is not the first line, it pasted before the second, and an empty third (see $LOG.utf8.got)"
 
 # The screen while note was being typed: window 2's text at (105,
 # 179). The cursor, a block, after "seco" on row 1 - its bottom rows,
