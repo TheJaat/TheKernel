@@ -62,6 +62,11 @@ pub enum Object {
     /// A device the kernel found, which its holder may ask for the
     /// device's BARs, interrupt and DMA memory (device.rs, K75).
     Device(Arc<crate::device::Device>),
+    /// A device's permission to do DMA (K77): bus mastering is on while
+    /// one of these is open, anywhere (device.rs). Held, never read:
+    /// what it does is done when the last is dropped.
+    #[allow(dead_code)]
+    BusMaster(Arc<crate::device::BusMaster>),
 }
 
 /// A handle in flight: the object and the rights it travels with.
