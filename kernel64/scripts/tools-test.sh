@@ -56,13 +56,14 @@ find t -name '*.c'
 find t -type d
 diff t/a.c t/b.c"
 # J91's: each with what it needs of the files - to change them (files),
-# or to start programs too (programs) - and two programs in a pipeline.
+# or to start programs too (programs) - and two programs in a pipeline
+# (only its first can be given more by `with`).
 COMMANDS2="with readonly sed -n 2,3p t/fruit
 with readonly sed -e s/apple/APPLE/g -e /fig/d t/fruit
 with readonly awk '\$2 > 2 { print \$1, \$2 * 2 }' t/fruit
 with readonly awk '{ n[\$1]++ } END { print n[\"apple\"], NR }' t/fruit
-with readonly sort t/fruit | with readonly awk '{ print NR \": \" \$1 }'
-with readonly head t/names | with programs xargs head -n 1
+with readonly sort t/fruit | awk '{ print NR \": \" \$1 }'
+with programs xargs -a t/names head -n 1
 with files tar -cf t.tar t
 with readonly tar -tf t.tar t/sub
 with readonly tar -tf t.tar"
