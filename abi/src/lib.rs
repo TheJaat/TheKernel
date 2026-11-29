@@ -1311,6 +1311,13 @@ pub mod display {
     /// twice is saying it once; a terminal starts as if it had been said.
     pub const READ: u8 = 13;
 
+    /// Nothing follows. A test (K?-window-manager): the display passes it
+    /// on to the window manager (`wm`), which crashes on it - to show that
+    /// the screen, the windows and the keys stay, and that init starts a
+    /// new manager which finds the windows where they were. Sent by the
+    /// shell (`display crash wm`), along the terminal's link.
+    pub const CRASH_WM: u8 = 14;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
