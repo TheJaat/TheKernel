@@ -11,7 +11,7 @@
 #     mounted at /tmp everywhere, and nothing of it on the disk;
 #   - /dev (journal entry 127, J65): the devices' service, mounted at
 #     /dev, and libc's /dev/stdin, /dev/stdout, /dev/stderr, /dev/tty;
-#   - /proc (journal entry NNN, J66): the kernel's numbers as files,
+#   - /proc (journal entry 188, J66): the kernel's numbers as files,
 #     mounted at /proc, and libc's /proc/self, /proc/self/exe, /proc/self/fd.
 #
 #   usage: handles-test.sh ARCH IMAGE DISK LOG HANDLES NAMESPACE AT TMP DEV PROC

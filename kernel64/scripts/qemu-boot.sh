@@ -29,7 +29,9 @@
 #              "see:TEXT" waits (ten seconds at most) until TEXT is in
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
-#   DISK       a raw disk image, attached as a virtio block device
+#   DISK       a raw disk image, attached as a virtio block device -
+#              DISK_DEVICE's model, virtio-blk-pci if not given (a
+#              modern-only one: "virtio-blk-pci,disable-legacy=on")
 #   SMP        how many CPUs the machine has (default 4)
 #   SLOTS      how many host CPUs the boot keeps busy (default: SMP). A
 #              boot that reads a lot from its disk asks for one more:
@@ -58,7 +60,7 @@ DISK=${DISK:-}
 # disk driver as hung, mid-test (journal entry 117).
 DISK_ARGS=
 if [ -n "$DISK" ]; then
-    DISK_ARGS="-drive file=$DISK,format=raw,if=none,cache=unsafe,id=disk0 -device virtio-blk-pci,drive=disk0"
+    DISK_ARGS="-drive file=$DISK,format=raw,if=none,cache=unsafe,id=disk0 -device ${DISK_DEVICE:-virtio-blk-pci},drive=disk0"
 fi
 # (Only drives with a file: an empty CD drive refuses a cache mode.)
 QEMU_ARGS=$(printf '%s' "${QEMU_ARGS:-}" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /if=none/ && $i ~ /file=/ && $i !~ /cache=/) $i = $i ",cache=unsafe"; print }')

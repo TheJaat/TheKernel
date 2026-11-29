@@ -1194,15 +1194,20 @@ pub const NO_READER: i64 = -1002;
 /// The display service's messages: the first byte says which.
 pub mod display {
     /// Followed by a FramebufferInfo: what to draw on. Sent by init to
-    /// each display it starts, before anything else.
+    /// each display it starts, before anything else - and to each
+    /// terminal (`term`, K115), which works out its window's size and
+    /// cells from the screen's (`gui::terminal`).
     pub const INFO: u8 = 1;
-    /// Followed by terminal bytes to show.
+    /// Followed by terminal bytes to show. Since K115 the display only
+    /// passes them on, in order, to the terminal (`term`), which draws
+    /// them in its window.
     pub const TEXT: u8 = 2;
     /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a
     /// test - the display does nothing for that long, as if stuck.
     pub const STALL: u8 = 3;
-    /// The size of the memory init keeps for the display's text, so
-    /// that it outlives any one display process: 64 KiB.
+    /// The size of the memory init keeps for the terminal's text, so
+    /// that it outlives any one terminal process (`term`, K115; the
+    /// display's own text before it): 64 KiB.
     pub const KEPT_SIZE: u64 = 64 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
@@ -1242,6 +1247,84 @@ pub mod display {
     /// shell (`display layout NAME`), which checks the name first.
     pub const LAYOUT: u8 = 8;
     pub const LAYOUT_NAME_MAX: usize = 16;
+
+    /// Nothing follows. A test (K115): the display passes it on to the
+    /// terminal (`term`), which crashes on it - to show that the screen
+    /// and the other windows stay, and that init starts a new terminal
+    /// with the text as it was. Sent by the shell (`display crash
+    /// terminal`).
+    pub const CRASH_TERMINAL: u8 = 9;
+
+    /// Nothing follows, and one handle comes with it: the sending end of
+    /// a channel for the answer (K44). The terminal says how big it is -
+    /// SIZE, then its columns and rows (u16 LE each), `size_answer` - as
+    /// a Unix terminal answers TIOCGWINSZ. Sent by whoever has the
+    /// screen (the shell's `stty size`, a C program's `ioctl`) to the
+    /// terminal: `term` where there is a screen, the serial port's driver
+    /// where there is not.
+    pub const SIZE: u8 = 10;
+    pub const SIZE_ANSWER: usize = 5;
+
+    /// A terminal's answer to SIZE.
+    pub fn size_answer(columns: u16, rows: u16) -> [u8; SIZE_ANSWER] {
+        let (c, r) = (columns.to_le_bytes(), rows.to_le_bytes());
+        [SIZE, c[0], c[1], r[0], r[1]]
+    }
+
+    /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a test
+    /// (K?-lost-key) - the display reads none of its messages for that
+    /// long, keys included, but answers init's pings, so it is not
+    /// replaced. The keyboards' drivers find its queue full, and must
+    /// hold the keys typed meanwhile, not drop them. Sent by the shell
+    /// (`display deaf SECONDS`).
+    pub const DEAF: u8 = 11;
+
+    /// Followed by one byte of mode flags (K?-line-discipline): how the
+    /// terminal treats the keys typed - termios's `c_lflag`, its part
+    /// that is here. Sent by whoever has the screen to the terminal
+    /// (`term`, or the serial port's driver): the shell's `stty raw`, a C
+    /// program's `tcsetattr` (J85). The shell sends MODE_DEFAULT again
+    /// after a job in the foreground has ended, as a Unix shell puts the
+    /// terminal back after a program that left it raw.
+    ///
+    ///   MODE_CANONICAL  the terminal edits the line (Backspace, Ctrl+D)
+    ///                   and sends it whole at Enter - ICANON; without
+    ///                   it each key is sent as it comes
+    ///   MODE_ECHO       the terminal shows what is typed - ECHO
+    ///   MODE_SIGNALS    Ctrl+C is not a key: the line is dropped, and
+    ///                   Ctrl+C sent alone, which the shell turns into
+    ///                   SIGINT for the job in the foreground - ISIG
+    pub const MODE: u8 = 12;
+    pub const MODE_CANONICAL: u8 = 1;
+    pub const MODE_ECHO: u8 = 2;
+    pub const MODE_SIGNALS: u8 = 4;
+    /// A terminal's mode when it starts: all three, as a Unix terminal's.
+    pub const MODE_DEFAULT: u8 = MODE_CANONICAL | MODE_ECHO | MODE_SIGNALS;
+
+    /// Nothing follows (K?-line-discipline): the reader of the keys waits
+    /// for the next piece - a line, or in a raw mode a key. Until it
+    /// says so the terminal keeps what is typed, unseen, and edits and
+    /// shows it only then: a command shows up where the shell takes it,
+    /// not in the middle of the output of the one before. Ctrl+C is not
+    /// kept. Sent by the shell to its screen when it waits for a line, or
+    /// for a program that asked for input (abi::stream::WANT). Saying it
+    /// twice is saying it once; a terminal starts as if it had been said.
+    pub const READ: u8 = 13;
+
+    /// Nothing follows. A test (K?-window-manager): the display passes it
+    /// on to the window manager (`wm`), which crashes on it - to show that
+    /// the screen, the windows and the keys stay, and that init starts a
+    /// new manager which finds the windows where they were. Sent by the
+    /// shell (`display crash wm`), along the terminal's link.
+    pub const CRASH_WM: u8 = 14;
+
+    /// The columns and rows in an answer to SIZE; None if it is not one.
+    pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
+        match *answer {
+            [SIZE, c0, c1, r0, r1] => Some((u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))),
+            _ => None,
+        }
+    }
 
     /// A LAYOUT message and its length; None for a name that is empty,
     /// too long, or not ASCII.
@@ -1590,8 +1673,8 @@ pub mod device {
     /// BAR `argument` (0 to 5; for a place in memory, 0 is its
     /// registers): a handle to it - I/O ports, or a memory object of it,
     /// mapped uncached - and a `Bar` at `out`. The first BAR asked for
-    /// turns the device's decoding and bus mastering on. A memory BAR
-    /// holding MSI-X structures stops short of the first, whole pages
+    /// turns the device's decoding on (its DMA only BUS_MASTER does). A
+    /// memory BAR holding MSI-X structures stops short of the first, whole pages
     /// only: an interrupt message is a memory write, and whoever could
     /// write the table could make the device write anywhere - unless
     /// the device's interrupt is MSI (asked for first), and MSI-X then
@@ -1612,6 +1695,14 @@ pub mod device {
     /// gets the same memory, and memory the device may still write is
     /// never freed (journal entry 66).
     pub const DMA: u64 = 4;
+    /// The device may do DMA while the handle this returns, or a copy of
+    /// it, is open (K77, TheTaaJ entry 172): bus mastering is switched on
+    /// with the first, and off when the last closes - its driver ended,
+    /// whatever the way - so that a device whose driver died writes no
+    /// more memory until a new driver asks again. The driver resets its
+    /// device first thing, as it does. A place in memory (virtio-mmio)
+    /// has no such switch: there the handle changes nothing.
+    pub const BUS_MASTER: u64 = 5;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -1878,6 +1969,29 @@ pub mod block {
     /// fs's.
     pub const CRASH: u8 = 8;
     pub const CRASH_MAX: u64 = 1_000_000;
+
+    /// Payload: a sector (u64 LE). The same test as CRASH, at a place,
+    /// not a count: the driver dies in the next WRITE or WRITE_MANY that
+    /// covers this sector, whoever's it is (K?-kill-points, TheTaaJ entry
+    /// 174). Since logd writes the system log to the disk in the
+    /// background (entry 163), the Nth write from now is anyone's; the
+    /// two superblock slots (sectors 0 and 8), which TaajFS's commits
+    /// write in turn, are where a test can count on dying.
+    pub const CRASH_AT: u8 = 9;
+
+    /// A CRASH_AT request.
+    pub fn crash_at_request(sector: u64) -> [u8; REQUEST_SIZE] {
+        let mut request = [0u8; REQUEST_SIZE];
+        request[0] = CRASH_AT;
+        request[1..].copy_from_slice(&sector.to_le_bytes());
+        request
+    }
+
+    /// The sector a CRASH_AT request names; None if it is not one.
+    pub fn crash_at_sector(request: &[u8]) -> Option<u64> {
+        let request: &[u8; REQUEST_SIZE] = request.try_into().ok()?;
+        (request[0] == CRASH_AT).then(|| u64::from_le_bytes(request[1..].try_into().unwrap_or([0; 8])))
+    }
 
     /// A CRASH request: none for a count of 0 or past CRASH_MAX.
     pub fn crash_request(writes: u64) -> Option<[u8; REQUEST_SIZE]> {
@@ -2809,6 +2923,17 @@ pub mod net {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_crash_at_request_names_its_sector() {
+        use super::block::{crash_at_request, crash_at_sector, crash_count, crash_request};
+        for sector in [0, 8, 4608, u64::MAX] {
+            assert_eq!(crash_at_sector(&crash_at_request(sector)), Some(sector));
+            assert_eq!(crash_count(&crash_at_request(sector)), None, "not a CRASH");
+        }
+        assert_eq!(crash_at_sector(&crash_request(3).unwrap()), None, "a CRASH is not a CRASH_AT");
+        assert_eq!(crash_at_sector(&[super::block::CRASH_AT]), None, "too short");
+    }
+
+    #[test]
     fn a_device_bar_survives_its_bytes() {
         use super::device::{config, Bar};
         for bar in [Bar::default(), Bar { base: 0xc000, size: 0x40, io: true }, Bar { base: 0xfebf_0000, size: 0x2000, io: false }] {
@@ -2975,6 +3100,17 @@ mod tests {
         assert_eq!(layout_message(&[b'x'; LAYOUT_NAME_MAX + 1]), None);
         assert_eq!(layout_message(b""), None);
         assert_eq!(layout_message("\u{e9}".as_bytes()), None);
+    }
+
+    #[test]
+    fn a_size_answer_goes_there_and_back() {
+        use crate::display::{size_answer, size_of_answer, SIZE};
+        let answer = size_answer(81, 31);
+        assert_eq!(answer, [SIZE, 81, 0, 31, 0]);
+        assert_eq!(size_of_answer(&answer), Some((81, 31)));
+        assert_eq!(size_of_answer(&size_answer(300, 2)), Some((300, 2)));
+        assert_eq!(size_of_answer(&answer[..4]), None);
+        assert_eq!(size_of_answer(&[SIZE + 1, 81, 0, 31, 0]), None);
     }
 
     #[test]
