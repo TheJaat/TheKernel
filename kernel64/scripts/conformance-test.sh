@@ -9,7 +9,9 @@
 #
 #   with programs ctrun /ct/list
 #
-# and waits for "ct: done". conformance.py then reads the log, writes
+# and waits for "ct: done". With SH (libc's sh, programs/sh.c) the disk
+# has /bin/sh too, as a system does: popen, system and wordexp's command
+# substitution start it. conformance.py then reads the log, writes
 # OUT/results.txt (one line a test) and fails if a test that passed in
 # RESULTS, the baseline kept, does not now. The pass rate is its table.
 set -u
@@ -34,6 +36,9 @@ rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 16384 > /dev/null && truncate -s 64M "$DISK" || fail "cannot make $DISK"
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null && "$TFSTOOL" mkdir "$DISK" ct > /dev/null || fail "cannot make the directories"
 "$TFSTOOL" put "$DISK" bin/ctrun "$CTRUN" > /dev/null || fail "cannot put ctrun"
+if [ -n "${SH:-}" ]; then
+    "$TFSTOOL" put "$DISK" bin/sh "$SH" > /dev/null || fail "cannot put sh"
+fi
 "$TFSTOOL" put "$DISK" ct/list "$OUT/list" > /dev/null || fail "cannot put the list"
 for test in $(cat "$OUT/list"); do
     "$TFSTOOL" put "$DISK" "ct/$test" "$OUT/ct/$test" > /dev/null || fail "cannot put $test"
