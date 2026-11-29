@@ -45,6 +45,12 @@
 #                              line 3 cut
 #     Ctrl+S, Ctrl+Q           saved; read back off the disk
 #   cat utf8                   the terminal draws it, beyond ASCII too
+#   calc                       (K121) 12+3*4 Ctrl+J: 24; Alt+F4
+#   view pics/pic.jpg          a JPEG (K122) fitted; + at its own size
+#   fileman pics               Down twice: pic.jpg's preview; Delete,
+#                              Ctrl+J: removed, after asking; Alt+F4
+#   settings                   Ctrl+J on its first button: pointer speed 0,
+#                              done by the display; Alt+F4
 #   echo done                  the shell has the keys again
 #
 # Ctrl+J and not Enter for a new line in the editor: they are the same
@@ -132,15 +138,28 @@ steps="$steps ctrl-l 1 ctrl-j see:went,to,a,line ctrl-w see:[edit],wrapped"
 steps="$steps ctrl-l 3 ctrl-j shift-end see:to,line,3 ctrl-shift-x see:[edit],cut"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
+# The applications (K121) and the pictures (K122): in pics/, a JPEG, a
+# PNG and a text, from the image crate's tests.
+"$TFSTOOL" mkdir "$DISK" pics > /dev/null || fail "cannot make pics on the disk"
+for file in "$HERE/../../../image/testdata/base420.jpg:pic.jpg" "$HERE/../../../image/testdata/rgba8.png:pic.png"; do
+    "$TFSTOOL" put "$DISK" "pics/${file#*:}" "${file%%:*}" > /dev/null || fail "cannot put ${file#*:} on the disk"
+done
+printf 'a note\n' > "$LOG.note.txt"
+"$TFSTOOL" put "$DISK" pics/note.txt "$LOG.note.txt" > /dev/null || fail "cannot put note.txt on the disk"
+steps="$steps $(keys 'calc') spc shift-7 ret see:[calc],window 1 2 shift-equal 3 shift-8 4 ctrl-j see:12+3*4,=,24 alt-f4 see:[calc],closed"
+steps="$steps $(keys 'view pics') slash $(keys 'pic') dot $(keys 'jpg') spc shift-7 ret see:[view],pic.jpg shift-equal see:own,size alt-f4 see:[view],closed"
+steps="$steps $(keys 'fileman pics') spc shift-7 ret see:[fileman],window down down see:preview,of,pic.jpg delete see:asked:,Remove ctrl-j see:removed alt-f4 see:[fileman],closed"
+steps="$steps $(keys 'settings') spc shift-7 ret see:[settings],window ctrl-j see:asked:,Pointer alt-f4 see:[settings],closed"
 steps="$steps $(keys 'echo done') ret ~"
 
+# (Four minutes: the editor's steps, then the applications', K121.)
 echo "Booting $ARCH to type, page through and save files in the editor (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     SCREEN=1 KEYS="$steps" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
 -device ramfb -device virtio-keyboard-device -device virtio-tablet-device" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 120
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 240
 else
-    DISK="$DISK" SMP=1 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 120
+    DISK="$DISK" SMP=1 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 240
 fi
 
 said '\[display\] window 2 "edit note" opened, 924x512 at \(98, 150\)' "the first editor's window is not where the test expects it"
@@ -174,6 +193,15 @@ said '\[edit\] cut 10 bytes' "Ctrl+Shift+X did not cut line 3's 10 bytes"
 said '\[edit\] saved utf8: 65 bytes, 3 lines' "the UTF-8 file was not saved as edited"
 said '\[display\] cut: window 5' "the display did not ask window 5 for a cut"
 said '\[term\] characters beyond ASCII: ' "the terminal did not draw cat's characters beyond ASCII"
+said '\[calc\] 12\+3\*4 = 24' "calc did not work out 12+3*4 (K121)"
+said '\[view\] pics/pic.jpg: 37x29, shown at 37x29' "view did not decode the JPEG (K122)"
+said '\[view\] at its own size' "view did not show the picture at its own size"
+said '\[fileman\] pics: 4 entries' "fileman did not list pics: .., note.txt, pic.jpg, pic.png"
+said '\[fileman\] preview of pic.jpg: a picture, 37x29' "fileman did not preview the JPEG"
+said '\[fileman\] asked: Remove pic.jpg\?' "fileman did not ask before removing"
+said '\[fileman\] removed pics/pic.jpg' "fileman did not remove pic.jpg"
+said '\[settings\] asked: Pointer speed 0' "settings did not ask for pointer speed 0"
+said '\[display\] a window asked for a setting: 15 0' "the display did not take the setting from the window"
 [ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 4 ] || fail "edit did not end cleanly four times"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
@@ -188,6 +216,9 @@ cmp -s "$LOG.long" "$LOG.long.got" || fail "long on the disk is not the file wit
 printf '%s\n%ssecond line\n' "$FIRST" "$FIRST" > "$LOG.utf8.want"
 "$TFSTOOL" get "$DISK" utf8 > "$LOG.utf8.got" || fail "utf8 cannot be read off the disk"
 cmp -s "$LOG.utf8.want" "$LOG.utf8.got" || fail "utf8 on the disk is not the first line, it pasted before the second, and an empty third (see $LOG.utf8.got)"
+"$TFSTOOL" ls "$DISK" pics > "$LOG.pics" || fail "pics cannot be listed off the disk"
+grep -q 'pic.jpg' "$LOG.pics" && fail "fileman's removed pic.jpg is still on the disk"
+grep -q 'pic.png' "$LOG.pics" || fail "pic.png, not removed, is gone from the disk"
 
 # The screen while note was being typed: window 2's text at (105,
 # 179). The cursor, a block, after "seco" on row 1 - its bottom rows,
