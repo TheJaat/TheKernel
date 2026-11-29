@@ -1207,8 +1207,9 @@ pub mod display {
     pub const STALL: u8 = 3;
     /// The size of the memory init keeps for the terminal's text, so
     /// that it outlives any one terminal process (`term`, K115; the
-    /// display's own text before it): 64 KiB.
-    pub const KEPT_SIZE: u64 = 64 * 1024;
+    /// display's own text before it): 192 KiB - since K43 each of the
+    /// grid's 320 x 120 cells is a whole character, four bytes.
+    pub const KEPT_SIZE: u64 = 192 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
     /// hid for virtio ones), on a send-only copy of this channel.
