@@ -194,7 +194,7 @@ said '\[edit\] saved utf8: 65 bytes, 3 lines' "the UTF-8 file was not saved as e
 said '\[display\] cut: window 5' "the display did not ask window 5 for a cut"
 said '\[term\] characters beyond ASCII: ' "the terminal did not draw cat's characters beyond ASCII"
 said '\[calc\] 12\+3\*4 = 24' "calc did not work out 12+3*4 (K121)"
-said '\[view\] pic.jpg: 37x29, shown at 37x29' "view did not decode the JPEG (K122)"
+said '\[view\] pics/pic.jpg: 37x29, shown at 37x29' "view did not decode the JPEG (K122)"
 said '\[view\] at its own size' "view did not show the picture at its own size"
 said '\[fileman\] /pics: 4 entries' "fileman did not list pics: .., note.txt, pic.jpg, pic.png"
 said '\[fileman\] preview of pic.jpg: a picture, 37x29' "fileman did not preview the JPEG"
