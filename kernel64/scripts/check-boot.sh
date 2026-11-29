@@ -31,7 +31,8 @@ if [ "$ARCH" = aarch64 ]; then
     # driver is keyboard and screen both, and the disk's interrupt is
     # not a message. One line has no counterpart - after a new display
     # the terminal program (`term`, K115) shows its text again; a serial
-    # terminal still has it. And the
+    # terminal still has it - and the new display's count of the keys
+    # typed while there was none (K?-replaced-display-keys). And the
     # shell's note of a line it read does not begin a line of this log:
     # here the log is the screen, and the typed line is in front of it.
     # So may the next prompt be in front of what a program started in
@@ -41,6 +42,7 @@ if [ "$ARCH" = aarch64 ]; then
         -e 's/\\\[display\\\] asked to stall/\\[serial\\] asked to stall/' \
         -e 's/\\\[init\\\] display /\\[init\\] serial /g' \
         -e 's/\\\[term\\\] the display was replaced: [^;]*/\\[serial\\] serial port ready/' \
+        -e 's/\\\[display\\\] \[0-9\]+ key events from before[^;]*;//' \
         -e 's/\^\\\[shell\\\] line:/\\[shell\\] line:/g' \
         -e 's/\^forever: yield until stopped/forever: yield until stopped/' \
         -e 's/\\\[kbd\\\] F11/\\[serial\\] F11/' \
