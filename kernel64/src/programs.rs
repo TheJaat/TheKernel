@@ -50,6 +50,9 @@ pub static NET: &[u8] = program!("net");
 /// The screen: the PC's framebuffer, or the one QEMU's AArch64 machine
 /// gets with `-device ramfb`.
 pub static DISPLAY: &[u8] = program!("display");
+/// The terminal (K115): the text console in a window of its own, so
+/// that a crash in it leaves the screen and the other windows.
+pub static TERM: &[u8] = program!("term");
 
 /// The system's own programs: the first process, and what it starts.
 pub static INIT: &[u8] = program!("init");
@@ -129,6 +132,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("kbd", KBD),
     ("shell", SHELL),
     ("display", DISPLAY),
+    ("term", TERM),
     ("fs", FS),
     ("dev", DEV),
     ("blk", BLK),
@@ -153,6 +157,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
 static PROGRAMS: &[(&str, &[u8])] = &[
     ("serial", SERIAL),
     ("display", DISPLAY),
+    ("term", TERM),
     ("hid", HID),
     ("shell", SHELL),
     ("fs", FS),
