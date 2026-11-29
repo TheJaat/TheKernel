@@ -146,8 +146,9 @@ pub fn find(machine: &Machine) -> Vec<Found> {
         }
         // SAFETY: inside the range mapped above, as device memory;
         // registers are four bytes each at multiples of four, read
-        // volatile because each read is a question put to the device.
-        let read = |offset: u32| unsafe { registers.byte_add(offset as usize).read_volatile() };
+        // volatile because each read is a question put to the device -
+        // little-endian, as virtio-mmio's are (TheTaaJ K163).
+        let read = |offset: u32| u32::from_le(unsafe { registers.byte_add(offset as usize).read_volatile() });
         match mmio::identify(read) {
             Ok(identity) => {
                 // A block device's configuration starts with its size.
