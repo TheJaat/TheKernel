@@ -25,8 +25,14 @@
 #   type + and a               to counter, not the shell: clicks 2
 #   hold b for 1.2 s           repeated by the display (K116): b, then
 #                              about 17 more after half a second; one up
+#   Ctrl+Shift+C               counter copies what it shows, "clicks: 2"
+#                              (K120): the display keeps it
 #   click (600, 500)           on the terminal: the focus goes back to it
 #   echo back                  the shell gets exactly that - no "+a"
+#   echo, Ctrl+Shift+V         counter's text pasted: "echo clicks: 2" (K41)
+#   drag (30, 118) to (103, 118)   "Welcome", the start of the terminal's
+#                              first row, selected; Ctrl+Shift+C copies it,
+#                              and "echo" and a paste make "echo Welcome"
 #   display layout dvorak      then the keys d i j s spc h . s o a v: the
 #                              shell gets "echo dvorak" (K116); and back,
 #                              typed on Dvorak's keys: "display layout us"
@@ -105,8 +111,21 @@ if [ "$ARCH" = aarch64 ]; then
 else
     steps="$steps !mouse_move,0,0,1 see:wheel"
 fi
+# Copy (K120): Ctrl+Shift+C while counter has the focus - it copies
+# what it shows; the display keeps it.
+steps="$steps ctrl-shift-c see:copied,9,bytes"
 go 600 500; steps="$steps $MOVES $(click) see:lost,the,focus"
 steps="$steps $(keys 'echo back') ret ~"
+# Paste (K41): into the terminal, after "echo " - the shell gets
+# counter's text as if typed.
+steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
+# The terminal's own selection (K120): the first row is the shell's
+# greeting, "Welcome to TheTaaJ..." - nothing has scrolled yet. Its
+# cells start at (26, 109), 12x20 each: "Welcome" is columns 0 to 6 of
+# row 0, dragged across from (30, 118) to (103, 118).
+go 30 118; steps="$steps $MOVES $(press)"
+go 103 118; steps="$steps $MOVES $(release) ctrl-shift-c see:copied,7,bytes"
+steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
 # The layout (K116): Dvorak, typed on its keys, and back to US.
 # Their keys through key-names.py: `keys` above spells only letters and
 # spaces, and "." and ";" are QEMU's "dot" and "semicolon".
@@ -159,6 +178,12 @@ said '\[counter\] wheel 1 at \(64, 74\)' "counter was not told the wheel turned 
 said '\[display\] focus: window 1 "terminal"' "the click on the terminal did not give it the focus"
 said '\[counter\] lost the focus' "counter was not told it lost the focus"
 said '\[shell\] line: "echo back"' "the shell did not get exactly the line typed after the focus came back"
+said '\[counter\] copied "clicks: 2"' "counter did not copy what it shows when asked (K120)"
+said '\[display\] copied 9 bytes from window 2 "counter"' "the display did not keep counter's copy (K120)"
+said '\[display\] pasted 9 bytes into window 1' "the display did not paste into the terminal (K41)"
+said '\[shell\] line: "echo clicks: 2"' "counter's text, pasted, did not reach the shell as if typed (K41)"
+said '\[term\] copied 7 bytes' "the terminal did not copy its selection (K120)"
+said '\[shell\] line: "echo Welcome"' "the terminal's selection, pasted, was not \"Welcome\" (K120)"
 grep -aq '\[shell\] line: ".*[+a]echo back' "$LOG" && fail "keys typed into counter reached the shell"
 said '\[display\] keyboard layout: dvorak' "the display did not take the Dvorak layout (K116)"
 said '\[shell\] line: "echo dvorak"' "keys typed on Dvorak did not make \"echo dvorak\" (K116)"
