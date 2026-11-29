@@ -68,8 +68,8 @@ wait
 
 SUMMARY=$LOG.summary
 {
-    echo "| Machine | CPUs | Small file: made, read, removed (us each) | Big file, 8 MiB: written, read into memory, by messages (MB/s) | 2000 names: made, looked up, removed (us each); listed (ms) | Mount: empty, full (ms) |"
-    echo "|---|---|---|---|---|---|"
+    echo "| Machine | CPUs | Small file: made, read, removed (us each) | Small file, 4 writers at once: made (us each) | Big file, 8 MiB: written, read into memory, by messages (MB/s) | 2000 names: made, looked up, removed (us each); listed (ms) | Mount: empty, full (ms) |"
+    echo "|---|---|---|---|---|---|---|"
 } > "$SUMMARY"
 for arch in x86_64 aarch64; do
     for cpus in 1 2; do
@@ -82,6 +82,7 @@ for arch in x86_64 aarch64; do
                 && fail "$log: $(grep -aE 'fsbench: FAILED|fsbench: this|PANIC|EXCEPTION|STOPPED' "$log.text" | head -1)"
         done
         for what in "small files, 1 KiB, 200 of them: made and written [0-9.]+ us, read [0-9.]+ us, removed [0-9.]+ us each" \
+            "small files, 1 KiB, 200 of them from 4 threads at once: made and written [0-9.]+ us each, [0-9]+ ms in all" \
             "one big file, 8 MiB: written [0-9]+ MB/s, read [0-9]+ MB/s into memory, [0-9]+ MB/s by messages" \
             "a directory of 2000 names: made [0-9.]+ us, looked up [0-9.]+ us each, listed in [0-9]+ ms, removed [0-9.]+ us each" \
             "done in [0-9]+ ms" "filled: [0-9]+ files of 1 MiB in [0-9]+ ms, and the volume is full"; do
@@ -92,10 +93,11 @@ for arch in x86_64 aarch64; do
         full=$(mounted "$T.mount.text")
         [ -n "$empty" ] && [ -n "$full" ] || fail "$T: fs did not say how long mounting took"
         small=$(sed -n 's/.*fsbench: small files.*made and written \([0-9.]*\) us, read \([0-9.]*\) us, removed \([0-9.]*\) us each.*/\1, \2, \3/p' "$T.text")
+        together=$(sed -n 's/.*fsbench: small files.*from 4 threads at once: made and written \([0-9.]*\) us each.*/\1/p' "$T.text")
         big=$(sed -n 's/.*fsbench: one big file, 8 MiB: written \([0-9]*\) MB\/s, read \([0-9]*\) MB\/s into memory, \([0-9]*\) MB\/s by messages.*/\1, \2, \3/p' "$T.text")
         names=$(sed -n 's/.*fsbench: a directory of 2000 names: made \([0-9.]*\) us, looked up \([0-9.]*\) us each, listed in \([0-9]*\) ms, removed \([0-9.]*\) us each.*/\1, \2, \4; \3/p' "$T.text")
         machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg})" || echo "AArch64 (emulated)")
-        echo "| $machine | $cpus | $small | $big | $names | $empty, $full |" >> "$SUMMARY"
+        echo "| $machine | $cpus | $small | $together | $big | $names | $empty, $full |" >> "$SUMMARY"
     done
 done
 {

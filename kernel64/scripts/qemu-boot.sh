@@ -65,7 +65,7 @@ fi
 # (Only drives with a file: an empty CD drive refuses a cache mode.)
 QEMU_ARGS=$(printf '%s' "${QEMU_ARGS:-}" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /if=none/ && $i ~ /file=/ && $i !~ /cache=/) $i = $i ",cache=unsafe"; print }')
 
-# The screen's size. Since entry NNN the BIOS loader takes the size the
+# The screen's size. Since entry 227 the BIOS loader takes the size the
 # screen says is its own (its EDID, K39), and QEMU's screen says
 # 1280x800; the tests' clicks and windows are worked out for 1024x768,
 # what the loader always took before. So a BIOS boot's screen says
