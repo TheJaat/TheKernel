@@ -189,6 +189,13 @@ go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
 steps="$steps alt-tab see:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
 steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
+# Moving and resizing the terminal by keys (K127): there and back again,
+# so the clicks after this find it where they did before.
+# Keypad Enter ends it: the script's "ret" waits for a shell line. Each
+# move ends with a line for the shell, so the next waits for it.
+steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(551 $(keys 'echo k') ret ~"
+steps="$steps alt-f7 left left kp_enter $(keys 'echo k') ret ~ alt-f7 down esc $(keys 'echo k') ret ~"
+steps="$steps alt-f8 right down kp_enter $(keys 'echo k') ret ~ alt-f8 left up kp_enter $(keys 'echo k') ret ~"
 steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
 steps="$steps $(keys 'counter attention 2') spc shift-7 ret see:[counter],window"
 go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
@@ -300,6 +307,19 @@ said '\[display\] key for the window manager: Close' "Alt+F4 did not reach the w
 [ "$(grep -ac '\[counter\] closed by its close box' "$LOG")" -ge 2 ] || fail "Alt+F4 did not close the menu's counter"
 said '\[display\] key for the window manager: Menu' "Ctrl+Escape did not open the menu"
 said '\[display\] menu closed' "Escape did not close the menu"
+said '\[display\] key for the window manager: KeyMove' "Alt+F7 did not start moving by keys (K127)"
+said '\[display\] key for the window manager: Step\(1, 0\)' "an arrow did not move the window by keys (K127)"
+said '\[display\] key for the window manager: EndKeys\(false\)' "Escape did not end moving by keys (K127)"
+said '\[display\] key for the window manager: KeyResize' "Alt+F8 did not start resizing by keys (K127)"
+# Two steps right with Enter, then two left: moved there, and back.
+KEYED=$(grep -aoE '\[display\] window 1 moved to \([0-9]+, [0-9]+\)' "$LOG" | tail -n 2 | tr '\n' ' ')
+echo "$KEYED" | grep -qE '\(([0-9]+), ([0-9]+)\) .*\(519, 330\) $' || fail "the terminal was not moved by keys and back to (519, 330) (K127): $KEYED"
+# The terminal takes whole cells, so its window may not be the size
+# asked for: check the asks - one bigger, then one smaller.
+ASKS=$(grep -aoE '\[display\] window 1: its program is asked to draw at [0-9]+x[0-9]+' "$LOG" | tail -n 2 | grep -oE '[0-9]+x[0-9]+' | tr '\n' ' ')
+set -- $ASKS
+[ $# -eq 2 ] || fail "the terminal was not asked to resize twice by keys (K127): $ASKS"
+[ "${1%x*}" -gt "${2%x*}" ] && [ "${1#*x}" -gt "${2#*x}" ] || fail "resizing by keys did not grow, then shrink, the terminal (K127): $ASKS"
 said '\[display\] notification: hello from the panel' "notify's text was not shown (K126)"
 said '\[counter\] asked for attention' "counter did not ask for attention"
 said '\[display\] window [0-9]+ "counter" asks for attention' "the display did not mark counter's button (K126)"
