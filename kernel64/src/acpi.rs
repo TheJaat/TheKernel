@@ -326,6 +326,14 @@ pub struct Fadt {
     /// The reset register, if the FADT names one in I/O space: its port
     /// and the value that resets.
     pub reset: Option<(u16, u8)>,
+    /// The SCI, ACPI's interrupt: its ISA number (K15). The power
+    /// button, among others, raises it.
+    pub sci: u16,
+    /// The PM1 event registers (PM1b: 0 if none; either 0 if not in I/O
+    /// space): status, then enable, each half `pm1_event_length` bytes.
+    pub pm1a_event: u16,
+    pub pm1b_event: u16,
+    pub pm1_event_length: u8,
 }
 
 /// FADT flags: the reset register is there and works.
@@ -387,6 +395,12 @@ impl Fadt {
         } else {
             None
         };
+        // The event blocks (K15): not needed to switch off, so one that
+        // is not an I/O port is no error - there is then no button.
+        let event = |wide: usize, narrow: usize| match gas(wide) {
+            Some(address) => port(address, "").unwrap_or(0),
+            None => u16::try_from(u32_at(b, narrow)).unwrap_or(0),
+        };
         Ok(Fadt {
             dsdt,
             smi_command,
@@ -395,6 +409,10 @@ impl Fadt {
             pm1b_control,
             pm1_control_length: match b[89] { 0 => 2, n => n },
             reset,
+            sci: u16_at(b, 46),
+            pm1a_event: event(148, 56),
+            pm1b_event: event(160, 60),
+            pm1_event_length: match b[88] { 0 => 4, n => n },
         })
     }
 }
@@ -573,6 +591,9 @@ mod tests {
         b[52] = 0xF1;
         b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
         b[89] = 2;
+        b[46..48].copy_from_slice(&9u16.to_le_bytes()); // the SCI
+        b[56..60].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a events
+        b[88] = 4;
         Table { address: 0x1000, bytes: b }
     }
 
@@ -594,6 +615,10 @@ mod tests {
             pm1b_control: 0,
             pm1_control_length: 2,
             reset: None,
+            sci: 9,
+            pm1a_event: 0x600,
+            pm1b_event: 0,
+            pm1_event_length: 4,
         });
     }
 
@@ -606,7 +631,10 @@ mod tests {
         t.bytes[140..148].copy_from_slice(&0x1_0000_2000u64.to_le_bytes()); // X_DSDT
         put_gas(&mut t, 172, GAS_IO, 0x1804); // X_PM1a_CNT
         put_gas(&mut t, 184, GAS_IO, 0x1904); // X_PM1b_CNT
+        put_gas(&mut t, 148, GAS_IO, 0x1800); // X_PM1a_EVT
+        put_gas(&mut t, 160, 0, 0xFED0_0000); // X_PM1b_EVT, in memory: none
         let f = Fadt::parse(&t).unwrap();
+        assert_eq!((f.pm1a_event, f.pm1b_event, f.sci), (0x1800, 0, 9));
         assert_eq!((f.dsdt, f.pm1a_control, f.pm1b_control), (0x1_0000_2000, 0x1804, 0x1904));
         assert_eq!(f.reset, Some((0xCF9, 0x0F)));
         // The reset register without the flag that says it works: not taken.

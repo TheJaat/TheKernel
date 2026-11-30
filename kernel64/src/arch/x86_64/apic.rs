@@ -221,6 +221,15 @@ impl IoApic {
         (self.gsi_base..self.gsi_base + self.inputs).contains(&gsi)
     }
 
+    /// Switches input `gsi` off (masked) or on, leaving where it goes
+    /// as it is: for a level-triggered line, off from the moment it
+    /// fires until its driver has dealt with the device (K15).
+    pub fn set_masked(&self, gsi: u32, masked: bool) {
+        let register = REDIRECTION_TABLE + 2 * (gsi - self.gsi_base);
+        let low = self.read(register);
+        self.write(register, if masked { low | 1 << 16 } else { low & !(1 << 16) });
+    }
+
     /// Sends global interrupt `gsi` to `vector` on the CPU whose local
     /// APIC id is `cpu`, unmasked.
     pub fn route(&self, gsi: u32, vector: u8, polarity: Polarity, trigger: Trigger, cpu: u8) {
