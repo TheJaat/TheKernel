@@ -10,6 +10,12 @@
 //! means a mistake in the map can only waste memory, never hand out RAM
 //! that is not really there.
 //!
+//! The last `reserve` free frames are the kernel's (K85): programs'
+//! pages - `allocate_for_program`, `allocate_contiguous_for_program` -
+//! are refused before they would take them, so that the kernel's own
+//! heap and page tables always find frames, and a program that runs the
+//! machine out of memory is told so instead of the kernel panicking.
+//!
 //! Allocation always returns the lowest free frame. That keeps early
 //! page tables low in memory (below 4 GiB, where the bootloader's
 //! identity map can reach them) and makes behaviour predictable in tests.
@@ -22,6 +28,8 @@ pub struct FrameAllocator {
     free: usize,
     /// Every frame below this index is in use, so searches start here.
     hint: usize,
+    /// Frames only the kernel may take (K85).
+    reserve: usize,
 }
 
 impl FrameAllocator {
@@ -35,7 +43,7 @@ impl FrameAllocator {
     pub fn new(bitmap: &'static mut [u64], frames: usize) -> FrameAllocator {
         assert!(bitmap.len() >= Self::words_for(frames), "bitmap too small");
         bitmap.fill(u64::MAX);
-        FrameAllocator { bitmap, frames, free: 0, hint: 0 }
+        FrameAllocator { bitmap, frames, free: 0, hint: 0, reserve: 0 }
     }
 
     fn is_used(&self, index: usize) -> bool {
@@ -182,6 +190,39 @@ impl FrameAllocator {
         self.free
     }
 
+    /// Keeps the last `frames` free frames for the kernel (K85).
+    pub fn set_reserve(&mut self, frames: usize) {
+        self.reserve = frames;
+    }
+
+    pub fn reserve(&self) -> usize {
+        self.reserve
+    }
+
+    /// Whether `count` more frames can be taken for a program without
+    /// going into the kernel's reserve.
+    pub fn program_can_take(&self, count: usize) -> bool {
+        self.free >= self.reserve.saturating_add(count)
+    }
+
+    /// A frame for a program's page: as `allocate`, but None rather than
+    /// a frame of the kernel's reserve.
+    pub fn allocate_for_program(&mut self) -> Option<PhysAddr> {
+        if !self.program_can_take(1) {
+            return None;
+        }
+        self.allocate()
+    }
+
+    /// `count` frames side by side for a program's memory (DMA, a
+    /// contiguous object): as `allocate_contiguous`, outside the reserve.
+    pub fn allocate_contiguous_for_program(&mut self, count: usize) -> Option<PhysAddr> {
+        if !self.program_can_take(count) {
+            return None;
+        }
+        self.allocate_contiguous(count)
+    }
+
     pub fn total_frames(&self) -> usize {
         self.frames
     }
@@ -214,6 +255,28 @@ mod tests {
 
     fn frame(n: u64) -> PhysAddr {
         PhysAddr::new(n * PAGE_SIZE)
+    }
+
+    #[test]
+    fn programs_stop_at_the_kernels_reserve() {
+        let (_storage, mut a) = allocator(100);
+        a.free_range(frame(0), frame(10));
+        a.set_reserve(4);
+        assert!(a.program_can_take(6) && !a.program_can_take(7));
+        for _ in 0..6 {
+            assert!(a.allocate_for_program().is_some());
+        }
+        assert_eq!(a.allocate_for_program(), None, "the last 4 are the kernel's");
+        assert_eq!(a.allocate_contiguous_for_program(1), None);
+        assert_eq!(a.free_frames(), 4);
+        // The kernel itself takes them.
+        assert!(a.allocate().is_some());
+        assert_eq!(a.free_frames(), 3);
+        // A run of 3 for a program, refused while it would go under.
+        a.free_range(frame(0), frame(3));
+        assert_eq!(a.free_frames(), 6);
+        assert!(a.allocate_contiguous_for_program(3).is_none(), "6 - 3 is under the reserve");
+        assert_eq!(a.allocate_contiguous_for_program(2), Some(frame(0)));
     }
 
     #[test]

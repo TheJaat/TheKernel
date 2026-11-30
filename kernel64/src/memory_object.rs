@@ -43,9 +43,13 @@ impl MemoryObject {
     /// `pages` fresh, zeroed frames. None if memory runs out.
     pub fn new(pages: u64) -> Option<MemoryObject> {
         let mut object = MemoryObject { frames: Vec::new(), owned: true, cache: Flags::NONE, account: None, maker_priority: None };
+        // The list's room first, refused rather than a panic if the heap
+        // has none (K85); then a program's frames, outside the kernel's
+        // reserve.
+        object.frames.try_reserve_exact(pages as usize).ok()?;
         mm::with_frames(|frames| {
             for _ in 0..pages {
-                let frame = frames.allocate()?;
+                let frame = frames.allocate_for_program()?;
                 // SAFETY: a fresh frame, through the direct map. Zeroed:
                 // whatever the last owner left there must not leak.
                 unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
@@ -61,8 +65,10 @@ impl MemoryObject {
     /// physical addresses, and a buffer must be one unbroken range of
     /// them. None if no run that long is free.
     pub fn contiguous(pages: u64) -> Option<(MemoryObject, u64)> {
-        let start = mm::with_frames(|frames| frames.allocate_contiguous(pages as usize))?;
-        let frames: Vec<PhysAddr> = (0..pages).map(|n| PhysAddr::new(start.as_u64() + n * PAGE_SIZE)).collect();
+        let mut frames: Vec<PhysAddr> = Vec::new();
+        frames.try_reserve_exact(pages as usize).ok()?;
+        let start = mm::with_frames(|frames| frames.allocate_contiguous_for_program(pages as usize))?;
+        frames.extend((0..pages).map(|n| PhysAddr::new(start.as_u64() + n * PAGE_SIZE)));
         // SAFETY: fresh frames, through the direct map.
         unsafe { phys_to_virt(start).as_mut_ptr::<u8>().write_bytes(0, (pages * PAGE_SIZE) as usize) };
         Some((MemoryObject { frames, owned: true, cache: Flags::NONE, account: None, maker_priority: None }, start.as_u64()))

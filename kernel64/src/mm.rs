@@ -314,6 +314,9 @@ pub fn init(memory: &BootMemory) {
     }
     reserve_occupied(&mut frames);
     BOOT_FREE_FRAMES.store(frames.free_frames() as u64, Ordering::Relaxed);
+    // The kernel's reserve (K85): frames programs cannot take, so that
+    // the heap and page tables always find some.
+    frames.set_reserve(kernel_reserve(frames.free_frames()));
     kprintln!(
         "[memory] {} frames free of {} ({} MiB), bitmap {} KiB at {:#x}",
         frames.free_frames(),
@@ -322,6 +325,7 @@ pub fn init(memory: &BootMemory) {
         bitmap_bytes / 1024,
         bitmap_address
     );
+    kprintln!("[memory] the kernel's reserve: {} frames ({} KiB) programs cannot take", frames.reserve(), frames.reserve() as u64 * PAGE_SIZE / 1024);
 
     // ---- 3. switch -------------------------------------------------------
 
@@ -595,6 +599,23 @@ impl Drop for KernelStack {
 /// bitmap, holes and all - 5 GiB on a PC with 4, its devices just below
 /// 4 GiB.)
 static BOOT_FREE_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The frames kept for the kernel (K85): a 32nd of what is free at
+/// boot, at least 1 MiB and at most 64 MiB. Enough for the heap and the
+/// page tables of what programs are let do; the requests that would
+/// need more are refused first (`kernel_room`).
+pub fn kernel_reserve(free_at_boot: usize) -> usize {
+    const MIB_FRAMES: usize = (MIB / PAGE_SIZE) as usize;
+    (free_at_boot / 32).clamp(MIB_FRAMES, 64 * MIB_FRAMES)
+}
+
+/// Whether the kernel has room for what one request may allocate: free
+/// frames above half its reserve (K85). A request refused here gets
+/// OutOfMemory before it has taken anything; one let through finds,
+/// within the reserve's other half, what it needs.
+pub fn kernel_room() -> bool {
+    with_frames(|frames| frames.free_frames() > frames.reserve() / 2)
+}
 
 pub fn boot_free_frames() -> u64 {
     BOOT_FREE_FRAMES.load(Ordering::Relaxed)

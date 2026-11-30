@@ -539,7 +539,8 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         flags |= Flags::WRITABLE;
     }
     let mapped = mm::with_frames(|frames| {
-        let frame = frames.allocate()?;
+        // A program's page: never one of the kernel's reserve (K85).
+        let frame = frames.allocate_for_program()?;
         // SAFETY: a fresh frame, through the direct map. Zeroed: what
         // its last owner left there must not be seen.
         unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
@@ -662,7 +663,7 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
             if !account.charge(1) {
                 return Err(LoadError::OverLimit);
             }
-            let frame = frames.allocate().ok_or(LoadError::OutOfMemory)?;
+            let frame = frames.allocate_for_program().ok_or(LoadError::OutOfMemory)?;
             let page = phys_to_virt(frame).as_mut_ptr::<u8>();
             // SAFETY: a fresh frame, reached through the direct map, and
             // nothing else refers to it yet.
