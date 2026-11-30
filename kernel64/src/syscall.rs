@@ -100,6 +100,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::DEVICE => crate::device::call(args[0], args[1], args[2], args[3]),
             call::MEMORY_PRESSURE => crate::ipc::memory_pressure(),
             call::OBJECT_WAIT_FOR => ipc::object_wait_for(args[0], args[1], args[2]),
+            call::CHANNEL_CALL => ipc::call(args[0], args[1]),
             // Taken before dispatch, by the architecture's own code: it
             // changes every register. Here only if that code did not.
             call::SIGNAL_RETURN => Err(Error::UnknownCall),
@@ -145,6 +146,7 @@ fn allocates(number: u64) -> bool {
         number,
         call::CHANNEL_CREATE
             | call::CHANNEL_SEND
+            | call::CHANNEL_CALL
             | call::HANDLE_DUPLICATE
             | call::PROCESS_SPAWN
             | call::PROCESS_SPAWN_IMAGE

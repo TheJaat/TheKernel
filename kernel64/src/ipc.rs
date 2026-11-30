@@ -315,12 +315,37 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
 }
 
 pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64) -> Result<u64, Error> {
+    receive_until(handle, buffer, capacity, handles, handle_capacity, None)
+}
+
+/// call::CHANNEL_CALL (K61): a send, then a receive at the same end.
+pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
+    let words = handles_from_user(request, abi::CALL_REQUEST_WORDS as u64)?;
+    me()?.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?;
+    send(handle, words[0], words[1], words[2], words[3])?;
+    let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
+    receive_until(handle, words[4], words[5], words[6], words[7], deadline)
+}
+
+/// A receive that gives up with TimedOut at tick `deadline`, if any.
+fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
     let process = me()?;
     let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::RECEIVE))?.channel()?);
     loop {
         // Wait for a message (or a closed peer: peek's error).
-        if !end.shared.readable[end.end].wait_while(|| matches!(end.shared.state.lock().peek(end.end), Ok(None))) {
-            return Err(Error::Interrupted);
+        let empty = || matches!(end.shared.state.lock().peek(end.end), Ok(None));
+        let queue = &end.shared.readable[end.end];
+        match deadline {
+            None => {
+                if !queue.wait_while(empty) {
+                    return Err(Error::Interrupted);
+                }
+            }
+            Some(_) => match crate::threads::wait_any_until(&[queue], deadline, empty) {
+                crate::threads::Waited::Done => {}
+                crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
+                crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
+            },
         }
 
         let mut table = process.handles.lock();

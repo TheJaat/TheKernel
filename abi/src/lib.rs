@@ -335,6 +335,17 @@ pub mod call {
     /// handle needs SEND). `deadline` is a tick count, or wait::FOREVER.
     /// Returns the index of an entry that is ready (K64, TheTaaJ ipc-1).
     pub const OBJECT_WAIT_FOR: u64 = 51;
+    /// channel_call(handle, request) - sends a request on a channel end
+    /// and waits for the next message at the same end, its reply: a send
+    /// and a receive in one call (K61, TheTaaJ ipc-1). The handle needs
+    /// SEND and RECEIVE. `request` points at CALL_REQUEST_WORDS u64s: the
+    /// request's data pointer and length, its handles' pointer and count
+    /// (as channel_send's), the reply's buffer and capacity, its handles'
+    /// buffer and capacity (as channel_receive's), and a deadline (a tick
+    /// count, or wait::FOREVER). Returns as channel_receive. A send that
+    /// fails waits for nothing; TimedOut if no reply came by the deadline
+    /// (the request stays sent).
+    pub const CHANNEL_CALL: u64 = 52;
 }
 
 /// What an entry of object_wait_for waits for (K64).
@@ -1099,6 +1110,8 @@ pub mod rights {
 
 /// Most bytes in one message.
 pub const MESSAGE_MAX: u64 = 1024;
+/// The u64s channel_call's request is made of (K61).
+pub const CALL_REQUEST_WORDS: usize = 9;
 /// Most handles in one message.
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
