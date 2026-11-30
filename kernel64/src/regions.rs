@@ -40,18 +40,25 @@ impl<T> Regions<T> {
     /// Finds room for `bytes` (rounded up to pages) and records `value`
     /// there. Returns the start, or None if the area is full.
     pub fn allocate(&mut self, bytes: u64, value: T) -> Option<u64> {
+        self.allocate_aligned(bytes, PAGE, value)
+    }
+
+    /// The same, the region starting on a multiple of `align` (a power
+    /// of two, at least a page): for memory mapped in 2 MiB pages (K93).
+    pub fn allocate_aligned(&mut self, bytes: u64, align: u64, value: T) -> Option<u64> {
         let size = bytes.checked_add(PAGE - 1)? & !(PAGE - 1);
-        if size == 0 {
+        if size == 0 || !align.is_power_of_two() || align < PAGE {
             return None;
         }
-        let mut start = self.area.start;
+        let up = |at: u64| at.checked_add(align - 1).map(|a| a & !(align - 1));
+        let mut start = up(self.area.start)?;
         let mut position = self.used.len();
         for (n, (range, _)) in self.used.iter().enumerate() {
             if start.checked_add(size + PAGE)? <= range.start {
                 position = n;
                 break;
             }
-            start = range.end + PAGE; // past it and its guard
+            start = up(range.end + PAGE)?; // past it and its guard
         }
         if start.checked_add(size + PAGE)? > self.area.end {
             return None;
@@ -162,5 +169,17 @@ mod tests {
         assert_eq!(r.allocate(256 * PAGE, ()), None, "no room for its guard");
         assert!(r.allocate(255 * PAGE, ()).is_some());
         assert_eq!(r.allocate(1, ()), None);
+    }
+
+    #[test]
+    fn a_region_can_start_on_a_bigger_boundary() {
+        let mut r = Regions::new(0x10_1000..0x100_0000);
+        let small = r.allocate(PAGE, 1).unwrap();
+        assert_eq!(small, 0x10_1000);
+        let big = r.allocate_aligned(0x20_0000, 0x20_0000, 2).unwrap();
+        assert_eq!(big, 0x20_0000, "the first 2 MiB boundary past the small one and its guard");
+        let next = r.allocate(PAGE, 3).unwrap();
+        assert_eq!(next, small + 2 * PAGE, "the gap below is still used");
+        assert_eq!(r.allocate_aligned(PAGE, 3 * PAGE, 4), None, "not a power of two");
     }
 }

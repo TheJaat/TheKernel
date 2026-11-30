@@ -48,6 +48,9 @@ pub struct MemoryObject {
     sealable: bool,
 }
 
+/// Frames in a 2 MiB page.
+pub const BIG_FRAMES: u64 = 512;
+
 /// `writers`' bit for a sealed object.
 const SEALED: u64 = 1 << 63;
 
@@ -68,7 +71,15 @@ impl MemoryObject {
         // reserve.
         object.frames.try_reserve_exact(pages as usize).ok()?;
         mm::with_frames(|frames| {
-            for _ in 0..pages {
+            // 2 MiB at a time while it can (K93): 512 frames side by side,
+            // which a mapping can then map as one big page.
+            while pages - object.frames.len() as u64 >= BIG_FRAMES && frames.program_can_take(BIG_FRAMES as usize) {
+                let Some(block) = frames.allocate_block(9) else { break };
+                // SAFETY: a fresh block, through the direct map. Zeroed.
+                unsafe { phys_to_virt(block).as_mut_ptr::<u8>().write_bytes(0, (BIG_FRAMES * PAGE_SIZE) as usize) };
+                object.frames.extend((0..BIG_FRAMES).map(|n| PhysAddr::new(block.as_u64() + n * PAGE_SIZE)));
+            }
+            while (object.frames.len() as u64) < pages {
                 let frame = frames.allocate_for_program()?;
                 // SAFETY: a fresh frame, through the direct map. Zeroed:
                 // whatever the last owner left there must not leak.

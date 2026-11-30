@@ -361,7 +361,10 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool) -> Result<u64, Err
     }
     let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(object), writable });
     let mut mappings = process.mappings.lock();
-    let start = mappings.allocate(object.size(), mapping).ok_or(Error::OutOfMemory)?;
+    // On a 2 MiB boundary if it is that big, so its runs of 512 frames
+    // can be big pages (K93).
+    let align = if object.size() >= BIG { BIG } else { PAGE_SIZE };
+    let start = mappings.allocate_aligned(object.size(), align, mapping).ok_or(Error::OutOfMemory)?;
 
     // Never executable: shared memory is data. A page another process
     // can write must not be one this process can run (W^X across
@@ -372,19 +375,32 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool) -> Result<u64, Err
     }
     let mut tables = process.tables.lock();
     let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
+    let all = object.frames();
+    let plain = object.owned() && object.cache == Flags::NONE;
     let mapped = mm::with_frames(|frames| {
-        for (n, &frame) in object.frames().iter().enumerate() {
+        let mut n = 0;
+        while n < all.len() {
             let page = VirtAddr::new(start + n as u64 * PAGE_SIZE);
-            if tables.map(page, frame, PageSize::Size4K, flags, frames).is_err() {
+            // 512 frames side by side, on a 2 MiB boundary: one big page
+            // (K93), so a 3 GiB object is 1536 entries, not 786432.
+            let run = &all[n..all.len().min(n + BIG_PAGE_FRAMES)];
+            // Plain memory only: a device's keeps its cache flags in
+            // pages of 4 KiB, as ever.
+            let big = plain
+                && run.len() == BIG_PAGE_FRAMES
+                && page.is_aligned(BIG)
+                && run[0].is_aligned(BIG)
+                && run.iter().enumerate().all(|(i, f)| f.as_u64() == run[0].as_u64() + i as u64 * PAGE_SIZE);
+            let size = if big { PageSize::Size2M } else { PageSize::Size4K };
+            if tables.map(page, run[0], size, flags, frames).is_err() {
                 return Err(n); // out of frames for page tables
             }
+            n += if big { BIG_PAGE_FRAMES } else { 1 };
         }
         Ok(())
     });
     if let Err(done) = mapped {
-        for n in 0..done as u64 {
-            tables.unmap(VirtAddr::new(start + n * PAGE_SIZE));
-        }
+        unmap_range(tables, start..start + done as u64 * PAGE_SIZE);
         mappings.remove(start);
         return Err(Error::OutOfMemory);
     }
@@ -592,8 +608,9 @@ pub fn out_of_memory(fault: Fault) -> ! {
     }
 }
 
-/// A big page's size (K91).
+/// A big page's size (K91), and its frames.
 const BIG: u64 = 2 * 1024 * 1024;
+const BIG_PAGE_FRAMES: usize = (BIG / PAGE_SIZE) as usize;
 
 /// Fills the whole 2 MiB window `address` is in with one big page, if it
 /// can (K91): the window is all inside one reservation, every page of it

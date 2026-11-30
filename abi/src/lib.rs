@@ -1138,10 +1138,11 @@ pub const WAIT_HANDLES_MAX: u64 = 256;
 /// Longest program name.
 pub const PROGRAM_NAME_MAX: u64 = 64;
 
-/// Largest memory object: 512 MiB, as big as a program file may be
-/// (PROGRAM_IMAGE_MAX), which travels in one. What a process may take
-/// in all is its memory limit (MEMORY_LIMIT); this only bounds one call.
-pub const MEMORY_MAX: u64 = 512 << 20;
+/// Largest memory object: 4 GiB (K93, TheTaaJ memory-4; 512 MiB before,
+/// as big as a program file may be). A model's weights are 1 to 3 GiB.
+/// What a process may take in all is its memory limit (MEMORY_LIMIT);
+/// this only bounds one call.
+pub const MEMORY_MAX: u64 = 4 << 30;
 /// The most one MEMORY_RESERVE may ask for: 64 GiB of address space.
 /// Reserving takes no memory, so this can be far more than the machine
 /// has; it only stops a nonsense size.

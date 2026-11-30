@@ -2,9 +2,10 @@
 # bigmem-test.sh - a bigger machine (Era 9, R1): TheTaaJ with 4 GB of
 # memory and 4 CPUs, programs using a lot of it.
 #
-#   usage: bigmem-test.sh ARCH IMAGE DISK LOG BIGMEM
+#   usage: bigmem-test.sh ARCH IMAGE DISK LOG BIGMEM [BIGOBJ]
 #
-# BIGMEM is bigmem.c (next to this script) built for ARCH. TheTaaJ runs:
+# BIGMEM is bigmem.c (next to this script) built for ARCH; BIGOBJ, the
+# program user/src/bin/bigobj.rs, if given. TheTaaJ runs:
 #
 #   with files bigmem        its checks: reserved memory costs nothing
 #                            until touched and munmap gives it back, a
@@ -27,6 +28,9 @@
 #                            hold sees the pressure signal, so does the
 #                            exhaust, which the kernel then ends ("the
 #                            machine has none left"); the kernel lives on
+#   bigobj                   a memory object of 1.5 GiB (K93): made,
+#                            mapped on 2 MiB boundaries, every page
+#                            written and read back
 #   bigmem report            afterwards: a program's limit is the
 #                            machine's again, and all is well
 
@@ -36,6 +40,7 @@ IMAGE=$2
 DISK=$3
 LOG=$4
 BIGMEM=$5
+BIGOBJ=${6:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -56,6 +61,9 @@ mkdir -p "$WORK"
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 4M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" put "$DISK" bigmem "$BIGMEM" > /dev/null || fail "cannot put bigmem on the disk"
+if [ -n "$BIGOBJ" ]; then
+    "$TFSTOOL" put "$DISK" bigobj "$BIGOBJ" > /dev/null || fail "cannot put bigobj on the disk"
+fi
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with files bigmem') ret ~~ ~~"
 steps="$steps $(keys 'echo == big ==') ret ~ $(keys 'bigmem big') ret ~~ ~~ ~~"
@@ -65,6 +73,7 @@ steps="$steps $(keys 'echo == overflow ==') ret ~ $(keys 'bigmem overflow') ret 
 steps="$steps $(keys 'echo == shoot ==') ret ~ $(keys 'bigmem shoot') ret ~"
 steps="$steps $(keys 'echo == exhaust ==') ret ~ $(keys 'bigmem hold &') ret see:holding"
 steps="$steps $(keys 'bigmem exhaust') ret ~~ $(keys 'wait') ret ~~"
+[ -n "$BIGOBJ" ] && steps="$steps $(keys 'echo == object ==') ret ~ $(keys 'bigobj') ret ~~"
 steps="$steps $(keys 'echo == after ==') ret ~ $(keys 'bigmem report') ret ~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
@@ -103,6 +112,10 @@ has exhaust 'bigmem: exhaust: memory low after [0-9]+ MiB' "bigmem exhaust never
 has exhaust 'bigmem: hold: memory is running low - the signal came' "bigmem hold was never woken by the pressure signal"
 has exhaust '"bigmem" killed: out of memory - the machine has none left' "bigmem exhaust was not ended when the machine ran out"
 part exhaust | grep -aq 'never ran out' && fail "the machine never ran out of memory"
+if [ -n "$BIGOBJ" ]; then
+    part object | grep -a '^bigobj: [0-9]* MiB made'
+    has object '^bigobj: all passed$' "a memory object of 1.5 GiB was not made, mapped on 2 MiB boundaries and kept"
+fi
 part overflow | grep -aq 'out of memory' && fail "a stack overflow was taken for running out of memory"
 has shoot '"bigmem" killed: ' "the reader of an unmapped page went on"
 has after '^bigmem: my limit is [0-9]{4} MiB$' "a program afterwards did not get the machine's limit"
