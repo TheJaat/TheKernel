@@ -213,7 +213,11 @@ boot() {
         need "$log" "\[process\]   user read at 0xffffffff80100000: protection violation \(at level 3\)"
         need "$log" "\[process\] [0-9]+ \"peek\" killed: data abort in a program"
         need "$log" "\[process\] [0-9]+ \"cli\" killed: trapped system register access"
-        need "$log" "\[process\]   user write at 0x100000000000: protection violation \(at level 3\)"
+        # memro's page is where its memory region begins, which is a
+        # different place each run since K25 (a random base); the write
+        # must fault at the address memro said it mapped.
+        memro_at=$(grep -o "\[memro\] mapped read-only at 0x[0-9a-f]*" "$log" | head -1 | grep -o "0x[0-9a-f]*$")
+        need "$log" "\[process\]   user write at ${memro_at:-0xnone}: protection violation \(at level 3\)"
         need "$log" "\[regs\] at the start: 29 registers zero, the stack pointer a multiple of 16"
         need "$log" "\[regs\] 26 registers and the stack pointer, through system calls and timer interrupts for 5 ticks: none changed"
         need "$log" "\[selftest\] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked"
