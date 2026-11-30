@@ -27,6 +27,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::{rights, Error};
+use kernel64::account::{self, Account};
 use kernel64::cap::{Handle, Rights};
 use kernel64::channel::{peer, Channel, Message};
 
@@ -76,6 +77,9 @@ struct Shared {
     state: IrqLock<Channel<Capability>>,
     /// readable[n]: threads waiting for a message at end n.
     readable: [WaitQueue; 2],
+    /// Whose it is (K103): the account of the program that made it,
+    /// given back its count when the channel goes. None for the kernel's.
+    account: Option<Arc<Account>>,
 }
 
 pub struct ChannelEnd {
@@ -93,15 +97,24 @@ pub fn live_channels() -> usize {
 impl Drop for Shared {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
+        if let Some(account) = &self.account {
+            account.uncharge_object(account::Object::Channels, 1);
+        }
     }
 }
 
-/// A new channel: its two ends.
+/// A new channel: its two ends. The kernel's own, counted against no one.
 pub fn channel() -> (Object, Object) {
+    channel_for(None)
+}
+
+/// A new channel counted against `account` while it lives (K103).
+fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
     LIVE.fetch_add(1, Ordering::Relaxed);
     let shared = Arc::new(Shared {
         state: IrqLock::new(Channel::new(abi::CHANNEL_QUEUE_MAX)),
         readable: [WaitQueue::new(), WaitQueue::new()],
+        account,
     });
     let end = |n| Object::Channel(Arc::new(ChannelEnd { shared: Arc::clone(&shared), end: n }));
     (end(0), end(1))
@@ -188,7 +201,11 @@ pub fn create(out: u64) -> Result<u64, Error> {
         if table.room() < 2 {
             return Err(Error::TooManyHandles);
         }
-        let (a, b) = channel();
+        // Counted against its maker (K103): refused at the limit.
+        if !process.account.charge_object(account::Object::Channels, 1) {
+            return Err(Error::OutOfMemory);
+        }
+        let (a, b) = channel_for(Some(Arc::clone(&process.account)));
         [table.insert(a, Rights::ALL)?, table.insert(b, Rights::ALL)?]
     };
     process::copy_to_user(out, &handles_to_bytes(&handles))?;
@@ -207,11 +224,15 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
     let process = me()?;
     let mut table = process.handles.lock();
     let end = Arc::clone(table.get(handle, Rights(rights::SEND))?.channel()?);
+    // Its bytes counted against the sender while they wait (K103): a
+    // program cannot fill the kernel's heap with messages nobody reads.
+    // A message's handles are counted where they came from.
+    let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length).ok_or(Error::OutOfMemory)?;
     let mut state = end.shared.state.lock();
     // Every check before anything moves: after this point nothing fails.
     state.can_send(end.end)?;
     let moved = table.remove_all(&to_move, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
-    if state.send(end.end, Message { data, handles: moved }).is_err() {
+    if state.send(end.end, Message { data, handles: moved, charge: Some(charge) }).is_err() {
         unreachable!("can_send said yes");
     }
     drop(state);
@@ -344,6 +365,9 @@ fn spawn_from(
             return Err(Error::TooManyHandles);
         }
     }
+    // Counted against its starter while it runs (K103): refused at the
+    // limit, before anything is loaded.
+    let started = account::Charge::take(&process.account, account::Object::Processes, 1).ok_or(Error::OutOfMemory)?;
     let name = core::str::from_utf8(&name).ok().filter(|name| !name.is_empty());
     // The file: built in, or in the caller's memory object.
     //
@@ -402,6 +426,9 @@ fn spawn_from(
             Error::OutOfMemory
         }
     })?;
+
+    // The child holds its count in its starter's account until it ends.
+    *loaded.started_by.lock() = Some(started);
 
     // A child takes the priority of the one who asked for it - its
     // `nice` (K190, journal entry 130) - the way it takes its memory
@@ -599,7 +626,7 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
 /// Sends a message from the kernel itself, on a channel end it holds.
 pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Result<(), Error> {
     let end = end.channel()?;
-    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles }).map_err(|(error, rejected)| {
+    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None }).map_err(|(error, rejected)| {
         bury([rejected]);
         error
     })?;

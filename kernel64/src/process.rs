@@ -131,6 +131,9 @@ pub struct Process {
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
+    /// Its count in its parent's account (K103), given back when it
+    /// ends; None for what the kernel started.
+    pub started_by: IrqLock<Option<account::Charge>>,
 }
 
 #[derive(Debug)]
@@ -746,6 +749,7 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
         mappings: IrqLock::new(Regions::new(MAPPING_AREA)),
         stack: USER_STACK_TOP - image.stack..USER_STACK_TOP,
         account,
+        started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
     });
     ALL.lock().push(Arc::downgrade(&process));
@@ -860,6 +864,8 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
             }
             stop_other_threads(&process);
             process.close_all_handles();
+            // No longer counted against whoever started it (K103).
+            drop(process.started_by.lock().take());
             // Whoever asked to be told (SIGCHLD to a parent): sent before
             // the exit code is published. A parent waiting for this
             // child (PROCESS_WAIT, object_wait) returns as soon as it

@@ -29,6 +29,9 @@ use abi::Error;
 pub struct Message<H> {
     pub data: Vec<u8>,
     pub handles: Vec<H>,
+    /// Its bytes, counted against its sender until it is received or
+    /// dropped (K103); None for the kernel's own.
+    pub charge: Option<crate::account::Charge>,
 }
 
 pub struct Channel<H> {
@@ -101,7 +104,7 @@ mod tests {
     use super::*;
 
     fn msg(text: &str) -> Message<u32> {
-        Message { data: text.as_bytes().to_vec(), handles: Vec::new() }
+        Message { data: text.as_bytes().to_vec(), handles: Vec::new(), charge: None }
     }
 
     fn text(m: Message<u32>) -> String {
@@ -127,7 +130,7 @@ mod tests {
         let mut c = Channel::new(2);
         c.send(0, msg("a")).ok().unwrap();
         c.send(0, msg("b")).ok().unwrap();
-        let (error, back) = c.send(0, Message { data: vec![], handles: vec![7] }).err().unwrap();
+        let (error, back) = c.send(0, Message { data: vec![], handles: vec![7], charge: None }).err().unwrap();
         assert_eq!(error, Error::QueueFull);
         assert_eq!(back.handles, vec![7], "the handle comes back to the sender");
         c.receive(1);

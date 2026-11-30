@@ -21,17 +21,115 @@
 //!
 //! In pages, and lock-free: a page fault on one CPU and a system call
 //! on another may charge the same account at the same moment.
+//!
+//! Kernel objects too (K103): the channels a program makes, the bytes
+//! of its messages waiting in queues (the sender's, until received) and
+//! the programs it starts - each counted against it while it lives,
+//! refused at a limit. Its threads (THREADS_MAX) and handles
+//! (HANDLES_MAX) have limits of their own, per process; with the
+//! processes counted, they too are bounded for each account. Without them one program could
+//! fill the kernel's heap with channels or queued messages, which no
+//! page count sees; with them, what any one can take is bounded, and
+//! the kernel's reserve (K85) is enough for all of them.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+
+/// The kinds of kernel object an account counts (K103).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Object {
+    /// Channels made (a pair of ends is one).
+    Channels,
+    /// Bytes of messages sent and not yet received.
+    MessageBytes,
+    /// Programs started and not yet ended.
+    Processes,
+}
+
+const KINDS: usize = 3;
+
+/// A charge held by what it pays for (K103): given back when it is
+/// dropped - with the message received, say, or the channel it waited
+/// in gone.
+pub struct Charge {
+    account: alloc::sync::Arc<Account>,
+    kind: Object,
+    count: u64,
+}
+
+impl Charge {
+    /// `count` of `kind` charged to `account`, or None at its limit.
+    pub fn take(account: &alloc::sync::Arc<Account>, kind: Object, count: u64) -> Option<Charge> {
+        account.charge_object(kind, count).then(|| Charge { account: alloc::sync::Arc::clone(account), kind, count })
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.account.uncharge_object(self.kind, self.count);
+    }
+}
+
+/// What one program may hold of each, unless it lowers it: far past what
+/// any program TheTaaJ has needs, and far below what fills the kernel's
+/// heap.
+pub const OBJECT_LIMITS: [u64; KINDS] = [4096, 4 << 20, 512];
+
+impl Object {
+    fn index(self) -> usize {
+        match self {
+            Object::Channels => 0,
+            Object::MessageBytes => 1,
+            Object::Processes => 2,
+        }
+    }
+}
 
 pub struct Account {
     used: AtomicU64,
     limit: AtomicU64,
+    objects: [AtomicU64; KINDS],
+    object_limits: [AtomicU64; KINDS],
 }
 
 impl Account {
     pub const fn new(limit: u64) -> Account {
-        Account { used: AtomicU64::new(0), limit: AtomicU64::new(limit) }
+        Account {
+            used: AtomicU64::new(0),
+            limit: AtomicU64::new(limit),
+            objects: [const { AtomicU64::new(0) }; KINDS],
+            object_limits: [
+                AtomicU64::new(OBJECT_LIMITS[0]),
+                AtomicU64::new(OBJECT_LIMITS[1]),
+                AtomicU64::new(OBJECT_LIMITS[2]),
+            ],
+        }
+    }
+
+    /// Takes `count` more of `kind` if they fit under its limit; false if
+    /// not, and then nothing is taken (K103).
+    pub fn charge_object(&self, kind: Object, count: u64) -> bool {
+        let i = kind.index();
+        let limit = self.object_limits[i].load(Ordering::Relaxed);
+        self.objects[i]
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| held.checked_add(count).filter(|&total| total <= limit))
+            .is_ok()
+    }
+
+    /// Gives back `count` of `kind` taken earlier.
+    pub fn uncharge_object(&self, kind: Object, count: u64) {
+        let before = self.objects[kind.index()].fetch_sub(count, Ordering::AcqRel);
+        debug_assert!(before >= count, "gave back more {kind:?} than were taken");
+    }
+
+    /// How many of `kind` are held now.
+    pub fn objects(&self, kind: Object) -> u64 {
+        self.objects[kind.index()].load(Ordering::Acquire)
+    }
+
+    /// Lowers the limit on `kind`, if that is lower; the limit now. As
+    /// with pages, only ever down.
+    pub fn lower_object_limit(&self, kind: Object, limit: u64) -> u64 {
+        self.object_limits[kind.index()].fetch_min(limit, Ordering::AcqRel).min(limit)
     }
 
     /// Takes `pages` more if they fit under the limit; false if not, and
@@ -103,6 +201,36 @@ mod tests {
         account.uncharge(20);
         assert!(!account.charge(11), "30 + 11 > 40");
         assert!(account.charge(10));
+    }
+
+    #[test]
+    fn objects_are_counted_kind_by_kind() {
+        let account = Account::new(10);
+        assert_eq!(account.lower_object_limit(Object::Channels, 3), 3);
+        assert!(account.charge_object(Object::Channels, 2));
+        assert!(account.charge_object(Object::Channels, 1), "exactly to the limit");
+        assert!(!account.charge_object(Object::Channels, 1), "one past it");
+        assert_eq!(account.objects(Object::Channels), 3, "a refused charge takes nothing");
+        // The other kinds, and the pages, are their own.
+        assert!(account.charge_object(Object::Processes, 1));
+        assert!(account.charge(10));
+        assert_eq!(account.objects(Object::Processes), 1);
+        account.uncharge_object(Object::Channels, 2);
+        assert!(account.charge_object(Object::Channels, 2));
+        assert!(!account.charge_object(Object::MessageBytes, u64::MAX), "no overflow");
+        assert_eq!(account.lower_object_limit(Object::Processes, u64::MAX), OBJECT_LIMITS[2], "raising is ignored");
+    }
+
+    #[test]
+    fn a_charge_gives_itself_back() {
+        let account = alloc::sync::Arc::new(Account::new(0));
+        account.lower_object_limit(Object::MessageBytes, 100);
+        let first = Charge::take(&account, Object::MessageBytes, 60).unwrap();
+        assert!(Charge::take(&account, Object::MessageBytes, 60).is_none(), "120 > 100");
+        assert_eq!(account.objects(Object::MessageBytes), 60);
+        drop(first);
+        assert_eq!(account.objects(Object::MessageBytes), 0);
+        assert!(Charge::take(&account, Object::MessageBytes, 100).is_some());
     }
 
     #[test]
