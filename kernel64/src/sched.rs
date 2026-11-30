@@ -1693,6 +1693,71 @@ mod tests {
         }
     }
 
+    /// Entry 129's bug 1, as `schedbench`'s "fair" met it (found with
+    /// counters in the kernel, K101's entry): four busy threads on two
+    /// CPUs, three on CPU 1 and one on CPU 0, where services - threads
+    /// that CPU 0 wakes at every tick and that block as soon as they run
+    /// - keep CPU 0's queue from ever being empty. A CPU that took from
+    /// its own queue first among equals never looked at the other's: CPU
+    /// 0 kept its busy thread nearly to itself (1956 ms of CPU in 2 s)
+    /// while the three took turns on CPU 1 (about 660 each). Taking the
+    /// one that joined first, from any queue, they share: 1000 ticks
+    /// each here. (That rule failed this test with 2000, 667, 667, 666.)
+    #[test]
+    fn busy_threads_share_the_cpus_though_services_keep_one_queue_never_empty() {
+        let s = two_cpus();
+        let (busy, services) = ([1u64, 2, 3, 4], [10u64, 11]);
+        s.add(1, 0);
+        s.pick_next(0);
+        s.add(2, 1);
+        s.pick_next(1);
+        // 3 and 4 wait on CPU 1: pinned there until they first run.
+        for id in [3, 4] {
+            s.add_with(id, 1, DEFAULT, bit(1));
+        }
+        for id in services {
+            s.add(id, 0);
+        }
+        // A service chosen runs for a moment and blocks again: no time
+        // passes. A pinned busy thread is set free once it runs.
+        let settle = |cpu: usize| loop {
+            let id = s.current(cpu);
+            if services.contains(&id) {
+                s.suspend_current(cpu, State::Blocked);
+                s.pick_next(cpu);
+            } else {
+                if s.affinity(id) == Some(bit(1)) {
+                    s.set_affinity(id, ANY_CPU, cpu);
+                }
+                break;
+            }
+        };
+        let mut ran = [0u32; 5];
+        for t in 0..2100u64 {
+            s.wake(services[(t % 2) as usize], 0);
+            s.tick(t, 0);
+            s.tick_slice(1);
+            s.take_pokes();
+            for cpu in 0..2 {
+                if s.take_reschedule(cpu) {
+                    s.pick_next(cpu);
+                }
+                settle(cpu);
+                let id = s.current(cpu);
+                if t >= 100 && busy.contains(&id) {
+                    ran[id as usize] += 1;
+                }
+            }
+        }
+        let total: u32 = ran.iter().sum();
+        let fair = total / 4;
+        for id in busy {
+            let got = ran[id as usize];
+            assert!(got * 10 >= fair * 7 && got * 10 <= fair * 13, "thread {id} ran {got} ticks, fair is {fair}: {ran:?}");
+        }
+        s.check_consistent();
+    }
+
     #[test]
     fn three_busy_threads_on_two_cpus_share_them_fairly() {
         let s = two_cpus();
