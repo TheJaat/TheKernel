@@ -63,11 +63,27 @@ enum Mapping {
     /// A memory object, every page mapped when it was. The region holds
     /// a reference, so the frames outlive any handle while mapped.
     /// (Held, never read: dropping it is what frees the frames.)
-    Object(#[allow(dead_code)] Arc<MemoryObject>),
+    Object(#[allow(dead_code)] ObjectMapping),
     /// Reserved memory (MEMORY_RESERVE): each page filled when first
     /// touched, with a frame of the process's own; what each page
     /// allows, as MEMORY_PROTECT last said (protections.rs).
     Reserved(Protections),
+}
+
+/// A mapping's reference to its object; a writable one is counted in
+/// the object while it lives, so that the object cannot be sealed under
+/// it (J58).
+struct ObjectMapping {
+    object: Arc<MemoryObject>,
+    writable: bool,
+}
+
+impl Drop for ObjectMapping {
+    fn drop(&mut self) {
+        if self.writable {
+            self.object.writable_unmapped();
+        }
+    }
 }
 
 const RUNNING: i64 = i64::MIN;
@@ -281,8 +297,13 @@ impl Drop for Process {
 /// Maps all of `object` into the current process; returns the address.
 pub fn map_memory(object: &Arc<MemoryObject>, writable: bool) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
+    // A sealed object is mapped writable by nobody (J58).
+    if writable && !object.writable_mapped() {
+        return Err(Error::AccessDenied);
+    }
+    let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(object), writable });
     let mut mappings = process.mappings.lock();
-    let start = mappings.allocate(object.size(), Mapping::Object(Arc::clone(object))).ok_or(Error::OutOfMemory)?;
+    let start = mappings.allocate(object.size(), mapping).ok_or(Error::OutOfMemory)?;
 
     // Never executable: shared memory is data. A page another process
     // can write must not be one this process can run (W^X across

@@ -346,6 +346,15 @@ pub mod call {
     /// fails waits for nothing; TimedOut if no reply came by the deadline
     /// (the request stays sent).
     pub const CHANNEL_CALL: u64 = 52;
+    /// memory_seal(handle) - makes a memory object read-only for good
+    /// (J58, TheTaaJ memory-2): from then on nobody maps it writable,
+    /// whatever their handle's rights, so the kernel may share its frames
+    /// as what nobody changes - a program's code. The handle needs WRITE.
+    /// AccessDenied while any writable mapping of it exists, anywhere;
+    /// InvalidArgument for an object that is not plain memory (a
+    /// device's, or DMA memory a device may write). Sealing a sealed
+    /// object does nothing.
+    pub const MEMORY_SEAL: u64 = 53;
 }
 
 /// What an entry of object_wait_for waits for (K64).

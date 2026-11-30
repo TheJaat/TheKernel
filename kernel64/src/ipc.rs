@@ -501,7 +501,9 @@ fn spawn_from(
             // that asked for this one (process::load_limited says why).
             let limit = object.account().map(|account| account.limit());
             inherited = object.maker_priority();
-            if Arc::strong_count(&object) == 2 {
+            // Nobody else can change it: held only here and by the caller,
+            // whose threads wait in this call - or sealed (J58).
+            if Arc::strong_count(&object) == 2 || object.sealed() {
                 process::load_limited(program, &*object, limit)
             } else {
                 let copy = object.copy().ok_or(Error::OutOfMemory)?;
@@ -776,6 +778,15 @@ pub fn memory_map(handle: Handle, writable: u64) -> Result<u64, Error> {
         _ => return Err(Error::WrongType),
     };
     process::map_memory(&object, writable)
+}
+
+/// call::MEMORY_SEAL (J58): a memory object read-only for good.
+pub fn memory_seal(handle: Handle) -> Result<u64, Error> {
+    let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    object.seal().map(|()| 0)
 }
 
 /// How big a memory object is. No right needed: whoever holds the

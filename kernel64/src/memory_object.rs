@@ -17,6 +17,7 @@
 //! physical memory - the framebuffer - and frees nothing.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 
@@ -37,12 +38,31 @@ pub struct MemoryObject {
     /// Its maker's priority (MEMORY_CREATE), for a program started from
     /// it: a child takes its parent's `nice` (K190, journal entry 130).
     maker_priority: Option<i64>,
+    /// Its writable mappings, and SEALED (J58): sealed, no writable
+    /// mapping can be made again. One word, so that a seal and a writable
+    /// mapping cannot both pass their checks at once.
+    writers: AtomicU64,
+    /// Whether it can be sealed: only plain memory. A device's, or DMA
+    /// memory, can be written by hardware or the kernel whatever the
+    /// mappings say.
+    sealable: bool,
 }
+
+/// `writers`' bit for a sealed object.
+const SEALED: u64 = 1 << 63;
 
 impl MemoryObject {
     /// `pages` fresh, zeroed frames. None if memory runs out.
     pub fn new(pages: u64) -> Option<MemoryObject> {
-        let mut object = MemoryObject { frames: Vec::new(), owned: true, cache: Flags::NONE, account: None, maker_priority: None };
+        let mut object = MemoryObject {
+            frames: Vec::new(),
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(0),
+            sealable: true,
+        };
         // The list's room first, refused rather than a panic if the heap
         // has none (K85); then a program's frames, outside the kernel's
         // reserve.
@@ -71,7 +91,16 @@ impl MemoryObject {
         frames.extend((0..pages).map(|n| PhysAddr::new(start.as_u64() + n * PAGE_SIZE)));
         // SAFETY: fresh frames, through the direct map.
         unsafe { phys_to_virt(start).as_mut_ptr::<u8>().write_bytes(0, (pages * PAGE_SIZE) as usize) };
-        Some((MemoryObject { frames, owned: true, cache: Flags::NONE, account: None, maker_priority: None }, start.as_u64()))
+        let object = MemoryObject {
+            frames,
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(0),
+            sealable: false,
+        };
+        Some((object, start.as_u64()))
     }
 
     /// Fixed physical memory - a device's - starting at `physical`.
@@ -79,7 +108,7 @@ impl MemoryObject {
         let first = physical & !(PAGE_SIZE - 1);
         let end = (physical + bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let frames = (first..end).step_by(PAGE_SIZE as usize).map(PhysAddr::new).collect();
-        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None }
+        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false }
     }
 
     /// Counts its pages against `account` from now on - they were
@@ -101,6 +130,33 @@ impl MemoryObject {
     /// The account its pages are counted against: its maker's.
     pub fn account(&self) -> Option<&Arc<Account>> {
         self.account.as_ref()
+    }
+
+    /// Seals it (J58): no writable mapping from now on. AccessDenied while
+    /// one exists; InvalidArgument if it is not plain memory.
+    pub fn seal(&self) -> Result<(), abi::Error> {
+        if !self.sealable {
+            return Err(abi::Error::InvalidArgument);
+        }
+        match self.writers.compare_exchange(0, SEALED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            Err(SEALED) => Ok(()),
+            Err(_) => Err(abi::Error::AccessDenied),
+        }
+    }
+
+    pub fn sealed(&self) -> bool {
+        self.writers.load(Ordering::Acquire) & SEALED != 0
+    }
+
+    /// Counts a writable mapping about to be made; false if sealed. Each
+    /// true is given back by `writable_unmapped`.
+    pub fn writable_mapped(&self) -> bool {
+        self.writers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n & SEALED == 0).then_some(n + 1)).is_ok()
+    }
+
+    pub fn writable_unmapped(&self) {
+        self.writers.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Whether the object's frames are its own (not a device's).
