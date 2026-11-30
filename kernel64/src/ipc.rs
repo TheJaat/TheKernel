@@ -15,11 +15,17 @@
 //! Lock order, always: a process's handle table, then a channel's state,
 //! then a process's page tables. Never the other way round.
 //!
-//! A known limit, shared with other capability kernels: channels can
-//! keep each other alive in a cycle - end A in B's inbox, B in A's - once
-//! their owners close every handle. Sending an end through its own
-//! channel is refused (the one-step cycle); longer cycles leak until a
-//! cycle collector exists.
+//! Cycles (K66, TheTaaJ ipc-1). Channels could keep each other alive in
+//! a cycle - end A in B's inbox, B in A's - once their owners closed
+//! every handle, and nothing could free them. Now a send that would
+//! close a cycle is refused (InvalidArgument, as sending an end through
+//! its own channel always was): before an end travels, the channels its
+//! own channel holds ends of are followed, and theirs, and if the
+//! channel it is sent on is among them, it does not go. Chains - an end
+//! in an inbox, that channel's end in another - are allowed, and as deep
+//! as anyone likes. The search and the send are one step under NESTING,
+//! taken only for a message that carries channel ends, so two sends
+//! cannot each pass it and close a cycle between them.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -83,6 +89,10 @@ struct Shared {
     /// writable[n]: threads waiting for room to send from end n (K64) -
     /// woken when the other end takes a message, or closes.
     writable: [WaitQueue; 2],
+    /// Channel ends in messages waiting in either inbox (K66): the cycle
+    /// search passes a channel holding none without locking it. Raised
+    /// only under NESTING; lowered when they are taken or destroyed.
+    carried: AtomicUsize,
     /// Whose it is (K103): the account of the program that made it,
     /// given back its count when the channel goes. None for the kernel's.
     account: Option<Arc<Account>>,
@@ -121,6 +131,7 @@ fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
         state: IrqLock::new(Channel::new(abi::CHANNEL_QUEUE_MAX)),
         readable: [WaitQueue::new(), WaitQueue::new()],
         writable: [WaitQueue::new(), WaitQueue::new()],
+        carried: AtomicUsize::new(0),
         account,
     });
     let end = |n| Object::Channel(Arc::new(ChannelEnd { shared: Arc::clone(&shared), end: n }));
@@ -142,9 +153,47 @@ impl ChannelEnd {
     }
 }
 
+/// Taken for the whole of a send that carries channel ends (K66): the
+/// cycle search, and the send. After the handle table's lock, before any
+/// channel's.
+static NESTING: IrqLock<()> = IrqLock::new(());
+
+/// Whether a channel holding an end of `from` would be in a cycle with
+/// `to`: whether `to` is `from`, or among the channels whose ends `from`
+/// holds, and theirs (K66). Under NESTING: nothing else can add an end to
+/// any inbox meanwhile. Each channel's lock is taken alone, in turn.
+fn reaches(from: &Arc<Shared>, to: &Arc<Shared>) -> bool {
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut next = alloc::vec![Arc::clone(from)];
+    while let Some(channel) = next.pop() {
+        if Arc::ptr_eq(&channel, to) {
+            return true;
+        }
+        if channel.carried.load(Ordering::Relaxed) == 0 || !seen.insert(Arc::as_ptr(&channel) as usize) {
+            continue;
+        }
+        let state = channel.state.lock();
+        for message in state.queued() {
+            for (object, _) in &message.handles {
+                if let Object::Channel(end) = object {
+                    next.push(Arc::clone(&end.shared));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How many channel ends are among `handles`.
+fn ends_in(handles: &[Capability]) -> usize {
+    handles.iter().filter(|(object, _)| matches!(object, Object::Channel(_))).count()
+}
+
 impl Drop for ChannelEnd {
     fn drop(&mut self) {
         let unread = self.shared.state.lock().close(self.end);
+        let ends: usize = unread.iter().map(|m| ends_in(&m.handles)).sum();
+        self.shared.carried.fetch_sub(ends, Ordering::Relaxed);
         self.shared.readable[peer(self.end)].wake_all();
         // A send to a closed end fails at once: no longer a wait.
         self.shared.writable[peer(self.end)].wake_all();
@@ -237,14 +286,28 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
     // program cannot fill the kernel's heap with messages nobody reads.
     // A message's handles are counted where they came from.
     let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length).ok_or(Error::OutOfMemory)?;
+    // A channel end may not travel where it would close a cycle (K66).
+    let travelling: Vec<Arc<Shared>> = to_move
+        .iter()
+        .filter_map(|&h| match table.get(h, Rights(0)) {
+            Ok(Object::Channel(other)) => Some(Arc::clone(&other.shared)),
+            _ => None,
+        })
+        .collect();
+    let nesting = (!travelling.is_empty()).then(|| NESTING.lock());
+    if travelling.iter().any(|other| reaches(other, &end.shared)) {
+        return Err(Error::InvalidArgument);
+    }
     let mut state = end.shared.state.lock();
     // Every check before anything moves: after this point nothing fails.
     state.can_send(end.end)?;
     let moved = table.remove_all(&to_move, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
+    end.shared.carried.fetch_add(ends_in(&moved), Ordering::Relaxed);
     if state.send(end.end, Message { data, handles: moved, charge: Some(charge) }).is_err() {
         unreachable!("can_send said yes");
     }
     drop(state);
+    drop(nesting);
     drop(table);
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable[peer(end.end)].wake_all();
@@ -275,6 +338,7 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
         // Nothing can fail now: take the message, install its handles.
         let message = state.receive(end.end).expect("peeked");
         drop(state);
+        end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
         // Room for one more: who waits to send to this end (K64).
         end.shared.writable[peer(end.end)].wake_all();
         let installed: Vec<Handle> = message
@@ -637,10 +701,16 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
 /// Sends a message from the kernel itself, on a channel end it holds.
 pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Result<(), Error> {
     let end = end.channel()?;
+    // The kernel's own messages carry only ends it has just made, which
+    // can be in no cycle; they are counted all the same (K66).
+    let ends = ends_in(&handles);
+    let nesting = (ends > 0).then(|| NESTING.lock());
     end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None }).map_err(|(error, rejected)| {
         bury([rejected]);
         error
     })?;
+    end.shared.carried.fetch_add(ends, Ordering::Relaxed);
+    drop(nesting);
     end.shared.readable[peer(end.end)].wake_all();
     Ok(())
 }

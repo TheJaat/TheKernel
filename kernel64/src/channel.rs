@@ -87,6 +87,12 @@ impl<H> Channel<H> {
         }
     }
 
+    /// Every message waiting, at either end - for whoever must look at
+    /// what they carry (the kernel's cycle check, K66).
+    pub fn queued(&self) -> impl Iterator<Item = &Message<H>> {
+        self.inbox[0].iter().chain(self.inbox[1].iter())
+    }
+
     pub fn receive(&mut self, end: usize) -> Option<Message<H>> {
         self.inbox[end].pop_front()
     }
@@ -150,5 +156,17 @@ mod tests {
         assert_eq!(c.peek(0), Ok(Some((5, 0))));
         c.receive(0);
         assert_eq!(c.peek(0), Err(Error::PeerClosed));
+    }
+
+    #[test]
+    fn what_waits_at_both_ends_can_be_looked_at() {
+        let mut c = Channel::new(4);
+        c.send(0, Message { data: vec![], handles: vec![1, 2], charge: None }).ok().unwrap();
+        c.send(1, Message { data: vec![], handles: vec![3], charge: None }).ok().unwrap();
+        let mut carried: Vec<u32> = c.queued().flat_map(|m| m.handles.iter().copied()).collect();
+        carried.sort();
+        assert_eq!(carried, vec![1, 2, 3]);
+        c.receive(1);
+        assert_eq!(c.queued().count(), 1, "a message taken is no longer there");
     }
 }
