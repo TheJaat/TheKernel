@@ -2654,6 +2654,39 @@ pub mod nic {
 /// No reply for a datagram: a network promises nothing about one, and
 /// neither does this. A datagram a program has no room for is dropped
 /// and counted.
+/// Sound out (TheTaaJ K47): what a program says to the `audio` driver,
+/// which it finds by the name "audio". Each request carries, as its
+/// one handle, the channel its answer goes back on: a status byte
+/// (OK, or one of the errors below), then the payload said.
+///
+/// Samples are 16-bit signed, little-endian, the channels interleaved.
+/// One program at a time: a START ends whatever was playing.
+pub mod audio {
+    /// Reply payload: the card's description, as text.
+    pub const INFO: u8 = 1;
+    /// Payload: the rate in Hz (u32 LE), then the channels (1 byte: 1
+    /// or 2). The sound is silent until samples come.
+    pub const START: u8 = 2;
+    /// Payload: samples. Answered once they are all in the card's ring
+    /// - at most a fraction of a second ahead of what is being heard,
+    /// which is how a program keeps pace with the sound.
+    pub const SAMPLES: u8 = 3;
+    /// Answered once everything sent has been played; then the sound
+    /// stops.
+    pub const DRAIN: u8 = 4;
+    /// Stops at once.
+    pub const STOP: u8 = 5;
+
+    pub const OK: u8 = 0;
+    /// A rate or a number of channels the card cannot play.
+    pub const UNSUPPORTED: u8 = 1;
+    /// Samples, or a DRAIN, with no START before them.
+    pub const NOT_STARTED: u8 = 2;
+    /// The card did not do what it was told.
+    pub const DEVICE: u8 = 3;
+    pub const BAD_REQUEST: u8 = 4;
+}
+
 pub mod net {
     pub const INFO: u8 = 1;
     pub const PING: u8 = 2;

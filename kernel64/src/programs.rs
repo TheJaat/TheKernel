@@ -89,6 +89,9 @@ mod pc {
     /// A virtio GPU's driver (K123): the screen, where the firmware made
     /// none - the same way.
     pub static GPU: &[u8] = program!("gpu");
+    /// The sound card's driver (K47): an HD Audio controller - the same
+    /// way.
+    pub static AUDIO: &[u8] = program!("audio");
 }
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
@@ -151,6 +154,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("e1000", E1000),
     ("usb", USB),
     ("gpu", GPU),
+    ("audio", AUDIO),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),
