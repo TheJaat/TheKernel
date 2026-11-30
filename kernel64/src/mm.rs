@@ -689,9 +689,17 @@ pub fn boot_free_frames() -> u64 {
     BOOT_FREE_FRAMES.load(Ordering::Relaxed)
 }
 
+/// Frames nothing outside the kernel's own pools holds: the free ones,
+/// the stacks kept for the next thread, and the kernel heap's pages
+/// (K85: the heap grows and gives back as it is used, so what it holds
+/// at one moment is no measure of a leak - its pages are counted as the
+/// heap's, whichever way it moved). The self-tests compare this before
+/// and after a round of programs: what a program's pages or page tables
+/// kept would show.
 pub fn unused_frames() -> usize {
     let waiting = SLOTS.lock().free.len();
-    with_memory(|_, frames| frames.free_frames()) + waiting * STACK_PAGES as usize
+    let heap_pages = HEAP.state.lock().heap.total() / PAGE_SIZE as usize;
+    with_memory(|_, frames| frames.free_frames()) + waiting * STACK_PAGES as usize + heap_pages
 }
 
 /// Whether a backtrace may read the word at `address`, having come from
