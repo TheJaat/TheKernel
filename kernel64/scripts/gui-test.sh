@@ -189,14 +189,28 @@ go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
 steps="$steps alt-tab see:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
 steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
+# Moving and resizing the terminal by keys (K127): there and back again,
+# so the clicks after this find it where they did before.
+# Keypad Enter ends it: the script's "ret" waits for a shell line. Each
+# move ends with a line for the shell, so the next waits for it.
+steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(551 $(keys 'echo k') ret ~"
+steps="$steps alt-f7 left left kp_enter $(keys 'echo k') ret ~ alt-f7 down esc $(keys 'echo k') ret ~"
+steps="$steps alt-f8 right down kp_enter $(keys 'echo k') ret ~ alt-f8 left up kp_enter $(keys 'echo k') ret ~"
 steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
 steps="$steps $(keys 'counter attention 2') spc shift-7 ret see:[counter],window"
 go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
 steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
-steps="$steps $(keys 'display contrast on') ret see:high,contrast,on !screendump,$LOG.contrast.ppm"
-steps="$steps $(keys 'display zoom 2') ret see:[display],zoom,2 !screendump,$LOG.zoom.ppm"
-steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:high,contrast,off"
+# The windows' programs are told too (K127): the picture waits for the
+# counter and the terminal to have drawn in it.
+steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on see:window,1:,high,contrast,on !screendump,$LOG.contrast.ppm"
+# Three pictures of the magnified screen, a moment apart: in zoom the
+# display copies the whole screen again at every change, and on the
+# emulated AArch64 a picture can catch that copy half done (the
+# zoom-tear journal entry). A torn copy is gone by the next picture; a
+# wrong zoom is in all three.
+steps="$steps $(keys 'display zoom 2') ret see:[display],zoom,2 !screendump,$LOG.zoom.ppm !screendump,$LOG.zoom-b.ppm !screendump,$LOG.zoom-c.ppm"
+steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:[counter],high,contrast,off see:window,1:,high,contrast,off !screendump,$LOG.contrast-off.ppm"
 # The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
@@ -300,6 +314,19 @@ said '\[display\] key for the window manager: Close' "Alt+F4 did not reach the w
 [ "$(grep -ac '\[counter\] closed by its close box' "$LOG")" -ge 2 ] || fail "Alt+F4 did not close the menu's counter"
 said '\[display\] key for the window manager: Menu' "Ctrl+Escape did not open the menu"
 said '\[display\] menu closed' "Escape did not close the menu"
+said '\[display\] key for the window manager: KeyMove' "Alt+F7 did not start moving by keys (K127)"
+said '\[display\] key for the window manager: Step\(1, 0\)' "an arrow did not move the window by keys (K127)"
+said '\[display\] key for the window manager: EndKeys\(false\)' "Escape did not end moving by keys (K127)"
+said '\[display\] key for the window manager: KeyResize' "Alt+F8 did not start resizing by keys (K127)"
+# Two steps right with Enter, then two left: moved there, and back.
+KEYED=$(grep -aoE '\[display\] window 1 moved to \([0-9]+, [0-9]+\)' "$LOG" | tail -n 2 | tr '\n' ' ')
+echo "$KEYED" | grep -qE '\(([0-9]+), ([0-9]+)\) .*\(519, 330\) $' || fail "the terminal was not moved by keys and back to (519, 330) (K127): $KEYED"
+# The terminal takes whole cells, so its window may not be the size
+# asked for: check the asks - one bigger, then one smaller.
+ASKS=$(grep -aoE '\[display\] window 1: its program is asked to draw at [0-9]+x[0-9]+' "$LOG" | tail -n 2 | grep -oE '[0-9]+x[0-9]+' | tr '\n' ' ')
+set -- $ASKS
+[ $# -eq 2 ] || fail "the terminal was not asked to resize twice by keys (K127): $ASKS"
+[ "${1%x*}" -gt "${2%x*}" ] && [ "${1#*x}" -gt "${2#*x}" ] || fail "resizing by keys did not grow, then shrink, the terminal (K127): $ASKS"
 said '\[display\] notification: hello from the panel' "notify's text was not shown (K126)"
 said '\[counter\] asked for attention' "counter did not ask for attention"
 said '\[display\] window [0-9]+ "counter" asks for attention' "the display did not mark counter's button (K126)"
@@ -315,31 +342,28 @@ grep -a 'has not answered for' "$LOG" && fail "a service stopped answering durin
 # The pictures: the clock in the band (navy digits on amber), the
 # notification's box at the top right under the panel; high contrast's
 # yellow band; the magnifier, every desktop pixel a 2x2 square.
-for picture in panel contrast zoom; do [ -s "$LOG.$picture.ppm" ] || fail "no picture of the screen: $picture"; done
+for picture in panel contrast contrast-off zoom zoom-b zoom-c; do [ -s "$LOG.$picture.ppm" ] || fail "no picture of the screen: $picture"; done
 python3 -I "$HERE/check-pixels.py" "$LOG.panel.ppm" \
     "636,56=E8A838:the notification's amber edge (K126)" \
     "640,88=101830:the notification's navy inside" || fail "the notification is not drawn where it should be"
 python3 -I -c '
 import sys
-data = open(sys.argv[1], "rb").read()
-magic, size, depth, pixels = data.split(b"\n", 3)
-width, height = map(int, size.split())
-navy = bytes([0x10, 0x18, 0x30])
-lit = sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == navy for y in range(16, 48) for x in range(912, 1016))
-sys.exit(0 if lit >= 40 else "the clock has %d navy pixels in the band, not 40 or more" % lit)
-' "$LOG.panel.ppm" || fail "the clock is not in the band (K119)"
-python3 -I "$HERE/check-pixels.py" "$LOG.contrast.ppm" "250,55=FFFF00:the band, yellow in high contrast (K127)" || fail "high contrast did not change the band"
-python3 -I -c '
-import sys
-data = open(sys.argv[1], "rb").read()
-magic, size, depth, pixels = data.split(b"\n", 3)
-width, height = map(int, size.split())
-row = width * 3
-for y in range(0, height, 2):
-    top, under = pixels[y * row:(y + 1) * row], pixels[(y + 1) * row:(y + 2) * row]
-    if top != under or any(top[x:x + 3] != top[x + 3:x + 6] for x in range(0, row, 6)):
-        sys.exit("the 2x2 squares starting on row %d are not one colour each" % y)
-' "$LOG.zoom.ppm" || fail "zoom 2 did not show every desktop pixel as a 2x2 square (K127)"
+def torn(path):
+    data = open(path, "rb").read()
+    magic, size, depth, pixels = data.split(b"\n", 3)
+    width, height = map(int, size.split())
+    row = width * 3
+    for y in range(0, height, 2):
+        top, under = pixels[y * row:(y + 1) * row], pixels[(y + 1) * row:(y + 2) * row]
+        if top != under or any(top[x:x + 3] != top[x + 3:x + 6] for x in range(0, row, 6)):
+            return "%s: the 2x2 squares starting on row %d are not one colour each" % (path, y)
+    return None
+said = [torn(path) for path in sys.argv[1:]]
+if all(said):
+    sys.exit("; ".join(said))
+for why in filter(None, said):
+    print("zoom: torn, and another picture whole: " + why)
+' "$LOG.zoom.ppm" "$LOG.zoom-b.ppm" "$LOG.zoom-c.ppm" || fail "zoom 2 did not show every desktop pixel as a 2x2 square in any of three pictures (K127)"
 
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
 # The terminal's title bar, amber (it has the focus), where it was

@@ -9,6 +9,9 @@ version = "0.1.0"
 [[package]]
 name = "console"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "heap"
@@ -23,6 +26,10 @@ dependencies = [
  "heap",
  "virtio",
 ]
+
+[[package]]
+name = "script"
+version = "0.1.0"
 
 [[package]]
 name = "virtio"
