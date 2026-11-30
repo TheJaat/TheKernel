@@ -53,6 +53,9 @@ pub enum Object {
     /// a handle to itself would be a cycle - but a process's handles
     /// are all closed the moment it ends, which breaks it.
     Process(Arc<process::Process>),
+    /// Memory running low (K86): ready while free frames are under
+    /// twice the kernel's reserve. Anyone may have one.
+    Pressure,
     /// The right to look at the whole system: memory, processes.
     System,
     /// The right to ask the firmware to switch the machine off or reset
@@ -686,6 +689,7 @@ enum Waitable {
     Channel(Arc<ChannelEnd>),
     Process(Arc<process::Process>),
     Interrupt(&'static InterruptLine),
+    Pressure,
 }
 
 impl Waitable {
@@ -695,6 +699,7 @@ impl Waitable {
             Waitable::Channel(end) => !matches!(end.shared.state.lock().peek(end.end), Ok(None)),
             Waitable::Process(p) => p.exit_code().is_some(),
             Waitable::Interrupt(line) => line.is_pending(),
+            Waitable::Pressure => crate::pressure::ready(),
         }
     }
 
@@ -703,6 +708,7 @@ impl Waitable {
             Waitable::Channel(end) => &end.shared.readable[end.end],
             Waitable::Process(_) => &process::EXITS,
             Waitable::Interrupt(line) => line.waiters(),
+            Waitable::Pressure => &crate::pressure::WAITERS,
         }
     }
 }
@@ -733,6 +739,7 @@ pub fn object_wait_until(handles: u64, count: u64, deadline: Option<u64>) -> Res
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Interrupt(line))
                 }
+                Object::Pressure => Ok(Waitable::Pressure),
                 _ => Err(Error::WrongType),
             })
             .collect::<Result<_, _>>()?
@@ -744,6 +751,12 @@ pub fn object_wait_until(handles: u64, count: u64, deadline: Option<u64>) -> Res
         crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
     }
     Ok(waitables.iter().position(Waitable::ready).unwrap_or(0) as u64)
+}
+
+/// call::MEMORY_PRESSURE (K86): a pressure handle, for any program.
+pub fn memory_pressure() -> Result<u64, Error> {
+    let handle = me()?.handles.lock().insert(Object::Pressure, Rights(rights::TRANSFER))?;
+    Ok(handle as u64)
 }
 
 pub fn require_power(handle: Handle) -> Result<(), Error> {

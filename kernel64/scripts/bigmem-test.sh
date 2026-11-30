@@ -20,6 +20,11 @@
 #   bigmem overflow          a thread runs off its stack: ended
 #   bigmem shoot             a page unmapped while another thread, on
 #                            another CPU, reads it: the reader faults
+#   bigmem hold &, bigmem exhaust
+#                            the machine run out of memory (K86): the
+#                            hold sees the pressure signal, so does the
+#                            exhaust, which the kernel then ends ("the
+#                            machine has none left"); the kernel lives on
 #   bigmem report            afterwards: a program's limit is the
 #                            machine's again, and all is well
 
@@ -55,6 +60,8 @@ steps="$steps $(keys 'echo == big ==') ret ~ $(keys 'bigmem big') ret ~~ ~~ ~~"
 steps="$steps $(keys 'echo == limit ==') ret ~ $(keys 'with programs bigmem limit') ret ~~"
 steps="$steps $(keys 'echo == overflow ==') ret ~ $(keys 'bigmem overflow') ret ~"
 steps="$steps $(keys 'echo == shoot ==') ret ~ $(keys 'bigmem shoot') ret ~"
+steps="$steps $(keys 'echo == exhaust ==') ret ~ $(keys 'bigmem hold &') ret see:holding"
+steps="$steps $(keys 'bigmem exhaust') ret ~~ $(keys 'wait') ret ~~"
 steps="$steps $(keys 'echo == after ==') ret ~ $(keys 'bigmem report') ret ~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
@@ -87,6 +94,11 @@ has limit '^bigmem: limit lowered to 64 MiB, raising it refused$' "the limit was
 has limit '^bigmem: my limit is 64 MiB$' "the program bigmem started did not get its lowered limit"
 has limit '"bigmem" killed: out of memory - 64 MiB used, its limit is 64 MiB' "bigmem was not ended at its limit"
 has overflow '"bigmem" killed: ' "running off a thread's stack did not end the program"
+has exhaust '^bigmem: holding 2048 MiB' "bigmem hold did not hold its 2 GiB"
+has exhaust 'bigmem: exhaust: memory low after [0-9]+ MiB' "bigmem exhaust never saw the pressure signal"
+has exhaust 'bigmem: hold: memory is running low - the signal came' "bigmem hold was never woken by the pressure signal"
+has exhaust '"bigmem" killed: out of memory - the machine has none left' "bigmem exhaust was not ended when the machine ran out"
+part exhaust | grep -aq 'never ran out' && fail "the machine never ran out of memory"
 part overflow | grep -aq 'out of memory' && fail "a stack overflow was taken for running out of memory"
 has shoot '"bigmem" killed: ' "the reader of an unmapped page went on"
 has after '^bigmem: my limit is [0-9]{4} MiB$' "a program afterwards did not get the machine's limit"

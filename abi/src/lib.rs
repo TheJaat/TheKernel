@@ -322,6 +322,12 @@ pub mod call {
     /// TheTaaJ entry 171; 49, since K142 merged first with 48). WrongType
     /// if the handle is not a device.
     pub const DEVICE: u64 = 49;
+    /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
+    /// memory is running low: free frames under twice what the kernel
+    /// keeps for itself, before the calls that allocate are refused. A
+    /// program with a cache gives some back. It stays ready while memory
+    /// is low (K86, TheTaaJ memory-1).
+    pub const MEMORY_PRESSURE: u64 = 50;
 }
 
 /// SCHED_SET's and SCHED_GET's words (journal entry 124). Priorities run

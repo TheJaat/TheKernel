@@ -38,6 +38,8 @@ pub fn timer_tick() {
         // of the unpredictable, for the random numbers.
         crate::random::add(crate::arch::clock());
         crate::threads::on_tick();
+        // Memory turning low wakes who waits for it (K86).
+        crate::pressure::check();
         // Programs' output waits in a queue for an idle moment; on a
         // busy machine this is the only moment there is.
         crate::console::write_on_tick();

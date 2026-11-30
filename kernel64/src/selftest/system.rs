@@ -164,3 +164,25 @@ pub fn wakeups() {
         "[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one {median} us later (median of {ROUNDS}; slowest {slowest} us; {told} interrupts between CPUs)"
     );
 }
+
+/// The memory-pressure signal (K86): a thread waiting for memory to run
+/// low is woken when it does - pretended, by counting all free frames
+/// gone - and the signal clears when there is room again.
+pub fn pressure() {
+    use crate::pressure;
+
+    assert!(!pressure::ready(), "memory was low before the test began");
+    let waiter = threads::spawn("pressure waiter", || {
+        let woken = pressure::WAITERS.wait_while(|| !pressure::ready());
+        assert!(woken, "a kernel thread's wait was cut short");
+    });
+    // Long enough for the waiter to be asleep.
+    threads::sleep(2);
+    let free = crate::mm::with_frames(|frames| frames.free_frames());
+    pressure::pretend_taken(free);
+    assert!(pressure::ready(), "memory pretended gone, and no pressure");
+    threads::join(waiter);
+    pressure::pretend_taken(0);
+    assert!(!pressure::ready(), "the pressure stayed after the memory came back");
+    kprintln!("[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back");
+}

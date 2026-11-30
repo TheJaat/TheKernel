@@ -52,6 +52,7 @@ mod ipc;
 mod memory_object;
 mod mm;
 mod power;
+mod pressure;
 mod process;
 mod signals;
 #[cfg(target_arch = "aarch64")]
@@ -151,6 +152,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     arch::smp::release();
     selftest::smp();
     selftest::wakeups();
+    selftest::pressure();
 
     // User mode: programs in their own address spaces, in ring 3.
     selftest::user();
@@ -428,6 +430,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             arch::smp::release();
             selftest::smp();
             selftest::wakeups();
+            selftest::pressure();
 
             // Programs: in their own address spaces, at exception
             // level 0, asking for things with `svc`.

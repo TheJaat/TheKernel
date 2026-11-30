@@ -19,7 +19,13 @@
  *   bigmem shoot        one thread reads a page over and over on one
  *                       CPU while another unmaps it on another: the
  *                       reader must fault at once (a TLB shootdown on
- *                       x86), not go on reading memory given back */
+ *                       x86), not go on reading memory given back
+ *   bigmem hold         touches 2 GiB and waits for memory to run low
+ *                       (K86's pressure handle), says so, and gives it
+ *                       back a little later
+ *   bigmem exhaust      touches all its limit allows: with a hold
+ *                       running, the machine runs out first - it sees
+ *                       the pressure, then the kernel ends it */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +43,8 @@
 
 /* libc/src/memory.rs: what the kernel counts against this program. */
 unsigned long __taaj_memory_used(void);
+/* The same: 1 if memory is running low, or turns low within ms (K86). */
+int __taaj_memory_low(long ms);
 
 static int checks, failures;
 
@@ -333,6 +341,63 @@ static int shoot(void)
     return 1;
 }
 
+/* ---- bigmem hold, bigmem exhaust (K86) ---- */
+
+/* Holds 2 GiB until memory runs low - a cache, say - and says so. */
+static int hold(void)
+{
+    unsigned long want = 2048 * MiB;
+    char *memory = mmap(NULL, want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) {
+        printf("bigmem: hold: mmap of %lu MiB failed\n", want / MiB);
+        return 1;
+    }
+    for (unsigned long n = 0; n < want; n += PAGE)
+        memory[n] = 1;
+    if (__taaj_memory_low(0) != 0) {
+        printf("bigmem: hold: memory was low already, or no pressure handle\n");
+        return 1;
+    }
+    printf("bigmem: holding %lu MiB\n", want / MiB);
+    fflush(stdout);
+    if (__taaj_memory_low(120000) != 1) {
+        printf("bigmem: hold: memory never ran low\n");
+        return 1;
+    }
+    printf("bigmem: hold: memory is running low - the signal came\n");
+    fflush(stdout);
+    /* Kept a little longer, so that the other runs the machine out. */
+    struct timespec wait = { 3, 0 };
+    nanosleep(&wait, NULL);
+    munmap(memory, want);
+    return 0;
+}
+
+/* Touches all its limit allows: with a hold running, the machine runs
+ * out first, and the kernel ends it. */
+static int exhaust(void)
+{
+    unsigned long want = limit_bytes() & ~(MiB - 1);
+    char *memory = mmap(NULL, want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) {
+        printf("bigmem: exhaust: mmap of %lu MiB failed\n", want / MiB);
+        return 1;
+    }
+    printf("bigmem: exhaust: touching up to %lu MiB\n", want / MiB);
+    fflush(stdout);
+    int seen = 0;
+    for (unsigned long n = 0; n < want; n += PAGE) {
+        memory[n] = 1;
+        if (!seen && n % MiB == 0 && __taaj_memory_low(0) == 1) {
+            seen = 1;
+            printf("bigmem: exhaust: memory low after %lu MiB\n", n / MiB);
+            fflush(stdout);
+        }
+    }
+    printf("bigmem: exhaust: touched all %lu MiB, and the machine never ran out\n", want / MiB);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -346,6 +411,10 @@ int main(int argc, char **argv)
         return overflow_a_stack();
     if (strcmp(mode, "shoot") == 0)
         return shoot();
+    if (strcmp(mode, "hold") == 0)
+        return hold();
+    if (strcmp(mode, "exhaust") == 0)
+        return exhaust();
     printf("bigmem: limit %lu MiB, %lu MiB used at the start\n", limit_bytes() / MiB, used_mib());
     reserved();
     files();
