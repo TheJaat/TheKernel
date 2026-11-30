@@ -10,7 +10,10 @@
  *
  * which starts pages again as a child, to be
  *   pages exit-shared      maps p.exit shared, writes "by exit" at 3
- *                          and exits without unmapping it */
+ *                          and exits without unmapping it
+ *   pages used             writes to p.used what it held at the start
+ *                          of main: started by posix_spawn, from a
+ *                          sealed file, its code is the file's (J29) */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -378,6 +381,43 @@ static void shared_checks(void)
     unlink("p.exit");
 }
 
+/* What this program held at the start of main (J29's check). */
+static uint64_t used_at_start;
+
+/* J29: a child started by posix_spawn - which seals the program file it
+ * read - has the file's pages as its code and constants, not copies; the
+ * shell, which started this one, does not seal it. The same program at
+ * the same point holds less by those pages. */
+static void sharing_checks(void)
+{
+    unlink("p.used");
+    pid_t child;
+    char *argv[] = {"pages", "used", NULL};
+    int status = 0;
+    int ran = posix_spawnp(&child, "pages", NULL, NULL, argv, environ) == 0 && waitpid(child, &status, 0) == child
+              && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    unsigned long child_used = 0;
+    FILE *f = fopen("p.used", "r");
+    if (f) {
+        if (fscanf(f, "%lu", &child_used) != 1)
+            child_used = 0;
+        fclose(f);
+    }
+    printf("pages: held at the start of main: %lu KiB started by the shell, %lu KiB by posix_spawn\n",
+           (unsigned long)(used_at_start / 1024), child_used / 1024);
+    check(ran && child_used > 0 && child_used + 16 * P <= used_at_start, "a child from a sealed file has its code shared with it");
+    unlink("p.used");
+}
+
+static int used(void)
+{
+    FILE *f = fopen("p.used", "w");
+    if (!f)
+        return 1;
+    fprintf(f, "%lu\n", (unsigned long)used_at_start);
+    return fclose(f) != 0;
+}
+
 /* The child: maps p.exit, writes, and exits without unmapping. */
 static int exit_shared(void)
 {
@@ -391,8 +431,11 @@ static int exit_shared(void)
 
 int main(int argc, char **argv)
 {
+    used_at_start = __taaj_memory_used();
     if (argc > 1 && strcmp(argv[1], "exit-shared") == 0)
         return exit_shared();
+    if (argc > 1 && strcmp(argv[1], "used") == 0)
+        return used();
 
     struct sigaction action;
     memset(&action, 0, sizeof action);
@@ -404,6 +447,7 @@ int main(int argc, char **argv)
     heap_checks();
     race_checks();
     shared_checks();
+    sharing_checks();
     if (failures == 0)
         printf("pages: %d checks, all passed\n", checks);
     else

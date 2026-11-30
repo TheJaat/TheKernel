@@ -144,6 +144,11 @@ pub struct Process {
     stack: core::ops::Range<u64>,
     /// Its debugging (K142, debug.rs): stopped threads, breakpoints.
     pub debug: IrqLock<crate::debug::State>,
+    /// The sealed program file whose frames its read-only pages are
+    /// (J29): held while it lives, so they are not freed under it. None
+    /// if every page is its own.
+    #[allow(dead_code)] // held, never read: dropping it frees the frames
+    image: Option<Arc<MemoryObject>>,
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
@@ -182,8 +187,9 @@ impl Process {
         if end > abi::USER_END {
             return Err(Error::BadAddress);
         }
-        let mut tables = self.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::BadAddress)?;
+        let mut copied = false;
+        let mut guard = self.tables.lock();
+        let tables = guard.as_mut().ok_or(Error::BadAddress)?;
         let mut at = address;
         while at < end {
             let translation = tables.translate(VirtAddr::new(at)).ok_or(Error::BadAddress)?;
@@ -192,7 +198,20 @@ impl Process {
             }
             let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
             let done = (at - address) as usize;
-            let there = phys_to_virt(translation.physical).as_mut_ptr::<u8>();
+            let mut physical = translation.physical;
+            // A page it may only read and does not own is shared - a sealed
+            // program file's (J29), or a memory object mapped read-only. A
+            // breakpoint there would change it for everyone: the program's
+            // own pages get a copy of their own first; in the mapping area,
+            // the write is refused.
+            if write && !translation.flags.contains(Flags::OWNED) && !translation.flags.contains(Flags::WRITABLE) {
+                if at >= MAPPING_AREA.start {
+                    return Err(Error::AccessDenied);
+                }
+                physical = self.own_copy(tables, at, translation.physical, translation.flags)?;
+                copied = true;
+            }
+            let there = phys_to_virt(physical).as_mut_ptr::<u8>();
             // SAFETY: `chunk` bytes of one of the process's pages,
             // through the direct map; the tables' lock keeps it mapped.
             unsafe {
@@ -204,6 +223,12 @@ impl Process {
             }
             at += chunk as u64;
         }
+        drop(guard);
+        if copied {
+            // Every CPU forgets the shared frame (tlb.rs).
+            mmu::commit_mappings();
+            crate::tlb::shootdown(self.root);
+        }
         // Code written through another address than the program's: on
         // AArch64 the instruction cache must forget what it held.
         #[cfg(target_arch = "aarch64")]
@@ -212,6 +237,39 @@ impl Process {
             unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
         }
         Ok(())
+    }
+
+    /// Gives the page at `at` a frame of its own, a copy of `shared`'s
+    /// bytes, with the same access: for the debugger's write (J29). The
+    /// caller tells the CPUs.
+    fn own_copy(&self, tables: &mut PageTables, at: u64, shared: PhysAddr, flags: Flags) -> Result<PhysAddr, Error> {
+        if !self.account.charge(1) {
+            return Err(Error::OutOfMemory);
+        }
+        let page = VirtAddr::new(at & !(PAGE_SIZE - 1));
+        let copied = mm::with_frames(|frames| {
+            let frame = frames.allocate_for_program()?;
+            // SAFETY: a fresh frame and the shared one, through the direct
+            // map; nothing else refers to the fresh one yet.
+            unsafe {
+                phys_to_virt(frame)
+                    .as_mut_ptr::<u8>()
+                    .copy_from_nonoverlapping(phys_to_virt(shared).as_ptr::<u8>(), PAGE_SIZE as usize)
+            };
+            tables.unmap(page);
+            mmu::flush(page.as_u64());
+            // The page's tables are there (it was mapped): this takes no
+            // frame and cannot fail.
+            let _ = tables.map(page, frame, PageSize::Size4K, flags | Flags::OWNED, frames);
+            Some(frame)
+        });
+        match copied {
+            Some(frame) => Ok(frame),
+            None => {
+                self.account.uncharge(1);
+                Err(Error::OutOfMemory)
+            }
+        }
     }
 
     /// Its threads that have not ended (for `top`, K141).
@@ -661,6 +719,33 @@ pub fn load(name: &str, file: &(impl elf::Source + ?Sized)) -> Result<Loaded, Lo
 /// into an object of its own, and cannot make one counted against
 /// anyone else.
 pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Option<u64>) -> Result<Loaded, LoadError> {
+    load_from(name, file, limit, None)
+}
+
+/// `load_limited` from a sealed memory object (J29): its read-only pages
+/// - code, constants - are the object's own frames, not copies. Nobody
+/// can write them: the object is sealed, so no writable mapping of it
+/// can exist (J58). The rest is copied, as from any file.
+pub fn load_sealed(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>) -> Result<Loaded, LoadError> {
+    debug_assert!(object.sealed());
+    load_from(name, &**object, limit, Some(object))
+}
+
+/// The frame of `object` that holds file offset `offset`, if a page of
+/// it does: `offset` on a page boundary and the whole page inside.
+fn whole_page_of(object: &MemoryObject, offset: u64) -> Option<PhysAddr> {
+    if offset % PAGE_SIZE != 0 || offset + PAGE_SIZE > object.size() {
+        return None;
+    }
+    object.frames().get((offset / PAGE_SIZE) as usize).copied()
+}
+
+fn load_from(
+    name: &str,
+    file: &(impl elf::Source + ?Sized),
+    limit: Option<u64>,
+    shared: Option<&Arc<MemoryObject>>,
+) -> Result<Loaded, LoadError> {
     // Below the mapping area, and off its first page's neighbour.
     let image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
     let mut pages = default_limit();
@@ -678,10 +763,21 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
     })
     .ok_or(LoadError::OutOfMemory)?;
 
+    let mut pages_shared = 0u64;
     let loaded = mm::with_frames(|frames| -> Result<(), LoadError> {
         // A page at `virt`: zeroed, then `bytes` of the file from
         // `from` written at `at` in it.
-        let mut map_page = |virt: u64, flags: Flags, at: usize, from: u64, bytes: usize| {
+        // Or, if `shared` is given, that frame of the sealed object's.
+        let mut map_page = |virt: u64, flags: Flags, at: usize, from: u64, bytes: usize, shared: Option<PhysAddr>| {
+            if let Some(frame) = shared {
+                if !flags.contains(Flags::NO_EXECUTE) {
+                    mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
+                }
+                pages_shared += 1;
+                return tables
+                    .map(VirtAddr::new(virt), frame, PageSize::Size4K, flags | Flags::USER, frames)
+                    .map_err(|_| LoadError::OutOfMemory);
+            }
             // Counted before it is taken. (If loading fails, the account
             // goes with the half-made process: nothing to give back.)
             if !account.charge(1) {
@@ -731,7 +827,16 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
                 let to = (page + PAGE_SIZE).min(start + length);
                 let bytes = to.saturating_sub(from) as usize;
                 let offset = segment.file_range.start as u64 + (from - start);
-                map_page(page, flags, (from - page) as usize, offset, bytes)?;
+                // A read-only page that is all the file's - nothing of it
+                // zeroed past the file's part - is the sealed object's own
+                // frame (J29). Not OWNED: the object frees it, not the
+                // tables. Not charged: it is counted already, to whoever
+                // made the object.
+                let whole = (page + PAGE_SIZE).min(segment.virtual_range.end) <= start + length;
+                let frame = shared
+                    .filter(|_| !segment.writable && whole)
+                    .and_then(|object| whole_page_of(object, offset - (from - page)));
+                map_page(page, flags, (from - page) as usize, offset, bytes, frame)?;
             }
         }
         Ok(())
@@ -772,6 +877,7 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
         account,
         started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
+        image: shared.filter(|_| pages_shared > 0).cloned(),
     });
     ALL.lock().push(Arc::downgrade(&process));
     Ok(Loaded { process, entry: image.entry })

@@ -501,9 +501,13 @@ fn spawn_from(
             // that asked for this one (process::load_limited says why).
             let limit = object.account().map(|account| account.limit());
             inherited = object.maker_priority();
-            // Nobody else can change it: held only here and by the caller,
-            // whose threads wait in this call - or sealed (J58).
-            if Arc::strong_count(&object) == 2 || object.sealed() {
+            // Sealed, nobody can change it (J58), and its read-only pages
+            // are shared (J29). Otherwise held only here and by the
+            // caller, whose threads wait in this call, it is read as it
+            // is; held anywhere else, it is copied first.
+            if object.sealed() {
+                process::load_sealed(program, &object, limit)
+            } else if Arc::strong_count(&object) == 2 {
                 process::load_limited(program, &*object, limit)
             } else {
                 let copy = object.copy().ok_or(Error::OutOfMemory)?;
