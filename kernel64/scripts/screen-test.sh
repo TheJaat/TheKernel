@@ -115,5 +115,24 @@ for y in range(0, height, 2):
     if top != under or any(top[x:x + 3] != top[x + 3:x + 6] for x in range(0, row, 6)):
         sys.exit("the 2x2 squares starting on row %d are not one colour each" % y)
 ' "$BIG.ppm" || fail "the 2560x1600 screen is not the desktop doubled"
+
+    # A screen that is a virtio GPU alone (K123): no VGA, so the loader
+    # finds no screen mode and the firmware gives no framebuffer; init
+    # starts the GPU's driver, which makes the screen - the biggest size
+    # that fits its 2 MiB of DMA memory, 800x600 - and the display draws
+    # into it, each change flushed to the host. QEMU's screendump reads
+    # the GPU's scanout: the band's amber there is the flushes arriving.
+    GPU="$LOG.gpu"
+    cp "$DISK" "$GPU.disk" || fail "cannot copy the disk"
+    echo "Booting again with a virtio GPU for a screen (log: $GPU)..."
+    DISK="$GPU.disk" SMP=1 KEYS="$(keys 'echo gpu') ret ~ see:first,flush !screendump,$GPU.ppm" \
+        QEMU_ARGS="-vga none -device virtio-gpu-pci" "$HERE/qemu-boot.sh" "$IMAGE" "$GPU" 60
+    LOG=$GPU
+    said '\[gpu\] virtio GPU at [0-9a-f:.]+: a 800x600 screen' "the GPU's driver did not make an 800x600 screen"
+    said '\[display\] painted the 800x600 screen from ring 3' "the display did not draw on the GPU's screen"
+    said '\[gpu\] the display.s first flush shown' "the display's changes were not flushed to the GPU"
+    said '\[shell\] ran "echo gpu"' "the shell did not run a line typed on the GPU's screen"
+    [ -s "$GPU.ppm" ] || fail "no picture of the GPU's screen"
+    python3 -I "$HERE/check-pixels.py" "$GPU.ppm" "5,5=E8A838:the band, amber, on the GPU's screen" || fail "the GPU's screen does not show the desktop"
 fi
 exit 0

@@ -86,6 +86,9 @@ mod pc {
     /// The USB driver (an xHCI controller, its keyboards and mice), the
     /// same way.
     pub static USB: &[u8] = program!("usb");
+    /// A virtio GPU's driver (K123): the screen, where the firmware made
+    /// none - the same way.
+    pub static GPU: &[u8] = program!("gpu");
 }
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
@@ -147,6 +150,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("nvme", NVME),
     ("e1000", E1000),
     ("usb", USB),
+    ("gpu", GPU),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),

@@ -30,6 +30,8 @@ device, so keys go in as QEMU's own key events (the monitor's
   see:TEXT
        wait (ten seconds at most) until TEXT is in the log, its commas
        standing for spaces
+  see~~:TEXT
+       the same, up to ninety seconds: for something that takes a while
 
 Why QMP and not the monitor alone: the monitor's `mouse_move` moves
 only relative pointers, so a tablet cannot be moved with it; QMP's
@@ -178,9 +180,10 @@ def main():
     for token in tokens:
         if token in ("~", "~~"):
             has_run(90 if token == "~~" else 10)
-        elif token.startswith("see:"):
-            want = token[4:].replace(",", " ").encode()
-            if not wait_until(lambda: count(log, want) > 0, 10):
+        elif token.startswith(("see:", "see~~:")):
+            long = token.startswith("see~~:")
+            want = token[6 if long else 4:].replace(",", " ").encode()
+            if not wait_until(lambda: count(log, want) > 0, 90 if long else 10):
                 print(f"qmp-type: never saw {want.decode()!r}", file=sys.stderr)
         elif token.startswith("!"):
             qmp.monitor(token[1:].replace(",", " "))
