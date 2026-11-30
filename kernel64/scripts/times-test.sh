@@ -84,7 +84,9 @@ got=$("$TFSTOOL" get "$DISK" big 2> /dev/null | tail -c 4)
 [ "$got" = "mmmm" ] || fail "the host does not read the MiB TheTaaJ added"
 # The disk keeps times now (version 6), and the host's tool writes them.
 DUMP=$("$TFSTOOL" dump "$DISK") || fail "the disk does not dump clean after the boot"
-echo "$DUMP" | grep -q 'format version 6' || fail "the disk was not raised to version 6"
+# (6 or later: a mount raises a disk to the newest version, 7 since the
+# free map, TheTaaJ's taajfs-7.)
+echo "$DUMP" | grep -Eq 'format version ([6-9]|[1-9][0-9])' || fail "the disk was not raised to version 6 or later"
 echo late > "$DISK.late"
 "$TFSTOOL" put "$DISK" late "$DISK.late" > /dev/null || fail "the host's tool cannot write to the version 6 disk"
 rm -f "$DISK.late"
