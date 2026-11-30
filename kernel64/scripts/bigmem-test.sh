@@ -108,4 +108,4 @@ grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the ke
 
 part big | grep -a '^bigmem: touched'
 part checks | grep -a '^bigmem: 60 threads'
-echo "a bigger machine ($ARCH, 4 GB): $CHECKS checks of reserved memory, mmap and big stacks passed; 3 GiB touched and given back; a lowered limit was inherited and ended the program at 64 MiB; a stack overflow and a read of a page unmapped on another CPU both ended the program"
+echo "a bigger machine ($ARCH, 4 GB): $CHECKS checks of reserved memory, mmap and big stacks passed; 3 GiB touched and given back; a lowered limit was inherited and ended the program at 64 MiB; a stack overflow and a read of a page unmapped on another CPU both ended the program; the machine run out of memory: the pressure signal came, the program was ended, the kernel lived on"
