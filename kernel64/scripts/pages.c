@@ -228,7 +228,8 @@ static void zero_checks(void)
     if (fd >= 0)
         close(fd);
     unlink("p.zero");
-    check(munmap(m, size) == 0 && used() <= looked, "unmapped: the frames given back");
+    long held = used();
+    check(munmap(m, size) == 0 && held - used() == 3 * P, "unmapped: the three written pages given back, nothing for the zero page");
     char *again = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(again != MAP_FAILED && all(again, size, 0) && munmap(again, size) == 0,
           "and the zero page is still zeros, for the next");
