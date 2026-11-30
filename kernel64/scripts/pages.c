@@ -447,7 +447,7 @@ static void sharing_checks(void)
     int fd = open("p.cow", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         if (write(fd, "fresh", 5) != 5)
-            check(0, "p.cow written");
+            failures++, printf("pages: failed: p.cow not written\n");
         close(fd);
     }
     char *cow_argv[] = {"pages", "cow", NULL};
