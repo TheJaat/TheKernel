@@ -13,10 +13,11 @@
 #           where the pointer is; the stick must be started (the system's
 #           disk is the virtio one, so it is not used). A tablet (an
 #           absolute pointer without the boot protocol, as VMware's mouse
-#           is) and a hub are there too: not driven, and each named once -
-#           not again on every port event, as VMware showed they were.
+#           is) is there too: not driven, and named once - not again
+#           on every port event, as VMware showed it was. And a hub
+#           (K2): driven, its ports powered, nothing on them.
 #   q35     the q35 under UEFI, with NEC's controller (MSI and MSI-X:
-#           MSI is used), and a stick on it. The firmware drives both
+#           MSI is used), and a stick on it - behind a hub (K2), on its first port. The firmware drives both
 #           before the kernel starts, and the driver must take them over.
 #   polled  NEC's controller with MSI and MSI-X off: the driver polls.
 #           No disk at all: usb serves the disk's requests, with nothing
@@ -91,7 +92,7 @@ HELD="$(keys 'echo ') !sendkey,a,1000 ret ~"
 HOTPLUG="!device_add,usb-kbd see:keyboard,(0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
 boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
     "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0" &
-boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,drive=stick" &
+boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick" &
 boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &
 boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
 SOLE="$(step info 'disk')"
@@ -134,14 +135,19 @@ has "$LOG.pc" '^\[usb\] port [0-9]+: mouse \(0627:0001, [a-zA-Z ]+\) ready$' "th
 got=$(grep -aoE '\[display\] [a-z]+ button at \([0-9]+, [0-9]+\)' "$LOG.pc" | sed -e 's/\[display\] //' -e 's/ button at//' | paste -sd ';')
 [ "$got" = "left (512, 384);right (612, 434);middle (492, 314)" ] || fail "$LOG.pc: the clicks were seen at: $got"
 # The devices not driven: named, once each.
-for what in 'an input device without the boot protocol \(class 0x03\)' 'a hub \(class 0x09\)'; do
+for what in 'an input device without the boot protocol \(class 0x03\)'; do
     count=$(text "$LOG.pc" | grep -acE "^\[usb\] port [0-9]+: [0-9a-f]{4}:[0-9a-f]{4}, [a-z ]+, $what - not driven$")
     [ "$count" = 1 ] || fail "$LOG.pc: \"$what - not driven\" was logged $count times, not once"
 done
-# The stick: started, though the system's disk is the virtio one.
+# The hubs (K2): driven, once each; QEMU's has 8 ports.
 for machine in pc q35; do
-    has "$LOG.$machine" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the USB stick was not started"
+    count=$(text "$LOG.$machine" | grep -acE '^\[usb\] port [0-9]+: a hub \(0409:55aa, full speed\), 8 ports$')
+    [ "$count" = 1 ] || fail "$LOG.$machine: the hub was named $count times, not once"
 done
+# The stick: started, though the system's disk is the virtio one - on
+# q35 behind the hub, on its first port (K2).
+has "$LOG.pc" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the USB stick was not started"
+has "$LOG.q35" '^\[usb\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 24576 sectors \(12 MiB\) ready$' "the USB stick behind the hub was not started"
 # Plugged in while running, typed on, pulled out.
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
 has "$LOG.hot" '^\[usb\] port [0-9]+: unplugged$' "the keyboard was not seen to go"
