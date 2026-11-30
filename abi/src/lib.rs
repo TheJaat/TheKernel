@@ -2012,6 +2012,12 @@ pub mod block {
     /// two superblock slots (sectors 0 and 8), which TaajFS's commits
     /// write in turn, are where a test can count on dying.
     pub const CRASH_AT: u8 = 9;
+    /// No payload. The machine is about to be switched off (K8): FLUSH,
+    /// then whatever the disk wants told before its power goes - NVMe's
+    /// shutdown notification, ATA's STANDBY IMMEDIATE (heads parked,
+    /// cache written). Answered when done; a request after it may wake
+    /// the disk again. Only on the channel that may write; init sends it.
+    pub const SHUT_DOWN: u8 = 10;
 
     /// A CRASH_AT request.
     pub fn crash_at_request(sector: u64) -> [u8; REQUEST_SIZE] {
