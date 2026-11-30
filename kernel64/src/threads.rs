@@ -470,6 +470,11 @@ pub fn cpus() -> usize {
     policy().cpu_count()
 }
 
+/// The same, or None before the threads start (the boot's self-tests).
+pub fn try_cpus() -> Option<usize> {
+    try_policy().map(|policy| policy.cpu_count())
+}
+
 /// Gives thread `id` a new priority (journal entry 124). A thread more
 /// important than one running somewhere it may use takes that CPU: this
 /// one when the call returns (syscall.rs), another by an interrupt.

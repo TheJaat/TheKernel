@@ -159,8 +159,22 @@ fn heap() {
         assert!(total > total_before, "the heap did not grow");
         kprintln!("[selftest] heap: Box, Vec, String; grew from {} KiB to {} KiB", total_before / 1024, total / 1024);
     }
-    let (used_after, _) = mm::heap_usage();
+    let (used_after, total_after) = mm::heap_usage();
     assert_eq!(used_after, used_before, "dropping everything did not free everything");
+    // The 4 MiB gone left a free tail: given back, its frames free again
+    // (K85).
+    let free_before = mm::with_frames(|frames| frames.free_frames());
+    let pages = mm::trim_heap();
+    let (_, total_trimmed) = mm::heap_usage();
+    let free_after = mm::with_frames(|frames| frames.free_frames());
+    assert!(pages > 0, "the heap gave nothing back");
+    assert_eq!(total_trimmed + pages * 4096, total_after, "the heap's size did not come down by what it gave back");
+    assert!(free_after >= free_before + pages, "the frames given back are not free");
+    // And it grows again.
+    let again: Vec<u64> = (0..256 * 1024).collect();
+    assert_eq!(again[256 * 1024 - 1], 256 * 1024 - 1);
+    drop(again);
+    kprintln!("[selftest] heap: gave back {} KiB it no longer used, and grew again", pages * 4);
 }
 
 /// The timer interrupt arrives, at the rate it was set to: ten ticks,

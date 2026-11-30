@@ -104,6 +104,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             _ => Err(Error::UnknownCall),
         }
     };
+    // The heap's free tail given back, if a free made one (K85): here,
+    // where waiting for the other CPUs is safe.
+    crate::mm::trim_heap();
     // A call that woke a thread more important than this one, here on
     // this CPU (a futex, a channel), has asked this CPU to choose again:
     // it does so now, not at the next timer tick (journal entry 124).

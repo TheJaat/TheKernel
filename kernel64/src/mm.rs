@@ -429,8 +429,76 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        self.state.lock().heap.deallocate(pointer, layout);
+        let mut state = self.state.lock();
+        let (start, size) = state.heap.deallocate(pointer, layout);
+        // A big free tail: given back later, from a place that may wait
+        // for the other CPUs (`trim_heap`), not here, where interrupts
+        // are off and the heap is locked (K85).
+        if start + size == state.end as usize && size as u64 >= TRIM_AT {
+            TRIM_WANTED.store(true, Ordering::Relaxed);
+        }
     }
+}
+
+/// How big a free tail of the heap must be to be given back: twice
+/// what the heap grows by, so that it does not grow and shrink again
+/// and again around one size.
+const TRIM_AT: u64 = 2 * HEAP_GROWTH;
+/// A free tail that big exists (`dealloc` saw it).
+static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Gives the frames of the heap's free tail back (K85), if `dealloc` saw
+/// one: called where waiting for the other CPUs is safe - after a system
+/// call, with interrupts on and no lock held. Returns the pages given
+/// back.
+///
+/// The tail first leaves the heap's free list (under the heap's lock),
+/// so nothing can be handed out there; then its pages are unmapped and
+/// every CPU forgets them, a batch at a time, before their frames are
+/// freed. The heap's end comes down only if nothing grew the heap
+/// meanwhile - growing maps at the end, past the tail, so the two never
+/// meet; if it did grow, the tail stays a hole in the heap's addresses.
+pub fn trim_heap() -> usize {
+    if !TRIM_WANTED.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let (start, end) = {
+        let mut state = HEAP.state.lock();
+        let end = state.end;
+        match state.heap.release_tail(end as usize, PAGE_SIZE as usize, TRIM_AT as usize) {
+            Some(new_end) => (new_end as u64, end),
+            None => return 0,
+        }
+    };
+    const BATCH: usize = 64;
+    let mut given = 0;
+    let mut at = start;
+    while at < end {
+        let mut frames = [PhysAddr::new(0); BATCH];
+        let mut count = 0;
+        let batch_start = at;
+        with_memory(|tables, _| {
+            while at < end && count < BATCH {
+                if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
+                    frames[count] = frame;
+                    count += 1;
+                }
+                at += PAGE_SIZE;
+            }
+        });
+        crate::tlb::kernel_unmapped(batch_start, at);
+        with_frames(|allocator| {
+            for &frame in &frames[..count] {
+                allocator.free(frame);
+            }
+        });
+        given += count;
+    }
+    let mut state = HEAP.state.lock();
+    if state.end == end {
+        state.end = start;
+    }
+    given
 }
 
 /// (bytes in use, bytes the heap holds).

@@ -44,6 +44,10 @@ mod x86 {
     /// Set by a CPU that wants this one to reload CR3; cleared by this
     /// one once it has.
     static PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+    /// The same for the kernel's own (global) pages (K85): set when the
+    /// kernel took pages out of its heap; the CPU then forgets all it
+    /// remembered, global pages too.
+    static KERNEL_PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
     /// Every CPU now running the tables at `root` forgets what it
     /// remembered of them, this one included. Returns when they have.
@@ -74,6 +78,35 @@ mod x86 {
         arch::restore_interrupts(were_enabled);
     }
 
+    /// Every CPU forgets what it remembered of the kernel's own pages
+    /// (K85), this one included; returns when they have. Called after the
+    /// kernel unmapped pages of its own, before their frames are reused.
+    /// The kernel's pages are global - CR3's reload keeps them - so each
+    /// CPU drops everything it remembered (`forget_all`).
+    pub fn shootdown_kernel() {
+        let were_enabled = arch::disable_interrupts();
+        let me = arch::cpu();
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Before the threads start, the boot CPU is the only one.
+        let cpus = crate::threads::try_cpus().unwrap_or(1);
+        let all = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+        let others = all & !(1 << me);
+        for (cpu, pending) in KERNEL_PENDING.iter().enumerate() {
+            if others & (1 << cpu) != 0 {
+                pending.store(true, Ordering::SeqCst);
+            }
+        }
+        if others != 0 {
+            arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
+        }
+        forget_all();
+        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others & (1 << cpu) != 0 && pending.load(Ordering::SeqCst)) {
+            answer();
+            core::hint::spin_loop();
+        }
+        arch::restore_interrupts(were_enabled);
+    }
+
     /// TLB_VECTOR arrived, or a waiting CPU looks: if this CPU was asked,
     /// it forgets.
     pub fn answer() {
@@ -82,6 +115,30 @@ mod x86 {
         // is answered by the reload, or by the next interrupt.
         if PENDING[me].swap(false, Ordering::SeqCst) {
             reload();
+        }
+        if KERNEL_PENDING[me].swap(false, Ordering::SeqCst) {
+            forget_all();
+        }
+    }
+
+    /// Everything this CPU remembered, the kernel's global pages too: CR4's
+    /// global-pages bit (PGE) switched off and on again does that.
+    fn forget_all() {
+        const PGE: u64 = 1 << 7;
+        // SAFETY: CR4 written back as it was, the bit off for a moment;
+        // nothing else about the CPU changes, only what it remembered.
+        unsafe {
+            core::arch::asm!(
+                "mov {c}, cr4",
+                "mov {t}, {c}",
+                "and {t}, {mask}",
+                "mov cr4, {t}",
+                "mov cr4, {c}",
+                c = out(reg) _,
+                t = out(reg) _,
+                mask = in(reg) !PGE,
+                options(nostack, preserves_flags)
+            );
         }
     }
 
@@ -97,6 +154,25 @@ mod x86 {
 
 #[cfg(target_arch = "x86_64")]
 pub use x86::{answer, shootdown};
+
+/// The kernel took the pages `start..end` (virtual) out of its own map
+/// (K85, the heap giving back): every CPU forgets them before their
+/// frames go back. x86_64: each CPU forgets everything (`shootdown_kernel`).
+#[cfg(target_arch = "x86_64")]
+pub fn kernel_unmapped(_start: u64, _end: u64) {
+    x86::shootdown_kernel();
+}
+
+/// AArch64: the broadcast TLB instruction reaches every CPU, a page at a
+/// time.
+#[cfg(target_arch = "aarch64")]
+pub fn kernel_unmapped(start: u64, end: u64) {
+    let mut page = start;
+    while page < end {
+        crate::arch::mmu::flush(page);
+        page += kernel64::memory::addr::PAGE_SIZE;
+    }
+}
 
 /// AArch64: mmu::flush was already seen by every CPU.
 #[cfg(target_arch = "aarch64")]
