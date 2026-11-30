@@ -55,7 +55,7 @@
 //!   same thread take turns, so it is queued once;
 //! - **the directory** (thread number to its record) is locked only for
 //!   a look-up, an addition or a removal - never while deciding. Since
-//!   K194 (journal entry NNN) no wake-up a wait queue or a timer makes
+//!   K194 (journal entry 249) no wake-up a wait queue or a timer makes
 //!   looks there: wait queues keep each waiter's `Waker` (its record),
 //!   and the sleeper sets keep the records too. Only a wake by number
 //!   (`wake`: a signal, a kill) still looks a thread up.

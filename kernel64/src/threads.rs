@@ -886,7 +886,7 @@ pub extern "C" fn thread_entry() -> ! {
 /// Each waiter is kept as its `Waker` - the scheduler's record of it -
 /// not its number, so that `wake_all` needs no look-up in the
 /// scheduler's directory, a lock every CPU's wake-ups used to share
-/// (K194, journal entry NNN).
+/// (K194, journal entry 249).
 pub struct WaitQueue {
     waiters: IrqLock<VecDeque<Waker>>,
 }
