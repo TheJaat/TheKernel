@@ -620,14 +620,15 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     if writable {
         flags |= Flags::WRITABLE;
     }
-    let mapped = mm::with_frames(|frames| {
-        // A program's page: never one of the kernel's reserve (K85).
-        let frame = frames.allocate_for_program()?;
+    // A program's page: never one of the kernel's reserve (K85); from
+    // this CPU's own frames, and zeroed, without the allocator's lock
+    // (K69), which only a new page table takes.
+    let mapped = mm::program_frame().and_then(|frame| {
         // SAFETY: a fresh frame, through the direct map. Zeroed: what
         // its last owner left there must not be seen.
         unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
-        if tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames).is_err() {
-            frames.free(frame); // no frame left for a page table
+        if tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
+            mm::with_frames(|frames| frames.free(frame)); // no frame left for a page table
             return None;
         }
         Some(())

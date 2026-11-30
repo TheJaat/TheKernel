@@ -41,7 +41,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ops::Range;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_ACPI_NVS, MEMORY_ACPI_RECLAIMABLE};
 use kernel64::memory::addr::{
@@ -50,7 +50,7 @@ use kernel64::memory::addr::{
 use kernel64::memory::frame::FrameAllocator;
 use heap::Heap;
 use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
-use kernel64::paging::{Flags, MapError, PageSize, PageTables};
+use kernel64::paging::{FrameSource, Flags, MapError, PageSize, PageTables};
 use kernel64::acpi::PhysicalMemory;
 
 use crate::arch::mmu;
@@ -100,6 +100,70 @@ pub fn kernel_root() -> u64 {
 /// page tables, which are not the kernel's.
 pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
     f(FRAMES.lock().as_mut().expect("memory not initialised"))
+}
+
+// ---- each CPU's own frames (K69) ------------------------------------------
+
+/// Frames a CPU keeps for programs' pages, and how many it takes from
+/// the allocator at a time.
+const CPU_FRAMES: usize = 16;
+
+struct CpuFrames {
+    frames: [u64; CPU_FRAMES],
+    count: usize,
+}
+
+/// Each CPU's frames for programs' pages (K69): a page fault takes one
+/// without the allocator's lock, which is taken once for 16 of them. A
+/// CPU's lock is taken by that CPU only, unless a thread moved between
+/// reading its number and taking it - then two share one, which is only
+/// slower. Lock order: a process's tables, a CPU's frames, FRAMES.
+static CPU_CACHES: [IrqLock<CpuFrames>; kernel64::smp::MAX_CPUS] =
+    [const { IrqLock::new(CpuFrames { frames: [0; CPU_FRAMES], count: 0 }) }; kernel64::smp::MAX_CPUS];
+
+/// Frames in the CPUs' caches: free, though not the allocator's.
+static CACHED: AtomicUsize = AtomicUsize::new(0);
+
+/// A frame for a program's page (K69), not zeroed: from this CPU's own,
+/// filled from the allocator when they run out. None rather than a
+/// frame of the kernel's reserve (K85).
+pub fn program_frame() -> Option<PhysAddr> {
+    let mut cache = CPU_CACHES[mmu_cpu()].lock();
+    if cache.count == 0 {
+        with_frames(|frames| {
+            while cache.count < CPU_FRAMES {
+                let Some(frame) = frames.allocate_for_program() else { break };
+                let at = cache.count;
+                cache.frames[at] = frame.as_u64();
+                cache.count += 1;
+            }
+        });
+        CACHED.fetch_add(cache.count, Ordering::Relaxed);
+    }
+    if cache.count == 0 {
+        return None;
+    }
+    cache.count -= 1;
+    CACHED.fetch_sub(1, Ordering::Relaxed);
+    Some(PhysAddr::new(cache.frames[cache.count]))
+}
+
+fn mmu_cpu() -> usize {
+    crate::arch::cpu()
+}
+
+/// The frame allocator as a `FrameSource` that takes its lock only when
+/// a frame is asked for or given back - for a mapping that seldom needs
+/// a new page table (K69).
+pub struct LockedFrames;
+
+impl FrameSource for LockedFrames {
+    fn allocate_frame(&mut self) -> Option<PhysAddr> {
+        with_frames(|frames| frames.allocate())
+    }
+    fn free_frame(&mut self, frame: PhysAddr) {
+        with_frames(|frames| frames.free(frame));
+    }
 }
 
 extern "C" {
@@ -699,7 +763,8 @@ pub fn boot_free_frames() -> u64 {
 pub fn unused_frames() -> usize {
     let waiting = SLOTS.lock().free.len();
     let heap_pages = HEAP.state.lock().heap.total() / PAGE_SIZE as usize;
-    with_memory(|_, frames| frames.free_frames()) + waiting * STACK_PAGES as usize + heap_pages
+    let cached = CACHED.load(Ordering::Relaxed);
+    with_memory(|_, frames| frames.free_frames()) + cached + waiting * STACK_PAGES as usize + heap_pages
 }
 
 /// Whether a backtrace may read the word at `address`, having come from
