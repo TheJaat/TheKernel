@@ -80,6 +80,9 @@ struct Shared {
     state: IrqLock<Channel<Capability>>,
     /// readable[n]: threads waiting for a message at end n.
     readable: [WaitQueue; 2],
+    /// writable[n]: threads waiting for room to send from end n (K64) -
+    /// woken when the other end takes a message, or closes.
+    writable: [WaitQueue; 2],
     /// Whose it is (K103): the account of the program that made it,
     /// given back its count when the channel goes. None for the kernel's.
     account: Option<Arc<Account>>,
@@ -117,6 +120,7 @@ fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
     let shared = Arc::new(Shared {
         state: IrqLock::new(Channel::new(abi::CHANNEL_QUEUE_MAX)),
         readable: [WaitQueue::new(), WaitQueue::new()],
+        writable: [WaitQueue::new(), WaitQueue::new()],
         account,
     });
     let end = |n| Object::Channel(Arc::new(ChannelEnd { shared: Arc::clone(&shared), end: n }));
@@ -142,6 +146,8 @@ impl Drop for ChannelEnd {
     fn drop(&mut self) {
         let unread = self.shared.state.lock().close(self.end);
         self.shared.readable[peer(self.end)].wake_all();
+        // A send to a closed end fails at once: no longer a wait.
+        self.shared.writable[peer(self.end)].wake_all();
         bury(unread);
     }
 }
@@ -269,6 +275,8 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
         // Nothing can fail now: take the message, install its handles.
         let message = state.receive(end.end).expect("peeked");
         drop(state);
+        // Room for one more: who waits to send to this end (K64).
+        end.shared.writable[peer(end.end)].wake_all();
         let installed: Vec<Handle> = message
             .handles
             .into_iter()
@@ -687,6 +695,8 @@ pub fn memory_size(handle: Handle) -> Result<u64, Error> {
 /// Something `object_wait` can wait for.
 enum Waitable {
     Channel(Arc<ChannelEnd>),
+    /// Room to send from this end (K64).
+    Writable(Arc<ChannelEnd>),
     Process(Arc<process::Process>),
     Interrupt(&'static InterruptLine),
     Pressure,
@@ -697,6 +707,8 @@ impl Waitable {
         match self {
             // Ready if a receive would not wait: a message, or a closed peer.
             Waitable::Channel(end) => !matches!(end.shared.state.lock().peek(end.end), Ok(None)),
+            // Ready if a send would not wait: room, or a closed peer.
+            Waitable::Writable(end) => !matches!(end.shared.state.lock().can_send(end.end), Err(Error::QueueFull)),
             Waitable::Process(p) => p.exit_code().is_some(),
             Waitable::Interrupt(line) => line.is_pending(),
             Waitable::Pressure => crate::pressure::ready(),
@@ -706,6 +718,7 @@ impl Waitable {
     fn queue(&self) -> &crate::threads::WaitQueue {
         match self {
             Waitable::Channel(end) => &end.shared.readable[end.end],
+            Waitable::Writable(end) => &end.shared.writable[end.end],
             Waitable::Process(_) => &process::EXITS,
             Waitable::Interrupt(line) => line.waiters(),
             Waitable::Pressure => &crate::pressure::WAITERS,
@@ -723,24 +736,44 @@ pub fn object_wait_until(handles: u64, count: u64, deadline: Option<u64>) -> Res
     if count == 0 || count > abi::WAIT_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
-    let handles = handles_from_user(handles, count)?;
+    let entries: Vec<(Handle, u64)> = handles_from_user(handles, count)?.into_iter().map(|h| (h, abi::wait::READY)).collect();
+    wait_for(&entries, deadline)
+}
+
+/// call::OBJECT_WAIT_FOR (K64): (handle, what) pairs, each what one of
+/// `abi::wait`'s.
+pub fn object_wait_for(entries: u64, count: u64, deadline: u64) -> Result<u64, Error> {
+    if count == 0 || count > abi::WAIT_HANDLES_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let words = handles_from_user(entries, count * 2)?;
+    let entries: Vec<(Handle, u64)> = words.as_chunks::<2>().0.iter().map(|&[h, what]| (h, what)).collect();
+    wait_for(&entries, (deadline != abi::wait::FOREVER).then_some(deadline))
+}
+
+fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Error> {
     let process = me()?;
     let waitables: Vec<Waitable> = {
         let table = process.handles.lock();
-        handles
+        entries
             .iter()
-            .map(|&h| match table.get(h, Rights(0))? {
-                Object::Channel(end) => {
+            .map(|&(h, what)| match (table.get(h, Rights(0))?, what) {
+                (Object::Channel(end), abi::wait::READY) => {
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Channel(Arc::clone(end)))
                 }
-                Object::Process(p) => Ok(Waitable::Process(Arc::clone(p))),
-                Object::Interrupt(line) => {
+                (Object::Channel(end), abi::wait::WRITABLE) => {
+                    table.get(h, Rights(rights::SEND))?;
+                    Ok(Waitable::Writable(Arc::clone(end)))
+                }
+                (Object::Process(p), abi::wait::READY) => Ok(Waitable::Process(Arc::clone(p))),
+                (Object::Interrupt(line), abi::wait::READY) => {
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Interrupt(line))
                 }
-                Object::Pressure => Ok(Waitable::Pressure),
-                _ => Err(Error::WrongType),
+                (Object::Pressure, abi::wait::READY) => Ok(Waitable::Pressure),
+                (_, abi::wait::READY | abi::wait::WRITABLE) => Err(Error::WrongType),
+                _ => Err(Error::InvalidArgument),
             })
             .collect::<Result<_, _>>()?
     };

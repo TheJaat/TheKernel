@@ -328,6 +328,23 @@ pub mod call {
     /// program with a cache gives some back. It stays ready while memory
     /// is low (K86, TheTaaJ memory-1).
     pub const MEMORY_PRESSURE: u64 = 50;
+    /// object_wait_for(entries, count, deadline) - as object_wait_until,
+    /// but each of the `count` entries is two u64s: a handle and what to
+    /// wait for, one of `wait`'s - READY (as object_wait) or WRITABLE (a
+    /// channel a send would not find full: room, or a closed peer; its
+    /// handle needs SEND). `deadline` is a tick count, or wait::FOREVER.
+    /// Returns the index of an entry that is ready (K64, TheTaaJ ipc-1).
+    pub const OBJECT_WAIT_FOR: u64 = 51;
+}
+
+/// What an entry of object_wait_for waits for (K64).
+pub mod wait {
+    /// What object_wait waits for: a message, an end, an interrupt.
+    pub const READY: u64 = 0;
+    /// A channel that a send would not find full.
+    pub const WRITABLE: u64 = 1;
+    /// No deadline.
+    pub const FOREVER: u64 = u64::MAX;
 }
 
 /// SCHED_SET's and SCHED_GET's words (journal entry 124). Priorities run

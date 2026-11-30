@@ -99,6 +99,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::SCHED_GET => ipc::sched_get(args[0], args[1], args[2]),
             call::DEVICE => crate::device::call(args[0], args[1], args[2], args[3]),
             call::MEMORY_PRESSURE => crate::ipc::memory_pressure(),
+            call::OBJECT_WAIT_FOR => ipc::object_wait_for(args[0], args[1], args[2]),
             // Taken before dispatch, by the architecture's own code: it
             // changes every register. Here only if that code did not.
             call::SIGNAL_RETURN => Err(Error::UnknownCall),
