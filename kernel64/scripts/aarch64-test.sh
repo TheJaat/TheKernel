@@ -282,7 +282,7 @@ boot() {
     need "$log" "\[memory\] own page tables at 0x4[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
-    need "$log" "\[selftest\] frames: allocate, free, reuse; the kernel's own are not free"
+    need "$log" "\[selftest\] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free"
     need "$log" "\[selftest\] top of memory: the highest free frame, at 0x$top, written and read back"
     need "$log" "\[selftest\] paging: map, alias through the direct map, unmap"
     need "$log" "\[selftest\] protections: code RX, rodata R, data RW\+NX, null and stack guard unmapped"
@@ -419,7 +419,7 @@ TIMER="not described" QEMU_ARGS="-dtb $OUT/notimer.dtb" job notimer boot notimer
 "$HERE/scripts/dtb-reserve.py" "$OUT/reserved-top.dtb" "$OUT/reserved.dtb" 0x40000000 0x10000
 KEPT=16 QEMU_ARGS="-dtb $OUT/reserved.dtb" ALSO="\[tree\] reserved    0x40000000 - 0x40010000
 \[tree\] reserved    0x5f000000 - 0x60000000
-bitmap 48 KiB at 0x40010000" job reserved boot reserved 1 512 1 2 hvc
+bitmap 143 KiB at 0x40010000" job reserved boot reserved 1 512 1 2 hvc
 # The same at the top of 6 GiB: memory the kernel is only given in the
 # second go, where what is reserved has to be taken out a second time.
 "$HERE/scripts/dtb-reserve.py" "$OUT/virt.dtb" "$OUT/reserved-high.dtb" 0x1bf000000 0x1000000

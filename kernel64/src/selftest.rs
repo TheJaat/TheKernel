@@ -42,10 +42,16 @@ fn frames() {
         let b = frames.allocate().expect("no free frame");
         assert_ne!(a, b);
         frames.free(a);
-        assert_eq!(frames.allocate(), Some(a), "a freed frame is reused first");
-        frames.free(a);
+        assert!(frames.is_free(a), "a freed frame is not free");
         frames.free(b);
         assert_eq!(frames.free_frames(), before);
+        // A block for a 2 MiB page (K90): on its own boundary, and given
+        // back whole.
+        let blocks = frames.free_blocks();
+        let big = frames.allocate_block(9).expect("no free 2 MiB block");
+        assert_eq!(big.as_u64() % (2 << 20), 0, "a 2 MiB block off its boundary");
+        frames.free_block(big, 9);
+        assert_eq!(frames.free_blocks(), blocks, "a block given back did not join its buddies again");
 
         // The kernel's own memory must never be handed out: first
         // page, last page, and the page under the boot stack (not
@@ -56,10 +62,10 @@ fn frames() {
             assert!(!frames.is_free(physical), "the kernel's page at {address:#x} is free memory");
         }
     });
-    kprintln!("[selftest] frames: allocate, free, reuse; the kernel's own are not free");
+    kprintln!("[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free");
 }
 
-/// The frame allocator hands out the lowest frame first, so nothing
+/// The frame allocator hands out the lowest blocks first, so nothing
 /// else at boot goes near the top of memory - where a memory map read
 /// wrongly, or a direct map that stops short, would show. Take the
 /// highest free frame and use it.
