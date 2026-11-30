@@ -201,9 +201,11 @@ steps="$steps $(keys 'counter attention 2') spc shift-7 ret see:[counter],window
 go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
 steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
-steps="$steps $(keys 'display contrast on') ret see:high,contrast,on !screendump,$LOG.contrast.ppm"
+# The windows' programs are told too (K127): the picture waits for the
+# counter and the terminal to have drawn in it.
+steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on see:window,1:,high,contrast,on !screendump,$LOG.contrast.ppm"
 steps="$steps $(keys 'display zoom 2') ret see:[display],zoom,2 !screendump,$LOG.zoom.ppm"
-steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:high,contrast,off"
+steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:[counter],high,contrast,off see:window,1:,high,contrast,off !screendump,$LOG.contrast-off.ppm"
 # The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
@@ -335,7 +337,7 @@ grep -a 'has not answered for' "$LOG" && fail "a service stopped answering durin
 # The pictures: the clock in the band (navy digits on amber), the
 # notification's box at the top right under the panel; high contrast's
 # yellow band; the magnifier, every desktop pixel a 2x2 square.
-for picture in panel contrast zoom; do [ -s "$LOG.$picture.ppm" ] || fail "no picture of the screen: $picture"; done
+for picture in panel contrast contrast-off zoom; do [ -s "$LOG.$picture.ppm" ] || fail "no picture of the screen: $picture"; done
 python3 -I "$HERE/check-pixels.py" "$LOG.panel.ppm" \
     "636,56=E8A838:the notification's amber edge (K126)" \
     "640,88=101830:the notification's navy inside" || fail "the notification is not drawn where it should be"
@@ -349,6 +351,22 @@ lit = sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == navy for y in r
 sys.exit(0 if lit >= 40 else "the clock has %d navy pixels in the band, not 40 or more" % lit)
 ' "$LOG.panel.ppm" || fail "the clock is not in the band (K119)"
 python3 -I "$HERE/check-pixels.py" "$LOG.contrast.ppm" "250,55=FFFF00:the band, yellow in high contrast (K127)" || fail "high contrast did not change the band"
+# The programs' own content (K127): the counter's panel and the
+# terminal's pad black, and back after "off". The counter's content is
+# at its frame's corner + (1, 23); the terminal's at (520, 353), where
+# it was moved back to, its pad 3 pixels at least.
+said '\[display\] high contrast told to [0-9]+ windows' "the display did not tell the windows high contrast was on (K127)"
+said '\[term\] window 1: high contrast off' "the terminal did not go back from high contrast (K127)"
+CAT=$(grep -aoE '\[display\] window [0-9]+ "counter" opened, 240x110 at \([0-9]+, [0-9]+\)' "$LOG" | tail -n 1 | grep -oE '\([0-9]+, [0-9]+\)' | tr -d '(),')
+set -- $CAT
+[ $# -eq 2 ] || fail "the display did not say where the last counter is"
+CX=$(($1 + 1 + 4)); CY=$(($2 + 23 + 4))
+python3 -I "$HERE/check-pixels.py" "$LOG.contrast.ppm" \
+    "$CX,$CY=000000:the counter's panel, black in high contrast" \
+    "521,553=000000:the terminal's pad, black in high contrast" || fail "the programs did not draw in high contrast (K127)"
+python3 -I "$HERE/check-pixels.py" "$LOG.contrast-off.ppm" \
+    "$CX,$CY=283044:the counter's panel, as it was" \
+    "521,553=101830:the terminal's pad, as it was" || fail "the programs did not go back from high contrast (K127)"
 python3 -I -c '
 import sys
 data = open(sys.argv[1], "rb").read()

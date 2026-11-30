@@ -151,7 +151,10 @@ for file in "$HERE/../../../image/testdata/base420.jpg:pic.jpg" "$HERE/../../../
 done
 printf 'a note\n' > "$LOG.note.txt"
 "$TFSTOOL" put "$DISK" pics/note.txt "$LOG.note.txt" > /dev/null || fail "cannot put note.txt on the disk"
-steps="$steps $(keys 'calc') spc shift-7 ret see:[calc],window 1 2 shift-equal 3 shift-8 4 ctrl-j see:12+3*4,=,24 alt-f4 see:[calc],closed"
+# calc opened in high contrast (K127): told so as it opens, drawn in it.
+steps="$steps $(keys 'display contrast on') ret see:high,contrast,on"
+steps="$steps $(keys 'calc') spc shift-7 ret see:[calc],window see:[app],high,contrast,on !screendump,$LOG.calc.ppm 1 2 shift-equal 3 shift-8 4 ctrl-j see:12+3*4,=,24 alt-f4 see:[calc],closed"
+steps="$steps $(keys 'display contrast off') ret see:high,contrast,off"
 steps="$steps $(keys 'view pics') slash $(keys 'pic') dot $(keys 'jpg') spc shift-7 ret see:[view],pics/pic.jpg: shift-equal see:own,size alt-f4 see:[view],closed"
 steps="$steps $(keys 'fileman pics') spc shift-7 ret see:[fileman],window down down see:preview,of,pic.jpg !screendump,$LOG.fileman.ppm delete see:asked:,Remove ctrl-j see:removed alt-f4 see:[fileman],closed"
 steps="$steps $(keys 'settings') spc shift-7 ret see:[settings],window ctrl-j see:asked:,Pointer alt-f4 see:[settings],closed"
@@ -253,6 +256,14 @@ python3 -I "$HERE/check-pixels.py" "$LOG.menu.ppm" \
 python3 -I "$HERE/check-pixels.py" "$LOG.dialog.ppm" \
     "322,555=E8A838:the dialog's edge" \
     "324,555=283044:inside the dialog" || fail "the go-to dialog is not drawn as it should be (K121)"
+# calc in high contrast (K127): its panel black, at its content's corner
+# (the frame's + (1, 23)) and 4 in.
+said '\[app\] high contrast on' "calc, opened in high contrast, was not told (K127)"
+[ -s "$LOG.calc.ppm" ] || fail "no picture of calc in high contrast"
+AT=$(grep -aoE '\[display\] window [0-9]+ "calc" opened, [0-9]+x[0-9]+ at \([0-9]+, [0-9]+\)' "$LOG" | tail -n 1 | grep -oE '\([0-9]+, [0-9]+\)' | tr -d '(),')
+set -- $AT
+[ $# -eq 2 ] || fail "the display did not say where calc's window is"
+python3 -I "$HERE/check-pixels.py" "$LOG.calc.ppm" "$(($1 + 5)),$(($2 + 27))=000000:calc's panel, black in high contrast" || fail "calc did not draw in high contrast (K127)"
 # fileman's icons (K122), drawn from the PNGs of user/icons: its list at
 # (12, 44) in the window, a row 24 high, each icon 16 in and 4 down in
 # its row. Where the window is, the display says.
