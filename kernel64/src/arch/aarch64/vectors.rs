@@ -490,7 +490,10 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
         // A read or write that found no page: reserved memory not yet
         // touched, perhaps - filled, and the instruction runs again.
         if let Some(abort) = syndrome.abort() {
-            if matches!(abort.cause, Cause::NotMapped { .. }) && abort.access != Access::Execute {
+            // Or a write a page there does not allow: a program's page
+            // still shared with its file, copied now (K87).
+            let copy = matches!(abort.cause, Cause::NotAllowed { .. }) && abort.access == Access::Write;
+            if (matches!(abort.cause, Cause::NotMapped { .. }) || copy) && abort.access != Access::Execute {
                 match crate::process::fault_in(fault_address(), abort.access == Access::Write) {
                     crate::process::Fault::Filled => {
                         crate::signals::on_return(frame);

@@ -149,6 +149,9 @@ pub struct Process {
     /// if every page is its own.
     #[allow(dead_code)] // held, never read: dropping it frees the frames
     image: Option<Arc<MemoryObject>>,
+    /// Its writable pages that are still the sealed file's (K87): copied
+    /// the first time they are written. Fixed when it is loaded.
+    cow: Vec<core::ops::Range<u64>>,
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
@@ -208,7 +211,11 @@ impl Process {
                 if at >= MAPPING_AREA.start {
                     return Err(Error::AccessDenied);
                 }
-                physical = self.own_copy(tables, at, translation.physical, translation.flags)?;
+                let mut flags = translation.flags;
+                if self.cow.iter().any(|range| range.contains(&at)) {
+                    flags |= Flags::WRITABLE; // its own now: K87's copy, made early
+                }
+                physical = self.own_copy(tables, at, translation.physical, flags)?;
                 copied = true;
             }
             let there = phys_to_virt(physical).as_mut_ptr::<u8>();
@@ -587,10 +594,47 @@ pub enum Fault {
 pub fn fault_in(address: u64, write: bool) -> Fault {
     crate::tracing::point(abi::trace::kind::FAULT, address);
     let Some(process) = current() else { return Fault::NotOurs };
+    if write {
+        if let Some(fault) = copy_on_write(&process, address) {
+            return fault;
+        }
+    }
     let mappings = process.mappings.lock();
     let mut tables = process.tables.lock();
     let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
     fill(&process, &mappings, tables, address, write)
+}
+
+/// A write to a page of the program's that is still its sealed file's
+/// (K87): the page gets a copy of its own, writable. None if `address`
+/// is not such a page. Takes the tables' lock itself, and lets it go
+/// before every CPU is told: one may be waiting for it, with its
+/// interrupts off.
+fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
+    if !process.cow.iter().any(|range| range.contains(&address)) {
+        return None;
+    }
+    let page = address & !(PAGE_SIZE - 1);
+    let copied = {
+        let mut tables = process.tables.lock();
+        let tables = tables.as_mut()?;
+        let translation = tables.translate(VirtAddr::new(page))?;
+        if translation.flags.contains(Flags::WRITABLE) {
+            return Some(Fault::Filled); // copied already, by another thread
+        }
+        if translation.flags.contains(Flags::OWNED) {
+            return None;
+        }
+        process.own_copy(tables, page, translation.physical, translation.flags | Flags::WRITABLE)
+    };
+    match copied {
+        Ok(_) => {
+            mmu::commit_mappings();
+            crate::tlb::shootdown(process.root);
+            Some(Fault::Filled)
+        }
+        Err(_) => Some(Fault::NoMemory),
+    }
 }
 
 /// Kills the current process for a page it could not have - the fault
@@ -864,6 +908,7 @@ fn load_from(
     .ok_or(LoadError::OutOfMemory)?;
 
     let mut pages_shared = 0u64;
+    let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
     let loaded = mm::with_frames(|frames| -> Result<(), LoadError> {
         // A page at `virt`: zeroed, then `bytes` of the file from
         // `from` written at `at` in it.
@@ -874,8 +919,16 @@ fn load_from(
                     mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
                 }
                 pages_shared += 1;
+                // A writable page is shared read-only until it is written
+                // (K87): then it gets a copy of its own.
+                if flags.contains(Flags::WRITABLE) {
+                    match cow.last_mut() {
+                        Some(last) if last.end == virt => last.end += PAGE_SIZE,
+                        _ => cow.push(virt..virt + PAGE_SIZE),
+                    }
+                }
                 return tables
-                    .map(VirtAddr::new(virt), frame, PageSize::Size4K, flags | Flags::USER, frames)
+                    .map(VirtAddr::new(virt), frame, PageSize::Size4K, flags.without(Flags::WRITABLE) | Flags::USER, frames)
                     .map_err(|_| LoadError::OutOfMemory);
             }
             // Counted before it is taken. (If loading fails, the account
@@ -934,7 +987,7 @@ fn load_from(
                 // made the object.
                 let whole = (page + PAGE_SIZE).min(segment.virtual_range.end) <= start + length;
                 let frame = shared
-                    .filter(|_| !segment.writable && whole)
+                    .filter(|_| whole)
                     .and_then(|object| whole_page_of(object, offset - (from - page)));
                 map_page(page, flags, (from - page) as usize, offset, bytes, frame)?;
             }
@@ -978,6 +1031,7 @@ fn load_from(
         started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
         image: shared.filter(|_| pages_shared > 0).cloned(),
+        cow,
     });
     ALL.lock().push(Arc::downgrade(&process));
     Ok(Loaded { process, entry: image.entry })
@@ -1388,6 +1442,15 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
         return Err(Error::BadAddress);
     }
     let process = current().ok_or(Error::BadAddress)?;
+    // Pages still the sealed file's get their own copies first (K87),
+    // before the locks are taken below.
+    if write && !process.cow.is_empty() {
+        for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+            if let Some(Fault::NoMemory) = copy_on_write(&process, page) {
+                return Err(Error::OutOfMemory);
+            }
+        }
+    }
     let mappings = process.mappings.lock();
     let mut tables = process.tables.lock();
     let tables = tables.as_mut().ok_or(Error::BadAddress)?;

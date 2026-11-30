@@ -11,6 +11,10 @@
  * which starts pages again as a child, to be
  *   pages exit-shared      maps p.exit shared, writes "by exit" at 3
  *                          and exits without unmapping it
+ *   pages cow              writes its initialised data, which is still
+ *                          its sealed file's (K87): each page written is
+ *                          copied then, and holds what was written; a
+ *                          read() into it is copied the same way
  *   pages used             writes to p.used what it held at the start
  *                          of main: started by posix_spawn, from a
  *                          sealed file, its code is the file's (J29) */
@@ -388,6 +392,30 @@ static void shared_checks(void)
     unlink("p.exit");
 }
 
+/* Initialised data over three pages, which a program started from a
+ * sealed file shares with it until it writes them (K87). */
+static char cow_data[3 * 4096] = {'c', 'o', 'w'};
+
+/* The child of K87's check: writes the data, a page at a time; then
+ * read()s a file into it. Exits 0 if all held. */
+static int cow(void)
+{
+    long before = used();
+    int right = cow_data[0] == 'c' && cow_data[2] == 'w' && cow_data[4096] == 0;
+    cow_data[0] = 'C';
+    long after_one = used();
+    cow_data[4096] = 'D';
+    cow_data[2 * 4096 + 5] = 'E';
+    right = right && cow_data[0] == 'C' && cow_data[1] == 'o' && cow_data[4096] == 'D' && cow_data[2 * 4096 + 5] == 'E';
+    int fd = open("p.cow", O_RDONLY);
+    right = right && fd >= 0 && read(fd, cow_data + 100, 5) == 5 && memcmp(cow_data + 100, "fresh", 5) == 0;
+    if (fd >= 0)
+        close(fd);
+    printf("pages: cow: a written page of the file's data cost %ld KiB; %s\n", (after_one - before) / 1024,
+           right ? "every byte as written" : "WRONG bytes");
+    return right && after_one > before ? 0 : 1;
+}
+
 /* What this program held at the start of main (J29's check). */
 static uint64_t used_at_start;
 
@@ -414,6 +442,20 @@ static void sharing_checks(void)
            (unsigned long)(used_at_start / 1024), child_used / 1024);
     check(ran && child_used > 0 && child_used + 16 * P <= used_at_start, "a child from a sealed file has its code shared with it");
     unlink("p.used");
+
+    /* K87: its data too, until written. */
+    int fd = open("p.cow", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        if (write(fd, "fresh", 5) != 5)
+            check(0, "p.cow written");
+        close(fd);
+    }
+    char *cow_argv[] = {"pages", "cow", NULL};
+    status = 0;
+    check(posix_spawnp(&child, "pages", NULL, NULL, cow_argv, environ) == 0 && waitpid(child, &status, 0) == child
+              && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a child's data shared with its file is copied when written, by it or by read()");
+    unlink("p.cow");
 }
 
 static int used(void)
@@ -443,6 +485,8 @@ int main(int argc, char **argv)
         return exit_shared();
     if (argc > 1 && strcmp(argv[1], "used") == 0)
         return used();
+    if (argc > 1 && strcmp(argv[1], "cow") == 0)
+        return cow();
 
     struct sigaction action;
     memset(&action, 0, sizeof action);

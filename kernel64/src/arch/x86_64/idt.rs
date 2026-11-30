@@ -468,7 +468,11 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
         // write (bit 1), not an instruction fetch (bit 4): reserved
         // memory not yet touched, perhaps - filled, and the instruction
         // runs again.
-        if frame.vector == PAGE_FAULT && frame.error_code & (1 | 16) == 0 {
+        // Or a write to a page that is there but read-only: a program's
+        // page still shared with its file, copied now (K87).
+        let missing = frame.error_code & 1 == 0;
+        let written = frame.error_code & 2 != 0;
+        if frame.vector == PAGE_FAULT && frame.error_code & 16 == 0 && (missing || written) {
             match crate::process::fault_in(read_cr2(), frame.error_code & 2 != 0) {
                 crate::process::Fault::Filled => {
                     crate::signals::on_return(frame);
