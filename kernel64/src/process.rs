@@ -208,7 +208,9 @@ impl Process {
                 if at >= MAPPING_AREA.start {
                     return Err(Error::AccessDenied);
                 }
-                physical = self.own_copy(tables, at, translation.physical, translation.flags)?;
+                // The copy's frame, at the same place in the page.
+                let frame = self.own_copy(tables, at, translation.physical, translation.flags)?;
+                physical = PhysAddr::new(frame.as_u64() + at % PAGE_SIZE);
                 copied = true;
             }
             let there = phys_to_virt(physical).as_mut_ptr::<u8>();
@@ -239,9 +241,9 @@ impl Process {
         Ok(())
     }
 
-    /// Gives the page at `at` a frame of its own, a copy of `shared`'s
-    /// bytes, with the same access: for the debugger's write (J29). The
-    /// caller tells the CPUs.
+    /// Gives the page at `at` a frame of its own, a copy of the bytes of
+    /// the page `shared` is in, with the same access: for the debugger's
+    /// write (J29). Returns the new frame. The caller tells the CPUs.
     fn own_copy(&self, tables: &mut PageTables, at: u64, shared: PhysAddr, flags: Flags) -> Result<PhysAddr, Error> {
         if !self.account.charge(1) {
             return Err(Error::OutOfMemory);
@@ -254,7 +256,7 @@ impl Process {
             unsafe {
                 phys_to_virt(frame)
                     .as_mut_ptr::<u8>()
-                    .copy_from_nonoverlapping(phys_to_virt(shared).as_ptr::<u8>(), PAGE_SIZE as usize)
+                    .copy_from_nonoverlapping(phys_to_virt(shared.align_down(PAGE_SIZE)).as_ptr::<u8>(), PAGE_SIZE as usize)
             };
             tables.unmap(page);
             mmu::flush(page.as_u64());
