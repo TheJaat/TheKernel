@@ -58,7 +58,7 @@ EDIT_PPM="$LOG.edit.ppm"
 rm -f "$TERM_PPM" "$EDIT_PPM"
 
 steps="$(keys 'cat languages') ret ~ see~~:[term],loaded,NotoSansThai-Regular.ttf $(keys 'echo shown') ret ~ !screendump,$TERM_PPM"
-steps="$steps $(keys 'edit languages') ret see:[edit],window,2,open see~~:[edit],loaded,NotoSansThai-Regular.ttf f10 see:menu,bar,opened esc see:drawn:,no,menu !screendump,$EDIT_PPM"
+steps="$steps $(keys 'edit languages') ret see~~:[edit],window,2,open see~~:[edit],loaded,NotoSansThai-Regular.ttf f10 see:menu,bar,opened esc see:drawn:,no,menu !screendump,$EDIT_PPM"
 steps="$steps down right right x ctrl-s see:saved,languages ctrl-q see:window,2,closed"
 steps="$steps $(keys 'echo done') ret ~"
 
