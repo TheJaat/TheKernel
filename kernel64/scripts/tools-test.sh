@@ -1,7 +1,8 @@
 #!/bin/sh
-# tools-test.sh - the everyday tools on TheTaaJ (TheTaaJ J47): head,
-# tail, sort, grep, find and diff, from the C library's programs, and
-# cp -r, rm -r and mv with several names, on both CPUs.
+# tools-test.sh - the everyday tools on TheTaaJ (TheTaaJ J47, J91):
+# head, tail, sort, grep, find, diff, sed, awk, xargs and tar, from the
+# C library's programs, and cp -r, rm -r and mv with several names, on
+# both CPUs.
 #
 #   usage: tools-test.sh ISO A64_IMAGE DISK A64_DISK LOG HOST_TOOLS
 #
@@ -36,9 +37,10 @@ printf 'pear 3\napple 10\nfig -2\napple 2\nbanana 0\n' > "$FILES/t/fruit"
 printf 'one\ntwo\nthree\nfour\n' > "$FILES/t/a.c"
 printf 'one\n2\nthree\nfour\nfive\n' > "$FILES/t/b.c"
 printf 'deep\n' > "$FILES/t/sub/c.h"
+printf 't/a.c\nt/b.c\n' > "$FILES/t/names"
 for disk in "$DISK" "$A64_DISK"; do
     "$TFSTOOL" mkdir "$disk" t > /dev/null && "$TFSTOOL" mkdir "$disk" t/sub > /dev/null || fail "cannot make /t on $disk"
-    for f in fruit a.c b.c sub/c.h; do
+    for f in fruit a.c b.c names sub/c.h; do
         "$TFSTOOL" put "$disk" "t/$f" "$FILES/t/$f" > /dev/null || fail "cannot put t/$f on $disk"
     done
 done
@@ -53,6 +55,18 @@ grep -n -E 'ap+le|fig' t/fruit
 find t -name '*.c'
 find t -type d
 diff t/a.c t/b.c"
+# J91's: each with what it needs of the files - to change them (files),
+# or to start programs too (programs) - and two programs in a pipeline
+# (only its first can be given more by `with`).
+COMMANDS2="with readonly sed -n 2,3p t/fruit
+with readonly sed -e s/apple/APPLE/g -e /fig/d t/fruit
+with readonly awk '\$2 > 2 { print \$1, \$2 * 2 }' t/fruit
+with readonly awk '{ n[\$1]++ } END { print n[\"apple\"], NR }' t/fruit
+with readonly sort t/fruit | awk '{ print NR \": \" \$1 }'
+with programs xargs -a t/names head -n 1
+with files tar -cf t.tar t
+with readonly tar -tf t.tar t/sub
+with readonly tar -tf t.tar"
 EXPECTED=$FILES/expected
 : > "$EXPECTED"
 (cd "$FILES" && echo "$COMMANDS" | while IFS= read -r command; do
@@ -63,6 +77,11 @@ EXPECTED=$FILES/expected
     find*) eval "PATH=$HOST:\$PATH $command" 2>&1 | LC_ALL=C sort >> "$EXPECTED" ;;
     *) eval "PATH=$HOST:\$PATH $command" >> "$EXPECTED" 2>&1 ;;
     esac
+done
+# The host's: the same, but for the shell's words. Its tar lists what it
+# made of the same files.
+echo "$COMMANDS2" | sed 's/with [a-z]* //g' | while IFS= read -r command; do
+    eval "PATH=$HOST:\$PATH $command" >> "$EXPECTED" 2>&1
 done)
 
 # The C programs are given the files only when the shell is told to:
@@ -73,6 +92,10 @@ while IFS= read -r command; do
     KEYS="$KEYS $(keys "$command") ret ~"
 done <<EOF
 $(echo "$COMMANDS" | sed 's/^/with readonly /')
+$COMMANDS2
+mkdir tout
+with files tar -xf t.tar -C tout
+with readonly find tout -type f
 cp -r t tcopy
 with readonly find tcopy -type f
 mv tcopy/a.c tcopy/b.c tcopy/sub
@@ -96,7 +119,7 @@ for line in expected:
         open(sys.argv[1] + '.why', 'w').write(f"no line {line!r} where it should come")
         sys.exit(1)
     at += 1
-for want in ['tcopy/a.c: 19 bytes', 'tcopy/sub/c.h: 5 bytes', 'tcopy/sub/a.c', 'tcopy/sub/b.c', 'tcopy/sub/c.h',
+for want in ['tout/t/sub/c.h', 'tout/t/fruit', 'tcopy/a.c: 19 bytes', 'tcopy/sub/c.h: 5 bytes', 'tcopy/sub/a.c', 'tcopy/sub/b.c', 'tcopy/sub/c.h',
              'find: tcopy: no such file or directory', '== end ==']:
     if not any(want in line for line in log):
         open(sys.argv[1] + '.why', 'w').write(f"no {want!r}")
@@ -110,5 +133,5 @@ KEYS="$KEYS" QEMU_ARGS="-drive file=$A64_DISK,if=none,format=raw,id=d0 -device v
     "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64" 300 > /dev/null 2>&1
 for arch in x86_64 aarch64; do
     check "$LOG.$arch"
-    echo "the everyday tools ($arch): $(echo "$COMMANDS" | wc -l) commands as the host's build says, and cp -r, mv, rm -r"
+    echo "the everyday tools ($arch): $(($(echo "$COMMANDS" | wc -l) + $(echo "$COMMANDS2" | wc -l))) commands as the host's build says, tar -x, and cp -r, mv, rm -r"
 done
