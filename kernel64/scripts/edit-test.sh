@@ -139,7 +139,11 @@ steps="$steps ctrl-l 1 ctrl-j see:went,to,a,line ctrl-w see:[edit],wrapped"
 steps="$steps ctrl-l 3 ctrl-j shift-end see:to,line,3 ctrl-shift-x see:[edit],cut"
 # The menu bar (K118): F10, Right twice to Search, its third entry -
 # Go to line, asked in a dialog (K121) - and line 2.
-steps="$steps f10 see:menu,bar,opened right right down down !screendump,$LOG.menu.ppm ctrl-j see:menu:,Search,Go,to,line !screendump,$LOG.dialog.ppm"
+# Each picture after edit says it has drawn what it shows: the log line
+# comes before the drawing (the zoom-tear journal entry). The menu's
+# dialog is window 5's fourth: find, two go-tos, this one.
+steps="$steps f10 see:menu,bar,opened right right down down see:drawn:,the,Search,menu,with,Go,to,line,selected !screendump,$LOG.menu.ppm"
+steps="$steps ctrl-j see:menu:,Search,Go,to,line see:drawn:,dialog,4 !screendump,$LOG.dialog.ppm"
 steps="$steps 2 ctrl-j see:answered:,2 f10 esc see:menu,bar,opened"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
