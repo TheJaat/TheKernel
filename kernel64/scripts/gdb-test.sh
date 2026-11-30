@@ -52,7 +52,12 @@ until text "$LOG" 2>/dev/null | grep -aq '^\[gdb\] waiting for gdb on COM2' || [
     sleep 0.1
     ticks=$((ticks + 1))
 done
-timeout 60 gdb -batch -nx -ex 'set pagination off' -ex 'set confirm off' \
+# remotetimeout: gdb gives a stub 2 s to answer a packet, by default.
+# The kernel polls COM2, and on a host as busy as `make test64` makes it
+# answered later: gdb said "could not connect: Connection timed out"
+# though the kernel was waiting for it (entries 220, 228, 241, 242,
+# 249; K?-under-load, journal entry NNN).
+timeout 90 gdb -batch -nx -ex 'set pagination off' -ex 'set confirm off' -ex 'set remotetimeout 30' \
     -ex "target remote 127.0.0.1:$PORT" -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg $rsp' \
     -ex "break *$RUN" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach' \
     "$ELF" > "$LOG.gdb" 2>&1
