@@ -23,6 +23,9 @@
  *   bigmem hold         touches 2 GiB and waits for memory to run low
  *                       (K86's pressure handle), says so, and gives it
  *                       back a little later
+ *   bigmem faults       4 threads each touch 256 MiB at once: page
+ *                       faults on several CPUs together (K69's
+ *                       measure), timed, and given back
  *   bigmem exhaust      touches all its limit allows: with a hold
  *                       running, the machine runs out first - it sees
  *                       the pressure, then the kernel ends it */
@@ -341,6 +344,45 @@ static int shoot(void)
     return 1;
 }
 
+/* ---- bigmem faults (K69) ---- */
+
+#define FAULTERS 4
+#define FAULT_BYTES (256 * MiB)
+
+static void *fault_in(void *memory)
+{
+    char *bytes = memory;
+    for (unsigned long n = 0; n < FAULT_BYTES; n += PAGE)
+        bytes[n] = 1;
+    return NULL;
+}
+
+static int faults(void)
+{
+    char *memory[FAULTERS];
+    for (int t = 0; t < FAULTERS; t++) {
+        memory[t] = mmap(NULL, FAULT_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (memory[t] == MAP_FAILED) {
+            printf("bigmem: faults: mmap failed\n");
+            return 1;
+        }
+    }
+    pthread_t threads[FAULTERS];
+    double start = now();
+    int made = 0;
+    for (int t = 0; t < FAULTERS; t++)
+        made += pthread_create(&threads[t], NULL, fault_in, memory[t]) == 0;
+    for (int t = 0; t < made; t++)
+        pthread_join(threads[t], NULL);
+    double seconds = now() - start;
+    for (int t = 0; t < FAULTERS; t++)
+        munmap(memory[t], FAULT_BYTES);
+    unsigned long pages = FAULTERS * (FAULT_BYTES / PAGE);
+    printf("bigmem: %d threads touched %lu MiB at once in %.3f s: %.0f page faults a millisecond\n", made,
+           FAULTERS * FAULT_BYTES / MiB, seconds, pages / (seconds * 1000));
+    return made == FAULTERS ? 0 : 1;
+}
+
 /* ---- bigmem hold, bigmem exhaust (K86) ---- */
 
 /* Holds 2 GiB until memory runs low - a cache, say - and says so. */
@@ -411,6 +453,8 @@ int main(int argc, char **argv)
         return overflow_a_stack();
     if (strcmp(mode, "shoot") == 0)
         return shoot();
+    if (strcmp(mode, "faults") == 0)
+        return faults();
     if (strcmp(mode, "hold") == 0)
         return hold();
     if (strcmp(mode, "exhaust") == 0)

@@ -13,6 +13,8 @@
 #                            60 threads of 8 MiB stacks, a big malloc
 #                            ("bigmem: N checks, all passed")
 #   bigmem big               touches 3 GiB, and gives it back
+#   bigmem faults            4 threads touch 256 MiB each at once (K69):
+#                            timed, not judged
 #   with programs bigmem limit
 #                            lowers its limit to 64 MiB; the program it
 #                            starts has it too; touching 256 MiB ends it
@@ -57,6 +59,7 @@ rm -f "$DISK"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with files bigmem') ret ~~ ~~"
 steps="$steps $(keys 'echo == big ==') ret ~ $(keys 'bigmem big') ret ~~ ~~ ~~"
+steps="$steps $(keys 'echo == faults ==') ret ~ $(keys 'bigmem faults') ret ~~"
 steps="$steps $(keys 'echo == limit ==') ret ~ $(keys 'with programs bigmem limit') ret ~~"
 steps="$steps $(keys 'echo == overflow ==') ret ~ $(keys 'bigmem overflow') ret ~"
 steps="$steps $(keys 'echo == shoot ==') ret ~ $(keys 'bigmem shoot') ret ~"
@@ -90,6 +93,7 @@ has checks "^bigmem: $CHECKS checks, all passed$" "the $CHECKS checks in bigmem.
 has checks '"bigmem" exited with code 0' "bigmem did not exit with code 0"
 has big '^bigmem: touched 3072 MiB in .*every page kept its word: yes; after munmap: 0 MiB$' "3 GiB were not touched, kept and given back"
 has big '"bigmem" exited with code 0' "bigmem big did not exit with code 0"
+has faults '^bigmem: 4 threads touched 1024 MiB at once' "bigmem faults did not run its 4 threads"
 has limit '^bigmem: limit lowered to 64 MiB, raising it refused$' "the limit was not lowered, or was raised"
 has limit '^bigmem: my limit is 64 MiB$' "the program bigmem started did not get its lowered limit"
 has limit '"bigmem" killed: out of memory - 64 MiB used, its limit is 64 MiB' "bigmem was not ended at its limit"
@@ -107,5 +111,6 @@ grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering 
 grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the kernel failed"
 
 part big | grep -a '^bigmem: touched'
+part faults | grep -a '^bigmem: [0-9]* threads touched'
 part checks | grep -a '^bigmem: 60 threads'
 echo "a bigger machine ($ARCH, 4 GB): $CHECKS checks of reserved memory, mmap and big stacks passed; 3 GiB touched and given back; a lowered limit was inherited and ended the program at 64 MiB; a stack overflow and a read of a page unmapped on another CPU both ended the program; the machine run out of memory: the pressure signal came, the program was ended, the kernel lived on"
