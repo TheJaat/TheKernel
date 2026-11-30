@@ -91,7 +91,30 @@ pub fn smp() {
         kprintln!("[selftest] smp: 1 CPU; 40000 hand-offs between two threads, none lost; nothing leaked");
     } else {
         kprintln!("[selftest] smp: threads ran on all {cpus} CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked");
+        idle_cpus_stop_ticking(cpus);
     }
+}
+
+/// K72: a CPU with nothing to run stops its ticks. Over 50 ticks of a
+/// machine with nothing else to do, each CPU but 0 (which keeps the
+/// time) is interrupted by its timer a few times at most - for this
+/// thread's own sleep, if it is that CPU's - not 50. Allowed: half.
+/// Ten tries, the busiest CPU of each, the quietest try counted: a
+/// service starting meanwhile keeps a CPU busy, and busy it ticks.
+fn idle_cpus_stop_ticking(cpus: usize) {
+    const TICKS: u64 = 50;
+    let mut best = u64::MAX;
+    for _ in 0..10 {
+        let before: Vec<u64> = (1..cpus).map(threads::timer_interrupts_on).collect();
+        threads::sleep(TICKS);
+        let busiest = (1..cpus).map(|cpu| threads::timer_interrupts_on(cpu) - before[cpu - 1]).max().unwrap_or(0);
+        best = best.min(busiest);
+        if best < TICKS / 2 {
+            break;
+        }
+    }
+    kprintln!("[selftest] idle CPUs: at most {best} timer interrupts each in {TICKS} ticks (K72)");
+    assert!(best < TICKS / 2, "idle CPUs went on ticking: {best} timer interrupts in {TICKS} ticks");
 }
 
 /// A thread made ready by a busy CPU starts on an idling one at once,

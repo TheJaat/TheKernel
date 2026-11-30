@@ -70,4 +70,12 @@ impl Timer for GenericTimer {
     fn wake_by(&self, at: u64) {
         timer::wake_by(at);
     }
+
+    fn stop_ticks(&self) {
+        timer::stop_ticks();
+    }
+
+    fn resume_ticks(&self) {
+        timer::resume_ticks();
+    }
 }

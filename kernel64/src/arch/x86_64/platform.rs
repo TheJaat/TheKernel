@@ -193,13 +193,46 @@ fn on_timer() {
     let (ticks, next) = kernel64::gic::after_interrupt(NEXT_TICK[cpu].load(Ordering::Relaxed), super::tsc(), TICK_TSC.load(Ordering::Relaxed));
     NEXT_TICK[cpu].store(next, Ordering::Relaxed);
     ARMED[cpu].store(next, Ordering::Relaxed);
-    set_timer_at(next);
+    if next == NO_TICK {
+        apic::stop_timer(); // ticks stopped (K72): a sleeper's, no tick
+    } else {
+        set_timer_at(next);
+    }
     if ticks == 0 {
         interrupts::timer_early();
     } else {
         // One call however late: the tick count follows the counter, and
         // a late interrupt catches up (interrupts.rs).
         interrupts::timer_tick();
+    }
+}
+
+/// No tick is due: a stopped CPU's NEXT_TICK (K72). An interrupt then
+/// is early - a sleeper's - and counts no tick.
+const NO_TICK: u64 = u64::MAX;
+
+/// Stops this CPU's ticks while it idles (K72). The timer is left set
+/// for nothing; the caller then sets it for its first sleeper, if any.
+/// A one-shot APIC timer given a count of 0 stops.
+pub fn stop_ticks() {
+    let cpu = super::cpu();
+    NEXT_TICK[cpu].store(NO_TICK, Ordering::Relaxed);
+    ARMED[cpu].store(NO_TICK, Ordering::Relaxed);
+    apic::stop_timer();
+}
+
+/// Starts them again, the next a tick from now, unless the timer is set
+/// sooner for a sleeper.
+pub fn resume_ticks() {
+    let cpu = super::cpu();
+    if NEXT_TICK[cpu].load(Ordering::Relaxed) != NO_TICK {
+        return;
+    }
+    let next = super::tsc() + TICK_TSC.load(Ordering::Relaxed);
+    NEXT_TICK[cpu].store(next, Ordering::Relaxed);
+    if next < ARMED[cpu].load(Ordering::Relaxed) {
+        ARMED[cpu].store(next, Ordering::Relaxed);
+        set_timer_at(next);
     }
 }
 

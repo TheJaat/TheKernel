@@ -60,4 +60,12 @@ impl Timer for TscAndApicTimer {
     fn wake_by(&self, at: u64) {
         platform::timer_wake_by(at);
     }
+
+    fn stop_ticks(&self) {
+        platform::stop_ticks();
+    }
+
+    fn resume_ticks(&self) {
+        platform::resume_ticks();
+    }
 }

@@ -78,4 +78,12 @@ pub trait Timer: Sync {
     /// An interrupt on this CPU no later than when the counter reads
     /// `at`, if it is set for later. With interrupts masked.
     fn wake_by(&self, at: u64);
+
+    /// This CPU idles (K72): its ticks stop, and its timer interrupts
+    /// only for what `wake_by` asks after this. With interrupts off.
+    fn stop_ticks(&self);
+
+    /// This CPU has work again: its ticks start, the next a tick from
+    /// now. Nothing if they were not stopped. With interrupts off.
+    fn resume_ticks(&self);
 }

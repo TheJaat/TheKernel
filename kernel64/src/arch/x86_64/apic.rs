@@ -255,6 +255,11 @@ pub fn set_timer(count: u32) {
     write(TIMER_INITIAL, count.max(1));
 }
 
+/// Stops the one-shot timer: an initial count of 0 (K72).
+pub fn stop_timer() {
+    write(TIMER_INITIAL, 0);
+}
+
 /// One I/O APIC. Its registers sit behind a two-register window: write
 /// the register number to IOREGSEL, then read or write IOWIN.
 pub struct IoApic {

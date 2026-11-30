@@ -220,8 +220,40 @@ fn idle_loop() {
             preempt_if_needed();
             continue;
         }
+        stop_ticks_while_idle();
         arch::wait_for_interrupt();
     }
+}
+
+/// K72: a CPU with nothing to run stops its 10 ms ticks, and sleeps
+/// until an interrupt - a wake-up from another CPU, a device, or its
+/// timer set for its own first sleeper. `schedule` starts the ticks
+/// again (they count down the slice of whatever runs next).
+///
+/// Not CPU 0: it keeps the time for everyone (`interrupts::timer_tick`),
+/// and its ticks also write programs' queued output.
+fn stop_ticks_while_idle() {
+    let cpu = arch::cpu();
+    if cpu == 0 {
+        return;
+    }
+    let were_enabled = arch::disable_interrupts();
+    arch::timer_stop_ticks();
+    STOPPED_IDLE[cpu].fetch_add(1, Ordering::Relaxed);
+    arm_for_sleepers(policy());
+    arch::restore_interrupts(were_enabled);
+}
+
+/// Per CPU: how often it stopped its ticks to idle (K72).
+static STOPPED_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per CPU: its timer interrupts that did something - a tick or a
+/// sleeper's time. With K72 an idle CPU (not 0) has next to none.
+static TIMER_INTERRUPTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Timer interrupts on `cpu` so far (K72's self-test).
+pub fn timer_interrupts_on(cpu: usize) -> u64 {
+    TIMER_INTERRUPTS.get(cpu).map_or(0, |n| n.load(Ordering::Relaxed))
 }
 
 /// Gives the scheduler `count` more CPUs, numbered 1 to `count`: an
@@ -632,6 +664,9 @@ fn current_waker() -> Waker {
 fn schedule() {
     let were_enabled = arch::disable_interrupts();
     let cpu = arch::cpu();
+    // Ticks back on before choosing (K72): the thread chosen needs its
+    // slice counted. Nothing if they were not stopped.
+    arch::timer_resume_ticks();
     let policy = policy();
     // Count the leaving thread's time before the policy names the next.
     charge(cpu, crate::clock::monotonic());
@@ -831,6 +866,7 @@ pub fn on_tick() {
 pub fn on_tick_elsewhere() {
     if let Some(policy) = try_policy() {
         let cpu = arch::cpu();
+        TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
         count_if_busy(policy);
         charge(cpu, crate::clock::monotonic());
         // Any CPU's tick wakes whoever is due (K24): a sleeper's own CPU
@@ -847,6 +883,7 @@ pub fn on_tick_elsewhere() {
 pub fn on_timer_early() {
     if let Some(policy) = try_policy() {
         let cpu = arch::cpu();
+        TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
         policy.wake_sleepers(now_ns(), cpu);
         tell_idle_cpus(policy, cpu);
         arm_for_sleepers(policy);

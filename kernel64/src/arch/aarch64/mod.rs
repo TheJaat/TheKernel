@@ -159,6 +159,16 @@ pub fn timer_wake_by(at: u64) {
     crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
 }
 
+/// This CPU idles: its ticks stop (K72). With interrupts off.
+pub fn timer_stop_ticks() {
+    crate::arch::irq::Timer::stop_ticks(&controller::TIMER);
+}
+
+/// This CPU has work: its ticks start again (K72). With interrupts off.
+pub fn timer_resume_ticks() {
+    crate::arch::irq::Timer::resume_ticks(&controller::TIMER);
+}
+
 /// Whether the CPU has RNDR (FEAT_RNG): ID_AA64ISAR0_EL1's bits 63:60.
 fn has_rndr() -> bool {
     let features: u64;
