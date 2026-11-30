@@ -416,7 +416,7 @@ static void sharing_checks(void)
     unlink("p.used");
 }
 
-static int used(void)
+static int write_used(void)
 {
     FILE *f = fopen("p.used", "w");
     if (!f)
@@ -442,7 +442,7 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "exit-shared") == 0)
         return exit_shared();
     if (argc > 1 && strcmp(argv[1], "used") == 0)
-        return used();
+        return write_used();
 
     struct sigaction action;
     memset(&action, 0, sizeof action);
