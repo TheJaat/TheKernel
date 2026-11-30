@@ -236,7 +236,7 @@ boot() {
             # K75: the kernel sets the interrupt up when blk asks for it,
             # and blk says what it was given.
             need "$log" "\[virtio\] interrupt 79 set up for the device at 0xa003e00's driver, off until it waits"
-            need "$log" "\[blk\] 0xa003e00 virtio kind 2: registers in the page at 0xa003000, 192 KiB DMA at 0x4[0-9a-f]+000, an interrupt"
+            need "$log" "\[blk\] 0xa003e00 virtio kind 2: registers in the page at 0xa003000, 192 KiB DMA at 0x[0-9a-f]+000, an interrupt"
             need "$log" "\[blk\] virtio disk at 0xa003e00: 6143 sectors \(3071 KiB\)$mode(, a write cache \(flushed on commit\))?, queue of 1024, interrupts"
             need "$log" "\[blkcheck\] $checks checks, all passed: 6143 sectors, $did"
             # Twice: the second driver takes over the device the first left.
@@ -270,20 +270,33 @@ boot() {
         fail "the serial port was guessed though the tree describes it"
     fi
     free=$((mib - ${KEPT:-0}))
+    # Where the kernel's own frames are (page tables, DMA, the paging
+    # test's pages) is the allocator's choice, so any address: the buddy
+    # allocator gives single frames from the small blocks at the top of
+    # memory first (K90), which on the boots with more memory is above
+    # 4 GiB.
     # The highest free frame: below the crash record's 64 KiB, which is
-    # at the top of what is free (K188).
-    top=$(printf '%x' $((0x40000000 + free * 1048576 - 65536 - 4096)))
+    # at the top of what is free (K188). Not that frame itself: what is
+    # free there is not a whole 4 MiB block, so the buddy allocator (K90)
+    # holds it as small blocks, and gives the boot's single frames from
+    # them first, smallest first. So the highest free frame is in the top
+    # 4 MiB below the crash record.
+    top=$((0x40000000 + free * 1048576 - 65536 - 4096))
     # Free: what the tree gives, less the kernel's image (the programs
     # it starts are in it) and the bitmap - under 8 MiB. (Under 4 until
     # TheTaaJ's K115 added the terminal, `term`, to the programs: the
     # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
     # where 6124 to 6127 were allowed.)
     need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 8)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
-    need "$log" "\[memory\] own page tables at 0x4[0-9a-f]+: direct map 0xffff800000000000, NX on"
+    need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
     need "$log" "\[selftest\] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free"
-    need "$log" "\[selftest\] top of memory: the highest free frame, at 0x$top, written and read back"
+    need "$log" "\[selftest\] top of memory: the highest free frame, at 0x[0-9a-f]+000, written and read back"
+    got=$(grep -aEo "the highest free frame, at 0x[0-9a-f]+" "$log" | head -1 | sed 's/.* at //')
+    if [ $((got)) -gt $top ] || [ $((got)) -le $((top - 4194304)) ]; then
+        fail "the highest free frame, at $got, is not in the 4 MiB up to $(printf '%#x' $top)"
+    fi
     need "$log" "\[selftest\] paging: map, alias through the direct map, unmap"
     need "$log" "\[selftest\] protections: code RX, rodata R, data RW\+NX, null and stack guard unmapped"
     need "$log" "\[selftest\] heap: Box, Vec, String; grew from 1024 KiB to [0-9]+ KiB"
@@ -291,7 +304,7 @@ boot() {
     need "$log" "\[paging\] the kernel's own tables, read by the kernel and by the CPU: 8 lookups, all the same"
     need "$log" "\[paging\] the CPU refuses a write to code and to constants, and allows one to variables and the heap"
     need "$log" "\[paging\] the low half is off: address 0 and 0x4[0-9a-f]+, where this code really is, translate to nothing"
-    need "$log" "\[paging\] one address mapped to the page at 0x4[0-9a-f]+, then to the one at 0x4[0-9a-f]+: the CPU reads the new page there"
+    need "$log" "\[paging\] one address mapped to the page at 0x[0-9a-f]+, then to the one at 0x[0-9a-f]+: the CPU reads the new page there"
     # The places for virtio devices: all thirty-two looked at, and as
     # many found occupied as this machine was given devices.
     devices=${DEVICES:-0}
