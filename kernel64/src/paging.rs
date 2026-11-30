@@ -392,6 +392,9 @@ pub struct Translation {
 
 type Table = [u64; 512];
 
+/// A big page's size: 2 MiB.
+const BIG: u64 = 2 * 1024 * 1024;
+
 fn index(virt: VirtAddr, level: u32) -> usize {
     // level 4 = PML4 (bits 47-39) ... level 1 = PT (bits 20-12)
     ((virt.as_u64() >> (12 + 9 * (level - 1))) & 511) as usize
@@ -504,8 +507,14 @@ impl PageTables {
             if !leaf {
                 self.free_table(PhysAddr::new(self.format.address(entry)), level - 1, frames);
             } else if self.format.flags(entry, level > 1).contains(Flags::OWNED) {
-                // Owned huge pages are not used; a 4 KiB frame each.
-                frames.free_frame(PhysAddr::new(self.format.address(entry)));
+                // A 4 KiB frame, or a 2 MiB page's 512 (K91).
+                let (first, count) = match level {
+                    2 => (self.format.address(entry) & !(BIG - 1), BIG / PAGE_SIZE),
+                    _ => (self.format.address(entry), 1),
+                };
+                for n in 0..count {
+                    frames.free_frame(PhysAddr::new(first + n * PAGE_SIZE));
+                }
             }
         }
         frames.free_frame(frame);
@@ -620,6 +629,66 @@ impl PageTables {
         }
         table[i] = 0;
         Some(PhysAddr::new(self.format.address(entry)))
+    }
+
+    /// The page directory's entry for the 2 MiB window `virt` is in, and
+    /// the table it is in - None if the tables above it are not there.
+    fn window(&mut self, virt: VirtAddr) -> Option<(&mut Table, usize)> {
+        let mut table = self.table(self.root);
+        for level in [4, 3] {
+            let entry = table[index(virt, level)];
+            if !self.format.is_present(entry) || !self.format.is_table(entry) {
+                return None;
+            }
+            table = self.table(PhysAddr::new(self.format.address(entry)));
+        }
+        Some((table, index(virt, 2)))
+    }
+
+    /// Whether nothing at all is mapped in the 2 MiB window `virt` is in
+    /// (K91): no 2 MiB page, and no table of 4 KiB ones.
+    pub fn window_is_empty(&mut self, virt: VirtAddr) -> bool {
+        let format = self.format;
+        self.window(virt).is_none_or(|(table, i)| !format.is_present(table[i]))
+    }
+
+    /// Splits the 2 MiB page `virt` is in, if it is one, into 512 pages
+    /// of 4 KiB: the same frames, the same flags (K91). True if it was.
+    /// The caller need not flush: every address translates as before.
+    pub fn split(&mut self, virt: VirtAddr, frames: &mut impl FrameSource) -> Result<bool, MapError> {
+        let format = self.format;
+        let Some((table, i)) = self.window(virt) else { return Ok(false) };
+        let entry = table[i];
+        if !format.is_present(entry) || format.is_table(entry) {
+            return Ok(false);
+        }
+        let flags = format.flags(entry, true).without(Flags::HUGE);
+        let first = format.address(entry) & !(BIG - 1);
+        let frame = frames.allocate_frame().ok_or(MapError::OutOfFrames)?;
+        let small = self.table(frame);
+        for (n, slot) in small.iter_mut().enumerate() {
+            *slot = format.leaf_entry(PhysAddr::new(first + n as u64 * PAGE_SIZE), PageSize::Size4K, flags);
+        }
+        let (table, i) = self.window(virt).expect("found above");
+        table[i] = format.table_entry(frame, flags.contains(Flags::USER));
+        Ok(true)
+    }
+
+    /// Removes the 2 MiB page that starts at `virt`, if there is one
+    /// there, and returns its first frame (K91). As `unmap`, the caller
+    /// flushes.
+    pub fn unmap_big(&mut self, virt: VirtAddr) -> Option<PhysAddr> {
+        if !virt.is_aligned(BIG) {
+            return None;
+        }
+        let format = self.format;
+        let (table, i) = self.window(virt)?;
+        let entry = table[i];
+        if !format.is_present(entry) || format.is_table(entry) {
+            return None;
+        }
+        table[i] = 0;
+        Some(PhysAddr::new(format.address(entry) & !(BIG - 1)))
     }
 
     /// Walks the tables the way the CPU would.
@@ -1075,5 +1144,52 @@ mod tests {
     fn flags_print_readably() {
         assert_eq!(format!("{:?}", Flags::PRESENT | Flags::NO_EXECUTE), "P|NX");
         assert_eq!(format!("{:?}", Flags::NONE), "-");
+    }
+
+    /// K91: a program's 2 MiB page, split where a part of it changes,
+    /// taken out whole, and its 512 frames given back with the tables.
+    fn big_pages_split_and_go(mut memory: FakeMemory, mut tables: PageTables) {
+        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        let big = PhysAddr::new(0x4000_0000);
+        let virt = VirtAddr::new(0x60_0000);
+        assert!(tables.window_is_empty(virt));
+        tables.map(virt, big, PageSize::Size2M, owned, &mut memory).unwrap();
+        assert!(!tables.window_is_empty(virt));
+        assert_eq!(tables.translate(virt.add(5 * PAGE_SIZE)).map(|t| t.page_size), Some(BIG));
+
+        assert_eq!(tables.split(virt.add(PAGE_SIZE), &mut memory), Ok(true));
+        assert_eq!(tables.split(virt, &mut memory), Ok(false), "split once only");
+        for n in [0, 1, 300, 511] {
+            let t = tables.translate(virt.add(n * PAGE_SIZE)).unwrap();
+            assert_eq!((t.physical, t.page_size), (PhysAddr::new(big.as_u64() + n * PAGE_SIZE), PAGE_SIZE), "page {n}");
+            assert!(t.flags.contains(Flags::USER | Flags::WRITABLE | Flags::OWNED));
+        }
+        assert_eq!(tables.unmap(virt.add(3 * PAGE_SIZE)), Some(PhysAddr::new(big.as_u64() + 3 * PAGE_SIZE)));
+        assert_eq!(tables.unmap_big(virt), None, "split: no 2 MiB page there any more");
+
+        let other = VirtAddr::new(0xA0_0000);
+        tables.map(other, PhysAddr::new(0x8000_0000), PageSize::Size2M, owned, &mut memory).unwrap();
+        assert_eq!(tables.unmap_big(other), Some(PhysAddr::new(0x8000_0000)));
+        assert!(tables.window_is_empty(other));
+
+        let third = VirtAddr::new(0xE0_0000);
+        tables.map(third, PhysAddr::new(0xC000_0000), PageSize::Size2M, owned, &mut memory).unwrap();
+        tables.destroy(&mut memory);
+        for n in 0..512 {
+            assert!(memory.freed.contains(&PhysAddr::new(0xC000_0000 + n * PAGE_SIZE)), "frame {n} of the big page kept");
+        }
+        assert_eq!(memory.freed.iter().filter(|f| f.as_u64() >= 0x4000_0000 && f.as_u64() < 0x4020_0000).count(), 511, "the split page's frames, less the one unmapped");
+    }
+
+    #[test]
+    fn big_pages_split_and_go_x86() {
+        let (memory, tables) = setup(64);
+        big_pages_split_and_go(memory, tables);
+    }
+
+    #[test]
+    fn big_pages_split_and_go_aarch64() {
+        let (memory, tables) = setup_a64(64);
+        big_pages_split_and_go(memory, tables);
     }
 }

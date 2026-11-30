@@ -170,6 +170,13 @@ static void discard_checks(void)
     memset(m, 'x', size);
     long touched = used();
     check(touched - before >= size, "touched, it counts");
+    /* Filled in 2 MiB pages (K91): one page of one made read-only splits
+     * it, and only that page changes. */
+    char *inside = m + 4 * MIB + P;
+    check(mprotect(inside, P, PROT_READ) == 0 && inside[0] == 'x', "one page inside a big one read-only");
+    check(faults(inside, 1) && !faults(inside - P, 1) && !faults(inside + P, 1), "it alone refuses a write");
+    check(mprotect(inside, P, PROT_READ | PROT_WRITE) == 0 && !faults(inside, 1) && used() == touched,
+          "writable again; nothing more counted");
     check(madvise(m + 16 * MIB, 16 * MIB, MADV_DONTNEED) == 0, "16 MiB of it given back");
     check(touched - used() >= 16 * MIB && touched - used() < 17 * MIB, "16 MiB less counted");
     check(all(m + 16 * MIB, 16 * MIB, 0) && all(m + 15 * MIB, MIB, 'x') && all(m + 32 * MIB, MIB, 'x'),

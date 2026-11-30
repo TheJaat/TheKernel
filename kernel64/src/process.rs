@@ -407,13 +407,11 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     {
         let mut tables = process.tables.lock();
         let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
-        for page in range.step_by(PAGE_SIZE as usize) {
-            let frame = tables.unmap(VirtAddr::new(page));
-            // This CPU's TLB; the others' below.
-            mmu::flush(page);
-            if let (Some(frame), Mapping::Reserved(_)) = (frame, &mapping) {
-                taken.push(frame);
-            }
+        // A whole mapping: its big pages go whole (K91). Flushed here on
+        // this CPU; the others below.
+        let frames = unmap_range(tables, range);
+        if let Mapping::Reserved(_) = &mapping {
+            taken = frames;
         }
     }
     drop(mappings);
@@ -481,6 +479,13 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
     let process = current().ok_or(Error::InvalidArgument)?;
     let mut mappings = process.mappings.lock();
     let range = reserved_range(&mappings, start, length)?;
+    // Every big page in the range in pages of 4 KiB first (K91), before
+    // anything changes: the loop below changes pages one by one.
+    {
+        let mut tables = process.tables.lock();
+        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
+        split_big(tables, &range, true)?;
+    }
     if let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) {
         protections.set(range.clone(), access);
     }
@@ -518,17 +523,13 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
     let mappings = process.mappings.lock();
     let range = reserved_range(&mappings, start, length)?;
-    let mut taken = Vec::new();
-    {
+    let taken = {
         let mut tables = process.tables.lock();
         let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
-        for page in range.step_by(PAGE_SIZE as usize) {
-            if let Some(frame) = tables.unmap(VirtAddr::new(page)) {
-                mmu::flush(page);
-                taken.push(frame);
-            }
-        }
-    }
+        // A big page only partly given back is split first (K91).
+        split_big(tables, &range, false)?;
+        unmap_range(tables, range)
+    };
     drop(mappings);
     if !taken.is_empty() {
         crate::tlb::shootdown(process.root);
@@ -591,6 +592,84 @@ pub fn out_of_memory(fault: Fault) -> ! {
     }
 }
 
+/// A big page's size (K91).
+const BIG: u64 = 2 * 1024 * 1024;
+
+/// Fills the whole 2 MiB window `address` is in with one big page, if it
+/// can (K91): the window is all inside one reservation, every page of it
+/// has `access`, nothing of it is mapped yet, the program's limit and the
+/// machine allow 512 pages more, and a free 2 MiB block is there. False
+/// if not: the fault then fills one page, as ever. Half a reservation's
+/// worth of faults becomes one, and a TLB entry covers 512 pages.
+fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, access: Access, flags: Flags) -> bool {
+    let window = address & !(BIG - 1);
+    let Some((range, Mapping::Reserved(protections))) = mappings.find(address) else { return false };
+    if window < range.start || window + BIG > range.end || protections.uniform(window..window + BIG) != Some(access) {
+        return false;
+    }
+    if !tables.window_is_empty(VirtAddr::new(window)) || !process.account.charge(BIG / PAGE_SIZE) {
+        return false;
+    }
+    let block = mm::with_frames(|frames| if frames.program_can_take(512) { frames.allocate_block(9) } else { None });
+    let Some(block) = block else {
+        process.account.uncharge(BIG / PAGE_SIZE);
+        return false;
+    };
+    // SAFETY: a fresh block, through the direct map. Zeroed, as every
+    // page a program is given.
+    unsafe { phys_to_virt(block).as_mut_ptr::<u8>().write_bytes(0, BIG as usize) };
+    if tables.map(VirtAddr::new(window), block, PageSize::Size2M, flags, &mut mm::LockedFrames).is_err() {
+        mm::with_frames(|frames| frames.free_block(block, 9));
+        process.account.uncharge(BIG / PAGE_SIZE);
+        return false;
+    }
+    mmu::commit_mappings();
+    BIG_PAGES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Big pages programs have been given, for the boot's report.
+pub static BIG_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Splits the big pages in `range`'s windows that `range` does not
+/// cover whole, or every one if `all` (K91): what is done to a part of
+/// one must not be done to the rest.
+fn split_big(tables: &mut PageTables, range: &core::ops::Range<u64>, all: bool) -> Result<(), Error> {
+    let first = range.start & !(BIG - 1);
+    for window in (first..range.end).step_by(BIG as usize) {
+        let whole = window >= range.start && window + BIG <= range.end;
+        if all || !whole {
+            tables.split(VirtAddr::new(window), &mut mm::LockedFrames).map_err(|_| Error::OutOfMemory)?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes the pages of `range` out of the tables, a big page whole where
+/// one lies wholly inside; their frames, for the caller to give back
+/// once every CPU has forgotten them. Big pages cut by `range` must be
+/// split first (`split_big`).
+fn unmap_range(tables: &mut PageTables, range: core::ops::Range<u64>) -> Vec<PhysAddr> {
+    let mut taken = Vec::new();
+    let mut page = range.start;
+    while page < range.end {
+        if page % BIG == 0 && page + BIG <= range.end {
+            if let Some(first) = tables.unmap_big(VirtAddr::new(page)) {
+                mmu::flush(page);
+                taken.extend((0..BIG / PAGE_SIZE).map(|n| PhysAddr::new(first.as_u64() + n * PAGE_SIZE)));
+                page += BIG;
+                continue;
+            }
+        }
+        if let Some(frame) = tables.unmap(VirtAddr::new(page)) {
+            mmu::flush(page);
+            taken.push(frame);
+        }
+        page += PAGE_SIZE;
+    }
+    taken
+}
+
 /// `fault_in`'s work, with both locks held (mappings, then tables).
 fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool) -> Fault {
     let access = if process.stack.contains(&address) {
@@ -613,12 +692,15 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     if tables.translate(VirtAddr::new(page)).is_some() {
         return Fault::Filled;
     }
-    if !process.account.charge(1) {
-        return Fault::OverLimit(process.account.used(), process.account.limit());
-    }
     let mut flags = Flags::USER | Flags::OWNED | mm::no_execute();
     if writable {
         flags |= Flags::WRITABLE;
+    }
+    if fill_big(process, mappings, tables, address, access, flags) {
+        return Fault::Filled;
+    }
+    if !process.account.charge(1) {
+        return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     // A program's page: never one of the kernel's reserve (K85); from
     // this CPU's own frames, and zeroed, without the allocator's lock

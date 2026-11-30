@@ -71,6 +71,18 @@ impl Protections {
         }
     }
 
+    /// The access of every page of `range`, if they all have the same
+    /// (K91: a 2 MiB page is filled only where they do).
+    pub fn uniform(&self, range: Range<u64>) -> Option<Access> {
+        for (piece, _) in &self.changed {
+            let overlaps = piece.start < range.end && range.start < piece.end;
+            if overlaps && !(piece.start <= range.start && range.end <= piece.end) {
+                return None; // a piece cut by the range: two accesses in it
+            }
+        }
+        Some(self.at(range.start))
+    }
+
     /// Gives `range` the access `access`.
     pub fn set(&mut self, range: Range<u64>, access: Access) {
         if range.is_empty() {
@@ -196,5 +208,17 @@ mod tests {
         assert!(!Access::None.allows(false) && !Access::None.allows(true));
         assert!(Access::Read.allows(false) && !Access::Read.allows(true));
         assert!(Access::ReadWrite.allows(false) && Access::ReadWrite.allows(true));
+    }
+
+    #[test]
+    fn a_range_with_one_access_is_found() {
+        let mut p = Protections::new(Access::ReadWrite);
+        p.set(0x5000..0x7000, Access::Read);
+        assert_eq!(p.uniform(0x0..0x5000), Some(Access::ReadWrite));
+        assert_eq!(p.uniform(0x5000..0x7000), Some(Access::Read));
+        assert_eq!(p.uniform(0x6000..0x7000), Some(Access::Read));
+        assert_eq!(p.uniform(0x4000..0x6000), None, "half and half");
+        assert_eq!(p.uniform(0x0..0x10000), None, "the changed piece inside");
+        assert_eq!(p.uniform(0x7000..0x9000), Some(Access::ReadWrite));
     }
 }
