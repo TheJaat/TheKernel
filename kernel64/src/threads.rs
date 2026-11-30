@@ -253,13 +253,16 @@ pub fn run_idle() -> ! {
     unreachable!("the idle loop ended")
 }
 
-/// The CPUs whose CR3 holds `root` now, as a bit set.
-pub fn cpus_running(root: u64) -> u64 {
+/// The CPUs whose CR3 holds `root` now.
+pub fn cpus_running(root: u64) -> kernel64::smp::CpuSet {
     ACTIVE_ROOT
         .iter()
         .enumerate()
         .filter(|(_, active)| active.load(Ordering::SeqCst) == root)
-        .fold(0, |set, (cpu, _)| set | 1 << cpu)
+        .fold(kernel64::smp::CpuSet::EMPTY, |mut set, (cpu, _)| {
+            set.insert(cpu);
+            set
+        })
 }
 
 /// When each CPU's current thread began to be counted (clock::monotonic,
@@ -347,8 +350,8 @@ pub fn preempt_if_asked() {
 /// even its own: its own is left out - it is not halted, and chooses
 /// when it next looks (`ASKED`, the end of the interrupt).
 fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
-    let cpus = policy.take_pokes() & !(1 << cpu);
-    if cpus != 0 {
+    let cpus = policy.take_pokes().without(cpu);
+    if !cpus.is_empty() {
         arch::interrupt_controller().send(cpus, arch::irq::CrossCpu::Reschedule);
     }
 }

@@ -42,12 +42,14 @@ const DEVICE_VECTOR_BASE: u8 = 0x30;
 /// raised by, and the local APIC id of the CPU to send it to - what an
 /// MSI-X message must name.
 pub fn device_vector(n: usize) -> (u8, u8) {
-    (DEVICE_VECTOR_BASE + n as u8, apic::local_id())
+    // An MSI message names 8 bits of id; the boot CPU, which takes the
+    // devices' interrupts, is the first listed - 0 on every PC seen.
+    (DEVICE_VECTOR_BASE + n as u8, apic::local_id() as u8)
 }
 
 /// What `init` found and set up, for the boot log.
 pub struct Report {
-    pub cpu_apic_id: u8,
+    pub cpu_apic_id: u32,
     pub io_apics: Vec<(u8, u64, u32, u32)>, // id, physical address, first GSI, inputs
     pub timer_hz: u64,
     pub bus_hz: u64,
@@ -80,6 +82,13 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
     pic::disable();
 
     let local = mm::map_mmio(madt.local_apic_address, 4096);
+    // x2APIC mode (K7) when a CPU's id needs it, or the firmware chose
+    // it already; else the xAPIC as always - one mode for every CPU.
+    if apic::x2apic_supported() && (apic::firmware_chose_x2apic() || kernel64::smp::needs_x2apic(&madt.processors)) {
+        apic::choose_x2apic();
+    } else if kernel64::smp::needs_x2apic(&madt.processors) {
+        kprintln!("[apic] CPUs with ids above {} and no x2APIC: they are not started", kernel64::smp::XAPIC_MAX_ID);
+    }
     apic::init_local(local, SPURIOUS_VECTOR);
     let cpu = apic::local_id();
 
@@ -108,7 +117,7 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         // the user-mode driver (user/src/bin/kbd.rs).
         let route = madt.isa_route(1);
         if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)) {
-            io.route(route.gsi, KEYBOARD_VECTOR, route.polarity, route.trigger, cpu);
+            io.route(route.gsi, KEYBOARD_VECTOR, route.polarity, route.trigger, cpu as u8); // the boot CPU: id 0 on every PC; 8 bits without interrupt remapping
             report.keyboard_gsi = Some(route.gsi);
         }
         // And the mouse: ISA IRQ 12, on the same controller - to the
@@ -118,7 +127,7 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         // and one read serve both.
         let route = madt.isa_route(12);
         if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)) {
-            io.route(route.gsi, KEYBOARD_VECTOR, route.polarity, route.trigger, cpu);
+            io.route(route.gsi, KEYBOARD_VECTOR, route.polarity, route.trigger, cpu as u8); // the boot CPU: id 0 on every PC; 8 bits without interrupt remapping
             report.mouse_gsi = Some(route.gsi);
         }
     }

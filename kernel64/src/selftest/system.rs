@@ -4,7 +4,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch;
 use crate::{interrupts, mm, threads};
@@ -21,29 +21,29 @@ pub fn smp() {
         // 1. One thread for each CPU, none of which ever yields. Each
         // notes which CPUs it finds itself on. One CPU could run them
         // all in turn; but then only one CPU would ever be noted.
-        let seen = Arc::new(AtomicU64::new(0));
+        let seen = Arc::new(kernel64::smp::AtomicCpuSet::new());
         let stop = Arc::new(AtomicBool::new(false));
         let spinners: Vec<_> = (0..cpus)
             .map(|_| {
                 let (seen, stop) = (Arc::clone(&seen), Arc::clone(&stop));
                 threads::spawn("spinner", move || {
                     while !stop.load(Ordering::Relaxed) {
-                        seen.fetch_or(1 << arch::cpu(), Ordering::Relaxed);
+                        seen.insert(arch::cpu());
                         core::hint::spin_loop();
                     }
                 })
             })
             .collect();
-        let everyone = (1u64 << cpus) - 1;
+        let everyone = kernel64::smp::CpuSet::first(cpus); // K102: past 64 too
         let start = interrupts::ticks();
-        while seen.load(Ordering::Relaxed) != everyone && interrupts::ticks() < start + 200 {
+        while seen.get() != everyone && interrupts::ticks() < start + 200 {
             threads::sleep(1);
         }
         stop.store(true, Ordering::Relaxed);
         for id in spinners {
             threads::join(id);
         }
-        assert_eq!(seen.load(Ordering::Relaxed), everyone, "threads did not run on every CPU");
+        assert_eq!(seen.get(), everyone, "threads did not run on every CPU");
 
         // 2. Two threads hand a token back and forth. Each waits for its
         // turn - sometimes spinning a little first, so that it is still

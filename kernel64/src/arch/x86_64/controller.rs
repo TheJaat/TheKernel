@@ -36,7 +36,7 @@ impl InterruptController for LocalApic {
     /// A message is one event, and needs no switching off: nothing.
     fn rearm(&self, _source: u32) {}
 
-    fn send(&self, cpus: u64, what: CrossCpu) {
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
         match what {
             CrossCpu::Reschedule => smp::poke(cpus),
             CrossCpu::FlushTlb => smp::send_tlb_flush(cpus),

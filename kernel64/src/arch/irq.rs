@@ -59,8 +59,8 @@ pub trait InterruptController: Sync {
     /// come by message.
     fn rearm(&self, source: u32);
 
-    /// Interrupts the CPUs in `cpus` (bit N for CPU N) to ask `what`.
-    fn send(&self, cpus: u64, what: CrossCpu);
+    /// Interrupts the CPUs in `cpus` to ask `what`.
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu);
 }
 
 /// A CPU's clock and timer: a counter that only grows, the same on every

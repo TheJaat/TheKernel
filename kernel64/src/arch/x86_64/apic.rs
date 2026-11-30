@@ -12,7 +12,7 @@
 //! heartbeat - and must be told "end of interrupt" (EOI) after each one
 //! before it delivers another of the same or lower priority.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel64::acpi::{Polarity, Trigger};
 
@@ -42,7 +42,63 @@ const SENDING: u32 = 1 << 12;
 /// same place - a CPU reading it sees its own.
 static LOCAL_BASE: AtomicU64 = AtomicU64::new(0);
 
+/// The local APICs are in x2APIC mode (K7): their registers are MSRs,
+/// 0x800 + the memory offset / 16, and ids are 32 bits. Chosen once, by
+/// the boot CPU, for every CPU: all must be in the same mode.
+static X2APIC: AtomicBool = AtomicBool::new(false);
+
+/// IA32_APIC_BASE: bit 11 the APIC on, bit 10 x2APIC mode.
+const APIC_BASE_MSR: u32 = 0x1B;
+const APIC_ENABLED: u64 = 1 << 11;
+const X2APIC_MODE: u64 = 1 << 10;
+
+fn msr(register: u64) -> u32 {
+    0x800 + (register >> 4) as u32
+}
+
+/// Whether this CPU has an x2APIC (CPUID 1, ECX bit 21).
+pub fn x2apic_supported() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 21) != 0
+}
+
+/// Whether the firmware left this CPU's APIC in x2APIC mode - as it
+/// must when there are ids above 254. Then it stays so: the way back to
+/// xAPIC mode is through switching the APIC off.
+pub fn firmware_chose_x2apic() -> bool {
+    // SAFETY: IA32_APIC_BASE exists on every CPU with an APIC.
+    x2apic_supported() && unsafe { super::mmu::read_msr(APIC_BASE_MSR) } & X2APIC_MODE != 0
+}
+
+/// Uses the x2APIC from now on, on this CPU and every one started after.
+pub fn choose_x2apic() {
+    X2APIC.store(true, Ordering::Relaxed);
+    switch_this_cpu();
+}
+
+pub fn x2apic() -> bool {
+    X2APIC.load(Ordering::Relaxed)
+}
+
+/// Puts this CPU's APIC in the mode chosen. xAPIC to x2APIC is one
+/// write, with the APIC on (Intel SDM 3, 11.12.5).
+fn switch_this_cpu() {
+    if x2apic() {
+        // SAFETY: x2APIC mode was chosen only where CPUID offers it, and
+        // every CPU of a machine has the same APIC.
+        unsafe {
+            let base = super::mmu::read_msr(APIC_BASE_MSR);
+            if base & X2APIC_MODE == 0 {
+                super::mmu::write_msr(APIC_BASE_MSR, base | APIC_ENABLED | X2APIC_MODE);
+            }
+        }
+    }
+}
+
 fn read(register: u64) -> u32 {
+    if x2apic() {
+        // SAFETY: an x2APIC register's MSR, in x2APIC mode.
+        return unsafe { super::mmu::read_msr(msr(register)) } as u32;
+    }
     let address = LOCAL_BASE.load(Ordering::Relaxed) + register;
     // SAFETY: init() mapped the register page uncached; register offsets
     // are fixed by the hardware.
@@ -50,6 +106,11 @@ fn read(register: u64) -> u32 {
 }
 
 fn write(register: u64, value: u32) {
+    if x2apic() {
+        // SAFETY: as for read.
+        unsafe { super::mmu::write_msr(msr(register), u64::from(value)) };
+        return;
+    }
     let address = LOCAL_BASE.load(Ordering::Relaxed) + register;
     // SAFETY: as for read.
     unsafe { (address as *mut u32).write_volatile(value) };
@@ -68,6 +129,7 @@ pub unsafe fn init_local(base: u64, spurious_vector: u8) {
 /// Turns on the local APIC of the CPU this runs on. For every CPU after
 /// the first, which finds the registers already mapped.
 pub fn enable_local(spurious_vector: u8) {
+    switch_this_cpu();
     write(TASK_PRIORITY, 0); // accept every priority
     write(LVT_ERROR, MASKED);
     write(LVT_TIMER, MASKED);
@@ -78,7 +140,11 @@ pub fn enable_local(spurious_vector: u8) {
 /// `apic_id`. Waits a little for it to leave this APIC, but not for
 /// ever: the caller is stopping the system, and must not hang on the
 /// way.
-pub fn nmi(apic_id: u8) {
+pub fn nmi(apic_id: u32) {
+    if x2apic() {
+        command(apic_id, kernel64::smp::nmi_message());
+        return;
+    }
     write(COMMAND_HIGH, kernel64::smp::destination(apic_id));
     write(COMMAND_LOW, kernel64::smp::nmi_message());
     for _ in 0..100_000 {
@@ -91,7 +157,11 @@ pub fn nmi(apic_id: u8) {
 
 /// Sends `message` (see kernel64::smp) to the CPU whose local APIC id
 /// is `apic_id`, and waits until it has left this APIC.
-pub fn send(apic_id: u8, message: u32) {
+pub fn send(apic_id: u32, message: u32) {
+    if x2apic() {
+        command(apic_id, message);
+        return;
+    }
     // The high half first: writing the low half is what sends.
     write(COMMAND_HIGH, kernel64::smp::destination(apic_id));
     write(COMMAND_LOW, message);
@@ -100,14 +170,24 @@ pub fn send(apic_id: u8, message: u32) {
     }
 }
 
-pub fn local_id() -> u8 {
-    (read(ID) >> 24) as u8
+/// The x2APIC's command register: one MSR write sends, with the whole
+/// 32-bit id; there is no "still sending" bit (SDM 3, 11.12.9).
+fn command(apic_id: u32, message: u32) {
+    // SAFETY: ICR's MSR, in x2APIC mode.
+    unsafe { super::mmu::write_msr(msr(COMMAND_LOW), kernel64::smp::x2apic_command(apic_id, message)) };
+}
+
+pub fn local_id() -> u32 {
+    if x2apic() {
+        return read(ID); // all 32 bits
+    }
+    read(ID) >> 24
 }
 
 /// The same, or None before the registers are mapped - for a fault
 /// report, which may be needed that early and must not fault itself.
-pub fn local_id_if_mapped() -> Option<u8> {
-    (LOCAL_BASE.load(Ordering::Relaxed) != 0).then(local_id)
+pub fn local_id_if_mapped() -> Option<u32> {
+    (LOCAL_BASE.load(Ordering::Relaxed) != 0 || x2apic()).then(local_id)
 }
 
 pub fn end_of_interrupt() {

@@ -108,7 +108,7 @@ use alloc::vec::Vec;
 use core::hint;
 use core::sync::atomic::{fence, AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
-use crate::smp::MAX_CPUS;
+use crate::smp::{AtomicCpuSet, CpuSet, MAX_CPUS};
 use crate::sync::{SpinLock, SpinLockGuard};
 
 pub type ThreadId = u64;
@@ -138,6 +138,9 @@ const LEVELS: usize = (LOWEST - HIGHEST + 1) as usize;
 /// Every CPU, as an affinity.
 pub const ANY_CPU: u64 = u64::MAX;
 
+/// The same, as a set (K102).
+const ANY: CpuSet = CpuSet::ALL;
+
 /// What an idle thread counts as, against a priority: less important
 /// than any, so that anyone ready may take its CPU.
 const IDLE_PRIORITY: Priority = LOWEST + 1;
@@ -159,8 +162,8 @@ const EXITED: u8 = 3;
 /// changes.
 struct Settings {
     priority: Priority,
-    /// One bit per CPU it may run on.
-    affinity: u64,
+    /// The CPUs it may run on.
+    affinity: CpuSet,
     /// The CPU it last left to wait (K101): where its data may still be
     /// in the cache, and where it is put back when woken, if it may.
     last: usize,
@@ -193,7 +196,7 @@ struct Rec {
 }
 
 impl Rec {
-    fn new(id: ThreadId, priority: Priority, affinity: u64, last: usize, handle: usize) -> Arc<Rec> {
+    fn new(id: ThreadId, priority: Priority, affinity: CpuSet, last: usize, handle: usize) -> Arc<Rec> {
         let settings = Settings { priority, affinity, last, until: 0, asleep_on: 0 };
         Arc::new(Rec {
             id,
@@ -206,7 +209,7 @@ impl Rec {
     }
 
     fn idle(id: ThreadId, cpu: usize, handle: usize) -> Arc<Rec> {
-        let settings = Settings { priority: IDLE_PRIORITY, affinity: 1 << cpu, last: cpu, until: 0, asleep_on: 0 };
+        let settings = Settings { priority: IDLE_PRIORITY, affinity: CpuSet::one(cpu), last: cpu, until: 0, asleep_on: 0 };
         Arc::new(Rec {
             id,
             idle: true,
@@ -222,7 +225,7 @@ impl Rec {
 /// that choosing looks nothing up) and when it joined.
 struct Entry {
     rec: Arc<Rec>,
-    affinity: u64,
+    affinity: CpuSet,
     joined: u64,
 }
 
@@ -238,6 +241,9 @@ fn level_of_key(key: u64) -> usize {
 
 /// The key of an empty queue: after every other.
 const EMPTY: u64 = u64::MAX;
+/// Never a key either (its level byte is past every level): in
+/// `choose`, a queue not yet looked into.
+const UNSEEN: u64 = u64::MAX - 1;
 
 /// One CPU's runnable threads that are on no CPU: a FIFO queue per
 /// priority, the most important first.
@@ -286,11 +292,10 @@ impl Queue {
     /// and its place there - the most important allowed on `cpu`, no
     /// less important than `max` (a level), the longest waiting of those.
     fn best_for(&self, cpu: usize, max: usize) -> Option<(usize, usize)> {
-        let bit = 1u64 << cpu;
         let mut left = self.occupied & (u64::MAX >> (63 - max));
         while left != 0 {
             let level = left.trailing_zeros() as usize;
-            if let Some(at) = self.levels[level].iter().position(|entry| entry.affinity & bit != 0) {
+            if let Some(at) = self.levels[level].iter().position(|entry| entry.affinity.contains(cpu)) {
                 return Some((level, at));
             }
             left &= left - 1;
@@ -334,9 +339,6 @@ fn priority_of(level: usize) -> Priority {
     level as Priority + HIGHEST
 }
 
-fn bit(cpu: usize) -> u64 {
-    1u64 << cpu
-}
 
 /// What one CPU's lock covers.
 struct Local {
@@ -349,7 +351,7 @@ struct Local {
     /// The current thread's priority (IDLE_PRIORITY for the idle
     /// thread) and affinity, kept here so that a switch looks nothing up.
     priority: Priority,
-    affinity: u64,
+    affinity: CpuSet,
 }
 
 /// What the scheduler keeps for each CPU: what its lock covers, and what
@@ -458,7 +460,7 @@ pub struct Scheduler {
     /// that were offered a thread by another CPU and cannot know it.
     /// The policy cannot interrupt anyone; the caller collects this
     /// with `take_pokes` and does.
-    pokes: AtomicU64,
+    pokes: AtomicCpuSet,
 }
 
 /// A thread, as a wait queue keeps it to wake it later: its record,
@@ -509,19 +511,19 @@ impl Scheduler {
             count: AtomicUsize::new(0),
             threads: SpinLock::new(BTreeMap::new()),
             joined: AtomicU64::new(0),
-            pokes: AtomicU64::new(0),
+            pokes: AtomicCpuSet::new(),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
         s.threads.lock().insert(idle, idle_rec.clone());
         let (current, priority) = if running == idle {
             (idle_rec.clone(), IDLE_PRIORITY)
         } else {
-            let rec = Rec::new(running, DEFAULT, ANY_CPU, 0, running_handle);
+            let rec = Rec::new(running, DEFAULT, ANY, 0, running_handle);
             rec.rq.store(0, SeqCst);
             s.threads.lock().insert(running, rec.clone());
             (rec, DEFAULT)
         };
-        let l = Local { queue: Queue::new(), current, idle: idle_rec, slice_left: SLICE, priority, affinity: ANY_CPU };
+        let l = Local { queue: Queue::new(), current, idle: idle_rec, slice_left: SLICE, priority, affinity: ANY };
         s.cpus[0].idle.store(idle, SeqCst);
         s.publish_current(0, &l);
         *s.cpus[0].local.lock() = Some(l);
@@ -542,7 +544,7 @@ impl Scheduler {
         assert!(cpu < MAX_CPUS, "more than {MAX_CPUS} CPUs");
         let rec = Rec::idle(idle, cpu, handle);
         assert!(self.threads.lock().insert(idle, rec.clone()).is_none(), "thread {idle} added twice");
-        let l = Local { queue: Queue::new(), current: rec.clone(), idle: rec, slice_left: SLICE, priority: IDLE_PRIORITY, affinity: ANY_CPU };
+        let l = Local { queue: Queue::new(), current: rec.clone(), idle: rec, slice_left: SLICE, priority: IDLE_PRIORITY, affinity: ANY };
         let this = &self.cpus[cpu];
         this.idle.store(idle, SeqCst);
         self.publish_current(cpu, &l);
@@ -618,7 +620,7 @@ impl Scheduler {
     /// it is queued, since another CPU may take it at once.
     pub fn add_with_handle(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: u64, handle: usize) {
         let priority = priority.clamp(HIGHEST, LOWEST);
-        let rec = Rec::new(id, priority, affinity, cpu, handle);
+        let rec = Rec::new(id, priority, CpuSet::from_mask(affinity), cpu, handle);
         assert!(self.threads.lock().insert(id, rec.clone()).is_none(), "thread {id} added twice");
         let settings = rec.settings.lock();
         self.enqueue(&rec, &settings, cpu);
@@ -631,7 +633,7 @@ impl Scheduler {
 
     /// The CPUs `id` may run on.
     pub fn affinity(&self, id: ThreadId) -> Option<u64> {
-        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().affinity)
+        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().affinity.to_mask())
     }
 
     /// Gives `id` a new priority. A queued thread is queued again, as
@@ -647,7 +649,7 @@ impl Scheduler {
     /// on a CPU no longer allowed leaves it at once. The caller checks
     /// that `affinity` names a CPU there is. False as for set_priority.
     pub fn set_affinity(&self, id: ThreadId, affinity: u64, cpu: usize) -> bool {
-        self.change(id, cpu, |settings| settings.affinity = affinity)
+        self.change(id, cpu, |settings| settings.affinity = CpuSet::from_mask(affinity))
     }
 
     /// Changes `id`'s settings, then puts right where it is: a queued
@@ -672,7 +674,7 @@ impl Scheduler {
                 l.priority = settings.priority;
                 l.affinity = settings.affinity;
                 self.publish_current(on, l);
-                if settings.affinity & bit(on) == 0 || self.someone_waiting_for(on, l) {
+                if !settings.affinity.contains(on) || self.someone_waiting_for(on, l) {
                     self.ask(on, cpu);
                 }
             } else if l.queue.remove(id).is_some() {
@@ -692,7 +694,7 @@ impl Scheduler {
     /// say whom they hold may run here: a yes from one of them is a
     /// reason to choose again, which may then keep the current thread.
     fn someone_waiting_for(&self, cpu: usize, l: &Local) -> bool {
-        let anyone = Arc::ptr_eq(&l.current, &l.idle) || l.affinity & bit(cpu) == 0;
+        let anyone = Arc::ptr_eq(&l.current, &l.idle) || !l.affinity.contains(cpu);
         let max = if anyone { LEVELS - 1 } else { level(l.priority) };
         if l.queue.best_for(cpu, max).is_some() {
             return true;
@@ -708,7 +710,7 @@ impl Scheduler {
     fn ask(&self, cpu: usize, from: usize) {
         self.cpus[cpu].reschedule.store(true, SeqCst);
         if cpu != from {
-            self.pokes.fetch_or(bit(cpu), SeqCst);
+            self.pokes.insert(cpu);
         }
     }
 
@@ -802,8 +804,8 @@ impl Scheduler {
     /// call, one bit each; clears the set. Never the CPU that did it -
     /// though with several CPUs calling, a CPU may collect a bit another
     /// set, even its own: the caller skips its own.
-    pub fn take_pokes(&self) -> u64 {
-        self.pokes.swap(0, SeqCst)
+    pub fn take_pokes(&self) -> CpuSet {
+        self.pokes.take()
     }
 
     /// Publishes what `cpu`'s queue holds: under its lock, after every
@@ -823,7 +825,7 @@ impl Scheduler {
     }
 
     /// Puts `entry` at the back of `cpu`'s queue, its lock held.
-    fn push(&self, cpu: usize, l: &mut Local, rec: Arc<Rec>, priority: Priority, affinity: u64) {
+    fn push(&self, cpu: usize, l: &mut Local, rec: Arc<Rec>, priority: Priority, affinity: CpuSet) {
         let joined = self.joined.fetch_add(1, SeqCst) + 1;
         rec.rq.store(cpu, SeqCst);
         l.queue.push_back(Entry { rec, affinity, joined }, priority);
@@ -850,12 +852,12 @@ impl Scheduler {
     /// with the fewest waiting - so that busy threads spread over the
     /// CPUs, and three on two take turns on both - and among those its
     /// last CPU first (its cache), then the lowest number.
-    fn home(&self, affinity: u64, last: usize) -> usize {
+    fn home(&self, affinity: CpuSet, last: usize) -> usize {
         let count = self.cpu_count();
         let last = if last < count { last } else { 0 };
         (0..count)
             .map(|n| (last + n) % count)
-            .filter(|&c| affinity & bit(c) != 0)
+            .filter(|&c| affinity.contains(c))
             .min_by_key(|&c| self.cpus[c].waiting.load(SeqCst))
             .unwrap_or(last)
     }
@@ -882,9 +884,9 @@ impl Scheduler {
     /// thread. With it, after the thread is queued, the answer may
     /// differ - another CPU may have claimed that one meanwhile - and
     /// the CPU asked takes the thread from whichever queue it is in.
-    fn offer_from(&self, priority: Priority, affinity: u64, cpu: usize, last: usize, ask: bool) -> Option<usize> {
+    fn offer_from(&self, priority: Priority, affinity: CpuSet, cpu: usize, last: usize, ask: bool) -> Option<usize> {
         let count = self.cpu_count();
-        let allowed = |c: usize| c < count && affinity & bit(c) != 0;
+        let allowed = |c: usize| c < count && affinity.contains(c);
         let claim = |c: usize| {
             let this = &self.cpus[c];
             allowed(c)
@@ -899,7 +901,7 @@ impl Scheduler {
         for c in order {
             if claim(c) {
                 if ask && c != cpu {
-                    self.pokes.fetch_or(bit(c), SeqCst);
+                    self.pokes.insert(c);
                 }
                 return Some(c);
             }
@@ -1050,7 +1052,7 @@ impl Scheduler {
         let still_running = from.kind.load(SeqCst) == RUNNABLE;
         // A running thread may stay only on a CPU it is allowed.
         let (mine, my_affinity) = (l.priority, l.affinity);
-        let may_stay = still_running && my_affinity & bit(cpu) != 0;
+        let may_stay = still_running && my_affinity.contains(cpu);
 
         // The best waiting thread - unless it is less important than the
         // one running, which keeps the CPU (priorities are strict).
@@ -1077,7 +1079,7 @@ impl Scheduler {
                 return None; // nobody else may have the CPU
             }
             let idle = l.idle.clone();
-            let switch = self.switch_to(cpu, l, idle, IDLE_PRIORITY, ANY_CPU);
+            let switch = self.switch_to(cpu, l, idle, IDLE_PRIORITY, ANY);
             if still_running && !from.idle {
                 // No longer allowed here: back in a queue, for a CPU it
                 // may run on.
@@ -1121,16 +1123,19 @@ impl Scheduler {
     /// rounds more if other CPUs change the queues meanwhile; after
     /// 2 rounds per CPU it takes its own best rather than go on, and
     /// says so (`missed`), so that it chooses again soon.
-    fn choose(&self, cpu: usize, l: &mut Local, max: usize) -> (Option<(Arc<Rec>, Priority, u64)>, bool) {
+    fn choose(&self, cpu: usize, l: &mut Local, max: usize) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
         let count = self.cpu_count();
         // What each other queue has for this CPU, once looked into.
-        let mut seen: [Option<u64>; MAX_CPUS] = [None; MAX_CPUS];
+        // UNSEEN until then: a word per CPU, not an Option's two - with
+        // MAX_CPUS at 256 (K74) this is on the stack of every choice.
+        let mut seen: [u64; MAX_CPUS] = [UNSEEN; MAX_CPUS];
         let mut missed = false;
-        let judged = |seen: &[Option<u64>; MAX_CPUS], c: usize| {
-            seen[c].unwrap_or_else(|| {
-                let head = self.cpus[c].head.load(SeqCst);
-                if level_of_key(head) <= max { head } else { EMPTY }
-            })
+        let judged = |seen: &[u64; MAX_CPUS], c: usize| {
+            if seen[c] != UNSEEN {
+                return seen[c];
+            }
+            let head = self.cpus[c].head.load(SeqCst);
+            if level_of_key(head) <= max { head } else { EMPTY }
         };
         let mut rounds = 0;
         loop {
@@ -1151,13 +1156,13 @@ impl Scheduler {
             let Some((c, _)) = other else { break };
             let Some(mut guard) = self.lock_second(cpu, c) else {
                 missed = true;
-                seen[c] = Some(EMPTY); // busy: passed over this time
+                seen[c] = EMPTY; // busy: passed over this time
                 continue;
             };
             let theirs = local(&mut guard);
             let found = theirs.queue.best_for(cpu, max);
             let key = found.map_or(EMPTY, |place| theirs.queue.key_at(place));
-            seen[c] = Some(key);
+            seen[c] = key;
             let beaten = key >= own_key || (0..count).any(|o| o != cpu && o != c && judged(&seen, o) < key);
             if let (Some(place), false) = (found, beaten) {
                 let (entry, priority) = theirs.queue.take(place);
@@ -1194,12 +1199,12 @@ impl Scheduler {
     /// back of `cpu`'s own queue - the one lock held - and offered to an
     /// idling CPU or one running somebody less important, which takes it
     /// from there.
-    fn requeue(&self, cpu: usize, l: &mut Local, from: Arc<Rec>, priority: Priority, affinity: u64) {
+    fn requeue(&self, cpu: usize, l: &mut Local, from: Arc<Rec>, priority: Priority, affinity: CpuSet) {
         self.push(cpu, l, from, priority, affinity);
         self.offer_from(priority, affinity, cpu, cpu, true);
     }
 
-    fn switch_to(&self, cpu: usize, l: &mut Local, to: Arc<Rec>, priority: Priority, affinity: u64) -> Option<Switch> {
+    fn switch_to(&self, cpu: usize, l: &mut Local, to: Arc<Rec>, priority: Priority, affinity: CpuSet) -> Option<Switch> {
         let from = l.current.id;
         let to_id = to.id;
         to.rq.store(cpu, SeqCst);
@@ -1255,7 +1260,7 @@ impl Scheduler {
     /// own CPU.
     #[cfg(test)]
     fn allowed(&self, id: ThreadId, cpu: usize) -> bool {
-        self.rec(id).is_none_or(|rec| rec.idle || rec.settings.lock().affinity & bit(cpu) != 0)
+        self.rec(id).is_none_or(|rec| rec.idle || rec.settings.lock().affinity.contains(cpu))
     }
 
     /// The thread `cpu` would take next: the most important allowed on
@@ -1295,7 +1300,7 @@ impl Scheduler {
                 assert!(place.insert(l.current.id, c).is_none(), "thread {} on two CPUs", l.current.id);
                 // A thread whose affinity was changed while it ran stays
                 // until its CPU chooses again - which it has been asked to.
-                let allowed = l.current.settings.lock().affinity & bit(c) != 0;
+                let allowed = l.current.settings.lock().affinity.contains(c);
                 assert!(allowed || self.cpus[c].reschedule.load(SeqCst), "CPU {c} runs thread {}, not allowed there, and was not asked to choose", l.current.id);
             }
             assert_eq!(self.cpus[c].head.load(SeqCst), l.queue.head(), "CPU {c} publishes an old key");
@@ -1318,7 +1323,7 @@ impl Scheduler {
             for entry in guard.as_ref().unwrap().queue.levels.iter().flatten() {
                 let served = (0..count).any(|c| {
                     let l = guards[c].as_ref().unwrap();
-                    entry.affinity & bit(c) != 0 && (!Arc::ptr_eq(&l.current, &l.idle) || self.cpus[c].reschedule.load(SeqCst))
+                    entry.affinity.contains(c) && (!Arc::ptr_eq(&l.current, &l.idle) || self.cpus[c].reschedule.load(SeqCst))
                 });
                 assert!(served, "thread {} waits, and every CPU it may run on idles unasked", entry.rec.id);
             }
@@ -1734,7 +1739,7 @@ mod tests {
         // Woken by CPU 0, which is busy (with a): CPU 2 idles too, but b
         // goes back to CPU 1, where it last ran.
         assert!(s.wake(b, 0));
-        assert_eq!(s.take_pokes(), 1 << 1, "CPU 1 interrupted, not CPU 2");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 interrupted, not CPU 2");
         assert!(s.take_reschedule(1));
         s.pick_next(1);
         assert_eq!(s.current(1), b);
@@ -1802,7 +1807,7 @@ mod tests {
         s.pick_next(1);
         // 3 and 4 wait on CPU 1: pinned there until they first run.
         for id in [3, 4] {
-            s.add_with(id, 1, DEFAULT, bit(1));
+            s.add_with(id, 1, DEFAULT, 1 << 1);
         }
         for id in services {
             s.add(id, 0);
@@ -1815,7 +1820,7 @@ mod tests {
                 s.suspend_current(cpu, State::Blocked);
                 s.pick_next(cpu);
             } else {
-                if s.affinity(id) == Some(bit(1)) {
+                if s.affinity(id) == Some(1 << 1) {
                     s.set_affinity(id, ANY_CPU, cpu);
                 }
                 break;
@@ -1986,7 +1991,7 @@ mod tests {
         // Thread 2 is made on CPU 0, which is busy; CPU 1 idles, and is
         // to be interrupted. Suppose that interrupt never comes:
         s.add(2, 0);
-        assert_eq!(s.take_pokes(), 0b10);
+        assert_eq!(s.take_pokes().to_mask(), 0b10);
         assert!(s.take_reschedule(1));
         assert!(!s.take_reschedule(1));
         s.tick_slice(1);
@@ -2031,7 +2036,7 @@ mod tests {
         s.add(1, 0);
         s.pick_next(0);
         s.add_cpu(100);
-        assert_eq!(s.take_pokes(), 0);
+        assert_eq!(s.take_pokes().to_mask(), 0);
         s
     }
 
@@ -2039,8 +2044,8 @@ mod tests {
     fn a_thread_made_ready_on_a_busy_cpu_is_offered_to_an_idling_one() {
         let s = one_busy_one_idle();
         s.add(2, 0);
-        assert_eq!(s.take_pokes(), 0b10, "CPU 1 idles and was not told");
-        assert_eq!(s.take_pokes(), 0, "told twice");
+        assert_eq!(s.take_pokes().to_mask(), 0b10, "CPU 1 idles and was not told");
+        assert_eq!(s.take_pokes().to_mask(), 0, "told twice");
         // Told, it chooses again, and finds the thread.
         assert!(s.take_reschedule(1));
         assert_eq!(s.pick_next(1), Some(Switch { from: 100, to: 2 }));
@@ -2048,14 +2053,14 @@ mod tests {
         s.suspend_current(1, State::Blocked);
         s.pick_next(1);
         assert!(s.wake(2, 0));
-        assert_eq!(s.take_pokes(), 0b10);
+        assert_eq!(s.take_pokes().to_mask(), 0b10);
     }
 
     #[test]
     fn an_idling_cpu_that_makes_a_thread_ready_takes_it_itself_and_tells_nobody() {
         let s = one_busy_one_idle();
         s.add(2, 1);
-        assert_eq!(s.take_pokes(), 0);
+        assert_eq!(s.take_pokes().to_mask(), 0);
         assert!(s.take_reschedule(1));
     }
 
@@ -2067,7 +2072,7 @@ mod tests {
         s.take_reschedule(1);
         s.pick_next(1);
         s.add(3, 0);
-        assert_eq!(s.take_pokes(), 0);
+        assert_eq!(s.take_pokes().to_mask(), 0);
         assert!(!s.take_reschedule(0), "a busy CPU does not drop its thread for a new one");
     }
 
@@ -2078,12 +2083,12 @@ mod tests {
         s.add_cpu(300);
         s.add(2, 0);
         s.add(3, 0);
-        assert_eq!(s.take_pokes(), 0b0110, "CPUs 1 and 2, one thread each");
+        assert_eq!(s.take_pokes().to_mask(), 0b0110, "CPUs 1 and 2, one thread each");
         // A third thread gets the third CPU; a fourth has nobody left.
         s.add(4, 0);
-        assert_eq!(s.take_pokes(), 0b1000);
+        assert_eq!(s.take_pokes().to_mask(), 0b1000);
         s.add(5, 0);
-        assert_eq!(s.take_pokes(), 0);
+        assert_eq!(s.take_pokes().to_mask(), 0);
     }
 
     #[test]
@@ -2099,14 +2104,14 @@ mod tests {
         // Thread 1 yields to 2 and joins the queue - where CPU 1 could
         // run it at once.
         assert_eq!(s.pick_next(0), Some(Switch { from: 1, to: 2 }));
-        assert_eq!(s.take_pokes(), 0b10);
+        assert_eq!(s.take_pokes().to_mask(), 0b10);
     }
 
     #[test]
     fn a_cpu_told_for_nothing_just_goes_on_idling() {
         let s = one_busy_one_idle();
         s.add(2, 0);
-        assert_eq!(s.take_pokes(), 0b10);
+        assert_eq!(s.take_pokes().to_mask(), 0b10);
         // CPU 0 gets there first: its thread blocks and it takes 2.
         s.suspend_current(0, State::Blocked);
         assert_eq!(s.pick_next(0), Some(Switch { from: 1, to: 2 }));
@@ -2116,7 +2121,7 @@ mod tests {
         assert_eq!(s.current(1), 100);
         // And it can be offered the next one.
         s.wake(1, 0);
-        assert_eq!(s.take_pokes(), 0b10);
+        assert_eq!(s.take_pokes().to_mask(), 0b10);
     }
 
     #[test]
@@ -2150,7 +2155,7 @@ mod tests {
         // After each thing CPU `by` does: whoever is to be interrupted
         // for it idles, was offered a thread, and is not `by` itself.
         let interrupted = |s: &Scheduler, by: usize| {
-            let pokes = s.take_pokes();
+            let pokes = s.take_pokes().to_mask();
             for other in 0..CPUS {
                 if pokes & (1 << other) != 0 {
                     assert_eq!(s.current(other), idle_of(other), "busy CPU {other} was interrupted");
@@ -2285,7 +2290,7 @@ mod tests {
         assert!(!s.take_reschedule(0));
         s.wake(2, 0);
         assert!(s.take_reschedule(0), "the woken thread waits out a slice behind a less important one");
-        assert_eq!(s.take_pokes(), 0, "nobody else needs telling");
+        assert_eq!(s.take_pokes().to_mask(), 0, "nobody else needs telling");
         assert_eq!(next(&s), 2);
         assert_eq!(s.queued(), [1]);
     }
@@ -2329,7 +2334,7 @@ mod tests {
         // Woken from CPU 1: CPU 0 runs the least important thread (3),
         // so CPU 0 is the one interrupted.
         s.wake(9, 1);
-        assert_eq!(s.take_pokes(), 1 << 0, "the CPU with the least important thread was not interrupted");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 0, "the CPU with the least important thread was not interrupted");
         assert!(s.take_reschedule(0));
         assert!(!s.take_reschedule(1));
     }
@@ -2338,7 +2343,7 @@ mod tests {
     fn a_thread_runs_only_on_the_cpus_it_may() {
         let s = two_cpus();
         s.add_with(1, 0, DEFAULT, 1 << 1);
-        assert_eq!(s.take_pokes(), 1 << 1, "the idling CPU it may run on was not told");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "the idling CPU it may run on was not told");
         assert!(!s.take_reschedule(0), "a CPU it may not run on was offered it");
         assert_eq!(next(&s), IDLE, "CPU 0 took a thread pinned to CPU 1");
         s.pick_next(1);
@@ -2355,7 +2360,7 @@ mod tests {
         assert!(s.set_affinity(1, 1 << 1, 0));
         assert!(s.take_reschedule(0), "the thread stayed on a CPU it may not use");
         assert_eq!(next(&s), IDLE);
-        assert_eq!(s.take_pokes(), 1 << 1, "CPU 1 was not told of it");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 was not told of it");
         s.pick_next(1);
         assert_eq!(s.current(1), 1);
     }
@@ -2404,7 +2409,7 @@ mod tests {
         // After each thing CPU `by` does: whoever is to be interrupted for
         // it has been asked to choose again, and is not `by` itself.
         let check_pokes = |s: &Scheduler, by: usize, step: u32| {
-            let pokes = s.take_pokes();
+            let pokes = s.take_pokes().to_mask();
             for other in 0..CPUS {
                 if pokes & (1 << other) != 0 {
                     assert!(s.reschedule_of(other), "step {step}: CPU {other} interrupted for nothing");
