@@ -141,6 +141,7 @@ pub fn files() {
 /// a channel of its own, which must close with it).
 pub fn kill() {
     use crate::{ipc, process, programs};
+    const TRIES: usize = 10;
     use kernel64::cap::Rights;
 
     // Starts `forever MODE`: its arguments arrive as a program's do, in
@@ -155,14 +156,18 @@ pub fn kill() {
     };
     let run = || {
         for mode in ["spin", "yield", "sleep", "wait", "unborn"] {
-            // "Promptly" is up to 3 ticks, measured up to three times:
+            // "Promptly" is up to 3 ticks, measured up to ten times:
             // ticks follow the CPU's counter, so a host that stops this
             // virtual machine for a moment makes one kill look slow
             // (under KVM with every host CPU busy, 4 boots in 40 did);
             // a kill that really is slow is slow every time (journal
-            // entry 105).
+            // entry 105). Three tries were not enough under `make
+            // test64`'s load, emulated: one busy stretch of the host
+            // outlasted all three (K?-slow-kill: entry 153's bug 10,
+            // K82's run with 12 ticks; journal entry NNN). Ten tries
+            // span seconds, and cost nothing when the first is prompt.
             let mut took = 0;
-            for _ in 0..3 {
+            for _ in 0..TRIES {
                 let (process, thread) = start(mode);
                 if mode != "unborn" {
                     threads::sleep(3); // long enough to get where it is going
@@ -180,7 +185,7 @@ pub fn kill() {
                     break;
                 }
             }
-            assert!(took <= 3, "forever {mode} took {took} ticks to end, three times over");
+            assert!(took <= 3, "forever {mode} took {took} ticks to end, {TRIES} times over");
         }
     };
 
@@ -270,8 +275,14 @@ pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device:
     if info.interrupt {
         // Each run makes well over a hundred requests of the device. Not
         // each is an interrupt of its own - one that finishes while the
-        // line is off shares the next - but most are.
-        assert!(first >= 20 && second >= 20, "the disk interrupted {first} and {second} times: the driver is not waiting for it");
+        // line is off shares the next. Most are, on an idle host; on a
+        // busy one the driver runs late, and many requests finish before
+        // it unmasks the line: 9, 10 and 34 interrupts in a run under
+        // `make test64`'s load, three times (K?-disk-interrupts, journal
+        // entry NNN). What this checks is that the driver waits for the
+        // disk's interrupts - one that never unmasked the line would get
+        // one at most - so 5 a run is the bound.
+        assert!(first >= 5 && second >= 5, "the disk interrupted {first} and {second} times: the driver is not waiting for it");
     }
     kprintln!(
         "[selftest] disk: blk and blkcheck, twice on one device - every check passed; {} interrupts passed to the driver; nothing leaked",
