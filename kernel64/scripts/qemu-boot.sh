@@ -29,6 +29,7 @@
 #              "see:TEXT" waits (ten seconds at most) until TEXT is in
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
+#              "see~~:TEXT" waits up to ninety seconds.
 #   DISK       a raw disk image, attached as a virtio block device -
 #              DISK_DEVICE's model, virtio-blk-pci if not given (a
 #              modern-only one: "virtio-blk-pci,disable-legacy=on")
@@ -226,9 +227,12 @@ if [ $finished -eq 0 ]; then
                 continue
             fi
             case $key in
-                see:*)
-                    want=$(echo "${key#see:}" | tr ',' ' ')
-                    ticks=100
+                see:*|see~~:*)
+                    # see~~: ninety seconds - for something that takes a
+                    # while, as K117's fonts read from the disk under TCG
+                    # while test64's other boots run.
+                    if [ "${key#see~~:}" != "$key" ]; then want=${key#see~~:}; ticks=900; else want=${key#see:}; ticks=100; fi
+                    want=$(echo "$want" | tr ',' ' ')
                     until grep -aqF -- "$want" "$LOG" || [ $ticks -le 0 ]; do
                         sleep 0.1
                         ticks=$((ticks - 1))
