@@ -95,7 +95,7 @@ pub fn interrupt(device: &Device, kind: u64) -> Result<&'static InterruptLine, E
         return Err(Error::InvalidArgument);
     }
     let id = interrupt.ok_or(Error::NotFound)?;
-    let line = arch::device_interrupt(id, edge).ok_or(Error::NotFound)?;
+    let line = arch::interrupt_controller().wired(id, edge).ok_or(Error::NotFound)?;
     // Not "[virtio] 0x...: " - that is how each device found is
     // reported, once, and aarch64-test.sh counts those lines.
     kprintln!("[virtio] interrupt {id} set up for the device at {start:#x}'s driver, off until it waits");

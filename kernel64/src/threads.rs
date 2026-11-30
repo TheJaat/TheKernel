@@ -349,7 +349,7 @@ pub fn preempt_if_asked() {
 fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
     let cpus = policy.take_pokes() & !(1 << cpu);
     if cpus != 0 {
-        arch::smp::poke(cpus);
+        arch::interrupt_controller().send(cpus, arch::irq::CrossCpu::Reschedule);
     }
 }
 

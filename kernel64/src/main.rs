@@ -401,6 +401,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
                 interrupts.timer_interrupt,
                 interrupts::HZ
             );
+            report_irq();
             start_clock(machine.rtc.and_then(arch::pl031_seconds), "the PL031");
             arch::enable_interrupts();
             selftest::timer();
@@ -543,7 +544,7 @@ fn start_init(
         kprintln!("[kernel] the device tree gives the serial port no interrupt: no terminal, and so no init");
         return false;
     };
-    let Some(line) = arch::device_interrupt(interrupt, edge) else {
+    let Some(line) = arch::interrupt_controller().wired(interrupt, edge) else {
         kprintln!("[kernel] the serial port's interrupt {interrupt} is not one the controller has: no terminal, and so no init");
         return false;
     };
@@ -846,6 +847,12 @@ fn start_clock(rtc: Option<u64>, name: &str) {
     }
 }
 
+/// The interrupt controller and the timer the kernel uses, by the names
+/// `arch::irq` gives them (K165).
+fn report_irq() {
+    kprintln!("[irq] the interrupt controller: {}; the timer: {}", arch::interrupt_controller().name(), arch::timer().name());
+}
+
 #[cfg(target_arch = "x86_64")]
 fn report_platform(p: &arch::platform::Report) {
     kprintln!("[irq] local APIC id {}; legacy PICs remapped and masked", p.cpu_apic_id);
@@ -866,6 +873,7 @@ fn report_platform(p: &arch::platform::Report) {
         p.bus_hz / 1_000_000,
         p.tsc_hz / 1_000_000
     );
+    report_irq();
     match p.keyboard_gsi {
         Some(gsi) => kprintln!("[irq] PS/2 keyboard on GSI {gsi}"),
         None => kprintln!("[irq] no PS/2 keyboard"),

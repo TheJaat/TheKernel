@@ -62,7 +62,7 @@ mod x86 {
             }
         }
         if others != 0 {
-            arch::smp::send_tlb_flush(others);
+            arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
         }
         reload();
         while PENDING.iter().enumerate().any(|(cpu, pending)| others & (1 << cpu) != 0 && pending.load(Ordering::SeqCst)) {

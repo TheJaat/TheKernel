@@ -19,6 +19,11 @@ static VERSION: AtomicU8 = AtomicU8::new(0);
 /// How many interrupt numbers the controller has.
 static LINES: AtomicU32 = AtomicU32::new(0);
 
+/// 2 or 3: which GIC `init` found (0 before it ran).
+pub fn version() -> u8 {
+    VERSION.load(Ordering::Relaxed)
+}
+
 /// Whether `id` is a shared interrupt this controller really has.
 pub fn has_shared(id: u32) -> bool {
     gic::kind(id) == Kind::Shared && id < LINES.load(Ordering::Relaxed)

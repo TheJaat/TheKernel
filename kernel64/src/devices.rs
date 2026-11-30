@@ -39,7 +39,7 @@ use kernel64::cap::Rights;
 use kernel64::paging::Flags;
 use kernel64::pci::{self, Address, Bar, ConfigSpace};
 
-use crate::arch::{pci::Ports, platform};
+use crate::arch::pci::Ports;
 use crate::device::{Bus, Device};
 use crate::ipc::{self, Object};
 use crate::memory_object::MemoryObject;
@@ -213,9 +213,7 @@ fn msix_to_new_line(config: &mut Ports, address: Address) -> Option<&'static int
     if u64::from(msix.table_offset) + pci::MSIX_ENTRY_SIZE > size {
         return None;
     }
-    let (n, line) = interrupts::allocate_device_line()?;
-    let (vector, cpu) = platform::device_vector(n);
-    let (message_address, message_data) = pci::msi_message(cpu, vector);
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message()?;
 
     // The table: in the BAR's memory, device registers, uncached.
     let table = mm::map_mmio(base + u64::from(msix.table_offset), pci::MSIX_ENTRY_SIZE) as *mut u32;
@@ -235,9 +233,7 @@ fn msix_to_new_line(config: &mut Ports, address: Address) -> Option<&'static int
 /// on. None if it has no MSI, or no line is left.
 fn msi_to_new_line(config: &mut Ports, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msi = pci::msi(config, address)?;
-    let (n, line) = interrupts::allocate_device_line()?;
-    let (vector, cpu) = platform::device_vector(n);
-    let (message_address, message_data) = pci::msi_message(cpu, vector);
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message()?;
     pci::enable_msi(config, address, &msi, message_address, message_data);
     Some(line)
 }

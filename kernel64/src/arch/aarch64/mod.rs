@@ -5,6 +5,7 @@
 //! and a timer, context switches, system calls, and the other CPUs.
 
 pub mod context;
+mod controller;
 mod entry;
 mod gic;
 pub mod mmu;
@@ -131,20 +132,31 @@ pub fn cpu() -> usize {
     number as usize
 }
 
+/// The interrupt controller and the timer, as `arch::irq` has them
+/// (K165): the GIC; the generic timer.
+pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
+    &controller::CONTROLLER
+}
+
+pub fn timer() -> &'static dyn crate::arch::irq::Timer {
+    &controller::TIMER
+}
+
 /// The clock to measure short times with: the counter the timer
-/// compares against, and how many of its steps make a second.
+/// compares against, and how many of its steps make a second. Not
+/// through `timer()`: they are called often.
 pub fn clock() -> u64 {
-    timer::counter()
+    crate::arch::irq::Timer::now(&controller::TIMER)
 }
 
 pub fn clock_hz() -> u64 {
-    timer::frequency()
+    crate::arch::irq::Timer::hz(&controller::TIMER)
 }
 
 /// Makes this CPU's timer interrupt by the time `clock()` reads `at`, if
 /// it is set for later (K24). With interrupts masked.
 pub fn timer_wake_by(at: u64) {
-    timer::wake_by(at);
+    crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
 }
 
 /// Whether the CPU has RNDR (FEAT_RNG): ID_AA64ISAR0_EL1's bits 63:60.
@@ -284,27 +296,6 @@ pub fn device_interrupts() -> u64 {
     DEVICE_INTERRUPTS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// A line for the device interrupt the controller calls `id`, read as
-/// the machine's description says. It is not let through yet: that
-/// happens when a driver first waits for it. None if the controller
-/// has no such interrupt, or no line is left.
-pub fn device_interrupt(id: u32, edge: bool) -> Option<&'static crate::interrupts::InterruptLine> {
-    if !gic::has_shared(id) {
-        return None;
-    }
-    let line = crate::interrupts::allocate_device_line_for(id)?;
-    // Set up - how it is read, where it goes - and then off again
-    // until someone waits.
-    gic::enable_shared(id, edge);
-    gic::disable(id);
-    Some(line)
-}
-
-/// Lets device interrupt `id` through again: its driver is waiting.
-pub fn rearm_interrupt(id: u32) {
-    gic::enable(id);
-}
-
 /// Called from the vectors when the CPU's interrupt input is raised:
 /// ask the controller which, handle, say done - until it has no more.
 /// Then, last, let the scheduler take the CPU from the interrupted
@@ -329,7 +320,7 @@ fn interrupt() {
             // program, which will not have dealt with the device by
             // the time this returns, and a line still raised would
             // interrupt again at once, for ever. It comes back on
-            // when the driver waits again (`rearm_interrupt`).
+            // when the driver waits again (the controller's `rearm`).
             gic::disable(id);
             crate::interrupts::source_fired(id)
         } {
