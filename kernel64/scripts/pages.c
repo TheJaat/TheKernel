@@ -198,6 +198,42 @@ static void discard_checks(void)
     check(madvise(m + 1, P, MADV_DONTNEED) == -1 && errno == EINVAL, "madvise on an address not on a page (EINVAL)");
 }
 
+/* ---- K92: the shared zero page ---------------------------------------- */
+
+static void zero_checks(void)
+{
+    long size = 16 * MIB;
+    char *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(m != MAP_FAILED, "16 MiB mapped, to be read first");
+    if (m == MAP_FAILED)
+        return;
+    long before = used();
+    check(all(m, size, 0), "read before written: zeros");
+    long looked = used();
+    check(looked - before < 64 * 1024, "reading 16 MiB took no frames, only page tables");
+    m[5 * P + 7] = 'z';
+    check(used() - looked == P && m[5 * P + 7] == 'z' && all(m + 4 * P, P, 0) && all(m + 6 * P, P, 0),
+          "a write gives its page alone a frame; its neighbours still read zeros");
+    check(mprotect(m, 4 * P, PROT_READ) == 0 && faults(m + 2 * P, 1) && m[2 * P] == 0,
+          "a page of zeros made read-only refuses a write");
+    check(mprotect(m, 4 * P, PROT_READ | PROT_WRITE) == 0 && !faults(m + 2 * P, 1) && m[2 * P] == 'w',
+          "writable again, the write gets a frame");
+    int fd = open("p.zero", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int wrote = fd >= 0 && write(fd, "kernel", 6) == 6;
+    if (fd >= 0)
+        close(fd);
+    fd = open("p.zero", O_RDONLY);
+    check(wrote && fd >= 0 && read(fd, m + 9 * P, 6) == 6 && memcmp(m + 9 * P, "kernel", 6) == 0 && m[10 * P] == 0,
+          "read() into a page of zeros: the kernel's write gets a frame too");
+    if (fd >= 0)
+        close(fd);
+    unlink("p.zero");
+    check(munmap(m, size) == 0 && used() <= looked, "unmapped: the frames given back");
+    char *again = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(again != MAP_FAILED && all(again, size, 0) && munmap(again, size) == 0,
+          "and the zero page is still zeros, for the next");
+}
+
 /* ---- J31: the heap gives freed memory back -------------------------- */
 
 static void heap_checks(void)
@@ -495,6 +531,7 @@ int main(int argc, char **argv)
 
     protect_checks();
     discard_checks();
+    zero_checks();
     heap_checks();
     race_checks();
     shared_checks();

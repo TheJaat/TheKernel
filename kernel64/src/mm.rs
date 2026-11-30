@@ -96,6 +96,17 @@ pub fn kernel_root() -> u64 {
     KERNEL_ROOT.load(Ordering::Relaxed)
 }
 
+/// The shared zero page (K92): what a program reads from reserved memory
+/// it has not written yet. Mapped read-only and without OWNED wherever
+/// it is, so a write faults (and gets a frame of its own) and taking it
+/// out of a process's tables frees nothing.
+static ZERO_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The shared zero page's frame (K92).
+pub fn zero_frame() -> PhysAddr {
+    PhysAddr::new(ZERO_FRAME.load(Ordering::Relaxed))
+}
+
 /// Runs `f` with the frame allocator alone - for work on a process's
 /// page tables, which are not the kernel's.
 pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
@@ -412,6 +423,12 @@ pub fn init(memory: &BootMemory) {
         DIRECT_MAP,
         if nx { "on" } else { "unsupported" }
     );
+
+    // The shared zero page (K92): one frame of zeros, never freed.
+    let zero = frames.allocate().expect("no frame for the zero page");
+    // SAFETY: a fresh frame, through the direct map just switched to.
+    unsafe { phys_to_virt(zero).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    ZERO_FRAME.store(zero.as_u64(), Ordering::Relaxed);
 
     *TABLES.lock() = Some(tables);
     *FRAMES.lock() = Some(frames);

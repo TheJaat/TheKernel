@@ -523,6 +523,9 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
             for page in range.clone().step_by(PAGE_SIZE as usize) {
                 let Some(frame) = tables.unmap(VirtAddr::new(page)) else { continue };
                 mmu::flush(page);
+                // The zero page (K92) stays read-only and not owned,
+                // whatever the access: a write still gets its own frame.
+                let flags = if frame == mm::zero_frame() { flags.without(Flags::OWNED).without(Flags::WRITABLE) } else { flags };
                 // The tables for this page are there (it was mapped), so
                 // mapping it again takes no frame and cannot fail.
                 let _ = tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames);
@@ -601,10 +604,17 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
             return fault;
         }
     }
-    let mappings = process.mappings.lock();
-    let mut tables = process.tables.lock();
-    let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
-    fill(&process, &mappings, tables, address, write)
+    let mut shoot = false;
+    let fault = {
+        let mappings = process.mappings.lock();
+        let mut tables = process.tables.lock();
+        let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
+        fill(&process, &mappings, tables, address, write, &mut shoot)
+    };
+    if shoot {
+        crate::tlb::shootdown(process.root);
+    }
+    fault
 }
 
 /// A write to a page of the program's that is still its sealed file's
@@ -726,7 +736,10 @@ fn unmap_range(tables: &mut PageTables, range: core::ops::Range<u64>) -> Vec<Phy
         }
         if let Some(frame) = tables.unmap(VirtAddr::new(page)) {
             mmu::flush(page);
-            taken.push(frame);
+            // The zero page (K92) is nobody's to give back.
+            if frame != mm::zero_frame() {
+                taken.push(frame);
+            }
         }
         page += PAGE_SIZE;
     }
@@ -734,7 +747,10 @@ fn unmap_range(tables: &mut PageTables, range: core::ops::Range<u64>) -> Vec<Phy
 }
 
 /// `fault_in`'s work, with both locks held (mappings, then tables).
-fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool) -> Fault {
+/// Sets `shoot` when a page that was mapped now maps another frame
+/// (K92: the zero page, written): every CPU must forget the old one,
+/// once the caller has let the locks go (tlb.rs).
+fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Fault {
     let access = if process.stack.contains(&address) {
         Access::ReadWrite
     } else {
@@ -750,14 +766,30 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     }
     let writable = access == Access::ReadWrite;
     let page = address & !(PAGE_SIZE - 1);
-    // Two threads may touch the same new page at once: both fault, and
-    // the second to get here finds it filled.
-    if tables.translate(VirtAddr::new(page)).is_some() {
-        return Fault::Filled;
-    }
     let mut flags = Flags::USER | Flags::OWNED | mm::no_execute();
     if writable {
         flags |= Flags::WRITABLE;
+    }
+    // Two threads may touch the same new page at once: both fault, and
+    // the second to get here finds it filled.
+    if let Some(translation) = tables.translate(VirtAddr::new(page)) {
+        // A write where the page is mapped read-only though the memory
+        // is writable: the zero page, or a debugger's copy of it.
+        if write && writable && !translation.flags.contains(Flags::WRITABLE) {
+            return written_at_last(process, tables, page, translation.physical, flags, shoot);
+        }
+        return Fault::Filled;
+    }
+    // A read of memory never written (K92): the shared zero page,
+    // read-only, which costs no frame and is not charged. The first
+    // write gives the page a frame of its own.
+    if !write {
+        let zero = flags.without(Flags::OWNED).without(Flags::WRITABLE);
+        if tables.map(VirtAddr::new(page), mm::zero_frame(), PageSize::Size4K, zero, &mut mm::LockedFrames).is_err() {
+            return Fault::NoMemory; // no frame left for a page table
+        }
+        mmu::commit_mappings();
+        return Fault::Filled;
     }
     if fill_big(process, mappings, tables, address, access, flags) {
         return Fault::Filled;
@@ -783,6 +815,39 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         return Fault::NoMemory;
     }
     mmu::commit_mappings();
+    Fault::Filled
+}
+
+/// A write to a page of writable memory mapped read-only (K92): the
+/// shared zero page gets a zeroed frame of its own in its place, charged;
+/// a frame the program already owns (a debugger's copy of the zero page)
+/// is only made writable.
+fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, shoot: &mut bool) -> Fault {
+    let page_address = VirtAddr::new(page);
+    if physical.align_down(PAGE_SIZE) != mm::zero_frame() {
+        tables.unmap(page_address);
+        mmu::flush(page);
+        // Its tables are there: this takes no frame and cannot fail.
+        let _ = tables.map(page_address, physical.align_down(PAGE_SIZE), PageSize::Size4K, flags, &mut mm::LockedFrames);
+        mmu::commit_mappings();
+        return Fault::Filled;
+    }
+    if !process.account.charge(1) {
+        return Fault::OverLimit(process.account.used(), process.account.limit());
+    }
+    let Some(frame) = mm::program_frame() else {
+        process.account.uncharge(1);
+        return Fault::NoMemory;
+    };
+    // SAFETY: a fresh frame, through the direct map. Zeroed, as the page
+    // it takes the place of.
+    unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    tables.unmap(page_address);
+    mmu::flush(page);
+    let _ = tables.map(page_address, frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
+    mmu::commit_mappings();
+    // Another CPU may still read the zero page there.
+    *shoot = true;
     Fault::Filled
 }
 
@@ -1453,6 +1518,17 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
             }
         }
     }
+    let mut shoot = false;
+    let result = user_pages_locked(&process, pointer, end, write, &mut shoot, work);
+    // A zero page written (K92): every CPU forgets it, after the locks.
+    if shoot {
+        crate::tlb::shootdown(process.root);
+    }
+    result
+}
+
+/// `with_user_pages`' work, with the process's locks held.
+fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: bool, shoot: &mut bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Error> {
     let mappings = process.mappings.lock();
     let mut tables = process.tables.lock();
     let tables = tables.as_mut().ok_or(Error::BadAddress)?;
@@ -1465,8 +1541,10 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
     let mut address = pointer;
     while address < end {
         let translation = match tables.translate(VirtAddr::new(address)) {
-            Some(translation) => translation,
-            None => match fill(&process, &mappings, tables, address, write) {
+            // Written where the zero page is (K92): a frame of its own
+            // first, as the program's own write would get.
+            Some(translation) if !(write && !translation.flags.contains(Flags::WRITABLE) && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame()) => translation,
+            _ => match fill(process, &mappings, tables, address, write, shoot) {
                 Fault::Filled => tables.translate(VirtAddr::new(address)).ok_or(Error::BadAddress)?,
                 Fault::NotOurs => return Err(Error::BadAddress),
                 // The call fails; the program is not ended here, in the
