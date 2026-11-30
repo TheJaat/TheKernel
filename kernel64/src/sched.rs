@@ -54,7 +54,11 @@
 //!   thread from outside - a wake-up, a new priority. Two CPUs waking the
 //!   same thread take turns, so it is queued once;
 //! - **the directory** (thread number to its record) is locked only for
-//!   a look-up, an addition or a removal - never while deciding.
+//!   a look-up, an addition or a removal - never while deciding. Since
+//!   K194 (journal entry NNN) no wake-up a wait queue or a timer makes
+//!   looks there: wait queues keep each waiter's `Waker` (its record),
+//!   and the sleeper sets keep the records too. Only a wake by number
+//!   (`wake`: a signal, a kill) still looks a thread up.
 //!
 //! The order, so that no two CPUs ever wait for each other: a thread's
 //! settings, then one CPU's lock, then (sleepers aside) nothing. A
@@ -95,7 +99,9 @@
 //! loads them (threads.rs, `schedule`). The policy needs nothing for it.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
+#[cfg(test)]
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 #[cfg(test)]
 use alloc::vec::Vec;
@@ -355,7 +361,9 @@ struct Cpu {
     /// thread (K96, journal entry 128), and each CPU can set its timer
     /// for its own first sleeper, so that a sleep costs one interrupt,
     /// not one on every CPU (K24).
-    sleepers: SpinLock<BTreeSet<(u64, ThreadId)>>,
+    /// Each with its record, so that waking it needs no look-up in the
+    /// directory (K194).
+    sleepers: SpinLock<BTreeMap<(u64, ThreadId), Arc<Rec>>>,
     /// Published under `local`'s lock, after every change: its queue's
     /// first key (EMPTY if none), and how many wait there.
     head: AtomicU64,
@@ -379,7 +387,7 @@ impl Cpu {
     fn new() -> Cpu {
         Cpu {
             local: SpinLock::new(None),
-            sleepers: SpinLock::new(BTreeSet::new()),
+            sleepers: SpinLock::new(BTreeMap::new()),
             head: AtomicU64::new(EMPTY),
             waiting: AtomicUsize::new(0),
             current: AtomicU64::new(u64::MAX),
@@ -451,6 +459,26 @@ pub struct Scheduler {
     /// The policy cannot interrupt anyone; the caller collects this
     /// with `take_pokes` and does.
     pokes: AtomicU64,
+}
+
+/// A thread, as a wait queue keeps it to wake it later: its record,
+/// so that the wake-up needs no look-up in the directory (K194).
+/// Cloning it is one atomic add.
+#[derive(Clone)]
+pub struct Waker(Arc<Rec>);
+
+impl Waker {
+    pub fn id(&self) -> ThreadId {
+        self.0.id
+    }
+}
+
+// For the host tests: how many wake-ups this host thread made by a
+// record, and how many look-ups in the directory.
+#[cfg(test)]
+std::thread_local! {
+    static WAKES_BY_RECORD: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static LOOKUPS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 /// A switch the caller must carry out.
@@ -554,6 +582,8 @@ impl Scheduler {
     }
 
     fn rec(&self, id: ThreadId) -> Option<Arc<Rec>> {
+        #[cfg(test)]
+        LOOKUPS.with(|n| n.set(n.get() + 1));
         self.threads.lock().get(&id).cloned()
     }
 
@@ -702,19 +732,17 @@ impl Scheduler {
                 // before the sleepers' (see "Locks").
                 let due = {
                     let mut set = self.cpus[on].sleepers.lock();
-                    match set.first() {
-                        Some(&(until, _)) if until <= now => set.pop_first(),
+                    match set.first_key_value() {
+                        Some((&(until, _), _)) if until <= now => set.pop_first(),
                         _ => None,
                     }
                 };
-                let Some((until, id)) = due else { break };
-                if let Some(rec) = self.rec(id) {
-                    let settings = rec.settings.lock();
-                    // Woken early and asleep again since, it is in the set
-                    // again under its new time: this entry is not it.
-                    if rec.kind.load(SeqCst) == SLEEPING && settings.until == until {
-                        self.make_runnable(&rec, &settings, cpu);
-                    }
+                let Some(((until, _), rec)) = due else { break };
+                let settings = rec.settings.lock();
+                // Woken early and asleep again since, it is in the set
+                // again under its new time: this entry is not it.
+                if rec.kind.load(SeqCst) == SLEEPING && settings.until == until {
+                    self.make_runnable(&rec, &settings, cpu);
                 }
             }
         }
@@ -723,7 +751,7 @@ impl Scheduler {
     /// When the first sleeper that went to sleep on `cpu` wakes: what
     /// that CPU's one-shot timer is set for, if it is before its tick.
     pub fn first_wake_on(&self, cpu: usize) -> Option<u64> {
-        self.cpus[cpu].sleepers.lock().first().map(|&(until, _)| until)
+        self.cpus[cpu].sleepers.lock().first_key_value().map(|(&(until, _), _)| until)
     }
 
     /// When the first sleeper of all wakes.
@@ -921,7 +949,26 @@ impl Scheduler {
     /// Wakes a blocked or sleeping thread. False if it was neither.
     /// `cpu` is the CPU this is called on.
     pub fn wake(&self, id: ThreadId, cpu: usize) -> bool {
-        let Some(rec) = self.rec(id) else { return false };
+        self.rec(id).is_some_and(|rec| self.wake_rec(&rec, cpu))
+    }
+
+    /// The running thread's waker: its record, taken from `cpu` itself,
+    /// with no look-up in the directory. Only `cpu` changes its current
+    /// thread, so this is the caller - with interrupts off.
+    pub fn current_waker(&self, cpu: usize) -> Waker {
+        Waker(self.current_rec(cpu))
+    }
+
+    /// `wake`, by the thread's waker: no look-up in the directory, the
+    /// one lock every CPU's wake-ups shared (K194). A waker kept after
+    /// its thread was removed wakes nothing: the thread has exited.
+    pub fn wake_by(&self, waker: &Waker, cpu: usize) -> bool {
+        self.wake_rec(&waker.0, cpu)
+    }
+
+    fn wake_rec(&self, rec: &Arc<Rec>, cpu: usize) -> bool {
+        #[cfg(test)]
+        WAKES_BY_RECORD.with(|n| n.set(n.get() + 1));
         let settings = rec.settings.lock();
         match rec.kind.load(SeqCst) {
             BLOCKED | SLEEPING => {
@@ -956,7 +1003,7 @@ impl Scheduler {
             State::Sleeping(until) => {
                 settings.until = until;
                 settings.asleep_on = cpu;
-                self.cpus[cpu].sleepers.lock().insert((until, rec.id));
+                self.cpus[cpu].sleepers.lock().insert((until, rec.id), rec.clone());
                 SLEEPING
             }
             State::Blocked => BLOCKED,
@@ -1201,7 +1248,7 @@ impl Scheduler {
     /// Each CPU's sleepers, in order.
     #[cfg(test)]
     fn sleepers_on(&self, cpu: usize) -> Vec<(u64, ThreadId)> {
-        self.cpus[cpu].sleepers.lock().iter().copied().collect()
+        self.cpus[cpu].sleepers.lock().keys().copied().collect()
     }
 
     /// Whether `id` may run on `cpu`. An idle thread runs only on its
@@ -1289,7 +1336,7 @@ impl Scheduler {
                 }
                 _ => assert_eq!(rec.rq.load(SeqCst), NOWHERE, "thread {id} waits but its rq names a CPU"),
             }
-            let asleep = (0..count).filter(|&c| self.cpus[c].sleepers.lock().iter().any(|&(_, other)| other == id)).count();
+            let asleep = (0..count).filter(|&c| self.cpus[c].sleepers.lock().keys().any(|&(_, other)| other == id)).count();
             let sleeping = rec.kind.load(SeqCst) == SLEEPING;
             assert_eq!(asleep, usize::from(sleeping), "thread {id}: sleeping {sleeping}, in {asleep} sleeper sets");
         }
@@ -1388,6 +1435,48 @@ mod tests {
         assert_eq!(s.state(1), Some(State::Ready));
         assert!(s.take_reschedule(0), "the idle CPU should switch at once");
         assert_eq!(next(&s), 1);
+    }
+
+    /// K194: a wake-up by a waker, and a sleeper's at its tick, look
+    /// nothing up in the directory - the lock every CPU's wake-ups
+    /// shared. Before K194 this counted one look-up for each.
+    #[test]
+    fn wakes_by_waker_and_by_the_clock_need_no_directory() {
+        let s = Scheduler::new(IDLE);
+        s.add(1, 0);
+        s.add(2, 0);
+        assert_eq!(next(&s), 1);
+        let one = s.current_waker(0);
+        assert_eq!(one.id(), 1);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 2);
+        s.suspend_current(0, State::Sleeping(5));
+        assert_eq!(next(&s), IDLE);
+
+        let lookups = || LOOKUPS.with(|n| n.get());
+        let before = lookups();
+        assert!(s.wake_by(&one, 0));
+        assert!(!s.wake_by(&one, 0), "already awake");
+        s.tick(5, 0);
+        assert_eq!(lookups(), before, "a wake-up looked a thread up in the directory");
+        assert_eq!(s.state(1), Some(State::Ready));
+        assert_eq!(s.state(2), Some(State::Ready));
+    }
+
+    /// A waker kept after its thread exited and was removed - a wait
+    /// queue that has not yet dropped it - wakes nothing.
+    #[test]
+    fn a_waker_outliving_its_thread_wakes_nothing() {
+        let s = Scheduler::new(IDLE);
+        s.add(1, 0);
+        assert_eq!(next(&s), 1);
+        let one = s.current_waker(0);
+        s.suspend_current(0, State::Exited);
+        assert_eq!(next(&s), IDLE);
+        assert!(s.remove(1));
+        assert!(!s.wake_by(&one, 0));
+        assert_eq!(next(&s), IDLE, "nothing was queued");
+        assert_eq!(s.thread_count(), 1);
     }
 
     #[test]

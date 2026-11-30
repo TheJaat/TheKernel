@@ -55,7 +55,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::ioports::PortBitmap;
-use kernel64::sched::{Scheduler, State, Switch, ThreadId};
+use kernel64::sched::{Scheduler, State, Switch, ThreadId, Waker};
 use kernel64::smp::MAX_CPUS;
 
 use crate::arch::{self, context, mmu, syscall};
@@ -612,9 +612,16 @@ fn interrupted() -> bool {
     being_killed() || crate::process::signal_waiting()
 }
 
-/// Makes a blocked or sleeping thread ready.
+/// Makes a blocked or sleeping thread ready. By number, so the
+/// scheduler looks the thread up in its directory: for a signal or a
+/// kill. Wait queues wake by `Waker` instead (K194).
 pub fn wake(id: ThreadId) -> bool {
     with(|policy, cpu| policy.wake(id, cpu))
+}
+
+/// The running thread's `Waker`, for a wait queue to keep.
+fn current_waker() -> Waker {
+    with(|policy, cpu| policy.current_waker(cpu))
 }
 
 /// Asks the policy for the next thread and switches to it, if it is a
@@ -875,8 +882,13 @@ pub extern "C" fn thread_entry() -> ! {
 
 /// Threads waiting for something - a key, a message, another thread's
 /// exit.
+///
+/// Each waiter is kept as its `Waker` - the scheduler's record of it -
+/// not its number, so that `wake_all` needs no look-up in the
+/// scheduler's directory, a lock every CPU's wake-ups used to share
+/// (K194, journal entry NNN).
 pub struct WaitQueue {
-    waiters: IrqLock<VecDeque<ThreadId>>,
+    waiters: IrqLock<VecDeque<Waker>>,
 }
 
 impl WaitQueue {
@@ -897,15 +909,15 @@ impl WaitQueue {
         wait_any(&[self], condition)
     }
 
-    fn add(&self, id: ThreadId) {
+    fn add(&self, me: &Waker) {
         let mut waiters = self.waiters.lock();
-        if !waiters.contains(&id) {
-            waiters.push_back(id);
+        if !waiters.iter().any(|w| w.id() == me.id()) {
+            waiters.push_back(me.clone());
         }
     }
 
     fn remove(&self, id: ThreadId) {
-        self.waiters.lock().retain(|&w| w != id);
+        self.waiters.lock().retain(|w| w.id() != id);
     }
 
     /// Wakes every waiter; each re-checks its condition.
@@ -924,13 +936,18 @@ impl WaitQueue {
     /// leave and come back between being read here and being woken.
     pub fn wake_all(&self) {
         let waiters = self.waiters.lock();
-        for &id in waiters.iter() {
-            wake(id);
+        if waiters.is_empty() {
+            return;
         }
+        with(|policy, cpu| {
+            for waker in waiters.iter() {
+                policy.wake_by(waker, cpu);
+            }
+        });
     }
 
     fn holds(&self, id: ThreadId) -> bool {
-        self.waiters.lock().contains(&id)
+        self.waiters.lock().iter().any(|w| w.id() == id)
     }
 }
 
@@ -973,7 +990,7 @@ fn rule_1_holds(previous: &Thread) {
 pub fn rule_3_holds() -> bool {
     let queue = WaitQueue::new();
     let me = current();
-    queue.add(me);
+    queue.add(&current_waker());
     queue.wake_all();
     let held = queue.holds(me);
     queue.remove(me);
@@ -1040,8 +1057,9 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
 
         // Rule 2, in three steps. Where wakers will look for me:
         let me = current();
+        let waker = current_waker();
         for queue in queues {
-            queue.add(me);
+            queue.add(&waker);
         }
         // "I am waiting" - so that a wake-up from now on has an effect:
         announce(deadline.map_or(State::Blocked, State::Sleeping));
