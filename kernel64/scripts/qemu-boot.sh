@@ -4,6 +4,9 @@
 #
 #   usage: qemu-boot.sh ISO LOG [SECONDS]
 #
+# ISO "none": no CD at all - the machine boots from a disk QEMU_ARGS
+# gives it (K12's installed disk, booted by itself).
+#
 # The kernel never exits, so "done" is read from its serial output: the
 # idle line, a panic, or a CPU exception. SECONDS (default 20) is only
 # the limit for a kernel that hangs silently.
@@ -93,7 +96,12 @@ start_qemu() {
     : > "$LOG"
     # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
     # /dev/kvm can be opened); emulated when this script runs on its own.
-    qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M -cdrom "$ISO" -boot d \
+    if [ "$ISO" = none ]; then
+        CD_ARGS=""
+    else
+        CD_ARGS="-cdrom $ISO -boot d"
+    fi
+    qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M $CD_ARGS \
         -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
         -monitor "unix:$MONITOR,server,nowait" \
         -d cpu_reset -D "$LOG.qemu" $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &

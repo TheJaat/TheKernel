@@ -1,0 +1,132 @@
+#!/bin/sh
+# install-test.sh - TheTaaJ installed on a disk, and booted from it
+# (K12, the installer; K134, its kernel on the EFI system partition).
+# Two boots, one after the other:
+#
+#   live       QEMU's default PC booted from the ISO: its system disk
+#              (virtio) the test disk, /boot on it holding the loader
+#              and kernel; and an empty NVMe disk of 64 MiB, the second
+#              disk, which init hands on as "install.disk". `install`
+#              says what it would do and writes nothing; then `install
+#              --erase-target` writes a GPT, an EFI system partition
+#              (FAT, the loader and kernel) and TaajFS with every file
+#   installed  a q35 with UEFI firmware, no CD and no other disk: the
+#              firmware finds the loader on the EFI system partition,
+#              the loader the kernel beside it, and fs TaajFS in the
+#              second partition - the files are there, programs run
+#
+# Between them the host reads the disk: the table (both copies whole),
+# the FAT files byte for byte, TaajFS's files.
+#
+#   usage: install-test.sh IMAGE DISK LOG
+#
+# DISK is a test disk (make-test-disk, put-boot); OVMF, in the
+# environment, the UEFI firmware.
+
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+OVMF=${OVMF:?the UEFI firmware}
+TARGET=$LOG.target
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG.live, $LOG.installed)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+# Each step is marked in the log by a line of its own, "== NAME ==".
+step() { # step NAME COMMAND...
+    out="$(keys "echo == $1 ==") ret ~"
+    shift
+    for command in "$@"; do out="$out $(keys "$command") ret ~"; done
+    echo "$out"
+}
+
+[ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
+"$TFSTOOL" get "$DISK" boot/kernel.elf > "$LOG.kernel.elf" 2>/dev/null || fail "no /boot/kernel.elf on the test disk"
+"$TFSTOOL" get "$DISK" boot/BOOTX64.EFI > "$LOG.BOOTX64.EFI" 2>/dev/null || fail "no /boot/BOOTX64.EFI on the test disk"
+rm -f "$TARGET" && truncate -s 64M "$TARGET" || fail "cannot make the target disk"
+
+# --- 1. The live system installs. -------------------------------------
+live="$(step dry 'install')"
+# The copy of every file, under emulation, takes a while: wait for it.
+live="$live $(keys 'echo == erase ==') ret ~ $(keys 'install --erase-target') ret see~~:install:,done"
+live="$live $(step after 'echo written')"
+live="$live $(keys 'echo == end ==') ret ~"
+echo "Booting x86_64 from the ISO with an empty second disk, and installing on it (log: $LOG.live)..."
+DISK="$DISK" KEYS="$live" QEMU_ARGS="-drive file=$TARGET,format=raw,if=none,id=t0 -device nvme,serial=taaj0009,drive=t0" \
+    SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.live" 120
+
+tr -d '\r' < "$LOG.live" > "$LOG.live.text"
+part() { # part MACHINE NAME: the lines after "== NAME ==", to the next mark
+    awk -v start="== $2 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$LOG.$1.text"
+}
+has() { # has MACHINE NAME PATTERN WHY
+    part "$1" "$2" | grep -aEq "$3" || fail "$1: $4"
+}
+logged() { # logged MACHINE PATTERN WHY: anywhere in the log
+    grep -aEq "$2" "$LOG.$1.text" || fail "$1: $3"
+}
+
+grep -aq '^== end ==$' "$LOG.live.text" || fail "live: the steps did not all run"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.live.text" && fail "live: the kernel stopped"
+logged live '\[init\] the second disk \(nvme, [0-9a-f:.]+\): for the installer, as "install.disk"' "init did not start a driver for the second disk"
+logged live '\[fs\] ready: TaajFS on the disk' "fs did not use the system disk (virtio) - did it take the second?"
+has live dry '^install: the second disk, 64 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 30 MiB \(every file\)$' \
+    "install did not size the second disk's partitions"
+has live dry '^install: nothing written' "install without --erase-target did not stop before writing"
+has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 30 MiB$' "install did not write the partition table"
+has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf$' "install did not fill the EFI system partition"
+has live erase '^install: TaajFS: [0-9]+ files in [0-9]+ directories, [0-9]+ KiB$' "install did not copy the files"
+has live erase '^install: done' "install did not finish"
+grep -aE '^install: .* - the second disk is not usable' "$LOG.live.text" && fail "live: install failed"
+
+# --- 2. The host reads the installed disk. ------------------------------
+# The table: sgdisk, where there is one, finds both copies whole.
+if command -v sgdisk > /dev/null 2>&1; then
+    sgdisk -v "$TARGET" > "$LOG.sgdisk" 2>&1 || fail "sgdisk finds the partition table damaged (in $LOG.sgdisk)"
+    grep -q 'No problems found' "$LOG.sgdisk" || fail "sgdisk finds problems with the partition table (in $LOG.sgdisk)"
+    sgdisk -p "$TARGET" > "$LOG.sgdisk" 2>&1
+    grep -Eq '^ +1 +2048 +67583 .* EF00 +EFI system partition$' "$LOG.sgdisk" || fail "the first partition is not the EFI system partition, 32 MiB at 1 MiB (in $LOG.sgdisk)"
+    grep -Eq '^ +2 +67584 .* TaajFS$' "$LOG.sgdisk" || fail "the second partition is not TaajFS, after it (in $LOG.sgdisk)"
+fi
+# The EFI system partition, read by mtools at its offset: the files
+# byte for byte.
+ESP="$TARGET@@1M"
+MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/EFI/BOOT/BOOTX64.EFI > "$LOG.esp.efi" 2>/dev/null || fail "mtools cannot read \\EFI\\BOOT\\BOOTX64.EFI off the EFI system partition"
+cmp -s "$LOG.esp.efi" "$LOG.BOOTX64.EFI" || fail "\\EFI\\BOOT\\BOOTX64.EFI on the installed disk is not the loader"
+MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/kernel/kernel.elf > "$LOG.esp.kernel" 2>/dev/null || fail "mtools cannot read \\kernel\\kernel.elf off the EFI system partition"
+cmp -s "$LOG.esp.kernel" "$LOG.kernel.elf" || fail "\\kernel\\kernel.elf on the installed disk is not the kernel"
+# TaajFS, found by tfstool in the second partition.
+"$TFSTOOL" get "$TARGET" long > "$LOG.long" 2>&1 && cmp -s "$LOG.long" "$DISK.long" || fail "\"long\" on the installed TaajFS is not the test disk's"
+"$TFSTOOL" get "$TARGET" bin/wc > "$LOG.wc" 2>&1 && "$TFSTOOL" get "$DISK" bin/wc > "$LOG.wc.from" 2>&1 && cmp -s "$LOG.wc" "$LOG.wc.from" \
+    || fail "bin/wc on the installed TaajFS is not the test disk's"
+
+# --- 3. The installed disk boots by itself. ------------------------------
+installed="$(step files 'cat welcome' 'wc long' 'cat docs/readme')"
+installed="$installed $(step write 'write saved installed' 'cat saved')"
+installed="$installed $(keys 'echo == end ==') ret ~"
+echo "Booting x86_64 from the installed disk alone, with UEFI firmware and no CD (log: $LOG.installed)..."
+KEYS="$installed" QEMU_ARGS="-machine q35 -bios $OVMF -drive file=$TARGET,format=raw,if=none,id=t0 -device nvme,serial=taaj0009,drive=t0" \
+    SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$LOG.installed" 90
+
+tr -d '\r' < "$LOG.installed" > "$LOG.installed.text"
+grep -aq '^== end ==$' "$LOG.installed.text" || fail "installed: the steps did not all run - did it boot?"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.installed.text" && fail "installed: the kernel stopped"
+logged installed '^\[fs\] TaajFS partition: sectors 67584 to ' "fs did not find TaajFS in the installed disk's second partition"
+logged installed '\[fs\] ready: TaajFS on the disk' "fs did not use the installed TaajFS"
+has installed files '^Hello from the host$' "a file copied by the installer could not be read"
+has installed files '^long: 300 lines, 1200 words, 4692 bytes$' "wc, copied by the installer, did not count the long file"
+has installed files '^Read me, from the host$' "a file in a directory, copied by the installer, could not be read"
+has installed write '^installed$' "a file written on the installed system could not be read back"
+[ "$("$TFSTOOL" get "$TARGET" saved 2>&1)" = "installed" ] || fail "installed: \"saved\" on the disk does not hold \"installed\""
+
+echo "install put TheTaaJ on an empty NVMe disk - a GPT, an EFI system partition with the loader and kernel (the host read them back byte for byte), TaajFS with every file - and a q35 booted from that disk alone, with UEFI firmware and no CD, and used its files"
