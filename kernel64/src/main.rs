@@ -784,8 +784,8 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     }
 }
 
-/// Only in a `big-image` build: the kernel carries 4 MiB it does not
-/// need, which puts its end near 7 MiB - far past the 3 MiB wall the BIOS
+/// Only in a `big-image` build: the kernel carries 1 MiB it does not
+/// need (build.rs says why that much), which puts its end past 6 MiB - far past the 3 MiB wall the BIOS
 /// loader had until K130 (it staged the whole file at 3 MiB, and the
 /// segments had to fit below). If the loader read all of it to the right
 /// place, every byte is what the build script wrote. (256 KiB from entry
