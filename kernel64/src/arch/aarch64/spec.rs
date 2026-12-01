@@ -52,7 +52,10 @@ pub fn init(call: Option<FirmwareCall>) {
         if let Some(call) = call {
             // SAFETY: SMCCC_VERSION and ARCH_FEATURES only answer.
             let version = unsafe { super::smp::firmware(call, SMCCC_VERSION, 0, 0, 0) } as i32;
-            if version >= 0x1_0001 && (unsafe { super::smp::firmware(call, SMCCC_ARCH_FEATURES, ARCH_WORKAROUND_1, 0, 0) } as i32) >= 0 {
+            // SAFETY: as above - asking whether the workaround is there
+            // changes nothing.
+            let has = version >= 0x1_0001 && (unsafe { super::smp::firmware(call, SMCCC_ARCH_FEATURES, ARCH_WORKAROUND_1, 0, 0) } as i32) >= 0;
+            if has {
                 WORKAROUND.store(if call == FirmwareCall::Hvc { 1 } else { 2 }, Ordering::Relaxed);
                 how = "yes (the firmware's ARCH_WORKAROUND_1)";
             }
