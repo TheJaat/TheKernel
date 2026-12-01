@@ -1,6 +1,6 @@
 #!/bin/sh
 # uefi-menu-test.sh - the UEFI loader's boot menu (TheTaaJ K133, journal
-# entry NNN): an ESP with \kernel\menu.cfg, booted three times.
+# entry 256): an ESP with \kernel\menu.cfg, booted three times.
 #
 #   usage: uefi-menu-test.sh ISO_DIR BUILD_DIR OVMF
 #
