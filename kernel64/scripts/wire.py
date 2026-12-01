@@ -82,6 +82,11 @@ def main():
             continue
         except InterruptedError:
             continue
+        # The network service asking for an address (DHCP, K30): IPv4,
+        # UDP from 0.0.0.0 port 68 to port 67. Not the driver's frames:
+        # not counted, and nobody here answers.
+        if frame[12:14] == b"\x08\x00" and len(frame) >= 42 and frame[23] == 17 and frame[26:30] == bytes(4) and frame[34:38] == b"\x00\x44\x00\x43":
+            continue
         frames += 1
         if len(frame) < WIRE_MIN:
             fault(f"a frame of {len(frame)} bytes, shorter than the wire allows")

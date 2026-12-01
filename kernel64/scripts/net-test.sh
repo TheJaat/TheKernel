@@ -29,7 +29,9 @@ case "$NIC" in
 esac
 # `niccheck`, and when it is over `niccheck restart`: the driver made
 # to hang, stopped by init, started again.
-KEYS="n i c c h e c k ret ~ n i c c h e c k spc r e s t a r t ret ~~"
+# Once the network service has its address: until then it asks for one
+# (DHCP, K30), and its frames would be counted with niccheck's.
+KEYS="see:this,machine,is n i c c h e c k ret ~ n i c c h e c k spc r e s t a r t ret ~~"
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
