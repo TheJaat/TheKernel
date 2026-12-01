@@ -18,6 +18,10 @@
 #   tcpsend 10.0.2.99 80            nobody has that address
 #   cnet serve 7 1                  refused: tcpecho has port 7
 #   cnet serve 8000 2               two connections from the host, in C
+#   cnet self                       this machine to itself, from C (K33,
+#                                   K49, K55): UDP and TCP to 127.0.0.1,
+#                                   non-blocking calls, poll, 40 sockets
+#                                   and 20 connections at once
 #   netinfo                         what the service counted
 #
 # Meanwhile the host connects to tcpecho and to cnet (see tcp-host.py).
@@ -60,7 +64,7 @@ read -r echo_port serve_port ask_port closed_port < "$LOG.ports"
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
 $(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'cnet serve 7 1') ret ~ \
-$(keys 'cnet serve 8000 2') ret ~~ $(keys 'netinfo') ret ~"
+$(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ $(keys 'netinfo') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
 # Every packet to LOG.pcap: when netinfo counts a "no such connection"
 # answer, tcp-resets.py says which segment it answered (TheTaaJ K52).
@@ -91,6 +95,7 @@ said '^cnet: 13 bytes back, and the other side is done' "cnet did not read to th
 said "^tcpsend: 10\.0\.2\.2:$closed_port: nothing is listening on that port there" "a connection to a closed port was not refused"
 said '^tcpsend: 10\.0\.2\.99:80: nobody on this network has that address' "a connection to nobody did not say so"
 said '^cnet: port 7: another program has that port' "a port that is listened on was given out again"
+said '^cnet: self: [0-9]+ checks, all passed' "cnet self: this machine did not reach itself (loopback, UDP, non-blocking, poll or many sockets)"
 # (No "^": tcpecho runs in the background, and what it says can land
 # in the middle of a line being typed.)
 said 'tcpecho: 1000000 bytes echoed to 10\.0\.2\.2:[0-9]+' "tcpecho did not echo the megabyte"
