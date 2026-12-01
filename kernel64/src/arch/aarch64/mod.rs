@@ -160,6 +160,16 @@ pub fn timer_wake_by(at: u64) {
     crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
 }
 
+/// This CPU idles: its ticks stop (K72). With interrupts off.
+pub fn timer_stop_ticks() {
+    crate::arch::irq::Timer::stop_ticks(&controller::TIMER);
+}
+
+/// This CPU has work: its ticks start again (K72). With interrupts off.
+pub fn timer_resume_ticks() {
+    crate::arch::irq::Timer::resume_ticks(&controller::TIMER);
+}
+
 /// Whether the CPU has RNDR (FEAT_RNG): ID_AA64ISAR0_EL1's bits 63:60.
 fn has_rndr() -> bool {
     let features: u64;
@@ -381,14 +391,20 @@ pub fn selftest_interrupts() {
     }
     let during = taken.load(Ordering::Relaxed) - interrupts_before;
     enable_interrupts();
-    let start = timer::counter();
-    while taken.load(Ordering::Relaxed) == interrupts_before + during && timer::milliseconds_since(start) < 5 {
+    // "At once" counted in this CPU's own steps, not the clock's: the
+    // interrupt is pending, so it comes within a few instructions. Five
+    // milliseconds of the clock was the limit, and a busy host that
+    // stopped this emulated CPU for longer failed it (K194's `make
+    // test64`; K?-under-load, journal entry 250).
+    let mut spins = 0u32;
+    while taken.load(Ordering::Relaxed) == interrupts_before + during && spins < 1_000_000 {
         core::hint::spin_loop();
+        spins += 1;
     }
     let came = taken.load(Ordering::Relaxed) - interrupts_before;
     let after = ticks() - before;
     assert!(during == 0, "{during} timer interrupts arrived while interrupts were masked");
-    assert!(came >= 1, "no timer interrupt came within 5 ms of unmasking");
+    assert!(came >= 1, "no timer interrupt came within a million spins of unmasking");
     assert!(after >= 3, "after 35 ms masked only {after} ticks were counted, not the 3 that passed");
     kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once");
 
