@@ -29,6 +29,9 @@
 #              is a monitor command, its commas standing for spaces:
 #              "!mouse_move,100,50" moves the PS/2 mouse, and
 #              "!mouse_button,1" holds its left button down (0 lets go).
+#              A "+" in one stands for a comma, for the options a
+#              command takes after its first word:
+#              "!device_add,usb-kbd+bus=xhci.0+port=1.3+id=k" (K2).
 #              "see:TEXT" waits (ten seconds at most) until TEXT is in
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
@@ -274,7 +277,7 @@ if [ $finished -eq 0 ]; then
                 !*)
                     # Not a key: a command for the monitor. A pause after
                     # it, so the mouse's packet is read before the next.
-                    echo "${key#!}" | tr ',' ' ' | nc -U -N "$MONITOR" > /dev/null
+                    echo "${key#!}" | tr ',+' ' ,' | nc -U -N "$MONITOR" > /dev/null
                     sleep 0.2
                     # A key held on purpose (sendkey,KEY,MS): its up waits in
                     # QEMU's queue behind the hold, and `press` does not

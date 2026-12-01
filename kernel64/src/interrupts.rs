@@ -219,6 +219,20 @@ pub fn source_fired(source: u32) -> bool {
     }
 }
 
+/// A free device line for a wired interrupt the controller calls
+/// `source` (not 0), switched off each time it fires: its number and
+/// the line (x86's I/O APIC inputs, K15).
+pub fn allocate_wired_line(source: u32) -> Option<(usize, &'static InterruptLine)> {
+    let (n, line) = allocate_device_line()?;
+    line.source.store(source, Ordering::Relaxed);
+    Some((n, line))
+}
+
+/// Device line `n`'s wired source, or 0 for one that comes by message.
+pub fn device_source(n: usize) -> u32 {
+    DEVICES.get(n).map_or(0, |line| line.source.load(Ordering::Relaxed))
+}
+
 /// From the interrupt handler, for device line `n`.
 pub fn device_fired(n: usize) {
     if let Some(line) = DEVICES.get(n) {
