@@ -90,8 +90,8 @@ echo "$DUMP" | grep -Eq 'format version ([6-9]|[1-9][0-9])' || fail "the disk wa
 echo late > "$DISK.late"
 "$TFSTOOL" put "$DISK" late "$DISK.late" > /dev/null || fail "the host's tool cannot write to the version 6 disk"
 rm -f "$DISK.late"
-newest=$("$TFSTOOL" dump "$DISK" | sed -n 's/.* time \([0-9]*\)$/\1/p' | sort -n | tail -1)
-late=$("$TFSTOOL" dump "$DISK" | sed -n 's/^ *late .* time \([0-9]*\)$/\1/p')
+newest=$("$TFSTOOL" dump "$DISK" | sed -n 's/.* time \([0-9]*\).*/\1/p' | sort -n | tail -1)
+late=$("$TFSTOOL" dump "$DISK" | sed -n 's/^ *late .* time \([0-9]*\).*/\1/p')
 [ -n "$late" ] && [ "$late" = "$newest" ] || fail "the file the host wrote last is not the newest ($late, newest $newest)"
 [ "$late" -gt 1700000000000000000 ] || fail "the host's file has no time of day ($late)"
 rm -f "$DISK"
