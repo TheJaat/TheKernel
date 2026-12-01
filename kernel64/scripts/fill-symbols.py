@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 MAGIC = b"TAAJSYM1"
-BLOCK_SIZE = 64 * 1024
+BLOCK_SIZE = 128 * 1024
 
 
 def functions(path):

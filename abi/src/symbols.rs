@@ -12,8 +12,9 @@
 
 /// The block's first eight bytes, which the fill script looks for.
 pub const MAGIC: [u8; 8] = *b"TAAJSYM1";
-/// How big the block is. The x86_64 kernel's functions take some 30 KiB.
-pub const BLOCK_SIZE: usize = 64 * 1024;
+/// How big the block is. The x86_64 kernel's functions took some 30 KiB;
+/// the AArch64 kernel's passed 64 KiB with the port (K?-port, TheTaaJ ipc-2).
+pub const BLOCK_SIZE: usize = 128 * 1024;
 const HEADER: usize = 16;
 const ENTRY: usize = 16;
 
