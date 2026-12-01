@@ -26,7 +26,7 @@
 #              called with smc, and every CPU comes down by itself),
 #              and both
 #   smp8       eight
-#   smp20      twenty, of which the kernel runs sixteen and says so
+#   smp20      twenty: all of them run (the kernel takes up to 256)
 #   dirty      random bytes in the memory the kernel must zero itself
 #   unnamed    a device tree that does not say which serial port to use
 #   clockless  a device tree that does not give the serial port's clock
@@ -180,7 +180,7 @@ boot() {
         # The other CPUs: each started by the firmware and saying so
         # itself, all of them counting at once without losing a step
         # under a lock, and then all running threads.
-        used=$((cpus > 16 ? 16 : cpus))
+        used=$cpus
         if [ "$used" -gt 1 ]; then
             n=1
             while [ "$n" -lt "$used" ]; do
@@ -192,9 +192,6 @@ boot() {
             need "$log" "\[smp\] $used CPUs run threads: each has its own timer and idle thread, and all take from one queue"
             need "$log" "\[selftest\] smp: threads ran on all $used CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked"
             need "$log" "\[selftest\] wake-ups: a thread woken by a busy CPU ran on an idle one [0-9]+ us later \(median of 40; slowest [0-9]+ us; [0-9]+ interrupts between CPUs\)"
-            if [ "$cpus" -gt 16 ]; then
-                need "$log" "\[smp\] $((cpus - 16)) more CPU\(s\) than the 16 this kernel uses: left asleep"
-            fi
         else
             need "$log" "\[smp\] 1 CPU: no others to start"
             need "$log" "\[selftest\] smp: 1 CPU; 40000 hand-offs between two threads, none lost; nothing leaked"

@@ -322,6 +322,19 @@ pub mod call {
     /// TheTaaJ entry 171; 49, since K142 merged first with 48). WrongType
     /// if the handle is not a device.
     pub const DEVICE: u64 = 49;
+    /// futex_requeue(address, wake, more, to, expected) - if the u32 at
+    /// `address` still holds `expected` (else `Changed`), wakes up to
+    /// `wake` threads waiting there, and moves up to `more` of the rest
+    /// to wait at `to` instead, without waking them; returns how many
+    /// were woken plus moved (K70). For a condition variable's
+    /// broadcast: one waiter woken, the others moved to the mutex, where
+    /// each unlock wakes one - not all woken to fight for the mutex.
+    pub const FUTEX_REQUEUE: u64 = 50;
+    /// futex_wait_ns(address, expected, deadline) - futex_wait with the
+    /// deadline in nanoseconds of the monotonic clock (CLOCK's), not a
+    /// tick: exact to the one-shot timer, as SLEEP_UNTIL is (K191).
+    /// 0 means no deadline.
+    pub const FUTEX_WAIT_NS: u64 = 51;
 }
 
 /// SCHED_SET's and SCHED_GET's words (journal entry 124). Priorities run

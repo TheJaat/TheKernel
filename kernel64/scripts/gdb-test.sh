@@ -43,16 +43,26 @@ RUN=$(nm -C "$ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::selftest::run$/0x\1/p'
 PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 
 echo "Booting x86_64 for gdb on COM2 (port $PORT; logs: $LOG, $LOG.gdb)..."
+# The last run's log goes first: qemu-boot.sh empties it only once it
+# has its boot slots, and until then the wait below found the old
+# "[gdb] waiting" in it, and gdb ran with no QEMU there (K?-under-load).
+rm -f "$LOG" "$LOG.gdb"
 set +e
 SMP=2 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-serial tcp:127.0.0.1:$PORT,server=on,wait=off" \
     "$HERE/scripts/qemu-boot.sh" "$BUILD/gdb64.iso" "$LOG" 90 > /dev/null 2> "$LOG.err" &
 boot=$!
-ticks=0
-until text "$LOG" 2>/dev/null | grep -aq '^\[gdb\] waiting for gdb on COM2' || [ $ticks -ge 600 ]; do
+# Until the kernel waits for gdb - however long the boot takes to start:
+# qemu-boot.sh first waits for boot slots, which in `make test64` can
+# take more than the minute this once allowed. gdb then ran before QEMU
+# listened, retried for its 15 s, and said "could not connect:
+# Connection timed out" (entries 220, 228, 241, 242, 249; K?-under-load,
+# journal entry 250).
+until text "$LOG" 2>/dev/null | grep -aq '^\[gdb\] waiting for gdb on COM2' || ! kill -0 $boot 2> /dev/null; do
     sleep 0.1
-    ticks=$((ticks + 1))
 done
-timeout 60 gdb -batch -nx -ex 'set pagination off' -ex 'set confirm off' \
+# remotetimeout: gdb gives a stub 2 s to answer a packet, by default;
+# the kernel polls COM2, and on a busy host answers later.
+timeout 90 gdb -batch -nx -ex 'set pagination off' -ex 'set confirm off' -ex 'set remotetimeout 30' \
     -ex "target remote 127.0.0.1:$PORT" -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg $rsp' \
     -ex "break *$RUN" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach' \
     "$ELF" > "$LOG.gdb" 2>&1
