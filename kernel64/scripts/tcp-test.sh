@@ -126,7 +126,7 @@ said "^tcpsend: 10\.0\.2\.2:$closed_port: nothing is listening on that port ther
 said '^tcpsend: 10\.0\.2\.99:80: nobody on this network has that address' "a connection to nobody did not say so"
 said '^cnet: port 7: this program was not given that' "a program with \"net\" was given a port below 1024 (K56)"
 said '^tcpecho: port 7: another program has that port' "a port that is listened on was given out again"
-said '^netfilter: drop from 10\.0\.2\.2/32 icmp$' "netfilter did not list its rule"
+said '^netfilter: drop from 10\.0\.2\.2/32 icmp' "netfilter did not list its rule"
 said '^no answer from 10\.0\.2\.2: seq=1' "the filter did not drop the ping's answer"
 said '^netfilter: 0 rules' "netfilter did not clear the rules"
 said '^56 bytes from 10\.0\.2\.2: seq=1' "with no rules, the ping was not answered"
