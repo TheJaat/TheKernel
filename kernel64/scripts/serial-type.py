@@ -15,7 +15,11 @@ LOG is the machine's serial output, read to know when to go on:
   see:WORD
        wait until WORD is in the log more often than it was when Enter
        was last pressed - ten seconds at most. For what a command
-       started in the background says when it is over.
+       started in the background says when it is over. Its commas stand
+       for spaces, as in qemu-boot.sh's "see:".
+  see~~:WORD
+       the same, ninety seconds at most: for something that takes a
+       while (netbench's measurements, K53)
 
 One key at a time, with a pause: a person typing, not a burst. Before
 Ctrl+C the pause is longer: what it stops is given time to start.
@@ -56,7 +60,7 @@ def wait_until(condition, seconds):
 def main():
     log, fifo, keys = sys.argv[1], sys.argv[2], sys.argv[3:]
     for key in keys:
-        if key not in ("/", "~", "~~") and not key.startswith("see:"):
+        if key not in ("/", "~", "~~") and not key.startswith(("see:", "see~~:")):
             key_bytes(key)      # a key with no bytes: said before anything is typed
     # Counted before a key is sent, not when a wait begins: a driver that
     # crashes is back, and a line has run, within moments under KVM, and a
@@ -89,9 +93,10 @@ def main():
                 # far: one typed to a program that reads it is not the
                 # shell's, and that count is never reached.)
                 has_run(90 if key == "~~" else 10)
-            elif key.startswith("see:"):
-                word = key[4:].encode()
-                wait_until(lambda: count(log, word) > before.count(word), 10)
+            elif key.startswith(("see:", "see~~:")):
+                long_wait = key.startswith("see~~:")
+                word = key.split(":", 1)[1].replace(",", " ").encode()
+                wait_until(lambda: count(log, word) > before.count(word), 90 if long_wait else 10)
             else:
                 ready_before = count(log, READY)
                 if key == "ret":
