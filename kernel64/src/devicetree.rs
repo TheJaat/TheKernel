@@ -496,7 +496,7 @@ pub struct Machine<'a> {
     pub reserved: [Range; Machine::RESERVED_MAX],
     pub reserved_count: usize,
     /// Each CPU's identifier (what its `MPIDR_EL1` register reads).
-    pub cpus: [u64; Machine::CPUS_MAX],
+    pub cpus: CpuIds,
     pub cpu_count: usize,
     pub serial: Option<Serial>,
     pub interrupt_controller: Option<InterruptController>,
@@ -515,6 +515,18 @@ pub struct Machine<'a> {
     pub rtc: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
+}
+
+/// The CPU identifiers the tree lists, as many as the kernel can run
+/// (`smp::MAX_CPUS`). An array of its own type only because `Default`
+/// is not there for arrays longer than 32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuIds(pub [u64; Machine::CPUS_MAX]);
+
+impl Default for CpuIds {
+    fn default() -> CpuIds {
+        CpuIds([0; Machine::CPUS_MAX])
+    }
 }
 
 /// A place where a virtio device may be found ("virtio,mmio"): a few
@@ -537,8 +549,15 @@ pub struct DeviceSlot {
 /// controller's own number for it - private interrupts are 16 to 31,
 /// shared ones follow from 32 - and whether it is edge-triggered
 /// (flags 1 and 2; 4 and 8 are levels).
-pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> (u32, bool) {
-    (number + if kind == 1 { 16 } else { 32 }, flags & 0b11 != 0)
+///
+/// None for a number the controller cannot have: it numbers interrupts
+/// below 1020, so a private one must be under 16 and a shared one under
+/// 988. Unchecked, `number + 32` for a number near 2^32 wrapped round
+/// in the kernel's build to a small, wrong interrupt - silently (K196,
+/// found by `ci`'s fuzzing, entry 162; journal entry 260).
+pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> Option<(u32, bool)> {
+    let (base, count) = if kind == 1 { (16, 16) } else { (32, 1020 - 32) };
+    (number < count).then(|| (number + base, flags & 0b11 != 0))
 }
 
 /// A PL011 serial port.
@@ -579,7 +598,10 @@ pub enum FirmwareCall {
 impl<'a> Machine<'a> {
     pub const MEMORY_MAX: usize = 8;
     pub const RESERVED_MAX: usize = 16;
-    pub const CPUS_MAX: usize = 16;
+    /// As many as the kernel runs: when this was 16 and `MAX_CPUS` was
+    /// raised to 256 (K74), a 20-CPU machine still ran 16 and said
+    /// "4 more than the 256" (`aarch64-test`'s smp20 boot).
+    pub const CPUS_MAX: usize = crate::smp::MAX_CPUS;
     pub const VIRTIO_MAX: usize = 32;
 
     pub fn read(tree: &Tree<'a>) -> Machine<'a> {
@@ -602,7 +624,7 @@ impl<'a> Machine<'a> {
                 }
                 Some("cpu") => {
                     if let Some(id) = node.reg().next() {
-                        if let Some(slot) = machine.cpus.get_mut(machine.cpu_count) {
+                        if let Some(slot) = machine.cpus.0.get_mut(machine.cpu_count) {
                             *slot = id.start;
                         }
                         machine.cpu_count += 1;
@@ -631,7 +653,7 @@ impl<'a> Machine<'a> {
                     let (Some(kind), Some(number), Some(flags)) = (numbers.next(), numbers.next(), numbers.next()) else {
                         break;
                     };
-                    *slot = Some(gic_interrupt(kind, number, flags).0);
+                    *slot = gic_interrupt(kind, number, flags).map(|(interrupt, _)| interrupt);
                 }
             }
 
@@ -639,10 +661,10 @@ impl<'a> Machine<'a> {
                 if let Some(registers) = node.reg().next().filter(|range| range.size > 0) {
                     let mut numbers = node.numbers("interrupts");
                     let (interrupt, edge) = match (numbers.next(), numbers.next(), numbers.next()) {
-                        (Some(kind), Some(number), Some(flags)) => {
-                            let (interrupt, edge) = gic_interrupt(kind, number, flags);
-                            (Some(interrupt), edge)
-                        }
+                        (Some(kind), Some(number), Some(flags)) => match gic_interrupt(kind, number, flags) {
+                            Some((interrupt, edge)) => (Some(interrupt), edge),
+                            None => (None, false),
+                        },
                         _ => (None, false),
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
@@ -711,7 +733,7 @@ impl<'a> Machine<'a> {
             .and_then(|clock| clock.number("clock-frequency"));
         let mut numbers = node.numbers("interrupts");
         let interrupt = match (numbers.next(), numbers.next(), numbers.next()) {
-            (Some(kind), Some(number), Some(flags)) => Some(gic_interrupt(kind, number, flags)),
+            (Some(kind), Some(number), Some(flags)) => gic_interrupt(kind, number, flags),
             _ => None,
         };
         Some(Serial { registers, clock_hz, chosen, interrupt })
@@ -733,7 +755,7 @@ impl<'a> Machine<'a> {
     }
 
     pub fn cpus(&self) -> &[u64] {
-        &self.cpus[..self.cpu_count.min(Machine::CPUS_MAX)]
+        &self.cpus.0[..self.cpu_count.min(Machine::CPUS_MAX)]
     }
 }
 
@@ -1110,6 +1132,18 @@ mod tests {
     }
 
     #[test]
+    fn every_cpu_of_a_big_machine_is_kept() {
+        let mut builder = Builder::new().begin("").begin("cpus").cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+        for n in 0..20u32 {
+            builder = builder.begin(&format!("cpu@{n:x}")).text("device_type", &["cpu"]).cells("reg", &[n]).end();
+        }
+        let blob = builder.end().end().blob();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(machine.cpu_count, 20);
+        assert_eq!(machine.cpus(), (0..20).collect::<Vec<u64>>(), "all twenty, not the first sixteen");
+    }
+
+    #[test]
     fn the_machine_is_read_from_the_small_tree() {
         let blob = small();
         let machine = Machine::read(&Tree::new(&blob).unwrap());
@@ -1364,9 +1398,21 @@ mod tests {
 
     #[test]
     fn interrupt_numbers_are_the_controllers_own() {
-        assert_eq!(gic_interrupt(1, 11, 0xF08), (27, false)); // the virtual timer: private, level
-        assert_eq!(gic_interrupt(0, 16, 1), (48, true)); // the first virtio slot: shared, rising edge
-        assert_eq!(gic_interrupt(0, 1, 4), (33, false)); // the serial port: shared, level
+        assert_eq!(gic_interrupt(1, 11, 0xF08), Some((27, false))); // the virtual timer: private, level
+        assert_eq!(gic_interrupt(0, 16, 1), Some((48, true))); // the first virtio slot: shared, rising edge
+        assert_eq!(gic_interrupt(0, 1, 4), Some((33, false))); // the serial port: shared, level
+    }
+
+    /// K196: numbers the controller cannot have are refused, not
+    /// wrapped round - the fuzzer's `interrupts = <0 0xffffffff 4>` gave
+    /// interrupt 31.
+    #[test]
+    fn interrupt_numbers_out_of_the_controllers_range_are_refused() {
+        assert_eq!(gic_interrupt(0, 0xffff_ffff, 4), None);
+        assert_eq!(gic_interrupt(0, 988, 4), None);
+        assert_eq!(gic_interrupt(0, 987, 4), Some((1019, false)));
+        assert_eq!(gic_interrupt(1, 16, 4), None);
+        assert_eq!(gic_interrupt(1, 15, 4), Some((31, false)));
     }
 
     #[test]
