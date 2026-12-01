@@ -614,8 +614,9 @@ static void environment(void)
           "make: a macro from the environment");
     unsetenv("GREETING");
     check(system("pipes env GREETING > env.txt") == 0 && strcmp(contents("env.txt"), "(unset)\n") == 0, "unsetenv: not passed");
-    /* Too much to travel in init's request. */
-    static char big[1100];
+    /* Too much to travel in init's request: more than a message (16 KiB
+     * since K63). */
+    static char big[17 * 1024];
     memset(big, 'x', sizeof big - 1);
     setenv("BIG", big, 1);
     pid_t none = -1;
