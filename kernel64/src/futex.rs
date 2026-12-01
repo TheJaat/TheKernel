@@ -8,7 +8,7 @@
 //! The kernel keeps no object per address. A waiter is a record - its
 //! process, its address, a flag a wake sets, and a wait queue of its
 //! own - in one of 64 buckets, chosen by process and address, each with
-//! its own lock (K70, journal entry NNN). Until K70 there was one list
+//! its own lock (K70, journal entry 253). Until K70 there was one list
 //! under one lock for every process, and a wake woke a whole shared
 //! queue: everyone in it looked at their own flag, and those not chosen
 //! went back to sleep. Now a wake takes only its bucket's lock and wakes
