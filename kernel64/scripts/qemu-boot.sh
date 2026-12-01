@@ -90,9 +90,10 @@ FINISHED="\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED"
 # does something more).
 FINISHED=${FINISHED_ONLY:-$FINISHED}
 MONITOR="$LOG.monitor"
+QMP="$LOG.qmp"
 
 start_qemu() {
-    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$MONITOR"
+    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$MONITOR" "$QMP"
     : > "$LOG"
     # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
     # /dev/kvm can be opened); emulated when this script runs on its own.
@@ -103,7 +104,7 @@ start_qemu() {
     fi
     qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M $CD_ARGS \
         -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
-        -monitor "unix:$MONITOR,server,nowait" \
+        -monitor "unix:$MONITOR,server,nowait" -qmp "unix:$QMP,server,nowait" \
         -d cpu_reset -D "$LOG.qemu" $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
     qemu=$!
 }
@@ -123,6 +124,28 @@ died_in_firmware() {
 }
 
 start_qemu
+
+# Types one key, by the monitor's name for it ("h", "shift-h", "ret"):
+# its downs and ups in ONE QMP `input-send-event`, so QEMU queues them
+# together. The monitor's `sendkey` sent the down at once and the up
+# from a timer 100 ms later; under `make test64`'s load that timer ran
+# more than the repeat delay (500 ms) late, and the machine, seeing a
+# key held, repeated it - "withh" (K?-repeat-under-load, journal entry
+# 250). A key QMP does not know by that name is sent with `sendkey`
+# after all. Holding a key on purpose stays `!sendkey,KEY,MS`.
+press() {
+    downs="" ups=""
+    for name in $(echo "$1" | tr '-' ' '); do
+        event() { printf '{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}' "$1" "$name"; }
+        downs="$downs${downs:+,}$(event true)"
+        ups="$(event false)${ups:+,}$ups"
+    done
+    said=$(printf '{"execute":"qmp_capabilities"}\n{"execute":"input-send-event","arguments":{"events":[%s,%s]}}\n' "$downs" "$ups" \
+        | nc -U -N "$QMP" 2>/dev/null)
+    case $said in
+        *'"error"'*|'') echo "sendkey $1" | nc -U -N "$MONITOR" > /dev/null ;;
+    esac
+}
 
 # Polls ten times a second until `pattern` appears in the log (true) or
 # the time runs out (false): for at most `ticks` tenths of a second
@@ -253,6 +276,12 @@ if [ $finished -eq 0 ]; then
                     # it, so the mouse's packet is read before the next.
                     echo "${key#!}" | tr ',' ' ' | nc -U -N "$MONITOR" > /dev/null
                     sleep 0.2
+                    # A key held on purpose (sendkey,KEY,MS): its up waits in
+                    # QEMU's queue behind the hold, and `press` does not
+                    # queue - a key typed now would come during the hold.
+                    case $key in
+                        '!sendkey,'*,*) sleep "$(echo "${key##*,}" | awk '{ print $1 / 1000 }')" ;;
+                    esac
                     continue
                     ;;
             esac
@@ -278,7 +307,7 @@ if [ $finished -eq 0 ]; then
                 last_before=0
                 [ -z "$last" ] || last_before=$(grep -acF -- "$last" "$LOG")
             fi
-            echo "sendkey $key" | nc -U -N "$MONITOR" > /dev/null
+            press "$key"
             sleep 0.05
         done
         # Wait until the last line typed has run.
@@ -307,5 +336,5 @@ fi
 
 kill $qemu 2>/dev/null
 wait $qemu 2>/dev/null
-rm -f "$MONITOR"
+rm -f "$MONITOR" "$QMP"
 exit 0

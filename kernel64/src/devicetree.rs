@@ -496,7 +496,7 @@ pub struct Machine<'a> {
     pub reserved: [Range; Machine::RESERVED_MAX],
     pub reserved_count: usize,
     /// Each CPU's identifier (what its `MPIDR_EL1` register reads).
-    pub cpus: [u64; Machine::CPUS_MAX],
+    pub cpus: CpuIds,
     pub cpu_count: usize,
     pub serial: Option<Serial>,
     pub interrupt_controller: Option<InterruptController>,
@@ -515,6 +515,18 @@ pub struct Machine<'a> {
     pub rtc: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
+}
+
+/// The CPU identifiers the tree lists, as many as the kernel can run
+/// (`smp::MAX_CPUS`). An array of its own type only because `Default`
+/// is not there for arrays longer than 32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuIds(pub [u64; Machine::CPUS_MAX]);
+
+impl Default for CpuIds {
+    fn default() -> CpuIds {
+        CpuIds([0; Machine::CPUS_MAX])
+    }
 }
 
 /// A place where a virtio device may be found ("virtio,mmio"): a few
@@ -579,7 +591,10 @@ pub enum FirmwareCall {
 impl<'a> Machine<'a> {
     pub const MEMORY_MAX: usize = 8;
     pub const RESERVED_MAX: usize = 16;
-    pub const CPUS_MAX: usize = 16;
+    /// As many as the kernel runs: when this was 16 and `MAX_CPUS` was
+    /// raised to 256 (K74), a 20-CPU machine still ran 16 and said
+    /// "4 more than the 256" (`aarch64-test`'s smp20 boot).
+    pub const CPUS_MAX: usize = crate::smp::MAX_CPUS;
     pub const VIRTIO_MAX: usize = 32;
 
     pub fn read(tree: &Tree<'a>) -> Machine<'a> {
@@ -602,7 +617,7 @@ impl<'a> Machine<'a> {
                 }
                 Some("cpu") => {
                     if let Some(id) = node.reg().next() {
-                        if let Some(slot) = machine.cpus.get_mut(machine.cpu_count) {
+                        if let Some(slot) = machine.cpus.0.get_mut(machine.cpu_count) {
                             *slot = id.start;
                         }
                         machine.cpu_count += 1;
@@ -733,7 +748,7 @@ impl<'a> Machine<'a> {
     }
 
     pub fn cpus(&self) -> &[u64] {
-        &self.cpus[..self.cpu_count.min(Machine::CPUS_MAX)]
+        &self.cpus.0[..self.cpu_count.min(Machine::CPUS_MAX)]
     }
 }
 
@@ -1107,6 +1122,18 @@ mod tests {
         // No `ranges` at all means the children cannot be reached from above.
         let blob = Builder::new().begin("").begin("bus").begin("thing").end().end().end().blob();
         assert!(!Tree::new(&blob).unwrap().find("/bus/thing").unwrap().direct);
+    }
+
+    #[test]
+    fn every_cpu_of_a_big_machine_is_kept() {
+        let mut builder = Builder::new().begin("").begin("cpus").cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+        for n in 0..20u32 {
+            builder = builder.begin(&format!("cpu@{n:x}")).text("device_type", &["cpu"]).cells("reg", &[n]).end();
+        }
+        let blob = builder.end().end().blob();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(machine.cpu_count, 20);
+        assert_eq!(machine.cpus(), (0..20).collect::<Vec<u64>>(), "all twenty, not the first sixteen");
     }
 
     #[test]
