@@ -113,7 +113,7 @@ class Qmp:
         and ups in one event batch, queued together. `sendkey` sent the
         up from a timer 100 ms after the down, and a busy host ran it
         more than the repeat delay late: a key typed came out repeated
-        (K?-repeat-under-load, journal entry NNN)."""
+        (K?-repeat-under-load, journal entry 250)."""
         keys = name.split("-")
         event = lambda key, down: {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
         self.events([event(key, True) for key in keys] + [event(key, False) for key in reversed(keys)])

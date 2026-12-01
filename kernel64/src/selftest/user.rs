@@ -164,7 +164,7 @@ pub fn kill() {
             // entry 105). Three tries were not enough under `make
             // test64`'s load, emulated: one busy stretch of the host
             // outlasted all three (K?-slow-kill: entry 153's bug 10,
-            // K82's run with 12 ticks; journal entry NNN). Ten tries
+            // K82's run with 12 ticks; journal entry 250). Ten tries
             // span seconds, and cost nothing when the first is prompt.
             let mut took = 0;
             for _ in 0..TRIES {
@@ -279,7 +279,7 @@ pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device:
         // busy one the driver runs late, and many requests finish before
         // it unmasks the line: 9, 10 and 34 interrupts in a run under
         // `make test64`'s load, three times (K?-disk-interrupts, journal
-        // entry NNN). What this checks is that the driver waits for the
+        // entry 250). What this checks is that the driver waits for the
         // disk's interrupts - one that never unmasked the line would get
         // one at most - so 5 a run is the bound.
         assert!(first >= 5 && second >= 5, "the disk interrupted {first} and {second} times: the driver is not waiting for it");

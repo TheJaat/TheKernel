@@ -56,7 +56,7 @@ boot=$!
 # take more than the minute this once allowed. gdb then ran before QEMU
 # listened, retried for its 15 s, and said "could not connect:
 # Connection timed out" (entries 220, 228, 241, 242, 249; K?-under-load,
-# journal entry NNN).
+# journal entry 250).
 until text "$LOG" 2>/dev/null | grep -aq '^\[gdb\] waiting for gdb on COM2' || ! kill -0 $boot 2> /dev/null; do
     sleep 0.1
 done

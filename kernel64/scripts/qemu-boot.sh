@@ -123,7 +123,7 @@ start_qemu
 # from a timer 100 ms later; under `make test64`'s load that timer ran
 # more than the repeat delay (500 ms) late, and the machine, seeing a
 # key held, repeated it - "withh" (K?-repeat-under-load, journal entry
-# NNN). A key QMP does not know by that name is sent with `sendkey`
+# 250). A key QMP does not know by that name is sent with `sendkey`
 # after all. Holding a key on purpose stays `!sendkey,KEY,MS`.
 press() {
     downs="" ups=""

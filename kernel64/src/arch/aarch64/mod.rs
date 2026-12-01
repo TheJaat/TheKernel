@@ -384,7 +384,7 @@ pub fn selftest_interrupts() {
     // interrupt is pending, so it comes within a few instructions. Five
     // milliseconds of the clock was the limit, and a busy host that
     // stopped this emulated CPU for longer failed it (K194's `make
-    // test64`; K?-under-load, journal entry NNN).
+    // test64`; K?-under-load, journal entry 250).
     let mut spins = 0u32;
     while taken.load(Ordering::Relaxed) == interrupts_before + during && spins < 1_000_000 {
         core::hint::spin_loop();
