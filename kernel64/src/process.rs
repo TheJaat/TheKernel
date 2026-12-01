@@ -93,6 +93,8 @@ pub struct Process {
     pub name: String,
     /// Physical address of the PML4 - what CR3 holds while this runs.
     root: u64,
+    /// Its tag for the TLB, a PCID or an ASID (K71).
+    space: crate::spaces::Space,
     tables: IrqLock<Option<PageTables>>,
     exit_code: AtomicI64,
     /// Set by the first thread to end the process (`end_current`): it,
@@ -176,6 +178,11 @@ impl Process {
         self.root
     }
 
+    /// Its tag for the TLB (K71).
+    pub fn space(&self) -> &crate::spaces::Space {
+        &self.space
+    }
+
     /// The CPU time its threads have used so far, in nanoseconds - up to
     /// each one's last switch or tick (threads::process_cpu_ns adds the
     /// part running now).
@@ -234,9 +241,10 @@ impl Process {
         }
         drop(guard);
         if copied {
-            // Every CPU forgets the shared frame (tlb.rs).
+            // Every CPU forgets the shared frame (tlb.rs): all of the
+            // process's, a debugger's rare write.
             mmu::commit_mappings();
-            crate::tlb::shootdown(self.root);
+            crate::tlb::shootdown(self, 0..u64::MAX);
         }
         // Code written through another address than the program's: on
         // AArch64 the instruction cache must forget what it held.
@@ -434,13 +442,13 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
         let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
         // A whole mapping: its big pages go whole (K91). Flushed here on
         // this CPU; the others below.
-        let frames = unmap_range(tables, range);
+        let frames = unmap_range(tables, range.clone());
         if let Mapping::Reserved(_) = &mapping {
             taken = frames;
         }
     }
     drop(mappings);
-    crate::tlb::shootdown(process.root);
+    crate::tlb::shootdown(&process, range);
     if !taken.is_empty() {
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.account.uncharge(taken.len() as u64);
@@ -538,7 +546,7 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
     }
     drop(mappings);
     if changed {
-        crate::tlb::shootdown(process.root);
+        crate::tlb::shootdown(&process, range);
     }
     Ok(0)
 }
@@ -556,11 +564,11 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
         let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
         // A big page only partly given back is split first (K91).
         split_big(tables, &range, false)?;
-        unmap_range(tables, range)
+        unmap_range(tables, range.clone())
     };
     drop(mappings);
     if !taken.is_empty() {
-        crate::tlb::shootdown(process.root);
+        crate::tlb::shootdown(&process, range);
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.account.uncharge(taken.len() as u64);
     }
@@ -612,7 +620,8 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
         fill(&process, &mappings, tables, address, write, &mut shoot)
     };
     if shoot {
-        crate::tlb::shootdown(process.root);
+        let page = address & !(PAGE_SIZE - 1);
+        crate::tlb::shootdown(&process, page..page + PAGE_SIZE);
     }
     fault
 }
@@ -642,7 +651,7 @@ fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
     match copied {
         Ok(_) => {
             mmu::commit_mappings();
-            crate::tlb::shootdown(process.root);
+            crate::tlb::shootdown(process, page..page + PAGE_SIZE);
             Some(Fault::Filled)
         }
         Err(_) => Some(Fault::NoMemory),
@@ -1070,6 +1079,7 @@ fn load_from(
         pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
         name: String::from(name),
         root: tables.root().as_u64(),
+        space: crate::spaces::Space::new(),
         tables: IrqLock::new(Some(tables)),
         exit_code: AtomicI64::new(RUNNING),
         ending: AtomicBool::new(false),
@@ -1522,7 +1532,7 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
     let result = user_pages_locked(&process, pointer, end, write, &mut shoot, work);
     // A zero page written (K92): every CPU forgets it, after the locks.
     if shoot {
-        crate::tlb::shootdown(process.root);
+        crate::tlb::shootdown(&process, pointer..end);
     }
     result
 }

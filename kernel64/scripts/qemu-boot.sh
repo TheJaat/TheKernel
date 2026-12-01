@@ -15,6 +15,10 @@
 #              the kernel's first byte (default 90); SECONDS counts only
 #              the silence after it
 #   QEMU_ARGS  extra QEMU options (for example the firmware)
+#   TAAJ_CPU   a QEMU CPU model for every boot (default QEMU's own, which
+#              has no PCIDs): `TAAJ_CPU=max make smp64-test` runs a test
+#              on a CPU that has them (K71). A test's own -cpu in
+#              QEMU_ARGS comes after, and wins.
 #   KEYS       QEMU key names to type once the keyboard driver is ready,
 #              through QEMU's monitor (`sendkey`) - e.g. "shift-h i ret".
 #              A "/" waits until a new keyboard driver is ready (after a
@@ -96,7 +100,7 @@ start_qemu() {
     qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M -cdrom "$ISO" -boot d \
         -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
         -monitor "unix:$MONITOR,server,nowait" \
-        -d cpu_reset -D "$LOG.qemu" $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
+        -d cpu_reset -D "$LOG.qemu" ${TAAJ_CPU:+-cpu $TAAJ_CPU} $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
     qemu=$!
 }
 

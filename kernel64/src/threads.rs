@@ -701,8 +701,21 @@ fn schedule() {
             // this after its removal (tlb.rs); either it sees this CPU
             // here, or this CPU's walk of the tables sees the removal.
             if ACTIVE_ROOT[cpu].swap(root, Ordering::SeqCst) != root {
-                // SAFETY: a process's tables share the kernel half.
-                unsafe { mmu::activate(root) };
+                // A process's tables load with its tag (K71), forgetting
+                // nothing unless what this CPU holds under the tag is not
+                // this process's now (spaces.rs). The kernel's own load
+                // with tag 0.
+                match &next.process {
+                    Some(p) => {
+                        let (tag, forget) = crate::spaces::enter(cpu, p.space());
+                        let counter = if forget || !mmu::tags_on() { &crate::spaces::FORGOT } else { &crate::spaces::KEPT };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        // SAFETY: a process's tables share the kernel half.
+                        unsafe { mmu::activate_space(root, tag, forget) };
+                    }
+                    // SAFETY: the kernel's own tables.
+                    None => unsafe { mmu::activate(root) },
+                }
                 // A different process (or none): its I/O ports. The
                 // process is borrowed from the record, not cloned: a
                 // clone dropped here could be the last reference, and

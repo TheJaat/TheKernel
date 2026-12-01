@@ -63,6 +63,7 @@ mod selftest;
 mod backtrace;
 mod syscall;
 mod threads;
+mod spaces;
 mod tlb;
 
 #[cfg(target_arch = "x86_64")]

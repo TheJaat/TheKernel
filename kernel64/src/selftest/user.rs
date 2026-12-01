@@ -41,9 +41,11 @@ pub fn user() {
     // page of every process - code, data, stack, page tables - returned.
     threads::yield_now(); // let the last exited thread be reaped
     let frames = mm::unused_frames();
+    let tags = crate::spaces::free_tags();
     assert_eq!(run_all(), expected);
     threads::yield_now();
     assert_eq!(mm::unused_frames(), frames, "processes leaked frames");
+    assert_eq!(crate::spaces::free_tags(), tags, "processes kept their TLB tags (K71)");
     // Files that are not programs - which the disk may now hold - are
     // refused, and cost nothing: text, and a program cut in half.
     assert!(process::load("text", &[b'x'; 200][..]).is_err());
@@ -64,6 +66,13 @@ pub fn user() {
         list(&|code| code == 0),
         list(&|code| code == abi::KILLED),
         checks.len() * 2
+    );
+    use core::sync::atomic::Ordering::Relaxed;
+    kprintln!(
+        "[selftest] spaces: every TLB tag given back; {} switches kept what the TLB held, {} forgot it{}",
+        crate::spaces::KEPT.load(Relaxed),
+        crate::spaces::FORGOT.load(Relaxed),
+        if crate::arch::mmu::tags_on() { "" } else { " (no PCIDs on this CPU: every switch forgets)" }
     );
 }
 

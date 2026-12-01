@@ -153,6 +153,9 @@ pub fn early_reach() -> core::ops::Range<u64> {
 pub unsafe fn install_kernel_tables(root: u64, no_execute: bool) {
     enable_protection(no_execute);
     activate(root);
+    if enable_tags() {
+        kprintln!("[memory] PCIDs on: a switch between programs keeps what the TLB remembers of each");
+    }
     match enable_user_protection() {
         (true, true) => kprintln!("[memory] SMEP and SMAP on: the kernel runs no user code and touches user memory only through its copies"),
         (smep, smap) => kprintln!(
@@ -174,8 +177,10 @@ pub fn map_early_devices(_tables: &mut kernel64::paging::PageTables, _frames: &m
 /// before it faults, so a new one is seen at once.
 pub fn commit_mappings() {}
 
-/// Switches to the address space whose PML4 is at physical `root`.
-/// Loading CR3 also flushes every non-global TLB entry.
+/// Switches to the address space whose PML4 is at physical `root` - the
+/// kernel's own, here. Loading CR3 also flushes every non-global TLB
+/// entry; with PCIDs on (K71), only those of PCID 0, the kernel's and
+/// that of processes that have no PCID of their own.
 ///
 /// # Safety
 /// The new tables must map everything the kernel uses from here on:
@@ -183,6 +188,51 @@ pub fn commit_mappings() {}
 pub unsafe fn activate(root: u64) {
     asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
 }
+
+const CR4_PCIDE: u64 = 1 << 17;
+/// CR3's bit 63, written with PCIDs on: keep what is remembered under
+/// the PCID being loaded.
+const CR3_KEEP: u64 = 1 << 63;
+
+/// PCIDs are on (K71).
+static PCID_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn tags_on() -> bool {
+    PCID_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// PCIDs (K71), if this CPU has them (CPUID 1, ECX bit 17): what the TLB
+/// remembers is tagged with the 12 low bits of CR3, so a switch between
+/// processes need not forget. CPUs started later copy this CPU's CR4.
+/// CR3's PCID must be 0 when the bit is set: the kernel's tables, here.
+///
+/// # Safety
+/// The kernel's own tables loaded, with PCID 0.
+unsafe fn enable_tags() -> bool {
+    if __cpuid(1).ecx & (1 << 17) == 0 {
+        return false;
+    }
+    let mut cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    asm!("mov cr4, {}", in(reg) cr4 | CR4_PCIDE, options(nostack, preserves_flags));
+    PCID_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Switches to a process's tables at physical `root`, tagged `tag` (its
+/// PCID, K71); `forget`: drop what is remembered under the tag first.
+/// Without PCIDs, a plain switch, which forgets everything.
+///
+/// # Safety
+/// As `activate`.
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool) {
+    let value = if tags_on() { root | u64::from(tag) | if forget { 0 } else { CR3_KEEP } } else { root };
+    asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+}
+
+/// A tag given back (K71): nothing to do on x86 - each CPU forgets it
+/// when it next gives it to another space (spaces.rs).
+pub fn forget_tag(_tag: u16) {}
 
 /// Drops the TLB's cached translation of the page containing `address`.
 /// Needed after unmapping or changing a mapping; the CPU would otherwise
