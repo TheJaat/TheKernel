@@ -57,6 +57,15 @@ const CHUNK: usize = 16;
 /// that really is that slow - a quarter of one CPU goes on writing. It
 /// is still some 3000 characters a second: a screenful in under one.
 const TICK_CHUNK: usize = 32;
+/// More per tick, a CHUNK at a time, while the port's own queue is
+/// empty, so that no byte waits for the line (K22): on a port that
+/// says so (AArch64's PL011, `arch::console_empty`), output is no
+/// longer capped at TICK_CHUNK a tick - some 3200 bytes a second - but
+/// goes as fast as the line. QEMU's line takes each byte at once: up to
+/// 100 KB a second. A real one at 115200 baud empties 32 bytes in
+/// 2.8 ms, so the tick finds it empty again only rarely, and writes
+/// about what it did; a transmit interrupt would do better there.
+const TICK_MORE: usize = 1024;
 
 /// Room for what waits behind somebody's unfinished line: a few
 /// ticks' worth of messages.
@@ -188,7 +197,13 @@ pub fn write_queued() -> bool {
 pub fn write_on_tick() {
     let mut log = QUEUE.lock();
     log.tick(crate::interrupts::ticks());
-    flush(&mut log, TICK_CHUNK);
+    if !flush(&mut log, TICK_CHUNK) {
+        return;
+    }
+    let mut more = 0;
+    while more < TICK_MORE && crate::arch::console_empty() && flush(&mut log, CHUNK) {
+        more += CHUNK;
+    }
 }
 
 /// Frees the console lock, for a panic or fatal exception that must be
