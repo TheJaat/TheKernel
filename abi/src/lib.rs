@@ -2758,6 +2758,48 @@ pub mod net {
     pub const TCP_LISTEN: u8 = 5;
     /// On a listener's channel, from the program: "one more".
     pub const LISTENER_ACCEPT: u8 = 1;
+    /// `[FILTER_SET, rules...]` (K56), each rule FilterRule::SIZE bytes:
+    /// the packet filter's rules from now on, in place of the old. Only
+    /// on "net.admin"'s channel. Answer: `[OK]`, NOT_ALLOWED, or
+    /// NO_ROOM (more than FILTER_RULES_MAX).
+    pub const FILTER_SET: u8 = 6;
+    /// `[FILTER_GET]`: the rules. Answer: `[OK, rules...]`.
+    pub const FILTER_GET: u8 = 7;
+    pub const FILTER_RULES_MAX: usize = 16;
+    /// Ports below this are for programs given "net.admin" only (K56):
+    /// a program with "net" may bind or listen on those from here up.
+    pub const PORTS_FOR_ALL: u16 = 1024;
+
+    /// A rule of the packet filter (K56): packets from `address`/`prefix`
+    /// (prefix 0: from anywhere), of `protocol` (0 any, 1 ICMP, 6 TCP,
+    /// 17 UDP), to `port` here (0: any) are dropped.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FilterRule {
+        pub address: [u8; 4],
+        pub prefix: u8,
+        pub protocol: u8,
+        pub port: u16,
+    }
+
+    impl FilterRule {
+        pub const SIZE: usize = 8;
+
+        pub fn to_bytes(&self) -> [u8; FilterRule::SIZE] {
+            let [a, b, c, d] = self.address;
+            let [low, high] = self.port.to_le_bytes();
+            [a, b, c, d, self.prefix, self.protocol, low, high]
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> Option<FilterRule> {
+            let bytes: &[u8; FilterRule::SIZE] = bytes.try_into().ok()?;
+            (bytes[4] <= 32).then(|| FilterRule {
+                address: [bytes[0], bytes[1], bytes[2], bytes[3]],
+                prefix: bytes[4],
+                protocol: bytes[5],
+                port: u16::from_le_bytes([bytes[6], bytes[7]]),
+            })
+        }
+    }
 
     pub const OK: u8 = 0;
     pub const BAD_REQUEST: u8 = 1;
@@ -2777,6 +2819,9 @@ pub mod net {
     pub const REFUSED: u8 = 8;
     /// The other side cut the connection off, or forgot it.
     pub const RESET: u8 = 9;
+    /// Only a program given "net.admin" may do that (K56): a port below
+    /// PORTS_FOR_ALL, or the filter's rules.
+    pub const NOT_ALLOWED: u8 = 10;
 
     pub fn describe(status: u8) -> &'static str {
         match status {
@@ -2789,6 +2834,7 @@ pub mod net {
             NO_ROUTE => "that address is not on this network, and there is no way out of it",
             REFUSED => "nothing is listening on that port there",
             RESET => "the other side cut the connection off",
+            NOT_ALLOWED => "only a program given net.admin may do that (a port below 1024, or the filter)",
             _ => "the network service did not understand",
         }
     }
@@ -2943,7 +2989,7 @@ pub mod net {
     }
 
     /// `Info::counters`, in this order.
-    pub const COUNTERS: usize = 17;
+    pub const COUNTERS: usize = 18;
     pub const FRAMES_IN: usize = 0;
     pub const FRAMES_OUT: usize = 1;
     /// "Who has this address?" answered.
@@ -2976,6 +3022,8 @@ pub mod net {
     pub const PIECES_DROPPED: usize = 15;
     /// ICMP errors about what was sent from here, believed (K34).
     pub const ICMP_ERRORS: usize = 16;
+    /// Packets the filter dropped (K56).
+    pub const FILTERED: usize = 17;
 
     impl Info {
         pub const SIZE: usize = 6 + 4 + 1 + 4 + COUNTERS * 8 + 4;
@@ -3050,6 +3098,15 @@ pub mod net {
             assert_eq!(datagram_error_decode(&message[..length]), None);
             let seven = datagram_encode(&mut message, [10, 0, 2, 2], 53, &[0; 7]).unwrap();
             assert_eq!(datagram_error_decode(&message[..seven]), None);
+        }
+
+        #[test]
+        fn a_filter_rule_there_and_back() {
+            let rule = FilterRule { address: [10, 0, 2, 0], prefix: 24, protocol: 17, port: 53 };
+            assert_eq!(rule.to_bytes(), [10, 0, 2, 0, 24, 17, 53, 0]);
+            assert_eq!(FilterRule::from_bytes(&rule.to_bytes()), Some(rule));
+            assert_eq!(FilterRule::from_bytes(&[0, 0, 0, 0, 33, 0, 0, 0]), None, "a prefix past 32");
+            assert_eq!(FilterRule::from_bytes(&[0; 7]), None);
         }
 
         #[test]
