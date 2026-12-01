@@ -1,0 +1,148 @@
+#!/bin/sh
+# ab-test.sh - two kernels, A and B (TheTaaJ K132), and a recovery start
+# (K133): a disk laid out as `install` lays one out - an EFI system
+# partition with the loader, \kernel\kernel.elf (A), \kernel\kernel-b.elf
+# (B) and \kernel\boot.state; TaajFS after it - booted by itself, with
+# UEFI firmware and no CD, four times:
+#
+#   1. good   boot.state "good=a try=b left=1", B a good kernel: the
+#             loader takes the try and boots B ("slot=b"); once the
+#             system is up init has `kernels` mark B good. Typed:
+#             `kernels` (A, and B good), `kernels try boot/kernel.elf`
+#             (A replaced, to be tried once), `kernels` again
+#   2. broken the host makes A a file that is no kernel: the loader
+#             takes the try (left=0) and cannot load it
+#   3. back   the next start: A was tried and never marked good - the
+#             loader forgets it and boots B, by itself
+#   4. recovery  a menu whose one entry boots the default kernel with
+#             "recovery": init starts no network and marks nothing
+#
+# After each, boot.state is read off the disk by the host (mtools).
+#
+#   usage: ab-test.sh DISK LOG
+#
+# DISK is a test disk (make-test-disk, put-boot: /boot has the kernel).
+# In the environment: OVMF, LOADER (BOOTX64.EFI), KERNEL (kernel.elf),
+# MKFS_FAT, TFSTOOL.
+
+set -u
+DISK=$1
+LOG=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
+OVMF=${OVMF:?the UEFI firmware}
+LOADER=${LOADER:?the UEFI loader}
+KERNEL=${KERNEL:?the kernel}
+MKFS_FAT=${MKFS_FAT:-mkfs.fat}
+TFSTOOL=${TFSTOOL:?tfstool}
+DRIVE=$LOG.drive
+ESP="$DRIVE@@1M"
+export MTOOLS_SKIP_CHECK=1
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG.*)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+step() { # step NAME COMMAND...
+    out="$(keys "echo == $1 ==") ret ~"
+    shift
+    for command in "$@"; do out="$out $(keys "$command") ret ~"; done
+    echo "$out"
+}
+part() { # part LOG NAME: the lines after "== NAME ==", to the next mark
+    awk -v start="== $2 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$1"
+}
+state() { # boot.state, as the host reads it
+    mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null | tr -s ' ' | sed 's/ $//'
+}
+
+# --- The disk. ---------------------------------------------------------
+rm -f "$LOG".* 2>/dev/null
+"$MKFS_FAT" -C -n TAAJESP "$LOG.esp" 16384 > /dev/null || fail "cannot make the EFI system partition"
+mmd -i "$LOG.esp" ::/EFI ::/EFI/BOOT ::/kernel || fail "mmd"
+mcopy -i "$LOG.esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$LOG.esp" "$KERNEL" ::/kernel/kernel.elf \
+    && mcopy -i "$LOG.esp" "$KERNEL" ::/kernel/kernel-b.elf || fail "mcopy"
+printf 'good=a try=b left=1            \n' > "$LOG.state"
+mcopy -i "$LOG.esp" "$LOG.state" ::/kernel/boot.state || fail "mcopy boot.state"
+"$TFSTOOL" gpt "$DRIVE" "$DISK" "$LOG.esp" || fail "tfstool could not make the disk"
+
+# The machine: a q35, UEFI, the disk on NVMe, and a network card - so
+# that a recovery start can be seen to leave it alone.
+MACHINE="-machine q35 -bios $OVMF -drive file=$DRIVE,format=raw,if=none,id=d0 -device nvme,serial=taajab,drive=d0 -nic user,model=virtio-net-pci"
+
+# --- 1. B tried, and good. -----------------------------------------------
+keys1="see:[kernels],kernel,B,came,up"
+keys1="$keys1 $(step show 'kernels')"
+keys1="$keys1 $(keys 'echo == try ==') ret ~ $(keys 'kernels try boot/kernel.elf') ret see~~:the,next,start,tries"
+keys1="$keys1 $(step after 'kernels')"
+keys1="$keys1 $(keys 'echo == end ==') ret ~"
+echo "Booting x86_64 from a disk with kernels A and B, B to be tried (log: $LOG.good)..."
+KEYS="$keys1" QEMU_ARGS="$MACHINE" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$LOG.good" 90
+tr -d '\r' < "$LOG.good" > "$LOG.good.text"
+L=$LOG.good.text
+grep -aq '^== end ==$' "$L" || fail "good: the steps did not all run"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$L" && fail "good: the kernel stopped"
+grep -aq '^  trying kernel B (it boots this once unless marked good)$' "$L" || fail "good: the loader did not try kernel B"
+grep -aq '^  command line   slot=b$' "$L" || fail "good: the kernel was not given slot=b"
+grep -aq '^\[kernels\] kernel B came up: it is the good one now$' "$L" || fail "good: kernel B was not marked good"
+grep -aEq '^\[init\] started: .* net( |;)' "$L" || fail "good: net did not start (the recovery start's comparison)"
+part "$L" show | grep -aEq '^kernel A: \\kernel\\kernel\.elf \([0-9]+ KiB\)$' || fail "good: kernels did not list kernel A"
+part "$L" show | grep -aEq '^kernel B: \\kernel\\kernel-b\.elf \([0-9]+ KiB\), good$' || fail "good: kernels did not list kernel B as good"
+part "$L" try | grep -aEq '^kernels: kernel A is now boot/kernel\.elf \([0-9]+ KiB\): the next start tries it once, and kernel B comes back if it does not come up$' \
+    || fail "good: kernels try did not put the new kernel in A"
+part "$L" after | grep -aEq '^kernel A: .*, being tried \(1 start left\)$' || fail "good: kernels did not say A is being tried"
+[ "$(state)" = "good=b try=a left=1" ] || fail "good: boot.state is \"$(state)\", not \"good=b try=a left=1\""
+mtype -i "$ESP" ::/kernel/kernel.elf > "$LOG.a" 2>/dev/null && cmp -s "$LOG.a" "$KERNEL" || fail "good: kernel A on the disk is not the kernel kernels try copied"
+
+# --- 2 and 3. A broken: tried once, then B by itself. ---------------------
+# QEMU run here: the loader is all that is watched, and a kernel that
+# cannot load never says anything qemu-boot.sh waits for.
+boot() { # boot NAME UNTIL: until the log has UNTIL - 120 s at most
+    log=$LOG.$1
+    monitor=$LOG.$1.monitor
+    rm -f "$log" "$monitor"
+    "$HERE/boot-slots.sh" 1 qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M -smp 1 $MACHINE -display none \
+        -serial "file:$log" -monitor "unix:$monitor,server,nowait" > "$log.qemu" 2>&1 &
+    qemu=$!
+    waited=0
+    while [ $waited -lt 1200 ] && ! grep -aq "$2" "$log" 2>/dev/null; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    echo quit | nc -U -N "$monitor" > /dev/null 2>&1 || kill $qemu 2> /dev/null || true
+    wait $qemu 2> /dev/null || true
+    tr -d '\r' < "$log" > "$log.text"
+}
+printf 'this is not a kernel\n' > "$LOG.junk"
+mcopy -o -i "$ESP" "$LOG.junk" ::/kernel/kernel.elf || fail "cannot break kernel A"
+echo "Booting it with kernel A broken: the try (log: $LOG.broken)..."
+boot broken "cannot load the kernel"
+grep -aq '^  trying kernel A ' "$LOG.broken.text" || fail "broken: the loader did not try kernel A"
+grep -aq 'cannot load the kernel' "$LOG.broken.text" || fail "broken: the loader did not fail to load the broken kernel"
+[ "$(state)" = "good=b try=a left=0" ] || fail "broken: boot.state is \"$(state)\", not \"good=b try=a left=0\" - the try was not taken off first"
+
+echo "Booting it again: kernel B, by itself (log: $LOG.back)..."
+boot back "memory map"
+grep -aq '^  kernel A was tried and not marked good: booting kernel B$' "$LOG.back.text" || fail "back: the loader did not give up on kernel A"
+grep -aq '^  command line   slot=b$' "$LOG.back.text" || fail "back: kernel B was not booted (slot=b)"
+[ "$(state)" = "good=b try=- left=0" ] || fail "back: boot.state is \"$(state)\", not \"good=b try=- left=0\""
+
+# --- 4. A recovery start. -------------------------------------------------
+printf 'timeout 0\nentry Recovery | default | recovery\n' > "$LOG.menu"
+mcopy -i "$ESP" "$LOG.menu" ::/kernel/menu.cfg || fail "cannot add the menu"
+echo "Booting it for recovery (log: $LOG.recovery)..."
+KEYS="$(step files 'cat welcome') $(keys 'echo == end ==') ret ~" QEMU_ARGS="$MACHINE" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$LOG.recovery" 90
+tr -d '\r' < "$LOG.recovery" > "$LOG.recovery.text"
+L=$LOG.recovery.text
+grep -aq '^== end ==$' "$L" || fail "recovery: the steps did not all run"
+grep -aq '^  command line   recovery slot=b$' "$L" || fail "recovery: the default kernel (B) was not booted with recovery"
+grep -aq '^\[init\] a recovery start: no network, and the kernel is not marked good$' "$L" || fail "recovery: init did not see the recovery start"
+grep -aEq '^\[init\] started: .* net( |;)' "$L" && fail "recovery: net was started"
+grep -aq '^\[kernels\]' "$L" && fail "recovery: kernels ran"
+part "$L" files | grep -aq '^Hello from the host$' || fail "recovery: the files could not be read"
+[ "$(state)" = "good=b try=- left=0" ] || fail "recovery: boot.state changed to \"$(state)\""
+
+echo "kernels A and B: B tried and marked good, a new A put in place by kernels try, A broken and given up on after one try, B booted by itself; a recovery start with no network that marked nothing"

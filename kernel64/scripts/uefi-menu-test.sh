@@ -10,7 +10,9 @@
 # there - and booted:
 #   1. no key: after the timeout the first entry boots, no command line;
 #   2. "2" typed at the menu: the kernel says its command line, recovery;
-#   3. "3" typed: the loader says it cannot read the missing kernel.
+#   3. "3" typed: the loader says it cannot read the missing kernel;
+#   4. "e", "2", " debug", Enter (K133's editing): the recovery entry
+#      boots with the command line "recovery debug".
 # Each boot stops once the kernel has said its command line (or not),
 # long before the system is up: the menu is what is tested. QEMU is
 # run here, not by qemu-boot.sh, which types only once the kernel's
@@ -32,8 +34,9 @@ mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
 xorriso -as mkisofs -R -J -iso-level 3 -b stage1.bin -no-emul-boot -boot-load-size 4 \
     -eltorito-alt-boot -e efiboot.img -no-emul-boot -o "$OUT/menu.iso" "$OUT/iso" 2>/dev/null
 
-# boot N KEY UNTIL: boots, types KEY (a QEMU key name, or "") once the
-# menu is up, and stops when the log has UNTIL - 120 s at most.
+# boot N KEYS UNTIL: boots, types KEYS (QEMU key names, a short pause
+# after each; or "") once the menu is up, and stops when the log has
+# UNTIL - 120 s at most.
 boot() {
     log=$OUT/boot-$1.log
     monitor=$OUT/boot-$1.monitor
@@ -46,7 +49,10 @@ boot() {
     typed=
     while [ $waited -lt 1200 ]; do
         if [ -n "$2" ] && [ -z "$typed" ] && grep -aq "Choose 1-3" "$log" 2>/dev/null; then
-            echo "sendkey $2" | nc -U -N "$monitor" > /dev/null 2>&1 || true
+            for key in $2; do
+                echo "sendkey $key" | nc -U -N "$monitor" > /dev/null 2>&1 || true
+                sleep 0.3
+            done
             typed=yes
         fi
         grep -aq "$3" "$log" 2>/dev/null && break
@@ -71,4 +77,9 @@ grep -q "^  command line   recovery$" "$OUT/boot-2.log.text" || fail "2 typed: t
 boot 3 3 "cannot read"
 grep -q 'cannot read \\kernel\\nothere.elf' "$OUT/boot-3.log.text" || fail "3 typed: the loader did not say it cannot read the missing kernel"
 
-echo "the UEFI boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so"
+boot 4 "e 2 spc d e b u g ret" "memory map"
+grep -q "^Edit which? 1-3$" "$OUT/boot-4.log.text" || fail "e typed: the loader did not ask which entry to edit"
+grep -q "^  booting Recovery$" "$OUT/boot-4.log.text" || fail "e 2 typed: the recovery entry did not boot after its edit"
+grep -q "^  command line   recovery debug$" "$OUT/boot-4.log.text" || fail "e 2 typed: the kernel did not get the edited command line, recovery debug"
+
+echo "the UEFI boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting"

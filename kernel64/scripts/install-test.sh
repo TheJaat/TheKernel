@@ -105,6 +105,9 @@ MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/EFI/BOOT/BOOTX64.EFI > "$LOG.esp.efi" 2>/
 cmp -s "$LOG.esp.efi" "$LOG.BOOTX64.EFI" || fail "\\EFI\\BOOT\\BOOTX64.EFI on the installed disk is not the loader"
 MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/kernel/kernel.elf > "$LOG.esp.kernel" 2>/dev/null || fail "mtools cannot read \\kernel\\kernel.elf off the EFI system partition"
 cmp -s "$LOG.esp.kernel" "$LOG.kernel.elf" || fail "\\kernel\\kernel.elf on the installed disk is not the kernel"
+# Kernel A, good, nothing tried (K132).
+[ "$(MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null)" = "good=a try=- left=0            " ] \
+    || fail "\\kernel\\boot.state on the installed disk is not \"good=a try=- left=0\""
 # TaajFS, found by tfstool in the second partition.
 "$TFSTOOL" get "$TARGET" long > "$LOG.long" 2>&1 && cmp -s "$LOG.long" "$DISK.long" || fail "\"long\" on the installed TaajFS is not the test disk's"
 "$TFSTOOL" get "$TARGET" bin/wc > "$LOG.wc" 2>&1 && "$TFSTOOL" get "$DISK" bin/wc > "$LOG.wc.from" 2>&1 && cmp -s "$LOG.wc" "$LOG.wc.from" \
@@ -127,6 +130,9 @@ has installed files '^Hello from the host$' "a file copied by the installer coul
 has installed files '^long: 300 lines, 1200 words, 4692 bytes$' "wc, copied by the installer, did not count the long file"
 has installed files '^Read me, from the host$' "a file in a directory, copied by the installer, could not be read"
 has installed write '^installed$' "a file written on the installed system could not be read back"
+# The loader named kernel A (K132), and init had it marked good.
+logged installed '^  command line   slot=a$' "the loader did not give the kernel slot=a"
+logged installed '^\[kernels\] kernel A: good$' "kernels did not find kernel A good"
 [ "$("$TFSTOOL" get "$TARGET" saved 2>&1)" = "installed" ] || fail "installed: \"saved\" on the disk does not hold \"installed\""
 
 echo "install put TheTaaJ on an empty NVMe disk - a GPT, an EFI system partition with the loader and kernel (the host read them back byte for byte), TaajFS with every file - and a q35 booted from that disk alone, with UEFI firmware and no CD, and used its files"
