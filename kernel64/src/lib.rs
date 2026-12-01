@@ -38,6 +38,7 @@ pub mod logring;
 pub mod memory;
 pub mod paging;
 pub mod pci;
+pub mod policy;
 pub mod psci;
 pub mod protections;
 pub mod queue;
