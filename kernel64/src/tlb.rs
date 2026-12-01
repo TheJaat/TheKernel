@@ -150,21 +150,24 @@ mod x86 {
     /// global-pages bit (PGE) switched off and on again does that.
     fn forget_all() {
         const PGE: u64 = 1 << 7;
-        // SAFETY: CR4 written back as it was, the bit off for a moment;
-        // nothing else about the CPU changes, only what it remembered.
+        // SAFETY: CR4 written back as it was, the bit flipped for a
+        // moment - any change of it forgets everything, whichever way
+        // (off with separate tables, K94); nothing else about the CPU
+        // changes, only what it remembered.
         unsafe {
             core::arch::asm!(
                 "mov {c}, cr4",
                 "mov {t}, {c}",
-                "and {t}, {mask}",
+                "xor {t}, {mask}",
                 "mov cr4, {t}",
                 "mov cr4, {c}",
                 c = out(reg) _,
                 t = out(reg) _,
-                mask = in(reg) !PGE,
+                mask = in(reg) PGE,
                 options(nostack, preserves_flags)
             );
         }
+        crate::arch::mmu::user_tag_stale();
     }
 
     /// This CPU forgets `pages` of the tables it runs: page by page if
@@ -184,6 +187,7 @@ mod x86 {
     }
 
     fn reload() {
+        crate::arch::mmu::user_tag_stale();
         // SAFETY: CR3 written with what it holds - the tables do not
         // change, only what the CPU remembered of them (all but global
         // pages, which are the kernel's) is dropped.

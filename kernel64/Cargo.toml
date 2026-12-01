@@ -54,6 +54,11 @@ fault-smap = ["fault-tests"]         # read a program's page (K84: needs a CPU w
 # kernel on a real PC; never in a normal build (`make gdb64-test`).
 gdb-stub = []
 
+# Separate tables for programs (K94) on every CPU, not only those that
+# leak kernel memory (Meltdown): for testing them on one that does not.
+# Never in a normal build; `make split64-test` builds and boots it.
+separate-tables = []
+
 # A kernel made deliberately large, so that it ends well above 2 MiB:
 # checks that the bootloaders load all of a big kernel, and correctly.
 # Never in a normal build; `make big64-test` builds and boots it.

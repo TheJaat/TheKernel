@@ -66,12 +66,24 @@ pub struct SyscallFrame {
 }
 
 global_asm!(
+    // The ways in and out of user mode are in a section of their own
+    // (K94): with separate tables, a program's tables map these pages of
+    // the kernel's code and no others (split.rs).
+    ".pushsection .text.user_entry, \"ax\"",
     ".global syscall_entry",
     "syscall_entry:",
     // From the program's GS to this CPU's block. Interrupts are off
     // (FMASK), so nothing can come between this and the kernel stack.
     "    swapgs",
     "    mov gs:[{user_rsp}], rsp",
+    // Separate tables (K94): the kernel's, before anything of the
+    // kernel's but this CPU's block is touched. RSP is free until the
+    // kernel stack is loaded.
+    "    cmp qword ptr gs:[{split}], 0",
+    "    je 1f",
+    "    mov rsp, gs:[{kernel_cr3}]",
+    "    mov cr3, rsp",
+    "1:",
     "    mov rsp, gs:[{kernel_rsp}]",
     "    push qword ptr gs:[{user_rsp}]",
     "    push r11",
@@ -116,13 +128,30 @@ global_asm!(
     "    pop rax",
     "    pop rcx",
     "    pop r11",
-    "    pop rsp",
-    // The last thing: the program's GS back.
-    "    swapgs",
+    // The program's RSP, parked in this CPU's block: the kernel stack
+    // is gone once the program's tables are loaded.
+    "    pop qword ptr gs:[{user_rsp}]",
+    // The CPU's buffers emptied (K110), while the kernel's data is
+    // still mapped.
     "    cmp byte ptr [rip + TAAJ_CLEAR_BUFFERS], 0",
     "    je 7f",
     "    verw word ptr [rip + TAAJ_VERW_SELECTOR]",
     "7:",
+    "    cmp qword ptr gs:[{split}], 0",
+    "    je 3f",
+    "    mov gs:[{scratch}], rdi",
+    "    mov rdi, gs:[{user_cr3}]",
+    "    cmp qword ptr gs:[{user_flush}], 0",
+    "    je 4f",
+    "    btr rdi, 63", // what is remembered under the user tag goes
+    "    mov qword ptr gs:[{user_flush}], 0",
+    "4:",
+    "    mov cr3, rdi",
+    "    mov rdi, gs:[{scratch}]",
+    "3:",
+    "    mov rsp, gs:[{user_rsp}]",
+    // The last thing: the program's GS back.
+    "    swapgs",
     "    sysretq",
     // The other way: every general register from the frame, then RIP,
     // RFLAGS and RSP by `iretq`. Its five words are pushed below the
@@ -152,14 +181,52 @@ global_asm!(
     "    push qword ptr [rsp + 24]", // the saved RFLAGS
     "    push {cs}",
     "    push qword ptr [rsp + 32]", // the saved RIP
-    "    swapgs",
+    "    jmp return_to_user",
+    "",
+    // Back to a program by `iretq`: RSP at the five words `iretq` takes,
+    // on a kernel stack; every general register the program's already;
+    // GS the kernel's; interrupts off. From here: system calls that end
+    // this way, interrupts that came from user mode (idt.rs), and a
+    // program's first entry (`enter_user`).
+    ".global return_to_user",
+    "return_to_user:",
     "    cmp byte ptr [rip + TAAJ_CLEAR_BUFFERS], 0",
     "    je 7f",
     "    verw word ptr [rip + TAAJ_VERW_SELECTOR]",
     "7:",
+    "    cmp qword ptr gs:[{split}], 0",
+    "    je 5f",
+    // Separate tables (K94): the five words to this CPU's entry stack,
+    // which the program's tables map; then those tables.
+    "    mov gs:[{scratch}], rdi",
+    "    mov rdi, gs:[0]",
+    "    add rdi, {entry_top} - 40",
+    "    pop qword ptr [rdi]",
+    "    pop qword ptr [rdi + 8]",
+    "    pop qword ptr [rdi + 16]",
+    "    pop qword ptr [rdi + 24]",
+    "    pop qword ptr [rdi + 32]",
+    "    mov rsp, rdi",
+    "    mov rdi, gs:[{user_cr3}]",
+    "    cmp qword ptr gs:[{user_flush}], 0",
+    "    je 6f",
+    "    btr rdi, 63",
+    "    mov qword ptr gs:[{user_flush}], 0",
+    "6:",
+    "    mov cr3, rdi",
+    "    mov rdi, gs:[{scratch}]",
+    "5:",
+    "    swapgs",
     "    iretq",
+    ".popsection",
     user_rsp = const percpu::USER_RSP,
     kernel_rsp = const percpu::KERNEL_RSP,
+    kernel_cr3 = const percpu::KERNEL_CR3,
+    user_cr3 = const percpu::USER_CR3,
+    scratch = const percpu::SCRATCH,
+    split = const percpu::SPLIT,
+    user_flush = const percpu::USER_FLUSH,
+    entry_top = const percpu::ENTRY_STACK_TOP,
     handler = sym syscall_handler,
     ss = const USER_DATA as u64,
     cs = const USER_CODE as u64,
@@ -269,7 +336,12 @@ pub unsafe fn init() {
 /// The kernel stack for the next `syscall` and for interrupts from ring 3.
 /// On the CPU this runs on.
 pub fn set_kernel_stack(top: u64) {
-    super::gdt::set_kernel_stack(top);
+    // With separate tables (K94) an interrupt from user mode arrives on
+    // this CPU's entry stack, which the program's tables map, and the way
+    // in moves to `top` itself (idt.rs).
+    if !super::split::on() {
+        super::gdt::set_kernel_stack(top);
+    }
     percpu::set_kernel_rsp(top);
 }
 
@@ -304,13 +376,8 @@ pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
         "xor r13d, r13d",
         "xor r14d, r14d",
         "xor r15d, r15d",
-        "swapgs",
-        // The CPU's buffers emptied (K110), as on every return.
-        "cmp byte ptr [rip + TAAJ_CLEAR_BUFFERS], 0",
-        "je 7f",
-        "verw word ptr [rip + TAAJ_VERW_SELECTOR]",
-        "7:",
-        "iretq",
+        // The way out every return to a program takes (K94, K110).
+        "jmp return_to_user",
         ss = const USER_DATA as u64,
         cs = const USER_CODE as u64,
         rflags = const INTERRUPTS_ON | 0x2, // bit 1 always reads as 1

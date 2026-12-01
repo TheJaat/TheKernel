@@ -713,7 +713,7 @@ fn schedule() {
                         let counter = if forget || !mmu::tags_on() { &crate::spaces::FORGOT } else { &crate::spaces::KEPT };
                         counter.fetch_add(1, Ordering::Relaxed);
                         // SAFETY: a process's tables share the kernel half.
-                        unsafe { mmu::activate_space(root, tag, forget) };
+                        unsafe { mmu::activate_space(root, tag, forget, p.user_root()) };
                     }
                     // SAFETY: the kernel's own tables.
                     None => unsafe { mmu::activate(root) },

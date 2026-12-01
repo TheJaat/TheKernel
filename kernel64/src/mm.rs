@@ -667,6 +667,8 @@ impl PhysicalMemory for DirectMap {
 const STACK_SLOT: u64 = 64 * 1024;
 const STACK_SLOTS: u64 = 16 * 1024; // 1 GiB of address space
 const STACK_PAGES: u64 = STACK_SLOT / PAGE_SIZE - 1;
+/// The bytes of a kernel stack below its top, all mapped.
+pub const STACK_BYTES: u64 = STACK_PAGES * PAGE_SIZE;
 
 struct Slots {
     next: u64,

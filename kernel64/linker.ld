@@ -39,6 +39,14 @@ SECTIONS
     .text : AT(ADDR(.text) - KERNEL_WINDOW)
     {
         *(.text.entry)          /* _start first, for easy disassembly */
+        /* The ways in and out of user mode, on pages of their own: with
+         * separate tables for programs (K94), a program's tables map
+         * these pages of the kernel's code and no others. */
+        . = ALIGN(4K);
+        __user_entry_start = .;
+        *(.text.user_entry)
+        . = ALIGN(4K);
+        __user_entry_end = .;
         *(.text .text.*)
     } :text
 

@@ -269,7 +269,7 @@ pub fn tags_on() -> bool {
 /// # Safety
 /// The tree must be a process's, made by `new_user`. The caller must not
 /// be using a low address.
-pub unsafe fn activate_space(root: u64, tag: u16, forget: bool) {
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
     let asid = u64::from(tag) << 48;
     // SAFETY: as `activate`.
     unsafe {
@@ -292,6 +292,12 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool) {
             options(nostack),
         );
     }
+}
+
+/// A process's table for user mode (K94): none on AArch64 yet - its CPUs
+/// that QEMU has do not leak (spec.rs).
+pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
+    Ok(0)
 }
 
 /// A tag given back (K71): every CPU forgets what it remembers under it,

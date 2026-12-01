@@ -223,11 +223,54 @@ unsafe fn enable_tags() -> bool {
 /// PCID, K71); `forget`: drop what is remembered under the tag first.
 /// Without PCIDs, a plain switch, which forgets everything.
 ///
+/// With separate tables (K94), `user_root` is the process's table for
+/// user mode: the ways in and out load CR3 with the two values kept in
+/// this CPU's block. Both keep what is remembered (with PCIDs); the user
+/// side is forgotten on the way out when `forget`, or when anything was
+/// forgotten meanwhile (`user_flush`).
+///
 /// # Safety
 /// As `activate`.
-pub unsafe fn activate_space(root: u64, tag: u16, forget: bool) {
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, user_root: u64) {
     let value = if tags_on() { root | u64::from(tag) | if forget { 0 } else { CR3_KEEP } } else { root };
     asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+    if !super::split::on() {
+        return;
+    }
+    let block = super::percpu::current();
+    if (*block).split != 0 {
+        if tags_on() {
+            (*block).kernel_cr3 = root | u64::from(tag) | CR3_KEEP;
+            (*block).user_cr3 = user_root | u64::from(tag) | USER_TAG | CR3_KEEP;
+        } else {
+            (*block).kernel_cr3 = root;
+            (*block).user_cr3 = user_root;
+        }
+        if forget {
+            (*block).user_flush = 1;
+        }
+    }
+}
+
+/// The PCID bit that marks a process's tag for user mode (K94).
+const USER_TAG: u64 = 1 << 11;
+
+/// What this CPU holds under the running program's user-mode tag may be
+/// stale (K94): forgotten on the way out.
+pub fn user_tag_stale() {
+    // Not before separate tables are on: early in the boot there is no
+    // block to write to yet.
+    if super::split::on() {
+        // SAFETY: this CPU's block; the field is read only on the way
+        // out, by this CPU.
+        unsafe { (*super::percpu::current()).user_flush = 1 };
+    }
+}
+
+/// Gives a new process's tables their table for user mode, if the kernel
+/// keeps its tables from programs (K94): its physical address, or 0.
+pub fn add_user_root(tables: &mut kernel64::paging::PageTables) -> Result<u64, ()> {
+    super::split::add_user_root(tables)
 }
 
 /// A tag given back (K71): nothing to do on x86 - each CPU forgets it
@@ -240,6 +283,9 @@ pub fn forget_tag(_tag: u16) {}
 pub fn flush(address: u64) {
     // SAFETY: invlpg only discards a cached translation.
     unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+    // Only under the kernel's tag: the user-mode tag's go on the way out
+    // (K94).
+    user_tag_stale();
 }
 
 /// Called after instructions were written to memory, before they are

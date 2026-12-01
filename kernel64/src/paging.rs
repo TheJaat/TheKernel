@@ -405,6 +405,10 @@ pub struct PageTables {
     root: PhysAddr,
     offset: u64,
     format: Format,
+    /// A second root for user mode (K94, x86): the same lower half -
+    /// each top-level entry made in `root` is copied here - and, of the
+    /// kernel, only what entering and leaving it needs.
+    shadow: Option<PhysAddr>,
 }
 
 impl PageTables {
@@ -424,7 +428,7 @@ impl PageTables {
     /// As for `new`.
     pub unsafe fn new_in(frames: &mut impl FrameSource, offset: u64, format: Format) -> Option<PageTables> {
         let root = frames.allocate_frame()?;
-        let tables = PageTables { root, offset, format };
+        let tables = PageTables { root, offset, format, shadow: None };
         tables.table(root).fill(0);
         Some(tables)
     }
@@ -437,7 +441,7 @@ impl PageTables {
     /// table of which is at `its address + offset`; and as for `new`.
     /// Nothing else may change the tree while this value exists.
     pub unsafe fn adopt(root: PhysAddr, offset: u64, format: Format) -> PageTables {
-        PageTables { root, offset, format }
+        PageTables { root, offset, format, shadow: None }
     }
 
     /// A new address space for a process: an empty lower half, and the
@@ -468,6 +472,25 @@ impl PageTables {
         Some(tables)
     }
 
+    /// Gives these tables a root for user mode (K94): the lower half as
+    /// `root` has it, kept so; the upper half `kernel_part`'s - the few
+    /// pages of the kernel a program's tables must still map. False if
+    /// there was no frame for it.
+    pub fn add_shadow(&mut self, kernel_part: &PageTables, frames: &mut impl FrameSource) -> bool {
+        let Some(frame) = frames.allocate_frame() else { return false };
+        let shadow = self.table(frame);
+        let source = self.table(self.root);
+        shadow[..KERNEL_SLOTS.start].copy_from_slice(&source[..KERNEL_SLOTS.start]);
+        shadow[KERNEL_SLOTS].copy_from_slice(&kernel_part.table(kernel_part.root)[KERNEL_SLOTS]);
+        self.shadow = Some(frame);
+        true
+    }
+
+    /// The root for user mode (K94), if there is one.
+    pub fn shadow(&self) -> Option<PhysAddr> {
+        self.shadow
+    }
+
     /// Gives every empty upper-half PML4 slot a (empty) PDPT, so the
     /// kernel's PML4 never changes again - which is what lets
     /// `new_user` copy it once. Costs one frame per empty slot.
@@ -491,6 +514,9 @@ impl PageTables {
                 self.free_table(PhysAddr::new(self.format.address(*entry)), 3, frames);
                 *entry = 0;
             }
+        }
+        if let Some(shadow) = self.shadow {
+            frames.free_frame(shadow);
         }
         frames.free_frame(self.root);
     }
@@ -589,6 +615,13 @@ impl PageTables {
 
         let pml4 = self.table(self.root);
         let pdpt = self.next_table(pml4, index(virt, 4), user, frames)?;
+        // The root for user mode sees the same lower half (K94).
+        if let Some(shadow) = self.shadow {
+            let i = index(virt, 4);
+            if i < KERNEL_SLOTS.start {
+                self.table(shadow)[i] = pml4[i];
+            }
+        }
         let pdpt = self.table(pdpt);
         let pd = self.next_table(pdpt, index(virt, 3), user, frames)?;
         let pd = self.table(pd);
@@ -960,6 +993,42 @@ mod tests {
         assert_eq!(memory.used(), before + kernel_tables_added, "only the kernel's new tables should remain");
         assert!(!memory.freed.contains(&device), "freed a frame the process did not own");
         assert!(kernel.translate(kernel_page).is_some());
+    }
+
+    #[test]
+    fn the_root_for_user_mode_keeps_the_lower_half_and_little_of_the_kernel() {
+        let (mut memory, mut kernel) = setup(400);
+        kernel.fill_kernel_slots(&mut memory).unwrap();
+        let kernel_page = VirtAddr::new(0xFFFF_FFFF_8010_0000);
+        kernel.map(kernel_page, PhysAddr::new(0x10_0000), PageSize::Size4K, RW, &mut memory).unwrap();
+        let base = memory.base;
+        // The kernel's part for user mode: one page of its own, the entry.
+        // SAFETY: as in setup.
+        let mut part = unsafe { PageTables::new(&mut memory, base) }.unwrap();
+        let entry = VirtAddr::new(0xFFFF_FFFF_8020_0000);
+        part.map(entry, PhysAddr::new(0x20_0000), PageSize::Size4K, Flags::NONE, &mut memory).unwrap();
+        // SAFETY: as in setup.
+        let mut user = unsafe { PageTables::new_user(&mut memory, base, &kernel) }.unwrap();
+        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        let early = VirtAddr::new(0x40_0000);
+        let frame = memory.allocate_frame().unwrap();
+        user.map(early, frame, PageSize::Size4K, owned, &mut memory).unwrap();
+        let before = memory.used();
+        assert!(user.add_shadow(&part, &mut memory));
+        // SAFETY: as in setup; only read.
+        let shadow = unsafe { PageTables::adopt(user.shadow().unwrap(), base, user.format) };
+        // A mapping from before, and one made after (a new top-level slot).
+        let late = VirtAddr::new(0x0000_7F00_0000_0000);
+        let frame = memory.allocate_frame().unwrap();
+        user.map(late, frame, PageSize::Size4K, owned, &mut memory).unwrap();
+        assert!(shadow.translate(early).is_some() && shadow.translate(late).is_some());
+        // Of the kernel, the entry page only.
+        assert!(shadow.translate(entry).is_some());
+        assert!(shadow.translate(kernel_page).is_none());
+        assert!(user.translate(kernel_page).is_some());
+        // Destroyed, the shadow root goes back too.
+        user.destroy(&mut memory);
+        assert!(memory.used() < before);
     }
 
     #[test]

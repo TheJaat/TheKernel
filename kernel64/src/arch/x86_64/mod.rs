@@ -19,6 +19,7 @@ pub mod gdb;
 mod serial;
 pub mod smp;
 pub mod spec;
+pub mod split;
 pub mod syscall;
 
 pub use gdt::set_io_bitmap;

@@ -135,6 +135,15 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     arch::enable_interrupts();
     selftest::timer();
 
+    // Separate tables for programs, if this CPU leaks kernel memory
+    // (K94): decided, and set up on this CPU, before the others start.
+    // SAFETY: once, on the boot CPU, its tables loaded, before any other
+    // CPU or process.
+    unsafe {
+        arch::split::init();
+        arch::split::init_cpu(arch::split::boot_double_fault_stack());
+    }
+
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
     // SAFETY: once, on the boot CPU, after platform::init, before any

@@ -459,6 +459,8 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         idt::load();
         syscall::init();
         super::spec::init_cpu(false);
+        // Separate tables for programs (K94), if on: this CPU's pages.
+        super::split::init_cpu(start.double_fault_stack - mm::STACK_BYTES..start.double_fault_stack);
     }
     apic::enable_local(platform::SPURIOUS_VECTOR);
 

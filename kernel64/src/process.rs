@@ -95,6 +95,8 @@ pub struct Process {
     root: u64,
     /// Its tag for the TLB, a PCID or an ASID (K71).
     space: crate::spaces::Space,
+    /// Its table for user mode, with separate tables (K94); 0 if none.
+    user_root: u64,
     tables: IrqLock<Option<PageTables>>,
     exit_code: AtomicI64,
     /// Set by the first thread to end the process (`end_current`): it,
@@ -181,6 +183,11 @@ impl Process {
     /// Its tag for the TLB (K71).
     pub fn space(&self) -> &crate::spaces::Space {
         &self.space
+    }
+
+    /// Its table for user mode (K94), or 0.
+    pub fn user_root(&self) -> u64 {
+        self.user_root
     }
 
     /// The CPU time its threads have used so far, in nanoseconds - up to
@@ -982,6 +989,12 @@ fn load_from(
         PageTables::new_user(frames, mm::DIRECT_MAP, kernel)
     })
     .ok_or(LoadError::OutOfMemory)?;
+    // Its table for user mode, if the kernel keeps its tables from
+    // programs (K94, x86): 0 if not.
+    let Ok(user_root) = mmu::add_user_root(&mut tables) else {
+        mm::with_frames(|frames| tables.destroy(frames));
+        return Err(LoadError::OutOfMemory);
+    };
 
     let mut pages_shared = 0u64;
     let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
@@ -1080,6 +1093,7 @@ fn load_from(
         name: String::from(name),
         root: tables.root().as_u64(),
         space: crate::spaces::Space::new(),
+        user_root,
         tables: IrqLock::new(Some(tables)),
         exit_code: AtomicI64::new(RUNNING),
         ending: AtomicBool::new(false),
