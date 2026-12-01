@@ -111,6 +111,8 @@ common() {
     said "$1" '^udpsend: 15 bytes from port 49152 to 10\.0\.2\.2:' "udpsend did not send from the first free port"
     said "$1" '^udpsend: 21 bytes back from 10\.0\.2\.2:[0-9]+: pong: hello from taaj' "the datagram to the router was not answered"
     said "$1" '^10\.0\.2\.99 cannot be reached: seq=1' "a ping to an address nobody has did not say so"
+    # K34: the "port unreachable" that came back reached the program.
+    said "$1" '^udpsend: 10\.0\.2\.2:[0-9]+: nothing is listening on that port there' "udpsend was not told that nothing had its port (an ICMP error)"
     # (No "^": udpecho runs in the background, and what it says can
     # land in the middle of a line being typed.)
     said "$1" 'udpecho: 1018 bytes from 10\.0\.2\.2:' "udpecho did not get the longest datagram"
@@ -142,7 +144,6 @@ said "$LOG" '^answered 1 questions for this address, 3 pings' "the service did n
 # dropped as pieces - and the second's last piece may still wait.)
 said "$LOG" '^datagrams 8 in; 1 for a port no program has, 0 a program did not take' "the service's count of datagrams is not what was sent"
 said "$LOG" '^pieces   1 packets put together, [23] dropped; 1 ICMP errors about what was sent' "the service's count of pieces and ICMP errors is not what was sent"
-said "$LOG" '^udpsend: 10\.0\.2\.2:4001: nothing is listening on that port there' "udpsend was not told that nothing had its port (an ICMP error)"
 # (The piece of a cut-up packet is damaged since K34, which puts pieces
 # together: 28 bytes with more to follow is not a piece - every piece
 # but the last is a multiple of 8.)
@@ -160,4 +161,7 @@ wait $peer
 cat "$LOG.host" 2>/dev/null
 grep -q '^host: ok: 7 checks; 1 datagrams from the machine answered' "$LOG.host" || { LOG="$LOG.user"; fail "over QEMU's own network, datagrams did not get through both ways"; }
 common "$LOG.user" 255
+# K34: the 5000 bytes came in pieces and went back whole; the 17000 were
+# dropped as pieces.
+said "$LOG.user" '^pieces   1 packets put together, 1 dropped; 1 ICMP errors about what was sent' "over QEMU's own network, the service's count of pieces is not what was sent"
 exit 0
