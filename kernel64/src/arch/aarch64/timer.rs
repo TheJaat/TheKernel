@@ -142,6 +142,34 @@ pub fn on_interrupt() {
     }
 }
 
+/// No tick is due: a stopped CPU's NEXT_TICK (K72). A compare value of
+/// it never comes; an interrupt then is a sleeper's, and counts no tick.
+const NO_TICK: u64 = u64::MAX;
+
+/// Stops this CPU's ticks while it idles (K72); the caller then sets
+/// the timer for its first sleeper, if any.
+pub fn stop_ticks() {
+    let cpu = super::cpu();
+    NEXT_TICK[cpu].store(NO_TICK, Ordering::Relaxed);
+    ARMED[cpu].store(NO_TICK, Ordering::Relaxed);
+    set_compare(NO_TICK);
+}
+
+/// Starts them again, the next a tick from now, unless the timer is set
+/// sooner for a sleeper.
+pub fn resume_ticks() {
+    let cpu = super::cpu();
+    if NEXT_TICK[cpu].load(Ordering::Relaxed) != NO_TICK {
+        return;
+    }
+    let next = counter() + INTERVAL.load(Ordering::Relaxed);
+    NEXT_TICK[cpu].store(next, Ordering::Relaxed);
+    if next < ARMED[cpu].load(Ordering::Relaxed) {
+        ARMED[cpu].store(next, Ordering::Relaxed);
+        set_compare(next);
+    }
+}
+
 /// Makes this CPU's timer interrupt by the time the counter reads `at`,
 /// if it is set for later. With interrupts masked.
 pub fn wake_by(at: u64) {
