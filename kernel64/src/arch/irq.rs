@@ -59,8 +59,8 @@ pub trait InterruptController: Sync {
     /// come by message.
     fn rearm(&self, source: u32);
 
-    /// Interrupts the CPUs in `cpus` (bit N for CPU N) to ask `what`.
-    fn send(&self, cpus: u64, what: CrossCpu);
+    /// Interrupts the CPUs in `cpus` to ask `what`.
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu);
 }
 
 /// A CPU's clock and timer: a counter that only grows, the same on every
@@ -78,4 +78,12 @@ pub trait Timer: Sync {
     /// An interrupt on this CPU no later than when the counter reads
     /// `at`, if it is set for later. With interrupts masked.
     fn wake_by(&self, at: u64);
+
+    /// This CPU idles (K72): its ticks stop, and its timer interrupts
+    /// only for what `wake_by` asks after this. With interrupts off.
+    fn stop_ticks(&self);
+
+    /// This CPU has work again: its ticks start, the next a tick from
+    /// now. Nothing if they were not stopped. With interrupts off.
+    fn resume_ticks(&self);
 }

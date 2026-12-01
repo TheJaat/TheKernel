@@ -4,7 +4,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch;
 use crate::{interrupts, mm, threads};
@@ -21,29 +21,29 @@ pub fn smp() {
         // 1. One thread for each CPU, none of which ever yields. Each
         // notes which CPUs it finds itself on. One CPU could run them
         // all in turn; but then only one CPU would ever be noted.
-        let seen = Arc::new(AtomicU64::new(0));
+        let seen = Arc::new(kernel64::smp::AtomicCpuSet::new());
         let stop = Arc::new(AtomicBool::new(false));
         let spinners: Vec<_> = (0..cpus)
             .map(|_| {
                 let (seen, stop) = (Arc::clone(&seen), Arc::clone(&stop));
                 threads::spawn("spinner", move || {
                     while !stop.load(Ordering::Relaxed) {
-                        seen.fetch_or(1 << arch::cpu(), Ordering::Relaxed);
+                        seen.insert(arch::cpu());
                         core::hint::spin_loop();
                     }
                 })
             })
             .collect();
-        let everyone = (1u64 << cpus) - 1;
+        let everyone = kernel64::smp::CpuSet::first(cpus); // K102: past 64 too
         let start = interrupts::ticks();
-        while seen.load(Ordering::Relaxed) != everyone && interrupts::ticks() < start + 200 {
+        while seen.get() != everyone && interrupts::ticks() < start + 200 {
             threads::sleep(1);
         }
         stop.store(true, Ordering::Relaxed);
         for id in spinners {
             threads::join(id);
         }
-        assert_eq!(seen.load(Ordering::Relaxed), everyone, "threads did not run on every CPU");
+        assert_eq!(seen.get(), everyone, "threads did not run on every CPU");
 
         // 2. Two threads hand a token back and forth. Each waits for its
         // turn - sometimes spinning a little first, so that it is still
@@ -91,7 +91,30 @@ pub fn smp() {
         kprintln!("[selftest] smp: 1 CPU; 40000 hand-offs between two threads, none lost; nothing leaked");
     } else {
         kprintln!("[selftest] smp: threads ran on all {cpus} CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked");
+        idle_cpus_stop_ticking(cpus);
     }
+}
+
+/// K72: a CPU with nothing to run stops its ticks. Over 50 ticks of a
+/// machine with nothing else to do, each CPU but 0 (which keeps the
+/// time) is interrupted by its timer a few times at most - for this
+/// thread's own sleep, if it is that CPU's - not 50. Allowed: half.
+/// Ten tries, the busiest CPU of each, the quietest try counted: a
+/// service starting meanwhile keeps a CPU busy, and busy it ticks.
+fn idle_cpus_stop_ticking(cpus: usize) {
+    const TICKS: u64 = 50;
+    let mut best = u64::MAX;
+    for _ in 0..10 {
+        let before: Vec<u64> = (1..cpus).map(threads::timer_interrupts_on).collect();
+        threads::sleep(TICKS);
+        let busiest = (1..cpus).map(|cpu| threads::timer_interrupts_on(cpu) - before[cpu - 1]).max().unwrap_or(0);
+        best = best.min(busiest);
+        if best < TICKS / 2 {
+            break;
+        }
+    }
+    kprintln!("[selftest] idle CPUs: at most {best} timer interrupts each in {TICKS} ticks (K72)");
+    assert!(best < TICKS / 2, "idle CPUs went on ticking: {best} timer interrupts in {TICKS} ticks");
 }
 
 /// A thread made ready by a busy CPU starts on an idling one at once,
