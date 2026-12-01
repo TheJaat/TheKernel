@@ -1093,6 +1093,10 @@ pub const MESSAGE_MAX: u64 = 1024;
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
 pub const CHANNEL_QUEUE_MAX: usize = 32;
+
+/// The longest command line the kernel hands init, in bytes (as the
+/// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
+pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
 /// process_wait may watch.
 pub const SPAWN_HANDLES_MAX: u64 = 8;
