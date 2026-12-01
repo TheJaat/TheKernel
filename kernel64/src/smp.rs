@@ -20,7 +20,7 @@ use crate::acpi::Processor;
 
 /// The most CPUs the kernel will use. Each one costs a stack and its
 /// own descriptor tables; more than this are left asleep, and said so.
-/// 16 until K74 (journal entry NNN); sets of CPUs were one `u64` until
+/// 16 until K74 (journal entry 251); sets of CPUs were one `u64` until
 /// K102, which held it at 64. Now `CpuSet` is as wide as this says.
 pub const MAX_CPUS: usize = 256;
 
