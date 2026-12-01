@@ -22,6 +22,11 @@
 #                                   K49, K55): UDP and TCP to 127.0.0.1,
 #                                   non-blocking calls, poll, 24 sockets
 #                                   and 12 connections at once
+#   cnet resolve NAME 10.0.2.2:DNS  names looked up by getaddrinfo (K31),
+#                                   of dns-host.py's name server: two
+#                                   addresses, an alias, no such name;
+#                                   and localhost and an address, which
+#                                   are not looked up
 #   netinfo                         what the service counted
 #
 # Meanwhile the host connects to tcpecho and to cnet (see tcp-host.py).
@@ -40,10 +45,10 @@ fail() {
     exit 1
 }
 
-# keys WORDS: a command line (letters, digits, dots, spaces) as the
+# keys WORDS: a command line (letters, digits, dots, colons, spaces) as the
 # names of the keys that type it.
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g'
+    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g' -e 's/:/shift-semicolon/g'
 }
 
 said() {
@@ -60,11 +65,24 @@ until [ -s "$LOG.ports" ] || [ $ticks -ge 50 ]; do
 done
 [ -s "$LOG.ports" ] || { kill $peer 2>/dev/null; fail "the other side (tcp-host.py) did not start"; }
 read -r echo_port serve_port ask_port closed_port < "$LOG.ports"
+rm -f "$LOG.dns"
+"$HERE/dns-host.py" "$LOG.dns" &
+names=$!
+ticks=0
+until [ -s "$LOG.dns" ] || [ $ticks -ge 50 ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+done
+[ -s "$LOG.dns" ] || { kill $peer $names 2>/dev/null; fail "the name server (dns-host.py) did not start"; }
+read -r dns_port < "$LOG.dns"
+dns="10.0.2.2:$dns_port"
 
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
 $(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'cnet serve 7 1') ret ~ \
-$(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ $(keys 'netinfo') ret ~"
+$(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
+$(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
+$(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ $(keys 'netinfo') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
 # Every packet to LOG.pcap: when netinfo counts a "no such connection"
 # answer, tcp-resets.py says which segment it answered (TheTaaJ K52).
@@ -79,7 +97,7 @@ else
     DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0 $DUMP" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 fi
-kill -TERM $peer 2>/dev/null
+kill -TERM $peer $names 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
 grep -q '^host: ok: 5 checks; 3 connections from the machine served, 300029 bytes' "$LOG.host" || fail "the host did not see what it should have"
@@ -96,6 +114,12 @@ said "^tcpsend: 10\.0\.2\.2:$closed_port: nothing is listening on that port ther
 said '^tcpsend: 10\.0\.2\.99:80: nobody on this network has that address' "a connection to nobody did not say so"
 said '^cnet: port 7: another program has that port' "a port that is listened on was given out again"
 said '^cnet: self: [0-9]+ checks, all passed' "cnet self: this machine did not reach itself (loopback, UDP, non-blocking, poll or many sockets)"
+said '^cnet: taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not find taaj.test's first address"
+said '^cnet: taaj\.test is 10\.0\.2\.98, port 80' "getaddrinfo did not find taaj.test's second address"
+said '^cnet: alias\.taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not follow an alias"
+said '^cnet: nowhere\.taaj\.test: no such name' "getaddrinfo did not say there is no such name"
+said '^cnet: localhost is 127\.0\.0\.1, port 80' "getaddrinfo did not know localhost"
+said '^cnet: 10\.0\.2\.2 is 10\.0\.2\.2, port 80' "getaddrinfo did not take an address as itself"
 # (No "^": tcpecho runs in the background, and what it says can land
 # in the middle of a line being typed.)
 said 'tcpecho: 1000000 bytes echoed to 10\.0\.2\.2:[0-9]+' "tcpecho did not echo the megabyte"
