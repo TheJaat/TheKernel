@@ -4,6 +4,9 @@
 #
 #   usage: qemu-boot.sh ISO LOG [SECONDS]
 #
+# ISO "none": no CD at all - the machine boots from a disk QEMU_ARGS
+# gives it (K12's installed disk, booted by itself).
+#
 # The kernel never exits, so "done" is read from its serial output: the
 # idle line, a panic, or a CPU exception. SECONDS (default 20) is only
 # the limit for a kernel that hangs silently.
@@ -26,6 +29,9 @@
 #              is a monitor command, its commas standing for spaces:
 #              "!mouse_move,100,50" moves the PS/2 mouse, and
 #              "!mouse_button,1" holds its left button down (0 lets go).
+#              A "+" in one stands for a comma, for the options a
+#              command takes after its first word:
+#              "!device_add,usb-kbd+bus=xhci.0+port=1.3+id=k" (K2).
 #              "see:TEXT" waits (ten seconds at most) until TEXT is in
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
@@ -94,7 +100,12 @@ start_qemu() {
     : > "$LOG"
     # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
     # /dev/kvm can be opened); emulated when this script runs on its own.
-    qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M -cdrom "$ISO" -boot d \
+    if [ "$ISO" = none ]; then
+        CD_ARGS=""
+    else
+        CD_ARGS="-cdrom $ISO -boot d"
+    fi
+    qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M $CD_ARGS \
         -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
         -monitor "unix:$MONITOR,server,nowait" -qmp "unix:$QMP,server,nowait" \
         -d cpu_reset -D "$LOG.qemu" $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
@@ -266,7 +277,7 @@ if [ $finished -eq 0 ]; then
                 !*)
                     # Not a key: a command for the monitor. A pause after
                     # it, so the mouse's packet is read before the next.
-                    echo "${key#!}" | tr ',' ' ' | nc -U -N "$MONITOR" > /dev/null
+                    echo "${key#!}" | tr ',+' ' ,' | nc -U -N "$MONITOR" > /dev/null
                     sleep 0.2
                     # A key held on purpose (sendkey,KEY,MS): its up waits in
                     # QEMU's queue behind the hold, and `press` does not
