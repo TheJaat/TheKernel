@@ -13,10 +13,11 @@
 #           where the pointer is; the stick must be started (the system's
 #           disk is the virtio one, so it is not used). A tablet (an
 #           absolute pointer without the boot protocol, as VMware's mouse
-#           is) and a hub are there too: not driven, and each named once -
-#           not again on every port event, as VMware showed they were.
+#           is) is there too: not driven, and named once - not again
+#           on every port event, as VMware showed it was. And a hub
+#           (K2): driven, its ports powered, nothing on them.
 #   q35     the q35 under UEFI, with NEC's controller (MSI and MSI-X:
-#           MSI is used), and a stick on it. The firmware drives both
+#           MSI is used), and a stick on it - behind a hub (K2), on its first port. The firmware drives both
 #           before the kernel starts, and the driver must take them over.
 #   polled  NEC's controller with MSI and MSI-X off: the driver polls.
 #           No disk at all: usb serves the disk's requests, with nothing
@@ -64,7 +65,7 @@ has() { # has LOG PATTERN WHY
 TYPED="see:keyboard,(0627:0001 $(keys 'echo typed on usb') ret ~"
 KBD="-device usb-kbd,bus=xhci.0"
 
-echo "Booting x86_64 five times with USB (logs: $LOG.*)..."
+echo "Booting x86_64 six times with USB (logs: $LOG.*)..."
 boot() { # boot NAME KEYS QEMU_ARGS [no-disk]
     [ "${4:-}" = no-disk ] && disk= || disk="$DISK.$1"
     DISK="$disk" SMP=2 KEYS="$2" QEMU_ARGS="$3" "$HERE/qemu-boot.sh" "$ISO" "$LOG.$1" 90 > /dev/null 2> "$LOG.$1.err"
@@ -79,7 +80,7 @@ step() { # step NAME COMMAND...
 }
 [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 # A disk each (QEMU locks an image it writes), and the sticks.
-for copy in pc q35 polled hot stick q35stick sole; do
+for copy in pc q35 polled hot hothub stick q35stick sole; do
     cp "$DISK" "$DISK.$copy" || fail "cannot copy the disk"
 done
 click() { echo "!mouse_button,$1 !mouse_button,0"; }
@@ -91,9 +92,14 @@ HELD="$(keys 'echo ') !sendkey,a,1000 ret ~"
 HOTPLUG="!device_add,usb-kbd see:keyboard,(0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
 boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
     "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0" &
-boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,drive=stick" &
+boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick" &
 boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &
 boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
+# K2: plugged in behind a hub, once the hub is driven - QEMU's port 1.3,
+# the hub's third - typed on, and pulled out. The hub's status-change
+# report is all the driver hears of either.
+HOTHUB="see:a,hub,(0409:55aa !device_add,usb-kbd+bus=xhci.0+port=1.3+id=late see:keyboard,(0627:0001 $(keys 'echo behind the hub') ret ~ !device_del,late see:unplugged $(keys 'echo ps2 after the hub') ret ~"
+boot hothub "$HOTHUB" "-device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1" &
 SOLE="$(step info 'disk')"
 SOLE="$SOLE $(step check 'disk check')"
 SOLE="$SOLE $(step files 'cat welcome' 'wc long' 'cat docs/readme')"
@@ -134,18 +140,31 @@ has "$LOG.pc" '^\[usb\] port [0-9]+: mouse \(0627:0001, [a-zA-Z ]+\) ready$' "th
 got=$(grep -aoE '\[display\] [a-z]+ button at \([0-9]+, [0-9]+\)' "$LOG.pc" | sed -e 's/\[display\] //' -e 's/ button at//' | paste -sd ';')
 [ "$got" = "left (512, 384);right (612, 434);middle (492, 314)" ] || fail "$LOG.pc: the clicks were seen at: $got"
 # The devices not driven: named, once each.
-for what in 'an input device without the boot protocol \(class 0x03\)' 'a hub \(class 0x09\)'; do
+for what in 'an input device without the boot protocol \(class 0x03\)'; do
     count=$(text "$LOG.pc" | grep -acE "^\[usb\] port [0-9]+: [0-9a-f]{4}:[0-9a-f]{4}, [a-z ]+, $what - not driven$")
     [ "$count" = 1 ] || fail "$LOG.pc: \"$what - not driven\" was logged $count times, not once"
 done
-# The stick: started, though the system's disk is the virtio one.
+# The hubs (K2): driven, once each; QEMU's has 8 ports.
 for machine in pc q35; do
-    has "$LOG.$machine" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the USB stick was not started"
+    count=$(text "$LOG.$machine" | grep -acE '^\[usb\] port [0-9]+: a hub \(0409:55aa, full speed\), 8 ports$')
+    [ "$count" = 1 ] || fail "$LOG.$machine: the hub was named $count times, not once"
 done
+# The stick: started, though the system's disk is the virtio one - on
+# q35 behind the hub, on its first port (K2).
+has "$LOG.pc" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the USB stick was not started"
+has "$LOG.q35" '^\[usb\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 24576 sectors \(12 MiB\) ready$' "the USB stick behind the hub was not started"
 # Plugged in while running, typed on, pulled out.
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
 has "$LOG.hot" '^\[usb\] port [0-9]+: unplugged$' "the keyboard was not seen to go"
 has "$LOG.hot" '^ps2 again$' "the PS/2 keyboard did not type after the USB one went"
+# Plugged in behind a hub while running, typed on, pulled out (K2).
+L="$LOG.hothub"
+has "$L" '^\[usb\] port [0-9]+: a hub \(0409:55aa, full speed\), 8 ports$' "the hub was not driven"
+has "$L" '^\[usb\] port [0-9]+\.3: keyboard \(0627:0001, [a-zA-Z ]+\) ready$' "the keyboard plugged into the hub's third port later was not enumerated"
+has "$L" '^behind the hub$' "the line typed on the keyboard behind the hub did not arrive"
+has "$L" '^\[usb\] port [0-9]+\.3: unplugged$' "the keyboard behind the hub was not seen to go"
+has "$L" '^ps2 after the hub$' "the PS/2 keyboard did not type after the one behind the hub went"
+text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked)' && fail "$L: something failed"
 
 # The stick as the system's disk.
 tr -d '\r' < "$LOG.stick" > "$LOG.stick.text"
