@@ -105,10 +105,20 @@ mtype -i "$ESP" ::/kernel/kernel.elf > "$LOG.a" 2>/dev/null && cmp -s "$LOG.a" "
 boot() { # boot NAME UNTIL: until the log has UNTIL - 120 s at most
     log=$LOG.$1
     monitor=$LOG.$1.monitor
-    rm -f "$log" "$monitor"
+    # The last run's text too: a check must never read a boot that did
+    # not happen (the night test of 2026-12-01 read 01:39's).
+    rm -f "$log" "$log.text" "$monitor"
     "$HERE/boot-slots.sh" 1 qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M -smp 1 $MACHINE -display none \
         -serial "file:$log" -monitor "unix:$monitor,server,nowait" > "$log.qemu" 2>&1 &
     qemu=$!
+    # The 120 s start when QEMU does - its serial file appears then.
+    # boot-slots.sh may first wait for a free slot, and under make
+    # test64's load that took all of the 120 s: QEMU was stopped before
+    # the loader ran, and boot.state was left as it was (ab-test-slots).
+    while [ ! -e "$log" ] && kill -0 $qemu 2> /dev/null; do
+        sleep 0.1
+    done
+    [ -e "$log" ] || fail "$1: QEMU did not start (log: $log.qemu)"
     waited=0
     while [ $waited -lt 1200 ] && ! grep -aq "$2" "$log" 2>/dev/null; do
         sleep 0.1
