@@ -322,19 +322,32 @@ pub mod call {
     /// TheTaaJ entry 171; 49, since K142 merged first with 48). WrongType
     /// if the handle is not a device.
     pub const DEVICE: u64 = 49;
+    /// futex_requeue(address, wake, more, to, expected) - if the u32 at
+    /// `address` still holds `expected` (else `Changed`), wakes up to
+    /// `wake` threads waiting there, and moves up to `more` of the rest
+    /// to wait at `to` instead, without waking them; returns how many
+    /// were woken plus moved (K70). For a condition variable's
+    /// broadcast: one waiter woken, the others moved to the mutex, where
+    /// each unlock wakes one - not all woken to fight for the mutex.
+    pub const FUTEX_REQUEUE: u64 = 50;
+    /// futex_wait_ns(address, expected, deadline) - futex_wait with the
+    /// deadline in nanoseconds of the monotonic clock (CLOCK's), not a
+    /// tick: exact to the one-shot timer, as SLEEP_UNTIL is (K191).
+    /// 0 means no deadline.
+    pub const FUTEX_WAIT_NS: u64 = 51;
     /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
     /// memory is running low: free frames under twice what the kernel
     /// keeps for itself, before the calls that allocate are refused. A
     /// program with a cache gives some back. It stays ready while memory
     /// is low (K86, TheTaaJ memory-1).
-    pub const MEMORY_PRESSURE: u64 = 50;
+    pub const MEMORY_PRESSURE: u64 = 52;
     /// object_wait_for(entries, count, deadline) - as object_wait_until,
     /// but each of the `count` entries is two u64s: a handle and what to
     /// wait for, one of `wait`'s - READY (as object_wait) or WRITABLE (a
     /// channel a send would not find full: room, or a closed peer; its
     /// handle needs SEND). `deadline` is a tick count, or wait::FOREVER.
     /// Returns the index of an entry that is ready (K64, TheTaaJ ipc-1).
-    pub const OBJECT_WAIT_FOR: u64 = 51;
+    pub const OBJECT_WAIT_FOR: u64 = 53;
     /// channel_call(handle, request) - sends a request on a channel end
     /// and waits for the next message at the same end, its reply: a send
     /// and a receive in one call (K61, TheTaaJ ipc-1). The handle needs
@@ -345,7 +358,7 @@ pub mod call {
     /// count, or wait::FOREVER). Returns as channel_receive. A send that
     /// fails waits for nothing; TimedOut if no reply came by the deadline
     /// (the request stays sent).
-    pub const CHANNEL_CALL: u64 = 52;
+    pub const CHANNEL_CALL: u64 = 54;
     /// memory_seal(handle) - makes a memory object read-only for good
     /// (J58, TheTaaJ memory-2): from then on nobody maps it writable,
     /// whatever their handle's rights, so the kernel may share its frames
@@ -354,7 +367,7 @@ pub mod call {
     /// InvalidArgument for an object that is not plain memory (a
     /// device's, or DMA memory a device may write). Sealing a sealed
     /// object does nothing.
-    pub const MEMORY_SEAL: u64 = 53;
+    pub const MEMORY_SEAL: u64 = 55;
 }
 
 /// What an entry of object_wait_for waits for (K64).
@@ -1125,6 +1138,10 @@ pub const CALL_REQUEST_WORDS: usize = 9;
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
 pub const CHANNEL_QUEUE_MAX: usize = 32;
+
+/// The longest command line the kernel hands init, in bytes (as the
+/// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
+pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
 /// process_wait may watch.
 pub const SPAWN_HANDLES_MAX: u64 = 8;
@@ -2057,6 +2074,12 @@ pub mod block {
     /// two superblock slots (sectors 0 and 8), which TaajFS's commits
     /// write in turn, are where a test can count on dying.
     pub const CRASH_AT: u8 = 9;
+    /// No payload. The machine is about to be switched off (K8): FLUSH,
+    /// then whatever the disk wants told before its power goes - NVMe's
+    /// shutdown notification, ATA's STANDBY IMMEDIATE (heads parked,
+    /// cache written). Answered when done; a request after it may wake
+    /// the disk again. Only on the channel that may write; init sends it.
+    pub const SHUT_DOWN: u8 = 10;
 
     /// A CRASH_AT request.
     pub fn crash_at_request(sector: u64) -> [u8; REQUEST_SIZE] {

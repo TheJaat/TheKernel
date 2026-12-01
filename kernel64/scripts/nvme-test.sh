@@ -11,7 +11,12 @@
 #           list of up to 31 entries
 #   q35     QEMU's newer PC (UEFI firmware), whose controller moves at
 #           most 16 KiB a command (mdts=2): a request of 128 KiB is
-#           sixteen commands, each with its own part of the list
+#           sixteen commands, each with its own part of the list. Its
+#           namespace has 4 KiB blocks (K8): every request is still in
+#           512-byte sectors, the driver reading the blocks at a
+#           request's ends to keep what it was not asked to write. It
+#           ends with `poweroff`: init has the driver flush and tell the
+#           controller the power is going (CC.SHN, K8) first
 #
 # On each: the disk's size, `disk check` (256 sectors at once against
 # one by one, and the requests the driver must refuse), files read and
@@ -71,11 +76,11 @@ pc="$pc $(keys 'echo == end ==') ret ~"
 q35="$(step info 'disk')"
 q35="$q35 $(step check 'disk check')"
 q35="$q35 $(step files 'cat welcome' 'wc long' 'cp long copy' 'write saved q35')"
-q35="$q35 $(keys 'echo == end ==') ret ~"
+q35="$q35 $(keys 'echo == end ==') ret ~ $(keys 'poweroff') ret"
 
 echo "Booting x86_64 twice with the disk on an NVMe controller: a PC with one added, and a q35 with one that moves 16 KiB a command (logs: $LOG.pc, $LOG.q35)..."
 NVME_PC="-drive file=$DISK.pc,format=raw,if=none,id=n0 -device nvme,serial=taaj0001,drive=n0"
-NVME_Q35="-machine q35 -bios $OVMF -drive file=$DISK.q35,format=raw,if=none,id=n0 -device nvme,serial=taaj0002,drive=n0,mdts=2"
+NVME_Q35="-machine q35 -bios $OVMF -drive file=$DISK.q35,format=raw,if=none,id=n0 -device nvme,serial=taaj0002,drive=n0,mdts=2,logical_block_size=4096,physical_block_size=4096"
 KEYS="$pc" QEMU_ARGS="$NVME_PC" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.pc" 60 &
 PC_BOOT=$!
 KEYS="$q35" QEMU_ARGS="$NVME_Q35" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.q35" 90 &
@@ -102,7 +107,7 @@ for machine in pc q35; do
     grep -aq '\[blk\]' "$LOG.$machine.text" && fail "$machine: blk ran - there should be no virtio disk"
     # 0x2000: the registers and the first doorbells, and not the MSI-X
     # table QEMU puts after them in the same BAR.
-    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 148 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 160 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
         "nvme was not given the controller's registers short of the MSI-X table, and an MSI-X interrupt"
     logged $machine '^\[init\] started: .* nvme ' "init did not start nvme"
     # Not at the start of a line: the shell may echo the first key typed
@@ -116,10 +121,14 @@ for machine in pc q35; do
     grep -aE '\[nvme\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), 128 KiB a command, MSI-X interrupts$' \
+logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, MSI-X interrupts$' \
     "nvme did not find namespace 1, moving a whole request in one command"
-logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), 16 KiB a command, MSI-X interrupts$' \
-    "nvme did not take the q35 controller's limit of 16 KiB a command"
+logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, MSI-X interrupts$' \
+    "nvme did not take the q35 controller's limit of 16 KiB a command, or its 4 KiB blocks"
+# K8: poweroff - the driver told the controller, and said so, before
+# init stopped it.
+logged q35 '^\[nvme\] shut down: the controller has saved its state$' "nvme did not tell the controller the power was going"
+logged q35 '^\[init\] the disk: shut down$' "init was not told the disk was shut down"
 
 has pc files '^Read me, from the host$' "a file in a directory could not be read"
 has pc write '^copy: 300 lines, 1200 words, 4692 bytes$' "the copy, written to the NVMe disk, is not the file it was copied from"
