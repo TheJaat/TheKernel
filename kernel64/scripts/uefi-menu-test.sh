@@ -40,11 +40,20 @@ xorriso -as mkisofs -R -J -iso-level 3 -b stage1.bin -no-emul-boot -boot-load-si
 boot() {
     log=$OUT/boot-$1.log
     monitor=$OUT/boot-$1.monitor
-    rm -f "$log" "$monitor"
+    # Its .text too: a check must never read the last run's boot.
+    rm -f "$log" "$log.text" "$monitor"
     "$HERE/boot-slots.sh" 1 qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M -smp 1 -bios "$OVMF" \
         -cdrom "$OUT/menu.iso" -boot d -display none -serial "file:$log" \
         -monitor "unix:$monitor,server,nowait" > "$OUT/boot-$1.qemu" 2>&1 &
     qemu=$!
+    # The 120 s start when QEMU does - its serial file appears then:
+    # boot-slots.sh may first wait for a free slot, which under make
+    # test64's load took all of them (ab-test-slots, the night test of
+    # 2026-12-01: "cannot open build/uefi-menu64/boot-1.log").
+    while [ ! -e "$log" ] && kill -0 $qemu 2> /dev/null; do
+        sleep 0.1
+    done
+    [ -e "$log" ] || fail "boot $1: QEMU did not start (log: $OUT/boot-$1.qemu)"
     waited=0
     typed=
     while [ $waited -lt 1200 ]; do
