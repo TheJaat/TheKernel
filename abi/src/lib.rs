@@ -2910,6 +2910,8 @@ pub mod net {
         pub prefix: u8,
         pub gateway: [u8; 4],
         pub counters: [u64; COUNTERS],
+        /// The name server DHCP named (K30); 0.0.0.0 if none.
+        pub dns: [u8; 4],
     }
 
     /// `Info::counters`, in this order.
@@ -2941,7 +2943,7 @@ pub mod net {
     pub const SEGMENTS_REFUSED: usize = 13;
 
     impl Info {
-        pub const SIZE: usize = 6 + 4 + 1 + 4 + COUNTERS * 8;
+        pub const SIZE: usize = 6 + 4 + 1 + 4 + COUNTERS * 8 + 4;
 
         pub fn to_bytes(&self) -> [u8; Info::SIZE] {
             let mut bytes = [0u8; Info::SIZE];
@@ -2952,6 +2954,7 @@ pub mod net {
             for (chunk, counter) in bytes[15..].as_chunks_mut::<8>().0.iter_mut().zip(self.counters) {
                 *chunk = counter.to_le_bytes();
             }
+            bytes[15 + COUNTERS * 8..].copy_from_slice(&self.dns);
             bytes
         }
 
@@ -2961,9 +2964,10 @@ pub mod net {
             info.mac.copy_from_slice(&bytes[..6]);
             info.address.copy_from_slice(&bytes[6..10]);
             info.gateway.copy_from_slice(&bytes[11..15]);
-            for (counter, chunk) in info.counters.iter_mut().zip(bytes[15..].as_chunks::<8>().0) {
+            for (counter, chunk) in info.counters.iter_mut().zip(bytes[15..15 + COUNTERS * 8].as_chunks::<8>().0) {
                 *counter = u64::from_le_bytes(*chunk);
             }
+            info.dns.copy_from_slice(&bytes[15 + COUNTERS * 8..]);
             Some(info)
         }
     }
@@ -3029,7 +3033,7 @@ pub mod net {
 
         #[test]
         fn info_there_and_back() {
-            let mut info = Info { mac: [1, 2, 3, 4, 5, 6], address: [10, 0, 2, 15], prefix: 24, gateway: [10, 0, 2, 2], counters: [0; COUNTERS] };
+            let mut info = Info { mac: [1, 2, 3, 4, 5, 6], address: [10, 0, 2, 15], prefix: 24, gateway: [10, 0, 2, 2], counters: [0; COUNTERS], dns: [10, 0, 2, 3] };
             for (n, counter) in info.counters.iter_mut().enumerate() {
                 *counter = 1000 + n as u64;
             }

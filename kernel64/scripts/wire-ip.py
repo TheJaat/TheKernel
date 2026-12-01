@@ -157,6 +157,16 @@ class Wire:
         if version != 0x45 or total > len(payload) or checksum(payload[:20]) != 0:
             self.fault("an IPv4 header that is wrong (version, length or checksum)")
             return None
+        # A machine asking for an address (DHCP, K30) has none yet: from
+        # 0.0.0.0, to everyone, UDP port 68 to 67. This router has no
+        # DHCP server; the machine then takes its fixed address.
+        if source_ip == bytes(4) and protocol == UDP and destination_ip == b"\xff\xff\xff\xff" and payload[22:24] == b"\x00\x43":
+            inner = payload[20:total]
+            pseudo = source_ip + destination_ip + struct.pack("!BBH", 0, UDP, len(inner))
+            if checksum(pseudo + inner) != 0:
+                self.fault("a DHCP request with a wrong UDP checksum")
+            self.served["dhcp asked"] = self.served.get("dhcp asked", 0) + 1
+            return None
         if source_ip != THEM:
             self.fault("an IPv4 packet that does not come from 10.0.2.15")
         if flags & 0x3FFF:
