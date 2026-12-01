@@ -48,6 +48,13 @@ pub fn console_write_bytes(bytes: &[u8]) {
     pl011::write_bytes(bytes);
 }
 
+/// Whether the console could take a chunk (console::CHUNK, twice that
+/// with every "\n" a "\r\n") without waiting (K22): the PL011's
+/// transmit queue, 32 bytes deep, is empty.
+pub fn console_empty() -> bool {
+    pl011::transmit_empty()
+}
+
 /// Points the CPU at the kernel's exception vectors: from here on a
 /// fault is a message rather than silence.
 pub fn init_cpu() {
