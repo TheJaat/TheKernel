@@ -17,6 +17,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -193,6 +196,159 @@ static void mutex_kinds(void)
     check(twice_locked && pthread_mutex_destroy(&recursive) == EBUSY, "a recursive mutex counts: held once more");
     pthread_mutex_unlock(&recursive);
     check(pthread_mutex_destroy(&recursive) == 0, "and is free after as many unlocks");
+}
+
+/* ---- broadcasts: every waiter back, through the mutex (K70) ----
+ * Each round, 8 threads wait on one condition; the main thread waits
+ * for all 8 to arrive, moves the generation on and broadcasts. Since
+ * K70 a broadcast wakes one waiter and moves the others to the mutex,
+ * each woken by the unlock before it: one lost link in that chain and
+ * a waiter sleeps for ever, and this hangs. */
+
+#define WAITERS 8
+#define ROUNDS 500
+static pthread_mutex_t round_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t round_go = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t round_all_here = PTHREAD_COND_INITIALIZER;
+static int generation, arrived;
+
+static void *round_waiter(void *unused)
+{
+    (void)unused;
+    for (int r = 1; r <= ROUNDS; r++) {
+        pthread_mutex_lock(&round_lock);
+        if (++arrived == WAITERS * r)
+            pthread_cond_signal(&round_all_here);
+        while (generation < r)
+            pthread_cond_wait(&round_go, &round_lock);
+        pthread_mutex_unlock(&round_lock);
+    }
+    return NULL;
+}
+
+static void broadcasts(void)
+{
+    pthread_t waiters[WAITERS];
+    for (int n = 0; n < WAITERS; n++)
+        pthread_create(&waiters[n], NULL, round_waiter, NULL);
+    for (int r = 1; r <= ROUNDS; r++) {
+        pthread_mutex_lock(&round_lock);
+        while (arrived < WAITERS * r)
+            pthread_cond_wait(&round_all_here, &round_lock);
+        generation = r;
+        pthread_cond_broadcast(&round_go);
+        pthread_mutex_unlock(&round_lock);
+    }
+    for (int n = 0; n < WAITERS; n++)
+        pthread_join(waiters[n], NULL);
+    check(arrived == WAITERS * ROUNDS, "500 broadcasts to 8 waiters: every waiter back every time");
+}
+
+/* ---- J59: semaphores, barriers, spin locks, cancelling, pthread_kill ---- */
+
+static sem_t items;
+static long sem_sum;
+static pthread_spinlock_t sum_lock;
+
+static void *sem_consumer(void *unused)
+{
+    (void)unused;
+    for (int n = 0; n < 1000; n++) {
+        sem_wait(&items);
+        pthread_spin_lock(&sum_lock);
+        sem_sum++;
+        pthread_spin_unlock(&sum_lock);
+    }
+    return NULL;
+}
+
+#define BARRIER_THREADS 4
+static pthread_barrier_t barrier;
+static int barrier_phase[BARRIER_THREADS], barrier_wrong, serial_threads;
+
+static void *barrier_runner(void *argument)
+{
+    long me = (long)argument;
+    for (int phase = 1; phase <= 200; phase++) {
+        barrier_phase[me] = phase;
+        if (pthread_barrier_wait(&barrier) == PTHREAD_BARRIER_SERIAL_THREAD)
+            __atomic_fetch_add(&serial_threads, 1, __ATOMIC_RELAXED);
+        /* Past the barrier: everyone has reached this phase. */
+        for (int n = 0; n < BARRIER_THREADS; n++)
+            if (barrier_phase[n] < phase)
+                __atomic_fetch_add(&barrier_wrong, 1, __ATOMIC_RELAXED);
+        pthread_barrier_wait(&barrier);
+    }
+    return NULL;
+}
+
+static volatile int spinning_until_cancelled;
+static void *cancelled_thread(void *unused)
+{
+    (void)unused;
+    spinning_until_cancelled = 1;
+    for (;;)
+        pthread_testcancel();
+    return NULL;
+}
+
+static void posix_extras(void)
+{
+    sem_init(&items, 0, 0);
+    pthread_spin_init(&sum_lock, PTHREAD_PROCESS_PRIVATE);
+    pthread_t consumers[3];
+    for (int n = 0; n < 3; n++)
+        pthread_create(&consumers[n], NULL, sem_consumer, NULL);
+    for (int n = 0; n < 3000; n++)
+        sem_post(&items);
+    for (int n = 0; n < 3; n++)
+        pthread_join(consumers[n], NULL);
+    int value = -1;
+    sem_getvalue(&items, &value);
+    check(sem_sum == 3000 && value == 0, "a semaphore: 3,000 posts taken by 3 threads, each once, under a spin lock");
+    check(sem_trywait(&items) == -1 && errno == EAGAIN, "sem_trywait on 0: EAGAIN");
+    struct timespec soon;
+    clock_gettime(CLOCK_REALTIME, &soon);
+    soon.tv_nsec += 50 * 1000 * 1000;
+    if (soon.tv_nsec >= 1000000000) {
+        soon.tv_sec++;
+        soon.tv_nsec -= 1000000000;
+    }
+    check(sem_timedwait(&items, &soon) == -1 && errno == ETIMEDOUT, "sem_timedwait on 0: ETIMEDOUT");
+    sem_post(&items);
+    check(sem_timedwait(&items, &soon) == 0, "sem_timedwait with one there: had at once, deadline past or not");
+    check(sem_open("/x", 0) == SEM_FAILED && errno == ENOSYS, "named semaphores: ENOSYS");
+    sem_destroy(&items);
+
+    pthread_barrier_init(&barrier, NULL, BARRIER_THREADS);
+    pthread_t runners[BARRIER_THREADS];
+    for (long n = 0; n < BARRIER_THREADS; n++)
+        pthread_create(&runners[n], NULL, barrier_runner, (void *)n);
+    for (int n = 0; n < BARRIER_THREADS; n++)
+        pthread_join(runners[n], NULL);
+    check(barrier_wrong == 0 && serial_threads == 200, "a barrier: 4 threads, 200 phases, none ahead; one serial thread a phase");
+    check(pthread_barrier_destroy(&barrier) == 0, "and destroyed when empty");
+
+    pthread_spinlock_t spin;
+    pthread_spin_init(&spin, PTHREAD_PROCESS_PRIVATE);
+    pthread_spin_lock(&spin);
+    check(pthread_spin_trylock(&spin) == EBUSY, "a held spin lock: EBUSY");
+    pthread_spin_unlock(&spin);
+    check(pthread_spin_trylock(&spin) == 0, "and free once unlocked");
+
+    pthread_t victim;
+    void *result = NULL;
+    pthread_create(&victim, NULL, cancelled_thread, NULL);
+    while (!spinning_until_cancelled)
+        sched_yield();
+    check(pthread_kill(victim, 0) == 0, "pthread_kill(thread, 0): it is there");
+    pthread_cancel(victim);
+    pthread_join(victim, &result);
+    check(result == PTHREAD_CANCELED, "pthread_cancel: it ended at pthread_testcancel, with PTHREAD_CANCELED");
+    int old = -1;
+    check(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old) == 0 && old == PTHREAD_CANCEL_ENABLE, "cancel state: enabled, then disabled");
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+    check(pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL) == EINVAL, "asynchronous cancelling: refused");
 }
 
 /* ---- conditions: a queue between producers and consumers ---- */
@@ -610,6 +766,8 @@ int main(int argc, char **argv)
     contention();
     mutex_kinds();
     conditions();
+    broadcasts();
+    posix_extras();
     rwlocks();
     per_thread_things();
     detached();
