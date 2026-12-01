@@ -23,8 +23,8 @@ Once `tcpecho` says (in LOG) that it listens:
     1 MB must come back, and then the end
   - three connections at once, 20000 bytes each: tcpecho serves one at
     a time, so two wait - and all three must come back whole
-  - after the machine has tried `cnet serve 7` (refused: the port is
-    taken), one connection that sends nothing: it must just end
+  - after the machine has tried `cnet serve 7` (refused: a port below
+    1024, K56), one connection that sends nothing: it must just end
 
 Then, once `cnet serve 8000` listens: two connections, each sending a
 line and expecting "you sent N bytes: " and the line in upper case.
