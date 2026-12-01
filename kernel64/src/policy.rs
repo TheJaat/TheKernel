@@ -8,7 +8,7 @@
 //! the rules meant to replace that, written and tested first on their
 //! own: `sched` is lock-free in places (K193, K194), and changing what
 //! it orders its queues by is a step of its own (TheTaaJ journal entry
-//! NNN, "sched-contexts", says what is left).
+//! 254, "sched-contexts", says what is left).
 //!
 //! - **A budget** (`Budget`, K97): so much CPU time in each period - 2
 //!   ms in 10, say. A thread on it runs while the budget lasts, then
