@@ -68,7 +68,17 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         reset_port,
         reset_value,
         reset_from_fadt: fadt.reset.is_some(),
+        pm1a_event: fadt.pm1a_event,
+        pm1b_event: fadt.pm1b_event,
+        pm1_event_length: fadt.pm1_event_length,
+        sci: 0, // below, once its line is routed
     };
+    // The SCI and the event registers (K15): the power button. Only
+    // with an event block in I/O space and a line for the SCI.
+    let sci = (fadt.pm1a_event != 0 && fadt.sci != 0 && fadt.sci < 16)
+        .then(|| crate::arch::platform::wire_isa(fadt.sci as u8))
+        .flatten();
+    let info = PowerInfo { sci: if sci.is_some() { fadt.sci } else { 0 }, ..info };
     // The DSDT: firmware memory, ordinary RAM, read only - the handle
     // carries READ and not WRITE, so it can be mapped only so, by
     // whoever it is passed on to (init copies it for `power`: DUPLICATE
@@ -87,13 +97,20 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         handles.push((ports(info.smi_command, 1), Rights::ALL));
     }
     handles.push((ports(info.reset_port, 1), Rights::ALL));
+    if let Some(line) = sci {
+        handles.push((ports(info.pm1a_event, info.pm1_event_length), Rights::ALL));
+        if info.pm1b_event != 0 {
+            handles.push((ports(info.pm1b_event, info.pm1_event_length), Rights::ALL));
+        }
+        handles.push((Object::Interrupt(line), Rights::ALL));
+    }
     debug_assert_eq!(handles.len(), info.handles());
 
     let mut message = b"power".to_vec();
     message.extend_from_slice(&info.to_bytes());
     match ipc::kernel_send(to_init, &message, handles) {
         Ok(()) => kprintln!(
-            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x} - handed to init",
+            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}{} - handed to init",
             info.pm1a_control,
             if info.pm1b_control != 0 { alloc::format!(", PM1b control {:#x}", info.pm1b_control) } else { alloc::string::String::new() },
             info.reset_port,
@@ -101,6 +118,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
             if info.reset_from_fadt { "" } else { " (the PC's; the FADT names none)" },
             info.dsdt_length,
             info.dsdt,
+            if info.sci != 0 { alloc::format!(", SCI on IRQ {}, PM1a events {:#x}", info.sci, info.pm1a_event) } else { alloc::string::String::new() },
         ),
         Err(error) => kprintln!("[acpi] power: could not hand it to init: {error:?}"),
     }
