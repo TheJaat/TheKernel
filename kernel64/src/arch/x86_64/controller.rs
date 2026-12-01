@@ -33,8 +33,14 @@ impl InterruptController for LocalApic {
         Some((line, address, data))
     }
 
-    /// A message is one event, and needs no switching off: nothing.
-    fn rearm(&self, _source: u32) {}
+    /// A message is one event, and needs no switching off: nothing. A
+    /// wired line (`platform::wire_isa`, source = its GSI + 1) is
+    /// switched on again at the I/O APIC.
+    fn rearm(&self, source: u32) {
+        if source != 0 {
+            platform::set_masked(source - 1, false);
+        }
+    }
 
     fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
         match what {
