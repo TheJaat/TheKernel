@@ -20,8 +20,8 @@
 #   cnet serve 8000 2               two connections from the host, in C
 #   cnet self                       this machine to itself, from C (K33,
 #                                   K49, K55): UDP and TCP to 127.0.0.1,
-#                                   non-blocking calls, poll, 40 sockets
-#                                   and 20 connections at once
+#                                   non-blocking calls, poll, 24 sockets
+#                                   and 12 connections at once
 #   netinfo                         what the service counted
 #
 # Meanwhile the host connects to tcpecho and to cnet (see tcp-host.py).
