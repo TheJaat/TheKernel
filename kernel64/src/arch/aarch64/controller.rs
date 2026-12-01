@@ -44,7 +44,7 @@ impl InterruptController for Gic {
         gic::enable(source);
     }
 
-    fn send(&self, cpus: u64, what: CrossCpu) {
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
         match what {
             CrossCpu::Reschedule => smp::poke(cpus),
             // The "inner shareable" TLB instructions reach every CPU
@@ -69,5 +69,13 @@ impl Timer for GenericTimer {
 
     fn wake_by(&self, at: u64) {
         timer::wake_by(at);
+    }
+
+    fn stop_ticks(&self) {
+        timer::stop_ticks();
+    }
+
+    fn resume_ticks(&self) {
+        timer::resume_ticks();
     }
 }

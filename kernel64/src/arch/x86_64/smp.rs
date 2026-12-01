@@ -39,7 +39,7 @@
 //! the scheduler gives it (threads.rs).
 
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, AtomicUsize, Ordering};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -218,7 +218,7 @@ const ABANDONED: usize = 2;
 /// How many CPUs besides the boot CPU are awake.
 /// Where to send a message for each CPU, by the kernel's number for
 /// it: its local APIC id. Filled in as the CPUs answer.
-static APIC_IDS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 /// How many of APIC_IDS are filled in: the boot CPU, and every CPU that
 /// has answered so far.
 static ANSWERED: AtomicUsize = AtomicUsize::new(0);
@@ -238,25 +238,25 @@ pub fn nmi_others() {
     }
 }
 
-/// Interrupts each CPU whose bit is set in `cpus`, so that it chooses
+/// Interrupts each CPU in `cpus`, so that it chooses
 /// again which thread to run. May be called with interrupts off and
 /// locks held: it waits only for each message to leave this CPU's
 /// APIC, never for the other CPU to take it.
-pub fn poke(cpus: u64) {
+pub fn poke(cpus: kernel64::smp::CpuSet) {
     let message = smp::interrupt_message(platform::RESCHEDULE_VECTOR);
     for (cpu, id) in APIC_IDS.iter().enumerate() {
-        if cpus & (1 << cpu) != 0 {
+        if cpus.contains(cpu) {
             apic::send(id.load(Ordering::Relaxed), message);
         }
     }
 }
 
-/// Sends TLB_VECTOR to each CPU whose bit is set in `cpus`: each
+/// Sends TLB_VECTOR to each CPU in `cpus`: each
 /// forgets what it remembered of the tables it runs (tlb.rs).
-pub fn send_tlb_flush(cpus: u64) {
+pub fn send_tlb_flush(cpus: kernel64::smp::CpuSet) {
     let message = smp::interrupt_message(platform::TLB_VECTOR);
     for (cpu, id) in APIC_IDS.iter().enumerate() {
-        if cpus & (1 << cpu) != 0 {
+        if cpus.contains(cpu) {
             apic::send(id.load(Ordering::Relaxed), message);
         }
     }

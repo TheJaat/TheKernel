@@ -55,17 +55,17 @@ mod x86 {
         // The removals must be seen before the CPUs are chosen: a CPU
         // that loads the tables after this sees them.
         core::sync::atomic::fence(Ordering::SeqCst);
-        let others = crate::threads::cpus_running(root) & !(1 << me);
+        let others = crate::threads::cpus_running(root).without(me);
         for (cpu, pending) in PENDING.iter().enumerate() {
-            if others & (1 << cpu) != 0 {
+            if others.contains(cpu) {
                 pending.store(true, Ordering::SeqCst);
             }
         }
-        if others != 0 {
+        if !others.is_empty() {
             arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
         }
         reload();
-        while PENDING.iter().enumerate().any(|(cpu, pending)| others & (1 << cpu) != 0 && pending.load(Ordering::SeqCst)) {
+        while PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
             // Another CPU may be waiting on this one, with its
             // interrupts off too: answer it here.
             answer();

@@ -124,7 +124,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Interrupts: find the controllers, set them up, switch on.
     kprintln!();
     let madt = read_madt(info.acpi_rsdp);
-    let ids: alloc::vec::Vec<u8> = madt.processors.iter().filter(|p| p.enabled).map(|p| p.apic_id).collect();
+    let ids: alloc::vec::Vec<u32> = madt.processors.iter().filter(|p| p.enabled).map(|p| p.apic_id).collect();
     kprintln!("[acpi] {} CPU(s), APIC ids {ids:?}", ids.len());
     // SAFETY: once, on the boot CPU, interrupts still disabled.
     let platform = unsafe { arch::platform::init(&madt, interrupts::HZ) };
