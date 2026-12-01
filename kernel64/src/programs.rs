@@ -69,15 +69,15 @@ pub static POWER: &[u8] = program!("power");
 /// The system log service (K136): the kernel's log ring, kept in a file.
 pub static LOGD: &[u8] = program!("logd");
 
-/// PC only: they use I/O ports, a segment register, or devices only
-/// the PC kernel knows how to hand out so far.
-#[cfg(target_arch = "x86_64")]
 /// Marks the kernel that came up good (K132): init starts it, with the
 /// slot the loader named. Built in, so that it runs whatever the disk
 /// holds; the shell runs the copy in /bin. The UEFI loader is a PC's.
 #[cfg(target_arch = "x86_64")]
 pub static KERNELS: &[u8] = program!("kernels");
 
+/// PC only: they use I/O ports, a segment register, or devices only
+/// the PC kernel knows how to hand out so far.
+#[cfg(target_arch = "x86_64")]
 mod pc {
     pub static GS: &[u8] = program!("gs");
     pub static PORT: &[u8] = program!("port");
