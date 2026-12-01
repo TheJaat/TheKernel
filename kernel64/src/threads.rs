@@ -55,7 +55,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::ioports::PortBitmap;
-use kernel64::sched::{Scheduler, State, Switch, ThreadId};
+use kernel64::sched::{Scheduler, State, Switch, ThreadId, Waker};
 use kernel64::smp::MAX_CPUS;
 
 use crate::arch::{self, context, mmu, syscall};
@@ -220,8 +220,40 @@ fn idle_loop() {
             preempt_if_needed();
             continue;
         }
+        stop_ticks_while_idle();
         arch::wait_for_interrupt();
     }
+}
+
+/// K72: a CPU with nothing to run stops its 10 ms ticks, and sleeps
+/// until an interrupt - a wake-up from another CPU, a device, or its
+/// timer set for its own first sleeper. `schedule` starts the ticks
+/// again (they count down the slice of whatever runs next).
+///
+/// Not CPU 0: it keeps the time for everyone (`interrupts::timer_tick`),
+/// and its ticks also write programs' queued output.
+fn stop_ticks_while_idle() {
+    let cpu = arch::cpu();
+    if cpu == 0 {
+        return;
+    }
+    let were_enabled = arch::disable_interrupts();
+    arch::timer_stop_ticks();
+    STOPPED_IDLE[cpu].fetch_add(1, Ordering::Relaxed);
+    arm_for_sleepers(policy());
+    arch::restore_interrupts(were_enabled);
+}
+
+/// Per CPU: how often it stopped its ticks to idle (K72).
+static STOPPED_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per CPU: its timer interrupts that did something - a tick or a
+/// sleeper's time. With K72 an idle CPU (not 0) has next to none.
+static TIMER_INTERRUPTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Timer interrupts on `cpu` so far (K72's self-test).
+pub fn timer_interrupts_on(cpu: usize) -> u64 {
+    TIMER_INTERRUPTS.get(cpu).map_or(0, |n| n.load(Ordering::Relaxed))
 }
 
 /// Gives the scheduler `count` more CPUs, numbered 1 to `count`: an
@@ -253,13 +285,16 @@ pub fn run_idle() -> ! {
     unreachable!("the idle loop ended")
 }
 
-/// The CPUs whose CR3 holds `root` now, as a bit set.
-pub fn cpus_running(root: u64) -> u64 {
+/// The CPUs whose CR3 holds `root` now.
+pub fn cpus_running(root: u64) -> kernel64::smp::CpuSet {
     ACTIVE_ROOT
         .iter()
         .enumerate()
         .filter(|(_, active)| active.load(Ordering::SeqCst) == root)
-        .fold(0, |set, (cpu, _)| set | 1 << cpu)
+        .fold(kernel64::smp::CpuSet::EMPTY, |mut set, (cpu, _)| {
+            set.insert(cpu);
+            set
+        })
 }
 
 /// When each CPU's current thread began to be counted (clock::monotonic,
@@ -347,8 +382,8 @@ pub fn preempt_if_asked() {
 /// even its own: its own is left out - it is not halted, and chooses
 /// when it next looks (`ASKED`, the end of the interrupt).
 fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
-    let cpus = policy.take_pokes() & !(1 << cpu);
-    if cpus != 0 {
+    let cpus = policy.take_pokes().without(cpu);
+    if !cpus.is_empty() {
         arch::interrupt_controller().send(cpus, arch::irq::CrossCpu::Reschedule);
     }
 }
@@ -617,9 +652,16 @@ fn interrupted() -> bool {
     being_killed() || crate::process::signal_waiting()
 }
 
-/// Makes a blocked or sleeping thread ready.
+/// Makes a blocked or sleeping thread ready. By number, so the
+/// scheduler looks the thread up in its directory: for a signal or a
+/// kill. Wait queues wake by `Waker` instead (K194).
 pub fn wake(id: ThreadId) -> bool {
     with(|policy, cpu| policy.wake(id, cpu))
+}
+
+/// The running thread's `Waker`, for a wait queue to keep.
+fn current_waker() -> Waker {
+    with(|policy, cpu| policy.current_waker(cpu))
 }
 
 /// Asks the policy for the next thread and switches to it, if it is a
@@ -627,6 +669,9 @@ pub fn wake(id: ThreadId) -> bool {
 fn schedule() {
     let were_enabled = arch::disable_interrupts();
     let cpu = arch::cpu();
+    // Ticks back on before choosing (K72): the thread chosen needs its
+    // slice counted. Nothing if they were not stopped.
+    arch::timer_resume_ticks();
     let policy = policy();
     // Count the leaving thread's time before the policy names the next.
     charge(cpu, crate::clock::monotonic());
@@ -841,6 +886,7 @@ pub fn on_tick() {
 pub fn on_tick_elsewhere() {
     if let Some(policy) = try_policy() {
         let cpu = arch::cpu();
+        TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
         count_if_busy(policy);
         charge(cpu, crate::clock::monotonic());
         // Any CPU's tick wakes whoever is due (K24): a sleeper's own CPU
@@ -857,6 +903,7 @@ pub fn on_tick_elsewhere() {
 pub fn on_timer_early() {
     if let Some(policy) = try_policy() {
         let cpu = arch::cpu();
+        TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
         policy.wake_sleepers(now_ns(), cpu);
         tell_idle_cpus(policy, cpu);
         arm_for_sleepers(policy);
@@ -895,8 +942,13 @@ pub extern "C" fn thread_entry() -> ! {
 
 /// Threads waiting for something - a key, a message, another thread's
 /// exit.
+///
+/// Each waiter is kept as its `Waker` - the scheduler's record of it -
+/// not its number, so that `wake_all` needs no look-up in the
+/// scheduler's directory, a lock every CPU's wake-ups used to share
+/// (K194, journal entry 249).
 pub struct WaitQueue {
-    waiters: IrqLock<VecDeque<ThreadId>>,
+    waiters: IrqLock<VecDeque<Waker>>,
 }
 
 impl WaitQueue {
@@ -917,15 +969,15 @@ impl WaitQueue {
         wait_any(&[self], condition)
     }
 
-    fn add(&self, id: ThreadId) {
+    fn add(&self, me: &Waker) {
         let mut waiters = self.waiters.lock();
-        if !waiters.contains(&id) {
-            waiters.push_back(id);
+        if !waiters.iter().any(|w| w.id() == me.id()) {
+            waiters.push_back(me.clone());
         }
     }
 
     fn remove(&self, id: ThreadId) {
-        self.waiters.lock().retain(|&w| w != id);
+        self.waiters.lock().retain(|w| w.id() != id);
     }
 
     /// Wakes every waiter; each re-checks its condition.
@@ -944,13 +996,18 @@ impl WaitQueue {
     /// leave and come back between being read here and being woken.
     pub fn wake_all(&self) {
         let waiters = self.waiters.lock();
-        for &id in waiters.iter() {
-            wake(id);
+        if waiters.is_empty() {
+            return;
         }
+        with(|policy, cpu| {
+            for waker in waiters.iter() {
+                policy.wake_by(waker, cpu);
+            }
+        });
     }
 
     fn holds(&self, id: ThreadId) -> bool {
-        self.waiters.lock().contains(&id)
+        self.waiters.lock().iter().any(|w| w.id() == id)
     }
 }
 
@@ -993,7 +1050,7 @@ fn rule_1_holds(previous: &Thread) {
 pub fn rule_3_holds() -> bool {
     let queue = WaitQueue::new();
     let me = current();
-    queue.add(me);
+    queue.add(&current_waker());
     queue.wake_all();
     let held = queue.holds(me);
     queue.remove(me);
@@ -1060,8 +1117,9 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
 
         // Rule 2, in three steps. Where wakers will look for me:
         let me = current();
+        let waker = current_waker();
         for queue in queues {
-            queue.add(me);
+            queue.add(&waker);
         }
         // "I am waiting" - so that a wake-up from now on has an effect:
         announce(deadline.map_or(State::Blocked, State::Sleeping));
