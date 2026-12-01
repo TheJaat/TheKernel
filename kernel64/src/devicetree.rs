@@ -554,7 +554,7 @@ pub struct DeviceSlot {
 /// below 1020, so a private one must be under 16 and a shared one under
 /// 988. Unchecked, `number + 32` for a number near 2^32 wrapped round
 /// in the kernel's build to a small, wrong interrupt - silently (K196,
-/// found by `ci`'s fuzzing, entry 162; journal entry NNN).
+/// found by `ci`'s fuzzing, entry 162; journal entry 260).
 pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> Option<(u32, bool)> {
     let (base, count) = if kind == 1 { (16, 16) } else { (32, 1020 - 32) };
     (number < count).then(|| (number + base, flags & 0b11 != 0))
