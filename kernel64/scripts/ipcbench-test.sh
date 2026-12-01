@@ -45,8 +45,8 @@ wait
 
 SUMMARY=$LOG.summary
 {
-    echo "| Machine | CPUs | Round trip, two programs (median, 99%) | Round trip, two threads | Messages, 1 KiB | Shared memory |"
-    echo "|---|---|---|---|---|---|"
+    echo "| Machine | CPUs | Round trip, two programs (median, 99%) | Round trip, two threads | Messages, 1 KiB | Shared memory | 4 clients: a server of 1 thread, of 4 (requests/s) |"
+    echo "|---|---|---|---|---|---|---|"
 } > "$SUMMARY"
 for arch in x86_64 aarch64; do
     for cpus in 1 2; do
@@ -58,15 +58,17 @@ for arch in x86_64 aarch64; do
             && fail "$T: $(grep -aE 'ipcbench: (could not|no |the round trips|a bulk)|FAILED|PANIC|EXCEPTION|STOPPED' "$T.text" | head -1)"
         for what in "round trip, two programs, 16 bytes: median [0-9]+ ns, 99% [0-9]+ ns" \
             "round trip, two threads, 16 bytes: median [0-9]+ ns, 99% [0-9]+ ns" "messages, 1024 bytes: [0-9]+ MB/s \(8 MiB\)" \
-            "shared memory, 1 MiB at a time: [0-9]+ MB/s \(16 MiB\), every byte checked" "done in [0-9]+ ms"; do
+            "shared memory, 1 MiB at a time: [0-9]+ MB/s \(16 MiB\), every byte checked" "done in [0-9]+ ms" \
+            "4 clients, 50 us of work a request: a server with 1 thread [0-9]+ requests/s, with 4 threads [0-9]+ requests/s; every reply its own request's, no client served by two threads at once: yes"; do
             grep -aEq "^ipcbench: $what" "$T.text" || fail "$T: no \"ipcbench: $what\""
         done
         programs=$(sed -n 's/^ipcbench: round trip, two programs, 16 bytes: median \([0-9]*\) ns, 99% \([0-9]*\) ns.*/\1 ns, \2 ns/p' "$T.text")
         threads=$(sed -n 's/^ipcbench: round trip, two threads, 16 bytes: median \([0-9]*\) ns, 99% \([0-9]*\) ns.*/\1 ns, \2 ns/p' "$T.text")
         messages=$(sed -n 's/^ipcbench: messages, 1024 bytes: \([0-9]*\) MB\/s.*/\1 MB\/s/p' "$T.text")
         shared=$(sed -n 's/^ipcbench: shared memory, 1 MiB at a time: \([0-9]*\) MB\/s.*/\1 MB\/s/p' "$T.text")
+        pool=$(sed -n 's/^ipcbench: 4 clients.*with 1 thread \([0-9]*\) requests\/s, with 4 threads \([0-9]*\) requests\/s.*/\1, \2/p' "$T.text")
         machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg})" || echo "AArch64 (emulated)")
-        echo "| $machine | $cpus | $programs | $threads | $messages | $shared |" >> "$SUMMARY"
+        echo "| $machine | $cpus | $programs | $threads | $messages | $shared | $pool |" >> "$SUMMARY"
     done
 done
 cat "$SUMMARY"
