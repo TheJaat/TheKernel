@@ -2412,9 +2412,18 @@ pub mod nic {
     /// `frame` as the messages it travels in: (op, bytes) pairs, the
     /// last one LAST. An empty frame is one empty LAST.
     pub fn split(frame: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-        let pieces = frame.len().div_ceil(PIECE_MAX).max(1);
+        split_by(frame, PIECE_MAX)
+    }
+
+    /// As `split`, in pieces of `most` bytes: a segment for the card to
+    /// cut up (K58) goes in pieces as big as a message, two for the
+    /// longest - in PIECE_MAX it would be seventeen, half a channel's
+    /// queue.
+    pub fn split_by(frame: &[u8], most: usize) -> impl Iterator<Item = (u8, &[u8])> {
+        let most = most.max(1);
+        let pieces = frame.len().div_ceil(most).max(1);
         (0..pieces).map(move |n| {
-            let piece = &frame[n * PIECE_MAX..frame.len().min((n + 1) * PIECE_MAX)];
+            let piece = &frame[n * most..frame.len().min((n + 1) * most)];
             (if n + 1 == pieces { LAST } else { PART }, piece)
         })
     }
