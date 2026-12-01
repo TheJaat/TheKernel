@@ -1897,12 +1897,17 @@ pub mod power {
     pub const ASK_OFF: &[u8] = b"power off";
     /// To init: "reset the machine".
     pub const ASK_RESET: &[u8] = b"reboot";
+    /// From power to init, unasked: the power button was pressed (K15).
+    /// init switches the machine off, as for ASK_OFF.
+    pub const BUTTON: u8 = 3;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
     /// PM1a's control register, then PM1b's if `pm1b_control` is not 0,
     /// then the SMI command port if `smi_command` is not 0, then the
-    /// reset port.
+    /// reset port. If `sci` is not 0 (K15): then PM1a's event registers,
+    /// PM1b's if `pm1b_event` is not 0, and last the SCI's interrupt
+    /// line.
     pub const ACPI: u8 = 1;
     /// PowerInfo::kind: PSCI firmware calls. One handle: the power
     /// handle (call::POWER).
@@ -1934,10 +1939,18 @@ pub struct PowerInfo {
     /// Whether the reset port is the one the FADT names (true), or
     /// 0xCF9, the PC's reset control register, because it names none.
     pub reset_from_fadt: bool,
+    /// The PM1 event registers' ports (status, then enable, each half
+    /// the length; 0: none) and their whole length (K15). With them
+    /// comes the SCI, ACPI's interrupt: `sci` is its ISA number (0: not
+    /// handed on), and its line is the last handle.
+    pub pm1a_event: u16,
+    pub pm1b_event: u16,
+    pub pm1_event_length: u8,
+    pub sci: u16,
 }
 
 impl PowerInfo {
-    pub const SIZE: usize = 25;
+    pub const SIZE: usize = 32;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
@@ -1952,6 +1965,10 @@ impl PowerInfo {
         b[21..23].copy_from_slice(&self.reset_port.to_le_bytes());
         b[23] = self.reset_value;
         b[24] = u8::from(self.reset_from_fadt);
+        b[25..27].copy_from_slice(&self.pm1a_event.to_le_bytes());
+        b[27..29].copy_from_slice(&self.pm1b_event.to_le_bytes());
+        b[29] = self.pm1_event_length;
+        b[30..32].copy_from_slice(&self.sci.to_le_bytes());
         b
     }
 
@@ -1972,13 +1989,23 @@ impl PowerInfo {
             reset_port: u16_at(21),
             reset_value: b[23],
             reset_from_fadt: b[24] != 0,
+            pm1a_event: u16_at(25),
+            pm1b_event: u16_at(27),
+            pm1_event_length: b[29],
+            sci: u16_at(30),
         })
     }
 
     /// How many handles come with it.
     pub fn handles(&self) -> usize {
         match self.kind {
-            power::ACPI => 3 + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0),
+            // The DSDT, PM1a control, reset; PM1b control and the SMI
+            // command port if there are; with the SCI, the event ports
+            // and its line.
+            power::ACPI => {
+                let events = if self.sci != 0 { 2 + usize::from(self.pm1b_event != 0) } else { 0 };
+                3 + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0) + events
+            }
             _ => 1,
         }
     }
@@ -2753,6 +2780,39 @@ pub mod nic {
 /// No reply for a datagram: a network promises nothing about one, and
 /// neither does this. A datagram a program has no room for is dropped
 /// and counted.
+/// Sound out (TheTaaJ K47): what a program says to the `audio` driver,
+/// which it finds by the name "audio". Each request carries, as its
+/// one handle, the channel its answer goes back on: a status byte
+/// (OK, or one of the errors below), then the payload said.
+///
+/// Samples are 16-bit signed, little-endian, the channels interleaved.
+/// One program at a time: a START ends whatever was playing.
+pub mod audio {
+    /// Reply payload: the card's description, as text.
+    pub const INFO: u8 = 1;
+    /// Payload: the rate in Hz (u32 LE), then the channels (1 byte: 1
+    /// or 2). The sound is silent until samples come.
+    pub const START: u8 = 2;
+    /// Payload: samples. Answered once they are all in the card's ring
+    /// - at most a fraction of a second ahead of what is being heard,
+    /// which is how a program keeps pace with the sound.
+    pub const SAMPLES: u8 = 3;
+    /// Answered once everything sent has been played; then the sound
+    /// stops.
+    pub const DRAIN: u8 = 4;
+    /// Stops at once.
+    pub const STOP: u8 = 5;
+
+    pub const OK: u8 = 0;
+    /// A rate or a number of channels the card cannot play.
+    pub const UNSUPPORTED: u8 = 1;
+    /// Samples, or a DRAIN, with no START before them.
+    pub const NOT_STARTED: u8 = 2;
+    /// The card did not do what it was told.
+    pub const DEVICE: u8 = 3;
+    pub const BAD_REQUEST: u8 = 4;
+}
+
 pub mod net {
     pub const INFO: u8 = 1;
     pub const PING: u8 = 2;
@@ -3295,8 +3355,14 @@ mod tests {
             reset_port: 0xCF9,
             reset_value: 0x0F,
             reset_from_fadt: true,
+            pm1a_event: 0x600,
+            pm1b_event: 0,
+            pm1_event_length: 4,
+            sci: 9,
         };
         assert_eq!(PowerInfo::from_bytes(&info.to_bytes()), Some(info));
+        assert_eq!(info.handles(), 6, "DSDT, PM1a, SMI, reset, PM1a events, the SCI");
+        let info = PowerInfo { sci: 0, ..info };
         assert_eq!(info.handles(), 4, "DSDT, PM1a, SMI, reset");
         assert_eq!(PowerInfo { pm1b_control: 0x704, smi_command: 0, ..info }.handles(), 4);
         assert_eq!(PowerInfo { kind: power::PSCI, ..PowerInfo::default() }.handles(), 1);
