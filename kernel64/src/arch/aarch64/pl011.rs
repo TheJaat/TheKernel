@@ -29,6 +29,8 @@ const INTERRUPT_CLEAR: usize = 0x44;
 const TRANSMIT_FULL: u32 = 1 << 5;
 /// Flag: a byte is still on its way out.
 const BUSY: u32 = 1 << 3;
+/// Flag: the transmit queue (32 bytes) is empty.
+const TRANSMIT_EMPTY: u32 = 1 << 7;
 
 /// Where the registers are, as the kernel sees them; 0 until `init`.
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -81,6 +83,12 @@ fn write_byte(byte: u8) {
         core::hint::spin_loop();
     }
     write(DATA, u32::from(byte));
+}
+
+/// Whether the transmit queue is empty: 32 bytes may be written
+/// without waiting (K22). False before `init`.
+pub fn transmit_empty() -> bool {
+    BASE.load(Ordering::Relaxed) != 0 && read(FLAGS) & TRANSMIT_EMPTY != 0
 }
 
 pub fn write_bytes(bytes: &[u8]) {
