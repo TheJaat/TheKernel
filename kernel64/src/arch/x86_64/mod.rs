@@ -141,6 +141,16 @@ pub fn timer_wake_by(at: u64) {
     crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
 }
 
+/// This CPU idles: its ticks stop (K72). With interrupts off.
+pub fn timer_stop_ticks() {
+    crate::arch::irq::Timer::stop_ticks(&controller::TIMER);
+}
+
+/// This CPU has work: its ticks start again (K72). With interrupts off.
+pub fn timer_resume_ticks() {
+    crate::arch::irq::Timer::resume_ticks(&controller::TIMER);
+}
+
 /// A random number from the CPU itself - RDSEED, else RDRAND - if it
 /// has either (CPUID says), and it gives one within a few tries; None
 /// otherwise. QEMU's default CPU has neither; `-cpu max` and most PCs
