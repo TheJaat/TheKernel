@@ -2270,9 +2270,10 @@ pub mod nic {
     /// bytes]` - its checksum is the card's to finish, and perhaps the
     /// segment the card's to cut up. For that frame only.
     pub const HINT: u8 = 9;
-    /// Before the pieces of a frame received (K58), from the driver:
-    /// the card checked its IP and TCP or UDP checksums, and they were
-    /// right. For that frame only.
+    /// The last bytes of a frame received, as LAST, from the driver -
+    /// and the card checked its IP and TCP or UDP checksums, and they
+    /// were right (K58). In place of LAST, not a message of its own: a
+    /// listener's queue would hold a third fewer frames.
     pub const CHECKED: u8 = 10;
 
     /// What a HINT says of the frame after it (K58).
@@ -2440,7 +2441,7 @@ pub mod nic {
         /// the frame last made whole.
         hint: Option<Hint>,
         last_hint: Option<Hint>,
-        /// The same for CHECKED.
+        /// Whether the frame last made whole ended with CHECKED.
         checked: bool,
         last_checked: bool,
     }
@@ -2512,11 +2513,10 @@ pub mod nic {
                     None => Fed::NotAFrame,
                 };
             }
-            if op == CHECKED && piece.is_empty() && self.length == 0 {
+            if op == CHECKED {
                 self.checked = true;
-                return Fed::More;
             }
-            if op != PART && op != LAST {
+            if op != PART && op != LAST && op != CHECKED {
                 return Fed::NotAFrame;
             }
             // A frame may be longer than FRAME_MAX only if the card is
@@ -2532,6 +2532,7 @@ pub mod nic {
             if op == PART {
                 return Fed::More;
             }
+            // LAST, or CHECKED: the frame is whole.
             let (length, too_long) = (self.length, self.too_long);
             self.length = 0;
             self.too_long = false;
@@ -2821,14 +2822,14 @@ pub mod nic {
             let mut tail = std::vec![LAST];
             tail.extend_from_slice(&long[..FRAME_MAX]);
             assert_eq!(assembler.feed(&tail), Fed::TooLong, "longer than a frame, with no hint");
-            // CHECKED, for the next frame; not in the middle of one.
-            assert_eq!(assembler.feed(&[CHECKED]), Fed::More);
-            assert_eq!(round_trip(&mut assembler, &frame), frame);
+            // CHECKED ends a frame as LAST does, and says so of it alone.
+            assert_eq!(assembler.feed(&[PART, 1, 2]), Fed::More);
+            assert_eq!(assembler.feed(&[CHECKED, 3]), Fed::Frame(&[1, 2, 3]));
             assert!(assembler.checked());
             assert_eq!(round_trip(&mut assembler, &frame), frame);
             assert!(!assembler.checked());
+            // A hint only before a frame's first piece.
             assert_eq!(assembler.feed(&[PART, 1]), Fed::More);
-            assert_eq!(assembler.feed(&[CHECKED]), Fed::NotAFrame);
             assert_eq!(assembler.feed(&hint.to_message()), Fed::NotAFrame);
             assert_eq!(assembler.feed(&[DROP]), Fed::More);
         }
