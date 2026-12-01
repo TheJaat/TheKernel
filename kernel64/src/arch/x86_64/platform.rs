@@ -62,6 +62,9 @@ pub struct Report {
 }
 
 static IO_APICS: IrqLock<Vec<apic::IoApic>> = IrqLock::new(Vec::new());
+/// Where each ISA interrupt arrives, from the MADT, kept for lines
+/// routed after `init` (`wire_isa`).
+static ISA_ROUTES: IrqLock<Vec<kernel64::acpi::IsaRoute>> = IrqLock::new(Vec::new());
 static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// How fast the local APIC's timer counts, measured once on the boot
 /// CPU: the CPUs of one machine share the clock it counts.
@@ -111,6 +114,8 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
             report.io_apics.push((io.id, io.address, io.gsi_base, apic.inputs));
             io_apics.push(apic);
         }
+
+        *ISA_ROUTES.lock() = (0..16).map(|irq| madt.isa_route(irq)).collect();
 
         // The keyboard: ISA IRQ 1, wherever the firmware wired it. The
         // kernel only routes it; the PS/2 controller itself is set up by
@@ -269,7 +274,15 @@ pub fn handle_interrupt(vector: u8) {
             interrupts::interrupt_done();
         }
         v if (DEVICE_VECTOR_BASE..DEVICE_VECTOR_BASE + interrupts::DEVICE_LINES as u8).contains(&v) => {
-            interrupts::device_fired(usize::from(v - DEVICE_VECTOR_BASE));
+            let n = usize::from(v - DEVICE_VECTOR_BASE);
+            // A wired line (`wire_isa`) is switched off before the end
+            // of the interrupt: a level-triggered one would otherwise
+            // fire again at once, its device still asking.
+            let source = interrupts::device_source(n);
+            if source != 0 {
+                set_masked(source - 1, true);
+            }
+            interrupts::device_fired(n);
             apic::end_of_interrupt();
             interrupts::interrupt_done();
         }
@@ -292,5 +305,30 @@ pub fn handle_interrupt(vector: u8) {
             kprintln!("[irq] unexpected interrupt {vector:#x}");
             apic::end_of_interrupt();
         }
+    }
+}
+
+/// A line for ISA interrupt `irq`, wherever the MADT says it arrives,
+/// with its polarity and trigger (K15: the SCI, which is level-
+/// triggered and active low on most PCs, high on QEMU's). Switched off
+/// until its program first waits, and after each time it fires until
+/// the program waits again (`InterruptLine::rearm`): the program has
+/// then dealt with the device. None if no I/O APIC has the input, or no
+/// line is left.
+pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
+    let route = *ISA_ROUTES.lock().get(usize::from(irq))?;
+    let io_apics = IO_APICS.lock();
+    let io = io_apics.iter().find(|io| io.handles(route.gsi))?;
+    let (n, line) = interrupts::allocate_wired_line(route.gsi + 1)?;
+    let (vector, cpu) = device_vector(n);
+    io.route(route.gsi, vector, route.polarity, route.trigger, cpu);
+    io.set_masked(route.gsi, true);
+    Some(line)
+}
+
+/// Switches I/O APIC input `gsi` off or on.
+pub fn set_masked(gsi: u32, masked: bool) {
+    if let Some(io) = IO_APICS.lock().iter().find(|io| io.handles(gsi)) {
+        io.set_masked(gsi, masked);
     }
 }
