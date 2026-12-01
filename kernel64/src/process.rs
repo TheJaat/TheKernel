@@ -724,7 +724,7 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
         return Err(error);
     }
 
-    // ASLR (K25, journal entry NNN): the stack's top lowered by up to
+    // ASLR (K25, journal entry 255): the stack's top lowered by up to
     // 64 MiB (16,384 places), and memory_reserve's search begins at a
     // random page of the first quarter of the mapping area (24 TiB:
     // about 6 billion places). The program itself stays where it was
