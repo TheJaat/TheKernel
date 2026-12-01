@@ -2235,9 +2235,18 @@ pub mod nic {
     pub const BROADCAST: [u8; ADDRESS] = [0xFF; ADDRESS];
 
     /// Reply payload: the card's address (6 bytes), then 1 if the link
-    /// is up.
+    /// is up, then what the card does itself (OFFLOAD_ bits, K58).
     pub const INFO: u8 = 1;
-    pub const INFO_SIZE: usize = ADDRESS + 1;
+    pub const INFO_SIZE: usize = ADDRESS + 2;
+    /// The card fills in a frame's TCP or UDP checksum, as a HINT says
+    /// (K58). Without it, the driver does, in software.
+    pub const OFFLOAD_CHECKSUM: u8 = 1;
+    /// The card checks the checksums of what it receives, and the
+    /// driver says CHECKED before a frame whose checksums were right.
+    pub const OFFLOAD_CHECKED: u8 = 2;
+    /// The card cuts a TCP segment longer than a frame into frames of
+    /// a HINT's `segment` bytes of data (TSO).
+    pub const OFFLOAD_SEGMENT: u8 = 4;
     /// Bytes of a frame, with more to come.
     pub const PART: u8 = 2;
     /// The last bytes of a frame - or all of it.
@@ -2256,6 +2265,73 @@ pub mod nic {
     /// yet on the wire - as a driver killed mid-I/O would.
     pub const CRASH: u8 = 8;
     pub const CRASH_MAX: u64 = 1_000_000;
+
+    /// Before the pieces of a frame to send (K58): `[HINT, Hint's
+    /// bytes]` - its checksum is the card's to finish, and perhaps the
+    /// segment the card's to cut up. For that frame only.
+    pub const HINT: u8 = 9;
+    /// Before the pieces of a frame received (K58), from the driver:
+    /// the card checked its IP and TCP or UDP checksums, and they were
+    /// right. For that frame only.
+    pub const CHECKED: u8 = 10;
+
+    /// What a HINT says of the frame after it (K58).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Hint {
+        /// Where the checksummed bytes begin (the TCP or UDP header),
+        /// from the frame's start; the checksum field holds the
+        /// pseudo-header's sum, not inverted.
+        pub checksum_start: u16,
+        /// Where the checksum goes, from `checksum_start`.
+        pub checksum_offset: u16,
+        /// For a TCP segment longer than a frame: the data in each frame
+        /// the card cuts it into (TSO). 0: one frame, as it is.
+        pub segment: u16,
+    }
+
+    impl Hint {
+        pub const SIZE: usize = 6;
+
+        pub fn to_message(&self) -> [u8; 1 + Hint::SIZE] {
+            let [a, b] = self.checksum_start.to_le_bytes();
+            let [c, d] = self.checksum_offset.to_le_bytes();
+            let [e, f] = self.segment.to_le_bytes();
+            [HINT, a, b, c, d, e, f]
+        }
+
+        pub fn from_message(message: &[u8]) -> Option<Hint> {
+            let &[HINT, a, b, c, d, e, f] = message else { return None };
+            Some(Hint { checksum_start: u16::from_le_bytes([a, b]), checksum_offset: u16::from_le_bytes([c, d]), segment: u16::from_le_bytes([e, f]) })
+        }
+
+        /// The checksum finished in software, as a card would: the
+        /// ones'-complement sum of the frame from `checksum_start` on
+        /// (the pseudo-header's sum already in the field), inverted, in
+        /// its place. False if the hint does not fit the frame.
+        pub fn finish(&self, frame: &mut [u8]) -> bool {
+            let (start, at) = (usize::from(self.checksum_start), usize::from(self.checksum_start) + usize::from(self.checksum_offset));
+            if start > frame.len() || at + 2 > frame.len() {
+                return false;
+            }
+            let mut sum = 0u32;
+            for pair in frame[start..].chunks(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+            }
+            while sum > 0xFFFF {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let mut done = !(sum as u16);
+            // UDP's 0 means "no checksum": a sum of 0 is sent as all ones.
+            if done == 0 {
+                done = 0xFFFF;
+            }
+            frame[at..at + 2].copy_from_slice(&done.to_be_bytes());
+            true
+        }
+    }
+    /// The longest frame a HINT with a segment may come with: a TCP
+    /// segment of up to 16 KiB of data and its headers (K58's TSO).
+    pub const SEGMENTED_MAX: usize = 16 * 1024 + FRAME_MAX - 1460;
 
     /// A CRASH request: none for a count of 0 or past CRASH_MAX.
     pub fn crash_request(frames: u64) -> Option<[u8; 9]> {
@@ -2343,13 +2419,21 @@ pub mod nic {
         })
     }
 
-    /// Puts a frame together from its messages.
+    /// Puts a frame together from its messages - and its HINT or
+    /// CHECKED, if one came before it (K58).
     pub struct Assembler {
-        frame: [u8; FRAME_MAX],
+        frame: [u8; SEGMENTED_MAX],
         length: usize,
         /// The frame so far is longer than a frame may be: what is left
         /// of it is thrown away, up to and with its LAST.
         too_long: bool,
+        /// The HINT for the frame being put together, and the one for
+        /// the frame last made whole.
+        hint: Option<Hint>,
+        last_hint: Option<Hint>,
+        /// The same for CHECKED.
+        checked: bool,
+        last_checked: bool,
     }
 
     /// What one message did.
@@ -2361,27 +2445,75 @@ pub mod nic {
         Frame(&'a [u8]),
         /// The frame this message ended was longer than FRAME_MAX.
         TooLong,
-        /// Not a PART, a LAST or a DROP.
+        /// Not a PART, a LAST, a DROP, a HINT or a CHECKED.
         NotAFrame,
     }
 
     impl Assembler {
         pub const fn new() -> Assembler {
-            Assembler { frame: [0; FRAME_MAX], length: 0, too_long: false }
+            Assembler { frame: [0; SEGMENTED_MAX], length: 0, too_long: false, hint: None, last_hint: None, checked: false, last_checked: false }
+        }
+
+        /// The HINT that came with the frame last made whole (K58).
+        pub fn hint(&self) -> Option<Hint> {
+            self.last_hint
+        }
+
+        /// Whether a CHECKED came with the frame last made whole (K58).
+        pub fn checked(&self) -> bool {
+            self.last_checked
         }
 
         /// One message, as it was received (the op first).
         pub fn feed(&mut self, message: &[u8]) -> Fed<'_> {
+            self.feed_with(message).0
+        }
+
+        /// As `feed`, and with a frame made whole, its HINT and whether
+        /// it was CHECKED (K58).
+        pub fn feed_with(&mut self, message: &[u8]) -> (Fed<'_>, Option<Hint>, bool) {
+            let fed = self.take(message);
+            let (hint, checked) = (self.last_hint, self.last_checked);
+            let fed = match fed {
+                Taken::More => Fed::More,
+                Taken::Frame(length) => Fed::Frame(&self.frame[..length]),
+                Taken::TooLong => Fed::TooLong,
+                Taken::NotAFrame => Fed::NotAFrame,
+            };
+            (fed, hint, checked)
+        }
+
+        fn take(&mut self, message: &[u8]) -> Taken {
+            type Fed = Taken;
             let Some((&op, piece)) = message.split_first() else { return Fed::NotAFrame };
             if op == DROP {
                 self.length = 0;
                 self.too_long = false;
+                self.hint = None;
+                self.checked = false;
+                return Fed::More;
+            }
+            // Before a frame's first piece only.
+            if op == HINT && self.length == 0 {
+                return match Hint::from_message(message) {
+                    Some(hint) => {
+                        self.hint = Some(hint);
+                        Fed::More
+                    }
+                    None => Fed::NotAFrame,
+                };
+            }
+            if op == CHECKED && piece.is_empty() && self.length == 0 {
+                self.checked = true;
                 return Fed::More;
             }
             if op != PART && op != LAST {
                 return Fed::NotAFrame;
             }
-            match self.frame.get_mut(self.length..self.length + piece.len()) {
+            // A frame may be longer than FRAME_MAX only if the card is
+            // to cut it up.
+            let most = if self.hint.is_some_and(|hint| hint.segment != 0) { SEGMENTED_MAX } else { FRAME_MAX };
+            match self.frame[..most].get_mut(self.length..self.length + piece.len()) {
                 Some(room) if !self.too_long => {
                     room.copy_from_slice(piece);
                     self.length += piece.len();
@@ -2394,12 +2526,22 @@ pub mod nic {
             let (length, too_long) = (self.length, self.too_long);
             self.length = 0;
             self.too_long = false;
+            self.last_hint = self.hint.take();
+            self.last_checked = core::mem::take(&mut self.checked);
             if too_long {
                 Fed::TooLong
             } else {
-                Fed::Frame(&self.frame[..length])
+                Fed::Frame(length)
             }
         }
+    }
+
+    /// `Fed`, with a length for the frame: what `take` found.
+    enum Taken {
+        More,
+        Frame(usize),
+        TooLong,
+        NotAFrame,
     }
 
     impl Default for Assembler {
@@ -2649,6 +2791,60 @@ pub mod nic {
                 let frame = pattern(length);
                 assert_eq!(round_trip(&mut assembler, &frame), frame, "{length} bytes");
             }
+        }
+
+        #[test]
+        fn a_hint_or_checked_goes_with_the_next_frame_only() {
+            let mut assembler = Assembler::new();
+            let hint = Hint { checksum_start: 34, checksum_offset: 16, segment: 1460 };
+            assert_eq!(Hint::from_message(&hint.to_message()), Some(hint));
+            assert_eq!(Hint::from_message(&[HINT, 1, 2]), None);
+            // A segment longer than a frame: only with a hint that says so.
+            let long = pattern(8000);
+            assert_eq!(assembler.feed(&hint.to_message()), Fed::More);
+            assert_eq!(round_trip(&mut assembler, &long), long);
+            assert_eq!(assembler.hint(), Some(hint));
+            assert!(!assembler.checked());
+            let frame = pattern(100);
+            assert_eq!(round_trip(&mut assembler, &frame), frame);
+            assert_eq!(assembler.hint(), None, "for that frame only");
+            assert!(matches!(assembler.feed(&[PART, 1]), Fed::More));
+            let mut tail = std::vec![LAST];
+            tail.extend_from_slice(&long[..FRAME_MAX]);
+            assert_eq!(assembler.feed(&tail), Fed::TooLong, "longer than a frame, with no hint");
+            // CHECKED, for the next frame; not in the middle of one.
+            assert_eq!(assembler.feed(&[CHECKED]), Fed::More);
+            assert_eq!(round_trip(&mut assembler, &frame), frame);
+            assert!(assembler.checked());
+            assert_eq!(round_trip(&mut assembler, &frame), frame);
+            assert!(!assembler.checked());
+            assert_eq!(assembler.feed(&[PART, 1]), Fed::More);
+            assert_eq!(assembler.feed(&[CHECKED]), Fed::NotAFrame);
+            assert_eq!(assembler.feed(&hint.to_message()), Fed::NotAFrame);
+            assert_eq!(assembler.feed(&[DROP]), Fed::More);
+        }
+
+        #[test]
+        fn a_checksum_finished_as_a_card_would() {
+            // A UDP header (ports 1 and 2, length 10) and two bytes, the
+            // field holding a pseudo-header sum of 0x1234.
+            let mut frame = std::vec![0u8; 14];
+            frame[4..].copy_from_slice(&[0, 1, 0, 2, 0, 10, 0x12, 0x34, 0xAB, 0xCD]);
+            let hint = Hint { checksum_start: 4, checksum_offset: 6, segment: 0 };
+            assert!(hint.finish(&mut frame));
+            // The sum over what was summed, the result in it, is all ones.
+            let mut sum = 0u32;
+            for pair in frame[4..].chunks(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            let field = u16::from_be_bytes([frame[10], frame[11]]);
+            let rest = sum - u32::from(field) + 0x1234;
+            let mut folded = rest;
+            while folded > 0xFFFF {
+                folded = (folded & 0xFFFF) + (folded >> 16);
+            }
+            assert_eq!(field, !(folded as u16));
+            assert!(!Hint { checksum_start: 13, checksum_offset: 6, segment: 0 }.finish(&mut frame), "past the end");
         }
 
         #[test]
