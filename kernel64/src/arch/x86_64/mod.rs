@@ -39,6 +39,14 @@ pub fn console_write_bytes(bytes: &[u8]) {
     serial::write_bytes(bytes);
 }
 
+/// Whether the console could take a chunk (console::CHUNK, twice that
+/// with every "\n" a "\r\n") without waiting (K22). Not asked of the
+/// PC's 16550 yet: always no, and the tick writes its TICK_CHUNK as
+/// before.
+pub fn console_empty() -> bool {
+    false
+}
+
 /// Replaces the bootloader's descriptor tables with the kernel's own:
 /// a GDT with kernel and user segments, a TSS with a separate stack for
 /// double faults, and an IDT that catches every CPU exception.
