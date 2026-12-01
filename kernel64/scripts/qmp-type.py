@@ -108,6 +108,16 @@ class Qmp:
     def events(self, events):
         self.run("input-send-event", events=events)
 
+    def press(self, name):
+        """Types one key, by the monitor's name ("shift-h"): its downs
+        and ups in one event batch, queued together. `sendkey` sent the
+        up from a timer 100 ms after the down, and a busy host ran it
+        more than the repeat delay late: a key typed came out repeated
+        (K?-repeat-under-load, journal entry 250)."""
+        keys = name.split("-")
+        event = lambda key, down: {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+        self.events([event(key, True) for key in keys] + [event(key, False) for key in reversed(keys)])
+
     def use(self, name):
         # "* Mouse #2: QEMU Virtio Tablet (absolute)", one line a device.
         listing = self.run("human-monitor-command", **{"command-line": "info mice"})
@@ -188,6 +198,11 @@ def main():
         elif token.startswith("!"):
             qmp.monitor(token[1:].replace(",", " "))
             time.sleep(0.2)
+            # A key held on purpose: its up waits in QEMU's queue behind
+            # the hold, and `press` does not queue - wait the hold out.
+            parts = token[1:].split(",")
+            if parts[0] == "sendkey" and len(parts) == 3:
+                time.sleep(int(parts[2]) / 1000)
         elif token.startswith("@"):
             pointer(qmp, token)
             # The device's interrupt, the driver, the display: give the
@@ -199,7 +214,7 @@ def main():
                 last = expected[entered]
                 entered += 1
                 last_before = count(log, last) if last is not None else 0
-            qmp.monitor(f"sendkey {token}")
+            qmp.press(token)
             time.sleep(0.05)
     if not has_run(10):
         print("qmp-type: the last line typed did not run", file=sys.stderr)
