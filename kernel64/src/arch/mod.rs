@@ -38,7 +38,7 @@ mod aarch64;
 pub use self::aarch64::{
     breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
     disable_interrupts,
-    enable_interrupts, frame_pointer, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pl031_seconds, report, restore_interrupts,
+    enable_interrupts, frame_pointer, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pl031_seconds, pl031_set, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
 };
 

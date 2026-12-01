@@ -51,6 +51,39 @@ fn read_all() -> CmosRegisters {
     }
 }
 
+fn write(register: u8, value: u8) {
+    // SAFETY: the CMOS chip's ports; called by `set` alone, with
+    // interrupts off.
+    unsafe {
+        outb(SELECT, register);
+        outb(DATA, value);
+    }
+}
+
+/// Status B: the chip stops moving its registers on while the date is
+/// written.
+const SET: u8 = 0x80;
+
+/// Sets the clock to `seconds` since 1970 (K156), in whatever format it
+/// keeps (status B); then reads it back: what it now says, or None.
+pub fn set(seconds: u64) -> Option<u64> {
+    let were_enabled = super::disable_interrupts();
+    let status_b = read(STATUS_B);
+    let date = kernel64::rtc::Date::from_unix_seconds(seconds);
+    let written = CmosRegisters::from_date(&date, status_b & !SET).map(|registers| {
+        write(STATUS_B, status_b | SET);
+        write(0x00, registers.second);
+        write(0x02, registers.minute);
+        write(0x04, registers.hour);
+        write(0x07, registers.day);
+        write(0x08, registers.month);
+        write(0x09, registers.year);
+        write(STATUS_B, status_b & !SET);
+    });
+    super::restore_interrupts(were_enabled);
+    written.and_then(|()| self::seconds())
+}
+
 /// Seconds since 1970 the clock says, or None if what it says is not a
 /// date.
 pub fn seconds() -> Option<u64> {

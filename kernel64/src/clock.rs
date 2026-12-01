@@ -71,6 +71,12 @@ pub fn counter_at(ns: u64) -> u64 {
 }
 
 /// The time of day, in nanoseconds since 1 January 1970 UTC.
+/// The time of day is `nanoseconds` since 1970 from now on (K156):
+/// MONOTONIC goes on as it was; REALTIME jumps.
+pub fn set_realtime(nanoseconds: u64) {
+    EPOCH.store(nanoseconds.saturating_sub(monotonic()), Ordering::Relaxed);
+}
+
 pub fn realtime() -> u64 {
     EPOCH.load(Ordering::Relaxed) + monotonic()
 }

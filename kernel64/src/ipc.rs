@@ -959,6 +959,32 @@ pub fn require_power(handle: Handle) -> Result<(), Error> {
     }
 }
 
+/// CLOCK_SET (K156): the time of day, by whoever holds the system with
+/// WRITE; written to the real-time clock too, and read back.
+pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
+    match me()?.handles.lock().get(system, Rights(abi::rights::WRITE))? {
+        Object::System => {}
+        _ => return Err(Error::WrongType),
+    }
+    let was = crate::clock::realtime();
+    crate::clock::set_realtime(nanoseconds);
+    let seconds = nanoseconds / 1_000_000_000;
+    #[cfg(target_arch = "x86_64")]
+    let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
+    #[cfg(target_arch = "aarch64")]
+    let (rtc, name) = (crate::arch::pl031_set(seconds), "the PL031");
+    let moved = nanoseconds as i128 - was as i128;
+    kprintln!(
+        "[clock] set to {} UTC by process {} ({} ms from what it said); {} now says {}",
+        kernel64::rtc::Date::from_unix_seconds(seconds),
+        crate::process::current().map_or(0, |p| p.pid),
+        moved / 1_000_000,
+        name,
+        rtc.map_or(alloc::string::String::from("nothing"), |seconds| alloc::format!("{} UTC", kernel64::rtc::Date::from_unix_seconds(seconds)))
+    );
+    Ok(0)
+}
+
 fn require_system(handle: Handle) -> Result<(), Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::System => Ok(()),

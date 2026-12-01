@@ -37,6 +37,10 @@
 #   ping 10.0.2.2 1                 and the answer dropped by it
 #   netfilter clear                 then no rules,
 #   ping 10.0.2.2 1                 and the answer comes
+#   timesync 10.0.2.2:NTP           the clock set from ntp-host.py's
+#                                   time server (K156): 2030, which the
+#                                   machine could not have had by chance;
+#                                   the RTC written too
 #   netinfo                         what the service counted
 #
 # Meanwhile the host connects to tcpecho and to cnet (see tcp-host.py).
@@ -86,6 +90,16 @@ done
 [ -s "$LOG.dns" ] || { kill $peer $names 2>/dev/null; fail "the name server (dns-host.py) did not start"; }
 read -r dns_port < "$LOG.dns"
 dns="10.0.2.2:$dns_port"
+rm -f "$LOG.ntp"
+"$HERE/ntp-host.py" "$LOG.ntp" &
+times=$!
+ticks=0
+until [ -s "$LOG.ntp" ] || [ $ticks -ge 50 ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+done
+[ -s "$LOG.ntp" ] || { kill $peer $names $times 2>/dev/null; fail "the time server (ntp-host.py) did not start"; }
+read -r ntp_port < "$LOG.ntp"
 
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
@@ -94,7 +108,7 @@ $(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
 $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
 $(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
 $(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
-$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys 'netinfo') ret ~"
+$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
 # Every packet to LOG.pcap: when netinfo counts a "no such connection"
 # answer, tcp-resets.py says which segment it answered (TheTaaJ K52).
@@ -109,7 +123,7 @@ else
     DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0 $DUMP" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 fi
-kill -TERM $peer $names 2>/dev/null
+kill -TERM $peer $names $times 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
 grep -q '^host: ok: 5 checks; 3 connections from the machine served, 300029 bytes' "$LOG.host" || fail "the host did not see what it should have"
@@ -131,6 +145,8 @@ said '^no answer from 10\.0\.2\.2: seq=1' "the filter did not drop the ping's an
 said '^netfilter: 0 rules' "netfilter did not clear the rules"
 said '^56 bytes from 10\.0\.2\.2: seq=1' "with no rules, the ping was not answered"
 said '^filtered [1-9][0-9]* packets dropped' "netinfo did not count what the filter dropped"
+said '^timesync: the clock is now 2030-01-02 03:04:[0-5][0-9] UTC' "timesync did not set the clock from the time server (K156)"
+said '\[clock\] set to 2030-01-02 03:04:[0-5][0-9] UTC by process [0-9]+ .*now says 2030-01-02 03:04:[0-5][0-9] UTC' "the real-time clock was not written (K156)"
 said '^cnet: self: [0-9]+ checks, all passed' "cnet self: this machine did not reach itself (loopback, UDP, non-blocking, poll or many sockets)"
 said '^cnet: taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not find taaj.test's first address"
 said '^cnet: taaj\.test is 10\.0\.2\.98, port 80' "getaddrinfo did not find taaj.test's second address"

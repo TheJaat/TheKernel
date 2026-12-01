@@ -561,11 +561,33 @@ pub mod fault_tests {
     }
 }
 
+/// Where the PL031 is mapped, once `pl031_seconds` has read it (K156).
+static PL031: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the PL031 to `seconds` since 1970 (K156): its load register, at
+/// offset 8, is where the count starts again. What it then says, or
+/// None if there is none, or a count past 32 bits.
+pub fn pl031_set(seconds: u64) -> Option<u64> {
+    let base = PL031.load(core::sync::atomic::Ordering::Relaxed);
+    let seconds = u32::try_from(seconds).ok();
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the PL031's registers, mapped by `pl031_seconds` as device
+    // memory: writing the load register sets the count.
+    unsafe {
+        ((base + 8) as *mut u32).write_volatile(seconds?);
+        let now = (base as *const u32).read_volatile();
+        (now != 0).then_some(u64::from(now))
+    }
+}
+
 /// What the PL031 real-time clock at `registers` says: its data
 /// register, at offset 0, counts seconds since 1970. None if it reads
 /// 0 - a clock never set.
 pub fn pl031_seconds(registers: kernel64::devicetree::Range) -> Option<u64> {
     let base = crate::mm::map_mmio(registers.start, registers.size.max(0x1000));
+    PL031.store(base as usize, core::sync::atomic::Ordering::Relaxed);
     // SAFETY: mapped just now as device memory; reading the data
     // register only reads the count.
     let seconds = unsafe { (base as *const u32).read_volatile() };

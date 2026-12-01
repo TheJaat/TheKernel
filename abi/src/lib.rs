@@ -390,6 +390,14 @@ pub mod call {
     /// on one port; a key goes to one of them. deadline: a tick count, or
     /// wait::FOREVER; TimedOut past it.
     pub const PORT_WAIT: u64 = 58;
+    /// clock_set(system, nanoseconds) - sets the time of day (the
+    /// REALTIME clock) to `nanoseconds` since 1970, UTC, and writes it to
+    /// the machine's real-time clock, which keeps it while the machine
+    /// is off (K156, TheTaaJ net-4: what network time found). `system`
+    /// is a handle to the system with WRITE - init's, and what it gives
+    /// on; a copy with no rights (what programs get, to look) is
+    /// AccessDenied. MONOTONIC does not move.
+    pub const CLOCK_SET: u64 = 59;
 }
 
 /// PORT_BIND's words (K?-port).
@@ -2994,6 +3002,16 @@ pub mod net {
     pub const FILTER_SET: u8 = 6;
     /// `[FILTER_GET]`: the rules. Answer: `[OK, rules...]`.
     pub const FILTER_GET: u8 = 7;
+    /// `[TIME_SYNC, address (4), port (2)]` (K156), on "net.admin"'s
+    /// channel: the service asks the time server there (SNTP) and sets
+    /// the clock. Answer, when it has: `[OK, the time now (8: ns since
+    /// 1970), how far the clock moved (8: i64 ns), the server's stratum
+    /// (1)]`; or TIMED_OUT (no answer in two tries), NOT_ALLOWED (not
+    /// net.admin's channel, or the service was not given the clock),
+    /// NO_ROOM (another is being asked), IN_USE (a program has NTP's
+    /// port, 123, which the question goes from).
+    pub const TIME_SYNC: u8 = 8;
+    pub const TIME_SYNC_REPLY: usize = 1 + 8 + 8 + 1;
     pub const FILTER_RULES_MAX: usize = 16;
     /// Ports below this are for programs given "net.admin" only (K56):
     /// a program with "net" may bind or listen on those from here up.
