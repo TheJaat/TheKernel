@@ -16,9 +16,12 @@
 #   cnet send HOST ASK hello ...    the same from C, with socket calls
 #   tcpsend HOST CLOSED             refused: nothing listens there
 #   tcpsend 10.0.2.99 80            nobody has that address
+#   tcpecho 7 1                     refused: tcpecho has port 7 (typed
+#                                   while the first still listens: the
+#                                   host waits for cnet's refusal below
+#                                   before its last connection)
 #   cnet serve 7 1                  refused: a port below 1024, and cnet
 #                                   has "net", not "net.admin" (K56)
-#   tcpecho 7 1                     refused: tcpecho has port 7
 #   cnet serve 8000 2               two connections from the host, in C
 #   cnet self                       this machine to itself, from C (K33,
 #                                   K49, K55): UDP and TCP to 127.0.0.1,
@@ -86,10 +89,10 @@ dns="10.0.2.2:$dns_port"
 
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
-$(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'cnet serve 7 1') ret ~ \
+$(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'tcpecho 7 1') ret ~ $(keys 'cnet serve 7 1') ret ~ \
 $(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
 $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
-$(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ $(keys 'tcpecho 7 1') ret ~ \
+$(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
 $(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
 $(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys 'netinfo') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
