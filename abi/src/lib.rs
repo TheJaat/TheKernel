@@ -1147,8 +1147,15 @@ pub mod rights {
     pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL | DEBUG;
 }
 
-/// Most bytes in one message.
-pub const MESSAGE_MAX: u64 = 1024;
+/// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).
+/// A file read, a stream's piece, a pipe's write go in one message of up
+/// to this. Not more: a channel's queue of CHANNEL_QUEUE_MAX full
+/// messages is then 512 KiB, an eighth of what a program may have queued
+/// in all; and programs keep buffers of this size, often on the stack.
+pub const MESSAGE_MAX: u64 = 16 << 10;
+/// What MESSAGE_MAX was before K63: the protocols that keep their
+/// pieces to it (a NIC's frame pieces, a datagram) say so with this.
+pub const MESSAGE_SMALL: u64 = 1024;
 /// The u64s channel_call's request is made of (K61).
 pub const CALL_REQUEST_WORDS: usize = 9;
 /// Most handles in one message.
@@ -2251,8 +2258,10 @@ pub mod nic {
     pub const OK: u8 = 0;
     pub const BAD_REQUEST: u8 = 1;
 
-    /// Most bytes of a frame in one message.
-    pub const PIECE_MAX: usize = super::MESSAGE_MAX as usize - 1;
+    /// Most bytes of a frame in one message: kept to MESSAGE_SMALL's,
+    /// though a message may now carry a whole frame - that is the
+    /// network lane's K54, with its tests at these boundaries.
+    pub const PIECE_MAX: usize = super::MESSAGE_SMALL as usize - 1;
 
     /// What the driver has counted since it started.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2789,7 +2798,9 @@ pub mod net {
     /// The most data in one datagram here: what a message carries.
     /// (A packet could carry 1472 bytes; a datagram that arrives with
     /// more than this is dropped and counted.)
-    pub const DATAGRAM_MAX: usize = super::MESSAGE_MAX as usize - DATAGRAM_HEADER;
+    /// (Kept to MESSAGE_SMALL's, though a message may carry more: a
+    /// datagram is one packet here, without IP fragments.)
+    pub const DATAGRAM_MAX: usize = super::MESSAGE_SMALL as usize - DATAGRAM_HEADER;
 
     /// Writes a socket's message into `out`; its length. None if the
     /// data is more than DATAGRAM_MAX or `out` too small.
@@ -2972,7 +2983,7 @@ pub mod net {
             assert_eq!(connect_decode(&connect_encode([10, 0, 2, 2], 0)), None, "there is no port 0");
             // A stream's message is a whole message: one byte of kind,
             // the rest data.
-            assert_eq!(STREAM_DATA_MAX, 1023);
+            assert_eq!(STREAM_DATA_MAX, crate::MESSAGE_MAX as usize - 1);
             // Every status has words of its own.
             let words: [&str; 10] = core::array::from_fn(|status| describe(status as u8));
             for (n, text) in words.iter().enumerate() {
