@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""wav-tones.py WAV: the tones in a recording, one line each.
+
+A tone is a run of samples louder than a twentieth of full volume (in
+the first channel), gaps of under 10 ms inside it allowed. For each:
+its start and length in milliseconds, and its frequency - from how
+often the wave changes sign, so a square wave and a sine give the
+same. Used by audio-test.sh on what QEMU's `wav` audiodev recorded.
+"""
+import struct
+import sys
+import wave
+
+with wave.open(sys.argv[1], "rb") as w:
+    channels, width, rate, frames = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+    data = w.readframes(frames)
+if width != 2:
+    sys.exit(f"wav-tones: {width}-byte samples, not 2")
+samples = struct.unpack(f"<{len(data) // 2}h", data)[::channels]
+loud = 32768 // 20
+gap = rate // 100
+tones = []
+start = last = None
+for n, s in enumerate(samples):
+    if abs(s) > loud:
+        if start is None or n - last > gap:
+            if start is not None:
+                tones.append((start, last))
+            start = n
+        last = n
+if start is not None:
+    tones.append((start, last))
+print(f"{rate} Hz, {channels} channel(s), {frames} frames")
+for a, b in tones:
+    if b - a < rate // 50:
+        continue  # a click, not a tone
+    piece = samples[a:b + 1]
+    changes = sum(1 for x, y in zip(piece, piece[1:]) if (x < 0) != (y < 0) and abs(x - y) > loud)
+    seconds = (b - a + 1) / rate
+    print(f"tone at {1000 * a // rate} ms: {round(1000 * seconds)} ms, {round(changes / 2 / seconds)} Hz")
