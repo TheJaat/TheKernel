@@ -402,12 +402,16 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool) -> Result<u64, Err
             // (K93), so a 3 GiB object is 1536 entries, not 786432.
             let run = &all[n..all.len().min(n + BIG_PAGE_FRAMES)];
             // Plain memory only: a device's keeps its cache flags in
-            // pages of 4 KiB, as ever.
+            // pages of 4 KiB, as ever. And only where nothing is left
+            // in the window: an earlier mapping of 4 KiB pages there
+            // leaves its (empty) table behind, and the window's entry
+            // then is that table - the pages go into it instead.
             let big = plain
                 && run.len() == BIG_PAGE_FRAMES
                 && page.is_aligned(BIG)
                 && run[0].is_aligned(BIG)
-                && run.iter().enumerate().all(|(i, f)| f.as_u64() == run[0].as_u64() + i as u64 * PAGE_SIZE);
+                && run.iter().enumerate().all(|(i, f)| f.as_u64() == run[0].as_u64() + i as u64 * PAGE_SIZE)
+                && tables.window_is_empty(page);
             let size = if big { PageSize::Size2M } else { PageSize::Size4K };
             if tables.map(page, run[0], size, flags, frames).is_err() {
                 return Err(n); // out of frames for page tables
