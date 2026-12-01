@@ -549,8 +549,15 @@ pub struct DeviceSlot {
 /// controller's own number for it - private interrupts are 16 to 31,
 /// shared ones follow from 32 - and whether it is edge-triggered
 /// (flags 1 and 2; 4 and 8 are levels).
-pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> (u32, bool) {
-    (number + if kind == 1 { 16 } else { 32 }, flags & 0b11 != 0)
+///
+/// None for a number the controller cannot have: it numbers interrupts
+/// below 1020, so a private one must be under 16 and a shared one under
+/// 988. Unchecked, `number + 32` for a number near 2^32 wrapped round
+/// in the kernel's build to a small, wrong interrupt - silently (K196,
+/// found by `ci`'s fuzzing, entry 162; journal entry 260).
+pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> Option<(u32, bool)> {
+    let (base, count) = if kind == 1 { (16, 16) } else { (32, 1020 - 32) };
+    (number < count).then(|| (number + base, flags & 0b11 != 0))
 }
 
 /// A PL011 serial port.
@@ -646,7 +653,7 @@ impl<'a> Machine<'a> {
                     let (Some(kind), Some(number), Some(flags)) = (numbers.next(), numbers.next(), numbers.next()) else {
                         break;
                     };
-                    *slot = Some(gic_interrupt(kind, number, flags).0);
+                    *slot = gic_interrupt(kind, number, flags).map(|(interrupt, _)| interrupt);
                 }
             }
 
@@ -654,10 +661,10 @@ impl<'a> Machine<'a> {
                 if let Some(registers) = node.reg().next().filter(|range| range.size > 0) {
                     let mut numbers = node.numbers("interrupts");
                     let (interrupt, edge) = match (numbers.next(), numbers.next(), numbers.next()) {
-                        (Some(kind), Some(number), Some(flags)) => {
-                            let (interrupt, edge) = gic_interrupt(kind, number, flags);
-                            (Some(interrupt), edge)
-                        }
+                        (Some(kind), Some(number), Some(flags)) => match gic_interrupt(kind, number, flags) {
+                            Some((interrupt, edge)) => (Some(interrupt), edge),
+                            None => (None, false),
+                        },
                         _ => (None, false),
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
@@ -726,7 +733,7 @@ impl<'a> Machine<'a> {
             .and_then(|clock| clock.number("clock-frequency"));
         let mut numbers = node.numbers("interrupts");
         let interrupt = match (numbers.next(), numbers.next(), numbers.next()) {
-            (Some(kind), Some(number), Some(flags)) => Some(gic_interrupt(kind, number, flags)),
+            (Some(kind), Some(number), Some(flags)) => gic_interrupt(kind, number, flags),
             _ => None,
         };
         Some(Serial { registers, clock_hz, chosen, interrupt })
@@ -1391,9 +1398,21 @@ mod tests {
 
     #[test]
     fn interrupt_numbers_are_the_controllers_own() {
-        assert_eq!(gic_interrupt(1, 11, 0xF08), (27, false)); // the virtual timer: private, level
-        assert_eq!(gic_interrupt(0, 16, 1), (48, true)); // the first virtio slot: shared, rising edge
-        assert_eq!(gic_interrupt(0, 1, 4), (33, false)); // the serial port: shared, level
+        assert_eq!(gic_interrupt(1, 11, 0xF08), Some((27, false))); // the virtual timer: private, level
+        assert_eq!(gic_interrupt(0, 16, 1), Some((48, true))); // the first virtio slot: shared, rising edge
+        assert_eq!(gic_interrupt(0, 1, 4), Some((33, false))); // the serial port: shared, level
+    }
+
+    /// K196: numbers the controller cannot have are refused, not
+    /// wrapped round - the fuzzer's `interrupts = <0 0xffffffff 4>` gave
+    /// interrupt 31.
+    #[test]
+    fn interrupt_numbers_out_of_the_controllers_range_are_refused() {
+        assert_eq!(gic_interrupt(0, 0xffff_ffff, 4), None);
+        assert_eq!(gic_interrupt(0, 988, 4), None);
+        assert_eq!(gic_interrupt(0, 987, 4), Some((1019, false)));
+        assert_eq!(gic_interrupt(1, 16, 4), None);
+        assert_eq!(gic_interrupt(1, 15, 4), Some((31, false)));
     }
 
     #[test]
