@@ -355,6 +355,36 @@ pub mod call {
     /// device's, or DMA memory a device may write). Sealing a sealed
     /// object does nothing.
     pub const MEMORY_SEAL: u64 = 53;
+    /// port_create() -> handle - a port (K?-port, TheTaaJ ipc-2): one
+    /// wait for any number of channels. The handle has SEND (bind),
+    /// RECEIVE (wait), DUPLICATE and TRANSFER. Counted as a channel
+    /// against the maker's limits.
+    pub const PORT_CREATE: u64 = 54;
+    /// port_bind(port, handle, key, what) - the channel end `handle`
+    /// tells the port, under `key`, when it is ready for `what`
+    /// (wait::READY: a message or a closed peer, needs RECEIVE on it;
+    /// wait::WRITABLE: room to send, needs SEND). A key is handed out by
+    /// port_wait once, then sleeps until bound again: binding a key again
+    /// re-arms it (and may name another end or `what`). what =
+    /// port::UNBIND forgets the key (`handle` unused). The binding lasts
+    /// while the end is open somewhere; it holds nothing open itself.
+    /// TooManyHandles past port::BINDINGS_MAX keys.
+    pub const PORT_BIND: u64 = 55;
+    /// port_wait(port, keys, capacity, deadline) -> count - waits until
+    /// at least one bound key is ready, writes up to `capacity` of them
+    /// (u64s) at `keys`, and disarms each written: the caller binds it
+    /// again when it wants to hear of it again. Several threads may wait
+    /// on one port; a key goes to one of them. deadline: a tick count, or
+    /// wait::FOREVER; TimedOut past it.
+    pub const PORT_WAIT: u64 = 56;
+}
+
+/// PORT_BIND's words (K?-port).
+pub mod port {
+    /// `what`: forget the key.
+    pub const UNBIND: u64 = 2;
+    /// Keys one port may have.
+    pub const BINDINGS_MAX: usize = 4096;
 }
 
 /// What an entry of object_wait_for waits for (K64).
@@ -1132,8 +1162,8 @@ pub const SPAWN_HANDLES_MAX: u64 = 8;
 /// started with: init watches every service, and an answer from each;
 /// and a file service watches every file its clients have open (J60).
 /// A wait joins the wait queue of each handle, so it costs in
-/// proportion: a port - one queue for many channels - is the way past
-/// that (lanes: ipc).
+/// proportion: a port (PORT_CREATE) - one queue for many channels - is
+/// the way past that.
 pub const WAIT_HANDLES_MAX: u64 = 256;
 /// Longest program name.
 pub const PROGRAM_NAME_MAX: u64 = 64;

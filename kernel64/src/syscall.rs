@@ -102,6 +102,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::OBJECT_WAIT_FOR => ipc::object_wait_for(args[0], args[1], args[2]),
             call::CHANNEL_CALL => ipc::call(args[0], args[1]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
+            call::PORT_CREATE => ipc::port_create(),
+            call::PORT_BIND => ipc::port_bind(args[0], args[1], args[2], args[3]),
+            call::PORT_WAIT => ipc::port_wait(args[0], args[1], args[2], args[3]),
             // Taken before dispatch, by the architecture's own code: it
             // changes every register. Here only if that code did not.
             call::SIGNAL_RETURN => Err(Error::UnknownCall),
@@ -148,6 +151,8 @@ fn allocates(number: u64) -> bool {
         call::CHANNEL_CREATE
             | call::CHANNEL_SEND
             | call::CHANNEL_CALL
+            | call::PORT_CREATE
+            | call::PORT_BIND
             | call::HANDLE_DUPLICATE
             | call::PROCESS_SPAWN
             | call::PROCESS_SPAWN_IMAGE

@@ -64,6 +64,8 @@ pub enum Object {
     Pressure,
     /// The right to look at the whole system: memory, processes.
     System,
+    /// A port (K?-port): one wait for many channels.
+    Port(Arc<Port>),
     /// The right to ask the firmware to switch the machine off or reset
     /// it (AArch64's PSCI; power.rs). Only init is given one. (A PC
     /// has none: its power is ACPI's ports.)
@@ -96,6 +98,45 @@ struct Shared {
     /// Whose it is (K103): the account of the program that made it,
     /// given back its count when the channel goes. None for the kernel's.
     account: Option<Arc<Account>>,
+    /// The ports told when an end becomes ready (K?-port). Taken after
+    /// the channel's state is let go, before a port's.
+    watches: IrqLock<Vec<Watch>>,
+}
+
+/// A port's binding, as the channel keeps it.
+struct Watch {
+    port: alloc::sync::Weak<Port>,
+    end: usize,
+    what: u64,
+    key: u64,
+}
+
+impl Shared {
+    /// A message at `end`, or its peer gone: who waits, and the ports.
+    fn readable_now(&self, end: usize) {
+        self.readable[end].wake_all();
+        self.tell_ports(end, abi::wait::READY);
+    }
+
+    /// Room to send from `end`, or its peer gone (K64).
+    fn writable_now(&self, end: usize) {
+        self.writable[end].wake_all();
+        self.tell_ports(end, abi::wait::WRITABLE);
+    }
+
+    fn tell_ports(&self, end: usize, what: u64) {
+        let mut watches = self.watches.lock();
+        if watches.is_empty() {
+            return;
+        }
+        // Ports gone since: their bindings with them.
+        watches.retain(|watch| watch.port.strong_count() > 0);
+        for watch in watches.iter().filter(|w| w.end == end && w.what == what) {
+            if let Some(port) = watch.port.upgrade() {
+                port.post(watch.key);
+            }
+        }
+    }
 }
 
 pub struct ChannelEnd {
@@ -133,6 +174,7 @@ fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
         writable: [WaitQueue::new(), WaitQueue::new()],
         carried: AtomicUsize::new(0),
         account,
+        watches: IrqLock::new(Vec::new()),
     });
     let end = |n| Object::Channel(Arc::new(ChannelEnd { shared: Arc::clone(&shared), end: n }));
     (end(0), end(1))
@@ -194,9 +236,9 @@ impl Drop for ChannelEnd {
         let unread = self.shared.state.lock().close(self.end);
         let ends: usize = unread.iter().map(|m| ends_in(&m.handles)).sum();
         self.shared.carried.fetch_sub(ends, Ordering::Relaxed);
-        self.shared.readable[peer(self.end)].wake_all();
+        self.shared.readable_now(peer(self.end));
         // A send to a closed end fails at once: no longer a wait.
-        self.shared.writable[peer(self.end)].wake_all();
+        self.shared.writable_now(peer(self.end));
         bury(unread);
     }
 }
@@ -310,7 +352,7 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
     drop(nesting);
     drop(table);
     crate::tracing::point(abi::trace::kind::SEND, length);
-    end.shared.readable[peer(end.end)].wake_all();
+    end.shared.readable_now(peer(end.end));
     Ok(0)
 }
 
@@ -365,7 +407,7 @@ fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handl
         drop(state);
         end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
         // Room for one more: who waits to send to this end (K64).
-        end.shared.writable[peer(end.end)].wake_all();
+        end.shared.writable_now(peer(end.end));
         let installed: Vec<Handle> = message
             .handles
             .into_iter()
@@ -742,7 +784,7 @@ pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Resul
     })?;
     end.shared.carried.fetch_add(ends, Ordering::Relaxed);
     drop(nesting);
-    end.shared.readable[peer(end.end)].wake_all();
+    end.shared.readable_now(peer(end.end));
     Ok(())
 }
 
@@ -810,6 +852,8 @@ enum Waitable {
     Process(Arc<process::Process>),
     Interrupt(&'static InterruptLine),
     Pressure,
+    /// A key waiting to be handed out (K?-port).
+    Port(Arc<Port>),
 }
 
 impl Waitable {
@@ -822,6 +866,7 @@ impl Waitable {
             Waitable::Process(p) => p.exit_code().is_some(),
             Waitable::Interrupt(line) => line.is_pending(),
             Waitable::Pressure => crate::pressure::ready(),
+            Waitable::Port(port) => port.has_pending(),
         }
     }
 
@@ -832,6 +877,7 @@ impl Waitable {
             Waitable::Process(_) => &process::EXITS,
             Waitable::Interrupt(line) => line.waiters(),
             Waitable::Pressure => &crate::pressure::WAITERS,
+            Waitable::Port(port) => &port.waiters,
         }
     }
 }
@@ -882,6 +928,10 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
                     Ok(Waitable::Interrupt(line))
                 }
                 (Object::Pressure, abi::wait::READY) => Ok(Waitable::Pressure),
+                (Object::Port(port), abi::wait::READY) => {
+                    table.get(h, Rights(rights::RECEIVE))?;
+                    Ok(Waitable::Port(Arc::clone(port)))
+                }
                 (_, abi::wait::READY | abi::wait::WRITABLE) => Err(Error::WrongType),
                 _ => Err(Error::InvalidArgument),
             })
@@ -966,4 +1016,215 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
     }
     process::copy_to_user(out, &words_to_bytes(&words))?;
     Ok(all.len() as u64)
+}
+
+// ---- ports (K?-port, TheTaaJ ipc-2) ----------------------------------------
+//
+// One wait for any number of channels. `object_wait` joins the wait queue
+// of every handle it is given, and checks each: its cost grows with them,
+// and it takes at most WAIT_HANDLES_MAX. A port is one queue. Each channel
+// end bound to it keeps a note (`Watch`) and, when it becomes ready,
+// queues the binding's key at the port; a wait takes keys from the queue.
+// What a wait costs grows with the keys that are ready, not with those
+// bound.
+//
+// A key, once handed out, sleeps until it is bound again (one-shot): with
+// several threads waiting on one port, one channel is served by one of
+// them at a time, and a key cannot be handed out twice for one message.
+// A key handed out is checked first: a queued key whose channel is no
+// longer ready (its message taken meanwhile) is passed over, and stays
+// armed.
+
+pub struct Port {
+    state: IrqLock<PortState>,
+    waiters: WaitQueue,
+    /// Whose it is: counted as a channel (K103).
+    account: Option<Arc<Account>>,
+}
+
+struct PortState {
+    bindings: alloc::collections::BTreeMap<u64, Binding>,
+    /// Keys told ready, in order, each at most once.
+    queued: alloc::collections::VecDeque<u64>,
+}
+
+struct Binding {
+    end: alloc::sync::Weak<ChannelEnd>,
+    what: u64,
+    /// Handed out only while armed: binding again arms it.
+    armed: bool,
+    /// In `queued` now.
+    queued: bool,
+}
+
+impl Port {
+    /// `key`'s channel is ready: queued, if armed and not queued yet.
+    fn post(&self, key: u64) {
+        let mut state = self.state.lock();
+        let Some(binding) = state.bindings.get_mut(&key) else { return };
+        if !binding.armed || binding.queued {
+            return;
+        }
+        binding.queued = true;
+        state.queued.push_back(key);
+        drop(state);
+        self.waiters.wake_all();
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.state.lock().queued.is_empty()
+    }
+
+    /// Up to `capacity` keys whose channels are ready now, each disarmed.
+    fn take(&self, capacity: usize) -> Vec<u64> {
+        let mut taken = Vec::new();
+        loop {
+            // A key at a time: its channel is asked without the port's
+            // lock, which the channel's watches take after their own.
+            let (key, end, what) = {
+                let mut state = self.state.lock();
+                if taken.len() == capacity {
+                    break;
+                }
+                let Some(key) = state.queued.pop_front() else { break };
+                let Some(binding) = state.bindings.get_mut(&key) else { continue };
+                binding.queued = false;
+                if !binding.armed {
+                    continue;
+                }
+                (key, binding.end.clone(), binding.what)
+            };
+            let Some(end) = end.upgrade() else {
+                // Closed by its holder: the binding goes.
+                self.state.lock().bindings.remove(&key);
+                continue;
+            };
+            let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
+            if !ready {
+                continue; // still armed: the next message queues it again
+            }
+            let mut state = self.state.lock();
+            if let Some(binding) = state.bindings.get_mut(&key) {
+                binding.armed = false;
+                taken.push(key);
+            }
+        }
+        taken
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        // The channels' notes of it: gone at their next telling, or now.
+        let bindings = core::mem::take(&mut self.state.lock().bindings);
+        for binding in bindings.into_values() {
+            if let Some(end) = binding.end.upgrade() {
+                end.shared.watches.lock().retain(|watch| watch.port.strong_count() > 0);
+            }
+        }
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        if let Some(account) = &self.account {
+            account.uncharge_object(account::Object::Channels, 1);
+        }
+    }
+}
+
+fn port_of(handle: Handle, right: u32) -> Result<Arc<Port>, Error> {
+    match me()?.handles.lock().get(handle, Rights(right))? {
+        Object::Port(port) => Ok(Arc::clone(port)),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// call::PORT_CREATE.
+pub fn port_create() -> Result<u64, Error> {
+    let process = me()?;
+    let mut table = process.handles.lock();
+    if table.room() < 1 {
+        return Err(Error::TooManyHandles);
+    }
+    if !process.account.charge_object(account::Object::Channels, 1) {
+        return Err(Error::OutOfMemory);
+    }
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    let port = Arc::new(Port {
+        state: IrqLock::new(PortState { bindings: alloc::collections::BTreeMap::new(), queued: alloc::collections::VecDeque::new() }),
+        waiters: WaitQueue::new(),
+        account: Some(Arc::clone(&process.account)),
+    });
+    let rights = Rights(rights::SEND | rights::RECEIVE | rights::DUPLICATE | rights::TRANSFER);
+    Ok(table.insert(Object::Port(port), rights)? as u64)
+}
+
+/// call::PORT_BIND.
+pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u64, Error> {
+    let port = port_of(port, rights::SEND)?;
+    if what == abi::port::UNBIND {
+        let old = port.state.lock().bindings.remove(&key);
+        if let Some(end) = old.and_then(|binding| binding.end.upgrade()) {
+            let me = Arc::as_ptr(&port);
+            end.shared.watches.lock().retain(|w| !(w.key == key && core::ptr::eq(w.port.as_ptr(), me)));
+        }
+        return Ok(0);
+    }
+    let needed = match what {
+        abi::wait::READY => rights::RECEIVE,
+        abi::wait::WRITABLE => rights::SEND,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let end = match me()?.handles.lock().get(handle, Rights(needed))? {
+        Object::Channel(end) => Arc::clone(end),
+        _ => return Err(Error::WrongType),
+    };
+    let me_port = Arc::as_ptr(&port);
+    // The port's record: new, or the old one re-armed (and maybe moved to
+    // another end, or another `what`).
+    let old_end = {
+        let mut state = port.state.lock();
+        if !state.bindings.contains_key(&key) && state.bindings.len() >= abi::port::BINDINGS_MAX {
+            return Err(Error::TooManyHandles);
+        }
+        let queued = state.bindings.get(&key).is_some_and(|b| b.queued);
+        let old = state.bindings.insert(key, Binding { end: Arc::downgrade(&end), what, armed: true, queued });
+        old.and_then(|binding| binding.end.upgrade())
+    };
+    // The channels' notes: one per (port, key), on the end's channel only.
+    let mine = |w: &Watch| w.key == key && core::ptr::eq(w.port.as_ptr(), me_port);
+    if let Some(old_end) = old_end {
+        old_end.shared.watches.lock().retain(|w| !mine(w));
+    }
+    {
+        let mut watches = end.shared.watches.lock();
+        watches.retain(|w| !mine(w));
+        watches.push(Watch { port: Arc::downgrade(&port), end: end.end, what, key });
+    }
+    // Ready already: queued now, as a message arriving would.
+    let ready = if what == abi::wait::WRITABLE { Waitable::Writable(Arc::clone(&end)) } else { Waitable::Channel(Arc::clone(&end)) }.ready();
+    if ready {
+        port.post(key);
+    }
+    Ok(0)
+}
+
+/// call::PORT_WAIT.
+pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Result<u64, Error> {
+    if capacity == 0 || capacity > abi::port::BINDINGS_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    process::check_writable(keys, capacity * 8)?;
+    let port = port_of(port, rights::RECEIVE)?;
+    let deadline = (deadline != abi::wait::FOREVER).then_some(deadline);
+    loop {
+        let taken = port.take(capacity as usize);
+        if !taken.is_empty() {
+            let bytes: Vec<u8> = taken.iter().flat_map(|k| k.to_le_bytes()).collect();
+            process::copy_to_user(keys, &bytes)?;
+            return Ok(taken.len() as u64);
+        }
+        match crate::threads::wait_any_until(&[&port.waiters], deadline, || !port.has_pending()) {
+            crate::threads::Waited::Done => {}
+            crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
+            crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
+        }
+    }
 }
