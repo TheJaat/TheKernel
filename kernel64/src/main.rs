@@ -126,7 +126,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Interrupts: find the controllers, set them up, switch on.
     kprintln!();
     let madt = read_madt(info.acpi_rsdp);
-    let ids: alloc::vec::Vec<u8> = madt.processors.iter().filter(|p| p.enabled).map(|p| p.apic_id).collect();
+    let ids: alloc::vec::Vec<u32> = madt.processors.iter().filter(|p| p.enabled).map(|p| p.apic_id).collect();
     kprintln!("[acpi] {} CPU(s), APIC ids {ids:?}", ids.len());
     // SAFETY: once, on the boot CPU, interrupts still disabled.
     let platform = unsafe { arch::platform::init(&madt, interrupts::HZ) };
@@ -943,6 +943,15 @@ fn start_init(info: &BootInfo) {
         kprintln!("framebuffer: {}x{}, handed to init", fb.width, fb.height);
     } else {
         kprintln!("framebuffer: none");
+    }
+    // The command line the loader was given (K133's menu, K132's
+    // "slot=a"): init reads it - "recovery", and which kernel this is,
+    // to mark it good. Sent before the devices, while the channel has
+    // room; cut to what init reads.
+    if let Some(line) = info.command_line() {
+        let mut message = b"cmdline".to_vec();
+        message.extend_from_slice(&line.as_bytes()[..line.len().min(abi::COMMAND_LINE_MAX)]);
+        ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
     devices::offer(&to_init);
     power::offer(&to_init, info.acpi_rsdp);

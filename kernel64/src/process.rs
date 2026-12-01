@@ -879,6 +879,14 @@ pub struct Loaded {
     entry: u64,
 }
 
+impl Loaded {
+    /// Where its stack ends and its memory_reserve search begins: for
+    /// K25's self-test.
+    pub fn layout(&self) -> (u64, u64) {
+        (self.process.stack.end, self.process.mappings.lock().base())
+    }
+}
+
 impl core::ops::Deref for Loaded {
     type Target = Arc<Process>;
     fn deref(&self) -> &Arc<Process> {
@@ -1075,6 +1083,12 @@ fn load_from(
         return Err(error);
     }
 
+    // ASLR (K25, journal entry 255): the stack's top lowered by up to
+    // 64 MiB (16,384 places), and memory_reserve's search begins at a
+    // random page of the first quarter of the mapping area (24 TiB:
+    // about 6 billion places). The program itself stays where it was
+    // linked: its code is not position-independent yet.
+    let (stack_top, mappings) = randomized_layout();
     let process = Arc::new(Process {
         pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
         name: String::from(name),
@@ -1102,8 +1116,8 @@ fn load_from(
         threads: IrqLock::new(Vec::new()),
         handles: IrqLock::new(CapTable::new(abi::HANDLES_MAX)),
         io_ports: IrqLock::new(PortBitmap::NONE),
-        mappings: IrqLock::new(Regions::new(MAPPING_AREA)),
-        stack: USER_STACK_TOP - image.stack..USER_STACK_TOP,
+        mappings: IrqLock::new(mappings),
+        stack: stack_top - image.stack..stack_top,
         account,
         started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
@@ -1112,6 +1126,19 @@ fn load_from(
     });
     ALL.lock().push(Arc::downgrade(&process));
     Ok(Loaded { process, entry: image.entry })
+}
+
+/// Where a new process's stack ends, and its mapping area searched
+/// from a random base (K25). Page-aligned, as libc's `_start` relies on
+/// when it works out the top from its own frame.
+fn randomized_layout() -> (u64, Regions<Mapping>) {
+    const STACK_PAGES: u64 = 1 << 14; // 64 MiB
+    let quarter = (MAPPING_AREA.end - MAPPING_AREA.start) / 4 / PAGE_SIZE;
+    let (a, b) = (crate::random::number(), crate::random::number());
+    let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;
+    let mut mappings = Regions::new(MAPPING_AREA);
+    mappings.set_base(MAPPING_AREA.start + (b % quarter) * PAGE_SIZE);
+    (stack_top, mappings)
 }
 
 /// Starts a loaded program on a new thread, with `handles` as its startup
@@ -1132,7 +1159,7 @@ pub fn start(loaded: &Loaded, handles: Vec<(Object, Rights)>, argument: u64) -> 
     let entry = loaded.entry;
     // The stack pointer as `_start` expects to find it, which is the
     // calling convention's business and so each CPU's own.
-    let stack = USER_STACK_TOP - syscall::ENTRY_STACK_GAP;
+    let stack = process.stack.end - syscall::ENTRY_STACK_GAP;
     // The list stays locked until the thread is in it: a thread that
     // ended before it was listed would find no thread of its process,
     // and take itself for the last.

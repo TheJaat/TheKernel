@@ -77,9 +77,9 @@ mod x86 {
         // that loads the tables after this sees them.
         core::sync::atomic::fence(Ordering::SeqCst);
         let running = crate::threads::cpus_running(root);
-        let others = running & !(1 << me);
+        let others = running.without(me);
         for (cpu, pending) in PENDING.iter().enumerate() {
-            if others & (1 << cpu) != 0 {
+            if others.contains(cpu) {
                 {
                     let mut asked = PAGES[cpu].lock();
                     *asked = asked.start.min(pages.start)..asked.end.max(pages.end);
@@ -87,13 +87,13 @@ mod x86 {
                 pending.store(true, Ordering::SeqCst);
             }
         }
-        if others != 0 {
+        if !others.is_empty() {
             arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
         }
-        if running & (1 << me) != 0 {
+        if running.contains(me) {
             forget(pages);
         }
-        while PENDING.iter().enumerate().any(|(cpu, pending)| others & (1 << cpu) != 0 && pending.load(Ordering::SeqCst)) {
+        while PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
             // Another CPU may be waiting on this one, with its
             // interrupts off too: answer it here.
             answer();
@@ -113,18 +113,17 @@ mod x86 {
         core::sync::atomic::fence(Ordering::SeqCst);
         // Before the threads start, the boot CPU is the only one.
         let cpus = crate::threads::try_cpus().unwrap_or(1);
-        let all = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
-        let others = all & !(1 << me);
+        let others = kernel64::smp::CpuSet::first(cpus).without(me);
         for (cpu, pending) in KERNEL_PENDING.iter().enumerate() {
-            if others & (1 << cpu) != 0 {
+            if others.contains(cpu) {
                 pending.store(true, Ordering::SeqCst);
             }
         }
-        if others != 0 {
+        if !others.is_empty() {
             arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
         }
         forget_all();
-        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others & (1 << cpu) != 0 && pending.load(Ordering::SeqCst)) {
+        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
             answer();
             core::hint::spin_loop();
         }
