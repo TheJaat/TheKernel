@@ -119,6 +119,10 @@ global_asm!(
     "    pop rsp",
     // The last thing: the program's GS back.
     "    swapgs",
+    "    cmp byte ptr [rip + TAAJ_CLEAR_BUFFERS], 0",
+    "    je 7f",
+    "    verw word ptr [rip + TAAJ_VERW_SELECTOR]",
+    "7:",
     "    sysretq",
     // The other way: every general register from the frame, then RIP,
     // RFLAGS and RSP by `iretq`. Its five words are pushed below the
@@ -149,6 +153,10 @@ global_asm!(
     "    push {cs}",
     "    push qword ptr [rsp + 32]", // the saved RIP
     "    swapgs",
+    "    cmp byte ptr [rip + TAAJ_CLEAR_BUFFERS], 0",
+    "    je 7f",
+    "    verw word ptr [rip + TAAJ_VERW_SELECTOR]",
+    "7:",
     "    iretq",
     user_rsp = const percpu::USER_RSP,
     kernel_rsp = const percpu::KERNEL_RSP,
@@ -297,6 +305,11 @@ pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
         "xor r14d, r14d",
         "xor r15d, r15d",
         "swapgs",
+        // The CPU's buffers emptied (K110), as on every return.
+        "cmp byte ptr [rip + TAAJ_CLEAR_BUFFERS], 0",
+        "je 7f",
+        "verw word ptr [rip + TAAJ_VERW_SELECTOR]",
+        "7:",
         "iretq",
         ss = const USER_DATA as u64,
         cs = const USER_CODE as u64,

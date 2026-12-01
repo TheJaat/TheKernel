@@ -416,6 +416,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };
+            // What speculation the CPU and its firmware guard against (K110).
+            arch::spec::init(machine.firmware_call);
 
             // Threads: the code running now becomes thread 1, "boot";
             // thread 0 is the idle thread. They need the tick, so they

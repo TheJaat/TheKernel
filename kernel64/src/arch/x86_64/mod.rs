@@ -18,6 +18,7 @@ mod port;
 pub mod gdb;
 mod serial;
 pub mod smp;
+pub mod spec;
 pub mod syscall;
 
 pub use gdt::set_io_bitmap;
@@ -53,6 +54,7 @@ pub fn init_cpu() {
         idt::init();
         syscall::init();
         context::enable_fpu();
+        spec::init_cpu(true);
     }
 }
 

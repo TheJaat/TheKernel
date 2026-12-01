@@ -458,6 +458,7 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         // From here a fault on this CPU is a message, as on the first.
         idt::load();
         syscall::init();
+        super::spec::init_cpu(false);
     }
     apic::enable_local(platform::SPURIOUS_VECTOR);
 

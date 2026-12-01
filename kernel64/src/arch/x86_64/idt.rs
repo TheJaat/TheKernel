@@ -178,6 +178,11 @@ global_asm!(
     "    test byte ptr [rsp + 8], 3",
     "    jz 3f",
     "    swapgs",
+    // Back to a program: the CPU's buffers emptied (K110, spec.rs).
+    "    cmp byte ptr [rip + TAAJ_CLEAR_BUFFERS], 0",
+    "    je 7f",
+    "    verw word ptr [rip + TAAJ_VERW_SELECTOR]",
+    "7:",
     "3:",
     "    iretq",
     "",

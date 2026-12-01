@@ -74,6 +74,9 @@ pub fn user() {
         crate::spaces::FORGOT.load(Relaxed),
         if crate::arch::mmu::tags_on() { "" } else { " (no PCIDs on this CPU: every switch forgets)" }
     );
+    if crate::arch::spec::dropping() {
+        kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
+    }
 }
 
 /// IPC: a service and its client, connected by one channel the kernel

@@ -11,6 +11,7 @@ mod gic;
 pub mod mmu;
 mod pl011;
 pub mod smp;
+pub mod spec;
 pub mod timer;
 mod vectors;
 

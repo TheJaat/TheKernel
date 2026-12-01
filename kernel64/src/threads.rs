@@ -708,6 +708,8 @@ fn schedule() {
                 match &next.process {
                     Some(p) => {
                         let (tag, forget) = crate::spaces::enter(cpu, p.space());
+                        // Another program's guesses dropped (K110).
+                        arch::spec::entering(cpu, root);
                         let counter = if forget || !mmu::tags_on() { &crate::spaces::FORGOT } else { &crate::spaces::KEPT };
                         counter.fetch_add(1, Ordering::Relaxed);
                         // SAFETY: a process's tables share the kernel half.

@@ -113,7 +113,7 @@ fn delay_us(us: u64) {
 /// # Safety
 /// `function` must be a PSCI function and the arguments what it takes:
 /// the firmware does what it is asked.
-unsafe fn firmware(call: FirmwareCall, function: u64, first: u64, second: u64, third: u64) -> u64 {
+pub(super) unsafe fn firmware(call: FirmwareCall, function: u64, first: u64, second: u64, third: u64) -> u64 {
     let answer: u64;
     // SAFETY: the caller's promise. The calling convention lets the
     // firmware change x0 to x17 and no more, which is no more than a
