@@ -65,7 +65,7 @@ has() { # has LOG PATTERN WHY
 TYPED="see:keyboard,(0627:0001 $(keys 'echo typed on usb') ret ~"
 KBD="-device usb-kbd,bus=xhci.0"
 
-echo "Booting x86_64 five times with USB (logs: $LOG.*)..."
+echo "Booting x86_64 six times with USB (logs: $LOG.*)..."
 boot() { # boot NAME KEYS QEMU_ARGS [no-disk]
     [ "${4:-}" = no-disk ] && disk= || disk="$DISK.$1"
     DISK="$disk" SMP=2 KEYS="$2" QEMU_ARGS="$3" "$HERE/qemu-boot.sh" "$ISO" "$LOG.$1" 90 > /dev/null 2> "$LOG.$1.err"
@@ -80,7 +80,7 @@ step() { # step NAME COMMAND...
 }
 [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 # A disk each (QEMU locks an image it writes), and the sticks.
-for copy in pc q35 polled hot stick q35stick sole; do
+for copy in pc q35 polled hot hothub stick q35stick sole; do
     cp "$DISK" "$DISK.$copy" || fail "cannot copy the disk"
 done
 click() { echo "!mouse_button,$1 !mouse_button,0"; }
@@ -95,6 +95,11 @@ boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
 boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick" &
 boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &
 boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
+# K2: plugged in behind a hub, once the hub is driven - QEMU's port 1.3,
+# the hub's third - typed on, and pulled out. The hub's status-change
+# report is all the driver hears of either.
+HOTHUB="see:a,hub,(0409:55aa !device_add,usb-kbd+bus=xhci.0+port=1.3+id=late see:keyboard,(0627:0001 $(keys 'echo behind the hub') ret ~ !device_del,late see:unplugged $(keys 'echo ps2 after the hub') ret ~"
+boot hothub "$HOTHUB" "-device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1" &
 SOLE="$(step info 'disk')"
 SOLE="$SOLE $(step check 'disk check')"
 SOLE="$SOLE $(step files 'cat welcome' 'wc long' 'cat docs/readme')"
@@ -152,6 +157,14 @@ has "$LOG.q35" '^\[usb\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, 
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
 has "$LOG.hot" '^\[usb\] port [0-9]+: unplugged$' "the keyboard was not seen to go"
 has "$LOG.hot" '^ps2 again$' "the PS/2 keyboard did not type after the USB one went"
+# Plugged in behind a hub while running, typed on, pulled out (K2).
+L="$LOG.hothub"
+has "$L" '^\[usb\] port [0-9]+: a hub \(0409:55aa, full speed\), 8 ports$' "the hub was not driven"
+has "$L" '^\[usb\] port [0-9]+\.3: keyboard \(0627:0001, [a-zA-Z ]+\) ready$' "the keyboard plugged into the hub's third port later was not enumerated"
+has "$L" '^behind the hub$' "the line typed on the keyboard behind the hub did not arrive"
+has "$L" '^\[usb\] port [0-9]+\.3: unplugged$' "the keyboard behind the hub was not seen to go"
+has "$L" '^ps2 after the hub$' "the PS/2 keyboard did not type after the one behind the hub went"
+text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked)' && fail "$L: something failed"
 
 # The stick as the system's disk.
 tr -d '\r' < "$LOG.stick" > "$LOG.stick.text"
