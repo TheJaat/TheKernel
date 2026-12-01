@@ -290,13 +290,13 @@ pub fn release() {
     }
 }
 
-/// Interrupts the CPUs in `cpus` (a bit each, by the kernel's numbers)
+/// Interrupts the CPUs in `cpus` (by the kernel's numbers)
 /// so that they look at the scheduler's queue. Returns at once.
-pub fn poke(cpus: u64) {
+pub fn poke(cpus: kernel64::smp::CpuSet) {
     // `enumerate` gives each element with its position: the CPU's
     // number, and the name the hardware knows it by.
     for (cpu, mpidr) in MPIDRS.iter().enumerate() {
-        if cpus & (1 << cpu) != 0 {
+        if cpus.contains(cpu) {
             gic::send(cpu, mpidr.load(Ordering::Relaxed), SOFTWARE_RESCHEDULE);
         }
     }
