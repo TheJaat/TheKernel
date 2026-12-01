@@ -187,7 +187,9 @@ impl Acpi {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Processor {
-    pub apic_id: u8,
+    /// Its local APIC id: 8 bits in a Local APIC entry, 32 in a Local
+    /// x2APIC entry (K7) - which firmware lists for ids above 254.
+    pub apic_id: u32,
     /// Usable now, or could be brought online.
     pub enabled: bool,
 }
@@ -253,9 +255,16 @@ impl Madt {
             let entry = &entries[..length];
             match (kind, length) {
                 (0, 8..) => madt.processors.push(Processor {
-                    apic_id: entry[3],
+                    apic_id: u32::from(entry[3]),
                     // bit 0: enabled; bit 1: online-capable
                     enabled: u32_at(entry, 4) & 0b11 != 0,
+                }),
+                // Local x2APIC (K7): reserved 2-3, id 4-7, flags 8-11,
+                // the processor's ACPI number 12-15. A CPU listed in
+                // both is started once (smp::plan).
+                (9, 16..) => madt.processors.push(Processor {
+                    apic_id: u32_at(entry, 4),
+                    enabled: u32_at(entry, 8) & 0b11 != 0,
                 }),
                 (1, 12..) => madt.io_apics.push(IoApic {
                     id: entry[2],
@@ -469,6 +478,8 @@ mod tests {
         body.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT
         body.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]); // CPU 0, APIC 0, enabled
         body.extend_from_slice(&[0, 8, 1, 1, 0, 0, 0, 0]); // CPU 1, APIC 1, disabled
+        // CPU 2, x2APIC 300, enabled (K7)
+        body.extend_from_slice(&[9, 16, 0, 0, 0x2C, 0x01, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
         body.extend_from_slice(&[1, 12, 0, 0]);
         body.extend_from_slice(&0xFEC0_0000u32.to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
@@ -536,7 +547,11 @@ mod tests {
         assert!(madt.has_legacy_pics);
         assert_eq!(
             madt.processors,
-            vec![Processor { apic_id: 0, enabled: true }, Processor { apic_id: 1, enabled: false }]
+            vec![
+                Processor { apic_id: 0, enabled: true },
+                Processor { apic_id: 1, enabled: false },
+                Processor { apic_id: 300, enabled: true }
+            ]
         );
         assert_eq!(madt.io_apics, vec![IoApic { id: 0, address: 0xFEC0_0000, gsi_base: 0 }]);
 
