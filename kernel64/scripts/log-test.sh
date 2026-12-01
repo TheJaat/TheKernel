@@ -52,7 +52,9 @@ text "$LOG.first" | grep -aE "$LINE" | grep -avE "${LINE}(hello|kernel|peek) +" 
 # in the log as errors, and the newest as `latest` with its last lines.
 [ "$(count "$LOG.first" '^ +[0-9]+  20[0-9-]+-[0-9]{6}-peek-[0-9]+$')" -eq 2 ] || fail "$LOG.first: ls /var/log/crashes did not list peek's two reports"
 has "$LOG.first" "${LINE}peek +error +crash report: peek \(pid [0-9]+\)$" "log -s peek did not show its crash report"
-has "$LOG.first" "${LINE}peek +error +broke a rule: page fault at 0x[0-9a-f]+, reading 0xffffffff80100000: not allowed$" "peek's report did not say what it did"
+# Not allowed, or - with separate tables for programs (K94, on with QEMU's
+# own PC CPU) - nothing there: the kernel is not in peek's tables at all.
+has "$LOG.first" "${LINE}peek +error +broke a rule: page fault at 0x[0-9a-f]+, reading 0xffffffff80100000: (not allowed|nothing there)$" "peek's report did not say what it did"
 has "$LOG.first" "${LINE}peek +error +    rip 0x[0-9a-f]{16} +rsp 0x[0-9a-f]{16}" "peek's report did not give its registers"
 has "$LOG.first" "${LINE}peek +error +   0x0+400000-0x[0-9a-f]+ r-x its program$" "peek's report did not give its memory"
 has "$LOG.first" '^crash report: [a-z]+ \(pid [0-9]+\), 20[0-9-]+ [0-9:.]+$' "cat /var/log/crashes/latest did not show a report"
