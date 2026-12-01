@@ -54,10 +54,12 @@ keys() {
     echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g'
 }
 
-# typed PORT: everything the test types. PORT is where the datagram to
-# the router goes.
+# typed PORT CLOSED: everything the test types. PORT is where the
+# datagram to the router goes; CLOSED a port nobody has there (K34: its
+# ICMP error should reach udpsend).
 typed() {
     echo "$(keys 'udpecho') spc shift-7 ret $(keys 'ping 10.0.2.2 2') ret ~ $(keys "udpsend 10.0.2.2 $1 hello from taaj") ret ~" \
+         "$(keys "udpsend 10.0.2.2 $2 anyone") ret ~" \
          "$(keys 'ping 10.0.2.99 1') ret ~ $(keys 'udpecho 4002 1') ret ~~ $(keys 'netinfo') ret ~" \
          "$(keys 'udpecho 7 1') ret ~ $(keys 'udpecho 4002 0') ret ~" \
          "$(keys 'niccheck stall') ret ~~ $(keys 'ping 10.0.2.2 1') ret ~"
@@ -126,7 +128,7 @@ common() {
 peer wire-ip.py "$LOG.ports" "$LOG.wire" "$LOG"
 read -r ours theirs < "$LOG.ports"
 echo "Booting $ARCH with its card wired to a router made by hand (log: $LOG)..."
-boot "$LOG" "socket,id=n0,udp=127.0.0.1:$ours,localaddr=127.0.0.1:$theirs" "$(typed 4000)"
+boot "$LOG" "socket,id=n0,udp=127.0.0.1:$ours,localaddr=127.0.0.1:$theirs" "$(typed 4000 4001)"
 kill -TERM $peer 2>/dev/null
 wait $peer
 cat "$LOG.wire" 2>/dev/null
@@ -135,19 +137,27 @@ common "$LOG" 64
 # The machine's own count of what the router sent it: every packet that
 # should have been dropped was, and for the reason it should have been.
 said "$LOG" '^answered 1 questions for this address, 3 pings' "the service did not count one question and three pings answered"
-said "$LOG" '^datagrams 7 in; 1 for a port no program has, 1 a program did not take' "the service's count of datagrams is not what was sent"
-said "$LOG" '^dropped  2 damaged, 1 for others, 2 of a kind not spoken here' "the service's count of what it dropped is not what was sent"
+# (K34: the datagram of 1200 bytes is taken now, the one of 3000 came
+# in pieces; the one of 17000 and the one whose pieces overlap were
+# dropped as pieces - and the second's last piece may still wait.)
+said "$LOG" '^datagrams 8 in; 1 for a port no program has, 0 a program did not take' "the service's count of datagrams is not what was sent"
+said "$LOG" '^pieces   1 packets put together, [23] dropped; 1 ICMP errors about what was sent' "the service's count of pieces and ICMP errors is not what was sent"
+said "$LOG" '^udpsend: 10\.0\.2\.2:4001: nothing is listening on that port there' "udpsend was not told that nothing had its port (an ICMP error)"
+# (The piece of a cut-up packet is damaged since K34, which puts pieces
+# together: 28 bytes with more to follow is not a piece - every piece
+# but the last is a multiple of 8.)
+said "$LOG" '^dropped  3 damaged, 1 for others, 1 of a kind not spoken here' "the service's count of what it dropped is not what was sent"
 # Both ends name the card.
 card=$(grep -ao 'on card ..:..:..:..:..:..' "$LOG" | head -1 | sed 's/on card //')
 grep -q "frames from $card;" "$LOG.wire" || fail "the service says its card is $card, and its frames say otherwise"
 
 peer udp-host.py "$LOG.ports" "$LOG.host" "$LOG.user"
-read -r echo_port done_port ask_port < "$LOG.ports"
+read -r echo_port done_port ask_port closed_port < "$LOG.ports"
 echo "Booting it again on QEMU's own network (log: $LOG.user)..."
-boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002" "$(typed "$ask_port")"
+boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002" "$(typed "$ask_port" "$closed_port")"
 kill -TERM $peer 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
-grep -q '^host: ok: 5 checks; 1 datagrams from the machine answered' "$LOG.host" || { LOG="$LOG.user"; fail "over QEMU's own network, datagrams did not get through both ways"; }
+grep -q '^host: ok: 7 checks; 1 datagrams from the machine answered' "$LOG.host" || { LOG="$LOG.user"; fail "over QEMU's own network, datagrams did not get through both ways"; }
 common "$LOG.user" 255
 exit 0

@@ -2796,11 +2796,39 @@ pub mod net {
     /// The first bytes of a socket's message: an address and a port.
     pub const DATAGRAM_HEADER: usize = 6;
     /// The most data in one datagram here: what a message carries.
-    /// (A packet could carry 1472 bytes; a datagram that arrives with
-    /// more than this is dropped and counted.)
-    /// (Kept to MESSAGE_SMALL's, though a message may carry more: a
-    /// datagram is one packet here, without IP fragments.)
-    pub const DATAGRAM_MAX: usize = super::MESSAGE_SMALL as usize - DATAGRAM_HEADER;
+    /// A frame carries 1472 bytes; more goes in pieces, and is put
+    /// together again on arrival (IP fragments, TheTaaJ K34). A datagram
+    /// that arrives with more than this is dropped and counted.
+    pub const DATAGRAM_MAX: usize = super::MESSAGE_MAX as usize - DATAGRAM_HEADER;
+
+    /// On a socket's channel, to its program (K34): a datagram it sent
+    /// could not be delivered - an ICMP error came back. The message is
+    /// "from" 255.255.255.255 port 0, which no datagram is (the service
+    /// drops packets from there), then the status - REFUSED (nothing
+    /// there has the port) or UNREACHABLE - and where the datagram was
+    /// going (address, port):
+    /// `[255, 255, 255, 255, 0, 0, status, address (4), port (2)]`.
+    pub const DATAGRAM_ERROR_FROM: [u8; DATAGRAM_HEADER] = [255, 255, 255, 255, 0, 0];
+    pub const DATAGRAM_ERROR_SIZE: usize = DATAGRAM_HEADER + 1 + 6;
+
+    pub fn datagram_error_encode(status: u8, address: [u8; 4], port: u16) -> [u8; DATAGRAM_ERROR_SIZE] {
+        let mut message = [0u8; DATAGRAM_ERROR_SIZE];
+        message[..DATAGRAM_HEADER].copy_from_slice(&DATAGRAM_ERROR_FROM);
+        message[DATAGRAM_HEADER] = status;
+        message[DATAGRAM_HEADER + 1..DATAGRAM_HEADER + 5].copy_from_slice(&address);
+        message[DATAGRAM_HEADER + 5..].copy_from_slice(&port.to_le_bytes());
+        message
+    }
+
+    /// A socket's message that is an error, not a datagram: the status,
+    /// and where the datagram was going.
+    pub fn datagram_error_decode(message: &[u8]) -> Option<(u8, [u8; 4], u16)> {
+        if message.len() != DATAGRAM_ERROR_SIZE || message[..DATAGRAM_HEADER] != DATAGRAM_ERROR_FROM {
+            return None;
+        }
+        let at = DATAGRAM_HEADER + 1;
+        Some((message[DATAGRAM_HEADER], [message[at], message[at + 1], message[at + 2], message[at + 3]], u16::from_le_bytes([message[at + 4], message[at + 5]])))
+    }
 
     /// Writes a socket's message into `out`; its length. None if the
     /// data is more than DATAGRAM_MAX or `out` too small.
@@ -2915,7 +2943,7 @@ pub mod net {
     }
 
     /// `Info::counters`, in this order.
-    pub const COUNTERS: usize = 14;
+    pub const COUNTERS: usize = 17;
     pub const FRAMES_IN: usize = 0;
     pub const FRAMES_OUT: usize = 1;
     /// "Who has this address?" answered.
@@ -2941,6 +2969,13 @@ pub mod net {
     pub const SEGMENTS_AGAIN: usize = 12;
     /// TCP segments answered "no such connection here".
     pub const SEGMENTS_REFUSED: usize = 13;
+    /// Packets put together from pieces (K34).
+    pub const REASSEMBLED: usize = 14;
+    /// Packets whose pieces were dropped: never all came, overlapped,
+    /// or too long (K34).
+    pub const PIECES_DROPPED: usize = 15;
+    /// ICMP errors about what was sent from here, believed (K34).
+    pub const ICMP_ERRORS: usize = 16;
 
     impl Info {
         pub const SIZE: usize = 6 + 4 + 1 + 4 + COUNTERS * 8 + 4;
@@ -3004,11 +3039,17 @@ pub mod net {
             assert_eq!(datagram_decode(&message[..6]), Some(([10, 0, 2, 2], 5000, &b""[..])));
             assert_eq!(datagram_decode(&message[..5]), None);
             // The most, and one more.
-            assert_eq!(datagram_encode(&mut message, [0; 4], 1, &[7; DATAGRAM_MAX]), Some(1024));
+            assert_eq!(datagram_encode(&mut message, [0; 4], 1, &[7; DATAGRAM_MAX]), Some(super::super::MESSAGE_MAX as usize));
             assert_eq!(datagram_encode(&mut message, [0; 4], 1, &[7; DATAGRAM_MAX + 1]), None);
             assert_eq!(datagram_encode(&mut [0u8; 8], [0; 4], 1, b"abc"), None);
             // However much room there is: a message carries no more.
-            assert_eq!(datagram_encode(&mut [0u8; 2048], [0; 4], 1, &[7; DATAGRAM_MAX + 1]), None);
+            assert_eq!(datagram_encode(&mut [0u8; 32768], [0; 4], 1, &[7; DATAGRAM_MAX + 1]), None);
+            // An error (K34): not a datagram, and a datagram is not one.
+            let error = datagram_error_encode(REFUSED, [10, 0, 2, 2], 53);
+            assert_eq!(datagram_error_decode(&error), Some((REFUSED, [10, 0, 2, 2], 53)));
+            assert_eq!(datagram_error_decode(&message[..length]), None);
+            let seven = datagram_encode(&mut message, [10, 0, 2, 2], 53, &[0; 7]).unwrap();
+            assert_eq!(datagram_error_decode(&message[..seven]), None);
         }
 
         #[test]
