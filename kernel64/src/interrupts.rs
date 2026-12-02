@@ -17,6 +17,11 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 /// The boot CPU's timer interrupts: how many came, which is not quite
 /// how many ticks there have been (clock.rs).
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+/// The tick count at the boot CPU's last timer interrupt: to see when
+/// the next one came late.
+static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+/// A gap past this between two of CPU 0's ticks is said in the log.
+const LATE_TICKS: u64 = HZ / 4;
 
 /// A timer interrupt, on whichever CPU it arrived. Every CPU has its
 /// own timer, at the same rate, for its own time slices. Time itself -
@@ -32,6 +37,16 @@ pub fn timer_tick() {
     if crate::arch::cpu() == 0 {
         let interrupts = INTERRUPTS.fetch_add(1, Ordering::Relaxed) + 1;
         let counted = if crate::clock::started() { crate::clock::ticks() } else { interrupts };
+        // CPU 0 never stops its ticks (threads.rs, K72): a gap of more
+        // than a quarter second between two of them means it did not run
+        // - the host did not run the emulated machine, or CPU 0 kept its
+        // interrupts off. Said, so that a service that "has not answered"
+        // in that time can be told from one that was stuck while the
+        // machine ran (K?-watchdog-under-load).
+        let before = LAST_TICK.swap(counted, Ordering::Relaxed);
+        if crate::clock::started() && before != 0 && counted > before + LATE_TICKS {
+            kprintln!("[clock] CPU 0 had no tick for {} ms", (counted - before) * 1000 / HZ);
+        }
         // Raised only: `ticks()` on any CPU raises it too.
         TICKS.fetch_max(counted, Ordering::Relaxed);
         // When exactly the tick came, to the counter's step: a little

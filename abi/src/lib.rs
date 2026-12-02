@@ -2218,8 +2218,26 @@ impl MmioDeviceInfo {
 pub mod block {
     pub const SECTOR: usize = 512;
 
-    /// Payload: the number of sectors (u64 LE), then 1 if read-only.
+    /// Payload: the number of sectors (u64 LE), then 1 if read-only,
+    /// then how many requests the driver takes at once (K10): 1 for a
+    /// driver that answers one before it looks at the next. A client
+    /// reading only the first two still works.
+    ///
+    /// Several at once (K10): a client may send up to that many
+    /// requests before the first is answered, and the answers come in
+    /// whatever order the disk finishes them - each on its own reply
+    /// channel, which is how the client tells them apart. Two rules
+    /// keep that safe:
+    ///   - requests in flight together are not ordered against each
+    ///     other: a client that writes a sector and then reads or
+    ///     writes it again waits for the first answer before sending
+    ///     the second (the disk may do them the other way round);
+    ///   - FLUSH and SHUT_DOWN are answered only when every write
+    ///     answered or received before them is done and on the medium.
+    /// More than the depth may be sent: the rest wait in the channel.
     pub const INFO: u8 = 1;
+    /// INFO's answer, after the status byte: sectors, read-only, depth.
+    pub const INFO_SIZE: usize = 8 + 1 + 1;
     /// Payload: the sector. One sector, carried in the messages: the
     /// reply holds it (READ), or the request does (WRITE).
     pub const READ: u8 = 2;
