@@ -113,6 +113,10 @@ pub struct Process {
     sched_priority: AtomicI64,
     sched_affinity: AtomicU64,
     sched_ceiling: AtomicI64,
+    /// Whether it may write the kernel's log (K111, call::DEBUG_WRITE):
+    /// the kernel's first process may; another only if its starter may
+    /// and passed it on (abi::startup::LOG).
+    may_log: AtomicBool,
     /// Set by `kill`: the process ends when it next heads for user mode.
     kill_requested: AtomicBool,
     /// The exit code that end will have: STOPPED, or a signal's.
@@ -324,6 +328,11 @@ impl Process {
     }
 
     /// The most important priority it may give (abi::sched::CEILING).
+    /// Whether it may write the kernel's log (K111).
+    pub fn may_log(&self) -> bool {
+        self.may_log.load(Ordering::Relaxed)
+    }
+
     pub fn sched_ceiling(&self) -> i64 {
         self.sched_ceiling.load(Ordering::Relaxed)
     }
@@ -1122,6 +1131,7 @@ fn load_from(
         // it may give any priority. Every other starts at the default,
         // and only whoever started it can change that (SCHED_SET).
         sched_ceiling: AtomicI64::new(if current().is_none() { abi::sched::HIGHEST } else { abi::sched::DEFAULT }),
+        may_log: AtomicBool::new(false),
         kill_requested: AtomicBool::new(false),
         kill_code: AtomicI64::new(abi::STOPPED),
         signals_pending: AtomicU64::new(0),
@@ -1164,6 +1174,13 @@ fn randomized_layout() -> (u64, Regions<Mapping>) {
 /// and `argument` in RSI.
 pub fn start(loaded: &Loaded, handles: Vec<(Object, Rights)>, argument: u64) -> ThreadId {
     let process = &loaded.process;
+    // The kernel's log (K111): a process the kernel starts may write it;
+    // one a process starts, if that one may and passed it on.
+    let may_log = match current() {
+        None => true,
+        Some(starter) => starter.may_log() && argument & abi::startup::LOG != 0,
+    };
+    process.may_log.store(may_log, Ordering::Relaxed);
     let count = handles.len() as u64;
     // The system log names the program on its lines (K136).
     crate::logtap::started(process.pid, &process.name);

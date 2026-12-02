@@ -800,6 +800,10 @@ pub mod startup {
     /// The flags that each stand for one startup handle: the ones
     /// below the two that do not, and DESCRIPTORS.
     pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS;
+    /// No handle: the new program may write the kernel's log
+    /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
+    /// here. The kernel's first process may; every other only so.
+    pub const LOG: u64 = 1 << 9;
 
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
@@ -1142,6 +1146,9 @@ pub mod init {
     /// 0, 1 and 2 (`super::descriptors`), which init hands down as
     /// startup::DESCRIPTORS.
     pub const DESCRIPTORS: u8 = 0x20;
+    /// Added to `kind`: the program may write the kernel's log (K111,
+    /// startup::LOG) - init passes on what it may.
+    pub const LOG: u8 = 0x10;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -1172,7 +1179,12 @@ pub mod init {
         /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
+        }
+
+        /// Whether the program is to write the kernel's log too (LOG).
+        pub fn may_log(&self) -> bool {
+            self.kind & LOG != 0
         }
 
         /// Whether a channel of descriptors comes with it (DESCRIPTORS).

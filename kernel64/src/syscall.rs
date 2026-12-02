@@ -131,6 +131,12 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
 }
 
 fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
+    // Behind a right (K111): whoever was not given it cannot fill the
+    // console or the system log. (0 bytes: the way to ask whether one
+    // may.)
+    if !process::current().is_some_and(|process| process.may_log()) {
+        return Err(Error::AccessDenied);
+    }
     if length > abi::DEBUG_WRITE_MAX {
         return Err(Error::InvalidArgument);
     }
