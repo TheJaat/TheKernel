@@ -14,7 +14,7 @@
 #   httpd 0                  refused: no such port
 #   httpd 80 nosuch          refused: no such directory
 #   httpd 80 welcome         refused: a file, not a directory
-#   httpd 80 /www 19         serves nineteen connections, and ends
+#   httpd 80 /www 22         serves twenty-two connections, and ends
 #   netinfo                  what the service counted
 
 set -u
@@ -55,7 +55,7 @@ done
 read -r port < "$LOG.ports"
 
 KEYS="$(keys 'httpd 0') ret ~ $(keys 'httpd 80 nosuch') ret ~ $(keys 'httpd 80 welcome') ret ~ \
-$(keys 'httpd 80 /www 19') ret ~~ $(keys 'netinfo') ret ~"
+$(keys 'httpd 80 /www 22') ret ~~ $(keys 'netinfo') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80"
 
 echo "Booting $ARCH on QEMU's own network, for HTTP (log: $LOG)..."
@@ -86,6 +86,6 @@ said '^httpd: 10\.0\.2\.2 "-" 400' "a broken request was not refused"
 said '^httpd: 10\.0\.2\.2 "-" 408' "half a request was not timed out"
 said '^httpd: 10\.0\.2\.2 "-" 431' "a long head was not refused"
 said '^httpd: 10\.0\.2\.2 sent no request' "a connection with nothing in it was not seen"
-said '\[process\] [0-9]+ "httpd" exited with code 0' "httpd did not end after nineteen connections"
+said '\[process\] [0-9]+ "httpd" exited with code 0' "httpd did not end after twenty-two connections"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 exit 0
