@@ -1341,7 +1341,7 @@ pub const MEMORY_MAX: u64 = 4 << 30;
 /// Reserving takes no memory, so this can be far more than the machine
 /// has; it only stops a nonsense size.
 pub const RESERVE_MAX: u64 = 64 << 30;
-pub const PAGE_SIZE: u64 = 63;
+pub const PAGE_SIZE: u64 = 4096;
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
