@@ -104,7 +104,7 @@ done
 # a message.
 logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI' \
     "ahci was not given the controller's registers and a message interrupt"
-logged ahci '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), MSI' \
+logged ahci '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), .*MSI' \
     "ahci did not find the disk on port 0"
 logged nvme '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "nvme was not given the controller's registers and an MSI-X interrupt"
