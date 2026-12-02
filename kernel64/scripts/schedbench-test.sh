@@ -1,6 +1,6 @@
 #!/bin/sh
 # schedbench-test.sh - the threads and scheduling benchmark (K67, K95;
-# journal entry 116), run on 1, 2 and 4 CPUs.
+# journal entry 116), run on 1, 2 and 4 CPUs (SCHEDBENCH_CPUS: others).
 #
 #   usage: schedbench-test.sh IMAGE DISK LOG SCHEDBENCH
 #
@@ -31,7 +31,9 @@ keys() {
 
 SUMMARY="$LOG.summary"
 : > "$SUMMARY"
-for cpus in 1 2 4; do
+# SCHEDBENCH_CPUS chooses other machines: "8 12" for what many CPUs
+# cost (K195).
+for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     rm -f "$DISK"
     "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 4M "$DISK" || fail "cannot make the disk"
     "$TFSTOOL" put "$DISK" schedbench "$SCHEDBENCH" > /dev/null || fail "cannot put schedbench on the disk"

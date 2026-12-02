@@ -1526,13 +1526,21 @@ pub fn send_signal(target: &Arc<Process>, signal: u64) {
 /// Whether the current process has a caught signal waiting: a wait it
 /// is in ends early (threads.rs), so that the signal is taken.
 pub fn signal_waiting() -> bool {
-    current().is_some_and(|process| process.signals_pending.load(Ordering::Acquire) != 0)
+    // A thread that refuses signals (SIGNALS_REFUSE) waits on: ended
+    // early, it would find nothing to take, wait again and end again, a
+    // loop for as long as the signal waits for another thread.
+    crate::threads::takes_signals() && current().is_some_and(|process| process.signals_pending.load(Ordering::Acquire) != 0)
 }
 
 /// Takes the lowest-numbered signal waiting for the current process, if
 /// one is: (the signal, where to deliver it). Another thread may take
 /// it first; each signal is taken once.
 pub fn take_signal() -> Option<(u64, u64)> {
+    // Not on a thread that refuses them (SIGNALS_REFUSE): left pending
+    // for the next of the process's other threads on its way back.
+    if !crate::threads::takes_signals() {
+        return None;
+    }
     let process = current()?;
     let mut pending = process.signals_pending.load(Ordering::Acquire);
     while pending != 0 {
