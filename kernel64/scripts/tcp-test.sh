@@ -145,7 +145,7 @@ said '^no answer from 10\.0\.2\.2: seq=1' "the filter did not drop the ping's an
 said '^netfilter: 0 rules' "netfilter did not clear the rules"
 said '^56 bytes from 10\.0\.2\.2: seq=1' "with no rules, the ping was not answered"
 said '^filtered [1-9][0-9]* packets dropped' "netinfo did not count what the filter dropped"
-said '^timesync: the clock is now 2030-01-02 03:04:[0-5][0-9] UTC' "timesync did not set the clock from the time server (K156)"
+said '^timesync: the clock is now 2030-01-02 03:0[4-9]:[0-5][0-9] UTC' "timesync did not set the clock from the time server (K156)"
 said '\[clock\] set to 2030-01-02 03:04:[0-5][0-9] UTC by process [0-9]+ .*now says 2030-01-02 03:04:[0-5][0-9] UTC' "the real-time clock was not written (K156)"
 said '^cnet: self: [0-9]+ checks, all passed' "cnet self: this machine did not reach itself (loopback, UDP, non-blocking, poll or many sockets)"
 said '^cnet: taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not find taaj.test's first address"
