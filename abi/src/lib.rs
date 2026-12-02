@@ -2596,6 +2596,42 @@ pub mod nic {
     /// segment of up to 16 KiB of data and its headers (K58's TSO).
     pub const SEGMENTED_MAX: usize = 16 * 1024 + FRAME_MAX - 1460;
 
+    /// Frames through shared rings (K54), in place of messages: `[
+    /// LISTEN_RING, types as LISTEN's]` with two handles, the channel
+    /// for doorbells and a memory object of RING_MEMORY bytes, zeroed.
+    /// Not answered, as LISTEN: the client asks INFO after it, and the
+    /// driver has set the RING_TAKEN word by then if it took the rings
+    /// (one that did not - an older driver - closed both handles, and
+    /// the client listens with messages instead). From then on the
+    /// listener's frames are records in the ring at RING_IN (the driver
+    /// writes, the client reads), and the client's frames to send are
+    /// records in the ring at RING_OUT (the other way) - the `ring`
+    /// crate's layout, RING_CAPACITY bytes of data each.
+    pub const LISTEN_RING: u8 = 11;
+    /// A doorbell, from the driver on the listener's channel: frames
+    /// are in its ring. Sent only when the client said it sleeps.
+    pub const RING_READY: u8 = 12;
+    /// A doorbell, from a client on the driver's channel: frames to
+    /// send are in its ring. Sent only when the driver said it sleeps.
+    pub const RING_SEND: u8 = 13;
+    /// Each ring's data: 256 KiB, a little over 170 whole frames.
+    pub const RING_CAPACITY: usize = 256 * 1024;
+    /// The positions and the sleeper's flag before a ring's data
+    /// (`ring::HEADER`).
+    pub const RING_HEADER: usize = 192;
+    /// Where the driver says it took the rings: RING_TAKEN, a u32.
+    pub const RING_TAKEN_AT: usize = 0;
+    pub const RING_TAKEN: u32 = 0x4B35_3421;
+    /// The ring of frames received, then the ring of frames to send.
+    pub const RING_IN: usize = 64;
+    pub const RING_OUT: usize = RING_IN + RING_HEADER + RING_CAPACITY;
+    pub const RING_MEMORY: usize = RING_OUT + RING_HEADER + RING_CAPACITY;
+    /// A frame received's tag: the card checked its checksums and found
+    /// them right (as CHECKED).
+    pub const RING_CHECKED: u32 = 1;
+    /// A frame to send's tag: a HINT's Hint::SIZE bytes come before it.
+    pub const RING_HINTED: u32 = 2;
+
     /// A CRASH request: none for a count of 0 or past CRASH_MAX.
     pub fn crash_request(frames: u64) -> Option<[u8; 9]> {
         if !(1..=CRASH_MAX).contains(&frames) {
