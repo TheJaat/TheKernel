@@ -48,15 +48,15 @@ has() { # has LOG PATTERN WHY
 count() { # count LOG PATTERN: how many lines match
     text "$1" | grep -acE "$2"
 }
-# The services stopped in order: the shell first - after the terminal,
-# where there is one (K115: `term` only shows the shell's text) - the
-# file service after it, the disk driver after that (if there is one),
-# the registry last - and then power's line.
+# The services stopped in the reverse of their start order (K149): the
+# input drivers and the shell, the file service after them, the disk
+# driver right after it (if there is one), the registry last - and then
+# power's line.
 stopped_in_order() { # stopped_in_order LOG DRIVER
     order=$(text "$1" | grep -aE '^\[init\] stopped [a-z]+' | sed 's/^\[init\] stopped \([a-z]*\).*/\1/' | tr '\n' ' ')
     case "$order" in
-        "shell "*"fs ${2:+$2 }"*"registry " | "term shell "*"fs ${2:+$2 }"*"registry ") ;;
-        *) fail "$1: the services were not stopped shell first, then fs${2:+, then $2}, the registry last: $order" ;;
+        *"shell "*"fs ${2:+$2 }"*"registry ") ;;
+        *) fail "$1: the services were not stopped the shell, then fs${2:+, then $2}, the registry last: $order" ;;
     esac
     text "$1" | grep -aE '^\[init\] stopped .*(did not)' && fail "$1: a service was not stopped cleanly"
     return 0
