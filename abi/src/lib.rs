@@ -1034,6 +1034,28 @@ pub mod arguments {
 /// programs that start programs share theirs, and each asks with a new
 /// channel, so that one never reads another's reply.
 pub mod init {
+    /// The services init supervises, asked about and changed on the
+    /// channel "init.services" (K144): a request is one byte, then a
+    /// service's name for all but LIST, with a channel for the answer.
+    /// The answer is one byte - OK, NO_SUCH or REFUSED - then text: for
+    /// LIST and STATUS a line per service, `NAME STATE` and what else is
+    /// known (STATE: running, stopped, given-up, absent); else why not.
+    /// The registry gives the channel to whom init.conf and the shell
+    /// say: the shell gives it to the `service` program only.
+    pub mod services {
+        pub const LIST: u8 = 1;
+        pub const STATUS: u8 = 2;
+        /// Stopped, and left stopped - not restarted - until START.
+        pub const STOP: u8 = 3;
+        pub const START: u8 = 4;
+        /// Stopped and started again at once: its restarts forgotten.
+        pub const RESTART: u8 = 5;
+
+        pub const OK: u8 = 0;
+        pub const NO_SUCH: u8 = 1;
+        pub const REFUSED: u8 = 2;
+    }
+
     pub const BUILT_IN: u8 = 1;
     pub const IMAGE: u8 = 2;
     /// Added to `kind`: reply on the last handle (see above).
