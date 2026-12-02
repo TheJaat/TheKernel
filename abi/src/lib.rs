@@ -432,9 +432,10 @@ pub mod sched {
     /// run on.
     pub const AFFINITY: u64 = 1;
     /// A process's ceiling: the most important priority it may give
-    /// itself, its threads or a process it started. init's is HIGHEST,
-    /// every other process's DEFAULT until whoever started it changes
-    /// it - never above their own.
+    /// itself, its threads or a process it started. The first process's
+    /// (keeper's, K147) is HIGHEST, and keeper gives init the same; every
+    /// other process's is DEFAULT until whoever started it changes it -
+    /// never above their own.
     pub const CEILING: u64 = 2;
     /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
     pub const THREAD_ID: u64 = 3;
