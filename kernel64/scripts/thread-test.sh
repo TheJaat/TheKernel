@@ -91,6 +91,7 @@ has last 'threads: the last thread ends the program' "the last thread's printf w
 has last '"threads" exited with code 0' "a program whose main called pthread_exit did not end with 0"
 has speed '^threads: the same work: 1 thread' "the speed run did not finish"
 has rust '^threadcheck: 4 threads, 20000 additions and as many blocks, all passed$' "threadcheck did not pass"
+has rust "^threadcheck: a server is lent its client.s priority, all passed\$" "threadcheck: a server was not lent its client's priority (K65)"
 has rust '"threadcheck" exited with code 0' "threadcheck did not exit with code 0"
 grep -aE '"(threads|threadcheck)" killed' "$WORK/log" && fail "a threads program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"

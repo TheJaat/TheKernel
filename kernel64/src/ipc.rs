@@ -114,7 +114,13 @@ struct Watch {
 impl Shared {
     /// A message at `end`, or its peer gone: who waits, and the ports.
     fn readable_now(&self, end: usize) {
-        self.readable[end].wake_all();
+        self.readable_lending(end, None);
+    }
+
+    /// `readable_now`, whoever waits to receive at `end` lent `priority`
+    /// (K65): a call's request.
+    fn readable_lending(&self, end: usize, priority: Option<i8>) {
+        self.readable[end].wake_all_lending(priority);
         self.tell_ports(end, abi::wait::READY);
     }
 
@@ -313,6 +319,12 @@ pub fn create(out: u64) -> Result<u64, Error> {
 }
 
 pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) -> Result<u64, Error> {
+    send_lending(handle, data, length, handles, count, None)
+}
+
+/// `send`, the message carrying `priority` to lend whoever takes it
+/// (K65): a call's request carries its caller's.
+fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64, priority: Option<i8>) -> Result<u64, Error> {
     if length > abi::MESSAGE_MAX || count > abi::MESSAGE_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -345,14 +357,14 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
     state.can_send(end.end)?;
     let moved = table.remove_all(&to_move, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
     end.shared.carried.fetch_add(ends_in(&moved), Ordering::Relaxed);
-    if state.send(end.end, Message { data, handles: moved, charge: Some(charge) }).is_err() {
+    if state.send(end.end, Message { data, handles: moved, charge: Some(charge), priority }).is_err() {
         unreachable!("can_send said yes");
     }
     drop(state);
     drop(nesting);
     drop(table);
     crate::tracing::point(abi::trace::kind::SEND, length);
-    end.shared.readable_now(peer(end.end));
+    end.shared.readable_lending(peer(end.end), priority);
     Ok(0)
 }
 
@@ -364,18 +376,51 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
 pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     let words = handles_from_user(request, abi::CALL_REQUEST_WORDS as u64)?;
     me()?.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?;
-    send(handle, words[0], words[1], words[2], words[3])?;
+    // The request carries the caller's priority (K65, K98's first step):
+    // the server works at it until it takes its next message. Only a
+    // call's: its caller waits for the answer, so the server is working
+    // for it. A plain send may be anything - a driver's news to a
+    // program that then computes for an hour - and lends nothing. Read
+    // here, before any lock is taken: the scheduler has locks of its own.
+    let priority = crate::threads::running_priority();
+    send_lending(handle, words[0], words[1], words[2], words[3], priority)?;
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
-    receive_until(handle, words[4], words[5], words[6], words[7], deadline)
+    // The answer is not a new request: whatever this thread was lent for
+    // the one it is serving (a server calling another) it keeps.
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false)
 }
 
 /// A receive that gives up with TimedOut at tick `deadline`, if any.
 fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
+    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true)
+}
+
+/// The receive; `serving`: the message taken is the next one this thread
+/// serves (K65) - false for a call's answer.
+fn receive_serving(
+    handle: Handle,
+    buffer: u64,
+    capacity: u64,
+    handles: u64,
+    handle_capacity: u64,
+    deadline: Option<u64>,
+    serving: bool,
+) -> Result<u64, Error> {
     let process = me()?;
     let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::RECEIVE))?.channel()?);
     loop {
         // Wait for a message (or a closed peer: peek's error).
         let empty = || matches!(end.shared.state.lock().peek(end.end), Ok(None));
+        // Nothing to take: done with the last message, and with any
+        // priority lent for it (K65). Not before a message that is
+        // already here: a thread woken by a call's request, lent its
+        // priority, then asking for it (after OBJECT_WAIT, say) would
+        // otherwise drop the loan and could lose its CPU before taking
+        // the message that brings the loan back. If one comes after
+        // this look, its wake-up lends again.
+        if serving && empty() {
+            crate::threads::served();
+        }
         let queue = &end.shared.readable[end.end];
         match deadline {
             None => {
@@ -392,7 +437,8 @@ fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handl
 
         let mut table = process.handles.lock();
         let mut state = end.shared.state.lock();
-        // Someone else holding this end may have taken it meanwhile.
+        // Someone else holding this end may have taken it meanwhile (and
+        // the loan its wake-up came with is given back above).
         let Some((length, count)) = state.peek(end.end)? else { continue };
         if length as u64 > capacity || count as u64 > handle_capacity {
             return Err(Error::BufferTooSmall);
@@ -405,6 +451,7 @@ fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handl
         // Nothing can fail now: take the message, install its handles.
         let message = state.receive(end.end).expect("peeked");
         drop(state);
+        let sender = message.priority;
         end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
         // Room for one more: who waits to send to this end (K64).
         end.shared.writable_now(peer(end.end));
@@ -414,6 +461,11 @@ fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handl
             .map(|(object, rights)| table.insert(object, rights).expect("room checked"))
             .collect();
         drop(table);
+        // Served at its sender's priority, if that is more important
+        // than this thread's own (K65) - with no lock held.
+        if serving {
+            crate::threads::serve_at(sender);
+        }
         process::copy_to_user(buffer, &message.data)?;
         process::copy_to_user(handles, &handles_to_bytes(&installed))?;
         crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
@@ -778,7 +830,7 @@ pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Resul
     // can be in no cycle; they are counted all the same (K66).
     let ends = ends_in(&handles);
     let nesting = (ends > 0).then(|| NESTING.lock());
-    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None }).map_err(|(error, rejected)| {
+    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None, priority: None }).map_err(|(error, rejected)| {
         bury([rejected]);
         error
     })?;
