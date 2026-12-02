@@ -76,7 +76,7 @@ impl MemoryObject {
         // interrupt and every other CPU wanting a page waited - CPU 0
         // "had no tick for 1470 ms", and a service init pinged then
         // could not answer in its 2 s once the host was busy too
-        // (K?-watchdog-under-load, TheTaaJ entry NNN). Nobody else can
+        // (K?-watchdog-under-load). Nobody else can
         // see these frames yet. Should taking them fail part-way, the
         // object is dropped, and gives back what it had.
         mm::with_frames(|frames| {

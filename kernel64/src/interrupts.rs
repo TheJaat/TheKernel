@@ -42,7 +42,7 @@ pub fn timer_tick() {
         // - the host did not run the emulated machine, or CPU 0 kept its
         // interrupts off. Said, so that a service that "has not answered"
         // in that time can be told from one that was stuck while the
-        // machine ran (K?-watchdog-under-load, TheTaaJ entry NNN).
+        // machine ran (K?-watchdog-under-load).
         let before = LAST_TICK.swap(counted, Ordering::Relaxed);
         if crate::clock::started() && before != 0 && counted > before + LATE_TICKS {
             kprintln!("[clock] CPU 0 had no tick for {} ms", (counted - before) * 1000 / HZ);
