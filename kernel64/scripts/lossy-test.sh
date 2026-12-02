@@ -43,10 +43,13 @@ rm -f "$LOG" "$LOG.host"
         curl -s --max-time 180 -o "$LOG.got$n" "http://127.0.0.1:$port/big.bin" && cmp -s "$LOG.got$n" "$BIG" && whole=$((whole + 1))
     done
     echo "host: $whole of 3 fetches whole" > "$LOG.host"
+    # A fourth, small: httpd ends after it, so the machine is not
+    # stopped while the third is still on its way here.
+    curl -s --max-time 60 -o /dev/null "http://127.0.0.1:$port/"
 ) &
 peer=$!
 
-KEYS="$(keys 'netfilter loss 10') ret ~ $(keys 'httpd 80 /www 3') ret see~~:3,connections,served see~~:3,connections,served see~~:3,connections,served $(keys 'netinfo') ret ~ $(keys 'echo == end ==') ret ~"
+KEYS="$(keys 'netfilter loss 10') ret ~ $(keys 'httpd 80 /www 4') ret see~~:4,connections,served see~~:4,connections,served see~~:4,connections,served see~~:4,connections,served $(keys 'netinfo') ret ~ $(keys 'echo == end ==') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80"
 echo "Booting $ARCH with 10 frames in a hundred lost, each way, and fetching 1 MiB three times (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
