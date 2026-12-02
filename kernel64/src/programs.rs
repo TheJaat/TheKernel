@@ -154,6 +154,8 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("display", DISPLAY),
     ("term", TERM),
     ("wm", WM),
+    // keeper starts it, and starts it again (K147).
+    ("init", INIT),
     ("fs", FS),
     ("dev", DEV),
     ("proc", PROC),
@@ -186,6 +188,8 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("wm", WM),
     ("hid", HID),
     ("shell", SHELL),
+    // keeper starts it, and starts it again (K147).
+    ("init", INIT),
     ("fs", FS),
     ("dev", DEV),
     ("proc", PROC),
