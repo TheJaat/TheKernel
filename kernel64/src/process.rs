@@ -1305,7 +1305,8 @@ fn stop_other_threads(process: &Process) {
     }
 }
 
-/// The process the system cannot go on without: init. 0 until set.
+/// The process the system cannot go on without: keeper, which starts
+/// init and starts it again (K147). 0 until set.
 static ESSENTIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Marks `process` as the one whose end is the system's end.
@@ -1329,7 +1330,7 @@ fn stop_the_system(name: &str, how: core::fmt::Arguments) -> ! {
     unsafe { crate::console::break_lock() };
     kprintln!();
     kprintln!("*** THE SYSTEM HAS STOPPED: {name} {how}");
-    kprintln!("    {name} starts every service and restarts the ones that fail.");
+    kprintln!("    {name} is what starts the rest, and starts them again when they fail.");
     kprintln!("    Without it nothing can be started again, so the kernel has");
     kprintln!("    stopped here rather than let the services fall one by one.");
     kprintln!("    Restart the machine.");

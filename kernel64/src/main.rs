@@ -598,16 +598,18 @@ fn start_init(
     tracing::offer(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
+    // keeper's (K147): init's handles, which it hands each init it
+    // starts - the launcher with the right to do that.
     let handles = alloc::vec![
-        (Object::Launcher, Rights(0)),
+        (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
         (Object::Interrupt(line), Rights::ALL),
         (Object::Memory(alloc::sync::Arc::new(registers)), Rights::ALL),
         (from_kernel, Rights(abi::rights::RECEIVE)),
         (Object::System, Rights::ALL),
     ];
     alarms::start();
-    let (init, _) = process::spawn("init", programs::INIT, handles).expect("starting init");
-    process::set_essential(&init);
+    let (keeper, _) = process::spawn("keeper", programs::KEEPER, handles).expect("starting keeper");
+    process::set_essential(&keeper);
     true
 }
 
@@ -970,20 +972,27 @@ fn start_init(info: &BootInfo) {
     tracing::offer(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
+    // keeper's (K147): init's handles, which it hands each init it
+    // starts - the launcher with the right to do that.
     let handles = alloc::vec![
-        (Object::Launcher, Rights(0)),
+        (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
         (Object::Interrupt(&interrupts::KEYBOARD), Rights::ALL),
         (Object::IoPorts(0x60..0x61), Rights::ALL),
         (Object::IoPorts(0x64..0x65), Rights::ALL),
         (devices, Rights(abi::rights::RECEIVE)),
         (Object::System, Rights::ALL),
     ];
-    // In the fault-init test, "init" is a program that says hello and
-    // ends - to see what the kernel does when init does.
-    let program = if cfg!(feature = "fault-init") { programs::HELLO } else { programs::INIT };
     alarms::start();
-    let (init, _) = process::spawn("init", program, handles).expect("starting init");
-    process::set_essential(&init);
+    // In the fault-init test, "init" is a program that says hello and
+    // ends, started as the first process - to see what the kernel does
+    // when that one ends.
+    let (first, _) = if cfg!(feature = "fault-init") {
+        process::spawn("init", programs::HELLO, handles)
+    } else {
+        process::spawn("keeper", programs::KEEPER, handles)
+    }
+    .expect("starting the first process");
+    process::set_essential(&first);
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
