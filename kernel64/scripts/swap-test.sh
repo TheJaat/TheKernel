@@ -31,7 +31,10 @@ keys() {
 }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
-KEYS="$(keys 'pagecheck') ret ~~ $(keys 'swapcheck 160') ret ~~~~~~ $(keys 'echo == end ==') ret ~"
+# swapcheck says nothing until it is done, which takes minutes: waited
+# for by its line (each see~~ at most ninety seconds), not by quiet.
+WAIT="see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB"
+KEYS="$(keys 'pagecheck') ret see~~:pagecheck:,memory,short $(keys 'swapcheck 160') ret $WAIT $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH with 192 MiB of memory: a pager's pages given back and asked for again, then 160 MiB of swap (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
