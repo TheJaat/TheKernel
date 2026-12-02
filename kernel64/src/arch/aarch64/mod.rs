@@ -9,6 +9,7 @@ mod controller;
 mod entry;
 mod gic;
 pub mod mmu;
+pub mod pci;
 mod pl011;
 pub mod smp;
 pub mod spec;
@@ -301,6 +302,13 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
         // even on a machine with one CPU: nobody sends them there.
         gic::enable(kernel64::gic::SOFTWARE_RESCHEDULE);
         gic::enable(kernel64::gic::SOFTWARE_STOP);
+        // Messages from PCI devices (K167), where the GIC has a v2m frame.
+        if let Some(frame) = machine.msi_frame.filter(|_| info.version == 2) {
+            match gic::init_v2m(frame) {
+                Some((first, count)) => kprintln!("[irq] v2m frame at {:#x}: device messages raise interrupts {first} to {}", frame.start, first + count - 1),
+                None => kprintln!("[irq] v2m frame at {:#x} has no interrupts: no device messages", frame.start),
+            }
+        }
         Some(Interrupts { version: info.version, lines: info.lines, timer_interrupt, timer_hz })
     }
 }

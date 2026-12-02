@@ -79,7 +79,7 @@ pub fn handle(found: &Found) -> Device {
 /// abi::device::BAR: a place has one, its registers - a memory object
 /// over the page they are in.
 pub fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
-    let Bus::Mmio { start, size, .. } = device.bus;
+    let Bus::Mmio { start, size, .. } = device.bus else { return Err(Error::InvalidArgument) };
     if n != 0 {
         return Err(Error::InvalidArgument);
     }
@@ -90,7 +90,7 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
 /// abi::device::INTERRUPT, the first time: the line the tree names, set
 /// up as it says (edge or level). Off until its driver waits.
 pub fn interrupt(device: &Device, kind: u64) -> Result<&'static InterruptLine, Error> {
-    let Bus::Mmio { start, interrupt, edge, .. } = device.bus;
+    let Bus::Mmio { start, interrupt, edge, .. } = device.bus else { return Err(Error::InvalidArgument) };
     if kind != op::WIRED {
         return Err(Error::InvalidArgument);
     }

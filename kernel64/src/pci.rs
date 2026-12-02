@@ -86,8 +86,13 @@ pub struct Device {
 /// rather than following bridges: simpler, and still only a few thousand
 /// reads, once, at boot.
 pub fn scan(config: &mut impl ConfigSpace) -> Vec<Device> {
+    scan_buses(config, 0..=255)
+}
+
+/// `scan`, of the buses `buses` only: an ECAM's (K167) may be fewer.
+pub fn scan_buses(config: &mut impl ConfigSpace, buses: core::ops::RangeInclusive<u8>) -> Vec<Device> {
     let mut found = Vec::new();
-    for bus in 0..=255u8 {
+    for bus in buses {
         for device in 0..32u8 {
             let first = Address { bus, device, function: 0 };
             if config.read16(first, VENDOR) == 0xFFFF {
@@ -190,6 +195,64 @@ pub fn bar(config: &mut impl ConfigSpace, address: Address, index: u8) -> Option
     };
     set_command(config, address, saved_command);
     result.filter(|bar| !matches!(bar, Bar::Io { size: 0, .. } | Bar::Memory { size: 0, .. }))
+}
+
+/// Points memory BAR `index` at `base` (on the bus), both halves of a
+/// 64-bit one (K167: no firmware has, on a machine started without it).
+/// Decoding must be off: the caller's, before the device is used.
+pub fn set_bar(config: &mut impl ConfigSpace, address: Address, index: u8, base: u64, wide: bool) {
+    let offset = BAR0 + 4 * index;
+    config.write32(address, offset, base as u32);
+    if wide {
+        config.write32(address, offset + 4, (base >> 32) as u32);
+    }
+}
+
+/// Where in an ECAM (PCI Express's configuration space in memory) a
+/// function's register is, from the start of `first_bus`'s: a MiB a
+/// bus, 32 KiB a device, 4 KiB a function (K167).
+pub fn ecam_offset(address: Address, first_bus: u8, offset: u16) -> u64 {
+    u64::from(address.bus - first_bus) << 20 | u64::from(address.device & 0x1F) << 15 | u64::from(address.function & 7) << 12 | u64::from(offset & 0xFFF)
+}
+
+/// A window of addresses a host bridge passes on to its bus, from which
+/// BARs are given places (K167): on a machine no firmware set up, the
+/// kernel puts every device's registers somewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// The window's first address on the bus, and the CPU's for it.
+    pub pci: u64,
+    pub cpu: u64,
+    pub size: u64,
+    /// The next address not yet given.
+    next: u64,
+}
+
+impl Window {
+    pub fn new(pci: u64, cpu: u64, size: u64) -> Window {
+        Window { pci, cpu, size, next: pci }
+    }
+
+    /// A place for a BAR of `size` bytes (a power of two), aligned to
+    /// it as a BAR must be: its address on the bus. None if the window
+    /// has no room left.
+    pub fn place(&mut self, size: u64) -> Option<u64> {
+        if !size.is_power_of_two() {
+            return None;
+        }
+        let at = self.next.checked_next_multiple_of(size)?;
+        let end = at.checked_add(size)?;
+        if end > self.pci + self.size {
+            return None;
+        }
+        self.next = end;
+        Some(at)
+    }
+
+    /// The CPU's address for `pci`, if it is in the window.
+    pub fn to_cpu(&self, pci: u64) -> Option<u64> {
+        (pci >= self.pci && pci - self.pci < self.size).then(|| self.cpu + (pci - self.pci))
+    }
 }
 
 /// The capability list: (id, offset) of each. At most 48 entries - the
@@ -490,5 +553,45 @@ mod tests {
         bus.0.insert(a, f);
         assert_eq!(capabilities(&mut bus, a).len(), 48);
         assert_eq!(msix(&mut bus, a), None);
+    }
+
+    #[test]
+    fn scan_of_some_buses_finds_only_theirs() {
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 2, 0), function(0x8086, 0x2922, 0x01_06_01, false));
+        bus.0.insert(at(5, 0, 0), function(0x1B36, 0x0010, 0x01_08_02, false));
+        assert_eq!(scan_buses(&mut bus, 0..=0).iter().map(|d| d.address).collect::<Vec<_>>(), [at(0, 2, 0)]);
+        assert_eq!(scan_buses(&mut bus, 1..=5).len(), 1);
+    }
+
+    #[test]
+    fn ecam_has_a_mib_a_bus_and_4_kib_a_function() {
+        assert_eq!(ecam_offset(at(0, 0, 0), 0, 0), 0);
+        assert_eq!(ecam_offset(at(0, 2, 0), 0, 0x10), 0x1_0010);
+        assert_eq!(ecam_offset(at(3, 31, 7), 2, 0xFFC), 0x1F_FFFC);
+    }
+
+    #[test]
+    fn bars_are_given_places_in_a_window_aligned_to_their_size() {
+        let mut window = Window::new(0x1000_0000, 0x4_1000_0000, 0x10_0000);
+        assert_eq!(window.place(0x1000), Some(0x1000_0000));
+        assert_eq!(window.place(0x4_0000), Some(0x1004_0000), "aligned to its size");
+        assert_eq!(window.place(0x1000), Some(0x1008_0000));
+        assert_eq!(window.place(0x3000), None, "not a power of two");
+        assert_eq!(window.place(0x10_0000), None, "no room left");
+        assert_eq!(window.to_cpu(0x1004_0010), Some(0x4_1004_0010));
+        assert_eq!(window.to_cpu(0x2000_0000), None);
+    }
+
+    #[test]
+    fn a_bar_set_reads_back_where_it_was_put() {
+        let mut bus = Bus::default();
+        let mut f = function(0x1B36, 0x0010, 0x01_08_02, false);
+        f.words[4] = 0x4; // 64-bit memory
+        f.sizes[0] = 0x4000;
+        f.sizes[1] = u64::MAX;
+        bus.0.insert(at(0, 3, 0), f);
+        set_bar(&mut bus, at(0, 3, 0), 0, 0x80_1000_4000, true);
+        assert_eq!(bar(&mut bus, at(0, 3, 0), 0), Some(Bar::Memory { base: 0x80_1000_4000, size: 0x4000, prefetchable: false }));
     }
 }

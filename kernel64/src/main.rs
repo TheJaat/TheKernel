@@ -38,7 +38,6 @@ mod alarms;
 mod arch;
 mod clock;
 mod device;
-#[cfg(target_arch = "x86_64")]
 mod devices;
 mod interrupts;
 mod irqlock;
@@ -394,6 +393,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     kprintln!();
     let devices = mmio_devices::find(&machine);
     let handed = mmio_devices::hand_out(&devices);
+    // A PCI Express bus, if the tree has one (K167): its functions go
+    // to init as a PC's do.
+    if let Some(host) = &machine.pci {
+        arch::pci::init(host);
+    }
 
     // Interrupts: the controller the tree describes, and the CPU's
     // own timer.
@@ -593,6 +597,9 @@ fn start_init(
         }
     }
     kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
+    if machine.pci.is_some() {
+        devices::offer(&to_init);
+    }
     power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);

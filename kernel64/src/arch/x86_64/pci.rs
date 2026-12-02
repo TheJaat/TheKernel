@@ -49,3 +49,21 @@ impl ConfigSpace for Ports {
         unsafe { outl(DATA, value) };
     }
 }
+
+/// The name devices.rs uses on every CPU.
+pub use self::Ports as Config;
+
+/// Every function on every bus.
+pub fn scan(config: &mut Config) -> alloc::vec::Vec<kernel64::pci::Device> {
+    kernel64::pci::scan(config)
+}
+
+/// On a PC a BAR's address is the CPU's: the firmware placed it.
+pub fn to_cpu(pci: u64) -> Option<u64> {
+    Some(pci)
+}
+
+/// Never needed on a PC: the firmware places every BAR.
+pub fn place_bar(_size: u64, _wide: bool) -> Option<(u64, u64)> {
+    None
+}

@@ -33,11 +33,16 @@ impl InterruptController for Gic {
         Some(line)
     }
 
-    /// None: messages need the GIC's ITS (version 3) or a v2m frame,
-    /// which TheTaaJ does not set up yet; its devices on AArch64 are
-    /// virtio's, wired.
+    /// Through the v2m frame (K167), if the machine has one: a shared
+    /// interrupt of its own, edge-triggered - a message is one event -
+    /// and the frame's address and that number as the message. None
+    /// without one (GICv3's ITS is not set up).
     fn message(&self) -> Option<(&'static InterruptLine, u64, u32)> {
-        None
+        let (number, address) = gic::v2m_message()?;
+        let line = interrupts::allocate_device_line_for(number)?;
+        gic::enable_shared(number, true);
+        gic::disable(number);
+        Some((line, address, number))
     }
 
     fn rearm(&self, source: u32) {
