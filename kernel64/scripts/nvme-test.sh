@@ -107,7 +107,7 @@ for machine in pc q35; do
     grep -aq '\[blk\]' "$LOG.$machine.text" && fail "$machine: blk ran - there should be no virtio disk"
     # 0x2000: the registers and the first doorbells, and not the MSI-X
     # table QEMU puts after them in the same BAR.
-    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 160 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1112 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
         "nvme was not given the controller's registers short of the MSI-X table, and an MSI-X interrupt"
     logged $machine '^\[init\] started: .* nvme ' "init did not start nvme"
     # Not at the start of a line: the shell may echo the first key typed
@@ -121,9 +121,9 @@ for machine in pc q35; do
     grep -aE '\[nvme\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, MSI-X interrupts$' \
+logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, 8 at once, MSI-X interrupts$' \
     "nvme did not find namespace 1, moving a whole request in one command"
-logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, MSI-X interrupts$' \
+logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, 8 at once, MSI-X interrupts$' \
     "nvme did not take the q35 controller's limit of 16 KiB a command, or its 4 KiB blocks"
 # K8: poweroff - the driver told the controller, and said so, before
 # init stopped it.
