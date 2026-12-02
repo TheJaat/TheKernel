@@ -593,6 +593,15 @@ fn start_init(
         }
     }
     kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
+    // The command line (K133's menu on AArch64), as the PC's kernel
+    // gives it: init reads "recovery" from it.
+    if let Some(line) = machine.command_line.get() {
+        let mut message = b"cmdline".to_vec();
+        message.extend_from_slice(line.as_bytes());
+        if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
+            kprintln!("[kernel] the command line could not be handed to init: {error:?}");
+        }
+    }
     power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
@@ -734,6 +743,10 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     );
     if let Some(model) = machine.model {
         kprintln!("[tree] machine     {model:?}");
+    }
+    // As the PC's kernel says it (the boot menu's test looks for it).
+    if let Some(line) = machine.command_line.get() {
+        kprintln!("  command line   {line}");
     }
     for range in machine.memory() {
         kprintln!(
