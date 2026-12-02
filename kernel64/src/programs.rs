@@ -98,6 +98,9 @@ mod pc {
     /// The sound card's driver (K47): an HD Audio controller - the same
     /// way.
     pub static AUDIO: &[u8] = program!("audio");
+    /// The audio service (K47): several programs' sound mixed for the
+    /// driver.
+    pub static MIXER: &[u8] = program!("mixer");
 }
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
@@ -161,6 +164,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usb", USB),
     ("gpu", GPU),
     ("audio", AUDIO),
+    ("mixer", MIXER),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),
