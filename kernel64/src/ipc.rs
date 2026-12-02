@@ -940,7 +940,7 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::InvalidArgument);
     }
     let process = me()?;
-    let pager = match process.handles.lock().get(channel, Rights(rights::WRITE))? {
+    let pager = match process.handles.lock().get(channel, Rights(rights::SEND))? {
         end @ Object::Channel(_) => end.clone(),
         _ => return Err(Error::WrongType),
     };
