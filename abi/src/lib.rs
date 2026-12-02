@@ -1244,7 +1244,7 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
