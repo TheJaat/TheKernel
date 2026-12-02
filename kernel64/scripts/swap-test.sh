@@ -7,12 +7,12 @@
 #                  kernel gave back asked for again, every byte right
 #   swapcheck 160  160 MiB of swap memory - more than the machine has
 #                  free - written and read back, every page right; the
-#                  kernel sent pages to swapd, which kept them in /swap
+#                  kernel sent pages to swapd, which kept them in /var/swap
 #
 #   usage: swap-test.sh ARCH IMAGE DISK LOG
 #
 # ARCH is x86_64 (IMAGE the ISO) or aarch64 (IMAGE the kernel). DISK is
-# a test disk with room for /swap: 160 MiB and more.
+# a test disk with room for /var/swap: 160 MiB and more.
 
 set -u
 ARCH=$1
@@ -50,7 +50,7 @@ has() { # has PATTERN WHY
 
 has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
-has '\[swapd\] ready: memory swapped to /swap' "swapd did not start"
+has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
 has '^pagecheck: 512 pages read: 512 asked of the pager, 0 more read again$' "the paged object's pages were not each asked for once"
 has '^pagecheck: memory short after [0-9]+ MiB taken; [1-9][0-9]* pages given back meanwhile and asked of the pager again; every byte as the pager gave it$' \
     "pages of the paged object were not given back and asked for again, or came back wrong"
@@ -58,4 +58,4 @@ has '^swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
     "no page was sent to swapd"
 grep -a '^pagecheck: \|^swapcheck: \|\[memory\] memory short' "$LOG.text" | tail -4
-echo "$ARCH: a pager's pages asked for as touched, given back when memory ran short and asked for again; 160 MiB of swap on a 192 MiB machine written and read back through /swap"
+echo "$ARCH: a pager's pages asked for as touched, given back when memory ran short and asked for again; 160 MiB of swap on a 192 MiB machine written and read back through /var/swap"
