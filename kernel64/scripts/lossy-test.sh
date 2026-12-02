@@ -46,7 +46,7 @@ rm -f "$LOG" "$LOG.host"
 ) &
 peer=$!
 
-KEYS="$(keys 'netfilter loss 10') ret ~ $(keys 'httpd 80 /www 3') ret see~~:exited,with,code see~~:exited,with,code see~~:exited,with,code $(keys 'netinfo') ret ~ $(keys 'echo == end ==') ret ~"
+KEYS="$(keys 'netfilter loss 10') ret ~ $(keys 'httpd 80 /www 3') ret see~~:3,connections,served see~~:3,connections,served see~~:3,connections,served $(keys 'netinfo') ret ~ $(keys 'echo == end ==') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80"
 echo "Booting $ARCH with 10 frames in a hundred lost, each way, and fetching 1 MiB three times (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
