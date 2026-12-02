@@ -398,6 +398,12 @@ pub mod call {
     /// on; a copy with no rights (what programs get, to look) is
     /// AccessDenied. MONOTONIC does not move.
     pub const CLOCK_SET: u64 = 59;
+    /// object_wait_for_ns(entries, count, deadline) - object_wait_for
+    /// with the deadline in nanoseconds of the monotonic clock (CLOCK's),
+    /// not a tick: exact to the one-shot timer, as FUTEX_WAIT_NS is
+    /// (K191: `poll` and `select` to the nanosecond). 0 means no
+    /// deadline.
+    pub const OBJECT_WAIT_FOR_NS: u64 = 60;
 }
 
 /// PORT_BIND's words (K?-port).
