@@ -191,7 +191,9 @@ step_has stall '\[usb\] asked to stall' "usb did not stall"
 step_has stall '\[init\] usb has not answered for 2 s - stopping it' "init did not notice that usb stopped answering"
 step_has stall '\[init\] usb ended with code -1001 - restarting it' "init did not restart usb"
 order=$(grep -aoE '^\[init\] stopped (shell|kbd|fs|usb)$' "$S" | sed 's/.* //' | paste -sd ' ')
-[ "$order" = "shell kbd fs usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
+# The reverse of the start order (K149): the keyboard and the shell, then
+# the file service, and usb - the disk's driver here - after it.
+[ "$order" = "kbd shell fs usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
 [ "$(grep -ac '^\[usb\] xHCI ' "$S")" = 2 ] || fail "$S: the restarted usb did not take the controller over"
 step_has after '^0000  4a 41 46 53 ' "the restarted usb did not read sector 0 (TaajFS's JAFS)"
 step_has after '^disk check: all 10 checks passed$' "disk check failed through the restarted usb"
