@@ -5,11 +5,14 @@
 #
 #   live       QEMU's default PC booted from the ISO: its system disk
 #              (virtio) the test disk, /boot on it holding the loader
-#              and kernel; and an empty NVMe disk of 64 MiB, the second
-#              disk, which init hands on as "install.disk". `install`
-#              says what it would do and writes nothing; then `install
-#              --erase-target` writes a GPT, an EFI system partition
-#              (FAT, the loader and kernel) and TaajFS with every file
+#              and kernel; and two empty NVMe disks, of 64 and 48 MiB,
+#              which init hands on as "install.disk" and
+#              "install.disk.2" (K76: several disks). `install --list`
+#              shows both; `install` alone writes nothing, as there are
+#              two to choose from; `install --disk 1` says what it would
+#              do; then `install --disk 1 --erase-target` writes a GPT,
+#              an EFI system partition (FAT, the loader and kernel) and
+#              TaajFS with every file - and disk 2 is left as it was
 #   installed  a q35 with UEFI firmware, no CD and no other disk: the
 #              firmware finds the loader on the EFI system partition,
 #              the loader the kernel beside it, and fs TaajFS in the
@@ -32,6 +35,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 OVMF=${OVMF:?the UEFI firmware}
 TARGET=$LOG.target
+OTHER=$LOG.other
 
 fail() {
     echo "FAIL: $1 (logs: $LOG.live, $LOG.installed)"
@@ -53,16 +57,18 @@ step() { # step NAME COMMAND...
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 "$TFSTOOL" get "$DISK" boot/kernel.elf > "$LOG.kernel.elf" 2>/dev/null || fail "no /boot/kernel.elf on the test disk"
 "$TFSTOOL" get "$DISK" boot/BOOTX64.EFI > "$LOG.BOOTX64.EFI" 2>/dev/null || fail "no /boot/BOOTX64.EFI on the test disk"
-rm -f "$TARGET" && truncate -s 64M "$TARGET" || fail "cannot make the target disk"
+rm -f "$TARGET" "$OTHER" && truncate -s 64M "$TARGET" && truncate -s 48M "$OTHER" || fail "cannot make the target disks"
 
 # --- 1. The live system installs. -------------------------------------
-live="$(step dry 'install')"
+live="$(step list 'install --list')"
+live="$live $(step choose 'install')"
+live="$live $(step dry 'install --disk 1')"
 # The copy of every file, under emulation, takes a while: wait for it.
-live="$live $(keys 'echo == erase ==') ret ~ $(keys 'install --erase-target') ret see~~:install:,done"
+live="$live $(keys 'echo == erase ==') ret ~ $(keys 'install --disk 1 --erase-target') ret see~~:install:,done"
 live="$live $(step after 'echo written')"
 live="$live $(keys 'echo == end ==') ret ~"
-echo "Booting x86_64 from the ISO with an empty second disk, and installing on it (log: $LOG.live)..."
-DISK="$DISK" KEYS="$live" QEMU_ARGS="-drive file=$TARGET,format=raw,if=none,id=t0 -device nvme,serial=taaj0009,drive=t0" \
+echo "Booting x86_64 from the ISO with two empty disks, and installing on the first (log: $LOG.live)..."
+DISK="$DISK" KEYS="$live" QEMU_ARGS="-drive file=$TARGET,format=raw,if=none,id=t0 -device nvme,serial=taaj0009,drive=t0 -drive file=$OTHER,format=raw,if=none,id=t1 -device nvme,serial=taaj0010,drive=t1" \
     SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.live" 120
 
 tr -d '\r' < "$LOG.live" > "$LOG.live.text"
@@ -79,15 +85,21 @@ logged() { # logged MACHINE PATTERN WHY: anywhere in the log
 grep -aq '^== end ==$' "$LOG.live.text" || fail "live: the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.live.text" && fail "live: the kernel stopped"
 logged live '\[init\] the second disk \(nvme, [0-9a-f:.]+\): for the installer, as "install.disk"' "init did not start a driver for the second disk"
+logged live '\[init\] the third disk \(nvme, [0-9a-f:.]+\): for the installer, as "install.disk.2"' "init did not start a driver for the third disk (K76)"
+has live list '^install: disk 1: 64 MiB$' "install --list did not show disk 1"
+has live list '^install: disk 2: 48 MiB$' "install --list did not show disk 2"
+has live choose '^install: 2 disks to install on - say which: install --disk N .*nothing written$' "install with two disks and none chosen did not refuse"
 logged live '\[fs\] ready: TaajFS on the disk' "fs did not use the system disk (virtio) - did it take the second?"
-has live dry '^install: the second disk, 64 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 30 MiB \(every file\)$' \
+has live dry '^install: disk 1, 64 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 30 MiB \(every file\)$' \
     "install did not size the second disk's partitions"
 has live dry '^install: nothing written' "install without --erase-target did not stop before writing"
 has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 30 MiB$' "install did not write the partition table"
 has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf$' "install did not fill the EFI system partition"
 has live erase '^install: TaajFS: [0-9]+ files in [0-9]+ directories, [0-9]+ KiB$' "install did not copy the files"
 has live erase '^install: done' "install did not finish"
-grep -aE '^install: .* - the second disk is not usable' "$LOG.live.text" && fail "live: install failed"
+grep -aE '^install: .* - disk 1 is not usable' "$LOG.live.text" && fail "live: install failed"
+# Disk 2 was not chosen: every byte of it still zero.
+cmp -s -n $((48 << 20)) "$OTHER" /dev/zero || fail "disk 2, not chosen, was written"
 
 # --- 2. The host reads the installed disk. ------------------------------
 # The table: sgdisk, where there is one, finds both copies whole.
@@ -135,4 +147,4 @@ logged installed '^  command line   slot=a$' "the loader did not give the kernel
 logged installed '^\[kernels\] kernel A: good$' "kernels did not find kernel A good"
 [ "$("$TFSTOOL" get "$TARGET" saved 2>&1)" = "installed" ] || fail "installed: \"saved\" on the disk does not hold \"installed\""
 
-echo "install put TheTaaJ on an empty NVMe disk - a GPT, an EFI system partition with the loader and kernel (the host read them back byte for byte), TaajFS with every file - and a q35 booted from that disk alone, with UEFI firmware and no CD, and used its files"
+echo "install listed two empty NVMe disks, refused to guess between them, and put TheTaaJ on the one chosen (the other left untouched) - a GPT, an EFI system partition with the loader and kernel (the host read them back byte for byte), TaajFS with every file - and a q35 booted from that disk alone, with UEFI firmware and no CD, and used its files"
