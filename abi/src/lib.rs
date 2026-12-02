@@ -3280,6 +3280,11 @@ pub mod net {
     /// NO_ROOM (another is being asked), IN_USE (a program has NTP's
     /// port, 123, which the question goes from).
     pub const TIME_SYNC: u8 = 8;
+    /// `[LOSS_SET, percent]`, net.admin's (K35's test): that many frames
+    /// in a hundred dropped on purpose from now on, each way; at most
+    /// LOSS_MAX. Answer: `[OK]`.
+    pub const LOSS_SET: u8 = 9;
+    pub const LOSS_MAX: u8 = 50;
     pub const TIME_SYNC_REPLY: usize = 1 + 8 + 8 + 1;
     pub const FILTER_RULES_MAX: usize = 16;
     /// Ports below this are for programs given "net.admin" only (K56):
