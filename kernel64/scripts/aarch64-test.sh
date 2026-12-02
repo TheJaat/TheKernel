@@ -230,16 +230,19 @@ boot() {
             ;;
         written | untouched)
             if [ "$DISK_TEST" = written ]; then
-                did="257 written at 1400 and the last one"; mode=""; checks=348
+                did="257 written at 1400 and the last one"; mode=""; checks=390
             else
-                did="read-only - every write refused"; mode=", read-only"; checks=340
+                did="read-only - every write refused"; mode=", read-only"; checks=365
             fi
             # K75: the kernel sets the interrupt up when blk asks for it,
             # and blk says what it was given.
             need "$log" "\[virtio\] interrupt 79 set up for the device at 0xa003e00's driver, off until it waits"
-            need "$log" "\[blk\] 0xa003e00 virtio kind 2: registers in the page at 0xa003000, 192 KiB DMA at 0x[0-9a-f]+000, an interrupt"
-            need "$log" "\[blk\] virtio disk at 0xa003e00: 6143 sectors \(3071 KiB\)$mode(, a write cache \(flushed on commit\))?, queue of 1024, interrupts"
+            need "$log" "\[blk\] 0xa003e00 virtio kind 2: registers in the page at 0xa003000, 1060 KiB DMA at 0x[0-9a-f]+000, an interrupt"
+            need "$log" "\[blk\] virtio disk at 0xa003e00: 6143 sectors \(3071 KiB\)$mode(, a write cache \(flushed on commit\))?, queue of 1024, 8 at once, interrupts"
             need "$log" "\[blkcheck\] $checks checks, all passed: 6143 sectors, $did"
+            # K10: eight reads sent together, all in flight - the driver
+            # was given room for 8 - and answered in any order.
+            need "$log" "\[blkcheck\] in flight at once: 8 reads, [0-9] answered before one sent earlier; the driver takes 8 at a time"
             # Twice: the second driver takes over the device the first left.
             [ "$(grep -ac "^\[blkcheck\] $checks checks, all passed" "$log")" -eq 2 ] || fail "the disk test did not run exactly twice"
             [ "$(grep -ac '"blk" exited with code 0' "$log")" -eq 2 ] || fail "the driver did not end cleanly twice"
