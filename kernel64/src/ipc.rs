@@ -1016,7 +1016,7 @@ pub fn object_wait_until(handles: u64, count: u64, deadline: Option<u64>) -> Res
         return Err(Error::InvalidArgument);
     }
     let entries: Vec<(Handle, u64)> = handles_from_user(handles, count)?.into_iter().map(|h| (h, abi::wait::READY)).collect();
-    wait_for(&entries, deadline)
+    wait_for(&entries, deadline.map(crate::threads::tick_ns))
 }
 
 /// call::OBJECT_WAIT_FOR (K64): (handle, what) pairs, each what one of
@@ -1027,9 +1027,22 @@ pub fn object_wait_for(entries: u64, count: u64, deadline: u64) -> Result<u64, E
     }
     let words = handles_from_user(entries, count * 2)?;
     let entries: Vec<(Handle, u64)> = words.as_chunks::<2>().0.iter().map(|&[h, what]| (h, what)).collect();
-    wait_for(&entries, (deadline != abi::wait::FOREVER).then_some(deadline))
+    wait_for(&entries, (deadline != abi::wait::FOREVER).then(|| crate::threads::tick_ns(deadline)))
 }
 
+/// call::OBJECT_WAIT_FOR_NS (K191): `object_wait_for`, the deadline in
+/// nanoseconds of the monotonic clock (0: none) - what `poll` waits
+/// with, so that a 2 ms timeout is 2 ms, not the next tick.
+pub fn object_wait_for_ns(entries: u64, count: u64, deadline: u64) -> Result<u64, Error> {
+    if count == 0 || count > abi::WAIT_HANDLES_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let words = handles_from_user(entries, count * 2)?;
+    let entries: Vec<(Handle, u64)> = words.as_chunks::<2>().0.iter().map(|&[h, what]| (h, what)).collect();
+    wait_for(&entries, (deadline != 0).then_some(deadline))
+}
+
+/// The waits' one body; `deadline` in nanoseconds of the clock.
 fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Error> {
     let process = me()?;
     let waitables: Vec<Waitable> = {
@@ -1061,7 +1074,7 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
             .collect::<Result<_, _>>()?
     };
     let queues: Vec<&crate::threads::WaitQueue> = waitables.iter().map(Waitable::queue).collect();
-    match crate::threads::wait_any_until(&queues, deadline, || !waitables.iter().any(Waitable::ready)) {
+    match crate::threads::wait_any_until_ns(&queues, deadline, || !waitables.iter().any(Waitable::ready)) {
         crate::threads::Waited::Done => {}
         crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
         crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
