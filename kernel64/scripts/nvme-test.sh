@@ -107,23 +107,23 @@ for machine in pc q35; do
     grep -aq '\[blk\]' "$LOG.$machine.text" && fail "$machine: blk ran - there should be no virtio disk"
     # 0x2000: the registers and the first doorbells, and not the MSI-X
     # table QEMU puts after them in the same BAR.
-    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 160 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1112 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
         "nvme was not given the controller's registers short of the MSI-X table, and an MSI-X interrupt"
     logged $machine '^\[init\] started: .* nvme ' "init did not start nvme"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the NVMe disk"
     has $machine info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
-    has $machine check '^disk check: all 9 checks passed$' "disk check failed through nvme"
+    has $machine check '^disk check: all 10 checks passed$' "disk check failed through nvme"
     has $machine files '^Hello from the host$' "a file on the NVMe disk could not be read"
     has $machine files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
     has $machine files '\[init\] started wc for the shell, from a file' "wc was not loaded from the NVMe disk"
     grep -aE '\[nvme\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, MSI-X interrupts$' \
+logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, 8 at once, MSI-X interrupts$' \
     "nvme did not find namespace 1, moving a whole request in one command"
-logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, MSI-X interrupts$' \
+logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, 8 at once, MSI-X interrupts$' \
     "nvme did not take the q35 controller's limit of 16 KiB a command, or its 4 KiB blocks"
 # K8: poweroff - the driver told the controller, and said so, before
 # init stopped it.
@@ -139,7 +139,7 @@ has pc stall '\[init\] nvme ended with code -1001 - restarting it' "init did not
 [ "$(grep -ac '^\[nvme\] NVMe 1\.4 controller' "$LOG.pc.text")" = 2 ] \
     || fail "pc: the restarted nvme did not take the controller over"
 has pc after '^0000  4a 41 46 53 ' "the restarted driver did not read sector 0 (TaajFS's JAFS)"
-has pc after '^disk check: all 9 checks passed$' "disk check failed through the restarted driver"
+has pc after '^disk check: all 10 checks passed$' "disk check failed through the restarted driver"
 has pc after '^kept$' "a file written before the restart was not there after it"
 
 # What the guests wrote, read off the disk images by the host.
