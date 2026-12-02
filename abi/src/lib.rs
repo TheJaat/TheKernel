@@ -398,12 +398,26 @@ pub mod call {
     /// on; a copy with no rights (what programs get, to look) is
     /// AccessDenied. MONOTONIC does not move.
     pub const CLOCK_SET: u64 = 59;
+    /// object_wait_for_ns(entries, count, deadline) - object_wait_for
+    /// with the deadline in nanoseconds of the monotonic clock (CLOCK's),
+    /// not a tick: exact to the one-shot timer, as FUTEX_WAIT_NS is
+    /// (K191: `poll` and `select` to the nanosecond). 0 means no
+    /// deadline.
+    pub const OBJECT_WAIT_FOR_NS: u64 = 60;
+    /// signals_refuse(refuse) - 1: this thread takes none of its
+    /// process's signals; 0: it takes them again. For a library's own
+    /// helper thread (libc's timer thread), as other systems block every
+    /// signal in theirs: a program's handlers then run on the program's
+    /// threads, and `raise` runs the handler on the thread that called
+    /// it before it returns - not, by chance, on the helper. A fault's
+    /// signal still goes to the thread that faulted.
+    pub const SIGNALS_REFUSE: u64 = 61;
     /// abi_version(version) -> the kernel's version (K153): the version
     /// of the system calls (`SYSCALLS_VERSION`) a program was built
     /// against, which it states as it starts. A kernel serves its own
     /// and the older ones it still knows; a newer one is refused
     /// (InvalidArgument), and the program ends saying so.
-    pub const ABI_VERSION: u64 = 60;
+    pub const ABI_VERSION: u64 = 62;
 }
 
 /// The version of the system calls this crate describes (K153), which
@@ -1327,7 +1341,7 @@ pub const MEMORY_MAX: u64 = 4 << 30;
 /// Reserving takes no memory, so this can be far more than the machine
 /// has; it only stops a nonsense size.
 pub const RESERVE_MAX: u64 = 64 << 30;
-pub const PAGE_SIZE: u64 = 4096;
+pub const PAGE_SIZE: u64 = 63;
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
