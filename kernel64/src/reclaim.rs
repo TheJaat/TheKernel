@@ -50,6 +50,8 @@ pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 pub static STORED: AtomicU64 = AtomicU64::new(0);
 /// The counts last said on the log.
 static SAID: AtomicU64 = AtomicU64::new(0);
+/// Whether a page sent to a pager has been said yet.
+static STORED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Pages taken at most in one go: a system call's return is not held up
 /// for long.
@@ -166,9 +168,11 @@ fn free(object: &MemoryObject, frame: PhysAddr) {
 fn say() {
     let (dropped, stored) = (DROPPED.load(Ordering::Relaxed), STORED.load(Ordering::Relaxed));
     let total = dropped + stored;
-    // At the first, and then every 4096 pages.
+    // At the first, at the first sent to a pager, and then every 4096
+    // pages.
     let last = SAID.load(Ordering::Relaxed);
-    if total > 0 && (last == 0 || total >= last + 4096) && SAID.compare_exchange(last, total, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+    let first_stored = stored > 0 && !STORED_SAID.swap(true, Ordering::Relaxed);
+    if total > 0 && (last == 0 || first_stored || total >= last + 4096) && SAID.compare_exchange(last, total, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         kprintln!("[memory] memory short: {dropped} clean pages of paged objects given back, {stored} sent to their pagers first (K89, E5)");
     }
 }
