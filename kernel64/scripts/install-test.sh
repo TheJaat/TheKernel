@@ -126,7 +126,10 @@ cmp -s "$LOG.esp.kernel" "$LOG.kernel.elf" || fail "\\kernel\\kernel.elf on the 
     || fail "bin/wc on the installed TaajFS is not the test disk's"
 
 # --- 3. The installed disk boots by itself. ------------------------------
-installed="$(step files 'cat welcome' 'wc long' 'cat docs/readme')"
+# Nothing is typed until kernels has marked kernel A good: it runs on
+# its own after the shell is ready, and a key echoed meanwhile would
+# land in the middle of its line.
+installed="see~~:kernel,A:,good $(step files 'cat welcome' 'wc long' 'cat docs/readme')"
 installed="$installed $(step write 'write saved installed' 'cat saved')"
 installed="$installed $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 from the installed disk alone, with UEFI firmware and no CD (log: $LOG.installed)..."
