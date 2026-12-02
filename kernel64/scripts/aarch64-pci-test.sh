@@ -1,0 +1,115 @@
+#!/bin/sh
+# aarch64-pci-test.sh - PCI Express on AArch64 (K167): QEMU's `virt`
+# machine with the system's disk on a PCI controller instead of a
+# virtio-mmio one, started without firmware, so that the kernel gives
+# every BAR its place in the bridge's windows itself, and the drivers'
+# interrupts are messages through the GIC's v2m frame. Three machines,
+# booted at once:
+#
+#   ahci    the disk on an AHCI controller, port 0
+#   nvme    the disk on an NVMe controller
+#   usb     the disk a USB stick on an xHCI controller
+#
+# On each: the kernel's bus and the driver's registers and interrupt,
+# the disk's size, `disk check`, files read and written, a program
+# loaded from it; then the host reads back what was written. (The
+# e1000 network card is `aarch64-e1000-test`: net-test.sh with NIC.)
+#
+#   usage: aarch64-pci-test.sh IMAGE DISK LOG
+#
+# DISK is a test disk (make-test-disk-from, AArch64's programs).
+
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+# Each step is marked in the log by a line of its own, "== NAME ==".
+step() { # step NAME COMMAND...
+    out="$(keys "echo == $1 ==") ret ~"
+    shift
+    for command in "$@"; do out="$out $(keys "$command") ret ~"; done
+    echo "$out"
+}
+
+[ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
+
+typed="$(step info 'disk')"
+typed="$typed $(step check 'disk check')"
+typed="$typed $(step files 'cat welcome' 'wc long')"
+typed="$typed $(step write 'write saved kept' 'cat saved')"
+typed="$typed $(keys 'echo == end ==') ret ~"
+
+echo "Booting AArch64 three times with the disk on PCI: AHCI, NVMe and a USB stick on xHCI (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)..."
+boot() { # boot NAME QEMU_ARGS
+    cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
+    KEYS="$typed" QEMU_ARGS="$2" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+}
+boot ahci "-device ahci,id=sata -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
+AHCI=$!
+boot nvme "-drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0" &
+NVME=$!
+boot usb "-device qemu-xhci,id=xhci -drive file=$DISK.usb,format=raw,if=none,id=d0 -device usb-storage,bus=xhci.0,drive=d0" &
+USB=$!
+wait $AHCI
+wait $NVME
+wait $USB
+
+part() { # part MACHINE NAME: the lines after "== NAME ==", to the next mark
+    tr -d '\r' < "$LOG.$1" | awk -v start="== $2 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on'
+}
+has() { # has MACHINE NAME PATTERN WHY
+    part "$1" "$2" | grep -aEq "$3" || fail "$1: $4"
+}
+logged() { # logged MACHINE PATTERN WHY: anywhere in the log
+    tr -d '\r' < "$LOG.$1" | grep -aEq "$2" || fail "$1: $3"
+}
+
+for machine in ahci nvme usb; do
+    text=$(tr -d '\r' < "$LOG.$machine")
+    printf '%s\n' "$text" | grep -aq '^== end ==$' || fail "$machine: the steps did not all run"
+    printf '%s\n' "$text" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "$machine: the kernel stopped"
+    printf '%s\n' "$text" | grep -aEq "\[init\] $machine ended|has not answered for" && fail "$machine: the driver ended or stopped answering"
+    # The kernel's part: the bus from the device tree, the v2m frame.
+    logged $machine '^\[pci\] PCI Express: configuration space at 0x4010000000, bus 0; device memory coherent with the caches$' \
+        "the kernel did not find the PCI Express bus in the device tree"
+    logged $machine '^\[irq\] v2m frame at 0x8020000: device messages raise interrupts [0-9]+ to [0-9]+$' "the v2m frame was not set up"
+    logged $machine '^\[pci\] [0-9]+ of [0-9]+ functions handed to init' "the bus's functions were not handed to init"
+    logged $machine "^\\[init\\] started: .* $machine " "init did not start $machine"
+    # Not at the start of a line: the shell may echo the first key typed
+    # just before it, on the same line.
+    logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the disk"
+    has $machine info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the disk's size is wrong"
+    has $machine check '^disk check: all [0-9]+ checks passed$' "disk check failed"
+    has $machine files '^Hello from the host$' "a file on the disk could not be read"
+    has $machine files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
+    has $machine files '\[init\] started wc for the shell, from a file' "wc was not loaded from the disk"
+    has $machine write '^kept$' "a file written could not be read back"
+    [ "$("$TFSTOOL" get "$DISK.$machine" saved 2>&1)" = "kept" ] || fail "$machine: \"saved\" on the disk does not hold \"kept\""
+done
+
+# Each driver's registers in a BAR the kernel placed, and its interrupt
+# a message.
+logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI' \
+    "ahci was not given the controller's registers and a message interrupt"
+logged ahci '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), MSI' \
+    "ahci did not find the disk on port 0"
+logged nvme '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    "nvme was not given the controller's registers and an MSI-X interrupt"
+logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' \
+    "usb was not given the xHCI controller's registers"
+logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X was not used"
+
+echo "PCI Express on AArch64: the bus from the device tree, BARs placed by the kernel, interrupts through the v2m frame; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"

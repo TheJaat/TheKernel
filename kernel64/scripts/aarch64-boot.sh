@@ -75,6 +75,10 @@ rm -f "$LOG"
 # disk driver as hung, mid-test (journal entry 117).
 # (Only drives with a file: an empty CD drive refuses a cache mode.)
 QEMU_ARGS=$(printf '%s' "${QEMU_ARGS:-}" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /if=none/ && $i ~ /file=/ && $i !~ /cache=/) $i = $i ",cache=unsafe"; print }')
+# No card but those QEMU_ARGS give: QEMU's own (a virtio-net-pci card
+# on `user` networking) was out of TheTaaJ's sight until the kernel
+# found the PCI bus (K167), and the boots keep the machine they had.
+QEMU_ARGS="-nic none ${QEMU_ARGS:-}"
 MACHINE=${MACHINE:-}
 if [ -n "${UEFI:-}" ]; then
     FIRMWARE=${FIRMWARE:-/usr/share/AAVMF}
