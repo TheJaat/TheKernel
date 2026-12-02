@@ -31,6 +31,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
         match number {
             call::EXIT => process::exit_current(args[0] as i64),
             call::DEBUG_WRITE => debug_write(args[0], args[1]),
+            call::ABI_VERSION => abi_version(args[0]),
             call::YIELD => {
                 threads::yield_now();
                 Ok(0)
@@ -128,6 +129,19 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     process::stop_if_killed();
     arch::disable_interrupts();
     abi::encode(result)
+}
+
+/// call::ABI_VERSION (K153): the version of the system calls the
+/// program was built against, noted; refused if this kernel does not
+/// know it yet. The kernel's own version is the answer.
+fn abi_version(version: u64) -> Result<u64, Error> {
+    if version == 0 || version > abi::SYSCALLS_VERSION {
+        return Err(Error::InvalidArgument);
+    }
+    if let Some(process) = process::current() {
+        process.set_abi_version(version);
+    }
+    Ok(abi::SYSCALLS_VERSION)
 }
 
 fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
