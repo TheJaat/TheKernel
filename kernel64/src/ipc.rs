@@ -689,7 +689,7 @@ fn spawn_from(
                 "[process] {} {:?}: the program is bigger than the memory limit ({} MiB)",
                 process.pid,
                 process.name,
-                (process.account.limit() * abi::PAGE_SIZE) >> 20
+                (process.account.limit() * kernel64::memory::addr::PAGE_SIZE) >> 20
             );
             Error::OutOfMemory
         }
@@ -920,7 +920,7 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
     }
     // Counted against its maker for as long as it lives, wherever its
     // handles go: the object gives the pages back when it is dropped.
-    let pages = size.div_ceil(abi::PAGE_SIZE);
+    let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
     if !process.account.charge(pages) {
         return Err(Error::OutOfMemory);
     }

@@ -406,6 +406,11 @@ pub mod call {
     /// and the older ones it still knows; a newer one is refused
     /// (InvalidArgument), and the program ends saying so.
     pub const ABI_VERSION: u64 = 60;
+    /// page_size() - the size of a page on this machine, in bytes
+    /// (K161): what memory objects, reservations, protections and
+    /// mappings are counted in. Asked at run time: a program is not
+    /// built for one page size.
+    pub const PAGE_SIZE: u64 = 61;
 }
 
 /// The version of the system calls this crate describes (K153), which
@@ -1342,7 +1347,11 @@ pub const MEMORY_MAX: u64 = 4 << 30;
 /// Reserving takes no memory, so this can be far more than the machine
 /// has; it only stops a nonsense size.
 pub const RESERVE_MAX: u64 = 64 << 30;
-pub const PAGE_SIZE: u64 = 4096;
+/// The smallest page of any CPU TheTaaJ runs on: for what must fit in
+/// one page when a program is built. The page size itself is asked at
+/// run time (`call::PAGE_SIZE`, K161): it may be bigger (AArch64's 16
+/// and 64 KiB pages).
+pub const PAGE_SIZE_MIN: u64 = 4096;
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
