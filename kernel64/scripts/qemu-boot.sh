@@ -17,6 +17,7 @@
 #   FIRMWARE_SECONDS  how long the firmware and the loader may take before
 #              the kernel's first byte (default 90); SECONDS counts only
 #              the silence after it
+#   MEMORY     the machine's memory (default 512M)
 #   QEMU_ARGS  extra QEMU options (for example the firmware)
 #   TAAJ_CPU   a QEMU CPU model for every boot (default QEMU's own, which
 #              has no PCIDs): `TAAJ_CPU=max make smp64-test` runs a test
@@ -109,7 +110,7 @@ start_qemu() {
     else
         CD_ARGS="-cdrom $ISO -boot d"
     fi
-    qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m 512M $CD_ARGS \
+    qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m "${MEMORY:-512M}" $CD_ARGS \
         -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
         -monitor "unix:$MONITOR,server,nowait" -qmp "unix:$QMP,server,nowait" \
         -d cpu_reset -D "$LOG.qemu" ${TAAJ_CPU:+-cpu $TAAJ_CPU} $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &

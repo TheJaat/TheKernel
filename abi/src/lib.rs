@@ -419,6 +419,54 @@ pub mod call {
     /// writing them (written back and forgotten, so the CPU reads what
     /// it wrote). Nothing to do where devices see the caches. Needs READ.
     pub const DMA_SYNC: u64 = 62;
+    /// memory_paged(size, channel, key, flags) - a memory object whose
+    /// pages are filled by a program, its pager (K88): a page touched
+    /// while missing is asked for through `channel` (an end the caller
+    /// made; the pager reads the other) with a `pager::FILL` message,
+    /// and the toucher waits until the pager answers with
+    /// MEMORY_SUPPLY. `key` comes back in every message, to tell the
+    /// pager's objects apart. `flags`: `pager::SWAP` - its pages are
+    /// written by programs, and under pressure each goes to the pager
+    /// (`pager::STORE`) before it is dropped (E5); without it, pages are
+    /// dropped only while nothing maps the object writable, and asked for
+    /// again when next touched (K89). Returns a handle with all rights.
+    pub const MEMORY_PAGED: u64 = 63;
+    /// memory_supply(handle, offset, page) - the pager's answer: the
+    /// page at `offset` of a paged object becomes a copy of the page at
+    /// `page` in the caller's memory, and whoever waits for it runs on.
+    /// Nothing if it is there already. Needs WRITE.
+    pub const MEMORY_SUPPLY: u64 = 64;
+}
+
+/// A pager's messages (K88, E5): a kind byte, the object's key (u64)
+/// and the page's offset (u64), little-endian; a STORE then has the
+/// page's bytes.
+pub mod pager {
+    /// A page is wanted: answer with MEMORY_SUPPLY.
+    pub const FILL: u8 = 1;
+    /// A page is about to be dropped: keep its bytes, which follow, for
+    /// when it is asked for again. Only for SWAP objects.
+    pub const STORE: u8 = 2;
+    /// MEMORY_PAGED's flag: a swap object.
+    pub const SWAP: u64 = 1;
+    /// A message's bytes before a STORE's page.
+    pub const HEADER: usize = 17;
+
+    /// (kind, key, offset) of a message, if it is one.
+    pub fn decode(message: &[u8]) -> Option<(u8, u64, u64)> {
+        let header = message.get(..HEADER)?;
+        let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or([0; 8]));
+        Some((header[0], word(1), word(9)))
+    }
+
+    /// A message's header.
+    pub fn encode(kind: u8, key: u64, offset: u64) -> [u8; HEADER] {
+        let mut out = [0u8; HEADER];
+        out[0] = kind;
+        out[1..9].copy_from_slice(&key.to_le_bytes());
+        out[9..17].copy_from_slice(&offset.to_le_bytes());
+        out
+    }
 }
 
 /// DMA_SYNC's directions (K164).

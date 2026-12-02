@@ -435,6 +435,32 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
     }
     let mut tables = process.tables.lock();
     let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
+    // A paged object (K88): what is there now, under its pages' lock;
+    // each other page on its first touch (`paged_fault`).
+    if let Some(paged) = object.pager() {
+        let flags = if private { flags.without(Flags::WRITABLE) } else { flags };
+        paged.mapped_at(&process, start);
+        let mapped: Result<(), usize> = paged.with_pages(|pages| {
+            mm::with_frames(|frames| {
+                for (n, page) in pages.iter().enumerate() {
+                    if let crate::memory_object::Page::Present(frame) = *page {
+                        let at = VirtAddr::new(start + n as u64 * PAGE_SIZE);
+                        tables.map(at, frame, PageSize::Size4K, flags, frames).map_err(|_| n)?;
+                    }
+                }
+                Ok(())
+            })
+        });
+        if let Err(done) = mapped {
+            unmap_range(tables, start..start + (done as u64 + 1) * PAGE_SIZE);
+            mappings.remove(start);
+            return Err(Error::OutOfMemory);
+        }
+        if private {
+            process.private_mappings.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(start);
+    }
     let all = object.frames();
     // Private: 4 KiB pages, each copied alone when written.
     let plain = object.owned() && object.cache == Flags::NONE && !private;
@@ -675,6 +701,9 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
             return fault;
         }
     }
+    if let Some(fault) = paged_fault(&process, address) {
+        return fault;
+    }
     let mut shoot = false;
     let fault = {
         let mappings = process.mappings.lock();
@@ -726,6 +755,100 @@ fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
             Some(Fault::Filled)
         }
         Err(_) => Some(Fault::NoMemory),
+    }
+}
+
+/// Takes `frame` out of `process`'s mapping of `object` at `start`, at
+/// page `n`, if the mapping is still there and maps that frame (K89):
+/// a private copy (OWNED) is the process's own, and stays. Every CPU
+/// forgets it before this returns.
+pub fn unmap_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64, n: u64, frame: PhysAddr) {
+    let page = start + n * PAGE_SIZE;
+    let taken = {
+        let mappings = process.mappings.lock();
+        match mappings.find(page) {
+            Some((range, Mapping::Object(mapping))) if range.start == start && Arc::ptr_eq(&mapping.object, object) => {}
+            _ => return,
+        }
+        let mut tables = process.tables.lock();
+        let Some(tables) = tables.as_mut() else { return };
+        match tables.translate(VirtAddr::new(page)) {
+            Some(translation) if translation.physical == frame && !translation.flags.contains(Flags::OWNED) => {
+                tables.unmap(VirtAddr::new(page));
+                mmu::flush(page);
+                true
+            }
+            _ => false,
+        }
+    };
+    if taken {
+        crate::tlb::shootdown(process, page..page + PAGE_SIZE);
+    }
+}
+
+/// A touch of a page of a paged object's mapping (K88): mapped if the
+/// page is there; if not, the pager asked (once) and the thread waits
+/// for its answer. None if `address` is in no paged mapping. The page
+/// is mapped under the object's pages' lock, so an eviction (K89) cannot
+/// take it between the look and the mapping - it waits for the lock,
+/// then takes the page out of this mapping too.
+fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
+    let (object, start, flags) = {
+        let mappings = process.mappings.lock();
+        match mappings.find(address) {
+            Some((range, Mapping::Object(mapping))) if mapping.object.pager().is_some() => {
+                let mut flags = Flags::USER | mm::no_execute() | mapping.object.cache;
+                if mapping.writable && !mapping.private {
+                    flags |= Flags::WRITABLE;
+                }
+                (Arc::clone(&mapping.object), range.start, flags)
+            }
+            _ => return None,
+        }
+    };
+    let paged = object.pager()?;
+    let page = address & !(PAGE_SIZE - 1);
+    let n = (page - start) / PAGE_SIZE;
+    loop {
+        {
+            let mappings = process.mappings.lock();
+            // The same mapping still (another thread may have unmapped it).
+            match mappings.find(address) {
+                Some((range, Mapping::Object(mapping))) if range.start == start && Arc::ptr_eq(&mapping.object, &object) => {}
+                _ => return Some(Fault::NotOurs),
+            }
+            let mut tables = process.tables.lock();
+            let tables = tables.as_mut()?;
+            let mapped = paged.with_pages(|pages| match pages.get(n as usize) {
+                Some(crate::memory_object::Page::Present(frame)) => {
+                    if tables.translate(VirtAddr::new(page)).is_none() {
+                        let done = mm::with_frames(|frames| tables.map(VirtAddr::new(page), *frame, PageSize::Size4K, flags, frames));
+                        return Some(done.is_ok());
+                    }
+                    Some(true)
+                }
+                _ => None,
+            });
+            match mapped {
+                Some(true) => {
+                    mmu::commit_mappings();
+                    return Some(Fault::Filled);
+                }
+                Some(false) => return Some(Fault::NoMemory),
+                None => {}
+            }
+        }
+        // Not there: the pager asked, and a wait until the page comes -
+        // or an eviction ends, or the page goes missing again, when it
+        // is asked for once more.
+        if !paged.ask(n) {
+            return Some(Fault::NotOurs); // no pager to ask: the touch is a fault
+        }
+        use crate::memory_object::Page;
+        if !paged.changed.wait_while(|| matches!(paged.page(n), Page::Asked | Page::Evicting(_))) {
+            // A kill or a signal: the instruction runs again after it.
+            return Some(Fault::Filled);
+        }
     }
 }
 
@@ -1640,6 +1763,15 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
     if write && (!process.cow.is_empty() || process.private_mappings.load(Ordering::Relaxed) > 0) {
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
             if let Some(Fault::NoMemory) = copy_on_write(&process, page) {
+                return Err(Error::OutOfMemory);
+            }
+        }
+    }
+    // Pages of paged objects (K88) brought in first, outside the locks:
+    // the pager may have to be asked, and asking waits.
+    if crate::reclaim::any_paged() {
+        for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+            if let Some(Fault::NoMemory) = paged_fault(&process, page) {
                 return Err(Error::OutOfMemory);
             }
         }

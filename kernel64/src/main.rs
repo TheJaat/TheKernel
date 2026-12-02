@@ -52,6 +52,7 @@ mod memory_object;
 mod mm;
 mod power;
 mod pressure;
+mod reclaim;
 mod process;
 mod signals;
 #[cfg(target_arch = "aarch64")]

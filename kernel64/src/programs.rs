@@ -68,6 +68,8 @@ pub static KEEPER: &[u8] = program!("keeper");
 pub static SETTINGSD: &[u8] = program!("settingsd");
 /// The audit log (K113).
 pub static AUDITD: &[u8] = program!("auditd");
+/// The swap service (E5).
+pub static SWAPD: &[u8] = program!("swapd");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -161,6 +163,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("init", INIT),
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
+    ("swapd", SWAPD),
     ("fs", FS),
     ("dev", DEV),
     ("proc", PROC),
@@ -197,6 +200,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("init", INIT),
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
+    ("swapd", SWAPD),
     ("fs", FS),
     ("dev", DEV),
     ("proc", PROC),

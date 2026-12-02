@@ -655,7 +655,7 @@ fn spawn_from(
                 Object::Memory(object) => Arc::clone(object),
                 _ => return Err(Error::WrongType),
             };
-            if !object.owned() || object.size() > abi::PROGRAM_IMAGE_MAX {
+            if !object.owned() || object.pager().is_some() || object.size() > abi::PROGRAM_IMAGE_MAX {
                 return Err(Error::InvalidArgument);
             }
             let program = name.ok_or(Error::InvalidArgument)?;
@@ -934,6 +934,49 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
     handle
 }
 
+/// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
+pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
+    if size == 0 || size > abi::MEMORY_MAX || flags & !abi::pager::SWAP != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let process = me()?;
+    let pager = match process.handles.lock().get(channel, Rights(rights::WRITE))? {
+        end @ Object::Channel(_) => end.clone(),
+        _ => return Err(Error::WrongType),
+    };
+    if process.handles.lock().room() == 0 {
+        return Err(Error::TooManyHandles);
+    }
+    let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0).ok_or(Error::OutOfMemory)?;
+    // Its pages are counted against its maker as they arrive.
+    object.charged_to(Arc::clone(&process.account));
+    object.made_at(process.sched_priority());
+    let object = Arc::new(object);
+    crate::reclaim::paged_made(&object);
+    let handle = process.handles.lock().insert(Object::Memory(object), Rights::ALL);
+    handle
+}
+
+/// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory.
+pub fn memory_supply(handle: Handle, offset: u64, page: u64) -> Result<u64, Error> {
+    let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    if offset % size != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = process::copy_from_user(page, size)?;
+    // Room first, if memory is short: pages of other paged objects
+    // given back (K89), so that this one has a frame.
+    crate::reclaim::make_room();
+    paged.supply(offset / size, &bytes, object.account())?;
+    Ok(0)
+}
+
 pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     let (writable, private) = match mode {
         abi::memory_map::READ_ONLY => (false, false),
@@ -973,6 +1016,9 @@ pub fn dma_sync(handle: Handle, offset: u64, length: u64, direction: u64) -> Res
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
+    if object.pager().is_some() {
+        return Err(Error::InvalidArgument); // not DMA memory
+    }
     let end = offset.checked_add(length).filter(|&end| end <= object.size()).ok_or(Error::InvalidArgument)?;
     let page = kernel64::memory::addr::PAGE_SIZE;
     let mut at = offset;

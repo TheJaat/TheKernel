@@ -60,6 +60,8 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::MEMORY_UNMAP => process::unmap_memory(args[0]),
             call::PAGE_SIZE => Ok(kernel64::memory::addr::PAGE_SIZE),
             call::DMA_SYNC => ipc::dma_sync(args[0], args[1], args[2], args[3]),
+            call::MEMORY_PAGED => ipc::memory_paged(args[0], args[1], args[2], args[3]),
+            call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2]),
             call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
             call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
             call::PROCESS_LIST => ipc::process_list(args[0], args[1], args[2]),
@@ -120,6 +122,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // The heap's free tail given back, if a free made one (K85): here,
     // where waiting for the other CPUs is safe.
     crate::mm::trim_heap();
+    // Memory short: pages of paged objects given back (K89, E5), here
+    // too, where waiting for the other CPUs is safe.
+    crate::reclaim::run();
     // A call that woke a thread more important than this one, here on
     // this CPU (a futex, a channel), has asked this CPU to choose again:
     // it does so now, not at the next timer tick (journal entry 124).
