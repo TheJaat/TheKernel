@@ -149,7 +149,7 @@ said '^filtered [1-9][0-9]* packets dropped' "netinfo did not count what the fil
 # the machine boots - and goes on from there. Any time in the ten
 # minutes after: on MaK-WSL timesync asked 67-69 s after the server
 # started (03:05:12, 03:05:14), every time, and 03:04:xx alone failed
-# there on every run (TheTaaJ entry NNN). 2030 still cannot be had by
+# there on every run (TheTaaJ entry 283). 2030 still cannot be had by
 # chance; a test's upper limit is generous (the timing rules).
 WINDOW='2030-01-02 03:(0[4-9]|1[0-3]):[0-5][0-9] UTC'
 said "^timesync: the clock is now $WINDOW" "timesync did not set the clock from the time server (K156)"
