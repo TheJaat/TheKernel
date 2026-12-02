@@ -841,8 +841,18 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
         // Not there: the pager asked, and a wait until the page comes -
         // or an eviction ends, or the page goes missing again, when it
         // is asked for once more.
-        if !paged.ask(n) {
-            return Some(Fault::NotOurs); // no pager to ask: the touch is a fault
+        match paged.ask(n) {
+            Ok(()) => {}
+            // Its channel full - of pages on their way to it, most often:
+            // asked again in a moment, once the pager has read some.
+            Err(Error::QueueFull) => {
+                if !crate::threads::sleep(1) {
+                    return Some(Fault::Filled); // a kill or a signal first
+                }
+                continue;
+            }
+            // No pager to ask: the touch is a fault.
+            Err(_) => return Some(Fault::NotOurs),
         }
         use crate::memory_object::Page;
         if !paged.changed.wait_while(|| matches!(paged.page(n), Page::Asked | Page::Evicting(_))) {

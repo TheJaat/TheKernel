@@ -82,21 +82,20 @@ impl Paged {
         work(&mut self.pages.lock())
     }
 
-    /// Asks the pager for page `n` if nobody has. False if it could not
-    /// be asked (the pager is gone, or its channel full).
-    pub fn ask(&self, n: u64) -> bool {
+    /// Asks the pager for page `n` if nobody has. QueueFull if its
+    /// channel has no room now (pages on their way to it, say: ask again
+    /// in a moment); PeerClosed if the pager is gone.
+    pub fn ask(&self, n: u64) -> Result<(), abi::Error> {
         let mut pages = self.pages.lock();
         match pages.get(n as usize) {
             Some(Page::Missing) => {}
-            Some(_) => return true,
-            None => return false,
+            Some(_) => return Ok(()),
+            None => return Err(abi::Error::InvalidArgument),
         }
         let message = abi::pager::encode(abi::pager::FILL, self.key, n * PAGE_SIZE);
-        if crate::ipc::kernel_send(&self.pager, &message, Vec::new()).is_err() {
-            return false;
-        }
+        crate::ipc::kernel_send(&self.pager, &message, Vec::new())?;
         pages[n as usize] = Page::Asked;
-        true
+        Ok(())
     }
 
     /// The pager's answer: page `n` from `bytes`. Nothing if it is
