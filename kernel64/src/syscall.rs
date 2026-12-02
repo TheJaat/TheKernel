@@ -104,6 +104,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::DEVICE => crate::device::call(args[0], args[1], args[2], args[3]),
             call::MEMORY_PRESSURE => crate::ipc::memory_pressure(),
             call::OBJECT_WAIT_FOR => ipc::object_wait_for(args[0], args[1], args[2]),
+            call::OBJECT_WAIT_FOR_NS => ipc::object_wait_for_ns(args[0], args[1], args[2]),
             call::CHANNEL_CALL => ipc::call(args[0], args[1]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
             call::PORT_CREATE => ipc::port_create(),

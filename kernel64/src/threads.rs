@@ -589,7 +589,7 @@ pub fn now_ns() -> u64 {
 
 /// Tick `tick`, as a deadline in nanoseconds: the tick count reaches it
 /// exactly when the clock reaches this.
-fn tick_ns(tick: u64) -> u64 {
+pub fn tick_ns(tick: u64) -> u64 {
     tick.saturating_mul(TICK_NS)
 }
 
