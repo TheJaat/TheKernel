@@ -429,6 +429,59 @@ static void shared_checks(void)
     unlink("p.exit");
 }
 
+/* K201: a private mapping of a file is copy-on-write - the file's
+ * bytes read once into a sealed object, whose pages two such mappings
+ * share until one writes a page: that page, and only it, becomes the
+ * writer's own copy. */
+static void private_checks(void)
+{
+    check(make_file("p.priv", 4 * P, 'v') == 0, "a file of four pages");
+    int fd = open("p.priv", O_RDWR);
+    check(fd >= 0, "opened");
+    if (fd < 0)
+        return;
+    char *a = mmap(NULL, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(a != MAP_FAILED && a[0] == 'v' && a[4 * P - 1] == 'v', "mapped privately: the file's bytes");
+    long before_b = used();
+    char *b = mmap(NULL, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(b != MAP_FAILED && b != a && b[0] == 'v' && b[3 * P] == 'v', "mapped again");
+    long b_cost = used() - before_b;
+    if (a == MAP_FAILED || b == MAP_FAILED)
+        return;
+    check(b_cost < 4 * P, "the second mapping shares the first's pages");
+    long before = used();
+    a[5] = 'A';
+    long one = used() - before;
+    check(one == P, "a page written costs one page");
+    check(a[5] == 'A' && a[6] == 'v' && b[5] == 'v', "the writer sees its write; the other mapping does not");
+    check(byte_at("p.priv", 5) == 'v', "nor does the file");
+    b[P] = 'B';
+    check(b[P] == 'B' && a[P] == 'v' && a[5] == 'A', "and the other way round");
+    printf("pages: private file mapping: the second cost %ld KiB, a written page %ld KiB\n", b_cost / 1024, one / 1024);
+
+    char *r = mmap(NULL, 4 * P, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(r != MAP_FAILED && r[5] == 'v', "a read-only private mapping");
+    if (r != MAP_FAILED) {
+        check(faults(r + 5, 1), "a write to it faults");
+        check(munmap(r, 4 * P) == 0, "unmapped");
+    }
+    errno = 0;
+    check(mprotect(a, P, PROT_READ) == -1 && errno == EACCES, "mprotect to other than it was mapped: EACCES");
+    check(mprotect(a, P, PROT_READ | PROT_WRITE) == 0, "to the same: done");
+
+    /* The file changed: a new mapping reads it again. */
+    check(pwrite(fd, "N", 1, 7) == 1, "the file changed");
+    char *c = mmap(NULL, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(c != MAP_FAILED && c[7] == 'N' && b[7] == 'v', "a new mapping sees the change; the old ones do not");
+    close(fd);
+    check(munmap(a, 4 * P) == 0 && munmap(b, 4 * P) == 0, "unmapped, after the descriptor was closed");
+    if (c != MAP_FAILED) {
+        c[0] = 'C';
+        check(c[7] == 'N' && munmap(c, 4 * P) == 0, "the last one written and unmapped");
+    }
+    unlink("p.priv");
+}
+
 /* Initialised data over three pages, which a program started from a
  * sealed file shares with it until it writes them (K87). */
 static char cow_data[3 * 4096] = {'c', 'o', 'w'};
@@ -536,6 +589,7 @@ int main(int argc, char **argv)
     heap_checks();
     race_checks();
     shared_checks();
+    private_checks();
     sharing_checks();
     if (failures == 0)
         printf("pages: %d checks, all passed\n", checks);
