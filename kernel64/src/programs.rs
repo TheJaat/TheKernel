@@ -82,30 +82,29 @@ pub static LOGD: &[u8] = program!("logd");
 #[cfg(target_arch = "x86_64")]
 pub static KERNELS: &[u8] = program!("kernels");
 
-/// PC only: they use I/O ports, a segment register, or devices only
-/// the PC kernel knows how to hand out so far.
+/// PC only: they use I/O ports, a segment register, or a PC's own
+/// keyboard controller.
 #[cfg(target_arch = "x86_64")]
 mod pc {
     pub static GS: &[u8] = program!("gs");
     pub static PORT: &[u8] = program!("port");
     pub static KBD: &[u8] = program!("kbd");
-    /// The SATA disk driver: an AHCI controller is a PCI device, and
-    /// only the PC kernel hands PCI devices on so far.
-    pub static AHCI: &[u8] = program!("ahci");
-    /// The NVMe disk driver, the same way.
-    pub static NVME: &[u8] = program!("nvme");
-    /// The Intel Ethernet card's driver, the same way.
-    pub static E1000: &[u8] = program!("e1000");
-    /// The USB driver (an xHCI controller, its keyboards and mice), the
-    /// same way.
-    pub static USB: &[u8] = program!("usb");
-    /// A virtio GPU's driver (K123): the screen, where the firmware made
-    /// none - the same way.
-    pub static GPU: &[u8] = program!("gpu");
-    /// The sound card's driver (K47): an HD Audio controller - the same
-    /// way.
-    pub static AUDIO: &[u8] = program!("audio");
 }
+
+/// The drivers of PCI devices: on a PC, and on AArch64 machines with a
+/// PCI Express bus (K167). The SATA disk driver (AHCI).
+pub static AHCI: &[u8] = program!("ahci");
+/// The NVMe disk driver.
+pub static NVME: &[u8] = program!("nvme");
+/// The Intel Ethernet card's driver.
+pub static E1000: &[u8] = program!("e1000");
+/// The USB driver (an xHCI controller, its keyboards, mice and sticks).
+pub static USB: &[u8] = program!("usb");
+/// A virtio GPU's driver (K123): the screen, where the firmware made
+/// none.
+pub static GPU: &[u8] = program!("gpu");
+/// The sound card's driver (K47): an HD Audio controller.
+pub static AUDIO: &[u8] = program!("audio");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
 
@@ -202,6 +201,12 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("dev", DEV),
     ("proc", PROC),
     ("blk", BLK),
+    ("ahci", AHCI),
+    ("nvme", NVME),
+    ("e1000", E1000),
+    ("usb", USB),
+    ("gpu", GPU),
+    ("audio", AUDIO),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),
