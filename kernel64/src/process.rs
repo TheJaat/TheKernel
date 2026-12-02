@@ -1605,45 +1605,149 @@ fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: b
     let mappings = process.mappings.lock();
     let mut tables = process.tables.lock();
     let tables = tables.as_mut().ok_or(Error::BadAddress)?;
+    let mut pieces = Vec::new();
+    let mut address = pointer;
+    while address < end {
+        let physical = user_page(process, &mappings, tables, address, write, shoot)?;
+        let chunk = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
+        pieces.push((physical, chunk as usize));
+        address += chunk;
+    }
+    Ok(work(&pieces))
+}
 
+/// Where `process`'s byte at `address` is, physically - filled first if
+/// it is reserved and not there yet - with its locks held: Err if it is
+/// not the process's user memory, writable if `write`.
+fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Result<u64, Error> {
     let mut needed = Flags::USER;
     if write {
         needed |= Flags::WRITABLE;
     }
-    let mut pieces = Vec::new();
-    let mut address = pointer;
-    while address < end {
-        let translation = match tables.translate(VirtAddr::new(address)) {
-            // Written where the zero page is (K92): a frame of its own
-            // first, as the program's own write would get.
-            Some(translation) if !(write && !translation.flags.contains(Flags::WRITABLE) && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame()) => translation,
-            _ => match fill(process, &mappings, tables, address, write, shoot) {
-                Fault::Filled => tables.translate(VirtAddr::new(address)).ok_or(Error::BadAddress)?,
-                Fault::NotOurs => return Err(Error::BadAddress),
-                // The call fails; the program is not ended here, in the
-                // middle of a system call, whose callers may hold locks
-                // and references the end would never let go.
-                Fault::OverLimit(used, limit) => {
-                    kprintln!(
-                        "[process] {} {:?}: a system call found no memory - {} MiB used, its limit is {} MiB",
-                        process.pid,
-                        process.name,
-                        (used * PAGE_SIZE) >> 20,
-                        (limit * PAGE_SIZE) >> 20
-                    );
-                    return Err(Error::OutOfMemory);
-                }
-                Fault::NoMemory => return Err(Error::OutOfMemory),
-            },
-        };
-        if !translation.flags.contains(needed) {
-            return Err(Error::BadAddress);
-        }
-        let chunk = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
-        pieces.push((translation.physical.as_u64(), chunk as usize));
-        address += chunk;
+    let translation = match tables.translate(VirtAddr::new(address)) {
+        // Written where the zero page is (K92): a frame of its own
+        // first, as the program's own write would get.
+        Some(translation) if !(write && !translation.flags.contains(Flags::WRITABLE) && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame()) => translation,
+        _ => match fill(process, mappings, tables, address, write, shoot) {
+            Fault::Filled => tables.translate(VirtAddr::new(address)).ok_or(Error::BadAddress)?,
+            Fault::NotOurs => return Err(Error::BadAddress),
+            // The call fails; the program is not ended here, in the
+            // middle of a system call, whose callers may hold locks
+            // and references the end would never let go.
+            Fault::OverLimit(used, limit) => {
+                kprintln!(
+                    "[process] {} {:?}: a system call found no memory - {} MiB used, its limit is {} MiB",
+                    process.pid,
+                    process.name,
+                    (used * PAGE_SIZE) >> 20,
+                    (limit * PAGE_SIZE) >> 20
+                );
+                return Err(Error::OutOfMemory);
+            }
+            Fault::NoMemory => return Err(Error::OutOfMemory),
+        },
+    };
+    if !translation.flags.contains(needed) {
+        return Err(Error::BadAddress);
     }
-    Ok(work(&pieces))
+    Ok(translation.physical.as_u64())
+}
+
+/// The most pages `copy_between` copies across: a message's (K62).
+const BETWEEN_PAGES: usize = (abi::MESSAGE_MAX as usize).div_ceil(PAGE_SIZE as usize) + 1;
+
+/// Copies `length` bytes from the current process's memory at `from`
+/// straight into `to`'s memory at `into` (K62: a message into a receiver
+/// that waits for it) - one copy, page to page through the direct map,
+/// with no buffer between. Both processes' pages are held while it is
+/// done, taken in the order of their numbers, so that two copying the
+/// other way cannot wait on each other. Err - and nothing copied - if
+/// either range is not its process's user memory, the two are the same
+/// process, or the message is longer than one.
+pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Result<(), Error> {
+    let me = current().ok_or(Error::BadAddress)?;
+    if Arc::ptr_eq(&me, to) || length > abi::MESSAGE_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let (from_end, into_end) = (from.checked_add(length).ok_or(Error::BadAddress)?, into.checked_add(length).ok_or(Error::BadAddress)?);
+    if from_end > abi::USER_END || into_end > abi::USER_END {
+        return Err(Error::BadAddress);
+    }
+    // The receiver's pages still a sealed file's get their own copies
+    // first (K87), before any lock is taken.
+    if !to.cow.is_empty() {
+        for page in (into & !(PAGE_SIZE - 1)..into_end).step_by(PAGE_SIZE as usize) {
+            if let Some(Fault::NoMemory) = copy_on_write(to, page) {
+                return Err(Error::OutOfMemory);
+            }
+        }
+    }
+    let (first, second) = if me.pid < to.pid { (&me, to) } else { (to, &me) };
+    let mut shoot = false;
+    let copied = {
+        let (first_mappings, mut first_tables) = (first.mappings.lock(), first.tables.lock());
+        let (second_mappings, mut second_tables) = (second.mappings.lock(), second.tables.lock());
+        let (Some(first_tables), Some(second_tables)) = (first_tables.as_mut(), second_tables.as_mut()) else { return Err(Error::BadAddress) };
+        let ((my_mappings, my_tables), (to_mappings, to_tables)) = if Arc::ptr_eq(first, &me) {
+            ((&first_mappings, first_tables), (&second_mappings, second_tables))
+        } else {
+            ((&second_mappings, second_tables), (&first_mappings, first_tables))
+        };
+        // Each range's pieces, on the stack: nothing is allocated with
+        // the locks held.
+        let mut sources = [(0u64, 0usize); BETWEEN_PAGES];
+        let mut targets = [(0u64, 0usize); BETWEEN_PAGES];
+        let pieces = |process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, start: u64, end: u64, write: bool, out: &mut [(u64, usize); BETWEEN_PAGES], shoot: &mut bool| -> Result<usize, Error> {
+            let (mut address, mut count) = (start, 0);
+            while address < end {
+                let physical = user_page(process, mappings, tables, address, write, shoot)?;
+                let chunk = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
+                *out.get_mut(count).ok_or(Error::InvalidArgument)? = (physical, chunk as usize);
+                count += 1;
+                address += chunk;
+            }
+            Ok(count)
+        };
+        let mut no_shoot = false;
+        let sources_count = pieces(&me, my_mappings, my_tables, from, from_end, false, &mut sources, &mut no_shoot);
+        let targets_count = pieces(to, to_mappings, to_tables, into, into_end, true, &mut targets, &mut shoot);
+        match (sources_count, targets_count) {
+            (Ok(sources_count), Ok(targets_count)) => {
+                let (mut s, mut t, mut s_off, mut t_off) = (0, 0, 0, 0);
+                while s < sources_count && t < targets_count {
+                    let (s_phys, s_len) = sources[s];
+                    let (t_phys, t_len) = targets[t];
+                    let n = (s_len - s_off).min(t_len - t_off);
+                    let source = phys_to_virt(PhysAddr::new(s_phys + s_off as u64)).as_ptr::<u8>();
+                    let target = phys_to_virt(PhysAddr::new(t_phys + t_off as u64)).as_mut_ptr::<u8>();
+                    // SAFETY: both pages are user memory of their processes
+                    // (checked, never the kernel's), mapped while both
+                    // processes' locks are held; read and written through
+                    // the direct map; different processes, so different
+                    // frames written than read unless they share memory,
+                    // which `copy` allows.
+                    unsafe { core::ptr::copy(source, target, n) };
+                    s_off += n;
+                    t_off += n;
+                    if s_off == s_len {
+                        s += 1;
+                        s_off = 0;
+                    }
+                    if t_off == t_len {
+                        t += 1;
+                        t_off = 0;
+                    }
+                }
+                Ok(())
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    };
+    // A zero page written (K92): every CPU forgets it, after the locks.
+    if shoot {
+        crate::tlb::shootdown(to, into..into_end);
+    }
+    copied
 }
 
 /// Copies `length` bytes from the current process's memory at `pointer`.
