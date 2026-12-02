@@ -260,8 +260,11 @@ pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device:
     };
     // What init gives blk (K75): the device's handle - blk asks it for
     // the registers and the interrupt - and DMA memory, as much as
-    // init's table says for blk (user/src/bin/init.rs, DRIVERS).
-    const BLK_DMA_PAGES: u64 = 48;
+    // init's table says for blk (the `devices` crate's BLK_DMA_PAGES):
+    // the queue and headers, then 128 KiB for each of the 8 requests blk
+    // has in flight at most (K10) - so that blkcheck's requests sent
+    // together are in flight together here too.
+    const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
     // The same device object init will be handed: one interrupt line.
     let device = ipc::Object::Device(alloc::sync::Arc::clone(device));
     let (dma, dma_physical) = MemoryObject::contiguous(BLK_DMA_PAGES).expect("contiguous memory for the disk's DMA");
