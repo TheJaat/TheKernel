@@ -398,6 +398,15 @@ pub mod call {
     /// on; a copy with no rights (what programs get, to look) is
     /// AccessDenied. MONOTONIC does not move.
     pub const CLOCK_SET: u64 = 59;
+    /// signals_refuse(refuse) - 1: this thread takes none of its
+    /// process's signals; 0: it takes them again. For a library's own
+    /// helper thread (libc's timer thread), as other systems block every
+    /// signal in theirs: a program's handlers then run on the program's
+    /// threads, and `raise` runs the handler on the thread that called
+    /// it before it returns - not, by chance, on the helper. A fault's
+    /// signal still goes to the thread that faulted. (61: 60 is
+    /// OBJECT_WAIT_FOR_NS, on another branch the same evening.)
+    pub const SIGNALS_REFUSE: u64 = 61;
 }
 
 /// PORT_BIND's words (K?-port).
