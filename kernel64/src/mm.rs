@@ -583,8 +583,11 @@ unsafe impl GlobalAlloc for KernelHeap {
         let (start, size) = state.heap.deallocate(pointer, layout);
         // A big free tail: given back later, from a place that may wait
         // for the other CPUs (`trim_heap`), not here, where interrupts
-        // are off and the heap is locked (K85).
-        if start + size == state.end as usize && size as u64 >= TRIM_AT {
+        // are off and the heap is locked (K85). A big free block short
+        // of the end may be one too: small blocks the CPUs keep (K200)
+        // can be all that lies past it, and trim_heap gives those back
+        // first.
+        if (start + size == state.end as usize && size as u64 >= TRIM_AT) || layout.size() as u64 >= TRIM_AT {
             TRIM_WANTED.store(true, Ordering::Relaxed);
         }
     }
@@ -611,6 +614,23 @@ static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
 pub fn trim_heap() -> usize {
     if !TRIM_WANTED.swap(false, Ordering::Relaxed) {
         return 0;
+    }
+    // The CPUs' small blocks (K200) back to the heap first: one kept at
+    // the heap's end would keep the whole tail from being given back.
+    for cpu in &CPU_HEAP {
+        let mut cache = cpu.lock();
+        let mut state = HEAP.state.lock();
+        for class in 0..magazines::CLASSES {
+            let size = magazines::class_size(class);
+            // SAFETY: as in alloc.
+            let whole = unsafe { Layout::from_size_align_unchecked(size, size) };
+            while let Some(block) = cache.take(class) {
+                HEAP_CACHED.fetch_sub(size, Ordering::Relaxed);
+                // SAFETY: a block alloc took from the heap with this
+                // layout, kept by this CPU and handed to no one since.
+                unsafe { state.heap.deallocate(block as *mut u8, whole) };
+            }
+        }
     }
     let (start, end) = {
         let mut state = HEAP.state.lock();
