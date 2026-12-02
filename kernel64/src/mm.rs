@@ -488,8 +488,6 @@ struct KernelHeap {
 /// heap's lock. Lock order: a CPU's blocks, then the heap.
 static CPU_HEAP: [IrqLock<magazines::Magazines>; kernel64::smp::MAX_CPUS] =
     [const { IrqLock::new(magazines::Magazines::new()) }; kernel64::smp::MAX_CPUS];
-/// Bytes in the CPUs' blocks: free, though the heap counts them used.
-static HEAP_CACHED: AtomicUsize = AtomicUsize::new(0);
 /// Blocks taken from the heap at a time when a CPU has none of a class.
 const REFILL: usize = magazines::MAGAZINE / 2;
 
@@ -510,7 +508,6 @@ unsafe impl GlobalAlloc for KernelHeap {
         if let Some(class) = magazines::class_of(layout.size(), layout.align()) {
             let mut cache = CPU_HEAP[mmu_cpu()].lock();
             if let Some(block) = cache.take(class) {
-                HEAP_CACHED.fetch_sub(magazines::class_size(class), Ordering::Relaxed);
                 return block as *mut u8;
             }
             let size = magazines::class_size(class);
@@ -531,7 +528,6 @@ unsafe impl GlobalAlloc for KernelHeap {
                             state.heap.deallocate(pointer, whole);
                             break;
                         }
-                        HEAP_CACHED.fetch_add(size, Ordering::Relaxed);
                     }
                 }
             }
@@ -559,13 +555,10 @@ unsafe impl GlobalAlloc for KernelHeap {
             let count = {
                 let mut cache = CPU_HEAP[mmu_cpu()].lock();
                 if cache.keep(class, pointer as usize).is_ok() {
-                    HEAP_CACHED.fetch_add(size, Ordering::Relaxed);
                     return;
                 }
                 let half = cache.give_half(class, &mut back);
-                HEAP_CACHED.fetch_sub(half * size, Ordering::Relaxed);
                 let _ = cache.keep(class, pointer as usize);
-                HEAP_CACHED.fetch_add(size, Ordering::Relaxed);
                 half
             };
             // SAFETY: as in alloc.
@@ -625,7 +618,6 @@ pub fn trim_heap() -> usize {
             // SAFETY: as in alloc.
             let whole = unsafe { Layout::from_size_align_unchecked(size, size) };
             while let Some(block) = cache.take(class) {
-                HEAP_CACHED.fetch_sub(size, Ordering::Relaxed);
                 // SAFETY: a block alloc took from the heap with this
                 // layout, kept by this CPU and handed to no one since.
                 unsafe { state.heap.deallocate(block as *mut u8, whole) };
@@ -673,9 +665,12 @@ pub fn trim_heap() -> usize {
 
 /// (bytes in use, bytes the heap holds).
 pub fn heap_usage() -> (usize, usize) {
+    // What the CPUs keep (K200) is free: not counted as used. Counted
+    // here, a CPU at a time, rather than in a word every CPU writes on
+    // every allocation.
+    let cached: usize = CPU_HEAP.iter().map(|cpu| cpu.lock().bytes()).sum();
     let state = HEAP.state.lock();
-    // What the CPUs keep (K200) is free: not counted as used.
-    (state.heap.used().saturating_sub(HEAP_CACHED.load(Ordering::Relaxed)), state.heap.total())
+    (state.heap.used().saturating_sub(cached), state.heap.total())
 }
 
 // ---- device memory ------------------------------------------------------
