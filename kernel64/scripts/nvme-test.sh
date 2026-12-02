@@ -114,7 +114,7 @@ for machine in pc q35; do
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the NVMe disk"
     has $machine info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
-    has $machine check '^disk check: all 9 checks passed$' "disk check failed through nvme"
+    has $machine check '^disk check: all 10 checks passed$' "disk check failed through nvme"
     has $machine files '^Hello from the host$' "a file on the NVMe disk could not be read"
     has $machine files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
     has $machine files '\[init\] started wc for the shell, from a file' "wc was not loaded from the NVMe disk"
@@ -139,7 +139,7 @@ has pc stall '\[init\] nvme ended with code -1001 - restarting it' "init did not
 [ "$(grep -ac '^\[nvme\] NVMe 1\.4 controller' "$LOG.pc.text")" = 2 ] \
     || fail "pc: the restarted nvme did not take the controller over"
 has pc after '^0000  4a 41 46 53 ' "the restarted driver did not read sector 0 (TaajFS's JAFS)"
-has pc after '^disk check: all 9 checks passed$' "disk check failed through the restarted driver"
+has pc after '^disk check: all 10 checks passed$' "disk check failed through the restarted driver"
 has pc after '^kept$' "a file written before the restart was not there after it"
 
 # What the guests wrote, read off the disk images by the host.
