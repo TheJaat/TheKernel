@@ -69,7 +69,7 @@ fi
 kill -TERM $peer 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
-grep -q '^host: ok: 17 checks' "$LOG.host" || fail "the host did not see what it should have"
+grep -q '^host: ok: 19 checks' "$LOG.host" || fail "the host did not see what it should have"
 
 index=$(wc -c < "$SITE/index.html" | tr -d ' ')
 said '^usage: httpd \[PORT \[DIRECTORY \[COUNT\]\]\]' "httpd took port 0"
