@@ -521,6 +521,42 @@ pub struct Machine<'a> {
     pub msi_frame: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
+    /// The command line (`/chosen`, `bootargs`): what the loader's menu
+    /// chose (K133), or QEMU's `-append`. Copied, not borrowed: init is
+    /// told it after the tree's memory may be another's.
+    pub command_line: CommandLine,
+}
+
+/// A command line, up to `abi::COMMAND_LINE_MAX` bytes of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandLine {
+    bytes: [u8; abi::COMMAND_LINE_MAX],
+    length: usize,
+}
+
+impl Default for CommandLine {
+    fn default() -> CommandLine {
+        CommandLine { bytes: [0; abi::COMMAND_LINE_MAX], length: 0 }
+    }
+}
+
+impl CommandLine {
+    /// `text`, cut to what fits - at a character's edge.
+    pub fn new(text: &str) -> CommandLine {
+        let mut length = text.len().min(abi::COMMAND_LINE_MAX);
+        while !text.is_char_boundary(length) {
+            length -= 1;
+        }
+        let mut line = CommandLine::default();
+        line.bytes[..length].copy_from_slice(&text.as_bytes()[..length]);
+        line.length = length;
+        line
+    }
+
+    /// The line; None if there is none, or it is empty.
+    pub fn get(&self) -> Option<&str> {
+        core::str::from_utf8(&self.bytes[..self.length]).ok().filter(|line| !line.is_empty())
+    }
 }
 
 /// The CPU identifiers the tree lists, as many as the kernel can run
@@ -770,6 +806,9 @@ impl<'a> Machine<'a> {
         }
 
         machine.serial = Machine::find_serial(tree);
+        if let Some(line) = tree.find("/chosen").and_then(|chosen| chosen.text("bootargs")) {
+            machine.command_line = CommandLine::new(line);
+        }
         machine
     }
 
@@ -1251,6 +1290,32 @@ mod tests {
         let machine = Machine::read(&Tree::new(&blob).unwrap());
         assert_eq!(machine.cpu_count, 20);
         assert_eq!(machine.cpus(), (0..20).collect::<Vec<u64>>(), "all twenty, not the first sixteen");
+    }
+
+    #[test]
+    fn the_command_line_is_chosen_s_bootargs() {
+        let line = |chosen: Option<&str>| {
+            let mut builder = Builder::new().begin("").begin("chosen").text("stdout-path", &["/pl011"]);
+            if let Some(text) = chosen {
+                builder = builder.text("bootargs", &[text]);
+            }
+            let blob = builder.end().end().blob();
+            Machine::read(&Tree::new(&blob).unwrap()).command_line
+        };
+        assert_eq!(line(Some("recovery debug")).get(), Some("recovery debug"));
+        assert_eq!(line(None).get(), None);
+        assert_eq!(line(Some("")).get(), None, "an empty one is none");
+        // Cut to what init reads, at a character's edge.
+        let long = "\u{e9}".repeat(100);
+        let cut = line(Some(&long));
+        assert_eq!(cut.get().map(str::len), Some(126));
+        assert_eq!(small_machine_line(), None, "the small tree has no bootargs");
+    }
+
+    fn small_machine_line() -> Option<&'static str> {
+        let blob = small();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        machine.command_line.get().map(|_| "some")
     }
 
     #[test]
