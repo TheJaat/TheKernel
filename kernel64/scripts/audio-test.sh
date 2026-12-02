@@ -8,6 +8,17 @@
 # recording is then measured on the host (wav-tones.py): each of the
 # three tones there, at its frequency, for its time.
 #
+# K47's audio service: programs reach `mixer`, which mixes them for the
+# driver. Two at once: `beep 440 3000 &` in the background, and while it
+# plays `beep 1000 300`. The recording's fourth tone is 3 s long, and
+# for about 300 ms of it both frequencies are in it (mixed-tones.py).
+#
+# K48's microphone: a second codec, QEMU's `hda-micro` (a speaker and a
+# microphone), whose sound comes from QEMU's "none" audio - silence, at
+# the real rate. `record` takes 500 ms of it to a file, `play` plays
+# that file back, and the file is read off the disk and checked here:
+# its header, its length to the byte, and that it is silence.
+#
 #   usage: audio-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk with `beep` on it (make-test-disk).
@@ -45,10 +56,10 @@ PY
 "$TFSTOOL" put "$DISK" tone.wav "$LOG.tone.wav" > /dev/null || fail "cannot put the WAV file on the disk"
 rm -f "$LOG.wav" "$LOG.tones"
 # "~~": a line that takes a while (the tone, then its draining).
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'echo == end ==') ret ~"
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 &') ret ~ $(keys 'beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
-SOUND="-audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
+SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
 KEYS="$typed" DISK="$DISK" QEMU_ARGS="$SOUND" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 
 tr -d '\r' < "$LOG" > "$LOG.text"
@@ -57,20 +68,49 @@ logged() { # logged PATTERN WHY
 }
 grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
-logged '^\[audio\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), 68 KiB DMA' \
-    "audio was not given the controller's registers and 68 KiB of DMA memory"
-logged '^\[audio\] Intel HD Audio 1\.0: codec 0, DAC [0-9]+ to pin [0-9]+, a ring of 64 KiB$' \
-    "audio did not find the codec's way out"
+logged '^\[audio\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), 136 KiB DMA' \
+    "audio was not given the controller's registers and 136 KiB of DMA memory"
+logged '^\[audio\] Intel HD Audio 1\.0: codec 0, DAC [0-9]+ to pin [0-9]+, a ring of 64 KiB; in: codec 1, pin [0-9]+ to ADC [0-9]+$' \
+    "audio did not find the first codec's way out and the second's way in"
 logged '\[audio\] playing: 44100 Hz, 2 channel\(s\)' "the driver did not start a stream"
 logged '^beep: 440 Hz for 500 ms, played$' "beep (440 Hz, 500 ms) did not finish"
 logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
-# 500 ms of 44.1 kHz stereo, 16 bits: 88200 bytes.
-logged '^\[audio\] played 88200 bytes$' "the driver did not play all of the first tone"
+# What the driver played, sound by sound - the mixer's 44.1 kHz stereo,
+# 4 bytes a frame, to the byte: 500 ms (88200), 300 ms (52920), the
+# file's 5512 frames at 22.05 kHz made 11024 (44096), the two beeps
+# mixed - as long as the 3 s one (529200) - and the 500 ms recording
+# played back (88200). More would be silence the mixer put in.
+played=$(grep -aE '^\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
+[ "$played" = "88200 52920 44096 529200 88200 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
-logged '\[audio\] playing: 22050 Hz, 1 channel\(s\)' "the driver was not started at the file's rate"
+logged '^\[mixer\] 44100 Hz stereo, up to 15 streams at once$' "the audio service did not start"
+logged '^\[mixer\] stream [0-9]+: 22050 Hz, 1 channel\(s\)$' "the audio service did not take the file's rate"
+logged '^\[mixer\] stream [0-9]+: 44100 Hz, 2 channel\(s\), with others playing$' "the second beep was not mixed with the first"
+logged '^beep: 440 Hz for 3000 ms, played$' "the background beep did not finish"
+# The driver plays the mixer's stream: 44.1 kHz stereo, whatever the
+# programs' rates.
+grep -aE '\[audio\] playing: ' "$LOG.text" | grep -avq '44100 Hz, 2 channel' && fail "the driver was started at another rate than the mixer's"
 logged '^beep: 20 to 20000 Hz, for 1 to 10000 ms$' "beep took 5 Hz"
 logged '^play: welcome: not a WAV file$' "play did not refuse a text file"
+logged '\[audio\] recording: 22050 Hz, 1 channel\(s\)' "the driver did not start recording"
+# 500 ms at 22.05 kHz mono, 16 bits: 22050 bytes, none lost.
+logged '^record: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), 22050 bytes, 0 lost$' "record did not record 500 ms"
+logged '^\[audio\] recorded [0-9]+ bytes, 0 lost$' "the driver lost some of the recording"
+logged '^play: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the recording back"
+logged '^record: 1 to 60000 ms, one or two channels$' "record took 0 ms"
 grep -aE '\[audio\].*(would not|cannot|did not|not all)' "$LOG.text" && fail "the driver reported a failure"
+# The recording, off the disk: a 44-byte header for 22050 Hz mono
+# 16-bit PCM and 22050 bytes; QEMU's "none" audio is silence.
+"$TFSTOOL" get "$DISK" mic.wav > "$LOG.mic.wav" 2>/dev/null || fail "mic.wav is not on the disk"
+python3 -I - "$LOG.mic.wav" <<'PY' || fail "mic.wav is not 500 ms of 22050 Hz mono silence"
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+riff, size, wave, fmt, fmt_size, pcm, channels, rate, per_second, frame, bits, data, length = struct.unpack("<4sI4s4sIHHIIHH4sI", b[:44])
+ok = (riff, wave, fmt, data) == (b"RIFF", b"WAVE", b"fmt ", b"data") and size == len(b) - 8
+ok = ok and (pcm, channels, rate, per_second, frame, bits) == (1, 1, 22050, 44100, 2, 16)
+ok = ok and length == 22050 == len(b) - 44 and not any(b[44:])
+sys.exit(0 if ok else 1)
+PY
 
 # The recording: three tones - 440 Hz for 500 ms, 1000 Hz for 300 ms,
 # the file's 735 Hz for 250 ms - each within 5% (QEMU resamples to the
@@ -82,5 +122,8 @@ import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
 near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
-sys.exit(0 if len(tones) == 3 and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) else 1)
+# A fourth: the two beeps mixed, as long as the longer (its frequency,
+# by sign changes, is neither's).
+sys.exit(0 if len(tones) == 4 and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
 PY
+python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"

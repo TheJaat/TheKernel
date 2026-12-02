@@ -88,6 +88,8 @@ struct Thread {
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
+    /// SIGNALS_REFUSE: this thread takes none of its process's signals.
+    refuses_signals: bool,
     /// Rule 1: set while a CPU is switching away from this thread and has
     /// not yet saved it; a CPU that is to load it waits for it to clear.
     leaving: AtomicBool,
@@ -96,7 +98,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -466,6 +468,28 @@ pub fn set_signal_stack(base: u64, size: u64) -> Result<u64, abi::Error> {
 }
 
 /// The running thread's signal stack: (base, size), size 0 for none.
+/// call::SIGNALS_REFUSE: whether the running thread takes its process's
+/// signals (abi says why a thread would not).
+pub fn set_refuses_signals(refuse: u64) -> Result<u64, abi::Error> {
+    if refuse > 1 {
+        return Err(abi::Error::InvalidArgument);
+    }
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).refuses_signals = refuse == 1 };
+    arch::restore_interrupts(were_enabled);
+    Ok(0)
+}
+
+/// Whether the running thread takes its process's signals.
+pub fn takes_signals() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let refuses = unsafe { (*here()).refuses_signals };
+    arch::restore_interrupts(were_enabled);
+    !refuses
+}
+
 pub fn signal_stack() -> (u64, u64) {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: as in `set_pointer`.
@@ -565,7 +589,7 @@ pub fn now_ns() -> u64 {
 
 /// Tick `tick`, as a deadline in nanoseconds: the tick count reaches it
 /// exactly when the clock reaches this.
-fn tick_ns(tick: u64) -> u64 {
+pub fn tick_ns(tick: u64) -> u64 {
     tick.saturating_mul(TICK_NS)
 }
 
