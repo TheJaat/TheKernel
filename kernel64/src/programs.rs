@@ -64,6 +64,10 @@ pub static INIT: &[u8] = program!("init");
 /// The first process (K147): it keeps what init must find again, and
 /// starts init again when it ends.
 pub static KEEPER: &[u8] = program!("keeper");
+/// The machine's settings (K150).
+pub static SETTINGSD: &[u8] = program!("settingsd");
+/// The audit log (K113).
+pub static AUDITD: &[u8] = program!("auditd");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -156,6 +160,8 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("wm", WM),
     // keeper starts it, and starts it again (K147).
     ("init", INIT),
+    ("settingsd", SETTINGSD),
+    ("auditd", AUDITD),
     ("fs", FS),
     ("dev", DEV),
     ("proc", PROC),
@@ -190,6 +196,8 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("shell", SHELL),
     // keeper starts it, and starts it again (K147).
     ("init", INIT),
+    ("settingsd", SETTINGSD),
+    ("auditd", AUDITD),
     ("fs", FS),
     ("dev", DEV),
     ("proc", PROC),

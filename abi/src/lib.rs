@@ -1034,6 +1034,45 @@ pub mod arguments {
 /// and the reply goes there. The shell is the one asker on its channel;
 /// programs that start programs share theirs, and each asks with a new
 /// channel, so that one never reads another's reply.
+/// The machine's settings (K150), on "settings" (to read and watch) and
+/// "settings.change" (to change too). A request is one byte, then text,
+/// with a channel for the answer first among its handles. A setting is
+/// a name (letters, digits, '.', '-', '_') and a value (text without a
+/// line break). The answer is one byte - OK, NO_SUCH or REFUSED - and
+/// text: GET's value; LIST's `name=value` lines (names beginning with
+/// the text asked). WATCH comes with a second channel, on which CHANGED
+/// and `name=value` arrive each time a setting beginning with the text
+/// asked changes. abi::PING is answered OK, for the watchdog.
+pub mod settings {
+    pub const GET: u8 = 2;
+    /// SET's text: `name=value`. Only on "settings.change".
+    pub const SET: u8 = 3;
+    pub const LIST: u8 = 4;
+    pub const WATCH: u8 = 5;
+    pub const CHANGED: u8 = 6;
+    pub const OK: u8 = 0;
+    pub const NO_SUCH: u8 = 1;
+    pub const REFUSED: u8 = 2;
+    pub const NAME_MAX: usize = 64;
+    pub const VALUE_MAX: usize = 256;
+}
+
+/// The audit log (K113): what was done with power - a program started
+/// with powers, a service stopped or started, the machine switched off,
+/// names granted. RECORD (on "audit.in", which only init and the
+/// registry hold) is one byte and a line of text, unanswered. READ (on
+/// "audit", which only the `audit` program is given) is one byte and a
+/// record's number, 8 bytes little-endian, with a channel for the answer:
+/// OK and the records from that number on, each `NUMBER TICKS TEXT`, a
+/// line each, as many as fit. abi::PING is answered OK, for the watchdog.
+pub mod audit {
+    pub const RECORD: u8 = 2;
+    pub const READ: u8 = 3;
+    pub const OK: u8 = 0;
+    pub const REFUSED: u8 = 2;
+    pub const LINE_MAX: usize = 200;
+}
+
 /// keeper (K147): the first process, which starts init and starts it
 /// again when it ends. init keeps with it, by name, every handle a new
 /// init must find again - its channels, the services' processes - on a
