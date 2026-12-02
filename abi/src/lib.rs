@@ -3043,6 +3043,24 @@ pub mod audio {
     pub const DRAIN: u8 = 4;
     /// Stops at once.
     pub const STOP: u8 = 5;
+    /// Recording (K48), payload as START's: from the card's input - a
+    /// microphone or a line in - from now on. What was recorded and not
+    /// taken before is dropped.
+    pub const RECORD: u8 = 6;
+    /// Reply payload: what has been recorded since the last TAKE, as
+    /// much as a message holds - nothing, if nothing new has come. A
+    /// program takes at least once every third of a second (the ring),
+    /// or the oldest is lost.
+    pub const TAKE: u8 = 7;
+    /// Recording stopped. Reply payload: the bytes recorded and the
+    /// bytes lost (taken too late), u64 LE each.
+    pub const RECORD_STOP: u8 = 8;
+    /// A stream of the program's own (K47's audio service, `mixer`):
+    /// sent with two handles - where to answer, and one end of a
+    /// channel. The requests above then go on that channel, and its
+    /// sound is mixed with every other program's. Closing it ends its
+    /// sound. (The driver itself does not take it: BAD_REQUEST.)
+    pub const OPEN: u8 = 9;
 
     pub const OK: u8 = 0;
     /// A rate or a number of channels the card cannot play.
@@ -3052,6 +3070,10 @@ pub mod audio {
     /// The card did not do what it was told.
     pub const DEVICE: u8 = 3;
     pub const BAD_REQUEST: u8 = 4;
+    /// The card has no way in (RECORD, TAKE), or was not recording.
+    pub const NO_INPUT: u8 = 5;
+    /// OPEN: as many programs play at once as there can be.
+    pub const BUSY: u8 = 6;
 }
 
 pub mod net {
