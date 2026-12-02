@@ -73,7 +73,7 @@ pub fn describe(found: &Found) -> MmioDeviceInfo {
 /// A device handle for a device found.
 pub fn handle(found: &Found) -> Device {
     let slot = &found.slot;
-    Device::new(Bus::Mmio { start: slot.registers.start, size: slot.registers.size, interrupt: slot.interrupt, edge: slot.edge })
+    Device::new(Bus::Mmio { start: slot.registers.start, size: slot.registers.size, interrupt: slot.interrupt, edge: slot.edge }, slot.coherent)
 }
 
 /// abi::device::BAR: a place has one, its registers - a memory object

@@ -124,6 +124,9 @@ pub fn wait_for_interrupt() {
 
 /// The interrupt controller and the timer, as `arch::irq` has them
 /// (K165): the local APIC; the TSC and the local APIC's timer.
+/// A PC's devices see the CPUs' caches: nothing to do (K164).
+pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {}
+
 pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
     &controller::CONTROLLER
 }

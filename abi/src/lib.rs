@@ -411,6 +411,20 @@ pub mod call {
     /// mappings are counted in. Asked at run time: a program is not
     /// built for one page size.
     pub const PAGE_SIZE: u64 = 61;
+    /// dma_sync(memory, offset, length, direction) - makes `length`
+    /// bytes at `offset` of a DMA memory object agree between the CPUs'
+    /// caches and memory, for a device that does not see the caches
+    /// (K164, `device::COHERENT`): `dma::TO_DEVICE` before the device
+    /// reads them (written back), `dma::FROM_DEVICE` around the device
+    /// writing them (written back and forgotten, so the CPU reads what
+    /// it wrote). Nothing to do where devices see the caches. Needs READ.
+    pub const DMA_SYNC: u64 = 62;
+}
+
+/// DMA_SYNC's directions (K164).
+pub mod dma {
+    pub const TO_DEVICE: u64 = 0;
+    pub const FROM_DEVICE: u64 = 1;
 }
 
 /// The version of the system calls this crate describes (K153), which
@@ -1987,6 +2001,11 @@ pub mod device {
     /// device first thing, as it does. A place in memory (virtio-mmio)
     /// has no such switch: there the handle changes nothing.
     pub const BUS_MASTER: u64 = 5;
+    /// Whether the device's DMA sees the CPUs' caches (K164): 1 if so -
+    /// every PC's, and an AArch64 device the device tree calls
+    /// "dma-coherent" - or 0, when its driver must call `dma_sync`
+    /// around each transfer. Nothing at `out`.
+    pub const COHERENT: u64 = 6;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;

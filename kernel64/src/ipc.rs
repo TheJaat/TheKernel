@@ -960,6 +960,36 @@ pub fn memory_seal(handle: Handle) -> Result<u64, Error> {
 
 /// How big a memory object is. No right needed: whoever holds the
 /// handle could find out by mapping it.
+/// DMA_SYNC (K164): `length` bytes at `offset` of a memory object made
+/// to agree between the caches and memory, a page at a time through
+/// the direct map (`arch::dma_sync`).
+pub fn dma_sync(handle: Handle, offset: u64, length: u64, direction: u64) -> Result<u64, Error> {
+    let to_device = match direction {
+        abi::dma::TO_DEVICE => true,
+        abi::dma::FROM_DEVICE => false,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let object = match me()?.handles.lock().get(handle, Rights(rights::READ))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    let end = offset.checked_add(length).filter(|&end| end <= object.size()).ok_or(Error::InvalidArgument)?;
+    let page = kernel64::memory::addr::PAGE_SIZE;
+    let mut at = offset;
+    while at < end {
+        let chunk = (page - at % page).min(end - at);
+        let frame = object.frames()[(at / page) as usize];
+        let virt = kernel64::memory::addr::phys_to_virt(frame).as_u64() + at % page;
+        crate::arch::dma_sync(virt, chunk, to_device);
+        at += chunk;
+    }
+    DMA_SYNCS.fetch_add(1, Ordering::Relaxed);
+    Ok(0)
+}
+
+/// DMA_SYNCs done, for the boot's report (K164).
+pub static DMA_SYNCS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn memory_size(handle: Handle) -> Result<u64, Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::Memory(object) => Ok(object.size()),

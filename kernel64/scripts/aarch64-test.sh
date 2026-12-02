@@ -463,6 +463,14 @@ DEVICES=1 DISK_TEST=untouched DISK_IMAGE="$OUT/disk-ro.img" QEMU_ARGS="$(disk di
 # the driver, a program, has answered.
 "$HERE/scripts/dtb-set.py" "$OUT/virt.dtb" "$OUT/level.dtb" virtio_mmio@a003e00 interrupts 0 0x2f 4
 DEVICES=1 DISK_TEST=written DISK_IMAGE="$OUT/disk-level.img" QEMU_ARGS="-dtb $OUT/level.dtb $(disk disk-level)" ALSO="$FOUND \(level\)" job disk-level boot disk-level 1 512 1 2 hvc
+# The tree does not call the disk "dma-coherent" (K164): its driver
+# makes its DMA memory agree with the caches around every request
+# (DMA_SYNC), and the disk is read and written as ever. (QEMU's devices
+# see the caches all the same: this shows the syncing is done and does
+# no harm, not that it was needed.)
+"$HERE/scripts/dtb-without.py" "$OUT/virt.dtb" "$OUT/noncoherent.dtb" virtio_mmio@a003e00 dma-coherent
+DEVICES=1 DISK_TEST=written DISK_IMAGE="$OUT/disk-noncoherent.img" QEMU_ARGS="-dtb $OUT/noncoherent.dtb $(disk disk-noncoherent)" ALSO="$FOUND \(edge\)
+\[blk\] its DMA does not see the caches: memory synced around every request \(K164\)" job disk-noncoherent boot disk-noncoherent 1 512 1 2 hvc
 # The same disk on a machine told to offer the newer interface: found;
 # not tested by the kernel, whose own test speaks the legacy interface
 # only; driven by blk, which speaks both since TheTaaJ's K81 (until

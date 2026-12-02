@@ -59,6 +59,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::MEMORY_MAP => ipc::memory_map(args[0], args[1]),
             call::MEMORY_UNMAP => process::unmap_memory(args[0]),
             call::PAGE_SIZE => Ok(kernel64::memory::addr::PAGE_SIZE),
+            call::DMA_SYNC => ipc::dma_sync(args[0], args[1], args[2], args[3]),
             call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
             call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
             call::PROCESS_LIST => ipc::process_list(args[0], args[1], args[2]),

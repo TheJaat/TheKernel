@@ -547,6 +547,8 @@ pub struct DeviceSlot {
     /// How the interrupt is signalled: by a change of the line (an
     /// "edge") or by the line being held (a "level").
     pub edge: bool,
+    /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164).
+    pub coherent: bool,
 }
 
 /// One entry of an `interrupts` property as Arm's interrupt controller
@@ -720,7 +722,7 @@ impl<'a> Machine<'a> {
                         _ => (None, false),
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
-                        *slot = DeviceSlot { registers, interrupt, edge };
+                        *slot = DeviceSlot { registers, interrupt, edge, coherent: node.property("dma-coherent").is_some() };
                     }
                     machine.virtio_count += 1;
                 }
@@ -1540,6 +1542,7 @@ mod tests {
         assert_eq!(starts[31], 0xA00_3E00);
         for slot in slots {
             assert_eq!(slot.registers.size, 0x200);
+            assert!(slot.coherent, "QEMU's virtio devices see the caches (K164)");
             let n = (slot.registers.start - 0xA00_0000) / 0x200;
             assert_eq!(slot.interrupt, Some(48 + n as u32), "slot {n}");
             assert!(slot.edge, "slot {n}");
@@ -1594,8 +1597,8 @@ mod tests {
         assert_eq!(
             machine.virtio(),
             [
-                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false },
-                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false },
+                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false, coherent: false },
+                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false, coherent: false },
             ]
         );
     }

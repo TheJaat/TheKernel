@@ -81,7 +81,7 @@ pub fn offer(to_init: &Object) {
         };
         let mut message = b"pci".to_vec();
         message.extend_from_slice(&info.to_bytes());
-        let handle = Object::Device(Arc::new(Device::new(Bus::Pci(d.address))));
+        let handle = Object::Device(Arc::new(Device::new(Bus::Pci(d.address), bus::coherent())));
         match ipc::kernel_send(to_init, &message, alloc::vec![(handle, Rights::ALL)]) {
             Ok(()) => handed += 1,
             Err(error) => kprintln!("[pci] {}: could not hand it to init: {error:?}", d.address),

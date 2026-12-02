@@ -25,6 +25,8 @@ use crate::mm;
 /// The first bus's configuration space, mapped; 0 if there is no bus.
 static ECAM: AtomicU64 = AtomicU64::new(0);
 static FIRST_BUS: AtomicU8 = AtomicU8::new(0);
+/// Whether the bridge's devices see the CPUs' caches (K164).
+static COHERENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The windows for memory BARs: (above 4 GiB, the window).
 static WINDOWS: SpinLock<Vec<(bool, Window)>> = SpinLock::new(Vec::new());
 
@@ -45,6 +47,7 @@ pub fn init(host: &PciHost) -> bool {
     drop(windows);
     let mapped = mm::map_mmio(host.ecam.start, 1 << 20);
     FIRST_BUS.store(host.first_bus, Ordering::Relaxed);
+    COHERENT.store(host.coherent, Ordering::Relaxed);
     ECAM.store(mapped, Ordering::Release);
     kprintln!(
         "[pci] PCI Express: configuration space at {:#x}, bus {}; {}device memory {}",
@@ -54,6 +57,12 @@ pub fn init(host: &PciHost) -> bool {
         if host.coherent { "coherent with the caches" } else { "(K164)" }
     );
     true
+}
+
+/// Whether the bus's devices see the CPUs' caches: the tree's
+/// "dma-coherent" on the bridge (K164).
+pub fn coherent() -> bool {
+    COHERENT.load(Ordering::Relaxed)
 }
 
 /// Configuration space through the ECAM.

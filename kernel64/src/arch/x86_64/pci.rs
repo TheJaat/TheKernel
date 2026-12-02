@@ -58,6 +58,11 @@ pub fn scan(config: &mut Config) -> alloc::vec::Vec<kernel64::pci::Device> {
     kernel64::pci::scan(config)
 }
 
+/// A PC's devices see the CPUs' caches (K164).
+pub fn coherent() -> bool {
+    true
+}
+
 /// On a PC a BAR's address is the CPU's: the firmware placed it.
 pub fn to_cpu(pci: u64) -> Option<u64> {
     Some(pci)

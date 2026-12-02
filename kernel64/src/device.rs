@@ -51,6 +51,9 @@ pub struct Device {
     dma_pages: AtomicU64,
     /// Whether its decoding is on (PCI).
     decoding: AtomicBool,
+    /// Whether its DMA sees the CPUs' caches (K164): if not, its driver
+    /// calls DMA_SYNC around each transfer.
+    coherent: bool,
     /// The bus-master object its driver holds, if one is alive (K77):
     /// bus mastering is on exactly while one is.
     master: SpinLock<Weak<BusMaster>>,
@@ -103,9 +106,10 @@ fn switch_bus_master(device: &Device, on: bool) {
 }
 
 impl Device {
-    pub fn new(bus: Bus) -> Device {
+    pub fn new(bus: Bus, coherent: bool) -> Device {
         Device {
             bus,
+            coherent,
             interrupt: SpinLock::new(None),
             dma_pages: AtomicU64::new(0),
             decoding: AtomicBool::new(false),
@@ -190,6 +194,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             insert(Object::Memory(Arc::new(memory)))
         }
         op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device))),
+        op::COHERENT => Ok(u64::from(device.coherent)),
         _ => Err(Error::InvalidArgument),
     }
 }
