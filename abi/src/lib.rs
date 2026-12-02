@@ -404,6 +404,14 @@ pub mod call {
     /// (K191: `poll` and `select` to the nanosecond). 0 means no
     /// deadline.
     pub const OBJECT_WAIT_FOR_NS: u64 = 60;
+    /// signals_refuse(refuse) - 1: this thread takes none of its
+    /// process's signals; 0: it takes them again. For a library's own
+    /// helper thread (libc's timer thread), as other systems block every
+    /// signal in theirs: a program's handlers then run on the program's
+    /// threads, and `raise` runs the handler on the thread that called
+    /// it before it returns - not, by chance, on the helper. A fault's
+    /// signal still goes to the thread that faulted.
+    pub const SIGNALS_REFUSE: u64 = 61;
 }
 
 /// PORT_BIND's words (K?-port).
