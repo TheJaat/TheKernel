@@ -29,6 +29,9 @@ NAMED = {
     "shift-apostrophe": b'"', "shift-dot": b">", "shift-comma": b"<", "shift-backslash": b"|",
     "shift-7": b"&", "shift-minus": b"_", "shift-5": b"%",
     "up": b"\x1b[A", "down": b"\x1b[B", "right": b"\x1b[C", "left": b"\x1b[D",
+    # Home and End as the keyboard drivers send them (input's
+    # terminal_bytes): the shell's line editor takes them (J83).
+    "home": b"\x1b[H", "end": b"\x1b[F",
     "f11": b"\x1b[23~", "f12": b"\x1b[24~",
 }
 # The rest of a US keyboard's punctuation, as key-names.py names it, so
@@ -95,6 +98,10 @@ def lines(keys):
         elif key[:1] == "f" and key[1:].isdigit():
             # F11 and F12 are for the drivers (deliberate bugs), not the line.
             continue
+        elif key == "ctrl-r":
+            # The shell's search back through its history (J83): what
+            # the line comes to is the line found, not the keys.
+            plain = False
         elif key.startswith("ctrl-"):
             # Ctrl+C abandons the line; Ctrl+D ends a program's input. Either
             # way the shell's next line starts here.
