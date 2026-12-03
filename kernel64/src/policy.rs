@@ -53,6 +53,13 @@ pub struct Budget {
     remaining: u64,
     /// When the next period begins, and `remaining` is `capacity` again.
     refill_at: u64,
+    /// Time charged past what was left: paid first from the next
+    /// periods. The kernel finds a budget spent only at a tick or a
+    /// switch, so a thread runs on a little past it; owed, that time is
+    /// waited out after, and over many periods the thread gets exactly
+    /// its share (and a server charged to its client's budget, K98,
+    /// leaves the client owing).
+    owed: u64,
 }
 
 impl Budget {
@@ -61,7 +68,7 @@ impl Budget {
     pub fn new(capacity: u64, period: u64, now: u64) -> Budget {
         assert!(period > 0, "a budget's period must be longer than nothing");
         let capacity = capacity.min(period);
-        Budget { capacity, period, remaining: capacity, refill_at: now + period }
+        Budget { capacity, period, remaining: capacity, refill_at: now + period, owed: 0 }
     }
 
     /// Brings the budget to `now`: a period that has begun since fills
@@ -72,8 +79,17 @@ impl Budget {
         if now >= self.refill_at {
             let periods = (now - self.refill_at) / self.period + 1;
             self.refill_at += periods * self.period;
-            self.remaining = self.capacity;
+            // Each period's capacity pays what is owed first.
+            let paid = periods.saturating_mul(self.capacity);
+            let debt = self.owed.min(paid);
+            self.owed -= debt;
+            self.remaining = (paid - debt).min(self.capacity);
         }
+    }
+
+    /// Whether it limits anything: a capacity of a whole period does not.
+    pub fn unlimited(&self) -> bool {
+        self.capacity >= self.period
     }
 
     /// What is left of this period's budget at `now`.
@@ -85,14 +101,66 @@ impl Budget {
     /// `used` was spent, up to `now`. True while some is left.
     pub fn charge(&mut self, now: u64, used: u64) -> bool {
         self.catch_up(now);
-        self.remaining = self.remaining.saturating_sub(used);
+        if used > self.remaining {
+            self.owed = self.owed.saturating_add(used - self.remaining);
+            self.remaining = 0;
+        } else {
+            self.remaining -= used;
+        }
         self.remaining > 0
     }
 
     /// Spent: until when it must wait. None while some is left.
     pub fn throttled_until(&mut self, now: u64) -> Option<u64> {
         self.catch_up(now);
-        (self.remaining == 0).then_some(self.refill_at)
+        if self.remaining > 0 {
+            return None;
+        }
+        // Owing: until the period whose refill pays it off and leaves
+        // something.
+        let periods = self.owed / self.capacity.max(1);
+        Some(self.refill_at + periods * self.period)
+    }
+}
+
+/// A scheduling context (K97): a priority and a budget, which threads
+/// run on. The kernel keeps it behind a handle - made by whoever may
+/// give that priority (its ceiling), handed out over channels, and
+/// taken on by a thread for itself (`SCHED_CONTEXT_BIND`). Every thread
+/// on it, and every server while it serves one of them (K98), is
+/// charged to the one budget.
+///
+/// Its lock is taken by a timer interrupt (the charge at a tick): the
+/// kernel takes it only with interrupts off.
+pub struct SchedContext {
+    pub priority: i8,
+    budget: crate::sync::SpinLock<Budget>,
+}
+
+impl SchedContext {
+    pub fn new(priority: i8, capacity: u64, period: u64, now: u64) -> SchedContext {
+        SchedContext { priority, budget: crate::sync::SpinLock::new(Budget::new(capacity, period, now)) }
+    }
+
+    /// `used` was run on it, up to `now`.
+    pub fn charge(&self, now: u64, used: u64) {
+        let mut budget = self.budget.lock();
+        if !budget.unlimited() {
+            budget.charge(now, used);
+        }
+    }
+
+    /// Spent at `now`: until when its threads must wait. None while some
+    /// is left, or if it is unlimited.
+    pub fn throttled_until(&self, now: u64) -> Option<u64> {
+        let mut budget = self.budget.lock();
+        if budget.unlimited() { None } else { budget.throttled_until(now) }
+    }
+
+    /// Its capacity and period.
+    pub fn limits(&self) -> (u64, u64) {
+        let budget = self.budget.lock();
+        (budget.capacity, budget.period)
     }
 }
 
@@ -333,6 +401,40 @@ impl Runqueue {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// K97: time charged past a budget is owed, and waited out - so a
+    /// thread found spent only at the next tick still gets its share.
+    #[test]
+    fn time_run_past_a_budget_is_owed_and_waited_out() {
+        // 2 in each 10, charged 10 at once (a whole tick, say).
+        let mut b = Budget::new(2, 10, 0);
+        assert!(!b.charge(0, 10));
+        // 8 owed: the next four periods' 2 each pay it.
+        assert_eq!(b.throttled_until(0), Some(50));
+        assert_eq!(b.throttled_until(49), Some(50));
+        assert_eq!(b.remaining(50), 2, "paid off, with a whole period's to run on");
+        // Run on and charged 1, then 2: owes 1 - paid by the next period.
+        assert!(b.charge(51, 1));
+        assert!(!b.charge(52, 2));
+        assert_eq!(b.throttled_until(55), Some(60), "60's refill pays the 1 owed and leaves 1");
+        assert_eq!(b.remaining(60), 1);
+        // Over long: 2 in 10, however it is charged.
+        let mut b = Budget::new(2, 10, 0);
+        let (mut now, mut ran) = (0, 0);
+        while now < 10_000 {
+            match b.throttled_until(now) {
+                Some(until) => now = until,
+                None => {
+                    b.charge(now + 5, 5); // found spent only after 5
+                    ran += 5;
+                    now += 5;
+                }
+            }
+        }
+        assert!((1_950..=2_050).contains(&ran), "ran {ran} of 10000 on a budget of 2 in 10");
+        let unlimited = Budget::new(10, 10, 0);
+        assert!(unlimited.unlimited());
+    }
 
     /// Runs `queue` for `ticks` slices of `tick`, charging whoever is
     /// picked: how long each ran.

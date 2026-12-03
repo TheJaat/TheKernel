@@ -116,6 +116,9 @@ pub struct Process {
     sched_priority: AtomicI64,
     sched_affinity: AtomicU64,
     sched_ceiling: AtomicI64,
+    /// Its threads' share of the fair class (K100): the process gets one
+    /// share, however many threads it has.
+    sched_group: Arc<kernel64::sched::Group>,
     /// Whether it may write the kernel's log (K111, call::DEBUG_WRITE):
     /// the kernel's first process may; another only if its starter may
     /// and passed it on (abi::startup::LOG).
@@ -148,6 +151,11 @@ pub struct Process {
     /// Its threads that have not ended: whom a kill, or the end of the
     /// process, wakes. At most THREADS_MAX.
     threads: IrqLock<Vec<ThreadId>>,
+    /// Its threads whose wait is to end now (THREAD_INTERRUPT, J59):
+    /// each one's wait now, or its next if it waits for nothing yet.
+    /// `interrupts_asked` says if any, so that a wait reads one word.
+    interrupt_asked: IrqLock<Vec<ThreadId>>,
+    interrupts_asked: AtomicUsize,
     pub handles: IrqLock<CapTable<Object>>,
     /// The I/O ports it may use directly; loaded into the TSS whenever
     /// it runs. Granted for the life of the process.
@@ -354,6 +362,11 @@ impl Process {
         self.may_log.load(Ordering::Relaxed)
     }
 
+    /// Its fair share's group (K100).
+    pub fn sched_group(&self) -> Arc<kernel64::sched::Group> {
+        Arc::clone(&self.sched_group)
+    }
+
     pub fn sched_ceiling(&self) -> i64 {
         self.sched_ceiling.load(Ordering::Relaxed)
     }
@@ -365,6 +378,29 @@ impl Process {
     /// Its threads that have not ended.
     pub fn thread_ids(&self) -> Vec<ThreadId> {
         self.threads.lock().clone()
+    }
+
+    /// J59: thread `id`'s wait - this one, or its next - ends with
+    /// Interrupted. Asked twice before it waits, it is ended once.
+    pub fn ask_interrupt(&self, id: ThreadId) {
+        let mut asked = self.interrupt_asked.lock();
+        if !asked.contains(&id) {
+            asked.push(id);
+            self.interrupts_asked.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// J59: whether thread `id`'s wait is to end now; if so, taken - the
+    /// next wait is not ended for it.
+    pub fn take_interrupt(&self, id: ThreadId) -> bool {
+        if self.interrupts_asked.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let mut asked = self.interrupt_asked.lock();
+        let Some(at) = asked.iter().position(|&t| t == id) else { return false };
+        asked.swap_remove(at);
+        self.interrupts_asked.fetch_sub(1, Ordering::SeqCst);
+        true
     }
 
     /// Counts `nanoseconds` more of CPU time (threads.rs, under its lock).
@@ -1089,6 +1125,11 @@ impl Loaded {
     pub fn layout(&self) -> (u64, u64) {
         (self.process.stack.end, self.process.mappings.lock().base())
     }
+
+    /// Where it starts: its entry point.
+    pub fn entry(&self) -> u64 {
+        self.entry
+    }
 }
 
 impl core::ops::Deref for Loaded {
@@ -1179,7 +1220,10 @@ fn load_from(
     shared: Option<&Arc<MemoryObject>>,
 ) -> Result<Loaded, LoadError> {
     // Below the mapping area, and off its first page's neighbour.
-    let image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    let mut image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    if image.movable {
+        image.place(program_base(&image), MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    }
     let mut pages = default_limit();
     if let Some(loader) = current() {
         pages = pages.min(loader.account.limit());
@@ -1207,7 +1251,15 @@ fn load_from(
         // A page at `virt`: zeroed, then `bytes` of the file from
         // `from` written at `at` in it.
         // Or, if `shared` is given, that frame of the sealed object's.
-        let mut map_page = |virt: u64, flags: Flags, at: usize, from: u64, bytes: usize, shared: Option<PhysAddr>| {
+        // And `fixes`, a movable program's relocations in it (K25),
+        // written over what the file had there.
+        let mut map_page = |virt: u64,
+                            flags: Flags,
+                            at: usize,
+                            from: u64,
+                            bytes: usize,
+                            shared: Option<PhysAddr>,
+                            fixes: &[elf::Relocation]| {
             if let Some(frame) = shared {
                 if !flags.contains(Flags::NO_EXECUTE) {
                     mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
@@ -1242,6 +1294,11 @@ fn load_from(
             // nothing: its `from` may be past the end.)
             if bytes > 0 {
                 file.read(from, &mut contents[at..at + bytes]);
+            }
+            // elf.rs checked each lies whole inside one page of the image.
+            for fix in fixes {
+                let at = (fix.address - virt) as usize;
+                contents[at..at + 8].copy_from_slice(&fix.value.to_le_bytes());
             }
             // Instructions, written as data: some CPUs must be told
             // before they will run what was written.
@@ -1279,11 +1336,13 @@ fn load_from(
                 // frame (J29). Not OWNED: the object frees it, not the
                 // tables. Not charged: it is counted already, to whoever
                 // made the object.
+                // A page with relocations differs from the file's: a copy.
                 let whole = (page + PAGE_SIZE).min(segment.virtual_range.end) <= start + length;
+                let fixes = image.relocations_in(page);
                 let frame = shared
-                    .filter(|_| whole)
+                    .filter(|_| whole && fixes.is_empty())
                     .and_then(|object| whole_page_of(object, offset - (from - page)));
-                map_page(page, flags, (from - page) as usize, offset, bytes, frame)?;
+                map_page(page, flags, (from - page) as usize, offset, bytes, frame, fixes)?;
             }
         }
         Ok(())
@@ -1296,8 +1355,9 @@ fn load_from(
     // ASLR (K25, journal entry 255): the stack's top lowered by up to
     // 64 MiB (16,384 places), and memory_reserve's search begins at a
     // random page of the first quarter of the mapping area (24 TiB:
-    // about 6 billion places). The program itself stays where it was
-    // linked: its code is not position-independent yet.
+    // about 6 billion places). A position-independent program's code
+    // and data were placed above (`program_base`); one linked for a
+    // fixed address stays there.
     let (stack_top, mappings) = randomized_layout();
     let process = Arc::new(Process {
         pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
@@ -1315,6 +1375,7 @@ fn load_from(
         // it may give any priority. Every other starts at the default,
         // and only whoever started it can change that (SCHED_SET).
         sched_ceiling: AtomicI64::new(if current().is_none() { abi::sched::HIGHEST } else { abi::sched::DEFAULT }),
+        sched_group: kernel64::sched::Group::new(),
         may_log: AtomicBool::new(false),
         abi_version: AtomicU64::new(1),
         kill_requested: AtomicBool::new(false),
@@ -1327,6 +1388,8 @@ fn load_from(
         notify: IrqLock::new(Some(Vec::new())),
         headers: image.headers,
         threads: IrqLock::new(Vec::new()),
+        interrupt_asked: IrqLock::new(Vec::new()),
+        interrupts_asked: AtomicUsize::new(0),
         handles: IrqLock::new(CapTable::new(abi::HANDLES_MAX)),
         io_ports: IrqLock::new(PortBitmap::NONE),
         mappings: IrqLock::new(mappings),
@@ -1342,6 +1405,37 @@ fn load_from(
     Ok(Loaded { process, entry: image.entry })
 }
 
+/// Where position-independent programs go (K25): 1 TiB from 4 GiB,
+/// below the mapping area and far from a fixed program's 4 MiB.
+const PROGRAM_AREA: core::ops::Range<u64> = 0x1_0000_0000..0x101_0000_0000;
+
+/// ASLR (K25), on unless the kernel's command line says "aslr=off":
+/// then each program is where it was linked, and its stack and memory
+/// where they always were - the same addresses every run, to debug by.
+static ASLR: AtomicBool = AtomicBool::new(true);
+
+pub fn set_aslr(on: bool) {
+    ASLR.store(on, Ordering::Relaxed);
+}
+
+pub fn aslr() -> bool {
+    ASLR.load(Ordering::Relaxed)
+}
+
+/// Where a movable program's first page goes: a random multiple of its
+/// alignment in PROGRAM_AREA - 2^28 places for one of 4 KiB pages - or,
+/// with ASLR off, where it was linked (if that is in user space).
+fn program_base(image: &elf::Image) -> u64 {
+    let span = image.span();
+    if !aslr() {
+        return if span.start >= elf::LOWEST_ADDRESS { span.start } else { PROGRAM_AREA.start };
+    }
+    // At most elf::MEMORY_MAX, so there is room.
+    let size = (span.end - span.start).next_multiple_of(image.align);
+    let places = (PROGRAM_AREA.end - PROGRAM_AREA.start - size) / image.align + 1;
+    PROGRAM_AREA.start + crate::random::number() % places * image.align
+}
+
 /// Where a new process's stack ends, and its mapping area searched
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
 /// when it works out the top from its own frame.
@@ -1351,6 +1445,9 @@ fn randomized_layout() -> (u64, Regions<Mapping>) {
     let (a, b) = (crate::random::number(), crate::random::number());
     let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;
     let mut mappings = Regions::new(MAPPING_AREA);
+    if !aslr() {
+        return (USER_STACK_TOP, mappings);
+    }
     mappings.set_base(MAPPING_AREA.start + (b % quarter) * PAGE_SIZE);
     (stack_top, mappings)
 }
@@ -1440,6 +1537,8 @@ pub fn exit_thread(clear: u64) -> ! {
         list.retain(|&thread| thread != me);
         list.is_empty()
     };
+    // An interrupt asked for it and never taken goes with it (J59).
+    process.take_interrupt(me);
     drop(process);
     if last {
         end_current(0, format_args!("exited with code 0, as its last thread ended"));
@@ -1463,6 +1562,8 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
     if let Some(process) = current() {
         let me = threads::current();
         process.threads.lock().retain(|&thread| thread != me);
+        // An interrupt asked for it and never taken goes with it (J59).
+        process.take_interrupt(me);
         if process.ending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             kprintln!("[process] {} {:?} {how}", process.pid, process.name);
             if process.pid == ESSENTIAL.load(Ordering::Acquire) {

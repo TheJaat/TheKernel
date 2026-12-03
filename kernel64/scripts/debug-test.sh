@@ -9,7 +9,7 @@
 # One PC with two CPUs and a test disk; `debug forever spin`, then:
 #   stop            stopped as asked, at the loop's address (A)
 #   regs            its registers
-#   x 400000 16     the first 16 bytes of its code
+#   x pc 16         16 bytes of its code where it stopped (at a random place: K25)
 #   break pc        a breakpoint at A
 #   cont            it reaches the breakpoint at once (it loops there)
 #   wait            stopped at a breakpoint, at A; regs: pc A+1 (after int3)
@@ -34,7 +34,7 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 echo "Booting x86_64 for the debugger (log: $LOG)..."
 DISK=$DISK SMP=2 KEYS="$(keys 'debug forever spin') ret see:debug:,started \
-$(keys 'stop') ret see:stopped,as $(keys 'regs') ret see:flags $(keys 'x 400000 16') ret see:0x400000: \
+$(keys 'stop') ret see:stopped,as $(keys 'regs') ret see:flags $(keys 'x pc 16') ret see:0x \
 $(keys 'break pc') ret see:a,breakpoint,at $(keys 'cont') ret see:going $(keys 'wait') ret see:at,a,breakpoint \
 $(keys 'regs') ret see:thread,1: $(keys 'cont') ret see:going,on $(keys 'stop') ret see:thread,2 $(keys 'quit') ret ~" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
@@ -44,7 +44,7 @@ A=$(text | sed -n 's/^debug: thread 0 of pid [0-9]* stopped as asked, at \(0x[0-
 [ -n "$A" ] || fail "stop did not stop forever, as asked"
 has "^debug: thread 0: pc $A  sp 0x[0-9a-f]+  flags 0x[0-9a-f]+$" "regs did not give the stopped thread's pc ($A), sp and flags"
 has '^ rax 0x[0-9a-f]{16}   rbx 0x[0-9a-f]{16}' "regs did not give the general registers"
-has '^0x400000:( [0-9a-f]{2}){16}$' "x did not read 16 bytes of its code"
+has "^$A:( [0-9a-f]{2}){16}$" "x pc did not read 16 bytes of its code at $A"
 has "^debug: a breakpoint at $A$" "break pc did not set a breakpoint at $A"
 has "^debug: thread 1 of pid [0-9]+ stopped at a breakpoint, at $A$" "forever did not stop at the breakpoint at $A"
 B=$(printf '0x%x' $((A + 1)))

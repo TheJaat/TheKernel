@@ -8,7 +8,7 @@
 # DISK is a test disk (make-test-disk: the programs, killcheck among
 # them). Four PCs at once, each with its system disk on another kind
 # of controller, and so another driver: virtio (blk), SATA (ahci), NVMe
-# (nvme), a USB stick (usb). On each, three times:
+# (nvme), a USB stick (usb, its class driver usbstorage). On each, three times:
 #
 #   disk crash N                    the driver will die in the middle of
 #                                   its Nth write from now: half of it
@@ -149,23 +149,40 @@ for driver in $DRIVERS; do
     has() { grep -aEq "$1" "$L.clean" || fail "$driver: $2"; }
     count() { grep -acE "$1" "$L.clean"; }
     has '^== end ==$' "the steps did not all run"
-    [ "$(count "\\[$driver\\] asked to die in the middle of (write [0-9]+ from now|the next write to sector)")" = 3 ] || fail "$driver: was not asked three times to die mid-write"
+    # The program that serves the disk, and so the one killed: the
+    # driver's own name, but for the USB stick. Since K78 (USB as a bus,
+    # devices-usb-2) `usb` is the bus's driver and a stick is served by
+    # its class driver, `usbstorage` - the one `disk crash` reaches. The
+    # checks below asked for "[usb]" and found none of its lines.
+    program=$driver
+    [ "$driver" = usb ] && program=usbstorage
+    [ "$(count "\\[$program\\] asked to die in the middle of (write [0-9]+ from now|the next write to sector)")" = 3 ] || fail "$driver: was not asked three times to die mid-write"
     # Where the two at a place landed: each superblock slot torn - 4 of
     # its 8 sectors written.
-    has "\\[$driver\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 0 written" "the superblock's write was not the one it died in"
-    has "\\[$driver\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 8 written" "the other superblock slot's write was not the one it died in"
-    [ "$(count "\\[$driver\\] dying mid-write, as asked")" = 3 ] \
-        || fail "$driver: did not die mid-write three times ($(count "\\[$driver\\] dying mid-write") times)"
-    [ "$(count "\\[init\\] $driver ended with code -1000 - restarting it")" = 3 ] \
+    has "\\[$program\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 0 written" "the superblock's write was not the one it died in"
+    has "\\[$program\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 8 written" "the other superblock slot's write was not the one it died in"
+    [ "$(count "\\[$program\\] dying mid-write, as asked")" = 3 ] \
+        || fail "$driver: did not die mid-write three times ($(count "\\[$program\\] dying mid-write") times)"
+    [ "$(count "\\[init\\] $program ended with code -1000 - restarting it")" = 3 ] \
         || fail "$driver: init did not restart it three times after it was killed"
     # K77: each kill closed the driver's last bus-master handle, and the
     # kernel switched the device's DMA off; each new driver, on again.
     # At least so many: the network card's driver switches its own on
     # too; only the disk's driver is killed.
-    [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$')" -ge 3 ] \
-        || fail "$driver: its device's DMA was not switched off after each kill (K77)"
-    [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering on, for its driver$')" -ge 4 ] \
-        || fail "$driver: its device's DMA was not switched on for each new driver (K77)"
+    if [ "$program" = "$driver" ]; then
+        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$')" -ge 3 ] \
+            || fail "$driver: its device's DMA was not switched off after each kill (K77)"
+        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering on, for its driver$')" -ge 4 ] \
+            || fail "$driver: its device's DMA was not switched on for each new driver (K77)"
+    else
+        # A class driver holds no handle of the controller's: the bus's
+        # driver does, and lives on - the controller's DMA stays on, and
+        # only the class driver is restarted (K78).
+        grep -aEq "^\[init\] $driver ended" "$L.clean" \
+            && fail "$driver: the bus's driver ended when only $program was killed"
+        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$')" = 0 ] \
+            || fail "$driver: the controller's DMA was switched off when only $program was killed"
+    fi
     for set in $SETS; do
         s=${set%:*}
         has "^killcheck: wrote 12 of 12 files of 8192 bytes" "set $s: killcheck did not write all 12 files once the driver was back"

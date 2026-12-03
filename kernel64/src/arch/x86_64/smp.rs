@@ -223,6 +223,14 @@ static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS]
 /// has answered so far.
 static ANSWERED: AtomicUsize = AtomicUsize::new(0);
 
+/// CPU `cpu`'s local APIC id, counted round the CPUs that have
+/// answered (`cpu` 5 of 4 is CPU 1): where a device's message for it
+/// goes (K79). None before any has.
+pub fn apic_id_of(cpu: usize) -> Option<u32> {
+    let answered = ANSWERED.load(Ordering::Acquire);
+    (answered > 0).then(|| APIC_IDS[cpu % answered].load(Ordering::Relaxed))
+}
+
 /// Sends a non-maskable interrupt to every CPU this kernel started but
 /// this one - to stop them (`stop_other_cpus`). Only those: the CPUs it
 /// left asleep are the firmware's, and an NMI is a triple fault there
