@@ -52,7 +52,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::ioports::PortBitmap;
 use kernel64::sched::{Scheduler, State, Switch, ThreadId, Waker};
@@ -90,6 +90,12 @@ struct Thread {
     signal_stack: (u64, u64),
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
+    /// Serving a call (K199): it took a call's request and has not yet
+    /// waited with none left (`serve_at`, `served`). Its next send is
+    /// then most likely the answer its caller waits for, and its next
+    /// step to wait for the next request: that send wakes the caller
+    /// onto this CPU (`answering`).
+    serving: bool,
     /// Rule 1: set while a CPU is switching away from this thread and has
     /// not yet saved it; a CPU that is to load it waits for it to clear.
     leaving: AtomicBool,
@@ -98,7 +104,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, serving: false, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -349,6 +355,28 @@ pub fn process_cpu_ns() -> Option<u64> {
 /// with it, only calls that need to (journal entry 124).
 static ASKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
+/// A sync wake-up made on this CPU (K192, K199), whose thread the
+/// scheduler keeps until it is released (`sync_release`) - only a hint
+/// of when to look:
+/// - RELEASE_NOW: at the end of this system call - a call's request,
+///   whose caller waits for the answer within the same call;
+/// - RELEASE_NEXT: at the end of the next one, or at the next tick - an
+///   answer, sent by a server whose next call is most likely the wait
+///   for its next request (two calls, not one: there is no "answer and
+///   wait" call). A server that does neither for a while holds its
+///   caller up for a slice at most.
+static SYNC_WOKEN: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+const RELEASE_NOW: u8 = 1;
+const RELEASE_NEXT: u8 = 2;
+
+/// The tick's part (K199): a sync wake-up still held on this CPU is
+/// released - its waker kept running a whole slice.
+fn sync_release_at_tick(policy: &Scheduler, cpu: usize) {
+    if SYNC_WOKEN[cpu].swap(0, Ordering::Relaxed) != 0 {
+        policy.sync_release(cpu);
+    }
+}
+
 /// Asks the policy something, with interrupts off - its locks are taken
 /// by the timer interrupt too - and afterwards tells whoever it asked.
 fn with<R>(f: impl FnOnce(&'static Scheduler, usize) -> R) -> R {
@@ -369,6 +397,21 @@ fn with<R>(f: impl FnOnce(&'static Scheduler, usize) -> R) -> R {
 /// read unless so; a request it misses - none should - is still taken
 /// at the next interrupt, which checks in full (`preempt_if_needed`).
 pub fn preempt_if_asked() {
+    // A sync wake-up made in this call (K192) whose thread still waits
+    // in this CPU's queue: offered on now, as any wake-up's. Before
+    // ASKED is read: the offer may ask this CPU itself.
+    let were_enabled = arch::disable_interrupts();
+    let woken = &SYNC_WOKEN[arch::cpu()];
+    // RELEASE_NEXT becomes RELEASE_NOW: this call was the answer's.
+    let release = match woken.load(Ordering::Relaxed) {
+        RELEASE_NEXT => woken.compare_exchange(RELEASE_NEXT, RELEASE_NOW, Ordering::Relaxed, Ordering::Relaxed).is_err(),
+        0 => false,
+        _ => woken.swap(0, Ordering::Relaxed) != 0,
+    };
+    arch::restore_interrupts(were_enabled);
+    if release {
+        with(|policy, cpu| policy.sync_release(cpu));
+    }
     let were_enabled = arch::disable_interrupts();
     let asked = ASKED[arch::cpu()].swap(false, Ordering::Relaxed);
     arch::restore_interrupts(were_enabled);
@@ -556,7 +599,24 @@ pub fn running_priority() -> Option<i8> {
 pub fn serve_at(sender: Option<i8>) {
     if let (Some(sender), Some(_)) = (sender, try_policy()) {
         with(|policy, cpu| policy.lend_more(policy.current(cpu), sender, cpu));
+        set_serving(true);
     }
+}
+
+/// K199: whether the running thread serves a call (`Thread::serving`).
+pub fn answering() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let serving = unsafe { (*here()).serving };
+    arch::restore_interrupts(were_enabled);
+    serving
+}
+
+fn set_serving(serving: bool) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).serving = serving };
+    arch::restore_interrupts(were_enabled);
 }
 
 /// K65: the running thread has no request left to serve: any loan is
@@ -564,6 +624,7 @@ pub fn serve_at(sender: Option<i8>) {
 pub fn served() {
     if try_policy().is_some() {
         with(|policy, cpu| policy.lend(policy.current(cpu), None, cpu));
+        set_serving(false);
     }
 }
 
@@ -925,6 +986,7 @@ pub fn on_tick() {
         count_if_busy(policy);
         charge(cpu, crate::clock::monotonic());
         policy.tick(now_ns(), cpu);
+        sync_release_at_tick(policy, cpu);
         // Sleepers whose time came: this CPU keeps the time for all,
         // but need not run them all.
         tell_idle_cpus(policy, cpu);
@@ -943,6 +1005,7 @@ pub fn on_tick_elsewhere() {
         // may be this one, and its timer set for it.
         policy.wake_sleepers(now_ns(), cpu);
         policy.tick_slice(cpu);
+        sync_release_at_tick(policy, cpu);
         tell_idle_cpus(policy, cpu);
         arm_for_sleepers(policy);
     }
@@ -1070,9 +1133,38 @@ impl WaitQueue {
             return;
         }
         with(|policy, cpu| {
-            for waker in waiters.iter() {
+            // The first waiter is woken onto this CPU (K192): the caller
+            // waits for the answer next, and this CPU then runs it. The
+            // others - a pool's other threads, which will find the
+            // message taken - are woken as any.
+            for (n, waker) in waiters.iter().enumerate() {
                 policy.lend_more(waker.id(), priority, cpu);
-                policy.wake_by(waker, cpu);
+                if n == 0 && policy.wake_by_sync(waker, cpu) {
+                    SYNC_WOKEN[cpu].store(RELEASE_NOW, Ordering::Relaxed);
+                } else {
+                    policy.wake_by(waker, cpu);
+                }
+            }
+        });
+    }
+
+    /// `wake_all` for an answer (K199): sent by a thread serving a call
+    /// (`answering`) to whoever waits - most likely its caller, waiting
+    /// in `channel_call` for exactly this. The first waiter is woken
+    /// onto this CPU, which runs it when the server waits for its next
+    /// request; released later if it does not (`RELEASE_NEXT`).
+    pub fn wake_all_answering(&self) {
+        let waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return;
+        }
+        with(|policy, cpu| {
+            for (n, waker) in waiters.iter().enumerate() {
+                if n == 0 && policy.wake_by_sync(waker, cpu) {
+                    SYNC_WOKEN[cpu].store(RELEASE_NEXT, Ordering::Relaxed);
+                } else {
+                    policy.wake_by(waker, cpu);
+                }
             }
         });
     }

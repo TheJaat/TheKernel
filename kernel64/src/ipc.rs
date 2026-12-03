@@ -159,6 +159,25 @@ impl Shared {
         self.tell_ports(end, abi::wait::READY);
     }
 
+    /// `readable_now` for a message sent by a thread serving a call
+    /// (K199): most likely the answer its caller waits for, woken onto
+    /// this CPU (`WaitQueue::wake_all_answering`).
+    fn readable_answering(&self, end: usize) {
+        self.readable[end].wake_all_answering();
+        self.tell_ports(end, abi::wait::READY);
+    }
+
+    /// The wake-up a sent message makes: lending for a call's request
+    /// (`priority`), as an answer if the sender serves a call and lends
+    /// nothing, else plain.
+    fn readable_after_send(&self, end: usize, priority: Option<i8>, answering: bool) {
+        if priority.is_none() && answering {
+            self.readable_answering(end);
+        } else {
+            self.readable_lending(end, priority);
+        }
+    }
+
     /// Room to send from `end`, or its peer gone (K64).
     fn writable_now(&self, end: usize) {
         self.writable[end].wake_all();
@@ -368,12 +387,14 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     if length > abi::MESSAGE_MAX || count > abi::MESSAGE_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
+    // Read before any lock, as `call` reads its priority (K199).
+    let answering = crate::threads::answering();
     // One copy (K62): a message with no handles, to a receiver already
     // waiting with room, goes straight from this process's memory into
     // its buffer - no queue, nothing allocated. Anything else, or if the
     // copy cannot be made, is queued as before.
     if count == 0 {
-        if let Some(sent) = send_direct(handle, data, length, priority) {
+        if let Some(sent) = send_direct(handle, data, length, priority, answering) {
             return sent;
         }
     }
@@ -413,7 +434,7 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     drop(nesting);
     drop(table);
     crate::tracing::point(abi::trace::kind::SEND, length);
-    end.shared.readable_lending(peer(end.end), priority);
+    end.shared.readable_after_send(peer(end.end), priority, answering);
     Ok(0)
 }
 
@@ -421,7 +442,7 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
 /// to a waiting receiver (or the end refused it), None to queue it.
 /// A call's request lends its `priority` here too (K65): to the receiver,
 /// as its wake-up comes, and again as it takes the copy.
-fn send_direct(handle: Handle, data: u64, length: u64, priority: Option<i8>) -> Option<Result<u64, Error>> {
+fn send_direct(handle: Handle, data: u64, length: u64, priority: Option<i8>, answering: bool) -> Option<Result<u64, Error>> {
     let end = Arc::clone(me().ok()?.handles.lock().get(handle, Rights(rights::SEND)).ok()?.channel().ok()?);
     let to = peer(end.end);
     // The receiver, claimed: nobody else copies into it meanwhile.
@@ -447,7 +468,7 @@ fn send_direct(handle: Handle, data: u64, length: u64, priority: Option<i8>) -> 
     }
     copied.ok()?;
     crate::tracing::point(abi::trace::kind::SEND, length);
-    end.shared.readable_lending(to, priority);
+    end.shared.readable_after_send(to, priority, answering);
     Some(Ok(0))
 }
 

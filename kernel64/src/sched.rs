@@ -397,6 +397,11 @@ struct Cpu {
     /// CPU, so the next one is offered to somebody else. Anyone may set
     /// it; only the CPU clears it.
     reschedule: AtomicBool,
+    /// The thread a sync wake-up put in this CPU's queue (K192), until
+    /// its waker has either waited - this CPU then runs it - or left
+    /// its system call still running: it is then offered to the other
+    /// CPUs as any wake-up's thread is (`sync_release`).
+    sync_woken: SpinLock<Option<Arc<Rec>>>,
 }
 
 impl Cpu {
@@ -411,6 +416,7 @@ impl Cpu {
             idling: AtomicBool::new(false),
             idle: AtomicU64::new(u64::MAX),
             reschedule: AtomicBool::new(false),
+            sync_woken: SpinLock::new(None),
         }
     }
 }
@@ -803,7 +809,7 @@ impl Scheduler {
                 // Woken early and asleep again since, it is in the set
                 // again under its new time: this entry is not it.
                 if rec.kind.load(SeqCst) == SLEEPING && settings.until == until {
-                    self.make_runnable(&rec, &settings, cpu);
+                    self.make_runnable(&rec, &settings, cpu, false);
                 }
             }
         }
@@ -907,6 +913,41 @@ impl Scheduler {
         self.offer_from(priority, affinity, cpu, last, true);
     }
 
+    /// A sync wake-up's queueing (K192): on `cpu`, the waker's, offered
+    /// to nobody - if the thread may run there. False if not: queued as
+    /// any other then.
+    fn enqueue_sync(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) -> bool {
+        if cpu >= self.cpu_count() || !settings.affinity.contains(cpu) {
+            return false;
+        }
+        {
+            let mut guard = self.cpus[cpu].local.lock();
+            self.push(cpu, local(&mut guard), rec.clone(), settings.priority, settings.affinity);
+        }
+        *self.cpus[cpu].sync_woken.lock() = Some(rec.clone());
+        true
+    }
+
+    /// The end of a system call on `cpu` that made a sync wake-up
+    /// (K192): if the thread it woke still waits in a queue - its waker
+    /// did not wait after all, or waited and was woken before this CPU
+    /// ran it - it is offered to an idling CPU, or to one running
+    /// somebody less important, exactly as `enqueue` would have. A
+    /// thread already run, or blocked again, needs nothing.
+    pub fn sync_release(&self, cpu: usize) {
+        let Some(rec) = self.cpus[cpu].sync_woken.lock().take() else { return };
+        let settings = rec.settings.lock();
+        // Still waiting: runnable, in the queue of the CPU `rq` names
+        // (a queued thread's `rq` is that queue's CPU), and not that
+        // CPU's current thread. Read without that CPU's lock: at worst
+        // one offer too many, which finds nothing and idles again.
+        let on = rec.rq.load(SeqCst);
+        let queued = rec.kind.load(SeqCst) == RUNNABLE && on < self.cpu_count() && self.cpus[on].current.load(SeqCst) != rec.id;
+        if queued {
+            self.offer_from(settings.priority, settings.affinity, cpu, settings.last, true);
+        }
+    }
+
     /// Where a thread waits when no CPU is offered it: the allowed CPU
     /// with the fewest waiting - so that busy threads spread over the
     /// CPUs, and three on two take turns on both - and among those its
@@ -985,7 +1026,7 @@ impl Scheduler {
 
     /// Ends the sleep or block of `rec`, its settings held. If it has not
     /// left its CPU yet it stays there, running; otherwise it is queued.
-    fn make_runnable(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) {
+    fn make_runnable(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize, sync: bool) {
         if rec.kind.load(SeqCst) == SLEEPING {
             self.cpus[settings.asleep_on].sleepers.lock().remove(&(settings.until, rec.id));
         }
@@ -993,6 +1034,9 @@ impl Scheduler {
             let on = rec.rq.load(SeqCst);
             if on == NOWHERE {
                 rec.kind.store(RUNNABLE, SeqCst);
+                if sync && self.enqueue_sync(rec, settings, cpu) {
+                    return;
+                }
                 self.enqueue(rec, settings, cpu);
                 return;
             }
@@ -1027,13 +1071,30 @@ impl Scheduler {
         self.wake_rec(&waker.0, cpu)
     }
 
+    /// `wake_by` for a waker that is about to wait (K192): a call's
+    /// request, whose caller waits for the answer next. The woken thread
+    /// is queued on the waker's own CPU, and no other CPU is interrupted
+    /// for it: when the waker waits, this CPU runs it - on the same
+    /// cache, with no interrupt from one CPU to another (25-56 us each
+    /// under nested KVM, entry 181). Linux calls this a sync wake-up and
+    /// "wake-affine". A waker that does not wait after all - the answer
+    /// was there already - hands it on at the end of its system call
+    /// (`sync_release`), so the thread waits no slice behind it.
+    pub fn wake_by_sync(&self, waker: &Waker, cpu: usize) -> bool {
+        self.wake_rec_with(&waker.0, cpu, true)
+    }
+
     fn wake_rec(&self, rec: &Arc<Rec>, cpu: usize) -> bool {
+        self.wake_rec_with(rec, cpu, false)
+    }
+
+    fn wake_rec_with(&self, rec: &Arc<Rec>, cpu: usize, sync: bool) -> bool {
         #[cfg(test)]
         WAKES_BY_RECORD.with(|n| n.set(n.get() + 1));
         let settings = rec.settings.lock();
         match rec.kind.load(SeqCst) {
             BLOCKED | SLEEPING => {
-                self.make_runnable(&rec, &settings, cpu);
+                self.make_runnable(&rec, &settings, cpu, sync);
                 true
             }
             _ => false,
@@ -1803,6 +1864,67 @@ mod tests {
         s.pick_next(1);
         assert_eq!(s.current(1), b);
         assert_eq!(s.current(0), a);
+    }
+
+    /// K192: two CPUs, a busy on CPU 0 and b blocked after running on
+    /// CPU 1, which then idles. The waker for b, taken while b ran.
+    fn sync_setup() -> (Scheduler, ThreadId, ThreadId, Waker) {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let (a, b) = (s.current(0), s.current(1));
+        let waker = s.current_waker(1);
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        assert_eq!(s.current(1), 100, "CPU 1 idles");
+        s.take_pokes();
+        (s, a, b, waker)
+    }
+
+    #[test]
+    fn a_sync_wake_up_queues_the_thread_on_the_wakers_cpu_and_interrupts_nobody() {
+        let (s, a, b, waker) = sync_setup();
+        assert!(s.wake_by_sync(&waker, 0));
+        assert_eq!(s.take_pokes().to_mask(), 0, "the idling CPU 1 was interrupted");
+        assert!(!s.take_reschedule(1));
+        assert_eq!(s.queued_on(0), [b]);
+        // The waker waits: CPU 0 runs b - no interrupt between CPUs.
+        assert_eq!(s.current(0), a);
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        assert_eq!(s.current(0), b);
+        // Its release then finds it run: nothing more.
+        s.sync_release(0);
+        assert_eq!(s.take_pokes().to_mask(), 0);
+    }
+
+    #[test]
+    fn a_sync_wake_ups_thread_goes_to_an_idling_cpu_if_its_waker_does_not_wait() {
+        let (s, a, b, waker) = sync_setup();
+        assert!(s.wake_by_sync(&waker, 0));
+        // The waker's call ends with a still running (its answer was
+        // there): b is offered as any woken thread - to CPU 1, where it
+        // ran last, which takes it from CPU 0's queue.
+        s.sync_release(0);
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 not told");
+        assert!(s.take_reschedule(1));
+        s.pick_next(1);
+        assert_eq!(s.current(1), b);
+        assert_eq!(s.current(0), a);
+        assert!(s.queued_on(0).is_empty());
+    }
+
+    #[test]
+    fn a_sync_wake_up_to_a_cpu_the_thread_may_not_run_on_is_an_ordinary_one() {
+        let (s, _a, b, waker) = sync_setup();
+        assert!(s.set_affinity(b, 1 << 1, 0));
+        s.take_pokes();
+        assert!(s.wake_by_sync(&waker, 0));
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 not told");
+        assert!(s.queued_on(0).is_empty());
     }
 
     #[test]
