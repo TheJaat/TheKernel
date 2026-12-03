@@ -169,7 +169,9 @@ text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb ended|has not ans
 # The stick as the system's disk.
 tr -d '\r' < "$LOG.stick" > "$LOG.stick.text"
 part() { # part NAME: the lines after "== NAME ==", to the next mark
-    awk -v start="== $1 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$LOG.stick.text"
+    # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
+    # when the prompt is written just as the echo runs): a part not found, once.
+    awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$LOG.stick.text"
 }
 step_has() { # step_has NAME PATTERN WHY
     part "$1" | grep -aEq "$2" || fail "$LOG.stick: $3"
