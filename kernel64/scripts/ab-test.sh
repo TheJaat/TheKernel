@@ -53,7 +53,9 @@ step() { # step NAME COMMAND...
     echo "$out"
 }
 part() { # part LOG NAME: the lines after "== NAME ==", to the next mark
-    awk -v start="== $2 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$1"
+    # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
+    # when the prompt is written just as the echo runs): a part not found, once.
+    awk -v start="== $2 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$1"
 }
 state() { # boot.state, as the host reads it
     mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null | tr -s ' ' | sed 's/ $//'
