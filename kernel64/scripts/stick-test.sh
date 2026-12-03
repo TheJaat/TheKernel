@@ -98,7 +98,7 @@ logged uefi '^  loader +TheTaaJBoot \(UEFI\)$' "the UEFI loader did not boot the
 logged sata '^  loader +TheTaaJBoot \(BIOS\)$' "the BIOS loader did not boot the kernel from the SATA CD"
 for machine in bios uefi; do
     grep -aEq '\[(blk|ahci|nvme)\]' "$LOG.$machine.text" && fail "$LOG.$machine: another disk driver ran"
-    logged $machine '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), [0-9]+ sectors \([0-9]+ MiB\) ready$' "usb did not start the stick"
+    logged $machine '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), [0-9]+ sectors \([0-9]+ MiB\) ready$' "usbstorage did not start the stick"
     logged $machine '^\[fs\] TaajFS partition: sectors [0-9]+ to [0-9]+$' "fs did not find the TaajFS partition"
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not mount TaajFS from the stick"
     has $machine files '^Hello from the host$' "a file in the stick's TaajFS partition could not be read"
