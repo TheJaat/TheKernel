@@ -814,6 +814,10 @@ pub mod startup {
     /// The flags that each stand for one startup handle: the ones
     /// below the two that do not, and DESCRIPTORS.
     pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS;
+    /// No handle: the new program may write the kernel's log
+    /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
+    /// here. The kernel's first process may; every other only so.
+    pub const LOG: u64 = 1 << 9;
 
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
@@ -1048,6 +1052,45 @@ pub mod arguments {
 /// and the reply goes there. The shell is the one asker on its channel;
 /// programs that start programs share theirs, and each asks with a new
 /// channel, so that one never reads another's reply.
+/// The machine's settings (K150), on "settings" (to read and watch) and
+/// "settings.change" (to change too). A request is one byte, then text,
+/// with a channel for the answer first among its handles. A setting is
+/// a name (letters, digits, '.', '-', '_') and a value (text without a
+/// line break). The answer is one byte - OK, NO_SUCH or REFUSED - and
+/// text: GET's value; LIST's `name=value` lines (names beginning with
+/// the text asked). WATCH comes with a second channel, on which CHANGED
+/// and `name=value` arrive each time a setting beginning with the text
+/// asked changes. abi::PING is answered OK, for the watchdog.
+pub mod settings {
+    pub const GET: u8 = 2;
+    /// SET's text: `name=value`. Only on "settings.change".
+    pub const SET: u8 = 3;
+    pub const LIST: u8 = 4;
+    pub const WATCH: u8 = 5;
+    pub const CHANGED: u8 = 6;
+    pub const OK: u8 = 0;
+    pub const NO_SUCH: u8 = 1;
+    pub const REFUSED: u8 = 2;
+    pub const NAME_MAX: usize = 64;
+    pub const VALUE_MAX: usize = 256;
+}
+
+/// The audit log (K113): what was done with power - a program started
+/// with powers, a service stopped or started, the machine switched off,
+/// names granted. RECORD (on "audit.in", which only init and the
+/// registry hold) is one byte and a line of text, unanswered. READ (on
+/// "audit", which only the `audit` program is given) is one byte and a
+/// record's number, 8 bytes little-endian, with a channel for the answer:
+/// OK and the records from that number on, each `NUMBER TICKS TEXT`, a
+/// line each, as many as fit. abi::PING is answered OK, for the watchdog.
+pub mod audit {
+    pub const RECORD: u8 = 2;
+    pub const READ: u8 = 3;
+    pub const OK: u8 = 0;
+    pub const REFUSED: u8 = 2;
+    pub const LINE_MAX: usize = 200;
+}
+
 /// keeper (K147): the first process, which starts init and starts it
 /// again when it ends. init keeps with it, by name, every handle a new
 /// init must find again - its channels, the services' processes - on a
@@ -1117,6 +1160,9 @@ pub mod init {
     /// 0, 1 and 2 (`super::descriptors`), which init hands down as
     /// startup::DESCRIPTORS.
     pub const DESCRIPTORS: u8 = 0x20;
+    /// Added to `kind`: the program may write the kernel's log (K111,
+    /// startup::LOG) - init passes on what it may.
+    pub const LOG: u8 = 0x10;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -1147,7 +1193,12 @@ pub mod init {
         /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
+        }
+
+        /// Whether the program is to write the kernel's log too (LOG).
+        pub fn may_log(&self) -> bool {
+            self.kind & LOG != 0
         }
 
         /// Whether a channel of descriptors comes with it (DESCRIPTORS).
@@ -1207,7 +1258,7 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }

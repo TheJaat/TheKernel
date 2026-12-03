@@ -84,8 +84,43 @@ pub enum Object {
 /// A handle in flight: the object and the rights it travels with.
 type Capability = (Object, Rights);
 
+/// A receiver waiting at an end (K62): where its message goes, for a
+/// sender to copy it straight there.
+struct Waiting {
+    process: Arc<process::Process>,
+    buffer: u64,
+    capacity: u64,
+    /// A sender is copying into it now.
+    busy: bool,
+    /// The length copied: the receive is done.
+    delivered: Option<u64>,
+    /// The priority the copied message carries (K65): a call's request
+    /// lends it to the receiver, as a queued one does when taken.
+    priority: Option<i8>,
+}
+
+/// A channel's state: its messages, and who waits at each end with a
+/// buffer (K62). Behaves as the channel itself otherwise.
+struct State {
+    channel: Channel<Capability>,
+    waiting: [Option<Waiting>; 2],
+}
+
+impl core::ops::Deref for State {
+    type Target = Channel<Capability>;
+    fn deref(&self) -> &Channel<Capability> {
+        &self.channel
+    }
+}
+
+impl core::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Channel<Capability> {
+        &mut self.channel
+    }
+}
+
 struct Shared {
-    state: IrqLock<Channel<Capability>>,
+    state: IrqLock<State>,
     /// readable[n]: threads waiting for a message at end n.
     readable: [WaitQueue; 2],
     /// writable[n]: threads waiting for room to send from end n (K64) -
@@ -175,7 +210,7 @@ pub fn channel() -> (Object, Object) {
 fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
     LIVE.fetch_add(1, Ordering::Relaxed);
     let shared = Arc::new(Shared {
-        state: IrqLock::new(Channel::new(abi::CHANNEL_QUEUE_MAX)),
+        state: IrqLock::new(State { channel: Channel::new(abi::CHANNEL_QUEUE_MAX), waiting: [None, None] }),
         readable: [WaitQueue::new(), WaitQueue::new()],
         writable: [WaitQueue::new(), WaitQueue::new()],
         carried: AtomicUsize::new(0),
@@ -239,7 +274,12 @@ fn ends_in(handles: &[Capability]) -> usize {
 
 impl Drop for ChannelEnd {
     fn drop(&mut self) {
-        let unread = self.shared.state.lock().close(self.end);
+        // Its receiver's place too (K62): nobody will receive here now.
+        let (unread, waiting) = {
+            let mut state = self.shared.state.lock();
+            (state.close(self.end), state.waiting[self.end].take())
+        };
+        drop(waiting);
         let ends: usize = unread.iter().map(|m| ends_in(&m.handles)).sum();
         self.shared.carried.fetch_sub(ends, Ordering::Relaxed);
         self.shared.readable_now(peer(self.end));
@@ -328,6 +368,15 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     if length > abi::MESSAGE_MAX || count > abi::MESSAGE_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
+    // One copy (K62): a message with no handles, to a receiver already
+    // waiting with room, goes straight from this process's memory into
+    // its buffer - no queue, nothing allocated. Anything else, or if the
+    // copy cannot be made, is queued as before.
+    if count == 0 {
+        if let Some(sent) = send_direct(handle, data, length, priority) {
+            return sent;
+        }
+    }
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
     let data = process::copy_from_user(data, length)?;
@@ -366,6 +415,40 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_lending(peer(end.end), priority);
     Ok(0)
+}
+
+/// `send`'s one copy (K62): Some(result) if the message went straight
+/// to a waiting receiver (or the end refused it), None to queue it.
+/// A call's request lends its `priority` here too (K65): to the receiver,
+/// as its wake-up comes, and again as it takes the copy.
+fn send_direct(handle: Handle, data: u64, length: u64, priority: Option<i8>) -> Option<Result<u64, Error>> {
+    let end = Arc::clone(me().ok()?.handles.lock().get(handle, Rights(rights::SEND)).ok()?.channel().ok()?);
+    let to = peer(end.end);
+    // The receiver, claimed: nobody else copies into it meanwhile.
+    let (receiver, buffer) = {
+        let mut state = end.shared.state.lock();
+        if state.can_send(end.end).is_err() || state.peek(to) != Ok(None) {
+            return None;
+        }
+        let waiting = state.waiting[to].as_mut().filter(|w| !w.busy && w.delivered.is_none() && length <= w.capacity)?;
+        waiting.busy = true;
+        (Arc::clone(&waiting.process), waiting.buffer)
+    };
+    let copied = process::copy_between(&receiver, buffer, data, length);
+    {
+        let mut state = end.shared.state.lock();
+        if let Some(waiting) = state.waiting[to].as_mut() {
+            waiting.busy = false;
+            if copied.is_ok() {
+                waiting.delivered = Some(length);
+                waiting.priority = priority;
+            }
+        }
+    }
+    copied.ok()?;
+    crate::tracing::point(abi::trace::kind::SEND, length);
+    end.shared.readable_lending(to, priority);
+    Some(Ok(0))
 }
 
 pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64) -> Result<u64, Error> {
@@ -409,8 +492,23 @@ fn receive_serving(
     let process = me()?;
     let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::RECEIVE))?.channel()?);
     loop {
-        // Wait for a message (or a closed peer: peek's error).
-        let empty = || matches!(end.shared.state.lock().peek(end.end), Ok(None));
+        // Nothing here yet: say where a message may go (K62), so that a
+        // sender can copy it straight into the buffer - if nobody else
+        // waits at this end already.
+        let mine = {
+            let mut state = end.shared.state.lock();
+            let free = matches!(state.peek(end.end), Ok(None)) && state.waiting[end.end].is_none();
+            if free {
+                state.waiting[end.end] = Some(Waiting { process: Arc::clone(&process), buffer, capacity, busy: false, delivered: None, priority: None });
+            }
+            free
+        };
+        // Wait for a message (or a closed peer: peek's error), or one
+        // copied in.
+        let empty = || {
+            let state = end.shared.state.lock();
+            matches!(state.peek(end.end), Ok(None)) && !state.waiting[end.end].as_ref().is_some_and(|w| w.delivered.is_some())
+        };
         // Nothing to take: done with the last message, and with any
         // priority lent for it (K65). Not before a message that is
         // already here: a thread woken by a call's request, lent its
@@ -422,18 +520,51 @@ fn receive_serving(
             crate::threads::served();
         }
         let queue = &end.shared.readable[end.end];
-        match deadline {
+        let waited = match deadline {
             None => {
-                if !queue.wait_while(empty) {
-                    return Err(Error::Interrupted);
+                if queue.wait_while(empty) {
+                    Ok(())
+                } else {
+                    Err(Error::Interrupted)
                 }
             }
             Some(_) => match crate::threads::wait_any_until(&[queue], deadline, empty) {
-                crate::threads::Waited::Done => {}
-                crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
-                crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
+                crate::threads::Waited::Done => Ok(()),
+                crate::threads::Waited::Interrupted => Err(Error::Interrupted),
+                crate::threads::Waited::TimedOut => Err(Error::TimedOut),
             },
+        };
+        if mine {
+            // Ours taken back - with its message if one was copied in. A
+            // copy under way is let finish: its message must not be lost.
+            loop {
+                let mut state = end.shared.state.lock();
+                match state.waiting[end.end].as_ref() {
+                    Some(w) if w.busy => {
+                        drop(state);
+                        crate::threads::yield_now();
+                    }
+                    Some(w) if w.delivered.is_some() => {
+                        let (length, sender) = (w.delivered.unwrap_or(0), w.priority);
+                        state.waiting[end.end] = None;
+                        drop(state);
+                        // Served at its sender's priority, as a queued
+                        // message is (K65) - with no lock held.
+                        if serving {
+                            crate::threads::serve_at(sender);
+                        }
+                        end.shared.writable_now(peer(end.end));
+                        crate::tracing::point(abi::trace::kind::RECEIVE, length);
+                        return Ok(length);
+                    }
+                    _ => {
+                        state.waiting[end.end] = None;
+                        break;
+                    }
+                }
+            }
         }
+        waited?;
 
         let mut table = process.handles.lock();
         let mut state = end.shared.state.lock();
