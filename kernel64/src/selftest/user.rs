@@ -80,30 +80,42 @@ pub fn user() {
     aslr();
 }
 
-/// K25: one program loaded eight times gets its stack and its memory in
-/// different places - each page-aligned, the stack within 64 MiB under
-/// the top, the memory's base in the first quarter of its area. Two of
-/// eight alike would be a chance of one in thousands; all eight alike
-/// means nothing is random.
+/// K25: one program loaded eight times gets its stack, its memory and
+/// - built position-independent - its code in different places: each
+/// page-aligned, the stack within 64 MiB under the top, the memory's
+/// base in the first quarter of its area, the code in the 1 TiB from 4
+/// GiB. Two of eight alike would be a chance of one in thousands; all
+/// eight alike means nothing is random. With "aslr=off", all eight the
+/// same.
 fn aslr() {
     use crate::{process, programs};
-    let layouts: Vec<(u64, u64)> = (0..8)
-        .map(|_| process::load("hello", programs::HELLO).unwrap_or_else(|e| panic!("loading hello: {e:?}")).layout())
+    let layouts: Vec<(u64, u64, u64)> = (0..8)
+        .map(|_| {
+            let loaded = process::load("hello", programs::HELLO).unwrap_or_else(|e| panic!("loading hello: {e:?}"));
+            let (stack, base) = loaded.layout();
+            (stack, base, loaded.entry())
+        })
         .collect();
-    for &(stack, base) in &layouts {
-        assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
-        assert!((abi::stack::TOP - (64 << 20)..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
-        assert!((0x0000_1000_0000_0000..0x0000_2800_0000_0000).contains(&base), "ASLR: a memory base out of range: {base:#x}");
-    }
-    let distinct = |pick: fn(&(u64, u64)) -> u64| {
+    let distinct = |pick: fn(&(u64, u64, u64)) -> u64| {
         let mut values: Vec<u64> = layouts.iter().map(pick).collect();
         values.sort_unstable();
         values.dedup();
         values.len()
     };
-    let (stacks, bases) = (distinct(|l| l.0), distinct(|l| l.1));
-    assert!(stacks > 1 && bases > 1, "ASLR: 8 loads, {stacks} stack tops and {bases} memory bases");
-    kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases");
+    let (stacks, bases, entries) = (distinct(|l| l.0), distinct(|l| l.1), distinct(|l| l.2));
+    if !process::aslr() {
+        assert!(stacks == 1 && bases == 1 && entries == 1, "ASLR off, yet {stacks} stack tops, {bases} bases, {entries} entries");
+        kprintln!("[selftest] aslr: off - one program loaded 8 times, all in one place, its code at {:#x}", layouts[0].2);
+        return;
+    }
+    for &(stack, base, entry) in &layouts {
+        assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
+        assert!((abi::stack::TOP - (64 << 20)..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
+        assert!((0x0000_1000_0000_0000..0x0000_2800_0000_0000).contains(&base), "ASLR: a memory base out of range: {base:#x}");
+        assert!((0x1_0000_0000..0x101_0000_0000).contains(&entry), "ASLR: code out of its range: {entry:#x}");
+    }
+    assert!(stacks > 1 && bases > 1 && entries > 1, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
+    kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");
 }
 
 /// IPC: a service and its client, connected by one channel the kernel

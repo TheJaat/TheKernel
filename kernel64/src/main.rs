@@ -40,6 +40,8 @@ mod clock;
 mod device;
 mod devices;
 mod interrupts;
+#[cfg(target_arch = "x86_64")]
+mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
@@ -101,6 +103,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         Ok(info) => info,
         Err(error) => panic!("boot info at {boot_info_address:#x} is unusable: {error}"),
     };
+    // Where the image really is (K135): before the memory manager maps it.
+    arch::mmu::set_image_place(info.kernel_physical, info.kernel_virtual);
 
     report(info);
 
@@ -131,6 +135,17 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // SAFETY: once, on the boot CPU, interrupts still disabled.
     let platform = unsafe { arch::platform::init(&madt, interrupts::HZ) };
     report_platform(&platform);
+    // The IOMMU (K27), its tables made, translation still off: devices
+    // get their domains as they are handed out (`devices::offer`).
+    match iommu::init(info.acpi_rsdp) {
+        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
+        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
+        iommu::Found::Unit { registers, version, levels, domains } => kprintln!(
+            "[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains",
+            version >> 4 & 0xF,
+            version & 0xF
+        ),
+    }
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -163,6 +178,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     selftest::smp();
     selftest::wakeups();
     selftest::pressure();
+    selftest::serial();
 
     // User mode: programs in their own address spaces, in ring 3.
     selftest::user();
@@ -448,6 +464,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             selftest::smp();
             selftest::wakeups();
             selftest::pressure();
+            selftest::serial();
 
             // Programs: in their own address spaces, at exception
             // level 0, asking for things with `svc`.
@@ -755,6 +772,7 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     // As the PC's kernel says it (the boot menu's test looks for it).
     if let Some(line) = machine.command_line.get() {
         kprintln!("  command line   {line}");
+        options(line);
     }
     for range in machine.memory() {
         kprintln!(
@@ -824,9 +842,9 @@ fn check_big_image() {
         .enumerate()
         .filter(|&(i, &byte)| byte != ((i as u32).wrapping_mul(2_654_435_761) >> 13) as u8)
         .count();
-    let start = ballast.as_ptr() as u64 - mm::KERNEL_WINDOW;
+    let start = arch::mmu::kernel_physical(ballast.as_ptr() as u64);
     let end = start + ballast.len() as u64;
-    let image_end = mm::kernel_layout().data.end - mm::KERNEL_WINDOW;
+    let image_end = arch::mmu::kernel_physical(mm::kernel_layout().data.end);
     kprintln!();
     if wrong == 0 && image_end > 0x30_0000 {
         kprintln!(
@@ -920,10 +938,22 @@ fn report_platform(p: &arch::platform::Report) {
         Some(gsi) => kprintln!("[irq] PS/2 mouse on GSI {gsi}, sharing the keyboard's vector"),
         None => kprintln!("[irq] no PS/2 mouse"),
     }
+    if let Some(gsi) = p.serial_gsi {
+        kprintln!("[irq] COM1 on GSI {gsi}: programs' output written as its transmitter asks (K22)");
+    }
 }
 
 /// The end of booting: the boot thread's work is done, so it exits and
 /// leaves the CPU to the threads it started - and to the idle thread.
+/// The kernel's own options on its command line; the rest is init's.
+/// Read before the first program is loaded.
+fn options(line: &str) {
+    if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
+        process::set_aslr(false);
+        kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
+    }
+}
+
 fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
@@ -988,6 +1018,12 @@ fn start_init(info: &BootInfo) {
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
     devices::offer(&to_init);
+    // Every function has its domain: translation on (K27). From here a
+    // device reaches its own DMA memory, as init asks for it, and what
+    // its driver maps for it (K80) - nothing else.
+    if iommu::enable(arch::platform::boot_apic_id(), arch::platform::IOMMU_VECTOR) {
+        kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+    }
     power::offer(&to_init, info.acpi_rsdp);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
@@ -1081,12 +1117,12 @@ fn report(info: &BootInfo) {
     kprintln!();
     kprintln!("boot info:");
     kprintln!("  loader         {} ({})", info.loader_name(), info.boot_method_name());
-    kprintln!(
-        "  kernel         {:#x} bytes at physical {:#x}, virtual {:#x}",
-        info.kernel_size,
-        info.kernel_physical,
-        info.kernel_virtual
-    );
+    kprintln!("  kernel         {:#x} bytes at physical {:#x}, virtual {:#x}", info.kernel_size, info.kernel_physical, info.kernel_virtual);
+    // (No heap yet: two lines, not one built.)
+    match arch::mmu::image_moved() {
+        0 => {}
+        moved => kprintln!("                 moved {} MiB up from where it is linked (K135)", moved >> 20),
+    }
 
     match (info.ramdisk_address, info.ramdisk_size) {
         (0, _) => kprintln!("  ramdisk        none"),
@@ -1101,6 +1137,7 @@ fn report(info: &BootInfo) {
     }
     if let Some(line) = info.command_line() {
         kprintln!("  command line   {line}");
+        options(line);
     }
     if let Some(fb) = info.framebuffer() {
         kprintln!(

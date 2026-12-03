@@ -101,7 +101,7 @@ MONITOR="$LOG.monitor"
 QMP="$LOG.qmp"
 
 start_qemu() {
-    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$MONITOR" "$QMP"
+    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$MONITOR" "$QMP"
     : > "$LOG"
     # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
     # /dev/kvm can be opened); emulated when this script runs on its own.
@@ -319,7 +319,18 @@ if [ $finished -eq 0 ]; then
             sleep 0.05
         done
         # Wait until the last line typed has run.
-        has_run 100 || echo "qemu-boot: the last line typed did not run" >&2
+        if ! has_run 100; then
+            echo "qemu-boot: the last line typed did not run (each CPU's registers: $LOG.cpus)" >&2
+            # Where each CPU is, for a machine that stopped answering: a
+            # CPU spinning on a lock, halted, or in a program. Twice, a
+            # second apart - a CPU at the same place both times is stuck
+            # there. (devices-irq-dma's bug 3 left nothing else to go by.)
+            for n in 1 2; do
+                echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
+                echo "--" >> "$LOG.cpus"
+                sleep 1
+            done
+        fi
     fi
     sleep 0.3   # let the rest of a fault report reach the log
     # A picture of the screen, for check-boot.sh to look at.

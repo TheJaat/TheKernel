@@ -28,6 +28,11 @@ use crate::mm;
 
 pub const TIMER_VECTOR: u8 = 0x20;
 pub const KEYBOARD_VECTOR: u8 = 0x21;
+/// COM1's transmitter has room (K22): the kernel's own, as the port is
+/// its console - nothing in user space reads it on the PC.
+pub const SERIAL_VECTOR: u8 = 0x22;
+/// The IOMMU refused a device's DMA (K27): its fault event.
+pub const IOMMU_VECTOR: u8 = 0x23;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Raised on a CPU by another CPU, to say: there is a thread in the
 /// queue for you. The interrupt carries nothing; arriving is all it
@@ -41,6 +46,11 @@ const DEVICE_VECTOR_BASE: u8 = 0x30;
 /// The vector device line `n` (interrupts::allocate_device_line) is
 /// raised by, and the local APIC id of the CPU to send it to - what an
 /// MSI-X message must name.
+/// The boot CPU's local APIC id: where the kernel's own interrupts go.
+pub fn boot_apic_id() -> u8 {
+    apic::local_id() as u8
+}
+
 pub fn device_vector(n: usize) -> (u8, u8) {
     // An MSI message names 8 bits of id; the boot CPU, which takes the
     // devices' interrupts, is the first listed - 0 on every PC seen.
@@ -59,6 +69,7 @@ pub struct Report {
     pub measured: Option<(u64, u64)>,
     pub keyboard_gsi: Option<u32>,
     pub mouse_gsi: Option<u32>,
+    pub serial_gsi: Option<u32>,
 }
 
 static IO_APICS: IrqLock<Vec<apic::IoApic>> = IrqLock::new(Vec::new());
@@ -104,6 +115,7 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         measured: None,
         keyboard_gsi: None,
         mouse_gsi: None,
+        serial_gsi: None,
     };
 
     {
@@ -134,6 +146,14 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)) {
             io.route(route.gsi, KEYBOARD_VECTOR, route.polarity, route.trigger, cpu as u8); // the boot CPU: id 0 on every PC; 8 bits without interrupt remapping
             report.mouse_gsi = Some(route.gsi);
+        }
+        // COM1: ISA IRQ 4, for its transmit interrupt (K22). The port
+        // asks for it only while programs' output waits (console.rs).
+        let route = madt.isa_route(4);
+        if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)) {
+            io.route(route.gsi, SERIAL_VECTOR, route.polarity, route.trigger, cpu as u8);
+            report.serial_gsi = Some(route.gsi);
+            crate::console::transmit_by_interrupt();
         }
     }
 
@@ -273,6 +293,16 @@ pub fn handle_interrupt(vector: u8) {
             apic::end_of_interrupt();
             interrupts::interrupt_done();
         }
+        SERIAL_VECTOR => {
+            crate::console::transmit_ready();
+            apic::end_of_interrupt();
+            interrupts::interrupt_done();
+        }
+        IOMMU_VECTOR => {
+            crate::iommu::faults();
+            apic::end_of_interrupt();
+            interrupts::interrupt_done();
+        }
         v if (DEVICE_VECTOR_BASE..DEVICE_VECTOR_BASE + interrupts::DEVICE_LINES as u8).contains(&v) => {
             let n = usize::from(v - DEVICE_VECTOR_BASE);
             // A wired line (`wire_isa`) is switched off before the end
@@ -316,6 +346,10 @@ pub fn handle_interrupt(vector: u8) {
 /// then dealt with the device. None if no I/O APIC has the input, or no
 /// line is left.
 pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
+    // The keyboard's, the mouse's and COM1's (K22) are the kernel's.
+    if matches!(irq, 1 | 4 | 12) {
+        return None;
+    }
     let route = *ISA_ROUTES.lock().get(usize::from(irq))?;
     let io_apics = IO_APICS.lock();
     let io = io_apics.iter().find(|io| io.handles(route.gsi))?;

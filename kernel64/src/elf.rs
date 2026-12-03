@@ -1,4 +1,5 @@
-//! Reading user programs: ELF64 executables.
+//! Reading user programs: ELF64 executables, at a fixed address or
+//! position-independent.
 //!
 //! A program file is untrusted input, possibly broken, possibly hostile,
 //! so every number in it is checked before it is used: offsets stay
@@ -21,6 +22,17 @@
 //! gets STACK_DEFAULT. The stack is reserved, not taken: a page of it
 //! gets memory when first touched (process.rs), so a big one costs
 //! only what is used.
+//!
+//! A position-independent program (ET_DYN, built as a static PIE: K25)
+//! may be put anywhere: `Image::place` moves it, and the loader writes
+//! its RELATIVE relocations - each "the image's address plus this" -
+//! into the pages as it fills them, so the program starts with every
+//! pointer right and needs no code of its own to fix them. Only those:
+//! a program that needs a dynamic linker (PT_INTERP, DT_NEEDED) or
+//! symbols looked up (any other relocation) is refused - TheTaaJ has
+//! no shared libraries. As the kernel writes them, even pointers in a
+//! read-only segment (`.init_array`, vtables) are fixed and stay
+//! read-only.
 //!
 //! This only parses and validates; the kernel does the copying and
 //! mapping (process.rs). The file is read through `Source`, so that it
@@ -46,6 +58,12 @@ pub const STACK_MAX: u64 = abi::stack::MAX;
 /// than a dozen; the limit keeps a hostile file from making the kernel
 /// read megabytes of them.
 pub const HEADERS_MAX: u64 = 128;
+/// The most relocations a position-independent program may have: each
+/// is kept (16 bytes) while it loads. A big Rust program has tens of
+/// thousands.
+pub const RELOCATIONS_MAX: u64 = 1 << 20;
+/// The most a segment may ask to be aligned to: a 2 MiB page.
+pub const ALIGN_MAX: u64 = 2 << 20;
 
 /// Where a program file's bytes are read from: a slice, or the pages
 /// of a memory object.
@@ -83,8 +101,72 @@ pub struct Image {
     pub stack: u64,
     /// The program headers, as in the file (56 bytes each): the program
     /// may ask for them (PROGRAM_HEADERS), to find its thread-local
-    /// storage template (PT_TLS) and to answer dl_iterate_phdr.
+    /// storage template (PT_TLS) and to answer dl_iterate_phdr. Once
+    /// placed, their addresses are where things are, not where they
+    /// were linked - so libc needs no load address (dl_iterate_phdr's
+    /// `dlpi_addr` stays 0) and crash reports name the real ranges.
     pub headers: Vec<u8>,
+    /// Position-independent (ET_DYN): `place` may move it.
+    pub movable: bool,
+    /// What to write before it runs, sorted by address: 8 bytes of
+    /// `value` at `address` (its RELATIVE relocations; once placed, both
+    /// moved by as much as the image).
+    pub relocations: Vec<Relocation>,
+    /// What its loaded segments must be aligned to: a page, or more if
+    /// one asks (p_align), up to ALIGN_MAX.
+    pub align: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Relocation {
+    pub address: u64,
+    pub value: u64,
+}
+
+impl Image {
+    /// The pages it covers, as it is now.
+    pub fn span(&self) -> Range<u64> {
+        let start = self.segments.iter().map(|s| s.virtual_range.start).min().unwrap_or(0) & !(PAGE - 1);
+        let end = self.segments.iter().map(|s| s.virtual_range.end).max().unwrap_or(0);
+        start..end.next_multiple_of(PAGE)
+    }
+
+    /// Moves a position-independent image so that its first page is at
+    /// `base`: its segments, entry, headers and relocations. The result
+    /// must lie in `LOWEST_ADDRESS..user_end`.
+    pub fn place(&mut self, base: u64, user_end: u64) -> Result<(), ElfError> {
+        debug_assert!(self.movable && base.is_multiple_of(self.align));
+        let span = self.span();
+        if base < LOWEST_ADDRESS || base.checked_add(span.end - span.start).is_none_or(|end| end > user_end) {
+            return Err(ElfError::SegmentOutsideUserSpace);
+        }
+        let delta = base.wrapping_sub(span.start);
+        for segment in &mut self.segments {
+            segment.virtual_range = segment.virtual_range.start + delta..segment.virtual_range.end + delta;
+        }
+        self.entry = self.entry.wrapping_add(delta);
+        for h in self.headers.as_chunks_mut::<56>().0 {
+            // All but the stack's, whose "address" is none.
+            if u32_at(h, 0) != PT_GNU_STACK {
+                for at in [16, 24] {
+                    let moved = u64_at(h, at).wrapping_add(delta);
+                    h[at..at + 8].copy_from_slice(&moved.to_le_bytes());
+                }
+            }
+        }
+        for r in &mut self.relocations {
+            r.address = r.address.wrapping_add(delta);
+            r.value = r.value.wrapping_add(delta);
+        }
+        Ok(())
+    }
+
+    /// The relocations that land in the page at `page`.
+    pub fn relocations_in(&self, page: u64) -> &[Relocation] {
+        let first = self.relocations.partition_point(|r| r.address < page);
+        let past = self.relocations.partition_point(|r| r.address < page + PAGE);
+        &self.relocations[first..past]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +184,13 @@ pub enum ElfError {
     NothingToLoad,
     EntryNotExecutable,
     TooBig,
+    /// It asks for a dynamic linker or shared libraries.
+    NeedsDynamicLinking,
+    /// A relocation the kernel does not do, or one outside the image.
+    BadRelocations,
+    /// A segment asks for an alignment that is no power of two, or more
+    /// than ALIGN_MAX.
+    BadAlignment,
 }
 
 impl fmt::Display for ElfError {
@@ -111,6 +200,25 @@ impl fmt::Display for ElfError {
 }
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_PLTRELSZ: u64 = 2;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const DT_RELSZ: u64 = 18;
+const DT_RELRSZ: u64 = 35;
+/// The most .dynamic a program may have: real ones have a few dozen
+/// entries of 16 bytes.
+const DYNAMIC_MAX: u64 = 64 << 10;
+/// "Write the image's address plus the addend": the one relocation a
+/// static PIE needs.
+#[cfg(target_arch = "aarch64")]
+const R_RELATIVE: u32 = 1027;
+#[cfg(not(target_arch = "aarch64"))]
+const R_RELATIVE: u32 = 8;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -127,6 +235,7 @@ pub const NATIVE_MACHINE: u16 = EM_AARCH64;
 #[cfg(not(target_arch = "aarch64"))]
 pub const NATIVE_MACHINE: u16 = EM_X86_64;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -160,9 +269,11 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
     if file[4] != 2 || file[5] != 1 {
         return Err(ElfError::Not64BitLittleEndian);
     }
-    if u16_at(&file, 16) != ET_EXEC {
-        return Err(ElfError::NotExecutable);
-    }
+    let movable = match u16_at(&file, 16) {
+        ET_EXEC => false,
+        ET_DYN => true,
+        _ => return Err(ElfError::NotExecutable),
+    };
     if u16_at(&file, 18) != machine {
         return Err(ElfError::WrongMachine);
     }
@@ -182,7 +293,17 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
     let mut segments: Vec<Segment> = Vec::new();
     let mut memory = 0;
     let mut stack = STACK_DEFAULT;
+    let mut align = PAGE;
+    // PT_DYNAMIC's place in the file, read once the segments are known.
+    let mut dynamic = None;
     for h in headers.as_chunks::<56>().0 {
+        if u32_at(h, 0) == PT_INTERP {
+            return Err(ElfError::NeedsDynamicLinking);
+        }
+        if u32_at(h, 0) == PT_DYNAMIC {
+            dynamic = Some((u64_at(h, 8), u64_at(h, 32)));
+            continue;
+        }
         if u32_at(h, 0) == PT_GNU_STACK {
             // Its size, if it has one, is the stack the program wants.
             stack = abi::stack::size(u64_at(h, 40)).ok_or(ElfError::TooBig)?;
@@ -205,9 +326,16 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
             return Err(ElfError::SegmentOutsideFile);
         }
         let end = address.checked_add(memory_size).ok_or(ElfError::SegmentOutsideUserSpace)?;
-        if address < LOWEST_ADDRESS || end > user_end {
+        // A movable one is checked where it is put (`place`); as linked,
+        // it is usually at 0.
+        if (!movable && address < LOWEST_ADDRESS) || end > user_end {
             return Err(ElfError::SegmentOutsideUserSpace);
         }
+        let segment_align = u64_at(h, 48).max(1);
+        if !segment_align.is_power_of_two() || segment_align > ALIGN_MAX {
+            return Err(ElfError::BadAlignment);
+        }
+        align = align.max(segment_align);
         let (writable, executable) = (flags & PF_W != 0, flags & PF_X != 0);
         if writable && executable {
             return Err(ElfError::WritableAndExecutable);
@@ -240,7 +368,82 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
     if !segments.iter().any(|s| s.executable && s.virtual_range.contains(&entry)) {
         return Err(ElfError::EntryNotExecutable);
     }
-    Ok(Image { entry, segments, stack, headers })
+    // A fixed program's .dynamic, if it has one, is not the kernel's
+    // business: it runs where it was linked.
+    let relocations = match dynamic {
+        Some((offset, size)) if movable => relocations(source, length, offset, size, &segments)?,
+        _ => Vec::new(),
+    };
+    Ok(Image { entry, segments, stack, headers, movable, relocations, align })
+}
+
+/// The RELATIVE relocations of a movable program, sorted, from its
+/// .dynamic at `offset` (`size` bytes) in the file.
+fn relocations(
+    source: &(impl Source + ?Sized),
+    length: u64,
+    offset: u64,
+    size: u64,
+    segments: &[Segment],
+) -> Result<Vec<Relocation>, ElfError> {
+    if size > DYNAMIC_MAX || offset.checked_add(size).is_none_or(|end| end > length) {
+        return Err(ElfError::BadRelocations);
+    }
+    let mut dynamic = alloc::vec![0u8; size as usize];
+    source.read(offset, &mut dynamic);
+    let (mut table, mut table_size, mut entry_size) = (None, 0, 24);
+    for d in dynamic.as_chunks::<16>().0 {
+        let (tag, value) = (u64_at(d, 0), u64_at(d, 8));
+        match tag {
+            DT_NULL => break,
+            DT_NEEDED => return Err(ElfError::NeedsDynamicLinking),
+            DT_RELA => table = Some(value),
+            DT_RELASZ => table_size = value,
+            DT_RELAENT => entry_size = value,
+            // Relocations of the other forms (REL, RELR, the PLT's):
+            // a static PIE linked by lld has only RELA. Refused rather
+            // than left undone.
+            DT_RELSZ | DT_RELRSZ | DT_PLTRELSZ if value != 0 => return Err(ElfError::BadRelocations),
+            _ => {}
+        }
+    }
+    let Some(table) = table else { return Ok(Vec::new()) };
+    let count = table_size / 24;
+    if entry_size != 24 || table_size % 24 != 0 || count > RELOCATIONS_MAX {
+        return Err(ElfError::BadRelocations);
+    }
+    // The table is named by its address: find it in the file.
+    let at = segments
+        .iter()
+        .find(|s| {
+            s.virtual_range.start <= table
+                && table.checked_add(table_size).is_some_and(|end| end <= s.virtual_range.start + s.file_range.len() as u64)
+        })
+        .map(|s| s.file_range.start as u64 + (table - s.virtual_range.start))
+        .ok_or(ElfError::BadRelocations)?;
+    let mut bytes = alloc::vec![0u8; table_size as usize];
+    source.read(at, &mut bytes);
+    let mut found = Vec::with_capacity(count as usize);
+    for r in bytes.as_chunks::<24>().0 {
+        let (address, info, addend) = (u64_at(r, 0), u64_at(r, 8), u64_at(r, 16));
+        match info as u32 {
+            0 => continue, // R_*_NONE
+            R_RELATIVE => {}
+            _ => return Err(ElfError::BadRelocations),
+        }
+        // Whole, and inside a segment: 8 bytes the loader fills, never
+        // across a page, never outside what it maps.
+        if !address.is_multiple_of(8)
+            || !segments.iter().any(|s| {
+                s.virtual_range.start <= address && address.checked_add(8).is_some_and(|end| end <= s.virtual_range.end)
+            })
+        {
+            return Err(ElfError::BadRelocations);
+        }
+        found.push(Relocation { address, value: addend });
+    }
+    found.sort_unstable();
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -455,5 +658,115 @@ mod tests {
             }
         }
         assert_eq!(EM_AARCH64, 0xB7);
+    }
+
+    /// A position-independent program (K25), linked at 0: code, then
+    /// constants holding its relocations at 0x1000 and its .dynamic at
+    /// 0x1200, then data. `relocations` are (address, type, addend);
+    /// `more` goes in .dynamic before its end.
+    fn pie(relocations: &[(u64, u32, u64)], more: &[(u64, u64)]) -> Vec<u8> {
+        let mut f = elf(0x10, &[(RX, 0x1000, 0, 0x100, 0x100), (R, 0x2000, 0x1000, 0x400, 0x400), (RW, 0x3000, 0x2000, 0x40, 0x2000)], 0x2100);
+        f[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        f[56..58].copy_from_slice(&4u16.to_le_bytes());
+        let h = &mut f[64 + 56 * 3..][..56];
+        h[0..4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+        h[8..16].copy_from_slice(&0x2200u64.to_le_bytes());
+        h[16..24].copy_from_slice(&0x1200u64.to_le_bytes());
+        h[32..40].copy_from_slice(&0x100u64.to_le_bytes());
+        h[40..48].copy_from_slice(&0x100u64.to_le_bytes());
+        for (n, &(address, kind, addend)) in relocations.iter().enumerate() {
+            let r = &mut f[0x2000 + 24 * n..][..24];
+            r[0..8].copy_from_slice(&address.to_le_bytes());
+            r[8..16].copy_from_slice(&(kind as u64).to_le_bytes());
+            r[16..24].copy_from_slice(&addend.to_le_bytes());
+        }
+        let size = 24 * relocations.len() as u64;
+        let mut dynamic = vec![(DT_RELA, 0x1000), (DT_RELASZ, size), (DT_RELAENT, 24)];
+        dynamic.extend_from_slice(more);
+        dynamic.push((DT_NULL, 0));
+        for (n, (tag, value)) in dynamic.into_iter().enumerate() {
+            f[0x2200 + 16 * n..][..8].copy_from_slice(&tag.to_le_bytes());
+            f[0x2208 + 16 * n..][..8].copy_from_slice(&value.to_le_bytes());
+        }
+        f
+    }
+
+    #[test]
+    fn a_movable_program_is_placed_and_its_pointers_fixed() {
+        // A pointer to data in the data, and one to code in the constants
+        // (as .init_array's are) - given out of order.
+        let f = pie(&[(0x2008, R_RELATIVE, 0x2010), (0x1300, R_RELATIVE, 0x40)], &[]);
+        let mut image = parse(&*f, END).unwrap();
+        assert!(image.movable);
+        assert_eq!(image.span(), 0..0x4000);
+        assert_eq!(
+            image.relocations,
+            [Relocation { address: 0x1300, value: 0x40 }, Relocation { address: 0x2008, value: 0x2010 }]
+        );
+        let base = 0x7_0000_0000;
+        image.place(base, END).unwrap();
+        assert_eq!(image.entry, base + 0x10);
+        assert_eq!(image.span(), base..base + 0x4000);
+        assert_eq!(image.segments[2].virtual_range, base + 0x2000..base + 0x4000);
+        // Where things are now, for the program and its crash reports.
+        for (n, linked) in [(0, 0), (1, 0x1000), (2, 0x2000), (3, 0x1200)] {
+            assert_eq!(u64_at(&image.headers[56 * n..], 16), base + linked, "header {n}");
+        }
+        assert_eq!(image.relocations_in(base + 0x2000), [Relocation { address: base + 0x2008, value: base + 0x2010 }]);
+        assert_eq!(image.relocations_in(base + 0x1000), [Relocation { address: base + 0x1300, value: base + 0x40 }]);
+        assert!(image.relocations_in(base).is_empty());
+        // Not on page 0, not past the end.
+        let mut image = parse(&*f, END).unwrap();
+        assert_eq!(image.place(0, END), Err(ElfError::SegmentOutsideUserSpace));
+        assert_eq!(image.place(END - 0x3000, END), Err(ElfError::SegmentOutsideUserSpace));
+    }
+
+    #[test]
+    fn a_movable_program_needs_only_what_the_kernel_does() {
+        let refused = |f: Vec<u8>, error| assert_eq!(parse(&*f, END), Err(error));
+        // Another kind of relocation: a symbol to look up.
+        refused(pie(&[(0x2008, 1, 0)], &[]), ElfError::BadRelocations);
+        // Across 8-byte lines, or outside every segment.
+        refused(pie(&[(0x2004, R_RELATIVE, 0)], &[]), ElfError::BadRelocations);
+        refused(pie(&[(0x5000, R_RELATIVE, 0)], &[]), ElfError::BadRelocations);
+        refused(pie(&[(0x3ffc, R_RELATIVE, 0)], &[]), ElfError::BadRelocations);
+        // A shared library, or relocations of a form not read.
+        refused(pie(&[], &[(DT_NEEDED, 1)]), ElfError::NeedsDynamicLinking);
+        refused(pie(&[], &[(DT_RELRSZ, 8)]), ElfError::BadRelocations);
+        // A table outside the file's part of the segments.
+        refused(pie(&[(0x2008, R_RELATIVE, 0)], &[(DT_RELA, 0x3000)]), ElfError::BadRelocations);
+        refused(pie(&[(0x2008, R_RELATIVE, 0)], &[(DT_RELASZ, 25)]), ElfError::BadRelocations);
+        // An interpreter: a dynamic linker.
+        let mut f = pie(&[], &[]);
+        f[64 + 56 * 3..][..4].copy_from_slice(&PT_INTERP.to_le_bytes());
+        refused(f, ElfError::NeedsDynamicLinking);
+        // Empty relocations, and a NONE among them, are fine.
+        assert!(parse(&*pie(&[], &[]), END).unwrap().relocations.is_empty());
+        assert_eq!(parse(&*pie(&[(0, 0, 0), (0x2008, R_RELATIVE, 1)], &[]), END).unwrap().relocations.len(), 1);
+    }
+
+    #[test]
+    fn segments_say_how_they_must_be_aligned() {
+        let with = |align: u64| {
+            let mut f = pie(&[], &[]);
+            f[64 + 48..][..8].copy_from_slice(&align.to_le_bytes());
+            parse(&*f, END).map(|image| image.align)
+        };
+        assert_eq!(with(0), Ok(PAGE));
+        assert_eq!(with(16), Ok(PAGE));
+        assert_eq!(with(2 << 20), Ok(2 << 20));
+        assert_eq!(with(3), Err(ElfError::BadAlignment));
+        assert_eq!(with(4 << 20), Err(ElfError::BadAlignment));
+    }
+
+    #[test]
+    fn a_fixed_program_is_not_movable() {
+        // The same file, said to be for a fixed address: at 0, under the
+        // lowest address a program may use.
+        let mut f = pie(&[], &[]);
+        f[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        assert_eq!(parse(&*f, END), Err(ElfError::SegmentOutsideUserSpace));
+        let image = parse(&*typical(), END).unwrap();
+        assert!(!image.movable && image.relocations.is_empty());
     }
 }

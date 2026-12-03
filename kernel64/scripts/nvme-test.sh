@@ -109,7 +109,7 @@ for machine in pc q35; do
     grep -aq '\[blk\]' "$LOG.$machine.text" && fail "$machine: blk ran - there should be no virtio disk"
     # 0x2000: the registers and the first doorbells, and not the MSI-X
     # table QEMU puts after them in the same BAR.
-    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1112 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1136 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
         "nvme was not given the controller's registers short of the MSI-X table, and an MSI-X interrupt"
     logged $machine '^\[init\] started: .* nvme ' "init did not start nvme"
     # Not at the start of a line: the shell may echo the first key typed
@@ -123,10 +123,17 @@ for machine in pc q35; do
     grep -aE '\[nvme\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, 8 at once, MSI-X interrupts$' \
-    "nvme did not find namespace 1, moving a whole request in one command"
-logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, 8 at once, MSI-X interrupts$' \
+logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, 8 at once in 4 queue\(s\), MSI-X interrupts$' \
+    "nvme did not find namespace 1, moving a whole request in one command, in four queues"
+logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, 8 at once in 4 queue\(s\), MSI-X interrupts$' \
     "nvme did not take the q35 controller's limit of 16 KiB a command, or its 4 KiB blocks"
+# K79: four queues, each its own MSI-X entry, round the two CPUs - the
+# PC's APIC ids 0 and 1: entries 1 and 3 to CPU 1, entry 2 to CPU 0.
+for machine in pc q35; do
+    logged $machine '^\[pci\] [0-9a-f:.]+: MSI-X entry 1, a line of its own, message to 0xfee01000$' "MSI-X entry 1 did not go to the second CPU"
+    logged $machine '^\[pci\] [0-9a-f:.]+: MSI-X entry 2, a line of its own, message to 0xfee00000$' "MSI-X entry 2 did not go to the first CPU"
+    logged $machine '^\[pci\] [0-9a-f:.]+: MSI-X entry 3, a line of its own, message to 0xfee01000$' "MSI-X entry 3 did not go to the second CPU"
+done
 # K8: poweroff - the driver told the controller, and said so, before
 # init stopped it.
 logged q35 '^\[nvme\] shut down: the controller has saved its state$' "nvme did not tell the controller the power was going"
