@@ -7,7 +7,9 @@
 #                  kernel gave back asked for again, every byte right
 #   swapcheck 160  160 MiB of swap memory - more than the machine has
 #                  free - written and read back, every page right; the
-#                  kernel sent pages to swapd, which kept them in /var/swap
+#                  kernel sent pages to swapd, which kept them in /var/swap,
+#                  encrypted (K183: none of swapcheck's markers is in the
+#                  file, read from the disk afterwards)
 #
 #   usage: swap-test.sh ARCH IMAGE DISK LOG
 #
@@ -57,5 +59,19 @@ has '^pagecheck: memory short after [0-9]+ MiB taken; [1-9][0-9]* pages given ba
 has '^swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0-9]+ ticks; every page as written$' "swap memory was not read back as written"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
     "no page was sent to swapd"
+has '\[swapd\] ready: .*each page encrypted with a key made at boot' "swapd did not say its pages are encrypted"
+
+# The pages on the disk are encrypted (K183). Each page swapcheck wrote
+# holds its marker - its number XOR "PAWSPAWS", so the last six bytes,
+# "WSPAWS", are the same in every one - and not one may be in the file.
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+"$TFSTOOL" get "$DISK" var/swap > "$LOG.swap" 2>/dev/null || fail "no /var/swap on the disk after the boot"
+pages=$(($(wc -c < "$LOG.swap") / 4096))
+[ "$pages" -gt 0 ] || fail "/var/swap is empty: no page was written, so nothing showed whether they are encrypted"
+plain=$(python3 -I -c 'import sys; print(open(sys.argv[1], "rb").read().count(b"WSPAWS"))' "$LOG.swap")
+[ "$plain" -eq 0 ] || fail "/var/swap holds $plain of swapcheck's markers as they were written: its pages are not encrypted"
+rm -f "$LOG.swap"
+echo "$ARCH: /var/swap holds $pages pages, and none of swapcheck's markers as written"
 grep -a '^pagecheck: \|^swapcheck: \|\[memory\] memory short' "$LOG.text" | tail -4
 echo "$ARCH: a pager's pages asked for as touched, given back when memory ran short and asked for again; 160 MiB of swap on a 192 MiB machine written and read back through /var/swap"
