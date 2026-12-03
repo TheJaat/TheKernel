@@ -760,7 +760,18 @@ fn being_killed() -> bool {
 /// Interrupted, and on the way back to user mode the process ends, or
 /// the signal is delivered.
 fn interrupted() -> bool {
-    being_killed() || crate::process::signal_waiting()
+    being_killed() || crate::process::signal_waiting() || interrupt_asked()
+}
+
+/// Whether the running thread was asked to stop its wait (J59,
+/// THREAD_INTERRUPT); if so, taken: it ends this wait only.
+fn interrupt_asked() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `charge`; read with interrupts off, so this thread
+    // stays where it is while its record is used.
+    let asked = unsafe { (*here()).process.as_ref() }.is_some_and(|p| p.take_interrupt(current()));
+    arch::restore_interrupts(were_enabled);
+    asked
 }
 
 /// Makes a blocked or sleeping thread ready. By number, so the

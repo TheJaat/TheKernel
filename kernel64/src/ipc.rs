@@ -822,6 +822,23 @@ fn sched_process(id: Handle, setting: bool) -> Result<Arc<process::Process>, Err
 
 /// SCHED_SET/SCHED_GET's target thread: the calling one (`id` 0) or one
 /// of this process's own.
+/// THREAD_INTERRUPT (J59): thread `id` of this process stops its wait -
+/// now if it waits (woken, it finds itself asked and gives up), else at
+/// its next. Only this process's threads: one program cannot cut short
+/// another's.
+pub fn thread_interrupt(id: u64) -> Result<u64, Error> {
+    let process = me()?;
+    if !process.thread_ids().contains(&id) {
+        return Err(Error::NotFound);
+    }
+    // Asked first, then woken: a wait that has begun finds the request
+    // when it wakes; one about to begin finds it before it sleeps
+    // (threads.rs, rule 2: it announces itself, then looks).
+    process.ask_interrupt(id);
+    crate::threads::wake(id);
+    Ok(0)
+}
+
 fn sched_thread(id: u64) -> Result<kernel64::sched::ThreadId, Error> {
     if id == 0 {
         return Ok(crate::threads::current());

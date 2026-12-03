@@ -292,6 +292,136 @@ static void *cancelled_thread(void *unused)
     return NULL;
 }
 
+/* Cancelling inside a wait already begun (J59): each victim tells it is
+ * about to wait, and the main thread gives it time to be asleep. */
+static pthread_mutex_t cancel_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cancel_never = PTHREAD_COND_INITIALIZER;
+static sem_t cancel_sem, cancel_hold;
+static volatile int about_to_wait, cleanups_run, posted_seen;
+
+static void unlock_on_cancel(void *mutex)
+{
+    cleanups_run++;
+    pthread_mutex_unlock(mutex);
+}
+
+static void count_cleanup(void *unused)
+{
+    (void)unused;
+    cleanups_run++;
+}
+
+static void *waits_on_a_condition(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&cancel_lock);
+    pthread_cleanup_push(unlock_on_cancel, &cancel_lock);
+    about_to_wait = 1;
+    for (;;)
+        pthread_cond_wait(&cancel_never, &cancel_lock);
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+static void *waits_on_a_semaphore(void *unused)
+{
+    (void)unused;
+    pthread_cleanup_push(count_cleanup, NULL);
+    about_to_wait = 1;
+    sem_wait(&cancel_sem);
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static void *held_forever(void *unused)
+{
+    (void)unused;
+    sem_wait(&cancel_hold);
+    return NULL;
+}
+
+static void *waits_to_join(void *other)
+{
+    about_to_wait = 1;
+    pthread_join(*(pthread_t *)other, NULL);
+    return NULL;
+}
+
+static void *refuses_to_be_cancelled(void *unused)
+{
+    (void)unused;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+    about_to_wait = 1;
+    sem_wait(&cancel_sem); /* not cut short: cancelling is off */
+    posted_seen = 1;
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+    pthread_testcancel();
+    return NULL;
+}
+
+/* Starts `body`, waits until it is about to wait and 30 ms more (asleep
+ * by then), cancels it and joins it: what it ended with. */
+static void *cancel_while_waiting(void *(*body)(void *), void *argument)
+{
+    pthread_t victim;
+    void *result = NULL;
+    about_to_wait = 0;
+    pthread_create(&victim, NULL, body, argument);
+    while (!about_to_wait)
+        sched_yield();
+    struct timespec pause = {0, 30 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+    pthread_cancel(victim);
+    pthread_join(victim, &result);
+    return result;
+}
+
+static void cancelling_inside_waits(void)
+{
+    sem_init(&cancel_sem, 0, 0);
+    sem_init(&cancel_hold, 0, 0);
+    cleanups_run = 0;
+    check(cancel_while_waiting(waits_on_a_condition, NULL) == PTHREAD_CANCELED && cleanups_run == 1,
+          "pthread_cancel inside pthread_cond_wait: ended, its cleanup handler run");
+    check(pthread_mutex_trylock(&cancel_lock) == 0, "and the mutex, taken back in the wait, let go by the handler");
+    pthread_mutex_unlock(&cancel_lock);
+    cleanups_run = 0;
+    check(cancel_while_waiting(waits_on_a_semaphore, NULL) == PTHREAD_CANCELED && cleanups_run == 1,
+          "pthread_cancel inside sem_wait: ended, its cleanup handler run");
+    pthread_t held;
+    pthread_create(&held, NULL, held_forever, NULL);
+    check(cancel_while_waiting(waits_to_join, &held) == PTHREAD_CANCELED, "pthread_cancel inside pthread_join: ended");
+    sem_post(&cancel_hold);
+    check(pthread_join(held, NULL) == 0, "and the thread it waited for, still joinable");
+
+    /* Off: the wait goes on until the post; the cancel then comes at the
+     * next cancellation point. */
+    pthread_t refuser;
+    void *result = NULL;
+    about_to_wait = posted_seen = 0;
+    pthread_create(&refuser, NULL, refuses_to_be_cancelled, NULL);
+    while (!about_to_wait)
+        sched_yield();
+    struct timespec pause = {0, 30 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+    pthread_cancel(refuser);
+    nanosleep(&pause, NULL);
+    int still = posted_seen;
+    sem_post(&cancel_sem);
+    pthread_join(refuser, &result);
+    check(!still && posted_seen && result == PTHREAD_CANCELED,
+          "cancelling off: the wait not cut short; cancelled at the next point after");
+
+    cleanups_run = 0;
+    pthread_cleanup_push(count_cleanup, NULL);
+    pthread_cleanup_pop(0);
+    pthread_cleanup_push(count_cleanup, NULL);
+    pthread_cleanup_pop(1);
+    check(cleanups_run == 1, "pthread_cleanup_pop: run only when asked");
+    sem_destroy(&cancel_sem);
+    sem_destroy(&cancel_hold);
+}
+
 static void posix_extras(void)
 {
     sem_init(&items, 0, 0);
@@ -768,6 +898,7 @@ int main(int argc, char **argv)
     conditions();
     broadcasts();
     posix_extras();
+    cancelling_inside_waits();
     rwlocks();
     per_thread_things();
     detached();

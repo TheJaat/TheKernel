@@ -450,6 +450,14 @@ pub mod call {
     /// `page` in the caller's memory, and whoever waits for it runs on.
     /// Nothing if it is there already. Needs WRITE.
     pub const MEMORY_SUPPLY: u64 = 66;
+    /// thread_interrupt(thread) - a thread of this process (its kernel
+    /// number, THREAD_ID's) stops its wait: a futex wait, a sleep, a
+    /// wait on handles end with Interrupted. A thread waiting for
+    /// nothing yet has its next wait ended so - once, however often it
+    /// was asked. What a thread library needs to cancel one thread's
+    /// wait (`pthread_cancel`) or to hand it a signal (`pthread_kill`)
+    /// without touching the others (J59).
+    pub const THREAD_INTERRUPT: u64 = 67;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)

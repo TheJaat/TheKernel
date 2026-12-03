@@ -148,6 +148,11 @@ pub struct Process {
     /// Its threads that have not ended: whom a kill, or the end of the
     /// process, wakes. At most THREADS_MAX.
     threads: IrqLock<Vec<ThreadId>>,
+    /// Its threads whose wait is to end now (THREAD_INTERRUPT, J59):
+    /// each one's wait now, or its next if it waits for nothing yet.
+    /// `interrupts_asked` says if any, so that a wait reads one word.
+    interrupt_asked: IrqLock<Vec<ThreadId>>,
+    interrupts_asked: AtomicUsize,
     pub handles: IrqLock<CapTable<Object>>,
     /// The I/O ports it may use directly; loaded into the TSS whenever
     /// it runs. Granted for the life of the process.
@@ -365,6 +370,29 @@ impl Process {
     /// Its threads that have not ended.
     pub fn thread_ids(&self) -> Vec<ThreadId> {
         self.threads.lock().clone()
+    }
+
+    /// J59: thread `id`'s wait - this one, or its next - ends with
+    /// Interrupted. Asked twice before it waits, it is ended once.
+    pub fn ask_interrupt(&self, id: ThreadId) {
+        let mut asked = self.interrupt_asked.lock();
+        if !asked.contains(&id) {
+            asked.push(id);
+            self.interrupts_asked.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// J59: whether thread `id`'s wait is to end now; if so, taken - the
+    /// next wait is not ended for it.
+    pub fn take_interrupt(&self, id: ThreadId) -> bool {
+        if self.interrupts_asked.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let mut asked = self.interrupt_asked.lock();
+        let Some(at) = asked.iter().position(|&t| t == id) else { return false };
+        asked.swap_remove(at);
+        self.interrupts_asked.fetch_sub(1, Ordering::SeqCst);
+        true
     }
 
     /// Counts `nanoseconds` more of CPU time (threads.rs, under its lock).
@@ -1327,6 +1355,8 @@ fn load_from(
         notify: IrqLock::new(Some(Vec::new())),
         headers: image.headers,
         threads: IrqLock::new(Vec::new()),
+        interrupt_asked: IrqLock::new(Vec::new()),
+        interrupts_asked: AtomicUsize::new(0),
         handles: IrqLock::new(CapTable::new(abi::HANDLES_MAX)),
         io_ports: IrqLock::new(PortBitmap::NONE),
         mappings: IrqLock::new(mappings),
@@ -1440,6 +1470,8 @@ pub fn exit_thread(clear: u64) -> ! {
         list.retain(|&thread| thread != me);
         list.is_empty()
     };
+    // An interrupt asked for it and never taken goes with it (J59).
+    process.take_interrupt(me);
     drop(process);
     if last {
         end_current(0, format_args!("exited with code 0, as its last thread ended"));
@@ -1463,6 +1495,8 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
     if let Some(process) = current() {
         let me = threads::current();
         process.threads.lock().retain(|&thread| thread != me);
+        // An interrupt asked for it and never taken goes with it (J59).
+        process.take_interrupt(me);
         if process.ending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             kprintln!("[process] {} {:?} {how}", process.pid, process.name);
             if process.pid == ESSENTIAL.load(Ordering::Acquire) {
