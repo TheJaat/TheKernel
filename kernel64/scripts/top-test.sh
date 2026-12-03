@@ -34,7 +34,7 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 echo "Booting $ARCH for top (log: $LOG)..."
 STEPS="$(keys 'forever spin &') ret ~ $(keys 'top -n 2') ret ~~ $(keys 'top -x') ret ~"
 if [ "$ARCH" = aarch64 ]; then
-    KEYS="$STEPS" QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+    KEYS="$STEPS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 else
     DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"

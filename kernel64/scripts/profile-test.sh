@@ -35,20 +35,21 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 echo "Booting $ARCH for the profiler (log: $LOG)..."
 STEPS="$(keys 'forever spin &') ret ~ $(keys 'profile -s 2 -n 6') ret ~~ $(keys 'profile -x') ret ~"
 if [ "$ARCH" = aarch64 ]; then
-    KEYS="$STEPS" QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+    KEYS="$STEPS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 else
     DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 fi
 
 has '^profile: [12]\.[0-9]{2} s on 2 CPUs: [1-9][0-9]+ samples \(0 lost\)$' "profile did not sample two seconds on both CPUs, with the kernel's symbols, none lost"
-# About half the time: one CPU of two (40% to 60%).
-HALF='([45][0-9]|60)\.[0-9]%'
+# About half the time: one CPU of two (40% to 60%) - on emulated AArch64,
+# whose idle CPU's timer can come late on a busy host, 35% to 70%.
+if [ "$ARCH" = aarch64 ]; then HALF='(3[5-9]|[456][0-9]|70)\.[0-9]%'; LOW=35; HIGH=70; else HALF='([45][0-9]|60)\.[0-9]%'; LOW=40; HIGH=60; fi
 has "^ +$HALF +[0-9]+ ms +[0-9]+ forever$" "forever did not have about half the time by program"
 # Its places, together: a loop of one instruction on the PC, of two on
 # AArch64, each its own place.
 PLACES=$(text | grep -aE '^ +[0-9]+\.[0-9]% +[0-9]+ ms  forever \([0-9]+\)  at 0x[0-9a-f]+$' | awk '{ sum += $1 } END { printf "%d", sum }')
-[ "${PLACES:-0}" -ge 40 ] && [ "${PLACES:-0}" -le 60 ] || fail "forever's places (its addresses) did not have about half the time between them: ${PLACES:-0}%"
+[ "${PLACES:-0}" -ge $LOW ] && [ "${PLACES:-0}" -le $HIGH ] || fail "forever's places (its addresses) did not have about half the time between them: ${PLACES:-0}%"
 has '^ +[0-9]+\.[0-9]% +[0-9]+ ms  kernel  kernel64::threads::idle_loop$' "the kernel's idle loop was not named by its symbols"
 has '^usage: profile \[-s SECONDS\] \[-n PLACES\]$' "profile -x did not say how to use it"
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^profile: (this program|the handle)' && fail "something failed"

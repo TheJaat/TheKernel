@@ -44,7 +44,7 @@ HELLO="${LINE}hello +info +\[hello\] hello from user mode!"
 # boot LOG LIMIT STEPS: one boot of the machine on the disk, two CPUs.
 boot() {
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$3" QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        KEYS="$3" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
             "$HERE/aarch64-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"
     else
         DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"
