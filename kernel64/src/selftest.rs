@@ -219,7 +219,16 @@ pub fn timer() {
     let counted = ticks - start_ticks;
     let (monotonic, realtime) = (crate::clock::monotonic(), crate::clock::realtime());
     assert!(realtime >= monotonic, "the time of day is before boot");
-    assert!(counted >= 9, "the clock counted {counted} ticks in ten interrupts");
+    // Counted against the time measured, not against the ten interrupts:
+    // the ticks are the counter's, so across `ms` they are ms * HZ / 1000,
+    // less one for rounding at an end. "At least 9" held only when the ten
+    // came a period apart; when the host stalls QEMU, its timer delivers
+    // the interrupts it owes close together, and two boots of a night test
+    // started in the same second counted 8 (while the bounds above allow
+    // ten interrupts in half their time). The bounds above check the rate;
+    // this checks that the tick count follows the clock.
+    let least = (ms * interrupts::HZ / 1000).saturating_sub(1);
+    assert!(counted >= least, "the clock counted {counted} ticks in {ms} ms ({least} at least), across ten interrupts");
     kprintln!(
         "[selftest] timer: 10 interrupts in {ms} ms (expected {expected}); the clock says {} ms since it started, {ticks} ticks",
         monotonic / 1_000_000
