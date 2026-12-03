@@ -201,8 +201,11 @@ impl InterruptLine {
 pub static KEYBOARD: InterruptLine = InterruptLine::new();
 
 /// Lines for devices that interrupt with messages (MSI-X): one per
-/// vector, handed out as devices are set up, never reused.
-pub const DEVICE_LINES: usize = 16;
+/// vector, handed out as devices are set up, never reused. 48 (K79):
+/// a device may have one per queue now - an NVMe controller one per
+/// CPU, up to `nvme::QUEUES_MAX` - and the PC's vectors 0x30..0x60
+/// are all free for them.
+pub const DEVICE_LINES: usize = 48;
 static DEVICES: [InterruptLine; DEVICE_LINES] = [const { InterruptLine::new() }; DEVICE_LINES];
 static DEVICES_USED: AtomicUsize = AtomicUsize::new(0);
 

@@ -110,6 +110,10 @@ pub static AUDIO: &[u8] = program!("audio");
 /// The audio service (K47): several programs' sound mixed for the
 /// driver.
 pub static MIXER: &[u8] = program!("mixer");
+/// The test device's driver (K27, K80): QEMU's edu, its DMA checked
+/// through the IOMMU. The PC's only: VT-d is the PC's.
+#[cfg(target_arch = "x86_64")]
+pub static EDU: &[u8] = program!("edu");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
 
@@ -178,6 +182,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("gpu", GPU),
     ("audio", AUDIO),
     ("mixer", MIXER),
+    ("edu", EDU),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),

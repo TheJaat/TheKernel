@@ -40,6 +40,8 @@ mod clock;
 mod device;
 mod devices;
 mod interrupts;
+#[cfg(target_arch = "x86_64")]
+mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
@@ -133,6 +135,17 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // SAFETY: once, on the boot CPU, interrupts still disabled.
     let platform = unsafe { arch::platform::init(&madt, interrupts::HZ) };
     report_platform(&platform);
+    // The IOMMU (K27), its tables made, translation still off: devices
+    // get their domains as they are handed out (`devices::offer`).
+    match iommu::init(info.acpi_rsdp) {
+        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
+        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
+        iommu::Found::Unit { registers, version, levels, domains } => kprintln!(
+            "[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains",
+            version >> 4 & 0xF,
+            version & 0xF
+        ),
+    }
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -165,6 +178,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     selftest::smp();
     selftest::wakeups();
     selftest::pressure();
+    selftest::serial();
 
     // User mode: programs in their own address spaces, in ring 3.
     selftest::user();
@@ -450,6 +464,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             selftest::smp();
             selftest::wakeups();
             selftest::pressure();
+            selftest::serial();
 
             // Programs: in their own address spaces, at exception
             // level 0, asking for things with `svc`.
@@ -923,6 +938,9 @@ fn report_platform(p: &arch::platform::Report) {
         Some(gsi) => kprintln!("[irq] PS/2 mouse on GSI {gsi}, sharing the keyboard's vector"),
         None => kprintln!("[irq] no PS/2 mouse"),
     }
+    if let Some(gsi) = p.serial_gsi {
+        kprintln!("[irq] COM1 on GSI {gsi}: programs' output written as its transmitter asks (K22)");
+    }
 }
 
 /// The end of booting: the boot thread's work is done, so it exits and
@@ -1000,6 +1018,12 @@ fn start_init(info: &BootInfo) {
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
     devices::offer(&to_init);
+    // Every function has its domain: translation on (K27). From here a
+    // device reaches its own DMA memory, as init asks for it, and what
+    // its driver maps for it (K80) - nothing else.
+    if iommu::enable(arch::platform::boot_apic_id(), arch::platform::IOMMU_VECTOR) {
+        kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+    }
     power::offer(&to_init, info.acpi_rsdp);
     logtap::offer(&to_init);
     tracing::offer(&to_init);

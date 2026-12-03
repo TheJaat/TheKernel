@@ -42,11 +42,37 @@ pub fn console_write_bytes(bytes: &[u8]) {
 }
 
 /// Whether the console could take a chunk (console::CHUNK, twice that
-/// with every "\n" a "\r\n") without waiting (K22). Not asked of the
-/// PC's 16550 yet: always no, and the tick writes its TICK_CHUNK as
-/// before.
+/// with every "\n" a "\r\n") without waiting (K22): the 16550's
+/// transmit FIFO is empty. (CHUNK's 16 bytes are 32 with every one a
+/// "\n": the last ones wait a little in `write_byte`.)
 pub fn console_empty() -> bool {
-    false
+    serial::transmit_empty()
+}
+
+/// The transmit interrupt on or off.
+pub fn console_transmit_interrupt(on: bool) {
+    serial::transmit_interrupt(on);
+}
+
+/// From the transmit interrupt: how many bytes of a program's output
+/// may go now, and writes them. `next` gives the next byte, None when
+/// there are no more; each "\n" is sent as "\r\n", so a FIFO of 16 takes
+/// 8 to 16 of them. Returns how many were taken.
+pub fn console_fill(mut next: impl FnMut() -> Option<u8>) -> usize {
+    let mut out = [0u8; serial::FIFO_SIZE];
+    let (mut n, mut taken) = (0, 0);
+    while n + 2 <= serial::FIFO_SIZE {
+        let Some(byte) = next() else { break };
+        taken += 1;
+        if byte == b'\n' {
+            out[n] = b'\r';
+            n += 1;
+        }
+        out[n] = byte;
+        n += 1;
+    }
+    serial::fill(&out[..n]);
+    taken
 }
 
 /// Replaces the bootloader's descriptor tables with the kernel's own:

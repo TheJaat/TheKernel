@@ -79,6 +79,10 @@ pub enum Object {
     /// what it does is done when the last is dropped.
     #[allow(dead_code)]
     BusMaster(Arc<crate::device::BusMaster>),
+    /// Memory of a program's that a device may reach (K80, device.rs):
+    /// mapped for it in the IOMMU while this is open. Held, never read.
+    #[allow(dead_code)]
+    DmaMapping(Arc<crate::device::DmaMapping>),
     /// A scheduling context (K97): a priority and a budget, which a
     /// thread may take on (SCHED_CONTEXT_BIND).
     SchedContext(Arc<kernel64::policy::SchedContext>),

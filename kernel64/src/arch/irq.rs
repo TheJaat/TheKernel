@@ -52,7 +52,7 @@ pub trait InterruptController: Sync {
     /// A line for a device that interrupts by message: the line, and the
     /// address and the data the device must write to raise it. None if
     /// the controller takes no messages, or no line is left.
-    fn message(&self) -> Option<(&'static InterruptLine, u64, u32)>;
+    fn message(&self, cpu: usize) -> Option<(&'static InterruptLine, u64, u32)>;
 
     /// Lets wired interrupt `source` (`wired`'s number) through again:
     /// its driver waits. Nothing for a controller whose interrupts all

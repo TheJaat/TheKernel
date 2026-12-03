@@ -2065,10 +2065,18 @@ pub mod device {
     pub const BAR: u64 = 2;
     /// Its interrupt, of the kind `argument` says (MSIX, MSI; WIRED
     /// for a place in memory, the line the device tree names): a
-    /// handle to wait for it. A device has one interrupt for good: asked
-    /// again - a restarted driver - the same one, if of the same kind;
-    /// NotFound if of another, as if the device had none of that kind
-    /// (as it has not, from then on), and if it has none of that kind.
+    /// handle to wait for it. A device has one kind of interrupt for
+    /// good: asked again - a restarted driver - the same one, if of the
+    /// same kind; NotFound if of another, as if the device had none of
+    /// that kind (as it has not, from then on), and if it has none of
+    /// that kind.
+    ///
+    /// With MSI-X, a device has several (K79): `interrupt(MSIX, n)`
+    /// asks for its table's entry n, each a line of its own, raised on
+    /// a CPU of its own where there are several (entry n on CPU n, round
+    /// the CPUs) - an NVMe controller's queue n, a network card's ring
+    /// n. NotFound past the device's table, or when the kernel has no
+    /// line left. Entry 0 is `interrupt(MSIX, 0)`, which is `MSIX`.
     pub const INTERRUPT: u64 = 3;
     /// `argument` pages of physically contiguous memory for the device
     /// to read and write: a memory object, and its physical address (a
@@ -2090,6 +2098,21 @@ pub mod device {
     /// "dma-coherent" - or 0, when its driver must call `dma_sync`
     /// around each transfer. Nothing at `out`.
     pub const COHERENT: u64 = 6;
+    /// Memory of the driver's own - the memory object `argument`, held
+    /// with WRITE, plain memory (not a pager's, not sealed, not a
+    /// device's) - for the device to read and write (K80): a handle
+    /// to the mapping, and the address the device knows it by, at
+    /// `out`. In: the u64 at `out` is how many bits of address the
+    /// device can make (32 for a 32-bit device; 0 for 64), and the
+    /// address is below that. The pages are the device's, one unbroken
+    /// run in its addresses however scattered they are in memory, until
+    /// the handle closes: then the device reaches them no more, and the
+    /// object can be sealed again.
+    ///
+    /// Only through an IOMMU (K27), which confines the device to what is
+    /// mapped: NotFound without one - a driver then copies through the
+    /// device's DMA memory, as before.
+    pub const DMA_MAP: u64 = 7;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -2098,6 +2121,12 @@ pub mod device {
 
     /// Most DMA pages for one device: 2 MiB.
     pub const DMA_PAGES_MAX: u64 = 512;
+
+    /// INTERRUPT's argument: the kind, and which of its entries (K79;
+    /// only MSI-X has more than entry 0).
+    pub const fn interrupt(kind: u64, index: u64) -> u64 {
+        kind | index << 16
+    }
 
     /// CONFIG_READ's argument.
     pub const fn config(offset: u64, width: u64) -> u64 {
