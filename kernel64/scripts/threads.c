@@ -376,6 +376,65 @@ static void *cancel_while_waiting(void *(*body)(void *), void *argument)
     return result;
 }
 
+/* Robust mutexes (J59): a thread ends holding one, while another waits. */
+static pthread_mutex_t robust_lock;
+static pthread_mutex_t plain_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int robust_holding;
+
+static void *dies_holding(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&robust_lock);
+    robust_holding = 1;
+    struct timespec pause = {0, 30 * 1000 * 1000};
+    nanosleep(&pause, NULL); /* the waiter is asleep on it by now */
+    return NULL;             /* ends holding it */
+}
+
+static void *waits_for_the_dead(void *result)
+{
+    *(int *)result = pthread_mutex_lock(&robust_lock);
+    return NULL;
+}
+
+static void robust_mutexes(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    int robust = -1;
+    check(pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) == 0 && pthread_mutexattr_getrobust(&attr, &robust) == 0 && robust == 1,
+          "pthread_mutexattr_setrobust: robust");
+    pthread_mutex_init(&robust_lock, &attr);
+
+    /* Its owner ends while another thread waits on it: woken, it gets
+     * the mutex with EOWNERDEAD; made consistent, it is a mutex again. */
+    pthread_t owner, waiter;
+    int got = -1;
+    robust_holding = 0;
+    pthread_create(&owner, NULL, dies_holding, NULL);
+    while (!robust_holding)
+        sched_yield();
+    pthread_create(&waiter, NULL, waits_for_the_dead, &got);
+    pthread_join(owner, NULL);
+    pthread_join(waiter, NULL);
+    check(got == EOWNERDEAD, "a robust mutex whose owner ended: the waiter woken, with EOWNERDEAD");
+    /* The waiter ended holding it too, inconsistent: this thread now. */
+    check(pthread_mutex_lock(&robust_lock) == EOWNERDEAD, "and again when that one ended holding it");
+    check(pthread_mutex_consistent(&robust_lock) == 0, "pthread_mutex_consistent by its holder");
+    check(pthread_mutex_unlock(&robust_lock) == 0 && pthread_mutex_lock(&robust_lock) == 0, "then an ordinary mutex: unlocked, locked");
+    pthread_mutex_unlock(&robust_lock);
+
+    /* Not made consistent: unlocked so, it is broken for good. */
+    robust_holding = 0;
+    pthread_create(&owner, NULL, dies_holding, NULL);
+    pthread_join(owner, NULL);
+    check(pthread_mutex_trylock(&robust_lock) == EOWNERDEAD, "pthread_mutex_trylock on one whose owner ended: EOWNERDEAD");
+    pthread_mutex_unlock(&robust_lock);
+    check(pthread_mutex_lock(&robust_lock) == ENOTRECOVERABLE, "unlocked without pthread_mutex_consistent: ENOTRECOVERABLE");
+    check(pthread_mutex_consistent(&plain_lock) == EINVAL, "pthread_mutex_consistent on a mutex that is not robust: EINVAL");
+    pthread_mutexattr_destroy(&attr);
+}
+
 static void cancelling_inside_waits(void)
 {
     sem_init(&cancel_sem, 0, 0);
@@ -899,6 +958,7 @@ int main(int argc, char **argv)
     broadcasts();
     posix_extras();
     cancelling_inside_waits();
+    robust_mutexes();
     rwlocks();
     per_thread_things();
     detached();
