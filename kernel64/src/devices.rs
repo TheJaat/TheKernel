@@ -1,4 +1,7 @@
 //! Devices on the PCI bus: found by the kernel, driven from user space.
+//! On a PC, and on AArch64 where the device tree has a PCI Express
+//! bridge (K167): the bus is reached differently (`arch::pci`), and on
+//! AArch64 the kernel places the BARs itself; the rest is the same.
 //!
 //! The kernel's part is mechanism, the same for every device (K75,
 //! TheTaaJ entry 171). It scans the bus, logs what is there, sizes each
@@ -39,7 +42,7 @@ use kernel64::cap::Rights;
 use kernel64::paging::Flags;
 use kernel64::pci::{self, Address, Bar, ConfigSpace};
 
-use crate::arch::pci::Ports;
+use crate::arch::pci::{self as bus, Config};
 use crate::device::{Bus, Device};
 use crate::ipc::{self, Object};
 use crate::memory_object::MemoryObject;
@@ -56,8 +59,8 @@ static BARS: kernel64::sync::SpinLock<Vec<(Address, [Option<Bar>; 6])>> = kernel
 
 /// Scans the bus and hands every function to init.
 pub fn offer(to_init: &Object) {
-    let mut config = Ports;
-    let devices = pci::scan(&mut config);
+    let mut config = Config;
+    let devices = bus::scan(&mut config);
     let mut handed = 0;
     for d in &devices {
         kprintln!(
@@ -78,7 +81,7 @@ pub fn offer(to_init: &Object) {
         };
         let mut message = b"pci".to_vec();
         message.extend_from_slice(&info.to_bytes());
-        let handle = Object::Device(Arc::new(Device::new(Bus::Pci(d.address))));
+        let handle = Object::Device(Arc::new(Device::new(Bus::Pci(d.address), bus::coherent())));
         match ipc::kernel_send(to_init, &message, alloc::vec![(handle, Rights::ALL)]) {
             Ok(()) => handed += 1,
             Err(error) => kprintln!("[pci] {}: could not hand it to init: {error:?}", d.address),
@@ -89,8 +92,10 @@ pub fn offer(to_init: &Object) {
 
 /// Every BAR of an ordinary device (header type 0); a bridge's are the
 /// bus's, not a driver's, and it gets none. A 64-bit memory BAR takes
-/// two slots: the second is not one of its own.
-fn size_bars(config: &mut Ports, device: &pci::Device) -> [Option<Bar>; 6] {
+/// two slots: the second is not one of its own. A memory BAR's base is
+/// the CPU's address for it; one no firmware placed is placed now, in
+/// the bridge's windows (K167, `arch::pci::place_bar`), or dropped.
+fn size_bars(config: &mut Config, device: &pci::Device) -> [Option<Bar>; 6] {
     let mut bars = [None; 6];
     if device.header_type & 0x7F != 0 {
         return bars;
@@ -98,11 +103,31 @@ fn size_bars(config: &mut Ports, device: &pci::Device) -> [Option<Bar>; 6] {
     let mut index = 0;
     while index < 6 {
         let raw = config.read32(device.address, 0x10 + 4 * index);
-        bars[usize::from(index)] = pci::bar(config, device.address, index);
         let wide = raw & 1 == 0 && (raw >> 1) & 0x3 == 0x2;
+        bars[usize::from(index)] = match pci::bar(config, device.address, index) {
+            Some(Bar::Memory { base, size, prefetchable }) => match bus::to_cpu(base).filter(|_| base != 0) {
+                Some(cpu) => Some(Bar::Memory { base: cpu, size, prefetchable }),
+                None => bus::place_bar(size, wide).map(|(at, cpu)| {
+                    pci::set_bar(config, device.address, index, at, wide);
+                    Bar::Memory { base: cpu, size, prefetchable }
+                }),
+            },
+            // Ports: only a PC has instructions that reach them.
+            Some(Bar::Io { .. }) if cfg!(not(target_arch = "x86_64")) => None,
+            other => other,
+        };
         index += if wide { 2 } else { 1 };
     }
     bars
+}
+
+/// A PCI device's address on the bus; None for any other device.
+fn pci_address(device: &Device) -> Option<Address> {
+    #[allow(unreachable_patterns)] // a PC has no other kind
+    match device.bus {
+        Bus::Pci(address) => Some(address),
+        _ => None,
+    }
 }
 
 /// abi::device::CONFIG_READ.
@@ -110,7 +135,7 @@ pub fn config_read(address: Address, offset: u64, width: u64) -> Result<u64, Err
     if !matches!(width, 1 | 2 | 4) || offset % width != 0 || offset + width > 256 {
         return Err(Error::InvalidArgument);
     }
-    let word = Ports.read32(address, (offset & !3) as u8);
+    let word = Config.read32(address, (offset & !3) as u8);
     let shift = 8 * (offset & 3);
     let mask = if width == 4 { u64::from(u32::MAX) } else { (1 << (8 * width)) - 1 };
     Ok((u64::from(word) >> shift) & mask)
@@ -118,12 +143,12 @@ pub fn config_read(address: Address, offset: u64, width: u64) -> Result<u64, Err
 
 /// abi::device::BAR.
 pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
-    let Bus::Pci(address) = device.bus;
+    let address = pci_address(device).ok_or(Error::InvalidArgument)?;
     let found = BARS.lock().iter().find(|(at, _)| *at == address).map(|(_, bars)| bars.get(n as usize).copied().flatten());
     let Some(Some(found)) = found else {
         return Err(Error::InvalidArgument);
     };
-    let mut config = Ports;
+    let mut config = Config;
     let handed = match found {
         Bar::Io { base, size } => {
             if base == 0 || base + size > 0x1_0000 {
@@ -165,7 +190,7 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
 /// Decoding of its registers on, no pin interrupts - the first time a
 /// BAR or an interrupt is asked for. Not DMA: that is `bus_master`'s,
 /// while its driver holds a handle for it (K77).
-fn decode(device: &Device, config: &mut Ports, address: Address) {
+fn decode(device: &Device, config: &mut Config, address: Address) {
     device.decode(|| {
         let command = pci::command(config, address);
         pci::set_command(config, address, command | pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_INTX_DISABLE);
@@ -175,7 +200,7 @@ fn decode(device: &Device, config: &mut Ports, address: Address) {
 /// Switches the function's bus mastering - whether it may read and
 /// write memory on its own - on or off (device.rs, BusMaster; K77).
 pub fn bus_master(address: Address, on: bool) {
-    let mut config = Ports;
+    let mut config = Config;
     let command = pci::command(&mut config, address);
     let command = if on { command | pci::COMMAND_BUS_MASTER } else { command & !pci::COMMAND_BUS_MASTER };
     pci::set_command(&mut config, address, command);
@@ -189,8 +214,8 @@ pub fn bus_master(address: Address, on: bool) {
 /// abi::device::INTERRUPT, the first time: a new line, and the device's
 /// message pointed at it.
 pub fn interrupt(device: &Device, kind: u64) -> Result<&'static interrupts::InterruptLine, Error> {
-    let Bus::Pci(address) = device.bus;
-    let mut config = Ports;
+    let address = pci_address(device).ok_or(Error::InvalidArgument)?;
+    let mut config = Config;
     // Its MSI-X table is in a BAR, which must decode for the table to
     // be written.
     decode(device, &mut config, address);
@@ -204,7 +229,7 @@ pub fn interrupt(device: &Device, kind: u64) -> Result<&'static interrupts::Inte
 
 /// Points the device's MSI-X message 0 at a new device line, and turns
 /// MSI-X on. None if it has no MSI-X, or no line is left.
-fn msix_to_new_line(config: &mut Ports, address: Address) -> Option<&'static interrupts::InterruptLine> {
+fn msix_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msix = pci::msix(config, address)?;
     let table_bar = BARS.lock().iter().find(|(at, _)| *at == address).and_then(|(_, bars)| bars[usize::from(msix.table_bar)]);
     let Some(Bar::Memory { base, size, .. }) = table_bar else {
@@ -231,7 +256,7 @@ fn msix_to_new_line(config: &mut Ports, address: Address) -> Option<&'static int
 
 /// Points the device's MSI message at a new device line, and turns MSI
 /// on. None if it has no MSI, or no line is left.
-fn msi_to_new_line(config: &mut Ports, address: Address) -> Option<&'static interrupts::InterruptLine> {
+fn msi_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msi = pci::msi(config, address)?;
     let (line, message_address, message_data) = crate::arch::interrupt_controller().message()?;
     pci::enable_msi(config, address, &msi, message_address, message_data);

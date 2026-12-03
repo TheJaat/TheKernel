@@ -718,7 +718,7 @@ fn spawn_from(
                 Object::Memory(object) => Arc::clone(object),
                 _ => return Err(Error::WrongType),
             };
-            if !object.owned() || object.size() > abi::PROGRAM_IMAGE_MAX {
+            if !object.owned() || object.pager().is_some() || object.size() > abi::PROGRAM_IMAGE_MAX {
                 return Err(Error::InvalidArgument);
             }
             let program = name.ok_or(Error::InvalidArgument)?;
@@ -752,7 +752,7 @@ fn spawn_from(
                 "[process] {} {:?}: the program is bigger than the memory limit ({} MiB)",
                 process.pid,
                 process.name,
-                (process.account.limit() * abi::PAGE_SIZE) >> 20
+                (process.account.limit() * kernel64::memory::addr::PAGE_SIZE) >> 20
             );
             Error::OutOfMemory
         }
@@ -983,7 +983,7 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
     }
     // Counted against its maker for as long as it lives, wherever its
     // handles go: the object gives the pages back when it is dropped.
-    let pages = size.div_ceil(abi::PAGE_SIZE);
+    let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
     if !process.account.charge(pages) {
         return Err(Error::OutOfMemory);
     }
@@ -995,6 +995,49 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
     object.made_at(process.sched_priority());
     let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), Rights::ALL);
     handle
+}
+
+/// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
+pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
+    if size == 0 || size > abi::MEMORY_MAX || flags & !abi::pager::SWAP != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let process = me()?;
+    let pager = match process.handles.lock().get(channel, Rights(rights::SEND))? {
+        end @ Object::Channel(_) => end.clone(),
+        _ => return Err(Error::WrongType),
+    };
+    if process.handles.lock().room() == 0 {
+        return Err(Error::TooManyHandles);
+    }
+    let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0).ok_or(Error::OutOfMemory)?;
+    // Its pages are counted against its maker as they arrive.
+    object.charged_to(Arc::clone(&process.account));
+    object.made_at(process.sched_priority());
+    let object = Arc::new(object);
+    crate::reclaim::paged_made(&object);
+    let handle = process.handles.lock().insert(Object::Memory(object), Rights::ALL);
+    handle
+}
+
+/// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory.
+pub fn memory_supply(handle: Handle, offset: u64, page: u64) -> Result<u64, Error> {
+    let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    if offset % size != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = process::copy_from_user(page, size)?;
+    // Room first, if memory is short: pages of other paged objects
+    // given back (K89), so that this one has a frame.
+    crate::reclaim::make_room();
+    paged.supply(offset / size, &bytes, object.account())?;
+    Ok(0)
 }
 
 pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
@@ -1023,6 +1066,39 @@ pub fn memory_seal(handle: Handle) -> Result<u64, Error> {
 
 /// How big a memory object is. No right needed: whoever holds the
 /// handle could find out by mapping it.
+/// DMA_SYNC (K164): `length` bytes at `offset` of a memory object made
+/// to agree between the caches and memory, a page at a time through
+/// the direct map (`arch::dma_sync`).
+pub fn dma_sync(handle: Handle, offset: u64, length: u64, direction: u64) -> Result<u64, Error> {
+    let to_device = match direction {
+        abi::dma::TO_DEVICE => true,
+        abi::dma::FROM_DEVICE => false,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let object = match me()?.handles.lock().get(handle, Rights(rights::READ))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    if object.pager().is_some() {
+        return Err(Error::InvalidArgument); // not DMA memory
+    }
+    let end = offset.checked_add(length).filter(|&end| end <= object.size()).ok_or(Error::InvalidArgument)?;
+    let page = kernel64::memory::addr::PAGE_SIZE;
+    let mut at = offset;
+    while at < end {
+        let chunk = (page - at % page).min(end - at);
+        let frame = object.frames()[(at / page) as usize];
+        let virt = kernel64::memory::addr::phys_to_virt(frame).as_u64() + at % page;
+        crate::arch::dma_sync(virt, chunk, to_device);
+        at += chunk;
+    }
+    DMA_SYNCS.fetch_add(1, Ordering::Relaxed);
+    Ok(0)
+}
+
+/// DMA_SYNCs done, for the boot's report (K164).
+pub static DMA_SYNCS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn memory_size(handle: Handle) -> Result<u64, Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::Memory(object) => Ok(object.size()),

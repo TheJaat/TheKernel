@@ -513,6 +513,12 @@ pub struct Machine<'a> {
     /// The real-time clock's registers, if the machine has a PL031
     /// ("arm,pl031"): its first register counts seconds since 1970.
     pub rtc: Option<Range>,
+    /// A PCI Express bus reached through ECAM (K167), if the tree has
+    /// one: "pci-host-ecam-generic", QEMU's `virt` and many boards.
+    pub pci: Option<PciHost>,
+    /// The GICv2m frame that turns a device's message (MSI) into a
+    /// shared interrupt (K167), if there is one.
+    pub msi_frame: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
     /// The command line (`/chosen`, `bootargs`): what the loader's menu
@@ -577,6 +583,8 @@ pub struct DeviceSlot {
     /// How the interrupt is signalled: by a change of the line (an
     /// "edge") or by the line being held (a "level").
     pub edge: bool,
+    /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164).
+    pub coherent: bool,
 }
 
 /// One entry of an `interrupts` property as Arm's interrupt controller
@@ -609,6 +617,52 @@ pub struct Serial {
     /// whether it is signalled by an edge (else by a level) - as for a
     /// `DeviceSlot`. None if the tree does not give one.
     pub interrupt: Option<(u32, bool)>,
+}
+
+/// A PCI Express host bridge (K167): its configuration space, a MiB a
+/// bus (ECAM), and the windows of the CPU's addresses its devices'
+/// registers may be put in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PciHost {
+    pub ecam: Range,
+    pub first_bus: u8,
+    pub last_bus: u8,
+    pub windows: [PciWindow; PciHost::WINDOWS_MAX],
+    pub window_count: usize,
+    /// Whether its devices' memory accesses see the CPUs' caches
+    /// ("dma-coherent"): if not, a driver must clean and invalidate
+    /// them around DMA (K164).
+    pub coherent: bool,
+}
+
+impl PciHost {
+    pub const WINDOWS_MAX: usize = 4;
+
+    /// The windows kept.
+    pub fn windows(&self) -> &[PciWindow] {
+        &self.windows[..self.window_count.min(PciHost::WINDOWS_MAX)]
+    }
+}
+
+/// One window of a host bridge's `ranges`: addresses `pci..pci + size`
+/// on the bus are the CPU's `cpu..cpu + size`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PciWindow {
+    pub space: PciSpace,
+    pub prefetchable: bool,
+    pub pci: u64,
+    pub cpu: u64,
+    pub size: u64,
+}
+
+/// What a window holds: the bus's port numbers, or memory below or
+/// above 4 GiB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PciSpace {
+    #[default]
+    Io,
+    Memory32,
+    Memory64,
 }
 
 /// Arm's "generic interrupt controller".
@@ -704,10 +758,18 @@ impl<'a> Machine<'a> {
                         _ => (None, false),
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
-                        *slot = DeviceSlot { registers, interrupt, edge };
+                        *slot = DeviceSlot { registers, interrupt, edge, coherent: node.property("dma-coherent").is_some() };
                     }
                     machine.virtio_count += 1;
                 }
+            }
+
+            if node.is_compatible("pci-host-ecam-generic") && machine.pci.is_none() {
+                machine.pci = Machine::pci_host(tree, &node);
+            }
+
+            if node.is_compatible("arm,gic-v2m-frame") && machine.msi_frame.is_none() {
+                machine.msi_frame = node.reg().next().filter(|range| range.size > 0);
             }
 
             if node.is_compatible("arm,pl031") && node.direct && machine.rtc.is_none() {
@@ -748,6 +810,54 @@ impl<'a> Machine<'a> {
             machine.command_line = CommandLine::new(line);
         }
         machine
+    }
+
+    /// A host bridge's ECAM, buses and windows. Its `ranges` are three
+    /// cells of bus address (the first says which space), the parent's
+    /// cells of CPU address, and its own of size.
+    fn pci_host(tree: &Tree<'a>, node: &Node<'a>) -> Option<PciHost> {
+        let ecam = node.reg().next().filter(|range| range.size >= 1 << 20)?;
+        let mut buses = node.numbers("bus-range");
+        let (first_bus, last_bus) = match (buses.next(), buses.next()) {
+            (Some(first), Some(last)) if first <= last && last <= 255 => (first as u8, last as u8),
+            _ => (0, 255),
+        };
+        // No more buses than the ECAM has room for.
+        let room = (ecam.size >> 20).min(256) as u32;
+        let last_bus = last_bus.min((u32::from(first_bus) + room - 1).min(255) as u8);
+        let parent_cells = tree.root().and_then(|root| root.number("#address-cells")).unwrap_or(2) as usize;
+        let size_cells = node.number("#size-cells").unwrap_or(2) as usize;
+        let mut host = PciHost { ecam, first_bus, last_bus, coherent: node.property("dma-coherent").is_some(), ..PciHost::default() };
+        let wide = |part: &[u32]| part.iter().fold(0u64, |value, &cell| value << 32 | u64::from(cell));
+        let mut cells = node.numbers("ranges");
+        let mut buffer = [0u32; 12];
+        let entry = buffer.get_mut(..3 + parent_cells + size_cells)?;
+        'entries: loop {
+            for slot in entry.iter_mut() {
+                match cells.next() {
+                    Some(cell) => *slot = cell,
+                    None => break 'entries,
+                }
+            }
+            let space = match (entry[0] >> 24) & 3 {
+                1 => PciSpace::Io,
+                2 => PciSpace::Memory32,
+                3 => PciSpace::Memory64,
+                _ => continue, // configuration space: ECAM's
+            };
+            let window = PciWindow {
+                space,
+                prefetchable: entry[0] & (1 << 30) != 0,
+                pci: wide(&entry[1..3]),
+                cpu: wide(&entry[3..3 + parent_cells]),
+                size: wide(&entry[3 + parent_cells..]),
+            };
+            if let Some(slot) = host.windows.get_mut(host.window_count) {
+                *slot = window;
+                host.window_count += 1;
+            }
+        }
+        Some(host)
     }
 
     /// The console the tree names, if it is a PL011; else the first
@@ -1360,6 +1470,48 @@ mod tests {
     }
 
     #[test]
+    fn qemus_pci_express_bus_and_its_msi_frame() {
+        let machine = Machine::read(&Tree::new(VIRT).unwrap());
+        let pci = machine.pci.expect("a PCIe host bridge");
+        assert_eq!(pci.ecam, Range { start: 0x40_1000_0000, size: 0x1000_0000 });
+        assert_eq!((pci.first_bus, pci.last_bus), (0, 255));
+        assert!(pci.coherent);
+        assert_eq!(
+            pci.windows(),
+            [
+                PciWindow { space: PciSpace::Io, prefetchable: false, pci: 0, cpu: 0x3eff_0000, size: 0x1_0000 },
+                PciWindow { space: PciSpace::Memory32, prefetchable: false, pci: 0x1000_0000, cpu: 0x1000_0000, size: 0x2eff_0000 },
+                PciWindow { space: PciSpace::Memory64, prefetchable: false, pci: 0x80_0000_0000, cpu: 0x80_0000_0000, size: 0x80_0000_0000 },
+            ]
+        );
+        assert_eq!(machine.msi_frame, Some(Range { start: 0x802_0000, size: 0x1000 }));
+        // GICv3's machine has an ITS instead: no v2m frame.
+        assert_eq!(Machine::read(&Tree::new(VIRT_BIG).unwrap()).msi_frame, None);
+    }
+
+    #[test]
+    fn a_small_ecam_limits_the_buses() {
+        let blob = Builder::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("pcie")
+            .text("compatible", &["pci-host-ecam-generic"])
+            .cells("#address-cells", &[3])
+            .cells("#size-cells", &[2])
+            .cells("reg", &[0, 0x3000_0000, 0, 0x40_0000])
+            .cells("bus-range", &[2, 0xff])
+            .cells("ranges", &[0x4200_0000, 0, 0x2000_0000, 0, 0x2000_0000, 0, 0x100_0000, 0, 0, 0, 0, 0, 0, 0])
+            .end()
+            .end()
+            .blob();
+        let pci = Machine::read(&Tree::new(&blob).unwrap()).pci.unwrap();
+        assert_eq!((pci.first_bus, pci.last_bus), (2, 5), "4 MiB of ECAM: four buses");
+        assert!(!pci.coherent);
+        assert_eq!(pci.windows(), [PciWindow { space: PciSpace::Memory32, prefetchable: true, pci: 0x2000_0000, cpu: 0x2000_0000, size: 0x100_0000 }]);
+    }
+
+    #[test]
     fn an_address_of_three_cells_keeps_its_last_two() {
         // A PCI bus: three cells of address, two of size.
         let blob = Builder::new()
@@ -1455,6 +1607,7 @@ mod tests {
         assert_eq!(starts[31], 0xA00_3E00);
         for slot in slots {
             assert_eq!(slot.registers.size, 0x200);
+            assert!(slot.coherent, "QEMU's virtio devices see the caches (K164)");
             let n = (slot.registers.start - 0xA00_0000) / 0x200;
             assert_eq!(slot.interrupt, Some(48 + n as u32), "slot {n}");
             assert!(slot.edge, "slot {n}");
@@ -1509,8 +1662,8 @@ mod tests {
         assert_eq!(
             machine.virtio(),
             [
-                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false },
-                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false },
+                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false, coherent: false },
+                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false, coherent: false },
             ]
         );
     }

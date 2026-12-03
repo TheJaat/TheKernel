@@ -420,6 +420,73 @@ pub mod call {
     /// and the older ones it still knows; a newer one is refused
     /// (InvalidArgument), and the program ends saying so.
     pub const ABI_VERSION: u64 = 62;
+    /// page_size() - the size of a page on this machine, in bytes
+    /// (K161): what memory objects, reservations, protections and
+    /// mappings are counted in. Asked at run time: a program is not
+    /// built for one page size.
+    pub const PAGE_SIZE: u64 = 63;
+    /// dma_sync(memory, offset, length, direction) - makes `length`
+    /// bytes at `offset` of a DMA memory object agree between the CPUs'
+    /// caches and memory, for a device that does not see the caches
+    /// (K164, `device::COHERENT`): `dma::TO_DEVICE` before the device
+    /// reads them (written back), `dma::FROM_DEVICE` around the device
+    /// writing them (written back and forgotten, so the CPU reads what
+    /// it wrote). Nothing to do where devices see the caches. Needs READ.
+    pub const DMA_SYNC: u64 = 64;
+    /// memory_paged(size, channel, key, flags) - a memory object whose
+    /// pages are filled by a program, its pager (K88): a page touched
+    /// while missing is asked for through `channel` (an end the caller
+    /// made; the pager reads the other) with a `pager::FILL` message,
+    /// and the toucher waits until the pager answers with
+    /// MEMORY_SUPPLY. `key` comes back in every message, to tell the
+    /// pager's objects apart. `flags`: `pager::SWAP` - its pages are
+    /// written by programs, and under pressure each goes to the pager
+    /// (`pager::STORE`) before it is dropped (E5); without it, pages are
+    /// dropped only while nothing maps the object writable, and asked for
+    /// again when next touched (K89). Returns a handle with all rights.
+    pub const MEMORY_PAGED: u64 = 65;
+    /// memory_supply(handle, offset, page) - the pager's answer: the
+    /// page at `offset` of a paged object becomes a copy of the page at
+    /// `page` in the caller's memory, and whoever waits for it runs on.
+    /// Nothing if it is there already. Needs WRITE.
+    pub const MEMORY_SUPPLY: u64 = 66;
+}
+
+/// A pager's messages (K88, E5): a kind byte, the object's key (u64)
+/// and the page's offset (u64), little-endian; a STORE then has the
+/// page's bytes.
+pub mod pager {
+    /// A page is wanted: answer with MEMORY_SUPPLY.
+    pub const FILL: u8 = 1;
+    /// A page is about to be dropped: keep its bytes, which follow, for
+    /// when it is asked for again. Only for SWAP objects.
+    pub const STORE: u8 = 2;
+    /// MEMORY_PAGED's flag: a swap object.
+    pub const SWAP: u64 = 1;
+    /// A message's bytes before a STORE's page.
+    pub const HEADER: usize = 17;
+
+    /// (kind, key, offset) of a message, if it is one.
+    pub fn decode(message: &[u8]) -> Option<(u8, u64, u64)> {
+        let header = message.get(..HEADER)?;
+        let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or([0; 8]));
+        Some((header[0], word(1), word(9)))
+    }
+
+    /// A message's header.
+    pub fn encode(kind: u8, key: u64, offset: u64) -> [u8; HEADER] {
+        let mut out = [0u8; HEADER];
+        out[0] = kind;
+        out[1..9].copy_from_slice(&key.to_le_bytes());
+        out[9..17].copy_from_slice(&offset.to_le_bytes());
+        out
+    }
+}
+
+/// DMA_SYNC's directions (K164).
+pub mod dma {
+    pub const TO_DEVICE: u64 = 0;
+    pub const FROM_DEVICE: u64 = 1;
 }
 
 /// The version of the system calls this crate describes (K153), which
@@ -1356,7 +1423,11 @@ pub const MEMORY_MAX: u64 = 4 << 30;
 /// Reserving takes no memory, so this can be far more than the machine
 /// has; it only stops a nonsense size.
 pub const RESERVE_MAX: u64 = 64 << 30;
-pub const PAGE_SIZE: u64 = 4096;
+/// The smallest page of any CPU TheTaaJ runs on: for what must fit in
+/// one page when a program is built. The page size itself is asked at
+/// run time (`call::PAGE_SIZE`, K161): it may be bigger (AArch64's 16
+/// and 64 KiB pages).
+pub const PAGE_SIZE_MIN: u64 = 4096;
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
@@ -1992,6 +2063,11 @@ pub mod device {
     /// device first thing, as it does. A place in memory (virtio-mmio)
     /// has no such switch: there the handle changes nothing.
     pub const BUS_MASTER: u64 = 5;
+    /// Whether the device's DMA sees the CPUs' caches (K164): 1 if so -
+    /// every PC's, and an AArch64 device the device tree calls
+    /// "dma-coherent" - or 0, when its driver must call `dma_sync`
+    /// around each transfer. Nothing at `out`.
+    pub const COHERENT: u64 = 6;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;

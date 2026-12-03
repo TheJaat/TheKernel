@@ -12,9 +12,10 @@
 # Then the same machine with the cable going nowhere: niccheck must say
 # that nobody answers, and send one frame only.
 #
-# NIC (x86_64 only) is the card QEMU gives the machine: virtio-net-pci
-# (the default, driven by `nic`), or an Intel one - e1000 (82540EM,
-# polled) or e1000e (82574L, MSI) - driven by `e1000`.
+# NIC is the card QEMU gives the machine: virtio-net-pci (x86_64's
+# default, driven by `nic`), or an Intel one - e1000 (82540EM, polled)
+# or e1000e (82574L, MSI) - driven by `e1000`. On aarch64 the default
+# is a virtio-mmio card; any other is on its PCI Express bus (K167).
 
 set -u
 ARCH=$1
@@ -22,7 +23,7 @@ IMAGE=$2
 DISK=$3
 LOG=$4
 HERE=$(dirname "$0")
-NIC=${NIC:-virtio-net-pci}
+if [ "$ARCH" = aarch64 ]; then NIC=${NIC:-virtio-net-device}; else NIC=${NIC:-virtio-net-pci}; fi
 case "$NIC" in
     e1000*) DRIVER=e1000 ;;
     *) DRIVER=nic ;;
@@ -43,7 +44,7 @@ fail() {
 boot() {
     net="-netdev socket,id=n0,udp=127.0.0.1:$2,localaddr=127.0.0.1:$3"
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 $net -device virtio-net-device,netdev=n0" \
+        KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 $net -device $NIC,netdev=n0" \
             "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 40
     else
         DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="$net -device $NIC,netdev=n0" \

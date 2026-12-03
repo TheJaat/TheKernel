@@ -33,8 +33,7 @@ use kernel64::sync::SpinLock;
 /// Where a device is.
 #[derive(Debug, Clone, Copy)]
 pub enum Bus {
-    /// A PCI function.
-    #[cfg(target_arch = "x86_64")]
+    /// A PCI function (on AArch64 too, K167).
     Pci(kernel64::pci::Address),
     /// A place in memory the device tree describes: its registers, and
     /// the interrupt the tree names for it, if any.
@@ -51,8 +50,10 @@ pub struct Device {
     /// DMA pages given for it so far, at most op::DMA_PAGES_MAX.
     dma_pages: AtomicU64,
     /// Whether its decoding is on (PCI).
-    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     decoding: AtomicBool,
+    /// Whether its DMA sees the CPUs' caches (K164): if not, its driver
+    /// calls DMA_SYNC around each transfer.
+    coherent: bool,
     /// The bus-master object its driver holds, if one is alive (K77):
     /// bus mastering is on exactly while one is.
     master: SpinLock<Weak<BusMaster>>,
@@ -94,22 +95,21 @@ fn bus_master(device: &Arc<Device>) -> Arc<BusMaster> {
     made
 }
 
-#[cfg(target_arch = "x86_64")]
 fn switch_bus_master(device: &Device, on: bool) {
-    let Bus::Pci(address) = device.bus;
-    crate::devices::bus_master(address, on);
-}
-
-#[cfg(target_arch = "aarch64")]
-fn switch_bus_master(_: &Device, _: bool) {
-    // A virtio place in memory has no such switch: its DMA is the
-    // driver's queues, which the next driver resets.
+    match device.bus {
+        Bus::Pci(address) => crate::devices::bus_master(address, on),
+        // A virtio place in memory has no such switch: its DMA is the
+        // driver's queues, which the next driver resets.
+        #[cfg(target_arch = "aarch64")]
+        Bus::Mmio { .. } => {}
+    }
 }
 
 impl Device {
-    pub fn new(bus: Bus) -> Device {
+    pub fn new(bus: Bus, coherent: bool) -> Device {
         Device {
             bus,
+            coherent,
             interrupt: SpinLock::new(None),
             dma_pages: AtomicU64::new(0),
             decoding: AtomicBool::new(false),
@@ -123,7 +123,6 @@ impl Device {
     }
 
     /// Turns its decoding on, the first time (PCI).
-    #[cfg(target_arch = "x86_64")]
     pub fn decode(&self, set_up: impl FnOnce()) {
         if !self.decoding.swap(true, Ordering::AcqRel) {
             set_up();
@@ -195,38 +194,32 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             insert(Object::Memory(Arc::new(memory)))
         }
         op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device))),
+        op::COHERENT => Ok(u64::from(device.coherent)),
         _ => Err(Error::InvalidArgument),
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
-    let Bus::Pci(address) = device.bus;
-    crate::devices::config_read(address, argument & 0xFFFF, argument >> 16)
+    match device.bus {
+        Bus::Pci(address) => crate::devices::config_read(address, argument & 0xFFFF, argument >> 16),
+        // A place in memory has no configuration space: its registers are all.
+        #[cfg(target_arch = "aarch64")]
+        Bus::Mmio { .. } => Err(Error::InvalidArgument),
+    }
 }
 
-#[cfg(target_arch = "aarch64")]
-fn config_read(_: &Device, _: u64) -> Result<u64, Error> {
-    // A place in memory has no configuration space: its registers are all.
-    Err(Error::InvalidArgument)
-}
-
-#[cfg(target_arch = "x86_64")]
 fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
-    crate::devices::bar(device, n)
+    match device.bus {
+        Bus::Pci(_) => crate::devices::bar(device, n),
+        #[cfg(target_arch = "aarch64")]
+        Bus::Mmio { .. } => crate::mmio_devices::bar(device, n),
+    }
 }
 
-#[cfg(target_arch = "aarch64")]
-fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
-    crate::mmio_devices::bar(device, n)
-}
-
-#[cfg(target_arch = "x86_64")]
 fn new_interrupt(device: &Device, kind: u64) -> Result<&'static InterruptLine, Error> {
-    crate::devices::interrupt(device, kind)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn new_interrupt(device: &Device, kind: u64) -> Result<&'static InterruptLine, Error> {
-    crate::mmio_devices::interrupt(device, kind)
+    match device.bus {
+        Bus::Pci(_) => crate::devices::interrupt(device, kind),
+        #[cfg(target_arch = "aarch64")]
+        Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind),
+    }
 }

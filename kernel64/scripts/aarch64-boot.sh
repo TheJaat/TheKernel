@@ -75,6 +75,10 @@ rm -f "$LOG"
 # disk driver as hung, mid-test (journal entry 117).
 # (Only drives with a file: an empty CD drive refuses a cache mode.)
 QEMU_ARGS=$(printf '%s' "${QEMU_ARGS:-}" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /if=none/ && $i ~ /file=/ && $i !~ /cache=/) $i = $i ",cache=unsafe"; print }')
+# No card but those QEMU_ARGS give: QEMU's own (a virtio-net-pci card
+# on `user` networking) was out of TheTaaJ's sight until the kernel
+# found the PCI bus (K167), and the boots keep the machine they had.
+QEMU_ARGS="-nic none ${QEMU_ARGS:-}"
 MACHINE=${MACHINE:-}
 if [ -n "${UEFI:-}" ]; then
     FIRMWARE=${FIRMWARE:-/usr/share/AAVMF}
@@ -133,25 +137,26 @@ while [ $ticks -lt $((LIMIT * 10)) ]; do
 done
 
 # The driver is a process that starts after the kernel goes idle: type
-# only once it says it is ready.
+# only once it says it is ready - within 30 s: with many boots at once,
+# or little memory, it can be well past the kernel's last line.
 if [ -n "$SCREEN" ] && grep -aq "\[kernel\] idle" "$LOG"; then
     ticks=0
-    until grep -aq "\[hid\] virtio keyboard" "$LOG" || [ $ticks -ge 50 ]; do
+    until grep -aq "\[hid\] virtio keyboard" "$LOG" || [ $ticks -ge 300 ]; do
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    if [ $ticks -lt 50 ]; then
+    if [ $ticks -lt 300 ]; then
         "$(dirname "$0")/qmp-type.py" "$LOG" "$QMP" "$LOG.ppm" $KEYS
     else
         echo "aarch64-boot: the virtio keyboard's driver never said it was ready - nothing typed" >&2
     fi
 elif [ -n "$KEYS" ] && grep -aq "\[kernel\] idle" "$LOG"; then
     ticks=0
-    until grep -aq "\[serial\] serial port ready" "$LOG" || [ $ticks -ge 50 ]; do
+    until grep -aq "\[serial\] serial port ready" "$LOG" || [ $ticks -ge 300 ]; do
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    if [ $ticks -lt 50 ]; then
+    if [ $ticks -lt 300 ]; then
         "$(dirname "$0")/serial-type.py" "$LOG" "$FIFO" $KEYS
     else
         echo "aarch64-boot: the serial driver never said it was ready - nothing typed" >&2

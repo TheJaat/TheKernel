@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Range;
 
-pub const PAGE: u64 = 4096;
+pub const PAGE: u64 = crate::memory::addr::PAGE_SIZE;
 /// The lowest address a segment may use.
 pub const LOWEST_ADDRESS: u64 = 0x1_0000;
 /// The most memory one program's segments may take, in whole pages: 1

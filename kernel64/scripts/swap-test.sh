@@ -1,0 +1,61 @@
+#!/bin/sh
+# swap-test.sh - paged memory, pages given back, and swap (K88, K89,
+# E5): a machine with little memory (192 MiB), on which
+#
+#   pagecheck      a paged object, its own pager: every page asked for
+#                  once; memory then made short, and the pages the
+#                  kernel gave back asked for again, every byte right
+#   swapcheck 160  160 MiB of swap memory - more than the machine has
+#                  free - written and read back, every page right; the
+#                  kernel sent pages to swapd, which kept them in /var/swap
+#
+#   usage: swap-test.sh ARCH IMAGE DISK LOG
+#
+# ARCH is x86_64 (IMAGE the ISO) or aarch64 (IMAGE the kernel). DISK is
+# a test disk with room for /var/swap: 160 MiB and more.
+
+set -u
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+# swapcheck says nothing until it is done, which takes minutes: waited
+# for by its line (each see~~ at most ninety seconds), not by quiet.
+WAIT="see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB"
+KEYS="$(keys 'pagecheck') ret see~~:pagecheck:,memory,short $(keys 'swapcheck 160') ret $WAIT $(keys 'echo == end ==') ret ~"
+
+echo "Booting $ARCH with 192 MiB of memory: a pager's pages given back and asked for again, then 160 MiB of swap (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    MEMORY=192M KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 240 > /dev/null 2>&1
+else
+    MEMORY=192M DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 240 > /dev/null 2>&1
+fi
+tr -d '\r' < "$LOG" > "$LOG.text"
+has() { # has PATTERN WHY
+    grep -aEq "$1" "$LOG.text" || fail "$2"
+}
+
+has '^== end ==$' "the steps did not all run"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
+has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
+has '^pagecheck: 512 pages read: 512 asked of the pager, 0 more read again$' "the paged object's pages were not each asked for once"
+has '^pagecheck: memory short after [0-9]+ MiB taken; [1-9][0-9]* pages given back meanwhile and asked of the pager again; every byte as the pager gave it$' \
+    "pages of the paged object were not given back and asked for again, or came back wrong"
+has '^swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0-9]+ ticks; every page as written$' "swap memory was not read back as written"
+has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
+    "no page was sent to swapd"
+grep -a '^pagecheck: \|^swapcheck: \|\[memory\] memory short' "$LOG.text" | tail -4
+echo "$ARCH: a pager's pages asked for as touched, given back when memory ran short and asked for again; 160 MiB of swap on a 192 MiB machine written and read back through /var/swap"

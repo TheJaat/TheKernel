@@ -9,6 +9,7 @@ mod controller;
 mod entry;
 mod gic;
 pub mod mmu;
+pub mod pci;
 mod pl011;
 pub mod smp;
 pub mod spec;
@@ -289,6 +290,34 @@ const USUAL_TIMER_INTERRUPT: u32 = 27;
 ///
 /// # Safety
 /// Once, on the boot CPU, after `mm::init`, interrupts masked.
+/// Makes `length` bytes at `virt` (the direct map) agree between the
+/// caches and memory, for a device that does not see the caches (K164):
+/// written back (`dc cvac`) before the device reads, written back and
+/// forgotten (`dc civac`) around its writing; then a barrier, so that
+/// the device's access comes after.
+pub fn dma_sync(virt: u64, length: u64, to_device: bool) {
+    let ctr: u64;
+    // SAFETY: reads the cache type register; EL1 may.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    // DminLine: log2 of the smallest data cache line, in words.
+    let line = 4u64 << ((ctr >> 16) & 0xF);
+    let mut at = virt & !(line - 1);
+    while at < virt + length {
+        // SAFETY: cache maintenance by address on memory the kernel
+        // maps (the direct map); it changes no data.
+        unsafe {
+            if to_device {
+                core::arch::asm!("dc cvac, {}", in(reg) at, options(nostack));
+            } else {
+                core::arch::asm!("dc civac, {}", in(reg) at, options(nostack));
+            }
+        }
+        at += line;
+    }
+    // SAFETY: a barrier only.
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
 pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option<Interrupts> {
     let controller = machine.interrupt_controller?;
     // SAFETY: the caller's promises are these functions' conditions.
@@ -301,6 +330,13 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
         // even on a machine with one CPU: nobody sends them there.
         gic::enable(kernel64::gic::SOFTWARE_RESCHEDULE);
         gic::enable(kernel64::gic::SOFTWARE_STOP);
+        // Messages from PCI devices (K167), where the GIC has a v2m frame.
+        if let Some(frame) = machine.msi_frame.filter(|_| info.version == 2) {
+            match gic::init_v2m(frame) {
+                Some((first, count)) => kprintln!("[irq] v2m frame at {:#x}: device messages raise interrupts {first} to {}", frame.start, first + count - 1),
+                None => kprintln!("[irq] v2m frame at {:#x} has no interrupts: no device messages", frame.start),
+            }
+        }
         Some(Interrupts { version: info.version, lines: info.lines, timer_interrupt, timer_hz })
     }
 }
