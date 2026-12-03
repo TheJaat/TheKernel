@@ -8,7 +8,7 @@ is the directory the site on the machine's disk was made from
 (user/www), and BIG the 1 MiB file put there as www/big.bin: what comes
 back is compared with them byte for byte.
 
-Once `httpd` says (in LOG) that it is serving, 19 connections, most of
+Once `httpd` says (in LOG) that it is serving, 22 connections, most of
 them with curl - a client that is not mine - and the odd ones by hand
 with a socket, since curl will not send a broken request:
 
@@ -22,7 +22,10 @@ with a socket, since curl will not send a broken request:
   - "hello": 400
   - an HTTP/1.0 request with no Host: answered
   - /big.bin: 1 MiB, exactly
-  - three connections at once: served one after another, all three
+  - three connections at once: all three served
+  - two pages in one curl (K38): one connection, kept for the second
+  - a connection that stalls halfway, and meanwhile another: the other
+    answered at once, not after the stalled one's 10 seconds (K38)
   - a request that stops halfway: 408, after the server's 10 seconds
   - 9000 bytes of head: 431
   - a connection that sends nothing and goes: no answer, no harm
@@ -179,6 +182,26 @@ def main():
         for thread in threads:
             thread.join(120)
         check(all(result is not None and result[0] == 200 and result[2] == index for result in results), "three at once, all served")
+
+        # K38: two pages in one curl - one connection, kept for the
+        # second (httpd says how many requests it carried).
+        two = subprocess.run(
+            ["curl", "-s", "--max-time", "60", "-o", os.path.join(scratch, "one"), url + "/", "-o", os.path.join(scratch, "two"), url + "/style.css"],
+            capture_output=True,
+            timeout=90,
+        )
+        got = [open(os.path.join(scratch, name), "rb").read() for name in ("one", "two") if os.path.exists(os.path.join(scratch, name))]
+        check(two.returncode == 0 and got == [index, style] and said(b"2 requests on one connection", 30), "two pages on one kept connection")
+
+        # K38: a connection that stalls halfway holds nobody else up.
+        stalled = threading.Thread(target=raw, args=(b"GET / HTTP/1.1\r\nHost: sl",), kwargs={"pause": True, "seconds": 30})
+        stalled.start()
+        time.sleep(1)
+        started = time.time()
+        status, kind, body = curl("/", name="meanwhile")
+        meanwhile = time.time() - started
+        check(status == 200 and body == index and meanwhile < 5, f"a page while another connection stalls ({meanwhile:.1f} s)")
+        stalled.join(60)
 
         started = time.time()
         status, headers, body = answer(raw(b"GET / HTTP/1.1\r\nHost: te", pause=True, seconds=30))
