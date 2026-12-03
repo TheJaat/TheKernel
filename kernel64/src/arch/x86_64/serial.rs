@@ -17,6 +17,11 @@ const MODEM_CONTROL: u16 = 4;
 const LINE_STATUS: u16 = 5;
 
 const LINE_STATUS_TX_EMPTY: u8 = 0x20;
+/// The interrupt-enable bit for "the transmitter has room" (K22).
+const INTERRUPT_TX_EMPTY: u8 = 0x02;
+/// The transmit FIFO of a 16550A: 16 bytes, all free when LINE_STATUS
+/// says the transmitter is empty (in FIFO mode the bit means the FIFO).
+pub const FIFO_SIZE: usize = 16;
 
 /// 115200 baud, 8 data bits, no parity, one stop bit ("8N1").
 pub fn init() {
@@ -44,6 +49,32 @@ fn write_byte(byte: u8) {
             core::hint::spin_loop();
         }
         outb(COM1 + DATA, byte);
+    }
+}
+
+/// Whether the transmit FIFO is empty: FIFO_SIZE bytes may be written
+/// without waiting.
+pub fn transmit_empty() -> bool {
+    // SAFETY: reading the line status has no effect but the answer.
+    unsafe { inb(COM1 + LINE_STATUS) & LINE_STATUS_TX_EMPTY != 0 }
+}
+
+/// The transmit interrupt on or off (K22): when on, the port interrupts
+/// (ISA IRQ 4) whenever its transmit FIFO is empty - at once, if it is
+/// empty already.
+pub fn transmit_interrupt(on: bool) {
+    // SAFETY: the interrupt-enable register; receiving interrupts stay
+    // off (nothing reads COM1 on the PC).
+    unsafe { outb(COM1 + INTERRUPTS, if on { INTERRUPT_TX_EMPTY } else { 0 }) }
+}
+
+/// Writes `bytes` (at most FIFO_SIZE, "\n" already made "\r\n") into
+/// an empty transmit FIFO, without waiting.
+pub fn fill(bytes: &[u8]) {
+    debug_assert!(bytes.len() <= FIFO_SIZE);
+    for &byte in bytes {
+        // SAFETY: the data register; the FIFO has room for all of them.
+        unsafe { outb(COM1 + DATA, byte) }
     }
 }
 

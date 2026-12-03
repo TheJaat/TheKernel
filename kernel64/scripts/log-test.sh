@@ -56,7 +56,8 @@ has "$LOG.first" "${LINE}peek +error +crash report: peek \(pid [0-9]+\)$" "log -
 # own PC CPU) - nothing there: the kernel is not in peek's tables at all.
 has "$LOG.first" "${LINE}peek +error +broke a rule: page fault at 0x[0-9a-f]+, reading 0xffffffff80100000: (not allowed|nothing there)$" "peek's report did not say what it did"
 has "$LOG.first" "${LINE}peek +error +    rip 0x[0-9a-f]{16} +rsp 0x[0-9a-f]{16}" "peek's report did not give its registers"
-has "$LOG.first" "${LINE}peek +error +   0x0+400000-0x[0-9a-f]+ r-x its program$" "peek's report did not give its memory"
+# Its program's code: wherever K25 put it - a random place, every run.
+has "$LOG.first" "${LINE}peek +error +   0x[0-9a-f]+-0x[0-9a-f]+ r-x its program$" "peek's report did not give its memory"
 has "$LOG.first" '^crash report: [a-z]+ \(pid [0-9]+\), 20[0-9-]+ [0-9:.]+$' "cat /var/log/crashes/latest did not show a report"
 has "$LOG.first" '^the last lines it printed \([0-9]+\):$' "the latest report did not have the program's last lines"
 has "$LOG.first" '^\[init\] stopped logd' "init did not stop logd when switching off"

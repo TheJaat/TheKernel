@@ -81,6 +81,12 @@ pub fn offer(to_init: &Object) {
         };
         let mut message = b"pci".to_vec();
         message.extend_from_slice(&info.to_bytes());
+        // Its own domain in the IOMMU, empty until memory is given to it
+        // (K27); nothing to do without one.
+        #[cfg(target_arch = "x86_64")]
+        if !crate::iommu::attach(d.address) {
+            kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
+        }
         let handle = Object::Device(Arc::new(Device::new(Bus::Pci(d.address), bus::coherent())));
         match ipc::kernel_send(to_init, &message, alloc::vec![(handle, Rights::ALL)]) {
             Ok(()) => handed += 1,
@@ -213,37 +219,46 @@ pub fn bus_master(address: Address, on: bool) {
 
 /// abi::device::INTERRUPT, the first time: a new line, and the device's
 /// message pointed at it.
-pub fn interrupt(device: &Device, kind: u64) -> Result<&'static interrupts::InterruptLine, Error> {
+pub fn interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static interrupts::InterruptLine, Error> {
     let address = pci_address(device).ok_or(Error::InvalidArgument)?;
     let mut config = Config;
     // Its MSI-X table is in a BAR, which must decode for the table to
     // be written.
     decode(device, &mut config, address);
     let line = match kind {
-        op::MSIX => msix_to_new_line(&mut config, address),
-        op::MSI => msi_to_new_line(&mut config, address),
+        op::MSIX => msix_to_new_line(&mut config, address, index),
+        op::MSI if index == 0 => msi_to_new_line(&mut config, address),
+        // MSI's several messages share one address and differ in their
+        // low data bits, all to one CPU: not worth having. One line.
+        op::MSI => return Err(Error::NotFound),
         _ => return Err(Error::InvalidArgument),
     };
     line.ok_or(Error::NotFound)
 }
 
-/// Points the device's MSI-X message 0 at a new device line, and turns
-/// MSI-X on. None if it has no MSI-X, or no line is left.
-fn msix_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
+/// Points the device's MSI-X message `index` at a new device line,
+/// raised on CPU `index` (K79), and turns MSI-X on. None if it has no
+/// MSI-X, no such entry, or no line is left.
+fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option<&'static interrupts::InterruptLine> {
     let msix = pci::msix(config, address)?;
+    if index >= msix.entries {
+        return None;
+    }
+    let entry = u64::from(index) * pci::MSIX_ENTRY_SIZE;
     let table_bar = BARS.lock().iter().find(|(at, _)| *at == address).and_then(|(_, bars)| bars[usize::from(msix.table_bar)]);
     let Some(Bar::Memory { base, size, .. }) = table_bar else {
         return None;
     };
-    if u64::from(msix.table_offset) + pci::MSIX_ENTRY_SIZE > size {
+    if u64::from(msix.table_offset) + entry + pci::MSIX_ENTRY_SIZE > size {
         return None;
     }
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message()?;
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index))?;
 
     // The table: in the BAR's memory, device registers, uncached.
-    let table = mm::map_mmio(base + u64::from(msix.table_offset), pci::MSIX_ENTRY_SIZE) as *mut u32;
-    // SAFETY: entry 0 of the table, just mapped; volatile, as for any
-    // device register. The vector control word last: it unmasks.
+    let table = mm::map_mmio(base + u64::from(msix.table_offset) + entry, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    // SAFETY: entry `index` of the table, just mapped; volatile, as for
+    // any device register. The vector control word last: it unmasks.
+    // (Turning MSI-X on again for a second entry changes nothing.)
     unsafe {
         table.write_volatile(message_address as u32);
         table.add(1).write_volatile((message_address >> 32) as u32);
@@ -251,6 +266,11 @@ fn msix_to_new_line(config: &mut Config, address: Address) -> Option<&'static in
         table.add(3).write_volatile(0);
     }
     pci::enable_msix(config, address, &msix);
+    if index > 0 {
+        // The more entries (K79) said once each, with where their
+        // message goes: on the PC, 0xFEE0_0000 | the CPU's APIC id << 12.
+        kprintln!("[pci] {address}: MSI-X entry {index}, a line of its own, message to {message_address:#x}");
+    }
     Some(line)
 }
 
@@ -258,7 +278,7 @@ fn msix_to_new_line(config: &mut Config, address: Address) -> Option<&'static in
 /// on. None if it has no MSI, or no line is left.
 fn msi_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msi = pci::msi(config, address)?;
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message()?;
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(0)?;
     pci::enable_msi(config, address, &msi, message_address, message_data);
     Some(line)
 }

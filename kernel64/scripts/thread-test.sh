@@ -24,7 +24,11 @@
 #                          ends the program, its printf flushed
 #   threads speed          the same work on 1 thread and on 4
 #   threadcheck            Rust: 4 threads allocate through one heap and
-#                          add under a taaj::sync::Mutex
+#                          add under a taaj::sync::Mutex; a server lent its
+#                          client's priority (K65); the classes and budgets
+#                          (K97-K99), and a client charged for its server
+#   threadcheck share 3 &  two programs busy on one CPU, with 3 threads
+#   threadcheck share 1    and with 1: about the same share each (K100)
 
 set -u
 ARCH=$1
@@ -60,6 +64,7 @@ steps="$steps $(keys 'echo == exit ==') ret ~ $(keys 'threads exit') ret ~"
 steps="$steps $(keys 'echo == last ==') ret ~ $(keys 'threads last') ret ~"
 steps="$steps $(keys 'echo == speed ==') ret ~ $(keys 'threads speed') ret ~~"
 steps="$steps $(keys 'echo == rust ==') ret ~ $(keys 'threadcheck') ret ~~"
+steps="$steps $(keys 'echo == share ==') ret ~ $(keys 'threadcheck share 3 &') ret ~ $(keys 'threadcheck share 1') ret ~~ $(keys 'wait') ret ~~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to run a program's threads on 4 CPUs (log: $LOG)..."
@@ -95,6 +100,27 @@ has speed '^threads: the same work: 1 thread' "the speed run did not finish"
 has rust '^threadcheck: 4 threads, 20000 additions and as many blocks, all passed$' "threadcheck did not pass"
 has rust "^threadcheck: a server is lent its client.s priority, all passed\$" "threadcheck: a server was not lent its client's priority (K65)"
 has rust '"threadcheck" exited with code 0' "threadcheck did not exit with code 0"
+has rust '^threadcheck: classes and budgets, all passed$' "threadcheck: the classes or budgets did not work (K97, K99)"
+has rust "^threadcheck: a server.s time is charged to its client.s budget, all passed\$" "threadcheck: a server's time was not charged to its client (K98)"
+# K100: the two programs' counts over the tenths of a second both ran
+# whole (the first and last of their overlap left out): about the same,
+# not 3 to 1.
+shared=$(part share | grep -a '^threadcheck share [13]: from [0-9]*:' | awk '
+    { n = $3; sub(":", "", n); first = $5; sub(":", "", first)
+      for (i = 6; i <= NF; i++) count[n, first + i - 6] = $i
+      lo[n] = first; hi[n] = first + NF - 7 }
+    END { if (!(3 in lo) || !(1 in lo)) exit
+          a = (lo[3] > lo[1] ? lo[3] : lo[1]) + 1; b = (hi[3] < hi[1] ? hi[3] : hi[1]) - 1
+          for (t = a; t <= b; t++) { three += count[3, t]; one += count[1, t] }
+          print b - a + 1, three, one }')
+set -- $shared
+if [ $# -ne 3 ] || [ "$1" -lt 10 ] || [ "$3" -eq 0 ]; then
+    fail "the two share programs did not run side by side for a second (K100): '$shared'"
+else
+    echo "share (K100): over $1 tenths of a second on one CPU, a program of 3 busy threads got $2, one of 1 got $3"
+    [ $(($2 * 100 / $3)) -ge 50 ] && [ $(($2 * 100 / $3)) -le 200 ] ||
+        fail "a program of 3 busy threads got $(($2 * 100 / $3))% of what one of 1 got beside it, not about 100 (K100)"
+fi
 grep -aE '"(threads|threadcheck)" killed' "$WORK/log" && fail "a threads program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -aiE 'panic|page fault in kernel' "$WORK/log" && fail "the kernel failed"
