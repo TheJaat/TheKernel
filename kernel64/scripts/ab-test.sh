@@ -17,13 +17,20 @@
 #   4. recovery  a menu whose one entry boots the default kernel with
 #             "recovery": init starts no network and marks nothing
 #
+# Then the same disk is given the BIOS loader's boot code (`tfstool
+# bios`: K134's BIOS half) and booted by BIOS (SeaBIOS), as on a PC
+# without UEFI - the same rules, read by stage2 from FAT:
+#   5. bios-good   "good=b try=a left=1": A tried; `kernels` marks it good
+#   6. bios-broken B made junk, "try=b left=1": tried, and not loadable
+#   7. bios-back   B given up on, A booted by itself
+#
 # After each, boot.state is read off the disk by the host (mtools).
 #
 #   usage: ab-test.sh DISK LOG
 #
 # DISK is a test disk (make-test-disk, put-boot: /boot has the kernel).
 # In the environment: OVMF, LOADER (BOOTX64.EFI), KERNEL (kernel.elf),
-# MKFS_FAT, TFSTOOL.
+# MKFS_FAT, TFSTOOL; MBR, DISKBOOT, STAGE2 (the BIOS loader's pieces).
 
 set -u
 DISK=$1
@@ -34,6 +41,9 @@ LOADER=${LOADER:?the UEFI loader}
 KERNEL=${KERNEL:?the kernel}
 MKFS_FAT=${MKFS_FAT:-mkfs.fat}
 TFSTOOL=${TFSTOOL:?tfstool}
+MBR=${MBR:?mbr.bin}
+DISKBOOT=${DISKBOOT:?diskboot.bin}
+STAGE2=${STAGE2:?stage2.bin}
 DRIVE=$LOG.drive
 ESP="$DRIVE@@1M"
 export MTOOLS_SKIP_CHECK=1
@@ -64,7 +74,7 @@ state() { # boot.state, as the host reads it
 # --- The disk. ---------------------------------------------------------
 # What this script makes, from a run before - not "$LOG".*, which the
 # test disk is among ($LOG.disk, and make-test-disk's files beside it).
-rm -f "$LOG.esp" "$LOG.drive" "$LOG.state" "$LOG.junk" "$LOG.menu" "$LOG.a"
+rm -f "$LOG.esp" "$LOG.drive" "$LOG.state" "$LOG.junk" "$LOG.menu" "$LOG.a" "$LOG".bios-*
 "$MKFS_FAT" -C -n TAAJESP "$LOG.esp" 16384 > /dev/null || fail "cannot make the EFI system partition"
 mmd -i "$LOG.esp" ::/EFI ::/EFI/BOOT ::/kernel || fail "mmd"
 mcopy -i "$LOG.esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$LOG.esp" "$KERNEL" ::/kernel/kernel.elf \
@@ -159,4 +169,40 @@ grep -aq '^\[kernels\]' "$L" && fail "recovery: kernels ran"
 part "$L" files | grep -aq '^Hello from the host$' || fail "recovery: the files could not be read"
 [ "$(state)" = "good=b try=- left=0" ] || fail "recovery: boot.state changed to \"$(state)\""
 
-echo "kernels A and B: B tried and marked good, a new A put in place by kernels try, A broken and given up on after one try, B booted by itself; a recovery start with no network that marked nothing"
+# --- 5-7. The same, by BIOS. ----------------------------------------------
+mdel -i "$ESP" ::/kernel/menu.cfg || fail "cannot take the menu away"
+mcopy -o -i "$ESP" "$KERNEL" ::/kernel/kernel.elf || fail "cannot put kernel A back"
+printf 'good=b try=a left=1            \n' > "$LOG.state"
+mcopy -o -i "$ESP" "$LOG.state" ::/kernel/boot.state || fail "mcopy boot.state"
+"$TFSTOOL" bios "$DRIVE" "$MBR" "$DISKBOOT" "$STAGE2" || fail "tfstool could not give the disk the BIOS loader"
+# No -bios: QEMU's own, SeaBIOS. It boots from NVMe as UEFI does.
+MACHINE="-machine q35 -drive file=$DRIVE,format=raw,if=none,id=d0 -device nvme,serial=taajab,drive=d0 -nic user,model=virtio-net-pci"
+
+echo "Booting it by BIOS, kernel A to be tried (log: $LOG.bios-good)..."
+KEYS="see:[kernels],kernel,A,came,up $(keys 'echo == end ==') ret ~" QEMU_ARGS="$MACHINE" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$LOG.bios-good" 90
+tr -d '\r' < "$LOG.bios-good" > "$LOG.bios-good.text"
+L=$LOG.bios-good.text
+grep -aq '^== end ==$' "$L" || fail "bios-good: the steps did not all run"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$L" && fail "bios-good: the kernel stopped"
+grep -aq '^\[FAT\] the EFI system partition read$' "$L" || fail "bios-good: stage2 did not read the EFI system partition"
+grep -aq '^  trying kernel A (it boots this once unless marked good)$' "$L" || fail "bios-good: stage2 did not try kernel A"
+grep -aq '^  command line   slot=a$' "$L" || fail "bios-good: the kernel was not given slot=a"
+grep -aq '^\[kernels\] kernel A came up: it is the good one now$' "$L" || fail "bios-good: kernel A was not marked good"
+[ "$(state)" = "good=a try=- left=0" ] || fail "bios-good: boot.state is \"$(state)\", not \"good=a try=- left=0\""
+
+mcopy -o -i "$ESP" "$LOG.junk" ::/kernel/kernel-b.elf || fail "cannot break kernel B"
+printf 'good=a try=b left=1            \n' > "$LOG.state"
+mcopy -o -i "$ESP" "$LOG.state" ::/kernel/boot.state || fail "mcopy boot.state"
+echo "Booting it by BIOS with kernel B broken: the try (log: $LOG.bios-broken)..."
+boot bios-broken "cannot load the kernel"
+grep -aq '^  trying kernel B ' "$LOG.bios-broken.text" || fail "bios-broken: stage2 did not try kernel B"
+grep -aq '^\[stage2\] cannot load the kernel$' "$LOG.bios-broken.text" || fail "bios-broken: stage2 did not fail to load the broken kernel"
+[ "$(state)" = "good=a try=b left=0" ] || fail "bios-broken: boot.state is \"$(state)\", not \"good=a try=b left=0\" - the try was not taken off first"
+
+echo "Booting it by BIOS again: kernel A, by itself (log: $LOG.bios-back)..."
+boot bios-back "^  memory map"
+grep -aq '^  kernel B was tried and not marked good: booting kernel A$' "$LOG.bios-back.text" || fail "bios-back: stage2 did not give up on kernel B"
+grep -aq '^  command line   slot=a$' "$LOG.bios-back.text" || fail "bios-back: kernel A was not booted (slot=a)"
+[ "$(state)" = "good=a try=- left=0" ] || fail "bios-back: boot.state is \"$(state)\", not \"good=a try=- left=0\""
+
+echo "kernels A and B: B tried and marked good, a new A put in place by kernels try, A broken and given up on after one try, B booted by itself; a recovery start with no network that marked nothing; by BIOS too: A tried and marked good, B broken and given up on after one try, A booted by itself"
