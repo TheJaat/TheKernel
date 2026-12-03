@@ -1059,9 +1059,17 @@ pub mod arguments {
 /// kept, and copies of the handles - or NONE. An init that finds
 /// STARTED kept knows an init ran before it: it takes what was kept,
 /// and adopts the services still running.
+///
+/// The same protocol is a service's "hold" channel to init (K146): a
+/// service leaves its clients' channels there - an open file's, say -
+/// and takes them back when it is started again. LIST answers OK and the
+/// names kept that begin with the name asked (one per line); FORGET lets
+/// go of what is kept under a name.
 pub mod keeper {
     pub const KEEP: u8 = 1;
     pub const TAKE: u8 = 2;
+    pub const LIST: u8 = 3;
+    pub const FORGET: u8 = 4;
     pub const OK: u8 = 0;
     pub const NONE: u8 = 1;
     /// The longest name a handle is kept under.
