@@ -17,6 +17,9 @@
 #              firmware finds the loader on the EFI system partition,
 #              the loader the kernel beside it, and fs TaajFS in the
 #              second partition - the files are there, programs run
+#   bios       the same disk on a q35 with a BIOS (SeaBIOS): the boot
+#              code install put before the first partition (K134's
+#              BIOS half) finds the kernel on the EFI system partition
 #
 # Between them the host reads the disk: the table (both copies whole),
 # the FAT files byte for byte, TaajFS's files.
@@ -38,7 +41,7 @@ TARGET=$LOG.target
 OTHER=$LOG.other
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.live, $LOG.installed)"
+    echo "FAIL: $1 (logs: $LOG.live, $LOG.installed, $LOG.bios)"
     exit 1
 }
 
@@ -98,7 +101,8 @@ has live dry '^install: nothing written' "install without --erase-target did not
 has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 30 MiB$' "install did not write the partition table"
 has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf$' "install did not fill the EFI system partition"
 has live erase '^install: TaajFS: [0-9]+ files in [0-9]+ directories, [0-9]+ KiB$' "install did not copy the files"
-has live erase '^install: done' "install did not finish"
+has live erase '^install: the BIOS loader, before the first partition$' "install did not write the BIOS loader"
+has live erase '^install: done - the machine can boot TheTaaJ from disk 1 \(UEFI or BIOS\)$' "install did not finish, for UEFI and BIOS"
 grep -aE '^install: .* - disk 1 is not usable' "$LOG.live.text" && fail "live: install failed"
 # Disk 2 was not chosen: every byte of it still zero.
 cmp -s -n $((48 << 20)) "$OTHER" /dev/zero || fail "disk 2, not chosen, was written"
@@ -152,4 +156,19 @@ logged installed '^  command line   slot=a$' "the loader did not give the kernel
 logged installed '^\[kernels\] kernel A: good$' "kernels did not find kernel A good"
 [ "$("$TFSTOOL" get "$TARGET" saved 2>&1)" = "installed" ] || fail "installed: \"saved\" on the disk does not hold \"installed\""
 
-echo "install listed two empty NVMe disks, refused to guess between them, and put TheTaaJ on the one chosen (the other left untouched) - a GPT, an EFI system partition with the loader and kernel (the host read them back byte for byte), TaajFS with every file - and a q35 booted from that disk alone, with UEFI firmware and no CD, and used its files"
+# --- 4. The installed disk boots by BIOS too. ----------------------------
+bios="see~~:kernel,A:,good $(step files 'cat welcome' 'cat saved')"
+bios="$bios $(keys 'echo == end ==') ret ~"
+echo "Booting x86_64 from the installed disk alone, by BIOS (log: $LOG.bios)..."
+KEYS="$bios" QEMU_ARGS="-machine q35 -drive file=$TARGET,format=raw,if=none,id=t0 -device nvme,serial=taaj0009,drive=t0" \
+    SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$LOG.bios" 90
+tr -d '\r' < "$LOG.bios" > "$LOG.bios.text"
+grep -aq '^== end ==$' "$LOG.bios.text" || fail "bios: the steps did not all run - did it boot?"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.bios.text" && fail "bios: the kernel stopped"
+logged bios '^\[FAT\] the EFI system partition read$' "the BIOS loader did not read the EFI system partition"
+logged bios '^  command line   slot=a$' "the BIOS loader did not give the kernel slot=a"
+logged bios '\[fs\] ready: TaajFS on the disk' "fs did not use the installed TaajFS, booted by BIOS"
+has bios files '^Hello from the host$' "a file copied by the installer could not be read, booted by BIOS"
+has bios files '^installed$' "the file written on the installed system could not be read, booted by BIOS"
+
+echo "install listed two empty NVMe disks, refused to guess between them, and put TheTaaJ on the one chosen (the other left untouched) - a GPT, an EFI system partition with the loader and kernel (the host read them back byte for byte), TaajFS with every file - and a q35 booted from that disk alone, with UEFI firmware and no CD, and used its files - and by BIOS too"

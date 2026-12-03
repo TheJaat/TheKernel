@@ -89,10 +89,13 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
 
 /// abi::device::INTERRUPT, the first time: the line the tree names, set
 /// up as it says (edge or level). Off until its driver waits.
-pub fn interrupt(device: &Device, kind: u64) -> Result<&'static InterruptLine, Error> {
+pub fn interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static InterruptLine, Error> {
     let Bus::Mmio { start, interrupt, edge, .. } = device.bus else { return Err(Error::InvalidArgument) };
     if kind != op::WIRED {
         return Err(Error::InvalidArgument);
+    }
+    if index != 0 {
+        return Err(Error::NotFound); // one line, the tree's
     }
     let id = interrupt.ok_or(Error::NotFound)?;
     let line = arch::interrupt_controller().wired(id, edge).ok_or(Error::NotFound)?;

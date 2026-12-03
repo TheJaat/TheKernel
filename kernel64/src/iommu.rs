@@ -1,0 +1,437 @@
+//! The PC's IOMMU, Intel VT-d (K27): each PCI function's DMA confined
+//! to the memory the kernel gave it.
+//!
+//! Without one, a device can write any byte of memory, and its driver -
+//! a program in ring 3, which the kernel otherwise confines - can make
+//! it: hand it any address as a buffer. K77 switches a device's DMA off
+//! when its driver dies; this confines it while the driver runs.
+//!
+//! How (kernel64::vtd has the hardware's shape): every function the
+//! kernel hands out (devices.rs) gets a domain of its own - a context
+//! entry and its own second-level page tables, empty. What the device
+//! may reach is put in them as it is given out:
+//!
+//!   - its DMA memory (`Device::dma`, abi::device::DMA), mapped one to
+//!     one: the address its driver is told is the physical one, with an
+//!     IOMMU or without, so no driver changes;
+//!   - memory of the driver's own that it maps for the device (K80,
+//!     abi::device::DMA_MAP), at an address of the device's own, taken
+//!     from a window, until the mapping's handle is closed;
+//!   - what the firmware says the device's own firmware uses (RMRR),
+//!     one to one.
+//!
+//! Everything else the device writes or reads is refused, and the
+//! refusal said on the log: the unit raises its fault interrupt
+//! (FAULT_VECTOR), and `faults` reads its records.
+//!
+//! Only machines with one remapping unit (QEMU's `-device intel-iommu`,
+//! many PCs) are handled; with more, or none,
+//! devices reach all of memory as before, and the boot log says so.
+//! Interrupt remapping is not used: an MSI is a write to 0xFEEx_xxxx,
+//! which the unit passes as an interrupt, untranslated.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kernel64::acpi::Acpi;
+use kernel64::memory::addr::{phys_to_virt, PhysAddr};
+use kernel64::pci::Address;
+use kernel64::vtd::{self, reg, Dmar, Fault, Window};
+
+use crate::irqlock::IrqLock;
+use crate::mm;
+
+/// Where programs' memory goes in a device's addresses (K80): from
+/// 16 MiB - above anything an ISA-era limit reaches - up to 4 GiB, so
+/// that a device that can make only 32-bit addresses reaches it too.
+/// The device's own DMA memory, mapped one to one, is taken out of it.
+const WINDOW: (u64, u64) = (0x100_0000, 0x1_0000_0000);
+
+/// One function's domain: its top table, the window. (Its number is in
+/// its context entry, and needed nowhere else.)
+struct Domain {
+    address: Address,
+    top: u64,
+    window: Window,
+}
+
+struct Unit {
+    /// The registers, mapped.
+    base: u64,
+    cap: u64,
+    ecap: u64,
+    /// The page tables' depth: 4 (48-bit addresses) or 3 (39-bit).
+    levels: u32,
+    root: u64,
+    domains: Vec<Domain>,
+    /// RMRRs: (bus, device, function, start, end inclusive).
+    reserved: Vec<(u8, u8, u8, u64, u64)>,
+    on: bool,
+}
+
+static UNIT: IrqLock<Option<Unit>> = IrqLock::new(None);
+/// The unit's registers, for the fault interrupt, which takes no lock.
+static REGISTERS: AtomicU64 = AtomicU64::new(0);
+static CAP: AtomicU64 = AtomicU64::new(0);
+
+fn read32(base: u64, register: usize) -> u32 {
+    // SAFETY: a register of the unit, inside its mapped page.
+    unsafe { ((base + register as u64) as *const u32).read_volatile() }
+}
+
+fn write32(base: u64, register: usize, value: u32) {
+    // SAFETY: as `read32`.
+    unsafe { ((base + register as u64) as *mut u32).write_volatile(value) }
+}
+
+fn read64(base: u64, register: usize) -> u64 {
+    // SAFETY: as `read32`.
+    unsafe { ((base + register as u64) as *const u64).read_volatile() }
+}
+
+fn write64(base: u64, register: usize, value: u64) {
+    // SAFETY: as `read32`.
+    unsafe { ((base + register as u64) as *mut u64).write_volatile(value) }
+}
+
+/// Until `done`, or about a second of trying: false if never.
+fn until(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..50_000_000u64 {
+        if done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// A zeroed page for a table: the unit's, for good (or until the
+/// domain's tables go, which they never do: a function keeps its
+/// domain while the machine runs).
+fn table_page() -> Option<u64> {
+    let frame = mm::with_frames(|frames| frames.allocate())?;
+    // SAFETY: a fresh frame, through the direct map.
+    unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, 4096) };
+    Some(frame.as_u64())
+}
+
+fn entries(table: u64) -> *mut u64 {
+    phys_to_virt(PhysAddr::new(table)).as_mut_ptr::<u64>()
+}
+
+impl Unit {
+    /// A GCMD bit set, and waited for in GSTS (`wanted` the bits that
+    /// should then be in it).
+    fn command(&self, bit: u32, wanted: u32) -> bool {
+        let status = read32(self.base, reg::STATUS);
+        write32(self.base, reg::COMMAND, reg::command_from(status, bit));
+        until(|| read32(self.base, reg::STATUS) & wanted == wanted)
+    }
+
+    /// Forgets every context entry and translation it remembers: after
+    /// any change to the tables. (Writes to the tables are in memory
+    /// first: on a unit that does not see the caches, the CPU's lines
+    /// written back.)
+    fn invalidate(&self) {
+        if !reg::coherent(self.ecap) {
+            // SAFETY: wbinvd writes back and drops every cache line;
+            // nothing is lost, only slow - and table changes are rare.
+            unsafe { core::arch::asm!("wbinvd", options(nostack)) };
+        }
+        if reg::needs_write_buffer_flush(self.cap) {
+            self.command(reg::WRITE_BUFFER, 0);
+            until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0);
+        }
+        write64(self.base, reg::CONTEXT_COMMAND, reg::CONTEXT_INVALIDATE_ALL);
+        until(|| read64(self.base, reg::CONTEXT_COMMAND) & (1 << 63) == 0);
+        let iotlb = reg::iotlb(self.ecap) + 8;
+        write64(self.base, iotlb, reg::IOTLB_INVALIDATE_ALL);
+        until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0);
+    }
+
+    fn domain(&mut self, address: Address) -> Option<&mut Domain> {
+        self.domains.iter_mut().find(|d| d.address == address)
+    }
+
+    /// Maps `pages` pages at `at` in `top`'s tables to `physical` on.
+    fn map(&self, top: u64, at: u64, physical: u64, pages: u64, write: bool) -> bool {
+        for n in 0..pages {
+            let (virt, phys) = (at + n * 4096, physical + n * 4096);
+            let mut table = top;
+            for level in (2..=self.levels).rev() {
+                let entry = entries(table).wrapping_add(vtd::index(virt, level));
+                // SAFETY: an entry of a table page of this unit's.
+                let value = unsafe { entry.read_volatile() };
+                table = if value & 3 != 0 {
+                    value & vtd::ENTRY_ADDRESS
+                } else {
+                    let Some(next) = table_page() else { return false };
+                    // SAFETY: as above.
+                    unsafe { entry.write_volatile(vtd::table_entry(next, true)) };
+                    next
+                };
+            }
+            // SAFETY: as above.
+            unsafe { entries(table).add(vtd::index(virt, 1)).write_volatile(vtd::table_entry(phys, write)) };
+        }
+        true
+    }
+
+    /// Takes `pages` pages at `at` out of `top`'s tables. (The tables
+    /// left empty stay, for the next mapping there.)
+    fn unmap(&self, top: u64, at: u64, pages: u64) {
+        for n in 0..pages {
+            let virt = at + n * 4096;
+            let mut table = top;
+            let mut present = true;
+            for level in (2..=self.levels).rev() {
+                // SAFETY: an entry of a table page of this unit's.
+                let value = unsafe { entries(table).add(vtd::index(virt, level)).read_volatile() };
+                if value & 3 == 0 {
+                    present = false;
+                    break;
+                }
+                table = value & vtd::ENTRY_ADDRESS;
+            }
+            if present {
+                // SAFETY: as above.
+                unsafe { entries(table).add(vtd::index(virt, 1)).write_volatile(0) };
+            }
+        }
+    }
+}
+
+/// What `init` found, for the boot log.
+pub enum Found {
+    Nothing,
+    /// A DMAR the kernel cannot use, and why.
+    Unused(&'static str),
+    /// One unit: where, its version, the page tables' depth, domains.
+    Unit { registers: u64, version: u32, levels: u32, domains: u32 },
+}
+
+/// Reads the DMAR and sets the unit up, translation still off: devices
+/// are given domains (`attach`) as they are found, and then `enable`.
+pub fn init(rsdp: u64) -> Found {
+    let memory = mm::DirectMap;
+    let Ok(table) = Acpi::new(&memory, rsdp).and_then(|acpi| acpi.find(&memory, b"DMAR")) else {
+        return Found::Nothing;
+    };
+    let dmar = match Dmar::parse(&table) {
+        Ok(dmar) => dmar,
+        Err(_) => return Found::Unused("its DMAR table is malformed"),
+    };
+    for unit in &dmar.units {
+        kprintln!(
+            "[iommu] DMAR: a remapping unit at {:#x}, segment {}, for {}",
+            unit.registers,
+            unit.segment,
+            if unit.all { alloc::format!("every function ({} named)", unit.scope.len()) } else { alloc::format!("{} named function(s)", unit.scope.len()) }
+        );
+    }
+    let [unit] = dmar.units.as_slice() else {
+        return Found::Unused("more than one remapping unit");
+    };
+    // One unit: every function gets a domain in it, named in its scope
+    // or not. QEMU 10's names each function on the bus rather than
+    // saying "all" (bug 1); a function in no unit's scope never reaches
+    // the unit, and its context entry is simply never read.
+    if unit.segment != 0 {
+        return Found::Unused("its remapping unit is not for segment 0");
+    }
+    let base = mm::map_mmio(unit.registers, 4096);
+    let (version, cap, ecap) = (read32(base, reg::VERSION), read64(base, reg::CAPABILITY), read64(base, reg::EXTENDED));
+    let levels = if reg::walks(cap, 4) {
+        4
+    } else if reg::walks(cap, 3) {
+        3
+    } else {
+        return Found::Unused("it walks neither 3- nor 4-level tables");
+    };
+    let Some(root) = table_page() else { return Found::Unused("no memory for its tables") };
+    let unit = Unit { base, cap, ecap, levels, root, domains: Vec::new(), reserved: dmar.reserved, on: false };
+    // Off, if the firmware left it on, before the tables change.
+    if read32(base, reg::STATUS) & reg::TRANSLATION != 0 {
+        let status = read32(base, reg::STATUS);
+        write32(base, reg::COMMAND, reg::command_from(status, 0) & !reg::TRANSLATION);
+        until(|| read32(base, reg::STATUS) & reg::TRANSLATION == 0);
+    }
+    write64(base, reg::ROOT_TABLE, root);
+    if !unit.command(reg::ROOT_POINTER, reg::ROOT_POINTER) {
+        return Found::Unused("it did not take the root table");
+    }
+    unit.invalidate();
+    REGISTERS.store(base, Ordering::Relaxed);
+    CAP.store(cap, Ordering::Relaxed);
+    let found = Found::Unit { registers: dmar.units[0].registers, version, levels, domains: reg::domains(cap) };
+    *UNIT.lock() = Some(unit);
+    found
+}
+
+/// Gives function `address` a domain of its own, empty: from `enable`
+/// on it reaches nothing until memory is mapped for it (`map_own`,
+/// `map`). With its RMRR memory, if the firmware names any. Nothing
+/// without a unit; false if the unit has no domain or memory left.
+pub fn attach(address: Address) -> bool {
+    let mut held = UNIT.lock();
+    let Some(unit) = held.as_mut() else { return true };
+    if unit.domain(address).is_some() {
+        return true;
+    }
+    // Domain 0 is reserved when the unit caches non-present entries
+    // (CM); never used, simply.
+    let id = unit.domains.len() as u32 + 1;
+    if id >= reg::domains(unit.cap) {
+        return false;
+    }
+    let Some(top) = table_page() else { return false };
+    // The bus's context table, made the first time.
+    let root = entries(unit.root).wrapping_add(2 * usize::from(address.bus));
+    // SAFETY: the root table's entry for this bus (256 of 2 words).
+    let mut context = unsafe { root.read_volatile() } & vtd::ENTRY_ADDRESS;
+    if context == 0 {
+        let Some(page) = table_page() else { return false };
+        let entry = vtd::root_entry(page);
+        // SAFETY: as above.
+        unsafe {
+            root.add(1).write_volatile(entry[1]);
+            root.write_volatile(entry[0]);
+        }
+        context = page;
+    }
+    let slot = usize::from(address.device) << 3 | usize::from(address.function);
+    let entry = vtd::context_entry(top, unit.levels, id as u16);
+    let at = entries(context).wrapping_add(2 * slot);
+    // SAFETY: the context table's entry for this function; the high
+    // word first, the present bit (low word) last.
+    unsafe {
+        at.add(1).write_volatile(entry[1]);
+        at.write_volatile(entry[0]);
+    }
+    let mut domain = Domain { address, top, window: Window::new(WINDOW.0, WINDOW.1) };
+    let reserved: Vec<(u64, u64)> = unit
+        .reserved
+        .iter()
+        .filter(|r| (r.0, r.1, r.2) == (address.bus, address.device, address.function))
+        .map(|r| (r.3 & !0xFFF, (r.4 | 0xFFF) + 1))
+        .collect();
+    for (start, end) in reserved {
+        unit.map(top, start, start, (end - start) / 4096, true);
+        domain.window.remove(start, end);
+    }
+    unit.domains.push(domain);
+    if unit.on {
+        unit.invalidate();
+    }
+    true
+}
+
+/// Function `address`'s own DMA memory (`Device::dma`): mapped one to
+/// one, for good.
+pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
+    let mut held = UNIT.lock();
+    let Some(unit) = held.as_mut() else { return true };
+    let Some(domain) = unit.domains.iter_mut().find(|d| d.address == address) else { return false };
+    domain.window.remove(physical, physical + pages * 4096);
+    let top = domain.top;
+    let mapped = unit.map(top, physical, physical, pages, true);
+    if unit.on {
+        unit.invalidate();
+    }
+    mapped
+}
+
+/// Memory of a program's for function `address` (K80): its `frames`,
+/// in order, at an address of the device's own below `limit`, taken
+/// from its window. None without a unit (nothing to confine with), or
+/// with no room.
+pub fn map(address: Address, frames: &[PhysAddr], limit: u64) -> Option<u64> {
+    let mut held = UNIT.lock();
+    let unit = held.as_mut()?;
+    let levels = unit.levels;
+    let domain = unit.domains.iter_mut().find(|d| d.address == address)?;
+    let pages = frames.len() as u64;
+    let at = domain.window.take(pages, limit.min(1 << (12 + 9 * levels)))?;
+    let top = domain.top;
+    let mut mapped = true;
+    for (n, frame) in frames.iter().enumerate() {
+        mapped &= unit.map(top, at + n as u64 * 4096, frame.as_u64(), 1, true);
+    }
+    if !mapped {
+        unit.unmap(top, at, pages);
+        if let Some(domain) = unit.domain(address) {
+            domain.window.give(at, pages);
+        }
+        return None;
+    }
+    if unit.on {
+        unit.invalidate();
+    }
+    Some(at)
+}
+
+/// Takes back what `map` gave: the device reaches those pages no more
+/// once this returns (its cached translations dropped, its writes in
+/// flight drained - IOTLB_INVALIDATE_ALL asks for both).
+pub fn unmap(address: Address, at: u64, pages: u64) {
+    let mut held = UNIT.lock();
+    let Some(unit) = held.as_mut() else { return };
+    let Some(top) = unit.domain(address).map(|d| d.top) else { return };
+    unit.unmap(top, at, pages);
+    unit.invalidate();
+    if let Some(domain) = unit.domain(address) {
+        domain.window.give(at, pages);
+    }
+}
+
+/// Translation on: from now on a device reaches only what is mapped for
+/// it. The fault interrupt to the boot CPU's `vector`.
+pub fn enable(apic: u8, vector: u8) -> bool {
+    let mut held = UNIT.lock();
+    let Some(unit) = held.as_mut() else { return false };
+    let (address, data) = kernel64::pci::msi_message(apic, vector);
+    write32(unit.base, 0x3C, data); // FEDATA
+    write32(unit.base, 0x40, address as u32); // FEADDR
+    write32(unit.base, 0x44, (address >> 32) as u32); // FEUADDR
+    write32(unit.base, reg::FAULT_CONTROL, 0); // IM off: faults interrupt
+    unit.invalidate();
+    unit.on = unit.command(reg::TRANSLATION, reg::TRANSLATION);
+    unit.on
+}
+
+/// From the fault interrupt: each fault recorded, said, and cleared.
+/// No lock: the registers alone.
+pub fn faults() {
+    let base = REGISTERS.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let (first, count) = reg::fault_records(CAP.load(Ordering::Relaxed));
+    let status = read32(base, reg::FAULT_STATUS);
+    let mut index = ((status >> 8) & 0xFF) as usize % count;
+    if status & reg::FAULT_PENDING != 0 {
+        for _ in 0..count {
+            let at = first + 16 * index;
+            let (low, high) = (read64(base, at), read64(base, at + 8));
+            let Some(fault) = Fault::from_words(low, high) else { break };
+            kprintln!(
+                "[iommu] refused: {:02x}:{:02x}.{} {} {:#x} - {} (reason {:#04x})",
+                fault.bus,
+                fault.device,
+                fault.function,
+                if fault.write { "writing" } else { "reading" },
+                fault.address,
+                fault.why(),
+                fault.reason
+            );
+            // F is cleared by writing 1 to it.
+            write32(base, at + 12, 1 << 31);
+            index = (index + 1) % count;
+        }
+    }
+    if status & reg::FAULT_OVERFLOW != 0 {
+        kprintln!("[iommu] more faults than its records: some not said");
+    }
+    // PFO cleared; PPF clears itself as the records do.
+    write32(base, reg::FAULT_STATUS, reg::FAULT_OVERFLOW);
+}

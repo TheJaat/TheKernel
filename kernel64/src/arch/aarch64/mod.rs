@@ -56,6 +56,16 @@ pub fn console_empty() -> bool {
     pl011::transmit_empty()
 }
 
+/// No transmit interrupt here (K22): the PL011's one line is the
+/// `serial` driver's, receiving. The tick writes while the transmit
+/// queue is empty instead - `console::transmit_by_interrupt` is never
+/// called, so these two are never used.
+pub fn console_transmit_interrupt(_on: bool) {}
+
+pub fn console_fill(_next: impl FnMut() -> Option<u8>) -> usize {
+    0
+}
+
 /// Points the CPU at the kernel's exception vectors: from here on a
 /// fault is a message rather than silence.
 pub fn init_cpu() {

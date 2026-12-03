@@ -25,10 +25,13 @@ impl InterruptController for LocalApic {
     }
 
     /// A device line, its vector, and the message that raises it on
-    /// this CPU (MSI and MSI-X write the same).
-    fn message(&self) -> Option<(&'static InterruptLine, u64, u32)> {
+    /// CPU `cpu` (round the CPUs there are; MSI and MSI-X write the
+    /// same). A device's several queues each on a CPU of its own (K79):
+    /// their interrupts taken, and their waiters woken, in parallel.
+    fn message(&self, cpu: usize) -> Option<(&'static InterruptLine, u64, u32)> {
         let (n, line) = interrupts::allocate_device_line()?;
-        let (vector, apic) = platform::device_vector(n);
+        let (vector, boot) = platform::device_vector(n);
+        let apic = smp::apic_id_of(cpu).map_or(boot, |id| id as u8);
         let (address, data) = kernel64::pci::msi_message(apic, vector);
         Some((line, address, data))
     }

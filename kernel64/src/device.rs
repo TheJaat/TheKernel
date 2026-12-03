@@ -19,6 +19,7 @@
 //! request, the same way for every device.
 
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::device::{self as op, Bar};
@@ -44,9 +45,10 @@ pub enum Bus {
 /// One device, as handed out.
 pub struct Device {
     pub bus: Bus,
-    /// Its interrupt, once asked for: the kind, and the line. For good -
-    /// a restarted driver is given the same one again.
-    interrupt: SpinLock<Option<(u64, &'static InterruptLine)>>,
+    /// Its interrupts, as asked for: the kind (one for all), and each
+    /// entry's line (K79: an MSI-X device may have several). For good -
+    /// a restarted driver is given the same ones again.
+    interrupts: SpinLock<Vec<(u64, u16, &'static InterruptLine)>>,
     /// DMA pages given for it so far, at most op::DMA_PAGES_MAX.
     dma_pages: AtomicU64,
     /// Whether its decoding is on (PCI).
@@ -110,7 +112,7 @@ impl Device {
         Device {
             bus,
             coherent,
-            interrupt: SpinLock::new(None),
+            interrupts: SpinLock::new(Vec::new()),
             dma_pages: AtomicU64::new(0),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
@@ -119,7 +121,7 @@ impl Device {
 
     /// The kind of interrupt it was given, if any.
     pub fn interrupt_kind(&self) -> Option<u64> {
-        self.interrupt.lock().map(|(kind, _)| kind)
+        self.interrupts.lock().first().map(|&(kind, _, _)| kind)
     }
 
     /// Turns its decoding on, the first time (PCI).
@@ -129,26 +131,28 @@ impl Device {
         }
     }
 
-    /// The device's interrupt of `kind`: the one it has, or a new one
-    /// from `make` if it has none yet.
-    fn interrupt(&self, kind: u64, make: impl FnOnce() -> Result<&'static InterruptLine, Error>) -> Result<&'static InterruptLine, Error> {
-        let mut given = self.interrupt.lock();
-        match *given {
-            Some((had, line)) if had == kind => Ok(line),
-            // It has one interrupt, for good, of another kind: none of
-            // this one. NotFound, as for a device without it - so that
-            // a restarted driver trying its kinds in order (MSI-X, then
-            // MSI) comes to the one it had (TheTaaJ entry 171, bug 2).
-            Some(_) => Err(Error::NotFound),
-            None => {
-                let line = make()?;
-                *given = Some((kind, line));
-                Ok(line)
-            }
+    /// The device's interrupt `index` of `kind`: the one it has, or a
+    /// new one from `make` if it has none yet.
+    fn interrupt(&self, kind: u64, index: u16, make: impl FnOnce() -> Result<&'static InterruptLine, Error>) -> Result<&'static InterruptLine, Error> {
+        let mut given = self.interrupts.lock();
+        if let Some(&(_, _, line)) = given.iter().find(|&&(had, n, _)| had == kind && n == index) {
+            return Ok(line);
         }
+        // It has interrupts, for good, of another kind: none of this
+        // one. NotFound, as for a device without it - so that a
+        // restarted driver trying its kinds in order (MSI-X, then MSI)
+        // comes to the one it had (TheTaaJ entry 171, bug 2).
+        if given.first().is_some_and(|&(had, _, _)| had != kind) {
+            return Err(Error::NotFound);
+        }
+        given.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        let line = make()?;
+        given.push((kind, index, line));
+        Ok(line)
     }
 
-    /// Contiguous memory for it to DMA to, and where it is.
+    /// Contiguous memory for it to DMA to, and where it is - mapped for
+    /// it, one to one, in the IOMMU if there is one (K27).
     fn dma(&self, pages: u64) -> Result<(MemoryObject, u64), Error> {
         if pages == 0 || pages > op::DMA_PAGES_MAX {
             return Err(Error::InvalidArgument);
@@ -158,11 +162,83 @@ impl Device {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             return Err(Error::InvalidArgument);
         }
-        MemoryObject::contiguous(pages).ok_or_else(|| {
+        let (memory, physical) = MemoryObject::contiguous(pages).ok_or_else(|| {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             Error::OutOfMemory
-        })
+        })?;
+        // (On the PC every device is a PCI function.)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let Bus::Pci(address) = self.bus;
+            if !crate::iommu::map_own(address, physical, pages) {
+                kprintln!("[iommu] {address}: its DMA memory could not be mapped for it");
+            }
+        }
+        Ok((memory, physical))
     }
+}
+
+/// Memory of a program's mapped for its device (K80): the device reaches
+/// it, at `at`, while this is alive - a driver's handle, or a copy. The
+/// object is held, so its frames stay its own and stay put; and counted
+/// as a writable mapping, so it cannot be sealed meanwhile. Dropped, the
+/// mapping goes, and the device's cached translations with it.
+pub struct DmaMapping {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    address: kernel64::pci::Address,
+    memory: Arc<MemoryObject>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    at: u64,
+}
+
+impl Drop for DmaMapping {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        crate::iommu::unmap(self.address, self.at, self.memory.frames().len() as u64);
+        self.memory.writable_unmapped();
+    }
+}
+
+/// abi::device::DMA_MAP: memory object `handle` mapped for `device`,
+/// below 2^`bits` in its addresses.
+fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64) -> Result<DmaMapping, Error> {
+    let limit = match bits {
+        0 | 64 => u64::MAX,
+        // A device that cannot reach a page's worth of addresses is none.
+        13..=63 => 1 << bits,
+        _ => return Err(Error::InvalidArgument),
+    };
+    // Plain memory: a pager's pages come and go, a device's are not the
+    // program's, and a sealed object is written by nobody.
+    if memory.pager().is_some() || !memory.owned() || memory.frames().is_empty() {
+        return Err(Error::InvalidArgument);
+    }
+    let address = match device.bus {
+        Bus::Pci(address) => address,
+        #[allow(unreachable_patterns)] // the PC has no other kind
+        _ => return Err(Error::NotFound),
+    };
+    if !memory.writable_mapped() {
+        return Err(Error::AccessDenied); // sealed
+    }
+    #[cfg(target_arch = "x86_64")]
+    let at = crate::iommu::map(address, memory.frames(), limit);
+    #[cfg(not(target_arch = "x86_64"))]
+    let at: Option<u64> = {
+        let _ = limit;
+        None
+    };
+    match at {
+        Some(at) => Ok(DmaMapping { address, memory, at }),
+        None => {
+            memory.writable_unmapped();
+            // No IOMMU (or no room in the device's addresses).
+            Err(Error::NotFound)
+        }
+    }
+}
+
+impl Device {
 }
 
 /// call::DEVICE.
@@ -172,7 +248,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         Object::Device(device) => Arc::clone(device),
         _ => return Err(Error::WrongType),
     };
-    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER) {
+    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP) {
         return Err(Error::TooManyHandles);
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
@@ -184,7 +260,12 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             insert(object)
         }
         op::INTERRUPT => {
-            let line = device.interrupt(argument, || new_interrupt(&device, argument))?;
+            // The kind, and which of its entries (K79).
+            let (kind, index) = (argument & 0xFFFF, (argument >> 16) as u16);
+            if argument >> 32 != 0 {
+                return Err(Error::InvalidArgument);
+            }
+            let line = device.interrupt(kind, index, || new_interrupt(&device, kind, index))?;
             insert(Object::Interrupt(line))
         }
         op::DMA => {
@@ -194,6 +275,17 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             insert(Object::Memory(Arc::new(memory)))
         }
         op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device))),
+        op::DMA_MAP => {
+            let bits = crate::process::copy_from_user(out, 8)?;
+            let bits = u64::from_le_bytes(bits[..8].try_into().map_err(|_| Error::BadAddress)?);
+            let memory = match process.handles.lock().get(argument, Rights(abi::rights::WRITE))? {
+                Object::Memory(memory) => Arc::clone(memory),
+                _ => return Err(Error::WrongType),
+            };
+            let mapping = dma_map(&device, memory, bits)?;
+            crate::process::copy_to_user(out, &mapping.at.to_le_bytes())?;
+            insert(Object::DmaMapping(Arc::new(mapping)))
+        }
         op::COHERENT => Ok(u64::from(device.coherent)),
         _ => Err(Error::InvalidArgument),
     }
@@ -216,10 +308,10 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
     }
 }
 
-fn new_interrupt(device: &Device, kind: u64) -> Result<&'static InterruptLine, Error> {
+fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static InterruptLine, Error> {
     match device.bus {
-        Bus::Pci(_) => crate::devices::interrupt(device, kind),
+        Bus::Pci(_) => crate::devices::interrupt(device, kind, index),
         #[cfg(target_arch = "aarch64")]
-        Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind),
+        Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
     }
 }
