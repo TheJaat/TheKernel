@@ -1125,6 +1125,11 @@ impl Loaded {
     pub fn layout(&self) -> (u64, u64) {
         (self.process.stack.end, self.process.mappings.lock().base())
     }
+
+    /// Where it starts: its entry point.
+    pub fn entry(&self) -> u64 {
+        self.entry
+    }
 }
 
 impl core::ops::Deref for Loaded {
@@ -1215,7 +1220,10 @@ fn load_from(
     shared: Option<&Arc<MemoryObject>>,
 ) -> Result<Loaded, LoadError> {
     // Below the mapping area, and off its first page's neighbour.
-    let image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    let mut image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    if image.movable {
+        image.place(program_base(&image), MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    }
     let mut pages = default_limit();
     if let Some(loader) = current() {
         pages = pages.min(loader.account.limit());
@@ -1243,7 +1251,15 @@ fn load_from(
         // A page at `virt`: zeroed, then `bytes` of the file from
         // `from` written at `at` in it.
         // Or, if `shared` is given, that frame of the sealed object's.
-        let mut map_page = |virt: u64, flags: Flags, at: usize, from: u64, bytes: usize, shared: Option<PhysAddr>| {
+        // And `fixes`, a movable program's relocations in it (K25),
+        // written over what the file had there.
+        let mut map_page = |virt: u64,
+                            flags: Flags,
+                            at: usize,
+                            from: u64,
+                            bytes: usize,
+                            shared: Option<PhysAddr>,
+                            fixes: &[elf::Relocation]| {
             if let Some(frame) = shared {
                 if !flags.contains(Flags::NO_EXECUTE) {
                     mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
@@ -1278,6 +1294,11 @@ fn load_from(
             // nothing: its `from` may be past the end.)
             if bytes > 0 {
                 file.read(from, &mut contents[at..at + bytes]);
+            }
+            // elf.rs checked each lies whole inside one page of the image.
+            for fix in fixes {
+                let at = (fix.address - virt) as usize;
+                contents[at..at + 8].copy_from_slice(&fix.value.to_le_bytes());
             }
             // Instructions, written as data: some CPUs must be told
             // before they will run what was written.
@@ -1315,11 +1336,13 @@ fn load_from(
                 // frame (J29). Not OWNED: the object frees it, not the
                 // tables. Not charged: it is counted already, to whoever
                 // made the object.
+                // A page with relocations differs from the file's: a copy.
                 let whole = (page + PAGE_SIZE).min(segment.virtual_range.end) <= start + length;
+                let fixes = image.relocations_in(page);
                 let frame = shared
-                    .filter(|_| whole)
+                    .filter(|_| whole && fixes.is_empty())
                     .and_then(|object| whole_page_of(object, offset - (from - page)));
-                map_page(page, flags, (from - page) as usize, offset, bytes, frame)?;
+                map_page(page, flags, (from - page) as usize, offset, bytes, frame, fixes)?;
             }
         }
         Ok(())
@@ -1332,8 +1355,9 @@ fn load_from(
     // ASLR (K25, journal entry 255): the stack's top lowered by up to
     // 64 MiB (16,384 places), and memory_reserve's search begins at a
     // random page of the first quarter of the mapping area (24 TiB:
-    // about 6 billion places). The program itself stays where it was
-    // linked: its code is not position-independent yet.
+    // about 6 billion places). A position-independent program's code
+    // and data were placed above (`program_base`); one linked for a
+    // fixed address stays there.
     let (stack_top, mappings) = randomized_layout();
     let process = Arc::new(Process {
         pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
@@ -1381,6 +1405,37 @@ fn load_from(
     Ok(Loaded { process, entry: image.entry })
 }
 
+/// Where position-independent programs go (K25): 1 TiB from 4 GiB,
+/// below the mapping area and far from a fixed program's 4 MiB.
+const PROGRAM_AREA: core::ops::Range<u64> = 0x1_0000_0000..0x101_0000_0000;
+
+/// ASLR (K25), on unless the kernel's command line says "aslr=off":
+/// then each program is where it was linked, and its stack and memory
+/// where they always were - the same addresses every run, to debug by.
+static ASLR: AtomicBool = AtomicBool::new(true);
+
+pub fn set_aslr(on: bool) {
+    ASLR.store(on, Ordering::Relaxed);
+}
+
+pub fn aslr() -> bool {
+    ASLR.load(Ordering::Relaxed)
+}
+
+/// Where a movable program's first page goes: a random multiple of its
+/// alignment in PROGRAM_AREA - 2^28 places for one of 4 KiB pages - or,
+/// with ASLR off, where it was linked (if that is in user space).
+fn program_base(image: &elf::Image) -> u64 {
+    let span = image.span();
+    if !aslr() {
+        return if span.start >= elf::LOWEST_ADDRESS { span.start } else { PROGRAM_AREA.start };
+    }
+    // At most elf::MEMORY_MAX, so there is room.
+    let size = (span.end - span.start).next_multiple_of(image.align);
+    let places = (PROGRAM_AREA.end - PROGRAM_AREA.start - size) / image.align + 1;
+    PROGRAM_AREA.start + crate::random::number() % places * image.align
+}
+
 /// Where a new process's stack ends, and its mapping area searched
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
 /// when it works out the top from its own frame.
@@ -1390,6 +1445,9 @@ fn randomized_layout() -> (u64, Regions<Mapping>) {
     let (a, b) = (crate::random::number(), crate::random::number());
     let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;
     let mut mappings = Regions::new(MAPPING_AREA);
+    if !aslr() {
+        return (USER_STACK_TOP, mappings);
+    }
     mappings.set_base(MAPPING_AREA.start + (b % quarter) * PAGE_SIZE);
     (stack_top, mappings)
 }

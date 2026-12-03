@@ -757,6 +757,7 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     // As the PC's kernel says it (the boot menu's test looks for it).
     if let Some(line) = machine.command_line.get() {
         kprintln!("  command line   {line}");
+        options(line);
     }
     for range in machine.memory() {
         kprintln!(
@@ -926,6 +927,15 @@ fn report_platform(p: &arch::platform::Report) {
 
 /// The end of booting: the boot thread's work is done, so it exits and
 /// leaves the CPU to the threads it started - and to the idle thread.
+/// The kernel's own options on its command line; the rest is init's.
+/// Read before the first program is loaded.
+fn options(line: &str) {
+    if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
+        process::set_aslr(false);
+        kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
+    }
+}
+
 fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
@@ -1103,6 +1113,7 @@ fn report(info: &BootInfo) {
     }
     if let Some(line) = info.command_line() {
         kprintln!("  command line   {line}");
+        options(line);
     }
     if let Some(fb) = info.framebuffer() {
         kprintln!(
