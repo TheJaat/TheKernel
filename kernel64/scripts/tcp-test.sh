@@ -42,6 +42,10 @@
 #                                   machine could not have had by chance;
 #                                   the RTC written too
 #   netinfo                         what the service counted
+#   netsurvive                      the network service ended and started
+#                                   again (K59): two sockets and a port
+#                                   listened on kept, a connection told
+#                                   the network went away (netsurvive.rs)
 #
 # Meanwhile the host connects to tcpecho and to cnet (see tcp-host.py).
 
@@ -108,7 +112,7 @@ $(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
 $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
 $(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
 $(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
-$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~"
+$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
 # Every packet to LOG.pcap: when netinfo counts a "no such connection"
 # answer, tcp-resets.py says which segment it answered (TheTaaJ K52).
@@ -172,6 +176,10 @@ if ! grep -aEq '^tcp +[0-9]+ segments in, [0-9]+ sent again, 0 answered "no such
     python3 -I "$HERE/tcp-resets.py" "$LOG.pcap"
     fail "netinfo did not count the segments, or the machine answered \"no such connection\" (packets: $LOG.pcap)"
 fi
+said '^\[net\] asked to end \(K59' "netsurvive did not have the network service end (K59)"
+said '^\[net\] taken back from the last one: sockets [2-9][0-9]*, listeners [1-9][0-9]*; gone 0' "the network service started again did not take back the sockets and the listener (K59)"
+said '^\[netsurvive\] [0-9]+ checks, all passed' "netsurvive found a socket, a listener or a connection not as K59 says"
+said '^net checked' "the shell did not go on after netsurvive"
 grep -a 'broke' "$LOG" && fail "a connection broke"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 exit 0

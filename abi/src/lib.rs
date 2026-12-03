@@ -3584,6 +3584,11 @@ pub mod net {
     /// server (16), then each address: address (16), prefix (1), state
     /// (1: ADDRESS_*)]`; a router or name server of all zeros is none.
     pub const INFO6: u8 = 14;
+    /// `[RESTART]`, net.admin's (K59's test): the service answers
+    /// `[OK]` and ends, and init starts it again - as if it had crashed.
+    /// Its sockets and listeners are taken back by the new one; its
+    /// connections end, each program told the network went away.
+    pub const RESTART: u8 = 15;
     /// An address's state, in INFO6's answer.
     pub const ADDRESS_TENTATIVE: u8 = 0;
     pub const ADDRESS_PREFERRED: u8 = 1;
