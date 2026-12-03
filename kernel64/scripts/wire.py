@@ -26,6 +26,8 @@ The frames it knows are of the type set aside for experiments:
     3 STRANGERS  a frame to another card, one to a group, and then one
                  to everyone, as 0x83
     4 LONG n     as BURST, of frames of 1514 bytes
+    5 HOLD       as ECHO, but the answer kept until asked for
+    6 RELEASE n  the next n answers kept, sent in the order kept
     9            must never be seen: niccheck puts it in what the driver
                  is to refuse
 """
@@ -34,7 +36,7 @@ import socket
 import sys
 
 TYPE = b"\x88\xb5"
-ECHO, BURST, STRANGERS, LONG_BURST, NEVER = 1, 2, 3, 4, 9
+ECHO, BURST, STRANGERS, LONG_BURST, HOLD, RELEASE, NEVER = 1, 2, 3, 4, 5, 6, 9
 ECHOED, BURST_FRAME, AFTER_STRANGERS = 0x81, 0x82, 0x83
 FLIP = 0x5A
 BURST_LENGTH = 100
@@ -44,6 +46,12 @@ MINE = bytes.fromhex("020000000001")
 ANOTHER_CARD = bytes.fromhex("020000000099")
 A_GROUP = bytes.fromhex("01005e000001")
 EVERYONE = b"\xff" * 6
+
+
+# Each byte flipped, at C's speed: byte by byte in Python, a burst of
+# long frames to echo outran this program, and the host's buffer for
+# QEMU's datagrams dropped some (net-6b's full ring, 170 at once).
+FLIPPED = bytes(byte ^ FLIP for byte in range(256))
 
 
 def pattern(number, i):
@@ -68,7 +76,8 @@ def main():
 
     frames = 0
     card = None
-    answered = {ECHO: 0, BURST: 0, STRANGERS: 0, LONG_BURST: 0}
+    answered = {ECHO: 0, BURST: 0, STRANGERS: 0, LONG_BURST: 0, HOLD: 0, RELEASE: 0}
+    held = []
     wrong = []
 
     def fault(what):
@@ -102,9 +111,19 @@ def main():
         elif source != card:
             fault("frames from two different addresses")
         kind, number = frame[14], frame[15]
-        if kind == ECHO:
-            data = bytes(byte ^ FLIP for byte in frame[16:])
-            ours.sendto(source + MINE + TYPE + bytes([ECHOED, number]) + data, theirs)
+        if kind in (ECHO, HOLD):
+            data = frame[16:].translate(FLIPPED)
+            answer = source + MINE + TYPE + bytes([ECHOED, number]) + data
+            if kind == ECHO:
+                ours.sendto(answer, theirs)
+            else:
+                held.append(answer)
+        elif kind == RELEASE:
+            if number > len(held):
+                fault(f"asked for {number} answers kept, and {len(held)} are")
+            for answer in held[:number]:
+                ours.sendto(answer, theirs)
+            del held[:number]
         elif kind in (BURST, LONG_BURST):
             length = BURST_LENGTH if kind == BURST else FRAME_MAX
             for n in range(number):
@@ -123,7 +142,7 @@ def main():
         answered[kind] += 1
 
     address = ":".join(f"{byte:02x}" for byte in card) if card else "nobody"
-    counted = f"{frames} frames from {address}: {answered[ECHO]} to echo, {answered[BURST] + answered[LONG_BURST]} asking for a burst, {answered[STRANGERS]} for frames to others"
+    counted = f"{frames} frames from {address}: {answered[ECHO] + answered[HOLD]} to echo, {answered[BURST] + answered[LONG_BURST]} asking for a burst, {answered[STRANGERS]} for frames to others"
     with open(verdict_file, "w") as file:
         if wrong:
             file.write(f"wire: FAIL: {'; '.join(wrong)} ({counted})\n")
