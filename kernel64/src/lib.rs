@@ -47,4 +47,5 @@ pub mod rtc;
 pub mod sched;
 pub mod smp;
 pub mod sync;
+pub mod vtd;
 pub mod symbols;

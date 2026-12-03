@@ -37,7 +37,9 @@ impl InterruptController for Gic {
     /// interrupt of its own, edge-triggered - a message is one event -
     /// and the frame's address and that number as the message. None
     /// without one (GICv3's ITS is not set up).
-    fn message(&self) -> Option<(&'static InterruptLine, u64, u32)> {
+    /// Every one to the boot CPU still: the GIC's distributor routes
+    /// shared interrupts, and it is told to send them all there.
+    fn message(&self, _cpu: usize) -> Option<(&'static InterruptLine, u64, u32)> {
         let (number, address) = gic::v2m_message()?;
         let line = interrupts::allocate_device_line_for(number)?;
         gic::enable_shared(number, true);

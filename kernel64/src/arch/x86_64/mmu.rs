@@ -131,11 +131,41 @@ pub unsafe fn set_control(control: Control) {
 
 // ---- what the memory manager asks of any CPU ---------------------------
 
+/// How far the kernel's addresses are from where its bytes really are:
+/// `virtual - physical`, for anything in the image. The kernel is linked
+/// to run at KERNEL_WINDOW + 1 MiB; the BIOS loader puts it at physical
+/// 1 MiB, so this is KERNEL_WINDOW. The UEFI loader may put it anywhere
+/// in the first gigabyte, a whole number of 2 MiB pages up (K135), and
+/// maps the window there: the boot info says where (`set_image_place`).
+static IMAGE_DELTA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(crate::mm::KERNEL_WINDOW);
+
+/// The 2 MiB pages the loaders map the window with: a moved image is
+/// moved by whole ones.
+const WINDOW_PAGE: u64 = 2 << 20;
+
+/// Records where the loader put the image (K135), from the boot info:
+/// called once, before anything below is asked. A place the window
+/// cannot map is the loader's mistake, said at once.
+pub fn set_image_place(physical: u64, virtual_address: u64) {
+    let delta = virtual_address.wrapping_sub(physical);
+    let moved = crate::mm::KERNEL_WINDOW.wrapping_sub(delta);
+    assert!(
+        virtual_address >= crate::mm::KERNEL_WINDOW && moved.is_multiple_of(WINDOW_PAGE) && moved < 1 << 30,
+        "the loader put the kernel at physical {physical:#x} for virtual {virtual_address:#x}: not a whole number of 2 MiB pages up from where it is linked, inside the first GiB"
+    );
+    IMAGE_DELTA.store(delta, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How far up from its linked place the loader put the image: 0 from
+/// the BIOS loader, perhaps more from UEFI's (K135).
+pub fn image_moved() -> u64 {
+    crate::mm::KERNEL_WINDOW - IMAGE_DELTA.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the byte the kernel sees at `virt`, an address inside its own
-/// image, really is. On a PC the loader always puts the image at the
-/// same place: the kernel's window is physical memory from 0.
+/// image, really is.
 pub fn kernel_physical(virt: u64) -> u64 {
-    virt - crate::mm::KERNEL_WINDOW
+    virt - IMAGE_DELTA.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The physical memory that can be read and written, at its physical

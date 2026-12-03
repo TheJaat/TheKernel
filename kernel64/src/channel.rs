@@ -35,6 +35,9 @@ pub struct Message<H> {
     /// The priority its sender ran at (K65), lent to the thread that
     /// takes it while it serves it; None for the kernel's own.
     pub priority: Option<i8>,
+    /// Its sender's scheduling context, if it lent its priority and
+    /// runs on one (K98): what the thread that serves it is charged to.
+    pub client: Option<alloc::sync::Arc<crate::policy::SchedContext>>,
 }
 
 pub struct Channel<H> {
@@ -113,7 +116,7 @@ mod tests {
     use super::*;
 
     fn msg(text: &str) -> Message<u32> {
-        Message { data: text.as_bytes().to_vec(), handles: Vec::new(), charge: None, priority: None }
+        Message { data: text.as_bytes().to_vec(), handles: Vec::new(), charge: None, priority: None, client: None }
     }
 
     fn text(m: Message<u32>) -> String {
@@ -139,7 +142,7 @@ mod tests {
         let mut c = Channel::new(2);
         c.send(0, msg("a")).ok().unwrap();
         c.send(0, msg("b")).ok().unwrap();
-        let (error, back) = c.send(0, Message { data: vec![], handles: vec![7], charge: None, priority: None }).err().unwrap();
+        let (error, back) = c.send(0, Message { data: vec![], handles: vec![7], charge: None, priority: None, client: None }).err().unwrap();
         assert_eq!(error, Error::QueueFull);
         assert_eq!(back.handles, vec![7], "the handle comes back to the sender");
         c.receive(1);
@@ -164,8 +167,8 @@ mod tests {
     #[test]
     fn what_waits_at_both_ends_can_be_looked_at() {
         let mut c = Channel::new(4);
-        c.send(0, Message { data: vec![], handles: vec![1, 2], charge: None, priority: None }).ok().unwrap();
-        c.send(1, Message { data: vec![], handles: vec![3], charge: None, priority: None }).ok().unwrap();
+        c.send(0, Message { data: vec![], handles: vec![1, 2], charge: None, priority: None, client: None }).ok().unwrap();
+        c.send(1, Message { data: vec![], handles: vec![3], charge: None, priority: None, client: None }).ok().unwrap();
         let mut carried: Vec<u32> = c.queued().flat_map(|m| m.handles.iter().copied()).collect();
         carried.sort();
         assert_eq!(carried, vec![1, 2, 3]);

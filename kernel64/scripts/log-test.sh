@@ -73,7 +73,8 @@ else
     has "$LOG.first" "${LINE}peek +error +broke a rule: page fault at 0x[0-9a-f]+, reading 0xffffffff80100000: (not allowed|nothing there)$" "peek's report did not say what it did"
     has "$LOG.first" "${LINE}peek +error +    rip 0x[0-9a-f]{16} +rsp 0x[0-9a-f]{16}" "peek's report did not give its registers"
 fi
-has "$LOG.first" "${LINE}peek +error +   0x0+400000-0x[0-9a-f]+ r-x its program$" "peek's report did not give its memory"
+# Its program's code: wherever K25 put it - a random place, every run.
+has "$LOG.first" "${LINE}peek +error +   0x[0-9a-f]+-0x[0-9a-f]+ r-x its program$" "peek's report did not give its memory"
 # A report longer than one of the ring's records (AArch64's, with its
 # 31 registers) is one report, its lines whole - not two with a header
 # between the halves of a line, the file written over by its second half.

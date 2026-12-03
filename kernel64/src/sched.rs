@@ -127,14 +127,35 @@ pub enum State {
 
 /// How many ticks a thread may run before others get a turn.
 pub const SLICE: u64 = 2;
+/// The same in nanoseconds (100 ticks a second, abi::TICKS_PER_SECOND):
+/// a fair thread's slice of virtual time at nice 0 (K99).
+const SLICE_NS: u64 = SLICE * 10_000_000;
+/// The same, in the unit of virtual time: microseconds of a nice-0
+/// thread's running.
+const SLICE_V: u64 = SLICE_NS / 1000;
 
 /// Priorities: lower is more important, as with `nice`.
 pub type Priority = i8;
 pub const HIGHEST: Priority = -20;
 pub const LOWEST: Priority = 19;
 pub const DEFAULT: Priority = 0;
-/// How many priorities there are: one queue each.
-const LEVELS: usize = (LOWEST - HIGHEST + 1) as usize;
+/// The classes (K99), as the levels of a queue, the first served first:
+/// - **real time**, priorities -20 to -1: a FIFO per priority, strictly
+///   in order - what K20's interactive and watched services run at, and
+///   what a scheduling context's budget (K97) keeps in bounds;
+/// - **fair** (`FAIR`), priorities 0 to 18: one level, ordered by
+///   virtual deadline - each thread gets the CPU in proportion to its
+///   nice value's weight (`policy::weight`), and each process the same
+///   share, however many threads it has (K100; `account`);
+/// - **background** (`BACKGROUND`), priority 19: a FIFO, run only when
+///   nothing else wants the CPU.
+const FAIR: usize = 20;
+const BACKGROUND: usize = 21;
+const LEVELS: usize = 22;
+/// The low 56 bits of a key: where in its level.
+const PLACE: u64 = (1 << 56) - 1;
+/// A key past every queued thread's: "anyone at all" (`bound`).
+const ANYONE: u64 = ((LEVELS as u64 - 1) << 56) | PLACE;
 /// Every CPU, as an affinity.
 pub const ANY_CPU: u64 = u64::MAX;
 
@@ -206,11 +227,22 @@ struct Rec {
     /// read here, and finds the same number again, has it fixed.
     rq: AtomicUsize,
     settings: SpinLock<Settings>,
+    /// Its virtual run time (K99), in microseconds of a nice-0 thread's
+    /// running: what orders the fair class. Grown only by the CPU
+    /// running it (`account`), and set (`place`) only while it is on no
+    /// CPU and in no queue, under its settings.
+    vruntime: AtomicU64,
+    /// The group whose share it is part of (K100): its process's. None
+    /// for the kernel's own threads, and in most host tests.
+    group: Option<Arc<Group>>,
 }
 
 impl Rec {
-    fn new(id: ThreadId, priority: Priority, affinity: CpuSet, last: usize, handle: usize) -> Arc<Rec> {
+    fn new(id: ThreadId, priority: Priority, affinity: CpuSet, last: usize, handle: usize, group: Option<Arc<Group>>) -> Arc<Rec> {
         let settings = Settings { priority, own: priority, lent: None, affinity, last, until: 0, asleep_on: 0 };
+        if let Some(group) = &group {
+            group.runnable.fetch_add(1, SeqCst); // born runnable
+        }
         Arc::new(Rec {
             id,
             idle: false,
@@ -218,7 +250,21 @@ impl Rec {
             kind: AtomicU8::new(RUNNABLE),
             rq: AtomicUsize::new(NOWHERE),
             settings: SpinLock::new(settings),
+            vruntime: AtomicU64::new(0),
+            group,
         })
+    }
+
+    /// Changes `kind`, keeping its group's count of runnable threads.
+    fn set_kind(&self, kind: u8) {
+        let old = self.kind.swap(kind, SeqCst);
+        if let Some(group) = &self.group {
+            if old == RUNNABLE && kind != RUNNABLE {
+                group.runnable.fetch_sub(1, SeqCst);
+            } else if old != RUNNABLE && kind == RUNNABLE {
+                group.runnable.fetch_add(1, SeqCst);
+            }
+        }
     }
 
     fn idle(id: ThreadId, cpu: usize, handle: usize) -> Arc<Rec> {
@@ -231,22 +277,28 @@ impl Rec {
             kind: AtomicU8::new(RUNNABLE),
             rq: AtomicUsize::new(cpu),
             settings: SpinLock::new(settings),
+            vruntime: AtomicU64::new(0),
+            group: None,
         })
     }
 }
 
-/// One queued thread: its record, the affinity it was queued with (so
-/// that choosing looks nothing up) and when it joined.
+/// One queued thread: its record, the priority and affinity it was
+/// queued with (so that choosing looks nothing up), and its place in
+/// its level - when it joined, or for a fair thread its virtual
+/// deadline (K99) - and its virtual run time then.
 struct Entry {
     rec: Arc<Rec>,
+    priority: Priority,
     affinity: CpuSet,
     joined: u64,
+    vruntime: u64,
 }
 
 /// A key to compare queued threads by, the smaller first: the priority
 /// level in the top byte, when it joined below. What a queue publishes.
 fn key(level: usize, joined: u64) -> u64 {
-    ((level as u64) << 56) | (joined & ((1 << 56) - 1))
+    ((level as u64) << 56) | (joined & PLACE)
 }
 
 fn level_of_key(key: u64) -> usize {
@@ -259,8 +311,9 @@ const EMPTY: u64 = u64::MAX;
 /// `choose`, a queue not yet looked into.
 const UNSEEN: u64 = u64::MAX - 1;
 
-/// One CPU's runnable threads that are on no CPU: a FIFO queue per
-/// priority, the most important first.
+/// One CPU's runnable threads that are on no CPU: a queue per level
+/// (`LEVELS`), the most important first - a FIFO each, but the fair
+/// one, which is sorted by virtual deadline.
 pub struct Queue {
     levels: [VecDeque<Entry>; LEVELS],
     /// One bit per level that has anyone in it, so that finding the
@@ -275,11 +328,23 @@ impl Queue {
         Queue { levels: core::array::from_fn(|_| VecDeque::new()), occupied: 0, count: 0 }
     }
 
-    fn push_back(&mut self, entry: Entry, priority: Priority) {
-        let level = level(priority);
-        self.levels[level].push_back(entry);
+    fn push(&mut self, entry: Entry) {
+        let level = level(entry.priority);
+        let queue = &mut self.levels[level];
+        if level == FAIR {
+            // After its equals: among the same deadline, the first come.
+            let at = queue.partition_point(|e| e.joined <= entry.joined);
+            queue.insert(at, entry);
+        } else {
+            queue.push_back(entry);
+        }
         self.occupied |= 1 << level;
         self.count += 1;
+    }
+
+    /// The least virtual run time of the fair threads waiting here.
+    fn fair_floor(&self) -> u64 {
+        self.levels[FAIR].iter().map(|e| e.vruntime).min().unwrap_or(u64::MAX)
     }
 
     /// One fewer at `level`: clears its bit if it has emptied.
@@ -302,15 +367,18 @@ impl Queue {
         None
     }
 
-    /// Where the thread `cpu` would take next is: its priority's level
-    /// and its place there - the most important allowed on `cpu`, no
-    /// less important than `max` (a level), the longest waiting of those.
-    fn best_for(&self, cpu: usize, max: usize) -> Option<(usize, usize)> {
+    /// Where the thread `cpu` would take next is: its level and its
+    /// place there - the first allowed on `cpu` in the first level that
+    /// has one, if its key is no later than `bound` (a key: the
+    /// running thread's, which a waiting one must beat or equal).
+    fn best_for(&self, cpu: usize, bound: u64) -> Option<(usize, usize)> {
+        let max = level_of_key(bound);
         let mut left = self.occupied & (u64::MAX >> (63 - max));
         while left != 0 {
             let level = left.trailing_zeros() as usize;
             if let Some(at) = self.levels[level].iter().position(|entry| entry.affinity.contains(cpu)) {
-                return Some((level, at));
+                // Each level is in key order: a later one is no earlier.
+                return (key(level, self.levels[level][at].joined) <= bound).then_some((level, at));
             }
             left &= left - 1;
         }
@@ -334,7 +402,8 @@ impl Queue {
     fn take(&mut self, (level, at): (usize, usize)) -> (Entry, Priority) {
         let entry = self.levels[level].remove(at).expect("best_for's place");
         self.update(level);
-        (entry, priority_of(level))
+        let priority = entry.priority;
+        (entry, priority)
     }
 
     /// In the order they would be taken: the most important first, and
@@ -345,13 +414,47 @@ impl Queue {
     }
 }
 
+/// A priority's level (K99): its own for a real-time one, else FAIR or
+/// BACKGROUND. (The idle thread's counts as BACKGROUND's: it is never
+/// queued, and an idling CPU is offered work before anything else.)
 fn level(priority: Priority) -> usize {
-    (priority.clamp(HIGHEST, LOWEST) - HIGHEST) as usize
+    match priority.clamp(HIGHEST, LOWEST) {
+        p if p < 0 => (p - HIGHEST) as usize,
+        LOWEST => BACKGROUND,
+        _ => FAIR,
+    }
 }
 
-fn priority_of(level: usize) -> Priority {
-    level as Priority + HIGHEST
+/// A fair thread's slice in virtual time (K99): a nice-0 thread's is
+/// SLICE_V; a heavier one's shorter, so that its deadline comes sooner
+/// and it is chosen more often.
+fn virtual_slice(priority: Priority) -> u64 {
+    SLICE_V * u64::from(crate::policy::NICE_0) / u64::from(crate::policy::weight(priority))
 }
+
+/// One group of threads sharing a fair share (K100): a process's. How
+/// many of them are runnable - each one's time counts that many times
+/// over in virtual time (`account`), so the group as a whole moves as
+/// one thread does.
+#[derive(Default)]
+pub struct Group {
+    runnable: AtomicUsize,
+}
+
+impl Group {
+    pub fn new() -> Arc<Group> {
+        Arc::new(Group::default())
+    }
+
+    /// How many of its threads are runnable.
+    pub fn runnable(&self) -> usize {
+        self.runnable.load(SeqCst)
+    }
+}
+
+/// The most a group's count scales a thread's virtual time by: past it,
+/// a process of very many threads gets a little more than one share.
+const MOST_IN_GROUP: usize = 64;
 
 
 /// What one CPU's lock covers.
@@ -397,6 +500,20 @@ struct Cpu {
     /// CPU, so the next one is offered to somebody else. Anyone may set
     /// it; only the CPU clears it.
     reschedule: AtomicBool,
+    /// The thread a sync wake-up put in this CPU's queue (K192), until
+    /// its waker has either waited - this CPU then runs it - or left
+    /// its system call still running: it is then offered to the other
+    /// CPUs as any wake-up's thread is (`sync_release`).
+    sync_woken: SpinLock<Option<Arc<Rec>>>,
+    /// Published with `head` and `current` (K99): the least virtual run
+    /// time of the fair threads in its queue, and of its running thread
+    /// if that is fair (u64::MAX for none) - what `reference` reads.
+    floor_queued: AtomicU64,
+    floor_running: AtomicU64,
+    /// Published at every switch: the running thread's key - its level,
+    /// and for a fair thread its deadline (K99). A thread made ready
+    /// with an earlier key may take the CPU (`offer_from`).
+    running_key: AtomicU64,
 }
 
 impl Cpu {
@@ -411,6 +528,10 @@ impl Cpu {
             idling: AtomicBool::new(false),
             idle: AtomicU64::new(u64::MAX),
             reschedule: AtomicBool::new(false),
+            sync_woken: SpinLock::new(None),
+            floor_queued: AtomicU64::new(u64::MAX),
+            floor_running: AtomicU64::new(u64::MAX),
+            running_key: AtomicU64::new(ANYONE),
         }
     }
 }
@@ -470,6 +591,9 @@ pub struct Scheduler {
     /// threads, the one that joined first is taken first, whichever
     /// CPU's queue it waits in.
     joined: AtomicU64,
+    /// The last `reference` found (K99): what a thread that becomes
+    /// runnable is placed by when no fair thread is runnable anywhere.
+    reference: AtomicU64,
     /// The CPUs that must be interrupted, one bit each: idling CPUs
     /// that were offered a thread by another CPU and cannot know it.
     /// The policy cannot interrupt anyone; the caller collects this
@@ -525,6 +649,7 @@ impl Scheduler {
             count: AtomicUsize::new(0),
             threads: SpinLock::new(BTreeMap::new()),
             joined: AtomicU64::new(0),
+            reference: AtomicU64::new(0),
             pokes: AtomicCpuSet::new(),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
@@ -532,7 +657,7 @@ impl Scheduler {
         let (current, priority) = if running == idle {
             (idle_rec.clone(), IDLE_PRIORITY)
         } else {
-            let rec = Rec::new(running, DEFAULT, ANY, 0, running_handle);
+            let rec = Rec::new(running, DEFAULT, ANY, 0, running_handle, None);
             rec.rq.store(0, SeqCst);
             s.threads.lock().insert(running, rec.clone());
             (rec, DEFAULT)
@@ -633,11 +758,95 @@ impl Scheduler {
     /// `add_with`, with the mechanism's handle of the thread: set before
     /// it is queued, since another CPU may take it at once.
     pub fn add_with_handle(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: u64, handle: usize) {
+        self.add_in_group(id, cpu, priority, affinity, handle, None);
+    }
+
+    /// `add_with_handle`, the thread one of `group` (K100): a process's.
+    pub fn add_in_group(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: u64, handle: usize, group: Option<Arc<Group>>) {
         let priority = priority.clamp(HIGHEST, LOWEST);
-        let rec = Rec::new(id, priority, CpuSet::from_mask(affinity), cpu, handle);
+        let rec = Rec::new(id, priority, CpuSet::from_mask(affinity), cpu, handle, group);
+        // A new thread starts where the fair threads are now: neither
+        // owed time nor owing it.
+        rec.vruntime.store(self.reference(), SeqCst);
         assert!(self.threads.lock().insert(id, rec.clone()).is_none(), "thread {id} added twice");
         let settings = rec.settings.lock();
         self.enqueue(&rec, &settings, cpu);
+    }
+
+    /// Where the fair class is in virtual time (K99): the least virtual
+    /// run time of the fair threads that are runnable, on any CPU or in
+    /// any queue - read from what each CPU publishes, so a moment late
+    /// at worst. The last one found if there are none.
+    fn reference(&self) -> u64 {
+        let least = (0..self.cpu_count())
+            .map(|c| self.cpus[c].floor_queued.load(SeqCst).min(self.cpus[c].floor_running.load(SeqCst)))
+            .min()
+            .unwrap_or(u64::MAX);
+        if least == u64::MAX {
+            return self.reference.load(SeqCst);
+        }
+        self.reference.store(least, SeqCst);
+        least
+    }
+
+    /// A fair thread that becomes runnable again (K99), its settings
+    /// held and it on no CPU: kept within a slice of where the others
+    /// are. One that slept long would otherwise come back owed all that
+    /// time, and take a CPU for as long; one that ran alone while the
+    /// others waited for other CPUs, owing as much.
+    fn place(&self, rec: &Rec, priority: Priority) {
+        if level(priority) == FAIR {
+            let reference = self.reference();
+            let v = rec.vruntime.load(SeqCst).clamp(reference.saturating_sub(SLICE_V), reference.saturating_add(SLICE_V));
+            rec.vruntime.store(v, SeqCst);
+        }
+    }
+
+    /// `ns` of running, just done by the thread on `cpu` (K99, K100): a
+    /// fair thread's virtual run time grows by it, the more slowly the
+    /// heavier its nice value, and the faster the more threads of its
+    /// group are runnable - each process's time grows as one thread's
+    /// would. Called by the CPU itself, at each tick and switch.
+    pub fn account(&self, cpu: usize, ns: u64) {
+        let mut guard = self.cpus[cpu].local.lock();
+        let l = local(&mut guard);
+        if l.current.idle || level(l.priority) != FAIR {
+            return;
+        }
+        let many = l.current.group.as_ref().map_or(1, |g| g.runnable.load(SeqCst).clamp(1, MOST_IN_GROUP)) as u64;
+        let weight = u64::from(crate::policy::weight(l.priority));
+        let more = ns.saturating_mul(u64::from(crate::policy::NICE_0)).saturating_mul(many) / (weight * 1000);
+        let v = l.current.vruntime.fetch_add(more, SeqCst) + more;
+        let this = &self.cpus[cpu];
+        this.floor_running.store(v, SeqCst);
+        // Its slice used up, its deadline is renewed, as EEVDF's: until
+        // then a thread woken with the same or a later one does not
+        // take the CPU (`offer_from`).
+        if v >= this.running_key.load(SeqCst) & PLACE {
+            this.running_key.store(key(FAIR, v + virtual_slice(l.priority)), SeqCst);
+        }
+    }
+
+    /// The key a waiting thread must beat or equal to take `cpu` from
+    /// the thread on it (K99): one of the same real-time priority, or
+    /// more important, may; a fair one with a deadline no later than the
+    /// running one's would have, queued now - so that a fair thread
+    /// keeps the CPU while it is owed it. Anyone may take it from the
+    /// idle thread, or from a thread no longer allowed there.
+    fn bound(&self, cpu: usize, l: &Local) -> u64 {
+        if Arc::ptr_eq(&l.current, &l.idle) || !l.affinity.contains(cpu) {
+            return ANYONE;
+        }
+        match level(l.priority) {
+            FAIR => key(FAIR, self.deadline(&l.current, l.priority)),
+            level => key(level, PLACE),
+        }
+    }
+
+    /// A fair thread's virtual deadline, queued now: the end of its next
+    /// slice, in virtual time.
+    fn deadline(&self, rec: &Rec, priority: Priority) -> u64 {
+        rec.vruntime.load(SeqCst) + virtual_slice(priority)
     }
 
     /// `id`'s priority; None for an idle thread or one not known.
@@ -740,6 +949,9 @@ impl Scheduler {
                 self.publish(on, &l.queue);
                 rec.rq.store(NOWHERE, SeqCst);
                 drop(guard);
+                // Into the fair class from another, perhaps (K99): its
+                // virtual time brought to where the others' is.
+                self.place(&rec, settings.priority);
                 self.enqueue(&rec, &settings, cpu);
             }
             return true;
@@ -753,14 +965,13 @@ impl Scheduler {
     /// say whom they hold may run here: a yes from one of them is a
     /// reason to choose again, which may then keep the current thread.
     fn someone_waiting_for(&self, cpu: usize, l: &Local) -> bool {
-        let anyone = Arc::ptr_eq(&l.current, &l.idle) || !l.affinity.contains(cpu);
-        let max = if anyone { LEVELS - 1 } else { level(l.priority) };
-        if l.queue.best_for(cpu, max).is_some() {
+        let bound = self.bound(cpu, l);
+        if l.queue.best_for(cpu, bound).is_some() {
             return true;
         }
         (0..self.cpu_count()).any(|c| {
             let head = self.cpus[c].head.load(SeqCst);
-            c != cpu && head != EMPTY && level_of_key(head) <= max
+            c != cpu && head != EMPTY && head <= bound
         })
     }
 
@@ -803,7 +1014,7 @@ impl Scheduler {
                 // Woken early and asleep again since, it is in the set
                 // again under its new time: this entry is not it.
                 if rec.kind.load(SeqCst) == SLEEPING && settings.until == until {
-                    self.make_runnable(&rec, &settings, cpu);
+                    self.make_runnable(&rec, &settings, cpu, false);
                 }
             }
         }
@@ -873,6 +1084,7 @@ impl Scheduler {
     fn publish(&self, cpu: usize, queue: &Queue) {
         self.cpus[cpu].head.store(queue.head(), SeqCst);
         self.cpus[cpu].waiting.store(queue.count, SeqCst);
+        self.cpus[cpu].floor_queued.store(queue.fair_floor(), SeqCst);
     }
 
     /// Publishes what `cpu` runs: under its lock, at every switch.
@@ -880,14 +1092,32 @@ impl Scheduler {
         let this = &self.cpus[cpu];
         this.current.store(l.current.id, SeqCst);
         this.priority.store(l.priority, SeqCst);
-        this.idling.store(Arc::ptr_eq(&l.current, &l.idle), SeqCst);
+        let idling = Arc::ptr_eq(&l.current, &l.idle);
+        this.idling.store(idling, SeqCst);
+        let fair = !idling && level(l.priority) == FAIR;
+        this.floor_running.store(if fair { l.current.vruntime.load(SeqCst) } else { u64::MAX }, SeqCst);
+        this.running_key.store(if idling { ANYONE } else { self.offer_key(&l.current, l.priority) }, SeqCst);
     }
 
-    /// Puts `entry` at the back of `cpu`'s queue, its lock held.
+    /// The key a thread is offered a CPU by (K99): its level - and, for
+    /// a fair thread, its deadline. A thread of the same real-time
+    /// priority as a running one never takes its CPU: that waits for a
+    /// slice to end, as it always did.
+    fn offer_key(&self, rec: &Rec, priority: Priority) -> u64 {
+        match level(priority) {
+            FAIR => key(FAIR, self.deadline(rec, priority)),
+            level => key(level, PLACE),
+        }
+    }
+
+    /// Puts `entry` in `cpu`'s queue, its lock held: at the back of its
+    /// level - or, fair, by its virtual deadline (K99).
     fn push(&self, cpu: usize, l: &mut Local, rec: Arc<Rec>, priority: Priority, affinity: CpuSet) {
-        let joined = self.joined.fetch_add(1, SeqCst) + 1;
+        let fair = level(priority) == FAIR;
+        let joined = if fair { self.deadline(&rec, priority) } else { self.joined.fetch_add(1, SeqCst) + 1 };
+        let vruntime = rec.vruntime.load(SeqCst);
         rec.rq.store(cpu, SeqCst);
-        l.queue.push_back(Entry { rec, affinity, joined }, priority);
+        l.queue.push(Entry { rec, priority, affinity, joined, vruntime });
         self.publish(cpu, &l.queue);
     }
 
@@ -897,14 +1127,49 @@ impl Scheduler {
     /// and only then is the CPU asked: asked first, it could look before
     /// the thread is there, find nothing and go back to idling.
     fn enqueue(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) {
-        let (priority, affinity, last) = (settings.priority, settings.affinity, settings.last);
-        let on = self.offer_from(priority, affinity, cpu, last, false).unwrap_or_else(|| self.home(affinity, last));
+        let (offered, affinity, last) = (self.offer_key(rec, settings.priority), settings.affinity, settings.last);
+        let on = self.offer_from(offered, affinity, cpu, last, false).unwrap_or_else(|| self.home(affinity, last));
         {
             let mut guard = self.cpus[on].local.lock();
-            self.push(on, local(&mut guard), rec.clone(), priority, affinity);
+            self.push(on, local(&mut guard), rec.clone(), settings.priority, affinity);
         }
         race_window("queued");
-        self.offer_from(priority, affinity, cpu, last, true);
+        self.offer_from(offered, affinity, cpu, last, true);
+    }
+
+    /// A sync wake-up's queueing (K192): on `cpu`, the waker's, offered
+    /// to nobody - if the thread may run there. False if not: queued as
+    /// any other then.
+    fn enqueue_sync(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) -> bool {
+        if cpu >= self.cpu_count() || !settings.affinity.contains(cpu) {
+            return false;
+        }
+        {
+            let mut guard = self.cpus[cpu].local.lock();
+            self.push(cpu, local(&mut guard), rec.clone(), settings.priority, settings.affinity);
+        }
+        *self.cpus[cpu].sync_woken.lock() = Some(rec.clone());
+        true
+    }
+
+    /// The end of a system call on `cpu` that made a sync wake-up
+    /// (K192): if the thread it woke still waits in a queue - its waker
+    /// did not wait after all, or waited and was woken before this CPU
+    /// ran it - it is offered to an idling CPU, or to one running
+    /// somebody less important, exactly as `enqueue` would have. A
+    /// thread already run, or blocked again, needs nothing.
+    pub fn sync_release(&self, cpu: usize) {
+        let Some(rec) = self.cpus[cpu].sync_woken.lock().take() else { return };
+        let settings = rec.settings.lock();
+        // Still waiting: runnable, in the queue of the CPU `rq` names
+        // (a queued thread's `rq` is that queue's CPU), and not that
+        // CPU's current thread. Read without that CPU's lock: at worst
+        // one offer too many, which finds nothing and idles again.
+        let on = rec.rq.load(SeqCst);
+        let queued = rec.kind.load(SeqCst) == RUNNABLE && on < self.cpu_count() && self.cpus[on].current.load(SeqCst) != rec.id;
+        if queued {
+            self.offer_from(self.offer_key(&rec, settings.priority), settings.affinity, cpu, settings.last, true);
+        }
     }
 
     /// Where a thread waits when no CPU is offered it: the allowed CPU
@@ -943,7 +1208,7 @@ impl Scheduler {
     /// thread. With it, after the thread is queued, the answer may
     /// differ - another CPU may have claimed that one meanwhile - and
     /// the CPU asked takes the thread from whichever queue it is in.
-    fn offer_from(&self, priority: Priority, affinity: CpuSet, cpu: usize, last: usize, ask: bool) -> Option<usize> {
+    fn offer_from(&self, offered: u64, affinity: CpuSet, cpu: usize, last: usize, ask: bool) -> Option<usize> {
         let count = self.cpu_count();
         let allowed = |c: usize| c < count && affinity.contains(c);
         let claim = |c: usize| {
@@ -965,14 +1230,18 @@ impl Scheduler {
                 return Some(c);
             }
         }
-        let mut victim: Option<(usize, Priority)> = None;
+        let mut victim: Option<(usize, u64)> = None;
         for c in (0..count).map(|n| (cpu + n) % count) {
             let this = &self.cpus[c];
             if !allowed(c) || this.idling.load(SeqCst) || this.reschedule.load(SeqCst) {
                 continue;
             }
-            let theirs = this.priority.load(SeqCst);
-            if theirs > priority && victim.is_none_or(|(_, worst)| theirs > worst) {
+            // By key (K99): a more important class or real-time
+            // priority - or, fair against fair, an earlier deadline
+            // (EEVDF's wake-up preemption: a thread woken owed time
+            // gets it now, not after another's slice).
+            let theirs = this.running_key.load(SeqCst);
+            if theirs > offered && victim.is_none_or(|(_, worst)| theirs > worst) {
                 victim = Some((c, theirs));
             }
         }
@@ -985,14 +1254,18 @@ impl Scheduler {
 
     /// Ends the sleep or block of `rec`, its settings held. If it has not
     /// left its CPU yet it stays there, running; otherwise it is queued.
-    fn make_runnable(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) {
+    fn make_runnable(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize, sync: bool) {
         if rec.kind.load(SeqCst) == SLEEPING {
             self.cpus[settings.asleep_on].sleepers.lock().remove(&(settings.until, rec.id));
         }
         loop {
             let on = rec.rq.load(SeqCst);
             if on == NOWHERE {
-                rec.kind.store(RUNNABLE, SeqCst);
+                rec.set_kind(RUNNABLE);
+                self.place(rec, settings.priority);
+                if sync && self.enqueue_sync(rec, settings, cpu) {
+                    return;
+                }
                 self.enqueue(rec, settings, cpu);
                 return;
             }
@@ -1001,7 +1274,7 @@ impl Scheduler {
             // then finds it runnable, with no reason to leave.
             let _guard = self.cpus[on].local.lock();
             if rec.rq.load(SeqCst) == on {
-                rec.kind.store(RUNNABLE, SeqCst);
+                rec.set_kind(RUNNABLE);
                 return;
             }
         }
@@ -1027,13 +1300,30 @@ impl Scheduler {
         self.wake_rec(&waker.0, cpu)
     }
 
+    /// `wake_by` for a waker that is about to wait (K192): a call's
+    /// request, whose caller waits for the answer next. The woken thread
+    /// is queued on the waker's own CPU, and no other CPU is interrupted
+    /// for it: when the waker waits, this CPU runs it - on the same
+    /// cache, with no interrupt from one CPU to another (25-56 us each
+    /// under nested KVM, entry 181). Linux calls this a sync wake-up and
+    /// "wake-affine". A waker that does not wait after all - the answer
+    /// was there already - hands it on at the end of its system call
+    /// (`sync_release`), so the thread waits no slice behind it.
+    pub fn wake_by_sync(&self, waker: &Waker, cpu: usize) -> bool {
+        self.wake_rec_with(&waker.0, cpu, true)
+    }
+
     fn wake_rec(&self, rec: &Arc<Rec>, cpu: usize) -> bool {
+        self.wake_rec_with(rec, cpu, false)
+    }
+
+    fn wake_rec_with(&self, rec: &Arc<Rec>, cpu: usize, sync: bool) -> bool {
         #[cfg(test)]
         WAKES_BY_RECORD.with(|n| n.set(n.get() + 1));
         let settings = rec.settings.lock();
         match rec.kind.load(SeqCst) {
             BLOCKED | SLEEPING => {
-                self.make_runnable(&rec, &settings, cpu);
+                self.make_runnable(&rec, &settings, cpu, sync);
                 true
             }
             _ => false,
@@ -1071,7 +1361,7 @@ impl Scheduler {
             State::Exited => EXITED,
             _ => panic!("suspend into {state:?}"),
         };
-        rec.kind.store(kind, SeqCst);
+        rec.set_kind(kind);
     }
 
     /// Takes back a `suspend_current` into Sleeping or Blocked: the
@@ -1083,9 +1373,9 @@ impl Scheduler {
         match rec.kind.load(SeqCst) {
             SLEEPING => {
                 self.cpus[settings.asleep_on].sleepers.lock().remove(&(settings.until, rec.id));
-                rec.kind.store(RUNNABLE, SeqCst);
+                rec.set_kind(RUNNABLE);
             }
-            BLOCKED => rec.kind.store(RUNNABLE, SeqCst),
+            BLOCKED => rec.set_kind(RUNNABLE),
             _ => {}
         }
     }
@@ -1113,10 +1403,11 @@ impl Scheduler {
         let (mine, my_affinity) = (l.priority, l.affinity);
         let may_stay = still_running && my_affinity.contains(cpu);
 
-        // The best waiting thread - unless it is less important than the
-        // one running, which keeps the CPU (priorities are strict).
-        let max = if may_stay && !from.idle { level(mine) } else { LEVELS - 1 };
-        let (mut chosen, mut missed) = self.choose(cpu, l, max);
+        // The best waiting thread - unless the one running comes before
+        // it (`bound`: a more important class or priority, or a fair
+        // thread with the earlier deadline), and keeps the CPU.
+        let bound = if may_stay && !from.idle { self.bound(cpu, l) } else { ANYONE };
+        let (mut chosen, mut missed) = self.choose(cpu, l, bound);
         if chosen.is_none() && !may_stay && !from.idle {
             // The host tests widen the race this closes (see `race_window`).
             race_window("before idling");
@@ -1125,7 +1416,7 @@ impl Scheduler {
             this.idling.store(true, SeqCst);
             this.priority.store(IDLE_PRIORITY, SeqCst);
             fence(SeqCst);
-            (chosen, missed) = self.choose(cpu, l, LEVELS - 1);
+            (chosen, missed) = self.choose(cpu, l, ANYONE);
         }
         if chosen.is_none() && missed {
             // Work in a queue whose lock was busy: look again soon.
@@ -1182,7 +1473,7 @@ impl Scheduler {
     /// rounds more if other CPUs change the queues meanwhile; after
     /// 2 rounds per CPU it takes its own best rather than go on, and
     /// says so (`missed`), so that it chooses again soon.
-    fn choose(&self, cpu: usize, l: &mut Local, max: usize) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
+    fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
         let count = self.cpu_count();
         // What each other queue has for this CPU, once looked into.
         // UNSEEN until then: a word per CPU, not an Option's two - with
@@ -1194,7 +1485,7 @@ impl Scheduler {
                 return seen[c];
             }
             let head = self.cpus[c].head.load(SeqCst);
-            if level_of_key(head) <= max { head } else { EMPTY }
+            if head <= bound { head } else { EMPTY }
         };
         let mut rounds = 0;
         loop {
@@ -1203,7 +1494,7 @@ impl Scheduler {
                 missed = true; // queues changing under it: look again soon
                 break;
             }
-            let own = l.queue.best_for(cpu, max);
+            let own = l.queue.best_for(cpu, bound);
             let own_key = own.map_or(EMPTY, |place| l.queue.key_at(place));
             let mut other: Option<(usize, u64)> = None;
             for c in (0..count).filter(|&c| c != cpu) {
@@ -1219,7 +1510,7 @@ impl Scheduler {
                 continue;
             };
             let theirs = local(&mut guard);
-            let found = theirs.queue.best_for(cpu, max);
+            let found = theirs.queue.best_for(cpu, bound);
             let key = found.map_or(EMPTY, |place| theirs.queue.key_at(place));
             seen[c] = key;
             let beaten = key >= own_key || (0..count).any(|o| o != cpu && o != c && judged(&seen, o) < key);
@@ -1230,7 +1521,7 @@ impl Scheduler {
                 return (Some((entry.rec, priority, entry.affinity)), missed);
             }
         }
-        let taken = l.queue.best_for(cpu, max).map(|place| {
+        let taken = l.queue.best_for(cpu, bound).map(|place| {
             let (entry, priority) = l.queue.take(place);
             self.publish(cpu, &l.queue);
             (entry.rec, priority, entry.affinity)
@@ -1259,8 +1550,9 @@ impl Scheduler {
     /// idling CPU or one running somebody less important, which takes it
     /// from there.
     fn requeue(&self, cpu: usize, l: &mut Local, from: Arc<Rec>, priority: Priority, affinity: CpuSet) {
+        let offered = self.offer_key(&from, priority);
         self.push(cpu, l, from, priority, affinity);
-        self.offer_from(priority, affinity, cpu, cpu, true);
+        self.offer_from(offered, affinity, cpu, cpu, true);
     }
 
     fn switch_to(&self, cpu: usize, l: &mut Local, to: Arc<Rec>, priority: Priority, affinity: CpuSet) -> Option<Switch> {
@@ -1330,7 +1622,7 @@ impl Scheduler {
         for c in 0..self.cpu_count() {
             let guard = self.cpus[c].local.lock();
             let queue = &guard.as_ref().unwrap().queue;
-            if let Some(place) = queue.best_for(cpu, LEVELS - 1) {
+            if let Some(place) = queue.best_for(cpu, ANYONE) {
                 let candidate = (queue.key_at(place), queue.levels[place.0][place.1].rec.id);
                 if best.is_none_or(|b| candidate.0 < b.0) {
                     best = Some(candidate);
@@ -1722,6 +2014,8 @@ mod tests {
     /// Runs `cpu`'s slice out: SLICE ticks, then it chooses if asked.
     fn end_slice(s: &Scheduler, cpu: usize) {
         for _ in 0..SLICE {
+            // Its time accounted at each tick, as the kernel does (K99).
+            s.account(cpu, 10_000_000);
             s.tick_slice(cpu);
         }
         if s.take_reschedule(cpu) {
@@ -1732,9 +2026,11 @@ mod tests {
     #[test]
     fn among_equals_the_longest_waiting_goes_first_and_an_idle_cpu_takes_work_from_a_busy_one() {
         let s = two_cpus();
-        // Four threads, both CPUs busy: two wait, one in each queue.
+        // Four threads, both CPUs busy: two wait, one in each queue. Of
+        // one real-time priority: FIFO among equals is theirs (K99) - the
+        // fair class goes by deadline (the test after the next).
         for id in 1..=4 {
-            s.add(id, 0);
+            s.add_with(id, 0, -1, ANY_CPU);
             s.pick_next(0);
             s.pick_next(1);
         }
@@ -1803,6 +2099,67 @@ mod tests {
         s.pick_next(1);
         assert_eq!(s.current(1), b);
         assert_eq!(s.current(0), a);
+    }
+
+    /// K192: two CPUs, a busy on CPU 0 and b blocked after running on
+    /// CPU 1, which then idles. The waker for b, taken while b ran.
+    fn sync_setup() -> (Scheduler, ThreadId, ThreadId, Waker) {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let (a, b) = (s.current(0), s.current(1));
+        let waker = s.current_waker(1);
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        assert_eq!(s.current(1), 100, "CPU 1 idles");
+        s.take_pokes();
+        (s, a, b, waker)
+    }
+
+    #[test]
+    fn a_sync_wake_up_queues_the_thread_on_the_wakers_cpu_and_interrupts_nobody() {
+        let (s, a, b, waker) = sync_setup();
+        assert!(s.wake_by_sync(&waker, 0));
+        assert_eq!(s.take_pokes().to_mask(), 0, "the idling CPU 1 was interrupted");
+        assert!(!s.take_reschedule(1));
+        assert_eq!(s.queued_on(0), [b]);
+        // The waker waits: CPU 0 runs b - no interrupt between CPUs.
+        assert_eq!(s.current(0), a);
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        assert_eq!(s.current(0), b);
+        // Its release then finds it run: nothing more.
+        s.sync_release(0);
+        assert_eq!(s.take_pokes().to_mask(), 0);
+    }
+
+    #[test]
+    fn a_sync_wake_ups_thread_goes_to_an_idling_cpu_if_its_waker_does_not_wait() {
+        let (s, a, b, waker) = sync_setup();
+        assert!(s.wake_by_sync(&waker, 0));
+        // The waker's call ends with a still running (its answer was
+        // there): b is offered as any woken thread - to CPU 1, where it
+        // ran last, which takes it from CPU 0's queue.
+        s.sync_release(0);
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 not told");
+        assert!(s.take_reschedule(1));
+        s.pick_next(1);
+        assert_eq!(s.current(1), b);
+        assert_eq!(s.current(0), a);
+        assert!(s.queued_on(0).is_empty());
+    }
+
+    #[test]
+    fn a_sync_wake_up_to_a_cpu_the_thread_may_not_run_on_is_an_ordinary_one() {
+        let (s, _a, b, waker) = sync_setup();
+        assert!(s.set_affinity(b, 1 << 1, 0));
+        s.take_pokes();
+        assert!(s.wake_by_sync(&waker, 0));
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 not told");
+        assert!(s.queued_on(0).is_empty());
     }
 
     #[test]
@@ -1888,6 +2245,10 @@ mod tests {
         let mut ran = [0u32; 5];
         for t in 0..2100u64 {
             s.wake(services[(t % 2) as usize], 0);
+            // Each CPU's time accounted at its tick, as the kernel does
+            // (K99): what makes a thread that kept CPU 0 wait its turn.
+            s.account(0, 10_000_000);
+            s.account(1, 10_000_000);
             s.tick(t, 0);
             s.tick_slice(1);
             s.take_pokes();
@@ -2864,5 +3225,159 @@ mod tests {
     fn cpus_at_once_without_idle_ticks() {
         cpus_at_once(4, 6, 60_000, 0x6A09_E667_F3BC_C908, false);
         cpus_at_once(8, 4, 40_000, 0xBB67_AE85_84CA_A73B, false);
+    }
+
+    /// CPU 0 runs for `ticks` ticks of 10 ms, its time accounted as the
+    /// kernel does (`account`, at each tick): how many ticks each thread
+    /// had.
+    fn run_ticks(s: &Scheduler, ticks: u64) -> std::collections::BTreeMap<ThreadId, u64> {
+        let mut had = std::collections::BTreeMap::new();
+        for _ in 0..ticks {
+            *had.entry(s.current(0)).or_insert(0) += 1;
+            s.account(0, 10_000_000);
+            s.tick_slice(0);
+            if s.take_reschedule(0) {
+                s.pick_next(0);
+            }
+        }
+        had
+    }
+
+    /// K99: priorities 0 to 18 share a CPU by their weights - nice 0
+    /// and nice 5 about 3 to 1 (1024 to 335) - where they used to be
+    /// strict, and nice 5 got nothing.
+    #[test]
+    fn fair_threads_share_a_cpu_by_their_weights() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        s.add_with(2, 0, 5, ANY_CPU);
+        s.add_with(3, 0, 0, ANY_CPU);
+        s.pick_next(0);
+        let had = run_ticks(&s, 6000);
+        let (a, b, c) = (had[&1], had[&2], had[&3]);
+        assert!(a.abs_diff(c) * 20 < a, "two at nice 0 had {a} and {c} ticks");
+        let ratio = a as f64 / b as f64;
+        assert!((2.6..=3.6).contains(&ratio), "nice 0 and nice 5 had {a} and {b} ticks: {ratio:.2} to 1, not about 3.06");
+    }
+
+    /// K99: priority 19 is the background - nothing while any other
+    /// thread wants the CPU, everything once none does.
+    #[test]
+    fn a_background_thread_runs_only_when_nothing_else_will() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 19, ANY_CPU);
+        s.add_with(2, 0, 18, ANY_CPU);
+        s.pick_next(0);
+        let had = run_ticks(&s, 500);
+        assert_eq!(had.get(&1), None, "the background thread ran beside a thread at nice 18");
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 1, "nothing else wants the CPU: the background thread");
+        // Woken, the fair thread takes the CPU from it at once.
+        s.wake(2, 0);
+        assert!(s.take_reschedule(0), "a fair thread woken waited behind a background one");
+        assert_eq!(next(&s), 2);
+    }
+
+    /// K99: real-time priorities stay strict among themselves and
+    /// before every fair thread.
+    #[test]
+    fn real_time_threads_come_before_fair_ones() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        s.add_with(2, 0, -1, ANY_CPU);
+        s.pick_next(0);
+        let had = run_ticks(&s, 300);
+        assert_eq!((had.get(&1), had.get(&2)), (None, Some(&300)), "a fair thread ran beside a real-time one");
+    }
+
+    /// K100: a group's threads share one share - one CPU, a group of 3
+    /// busy threads and a group of 1, about half each.
+    #[test]
+    fn a_group_of_three_gets_what_a_group_of_one_gets() {
+        let s = Scheduler::new(IDLE);
+        let (many, one) = (Group::new(), Group::new());
+        for id in 1..=3 {
+            s.add_in_group(id, 0, 0, ANY_CPU, 0, Some(many.clone()));
+        }
+        s.add_in_group(4, 0, 0, ANY_CPU, 0, Some(one.clone()));
+        assert_eq!((many.runnable(), one.runnable()), (3, 1));
+        s.pick_next(0);
+        let had = run_ticks(&s, 8000);
+        let three = had[&1] + had[&2] + had[&3];
+        let ratio = three as f64 / had[&4] as f64;
+        assert!((0.8..=1.25).contains(&ratio), "a group of 3 had {three} ticks, a group of 1 {}: {ratio:.2} to 1", had[&4]);
+        // A group's count follows its threads: blocked, a thread is not
+        // counted; woken, it is again.
+        let running = s.current(0);
+        s.suspend_current(0, State::Blocked);
+        let group = if running == 4 { &one } else { &many };
+        let before = group.runnable();
+        s.pick_next(0);
+        s.wake(running, 0);
+        assert_eq!(group.runnable(), before + 1);
+    }
+
+    /// K99: a fair thread woken after a long sleep is placed where the
+    /// others are - owed a slice at most, not all the time it slept.
+    #[test]
+    fn a_long_sleeper_comes_back_owed_one_slice_not_all_it_slept() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        s.add_with(2, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 2);
+        // Thread 2 alone for 10 s.
+        let had = run_ticks(&s, 1000);
+        assert_eq!(had[&2], 1000);
+        s.wake(1, 0);
+        // Woken owed time (an earlier deadline), it takes the CPU at
+        // once - then they share: it must not run the 10 s it slept.
+        assert!(s.take_reschedule(0), "a woken fair thread owed time waited out a slice");
+        s.pick_next(0);
+        let had = run_ticks(&s, 400);
+        assert!(had[&1] < 250, "the sleeper ran {} of 400 ticks on its return", had[&1]);
+    }
+
+    /// K99: a woken fair thread takes the CPU from a fair thread with a
+    /// later deadline - and not from one with an earlier.
+    #[test]
+    fn a_woken_fair_thread_takes_the_cpu_only_from_a_later_deadline() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        s.add_with(2, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 2);
+        // 2 has run past its slice (20 ms of virtual time): 1, woken with
+        // less, is owed.
+        s.account(0, 25_000_000);
+        s.wake(1, 0);
+        assert!(s.take_reschedule(0), "a woken fair thread owed time did not take the CPU");
+        assert_eq!(next(&s), 1);
+        // Now 2 waits and 1 runs; 2 blocks and wakes owed nothing more
+        // than 1: no preemption.
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        s.add_with(2, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0); // both blocked, idle
+        s.wake(1, 0);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 1);
+        s.take_reschedule(0);
+        s.wake(2, 0);
+        assert!(!s.take_reschedule(0), "a woken fair thread took the CPU from one with the same deadline");
+        // Nor within the running one's slice, though it has run some.
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 2);
+        s.wake(1, 0);
+        s.account(0, 15_000_000);
+        assert!(!s.take_reschedule(0), "a slice not yet used up was cut short");
     }
 }
