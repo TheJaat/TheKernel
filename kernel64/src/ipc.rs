@@ -997,10 +997,11 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
     handle
 }
 
-pub fn memory_map(handle: Handle, writable: u64) -> Result<u64, Error> {
-    let writable = match writable {
-        0 => false,
-        1 => true,
+pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
+    let (writable, private) = match mode {
+        abi::memory_map::READ_ONLY => (false, false),
+        abi::memory_map::WRITABLE => (true, false),
+        abi::memory_map::PRIVATE => (false, true),
         _ => return Err(Error::InvalidArgument),
     };
     let needed = if writable { rights::READ | rights::WRITE } else { rights::READ };
@@ -1008,7 +1009,7 @@ pub fn memory_map(handle: Handle, writable: u64) -> Result<u64, Error> {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
-    process::map_memory(&object, writable)
+    process::map_memory(&object, writable, private)
 }
 
 /// call::MEMORY_SEAL (J58): a memory object read-only for good.

@@ -27,7 +27,7 @@
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use abi::Error;
 use kernel64::account::{self, Account};
@@ -76,6 +76,9 @@ enum Mapping {
 struct ObjectMapping {
     object: Arc<MemoryObject>,
     writable: bool,
+    /// Copy-on-write (K201): its pages are the object's, read-only,
+    /// until written; then the process's own (OWNED).
+    private: bool,
 }
 
 impl Drop for ObjectMapping {
@@ -163,6 +166,9 @@ pub struct Process {
     /// Its writable pages that are still the sealed file's (K87): copied
     /// the first time they are written. Fixed when it is loaded.
     cow: Vec<core::ops::Range<u64>>,
+    /// Its private mappings of memory objects (K201) now: while none,
+    /// a kernel write into the process need not look for them.
+    private_mappings: AtomicUsize,
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
@@ -401,13 +407,19 @@ impl Drop for Process {
 }
 
 /// Maps all of `object` into the current process; returns the address.
-pub fn map_memory(object: &Arc<MemoryObject>, writable: bool) -> Result<u64, Error> {
+/// `private` (K201): read-only, each page copied when first written.
+pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
     // A sealed object is mapped writable by nobody (J58).
     if writable && !object.writable_mapped() {
         return Err(Error::AccessDenied);
     }
-    let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(object), writable });
+    // A copy of a device's page, or of DMA memory, would not be the
+    // device's: plain memory only.
+    if private && !(object.owned() && object.cache == Flags::NONE) {
+        return Err(Error::InvalidArgument);
+    }
+    let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(object), writable, private });
     let mut mappings = process.mappings.lock();
     // On a 2 MiB boundary if it is that big, so its runs of 512 frames
     // can be big pages (K93).
@@ -424,7 +436,8 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool) -> Result<u64, Err
     let mut tables = process.tables.lock();
     let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
     let all = object.frames();
-    let plain = object.owned() && object.cache == Flags::NONE;
+    // Private: 4 KiB pages, each copied alone when written.
+    let plain = object.owned() && object.cache == Flags::NONE && !private;
     let mapped = mm::with_frames(|frames| {
         let mut n = 0;
         while n < all.len() {
@@ -456,6 +469,9 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool) -> Result<u64, Err
         mappings.remove(start);
         return Err(Error::OutOfMemory);
     }
+    if private {
+        process.private_mappings.fetch_add(1, Ordering::Relaxed);
+    }
     Ok(start)
 }
 
@@ -475,6 +491,18 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     {
         let mut tables = process.tables.lock();
         let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
+        // A private mapping's pages written are its own copies (K201),
+        // given back like reserved memory's; the rest are the object's.
+        let private = matches!(&mapping, Mapping::Object(ObjectMapping { private: true, .. }));
+        if private {
+            for page in range.clone().step_by(PAGE_SIZE as usize) {
+                match tables.translate(VirtAddr::new(page)) {
+                    Some(translation) if translation.flags.contains(Flags::OWNED) => taken.push(translation.physical),
+                    _ => {}
+                }
+            }
+            process.private_mappings.fetch_sub(1, Ordering::Relaxed);
+        }
         // A whole mapping: its big pages go whole (K91). Flushed here on
         // this CPU; the others below.
         let frames = unmap_range(tables, range.clone());
@@ -662,12 +690,19 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
 }
 
 /// A write to a page of the program's that is still its sealed file's
-/// (K87): the page gets a copy of its own, writable. None if `address`
-/// is not such a page. Takes the tables' lock itself, and lets it go
-/// before every CPU is told: one may be waiting for it, with its
+/// (K87), or to a page of a private mapping still its object's (K201):
+/// the page gets a copy of its own, writable. None if `address` is not
+/// such a page. Takes the process's locks itself, and lets them go
+/// before every CPU is told: one may be waiting for them, with its
 /// interrupts off.
 fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
-    if !process.cow.iter().any(|range| range.contains(&address)) {
+    // The mappings' lock is held through the copy, so that the mapping
+    // cannot be unmapped under it.
+    let mappings = process.mappings.lock();
+    let ours = process.cow.iter().any(|range| range.contains(&address))
+        || (process.private_mappings.load(Ordering::Relaxed) > 0
+            && matches!(mappings.find(address), Some((_, Mapping::Object(ObjectMapping { private: true, .. })))));
+    if !ours {
         return None;
     }
     let page = address & !(PAGE_SIZE - 1);
@@ -683,6 +718,7 @@ fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
         }
         process.own_copy(tables, page, translation.physical, translation.flags | Flags::WRITABLE)
     };
+    drop(mappings);
     match copied {
         Ok(_) => {
             mmu::commit_mappings();
@@ -1167,6 +1203,7 @@ fn load_from(
         debug: IrqLock::new(crate::debug::State::default()),
         image: shared.filter(|_| pages_shared > 0).cloned(),
         cow,
+        private_mappings: AtomicUsize::new(0),
     });
     ALL.lock().push(Arc::downgrade(&process));
     Ok(Loaded { process, entry: image.entry })
@@ -1608,7 +1645,7 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
     let process = current().ok_or(Error::BadAddress)?;
     // Pages still the sealed file's get their own copies first (K87),
     // before the locks are taken below.
-    if write && !process.cow.is_empty() {
+    if write && (!process.cow.is_empty() || process.private_mappings.load(Ordering::Relaxed) > 0) {
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
             if let Some(Fault::NoMemory) = copy_on_write(&process, page) {
                 return Err(Error::OutOfMemory);
@@ -1699,7 +1736,7 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
     }
     // The receiver's pages still a sealed file's get their own copies
     // first (K87), before any lock is taken.
-    if !to.cow.is_empty() {
+    if !to.cow.is_empty() || to.private_mappings.load(Ordering::Relaxed) > 0 {
         for page in (into & !(PAGE_SIZE - 1)..into_end).step_by(PAGE_SIZE as usize) {
             if let Some(Fault::NoMemory) = copy_on_write(to, page) {
                 return Err(Error::OutOfMemory);

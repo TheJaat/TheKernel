@@ -105,9 +105,11 @@ pub mod call {
     /// memory_create(size) - a new memory object of `size` bytes (rounded
     /// up to whole pages), zeroed. Returns a handle with all rights.
     pub const MEMORY_CREATE: u64 = 15;
-    /// memory_map(handle, writable) - maps the whole object into this
-    /// process, at an address the kernel chooses; returns it. Needs READ,
-    /// and WRITE too if `writable`. Never executable.
+    /// memory_map(handle, mode) - maps the whole object into this
+    /// process, at an address the kernel chooses; returns it. `mode`
+    /// (`memory_map::...`): READ_ONLY, WRITABLE (needs WRITE), or PRIVATE:
+    /// writable, each page the object's until this process writes it,
+    /// then a copy of its own (K201). Needs READ. Never executable.
     pub const MEMORY_MAP: u64 = 16;
     /// memory_unmap(address) - removes the mapping that starts there.
     pub const MEMORY_UNMAP: u64 = 17;
@@ -427,6 +429,19 @@ pub mod call {
 pub const SYSCALLS_VERSION: u64 = 1;
 
 /// PORT_BIND's words (K?-port).
+/// MEMORY_MAP's modes.
+pub mod memory_map {
+    /// The object's pages, read-only.
+    pub const READ_ONLY: u64 = 0;
+    /// The object's pages, written by this process for everyone who
+    /// maps them. Needs WRITE; refused for a sealed object.
+    pub const WRITABLE: u64 = 1;
+    /// Copy-on-write (K201): read from the object's pages until written;
+    /// a page written becomes this process's own, a copy, and the
+    /// object never changes. Plain memory only; sealed objects too.
+    pub const PRIVATE: u64 = 2;
+}
+
 pub mod port {
     /// `what`: forget the key.
     pub const UNBIND: u64 = 2;
