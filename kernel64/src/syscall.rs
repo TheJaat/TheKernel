@@ -102,6 +102,8 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::SIGNAL_STACK => threads::set_signal_stack(args[0], args[1]),
             call::SIGNALS_REFUSE => threads::set_refuses_signals(args[0]),
             call::THREAD_INTERRUPT => ipc::thread_interrupt(args[0]),
+            call::SCHED_CONTEXT_CREATE => ipc::sched_context_create(args[0], args[1], args[2]),
+            call::SCHED_CONTEXT_BIND => ipc::sched_context_bind(args[0], args[1]),
             call::PROCESS_NOTIFY => ipc::notify(args[0], args[1]),
             call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2]),
             call::MEMORY_DISCARD => process::discard_memory(args[0], args[1]),
@@ -132,6 +134,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // this CPU (a futex, a channel), has asked this CPU to choose again:
     // it does so now, not at the next timer tick (journal entry 124).
     threads::preempt_if_asked();
+    // A thread whose scheduling context's budget is spent waits here
+    // for its next period (K97).
+    threads::throttle_if_spent();
     // The way back to user mode: where a process someone asked to end,
     // ends. Every call comes through here - one that was waiting when
     // the kill came has just returned Interrupted - with nothing of the

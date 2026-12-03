@@ -458,6 +458,20 @@ pub mod call {
     /// wait (`pthread_cancel`) or to hand it a signal (`pthread_kill`)
     /// without touching the others (J59).
     pub const THREAD_INTERRUPT: u64 = 67;
+    /// SCHED_CONTEXT_CREATE(level, capacity_ns, period_ns) -> handle
+    /// (K97): a scheduling context - a priority (as SCHED_SET's level,
+    /// no more important than the caller's ceiling) and a budget of
+    /// `capacity_ns` in every `period_ns` (at most ten seconds; a
+    /// capacity of the whole period is none). Threads that take it on
+    /// run at its priority, and wait, once its budget is spent, for the
+    /// next period. A handle like any other: it may be sent.
+    pub const SCHED_CONTEXT_CREATE: u64 = 68;
+    /// SCHED_CONTEXT_BIND(context, leave) (K97): the calling thread
+    /// takes the context on (`leave` 0), or leaves the one it has and
+    /// gets back its own priority (`leave` 1). While a thread on a
+    /// context is served by another (a call that lends its priority,
+    /// K65), the server's time is charged to that budget (K98).
+    pub const SCHED_CONTEXT_BIND: u64 = 69;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)

@@ -116,6 +116,9 @@ pub struct Process {
     sched_priority: AtomicI64,
     sched_affinity: AtomicU64,
     sched_ceiling: AtomicI64,
+    /// Its threads' share of the fair class (K100): the process gets one
+    /// share, however many threads it has.
+    sched_group: Arc<kernel64::sched::Group>,
     /// Whether it may write the kernel's log (K111, call::DEBUG_WRITE):
     /// the kernel's first process may; another only if its starter may
     /// and passed it on (abi::startup::LOG).
@@ -357,6 +360,11 @@ impl Process {
     /// Whether it may write the kernel's log (K111).
     pub fn may_log(&self) -> bool {
         self.may_log.load(Ordering::Relaxed)
+    }
+
+    /// Its fair share's group (K100).
+    pub fn sched_group(&self) -> Arc<kernel64::sched::Group> {
+        Arc::clone(&self.sched_group)
     }
 
     pub fn sched_ceiling(&self) -> i64 {
@@ -1343,6 +1351,7 @@ fn load_from(
         // it may give any priority. Every other starts at the default,
         // and only whoever started it can change that (SCHED_SET).
         sched_ceiling: AtomicI64::new(if current().is_none() { abi::sched::HIGHEST } else { abi::sched::DEFAULT }),
+        sched_group: kernel64::sched::Group::new(),
         may_log: AtomicBool::new(false),
         abi_version: AtomicU64::new(1),
         kill_requested: AtomicBool::new(false),

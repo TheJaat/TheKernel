@@ -79,6 +79,9 @@ pub enum Object {
     /// what it does is done when the last is dropped.
     #[allow(dead_code)]
     BusMaster(Arc<crate::device::BusMaster>),
+    /// A scheduling context (K97): a priority and a budget, which a
+    /// thread may take on (SCHED_CONTEXT_BIND).
+    SchedContext(Arc<kernel64::policy::SchedContext>),
 }
 
 /// A handle in flight: the object and the rights it travels with.
@@ -97,6 +100,8 @@ struct Waiting {
     /// The priority the copied message carries (K65): a call's request
     /// lends it to the receiver, as a queued one does when taken.
     priority: Option<i8>,
+    /// And its sender's scheduling context (K98).
+    client: Option<Arc<kernel64::policy::SchedContext>>,
 }
 
 /// A channel's state: its messages, and who waits at each end with a
@@ -389,12 +394,15 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     }
     // Read before any lock, as `call` reads its priority (K199).
     let answering = crate::threads::answering();
+    // A request that lends its priority charges its server's time to
+    // the caller's budget, if it runs on one (K98).
+    let client = priority.and_then(|_| crate::threads::current_context());
     // One copy (K62): a message with no handles, to a receiver already
     // waiting with room, goes straight from this process's memory into
     // its buffer - no queue, nothing allocated. Anything else, or if the
     // copy cannot be made, is queued as before.
     if count == 0 {
-        if let Some(sent) = send_direct(handle, data, length, priority, answering) {
+        if let Some(sent) = send_direct(handle, data, length, priority, client.clone(), answering) {
             return sent;
         }
     }
@@ -427,7 +435,7 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     state.can_send(end.end)?;
     let moved = table.remove_all(&to_move, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
     end.shared.carried.fetch_add(ends_in(&moved), Ordering::Relaxed);
-    if state.send(end.end, Message { data, handles: moved, charge: Some(charge), priority }).is_err() {
+    if state.send(end.end, Message { data, handles: moved, charge: Some(charge), priority, client }).is_err() {
         unreachable!("can_send said yes");
     }
     drop(state);
@@ -442,7 +450,14 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
 /// to a waiting receiver (or the end refused it), None to queue it.
 /// A call's request lends its `priority` here too (K65): to the receiver,
 /// as its wake-up comes, and again as it takes the copy.
-fn send_direct(handle: Handle, data: u64, length: u64, priority: Option<i8>, answering: bool) -> Option<Result<u64, Error>> {
+fn send_direct(
+    handle: Handle,
+    data: u64,
+    length: u64,
+    priority: Option<i8>,
+    client: Option<Arc<kernel64::policy::SchedContext>>,
+    answering: bool,
+) -> Option<Result<u64, Error>> {
     let end = Arc::clone(me().ok()?.handles.lock().get(handle, Rights(rights::SEND)).ok()?.channel().ok()?);
     let to = peer(end.end);
     // The receiver, claimed: nobody else copies into it meanwhile.
@@ -463,6 +478,7 @@ fn send_direct(handle: Handle, data: u64, length: u64, priority: Option<i8>, ans
             if copied.is_ok() {
                 waiting.delivered = Some(length);
                 waiting.priority = priority;
+                waiting.client = client;
             }
         }
     }
@@ -520,7 +536,7 @@ fn receive_serving(
             let mut state = end.shared.state.lock();
             let free = matches!(state.peek(end.end), Ok(None)) && state.waiting[end.end].is_none();
             if free {
-                state.waiting[end.end] = Some(Waiting { process: Arc::clone(&process), buffer, capacity, busy: false, delivered: None, priority: None });
+                state.waiting[end.end] = Some(Waiting { process: Arc::clone(&process), buffer, capacity, busy: false, delivered: None, priority: None, client: None });
             }
             free
         };
@@ -567,12 +583,12 @@ fn receive_serving(
                     }
                     Some(w) if w.delivered.is_some() => {
                         let (length, sender) = (w.delivered.unwrap_or(0), w.priority);
-                        state.waiting[end.end] = None;
+                        let client = state.waiting[end.end].take().and_then(|w| w.client);
                         drop(state);
                         // Served at its sender's priority, as a queued
                         // message is (K65) - with no lock held.
                         if serving {
-                            crate::threads::serve_at(sender);
+                            crate::threads::serve_at(sender, client);
                         }
                         end.shared.writable_now(peer(end.end));
                         crate::tracing::point(abi::trace::kind::RECEIVE, length);
@@ -603,7 +619,7 @@ fn receive_serving(
         // Nothing can fail now: take the message, install its handles.
         let message = state.receive(end.end).expect("peeked");
         drop(state);
-        let sender = message.priority;
+        let (sender, client) = (message.priority, message.client);
         end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
         // Room for one more: who waits to send to this end (K64).
         end.shared.writable_now(peer(end.end));
@@ -616,7 +632,7 @@ fn receive_serving(
         // Served at its sender's priority, if that is more important
         // than this thread's own (K65) - with no lock held.
         if serving {
-            crate::threads::serve_at(sender);
+            crate::threads::serve_at(sender, client);
         }
         process::copy_to_user(buffer, &message.data)?;
         process::copy_to_user(handles, &handles_to_bytes(&installed))?;
@@ -902,6 +918,48 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
     Ok(0)
 }
 
+/// The longest period a scheduling context may have: ten seconds. (A
+/// longer one would let a thread run its whole budget and then stop for
+/// as long - nothing a period is for.)
+const LONGEST_PERIOD: u64 = 10_000_000_000;
+
+/// call::SCHED_CONTEXT_CREATE (K97): a scheduling context of `level`'s
+/// priority, `capacity` nanoseconds in each `period` - for whoever may
+/// give that priority (its ceiling, as SCHED_SET). It may then hand
+/// the context to others, as any handle; a program can make none more
+/// important than it could already run at, so a context only ever
+/// limits, never raises (whoever has a better ceiling makes those). A
+/// capacity of the whole period is no limit: a priority alone.
+pub fn sched_context_create(level: u64, capacity: u64, period: u64) -> Result<u64, Error> {
+    let process = me()?;
+    let priority = abi::sched::priority(level);
+    if priority < process.sched_ceiling() {
+        return Err(Error::AccessDenied);
+    }
+    if level > abi::sched::level(abi::sched::LOWEST) || period == 0 || period > LONGEST_PERIOD || capacity == 0 || capacity > period {
+        return Err(Error::InvalidArgument);
+    }
+    let context = kernel64::policy::SchedContext::new(priority as i8, capacity, period, crate::threads::now_ns());
+    let handle = process.handles.lock().insert(Object::SchedContext(Arc::new(context)), Rights(rights::TRANSFER))?;
+    Ok(handle as u64)
+}
+
+/// call::SCHED_CONTEXT_BIND (K97): the calling thread takes on the
+/// context `handle` names - its priority and its budget - or, with
+/// `leave` set, leaves the one it has and gets back its own priority.
+pub fn sched_context_bind(handle: Handle, leave: u64) -> Result<u64, Error> {
+    if leave != 0 {
+        crate::threads::bind_context(None);
+        return Ok(0);
+    }
+    let context = match me()?.handles.lock().get(handle, Rights(0))? {
+        Object::SchedContext(context) => Arc::clone(context),
+        _ => return Err(Error::WrongType),
+    };
+    crate::threads::bind_context(Some(context));
+    Ok(0)
+}
+
 /// SCHED_GET: what SCHED_SET sets, and the calling thread's number.
 pub fn sched_get(target: u64, id: u64, what: u64) -> Result<u64, Error> {
     use abi::sched;
@@ -1001,7 +1059,7 @@ pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Resul
     // can be in no cycle; they are counted all the same (K66).
     let ends = ends_in(&handles);
     let nesting = (ends > 0).then(|| NESTING.lock());
-    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None, priority: None }).map_err(|(error, rejected)| {
+    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None, priority: None, client: None }).map_err(|(error, rejected)| {
         bury([rejected]);
         error
     })?;

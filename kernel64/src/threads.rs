@@ -55,6 +55,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::ioports::PortBitmap;
+use kernel64::policy::SchedContext;
 use kernel64::sched::{Scheduler, State, Switch, ThreadId, Waker};
 use kernel64::smp::MAX_CPUS;
 
@@ -96,6 +97,14 @@ struct Thread {
     /// step to wait for the next request: that send wakes the caller
     /// onto this CPU (`answering`).
     serving: bool,
+    /// The scheduling context it runs on (K97), if it took one: its
+    /// time is charged to its budget, and spent, it waits for the next
+    /// period (`throttle_if_spent`). With the priority it had before.
+    context: Option<(Arc<SchedContext>, i8)>,
+    /// While it serves a call: the context of the thread it serves, if
+    /// that one runs on one (K98). Its time is charged there, not to
+    /// its own - the client pays for the work it asked for.
+    client: Option<Arc<SchedContext>>,
     /// Rule 1: set while a CPU is switching away from this thread and has
     /// not yet saved it; a CPU that is to load it waits for it to clear.
     leaving: AtomicBool,
@@ -104,7 +113,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, serving: false, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -324,10 +333,73 @@ fn charge(cpu: usize, now: u64) {
     if since == 0 || now <= since {
         return;
     }
+    let ran = now - since;
     // SAFETY: the running thread's record lives while it runs (rule 4).
-    if let Some(process) = unsafe { (*here()).process.as_ref() } {
-        process.add_cpu(now - since);
+    let thread = unsafe { &*here() };
+    if let Some(process) = thread.process.as_ref() {
+        process.add_cpu(ran);
     }
+    // Its fair share's virtual time (K99, K100), and the budget it runs
+    // on (K97) - its client's while it serves one that has one (K98).
+    if let Some(policy) = try_policy() {
+        policy.account(cpu, ran);
+    }
+    if let Some(context) = thread.client.as_ref().or(thread.context.as_ref().map(|(c, _)| c)) {
+        context.charge(now, ran);
+    }
+}
+
+/// K97: the running thread's context, if its budget is spent: it waits
+/// for the period that refills it, here - on its way back to user mode,
+/// where it holds nothing (`signals::on_return`, the end of a system
+/// call). A thread found spent at a tick runs on until it gets here,
+/// within the tick; that time is owed, and waited out too
+/// (`policy::Budget`). A kill or a signal ends the wait; it is taken up
+/// again on the next way back.
+pub fn throttle_if_spent() {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let until = unsafe { (*here()).context.as_ref() }.and_then(|(context, _)| context.throttled_until(now_ns()));
+    arch::restore_interrupts(were_enabled);
+    if let Some(until) = until {
+        THROTTLES.fetch_add(1, Ordering::Relaxed);
+        sleep_until_ns(until);
+    }
+}
+
+/// How many times a thread waited for its budget (K97): for the tests.
+pub static THROTTLES: AtomicU64 = AtomicU64::new(0);
+
+/// K97: the running thread takes `context` on (or, None, leaves the one
+/// it has): it runs at the context's priority - whatever its ceiling,
+/// since whoever made the context could give it - and on its budget.
+/// Leaving, it gets back the priority it had before.
+pub fn bind_context(context: Option<Arc<SchedContext>>) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let thread = unsafe { &mut *here() };
+    let id = current();
+    let before = thread.context.as_ref().map(|(_, before)| *before);
+    let own = before.or_else(|| with(|policy, _| policy.priority(id))).unwrap_or(kernel64::sched::DEFAULT);
+    let (old, priority) = match context {
+        Some(context) => {
+            let priority = context.priority;
+            (core::mem::replace(&mut thread.context, Some((context, own))), priority)
+        }
+        None => (thread.context.take(), own),
+    };
+    arch::restore_interrupts(were_enabled);
+    drop(old); // its last reference, perhaps: freed with interrupts on
+    set_priority(id, i64::from(priority));
+}
+
+/// The running thread's context, for a call it makes to carry (K98).
+pub fn current_context() -> Option<Arc<SchedContext>> {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let context = unsafe { (*here()).context.as_ref() }.map(|(context, _)| Arc::clone(context));
+    arch::restore_interrupts(were_enabled);
+    context
 }
 
 /// The CPU time the current process has used: what its threads were
@@ -464,6 +536,7 @@ pub fn try_spawn_in(
     let (priority, affinity) = process
         .as_ref()
         .map_or((kernel64::sched::DEFAULT, kernel64::sched::ANY_CPU), |p| (p.sched_priority() as i8, p.sched_affinity()));
+    let process_group = process.as_ref().map(|p| p.sched_group());
     let thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
     let handle = thread.handle();
     let id = {
@@ -475,7 +548,10 @@ pub fn try_spawn_in(
         id
     };
     // In the table first: from here another CPU may run it, and reap it.
-    with(|policy, cpu| policy.add_with_handle(id, cpu, priority, affinity, handle));
+    // One of its process's group (K100): the process gets one fair
+    // share, however many threads it has.
+    let group = process_group;
+    with(|policy, cpu| policy.add_in_group(id, cpu, priority, affinity, handle, group));
     Some(id)
 }
 
@@ -596,11 +672,22 @@ pub fn running_priority() -> Option<i8> {
 /// lent it if that is more important than its own and any loan it has
 /// (sched's `lend_more`). None (a plain send's, the kernel's) changes
 /// nothing: a loan for requests still waiting is kept.
-pub fn serve_at(sender: Option<i8>) {
+pub fn serve_at(sender: Option<i8>, client: Option<Arc<SchedContext>>) {
     if let (Some(sender), Some(_)) = (sender, try_policy()) {
         with(|policy, cpu| policy.lend_more(policy.current(cpu), sender, cpu));
         set_serving(true);
+        set_client(client);
     }
+}
+
+/// K98: whose budget the running thread's time is charged to while it
+/// serves (`Thread::client`).
+fn set_client(client: Option<Arc<SchedContext>>) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let old = core::mem::replace(unsafe { &mut (*here()).client }, client);
+    arch::restore_interrupts(were_enabled);
+    drop(old); // freed with interrupts on
 }
 
 /// K199: whether the running thread serves a call (`Thread::serving`).
@@ -625,6 +712,7 @@ pub fn served() {
     if try_policy().is_some() {
         with(|policy, cpu| policy.lend(policy.current(cpu), None, cpu));
         set_serving(false);
+        set_client(None);
     }
 }
 
