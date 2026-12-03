@@ -3023,6 +3023,14 @@ pub mod nic {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_group_is_neither_one_card_nor_everyone() {
+            assert!(is_group(&[0x33, 0x33, 0xFF, 0x12, 0x34, 0x56]));
+            assert!(is_group(&[0x01, 0x00, 0x5E, 0, 0, 1]));
+            assert!(!is_group(&BROADCAST), "everyone's is taken anyway");
+            assert!(!is_group(&[0x52, 0x54, 0, 0x12, 0x34, 0x56]), "one card's");
+        }
         extern crate std;
         use std::vec::Vec;
 
@@ -3858,6 +3866,55 @@ pub mod net {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ipv6_requests_and_messages_there_and_back() {
+            let far = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+            // Connect.
+            let request = connect6_encode(far, 8080);
+            assert_eq!((request[0], &request[1..17], &request[17..]), (TCP_CONNECT6, &far[..], &[0x90, 0x1F][..]));
+            assert_eq!(connect6_decode(&request), Some((far, 8080)));
+            assert_eq!(connect6_decode(&request[..18]), None);
+            assert_eq!(connect6_decode(&connect6_encode(far, 0)), None, "there is no port 0");
+            assert_eq!(connect6_decode(&connect_encode([10, 0, 2, 2], 80)), None, "an IPv4 request is not one");
+            // Ping6: as Ping's limits.
+            let ping = Ping6 { to: far, sequence: 3, length: PING_DATA_MAX, wait: PING_WAIT_MAX };
+            assert_eq!(Ping6::from_bytes(&ping.to_bytes()), Some(ping));
+            for wrong in [Ping6 { length: PING_DATA_MAX + 1, ..ping }, Ping6 { wait: 0, ..ping }, Ping6 { wait: PING_WAIT_MAX + 1, ..ping }] {
+                assert_eq!(Ping6::from_bytes(&wrong.to_bytes()), None, "{wrong:?}");
+            }
+            assert_eq!(Ping6::from_bytes(&ping.to_bytes()[..Ping6::SIZE - 1]), None);
+            let mut not = ping.to_bytes();
+            not[0] = PING;
+            assert_eq!(Ping6::from_bytes(&not), None);
+            // A datagram, and one too long; an error, and what is not one.
+            let mut out = [0u8; 64];
+            let n = datagram6_encode(&mut out, far, 53, b"name").unwrap();
+            assert_eq!(datagram6_decode(&out[..n]), Some((far, 53, &b"name"[..])));
+            assert_eq!(datagram6_decode(&out[..DATAGRAM6_HEADER - 1]), None);
+            assert_eq!(datagram6_encode(&mut out, far, 53, &[0; 64]), None, "more than `out` holds");
+            assert_eq!(datagram6_encode(&mut [0u8; 70000], far, 53, &[0; DATAGRAM6_MAX + 1]), None, "more than a message carries");
+            let error = datagram6_error_encode(REFUSED, far, 53);
+            assert_eq!(datagram6_error_decode(&error), Some((REFUSED, far, 53)));
+            assert_eq!(datagram6_error_decode(&out[..n]), None, "a datagram is not an error");
+            assert_eq!(datagram6_error_decode(&error[..DATAGRAM6_ERROR_SIZE - 1]), None);
+            // An IPv4 address, as an IPv6 socket has it.
+            assert_eq!(ipv4_mapped([10, 0, 2, 2])[10..], [0xFF, 0xFF, 10, 0, 2, 2]);
+            // Info6: written and read; the wrong lengths are not one.
+            let mut info = Info6 { router: far, dns: far, ..Info6::default() };
+            for n in 0..INFO6_ADDRESSES_MAX {
+                info.addresses[n] = (far, 64, ADDRESS_PREFERRED);
+            }
+            info.count = INFO6_ADDRESSES_MAX;
+            let mut bytes = [0u8; 32 + INFO6_ADDRESSES_MAX * INFO6_ADDRESS + 1];
+            let length = info.write(&mut bytes);
+            assert_eq!(length, 32 + INFO6_ADDRESSES_MAX * INFO6_ADDRESS);
+            assert_eq!(Info6::read(&bytes[..length]), Some(info));
+            assert_eq!(Info6::read(&bytes[..31]), None);
+            assert_eq!(Info6::read(&bytes[..length - 1]), None, "a part of an address");
+            assert_eq!(Info6::read(&bytes[..length + 1]), None, "more than INFO6_ADDRESSES_MAX");
+            assert_eq!(Info6::read(&bytes[..32]).map(|info| info.count), Some(0));
+        }
 
         #[test]
         fn a_connect_request_there_and_back() {
