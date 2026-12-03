@@ -248,6 +248,13 @@ pub fn allocate_wired_line(source: u32) -> Option<(usize, &'static InterruptLine
     Some((n, line))
 }
 
+/// Whether some device line has wired source `source` already (K14: a
+/// PCI pin's input that is the SCI's, or another card's, is not shared).
+pub fn wired_source_used(source: u32) -> bool {
+    let used = DEVICES_USED.load(Ordering::Relaxed).min(DEVICE_LINES);
+    DEVICES[..used].iter().any(|line| line.source.load(Ordering::Relaxed) == source)
+}
+
 /// Device line `n`'s wired source, or 0 for one that comes by message.
 pub fn device_source(n: usize) -> u32 {
     DEVICES.get(n).map_or(0, |line| line.source.load(Ordering::Relaxed))

@@ -127,6 +127,30 @@ fn size_bars(config: &mut Config, device: &pci::Device) -> [Option<Bar>; 6] {
     bars
 }
 
+/// Whether `range` (ports if `io`, else physical memory) overlaps any
+/// function's BAR: what its driver is given, and nobody else (K13: the
+/// firmware's AML is refused these).
+#[cfg(target_arch = "x86_64")]
+pub fn bar_overlaps(range: core::ops::Range<u64>, io: bool) -> bool {
+    BARS.lock().iter().flat_map(|(_, bars)| bars.iter().flatten()).any(|bar| {
+        let (base, size) = match *bar {
+            Bar::Io { base, size } if io => (u64::from(base), u64::from(size)),
+            Bar::Memory { base, size, .. } if !io => (base, size),
+            _ => return false,
+        };
+        range.start < base.saturating_add(size) && base < range.end
+    })
+}
+
+/// The PCI bridge whose secondary bus is `bus` (K14: a pin behind it is
+/// routed through it), among the functions found at boot.
+#[cfg(target_arch = "x86_64")]
+pub fn bridge_to(bus: u8) -> Option<Address> {
+    let mut config = Config;
+    let found: alloc::vec::Vec<Address> = BARS.lock().iter().map(|(at, _)| *at).collect();
+    found.into_iter().find(|&at| config.read8(at, 0x0E) & 0x7F == 1 && config.read8(at, 0x19) == bus && bus != 0)
+}
+
 /// A PCI device's address on the bus; None for any other device.
 fn pci_address(device: &Device) -> Option<Address> {
     #[allow(unreachable_patterns)] // a PC has no other kind
@@ -231,9 +255,62 @@ pub fn interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static inte
         // MSI's several messages share one address and differ in their
         // low data bits, all to one CPU: not worth having. One line.
         op::MSI => return Err(Error::NotFound),
+        // The pin (K14): where `_PRT` says it goes, for a card with no
+        // MSI (the 82540EM). Says why not, when not: the driver polls.
+        #[cfg(target_arch = "x86_64")]
+        op::WIRED if index == 0 => return wired_pin(&mut config, address),
+        // No pin routing on AArch64 (its PCI pins would come from the
+        // device tree's interrupt-map): none, so a driver that asks for
+        // MSI or its pin polls - not InvalidArgument, which ends it.
+        #[cfg(not(target_arch = "x86_64"))]
+        op::WIRED if index == 0 => return Err(Error::NotFound),
         _ => return Err(Error::InvalidArgument),
     };
     line.ok_or(Error::NotFound)
+}
+
+/// A line for the function's interrupt pin, routed as `power` read from
+/// the firmware's `_PRT` (firmware.rs), and the pin let through (the
+/// command register's INTx disable cleared - set when its registers
+/// were first decoded).
+#[cfg(target_arch = "x86_64")]
+fn wired_pin(config: &mut Config, address: Address) -> Result<&'static interrupts::InterruptLine, Error> {
+    let pin = config.read8(address, 0x3D);
+    if pin == 0 {
+        return Err(Error::NotFound); // it has none
+    }
+    let pin_name = char::from(b'A' + (pin - 1).min(3));
+    // Before power has read _PRT: "later" (TimedOut), quietly - the
+    // driver asks again; after, an answer for good, said once.
+    if !crate::firmware::routes_given() {
+        return Err(Error::TimedOut);
+    }
+    let Some(route) = crate::firmware::route_for(address, pin) else {
+        kprintln!("[pci] {address}: INT{pin_name}: no route from _PRT - its driver polls");
+        return Err(Error::NotFound);
+    };
+    let gsi = if route.flags & abi::PciRoute::ISA != 0 {
+        crate::arch::platform::isa_gsi(route.gsi as u8).ok_or(Error::NotFound)?
+    } else {
+        route.gsi
+    };
+    let (edge, active_low) = (route.flags & abi::PciRoute::EDGE != 0, route.flags & abi::PciRoute::ACTIVE_LOW != 0);
+    match crate::arch::platform::wire_pci(gsi, active_low, edge) {
+        Ok(line) => {
+            let command = pci::command(config, address);
+            pci::set_command(config, address, command & !pci::COMMAND_INTX_DISABLE);
+            kprintln!(
+                "[pci] {address}: INT{pin_name} to global interrupt {gsi} ({}, active {}), as _PRT says",
+                if edge { "edge" } else { "level" },
+                if active_low { "low" } else { "high" }
+            );
+            Ok(line)
+        }
+        Err(why) => {
+            kprintln!("[pci] {address}: INT{pin_name} goes to global interrupt {gsi}: {why} - its driver polls");
+            Err(Error::NotFound)
+        }
+    }
 }
 
 /// Points the device's MSI-X message `index` at a new device line,

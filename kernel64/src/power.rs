@@ -122,6 +122,19 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         ),
         Err(error) => kprintln!("[acpi] power: could not hand it to init: {error:?}"),
     }
+
+    // And the firmware's AML (K13, K14): a power handle, for `power`,
+    // through which it reads the DSDT and SSDTs and makes the accesses
+    // their AML asks for - each one checked here (firmware.rs). Its own
+    // message: the "power" one carries 8 handles already on a PC with
+    // PM1b, all a message can.
+    let tables = crate::firmware::init(rsdp, (dsdt.address, dsdt.bytes.len() as u32));
+    let mut message = b"acpi".to_vec();
+    message.extend_from_slice(&(tables as u16).to_le_bytes());
+    match ipc::kernel_send(to_init, &message, alloc::vec![(Object::Power, Rights::ALL)]) {
+        Ok(()) => kprintln!("[acpi] the firmware's AML: {tables} table(s) (the DSDT and {} SSDT(s)) - handed to init, for power", tables - 1),
+        Err(error) => kprintln!("[acpi] the firmware's AML: could not hand it to init: {error:?}"),
+    }
 }
 
 /// The instruction the firmware is called with: 0 none yet, 1 hvc,
@@ -149,16 +162,25 @@ pub fn offer(to_init: &Object, call: Option<kernel64::devicetree::FirmwareCall>)
     }
 }
 
-/// The POWER system call: what the holder of a power handle asks. Only
-/// returns if the firmware refused (or there is no firmware to ask).
-pub fn system_power(handle: kernel64::cap::Handle, action: u64) -> Result<u64, abi::Error> {
+/// The POWER system call: what the holder of a power handle asks. OFF
+/// and RESET only return if the firmware refused (or there is no
+/// firmware to ask). On a PC (K13, K14), what `power` needs to run the
+/// firmware's AML: its tables, the accesses it makes (each checked:
+/// firmware.rs), and the PCI routes it reads.
+pub fn system_power(handle: kernel64::cap::Handle, action: u64, args: [u64; 3]) -> Result<u64, abi::Error> {
     ipc::require_power(handle)?;
-    let reset = match u8::try_from(action) {
-        Ok(power::OFF) => false,
-        Ok(power::RESET) => true,
-        _ => return Err(abi::Error::InvalidArgument),
-    };
-    firmware_power(reset)
+    let _ = args; // only the PC's actions take arguments
+    match u8::try_from(action) {
+        Ok(power::OFF) => firmware_power(false),
+        Ok(power::RESET) => firmware_power(true),
+        #[cfg(target_arch = "x86_64")]
+        Ok(power::TABLE) => crate::firmware::table(args[0], args[1], args[2]),
+        #[cfg(target_arch = "x86_64")]
+        Ok(power::ACCESS) => crate::firmware::access(args[0], args[1], args[2]),
+        #[cfg(target_arch = "x86_64")]
+        Ok(power::ROUTES) => crate::firmware::set_routes(args[0], args[1]),
+        _ => Err(abi::Error::InvalidArgument),
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -178,7 +200,8 @@ fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
     Err(abi::Error::InvalidArgument)
 }
 
-/// A PC has no power handles: its power is ACPI's ports, in user space.
+/// On a PC, switching off and resetting are ACPI's ports, in user space:
+/// the power handle (K13) is for the AML's needs, not these.
 #[cfg(target_arch = "x86_64")]
 fn firmware_power(_reset: bool) -> Result<u64, abi::Error> {
     Err(abi::Error::InvalidArgument)

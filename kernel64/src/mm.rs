@@ -296,6 +296,20 @@ pub fn pick_low_page(regions: &[MemoryRegion], still_read: &[Range<u64>]) {
     }
 }
 
+/// The memory the firmware keeps for itself, as the memory map says:
+/// reserved and ACPI NVS regions (K13) - where the firmware's AML may be
+/// let read and write (`firmware.rs`), and nowhere else in memory. A
+/// fixed array: recorded before there is a heap. Past 64, the rest are
+/// not recorded (and so refused).
+const FIRMWARE_REGIONS_MAX: usize = 64;
+static FIRMWARE_REGIONS: IrqLock<([(u64, u64); FIRMWARE_REGIONS_MAX], usize)> = IrqLock::new(([(0, 0); FIRMWARE_REGIONS_MAX], 0));
+
+/// Whether `range` lies wholly inside one region the firmware keeps.
+pub fn in_firmware_region(range: &Range<u64>) -> bool {
+    let regions = FIRMWARE_REGIONS.lock();
+    regions.0[..regions.1].iter().any(|&(base, end)| base <= range.start && range.end <= end)
+}
+
 /// Sets up physical memory, the kernel's page tables and the heap.
 ///
 /// Everything in `memory` must be readable now and is not used after
@@ -303,6 +317,16 @@ pub fn pick_low_page(regions: &[MemoryRegion], still_read: &[Range<u64>]) {
 /// direct map and no other way.
 pub fn init(memory: &BootMemory) {
     let regions = memory.regions;
+    {
+        let mut kept = FIRMWARE_REGIONS.lock();
+        for r in regions.iter().filter(|r| matches!(r.kind, kernel64::bootinfo::MEMORY_RESERVED | MEMORY_ACPI_NVS)) {
+            if kept.1 < FIRMWARE_REGIONS_MAX {
+                let n = kept.1;
+                kept.0[n] = (r.base, r.base.saturating_add(r.length));
+                kept.1 += 1;
+            }
+        }
+    }
     let usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
     let unusable = || regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length);
     // What can be read and written before the switch, at its physical

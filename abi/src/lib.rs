@@ -2117,6 +2117,11 @@ pub mod device {
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
     pub const MSI: u64 = 2;
+    /// A PCI card's pin (INTA-INTD) on a PC (K14): routed as the
+    /// firmware's `_PRT` says, once `power` has read it and handed the
+    /// routes on (power::ROUTES). TimedOut before that - ask again
+    /// later; NotFound if the routes say nothing of this pin, or its
+    /// interrupt is shared or the kernel's own.
     pub const WIRED: u64 = 3;
 
     /// Most DMA pages for one device: 2 MiB.
@@ -2201,6 +2206,87 @@ pub mod power {
     /// PowerInfo::kind: PSCI firmware calls. One handle: the power
     /// handle (call::POWER).
     pub const PSCI: u8 = 2;
+
+    /// call::POWER actions on a PC's power handle (K13, K14), which the
+    /// kernel gives init in its "acpi" message for `power`: what the
+    /// firmware's AML, run by `power`, needs of the kernel.
+    ///
+    /// TABLE (index, buffer, length): copies ACPI table `index` - 0 the
+    /// DSDT, then each SSDT in the order the XSDT lists them - into the
+    /// buffer, as much as fits; answers the table's whole length, or
+    /// NotFound past the last. Index `TABLE_FADT` is the FADT, for its
+    /// GPE blocks (K17).
+    pub const TABLE: u8 = 4;
+    /// TABLE's index for the FADT.
+    pub const TABLE_FADT: u64 = 0xFFFF_FFFF;
+    /// ACCESS (how, address, value): one access the AML asks for. `how`
+    /// is the space (`space::*`) in bits 0-7, the width in bytes (1, 2,
+    /// 4; 8 for memory) in bits 8-15, bit 16 set for a write, and for
+    /// PCI configuration space the function in bits 32-47 (bus << 8 |
+    /// device << 3 | function); `address` is the port, the physical
+    /// address or the register. Answers what was read (0 for a write).
+    /// The kernel checks each: AccessDenied for its own ports and
+    /// memory, a driver's BARs, RAM, and configuration writes other than
+    /// to a bridge's own registers (see kernel64/src/firmware.rs).
+    pub const ACCESS: u8 = 5;
+    /// ROUTES (buffer, count): the PCI interrupt routes `power` read from
+    /// `_PRT`, `count` PciRoutes; they replace any given before. A
+    /// driver's WIRED interrupt (abi::device) is routed by them.
+    pub const ROUTES: u8 = 6;
+
+    /// ACCESS's address spaces: ACPI's numbers.
+    pub mod space {
+        pub const MEMORY: u8 = 0;
+        pub const IO: u8 = 1;
+        pub const PCI_CONFIG: u8 = 2;
+    }
+
+    /// ACCESS's `how`.
+    pub const fn access(space: u8, width: u8, write: bool, pci: u16) -> u64 {
+        space as u64 | (width as u64) << 8 | (write as u64) << 16 | (pci as u64) << 32
+    }
+
+    /// The most routes ROUTES takes (more than any machine has).
+    pub const ROUTES_MAX: u64 = 4096;
+}
+
+/// Where a PCI slot's interrupt pin goes, as `_PRT` says (K14): eight
+/// bytes, for abi::power::ROUTES.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PciRoute {
+    pub bus: u8,
+    pub device: u8,
+    /// 0 for INTA to 3 for INTD.
+    pub pin: u8,
+    /// EDGE, ACTIVE_LOW, ISA.
+    pub flags: u8,
+    /// The global interrupt number - or, with ISA, an ISA IRQ, which
+    /// the MADT's overrides place.
+    pub gsi: u32,
+}
+
+impl PciRoute {
+    pub const SIZE: usize = 8;
+    pub const EDGE: u8 = 1 << 0;
+    pub const ACTIVE_LOW: u8 = 1 << 1;
+    pub const ISA: u8 = 1 << 2;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0; Self::SIZE];
+        b[0] = self.bus;
+        b[1] = self.device;
+        b[2] = self.pin;
+        b[3] = self.flags;
+        b[4..8].copy_from_slice(&self.gsi.to_le_bytes());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<PciRoute> {
+        if b.len() != Self::SIZE {
+            return None;
+        }
+        Some(PciRoute { bus: b[0], device: b[1], pin: b[2], flags: b[3], gsi: u32::from_le_bytes([b[4], b[5], b[6], b[7]]) })
+    }
 }
 
 /// How this machine is switched off and reset, as the kernel found it
@@ -4059,6 +4145,20 @@ mod tests {
         assert_eq!(PowerInfo { pm1b_control: 0x704, smi_command: 0, ..info }.handles(), 4);
         assert_eq!(PowerInfo { kind: power::PSCI, ..PowerInfo::default() }.handles(), 1);
         assert_eq!(PowerInfo::from_bytes(&[0; PowerInfo::SIZE + 1]), None);
+    }
+
+    #[test]
+    fn a_pci_route_survives_the_trip_through_bytes() {
+        use super::{power, PciRoute};
+        // K14: what power hands the kernel (power::ROUTES), 8 bytes each.
+        let route = PciRoute { bus: 2, device: 31, pin: 3, flags: PciRoute::EDGE | PciRoute::ISA, gsi: 0x0102_0304 };
+        let bytes = route.to_bytes();
+        assert_eq!(bytes, [2, 31, 3, 5, 4, 3, 2, 1]);
+        assert_eq!(PciRoute::from_bytes(&bytes), Some(route));
+        assert_eq!(PciRoute::from_bytes(&bytes[..7]), None);
+        assert_eq!(PciRoute::from_bytes(&[0; 9]), None);
+        // ACCESS's how: space, width, write, the PCI function.
+        assert_eq!(power::access(power::space::PCI_CONFIG, 4, true, 0x0108), 0x0108_0001_0402);
     }
 
     #[test]

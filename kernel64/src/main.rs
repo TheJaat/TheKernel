@@ -39,6 +39,8 @@ mod arch;
 mod clock;
 mod device;
 mod devices;
+#[cfg(target_arch = "x86_64")]
+mod firmware;
 mod interrupts;
 #[cfg(target_arch = "x86_64")]
 mod iommu;

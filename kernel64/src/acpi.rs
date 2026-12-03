@@ -171,6 +171,19 @@ impl Acpi {
             .collect()
     }
 
+    /// Every table with this signature, in the order the root lists
+    /// them (SSDTs: a machine has several). Unreadable ones are skipped.
+    pub fn find_all(&self, memory: &impl PhysicalMemory, signature: &[u8; 4]) -> Vec<Table> {
+        self.tables
+            .iter()
+            .filter(|&&address| {
+                let mut found = [0u8; 4];
+                memory.read(address, &mut found) && &found == signature
+            })
+            .filter_map(|&address| read_table(memory, address).ok())
+            .collect()
+    }
+
     /// The first table with this signature.
     pub fn find(&self, memory: &impl PhysicalMemory, signature: &[u8; 4]) -> Result<Table, AcpiError> {
         for &address in &self.tables {
@@ -535,6 +548,23 @@ mod tests {
             assert_eq!(acpi.find(&memory, b"APIC").unwrap().address, 0x300);
             assert_eq!(acpi.find(&memory, b"FACP").err(), Some(AcpiError::NotFound(*b"FACP")));
         }
+    }
+
+    #[test]
+    fn finds_every_table_of_a_kind() {
+        // Two SSDTs and a DSDT-less root: both found, in the root's order.
+        let mut memory = machine(2);
+        memory.put(0x400, &table(b"SSDT", &[1; 8]));
+        memory.put(0x500, &table(b"SSDT", &[2; 4]));
+        let mut entries = Vec::new();
+        for at in [0x200u64, 0x500, 0x300, 0x400] {
+            entries.extend_from_slice(&at.to_le_bytes());
+        }
+        memory.put(0x100, &table(b"XSDT", &entries));
+        let acpi = Acpi::new(&memory, 0).unwrap();
+        let found: Vec<u64> = acpi.find_all(&memory, b"SSDT").iter().map(|t| t.address).collect();
+        assert_eq!(found, vec![0x500, 0x400]);
+        assert!(acpi.find_all(&memory, b"FACP").is_empty());
     }
 
     #[test]

@@ -360,6 +360,42 @@ pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
     Some(line)
 }
 
+/// The global interrupt ISA IRQ `irq` arrives on (the MADT's overrides).
+pub fn isa_gsi(irq: u8) -> Option<u32> {
+    ISA_ROUTES.lock().get(usize::from(irq)).map(|route| route.gsi)
+}
+
+/// A line for a PCI card's interrupt pin (K14), which `_PRT` says goes
+/// to global interrupt `gsi`, with its polarity and trigger: switched
+/// off until its driver first waits, and after each time it fires, as
+/// `wire_isa`'s. Refused (with why) for an input that is someone else's
+/// - the keyboard's, the mouse's, COM1's, the timer's, the RTC's, or a
+/// line already given out (the SCI's, another card's): a level-triggered
+/// line shared by two drivers would be switched on by one while the
+/// other's device still asks, and fire without end. Such a card is
+/// polled, as before.
+pub fn wire_pci(gsi: u32, active_low: bool, edge: bool) -> Result<&'static interrupts::InterruptLine, &'static str> {
+    // 0 the timer, 1 keyboard, 2 the cascade, 4 COM1, 8 the RTC, 12 the
+    // mouse: wherever the MADT puts them.
+    if [0u8, 1, 2, 4, 8, 12].iter().any(|&irq| isa_gsi(irq) == Some(gsi)) {
+        return Err("an input the kernel's own devices use");
+    }
+    if interrupts::wired_source_used(gsi + 1) {
+        return Err("an input given out already (shared lines are not supported)");
+    }
+    let io_apics = IO_APICS.lock();
+    let io = io_apics.iter().find(|io| io.handles(gsi)).ok_or("no I/O APIC has that input")?;
+    let (n, line) = interrupts::allocate_wired_line(gsi + 1).ok_or("no interrupt line left")?;
+    let (vector, cpu) = device_vector(n);
+    let polarity = if active_low { kernel64::acpi::Polarity::ActiveLow } else { kernel64::acpi::Polarity::ActiveHigh };
+    let trigger = if edge { kernel64::acpi::Trigger::Edge } else { kernel64::acpi::Trigger::Level };
+    // Masked before it is pointed anywhere: the card may be asking now.
+    io.set_masked(gsi, true);
+    io.route(gsi, vector, polarity, trigger, cpu);
+    io.set_masked(gsi, true);
+    Ok(line)
+}
+
 /// Switches I/O APIC input `gsi` off or on.
 pub fn set_masked(gsi: u32, masked: bool) {
     if let Some(io) = IO_APICS.lock().iter().find(|io| io.handles(gsi)) {

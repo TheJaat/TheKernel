@@ -81,7 +81,10 @@ if [ "$MODE" = x86 ]; then
     boot pc-none 40 "$(keys 'poweroff') ret ~ $(keys 'echo still here') ret ~" "-machine pc,acpi=off" &
     # K15: the power button, pressed through QEMU's monitor once power
     # has armed it - the PIIX4 raises the SCI, as a PC's button would.
-    boot pc-button 60 "see:power,button:,armed !system_powerdown" "" &
+    # K17, K159: first a card plugged in (QEMU's ACPI PCI hot-plug): GPE
+    # 1 raises the SCI, power runs \_GPE._E01, whose PCNT notifies the
+    # slot - which power says it does not act on (no hot-plug yet).
+    boot pc-button 60 "see:[power],GPEs: !device_add,pci-testdev+bus=pci.0+addr=0x10+id=plugged see:Notify,0x1 !system_powerdown" "" &
     # The q35's AHCI controller has no disk: its driver ends at once, five
     # times, and init gives up on it (checked below). The shell is ready
     # before that - typed at once, under load, `poweroff` came first, the
@@ -106,6 +109,17 @@ if [ "$MODE" = x86 ]; then
         has "$LOG.$machine" '^\[power\] the power button: armed \(PM1 events at 0x600, the SCI\)$' "power did not arm the power button"
         has "$LOG.$machine" '^\[power\] ACPI: off is sleep type 0/0 \(\\_S5\); reset is 0x[6f] into port 0xcf9; ready$' \
             "power did not read \\_S5 from the DSDT"
+        # K13, K14: the AML loaded and run, every device's _STA and _INI
+        # with it (QEMU's HPET._STA reads the HPET's id: let through),
+        # and the PCI interrupt routes handed to the kernel.
+        has "$LOG.$machine" '^\[power\] AML: 1 table\(s\), [0-9]+ names$' "power did not load the DSDT's AML"
+        text "$LOG.$machine" | grep -aE '^\[power\] (AML: .*failed|table .* not loaded)' && fail "$LOG.$machine: the AML did not all run"
+        has "$LOG.$machine" '^\[power\] _PRT: 128 PCI interrupt routes given to the kernel$' "power did not hand the kernel _PRT's routes"
+        has "$LOG.$machine" '^\[acpi\] 128 PCI interrupt routes from _PRT, for cards without MSI$' "the kernel did not take _PRT's routes"
+        # K17, K159: QEMU's two GPE methods (_E01 PCI and _E02 CPU
+        # hot-plug) enabled; no embedded controller, lid or battery.
+        has "$LOG.$machine" '^\[power\] GPEs: 2 event\(s\) enabled, of 2 with a method; blocks at 0x[0-9a-f]+ \([0-9]+ bytes\)$' "power did not enable the GPEs"
+        text "$LOG.$machine" | grep -aE '^\[power\] (the embedded controller|the lid|the battery|the AC adapter|GPE .* disabled)' && fail "$LOG.$machine: power saw a device QEMU does not have"
         text "$LOG.$machine" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[init\] could not' && fail "$LOG.$machine: something failed"
     done
 
@@ -120,6 +134,7 @@ if [ "$MODE" = x86 ]; then
 
     # Off: the services stopped, then S5, and QEMU ended by itself.
     # K15: the button, told to init, and then as `poweroff`.
+    has "$LOG.pc-button" '^\[power\] \\_SB_\.PCI0\.S80_: Notify 0x1 - not acted on$' "a card plugged in did not run \\_GPE._E01 (GPE 1, the SCI)"
     has "$LOG.pc-button" '^\[power\] the power button was pressed - telling init$' "power did not see the button pressed"
     has "$LOG.pc-button" '^\[init\] the power button was pressed: switching off$' "init did not switch off for the button"
     for machine in pc-off pc-button q35-off; do
@@ -147,7 +162,7 @@ if [ "$MODE" = x86 ]; then
     has "$LOG.pc-none" '^error: this machine cannot be switched off or reset from here$' "poweroff was not refused"
     has "$LOG.pc-none" '^still here$' "the shell did not go on after the refusal"
     text "$LOG.pc-none" | grep -aq '^\[init\] stopped' && fail "pc-none: services were stopped although nothing could switch off"
-    echo "poweroff and reboot worked on a PC and a q35: the services stopped in order (shell, fs, disk driver, registry), S5 from \\_S5 switched the machine off with the file written before it on the disk, the reset register reset it, a PC without ACPI refused, and the power button switched a PC off"
+    echo "poweroff and reboot worked on a PC and a q35: the services stopped in order (shell, fs, disk driver, registry), S5 from \\_S5 switched the machine off with the file written before it on the disk, the reset register reset it, a PC without ACPI refused, and the power button switched a PC off; the AML ran, its _PRT routes reached the kernel, and a card plugged in raised GPE 1, whose method ran"
 else
     IMAGE=$2
     LOG=$3

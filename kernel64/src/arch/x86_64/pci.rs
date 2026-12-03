@@ -50,6 +50,26 @@ impl ConfigSpace for Ports {
     }
 }
 
+/// Writes `width` bytes (1, 2 or 4, aligned) at `offset` of a function's
+/// configuration space - that many and no more, through the data port's
+/// byte or word at the offset (K13: the firmware's AML writes single
+/// registers; a whole double word written back could clear status bits
+/// that are cleared by writing 1).
+pub fn write_narrow(address: Address, offset: u8, width: u8, value: u32) {
+    let _guard = LOCK.lock();
+    select(address, offset);
+    let port = DATA + u16::from(offset & 3);
+    // SAFETY: the data port at the selected register; the caller
+    // (firmware.rs) has checked that this register may be written.
+    unsafe {
+        match width {
+            1 => super::port::outb(port, value as u8),
+            2 => super::port::outw(port, value as u16),
+            _ => outl(DATA, value),
+        }
+    }
+}
+
 /// The name devices.rs uses on every CPU.
 pub use self::Ports as Config;
 
