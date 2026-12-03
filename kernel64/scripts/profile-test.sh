@@ -24,7 +24,10 @@ fail() {
     echo "FAIL: $1 (log: $LOG)"
     exit 1
 }
-text() { tr -d '\r' < "$LOG"; }
+# A clear screen is a form feed on the PC's console and ESC [2J ESC [H on
+# AArch64's serial port: neither is text.
+ESC=$(printf '\033')
+text() { tr -d '\r\f' < "$LOG" | sed "s/${ESC}\\[2J${ESC}\\[H//g"; }
 has() { text | grep -aEq "$1" || fail "$2"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
@@ -42,7 +45,10 @@ has '^profile: [12]\.[0-9]{2} s on 2 CPUs: [1-9][0-9]+ samples \(0 lost\)$' "pro
 # About half the time: one CPU of two (40% to 60%).
 HALF='([45][0-9]|60)\.[0-9]%'
 has "^ +$HALF +[0-9]+ ms +[0-9]+ forever$" "forever did not have about half the time by program"
-has "^ +$HALF +[0-9]+ ms  forever \([0-9]+\)  at 0x[0-9a-f]+$" "forever's place (its address) did not have about half the time"
+# Its places, together: a loop of one instruction on the PC, of two on
+# AArch64, each its own place.
+PLACES=$(text | grep -aE '^ +[0-9]+\.[0-9]% +[0-9]+ ms  forever \([0-9]+\)  at 0x[0-9a-f]+$' | awk '{ sum += $1 } END { printf "%d", sum }')
+[ "${PLACES:-0}" -ge 40 ] && [ "${PLACES:-0}" -le 60 ] || fail "forever's places (its addresses) did not have about half the time between them: ${PLACES:-0}%"
 has '^ +[0-9]+\.[0-9]% +[0-9]+ ms  kernel  kernel64::threads::idle_loop$' "the kernel's idle loop was not named by its symbols"
 has '^usage: profile \[-s SECONDS\] \[-n PLACES\]$' "profile -x did not say how to use it"
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^profile: (this program|the handle)' && fail "something failed"

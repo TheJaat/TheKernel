@@ -23,7 +23,10 @@ fail() {
     echo "FAIL: $1 (log: $LOG)"
     exit 1
 }
-text() { tr -d '\r\f' < "$LOG"; }  # (a frame begins with a form feed: a clear screen)
+# A clear screen is a form feed on the PC's console and ESC [2J ESC [H on
+# AArch64's serial port: neither is text.
+ESC=$(printf '\033')
+text() { tr -d '\r\f' < "$LOG" | sed "s/${ESC}\\[2J${ESC}\\[H//g"; }
 has() { text | grep -aEq "$1" || fail "$2"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
