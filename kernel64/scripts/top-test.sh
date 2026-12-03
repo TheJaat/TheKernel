@@ -2,7 +2,10 @@
 # top-test.sh - `top` (TheTaaJ K141): the processes with their CPU,
 # memory, threads and handles, refreshed.
 #
-#   usage: top-test.sh ISO DISK LOG
+#   usage: top-test.sh ARCH ISO DISK LOG
+#
+# ARCH: x86_64 (ISO the PC's image) or aarch64 (ISO the kernel's Image;
+# the disk on virtio-mmio) - K168, every Tier 1 test on both CPUs.
 #
 # One PC with two CPUs and a test disk: `forever spin &` keeps a CPU
 # busy in the background, then `top -n 2` shows two frames. The busy
@@ -10,9 +13,10 @@
 # must show the memory charged to them, their threads and handles.
 
 set -u
-ISO=$1
-DISK=$2
-LOG=$3
+ARCH=$1
+ISO=$2
+DISK=$3
+LOG=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
@@ -24,9 +28,14 @@ has() { text | grep -aEq "$1" || fail "$2"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
-echo "Booting x86_64 for top (log: $LOG)..."
-DISK=$DISK SMP=2 KEYS="$(keys 'forever spin &') ret ~ $(keys 'top -n 2') ret ~~ $(keys 'top -x') ret ~" \
-    "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+echo "Booting $ARCH for top (log: $LOG)..."
+STEPS="$(keys 'forever spin &') ret ~ $(keys 'top -n 2') ret ~~ $(keys 'top -x') ret ~"
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$STEPS" QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+else
+    DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+fi
 
 ROW='^ +[0-9]+  '
 has '^top: [0-9]+ processes, [0-9]+ threads, [0-9]+ channels; memory [0-9]+ MiB used of [0-9]+; 2 CPUs$' "top did not show the system's line"

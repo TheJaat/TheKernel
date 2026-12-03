@@ -3,7 +3,10 @@
 # where each CPU is, counted by `profile` - the kernel's functions by
 # name, programs by name and address.
 #
-#   usage: profile-test.sh ISO DISK LOG
+#   usage: profile-test.sh ARCH ISO DISK LOG
+#
+# ARCH: x86_64 (ISO the PC's image) or aarch64 (ISO the kernel's Image;
+# the disk on virtio-mmio) - K168, every Tier 1 test on both CPUs.
 #
 # One PC with two CPUs and a test disk: `forever spin &` keeps one CPU
 # busy, then `profile -s 2`. The busy program must have about half the
@@ -11,9 +14,10 @@
 # must be named by its symbols (the idle loop, the other CPU's half).
 
 set -u
-ISO=$1
-DISK=$2
-LOG=$3
+ARCH=$1
+ISO=$2
+DISK=$3
+LOG=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
@@ -25,9 +29,14 @@ has() { text | grep -aEq "$1" || fail "$2"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
-echo "Booting x86_64 for the profiler (log: $LOG)..."
-DISK=$DISK SMP=2 KEYS="$(keys 'forever spin &') ret ~ $(keys 'profile -s 2 -n 6') ret ~~ $(keys 'profile -x') ret ~" \
-    "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+echo "Booting $ARCH for the profiler (log: $LOG)..."
+STEPS="$(keys 'forever spin &') ret ~ $(keys 'profile -s 2 -n 6') ret ~~ $(keys 'profile -x') ret ~"
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$STEPS" QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+else
+    DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+fi
 
 has '^profile: [12]\.[0-9]{2} s on 2 CPUs: [1-9][0-9]+ samples \(0 lost\)$' "profile did not sample two seconds on both CPUs, with the kernel's symbols, none lost"
 # About half the time: one CPU of two (40% to 60%).
