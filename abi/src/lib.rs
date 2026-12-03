@@ -412,7 +412,19 @@ pub mod call {
     /// it before it returns - not, by chance, on the helper. A fault's
     /// signal still goes to the thread that faulted.
     pub const SIGNALS_REFUSE: u64 = 61;
+    /// abi_version(version) -> the kernel's version (K153): the version
+    /// of the system calls (`SYSCALLS_VERSION`) a program was built
+    /// against, which it states as it starts. A kernel serves its own
+    /// and the older ones it still knows; a newer one is refused
+    /// (InvalidArgument), and the program ends saying so.
+    pub const ABI_VERSION: u64 = 62;
 }
+
+/// The version of the system calls this crate describes (K153), which
+/// every program states as it starts (call::ABI_VERSION). Raised when a
+/// call changes in a way an older program would not understand; the
+/// kernel then keeps serving the older versions it knows.
+pub const SYSCALLS_VERSION: u64 = 1;
 
 /// PORT_BIND's words (K?-port).
 pub mod port {

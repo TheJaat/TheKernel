@@ -117,6 +117,9 @@ pub struct Process {
     /// the kernel's first process may; another only if its starter may
     /// and passed it on (abi::startup::LOG).
     may_log: AtomicBool,
+    /// The version of the system calls it was built against (K153), as
+    /// it said at start: 1 until it says.
+    abi_version: AtomicU64,
     /// Set by `kill`: the process ends when it next heads for user mode.
     kill_requested: AtomicBool,
     /// The exit code that end will have: STOPPED, or a signal's.
@@ -328,6 +331,18 @@ impl Process {
     }
 
     /// The most important priority it may give (abi::sched::CEILING).
+    /// The version of the system calls it was built against (K153).
+    /// Read where a call first answers older programs the older way:
+    /// there is no such call yet, version 1 being the only one.
+    #[allow(dead_code)]
+    pub fn abi_version(&self) -> u64 {
+        self.abi_version.load(Ordering::Relaxed)
+    }
+
+    pub fn set_abi_version(&self, version: u64) {
+        self.abi_version.store(version, Ordering::Relaxed);
+    }
+
     /// Whether it may write the kernel's log (K111).
     pub fn may_log(&self) -> bool {
         self.may_log.load(Ordering::Relaxed)
@@ -1132,6 +1147,7 @@ fn load_from(
         // and only whoever started it can change that (SCHED_SET).
         sched_ceiling: AtomicI64::new(if current().is_none() { abi::sched::HIGHEST } else { abi::sched::DEFAULT }),
         may_log: AtomicBool::new(false),
+        abi_version: AtomicU64::new(1),
         kill_requested: AtomicBool::new(false),
         kill_code: AtomicI64::new(abi::STOPPED),
         signals_pending: AtomicU64::new(0),
