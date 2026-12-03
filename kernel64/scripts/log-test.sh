@@ -74,7 +74,13 @@ else
     has "$LOG.first" "${LINE}peek +error +    rip 0x[0-9a-f]{16} +rsp 0x[0-9a-f]{16}" "peek's report did not give its registers"
 fi
 has "$LOG.first" "${LINE}peek +error +   0x0+400000-0x[0-9a-f]+ r-x its program$" "peek's report did not give its memory"
+# A report longer than one of the ring's records (AArch64's, with its
+# 31 registers) is one report, its lines whole - not two with a header
+# between the halves of a line, the file written over by its second half.
+has "$LOG.first" "${LINE}peek +error +stack at 0x[0-9a-f]+: words that point into its code" "peek's report did not have its stack's line whole"
+[ "$(text "$LOG.first" | grep -acE "${LINE}peek +error +crash report: peek")" -le 1 ] || fail "$LOG.first: one crash report shown as more than one"
 has "$LOG.first" '^crash report: [a-z]+ \(pid [0-9]+\), 20[0-9-]+ [0-9:.]+$' "cat /var/log/crashes/latest did not show a report"
+has "$LOG.first" '^broke a rule: ' "the latest report's file did not begin with what the program did"
 has "$LOG.first" '^the last lines it printed \([0-9]+\):$' "the latest report did not have the program's last lines"
 has "$LOG.first" '^\[init\] stopped logd' "init did not stop logd when switching off"
 text "$LOG.first" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[logd\] (could not|no system)' && fail "$LOG.first: something failed"
