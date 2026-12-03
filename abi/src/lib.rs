@@ -2630,6 +2630,20 @@ pub mod nic {
     pub const RING_SEND: u8 = 13;
     /// Each ring's data: 256 KiB, a little over 170 whole frames.
     pub const RING_CAPACITY: usize = 256 * 1024;
+
+    /// Payload: card addresses of groups, ADDRESS bytes each (K36):
+    /// frames to these are taken from now on, as well as the card's own
+    /// and everyone's, in place of the groups before. IPv6's Neighbour
+    /// Discovery speaks to groups. Answered OK, or BAD_REQUEST for more
+    /// than GROUPS_MAX or an address that is not a group's.
+    pub const GROUPS: u8 = 14;
+    pub const GROUPS_MAX: usize = 16;
+
+    /// Whether `address` is a group's: its first bit set, and not
+    /// everyone's.
+    pub fn is_group(address: &[u8; ADDRESS]) -> bool {
+        address[0] & 1 != 0 && *address != BROADCAST
+    }
     /// The positions and the sleeper's flag before a ring's data
     /// (`ring::HEADER`).
     pub const RING_HEADER: usize = 192;
@@ -3538,6 +3552,181 @@ pub mod net {
         match *request {
             [TCP_CONNECT, a, b, c, d, low, high] if (low, high) != (0, 0) => Some(([a, b, c, d], u16::from_le_bytes([low, high]))),
             _ => None,
+        }
+    }
+
+    // IPv6 (K36). An address is its sixteen bytes in order. A socket,
+    // a connection or a listener asked for by these requests speaks
+    // IPv6's addresses, and IPv4's too, as "::ffff:a.b.c.d" (bytes 10
+    // and 11 0xFF, the IPv4 address in the last four): one program can
+    // talk to machines of either kind.
+
+    /// `[PING6, to (16), sequence (2), length (2), wait (4)]`: as PING.
+    /// Answer: `[OK, from (16), hop limit]`.
+    pub const PING6: u8 = 10;
+    /// `[UDP_BIND6, port (2)]`: as UDP_BIND; the socket's messages are
+    /// `datagram6_encode`'s.
+    pub const UDP_BIND6: u8 = 11;
+    /// `[TCP_CONNECT6, address (16), port (2)]`: as TCP_CONNECT.
+    pub const TCP_CONNECT6: u8 = 12;
+    /// `[TCP_LISTEN6, port (2)]`: as TCP_LISTEN; connections arrive on
+    /// the listener's channel as `[address (16), port (2)]` and a handle.
+    pub const TCP_LISTEN6: u8 = 13;
+    /// `[INFO6]`: IPv6's side of INFO. Answer: `[OK, router (16), name
+    /// server (16), then each address: address (16), prefix (1), state
+    /// (1: ADDRESS_*)]`; a router or name server of all zeros is none.
+    pub const INFO6: u8 = 14;
+    /// An address's state, in INFO6's answer.
+    pub const ADDRESS_TENTATIVE: u8 = 0;
+    pub const ADDRESS_PREFERRED: u8 = 1;
+    pub const ADDRESS_DUPLICATE: u8 = 2;
+    pub const INFO6_ADDRESS: usize = 18;
+    pub const INFO6_ADDRESSES_MAX: usize = 8;
+    /// A ping's answer, after the status: who (16) and the hop limit.
+    pub const PING6_REPLY_SIZE: usize = 17;
+    /// An IPv6 socket's message: the address (16), the port (2), the
+    /// data.
+    pub const DATAGRAM6_HEADER: usize = 18;
+    pub const DATAGRAM6_MAX: usize = super::MESSAGE_MAX as usize - DATAGRAM6_HEADER;
+    /// An IPv6 socket's error message: from ffff:...:ffff port 0 - no
+    /// machine's address - then the status and where the datagram was
+    /// going.
+    pub const DATAGRAM6_ERROR_FROM: [u8; DATAGRAM6_HEADER] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0];
+    pub const DATAGRAM6_ERROR_SIZE: usize = DATAGRAM6_HEADER + 1 + 18;
+
+    /// The sixteen bytes an IPv4 address is in an IPv6 socket's message.
+    pub fn ipv4_mapped(v4: [u8; 4]) -> [u8; 16] {
+        let mut v6 = [0u8; 16];
+        v6[10] = 0xFF;
+        v6[11] = 0xFF;
+        v6[12..].copy_from_slice(&v4);
+        v6
+    }
+
+    fn address16(bytes: &[u8]) -> [u8; 16] {
+        let mut address = [0u8; 16];
+        address.copy_from_slice(&bytes[..16]);
+        address
+    }
+
+    pub fn datagram6_encode(out: &mut [u8], address: [u8; 16], port: u16, data: &[u8]) -> Option<usize> {
+        let length = DATAGRAM6_HEADER + data.len();
+        if data.len() > DATAGRAM6_MAX || out.len() < length {
+            return None;
+        }
+        out[..16].copy_from_slice(&address);
+        out[16..18].copy_from_slice(&port.to_le_bytes());
+        out[18..length].copy_from_slice(data);
+        Some(length)
+    }
+
+    pub fn datagram6_decode(message: &[u8]) -> Option<([u8; 16], u16, &[u8])> {
+        let (header, data) = message.split_at_checked(DATAGRAM6_HEADER)?;
+        Some((address16(header), u16::from_le_bytes([header[16], header[17]]), data))
+    }
+
+    pub fn datagram6_error_encode(status: u8, address: [u8; 16], port: u16) -> [u8; DATAGRAM6_ERROR_SIZE] {
+        let mut message = [0u8; DATAGRAM6_ERROR_SIZE];
+        message[..DATAGRAM6_HEADER].copy_from_slice(&DATAGRAM6_ERROR_FROM);
+        message[DATAGRAM6_HEADER] = status;
+        message[DATAGRAM6_HEADER + 1..DATAGRAM6_HEADER + 17].copy_from_slice(&address);
+        message[DATAGRAM6_HEADER + 17..].copy_from_slice(&port.to_le_bytes());
+        message
+    }
+
+    pub fn datagram6_error_decode(message: &[u8]) -> Option<(u8, [u8; 16], u16)> {
+        if message.len() != DATAGRAM6_ERROR_SIZE || message[..DATAGRAM6_HEADER] != DATAGRAM6_ERROR_FROM {
+            return None;
+        }
+        let at = DATAGRAM6_HEADER + 1;
+        Some((message[DATAGRAM6_HEADER], address16(&message[at..]), u16::from_le_bytes([message[at + 16], message[at + 17]])))
+    }
+
+    pub fn connect6_encode(to: [u8; 16], port: u16) -> [u8; 19] {
+        let mut request = [0u8; 19];
+        request[0] = TCP_CONNECT6;
+        request[1..17].copy_from_slice(&to);
+        request[17..].copy_from_slice(&port.to_le_bytes());
+        request
+    }
+
+    /// None if `request` is not a TCP_CONNECT6, or names port 0.
+    pub fn connect6_decode(request: &[u8]) -> Option<([u8; 16], u16)> {
+        let request: &[u8; 19] = request.try_into().ok()?;
+        let port = u16::from_le_bytes([request[17], request[18]]);
+        (request[0] == TCP_CONNECT6 && port != 0).then(|| (address16(&request[1..]), port))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Ping6 {
+        pub to: [u8; 16],
+        pub sequence: u16,
+        pub length: u16,
+        pub wait: u32,
+    }
+
+    impl Ping6 {
+        pub const SIZE: usize = 1 + 16 + 2 + 2 + 4;
+
+        pub fn to_bytes(&self) -> [u8; Ping6::SIZE] {
+            let mut bytes = [0u8; Ping6::SIZE];
+            bytes[0] = PING6;
+            bytes[1..17].copy_from_slice(&self.to);
+            bytes[17..19].copy_from_slice(&self.sequence.to_le_bytes());
+            bytes[19..21].copy_from_slice(&self.length.to_le_bytes());
+            bytes[21..25].copy_from_slice(&self.wait.to_le_bytes());
+            bytes
+        }
+
+        /// As Ping::from_bytes.
+        pub fn from_bytes(request: &[u8]) -> Option<Ping6> {
+            let bytes: &[u8; Ping6::SIZE] = request.try_into().ok()?;
+            let ping = Ping6 {
+                to: address16(&bytes[1..]),
+                sequence: u16::from_le_bytes([bytes[17], bytes[18]]),
+                length: u16::from_le_bytes([bytes[19], bytes[20]]),
+                wait: u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]),
+            };
+            (bytes[0] == PING6 && ping.length <= PING_DATA_MAX && (1..=PING_WAIT_MAX).contains(&ping.wait)).then_some(ping)
+        }
+    }
+
+    /// INFO6's answer, after the status.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Info6 {
+        pub router: [u8; 16],
+        pub dns: [u8; 16],
+        /// (address, prefix, ADDRESS_* state), `count` of them.
+        pub addresses: [([u8; 16], u8, u8); INFO6_ADDRESSES_MAX],
+        pub count: usize,
+    }
+
+    impl Info6 {
+        /// Its bytes into `out`: their length.
+        pub fn write(&self, out: &mut [u8]) -> usize {
+            out[..16].copy_from_slice(&self.router);
+            out[16..32].copy_from_slice(&self.dns);
+            let mut at = 32;
+            for (address, prefix, state) in &self.addresses[..self.count.min(INFO6_ADDRESSES_MAX)] {
+                out[at..at + 16].copy_from_slice(address);
+                out[at + 16] = *prefix;
+                out[at + 17] = *state;
+                at += INFO6_ADDRESS;
+            }
+            at
+        }
+
+        pub fn read(bytes: &[u8]) -> Option<Info6> {
+            let (fixed, rest) = bytes.split_at_checked(32)?;
+            if rest.len() % INFO6_ADDRESS != 0 || rest.len() / INFO6_ADDRESS > INFO6_ADDRESSES_MAX {
+                return None;
+            }
+            let mut info = Info6 { router: address16(fixed), dns: address16(&fixed[16..]), ..Info6::default() };
+            for (n, one) in rest.chunks_exact(INFO6_ADDRESS).enumerate() {
+                info.addresses[n] = (address16(one), one[16], one[17]);
+            }
+            info.count = rest.len() / INFO6_ADDRESS;
+            Some(info)
         }
     }
 
