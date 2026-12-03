@@ -161,7 +161,14 @@ const EXITED: u8 = 3;
 /// What only the thread itself, and whoever holds its settings lock,
 /// changes.
 struct Settings {
+    /// What it runs at: `own`, or what is lent to it if that is more
+    /// important.
     priority: Priority,
+    /// What it was given (set_priority).
+    own: Priority,
+    /// Lent while it serves a message from a more important thread
+    /// (K65, `lend`).
+    lent: Option<Priority>,
     /// The CPUs it may run on.
     affinity: CpuSet,
     /// The CPU it last left to wait (K101): where its data may still be
@@ -170,6 +177,12 @@ struct Settings {
     /// While Sleeping: until when, and the CPU whose set it is in.
     until: u64,
     asleep_on: usize,
+}
+
+/// The priority a thread runs at: its own, or a more important one lent
+/// to it (K65). (Lower is more important.)
+fn running(own: Priority, lent: Option<Priority>) -> Priority {
+    lent.map_or(own, |lent| lent.min(own))
 }
 
 /// What the scheduler keeps for each thread.
@@ -197,7 +210,7 @@ struct Rec {
 
 impl Rec {
     fn new(id: ThreadId, priority: Priority, affinity: CpuSet, last: usize, handle: usize) -> Arc<Rec> {
-        let settings = Settings { priority, affinity, last, until: 0, asleep_on: 0 };
+        let settings = Settings { priority, own: priority, lent: None, affinity, last, until: 0, asleep_on: 0 };
         Arc::new(Rec {
             id,
             idle: false,
@@ -209,7 +222,8 @@ impl Rec {
     }
 
     fn idle(id: ThreadId, cpu: usize, handle: usize) -> Arc<Rec> {
-        let settings = Settings { priority: IDLE_PRIORITY, affinity: CpuSet::one(cpu), last: cpu, until: 0, asleep_on: 0 };
+        let settings =
+            Settings { priority: IDLE_PRIORITY, own: IDLE_PRIORITY, lent: None, affinity: CpuSet::one(cpu), last: cpu, until: 0, asleep_on: 0 };
         Arc::new(Rec {
             id,
             idle: true,
@@ -627,7 +641,13 @@ impl Scheduler {
     }
 
     /// `id`'s priority; None for an idle thread or one not known.
+    /// The priority `id` was given - not one lent to it (K65).
     pub fn priority(&self, id: ThreadId) -> Option<Priority> {
+        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().own)
+    }
+
+    /// The priority `id` runs at now: its own, or one lent to it.
+    pub fn running_priority(&self, id: ThreadId) -> Option<Priority> {
         self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().priority)
     }
 
@@ -642,7 +662,46 @@ impl Scheduler {
     /// gives way at once. `cpu` is the CPU this is called on. False if
     /// `id` is not a thread here (or is an idle thread).
     pub fn set_priority(&self, id: ThreadId, priority: Priority, cpu: usize) -> bool {
-        self.change(id, cpu, |settings| settings.priority = priority.clamp(HIGHEST, LOWEST))
+        self.change(id, cpu, |settings| {
+            settings.own = priority.clamp(HIGHEST, LOWEST);
+            settings.priority = running(settings.own, settings.lent);
+        })
+    }
+
+    /// K65: `id` now serves a message from a thread running at `sender`
+    /// (None: nothing to serve). If that is more important than `id`'s
+    /// own priority it is lent to `id` until the next `lend`, so that a
+    /// server works at the priority of the client it answers, and a busy
+    /// less important thread cannot hold up a more important one's
+    /// request. ipc.rs lends (through `lend_more`) when a call's request
+    /// wakes a server and when the server takes it, and gives the loan
+    /// back when the server waits with no request left. Never lowers `id`. Nothing is
+    /// changed (no queue touched) if the loan stays as it was: the
+    /// common case, a server answering clients no more important than
+    /// itself, costs a look at its settings.
+    /// K65: lends `id` `sender`'s priority unless it holds a more
+    /// important loan already - a loan grows with the requests that come,
+    /// and is given back (`lend(id, None)`) only when `id` has none left.
+    pub fn lend_more(&self, id: ThreadId, sender: Priority, cpu: usize) -> bool {
+        let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
+        let lent = rec.settings.lock().lent;
+        self.lend(id, Some(lent.map_or(sender, |lent| lent.min(sender))), cpu)
+    }
+
+    pub fn lend(&self, id: ThreadId, sender: Option<Priority>, cpu: usize) -> bool {
+        let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
+        let lent = {
+            let settings = rec.settings.lock();
+            let lent = sender.filter(|&sender| sender < settings.own);
+            if lent == settings.lent {
+                return true;
+            }
+            lent
+        };
+        self.change(id, cpu, |settings| {
+            settings.lent = lent.filter(|&lent| lent < settings.own);
+            settings.priority = running(settings.own, settings.lent);
+        })
     }
 
     /// Gives `id` the CPUs it may run on, one bit each. A running thread
@@ -2384,6 +2443,55 @@ mod tests {
         assert!(!s.set_priority(77, -5, 0), "a thread that is not there has no priority to set");
     }
 
+    /// K65: a server lent a client's priority runs at it - ahead of busy
+    /// threads of its own level - and back at its own once the loan is
+    /// taken back; its own priority, as SCHED_GET reads it, never moves.
+    #[test]
+    fn a_lent_priority_is_run_at_and_given_back() {
+        let s = Scheduler::new(IDLE);
+        // 1 and 2 busy at the default; 3 a server at nice 10.
+        s.add_with(1, 0, DEFAULT, ANY_CPU);
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        s.add_with(3, 0, 10, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        assert_eq!(s.queued(), [2, 3]);
+        // A call from a thread at -5 is taken by 3: it is lent -5.
+        assert!(s.lend(3, Some(-5), 0));
+        assert_eq!(s.queued(), [3, 2], "the server did not move ahead of the busy one");
+        assert!(s.take_reschedule(0), "the server waits behind a running thread less important than its loan");
+        assert_eq!(next(&s), 3);
+        assert_eq!((s.priority(3), s.running_priority(3)), (Some(10), Some(-5)), "its own priority is its own");
+        // The same loan again changes nothing.
+        assert!(s.lend(3, Some(-5), 0));
+        assert!(!s.take_reschedule(0));
+        // Done: back at 10, it gives way.
+        assert!(s.lend(3, None, 0));
+        assert_eq!(s.running_priority(3), Some(10));
+        assert!(s.take_reschedule(0));
+        assert_eq!(next(&s), 2);
+        // A sender less important than the server lends nothing.
+        assert!(s.lend(3, Some(15), 0));
+        assert_eq!(s.running_priority(3), Some(10));
+        // A new priority set while lent: the loan still counts if it is
+        // the more important one; dropped, the new own one is run at.
+        assert!(s.lend(3, Some(-5), 0));
+        assert!(s.set_priority(3, 5, 0));
+        assert_eq!((s.priority(3), s.running_priority(3)), (Some(5), Some(-5)));
+        assert!(s.set_priority(3, -8, 0));
+        assert_eq!(s.running_priority(3), Some(-8), "an own priority more important than the loan wins");
+        assert!(s.lend(3, None, 0));
+        assert_eq!(s.running_priority(3), Some(-8));
+        assert!(!s.lend(IDLE, Some(-5), 0), "an idle thread is lent nothing");
+        // A loan grows, never shrinks, with the requests that come.
+        assert!(s.set_priority(3, 10, 0));
+        assert!(s.lend_more(3, 2, 0));
+        assert!(s.lend_more(3, -3, 0));
+        assert!(s.lend_more(3, 4, 0));
+        assert_eq!(s.running_priority(3), Some(-3));
+        assert!(s.lend(3, None, 0));
+        assert_eq!(s.running_priority(3), Some(10));
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
     fn randomized_with_priorities_and_affinity() {
@@ -2439,6 +2547,11 @@ mod tests {
                 5 => {
                     s.set_priority(1 + random() % threads, (random() % 7) as Priority - 3, cpu);
                 }
+                // Loans (K65) taken and given back, among the rest.
+                7 => {
+                    let sender = (random() % 3 != 0).then(|| (random() % 9) as Priority - 4);
+                    s.lend(1 + random() % threads, sender, cpu);
+                }
                 6 => {
                     let affinity = if random() % 2 == 0 { 1 << (random() % CPUS as u64) } else { ANY_CPU };
                     s.set_affinity(1 + random() % threads, affinity, cpu);
@@ -2455,8 +2568,9 @@ mod tests {
                 // important than the thread just chosen.
                 if let Some(best) = s.best_for(cpu) {
                     if current != idle_of(cpu) {
+                        // By what they run at: a lent priority (K65) counts.
                         assert!(
-                            s.priority(best) >= s.priority(current),
+                            s.running_priority(best) >= s.running_priority(current),
                             "step {step}: CPU {cpu} chose {current} over the more important {best}"
                         );
                     } else {
