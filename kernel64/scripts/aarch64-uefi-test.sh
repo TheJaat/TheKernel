@@ -61,7 +61,7 @@ check() {
 # under QEMU's threads for each CPU (TCG), AAVMF sometimes stops after
 # its banner and never gets as far as starting a loader - 2 or 3 boots
 # of 16 at level 2, 8 at once; none of 16 with one thread for all CPUs,
-# and none one at a time (journal entry NNN). Nothing of TheTaaJ has run
+# and none one at a time (journal entry 314). Nothing of TheTaaJ has run
 # yet then, so the boot is made again, and said; a boot that stops
 # after the firmware started TheTaaJBoot still fails.
 uefi_boot() { # uefi_boot LOG: aarch64-boot.sh with the caller's settings
