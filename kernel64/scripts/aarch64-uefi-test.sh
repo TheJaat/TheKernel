@@ -57,11 +57,25 @@ check() {
     ! grep -aqE "KERNEL PANIC|CPU EXCEPTION|FAILED" "$log" || fail "$log: a panic, an exception or a failed check"
 }
 
+# A boot through the firmware, again once if the firmware itself hung:
+# under QEMU's threads for each CPU (TCG), AAVMF sometimes stops after
+# its banner and never gets as far as starting a loader - 2 or 3 boots
+# of 16 at level 2, 8 at once; none of 16 with one thread for all CPUs,
+# and none one at a time (journal entry NNN). Nothing of TheTaaJ has run
+# yet then, so the boot is made again, and said; a boot that stops
+# after the firmware started TheTaaJBoot still fails.
+uefi_boot() { # uefi_boot LOG: aarch64-boot.sh with the caller's settings
+    "$HERE/aarch64-boot.sh" - "$1" 60 && return 0
+    { tr -d '\r' < "$1"; } 2> /dev/null | grep -aq "^BdsDxe: starting" && return 1
+    echo "  the firmware stopped before starting the loader: booted again"
+    "$HERE/aarch64-boot.sh" - "$1" 60
+}
+
 echo "Booting the AArch64 kernel through UEFI firmware and its loader (log: $BUILD/uefi.log)..."
 cp "$DISK" "$BUILD/uefi.disk"
 UEFI=$ESP SLOTS=4 KEYS="e c h o spc b o o t e d spc b y spc u e f i ret c h e l l o spc o n e ret" \
     QEMU_ARGS="-smp 4 -drive file=$BUILD/uefi.disk,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
-    "$HERE/aarch64-boot.sh" - "$BUILD/uefi.log" 60 || fail "the boot through UEFI did not finish"
+    uefi_boot "$BUILD/uefi.log" || fail "the boot through UEFI did not finish"
 check "$BUILD/uefi.log" 1 4 hvc
 grep -aq "^booted by uefi" "$BUILD/uefi.log" || fail "uefi: the shell did not answer"
 grep -aq "\[init\] started chello for the shell, from a file" "$BUILD/uefi.log" || fail "uefi: no program was run from the disk"
@@ -69,12 +83,12 @@ grep -aq "^Hello from C" "$BUILD/uefi.log" || fail "uefi: the program from the d
 
 echo "Again with the firmware at exception level 2 (log: $BUILD/uefi-el2.log)..."
 UEFI=$ESP SLOTS=4 MACHINE=",virtualization=on,gic-version=3" QEMU_ARGS="-smp 4" \
-    "$HERE/aarch64-boot.sh" - "$BUILD/uefi-el2.log" 60 || fail "the boot through UEFI at level 2 did not finish"
+    uefi_boot "$BUILD/uefi-el2.log" || fail "the boot through UEFI at level 2 did not finish"
 check "$BUILD/uefi-el2.log" 2 4 smc
 grep -aq "\[irq\] GIC version 3" "$BUILD/uefi-el2.log" || fail "uefi-el2: not the newer interrupt controller"
 
 echo "And with firmware that has no device tree to give (log: $BUILD/uefi-acpi.log)..."
-UEFI=$ESP ACPI=on "$HERE/aarch64-boot.sh" - "$BUILD/uefi-acpi.log" 60 || fail "the boot with ACPI did not finish"
+UEFI=$ESP ACPI=on uefi_boot "$BUILD/uefi-acpi.log" || fail "the boot with ACPI did not finish"
 grep -aq "TheTaaJBoot: the firmware has no device tree to give" "$BUILD/uefi-acpi.log" \
     || fail "uefi-acpi: the loader did not say that there is no device tree"
 ! grep -aq "Hello from TheTaaJ" "$BUILD/uefi-acpi.log" || fail "uefi-acpi: the kernel was started without a device tree"
