@@ -38,6 +38,8 @@ pub static FS: &[u8] = program!("fs");
 pub static DEV: &[u8] = program!("dev");
 /// /proc (J66).
 pub static PROC: &[u8] = program!("proc");
+/// /mnt (J67): the FAT volume on another disk.
+pub static MNT: &[u8] = program!("mnt");
 pub static FSCHECK: &[u8] = program!("fscheck");
 pub static MEMRO: &[u8] = program!("memro");
 pub static HEAPCHECK: &[u8] = program!("heapcheck");
@@ -168,6 +170,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("auditd", AUDITD),
     ("swapd", SWAPD),
     ("fs", FS),
+    ("mnt", MNT),
     ("dev", DEV),
     ("proc", PROC),
     ("blk", BLK),
@@ -206,6 +209,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("auditd", AUDITD),
     ("swapd", SWAPD),
     ("fs", FS),
+    ("mnt", MNT),
     ("dev", DEV),
     ("proc", PROC),
     ("blk", BLK),

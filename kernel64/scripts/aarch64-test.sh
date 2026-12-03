@@ -290,8 +290,11 @@ boot() {
     # it starts are in it) and the bitmap - under 8 MiB. (Under 4 until
     # TheTaaJ's K115 added the terminal, `term`, to the programs: the
     # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
-    # where 6124 to 6127 were allowed.)
-    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 8)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
+    # where 6124 to 6127 were allowed. Under 12 since K36: that boot had
+    # been at 6120, the edge of the 8, since entry 313, and IPv6 took it
+    # 64 KiB below - the image, its bitmap and the kernel's first frames
+    # together, not one of them alone.)
+    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 12)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
