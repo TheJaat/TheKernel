@@ -400,17 +400,31 @@ pub mod call {
     /// on; a copy with no rights (what programs get, to look) is
     /// AccessDenied. MONOTONIC does not move.
     pub const CLOCK_SET: u64 = 59;
+    /// object_wait_for_ns(entries, count, deadline) - object_wait_for
+    /// with the deadline in nanoseconds of the monotonic clock (CLOCK's),
+    /// not a tick: exact to the one-shot timer, as FUTEX_WAIT_NS is
+    /// (K191: `poll` and `select` to the nanosecond). 0 means no
+    /// deadline.
+    pub const OBJECT_WAIT_FOR_NS: u64 = 60;
+    /// signals_refuse(refuse) - 1: this thread takes none of its
+    /// process's signals; 0: it takes them again. For a library's own
+    /// helper thread (libc's timer thread), as other systems block every
+    /// signal in theirs: a program's handlers then run on the program's
+    /// threads, and `raise` runs the handler on the thread that called
+    /// it before it returns - not, by chance, on the helper. A fault's
+    /// signal still goes to the thread that faulted.
+    pub const SIGNALS_REFUSE: u64 = 61;
     /// abi_version(version) -> the kernel's version (K153): the version
     /// of the system calls (`SYSCALLS_VERSION`) a program was built
     /// against, which it states as it starts. A kernel serves its own
     /// and the older ones it still knows; a newer one is refused
     /// (InvalidArgument), and the program ends saying so.
-    pub const ABI_VERSION: u64 = 60;
+    pub const ABI_VERSION: u64 = 62;
     /// page_size() - the size of a page on this machine, in bytes
     /// (K161): what memory objects, reservations, protections and
     /// mappings are counted in. Asked at run time: a program is not
     /// built for one page size.
-    pub const PAGE_SIZE: u64 = 61;
+    pub const PAGE_SIZE: u64 = 63;
     /// dma_sync(memory, offset, length, direction) - makes `length`
     /// bytes at `offset` of a DMA memory object agree between the CPUs'
     /// caches and memory, for a device that does not see the caches
@@ -418,7 +432,7 @@ pub mod call {
     /// reads them (written back), `dma::FROM_DEVICE` around the device
     /// writing them (written back and forgotten, so the CPU reads what
     /// it wrote). Nothing to do where devices see the caches. Needs READ.
-    pub const DMA_SYNC: u64 = 62;
+    pub const DMA_SYNC: u64 = 64;
     /// memory_paged(size, channel, key, flags) - a memory object whose
     /// pages are filled by a program, its pager (K88): a page touched
     /// while missing is asked for through `channel` (an end the caller
@@ -430,12 +444,12 @@ pub mod call {
     /// (`pager::STORE`) before it is dropped (E5); without it, pages are
     /// dropped only while nothing maps the object writable, and asked for
     /// again when next touched (K89). Returns a handle with all rights.
-    pub const MEMORY_PAGED: u64 = 63;
+    pub const MEMORY_PAGED: u64 = 65;
     /// memory_supply(handle, offset, page) - the pager's answer: the
     /// page at `offset` of a paged object becomes a copy of the page at
     /// `page` in the caller's memory, and whoever waits for it runs on.
     /// Nothing if it is there already. Needs WRITE.
-    pub const MEMORY_SUPPLY: u64 = 64;
+    pub const MEMORY_SUPPLY: u64 = 66;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -3252,6 +3266,24 @@ pub mod audio {
     pub const DRAIN: u8 = 4;
     /// Stops at once.
     pub const STOP: u8 = 5;
+    /// Recording (K48), payload as START's: from the card's input - a
+    /// microphone or a line in - from now on. What was recorded and not
+    /// taken before is dropped.
+    pub const RECORD: u8 = 6;
+    /// Reply payload: what has been recorded since the last TAKE, as
+    /// much as a message holds - nothing, if nothing new has come. A
+    /// program takes at least once every third of a second (the ring),
+    /// or the oldest is lost.
+    pub const TAKE: u8 = 7;
+    /// Recording stopped. Reply payload: the bytes recorded and the
+    /// bytes lost (taken too late), u64 LE each.
+    pub const RECORD_STOP: u8 = 8;
+    /// A stream of the program's own (K47's audio service, `mixer`):
+    /// sent with two handles - where to answer, and one end of a
+    /// channel. The requests above then go on that channel, and its
+    /// sound is mixed with every other program's. Closing it ends its
+    /// sound. (The driver itself does not take it: BAD_REQUEST.)
+    pub const OPEN: u8 = 9;
 
     pub const OK: u8 = 0;
     /// A rate or a number of channels the card cannot play.
@@ -3261,6 +3293,10 @@ pub mod audio {
     /// The card did not do what it was told.
     pub const DEVICE: u8 = 3;
     pub const BAD_REQUEST: u8 = 4;
+    /// The card has no way in (RECORD, TAKE), or was not recording.
+    pub const NO_INPUT: u8 = 5;
+    /// OPEN: as many programs play at once as there can be.
+    pub const BUSY: u8 = 6;
 }
 
 pub mod net {
