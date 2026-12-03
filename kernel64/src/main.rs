@@ -101,6 +101,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         Ok(info) => info,
         Err(error) => panic!("boot info at {boot_info_address:#x} is unusable: {error}"),
     };
+    // Where the image really is (K135): before the memory manager maps it.
+    arch::mmu::set_image_place(info.kernel_physical, info.kernel_virtual);
 
     report(info);
 
@@ -824,9 +826,9 @@ fn check_big_image() {
         .enumerate()
         .filter(|&(i, &byte)| byte != ((i as u32).wrapping_mul(2_654_435_761) >> 13) as u8)
         .count();
-    let start = ballast.as_ptr() as u64 - mm::KERNEL_WINDOW;
+    let start = arch::mmu::kernel_physical(ballast.as_ptr() as u64);
     let end = start + ballast.len() as u64;
-    let image_end = mm::kernel_layout().data.end - mm::KERNEL_WINDOW;
+    let image_end = arch::mmu::kernel_physical(mm::kernel_layout().data.end);
     kprintln!();
     if wrong == 0 && image_end > 0x30_0000 {
         kprintln!(
@@ -1081,12 +1083,12 @@ fn report(info: &BootInfo) {
     kprintln!();
     kprintln!("boot info:");
     kprintln!("  loader         {} ({})", info.loader_name(), info.boot_method_name());
-    kprintln!(
-        "  kernel         {:#x} bytes at physical {:#x}, virtual {:#x}",
-        info.kernel_size,
-        info.kernel_physical,
-        info.kernel_virtual
-    );
+    kprintln!("  kernel         {:#x} bytes at physical {:#x}, virtual {:#x}", info.kernel_size, info.kernel_physical, info.kernel_virtual);
+    // (No heap yet: two lines, not one built.)
+    match arch::mmu::image_moved() {
+        0 => {}
+        moved => kprintln!("                 moved {} MiB up from where it is linked (K135)", moved >> 20),
+    }
 
     match (info.ramdisk_address, info.ramdisk_size) {
         (0, _) => kprintln!("  ramdisk        none"),
