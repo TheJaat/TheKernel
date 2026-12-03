@@ -42,6 +42,11 @@
 #                                   machine could not have had by chance;
 #                                   the RTC written too
 #   netinfo                         what the service counted
+#   tlsget 10.0.2.2 TLS taaj.test root.der
+#                                   a page over TLS 1.3 (K37) from openssl
+#                                   s_server on this host, its Ed25519
+#                                   chain checked up to root.der (put on
+#                                   the disk): tls/tests/certs
 #   netsurvive                      the network service ended and started
 #                                   again (K59): two sockets and a port
 #                                   listened on kept, a connection told
@@ -104,6 +109,15 @@ until [ -s "$LOG.ntp" ] || [ $ticks -ge 50 ]; do
 done
 [ -s "$LOG.ntp" ] || { kill $peer $names $times 2>/dev/null; fail "the time server (ntp-host.py) did not start"; }
 read -r ntp_port < "$LOG.ntp"
+# TLS (K37): OpenSSL's server, with the tls crate's test certificates; the
+# machine trusts their root.
+CERTS="$HERE/../../../tls/tests/certs"
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+"$TFSTOOL" put "$DISK" root.der "$CERTS/root.der" > /dev/null || { kill $peer $names $times 2>/dev/null; fail "cannot put root.der on the disk"; }
+tls_port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+openssl s_server -quiet -www -tls1_3 -accept "$tls_port" -cert "$CERTS/leaf.pem" -key "$CERTS/leaf.key.pem" -cert_chain "$CERTS/intermediate.pem" < /dev/null > "$LOG.tls" 2>&1 &
+tlsd=$!
 
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
@@ -112,7 +126,7 @@ $(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
 $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
 $(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
 $(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
-$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
+$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys "tlsget 10.0.2.2 $tls_port taaj.test root.der") ret ~~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
 # Every packet to LOG.pcap: when netinfo counts a "no such connection"
 # answer, tcp-resets.py says which segment it answered (TheTaaJ K52).
@@ -127,7 +141,7 @@ else
     DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0 $DUMP" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 fi
-kill -TERM $peer $names $times 2>/dev/null
+kill -TERM $peer $names $times $tlsd 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
 grep -q '^host: ok: 5 checks; 3 connections from the machine served, 300029 bytes' "$LOG.host" || fail "the host did not see what it should have"
@@ -176,6 +190,9 @@ if ! grep -aEq '^tcp +[0-9]+ segments in, [0-9]+ sent again, 0 answered "no such
     python3 -I "$HERE/tcp-resets.py" "$LOG.pcap"
     fail "netinfo did not count the segments, or the machine answered \"no such connection\" (packets: $LOG.pcap)"
 fi
+said '^tlsget: TLS 1\.3 with taaj\.test, (Aes128Gcm|ChaCha20Poly1305); its certificate checked' "tlsget did not make a TLS connection with s_server, or did not check its certificate (K37; s_server: $LOG.tls)"
+said '^HTTP/1\.0 200 ok' "tlsget did not get s_server's page (K37)"
+said '^tlsget: [0-9]+ bytes, and the server closed it in order' "tlsget's connection did not end in order (K37)"
 said '^\[net\] asked to end \(K59' "netsurvive did not have the network service end (K59)"
 said '^\[net\] taken back from the last one: sockets [2-9][0-9]*, listeners [1-9][0-9]*; gone 0' "the network service started again did not take back the sockets and the listener (K59)"
 said '^\[netsurvive\] [0-9]+ checks, all passed' "netsurvive found a socket, a listener or a connection not as K59 says"
