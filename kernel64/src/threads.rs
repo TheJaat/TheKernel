@@ -541,6 +541,32 @@ pub fn set_priority(id: ThreadId, priority: i64) -> bool {
     with(|policy, cpu| policy.set_priority(id, priority as i8, cpu))
 }
 
+/// The priority the running thread runs at now - its own, or one lent
+/// to it (K65) - for a message it sends to carry. None before the
+/// threads start, or on an idle thread.
+pub fn running_priority() -> Option<i8> {
+    try_policy()?;
+    with(|policy, cpu| policy.running_priority(policy.current(cpu)))
+}
+
+/// K65: the running thread takes a message sent at `sender`'s priority -
+/// lent it if that is more important than its own and any loan it has
+/// (sched's `lend_more`). None (a plain send's, the kernel's) changes
+/// nothing: a loan for requests still waiting is kept.
+pub fn serve_at(sender: Option<i8>) {
+    if let (Some(sender), Some(_)) = (sender, try_policy()) {
+        with(|policy, cpu| policy.lend_more(policy.current(cpu), sender, cpu));
+    }
+}
+
+/// K65: the running thread has no request left to serve: any loan is
+/// given back.
+pub fn served() {
+    if try_policy().is_some() {
+        with(|policy, cpu| policy.lend(policy.current(cpu), None, cpu));
+    }
+}
+
 /// Gives thread `id` the CPUs it may run on; one on a CPU no longer
 /// allowed leaves it.
 pub fn set_affinity(id: ThreadId, affinity: u64) -> bool {
@@ -1025,6 +1051,27 @@ impl WaitQueue {
         }
         with(|policy, cpu| {
             for waker in waiters.iter() {
+                policy.wake_by(waker, cpu);
+            }
+        });
+    }
+
+    /// `wake_all`, each waiter first lent `priority` (K65): a call's
+    /// request wakes the server that will answer it at the caller's
+    /// priority. With priorities strict, a server less important than
+    /// whatever keeps the CPUs busy would otherwise never run to take
+    /// the request, and could not be lent anything when it took it.
+    /// A waiter that finds the message gone - another thread of a pool
+    /// took it - gives the loan back when it waits again (ipc.rs).
+    pub fn wake_all_lending(&self, priority: Option<i8>) {
+        let Some(priority) = priority else { return self.wake_all() };
+        let waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return;
+        }
+        with(|policy, cpu| {
+            for waker in waiters.iter() {
+                policy.lend_more(waker.id(), priority, cpu);
                 policy.wake_by(waker, cpu);
             }
         });

@@ -50,6 +50,16 @@ boot() {
     qemu=$!
     # The write end held open, so that QEMU never reads an end of file.
     exec 3> "$fifo"
+    # The 120 s start when QEMU does - its monitor's socket appears then
+    # (the log is there from the start: it is QEMU's standard output).
+    # boot-slots.sh may first wait for a free slot, which under make
+    # test64's load can take longer than a boot: boot 2 of the night test
+    # of 2026-12-02 never started within its 120 s, as uefi-menu-test.sh's
+    # boots did not on 2026-12-01.
+    while [ ! -S "$monitor" ] && kill -0 $qemu 2> /dev/null; do
+        sleep 0.1
+    done
+    [ -S "$monitor" ] || fail "boot $1: QEMU did not start (log: $OUT/boot-$1.qemu)"
     waited=0
     typed=
     while [ $waited -lt 1200 ]; do

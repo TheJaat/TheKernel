@@ -85,7 +85,9 @@ wait $Q35_BOOT
 tr -d '\r' < "$LOG.pc" > "$LOG.pc.text"
 tr -d '\r' < "$LOG.q35" > "$LOG.q35.text"
 part() { # part MACHINE NAME: the lines after "== NAME ==", to the next mark
-    awk -v start="== $2 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$LOG.$1.text"
+    # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
+    # when the prompt is written just as the echo runs): a part not found, once.
+    awk -v start="== $2 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$LOG.$1.text"
 }
 has() { # has MACHINE NAME PATTERN WHY
     part "$1" "$2" | grep -aEq "$3" || fail "$1: $4"
