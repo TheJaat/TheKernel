@@ -648,8 +648,10 @@ fn spawn_from(
     process::start(&loaded, given, argument);
     // The handle lets its holder wait for the process, end it, and debug
     // it (K142); and pass it on (the shell's `run` relies on it), so that
-    // whoever asked for the program can do all three.
-    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::TRANSFER | rights::KILL | rights::DEBUG))
+    // whoever asked for the program can do all three; and copy it - init
+    // keeps a copy of each service's with keeper (K147), for an init
+    // started again to adopt the service.
+    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::DUPLICATE | rights::TRANSFER | rights::KILL | rights::DEBUG))
 }
 
 /// SCHED_SET's and SCHED_GET's target process: this one (`id` 0), or

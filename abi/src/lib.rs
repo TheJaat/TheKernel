@@ -446,9 +446,10 @@ pub mod sched {
     /// run on.
     pub const AFFINITY: u64 = 1;
     /// A process's ceiling: the most important priority it may give
-    /// itself, its threads or a process it started. init's is HIGHEST,
-    /// every other process's DEFAULT until whoever started it changes
-    /// it - never above their own.
+    /// itself, its threads or a process it started. The first process's
+    /// (keeper's, K147) is HIGHEST, and keeper gives init the same; every
+    /// other process's is DEFAULT until whoever started it changes it -
+    /// never above their own.
     pub const CEILING: u64 = 2;
     /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
     pub const THREAD_ID: u64 = 3;
@@ -1047,6 +1048,30 @@ pub mod arguments {
 /// and the reply goes there. The shell is the one asker on its channel;
 /// programs that start programs share theirs, and each asks with a new
 /// channel, so that one never reads another's reply.
+/// keeper (K147): the first process, which starts init and starts it
+/// again when it ends. init keeps with it, by name, every handle a new
+/// init must find again - its channels, the services' processes - on a
+/// channel to keeper that is init's last startup handle. A request is
+/// one byte, the name's length in one byte, and the name; KEEP adds
+/// bytes to keep (DATA_MAX at most - a DMA buffer's physical address,
+/// say) and comes with the handles to keep, replacing whatever was kept
+/// under that name. TAKE is answered on the same channel: OK, the bytes
+/// kept, and copies of the handles - or NONE. An init that finds
+/// STARTED kept knows an init ran before it: it takes what was kept,
+/// and adopts the services still running.
+pub mod keeper {
+    pub const KEEP: u8 = 1;
+    pub const TAKE: u8 = 2;
+    pub const OK: u8 = 0;
+    pub const NONE: u8 = 1;
+    /// The longest name a handle is kept under.
+    pub const NAME_MAX: usize = 64;
+    /// The most bytes kept with a name.
+    pub const DATA_MAX: usize = 256;
+    /// Kept, with no handles, by the first init.
+    pub const STARTED: &str = "init.started";
+}
+
 pub mod init {
     /// The services init supervises, asked about and changed on the
     /// channel "init.services" (K144): a request is one byte, then a
