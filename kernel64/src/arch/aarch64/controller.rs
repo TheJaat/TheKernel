@@ -35,19 +35,27 @@ impl InterruptController for Gic {
 
     /// Through the v2m frame (K167), if the machine has one: a shared
     /// interrupt of its own, edge-triggered - a message is one event -
-    /// and the frame's address and that number as the message. None
-    /// without one (GICv3's ITS is not set up).
+    /// and the frame's address and that number as the message. Else
+    /// through GICv3's ITS (K207): an LPI of its own, and the ITS's
+    /// address and the device's event number as the message - the ITS
+    /// tells devices apart by `requester`. None with neither.
     /// Every one to the boot CPU still: the GIC's distributor routes
-    /// shared interrupts, and it is told to send them all there.
-    fn message(&self, _cpu: usize) -> Option<(&'static InterruptLine, u64, u32)> {
-        let (number, address) = gic::v2m_message()?;
-        let line = interrupts::allocate_device_line_for(number)?;
-        gic::enable_shared(number, true);
-        gic::disable(number);
-        Some((line, address, number))
+    /// shared interrupts, and it is told to send them all there; the
+    /// ITS's one collection is that CPU's.
+    fn message(&self, _cpu: usize, requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
+        if let Some((number, address)) = gic::v2m_message() {
+            let line = interrupts::allocate_device_line_for(number)?;
+            gic::enable_shared(number, true);
+            gic::disable(number);
+            return Some((line, address, number));
+        }
+        let (lpi, address, event) = gic::its_message(requester)?;
+        let line = interrupts::allocate_device_line_for(lpi)?;
+        Some((line, address, event))
     }
 
     fn rearm(&self, source: u32) {
+        // (An LPI: nothing - `gic::enable` knows.)
         gic::enable(source);
     }
 

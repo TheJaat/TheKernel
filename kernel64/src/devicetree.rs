@@ -519,6 +519,10 @@ pub struct Machine<'a> {
     /// The GICv2m frame that turns a device's message (MSI) into a
     /// shared interrupt (K167), if there is one.
     pub msi_frame: Option<Range>,
+    /// GICv3's Interrupt Translation Service (K207), if there is one:
+    /// it turns a device's message into an LPI, as the v2m frame does
+    /// for GICv2. QEMU's `virt` with `gic-version=3` has one.
+    pub its: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
     /// The command line (`/chosen`, `bootargs`): what the loader's menu
@@ -633,14 +637,40 @@ pub struct PciHost {
     /// ("dma-coherent"): if not, a driver must clean and invalidate
     /// them around DMA (K164).
     pub coherent: bool,
+    /// `msi-map`: which ID the ITS is told a device's messages come
+    /// from, by its requester ID (bus, device, function). Each entry is
+    /// (first requester ID, first device ID, how many). With none, the
+    /// two are the same (the binding's default, and QEMU's map).
+    pub msi_map: [(u32, u32, u32); PciHost::MSI_MAP_MAX],
+    pub msi_map_count: usize,
 }
 
 impl PciHost {
     pub const WINDOWS_MAX: usize = 4;
+    pub const MSI_MAP_MAX: usize = 4;
+
+    /// The device ID the ITS knows a device by, whose requester ID is
+    /// `requester`. None if the tree has a map and it is not in it: the
+    /// device's messages go nowhere, so it must not be given any.
+    pub fn device_id(&self, requester: u16) -> Option<u32> {
+        let map = &self.msi_map[..self.msi_map_count.min(PciHost::MSI_MAP_MAX)];
+        if map.is_empty() {
+            return Some(u32::from(requester));
+        }
+        let requester = u32::from(requester);
+        map.iter()
+            .find(|&&(first, _, count)| requester >= first && requester - first < count)
+            .map(|&(first, device, _)| device + (requester - first))
+    }
 
     /// The windows kept.
     pub fn windows(&self) -> &[PciWindow] {
         &self.windows[..self.window_count.min(PciHost::WINDOWS_MAX)]
+    }
+
+    /// The msi-map entries kept.
+    pub fn msi_map(&self) -> &[(u32, u32, u32)] {
+        &self.msi_map[..self.msi_map_count.min(PciHost::MSI_MAP_MAX)]
     }
 }
 
@@ -772,6 +802,10 @@ impl<'a> Machine<'a> {
                 machine.msi_frame = node.reg().next().filter(|range| range.size > 0);
             }
 
+            if node.is_compatible("arm,gic-v3-its") && machine.its.is_none() {
+                machine.its = node.reg().next().filter(|range| range.size > 0);
+            }
+
             if node.is_compatible("arm,pl031") && node.direct && machine.rtc.is_none() {
                 machine.rtc = node.reg().next().filter(|range| range.size > 0);
             }
@@ -855,6 +889,17 @@ impl<'a> Machine<'a> {
             if let Some(slot) = host.windows.get_mut(host.window_count) {
                 *slot = window;
                 host.window_count += 1;
+            }
+        }
+        // msi-map: <requester-base msi-controller device-base length>,
+        // each entry four cells (the controller's #msi-cells is 1 for
+        // an ITS: its device ID). One ITS here, so the controller cell
+        // is not looked at.
+        let mut cells = node.numbers("msi-map");
+        while let (Some(first), Some(_controller), Some(device), Some(count)) = (cells.next(), cells.next(), cells.next(), cells.next()) {
+            if let Some(slot) = host.msi_map.get_mut(host.msi_map_count) {
+                *slot = (first, device, count);
+                host.msi_map_count += 1;
             }
         }
         Some(host)
@@ -1486,7 +1531,22 @@ mod tests {
         );
         assert_eq!(machine.msi_frame, Some(Range { start: 0x802_0000, size: 0x1000 }));
         // GICv3's machine has an ITS instead: no v2m frame.
-        assert_eq!(Machine::read(&Tree::new(VIRT_BIG).unwrap()).msi_frame, None);
+        let big = Machine::read(&Tree::new(VIRT_BIG).unwrap());
+        assert_eq!(big.msi_frame, None);
+        assert_eq!(big.its, Some(Range { start: 0x808_0000, size: 0x2_0000 }));
+        assert_eq!(machine.its, None);
+        // Its PCI bus maps requester IDs to the ITS's device IDs one
+        // to one: msi-map = <0 &its 0 0x10000>.
+        let pci = big.pci.expect("a PCIe host bridge");
+        assert_eq!(pci.msi_map(), [(0, 0, 0x1_0000)]);
+        assert_eq!(pci.device_id(0x0300), Some(0x0300));
+        // A map that leaves some out, and one that moves them.
+        let mut host = PciHost::default();
+        assert_eq!(host.device_id(0x0108), Some(0x0108), "no map: the same");
+        host.msi_map[0] = (0x0100, 0x2000, 0x100);
+        host.msi_map_count = 1;
+        assert_eq!(host.device_id(0x0108), Some(0x2008));
+        assert_eq!(host.device_id(0x0008), None, "outside the map: no messages");
     }
 
     #[test]

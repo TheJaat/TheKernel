@@ -50,9 +50,12 @@ pub trait InterruptController: Sync {
     fn wired(&self, number: u32, edge: bool) -> Option<&'static InterruptLine>;
 
     /// A line for a device that interrupts by message: the line, and the
-    /// address and the data the device must write to raise it. None if
+    /// address and the data the device must write to raise it, on CPU
+    /// `cpu` where the controller can. `requester` is the PCI function's
+    /// requester ID (bus << 8 | device << 3 | function): GICv3's ITS
+    /// tells devices apart by it (K207); the PC does not need it. None if
     /// the controller takes no messages, or no line is left.
-    fn message(&self, cpu: usize) -> Option<(&'static InterruptLine, u64, u32)>;
+    fn message(&self, cpu: usize, requester: u16) -> Option<(&'static InterruptLine, u64, u32)>;
 
     /// Lets wired interrupt `source` (`wired`'s number) through again:
     /// its driver waits. Nothing for a controller whose interrupts all

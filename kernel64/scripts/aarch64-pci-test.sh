@@ -24,6 +24,11 @@
 # the caches whatever the tree says: this shows the drivers work on
 # uncached memory, not that a stale cache would have broken them.)
 #
+# GIC=3 (K207): the same three on a GICv3 machine, which has no v2m
+# frame but an ITS: each driver's messages become LPIs, and the ITS
+# tells the devices apart by their requester IDs - each behind its own
+# bridge here, on buses 1 and 3, and the USB controller on bus 0.
+#
 #   usage: aarch64-pci-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk (make-test-disk-from, AArch64's programs).
@@ -55,13 +60,21 @@ step() { # step NAME COMMAND...
 
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 
+GIC_MACHINE=
+MESSAGES='^\[irq\] v2m frame at 0x8020000: device messages raise interrupts [0-9]+ to [0-9]+$'
+MESSAGES_WHY='the v2m frame was not set up'
+if [ "${GIC:-2}" = 3 ]; then
+    GIC_MACHINE=,gic-version=3
+    MESSAGES='^\[irq\] ITS at 0x8080000: device messages raise LPIs 8192 to 16383$'
+    MESSAGES_WHY='the ITS was not set up'
+fi
 TREE=
 BRIDGE='device memory coherent with the caches'
 HOW=
 if [ "${NONCOHERENT:-0}" = 1 ]; then
     # QEMU writes out the tree it would make, for aarch64-boot.sh's
     # machine; the copy without the bridge's "dma-coherent" is passed on.
-    qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2>/dev/null \
+    qemu-system-aarch64 -M "virt$GIC_MACHINE" -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2>/dev/null \
         || fail "QEMU did not write out its device tree"
     python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent \
         || fail "the tree without the bridge's dma-coherent could not be made"
@@ -76,10 +89,11 @@ typed="$typed $(step files 'cat welcome' 'wc long')"
 typed="$typed $(step write 'write saved kept' 'cat saved')"
 typed="$typed $(keys 'echo == end ==') ret ~"
 
+[ "${GIC:-2}" = 3 ] && HOW="$HOW, on a GICv3 (messages through its ITS, as LPIs)"
 echo "Booting AArch64 three times with the disk on PCI: AHCI, NVMe and a USB stick on xHCI$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)..."
 boot() { # boot NAME QEMU_ARGS
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
-    KEYS="$typed" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+    KEYS="$typed" MACHINE="$GIC_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
 boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
 AHCI=$!
@@ -124,7 +138,9 @@ for machine in ahci nvme usb; do
     else
         tr -d '\r' < "$LOG.$machine" | grep -aq '^\[dma\] ' && fail "$machine: DMA memory mapped uncached on a bridge that sees the caches"
     fi
-    logged $machine '^\[irq\] v2m frame at 0x8020000: device messages raise interrupts [0-9]+ to [0-9]+$' "the v2m frame was not set up"
+    logged $machine "$MESSAGES" "$MESSAGES_WHY"
+    # Every message given a way to arrive: none refused by the ITS.
+    tr -d '\r' < "$LOG.$machine" | grep -aq '^\[irq\] ITS: no message' && fail "$machine: the ITS refused a device's message"
     logged $machine '^\[pci\] [0-9]+ of [0-9]+ functions handed to init' "the bus's functions were not handed to init"
     logged $machine "^\\[init\\] started: .* $machine " "init did not start $machine"
     # Not at the start of a line: the shell may echo the first key typed
@@ -151,4 +167,4 @@ logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\
     "usb was not given the xHCI controller's registers"
 logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X was not used"
 
-echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch), interrupts through the v2m frame; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
+echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch), interrupts as messages; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"

@@ -32,6 +32,15 @@ pub struct Address {
     pub function: u8,
 }
 
+impl Address {
+    /// Its requester ID: how a message or DMA from it names it on the
+    /// bus (bus << 8 | device << 3 | function) - what GICv3's ITS tells
+    /// devices apart by (K207).
+    pub fn requester(&self) -> u16 {
+        u16::from(self.bus) << 8 | u16::from(self.device & 0x1F) << 3 | u16::from(self.function & 7)
+    }
+}
+
 impl core::fmt::Display for Address {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         write!(f, "{:02x}:{:02x}.{}", self.bus, self.device, self.function)
@@ -635,6 +644,13 @@ mod tests {
             f.sizes[3] = u64::MAX; // the high half
         }
         f
+    }
+
+    #[test]
+    fn a_functions_requester_id_is_its_bus_device_and_function() {
+        assert_eq!(Address { bus: 3, device: 0, function: 0 }.requester(), 0x0300);
+        assert_eq!(Address { bus: 0, device: 2, function: 1 }.requester(), 0x0011);
+        assert_eq!(Address { bus: 0xFF, device: 31, function: 7 }.requester(), 0xFFFF);
     }
 
     #[test]

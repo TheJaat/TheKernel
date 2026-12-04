@@ -252,7 +252,7 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
     if u64::from(msix.table_offset) + entry + pci::MSIX_ENTRY_SIZE > size {
         return None;
     }
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index))?;
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
 
     // The table: in the BAR's memory, device registers, uncached.
     let table = mm::map_mmio(base + u64::from(msix.table_offset) + entry, pci::MSIX_ENTRY_SIZE) as *mut u32;
@@ -278,7 +278,7 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
 /// on. None if it has no MSI, or no line is left.
 fn msi_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msi = pci::msi(config, address)?;
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(0)?;
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(0, address.requester())?;
     pci::enable_msi(config, address, &msi, message_address, message_data);
     Some(line)
 }
