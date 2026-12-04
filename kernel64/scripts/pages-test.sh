@@ -51,6 +51,8 @@ grep -a '^pages: failed' "$WORK" | head -20
 grep -a '^pages: [0-9]* copies' "$WORK"
 grep -a '^pages: held at the start' "$WORK"
 grep -a '^pages: private file mapping' "$WORK"
+grep -a "^pages: the file service's copy" "$WORK"
+grep -a "^pages: another program's mapping" "$WORK"
 CHECKS=$(grep -c 'check(' "$HERE/pages.c")
 CHECKS=$((CHECKS - 1))
 grep -aq "^pages: $CHECKS checks, all passed$" "$WORK" || fail "the $CHECKS checks in pages.c did not all pass"

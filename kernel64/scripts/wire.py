@@ -96,6 +96,10 @@ def main():
         # not counted, and nobody here answers.
         if frame[12:14] == b"\x08\x00" and len(frame) >= 42 and frame[23] == 17 and frame[26:30] == bytes(4) and frame[34:38] == b"\x00\x44\x00\x43":
             continue
+        # The network service's IPv6 (K36): its address checked, routers
+        # asked for. Not the driver's test either.
+        if frame[12:14] == b"\x86\xdd":
+            continue
         frames += 1
         if len(frame) < WIRE_MIN:
             fault(f"a frame of {len(frame)} bytes, shorter than the wire allows")
