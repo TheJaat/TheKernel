@@ -262,11 +262,14 @@ impl Format {
         }
     }
 
-    /// How many bits of the address each level takes: 9 for 512
-    /// entries of 8 bytes in a 4 KiB table, on every CPU here. (AArch64
-    /// with 16 KiB pages would have 11.)
+    /// How many bits of the address each level takes: a table is one
+    /// page of 8-byte entries, so 9 with 4 KiB pages (512 entries) - every
+    /// CPU here - and on AArch64 11 with 16 KiB, 13 with 64 KiB (K205).
     pub const fn index_bits(self) -> u32 {
-        9
+        match self {
+            Format::AArch64 => PAGE_SIZE.trailing_zeros() - 3,
+            _ => 9,
+        }
     }
 
     /// The entries in one table.
