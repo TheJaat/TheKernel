@@ -194,7 +194,7 @@ said '^tlsget: TLS 1\.3 with taaj\.test, (Aes128Gcm|ChaCha20Poly1305); its certi
 said '^HTTP/1\.0 200 ok' "tlsget did not get s_server's page (K37)"
 said '^tlsget: [0-9]+ bytes, and the server closed it in order' "tlsget's connection did not end in order (K37)"
 said '^\[net\] asked to end \(K59' "netsurvive did not have the network service end (K59)"
-said '^\[net\] taken back from the last one: sockets [2-9][0-9]*, listeners [1-9][0-9]*; gone 0' "the network service started again did not take back the sockets and the listener (K59)"
+said '^\[net\] taken back from the last one: sockets ([2-9]|[1-9][0-9]+), listeners [1-9][0-9]*; gone 0' "the network service started again did not take back the sockets and the listener (K59)"
 said '^\[netsurvive\] [0-9]+ checks, all passed' "netsurvive found a socket, a listener or a connection not as K59 says"
 said '^net checked' "the shell did not go on after netsurvive"
 grep -a 'broke' "$LOG" && fail "a connection broke"
