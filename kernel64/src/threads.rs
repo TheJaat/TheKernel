@@ -635,6 +635,25 @@ pub fn current_process() -> Option<Arc<Process>> {
     process
 }
 
+/// What `cpu` is doing, for a self-test that found it missing: the
+/// thread it runs (by name), its timer interrupts, how often it stopped
+/// its ticks to idle (K72), and whether it has been asked to choose again.
+pub fn describe_cpu(cpu: usize) -> alloc::string::String {
+    let policy = policy();
+    let id = policy.current(cpu);
+    let name = {
+        let guard = THREADS.lock();
+        guard.as_ref().and_then(|t| t.table.get(&id).map(|thread| thread.name)).unwrap_or("?")
+    };
+    let idle = if policy.is_idle(id) { " (idle)" } else { "" };
+    let stopped = STOPPED_IDLE.get(cpu).map_or(0, |n| n.load(Ordering::Relaxed));
+    alloc::format!(
+        "CPU {cpu}: running \"{name}\"{idle}, {} timer interrupts, ticks stopped to idle {stopped} times, asked to choose again: {}",
+        timer_interrupts_on(cpu),
+        if policy.reschedule_pending(cpu) { "yes" } else { "no" },
+    )
+}
+
 /// The names of every thread but the idle threads, in creation order.
 pub fn names() -> Vec<&'static str> {
     let policy = policy();

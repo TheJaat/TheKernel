@@ -39,11 +39,33 @@ pub fn smp() {
         while seen.get() != everyone && interrupts::ticks() < start + 200 {
             threads::sleep(1);
         }
+        // Not all in 2 s (twice in TCG boots on a busy host, 2026-12-04;
+        // never in 96 boots on a quiet or CPU-loaded one): a CPU stuck
+        // without the spinners - a scheduler fault - or one whose QEMU
+        // thread the host did not run. Each missing CPU is described,
+        // and the test waits on: one that comes within 10 s was late,
+        // which is said and passed; one that never comes fails, with
+        // what it was doing.
+        if seen.get() != everyone {
+            let missing: Vec<usize> = (0..cpus).filter(|&c| !seen.get().contains(c)).collect();
+            for &cpu in &missing {
+                kprintln!("[selftest] smp: after 2 s no spinner yet on {}", threads::describe_cpu(cpu));
+            }
+            while seen.get() != everyone && interrupts::ticks() < start + 1000 {
+                threads::sleep(1);
+            }
+            for &cpu in &missing {
+                kprintln!("[selftest] smp: at the end, {}", threads::describe_cpu(cpu));
+            }
+            if seen.get() == everyone {
+                kprintln!("[selftest] smp: every CPU ran a spinner after {} ticks: late, not stuck", interrupts::ticks() - start);
+            }
+        }
         stop.store(true, Ordering::Relaxed);
         for id in spinners {
             threads::join(id);
         }
-        assert_eq!(seen.get(), everyone, "threads did not run on every CPU");
+        assert_eq!(seen.get(), everyone, "threads did not run on every CPU, in 10 s");
 
         // 2. Two threads hand a token back and forth. Each waits for its
         // turn - sometimes spinning a little first, so that it is still
