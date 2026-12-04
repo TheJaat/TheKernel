@@ -35,14 +35,42 @@
 //! with zeroes (programs, later) and `TTBR1_EL1` for those that begin
 //! with ones (the kernel).
 //!
+//! With 4 KiB pages:
+//!
 //! ```text
-//!   TTBR1  boot_l0_high[511] -> boot_l1_high
+//!   TTBR1  boot_root_high[511] -> boot_l1_high
 //!            boot_l1_high[510] -> boot_l2_kernel   2 MiB steps: the image
 //!            boot_l1_high[511] -> boot_l2_device   empty; see mmu.rs
-//!   TTBR0  boot_l0_low[0]    -> boot_l1_low
+//!   TTBR0  boot_root_low[0]    -> boot_l1_low
 //!            boot_l1_low[n]   = 1 GiB, mapped to itself, for the GiB
 //!                               the image is in and the one the device
 //!                               tree is in
+//! ```
+//!
+//! With 16 or 64 KiB pages (`pages-16k`, `pages-64k`: K205) a table
+//! resolves 11 or 13 bits, not 9, and the shapes change:
+//!
+//! - 48-bit addresses take four levels with 16 KiB pages (the top
+//!   table has two entries) and three with 64 KiB (the top is level 1,
+//!   64 entries).
+//! - Neither may map 1 GiB in one entry. The biggest block is at
+//!   level 2: 32 MiB or 512 MiB (`BLOCK_SIZE`). So the low mapping is
+//!   a level 2 table whose blocks cover the same two GiBs.
+//! - The image is mapped page by page (level 3), not by blocks: a
+//!   loader puts it 2 MiB-aligned (plus `TEXT_OFFSET`), as for any
+//!   page size - Linux's rule too - which is not 32 or 512 MiB.
+//! - The kernel window and the device window are both in the one
+//!   level 2 table of the high half (`boot_l2_high`), the device window
+//!   being its last GiB of blocks.
+//!
+//! ```text
+//!   TTBR1  boot_root_high[top] (-> boot_l1_high[last], 16 KiB)
+//!            -> boot_l2_high: [kernel ...] -> boot_l3_kernel, pages
+//!                             [device ...] empty; see mmu.rs
+//!   TTBR0  boot_root_low[0]  (-> boot_l1_low[0], 16 KiB)
+//!            -> boot_l2_low:  blocks mapped to themselves, for the two
+//!                             GiBs as above (each below 64 GiB with
+//!                             16 KiB pages, 4 TiB with 64 KiB)
 //! ```
 //!
 //! The low mapping is there for the instruction after the MMU comes
@@ -53,25 +81,64 @@
 
 use core::arch::global_asm;
 
-use kernel64::aarch64::{descriptor, translation_control, CONTROL_MMU_OFF, CONTROL_MMU_ON, MEMORY_KINDS, TEXT_OFFSET};
+use kernel64::aarch64::{
+    descriptor, translation_control, BLOCK_SHIFT, BLOCK_SIZE, CONTROL_MMU_OFF, CONTROL_MMU_ON, DEVICE_WINDOW,
+    HEADER_FLAGS, INDEX_BITS, KERNEL_WINDOW, MEMORY_KINDS, PAGE_SHIFT, TEXT_OFFSET,
+};
+use kernel64::memory::addr::PAGE_SIZE;
+
+use crate::mm::STACK_SLOT;
+
+// ---- the shapes of the boot tables for 16 and 64 KiB pages (K205) ----
+
+/// How many levels 48-bit addresses take: four, or three with 64 KiB.
+const LEVELS: u32 = (48 - PAGE_SHIFT).div_ceil(INDEX_BITS);
+/// The lowest address bit the top table resolves: 47 (16 KiB pages,
+/// a top table of two entries) or 42 (64 KiB, 64 entries).
+const TOP_SHIFT: u32 = PAGE_SHIFT + INDEX_BITS * (LEVELS - 1);
+/// The entry of the top table that holds the kernel's addresses.
+const HIGH_TOP_INDEX: u64 = (KERNEL_WINDOW >> TOP_SHIFT) & ((1 << (48 - TOP_SHIFT)) - 1);
+/// With 16 KiB pages, the entry of the high level 1 table for them.
+const HIGH_L1_INDEX: u64 = (KERNEL_WINDOW >> (BLOCK_SHIFT + INDEX_BITS)) & ((1 << INDEX_BITS) - 1);
+/// How much one level 2 table covers: 64 GiB or 4 TiB. The low
+/// mapping is one such table, so what it maps must lie below this.
+const LOW_SPAN_SHIFT: u32 = BLOCK_SHIFT + INDEX_BITS;
+/// Blocks in a GiB: 32 or 2.
+const BLOCKS_PER_GIB: u64 = 1 << (30 - BLOCK_SHIFT);
+/// Where the kernel window and the device window begin in the high
+/// level 2 table.
+const KERNEL_L2_INDEX: u64 = (KERNEL_WINDOW >> BLOCK_SHIFT) & ((1 << INDEX_BITS) - 1);
+const DEVICE_L2_INDEX: u64 = (DEVICE_WINDOW >> BLOCK_SHIFT) & ((1 << INDEX_BITS) - 1);
+/// The level 3 tables for the image: 64 MiB of it with 16 KiB pages,
+/// 512 MiB with 64 KiB. The image is some 6 MiB, `.bss` included; one
+/// that outgrows this stops at once (`.Lhang`) rather than run unmapped.
+const KERNEL_TABLES: u64 = if PAGE_SHIFT == 12 { 0 } else { (64u64 << 20).div_ceil(BLOCK_SIZE) };
+const KERNEL_REACH: u64 = KERNEL_TABLES * BLOCK_SIZE;
+const _: () = assert!(PAGE_SHIFT == 12 || (LEVELS == 4 && TOP_SHIFT == 47) || (LEVELS == 3 && TOP_SHIFT == 42));
+const _: () = assert!(PAGE_SHIFT == 12 || KERNEL_L2_INDEX + KERNEL_TABLES <= DEVICE_L2_INDEX);
 
 /// The boot stack: 60 KiB, with a page below it (`__boot_stack_guard`)
-/// that is there to be missing. The boot tables map 2 MiB at a time,
+/// that is there to be missing. (With bigger pages: the slot less one
+/// page - 48 KiB with 16 KiB pages, 64 KiB with 64 KiB pages, whose
+/// slot is 128 KiB: mm.rs, `STACK_SLOT`.) The boot tables map 2 MiB at a time,
 /// so at first the guard is mapped like everything else; the kernel's
 /// own tables (mm.rs) leave it out, and from then on running off the
 /// end of the stack is a fault instead of a quiet overwrite of
 /// whatever lies below.
 ///
-/// Guard and stack together are 64 KiB, starting at an address that is
-/// a multiple of 64 KiB - the shape of every kernel thread's stack
+/// Guard and stack together are a stack slot (64 KiB, or 128 KiB with
+/// 64 KiB pages), starting at a multiple of it - the shape of every
+/// kernel thread's stack
 /// (mm.rs). The exception vectors rely on that shape to tell, from the
 /// stack pointer alone, that a stack has run out (vectors.rs).
-const BOOT_STACK_SIZE: usize = 60 * 1024;
+const BOOT_STACK_SIZE: u64 = STACK_SLOT - PAGE_SIZE;
 
 /// The stack an exception is handled on when the stack it arrived on
-/// has run out: 12 KiB, one page up from a multiple of 64 KiB - so
-/// that its own addresses never look like a stack that has run out.
-const OVERFLOW_STACK_SIZE: usize = 12 * 1024;
+/// has run out: 12 KiB, starting `OVERFLOW_MARGIN` past the boot stack
+/// slot's end - a multiple of the slot - so that its own addresses
+/// never look like a stack that has run out (vectors.rs).
+const OVERFLOW_STACK_SIZE: u64 = 12 * 1024;
+const _: () = assert!(super::vectors::OVERFLOW_MARGIN + OVERFLOW_STACK_SIZE <= STACK_SLOT);
 
 global_asm!(
     r#"
@@ -119,7 +186,7 @@ _start:
     .long   0                       // "code1"
     .quad   {text_offset}           // how far into a 2 MiB step to load this
     .quad   __image_size            // how much memory it needs, .bss included
-    .quad   0b1010                  // little-endian, 4 KiB pages, anywhere in memory
+    .quad   {header_flags}          // little-endian, the page size, anywhere in memory
     .quad   0
     .quad   0
     .quad   0
@@ -158,6 +225,24 @@ _start:
     cmp     x1, #{text_offset}      // the tables below map 2 MiB steps, so only
     b.ne    .Lhang                  // this position inside a step can work
 
+    // Can this CPU use the kernel's page size? A cortex-a72 has no
+    // 16 KiB pages, for one. Without it the MMU would not come on, or
+    // would translate nonsense; stopping here at least stops cleanly.
+    // (TGran4 and TGran64: 0xF is "no"; TGran16: 0 is "no".)
+    mrs     x1, id_aa64mmfr0_el1
+    .if {page_shift} == 14
+    ubfx    x1, x1, #20, #4
+    cbz     x1, .Lhang
+    .elseif {page_shift} == 16
+    ubfx    x1, x1, #24, #4
+    cmp     x1, #0xf
+    b.eq    .Lhang
+    .else
+    ubfx    x1, x1, #28, #4
+    cmp     x1, #0xf
+    b.eq    .Lhang
+    .endif
+
     // ---- 2. zero .bss -----------------------------------------------
     adrp    x1, __bss_start
     add     x1, x1, :lo12:__bss_start
@@ -176,9 +261,11 @@ _start:
     // with the two low bits set.
     ldr     x4, ={normal_block}
 
+    .if {page_shift} == 12
+
     // Low half: the GiB the image is in, and the one the device tree
     // is in, each mapped to itself.
-    adrp    x1, boot_l0_low
+    adrp    x1, boot_root_low
     adrp    x2, boot_l1_low
     orr     x3, x2, #3
     str     x3, [x1]
@@ -196,7 +283,7 @@ _start:
 
     // High half: the image, in 2 MiB steps, from the step it starts in
     // to the one its last byte is in.
-    adrp    x1, boot_l0_high
+    adrp    x1, boot_root_high
     adrp    x2, boot_l1_high
     orr     x3, x2, #3
     str     x3, [x1, #(511 * 8)]
@@ -216,6 +303,92 @@ _start:
     cmp     x7, x8
     b.lo    .Lmap
 
+    .else
+    // 16 or 64 KiB pages: the shapes in the comment at the top.
+
+    // Low half: a level 2 table of blocks, mapped to themselves, for
+    // the GiB the image is in and the one the device tree is in.
+    adrp    x1, boot_root_low
+    adrp    x2, boot_l2_low
+    orr     x3, x2, #3
+    .if {page_shift} == 14
+    adrp    x5, boot_l1_low
+    orr     x6, x5, #3
+    str     x6, [x1]                // root[0] -> l1
+    str     x3, [x5]                // l1[0] -> l2
+    .else
+    str     x3, [x1]                // root (level 1)[0] -> l2
+    .endif
+    lsr     x5, x21, #{low_span_shift}
+    cbnz    x5, .Lhang              // the image beyond what one table covers
+    lsr     x6, x21, #30
+    lsl     x6, x6, #30             // its GiB
+    lsr     x7, x6, #{block_shift}  // the GiB's first block: its index
+    add     x8, x7, #{blocks_per_gib}
+.Lmap_low_image:
+    lsl     x9, x7, #{block_shift}
+    orr     x9, x9, x4
+    str     x9, [x2, x7, lsl #3]
+    add     x7, x7, #1
+    cmp     x7, x8
+    b.lo    .Lmap_low_image
+    lsr     x5, x19, #{low_span_shift}
+    cbnz    x5, .Lno_tree_big       // as above: such a tree is not mapped
+    lsr     x6, x19, #30
+    lsl     x6, x6, #30
+    lsr     x7, x6, #{block_shift}
+    add     x8, x7, #{blocks_per_gib}
+.Lmap_low_tree:
+    lsl     x9, x7, #{block_shift}
+    orr     x9, x9, x4
+    str     x9, [x2, x7, lsl #3]
+    add     x7, x7, #1
+    cmp     x7, x8
+    b.lo    .Lmap_low_tree
+.Lno_tree_big:
+
+    // High half: root -> (l1 ->) l2; the kernel window's entries of l2
+    // point at the level 3 tables, whose entries map the image page by
+    // page, from the 2 MiB step it starts in to its last byte.
+    adrp    x1, boot_root_high
+    adrp    x2, boot_l2_high
+    orr     x3, x2, #3
+    .if {page_shift} == 14
+    adrp    x5, boot_l1_high
+    orr     x6, x5, #3
+    str     x6, [x1, #({high_top_index} * 8)]
+    str     x3, [x5, #({high_l1_index} * 8)]
+    .else
+    str     x3, [x1, #({high_top_index} * 8)]
+    .endif
+    sub     x7, x21, #{text_offset} // physical address of KERNEL_WINDOW
+    adrp    x8, __kernel_end
+    add     x8, x8, :lo12:__kernel_end
+    sub     x9, x8, x7
+    ldr     x10, ={kernel_reach}
+    cmp     x9, x10
+    b.hi    .Lhang                  // an image bigger than the tables
+    adrp    x3, boot_l3_kernel
+    mov     x9, #({kernel_l2_index} * 8)
+    add     x5, x2, x9              // &l2[the kernel window's first entry]
+    mov     x10, #{kernel_tables}
+    mov     x11, x3
+.Lmap_tables:
+    orr     x12, x11, #3
+    str     x12, [x5], #8
+    add     x11, x11, #{page_size}
+    subs    x10, x10, #1
+    b.ne    .Lmap_tables
+    ldr     x4, ={normal_page}
+    mov     x5, x3
+.Lmap_pages:
+    orr     x9, x7, x4
+    str     x9, [x5], #8
+    add     x7, x7, #{page_size}
+    cmp     x7, x8
+    b.lo    .Lmap_pages
+    .endif
+
     // ---- 4. the MMU -------------------------------------------------
     ldr     x1, ={memory_kinds}
     msr     mair_el1, x1
@@ -227,9 +400,9 @@ _start:
     ldr     x2, ={translation}
     orr     x2, x2, x1, lsl #32
     msr     tcr_el1, x2
-    adrp    x1, boot_l0_low
+    adrp    x1, boot_root_low
     msr     ttbr0_el1, x1
-    adrp    x1, boot_l0_high
+    adrp    x1, boot_root_high
     msr     ttbr1_el1, x1
     isb                             // "the registers above are set: use them from here"
     tlbi    vmalle1                 // forget any translation remembered from before
@@ -294,7 +467,7 @@ secondary_start:
     msr     cpacr_el1, x1
     ldr     x1, [x19, #40]
     msr     cntkctl_el1, x1
-    adrp    x1, boot_l0_low
+    adrp    x1, boot_root_low
     msr     ttbr0_el1, x1
     ldr     x1, [x19, #0]
     msr     ttbr1_el1, x1           // the kernel's tables, not the boot ones
@@ -322,25 +495,42 @@ secondary_start:
 
     .ltorg                          // the constants the `ldr x, =` lines above load
 
-    // The tables: one page each, page-aligned, so `adrp` alone finds them.
+    // The tables: one page each, page-aligned, so `adrp` alone finds
+    // them. `boot_device_slots` is the device window's first entry, for
+    // mmu.rs: a table of its own with 4 KiB pages, the end of the high
+    // level 2 table with bigger ones.
     .section .bss.boot_tables, "aw", %nobits
-    .balign 4096
-    .global boot_l2_device
-boot_l0_low:    .skip 4096
+    .balign {page_size}
+    .global boot_device_slots
+    .if {page_shift} == 12
+boot_root_low:  .skip 4096          // level 0
 boot_l1_low:    .skip 4096
-boot_l0_high:   .skip 4096
+boot_root_high: .skip 4096          // level 0
 boot_l1_high:   .skip 4096
 boot_l2_kernel: .skip 4096
 boot_l2_device: .skip 4096
+    .set    boot_device_slots, boot_l2_device
+    .else
+boot_root_low:  .skip {page_size}
+boot_root_high: .skip {page_size}
+    .if {page_shift} == 14
+boot_l1_low:    .skip {page_size}
+boot_l1_high:   .skip {page_size}
+    .endif
+boot_l2_low:    .skip {page_size}
+boot_l2_high:   .skip {page_size}
+boot_l3_kernel: .skip ({kernel_tables} * {page_size})
+    .set    boot_device_slots, boot_l2_high + {device_l2_index} * 8
+    .endif
 
     .section .bss.boot_stack, "aw", %nobits
-    .balign 0x10000
+    .balign {stack_slot}
     .global __boot_stack_guard
 __boot_stack_guard:
-    .skip 4096
+    .skip {page_size}
     .skip {stack_size}
 boot_stack_top:
-    .skip 4096                      // where a guard would be: unused
+    .skip {overflow_margin}         // where a stack has run out (vectors.rs): unused
     .skip {overflow_size}
     .global overflow_stack_top
 overflow_stack_top:
@@ -349,6 +539,21 @@ overflow_stack_top:
     control_off = const CONTROL_MMU_OFF,
     control_on = const CONTROL_MMU_ON,
     normal_block = const descriptor::NORMAL_BLOCK,
+    normal_page = const descriptor::NORMAL_PAGE,
+    header_flags = const HEADER_FLAGS,
+    page_shift = const PAGE_SHIFT,
+    page_size = const PAGE_SIZE,
+    block_shift = const BLOCK_SHIFT,
+    low_span_shift = const LOW_SPAN_SHIFT,
+    blocks_per_gib = const BLOCKS_PER_GIB,
+    high_top_index = const HIGH_TOP_INDEX,
+    high_l1_index = const HIGH_L1_INDEX,
+    kernel_l2_index = const KERNEL_L2_INDEX,
+    device_l2_index = const DEVICE_L2_INDEX,
+    kernel_tables = const KERNEL_TABLES,
+    kernel_reach = const KERNEL_REACH,
+    stack_slot = const STACK_SLOT,
+    overflow_margin = const super::vectors::OVERFLOW_MARGIN,
     memory_kinds = const MEMORY_KINDS,
     translation = const translation_control(0),
     stack_size = const BOOT_STACK_SIZE,

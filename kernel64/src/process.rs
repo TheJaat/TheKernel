@@ -557,7 +557,7 @@ pub fn map_ports(ports: core::ops::Range<u32>) -> Result<u64, Error> {
         return Err(Error::InvalidArgument);
     }
     // Every page asked for must be one the bus has.
-    let first = ports.start & !0xFFF;
+    let first = ports.start & !(PAGE_SIZE as u32 - 1);
     let pages: Vec<(u64, u64)> = (first..ports.end)
         .step_by(PAGE_SIZE as usize)
         .map(|page| crate::arch::pci::ports_page(page).map(|physical| (u64::from(page), physical)))
@@ -572,7 +572,8 @@ pub fn map_ports(ports: core::ops::Range<u32>) -> Result<u64, Error> {
         _ => {
             // The object stands for the 64 KiB; its frames are never all
             // mapped - only those of ports allowed.
-            let zero = crate::arch::pci::ports_page(0x1000).ok_or(Error::NotFound)? - 0x1000;
+            let first_port = crate::arch::pci::FIRST_PORT;
+            let zero = crate::arch::pci::ports_page(first_port as u32).ok_or(Error::NotFound)? - first_port;
             let object = Arc::new(MemoryObject::device(zero, ALL, cache));
             let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(&object), writable: true, private: false });
             let start = mappings.allocate_aligned(ALL, ALL, mapping).ok_or(Error::OutOfMemory)?;
@@ -970,9 +971,11 @@ pub fn out_of_memory(fault: Fault) -> ! {
     }
 }
 
-/// A big page's size (K91), and its frames.
-const BIG: u64 = 2 * 1024 * 1024;
-const BIG_PAGE_FRAMES: usize = (BIG / PAGE_SIZE) as usize;
+/// A big page's size (K91), and its frames: 2 MiB and 512 with 4 KiB
+/// pages (memory::addr, K205).
+const BIG: u64 = kernel64::memory::addr::BIG_PAGE_SIZE;
+const BIG_PAGE_FRAMES: usize = kernel64::memory::addr::BIG_PAGE_FRAMES as usize;
+const BIG_PAGE_ORDER: usize = kernel64::memory::addr::BIG_PAGE_ORDER as usize;
 
 /// Fills the whole 2 MiB window `address` is in with one big page, if it
 /// can (K91): the window is all inside one reservation, every page of it
@@ -989,7 +992,9 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     if !tables.window_is_empty(VirtAddr::new(window)) || !process.account.charge(BIG / PAGE_SIZE) {
         return false;
     }
-    let block = mm::with_frames(|frames| if frames.program_can_take(512) { frames.allocate_block(9) } else { None });
+    let block = mm::with_frames(|frames| {
+        if frames.program_can_take(BIG_PAGE_FRAMES) { frames.allocate_block(BIG_PAGE_ORDER) } else { None }
+    });
     let Some(block) = block else {
         process.account.uncharge(BIG / PAGE_SIZE);
         return false;
@@ -998,7 +1003,7 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     // page a program is given.
     unsafe { phys_to_virt(block).as_mut_ptr::<u8>().write_bytes(0, BIG as usize) };
     if tables.map(VirtAddr::new(window), block, PageSize::Size2M, flags, &mut mm::LockedFrames).is_err() {
-        mm::with_frames(|frames| frames.free_block(block, 9));
+        mm::with_frames(|frames| frames.free_block(block, BIG_PAGE_ORDER));
         process.account.uncharge(BIG / PAGE_SIZE);
         return false;
     }
@@ -1498,7 +1503,7 @@ fn program_base(image: &elf::Image) -> u64 {
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
 /// when it works out the top from its own frame.
 fn randomized_layout() -> (u64, Regions<Mapping>) {
-    const STACK_PAGES: u64 = 1 << 14; // 64 MiB
+    const STACK_PAGES: u64 = (64 << 20) / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
     let quarter = (MAPPING_AREA.end - MAPPING_AREA.start) / 4 / PAGE_SIZE;
     let (a, b) = (crate::random::number(), crate::random::number());
     let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;

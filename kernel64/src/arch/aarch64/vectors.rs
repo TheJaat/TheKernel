@@ -48,6 +48,10 @@
 
 use core::arch::{asm, global_asm};
 
+use kernel64::memory::addr::PAGE_SIZE;
+
+use crate::mm::STACK_SLOT;
+
 use kernel64::aarch64::{vector_name, Access, Cause, Syndrome};
 
 /// Everything the interrupted code had in the CPU. The assembly below
@@ -88,7 +92,8 @@ global_asm!(
     // far up its slot it is, and if bits 13 to 15 are all zero it is in
     // the lowest two pages: the missing one, or the last one above it.
     // Either way there is no room left to handle anything, and the
-    // frame goes on a stack kept for this instead.
+    // frame goes on a stack kept for this instead. (With bigger pages,
+    // K205, the slot and the margin grow: `OVERFLOW_MARGIN`.)
     //
     // There is no register to look at the stack pointer with: all 31
     // still hold the interrupted code's values. Hence the first two
@@ -101,7 +106,7 @@ global_asm!(
     sub     sp, sp, #272
     add     sp, sp, x0
     sub     x0, sp, x0              // x0 = the stack pointer
-    tst     x0, #0xe000
+    tst     x0, #{overflow_mask}
     b.eq    stack_overflow
     sub     x0, sp, x0              // x0 = what it was
     sub     sp, sp, x0              // and so is the stack pointer
@@ -305,8 +310,24 @@ interrupt_round_trip:
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #96
     ret
-"#
+"#,
+    overflow_mask = const OVERFLOW_MASK,
 );
+
+/// How far up its slot a kernel stack pointer must be for an exception
+/// to be handled on it: below this, the stack has run out. Two pages -
+/// the missing guard and the last one above it - as long as that leaves
+/// half the slot: 8 KiB with 4 KiB pages, 32 KiB with 16 KiB; with
+/// 64 KiB pages the slot is 128 KiB and the margin the guard alone.
+/// A power of two, so that one `tst` of the stack pointer decides it.
+pub const OVERFLOW_MARGIN: u64 = {
+    let two_pages = 2 * PAGE_SIZE;
+    if two_pages <= STACK_SLOT / 2 { two_pages } else { STACK_SLOT / 2 }
+};
+/// The bits of the stack pointer that are all zero below the margin.
+const OVERFLOW_MASK: u64 = (STACK_SLOT - 1) & !(OVERFLOW_MARGIN - 1);
+const _: () = assert!(OVERFLOW_MARGIN.is_power_of_two() && STACK_SLOT.is_power_of_two());
+const _: () = assert!(PAGE_SIZE != 4096 || OVERFLOW_MASK == 0xe000);
 
 extern "C" {
     /// The table above. Only its address is used.
@@ -583,13 +604,13 @@ fn stack_ran_out(frame: &mut Frame) -> ! {
     let syndrome = syndrome();
     let address = fault_address();
     let guard = crate::mm::kernel_layout().stack_guard;
-    let whose = if (guard..guard + 0x1_0000).contains(&frame.sp) { "the boot stack" } else { "a thread's stack" };
+    let whose = if (guard..guard + STACK_SLOT).contains(&frame.sp) { "the boot stack" } else { "a thread's stack" };
     kprintln!();
     kprintln!("*** KERNEL STACK OVERFLOW: {whose} ran out");
     // Was it an access to the page kept unmapped below a stack? (The
     // syndrome may be an older exception's, if this one was an
     // interrupt - hence the check of the address too.)
-    let in_guard = (guard..guard + 0x1000).contains(&address) || crate::mm::is_stack_guard(address);
+    let in_guard = (guard..guard + PAGE_SIZE).contains(&address) || crate::mm::is_stack_guard(address);
     match syndrome.abort() {
         Some(abort) if in_guard => kprintln!("    {abort} at {address:#x}: the page kept unmapped below the stack"),
         _ => kprintln!("    an exception or an interrupt arrived with less than a page of the stack left"),

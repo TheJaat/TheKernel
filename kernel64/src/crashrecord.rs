@@ -117,7 +117,7 @@ pub fn append(area: &mut [u8], text: &[u8]) {
 /// of the same machine, which is what lets the next boot find it. None
 /// if nowhere fits.
 pub fn place(usable: impl Iterator<Item = Range<u64>>, avoid: &[Range<u64>], below: u64) -> Option<Range<u64>> {
-    const PAGE: u64 = 4096;
+    const PAGE: u64 = crate::memory::addr::PAGE_SIZE;
     usable
         .filter_map(|range| {
             let floor = range.start.max(1 << 20);

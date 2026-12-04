@@ -10,15 +10,31 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// A page, the kernel's unit of memory: a constant for each CPU (K161).
-/// 4 KiB on both today: AArch64's 16 and 64 KiB granules are not set up.
-/// Programs ask for it at run time (`call::PAGE_SIZE`), so a kernel with
-/// bigger pages runs them unchanged.
-#[cfg(target_arch = "aarch64")]
+/// A page, the kernel's unit of memory: a constant for each build (K161).
+/// 4 KiB on x86_64; on AArch64 4 KiB, or 16 or 64 KiB when the kernel is
+/// built with `pages-16k` or `pages-64k` (K205) - the granule its tables
+/// use. Programs ask for it at run time (`call::PAGE_SIZE`), so a kernel
+/// with bigger pages runs them unchanged.
+#[cfg(all(target_arch = "aarch64", feature = "pages-64k"))]
+pub const PAGE_SIZE: u64 = 64 * 1024;
+#[cfg(all(target_arch = "aarch64", feature = "pages-16k", not(feature = "pages-64k")))]
+pub const PAGE_SIZE: u64 = 16 * 1024;
+#[cfg(not(all(target_arch = "aarch64", any(feature = "pages-16k", feature = "pages-64k"))))]
 pub const PAGE_SIZE: u64 = 4096;
-#[cfg(not(target_arch = "aarch64"))]
-pub const PAGE_SIZE: u64 = 4096;
+#[cfg(all(feature = "pages-16k", feature = "pages-64k"))]
+compile_error!("one page size: pages-16k or pages-64k, not both");
+#[cfg(all(target_os = "none", not(target_arch = "aarch64"), any(feature = "pages-16k", feature = "pages-64k")))]
+compile_error!("bigger pages are AArch64's: an x86_64 page is 4 KiB");
 const _: () = assert!(PAGE_SIZE >= abi::PAGE_SIZE_MIN && PAGE_SIZE.is_power_of_two());
+
+/// A big page (K90, K91): what one entry of the table above the last
+/// maps - a table is one page of 8-byte entries, so `PAGE_SIZE / 8`
+/// pages. 2 MiB with 4 KiB pages (x86_64, and AArch64's default);
+/// 32 MiB with 16 KiB, 512 MiB with 64 KiB (K205). `BIG_PAGE_ORDER` is
+/// its size in the frame allocator's orders: 9, 11 or 13.
+pub const BIG_PAGE_ORDER: u32 = PAGE_SIZE.trailing_zeros() - 3;
+pub const BIG_PAGE_FRAMES: u64 = 1 << BIG_PAGE_ORDER;
+pub const BIG_PAGE_SIZE: u64 = PAGE_SIZE * BIG_PAGE_FRAMES;
 
 /// Rounds down to a multiple of `align`, which must be a power of two.
 pub const fn align_down(value: u64, align: u64) -> u64 {

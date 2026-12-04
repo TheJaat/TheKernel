@@ -23,7 +23,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-pub const PAGE: u64 = 4096;
+/// The unit of every placement and guard: the kernel's page (4 KiB, or
+/// AArch64's 16 or 64 KiB: K205), which mappings must be aligned to.
+pub const PAGE: u64 = crate::memory::addr::PAGE_SIZE;
 
 pub struct Regions<T> {
     area: Range<u64>,

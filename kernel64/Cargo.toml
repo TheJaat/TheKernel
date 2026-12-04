@@ -33,6 +33,11 @@ virtio = { path = "../../virtio" }
 console = { path = "../../console" }
 
 [features]
+# AArch64's bigger pages (K205): the kernel built for a 16 or 64 KiB
+# granule instead of 4 KiB. One kernel has one page size; programs ask
+# for it at run time (K161). Not for x86_64, whose pages are 4 KiB.
+pages-16k = []
+pages-64k = []
 # Deliberately fault after booting, to check that each protection holds
 # and each handler reports it correctly. Never in a normal build; `make
 # fault64-test` builds and boots each in turn.

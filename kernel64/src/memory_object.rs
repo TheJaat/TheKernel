@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::{Arc, Weak};
 
 use kernel64::account::Account;
-use kernel64::memory::addr::{phys_to_virt, PhysAddr, PAGE_SIZE};
+use kernel64::memory::addr::{phys_to_virt, PhysAddr, BIG_PAGE_FRAMES, BIG_PAGE_ORDER, PAGE_SIZE};
 use kernel64::paging::Flags;
 
 use crate::irqlock::IrqLock;
@@ -213,8 +213,9 @@ pub struct MemoryObject {
     paged: Option<Box<Paged>>,
 }
 
-/// Frames in a 2 MiB page.
-pub const BIG_FRAMES: u64 = 512;
+/// Frames in a big page: 512, a 2 MiB page (fewer bigger ones with
+/// AArch64's bigger pages: K205).
+pub const BIG_FRAMES: u64 = BIG_PAGE_FRAMES;
 
 /// `writers`' bit for a sealed object.
 const SEALED: u64 = 1 << 63;
@@ -249,7 +250,7 @@ impl MemoryObject {
             // 2 MiB at a time while it can (K93): 512 frames side by side,
             // which a mapping can then map as one big page.
             while pages - object.frames.len() as u64 >= BIG_FRAMES && frames.program_can_take(BIG_FRAMES as usize) {
-                let Some(block) = frames.allocate_block(9) else { break };
+                let Some(block) = frames.allocate_block(BIG_PAGE_ORDER as usize) else { break };
                 object.frames.extend((0..BIG_FRAMES).map(|n| PhysAddr::new(block.as_u64() + n * PAGE_SIZE)));
             }
             while (object.frames.len() as u64) < pages {

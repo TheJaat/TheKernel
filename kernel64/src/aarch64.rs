@@ -29,12 +29,40 @@ pub const TEXT_OFFSET: u64 = 0x8_0000;
 /// must reach before it has a memory manager: 512 steps of 2 MiB.
 pub const DEVICE_WINDOW: u64 = 0xFFFF_FFFF_C000_0000;
 
-/// One 2 MiB step: what one entry of a level 2 table maps.
-pub const BLOCK_SIZE: u64 = 2 * 1024 * 1024;
+/// The page size as a shift: 12, or 14 and 16 with `pages-16k` and
+/// `pages-64k` (K205). A table is one page of 8-byte entries, so each
+/// level of tables resolves `INDEX_BITS` bits: 9, 11 or 13.
+pub const PAGE_SHIFT: u32 = crate::memory::addr::PAGE_SIZE.trailing_zeros();
+pub const INDEX_BITS: u32 = PAGE_SHIFT - 3;
+
+/// What one entry of a level 2 table maps: 2 MiB with 4 KiB pages,
+/// 32 MiB with 16 KiB, 512 MiB with 64 KiB. The boot tables' unit
+/// (entry.rs), and the early device window's.
+pub const BLOCK_SHIFT: u32 = PAGE_SHIFT + INDEX_BITS;
+pub const BLOCK_SIZE: u64 = 1 << BLOCK_SHIFT;
+
+/// How many blocks the early device window has: its 1 GiB in blocks.
+/// 512 with 4 KiB pages, 32 with 16 KiB, 2 with 64 KiB (mmu.rs shares
+/// a block between devices that are in the same one).
+pub const DEVICE_SLOTS: usize = ((1u64 << 30) / BLOCK_SIZE) as usize;
+
+/// The image header's flags (entry.rs): bit 3, "load me anywhere in
+/// memory"; bits 1-2, the page size the kernel uses (1 = 4 KiB,
+/// 2 = 16 KiB, 3 = 64 KiB), which a loader may check; bit 0 clear,
+/// little-endian.
+pub const HEADER_FLAGS: u64 = 1 << 3
+    | match PAGE_SHIFT {
+        14 => 2,
+        16 => 3,
+        _ => 1,
+    } << 1;
 
 /// Which entry of the table at `level` (0 to 3) translates `address`,
 /// with 4 KiB pages: nine bits of the address per level, the lowest
-/// twelve being the offset inside the page.
+/// twelve being the offset inside the page. (Only for the tests of the
+/// 4 KiB layout below; entry.rs works out the other page sizes' from
+/// `PAGE_SHIFT` and `INDEX_BITS`, and paging.rs's `Format::index` is
+/// what the kernel uses.)
 pub const fn index(level: u32, address: u64) -> usize {
     ((address >> (39 - 9 * level)) & 0x1FF) as usize
 }
@@ -46,6 +74,8 @@ pub mod descriptor {
     /// An entry at level 1 or 2 that maps memory itself: 1 GiB or 2 MiB
     /// in one step, with no table below it.
     pub const BLOCK: u64 = 0b01;
+    /// An entry at level 3 that maps one page.
+    pub const PAGE: u64 = 0b11;
     /// Which of the kinds of memory in `MAIR` this is: ordinary.
     pub const NORMAL: u64 = 0 << 2;
     /// ...or a device's registers.
@@ -63,6 +93,9 @@ pub mod descriptor {
     /// Ordinary memory for the kernel: read, write and - until the
     /// kernel makes tables of its own - execute.
     pub const NORMAL_BLOCK: u64 = BLOCK | NORMAL | SHARED | ACCESSED | NO_USER_EXECUTE;
+    /// The same, one page (the boot tables with 16 or 64 KiB pages map
+    /// the image page by page: entry.rs).
+    pub const NORMAL_PAGE: u64 = PAGE | NORMAL | SHARED | ACCESSED | NO_USER_EXECUTE;
     /// A device's registers: never executed, never cached.
     pub const DEVICE_BLOCK: u64 = BLOCK | DEVICE | ACCESSED | NO_USER_EXECUTE | NO_KERNEL_EXECUTE;
 }
@@ -86,17 +119,42 @@ pub const CONTROL_MMU_ON: u64 = CONTROL_MMU_OFF | 1 | 1 << 2 | 1 << 3 | 1 << 4 |
 
 /// `TCR_EL1` ("translation control"): how addresses are translated.
 ///
-/// Each half of the address space gets 48 bits (64 - 16), 4 KiB pages,
-/// and tables that are read through the cache. `physical_range` is what
-/// the CPU reports it can address (`ID_AA64MMFR0_EL1`, bits 0-3: 0 is
-/// 32 bits, 5 is 48); the kernel passes it straight back, and never
+/// Each half of the address space gets 48 bits (64 - 16), pages of the
+/// kernel's size (4 KiB, or 16 or 64 KiB with `pages-16k`/`pages-64k`,
+/// K205), and tables that are read through the cache. `physical_range`
+/// is what the CPU reports it can address (`ID_AA64MMFR0_EL1`, bits 0-3:
+/// 0 is 32 bits, 5 is 48); the kernel passes it straight back, and never
 /// more than 5, since 48 bits is all these tables can express.
 pub const fn translation_control(physical_range: u64) -> u64 {
     let range = if physical_range > 5 { 5 } else { physical_range };
     let size = 16; // 64 - 48
-    let low = size | 1 << 8 | 1 << 10 | 0b11 << 12; // TTBR0: size, cached, shared, 4 KiB
-    let high = size << 16 | 1 << 24 | 1 << 26 | 0b11 << 28 | 0b10 << 30; // TTBR1 likewise
+    let (low_granule, high_granule) = granule_codes(crate::memory::addr::PAGE_SIZE);
+    let low = size | 1 << 8 | 1 << 10 | 0b11 << 12 | low_granule << 14; // TTBR0: size, cached, shared, granule
+    let high = size << 16 | 1 << 24 | 1 << 26 | 0b11 << 28 | high_granule << 30; // TTBR1 likewise
     low | high | range << 32
+}
+
+/// The granule's codes in `TCR_EL1`, for TTBR0 (TG0) and TTBR1 (TG1):
+/// the two fields number the same three sizes differently.
+pub const fn granule_codes(page_size: u64) -> (u64, u64) {
+    match page_size {
+        0x4000 => (0b10, 0b01),  // 16 KiB
+        0x10000 => (0b01, 0b11), // 64 KiB
+        _ => (0b00, 0b10),       // 4 KiB
+    }
+}
+
+/// Whether this CPU can use the kernel's granule (`ID_AA64MMFR0_EL1`):
+/// TGran4 (bits 28-31) and TGran64 (24-27) are 0xF for "no", TGran16
+/// (20-23) is 0 for "no" - the architecture counts them differently.
+/// A cortex-a72 has 4 and 64 KiB, not 16 (K205). entry.rs makes the
+/// same test in assembly, before it builds any table.
+pub const fn has_granule(memory_features: u64, page_size: u64) -> bool {
+    match page_size {
+        0x4000 => (memory_features >> 20) & 0xF != 0,
+        0x10000 => (memory_features >> 24) & 0xF != 0xF,
+        _ => (memory_features >> 28) & 0xF != 0xF,
+    }
 }
 
 /// How many bits of physical address a `physical_range` code means.

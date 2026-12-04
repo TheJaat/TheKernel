@@ -320,7 +320,11 @@ const BRIDGE_IO_GRANULE: u64 = 1 << 12;
 /// 4 KiB page of ports of its own, whatever its size (at most 256). On
 /// a machine whose ports are memory (AArch64), a driver is given its
 /// ports by the page, and must not be given another device's with them.
-pub const IO_SLOT: u64 = 1 << 12;
+/// So with AArch64's 16 KiB pages it is 16 KiB (three in the 64 KiB of
+/// ports, past the legacy first 4 KiB), and with 64 KiB pages the whole
+/// port space is one page, which no device is given: no I/O BARs, only
+/// memory BARs, which every modern device has (K205).
+pub const IO_SLOT: u64 = if crate::memory::addr::PAGE_SIZE > 1 << 12 { crate::memory::addr::PAGE_SIZE } else { 1 << 12 };
 
 /// A thing to be placed: a device's BAR (memory, or I/O), or a bridge's
 /// windows with what is behind them.

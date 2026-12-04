@@ -80,6 +80,11 @@ pub fn ports_page(_port: u32) -> Option<u64> {
     None
 }
 
+/// The first port the AArch64 side would give a BAR; unused on a PC,
+/// where `ports_page` has none (process::map_ports names it).
+#[allow(dead_code)]
+pub const FIRST_PORT: u64 = 0x1000;
+
 /// Never needed on a PC: the firmware places every BAR.
 pub fn place_bar(_size: u64, _wide: bool) -> Option<(u64, u64)> {
     None

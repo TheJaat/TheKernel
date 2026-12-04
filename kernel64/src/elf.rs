@@ -306,7 +306,9 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
         }
         if u32_at(h, 0) == PT_GNU_STACK {
             // Its size, if it has one, is the stack the program wants.
-            stack = abi::stack::size(u64_at(h, 40)).ok_or(ElfError::TooBig)?;
+            // abi rounds it to 4 KiB; the kernel maps whole pages of
+            // its own size (16 or 64 KiB on some AArch64 builds: K205).
+            stack = abi::stack::size(u64_at(h, 40)).ok_or(ElfError::TooBig)?.next_multiple_of(PAGE);
             continue;
         }
         if u32_at(h, 0) != PT_LOAD {
