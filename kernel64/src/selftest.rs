@@ -266,13 +266,27 @@ pub fn timer() {
 /// Threads: they take turns, a thread that never yields is still
 /// interrupted, sleep sleeps, and dead threads give everything back.
 pub fn threads() {
-    // 1. Taking turns: two threads that yield after every step.
+    // 1. Taking turns: two threads that yield after every step - once
+    // both have started. Before that, a yield of the first may rightly
+    // come back to it: the second does not exist yet, and the boot
+    // thread, still in `spawn`, may give the CPU back (the order
+    // "aaabbb" then, with nothing wrong; about one AArch64 boot in 100).
+    // After it, one thread's three in a row would be a yield that kept
+    // the CPU while the other waited: the boot thread can come between
+    // them only once, before it blocks in `join`, and no other thread
+    // exists yet (this runs just after `threads::init`, on one CPU).
     let log = Arc::new(IrqLock::new(Vec::new()));
+    let started = Arc::new(AtomicU64::new(0));
     let ids: Vec<_> = (*b"ab")
         .into_iter()
         .map(|tag| {
             let log = Arc::clone(&log);
+            let started = Arc::clone(&started);
             threads::spawn("turns", move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                while started.load(Ordering::SeqCst) < 2 {
+                    threads::yield_now();
+                }
                 for _ in 0..3 {
                     log.lock().push(tag);
                     threads::yield_now();
@@ -286,7 +300,7 @@ pub fn threads() {
     let log = log.lock().clone();
     assert_eq!(log.iter().filter(|&&b| b == b'a').count(), 3);
     assert_eq!(log.iter().filter(|&&b| b == b'b').count(), 3);
-    assert_ne!(log, b"aaabbb", "yield did not hand over the CPU");
+    assert!(log != b"aaabbb" && log != b"bbbaaa", "yield did not hand over the CPU: {log:?}");
     kprintln!("[selftest] threads: two yielding threads ran as {:?}", core::str::from_utf8(&log).unwrap());
 
     // Rule 3 of threads.rs: waking does not take a waiter out of its
