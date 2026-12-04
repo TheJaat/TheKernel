@@ -105,7 +105,7 @@ grep -aq '^\[kernels\] kernel B came up: it is the good one now$' "$L" || fail "
 grep -aEq '^\[init\] started: .* net( |;)' "$L" || fail "good: net did not start (the recovery start's comparison)"
 part "$L" show | grep -aEq '^kernel A: \\kernel\\kernel\.elf \([0-9]+ KiB\)$' || fail "good: kernels did not list kernel A"
 part "$L" show | grep -aEq '^kernel B: \\kernel\\kernel-b\.elf \([0-9]+ KiB\), good$' || fail "good: kernels did not list kernel B as good"
-part "$L" try | grep -aEq '^kernels: kernel A is now boot/kernel\.elf \([0-9]+ KiB\): the next start tries it once, and kernel B comes back if it does not come up$' \
+part "$L" try | grep -aEq '^kernels: kernel A is now boot/kernel\.elf \([0-9]+ KiB, signed\): the next start tries it once, and kernel B comes back if it does not come up$' \
     || fail "good: kernels try did not put the new kernel in A"
 part "$L" after | grep -aEq '^kernel A: .*, being tried \(1 start left\)$' || fail "good: kernels did not say A is being tried"
 [ "$(state)" = "good=b try=a left=1" ] || fail "good: boot.state is \"$(state)\", not \"good=b try=a left=1\""

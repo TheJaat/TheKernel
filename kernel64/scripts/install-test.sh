@@ -99,7 +99,7 @@ has live dry '^install: disk 1, 64 MiB: an EFI system partition of 32 MiB \(the 
     "install did not size the second disk's partitions"
 has live dry '^install: nothing written' "install without --erase-target did not stop before writing"
 has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 30 MiB$' "install did not write the partition table"
-has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf$' "install did not fill the EFI system partition"
+has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf, kernel/kernel\.elf\.sig$' "install did not fill the EFI system partition"
 has live erase '^install: TaajFS: [0-9]+ files in [0-9]+ directories, [0-9]+ KiB$' "install did not copy the files"
 has live erase '^install: the BIOS loader, before the first partition$' "install did not write the BIOS loader"
 has live erase '^install: done - the machine can boot TheTaaJ from disk 1 \(UEFI or BIOS\)$' "install did not finish, for UEFI and BIOS"
@@ -123,6 +123,11 @@ MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/EFI/BOOT/BOOTX64.EFI > "$LOG.esp.efi" 2>/
 cmp -s "$LOG.esp.efi" "$LOG.BOOTX64.EFI" || fail "\\EFI\\BOOT\\BOOTX64.EFI on the installed disk is not the loader"
 MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/kernel/kernel.elf > "$LOG.esp.kernel" 2>/dev/null || fail "mtools cannot read \\kernel\\kernel.elf off the EFI system partition"
 cmp -s "$LOG.esp.kernel" "$LOG.kernel.elf" || fail "\\kernel\\kernel.elf on the installed disk is not the kernel"
+# Its signature beside it (K107), the one /boot had: without it a Secure
+# Boot machine would not boot the installed system.
+"$TFSTOOL" get "$DISK" boot/kernel.elf.sig > "$LOG.kernel.sig" 2>/dev/null || fail "no /boot/kernel.elf.sig on the test disk"
+MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/kernel/kernel.elf.sig > "$LOG.esp.sig" 2>/dev/null || fail "no \\kernel\\kernel.elf.sig on the installed disk"
+cmp -s "$LOG.esp.sig" "$LOG.kernel.sig" || fail "\\kernel\\kernel.elf.sig on the installed disk is not /boot's"
 # Kernel A, good, nothing tried (K132).
 [ "$(MTOOLS_SKIP_CHECK=1 mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null)" = "good=a try=- left=0            " ] \
     || fail "\\kernel\\boot.state on the installed disk is not \"good=a try=- left=0\""
