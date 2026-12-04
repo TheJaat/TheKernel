@@ -10,7 +10,8 @@
 # machine (0xCF9) - QEMU told to reset rather than quit. The next boot,
 # in the same memory, finds the record, says so, and goes on as usual;
 # `log -s crash` shows the last words, each line `crit`, with the time
-# the first kernel began to stop. One CPU: init must not get as far as
+# the first kernel began to stop - typed once logd says they are on the
+# disk (before, typed at the prompt, it could come first under load). One CPU: init must not get as far as
 # the keyboard before the first boot panics.
 
 set -eu
@@ -44,7 +45,7 @@ echo "Booting x86_64 to panic, reset, and find the crash record (log: $LOG)..."
 # Finished at the second boot's idle: the first never gets there.
 set +e
 DISK=$DISK SMP=1 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-action reboot=reset" \
-    KEYS="see:[shell],ready $(keys 'log -s crash') ret ~" \
+    KEYS="see:[shell],ready see~~:[logd],the,last,boot's,last,words,are,in,the,system,log $(keys 'log -s crash') ret ~" \
     "$HERE/scripts/qemu-boot.sh" "$BUILD/crash64.iso" "$LOG" 90 > /dev/null 2> "$LOG.err"
 set -e
 
@@ -54,6 +55,7 @@ has '^\[test\] resetting, for the next boot to find the crash record$' "the firs
 has '^\[kernel\] the boot before this one stopped: "\*\*\* KERNEL PANIC: panicked at .*" - its last words \([0-9]+ bytes\) are in the system log \(log -s crash\)$' \
     "the second boot did not find the crash record"
 has '^\[test\] the boot before this one left its last words: going on as usual$' "the second boot did not go on"
+has "^\[logd\] the last boot's last words are in the system log$" "logd did not say the last boot's words were kept"
 has "${LINE}crash +crit +\*\*\* KERNEL PANIC: panicked at " "log -s crash did not show the panic, crit, with its time"
 has "${LINE}crash +crit +a deliberate panic, for the crash record \(fault-panic\)$" "log -s crash did not show the panic's message"
 has "${LINE}crash +crit +\[test\] resetting, for the next boot" "log -s crash did not show the last words to the end"
