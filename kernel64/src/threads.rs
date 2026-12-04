@@ -5,20 +5,28 @@
 //! the closure it will run. The scheduler policy says who runs next;
 //! this module makes it happen with `arch::context::switch`.
 //!
-//! Everything that touches the thread table or switches runs with
+//! Everything that touches the scheduler or switches runs with
 //! interrupts disabled: a timer interrupt arriving halfway through a
-//! switch would find the bookkeeping half-updated.
+//! switch would find the bookkeeping half-updated, and the policy's locks
+//! are taken by the timer interrupt too.
 //!
 //! With several CPUs that is no longer enough: interrupts off stops this
-//! CPU from being interrupted, not another CPU from running. So there
-//! is one lock, THREADS, around the table and the policy - and four
-//! rules that exist only because of the other CPUs:
+//! CPU from being interrupted, not another CPU from running. The policy
+//! locks for itself - a lock per CPU since K193 (journal entry 153; see
+//! "Locks" in sched.rs) - and the table of threads has its own lock,
+//! THREADS, which no switch takes. Four rules exist only because of the
+//! other CPUs:
 //!
-//! 1. **The lock is held across the switch.** `schedule` decides under
-//!    the lock, and does not release it: the thread it switches *to*
-//!    does, once it is running. Released before the switch, another CPU
-//!    could take the thread just put in the queue and run it while this
-//!    CPU is still saving its registers - two CPUs on one stack.
+//! 1. **A thread is loaded only after it has been saved.** A thread
+//!    that gives way is queued by `pick_next` at once, before its CPU
+//!    has saved its registers; another CPU may take it in that moment.
+//!    So each thread has a `leaving` flag: set before `pick_next` may
+//!    queue it, cleared by its CPU once the switch away from it is done
+//!    (`switched`); a CPU that is to load a thread first waits while the
+//!    flag is set. Without the wait, two CPUs would be on one stack.
+//!    (Until K193 one lock was held across every switch instead - rule
+//!    1 was "the lock is held across the switch" - and every switch on
+//!    every CPU waited for it.)
 //!
 //! 2. **Say you will sleep, then look.** A thread that waits first
 //!    marks itself blocked and only then checks what it is waiting for.
@@ -34,19 +42,21 @@
 //!
 //! 4. **A thread is gone when no CPU is on it.** An exited thread's
 //!    stack is freed, and `join` returns, only after its CPU has
-//!    switched away.
+//!    switched away: the policy has forgotten it (`remove`) and its
+//!    `leaving` flag is clear.
 //!
-//! Threads do not belong to CPUs. There is one queue; a thread runs on
-//! whichever CPU takes it next.
+//! Threads do not belong to CPUs. Each CPU has a queue, and takes from
+//! any; a thread runs on whichever CPU takes it next.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::ioports::PortBitmap;
-use kernel64::sched::{Scheduler, State, Switch, ThreadId};
+use kernel64::policy::SchedContext;
+use kernel64::sched::{Scheduler, State, Switch, ThreadId, Waker};
 use kernel64::smp::MAX_CPUS;
 
 use crate::arch::{self, context, mmu, syscall};
@@ -79,6 +89,49 @@ struct Thread {
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
+    /// SIGNALS_REFUSE: this thread takes none of its process's signals.
+    refuses_signals: bool,
+    /// Serving a call (K199): it took a call's request and has not yet
+    /// waited with none left (`serve_at`, `served`). Its next send is
+    /// then most likely the answer its caller waits for, and its next
+    /// step to wait for the next request: that send wakes the caller
+    /// onto this CPU (`answering`).
+    serving: bool,
+    /// The scheduling context it runs on (K97), if it took one: its
+    /// time is charged to its budget, and spent, it waits for the next
+    /// period (`throttle_if_spent`). With the priority it had before.
+    context: Option<(Arc<SchedContext>, i8)>,
+    /// While it serves a call: the context of the thread it serves, if
+    /// that one runs on one (K98). Its time is charged there, not to
+    /// its own - the client pays for the work it asked for.
+    client: Option<Arc<SchedContext>>,
+    /// Rule 1: set while a CPU is switching away from this thread and has
+    /// not yet saved it; a CPU that is to load it waits for it to clear.
+    leaving: AtomicBool,
+}
+
+impl Thread {
+    fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
+        let stack_top = stack.as_ref().map(KernelStack::top);
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
+    }
+
+    /// What the policy keeps to find this record again: its address. A
+    /// Box never moves what it holds, and the record is freed only once
+    /// the policy has forgotten the thread (rule 4).
+    fn handle(&self) -> usize {
+        self as *const Thread as usize
+    }
+}
+
+/// The thread record at `handle` (`Thread::handle`).
+///
+/// Every field but `leaving` is touched only by the CPU the thread runs
+/// on, or by the CPU switching to or from it - and those take turns by
+/// rule 1. The table (THREADS) owns the record; it is freed only after
+/// rule 4, when no CPU can hold its handle any more.
+fn at(handle: usize) -> *mut Thread {
+    handle as *mut Thread
 }
 
 /// The address space loaded in each CPU's CR3 now, to skip reloading
@@ -96,15 +149,51 @@ struct Thread {
 /// mean telling idle CPUs too.
 static ACTIVE_ROOT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// The table of threads: who exists. Taken to add a thread, to reap one,
+/// and to list them - never by a switch, a tick or a wake-up.
 struct Threads {
-    policy: Scheduler,
-    /// Boxed so each Thread stays put: the switch writes `rsp` through a
-    /// raw pointer after the table's lock is released.
+    /// Boxed so each Thread stays put: the policy keeps its address
+    /// (`handle`), and the switch reads and writes it without this lock.
     table: BTreeMap<ThreadId, Box<Thread>>,
     next_id: ThreadId,
 }
 
 static THREADS: IrqLock<Option<Threads>> = IrqLock::new(None);
+
+/// The policy: made once by `init`, never freed. It locks for itself.
+static POLICY: AtomicPtr<Scheduler> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The policy, if `init` has run.
+fn try_policy() -> Option<&'static Scheduler> {
+    // SAFETY: set once from a leaked Box, never changed or freed after.
+    unsafe { POLICY.load(Ordering::Acquire).as_ref() }
+}
+
+fn policy() -> &'static Scheduler {
+    try_policy().expect("threads not initialised")
+}
+
+/// The record of the thread each CPU runs (its handle): what the switch,
+/// a tick and a system call find it by, with no lock and no look-up.
+/// Written only by that CPU, at a switch, with interrupts off.
+static CURRENT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+/// The thread each CPU has just switched away from: the one whose
+/// `leaving` flag the thread switched to clears (rule 1, `switched`).
+static PREVIOUS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+/// The thread running here: its record. Interrupts must be off, or the
+/// thread could move to another CPU between asking and using. A raw
+/// pointer, used a field at a time: while it runs only this CPU touches
+/// its fields, but another CPU may read its `leaving` flag at any time,
+/// and a `&mut` to the whole record would claim it was not.
+fn here() -> *mut Thread {
+    at(CURRENT[arch::cpu()].load(Ordering::Relaxed))
+}
+
+/// Threads that have exited and are not yet reaped: `reap` looks at the
+/// table only when there are some, so that a switch takes no lock.
+static EXITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Wakes everyone waiting in `join` whenever any thread exits.
 static EXITED: WaitQueue = WaitQueue::new();
@@ -118,24 +207,17 @@ pub fn init() {
     let stack = mm::allocate_stack().expect("no stack for the idle thread");
     // SAFETY: a freshly mapped stack, nobody else's.
     let rsp = unsafe { context::initial_stack(stack.top()) };
-    let stack_top = Some(stack.top());
-    let idle = Thread {
-        name: "idle",
-        rsp,
-        _stack: Some(stack),
-        stack_top,
-        process: None,
-        entry: Some(Box::new(idle_loop)),
-        pointer: 0,
-        signal_stack: (0, 0),
-    };
-    let boot = Thread { name: "boot", rsp: 0, _stack: None, stack_top: None, process: None, entry: None, pointer: 0, signal_stack: (0, 0) };
+    let idle = Thread::new("idle", rsp, Some(stack), None, Some(Box::new(idle_loop)), 0);
+    let boot = Thread::new("boot", 0, None, None, None, 0);
     ACTIVE_ROOT[0].store(mm::kernel_root(), Ordering::Relaxed);
+    let policy = Scheduler::with_running_handles(IDLE, idle.handle(), BOOT, boot.handle());
+    CURRENT[0].store(boot.handle(), Ordering::Relaxed);
 
     let mut table = BTreeMap::new();
-    table.insert(IDLE, Box::new(idle));
-    table.insert(BOOT, Box::new(boot));
-    *THREADS.lock() = Some(Threads { policy: Scheduler::with_running(IDLE, BOOT), table, next_id: 2 });
+    table.insert(IDLE, idle);
+    table.insert(BOOT, boot);
+    *THREADS.lock() = Some(Threads { table, next_id: 2 });
+    POLICY.store(Box::into_raw(Box::new(policy)), Ordering::Release);
 }
 
 /// The idle thread: sleeps until an interrupt. If the interrupt makes a
@@ -148,8 +230,47 @@ pub fn init() {
 fn idle_loop() {
     loop {
         while crate::console::write_queued() {}
+        // A CPU that went idle because another's queue was busy asked
+        // itself to look again (sched.rs, `choose`): with no interrupt
+        // coming, it would otherwise wait for its next tick.
+        if policy().reschedule_pending(arch::cpu()) {
+            preempt_if_needed();
+            continue;
+        }
+        stop_ticks_while_idle();
         arch::wait_for_interrupt();
     }
+}
+
+/// K72: a CPU with nothing to run stops its 10 ms ticks, and sleeps
+/// until an interrupt - a wake-up from another CPU, a device, or its
+/// timer set for its own first sleeper. `schedule` starts the ticks
+/// again (they count down the slice of whatever runs next).
+///
+/// Not CPU 0: it keeps the time for everyone (`interrupts::timer_tick`),
+/// and its ticks also write programs' queued output.
+fn stop_ticks_while_idle() {
+    let cpu = arch::cpu();
+    if cpu == 0 {
+        return;
+    }
+    let were_enabled = arch::disable_interrupts();
+    arch::timer_stop_ticks();
+    STOPPED_IDLE[cpu].fetch_add(1, Ordering::Relaxed);
+    arm_for_sleepers(policy());
+    arch::restore_interrupts(were_enabled);
+}
+
+/// Per CPU: how often it stopped its ticks to idle (K72).
+static STOPPED_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per CPU: its timer interrupts that did something - a tick or a
+/// sleeper's time. With K72 an idle CPU (not 0) has next to none.
+static TIMER_INTERRUPTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Timer interrupts on `cpu` so far (K72's self-test).
+pub fn timer_interrupts_on(cpu: usize) -> u64 {
+    TIMER_INTERRUPTS.get(cpu).map_or(0, |n| n.load(Ordering::Relaxed))
 }
 
 /// Gives the scheduler `count` more CPUs, numbered 1 to `count`: an
@@ -157,18 +278,19 @@ fn idle_loop() {
 /// boot CPU, before those CPUs are let go; each then calls
 /// `run_idle`.
 pub fn add_cpus(count: usize) {
-    with(|t| {
-        for cpu in 1..=count {
-            let id = t.next_id;
-            t.next_id += 1;
-            // Like the boot thread: it runs on the stack the CPU was
-            // started on, which nobody frees, and its `rsp` is filled in
-            // the first time it is switched away from.
-            let idle = Thread { name: "idle", rsp: 0, _stack: None, stack_top: None, process: None, entry: None, pointer: 0, signal_stack: (0, 0) };
-            t.table.insert(id, Box::new(idle));
-            assert_eq!(t.policy.add_cpu(id), cpu);
-        }
-    });
+    let mut guard = THREADS.lock();
+    let t = guard.as_mut().expect("threads not initialised");
+    for cpu in 1..=count {
+        let id = t.next_id;
+        t.next_id += 1;
+        // Like the boot thread: it runs on the stack the CPU was
+        // started on, which nobody frees, and its `rsp` is filled in
+        // the first time it is switched away from.
+        let idle = Thread::new("idle", 0, None, None, None, 0);
+        CURRENT[cpu].store(idle.handle(), Ordering::Relaxed);
+        assert_eq!(policy().add_cpu_handle(id, idle.handle()), cpu);
+        t.table.insert(id, idle);
+    }
 }
 
 /// What a started CPU does for the rest of its life: it is its idle
@@ -180,31 +302,206 @@ pub fn run_idle() -> ! {
     unreachable!("the idle loop ended")
 }
 
-/// The CPUs whose CR3 holds `root` now, as a bit set.
-pub fn cpus_running(root: u64) -> u64 {
+/// The CPUs whose CR3 holds `root` now.
+pub fn cpus_running(root: u64) -> kernel64::smp::CpuSet {
     ACTIVE_ROOT
         .iter()
         .enumerate()
         .filter(|(_, active)| active.load(Ordering::SeqCst) == root)
-        .fold(0, |set, (cpu, _)| set | 1 << cpu)
+        .fold(kernel64::smp::CpuSet::EMPTY, |mut set, (cpu, _)| {
+            set.insert(cpu);
+            set
+        })
 }
 
-fn with<R>(f: impl FnOnce(&mut Threads) -> R) -> R {
-    let mut guard = THREADS.lock();
-    let t = guard.as_mut().expect("threads not initialised");
-    let result = f(t);
-    tell_idle_cpus(t);
+/// When each CPU's current thread began to be counted (clock::monotonic,
+/// in nanoseconds): set at every switch and tick. 0 until the CPU's first.
+static RUNNING_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Counts the time since the last switch or tick to the process of the
+/// thread `cpu` is running (if it is a program's), and starts counting
+/// again from `now`. Called with the lock held, before the policy changes
+/// what `cpu` runs: at a switch it is still the thread that leaves.
+///
+/// CPU time is the time a thread was on a CPU. A thread that sleeps or
+/// waits is on none and is not counted; an idle thread belongs to no
+/// process. Counting at each tick too keeps a thread that never leaves
+/// its CPU from being counted all at once, much later (journal entry
+/// 114).
+fn charge(cpu: usize, now: u64) {
+    let since = RUNNING_SINCE[cpu].swap(now, Ordering::Relaxed);
+    if since == 0 || now <= since {
+        return;
+    }
+    let ran = now - since;
+    // SAFETY: the running thread's record lives while it runs (rule 4).
+    let thread = unsafe { &*here() };
+    if let Some(process) = thread.process.as_ref() {
+        process.add_cpu(ran);
+    }
+    // Its fair share's virtual time (K99, K100), and the budget it runs
+    // on (K97) - its client's while it serves one that has one (K98).
+    if let Some(policy) = try_policy() {
+        policy.account(cpu, ran);
+    }
+    if let Some(context) = thread.client.as_ref().or(thread.context.as_ref().map(|(c, _)| c)) {
+        context.charge(now, ran);
+    }
+}
+
+/// K97: the running thread's context, if its budget is spent: it waits
+/// for the period that refills it, here - on its way back to user mode,
+/// where it holds nothing (`signals::on_return`, the end of a system
+/// call). A thread found spent at a tick runs on until it gets here,
+/// within the tick; that time is owed, and waited out too
+/// (`policy::Budget`). A kill or a signal ends the wait; it is taken up
+/// again on the next way back.
+pub fn throttle_if_spent() {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let until = unsafe { (*here()).context.as_ref() }.and_then(|(context, _)| context.throttled_until(now_ns()));
+    arch::restore_interrupts(were_enabled);
+    if let Some(until) = until {
+        THROTTLES.fetch_add(1, Ordering::Relaxed);
+        sleep_until_ns(until);
+    }
+}
+
+/// How many times a thread waited for its budget (K97): for the tests.
+pub static THROTTLES: AtomicU64 = AtomicU64::new(0);
+
+/// K97: the running thread takes `context` on (or, None, leaves the one
+/// it has): it runs at the context's priority - whatever its ceiling,
+/// since whoever made the context could give it - and on its budget.
+/// Leaving, it gets back the priority it had before.
+pub fn bind_context(context: Option<Arc<SchedContext>>) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let thread = unsafe { &mut *here() };
+    let id = current();
+    let before = thread.context.as_ref().map(|(_, before)| *before);
+    let own = before.or_else(|| with(|policy, _| policy.priority(id))).unwrap_or(kernel64::sched::DEFAULT);
+    let (old, priority) = match context {
+        Some(context) => {
+            let priority = context.priority;
+            (core::mem::replace(&mut thread.context, Some((context, own))), priority)
+        }
+        None => (thread.context.take(), own),
+    };
+    arch::restore_interrupts(were_enabled);
+    drop(old); // its last reference, perhaps: freed with interrupts on
+    set_priority(id, i64::from(priority));
+}
+
+/// The running thread's context, for a call it makes to carry (K98).
+pub fn current_context() -> Option<Arc<SchedContext>> {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let context = unsafe { (*here()).context.as_ref() }.map(|(context, _)| Arc::clone(context));
+    arch::restore_interrupts(were_enabled);
+    context
+}
+
+/// The CPU time the current process has used: what its threads were
+/// counted up to their last switch or tick, and the calling thread's time
+/// since its own (clock::PROCESS_CPU). Another of its threads running on
+/// another CPU right now is counted up to its last tick, 10 ms at most.
+pub fn process_cpu_ns() -> Option<u64> {
+    let were_enabled = arch::disable_interrupts();
+    let cpu = arch::cpu();
+    let now = crate::clock::monotonic();
+    // SAFETY: as in `charge`.
+    let answer = unsafe { (*here()).process.as_ref() }.map(|process| {
+        let since = RUNNING_SINCE[cpu].load(Ordering::Relaxed);
+        let running = if since != 0 && now > since { now - since } else { 0 };
+        process.cpu_ns() + running
+    });
+    arch::restore_interrupts(were_enabled);
+    answer
+}
+
+/// Set when something done on a CPU - a wake-up, a new priority - asked
+/// that CPU to choose again: what the end of a system call reads before
+/// it takes the lock (`preempt_if_asked`). Without it, every call took
+/// the lock once more on its way out, about 130 ns a switch on MaK-WSL;
+/// with it, only calls that need to (journal entry 124).
+static ASKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// A sync wake-up made on this CPU (K192, K199), whose thread the
+/// scheduler keeps until it is released (`sync_release`) - only a hint
+/// of when to look:
+/// - RELEASE_NOW: at the end of this system call - a call's request,
+///   whose caller waits for the answer within the same call;
+/// - RELEASE_NEXT: at the end of the next one, or at the next tick - an
+///   answer, sent by a server whose next call is most likely the wait
+///   for its next request (two calls, not one: there is no "answer and
+///   wait" call). A server that does neither for a while holds its
+///   caller up for a slice at most.
+static SYNC_WOKEN: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+const RELEASE_NOW: u8 = 1;
+const RELEASE_NEXT: u8 = 2;
+
+/// The tick's part (K199): a sync wake-up still held on this CPU is
+/// released - its waker kept running a whole slice.
+fn sync_release_at_tick(policy: &Scheduler, cpu: usize) {
+    if SYNC_WOKEN[cpu].swap(0, Ordering::Relaxed) != 0 {
+        policy.sync_release(cpu);
+    }
+}
+
+/// Asks the policy something, with interrupts off - its locks are taken
+/// by the timer interrupt too - and afterwards tells whoever it asked.
+fn with<R>(f: impl FnOnce(&'static Scheduler, usize) -> R) -> R {
+    let were_enabled = arch::disable_interrupts();
+    let cpu = arch::cpu();
+    let policy = policy();
+    let result = f(policy, cpu);
+    if policy.reschedule_pending(cpu) {
+        ASKED[cpu].store(true, Ordering::Relaxed);
+    }
+    tell_idle_cpus(policy, cpu);
+    arch::restore_interrupts(were_enabled);
     result
 }
 
-/// Interrupts the idling CPUs the policy has just offered a thread to.
-/// Called before the lock is let go, after anything that can put a
-/// thread in the queue. The interrupted CPU will want this same lock,
-/// and waits for it - a few instructions.
-fn tell_idle_cpus(t: &mut Threads) {
-    let cpus = t.policy.take_pokes();
-    if cpus != 0 {
-        arch::smp::poke(cpus);
+/// At the end of a system call: chooses again if the call asked this
+/// CPU to (a more important thread made ready here). Only the hint is
+/// read unless so; a request it misses - none should - is still taken
+/// at the next interrupt, which checks in full (`preempt_if_needed`).
+pub fn preempt_if_asked() {
+    // A sync wake-up made in this call (K192) whose thread still waits
+    // in this CPU's queue: offered on now, as any wake-up's. Before
+    // ASKED is read: the offer may ask this CPU itself.
+    let were_enabled = arch::disable_interrupts();
+    let woken = &SYNC_WOKEN[arch::cpu()];
+    // RELEASE_NEXT becomes RELEASE_NOW: this call was the answer's.
+    let release = match woken.load(Ordering::Relaxed) {
+        RELEASE_NEXT => woken.compare_exchange(RELEASE_NEXT, RELEASE_NOW, Ordering::Relaxed, Ordering::Relaxed).is_err(),
+        0 => false,
+        _ => woken.swap(0, Ordering::Relaxed) != 0,
+    };
+    arch::restore_interrupts(were_enabled);
+    if release {
+        with(|policy, cpu| policy.sync_release(cpu));
+    }
+    let were_enabled = arch::disable_interrupts();
+    let asked = ASKED[arch::cpu()].swap(false, Ordering::Relaxed);
+    arch::restore_interrupts(were_enabled);
+    if asked {
+        preempt_if_needed();
+    }
+}
+
+/// Interrupts the CPUs the policy has asked to choose again: idling ones
+/// offered a thread, busy ones running somebody less important. Called
+/// after anything that can put a thread in a queue. Several CPUs share
+/// the set the policy keeps, so this one may collect a bit another set,
+/// even its own: its own is left out - it is not halted, and chooses
+/// when it next looks (`ASKED`, the end of the interrupt).
+fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
+    let cpus = policy.take_pokes().without(cpu);
+    if !cpus.is_empty() {
+        arch::interrupt_controller().send(cpus, arch::irq::CrossCpu::Reschedule);
     }
 }
 
@@ -235,31 +532,40 @@ pub fn try_spawn_in(
     let stack = mm::allocate_stack()?;
     // SAFETY: a freshly mapped stack, nobody else's.
     let rsp = unsafe { context::initial_stack(stack.top()) };
-    let stack_top = Some(stack.top());
-    let thread =
-        Box::new(Thread { name, rsp, _stack: Some(stack), stack_top, process, entry: Some(Box::new(f)), pointer, signal_stack: (0, 0) });
-    Some(with(|t| {
+    // A program's new thread gets its process's priority and CPUs.
+    let (priority, affinity) = process
+        .as_ref()
+        .map_or((kernel64::sched::DEFAULT, kernel64::sched::ANY_CPU), |p| (p.sched_priority() as i8, p.sched_affinity()));
+    let process_group = process.as_ref().map(|p| p.sched_group());
+    let thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
+    let handle = thread.handle();
+    let id = {
+        let mut guard = THREADS.lock();
+        let t = guard.as_mut().expect("threads not initialised");
         let id = t.next_id;
         t.next_id += 1;
         t.table.insert(id, thread);
-        t.policy.add(id, arch::cpu());
         id
-    }))
+    };
+    // In the table first: from here another CPU may run it, and reap it.
+    // One of its process's group (K100): the process gets one fair
+    // share, however many threads it has.
+    let group = process_group;
+    with(|policy, cpu| policy.add_in_group(id, cpu, priority, affinity, handle, group));
+    Some(id)
 }
 
 /// Sets the running thread's thread pointer, in the CPU now and in its
 /// record for when it runs again. With the lock held, interrupts are
 /// off: the thread cannot be moved to another CPU between the two.
 pub fn set_pointer(value: u64) {
-    with(|t| {
-        let id = t.policy.current(arch::cpu());
-        if let Some(thread) = t.table.get_mut(&id) {
-            thread.pointer = value;
-        }
-        // SAFETY: only a program reads its thread pointer; the kernel
-        // uses neither FS nor TPIDR_EL0.
-        unsafe { context::load_thread_pointer(value) };
-    });
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: the running thread's own field; only this CPU touches it.
+    unsafe { (*here()).pointer = value };
+    // SAFETY: only a program reads its thread pointer; the kernel uses
+    // neither FS nor TPIDR_EL0.
+    unsafe { context::load_thread_pointer(value) };
+    arch::restore_interrupts(were_enabled);
 }
 
 /// SIGNAL_STACK: the running thread's signal stack, `size` bytes from
@@ -273,49 +579,156 @@ pub fn set_signal_stack(base: u64, size: u64) -> Result<u64, abi::Error> {
             return Err(abi::Error::BadAddress);
         }
     }
-    with(|t| {
-        let id = t.policy.current(arch::cpu());
-        if let Some(thread) = t.table.get_mut(&id) {
-            thread.signal_stack = if size == 0 { (0, 0) } else { (base, size) };
-        }
-    });
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).signal_stack = if size == 0 { (0, 0) } else { (base, size) } };
+    arch::restore_interrupts(were_enabled);
     Ok(0)
 }
 
 /// The running thread's signal stack: (base, size), size 0 for none.
+/// call::SIGNALS_REFUSE: whether the running thread takes its process's
+/// signals (abi says why a thread would not).
+pub fn set_refuses_signals(refuse: u64) -> Result<u64, abi::Error> {
+    if refuse > 1 {
+        return Err(abi::Error::InvalidArgument);
+    }
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).refuses_signals = refuse == 1 };
+    arch::restore_interrupts(were_enabled);
+    Ok(0)
+}
+
+/// Whether the running thread takes its process's signals.
+pub fn takes_signals() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let refuses = unsafe { (*here()).refuses_signals };
+    arch::restore_interrupts(were_enabled);
+    !refuses
+}
+
 pub fn signal_stack() -> (u64, u64) {
-    with(|t| {
-        let id = t.policy.current(arch::cpu());
-        t.table.get(&id).map_or((0, 0), |thread| thread.signal_stack)
-    })
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let stack = unsafe { (*here()).signal_stack };
+    arch::restore_interrupts(were_enabled);
+    stack
 }
 
 /// The thread running on this CPU.
 ///
-/// `arch::cpu()` is asked inside the lock, with interrupts off: a
-/// thread can be moved to another CPU whenever it can be interrupted,
-/// and "this CPU" asked a moment earlier may no longer be this one.
+/// `arch::cpu()` is asked with interrupts off: a thread can be moved to
+/// another CPU whenever it can be interrupted, and "this CPU" asked a
+/// moment earlier may no longer be this one.
 pub fn current() -> ThreadId {
-    with(|t| t.policy.current(arch::cpu()))
+    with(|policy, cpu| policy.current(cpu))
 }
 
 /// The process the running thread belongs to, if any.
 pub fn current_process() -> Option<Arc<Process>> {
-    with(|t| t.table.get(&t.policy.current(arch::cpu())).and_then(|thread| thread.process.clone()))
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `charge`.
+    let process = unsafe { (*here()).process.clone() };
+    arch::restore_interrupts(were_enabled);
+    process
 }
 
 /// The names of every thread but the idle threads, in creation order.
 pub fn names() -> Vec<&'static str> {
-    with(|t| t.table.iter().filter(|(&id, _)| !t.policy.is_idle(id)).map(|(_, thread)| thread.name).collect())
+    let policy = policy();
+    let guard = THREADS.lock();
+    let t = guard.as_ref().expect("threads not initialised");
+    t.table.iter().filter(|(&id, _)| !policy.is_idle(id)).map(|(_, thread)| thread.name).collect()
 }
 
 /// How many CPUs run threads.
 pub fn cpus() -> usize {
-    with(|t| t.policy.cpu_count())
+    policy().cpu_count()
+}
+
+/// The same, or None before the threads start (the boot's self-tests).
+pub fn try_cpus() -> Option<usize> {
+    try_policy().map(|policy| policy.cpu_count())
+}
+
+/// Gives thread `id` a new priority (journal entry 124). A thread more
+/// important than one running somewhere it may use takes that CPU: this
+/// one when the call returns (syscall.rs), another by an interrupt.
+pub fn set_priority(id: ThreadId, priority: i64) -> bool {
+    with(|policy, cpu| policy.set_priority(id, priority as i8, cpu))
+}
+
+/// The priority the running thread runs at now - its own, or one lent
+/// to it (K65) - for a message it sends to carry. None before the
+/// threads start, or on an idle thread.
+pub fn running_priority() -> Option<i8> {
+    try_policy()?;
+    with(|policy, cpu| policy.running_priority(policy.current(cpu)))
+}
+
+/// K65: the running thread takes a message sent at `sender`'s priority -
+/// lent it if that is more important than its own and any loan it has
+/// (sched's `lend_more`). None (a plain send's, the kernel's) changes
+/// nothing: a loan for requests still waiting is kept.
+pub fn serve_at(sender: Option<i8>, client: Option<Arc<SchedContext>>) {
+    if let (Some(sender), Some(_)) = (sender, try_policy()) {
+        with(|policy, cpu| policy.lend_more(policy.current(cpu), sender, cpu));
+        set_serving(true);
+        set_client(client);
+    }
+}
+
+/// K98: whose budget the running thread's time is charged to while it
+/// serves (`Thread::client`).
+fn set_client(client: Option<Arc<SchedContext>>) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let old = core::mem::replace(unsafe { &mut (*here()).client }, client);
+    arch::restore_interrupts(were_enabled);
+    drop(old); // freed with interrupts on
+}
+
+/// K199: whether the running thread serves a call (`Thread::serving`).
+pub fn answering() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let serving = unsafe { (*here()).serving };
+    arch::restore_interrupts(were_enabled);
+    serving
+}
+
+fn set_serving(serving: bool) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).serving = serving };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// K65: the running thread has no request left to serve: any loan is
+/// given back.
+pub fn served() {
+    if try_policy().is_some() {
+        with(|policy, cpu| policy.lend(policy.current(cpu), None, cpu));
+        set_serving(false);
+        set_client(None);
+    }
+}
+
+/// Gives thread `id` the CPUs it may run on; one on a CPU no longer
+/// allowed leaves it.
+pub fn set_affinity(id: ThreadId, affinity: u64) -> bool {
+    with(|policy, cpu| policy.set_affinity(id, affinity, cpu))
+}
+
+/// Thread `id`'s priority and CPUs; None for an idle thread or none.
+pub fn scheduling(id: ThreadId) -> Option<(i64, u64)> {
+    with(|policy, _| Some((policy.priority(id)? as i64, policy.affinity(id)?)))
 }
 
 pub fn count() -> usize {
-    with(|t| t.policy.thread_count())
+    with(|policy, _| policy.thread_count())
 }
 
 /// Lets the scheduler pick again - possibly this thread again, if nobody
@@ -327,12 +740,45 @@ pub fn yield_now() {
 /// Says that the current thread will leave the CPU into `state` at the
 /// next `schedule`. Interrupts must be off, and stay off until then.
 fn announce(state: State) {
-    with(|t| t.policy.suspend_current(arch::cpu(), state));
+    with(|policy, cpu| policy.suspend_current(cpu, state));
+    if let State::Sleeping(until) = state {
+        // This CPU's timer, for this sleeper if it is due before the
+        // next tick (K24). Interrupts are off: callers announce so.
+        arch::timer_wake_by(crate::clock::counter_at(until));
+    }
+}
+
+/// Nanoseconds in a tick.
+const TICK_NS: u64 = 1_000_000_000 / interrupts::HZ;
+
+/// Now, as sleepers' deadlines are kept: nanoseconds since the clock
+/// started (K24, journal entry 128) - before it starts, the ticks so far
+/// in nanoseconds, which is the same scale.
+pub fn now_ns() -> u64 {
+    if crate::clock::started() {
+        crate::clock::monotonic()
+    } else {
+        interrupts::ticks() * TICK_NS
+    }
+}
+
+/// Tick `tick`, as a deadline in nanoseconds: the tick count reaches it
+/// exactly when the clock reaches this.
+pub fn tick_ns(tick: u64) -> u64 {
+    tick.saturating_mul(TICK_NS)
+}
+
+/// Sets this CPU's timer for its first sleeper, if that is before the
+/// next tick. After a timer interrupt, which set it for the tick.
+fn arm_for_sleepers(policy: &Scheduler) {
+    if let Some(until) = policy.first_wake_on(arch::cpu()) {
+        arch::timer_wake_by(crate::clock::counter_at(until));
+    }
 }
 
 /// Takes that back: the thread looked, and has nothing to wait for.
 fn stay() {
-    with(|t| t.policy.resume_current(arch::cpu()));
+    with(|policy, cpu| policy.resume_current(cpu));
 }
 
 /// Sleeps for at least `ticks` timer ticks.
@@ -347,8 +793,14 @@ fn stay() {
 /// A caught signal cuts it short as a kill does (see `interrupted`).
 /// Returns whether the whole time was slept.
 pub fn sleep(ticks: u64) -> bool {
+    sleep_until_ns(tick_ns(interrupts::ticks() + ticks))
+}
+
+/// Sleeps until the clock reads `until` nanoseconds (`now_ns`), as
+/// `sleep` does: cut short by a kill or a caught signal. Returns whether
+/// the time came (K24, journal entry 128).
+pub fn sleep_until_ns(until: u64) -> bool {
     let were_enabled = arch::disable_interrupts();
-    let until = interrupts::ticks() + ticks;
     announce(State::Sleeping(until));
     if interrupted() {
         stay();
@@ -356,13 +808,16 @@ pub fn sleep(ticks: u64) -> bool {
         schedule();
     }
     arch::restore_interrupts(were_enabled);
-    interrupts::ticks() >= until
+    now_ns() >= until
 }
 
 /// Ends the current thread.
 pub fn exit() -> ! {
     arch::disable_interrupts();
     announce(State::Exited);
+    // Counted before the switch: the thread that reaps it looks at the
+    // table only when this is not 0.
+    EXITS.fetch_add(1, Ordering::SeqCst);
     // Nobody is told yet: this thread is still on its stack. The thread
     // that runs next on this CPU reaps it and wakes whoever waits.
     schedule();
@@ -374,18 +829,17 @@ pub fn exit() -> ! {
 pub fn join(id: ThreadId) {
     // Kernel threads join; they belong to no process, so nothing cuts
     // their waits short.
-    let done = EXITED.wait_while(|| with(|t| t.policy.state(id).is_some()));
+    let done = EXITED.wait_while(|| with(|policy, _| policy.state(id).is_some()));
     debug_assert!(done, "join was interrupted");
 }
 
 /// Whether the running thread's process has been asked to end.
 fn being_killed() -> bool {
-    with(|t| {
-        t.table
-            .get(&t.policy.current(arch::cpu()))
-            .and_then(|thread| thread.process.as_ref())
-            .is_some_and(|p| p.kill_requested())
-    })
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `charge`.
+    let killed = unsafe { (*here()).process.as_ref() }.is_some_and(|p| p.kill_requested());
+    arch::restore_interrupts(were_enabled);
+    killed
 }
 
 /// Whether a wait of the running thread's should end now, though what
@@ -394,37 +848,96 @@ fn being_killed() -> bool {
 /// Interrupted, and on the way back to user mode the process ends, or
 /// the signal is delivered.
 fn interrupted() -> bool {
-    being_killed() || crate::process::signal_waiting()
+    being_killed() || crate::process::signal_waiting() || interrupt_asked()
 }
 
-/// Makes a blocked or sleeping thread ready.
+/// Whether the running thread was asked to stop its wait (J59,
+/// THREAD_INTERRUPT); if so, taken: it ends this wait only.
+fn interrupt_asked() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `charge`; read with interrupts off, so this thread
+    // stays where it is while its record is used.
+    let asked = unsafe { (*here()).process.as_ref() }.is_some_and(|p| p.take_interrupt(current()));
+    arch::restore_interrupts(were_enabled);
+    asked
+}
+
+/// Makes a blocked or sleeping thread ready. By number, so the
+/// scheduler looks the thread up in its directory: for a signal or a
+/// kill. Wait queues wake by `Waker` instead (K194).
 pub fn wake(id: ThreadId) -> bool {
-    with(|t| t.policy.wake(id, arch::cpu()))
+    with(|policy, cpu| policy.wake(id, cpu))
+}
+
+/// The running thread's `Waker`, for a wait queue to keep.
+fn current_waker() -> Waker {
+    with(|policy, cpu| policy.current_waker(cpu))
 }
 
 /// Asks the policy for the next thread and switches to it, if it is a
 /// different one.
 fn schedule() {
     let were_enabled = arch::disable_interrupts();
-    let mut guard = THREADS.lock();
-    let t = guard.as_mut().expect("threads not initialised");
     let cpu = arch::cpu();
-    let switch = t.policy.pick_next(cpu);
+    // Ticks back on before choosing (K72): the thread chosen needs its
+    // slice counted. Nothing if they were not stopped.
+    arch::timer_resume_ticks();
+    let policy = policy();
+    // Count the leaving thread's time before the policy names the next.
+    charge(cpu, crate::clock::monotonic());
+    // Rule 1: marked before `pick_next` may queue it - from that moment
+    // another CPU may take it, and must wait until it is saved.
+    let leaving = here();
+    // SAFETY: the running thread's record, which lives while it runs
+    // (rule 4); its fields are this CPU's until `switched` clears the
+    // flag set here. The same holds for every `*leaving` below.
+    unsafe { (*leaving).leaving.store(true, Ordering::SeqCst) };
+    let mut decision = policy.pick_next_with_handles(cpu);
+    // Nothing chosen, yet asked to choose again: the policy passed over a
+    // lower-numbered CPU's queue whose lock was busy (sched.rs, "Locks")
+    // - or somebody asked meanwhile. Choose again now, with this CPU's
+    // lock let go so that the other can finish, rather than keep the
+    // thread here a whole slice: kept, a woken thread waited for the one
+    // CPU whose queue it was in, 15 ms instead of 1-7 on four CPUs
+    // (journal entry 153, bug 6). A few times, then as before.
+    for _ in 0..RETRIES {
+        if decision.is_some() || !policy.take_reschedule(cpu) {
+            break;
+        }
+        decision = policy.pick_next_with_handles(cpu);
+    }
     // The thread that gives way here may be one an idling CPU can run.
-    tell_idle_cpus(t);
-    match switch {
-        None => drop(guard),
-        Some(Switch { from, to }) => {
-            let leaving = t.table.get_mut(&from).expect("current thread missing");
+    tell_idle_cpus(policy, cpu);
+    match decision {
+        // SAFETY: as above; it stays, so it is still this CPU's.
+        None => unsafe { (*leaving).leaving.store(false, Ordering::Release) },
+        Some((Switch { .. }, from, to)) => {
+            debug_assert_eq!(from, leaving as usize);
             // A program may change its own thread pointer on AArch64
             // (TPIDR_EL0 is writable at EL0): what it holds now is the
             // leaving thread's. On x86_64 only `set_pointer` changes it,
             // and the record already has it.
             if let Some(value) = context::save_thread_pointer() {
-                leaving.pointer = value;
+                // SAFETY: as above: not yet saved, so still this CPU's.
+                unsafe { (*leaving).pointer = value };
             }
-            let save = &raw mut leaving.rsp;
-            let next = t.table.get(&to).expect("next thread missing");
+            // SAFETY: as above; only an address is taken here, written
+            // by the switch before `switched` clears the flag.
+            let save = unsafe { &raw mut (*leaving).rsp };
+            let next = at(to);
+            // Rule 1: its last CPU may still be saving it. That CPU holds
+            // no lock while it does, and waits for nobody who waits for
+            // this one: it took its own next thread from a queue before
+            // this one could have been queued.
+            // SAFETY: the policy gave this CPU the thread; its record
+            // lives (rule 4: it has not exited). Only its atomic flag is
+            // read until the flag says its last CPU is done with it.
+            while unsafe { (*next).leaving.load(Ordering::Acquire) } {
+                core::hint::spin_loop();
+            }
+            // SAFETY: its last CPU is done with it (Acquire above), and
+            // no other CPU touches it while it is this CPU's to run.
+            let next = unsafe { &*next };
             if next.process.is_some() {
                 // SAFETY: as in `set_pointer`. Kernel threads leave it
                 // as it is: it is only read in user mode.
@@ -443,35 +956,67 @@ fn schedule() {
             // this after its removal (tlb.rs); either it sees this CPU
             // here, or this CPU's walk of the tables sees the removal.
             if ACTIVE_ROOT[cpu].swap(root, Ordering::SeqCst) != root {
-                // SAFETY: a process's tables share the kernel half.
-                unsafe { mmu::activate(root) };
+                // A process's tables load with its tag (K71), forgetting
+                // nothing unless what this CPU holds under the tag is not
+                // this process's now (spaces.rs). The kernel's own load
+                // with tag 0.
+                match &next.process {
+                    Some(p) => {
+                        let (tag, forget) = crate::spaces::enter(cpu, p.space());
+                        // Another program's guesses dropped (K110).
+                        arch::spec::entering(cpu, root);
+                        let counter = if forget || !mmu::tags_on() { &crate::spaces::FORGOT } else { &crate::spaces::KEPT };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        // SAFETY: a process's tables share the kernel half.
+                        unsafe { mmu::activate_space(root, tag, forget, p.user_root()) };
+                    }
+                    // SAFETY: the kernel's own tables.
+                    None => unsafe { mmu::activate(root) },
+                }
                 // A different process (or none): its I/O ports. The
-                // process is borrowed from the table, not cloned: a
+                // process is borrowed from the record, not cloned: a
                 // clone dropped here could be the last reference, and
-                // freeing a process is not something to do under this
-                // lock.
+                // freeing a process is not something to do mid-switch.
                 match &next.process {
                     Some(p) => arch::set_io_bitmap(&p.io_ports.lock()),
                     None => arch::set_io_bitmap(&PortBitmap::NONE),
                 }
             }
-            // Rule 1: the lock stays held. Forgetting the guard keeps it
-            // locked without a guard to drop; the thread switched to
-            // unlocks it - just below if it was once switched away from
-            // here, or in `thread_entry` if it is new.
-            core::mem::forget(guard);
-            // SAFETY: interrupts are off and the lock is held, so no
-            // other CPU can pick either thread or free either record
-            // until this CPU is on the new stack.
+            // Traced while the leaving thread is still this CPU's: its
+            // process is the event's, the arriving one's is the value.
+            // (`next` is the record the policy gave this CPU, as above;
+            // only its process is read.)
+            let arriving = (*next).process.as_ref().map_or(0, |p| p.pid);
+            crate::tracing::point(abi::trace::kind::SWITCH, arriving);
+            CURRENT[cpu].store(to, Ordering::Relaxed);
+            PREVIOUS[cpu].store(from, Ordering::Relaxed);
+            // SAFETY: interrupts are off; `save` is the leaving thread's,
+            // which no other CPU loads until `switched` clears its flag;
+            // `load` was saved before its flag was cleared (Acquire above).
             unsafe { context::switch(save, load) };
             // Running again - possibly much later, possibly on another
-            // CPU - holding the lock some other `schedule` took.
-            // SAFETY: that `schedule` forgot its guard for exactly this.
-            unsafe { THREADS.force_unlock() };
+            // CPU, which has just switched here from some thread.
+            switched();
         }
     }
     reap();
     arch::restore_interrupts(were_enabled);
+}
+
+/// How often `schedule` chooses again at once when the policy passed over
+/// a busy queue.
+const RETRIES: usize = 4;
+
+/// Rule 1's second half, first thing after every switch, on the thread
+/// switched to (here, or in `thread_entry` for a new thread): the thread
+/// this CPU switched away from is saved now, and may be loaded anywhere.
+fn switched() {
+    let previous = PREVIOUS[arch::cpu()].load(Ordering::Relaxed);
+    // SAFETY: the thread switched away from cannot be freed until this
+    // clears its flag (rule 4: `reap` waits for it).
+    let previous = unsafe { &*at(previous) };
+    rule_1_holds(previous);
+    previous.leaving.store(false, Ordering::Release);
 }
 
 /// Frees the stacks of exited threads, and tells whoever waits for them.
@@ -479,15 +1024,39 @@ fn schedule() {
 /// to run does it - and only once no CPU is on that stack, which the
 /// policy checks (`remove`).
 fn reap() {
-    let dead: Vec<Box<Thread>> = with(|t| {
-        let exited: Vec<ThreadId> =
-            t.table.keys().copied().filter(|&id| t.policy.remove(id)).collect();
-        exited.iter().filter_map(|id| t.table.remove(id)).collect()
-    });
-    if !dead.is_empty() {
-        drop(dead); // outside the lock: freeing stacks takes other locks
-        EXITED.wake_all();
+    if EXITS.load(Ordering::SeqCst) == 0 {
+        return; // nobody to reap: no lock taken at all
     }
+    let policy = policy();
+    // Out of the table under its lock - so that of two CPUs reaping at
+    // once, one takes each - but forgotten by the policy only after its
+    // stack is freed: `join` waits for the policy to forget it, and must
+    // then find the stack back. The other order let a joiner count the
+    // free frames one stack short (journal entry 153, bug 9). Off its CPU
+    // (`leaving` clear) is asked first: removable before that, it could
+    // still be saving onto that stack.
+    let dead: Vec<(ThreadId, Box<Thread>)> = {
+        let mut guard = THREADS.lock();
+        let t = guard.as_mut().expect("threads not initialised");
+        let exited: Vec<ThreadId> = t
+            .table
+            .iter()
+            .filter(|(&id, thread)| !thread.leaving.load(Ordering::Acquire) && policy.removable(id))
+            .map(|(&id, _)| id)
+            .collect();
+        exited.into_iter().filter_map(|id| t.table.remove(&id).map(|thread| (id, thread))).collect()
+    };
+    if dead.is_empty() {
+        return;
+    }
+    let count = dead.len();
+    for (id, thread) in dead {
+        drop(thread); // outside the lock: freeing stacks takes other locks
+        let forgotten = policy.remove(id);
+        debug_assert!(forgotten, "thread {id} reaped twice");
+    }
+    EXITS.fetch_sub(count, Ordering::SeqCst);
+    EXITED.wake_all();
 }
 
 /// Ticks in which a CPU was found running something other than its
@@ -502,29 +1071,54 @@ pub fn busy_ticks() -> u64 {
 }
 
 /// One tick on this CPU: was it working?
-fn count_if_busy(t: &Threads) {
-    if !t.policy.is_idle(t.policy.current(arch::cpu())) {
+fn count_if_busy(policy: &Scheduler) {
+    if !policy.is_idle(policy.current(arch::cpu())) {
         BUSY_TICKS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Called by the timer interrupt of the CPU that keeps the time: `now`
-/// is the new tick count.
-pub fn on_tick(now: u64) {
-    if let Some(t) = THREADS.lock().as_mut() {
-        count_if_busy(t);
-        t.policy.tick(now, arch::cpu());
+/// Called by the timer interrupt of the CPU that keeps the time, at each
+/// tick: sleepers due by now (`now_ns`) are woken, and the slice counted.
+pub fn on_tick() {
+    if let Some(policy) = try_policy() {
+        let cpu = arch::cpu();
+        count_if_busy(policy);
+        charge(cpu, crate::clock::monotonic());
+        policy.tick(now_ns(), cpu);
+        sync_release_at_tick(policy, cpu);
         // Sleepers whose time came: this CPU keeps the time for all,
         // but need not run them all.
-        tell_idle_cpus(t);
+        tell_idle_cpus(policy, cpu);
+        arm_for_sleepers(policy);
     }
 }
 
 /// Called by the timer interrupt of every other CPU.
 pub fn on_tick_elsewhere() {
-    if let Some(t) = THREADS.lock().as_mut() {
-        count_if_busy(t);
-        t.policy.tick_slice(arch::cpu());
+    if let Some(policy) = try_policy() {
+        let cpu = arch::cpu();
+        TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
+        count_if_busy(policy);
+        charge(cpu, crate::clock::monotonic());
+        // Any CPU's tick wakes whoever is due (K24): a sleeper's own CPU
+        // may be this one, and its timer set for it.
+        policy.wake_sleepers(now_ns(), cpu);
+        policy.tick_slice(cpu);
+        sync_release_at_tick(policy, cpu);
+        tell_idle_cpus(policy, cpu);
+        arm_for_sleepers(policy);
+    }
+}
+
+/// An early timer interrupt, set for a sleeper due before this CPU's
+/// tick (K24): wakes whoever is due, and sets the timer for the next.
+pub fn on_timer_early() {
+    if let Some(policy) = try_policy() {
+        let cpu = arch::cpu();
+        TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
+        policy.wake_sleepers(now_ns(), cpu);
+        tell_idle_cpus(policy, cpu);
+        arm_for_sleepers(policy);
     }
 }
 
@@ -533,7 +1127,9 @@ pub fn on_tick_elsewhere() {
 /// interrupted thread's stack; the interrupt returns when this thread is
 /// scheduled again.
 pub fn preempt_if_needed() {
-    let due = THREADS.lock().as_mut().is_some_and(|t| t.policy.take_reschedule(arch::cpu()));
+    let were_enabled = arch::disable_interrupts();
+    let due = try_policy().is_some_and(|policy| policy.take_reschedule(arch::cpu()));
+    arch::restore_interrupts(were_enabled);
     if due {
         schedule();
     }
@@ -541,16 +1137,14 @@ pub fn preempt_if_needed() {
 
 /// Where every new thread starts (from `thread_trampoline`).
 pub extern "C" fn thread_entry() -> ! {
-    // The `schedule` that switched here left the lock held (rule 1).
-    // SAFETY: it forgot its guard so that this thread would unlock.
-    unsafe { THREADS.force_unlock() };
+    // The `schedule` that switched here has not finished rule 1: the
+    // thread it left is saved now.
+    switched();
     // A thread may first be switched to from inside an interrupt, with
     // interrupts still off; a running thread has them on.
     reap();
-    let entry = with(|t| {
-        let id = t.policy.current(arch::cpu());
-        t.table.get_mut(&id).and_then(|thread| thread.entry.take())
-    });
+    // SAFETY: as in `set_pointer`.
+    let entry = unsafe { (*here()).entry.take() };
     arch::enable_interrupts();
     if let Some(entry) = entry {
         entry();
@@ -560,8 +1154,13 @@ pub extern "C" fn thread_entry() -> ! {
 
 /// Threads waiting for something - a key, a message, another thread's
 /// exit.
+///
+/// Each waiter is kept as its `Waker` - the scheduler's record of it -
+/// not its number, so that `wake_all` needs no look-up in the
+/// scheduler's directory, a lock every CPU's wake-ups used to share
+/// (K194, journal entry 249).
 pub struct WaitQueue {
-    waiters: IrqLock<VecDeque<ThreadId>>,
+    waiters: IrqLock<VecDeque<Waker>>,
 }
 
 impl WaitQueue {
@@ -582,15 +1181,15 @@ impl WaitQueue {
         wait_any(&[self], condition)
     }
 
-    fn add(&self, id: ThreadId) {
+    fn add(&self, me: &Waker) {
         let mut waiters = self.waiters.lock();
-        if !waiters.contains(&id) {
-            waiters.push_back(id);
+        if !waiters.iter().any(|w| w.id() == me.id()) {
+            waiters.push_back(me.clone());
         }
     }
 
     fn remove(&self, id: ThreadId) {
-        self.waiters.lock().retain(|&w| w != id);
+        self.waiters.lock().retain(|w| w.id() != id);
     }
 
     /// Wakes every waiter; each re-checks its condition.
@@ -609,10 +1208,115 @@ impl WaitQueue {
     /// leave and come back between being read here and being woken.
     pub fn wake_all(&self) {
         let waiters = self.waiters.lock();
-        for &id in waiters.iter() {
-            wake(id);
+        if waiters.is_empty() {
+            return;
         }
+        with(|policy, cpu| {
+            for waker in waiters.iter() {
+                policy.wake_by(waker, cpu);
+            }
+        });
     }
+
+    /// `wake_all`, each waiter first lent `priority` (K65): a call's
+    /// request wakes the server that will answer it at the caller's
+    /// priority. With priorities strict, a server less important than
+    /// whatever keeps the CPUs busy would otherwise never run to take
+    /// the request, and could not be lent anything when it took it.
+    /// A waiter that finds the message gone - another thread of a pool
+    /// took it - gives the loan back when it waits again (ipc.rs).
+    pub fn wake_all_lending(&self, priority: Option<i8>) {
+        let Some(priority) = priority else { return self.wake_all() };
+        let waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return;
+        }
+        with(|policy, cpu| {
+            // The first waiter is woken onto this CPU (K192): the caller
+            // waits for the answer next, and this CPU then runs it. The
+            // others - a pool's other threads, which will find the
+            // message taken - are woken as any.
+            for (n, waker) in waiters.iter().enumerate() {
+                policy.lend_more(waker.id(), priority, cpu);
+                if n == 0 && policy.wake_by_sync(waker, cpu) {
+                    SYNC_WOKEN[cpu].store(RELEASE_NOW, Ordering::Relaxed);
+                } else {
+                    policy.wake_by(waker, cpu);
+                }
+            }
+        });
+    }
+
+    /// `wake_all` for an answer (K199): sent by a thread serving a call
+    /// (`answering`) to whoever waits - most likely its caller, waiting
+    /// in `channel_call` for exactly this. The first waiter is woken
+    /// onto this CPU, which runs it when the server waits for its next
+    /// request; released later if it does not (`RELEASE_NEXT`).
+    pub fn wake_all_answering(&self) {
+        let waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return;
+        }
+        with(|policy, cpu| {
+            for (n, waker) in waiters.iter().enumerate() {
+                if n == 0 && policy.wake_by_sync(waker, cpu) {
+                    SYNC_WOKEN[cpu].store(RELEASE_NEXT, Ordering::Relaxed);
+                } else {
+                    policy.wake_by(waker, cpu);
+                }
+            }
+        });
+    }
+
+    fn holds(&self, id: ThreadId) -> bool {
+        self.waiters.lock().iter().any(|w| w.id() == id)
+    }
+}
+
+/// The thread running on this CPU, by name and number - for a panic's
+/// report. None if the table's lock is held (by this CPU, or by one the
+/// panic has stopped) or there is no table yet: a panic must not wait.
+pub fn current_for_report() -> Option<(&'static str, ThreadId)> {
+    let policy = try_policy()?;
+    let cpu = arch::cpu();
+    let handle = CURRENT[cpu].load(Ordering::Relaxed);
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: as `here`: the thread this CPU runs, read with no lock - a
+    // panic must not wait.
+    Some((unsafe { &*at(handle) }.name, policy.current(cpu)))
+}
+
+/// Rule 1, checked at every switch: the thread just switched away from
+/// was marked as leaving, by the `schedule` that switched away from it -
+/// so no other CPU loaded it in the meantime. A `schedule` that forgot
+/// to mark it (the mistake rule 1 is about) fails here at the first
+/// switch, every boot, instead of two CPUs on one stack once in a long
+/// while (journal entry 046 broke the old rule 1 on purpose, and twelve
+/// boots passed). One atomic load.
+fn rule_1_holds(previous: &Thread) {
+    assert!(previous.leaving.load(Ordering::Relaxed), "rule 1 of threads.rs: a thread was switched from without being marked as leaving");
+}
+
+/// Rule 3, checked where the harm is done: a wake-up that lands between
+/// a waiter joining a queue and saying it waits. No test can make a
+/// wake-up land in that gap on purpose - it is two neighbouring steps of
+/// `wait_any_until` (journal entry 046 tried) - but what the wake-up
+/// leaves behind can be checked: the waiter must still be in the queue,
+/// or its own wake-up later finds it in none and it sleeps for ever.
+/// Here, as `wait_any_until` does: join the queue, and before saying
+/// "I am waiting", be woken. (Waking a thread that is running does
+/// nothing else: the policy's `wake` answers false.) For the boot
+/// self-test (selftest.rs).
+pub fn rule_3_holds() -> bool {
+    let queue = WaitQueue::new();
+    let me = current();
+    queue.add(&current_waker());
+    queue.wake_all();
+    let held = queue.holds(me);
+    queue.remove(me);
+    held
 }
 
 /// Blocks for as long as `condition` holds, woken by any of `queues` -
@@ -660,7 +1364,13 @@ pub enum Waited {
 /// Whichever comes first, it then looks at the condition and the clock
 /// again.
 #[must_use = "a wait can be cut short: check before relying on the condition"]
-pub fn wait_any_until(queues: &[&WaitQueue], deadline: Option<u64>, mut condition: impl FnMut() -> bool) -> Waited {
+pub fn wait_any_until(queues: &[&WaitQueue], deadline: Option<u64>, condition: impl FnMut() -> bool) -> Waited {
+    wait_any_until_ns(queues, deadline.map(tick_ns), condition)
+}
+
+/// `wait_any_until`, the deadline in nanoseconds of the clock (`now_ns`)
+/// rather than a tick (K24, journal entry 128).
+pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condition: impl FnMut() -> bool) -> Waited {
     loop {
         // Interrupts off from here to the switch: this thread must not
         // be taken off its CPU by the timer while it is marked as
@@ -669,8 +1379,9 @@ pub fn wait_any_until(queues: &[&WaitQueue], deadline: Option<u64>, mut conditio
 
         // Rule 2, in three steps. Where wakers will look for me:
         let me = current();
+        let waker = current_waker();
         for queue in queues {
-            queue.add(me);
+            queue.add(&waker);
         }
         // "I am waiting" - so that a wake-up from now on has an effect:
         announce(deadline.map_or(State::Blocked, State::Sleeping));
@@ -680,7 +1391,7 @@ pub fn wait_any_until(queues: &[&WaitQueue], deadline: Option<u64>, mut conditio
             Some(Waited::Done)
         } else if interrupted() {
             Some(Waited::Interrupted)
-        } else if deadline.is_some_and(|deadline| interrupts::ticks() >= deadline) {
+        } else if deadline.is_some_and(|deadline| now_ns() >= deadline) {
             Some(Waited::TimedOut)
         } else {
             None

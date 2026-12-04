@@ -72,7 +72,9 @@ global_asm!(
     "    jmp isr_common",
     ".endm",
     "",
-    ".section .text",
+    // The stubs and the common path are the way in from user mode: in
+    // the section a program's tables map (K94, split.rs).
+    ".section .text.user_entry, \"ax\"",
     "ISR_NO_ERROR 0",  // #DE divide error
     "ISR_NO_ERROR 1",  // #DB debug
     "ISR_NO_ERROR 2",  //     non-maskable interrupt
@@ -130,6 +132,27 @@ global_asm!(
     "    test byte ptr [rsp + 24], 3",
     "    jz 2f",
     "    swapgs",
+    // Separate tables (K94): the CPU pushed onto this CPU's entry stack,
+    // with the program's tables loaded. The kernel's tables first; then
+    // the seven words - the stub's two and the CPU's five - to the top
+    // of the thread's own kernel stack, where they would have been
+    // without separate tables, and on from there.
+    "    cmp qword ptr gs:[{split}], 0",
+    "    je 2f",
+    "    mov gs:[{scratch}], rdi",
+    "    mov rdi, gs:[{kernel_cr3}]",
+    "    mov cr3, rdi",
+    "    mov rdi, gs:[{kernel_rsp}]",
+    "    sub rdi, 56",
+    "    pop qword ptr [rdi]",
+    "    pop qword ptr [rdi + 8]",
+    "    pop qword ptr [rdi + 16]",
+    "    pop qword ptr [rdi + 24]",
+    "    pop qword ptr [rdi + 32]",
+    "    pop qword ptr [rdi + 40]",
+    "    pop qword ptr [rdi + 48]",
+    "    mov rsp, rdi",
+    "    mov rdi, gs:[{scratch}]",
     "2:",
     // Save every general register. Pushing RAX first puts it highest,
     // which is why InterruptFrame lists them in reverse.
@@ -177,7 +200,10 @@ global_asm!(
     "    cli",
     "    test byte ptr [rsp + 8], 3",
     "    jz 3f",
-    "    swapgs",
+    // Back to a program: the way out every return to one takes
+    // (syscall.rs) - its GS, the CPU's buffers emptied (K110), and its
+    // own tables (K94).
+    "    jmp return_to_user",
     "3:",
     "    iretq",
     "",
@@ -193,6 +219,10 @@ global_asm!(
     ".endr",
     ".section .text",
     handler = sym exception_handler,
+    split = const super::percpu::SPLIT,
+    scratch = const super::percpu::SCRATCH,
+    kernel_cr3 = const super::percpu::KERNEL_CR3,
+    kernel_rsp = const super::percpu::KERNEL_RSP,
 );
 
 extern "C" {
@@ -235,7 +265,19 @@ const EMPTY: Gate = Gate {
     reserved: 0,
 };
 
-static mut IDT: [Gate; 256] = [EMPTY; 256];
+/// Pages of its own (K94): with separate tables for user mode, the CPU
+/// reads it while a program's tables are loaded, so they map it - and
+/// nothing else on its pages.
+#[repr(C, align(4096))]
+struct Idt([Gate; 256]);
+
+static mut IDT: Idt = Idt([EMPTY; 256]);
+
+/// Where the IDT is, and how long (for split.rs).
+pub fn idt_range() -> core::ops::Range<u64> {
+    let start = (&raw const IDT) as u64;
+    start..start + size_of::<Idt>() as u64
+}
 
 fn gate(handler: u64, ist: u8) -> Gate {
     Gate {
@@ -265,11 +307,16 @@ pub unsafe fn init() {
         // not even the instant after `syscall` when RSP is still the
         // program's. They share one: each is the end of this CPU.
         let ist = if vector == 8 || vector == 2 { DOUBLE_FAULT_IST } else { 0 };
-        (*idt)[vector] = gate((*stubs)[vector], ist);
+        (*idt).0[vector] = gate((*stubs)[vector], ist);
     }
+    // A program may take the breakpoint (`int3`) itself - a debugger's
+    // breakpoint is one in its code (K142): its gate allows ring 3 (DPL
+    // 3). Any other vector a program raises with `int N` is still a
+    // general protection fault.
+    (*idt).0[BREAKPOINT as usize].attributes = INTERRUPT_GATE | 0x60;
     let first = &raw const irq_stubs as u64;
     for vector in 32..256 {
-        (*idt)[vector] = gate(first + IRQ_STUB_SIZE * (vector as u64 - 32), 0);
+        (*idt).0[vector] = gate(first + IRQ_STUB_SIZE * (vector as u64 - 32), 0);
     }
 
     load();
@@ -405,10 +452,21 @@ fn is_stack_overflow() -> bool {
 /// Anything else is, for now, fatal: there is no process to kill and no
 /// fault to fix up, so the right move is to say everything and stop.
 extern "C" fn exception_handler(frame: &mut InterruptFrame) {
+    // AC clear (K84): a program may have set it, and with it SMAP would
+    // be off for the kernel until this returns. (`syscall` clears it by
+    // its flag mask.)
+    if super::mmu::smap_on() {
+        // SAFETY: clears one flag; only with SMAP, which has `clac`.
+        unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
+    }
     // `push imm8` sign-extends, so a vector above 127 can arrive as
     // 0xFFFF...FFxx; the low byte is the vector.
     let vector = frame.vector & 0xFF;
     if vector >= 32 {
+        // The profiler's sample (K140): where the timer found this CPU.
+        if vector == u64::from(super::platform::TIMER_VECTOR) {
+            crate::tracing::point(abi::trace::kind::SAMPLE, frame.rip);
+        }
         super::platform::handle_interrupt(vector as u8);
         // About to return to user mode - possibly long after the
         // interrupt, if it took the CPU away. A program that never
@@ -427,7 +485,21 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
     }
     let name = NAMES.get(frame.vector as usize).copied().unwrap_or("unknown");
 
+    // The gdb stub (K198): the kernel's own breakpoints and steps are
+    // gdb's while it is attached.
+    #[cfg(feature = "gdb-stub")]
+    if (frame.vector == BREAKPOINT || frame.vector == 1) && frame.cs & 3 == 0 && super::gdb::attached() {
+        super::gdb::enter(frame);
+        return;
+    }
+
     if frame.vector == BREAKPOINT {
+        // A program's, under a debugger (K142): it stops here, at the
+        // `int3`'s address (the CPU reports the one after it).
+        if frame.cs & 3 == 3 && crate::debug::breakpoint(frame.rip - 1) {
+            crate::signals::on_return(frame);
+            return;
+        }
         kprintln!("[cpu] breakpoint at {:#x} - continuing", frame.rip);
         return;
     }
@@ -438,7 +510,11 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
         // write (bit 1), not an instruction fetch (bit 4): reserved
         // memory not yet touched, perhaps - filled, and the instruction
         // runs again.
-        if frame.vector == PAGE_FAULT && frame.error_code & (1 | 16) == 0 {
+        // Or a write to a page that is there but read-only: a program's
+        // page still shared with its file, copied now (K87).
+        let missing = frame.error_code & 1 == 0;
+        let written = frame.error_code & 2 != 0;
+        if frame.vector == PAGE_FAULT && frame.error_code & 16 == 0 && (missing || written) {
             match crate::process::fault_in(read_cr2(), frame.error_code & 2 != 0) {
                 crate::process::Fault::Filled => {
                     crate::signals::on_return(frame);
@@ -464,6 +540,23 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
         if frame.vector == PAGE_FAULT {
             report_page_fault(frame.error_code);
         }
+        // Its crash report, for the system log (K138).
+        let what = if frame.vector == PAGE_FAULT {
+            let access = if frame.error_code & 16 != 0 { "running" } else if frame.error_code & 2 != 0 { "writing" } else { "reading" };
+            let cause = if frame.error_code & 1 != 0 { "not allowed" } else { "nothing there" };
+            alloc::format!("{name} at {:#x}, {access} {:#x}: {cause}", frame.rip, read_cr2())
+        } else {
+            alloc::format!("{name} at {:#x}", frame.rip)
+        };
+        let f = &*frame;
+        let registers = [
+            ("rip", f.rip), ("rsp", f.rsp), ("rbp", f.rbp), ("rflags", f.rflags),
+            ("rax", f.rax), ("rbx", f.rbx), ("rcx", f.rcx), ("rdx", f.rdx),
+            ("rsi", f.rsi), ("rdi", f.rdi), ("r8", f.r8), ("r9", f.r9),
+            ("r10", f.r10), ("r11", f.r11), ("r12", f.r12), ("r13", f.r13),
+            ("r14", f.r14), ("r15", f.r15), ("error", f.error_code),
+        ];
+        crate::process::report_current(&what, &registers, f.rsp);
         crate::process::kill_current(name);
     }
 
@@ -489,6 +582,11 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
         kprintln!("    error code {:#x}", frame.error_code);
     }
     dump(frame);
+    // Not after a stack overflow: the frame pointer is on the stack that
+    // ran out, which is no place to walk.
+    if !((frame.vector == PAGE_FAULT || frame.vector == DOUBLE_FAULT) && is_stack_overflow()) {
+        crate::backtrace::report(Some(frame.rip), None, frame.rbp);
+    }
     super::halt_forever();
 }
 

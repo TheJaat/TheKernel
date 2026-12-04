@@ -39,6 +39,14 @@ SECTIONS
     .text : AT(ADDR(.text) - KERNEL_WINDOW)
     {
         *(.text.entry)          /* _start first, for easy disassembly */
+        /* The ways in and out of user mode, on pages of their own: with
+         * separate tables for programs (K94), a program's tables map
+         * these pages of the kernel's code and no others. */
+        . = ALIGN(4K);
+        __user_entry_start = .;
+        *(.text.user_entry)
+        . = ALIGN(4K);
+        __user_entry_end = .;
         *(.text .text.*)
     } :text
 
@@ -83,17 +91,17 @@ SECTIONS
     __data_end = .;
     __kernel_end = .;
 
-    /* The BIOS bootloader reads the kernel's file to physical 3 MiB and
-     * copies the segments down from there, so it refuses a kernel that
-     * reaches 3 MiB - with a message on the screen and nothing on the
-     * serial port, which in a headless test is a boot that just never
-     * starts. So the limit is checked here, where it is a build error
-     * with a reason. (It was 2 MiB until the kernel reached it. Raising
-     * it again means moving that staging buffer: KERNEL_LOAD_START in
-     * the bootloader, which the 32-bit kernel's loading shares.) */
-    KERNEL_LOAD_LIMIT = 0x300000;
+    /* What the BIOS bootloader can load: since K130 it reads each segment
+     * from the file straight to its place, anywhere in usable memory from
+     * 1 MiB up to 1 GiB - the kernel window's size, which longmode.c maps.
+     * Past that the loader refuses the kernel, with a message on the
+     * screen and nothing on the serial port, which in a headless test is a
+     * boot that just never starts; so the limit is checked here, where it
+     * is a build error with a reason. (It was 3 MiB until K130, where the
+     * loader staged the whole file; 2 MiB before that.) */
+    KERNEL_LOAD_LIMIT = 0x40000000;
     ASSERT(__kernel_end - KERNEL_WINDOW <= KERNEL_LOAD_LIMIT,
-        "the kernel image ends above 3 MiB, where the bootloader refuses to load it - see linker.ld")
+        "the kernel image ends above 1 GiB, the kernel window's end, where the bootloader refuses to load it - see linker.ld")
 
     /* Unwind tables are for panic=unwind, which this kernel never uses. */
     /DISCARD/ :

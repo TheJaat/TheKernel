@@ -9,6 +9,48 @@ pub(super) const EFER: u32 = 0xC000_0080;
 const EFER_NXE: u64 = 1 << 11;
 const CR0_WP: u64 = 1 << 16;
 const CR4_PGE: u64 = 1 << 7;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+
+/// SMAP is on (K84): the entry to the kernel clears AC (`clac`), which a
+/// program may set to switch SMAP off for the kernel.
+static SMAP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether SMAP is on - for the kernel's entries, to clear AC.
+pub fn smap_on() -> bool {
+    SMAP_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// SMEP and SMAP (K84), if this CPU has them: the kernel cannot run
+/// code from a user page (SMEP), nor read or write one (SMAP) - it
+/// touches programs' memory only through its explicit copies, which go
+/// through the pages' frames in the direct map, never their user
+/// addresses. CPUs started later copy this CPU's CR4 (`control`), and
+/// so have them too. Returns which are on.
+///
+/// # Safety
+/// The kernel must not reach user memory through user addresses.
+pub unsafe fn enable_user_protection() -> (bool, bool) {
+    // CPUID leaf 7, subleaf 0, EBX: bit 7 SMEP, bit 20 SMAP - leaf 7
+    // only if the CPU has it (leaf 0's EAX).
+    let leaf7 = if __cpuid(0).eax >= 7 { core::arch::x86_64::__cpuid_count(7, 0).ebx } else { 0 };
+    let (smep, smap) = (leaf7 & (1 << 7) != 0, leaf7 & (1 << 20) != 0);
+    let mut cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    if smep {
+        cr4 |= CR4_SMEP;
+    }
+    if smap {
+        cr4 |= CR4_SMAP;
+    }
+    asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    if smap {
+        // AC clear from here on, as every entry will leave it.
+        asm!("clac", options(nomem, nostack));
+        SMAP_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    (smep, smap)
+}
 
 pub(super) unsafe fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
@@ -89,11 +131,41 @@ pub unsafe fn set_control(control: Control) {
 
 // ---- what the memory manager asks of any CPU ---------------------------
 
+/// How far the kernel's addresses are from where its bytes really are:
+/// `virtual - physical`, for anything in the image. The kernel is linked
+/// to run at KERNEL_WINDOW + 1 MiB; the BIOS loader puts it at physical
+/// 1 MiB, so this is KERNEL_WINDOW. The UEFI loader may put it anywhere
+/// in the first gigabyte, a whole number of 2 MiB pages up (K135), and
+/// maps the window there: the boot info says where (`set_image_place`).
+static IMAGE_DELTA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(crate::mm::KERNEL_WINDOW);
+
+/// The 2 MiB pages the loaders map the window with: a moved image is
+/// moved by whole ones.
+const WINDOW_PAGE: u64 = 2 << 20;
+
+/// Records where the loader put the image (K135), from the boot info:
+/// called once, before anything below is asked. A place the window
+/// cannot map is the loader's mistake, said at once.
+pub fn set_image_place(physical: u64, virtual_address: u64) {
+    let delta = virtual_address.wrapping_sub(physical);
+    let moved = crate::mm::KERNEL_WINDOW.wrapping_sub(delta);
+    assert!(
+        virtual_address >= crate::mm::KERNEL_WINDOW && moved.is_multiple_of(WINDOW_PAGE) && moved < 1 << 30,
+        "the loader put the kernel at physical {physical:#x} for virtual {virtual_address:#x}: not a whole number of 2 MiB pages up from where it is linked, inside the first GiB"
+    );
+    IMAGE_DELTA.store(delta, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How far up from its linked place the loader put the image: 0 from
+/// the BIOS loader, perhaps more from UEFI's (K135).
+pub fn image_moved() -> u64 {
+    crate::mm::KERNEL_WINDOW - IMAGE_DELTA.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the byte the kernel sees at `virt`, an address inside its own
-/// image, really is. On a PC the loader always puts the image at the
-/// same place: the kernel's window is physical memory from 0.
+/// image, really is.
 pub fn kernel_physical(virt: u64) -> u64 {
-    virt - crate::mm::KERNEL_WINDOW
+    virt - IMAGE_DELTA.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The physical memory that can be read and written, at its physical
@@ -111,6 +183,18 @@ pub fn early_reach() -> core::ops::Range<u64> {
 pub unsafe fn install_kernel_tables(root: u64, no_execute: bool) {
     enable_protection(no_execute);
     activate(root);
+    if enable_tags() {
+        kprintln!("[memory] PCIDs on: a switch between programs keeps what the TLB remembers of each");
+    }
+    match enable_user_protection() {
+        (true, true) => kprintln!("[memory] SMEP and SMAP on: the kernel runs no user code and touches user memory only through its copies"),
+        (smep, smap) => kprintln!(
+            "[memory] SMEP {}, SMAP {}: {}",
+            if smep { "on" } else { "off" },
+            if smap { "on" } else { "off" },
+            "this CPU does not have both"
+        ),
+    }
 }
 
 /// Carries over devices mapped before there was a memory manager. On
@@ -123,8 +207,10 @@ pub fn map_early_devices(_tables: &mut kernel64::paging::PageTables, _frames: &m
 /// before it faults, so a new one is seen at once.
 pub fn commit_mappings() {}
 
-/// Switches to the address space whose PML4 is at physical `root`.
-/// Loading CR3 also flushes every non-global TLB entry.
+/// Switches to the address space whose PML4 is at physical `root` - the
+/// kernel's own, here. Loading CR3 also flushes every non-global TLB
+/// entry; with PCIDs on (K71), only those of PCID 0, the kernel's and
+/// that of processes that have no PCID of their own.
 ///
 /// # Safety
 /// The new tables must map everything the kernel uses from here on:
@@ -133,12 +219,103 @@ pub unsafe fn activate(root: u64) {
     asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
 }
 
+const CR4_PCIDE: u64 = 1 << 17;
+/// CR3's bit 63, written with PCIDs on: keep what is remembered under
+/// the PCID being loaded.
+const CR3_KEEP: u64 = 1 << 63;
+
+/// PCIDs are on (K71).
+static PCID_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn tags_on() -> bool {
+    PCID_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// PCIDs (K71), if this CPU has them (CPUID 1, ECX bit 17): what the TLB
+/// remembers is tagged with the 12 low bits of CR3, so a switch between
+/// processes need not forget. CPUs started later copy this CPU's CR4.
+/// CR3's PCID must be 0 when the bit is set: the kernel's tables, here.
+///
+/// # Safety
+/// The kernel's own tables loaded, with PCID 0.
+unsafe fn enable_tags() -> bool {
+    if __cpuid(1).ecx & (1 << 17) == 0 {
+        return false;
+    }
+    let mut cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    asm!("mov cr4, {}", in(reg) cr4 | CR4_PCIDE, options(nostack, preserves_flags));
+    PCID_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Switches to a process's tables at physical `root`, tagged `tag` (its
+/// PCID, K71); `forget`: drop what is remembered under the tag first.
+/// Without PCIDs, a plain switch, which forgets everything.
+///
+/// With separate tables (K94), `user_root` is the process's table for
+/// user mode: the ways in and out load CR3 with the two values kept in
+/// this CPU's block. Both keep what is remembered (with PCIDs); the user
+/// side is forgotten on the way out when `forget`, or when anything was
+/// forgotten meanwhile (`user_flush`).
+///
+/// # Safety
+/// As `activate`.
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, user_root: u64) {
+    let value = if tags_on() { root | u64::from(tag) | if forget { 0 } else { CR3_KEEP } } else { root };
+    asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+    if !super::split::on() {
+        return;
+    }
+    let block = super::percpu::current();
+    if (*block).split != 0 {
+        if tags_on() {
+            (*block).kernel_cr3 = root | u64::from(tag) | CR3_KEEP;
+            (*block).user_cr3 = user_root | u64::from(tag) | USER_TAG | CR3_KEEP;
+        } else {
+            (*block).kernel_cr3 = root;
+            (*block).user_cr3 = user_root;
+        }
+        if forget {
+            (*block).user_flush = 1;
+        }
+    }
+}
+
+/// The PCID bit that marks a process's tag for user mode (K94).
+const USER_TAG: u64 = 1 << 11;
+
+/// What this CPU holds under the running program's user-mode tag may be
+/// stale (K94): forgotten on the way out.
+pub fn user_tag_stale() {
+    // Not before separate tables are on: early in the boot there is no
+    // block to write to yet.
+    if super::split::on() {
+        // SAFETY: this CPU's block; the field is read only on the way
+        // out, by this CPU.
+        unsafe { (*super::percpu::current()).user_flush = 1 };
+    }
+}
+
+/// Gives a new process's tables their table for user mode, if the kernel
+/// keeps its tables from programs (K94): its physical address, or 0.
+pub fn add_user_root(tables: &mut kernel64::paging::PageTables) -> Result<u64, ()> {
+    super::split::add_user_root(tables)
+}
+
+/// A tag given back (K71): nothing to do on x86 - each CPU forgets it
+/// when it next gives it to another space (spaces.rs).
+pub fn forget_tag(_tag: u16) {}
+
 /// Drops the TLB's cached translation of the page containing `address`.
 /// Needed after unmapping or changing a mapping; the CPU would otherwise
 /// keep using the old one.
 pub fn flush(address: u64) {
     // SAFETY: invlpg only discards a cached translation.
     unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+    // Only under the kernel's tag: the user-mode tag's go on the way out
+    // (K94).
+    user_tag_stale();
 }
 
 /// Called after instructions were written to memory, before they are

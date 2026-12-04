@@ -39,7 +39,7 @@
 //! the scheduler gives it (threads.rs).
 
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, AtomicUsize, Ordering};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -218,27 +218,53 @@ const ABANDONED: usize = 2;
 /// How many CPUs besides the boot CPU are awake.
 /// Where to send a message for each CPU, by the kernel's number for
 /// it: its local APIC id. Filled in as the CPUs answer.
-static APIC_IDS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// How many of APIC_IDS are filled in: the boot CPU, and every CPU that
+/// has answered so far.
+static ANSWERED: AtomicUsize = AtomicUsize::new(0);
 
-/// Interrupts each CPU whose bit is set in `cpus`, so that it chooses
+/// CPU `cpu`'s local APIC id, counted round the CPUs that have
+/// answered (`cpu` 5 of 4 is CPU 1): where a device's message for it
+/// goes (K79). None before any has.
+pub fn apic_id_of(cpu: usize) -> Option<u32> {
+    let answered = ANSWERED.load(Ordering::Acquire);
+    (answered > 0).then(|| APIC_IDS[cpu % answered].load(Ordering::Relaxed))
+}
+
+/// Sends a non-maskable interrupt to every CPU this kernel started but
+/// this one - to stop them (`stop_other_cpus`). Only those: the CPUs it
+/// left asleep are the firmware's, and an NMI is a triple fault there
+/// (kernel64::smp::nmi_message). Nothing happens before the APIC is
+/// mapped: no other CPU runs then.
+pub fn nmi_others() {
+    let Some(me) = apic::local_id_if_mapped() else { return };
+    for id in APIC_IDS.iter().take(ANSWERED.load(Ordering::Acquire)) {
+        let id = id.load(Ordering::Relaxed);
+        if id != me {
+            apic::nmi(id);
+        }
+    }
+}
+
+/// Interrupts each CPU in `cpus`, so that it chooses
 /// again which thread to run. May be called with interrupts off and
 /// locks held: it waits only for each message to leave this CPU's
 /// APIC, never for the other CPU to take it.
-pub fn poke(cpus: u64) {
+pub fn poke(cpus: kernel64::smp::CpuSet) {
     let message = smp::interrupt_message(platform::RESCHEDULE_VECTOR);
     for (cpu, id) in APIC_IDS.iter().enumerate() {
-        if cpus & (1 << cpu) != 0 {
+        if cpus.contains(cpu) {
             apic::send(id.load(Ordering::Relaxed), message);
         }
     }
 }
 
-/// Sends TLB_VECTOR to each CPU whose bit is set in `cpus`: each
+/// Sends TLB_VECTOR to each CPU in `cpus`: each
 /// forgets what it remembered of the tables it runs (tlb.rs).
-pub fn send_tlb_flush(cpus: u64) {
+pub fn send_tlb_flush(cpus: kernel64::smp::CpuSet) {
     let message = smp::interrupt_message(platform::TLB_VECTOR);
     for (cpu, id) in APIC_IDS.iter().enumerate() {
-        if cpus & (1 << cpu) != 0 {
+        if cpus.contains(cpu) {
             apic::send(id.load(Ordering::Relaxed), message);
         }
     }
@@ -270,6 +296,7 @@ unsafe fn set_field(page: u64, field: *const u8, value: u64) {
 pub unsafe fn start(madt: &Madt) {
     let plan = smp::plan(&madt.processors, apic::local_id(), MAX_CPUS);
     APIC_IDS[0].store(apic::local_id(), Ordering::Relaxed);
+    ANSWERED.store(1, Ordering::Release);
     if plan.left_asleep > 0 {
         kprintln!("[smp] {} more CPU(s) than the {MAX_CPUS} this kernel uses: left asleep", plan.left_asleep);
     }
@@ -367,6 +394,7 @@ pub unsafe fn start(madt: &Madt) {
         // answered in this very moment, and then it did answer.
         if start.state.compare_exchange(STARTING, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             APIC_IDS[cpu.index].store(cpu.apic_id, Ordering::Relaxed);
+            ANSWERED.store(cpu.index + 1, Ordering::Release);
             awake.push(cpu.index);
         } else {
             kprintln!("[smp] the CPU with APIC id {} did not answer: left out", cpu.apic_id);
@@ -438,6 +466,9 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         // From here a fault on this CPU is a message, as on the first.
         idt::load();
         syscall::init();
+        super::spec::init_cpu(false);
+        // Separate tables for programs (K94), if on: this CPU's pages.
+        super::split::init_cpu(start.double_fault_stack - mm::STACK_BYTES..start.double_fault_stack);
     }
     apic::enable_local(platform::SPURIOUS_VECTOR);
 

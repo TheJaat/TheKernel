@@ -16,9 +16,41 @@
 #   cnet send HOST ASK hello ...    the same from C, with socket calls
 #   tcpsend HOST CLOSED             refused: nothing listens there
 #   tcpsend 10.0.2.99 80            nobody has that address
-#   cnet serve 7 1                  refused: tcpecho has port 7
+#   tcpecho 7 1                     refused: tcpecho has port 7 (typed
+#                                   while the first still listens: the
+#                                   host waits for cnet's refusal below
+#                                   before its last connection)
+#   cnet serve 7 1                  refused: a port below 1024, and cnet
+#                                   has "net", not "net.admin" (K56)
 #   cnet serve 8000 2               two connections from the host, in C
+#   cnet self                       this machine to itself, from C (K33,
+#                                   K49, K55): UDP and TCP to 127.0.0.1,
+#                                   non-blocking calls, poll, 24 sockets
+#                                   and 12 connections at once
+#   cnet resolve NAME 10.0.2.2:DNS  names looked up by getaddrinfo (K31),
+#                                   of dns-host.py's name server: two
+#                                   addresses, an alias, no such name;
+#                                   and localhost and an address, which
+#                                   are not looked up
+#   netfilter drop 10.0.2.2 icmp    a rule of the packet filter (K56),
+#   netfilter                       listed;
+#   ping 10.0.2.2 1                 and the answer dropped by it
+#   netfilter clear                 then no rules,
+#   ping 10.0.2.2 1                 and the answer comes
+#   timesync 10.0.2.2:NTP           the clock set from ntp-host.py's
+#                                   time server (K156): 2030, which the
+#                                   machine could not have had by chance;
+#                                   the RTC written too
 #   netinfo                         what the service counted
+#   tlsget 10.0.2.2 TLS taaj.test root.der
+#                                   a page over TLS 1.3 (K37) from openssl
+#                                   s_server on this host, its Ed25519
+#                                   chain checked up to root.der (put on
+#                                   the disk): tls/tests/certs
+#   netsurvive                      the network service ended and started
+#                                   again (K59): two sockets and a port
+#                                   listened on kept, a connection told
+#                                   the network went away (netsurvive.rs)
 #
 # Meanwhile the host connects to tcpecho and to cnet (see tcp-host.py).
 
@@ -36,10 +68,10 @@ fail() {
     exit 1
 }
 
-# keys WORDS: a command line (letters, digits, dots, spaces) as the
+# keys WORDS: a command line (letters, digits, dots, colons, spaces) as the
 # names of the keys that type it.
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g'
+    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g' -e 's/:/shift-semicolon/g'
 }
 
 said() {
@@ -56,22 +88,60 @@ until [ -s "$LOG.ports" ] || [ $ticks -ge 50 ]; do
 done
 [ -s "$LOG.ports" ] || { kill $peer 2>/dev/null; fail "the other side (tcp-host.py) did not start"; }
 read -r echo_port serve_port ask_port closed_port < "$LOG.ports"
+rm -f "$LOG.dns"
+"$HERE/dns-host.py" "$LOG.dns" &
+names=$!
+ticks=0
+until [ -s "$LOG.dns" ] || [ $ticks -ge 50 ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+done
+[ -s "$LOG.dns" ] || { kill $peer $names 2>/dev/null; fail "the name server (dns-host.py) did not start"; }
+read -r dns_port < "$LOG.dns"
+dns="10.0.2.2:$dns_port"
+rm -f "$LOG.ntp"
+"$HERE/ntp-host.py" "$LOG.ntp" &
+times=$!
+ticks=0
+until [ -s "$LOG.ntp" ] || [ $ticks -ge 50 ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+done
+[ -s "$LOG.ntp" ] || { kill $peer $names $times 2>/dev/null; fail "the time server (ntp-host.py) did not start"; }
+read -r ntp_port < "$LOG.ntp"
+# TLS (K37): OpenSSL's server, with the tls crate's test certificates; the
+# machine trusts their root.
+CERTS="$HERE/../../../tls/tests/certs"
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+"$TFSTOOL" put "$DISK" root.der "$CERTS/root.der" > /dev/null || { kill $peer $names $times 2>/dev/null; fail "cannot put root.der on the disk"; }
+tls_port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+openssl s_server -quiet -www -tls1_3 -accept "$tls_port" -cert "$CERTS/leaf.pem" -key "$CERTS/leaf.key.pem" -cert_chain "$CERTS/intermediate.pem" < /dev/null > "$LOG.tls" 2>&1 &
+tlsd=$!
 
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
-$(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'cnet serve 7 1') ret ~ \
-$(keys 'cnet serve 8000 2') ret ~~ $(keys 'netinfo') ret ~"
+$(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'tcpecho 7 1') ret ~ $(keys 'cnet serve 7 1') ret ~ \
+$(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
+$(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
+$(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
+$(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
+$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys "tlsget 10.0.2.2 $tls_port taaj.test root.der") ret ~~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
+# Every packet to LOG.pcap: when netinfo counts a "no such connection"
+# answer, tcp-resets.py says which segment it answered (TheTaaJ K52).
+DUMP="-object filter-dump,id=dump0,netdev=n0,file=$LOG.pcap"
+rm -f "$LOG.pcap"
 
 echo "Booting $ARCH on QEMU's own network, for TCP (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
-    KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $NETDEV -device virtio-net-device,netdev=n0" \
+    KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $NETDEV -device virtio-net-device,netdev=n0 $DUMP" \
         "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 60
 else
-    DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0" \
+    DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0 $DUMP" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 fi
-kill -TERM $peer 2>/dev/null
+kill -TERM $peer $names $times $tlsd 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
 grep -q '^host: ok: 5 checks; 3 connections from the machine served, 300029 bytes' "$LOG.host" || fail "the host did not see what it should have"
@@ -86,7 +156,29 @@ said '^hello from c' "what cnet sent did not come back"
 said '^cnet: 13 bytes back, and the other side is done' "cnet did not read to the end"
 said "^tcpsend: 10\.0\.2\.2:$closed_port: nothing is listening on that port there" "a connection to a closed port was not refused"
 said '^tcpsend: 10\.0\.2\.99:80: nobody on this network has that address' "a connection to nobody did not say so"
-said '^cnet: port 7: another program has that port' "a port that is listened on was given out again"
+said '^cnet: port 7: this program was not given that' "a program with \"net\" was given a port below 1024 (K56)"
+said '^tcpecho: port 7: another program has that port' "a port that is listened on was given out again"
+said '^netfilter: drop from 10\.0\.2\.2/32 icmp' "netfilter did not list its rule"
+said '^no answer from 10\.0\.2\.2: seq=1' "the filter did not drop the ping's answer"
+said '^netfilter: 0 rules' "netfilter did not clear the rules"
+said '^56 bytes from 10\.0\.2\.2: seq=1' "with no rules, the ping was not answered"
+said '^filtered [1-9][0-9]* packets dropped' "netinfo did not count what the filter dropped"
+# ntp-host.py's clock starts at 03:04:05 when the server does - before
+# the machine boots - and goes on from there. Any time in the ten
+# minutes after: on MaK-WSL timesync asked 67-69 s after the server
+# started (03:05:12, 03:05:14), every time, and 03:04:xx alone failed
+# there on every run (TheTaaJ entry 283). 2030 still cannot be had by
+# chance; a test's upper limit is generous (the timing rules).
+WINDOW='2030-01-02 03:(0[4-9]|1[0-3]):[0-5][0-9] UTC'
+said "^timesync: the clock is now $WINDOW" "timesync did not set the clock from the time server (K156)"
+said "\[clock\] set to $WINDOW by process [0-9]+ .*now says $WINDOW" "the real-time clock was not written (K156)"
+said '^cnet: self: [0-9]+ checks, all passed' "cnet self: this machine did not reach itself (loopback, UDP, non-blocking, poll or many sockets)"
+said '^cnet: taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not find taaj.test's first address"
+said '^cnet: taaj\.test is 10\.0\.2\.98, port 80' "getaddrinfo did not find taaj.test's second address"
+said '^cnet: alias\.taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not follow an alias"
+said '^cnet: nowhere\.taaj\.test: no such name' "getaddrinfo did not say there is no such name"
+said '^cnet: localhost is 127\.0\.0\.1, port 80' "getaddrinfo did not know localhost"
+said '^cnet: 10\.0\.2\.2 is 10\.0\.2\.2, port 80' "getaddrinfo did not take an address as itself"
 # (No "^": tcpecho runs in the background, and what it says can land
 # in the middle of a line being typed.)
 said 'tcpecho: 1000000 bytes echoed to 10\.0\.2\.2:[0-9]+' "tcpecho did not echo the megabyte"
@@ -94,7 +186,17 @@ said 'tcpecho: 1000000 bytes echoed to 10\.0\.2\.2:[0-9]+' "tcpecho did not echo
 said 'tcpecho: 0 bytes echoed to 10\.0\.2\.2' "tcpecho did not end the empty connection"
 said '\[process\] [0-9]+ "tcpecho" exited with code 0' "tcpecho did not end after five connections"
 [ "$(grep -ac 'cnet: [0-9]* bytes from 10\.0\.2\.2:[0-9]*, answered' "$LOG")" -eq 2 ] || fail "cnet serve did not answer two connections"
-said '^tcp +[0-9]+ segments in, [0-9]+ sent again, 0 answered "no such connection"' "netinfo did not count the segments"
+if ! grep -aEq '^tcp +[0-9]+ segments in, [0-9]+ sent again, 0 answered "no such connection"' "$LOG"; then
+    python3 -I "$HERE/tcp-resets.py" "$LOG.pcap"
+    fail "netinfo did not count the segments, or the machine answered \"no such connection\" (packets: $LOG.pcap)"
+fi
+said '^tlsget: TLS 1\.3 with taaj\.test, (Aes128Gcm|ChaCha20Poly1305); its certificate checked' "tlsget did not make a TLS connection with s_server, or did not check its certificate (K37; s_server: $LOG.tls)"
+said '^HTTP/1\.0 200 ok' "tlsget did not get s_server's page (K37)"
+said '^tlsget: [0-9]+ bytes, and the server closed it in order' "tlsget's connection did not end in order (K37)"
+said '^\[net\] asked to end \(K59' "netsurvive did not have the network service end (K59)"
+said '^\[net\] taken back from the last one: sockets ([2-9]|[1-9][0-9]+), listeners [1-9][0-9]*; gone 0' "the network service started again did not take back the sockets and the listener (K59)"
+said '^\[netsurvive\] [0-9]+ checks, all passed' "netsurvive found a socket, a listener or a connection not as K59 says"
+said '^net checked' "the shell did not go on after netsurvive"
 grep -a 'broke' "$LOG" && fail "a connection broke"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 exit 0

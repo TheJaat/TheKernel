@@ -7,7 +7,7 @@ device, so keys go in as QEMU's own key events (the monitor's
 `sendkey`, run through QMP) - the same names the PC's boot test types:
 "shift-h i spc ret". The other tokens:
 
-  ~    wait until the shell has run every line typed so far - ten
+  ~    wait until the shell has run the line just entered - ten
        seconds at most; "~~" up to ninety
   !COMMAND,ARG,...
        a monitor command, its commas standing for spaces
@@ -30,6 +30,8 @@ device, so keys go in as QEMU's own key events (the monitor's
   see:TEXT
        wait (ten seconds at most) until TEXT is in the log, its commas
        standing for spaces
+  see~~:TEXT
+       the same, up to ninety seconds: for something that takes a while
 
 Why QMP and not the monitor alone: the monitor's `mouse_move` moves
 only relative pointers, so a tablet cannot be moved with it; QMP's
@@ -52,6 +54,8 @@ import re
 import socket
 import sys
 import time
+
+import typed_line
 
 RAN = b"[shell] ran"
 
@@ -103,6 +107,16 @@ class Qmp:
 
     def events(self, events):
         self.run("input-send-event", events=events)
+
+    def press(self, name):
+        """Types one key, by the monitor's name ("shift-h"): its downs
+        and ups in one event batch, queued together. `sendkey` sent the
+        up from a timer 100 ms after the down, and a busy host ran it
+        more than the repeat delay late: a key typed came out repeated
+        (K?-repeat-under-load, journal entry 250)."""
+        keys = name.split("-")
+        event = lambda key, down: {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+        self.events([event(key, True) for key in keys] + [event(key, False) for key in reversed(keys)])
 
     def use(self, name):
         # "* Mouse #2: QEMU Virtio Tablet (absolute)", one line a device.
@@ -156,17 +170,39 @@ def absolute(pixel, size):
 def main():
     log, path, screen, tokens = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     qmp = Qmp(path)
+    # Counted at the last Enter, not when a wait begins: the line may have
+    # run already, and "every line so far" is never reached once a line has
+    # gone to a program that reads it (journal entry 109).
+    ran_before = 0
+    # For each Enter, what the shell logs once it has run that line.
+    expected = list(typed_line.lines(tokens))
     entered = 0
+    last = None
+    last_before = 0
+
+    def has_run(seconds):
+        # The line just entered has run: its own "[shell] ran" line if its
+        # text is known, else one "ran" more than at its Enter.
+        if last is not None:
+            return wait_until(lambda: count(log, last) > last_before, seconds)
+        return wait_until(lambda: count(log, RAN) > ran_before, seconds)
+
     for token in tokens:
         if token in ("~", "~~"):
-            wait_until(lambda: count(log, RAN) >= entered, 90 if token == "~~" else 10)
-        elif token.startswith("see:"):
-            want = token[4:].replace(",", " ").encode()
-            if not wait_until(lambda: count(log, want) > 0, 10):
+            has_run(90 if token == "~~" else 10)
+        elif token.startswith(("see:", "see~~:")):
+            long = token.startswith("see~~:")
+            want = token[6 if long else 4:].replace(",", " ").encode()
+            if not wait_until(lambda: count(log, want) > 0, 90 if long else 10):
                 print(f"qmp-type: never saw {want.decode()!r}", file=sys.stderr)
         elif token.startswith("!"):
             qmp.monitor(token[1:].replace(",", " "))
             time.sleep(0.2)
+            # A key held on purpose: its up waits in QEMU's queue behind
+            # the hold, and `press` does not queue - wait the hold out.
+            parts = token[1:].split(",")
+            if parts[0] == "sendkey" and len(parts) == 3:
+                time.sleep(int(parts[2]) / 1000)
         elif token.startswith("@"):
             pointer(qmp, token)
             # The device's interrupt, the driver, the display: give the
@@ -174,11 +210,14 @@ def main():
             time.sleep(0.2)
         else:
             if token == "ret":
+                ran_before = count(log, RAN)
+                last = expected[entered]
                 entered += 1
-            qmp.monitor(f"sendkey {token}")
+                last_before = count(log, last) if last is not None else 0
+            qmp.press(token)
             time.sleep(0.05)
-    if not wait_until(lambda: count(log, RAN) >= entered, 10):
-        print(f"qmp-type: the shell did not run all {entered} commands", file=sys.stderr)
+    if not has_run(10):
+        print("qmp-type: the last line typed did not run", file=sys.stderr)
     time.sleep(0.3)
     qmp.monitor(f"screendump {screen}")
     time.sleep(0.3)

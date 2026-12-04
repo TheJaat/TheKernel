@@ -135,7 +135,42 @@ const BINARY: u8 = 1 << 2;
 /// In a 12-hour clock, the hour's top bit says afternoon.
 const PM: u8 = 0x80;
 
+/// A number from 0 to 99 in BCD: each decimal digit in four bits.
+pub fn to_bcd(value: u8) -> u8 {
+    (value / 10) << 4 | value % 10
+}
+
 impl CmosRegisters {
+    /// The registers that say `date`, in the format `status_b` says
+    /// (BCD or binary, 12 or 24 hours) - the other way from `date`
+    /// (K156: the clock set from the network). None for a year outside
+    /// this century, which two digits cannot say.
+    pub fn from_date(date: &Date, status_b: u8) -> Option<CmosRegisters> {
+        if !(2000..2100).contains(&date.year) {
+            return None;
+        }
+        let value = |number: u32| if status_b & BINARY != 0 { number as u8 } else { to_bcd(number as u8) };
+        let hour = if status_b & HOURS_24 != 0 {
+            value(date.hour)
+        } else {
+            // 0 is 12 AM, 12 is 12 PM, 13 is 1 PM.
+            let twelve = match date.hour % 12 {
+                0 => 12,
+                hour => hour,
+            };
+            value(twelve) | if date.hour >= 12 { PM } else { 0 }
+        };
+        Some(CmosRegisters {
+            second: value(date.second),
+            minute: value(date.minute),
+            hour,
+            day: value(date.day),
+            month: value(date.month),
+            year: value(date.year - 2000),
+            status_b,
+        })
+    }
+
     /// The date the registers say.
     ///
     /// The year is two digits. Some PCs keep the century in another
@@ -188,6 +223,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
     fn every_day_follows_the_one_before() {
         let mut expected = 0;
         for year in 1970..2101 {
@@ -201,6 +237,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
     fn seconds_turn_back_into_dates() {
         assert_eq!(Date::from_unix_seconds(0), date(1970, 1, 1, 0, 0, 0));
         assert_eq!(Date::from_unix_seconds(1_795_614_330), date(2026, 11, 25, 13, 45, 30));
@@ -239,6 +276,20 @@ mod tests {
         let registers =
             CmosRegisters { second: 0x30, minute: 0x45, hour: 0x13, day: 0x25, month: 0x11, year: 0x26, status_b: HOURS_24 };
         assert_eq!(registers.date(), date(2026, 11, 25, 13, 45, 30));
+    }
+
+    #[test]
+    fn a_date_written_reads_back_the_same() {
+        // Every format, around the hours that differ between them.
+        for status_b in [0, HOURS_24, BINARY, HOURS_24 | BINARY] {
+            for hour in [0, 1, 11, 12, 13, 23] {
+                let d = date(2030, 1, 2, hour, 4, 5);
+                let registers = CmosRegisters::from_date(&d, status_b).unwrap();
+                assert_eq!(registers.date(), d, "status B {status_b:#x}, hour {hour}");
+            }
+        }
+        assert_eq!(to_bcd(59), 0x59);
+        assert_eq!(CmosRegisters::from_date(&date(2100, 1, 1, 0, 0, 0), HOURS_24), None, "two digits of year");
     }
 
     #[test]

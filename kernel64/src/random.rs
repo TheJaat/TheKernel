@@ -71,6 +71,17 @@ pub fn init(date: u64) -> (&'static str, usize, usize) {
     (arch::hardware_random_name(), from_cpu, JITTER_SAMPLES)
 }
 
+/// A random number for the kernel's own use: where a program's stack
+/// and memory go (K25). From the same generator as RANDOM.
+pub fn number() -> u64 {
+    add(arch::clock());
+    let pool = POOL.swap(0, Ordering::Relaxed);
+    let key = GENERATOR.lock().split(pool);
+    let mut bytes = [0u8; 8];
+    chacha::stream(&key, 0, &mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
 /// RANDOM: fills `length` bytes at `buffer`.
 pub fn fill(buffer: u64, length: u64) -> Result<u64, abi::Error> {
     if length > abi::RANDOM_MAX {

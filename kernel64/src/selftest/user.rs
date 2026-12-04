@@ -41,9 +41,11 @@ pub fn user() {
     // page of every process - code, data, stack, page tables - returned.
     threads::yield_now(); // let the last exited thread be reaped
     let frames = mm::unused_frames();
+    let tags = crate::spaces::free_tags();
     assert_eq!(run_all(), expected);
     threads::yield_now();
     assert_eq!(mm::unused_frames(), frames, "processes leaked frames");
+    assert_eq!(crate::spaces::free_tags(), tags, "processes kept their TLB tags (K71)");
     // Files that are not programs - which the disk may now hold - are
     // refused, and cost nothing: text, and a program cut in half.
     assert!(process::load("text", &[b'x'; 200][..]).is_err());
@@ -65,6 +67,55 @@ pub fn user() {
         list(&|code| code == abi::KILLED),
         checks.len() * 2
     );
+    use core::sync::atomic::Ordering::Relaxed;
+    kprintln!(
+        "[selftest] spaces: every TLB tag given back; {} switches kept what the TLB held, {} forgot it{}",
+        crate::spaces::KEPT.load(Relaxed),
+        crate::spaces::FORGOT.load(Relaxed),
+        if crate::arch::mmu::tags_on() { "" } else { " (no PCIDs on this CPU: every switch forgets)" }
+    );
+    if crate::arch::spec::dropping() {
+        kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
+    }
+    aslr();
+}
+
+/// K25: one program loaded eight times gets its stack, its memory and
+/// - built position-independent - its code in different places: each
+/// page-aligned, the stack within 64 MiB under the top, the memory's
+/// base in the first quarter of its area, the code in the 1 TiB from 4
+/// GiB. Two of eight alike would be a chance of one in thousands; all
+/// eight alike means nothing is random. With "aslr=off", all eight the
+/// same.
+fn aslr() {
+    use crate::{process, programs};
+    let layouts: Vec<(u64, u64, u64)> = (0..8)
+        .map(|_| {
+            let loaded = process::load("hello", programs::HELLO).unwrap_or_else(|e| panic!("loading hello: {e:?}"));
+            let (stack, base) = loaded.layout();
+            (stack, base, loaded.entry())
+        })
+        .collect();
+    let distinct = |pick: fn(&(u64, u64, u64)) -> u64| {
+        let mut values: Vec<u64> = layouts.iter().map(pick).collect();
+        values.sort_unstable();
+        values.dedup();
+        values.len()
+    };
+    let (stacks, bases, entries) = (distinct(|l| l.0), distinct(|l| l.1), distinct(|l| l.2));
+    if !process::aslr() {
+        assert!(stacks == 1 && bases == 1 && entries == 1, "ASLR off, yet {stacks} stack tops, {bases} bases, {entries} entries");
+        kprintln!("[selftest] aslr: off - one program loaded 8 times, all in one place, its code at {:#x}", layouts[0].2);
+        return;
+    }
+    for &(stack, base, entry) in &layouts {
+        assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
+        assert!((abi::stack::TOP - (64 << 20)..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
+        assert!((0x0000_1000_0000_0000..0x0000_2800_0000_0000).contains(&base), "ASLR: a memory base out of range: {base:#x}");
+        assert!((0x1_0000_0000..0x101_0000_0000).contains(&entry), "ASLR: code out of its range: {entry:#x}");
+    }
+    assert!(stacks > 1 && bases > 1 && entries > 1, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
+    kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");
 }
 
 /// IPC: a service and its client, connected by one channel the kernel
@@ -141,6 +192,7 @@ pub fn files() {
 /// a channel of its own, which must close with it).
 pub fn kill() {
     use crate::{ipc, process, programs};
+    const TRIES: usize = 10;
     use kernel64::cap::Rights;
 
     // Starts `forever MODE`: its arguments arrive as a program's do, in
@@ -155,20 +207,36 @@ pub fn kill() {
     };
     let run = || {
         for mode in ["spin", "yield", "sleep", "wait", "unborn"] {
-            let (process, thread) = start(mode);
-            if mode != "unborn" {
-                threads::sleep(3); // long enough to get where it is going
+            // "Promptly" is up to 3 ticks, measured up to ten times:
+            // ticks follow the CPU's counter, so a host that stops this
+            // virtual machine for a moment makes one kill look slow
+            // (under KVM with every host CPU busy, 4 boots in 40 did);
+            // a kill that really is slow is slow every time (journal
+            // entry 105). Three tries were not enough under `make
+            // test64`'s load, emulated: one busy stretch of the host
+            // outlasted all three (K?-slow-kill: entry 153's bug 10,
+            // K82's run with 12 ticks; journal entry 250). Ten tries
+            // span seconds, and cost nothing when the first is prompt.
+            let mut took = 0;
+            for _ in 0..TRIES {
+                let (process, thread) = start(mode);
+                if mode != "unborn" {
+                    threads::sleep(3); // long enough to get where it is going
+                }
+                assert_eq!(process.exit_code(), None, "forever {mode} ended by itself");
+                let asked = interrupts::ticks();
+                process::kill(&process);
+                process::kill(&process); // asking twice is asking once
+                threads::join(thread);
+                took = interrupts::ticks() - asked;
+                assert_eq!(process.exit_code(), Some(abi::STOPPED), "forever {mode} after the kill");
+                process::kill(&process); // already ended: nothing happens
+                assert_eq!(process.exit_code(), Some(abi::STOPPED));
+                if took <= 3 {
+                    break;
+                }
             }
-            assert_eq!(process.exit_code(), None, "forever {mode} ended by itself");
-            let asked = interrupts::ticks();
-            process::kill(&process);
-            process::kill(&process); // asking twice is asking once
-            threads::join(thread);
-            let took = interrupts::ticks() - asked;
-            assert_eq!(process.exit_code(), Some(abi::STOPPED), "forever {mode} after the kill");
-            assert!(took <= 3, "forever {mode} took {took} ticks to end");
-            process::kill(&process); // already ended: nothing happens
-            assert_eq!(process.exit_code(), Some(abi::STOPPED));
+            assert!(took <= 3, "forever {mode} took {took} ticks to end, {TRIES} times over");
         }
     };
 
@@ -193,26 +261,41 @@ pub fn kill() {
 /// the device must have interrupted, or the driver was not waiting for
 /// it but asking over and over.
 #[cfg(target_arch = "aarch64")]
-pub fn disk(device: Option<&crate::mmio_devices::Ready>) {
+pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device::Device>)>) {
+    use crate::memory_object::MemoryObject;
     use crate::{arch, ipc, process, programs};
     use kernel64::cap::Rights;
 
-    let Some(device) = device else {
+    let Some((described, device)) = found else {
         kprintln!("[selftest] disk: no block device a driver exists for - not run");
         return;
     };
+    // What init gives blk (K75): the device's handle - blk asks it for
+    // the registers and the interrupt - and DMA memory, as much as
+    // init's table says for blk (the `devices` crate's BLK_DMA_PAGES):
+    // the queue and headers, then 128 KiB for each of the 8 requests blk
+    // has in flight at most (K10) - so that blkcheck's requests sent
+    // together are in flight together here too.
+    const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
+    // The same device object init will be handed: one interrupt line.
+    let device = ipc::Object::Device(alloc::sync::Arc::clone(device));
+    let (dma, dma_physical) = MemoryObject::contiguous(BLK_DMA_PAGES).expect("contiguous memory for the disk's DMA");
+    let info = abi::MmioDeviceInfo { dma_physical, dma_size: dma.size(), ..*described };
+    let dma = ipc::Object::Memory(alloc::sync::Arc::new(dma));
     let run = || {
         let (to_driver, description) = ipc::channel();
-        ipc::kernel_send(&to_driver, &device.info.to_bytes(), Vec::new()).expect("sending the description");
+        ipc::kernel_send(&to_driver, &info.to_bytes(), Vec::new()).expect("sending the description");
         let (writers, write_requests) = ipc::channel();
         let (readers, read_requests) = ipc::channel();
-        // The driver's handles, in the order it expects: registers,
-        // DMA memory, the description, its two request channels, and
-        // last the interrupt.
-        let mut handles = device.handles.clone();
-        let interrupt = (handles.len() > 2).then(|| handles.remove(2));
-        handles.extend([(description, Rights::ALL), (write_requests, Rights::ALL), (read_requests, Rights::ALL)]);
-        handles.extend(interrupt);
+        // The driver's handles, in the order it expects: the device,
+        // DMA memory, the description, its two request channels.
+        let handles = alloc::vec![
+            (device.clone(), Rights::ALL),
+            (dma.clone(), Rights::ALL),
+            (description, Rights::ALL),
+            (write_requests, Rights::ALL),
+            (read_requests, Rights::ALL),
+        ];
         let (driver, driver_thread) = process::spawn("blk", programs::BLK, handles).expect("loading blk");
         let (client, client_thread) =
             process::spawn("blkcheck", programs::BLKCHECK, alloc::vec![(writers, Rights::ALL), (readers, Rights::ALL)])
@@ -243,11 +326,17 @@ pub fn disk(device: Option<&crate::mmio_devices::Ready>) {
     let second = arch::device_interrupts() - before - first;
     assert_eq!(mm::unused_frames(), frames, "the disk driver leaked frames");
     assert_eq!(ipc::live_channels(), 0, "channels leaked");
-    if device.info.interrupt {
+    if info.interrupt {
         // Each run makes well over a hundred requests of the device. Not
         // each is an interrupt of its own - one that finishes while the
-        // line is off shares the next - but most are.
-        assert!(first >= 20 && second >= 20, "the disk interrupted {first} and {second} times: the driver is not waiting for it");
+        // line is off shares the next. Most are, on an idle host; on a
+        // busy one the driver runs late, and many requests finish before
+        // it unmasks the line: 9, 10 and 34 interrupts in a run under
+        // `make test64`'s load, three times (K?-disk-interrupts, journal
+        // entry 250). What this checks is that the driver waits for the
+        // disk's interrupts - one that never unmasked the line would get
+        // one at most - so 5 a run is the bound.
+        assert!(first >= 5 && second >= 5, "the disk interrupted {first} and {second} times: the driver is not waiting for it");
     }
     kprintln!(
         "[selftest] disk: blk and blkcheck, twice on one device - every check passed; {} interrupts passed to the driver; nothing leaked",

@@ -95,15 +95,26 @@ struct TssBlock {
 
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 
-#[repr(C, align(16))]
+/// Pages of its own (K94): a program's tables map it, for a double fault
+/// or an NMI that arrives in user mode.
+#[repr(C, align(4096))]
 struct Stack([u8; DOUBLE_FAULT_STACK_SIZE]);
+
+/// The boot CPU's double-fault stack (for split.rs).
+pub fn boot_double_fault_stack() -> core::ops::Range<u64> {
+    let start = (&raw const DOUBLE_FAULT_STACK) as u64;
+    start..start + DOUBLE_FAULT_STACK_SIZE as u64
+}
 
 /// The stack a double fault runs on, on the boot CPU. A double fault
 /// often *means* the normal stack is unusable - overflowed, or pointing
 /// at nothing - so its handler needs one that is known to be good.
 static mut DOUBLE_FAULT_STACK: Stack = Stack([0; DOUBLE_FAULT_STACK_SIZE]);
 
-/// One CPU's descriptor tables.
+/// One CPU's descriptor tables. Pages of their own (K94): with separate
+/// tables for user mode the CPU reads them while a program's tables are
+/// loaded, so those map them - and nothing else on their pages.
+#[repr(C, align(4096))]
 pub struct CpuTables {
     /// Seven slots: null, four segments, and the TSS, which takes two
     /// because it holds a full 64-bit base address.
@@ -237,8 +248,14 @@ pub unsafe fn load(tables: *mut CpuTables, double_fault_stack: u64) {
     );
 }
 
+/// Where `tables` are, and how long (for split.rs).
+pub fn tables_range(tables: *const CpuTables) -> core::ops::Range<u64> {
+    tables as u64..tables as u64 + size_of::<CpuTables>() as u64
+}
+
 /// Sets the stack the CPU switches to when an interrupt or exception
-/// arrives in user mode (TSS.RSP0) - the running thread's kernel stack.
+/// arrives in user mode (TSS.RSP0) - the running thread's kernel stack,
+/// or with separate tables (K94) this CPU's entry stack, for good.
 /// User-mode RSP cannot be trusted, so the CPU never pushes onto it.
 ///
 /// In the TSS of the CPU this runs on.

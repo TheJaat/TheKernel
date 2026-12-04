@@ -41,16 +41,16 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ops::Range;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_ACPI_NVS, MEMORY_ACPI_RECLAIMABLE};
 use kernel64::memory::addr::{
     align_down, align_up, phys_to_virt, set_physical_offset, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use kernel64::memory::frame::FrameAllocator;
-use heap::Heap;
+use heap::{magazines, Heap};
 use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
-use kernel64::paging::{Flags, MapError, PageSize, PageTables};
+use kernel64::paging::{FrameSource, Flags, MapError, PageSize, PageTables};
 use kernel64::acpi::PhysicalMemory;
 
 use crate::arch::mmu;
@@ -96,10 +96,85 @@ pub fn kernel_root() -> u64 {
     KERNEL_ROOT.load(Ordering::Relaxed)
 }
 
+/// The shared zero page (K92): what a program reads from reserved memory
+/// it has not written yet. Mapped read-only and without OWNED wherever
+/// it is, so a write faults (and gets a frame of its own) and taking it
+/// out of a process's tables frees nothing.
+static ZERO_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The shared zero page's frame (K92).
+pub fn zero_frame() -> PhysAddr {
+    PhysAddr::new(ZERO_FRAME.load(Ordering::Relaxed))
+}
+
 /// Runs `f` with the frame allocator alone - for work on a process's
 /// page tables, which are not the kernel's.
 pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
     f(FRAMES.lock().as_mut().expect("memory not initialised"))
+}
+
+// ---- each CPU's own frames (K69) ------------------------------------------
+
+/// Frames a CPU keeps for programs' pages, and how many it takes from
+/// the allocator at a time.
+const CPU_FRAMES: usize = 16;
+
+struct CpuFrames {
+    frames: [u64; CPU_FRAMES],
+    count: usize,
+}
+
+/// Each CPU's frames for programs' pages (K69): a page fault takes one
+/// without the allocator's lock, which is taken once for 16 of them. A
+/// CPU's lock is taken by that CPU only, unless a thread moved between
+/// reading its number and taking it - then two share one, which is only
+/// slower. Lock order: a process's tables, a CPU's frames, FRAMES.
+static CPU_CACHES: [IrqLock<CpuFrames>; kernel64::smp::MAX_CPUS] =
+    [const { IrqLock::new(CpuFrames { frames: [0; CPU_FRAMES], count: 0 }) }; kernel64::smp::MAX_CPUS];
+
+/// Frames in the CPUs' caches: free, though not the allocator's.
+static CACHED: AtomicUsize = AtomicUsize::new(0);
+
+/// A frame for a program's page (K69), not zeroed: from this CPU's own,
+/// filled from the allocator when they run out. None rather than a
+/// frame of the kernel's reserve (K85).
+pub fn program_frame() -> Option<PhysAddr> {
+    let mut cache = CPU_CACHES[mmu_cpu()].lock();
+    if cache.count == 0 {
+        with_frames(|frames| {
+            while cache.count < CPU_FRAMES {
+                let Some(frame) = frames.allocate_for_program() else { break };
+                let at = cache.count;
+                cache.frames[at] = frame.as_u64();
+                cache.count += 1;
+            }
+        });
+        CACHED.fetch_add(cache.count, Ordering::Relaxed);
+    }
+    if cache.count == 0 {
+        return None;
+    }
+    cache.count -= 1;
+    CACHED.fetch_sub(1, Ordering::Relaxed);
+    Some(PhysAddr::new(cache.frames[cache.count]))
+}
+
+fn mmu_cpu() -> usize {
+    crate::arch::cpu()
+}
+
+/// The frame allocator as a `FrameSource` that takes its lock only when
+/// a frame is asked for or given back - for a mapping that seldom needs
+/// a new page table (K69).
+pub struct LockedFrames;
+
+impl FrameSource for LockedFrames {
+    fn allocate_frame(&mut self) -> Option<PhysAddr> {
+        with_frames(|frames| frames.allocate())
+    }
+    fn free_frame(&mut self, frame: PhysAddr) {
+        with_frames(|frames| frames.free(frame));
+    }
 }
 
 extern "C" {
@@ -314,6 +389,9 @@ pub fn init(memory: &BootMemory) {
     }
     reserve_occupied(&mut frames);
     BOOT_FREE_FRAMES.store(frames.free_frames() as u64, Ordering::Relaxed);
+    // The kernel's reserve (K85): frames programs cannot take, so that
+    // the heap and page tables always find some.
+    frames.set_reserve(kernel_reserve(frames.free_frames()));
     kprintln!(
         "[memory] {} frames free of {} ({} MiB), bitmap {} KiB at {:#x}",
         frames.free_frames(),
@@ -322,6 +400,7 @@ pub fn init(memory: &BootMemory) {
         bitmap_bytes / 1024,
         bitmap_address
     );
+    kprintln!("[memory] the kernel's reserve: {} frames ({} KiB) programs cannot take", frames.reserve(), frames.reserve() as u64 * PAGE_SIZE / 1024);
 
     // ---- 3. switch -------------------------------------------------------
 
@@ -344,6 +423,12 @@ pub fn init(memory: &BootMemory) {
         DIRECT_MAP,
         if nx { "on" } else { "unsupported" }
     );
+
+    // The shared zero page (K92): one frame of zeros, never freed.
+    let zero = frames.allocate().expect("no frame for the zero page");
+    // SAFETY: a fresh frame, through the direct map just switched to.
+    unsafe { phys_to_virt(zero).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    ZERO_FRAME.store(zero.as_u64(), Ordering::Relaxed);
 
     *TABLES.lock() = Some(tables);
     *FRAMES.lock() = Some(frames);
@@ -399,13 +484,55 @@ struct KernelHeap {
     state: IrqLock<HeapState>,
 }
 
+/// Each CPU's small free blocks (K200): taken and kept without the
+/// heap's lock. Lock order: a CPU's blocks, then the heap.
+static CPU_HEAP: [IrqLock<magazines::Magazines>; kernel64::smp::MAX_CPUS] =
+    [const { IrqLock::new(magazines::Magazines::new()) }; kernel64::smp::MAX_CPUS];
+/// Blocks taken from the heap at a time when a CPU has none of a class.
+const REFILL: usize = magazines::MAGAZINE / 2;
+
 /// What `alloc` - Box, Vec, String, ... - uses for memory.
 #[global_allocator]
 static HEAP: KernelHeap =
     KernelHeap { state: IrqLock::new(HeapState { heap: Heap::empty(), end: HEAP_START }) };
 
+// SAFETY: `alloc` returns null or a block from the heap of at least
+// `layout`'s size and alignment, which the heap hands to no one else until
+// `dealloc` gives it back (heap crate, tested on the host); `dealloc` is
+// given only what `alloc` returned, with its layout - GlobalAlloc's own
+// contract on the caller. The lock keeps two CPUs out of the heap at once.
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // Small: from this CPU's own blocks (K200), filled from the heap
+        // a few at a time; no shared lock most of the time.
+        if let Some(class) = magazines::class_of(layout.size(), layout.align()) {
+            let mut cache = CPU_HEAP[mmu_cpu()].lock();
+            if let Some(block) = cache.take(class) {
+                return block as *mut u8;
+            }
+            let size = magazines::class_size(class);
+            // SAFETY: a power of two from 16 to 512, aligned to itself.
+            let whole = unsafe { Layout::from_size_align_unchecked(size, size) };
+            let mut state = self.state.lock();
+            let mut first = None;
+            for _ in 0..REFILL {
+                let pointer = match state.heap.allocate(whole) {
+                    Some(pointer) => pointer,
+                    None if first.is_none() && state.grow(HEAP_GROWTH) => continue,
+                    None => break,
+                };
+                match first {
+                    None => first = Some(pointer),
+                    Some(_) => {
+                        if cache.keep(class, pointer as usize).is_err() {
+                            state.heap.deallocate(pointer, whole);
+                            break;
+                        }
+                    }
+                }
+            }
+            return first.unwrap_or(ptr::null_mut());
+        }
         let mut state = self.state.lock();
         loop {
             if let Some(pointer) = state.heap.allocate(layout) {
@@ -420,14 +547,130 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        self.state.lock().heap.deallocate(pointer, layout);
+        // Small: kept by this CPU (K200); when it has a full stack of the
+        // class, half of them go back to the heap with this one.
+        if let Some(class) = magazines::class_of(layout.size(), layout.align()) {
+            let size = magazines::class_size(class);
+            let mut back = [0usize; magazines::MAGAZINE];
+            let count = {
+                let mut cache = CPU_HEAP[mmu_cpu()].lock();
+                if cache.keep(class, pointer as usize).is_ok() {
+                    return;
+                }
+                let half = cache.give_half(class, &mut back);
+                let _ = cache.keep(class, pointer as usize);
+                half
+            };
+            // SAFETY: as in alloc.
+            let whole = unsafe { Layout::from_size_align_unchecked(size, size) };
+            let mut state = self.state.lock();
+            for &block in &back[..count] {
+                let (start, freed) = state.heap.deallocate(block as *mut u8, whole);
+                if start + freed == state.end as usize && freed as u64 >= TRIM_AT {
+                    TRIM_WANTED.store(true, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        let mut state = self.state.lock();
+        let (start, size) = state.heap.deallocate(pointer, layout);
+        // A big free tail: given back later, from a place that may wait
+        // for the other CPUs (`trim_heap`), not here, where interrupts
+        // are off and the heap is locked (K85). A big free block short
+        // of the end may be one too: small blocks the CPUs keep (K200)
+        // can be all that lies past it, and trim_heap gives those back
+        // first.
+        if (start + size == state.end as usize && size as u64 >= TRIM_AT) || layout.size() as u64 >= TRIM_AT {
+            TRIM_WANTED.store(true, Ordering::Relaxed);
+        }
     }
+}
+
+/// How big a free tail of the heap must be to be given back: twice
+/// what the heap grows by, so that it does not grow and shrink again
+/// and again around one size.
+const TRIM_AT: u64 = 2 * HEAP_GROWTH;
+/// A free tail that big exists (`dealloc` saw it).
+static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Gives the frames of the heap's free tail back (K85), if `dealloc` saw
+/// one: called where waiting for the other CPUs is safe - after a system
+/// call, with interrupts on and no lock held. Returns the pages given
+/// back.
+///
+/// The tail first leaves the heap's free list (under the heap's lock),
+/// so nothing can be handed out there; then its pages are unmapped and
+/// every CPU forgets them, a batch at a time, before their frames are
+/// freed. The heap's end comes down only if nothing grew the heap
+/// meanwhile - growing maps at the end, past the tail, so the two never
+/// meet; if it did grow, the tail stays a hole in the heap's addresses.
+pub fn trim_heap() -> usize {
+    if !TRIM_WANTED.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    // The CPUs' small blocks (K200) back to the heap first: one kept at
+    // the heap's end would keep the whole tail from being given back.
+    for cpu in &CPU_HEAP {
+        let mut cache = cpu.lock();
+        let mut state = HEAP.state.lock();
+        for class in 0..magazines::CLASSES {
+            let size = magazines::class_size(class);
+            // SAFETY: as in alloc.
+            let whole = unsafe { Layout::from_size_align_unchecked(size, size) };
+            while let Some(block) = cache.take(class) {
+                // SAFETY: a block alloc took from the heap with this
+                // layout, kept by this CPU and handed to no one since.
+                unsafe { state.heap.deallocate(block as *mut u8, whole) };
+            }
+        }
+    }
+    let (start, end) = {
+        let mut state = HEAP.state.lock();
+        let end = state.end;
+        match state.heap.release_tail(end as usize, PAGE_SIZE as usize, TRIM_AT as usize) {
+            Some(new_end) => (new_end as u64, end),
+            None => return 0,
+        }
+    };
+    const BATCH: usize = 64;
+    let mut given = 0;
+    let mut at = start;
+    while at < end {
+        let mut frames = [PhysAddr::new(0); BATCH];
+        let mut count = 0;
+        let batch_start = at;
+        with_memory(|tables, _| {
+            while at < end && count < BATCH {
+                if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
+                    frames[count] = frame;
+                    count += 1;
+                }
+                at += PAGE_SIZE;
+            }
+        });
+        crate::tlb::kernel_unmapped(batch_start, at);
+        with_frames(|allocator| {
+            for &frame in &frames[..count] {
+                allocator.free(frame);
+            }
+        });
+        given += count;
+    }
+    let mut state = HEAP.state.lock();
+    if state.end == end {
+        state.end = start;
+    }
+    given
 }
 
 /// (bytes in use, bytes the heap holds).
 pub fn heap_usage() -> (usize, usize) {
+    // What the CPUs keep (K200) is free: not counted as used. Counted
+    // here, a CPU at a time, rather than in a word every CPU writes on
+    // every allocation.
+    let cached: usize = CPU_HEAP.iter().map(|cpu| cpu.lock().bytes()).sum();
     let state = HEAP.state.lock();
-    (state.heap.used(), state.heap.total())
+    (state.heap.used().saturating_sub(cached), state.heap.total())
 }
 
 // ---- device memory ------------------------------------------------------
@@ -479,8 +722,9 @@ impl PhysicalMemory for DirectMap {
                 .all(|page| tables.translate(phys_to_virt(PhysAddr::new(page))).is_some())
         });
         if mapped {
-            // SAFETY: every page of the range is mapped, checked above.
             let source = phys_to_virt(PhysAddr::new(address)).as_ptr::<u8>();
+            // SAFETY: every page of the range is mapped, checked above;
+            // the buffer is ours, and cannot overlap the direct map.
             unsafe { core::ptr::copy_nonoverlapping(source, buffer.as_mut_ptr(), buffer.len()) };
         }
         mapped
@@ -508,6 +752,8 @@ impl PhysicalMemory for DirectMap {
 const STACK_SLOT: u64 = 64 * 1024;
 const STACK_SLOTS: u64 = 16 * 1024; // 1 GiB of address space
 const STACK_PAGES: u64 = STACK_SLOT / PAGE_SIZE - 1;
+/// The bytes of a kernel stack below its top, all mapped.
+pub const STACK_BYTES: u64 = STACK_PAGES * PAGE_SIZE;
 
 struct Slots {
     next: u64,
@@ -590,13 +836,57 @@ impl Drop for KernelStack {
 /// 4 GiB.)
 static BOOT_FREE_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The frames kept for the kernel (K85): a 32nd of what is free at
+/// boot, at least 1 MiB and at most 64 MiB. Enough for the heap and the
+/// page tables of what programs are let do; the requests that would
+/// need more are refused first (`kernel_room`).
+pub fn kernel_reserve(free_at_boot: usize) -> usize {
+    const MIB_FRAMES: usize = (MIB / PAGE_SIZE) as usize;
+    (free_at_boot / 32).clamp(MIB_FRAMES, 64 * MIB_FRAMES)
+}
+
+/// Whether the kernel has room for what one request may allocate: free
+/// frames above half its reserve (K85). A request refused here gets
+/// OutOfMemory before it has taken anything; one let through finds,
+/// within the reserve's other half, what it needs.
+pub fn kernel_room() -> bool {
+    with_frames(|frames| frames.free_frames() > frames.reserve() / 2)
+}
+
 pub fn boot_free_frames() -> u64 {
     BOOT_FREE_FRAMES.load(Ordering::Relaxed)
 }
 
+/// Frames nothing outside the kernel's own pools holds: the free ones,
+/// the stacks kept for the next thread, and the kernel heap's pages
+/// (K85: the heap grows and gives back as it is used, so what it holds
+/// at one moment is no measure of a leak - its pages are counted as the
+/// heap's, whichever way it moved). The self-tests compare this before
+/// and after a round of programs: what a program's pages or page tables
+/// kept would show.
 pub fn unused_frames() -> usize {
     let waiting = SLOTS.lock().free.len();
-    with_memory(|_, frames| frames.free_frames()) + waiting * STACK_PAGES as usize
+    let heap_pages = HEAP.state.lock().heap.total() / PAGE_SIZE as usize;
+    let cached = CACHED.load(Ordering::Relaxed);
+    with_memory(|_, frames| frames.free_frames()) + cached + waiting * STACK_PAGES as usize + heap_pages
+}
+
+/// Whether a backtrace may read the word at `address`, having come from
+/// a frame at `from` (backtrace.rs): both on one thread's stack, above its
+/// guard page - a stack is mapped whole while it is in use - or both in
+/// the kernel image's data (the boot stack), not in the boot stack's guard
+/// page. A panic must not fault while it reports, so anything else is no.
+pub fn may_read_stack(from: u64, address: u64) -> bool {
+    let window = STACKS_START..STACKS_START + STACK_SLOTS * STACK_SLOT;
+    let slot = |a: u64| (window.contains(&a) && !is_stack_guard(a)).then(|| (a - STACKS_START) / STACK_SLOT);
+    let layout = kernel_layout();
+    let guard = layout.stack_guard..layout.stack_guard + PAGE_SIZE;
+    let in_image = |a: u64| layout.data.contains(&a) && !guard.contains(&a);
+    match (slot(from), slot(address)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => in_image(from) && in_image(address),
+        _ => false,
+    }
 }
 
 /// Whether `address` is in the guard page of some thread's stack.

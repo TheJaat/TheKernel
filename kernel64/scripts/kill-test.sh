@@ -1,0 +1,205 @@
+#!/bin/sh
+# kill-test.sh - each disk driver killed in the middle of its I/O (K82,
+# Era 15's measure): the system recovers, and nothing that was
+# acknowledged is lost.
+#
+#   usage: kill-test.sh IMAGE DISK LOG NETDISK BIG
+#
+# DISK is a test disk (make-test-disk: the programs, killcheck among
+# them). Four PCs at once, each with its system disk on another kind
+# of controller, and so another driver: virtio (blk), SATA (ahci), NVMe
+# (nvme), a USB stick (usb, its class driver usbstorage). On each, three times:
+#
+#   disk crash N                    the driver will die in the middle of
+#                                   its Nth write from now: half of it
+#                                   written, no answer (block_service.rs)
+#   with files killcheck write S 12 12 files of 8 KiB, each written and
+#                                   committed; every write the file
+#                                   service answered is said ("acked"),
+#                                   one that failed is tried again
+#
+# three times: `disk crash at 0` - the next write to the superblock, a
+# torn one; `disk crash 17` - the 17th write from now, whoever's;
+# `disk crash at 8` - the other superblock slot (TaajFS writes slot A,
+# block 0, and slot B, block 1, in turn, one per commit). At a place, not a
+# count, for the two that matter: since logd writes the system log to
+# the disk in the background (entry 163), the Nth write from now is
+# anyone's, and a count alone no longer lands on the superblock every
+# time (K?-kill-points, TheTaaJ entry 174). Then
+# `killcheck check` reads every file back in the running system, and
+# after the machine is off the disk image is checked on the host: the
+# volume healthy (tfstool dump), and every acked file exactly as
+# written (tfstool get) - on the medium, not only in fs's cache.
+#
+# A fifth PC, at the same time, for the network card: its driver (nic,
+# virtio) will die in the middle of sending its 200th frame from now
+# (`niccheck crash 200`), and `httpd` serves this host two downloads of
+# BIG (1 MiB, www/big.bin on NETDISK) through QEMU's own network. The
+# first is under way when the driver dies: its frames meanwhile are
+# lost, and TCP must send them again once init has started another
+# driver - the download whole, byte for byte. The second, after, on
+# the new driver.
+
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+NETDISK=$4
+BIG=$5
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG.*)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+# The last run's logs go first: the host's side below waits for
+# "httpd: serving" in $LOG.net, and found the old run's line there - its
+# downloads were tried before QEMU was listening (bug 4).
+# Not "$LOG".*: the test disks are $LOG.disk and $LOG.net.disk.
+for part in net blk ahci nvme usb; do
+    rm -f "$LOG.$part" "$LOG.$part.out" "$LOG.$part.clean"
+done
+rm -f "$LOG.net.got1" "$LOG.net.got2" "$LOG.net.curl1" "$LOG.net.curl2"
+# NAME:HOW - HOW is `disk crash`'s argument, commas for spaces.
+SETS="a:at,0 b:17 c:at,8"
+
+steps=""
+for set in $SETS; do
+    steps="$steps $(keys "disk crash $(echo "${set#*:}" | tr , ' ')") ret ~ $(keys "with files killcheck write ${set%:*} 12") ret ~~"
+done
+for set in $SETS; do
+    steps="$steps $(keys "with files killcheck check ${set%:*} 12") ret ~~"
+done
+steps="$steps $(keys 'echo == end ==') ret ~"
+
+# Each kind of disk: its QEMU options (the disk at $DISK.NAME).
+options() {
+    case $1 in
+        blk) echo "" ;;
+        # The CD on the SATA bus too: the PC's BIOS boots from it there.
+        ahci) echo "-device ahci,id=sata -drive if=none,id=cd,media=cdrom -device ide-cd,drive=cd,bus=sata.0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.2" ;;
+        nvme) echo "-drive file=$DISK.nvme,format=raw,if=none,id=n0 -device nvme,serial=taaj0001,drive=n0" ;;
+        # With no other disk, usb serves the stick as the system disk.
+        usb) echo "-device qemu-xhci,id=xhci -drive if=none,id=stick,format=raw,file=$DISK.usb -device usb-storage,bus=xhci.0,drive=stick" ;;
+    esac
+}
+
+DRIVERS="blk ahci nvme usb"
+echo "Booting four PCs - virtio, SATA, NVMe and USB disks - and killing each disk driver mid-write, three times (logs: $LOG.*)..."
+for driver in $DRIVERS; do
+    cp "$DISK" "$DISK.$driver" || fail "cannot copy the disk"
+    # The options first: in "DISK=... QEMU_ARGS=$(options)" the shell
+    # sets DISK before it runs `options`, which reads $DISK.
+    args=$(options $driver)
+    disk=""
+    [ "$driver" = blk ] && disk="$DISK.$driver"
+    DISK="$disk" KEYS="$steps" QEMU_ARGS="$args" SMP=2 SLOTS=3 \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.$driver" 150 > "$LOG.$driver.out" 2>&1 &
+done
+
+# The network card's PC: a port of this host passed to its port 80.
+port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+net_steps="$(keys 'niccheck crash 200') ret ~ $(keys 'httpd 80 /www 2') ret ~~ $(keys 'echo == end ==') ret ~"
+DISK="$NETDISK" KEYS="$net_steps" QEMU_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80 -device virtio-net-pci,netdev=n0" SMP=1 \
+    "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.net" 150 > "$LOG.net.out" 2>&1 &
+net_boot=$!
+# This host's side: once httpd serves, the two downloads. No time limit
+# of its own: qemu-boot.sh may first wait for free CPUs (boot-slots.sh),
+# under make test64 for minutes, with no QEMU yet and so nothing on the
+# port - a fixed 120 s here made the downloads run against nothing
+# (bug 4). It waits for the line, or for that boot to end.
+(
+    until grep -aq '^httpd: serving' "$LOG.net" 2>/dev/null; do
+        kill -0 $net_boot 2>/dev/null || break
+        sleep 0.1
+    done
+    for n in 1 2; do
+        # -S: curl's own error, if any, goes in the log with the time it
+        # waited - "000 0" alone said nothing (bug 4).
+        curl -sS --max-time 90 -o "$LOG.net.got$n" -w '%{http_code} %{size_download} after %{time_total} s\n' "http://127.0.0.1:$port/big.bin" > "$LOG.net.curl$n" 2>&1
+    done
+) &
+wait
+
+# The network card: killed mid-send, restarted, and both downloads whole.
+L="$LOG.net"
+tr -d '\r' < "$L" > "$L.clean"
+grep -aq '^== end ==$' "$L.clean" || fail "net: the steps did not all run"
+grep -aq '\[nic\] asked to die in the middle of sending frame 200 from now' "$L.clean" || fail "net: nic was not asked to die mid-send"
+grep -aq '\[nic\] dying mid-send, as asked' "$L.clean" || fail "net: nic did not die mid-send (fewer than 200 frames sent?)"
+grep -aq '\[init\] nic ended with code -1000 - restarting it' "$L.clean" || fail "net: init did not restart nic after it was killed"
+grep -aEq '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$' "$L.clean" || fail "net: the card's DMA was not switched off when nic was killed (K77)"
+grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "net: the kernel failed"
+for n in 1 2; do
+    cmp -s "$L.got$n" "$BIG" || fail "net: download $n is not BIG byte for byte (curl said: $(cat "$L.curl$n"))"
+done
+echo "net: nic killed mid-send and restarted while a download was under way; it and the next arrived whole ($(wc -c < "$BIG" | tr -d ' ') bytes each)"
+
+for driver in $DRIVERS; do
+    L="$LOG.$driver"
+    tr -d '\r' < "$L" > "$L.clean"
+    has() { grep -aEq "$1" "$L.clean" || fail "$driver: $2"; }
+    count() { grep -acE "$1" "$L.clean"; }
+    has '^== end ==$' "the steps did not all run"
+    # The program that serves the disk, and so the one killed: the
+    # driver's own name, but for the USB stick. Since K78 (USB as a bus,
+    # devices-usb-2) `usb` is the bus's driver and a stick is served by
+    # its class driver, `usbstorage` - the one `disk crash` reaches. The
+    # checks below asked for "[usb]" and found none of its lines.
+    program=$driver
+    [ "$driver" = usb ] && program=usbstorage
+    [ "$(count "\\[$program\\] asked to die in the middle of (write [0-9]+ from now|the next write to sector)")" = 3 ] || fail "$driver: was not asked three times to die mid-write"
+    # Where the two at a place landed: each superblock slot torn - 4 of
+    # its 8 sectors written.
+    has "\\[$program\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 0 written" "the superblock's write was not the one it died in"
+    has "\\[$program\\] dying mid-write, as asked: [0-9]+ of [0-9]+ sectors from sector 8 written" "the other superblock slot's write was not the one it died in"
+    [ "$(count "\\[$program\\] dying mid-write, as asked")" = 3 ] \
+        || fail "$driver: did not die mid-write three times ($(count "\\[$program\\] dying mid-write") times)"
+    [ "$(count "\\[init\\] $program ended with code -1000 - restarting it")" = 3 ] \
+        || fail "$driver: init did not restart it three times after it was killed"
+    # K77: each kill closed the driver's last bus-master handle, and the
+    # kernel switched the device's DMA off; each new driver, on again.
+    # At least so many: the network card's driver switches its own on
+    # too; only the disk's driver is killed.
+    if [ "$program" = "$driver" ]; then
+        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$')" -ge 3 ] \
+            || fail "$driver: its device's DMA was not switched off after each kill (K77)"
+        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering on, for its driver$')" -ge 4 ] \
+            || fail "$driver: its device's DMA was not switched on for each new driver (K77)"
+    else
+        # A class driver holds no handle of the controller's: the bus's
+        # driver does, and lives on - the controller's DMA stays on, and
+        # only the class driver is restarted (K78).
+        grep -aEq "^\[init\] $driver ended" "$L.clean" \
+            && fail "$driver: the bus's driver ended when only $program was killed"
+        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$')" = 0 ] \
+            || fail "$driver: the controller's DMA was switched off when only $program was killed"
+    fi
+    for set in $SETS; do
+        s=${set%:*}
+        has "^killcheck: wrote 12 of 12 files of 8192 bytes" "set $s: killcheck did not write all 12 files once the driver was back"
+        has "^killcheck: 12 files of $s, all as written$" "set $s: the files read back are not all as written"
+    done
+    grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "$driver: the kernel failed"
+    grep -aE '^\[init\] .* giving up' "$L.clean" && fail "$driver: init gave a service up"
+    # On the medium: the volume, then every acked file, byte for byte.
+    "$TFSTOOL" dump "$DISK.$driver" > "$L.dump" 2>&1 || fail "$driver: the disk image is not a healthy volume (tfstool dump: $L.dump)"
+    acked=$(grep -aoE '^killcheck: acked [a-z]+[0-9]+' "$L.clean" | sed 's/.* //')
+    [ "$(echo "$acked" | wc -w)" -ge 36 ] || fail "$driver: fewer than 36 writes acked"
+    for name in $acked; do
+        "$TFSTOOL" get "$DISK.$driver" "$name" > "$L.file" 2> /dev/null || fail "$driver: $name was acked, but is not on the disk"
+        python3 -I "$HERE/killcheck-file.py" "$name" "$L.file" || fail "$driver: $name was acked, but is not as written on the disk"
+    done
+    retried=$(count '^killcheck: [a-z]+[0-9]+: .* - trying again')
+    echo "$driver: killed mid-write 3 times and restarted; $(echo "$acked" | wc -w) writes acked, $retried tried again; all on the disk as written"
+done
+rm -f "$LOG".*.file
+echo "kill-test: every disk driver and the network card's recovered from being killed mid-I/O, and nothing acknowledged was lost"

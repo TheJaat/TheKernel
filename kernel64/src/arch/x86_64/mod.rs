@@ -1,6 +1,7 @@
 //! x86_64.
 
 mod apic;
+mod controller;
 pub mod cmos;
 pub mod context;
 mod entry;
@@ -13,8 +14,12 @@ mod pic;
 mod pit;
 pub mod platform;
 mod port;
+#[cfg(feature = "gdb-stub")]
+pub mod gdb;
 mod serial;
 pub mod smp;
+pub mod spec;
+pub mod split;
 pub mod syscall;
 
 pub use gdt::set_io_bitmap;
@@ -36,6 +41,40 @@ pub fn console_write_bytes(bytes: &[u8]) {
     serial::write_bytes(bytes);
 }
 
+/// Whether the console could take a chunk (console::CHUNK, twice that
+/// with every "\n" a "\r\n") without waiting (K22): the 16550's
+/// transmit FIFO is empty. (CHUNK's 16 bytes are 32 with every one a
+/// "\n": the last ones wait a little in `write_byte`.)
+pub fn console_empty() -> bool {
+    serial::transmit_empty()
+}
+
+/// The transmit interrupt on or off.
+pub fn console_transmit_interrupt(on: bool) {
+    serial::transmit_interrupt(on);
+}
+
+/// From the transmit interrupt: how many bytes of a program's output
+/// may go now, and writes them. `next` gives the next byte, None when
+/// there are no more; each "\n" is sent as "\r\n", so a FIFO of 16 takes
+/// 8 to 16 of them. Returns how many were taken.
+pub fn console_fill(mut next: impl FnMut() -> Option<u8>) -> usize {
+    let mut out = [0u8; serial::FIFO_SIZE];
+    let (mut n, mut taken) = (0, 0);
+    while n + 2 <= serial::FIFO_SIZE {
+        let Some(byte) = next() else { break };
+        taken += 1;
+        if byte == b'\n' {
+            out[n] = b'\r';
+            n += 1;
+        }
+        out[n] = byte;
+        n += 1;
+    }
+    serial::fill(&out[..n]);
+    taken
+}
+
 /// Replaces the bootloader's descriptor tables with the kernel's own:
 /// a GDT with kernel and user segments, a TSS with a separate stack for
 /// double faults, and an IDT that catches every CPU exception.
@@ -50,6 +89,7 @@ pub fn init_cpu() {
         idt::init();
         syscall::init();
         context::enable_fpu();
+        spec::init_cpu(true);
     }
 }
 
@@ -57,6 +97,17 @@ pub fn init_cpu() {
 ///
 /// Only as good as the moment it is asked: with interrupts on, the
 /// thread asking may be on another CPU by the time it uses the answer.
+/// This function's caller's frame pointer, for a backtrace: the frame
+/// record of whoever called this (always inlined, so: of the function it
+/// is written in).
+#[inline(always)]
+pub fn frame_pointer() -> u64 {
+    let frame: u64;
+    // SAFETY: reads a register; touches no memory.
+    unsafe { core::arch::asm!("mov {}, rbp", out(reg) frame, options(nomem, nostack, preserves_flags)) };
+    frame
+}
+
 pub fn cpu() -> usize {
     percpu::index()
 }
@@ -97,20 +148,44 @@ pub fn wait_for_interrupt() {
     unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
 }
 
-/// The clock to measure short times with, and how many of its steps
-/// make a second - by these names on every CPU. Here it is the
-/// time-stamp counter.
-pub fn clock() -> u64 {
-    tsc()
+/// The interrupt controller and the timer, as `arch::irq` has them
+/// (K165): the local APIC; the TSC and the local APIC's timer.
+/// A PC's devices see the CPUs' caches: nothing to do (K164).
+pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {}
+
+pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
+    &controller::CONTROLLER
 }
 
-/// Called when a driver waits for an interrupt that was switched off
-/// when it fired. No line on the PC is: every device interrupts with a
-/// message (MSI-X), which is one event and needs no switching off.
-pub fn rearm_interrupt(_source: u32) {}
+pub fn timer() -> &'static dyn crate::arch::irq::Timer {
+    &controller::TIMER
+}
+
+/// The clock to measure short times with, and how many of its steps
+/// make a second - by these names on every CPU: the timer's (here the
+/// time-stamp counter). Not through `timer()`: they are called often.
+pub fn clock() -> u64 {
+    crate::arch::irq::Timer::now(&controller::TIMER)
+}
 
 pub fn clock_hz() -> u64 {
-    platform::tsc_hz()
+    crate::arch::irq::Timer::hz(&controller::TIMER)
+}
+
+/// Makes this CPU's timer interrupt by the time `clock()` reads `at`, if
+/// it is set for later (K24). With interrupts off.
+pub fn timer_wake_by(at: u64) {
+    crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
+}
+
+/// This CPU idles: its ticks stop (K72). With interrupts off.
+pub fn timer_stop_ticks() {
+    crate::arch::irq::Timer::stop_ticks(&controller::TIMER);
+}
+
+/// This CPU has work: its ticks start again (K72). With interrupts off.
+pub fn timer_resume_ticks() {
+    crate::arch::irq::Timer::resume_ticks(&controller::TIMER);
 }
 
 /// A random number from the CPU itself - RDSEED, else RDRAND - if it
@@ -195,7 +270,7 @@ pub fn stop_other_cpus() {
     if STOPPING.swap(true, Ordering::AcqRel) {
         halt_forever();
     }
-    apic::nmi_others();
+    smp::nmi_others();
     // Long enough for them to get there. Not `delay_us`: it needs the
     // clock's speed, and this may be called before that is measured.
     for _ in 0..200_000 {
@@ -265,6 +340,46 @@ pub mod fault_tests {
         // SAFETY: none - this is meant to fault.
         let function: extern "C" fn() = unsafe { core::mem::transmute(address) };
         function();
+    }
+
+    /// A page of a program's - user-accessible, executable, one `ret` in
+    /// it - mapped in the lower half, where programs live, at 64 GiB.
+    /// For SMEP and SMAP (K84): the kernel may neither run it nor touch
+    /// it. Written through its frame in the direct map, as the kernel's
+    /// copies do.
+    fn user_page() -> u64 {
+        use kernel64::memory::addr::{phys_to_virt, VirtAddr};
+        use kernel64::paging::{Flags, PageSize};
+        const AT: u64 = 0x10_0000_0000;
+        crate::mm::with_memory(|tables, frames| {
+            let frame = frames.allocate().expect("a frame for the user page");
+            // SAFETY: a fresh frame, through the direct map.
+            unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0xC3, 4096) };
+            tables.map(VirtAddr::new(AT), frame, PageSize::Size4K, Flags::PRESENT | Flags::WRITABLE | Flags::USER, frames).expect("mapping it");
+        });
+        // On this CPU, with the kernel's own tables - where the page is:
+        // a CPU that last ran a program has that program's in CR3, and
+        // the test would find nothing there, not a protection. No
+        // interrupts from here, so the thread cannot move to another.
+        let _ = super::disable_interrupts();
+        // SAFETY: the kernel's tables, which map all the kernel uses.
+        unsafe { super::mmu::activate(crate::mm::kernel_root()) };
+        AT
+    }
+
+    /// Calls into a program's page: SMEP's fault.
+    pub fn execute_user() {
+        let address = core::hint::black_box(user_page() as *const ());
+        // SAFETY: none - this is meant to fault.
+        let function: extern "C" fn() = unsafe { core::mem::transmute(address) };
+        function();
+    }
+
+    /// Reads a program's page: SMAP's fault.
+    pub fn read_user() -> u8 {
+        let address = core::hint::black_box(user_page() as *const u8);
+        // SAFETY: none - this is meant to fault.
+        unsafe { address.read_volatile() }
     }
 
     /// Recurses until the boot stack runs into its guard page.

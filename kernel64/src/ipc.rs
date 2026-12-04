@@ -15,11 +15,17 @@
 //! Lock order, always: a process's handle table, then a channel's state,
 //! then a process's page tables. Never the other way round.
 //!
-//! A known limit, shared with other capability kernels: channels can
-//! keep each other alive in a cycle - end A in B's inbox, B in A's - once
-//! their owners close every handle. Sending an end through its own
-//! channel is refused (the one-step cycle); longer cycles leak until a
-//! cycle collector exists.
+//! Cycles (K66, TheTaaJ ipc-1). Channels could keep each other alive in
+//! a cycle - end A in B's inbox, B in A's - once their owners closed
+//! every handle, and nothing could free them. Now a send that would
+//! close a cycle is refused (InvalidArgument, as sending an end through
+//! its own channel always was): before an end travels, the channels its
+//! own channel holds ends of are followed, and theirs, and if the
+//! channel it is sent on is among them, it does not go. Chains - an end
+//! in an inbox, that channel's end in another - are allowed, and as deep
+//! as anyone likes. The search and the send are one step under NESTING,
+//! taken only for a message that carries channel ends, so two sends
+//! cannot each pass it and close a cycle between them.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -27,6 +33,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::{rights, Error};
+use kernel64::account::{self, Account};
 use kernel64::cap::{Handle, Rights};
 use kernel64::channel::{peer, Channel, Message};
 
@@ -52,22 +59,153 @@ pub enum Object {
     /// a handle to itself would be a cycle - but a process's handles
     /// are all closed the moment it ends, which breaks it.
     Process(Arc<process::Process>),
+    /// Memory running low (K86): ready while free frames are under
+    /// twice the kernel's reserve. Anyone may have one.
+    Pressure,
     /// The right to look at the whole system: memory, processes.
     System,
+    /// A port (K?-port): one wait for many channels.
+    Port(Arc<Port>),
     /// The right to ask the firmware to switch the machine off or reset
     /// it (AArch64's PSCI; power.rs). Only init is given one. (A PC
     /// has none: its power is ACPI's ports.)
     #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
     Power,
+    /// A device the kernel found, which its holder may ask for the
+    /// device's BARs, interrupt and DMA memory (device.rs, K75).
+    Device(Arc<crate::device::Device>),
+    /// A device's permission to do DMA (K77): bus mastering is on while
+    /// one of these is open, anywhere (device.rs). Held, never read:
+    /// what it does is done when the last is dropped.
+    #[allow(dead_code)]
+    BusMaster(Arc<crate::device::BusMaster>),
+    /// Memory of a program's that a device may reach (K80, device.rs):
+    /// mapped for it in the IOMMU while this is open. Held, never read.
+    #[allow(dead_code)]
+    DmaMapping(Arc<crate::device::DmaMapping>),
+    /// A scheduling context (K97): a priority and a budget, which a
+    /// thread may take on (SCHED_CONTEXT_BIND).
+    SchedContext(Arc<kernel64::policy::SchedContext>),
 }
 
 /// A handle in flight: the object and the rights it travels with.
 type Capability = (Object, Rights);
 
+/// A receiver waiting at an end (K62): where its message goes, for a
+/// sender to copy it straight there.
+struct Waiting {
+    process: Arc<process::Process>,
+    buffer: u64,
+    capacity: u64,
+    /// A sender is copying into it now.
+    busy: bool,
+    /// The length copied: the receive is done.
+    delivered: Option<u64>,
+    /// The priority the copied message carries (K65): a call's request
+    /// lends it to the receiver, as a queued one does when taken.
+    priority: Option<i8>,
+    /// And its sender's scheduling context (K98).
+    client: Option<Arc<kernel64::policy::SchedContext>>,
+}
+
+/// A channel's state: its messages, and who waits at each end with a
+/// buffer (K62). Behaves as the channel itself otherwise.
+struct State {
+    channel: Channel<Capability>,
+    waiting: [Option<Waiting>; 2],
+}
+
+impl core::ops::Deref for State {
+    type Target = Channel<Capability>;
+    fn deref(&self) -> &Channel<Capability> {
+        &self.channel
+    }
+}
+
+impl core::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Channel<Capability> {
+        &mut self.channel
+    }
+}
+
 struct Shared {
-    state: IrqLock<Channel<Capability>>,
+    state: IrqLock<State>,
     /// readable[n]: threads waiting for a message at end n.
     readable: [WaitQueue; 2],
+    /// writable[n]: threads waiting for room to send from end n (K64) -
+    /// woken when the other end takes a message, or closes.
+    writable: [WaitQueue; 2],
+    /// Channel ends in messages waiting in either inbox (K66): the cycle
+    /// search passes a channel holding none without locking it. Raised
+    /// only under NESTING; lowered when they are taken or destroyed.
+    carried: AtomicUsize,
+    /// Whose it is (K103): the account of the program that made it,
+    /// given back its count when the channel goes. None for the kernel's.
+    account: Option<Arc<Account>>,
+    /// The ports told when an end becomes ready (K?-port). Taken after
+    /// the channel's state is let go, before a port's.
+    watches: IrqLock<Vec<Watch>>,
+}
+
+/// A port's binding, as the channel keeps it.
+struct Watch {
+    port: alloc::sync::Weak<Port>,
+    end: usize,
+    what: u64,
+    key: u64,
+}
+
+impl Shared {
+    /// A message at `end`, or its peer gone: who waits, and the ports.
+    fn readable_now(&self, end: usize) {
+        self.readable_lending(end, None);
+    }
+
+    /// `readable_now`, whoever waits to receive at `end` lent `priority`
+    /// (K65): a call's request.
+    fn readable_lending(&self, end: usize, priority: Option<i8>) {
+        self.readable[end].wake_all_lending(priority);
+        self.tell_ports(end, abi::wait::READY);
+    }
+
+    /// `readable_now` for a message sent by a thread serving a call
+    /// (K199): most likely the answer its caller waits for, woken onto
+    /// this CPU (`WaitQueue::wake_all_answering`).
+    fn readable_answering(&self, end: usize) {
+        self.readable[end].wake_all_answering();
+        self.tell_ports(end, abi::wait::READY);
+    }
+
+    /// The wake-up a sent message makes: lending for a call's request
+    /// (`priority`), as an answer if the sender serves a call and lends
+    /// nothing, else plain.
+    fn readable_after_send(&self, end: usize, priority: Option<i8>, answering: bool) {
+        if priority.is_none() && answering {
+            self.readable_answering(end);
+        } else {
+            self.readable_lending(end, priority);
+        }
+    }
+
+    /// Room to send from `end`, or its peer gone (K64).
+    fn writable_now(&self, end: usize) {
+        self.writable[end].wake_all();
+        self.tell_ports(end, abi::wait::WRITABLE);
+    }
+
+    fn tell_ports(&self, end: usize, what: u64) {
+        let mut watches = self.watches.lock();
+        if watches.is_empty() {
+            return;
+        }
+        // Ports gone since: their bindings with them.
+        watches.retain(|watch| watch.port.strong_count() > 0);
+        for watch in watches.iter().filter(|w| w.end == end && w.what == what) {
+            if let Some(port) = watch.port.upgrade() {
+                port.post(watch.key);
+            }
+        }
+    }
 }
 
 pub struct ChannelEnd {
@@ -85,15 +223,27 @@ pub fn live_channels() -> usize {
 impl Drop for Shared {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
+        if let Some(account) = &self.account {
+            account.uncharge_object(account::Object::Channels, 1);
+        }
     }
 }
 
-/// A new channel: its two ends.
+/// A new channel: its two ends. The kernel's own, counted against no one.
 pub fn channel() -> (Object, Object) {
+    channel_for(None)
+}
+
+/// A new channel counted against `account` while it lives (K103).
+fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
     LIVE.fetch_add(1, Ordering::Relaxed);
     let shared = Arc::new(Shared {
-        state: IrqLock::new(Channel::new(abi::CHANNEL_QUEUE_MAX)),
+        state: IrqLock::new(State { channel: Channel::new(abi::CHANNEL_QUEUE_MAX), waiting: [None, None] }),
         readable: [WaitQueue::new(), WaitQueue::new()],
+        writable: [WaitQueue::new(), WaitQueue::new()],
+        carried: AtomicUsize::new(0),
+        account,
+        watches: IrqLock::new(Vec::new()),
     });
     let end = |n| Object::Channel(Arc::new(ChannelEnd { shared: Arc::clone(&shared), end: n }));
     (end(0), end(1))
@@ -114,10 +264,55 @@ impl ChannelEnd {
     }
 }
 
+/// Taken for the whole of a send that carries channel ends (K66): the
+/// cycle search, and the send. After the handle table's lock, before any
+/// channel's.
+static NESTING: IrqLock<()> = IrqLock::new(());
+
+/// Whether a channel holding an end of `from` would be in a cycle with
+/// `to`: whether `to` is `from`, or among the channels whose ends `from`
+/// holds, and theirs (K66). Under NESTING: nothing else can add an end to
+/// any inbox meanwhile. Each channel's lock is taken alone, in turn.
+fn reaches(from: &Arc<Shared>, to: &Arc<Shared>) -> bool {
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut next = alloc::vec![Arc::clone(from)];
+    while let Some(channel) = next.pop() {
+        if Arc::ptr_eq(&channel, to) {
+            return true;
+        }
+        if channel.carried.load(Ordering::Relaxed) == 0 || !seen.insert(Arc::as_ptr(&channel) as usize) {
+            continue;
+        }
+        let state = channel.state.lock();
+        for message in state.queued() {
+            for (object, _) in &message.handles {
+                if let Object::Channel(end) = object {
+                    next.push(Arc::clone(&end.shared));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How many channel ends are among `handles`.
+fn ends_in(handles: &[Capability]) -> usize {
+    handles.iter().filter(|(object, _)| matches!(object, Object::Channel(_))).count()
+}
+
 impl Drop for ChannelEnd {
     fn drop(&mut self) {
-        let unread = self.shared.state.lock().close(self.end);
-        self.shared.readable[peer(self.end)].wake_all();
+        // Its receiver's place too (K62): nobody will receive here now.
+        let (unread, waiting) = {
+            let mut state = self.shared.state.lock();
+            (state.close(self.end), state.waiting[self.end].take())
+        };
+        drop(waiting);
+        let ends: usize = unread.iter().map(|m| ends_in(&m.handles)).sum();
+        self.shared.carried.fetch_sub(ends, Ordering::Relaxed);
+        self.shared.readable_now(peer(self.end));
+        // A send to a closed end fails at once: no longer a wait.
+        self.shared.writable_now(peer(self.end));
         bury(unread);
     }
 }
@@ -180,7 +375,11 @@ pub fn create(out: u64) -> Result<u64, Error> {
         if table.room() < 2 {
             return Err(Error::TooManyHandles);
         }
-        let (a, b) = channel();
+        // Counted against its maker (K103): refused at the limit.
+        if !process.account.charge_object(account::Object::Channels, 1) {
+            return Err(Error::OutOfMemory);
+        }
+        let (a, b) = channel_for(Some(Arc::clone(&process.account)));
         [table.insert(a, Rights::ALL)?, table.insert(b, Rights::ALL)?]
     };
     process::copy_to_user(out, &handles_to_bytes(&handles))?;
@@ -188,8 +387,28 @@ pub fn create(out: u64) -> Result<u64, Error> {
 }
 
 pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) -> Result<u64, Error> {
+    send_lending(handle, data, length, handles, count, None)
+}
+
+/// `send`, the message carrying `priority` to lend whoever takes it
+/// (K65): a call's request carries its caller's.
+fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64, priority: Option<i8>) -> Result<u64, Error> {
     if length > abi::MESSAGE_MAX || count > abi::MESSAGE_HANDLES_MAX {
         return Err(Error::InvalidArgument);
+    }
+    // Read before any lock, as `call` reads its priority (K199).
+    let answering = crate::threads::answering();
+    // A request that lends its priority charges its server's time to
+    // the caller's budget, if it runs on one (K98).
+    let client = priority.and_then(|_| crate::threads::current_context());
+    // One copy (K62): a message with no handles, to a receiver already
+    // waiting with room, goes straight from this process's memory into
+    // its buffer - no queue, nothing allocated. Anything else, or if the
+    // copy cannot be made, is queued as before.
+    if count == 0 {
+        if let Some(sent) = send_direct(handle, data, length, priority, client.clone(), answering) {
+            return sent;
+        }
     }
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
@@ -199,31 +418,199 @@ pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) ->
     let process = me()?;
     let mut table = process.handles.lock();
     let end = Arc::clone(table.get(handle, Rights(rights::SEND))?.channel()?);
+    // Its bytes counted against the sender while they wait (K103): a
+    // program cannot fill the kernel's heap with messages nobody reads.
+    // A message's handles are counted where they came from.
+    let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length).ok_or(Error::OutOfMemory)?;
+    // A channel end may not travel where it would close a cycle (K66).
+    let travelling: Vec<Arc<Shared>> = to_move
+        .iter()
+        .filter_map(|&h| match table.get(h, Rights(0)) {
+            Ok(Object::Channel(other)) => Some(Arc::clone(&other.shared)),
+            _ => None,
+        })
+        .collect();
+    let nesting = (!travelling.is_empty()).then(|| NESTING.lock());
+    if travelling.iter().any(|other| reaches(other, &end.shared)) {
+        return Err(Error::InvalidArgument);
+    }
     let mut state = end.shared.state.lock();
     // Every check before anything moves: after this point nothing fails.
     state.can_send(end.end)?;
     let moved = table.remove_all(&to_move, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
-    if state.send(end.end, Message { data, handles: moved }).is_err() {
+    end.shared.carried.fetch_add(ends_in(&moved), Ordering::Relaxed);
+    if state.send(end.end, Message { data, handles: moved, charge: Some(charge), priority, client }).is_err() {
         unreachable!("can_send said yes");
     }
     drop(state);
+    drop(nesting);
     drop(table);
-    end.shared.readable[peer(end.end)].wake_all();
+    crate::tracing::point(abi::trace::kind::SEND, length);
+    end.shared.readable_after_send(peer(end.end), priority, answering);
     Ok(0)
 }
 
+/// `send`'s one copy (K62): Some(result) if the message went straight
+/// to a waiting receiver (or the end refused it), None to queue it.
+/// A call's request lends its `priority` here too (K65): to the receiver,
+/// as its wake-up comes, and again as it takes the copy.
+fn send_direct(
+    handle: Handle,
+    data: u64,
+    length: u64,
+    priority: Option<i8>,
+    client: Option<Arc<kernel64::policy::SchedContext>>,
+    answering: bool,
+) -> Option<Result<u64, Error>> {
+    let end = Arc::clone(me().ok()?.handles.lock().get(handle, Rights(rights::SEND)).ok()?.channel().ok()?);
+    let to = peer(end.end);
+    // The receiver, claimed: nobody else copies into it meanwhile.
+    let (receiver, buffer) = {
+        let mut state = end.shared.state.lock();
+        if state.can_send(end.end).is_err() || state.peek(to) != Ok(None) {
+            return None;
+        }
+        let waiting = state.waiting[to].as_mut().filter(|w| !w.busy && w.delivered.is_none() && length <= w.capacity)?;
+        waiting.busy = true;
+        (Arc::clone(&waiting.process), waiting.buffer)
+    };
+    let copied = process::copy_between(&receiver, buffer, data, length);
+    {
+        let mut state = end.shared.state.lock();
+        if let Some(waiting) = state.waiting[to].as_mut() {
+            waiting.busy = false;
+            if copied.is_ok() {
+                waiting.delivered = Some(length);
+                waiting.priority = priority;
+                waiting.client = client;
+            }
+        }
+    }
+    copied.ok()?;
+    crate::tracing::point(abi::trace::kind::SEND, length);
+    end.shared.readable_after_send(to, priority, answering);
+    Some(Ok(0))
+}
+
 pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64) -> Result<u64, Error> {
+    receive_until(handle, buffer, capacity, handles, handle_capacity, None)
+}
+
+/// call::CHANNEL_CALL (K61): a send, then a receive at the same end.
+pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
+    let words = handles_from_user(request, abi::CALL_REQUEST_WORDS as u64)?;
+    me()?.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?;
+    // The request carries the caller's priority (K65, K98's first step):
+    // the server works at it until it takes its next message. Only a
+    // call's: its caller waits for the answer, so the server is working
+    // for it. A plain send may be anything - a driver's news to a
+    // program that then computes for an hour - and lends nothing. Read
+    // here, before any lock is taken: the scheduler has locks of its own.
+    let priority = crate::threads::running_priority();
+    send_lending(handle, words[0], words[1], words[2], words[3], priority)?;
+    let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
+    // The answer is not a new request: whatever this thread was lent for
+    // the one it is serving (a server calling another) it keeps.
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false)
+}
+
+/// A receive that gives up with TimedOut at tick `deadline`, if any.
+fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
+    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true)
+}
+
+/// The receive; `serving`: the message taken is the next one this thread
+/// serves (K65) - false for a call's answer.
+fn receive_serving(
+    handle: Handle,
+    buffer: u64,
+    capacity: u64,
+    handles: u64,
+    handle_capacity: u64,
+    deadline: Option<u64>,
+    serving: bool,
+) -> Result<u64, Error> {
     let process = me()?;
     let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::RECEIVE))?.channel()?);
     loop {
-        // Wait for a message (or a closed peer: peek's error).
-        if !end.shared.readable[end.end].wait_while(|| matches!(end.shared.state.lock().peek(end.end), Ok(None))) {
-            return Err(Error::Interrupted);
+        // Nothing here yet: say where a message may go (K62), so that a
+        // sender can copy it straight into the buffer - if nobody else
+        // waits at this end already.
+        let mine = {
+            let mut state = end.shared.state.lock();
+            let free = matches!(state.peek(end.end), Ok(None)) && state.waiting[end.end].is_none();
+            if free {
+                state.waiting[end.end] = Some(Waiting { process: Arc::clone(&process), buffer, capacity, busy: false, delivered: None, priority: None, client: None });
+            }
+            free
+        };
+        // Wait for a message (or a closed peer: peek's error), or one
+        // copied in.
+        let empty = || {
+            let state = end.shared.state.lock();
+            matches!(state.peek(end.end), Ok(None)) && !state.waiting[end.end].as_ref().is_some_and(|w| w.delivered.is_some())
+        };
+        // Nothing to take: done with the last message, and with any
+        // priority lent for it (K65). Not before a message that is
+        // already here: a thread woken by a call's request, lent its
+        // priority, then asking for it (after OBJECT_WAIT, say) would
+        // otherwise drop the loan and could lose its CPU before taking
+        // the message that brings the loan back. If one comes after
+        // this look, its wake-up lends again.
+        if serving && empty() {
+            crate::threads::served();
         }
+        let queue = &end.shared.readable[end.end];
+        let waited = match deadline {
+            None => {
+                if queue.wait_while(empty) {
+                    Ok(())
+                } else {
+                    Err(Error::Interrupted)
+                }
+            }
+            Some(_) => match crate::threads::wait_any_until(&[queue], deadline, empty) {
+                crate::threads::Waited::Done => Ok(()),
+                crate::threads::Waited::Interrupted => Err(Error::Interrupted),
+                crate::threads::Waited::TimedOut => Err(Error::TimedOut),
+            },
+        };
+        if mine {
+            // Ours taken back - with its message if one was copied in. A
+            // copy under way is let finish: its message must not be lost.
+            loop {
+                let mut state = end.shared.state.lock();
+                match state.waiting[end.end].as_ref() {
+                    Some(w) if w.busy => {
+                        drop(state);
+                        crate::threads::yield_now();
+                    }
+                    Some(w) if w.delivered.is_some() => {
+                        let (length, sender) = (w.delivered.unwrap_or(0), w.priority);
+                        let client = state.waiting[end.end].take().and_then(|w| w.client);
+                        drop(state);
+                        // Served at its sender's priority, as a queued
+                        // message is (K65) - with no lock held.
+                        if serving {
+                            crate::threads::serve_at(sender, client);
+                        }
+                        end.shared.writable_now(peer(end.end));
+                        crate::tracing::point(abi::trace::kind::RECEIVE, length);
+                        return Ok(length);
+                    }
+                    _ => {
+                        state.waiting[end.end] = None;
+                        break;
+                    }
+                }
+            }
+        }
+        waited?;
 
         let mut table = process.handles.lock();
         let mut state = end.shared.state.lock();
-        // Someone else holding this end may have taken it meanwhile.
+        // Someone else holding this end may have taken it meanwhile (and
+        // the loan its wake-up came with is given back above).
         let Some((length, count)) = state.peek(end.end)? else { continue };
         if length as u64 > capacity || count as u64 > handle_capacity {
             return Err(Error::BufferTooSmall);
@@ -236,14 +623,24 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
         // Nothing can fail now: take the message, install its handles.
         let message = state.receive(end.end).expect("peeked");
         drop(state);
+        let (sender, client) = (message.priority, message.client);
+        end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
+        // Room for one more: who waits to send to this end (K64).
+        end.shared.writable_now(peer(end.end));
         let installed: Vec<Handle> = message
             .handles
             .into_iter()
             .map(|(object, rights)| table.insert(object, rights).expect("room checked"))
             .collect();
         drop(table);
+        // Served at its sender's priority, if that is more important
+        // than this thread's own (K65) - with no lock held.
+        if serving {
+            crate::threads::serve_at(sender, client);
+        }
         process::copy_to_user(buffer, &message.data)?;
         process::copy_to_user(handles, &handles_to_bytes(&installed))?;
+        crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
         return Ok(length as u64 | (count as u64) << 32);
     }
 }
@@ -334,6 +731,9 @@ fn spawn_from(
             return Err(Error::TooManyHandles);
         }
     }
+    // Counted against its starter while it runs (K103): refused at the
+    // limit, before anything is loaded.
+    let started = account::Charge::take(&process.account, account::Object::Processes, 1).ok_or(Error::OutOfMemory)?;
     let name = core::str::from_utf8(&name).ok().filter(|name| !name.is_empty());
     // The file: built in, or in the caller's memory object.
     //
@@ -346,6 +746,9 @@ fn spawn_from(
     // first, into fresh frames, so that what is checked is what runs.
     // Either way nothing goes through the kernel's heap, which never
     // gives memory back: a 40 MB program would leave it 40 MB bigger.
+    // The priority of whoever made the program file's object, if a
+    // program did (below).
+    let mut inherited = None;
     let loaded = match image {
         None => {
             let (program, file) = name.and_then(crate::programs::find).ok_or(Error::NotFound)?;
@@ -356,14 +759,21 @@ fn spawn_from(
                 Object::Memory(object) => Arc::clone(object),
                 _ => return Err(Error::WrongType),
             };
-            if !object.owned() || object.size() > abi::PROGRAM_IMAGE_MAX {
+            if !object.owned() || object.pager().is_some() || object.size() > abi::PROGRAM_IMAGE_MAX {
                 return Err(Error::InvalidArgument);
             }
             let program = name.ok_or(Error::InvalidArgument)?;
             // The limit of whoever made the file's object: the program
             // that asked for this one (process::load_limited says why).
             let limit = object.account().map(|account| account.limit());
-            if Arc::strong_count(&object) == 2 {
+            inherited = object.maker_priority();
+            // Sealed, nobody can change it (J58), and its read-only pages
+            // are shared (J29). Otherwise held only here and by the
+            // caller, whose threads wait in this call, it is read as it
+            // is; held anywhere else, it is copied first.
+            if object.sealed() {
+                process::load_sealed(program, &object, limit)
+            } else if Arc::strong_count(&object) == 2 {
                 process::load_limited(program, &*object, limit)
             } else {
                 let copy = object.copy().ok_or(Error::OutOfMemory)?;
@@ -383,11 +793,24 @@ fn spawn_from(
                 "[process] {} {:?}: the program is bigger than the memory limit ({} MiB)",
                 process.pid,
                 process.name,
-                (process.account.limit() * abi::PAGE_SIZE) >> 20
+                (process.account.limit() * kernel64::memory::addr::PAGE_SIZE) >> 20
             );
             Error::OutOfMemory
         }
     })?;
+
+    // The child holds its count in its starter's account until it ends.
+    *loaded.started_by.lock() = Some(started);
+
+    // A child takes the priority of the one who asked for it - its
+    // `nice` (K190, journal entry 130) - the way it takes its memory
+    // limit: from whoever made the program file's object, not from init,
+    // which loads every program. Never above the child's own ceiling (0):
+    // a program at nice 10 starts its children at 10, but the shell, whom
+    // init puts at -5, does not start everything at -5.
+    if let Some(priority) = inherited {
+        loaded.set_sched_priority(priority.clamp(loaded.sched_ceiling(), abi::sched::LOWEST));
+    }
 
     // 3. Nothing fails from here on.
     let mut table = process.handles.lock();
@@ -395,10 +818,168 @@ fn spawn_from(
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
     let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
     process::start(&loaded, given, argument);
-    // The handle lets its holder wait for the process, and end it; and
-    // pass it on (the shell's `run` relies on it), so that whoever asked
-    // for the program can do both.
-    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::TRANSFER | rights::KILL))
+    // The handle lets its holder wait for the process, end it, and debug
+    // it (K142); and pass it on (the shell's `run` relies on it), so that
+    // whoever asked for the program can do all three; and copy it - init
+    // keeps a copy of each service's with keeper (K147), for an init
+    // started again to adopt the service.
+    table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::DUPLICATE | rights::TRANSFER | rights::KILL | rights::DEBUG))
+}
+
+/// SCHED_SET's and SCHED_GET's target process: this one (`id` 0), or
+/// the one `id` names - with KILL for setting, as whoever started it
+/// holds: who may end a process may as well say when it runs.
+fn sched_process(id: Handle, setting: bool) -> Result<Arc<process::Process>, Error> {
+    if id == 0 {
+        return me();
+    }
+    let needed = if setting { Rights(rights::KILL) } else { Rights(0) };
+    match me()?.handles.lock().get(id, needed)? {
+        Object::Process(target) => Ok(Arc::clone(target)),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// SCHED_SET/SCHED_GET's target thread: the calling one (`id` 0) or one
+/// of this process's own.
+/// THREAD_INTERRUPT (J59): thread `id` of this process stops its wait -
+/// now if it waits (woken, it finds itself asked and gives up), else at
+/// its next. Only this process's threads: one program cannot cut short
+/// another's.
+pub fn thread_interrupt(id: u64) -> Result<u64, Error> {
+    let process = me()?;
+    if !process.thread_ids().contains(&id) {
+        return Err(Error::NotFound);
+    }
+    // Asked first, then woken: a wait that has begun finds the request
+    // when it wakes; one about to begin finds it before it sleeps
+    // (threads.rs, rule 2: it announces itself, then looks).
+    process.ask_interrupt(id);
+    crate::threads::wake(id);
+    Ok(0)
+}
+
+fn sched_thread(id: u64) -> Result<kernel64::sched::ThreadId, Error> {
+    if id == 0 {
+        return Ok(crate::threads::current());
+    }
+    if me()?.thread_ids().contains(&id) { Ok(id) } else { Err(Error::NotFound) }
+}
+
+/// The CPUs there are, one bit each.
+fn cpus_there() -> u64 {
+    let cpus = crate::threads::cpus();
+    if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 }
+}
+
+/// An affinity limited to the CPUs there are; InvalidArgument if it
+/// names none of them.
+fn sched_affinity(value: u64) -> Result<u64, Error> {
+    let there = cpus_there();
+    if value & there == 0 { Err(Error::InvalidArgument) } else { Ok(value & there) }
+}
+
+/// SCHED_SET (journal entry 124): a thread's or a process's priority or
+/// CPUs, or a process's ceiling. Nothing more important than the
+/// caller's own ceiling can be given, to anyone: a program cannot start
+/// a child and make it more important than itself is allowed to be.
+pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Error> {
+    use abi::sched;
+    let ceiling = me()?.sched_ceiling();
+    let priority = |value: u64| {
+        let priority = sched::priority(value);
+        if priority < ceiling { Err(Error::AccessDenied) } else { Ok(priority) }
+    };
+    match (target, what) {
+        (sched::THREAD, sched::PRIORITY) => {
+            let (thread, priority) = (sched_thread(id)?, priority(value)?);
+            crate::threads::set_priority(thread, priority);
+        }
+        (sched::THREAD, sched::AFFINITY) => {
+            let (thread, affinity) = (sched_thread(id)?, sched_affinity(value)?);
+            crate::threads::set_affinity(thread, affinity);
+        }
+        (sched::PROCESS, sched::PRIORITY) => {
+            let (process, priority) = (sched_process(id, true)?, priority(value)?);
+            process.set_sched_priority(priority);
+            for thread in process.thread_ids() {
+                crate::threads::set_priority(thread, priority);
+            }
+        }
+        (sched::PROCESS, sched::AFFINITY) => {
+            let (process, affinity) = (sched_process(id, true)?, sched_affinity(value)?);
+            process.set_sched_affinity(affinity);
+            for thread in process.thread_ids() {
+                crate::threads::set_affinity(thread, affinity);
+            }
+        }
+        (sched::PROCESS, sched::CEILING) => {
+            let (process, ceiling) = (sched_process(id, true)?, priority(value)?);
+            process.set_sched_ceiling(ceiling);
+        }
+        _ => return Err(Error::InvalidArgument),
+    }
+    Ok(0)
+}
+
+/// The longest period a scheduling context may have: ten seconds. (A
+/// longer one would let a thread run its whole budget and then stop for
+/// as long - nothing a period is for.)
+const LONGEST_PERIOD: u64 = 10_000_000_000;
+
+/// call::SCHED_CONTEXT_CREATE (K97): a scheduling context of `level`'s
+/// priority, `capacity` nanoseconds in each `period` - for whoever may
+/// give that priority (its ceiling, as SCHED_SET). It may then hand
+/// the context to others, as any handle; a program can make none more
+/// important than it could already run at, so a context only ever
+/// limits, never raises (whoever has a better ceiling makes those). A
+/// capacity of the whole period is no limit: a priority alone.
+pub fn sched_context_create(level: u64, capacity: u64, period: u64) -> Result<u64, Error> {
+    let process = me()?;
+    let priority = abi::sched::priority(level);
+    if priority < process.sched_ceiling() {
+        return Err(Error::AccessDenied);
+    }
+    if level > abi::sched::level(abi::sched::LOWEST) || period == 0 || period > LONGEST_PERIOD || capacity == 0 || capacity > period {
+        return Err(Error::InvalidArgument);
+    }
+    let context = kernel64::policy::SchedContext::new(priority as i8, capacity, period, crate::threads::now_ns());
+    let handle = process.handles.lock().insert(Object::SchedContext(Arc::new(context)), Rights(rights::TRANSFER))?;
+    Ok(handle as u64)
+}
+
+/// call::SCHED_CONTEXT_BIND (K97): the calling thread takes on the
+/// context `handle` names - its priority and its budget - or, with
+/// `leave` set, leaves the one it has and gets back its own priority.
+pub fn sched_context_bind(handle: Handle, leave: u64) -> Result<u64, Error> {
+    if leave != 0 {
+        crate::threads::bind_context(None);
+        return Ok(0);
+    }
+    let context = match me()?.handles.lock().get(handle, Rights(0))? {
+        Object::SchedContext(context) => Arc::clone(context),
+        _ => return Err(Error::WrongType),
+    };
+    crate::threads::bind_context(Some(context));
+    Ok(0)
+}
+
+/// SCHED_GET: what SCHED_SET sets, and the calling thread's number.
+pub fn sched_get(target: u64, id: u64, what: u64) -> Result<u64, Error> {
+    use abi::sched;
+    match (target, what) {
+        (sched::THREAD, sched::THREAD_ID) if id == 0 => Ok(crate::threads::current()),
+        (sched::THREAD, sched::PRIORITY | sched::AFFINITY) => {
+            let (priority, affinity) = crate::threads::scheduling(sched_thread(id)?).ok_or(Error::NotFound)?;
+            // An affinity is read as the CPUs there are: "any CPU" is
+            // kept as every bit, but a program sees only real ones.
+            Ok(if what == sched::PRIORITY { sched::level(priority) } else { affinity & cpus_there() })
+        }
+        (sched::PROCESS, sched::PRIORITY) => Ok(sched::level(sched_process(id, false)?.sched_priority())),
+        (sched::PROCESS, sched::AFFINITY) => Ok(sched_process(id, false)?.sched_affinity() & cpus_there()),
+        (sched::PROCESS, sched::CEILING) => Ok(sched::level(sched_process(id, false)?.sched_ceiling())),
+        _ => Err(Error::InvalidArgument),
+    }
 }
 
 /// Asks for a process to be ended.
@@ -478,11 +1059,17 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
 /// Sends a message from the kernel itself, on a channel end it holds.
 pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Result<(), Error> {
     let end = end.channel()?;
-    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles }).map_err(|(error, rejected)| {
+    // The kernel's own messages carry only ends it has just made, which
+    // can be in no cycle; they are counted all the same (K66).
+    let ends = ends_in(&handles);
+    let nesting = (ends > 0).then(|| NESTING.lock());
+    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None, priority: None, client: None }).map_err(|(error, rejected)| {
         bury([rejected]);
         error
     })?;
-    end.shared.readable[peer(end.end)].wake_all();
+    end.shared.carried.fetch_add(ends, Ordering::Relaxed);
+    drop(nesting);
+    end.shared.readable_now(peer(end.end));
     Ok(())
 }
 
@@ -496,7 +1083,7 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
     }
     // Counted against its maker for as long as it lives, wherever its
     // handles go: the object gives the pages back when it is dropped.
-    let pages = size.div_ceil(abi::PAGE_SIZE);
+    let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
     if !process.account.charge(pages) {
         return Err(Error::OutOfMemory);
     }
@@ -505,14 +1092,59 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
         return Err(Error::OutOfMemory);
     };
     object.charged_to(Arc::clone(&process.account));
+    object.made_at(process.sched_priority());
     let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), Rights::ALL);
     handle
 }
 
-pub fn memory_map(handle: Handle, writable: u64) -> Result<u64, Error> {
-    let writable = match writable {
-        0 => false,
-        1 => true,
+/// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
+pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
+    if size == 0 || size > abi::MEMORY_MAX || flags & !abi::pager::SWAP != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let process = me()?;
+    let pager = match process.handles.lock().get(channel, Rights(rights::SEND))? {
+        end @ Object::Channel(_) => end.clone(),
+        _ => return Err(Error::WrongType),
+    };
+    if process.handles.lock().room() == 0 {
+        return Err(Error::TooManyHandles);
+    }
+    let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0).ok_or(Error::OutOfMemory)?;
+    // Its pages are counted against its maker as they arrive.
+    object.charged_to(Arc::clone(&process.account));
+    object.made_at(process.sched_priority());
+    let object = Arc::new(object);
+    crate::reclaim::paged_made(&object);
+    let handle = process.handles.lock().insert(Object::Memory(object), Rights::ALL);
+    handle
+}
+
+/// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory.
+pub fn memory_supply(handle: Handle, offset: u64, page: u64) -> Result<u64, Error> {
+    let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    if offset % size != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = process::copy_from_user(page, size)?;
+    // Room first, if memory is short: pages of other paged objects
+    // given back (K89), so that this one has a frame.
+    crate::reclaim::make_room();
+    paged.supply(offset / size, &bytes, object.account())?;
+    Ok(0)
+}
+
+pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
+    let (writable, private) = match mode {
+        abi::memory_map::READ_ONLY => (false, false),
+        abi::memory_map::WRITABLE => (true, false),
+        abi::memory_map::PRIVATE => (false, true),
         _ => return Err(Error::InvalidArgument),
     };
     let needed = if writable { rights::READ | rights::WRITE } else { rights::READ };
@@ -520,11 +1152,53 @@ pub fn memory_map(handle: Handle, writable: u64) -> Result<u64, Error> {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
-    process::map_memory(&object, writable)
+    process::map_memory(&object, writable, private)
+}
+
+/// call::MEMORY_SEAL (J58): a memory object read-only for good.
+pub fn memory_seal(handle: Handle) -> Result<u64, Error> {
+    let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    object.seal().map(|()| 0)
 }
 
 /// How big a memory object is. No right needed: whoever holds the
 /// handle could find out by mapping it.
+/// DMA_SYNC (K164): `length` bytes at `offset` of a memory object made
+/// to agree between the caches and memory, a page at a time through
+/// the direct map (`arch::dma_sync`).
+pub fn dma_sync(handle: Handle, offset: u64, length: u64, direction: u64) -> Result<u64, Error> {
+    let to_device = match direction {
+        abi::dma::TO_DEVICE => true,
+        abi::dma::FROM_DEVICE => false,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let object = match me()?.handles.lock().get(handle, Rights(rights::READ))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    if object.pager().is_some() {
+        return Err(Error::InvalidArgument); // not DMA memory
+    }
+    let end = offset.checked_add(length).filter(|&end| end <= object.size()).ok_or(Error::InvalidArgument)?;
+    let page = kernel64::memory::addr::PAGE_SIZE;
+    let mut at = offset;
+    while at < end {
+        let chunk = (page - at % page).min(end - at);
+        let frame = object.frames()[(at / page) as usize];
+        let virt = kernel64::memory::addr::phys_to_virt(frame).as_u64() + at % page;
+        crate::arch::dma_sync(virt, chunk, to_device);
+        at += chunk;
+    }
+    DMA_SYNCS.fetch_add(1, Ordering::Relaxed);
+    Ok(0)
+}
+
+/// DMA_SYNCs done, for the boot's report (K164).
+pub static DMA_SYNCS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn memory_size(handle: Handle) -> Result<u64, Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::Memory(object) => Ok(object.size()),
@@ -535,8 +1209,13 @@ pub fn memory_size(handle: Handle) -> Result<u64, Error> {
 /// Something `object_wait` can wait for.
 enum Waitable {
     Channel(Arc<ChannelEnd>),
+    /// Room to send from this end (K64).
+    Writable(Arc<ChannelEnd>),
     Process(Arc<process::Process>),
     Interrupt(&'static InterruptLine),
+    Pressure,
+    /// A key waiting to be handed out (K?-port).
+    Port(Arc<Port>),
 }
 
 impl Waitable {
@@ -544,16 +1223,23 @@ impl Waitable {
         match self {
             // Ready if a receive would not wait: a message, or a closed peer.
             Waitable::Channel(end) => !matches!(end.shared.state.lock().peek(end.end), Ok(None)),
+            // Ready if a send would not wait: room, or a closed peer.
+            Waitable::Writable(end) => !matches!(end.shared.state.lock().can_send(end.end), Err(Error::QueueFull)),
             Waitable::Process(p) => p.exit_code().is_some(),
             Waitable::Interrupt(line) => line.is_pending(),
+            Waitable::Pressure => crate::pressure::ready(),
+            Waitable::Port(port) => port.has_pending(),
         }
     }
 
     fn queue(&self) -> &crate::threads::WaitQueue {
         match self {
             Waitable::Channel(end) => &end.shared.readable[end.end],
+            Waitable::Writable(end) => &end.shared.writable[end.end],
             Waitable::Process(_) => &process::EXITS,
             Waitable::Interrupt(line) => line.waiters(),
+            Waitable::Pressure => &crate::pressure::WAITERS,
+            Waitable::Port(port) => &port.waiters,
         }
     }
 }
@@ -568,28 +1254,66 @@ pub fn object_wait_until(handles: u64, count: u64, deadline: Option<u64>) -> Res
     if count == 0 || count > abi::WAIT_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
-    let handles = handles_from_user(handles, count)?;
+    let entries: Vec<(Handle, u64)> = handles_from_user(handles, count)?.into_iter().map(|h| (h, abi::wait::READY)).collect();
+    wait_for(&entries, deadline.map(crate::threads::tick_ns))
+}
+
+/// call::OBJECT_WAIT_FOR (K64): (handle, what) pairs, each what one of
+/// `abi::wait`'s.
+pub fn object_wait_for(entries: u64, count: u64, deadline: u64) -> Result<u64, Error> {
+    if count == 0 || count > abi::WAIT_HANDLES_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let words = handles_from_user(entries, count * 2)?;
+    let entries: Vec<(Handle, u64)> = words.as_chunks::<2>().0.iter().map(|&[h, what]| (h, what)).collect();
+    wait_for(&entries, (deadline != abi::wait::FOREVER).then(|| crate::threads::tick_ns(deadline)))
+}
+
+/// call::OBJECT_WAIT_FOR_NS (K191): `object_wait_for`, the deadline in
+/// nanoseconds of the monotonic clock (0: none) - what `poll` waits
+/// with, so that a 2 ms timeout is 2 ms, not the next tick.
+pub fn object_wait_for_ns(entries: u64, count: u64, deadline: u64) -> Result<u64, Error> {
+    if count == 0 || count > abi::WAIT_HANDLES_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let words = handles_from_user(entries, count * 2)?;
+    let entries: Vec<(Handle, u64)> = words.as_chunks::<2>().0.iter().map(|&[h, what]| (h, what)).collect();
+    wait_for(&entries, (deadline != 0).then_some(deadline))
+}
+
+/// The waits' one body; `deadline` in nanoseconds of the clock.
+fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Error> {
     let process = me()?;
     let waitables: Vec<Waitable> = {
         let table = process.handles.lock();
-        handles
+        entries
             .iter()
-            .map(|&h| match table.get(h, Rights(0))? {
-                Object::Channel(end) => {
+            .map(|&(h, what)| match (table.get(h, Rights(0))?, what) {
+                (Object::Channel(end), abi::wait::READY) => {
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Channel(Arc::clone(end)))
                 }
-                Object::Process(p) => Ok(Waitable::Process(Arc::clone(p))),
-                Object::Interrupt(line) => {
+                (Object::Channel(end), abi::wait::WRITABLE) => {
+                    table.get(h, Rights(rights::SEND))?;
+                    Ok(Waitable::Writable(Arc::clone(end)))
+                }
+                (Object::Process(p), abi::wait::READY) => Ok(Waitable::Process(Arc::clone(p))),
+                (Object::Interrupt(line), abi::wait::READY) => {
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Interrupt(line))
                 }
-                _ => Err(Error::WrongType),
+                (Object::Pressure, abi::wait::READY) => Ok(Waitable::Pressure),
+                (Object::Port(port), abi::wait::READY) => {
+                    table.get(h, Rights(rights::RECEIVE))?;
+                    Ok(Waitable::Port(Arc::clone(port)))
+                }
+                (_, abi::wait::READY | abi::wait::WRITABLE) => Err(Error::WrongType),
+                _ => Err(Error::InvalidArgument),
             })
             .collect::<Result<_, _>>()?
     };
     let queues: Vec<&crate::threads::WaitQueue> = waitables.iter().map(Waitable::queue).collect();
-    match crate::threads::wait_any_until(&queues, deadline, || !waitables.iter().any(Waitable::ready)) {
+    match crate::threads::wait_any_until_ns(&queues, deadline, || !waitables.iter().any(Waitable::ready)) {
         crate::threads::Waited::Done => {}
         crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
         crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
@@ -597,11 +1321,43 @@ pub fn object_wait_until(handles: u64, count: u64, deadline: Option<u64>) -> Res
     Ok(waitables.iter().position(Waitable::ready).unwrap_or(0) as u64)
 }
 
+/// call::MEMORY_PRESSURE (K86): a pressure handle, for any program.
+pub fn memory_pressure() -> Result<u64, Error> {
+    let handle = me()?.handles.lock().insert(Object::Pressure, Rights(rights::TRANSFER))?;
+    Ok(handle as u64)
+}
+
 pub fn require_power(handle: Handle) -> Result<(), Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::Power => Ok(()),
         _ => Err(Error::WrongType),
     }
+}
+
+/// CLOCK_SET (K156): the time of day, by whoever holds the system with
+/// WRITE; written to the real-time clock too, and read back.
+pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
+    match me()?.handles.lock().get(system, Rights(abi::rights::WRITE))? {
+        Object::System => {}
+        _ => return Err(Error::WrongType),
+    }
+    let was = crate::clock::realtime();
+    crate::clock::set_realtime(nanoseconds);
+    let seconds = nanoseconds / 1_000_000_000;
+    #[cfg(target_arch = "x86_64")]
+    let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
+    #[cfg(target_arch = "aarch64")]
+    let (rtc, name) = (crate::arch::pl031_set(seconds), "the PL031");
+    let moved = nanoseconds as i128 - was as i128;
+    kprintln!(
+        "[clock] set to {} UTC by process {} ({} ms from what it said); {} now says {}",
+        kernel64::rtc::Date::from_unix_seconds(seconds),
+        crate::process::current().map_or(0, |p| p.pid),
+        moved / 1_000_000,
+        name,
+        rtc.map_or(alloc::string::String::from("nothing"), |seconds| alloc::format!("{} UTC", kernel64::rtc::Date::from_unix_seconds(seconds)))
+    );
+    Ok(0)
 }
 
 fn require_system(handle: Handle) -> Result<(), Error> {
@@ -647,9 +1403,229 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
         let mut name = [0u8; 16];
         let n = p.name.len().min(16);
         name[..n].copy_from_slice(&p.name.as_bytes()[..n]);
-        let entry = abi::ProcessEntry { pid: p.pid, name, exit_code: p.exit_code() };
+        // Memory, threads and handles too, for `top` (K141).
+        let entry = abi::ProcessEntry {
+            pid: p.pid,
+            name,
+            exit_code: p.exit_code(),
+            cpu_ns: p.cpu_ns(),
+            memory: p.account.used() * kernel64::memory::addr::PAGE_SIZE,
+            threads: p.thread_count() as u64,
+            handles: p.handles.lock().len() as u64,
+        };
         words.extend_from_slice(&entry.to_words());
     }
     process::copy_to_user(out, &words_to_bytes(&words))?;
     Ok(all.len() as u64)
+}
+
+// ---- ports (K?-port, TheTaaJ ipc-2) ----------------------------------------
+//
+// One wait for any number of channels. `object_wait` joins the wait queue
+// of every handle it is given, and checks each: its cost grows with them,
+// and it takes at most WAIT_HANDLES_MAX. A port is one queue. Each channel
+// end bound to it keeps a note (`Watch`) and, when it becomes ready,
+// queues the binding's key at the port; a wait takes keys from the queue.
+// What a wait costs grows with the keys that are ready, not with those
+// bound.
+//
+// A key, once handed out, sleeps until it is bound again (one-shot): with
+// several threads waiting on one port, one channel is served by one of
+// them at a time, and a key cannot be handed out twice for one message.
+// A key handed out is checked first: a queued key whose channel is no
+// longer ready (its message taken meanwhile) is passed over, and stays
+// armed.
+
+pub struct Port {
+    state: IrqLock<PortState>,
+    waiters: WaitQueue,
+    /// Whose it is: counted as a channel (K103).
+    account: Option<Arc<Account>>,
+}
+
+struct PortState {
+    bindings: alloc::collections::BTreeMap<u64, Binding>,
+    /// Keys told ready, in order, each at most once.
+    queued: alloc::collections::VecDeque<u64>,
+}
+
+struct Binding {
+    end: alloc::sync::Weak<ChannelEnd>,
+    what: u64,
+    /// Handed out only while armed: binding again arms it.
+    armed: bool,
+    /// In `queued` now.
+    queued: bool,
+}
+
+impl Port {
+    /// `key`'s channel is ready: queued, if armed and not queued yet.
+    fn post(&self, key: u64) {
+        let mut state = self.state.lock();
+        let Some(binding) = state.bindings.get_mut(&key) else { return };
+        if !binding.armed || binding.queued {
+            return;
+        }
+        binding.queued = true;
+        state.queued.push_back(key);
+        drop(state);
+        self.waiters.wake_all();
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.state.lock().queued.is_empty()
+    }
+
+    /// Up to `capacity` keys whose channels are ready now, each disarmed.
+    fn take(&self, capacity: usize) -> Vec<u64> {
+        let mut taken = Vec::new();
+        loop {
+            // A key at a time: its channel is asked without the port's
+            // lock, which the channel's watches take after their own.
+            let (key, end, what) = {
+                let mut state = self.state.lock();
+                if taken.len() == capacity {
+                    break;
+                }
+                let Some(key) = state.queued.pop_front() else { break };
+                let Some(binding) = state.bindings.get_mut(&key) else { continue };
+                binding.queued = false;
+                if !binding.armed {
+                    continue;
+                }
+                (key, binding.end.clone(), binding.what)
+            };
+            let Some(end) = end.upgrade() else {
+                // Closed by its holder: the binding goes.
+                self.state.lock().bindings.remove(&key);
+                continue;
+            };
+            let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
+            if !ready {
+                continue; // still armed: the next message queues it again
+            }
+            let mut state = self.state.lock();
+            if let Some(binding) = state.bindings.get_mut(&key) {
+                binding.armed = false;
+                taken.push(key);
+            }
+        }
+        taken
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        // The channels' notes of it: gone at their next telling, or now.
+        let bindings = core::mem::take(&mut self.state.lock().bindings);
+        for binding in bindings.into_values() {
+            if let Some(end) = binding.end.upgrade() {
+                end.shared.watches.lock().retain(|watch| watch.port.strong_count() > 0);
+            }
+        }
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        if let Some(account) = &self.account {
+            account.uncharge_object(account::Object::Channels, 1);
+        }
+    }
+}
+
+fn port_of(handle: Handle, right: u32) -> Result<Arc<Port>, Error> {
+    match me()?.handles.lock().get(handle, Rights(right))? {
+        Object::Port(port) => Ok(Arc::clone(port)),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// call::PORT_CREATE.
+pub fn port_create() -> Result<u64, Error> {
+    let process = me()?;
+    let mut table = process.handles.lock();
+    if table.room() < 1 {
+        return Err(Error::TooManyHandles);
+    }
+    if !process.account.charge_object(account::Object::Channels, 1) {
+        return Err(Error::OutOfMemory);
+    }
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    let port = Arc::new(Port {
+        state: IrqLock::new(PortState { bindings: alloc::collections::BTreeMap::new(), queued: alloc::collections::VecDeque::new() }),
+        waiters: WaitQueue::new(),
+        account: Some(Arc::clone(&process.account)),
+    });
+    let rights = Rights(rights::SEND | rights::RECEIVE | rights::DUPLICATE | rights::TRANSFER);
+    Ok(table.insert(Object::Port(port), rights)? as u64)
+}
+
+/// call::PORT_BIND.
+pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u64, Error> {
+    let port = port_of(port, rights::SEND)?;
+    if what == abi::port::UNBIND {
+        let old = port.state.lock().bindings.remove(&key);
+        if let Some(end) = old.and_then(|binding| binding.end.upgrade()) {
+            let me = Arc::as_ptr(&port);
+            end.shared.watches.lock().retain(|w| !(w.key == key && core::ptr::eq(w.port.as_ptr(), me)));
+        }
+        return Ok(0);
+    }
+    let needed = match what {
+        abi::wait::READY => rights::RECEIVE,
+        abi::wait::WRITABLE => rights::SEND,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let end = match me()?.handles.lock().get(handle, Rights(needed))? {
+        Object::Channel(end) => Arc::clone(end),
+        _ => return Err(Error::WrongType),
+    };
+    let me_port = Arc::as_ptr(&port);
+    // The port's record: new, or the old one re-armed (and maybe moved to
+    // another end, or another `what`).
+    let old_end = {
+        let mut state = port.state.lock();
+        if !state.bindings.contains_key(&key) && state.bindings.len() >= abi::port::BINDINGS_MAX {
+            return Err(Error::TooManyHandles);
+        }
+        let queued = state.bindings.get(&key).is_some_and(|b| b.queued);
+        let old = state.bindings.insert(key, Binding { end: Arc::downgrade(&end), what, armed: true, queued });
+        old.and_then(|binding| binding.end.upgrade())
+    };
+    // The channels' notes: one per (port, key), on the end's channel only.
+    let mine = |w: &Watch| w.key == key && core::ptr::eq(w.port.as_ptr(), me_port);
+    if let Some(old_end) = old_end {
+        old_end.shared.watches.lock().retain(|w| !mine(w));
+    }
+    {
+        let mut watches = end.shared.watches.lock();
+        watches.retain(|w| !mine(w));
+        watches.push(Watch { port: Arc::downgrade(&port), end: end.end, what, key });
+    }
+    // Ready already: queued now, as a message arriving would.
+    let ready = if what == abi::wait::WRITABLE { Waitable::Writable(Arc::clone(&end)) } else { Waitable::Channel(Arc::clone(&end)) }.ready();
+    if ready {
+        port.post(key);
+    }
+    Ok(0)
+}
+
+/// call::PORT_WAIT.
+pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Result<u64, Error> {
+    if capacity == 0 || capacity > abi::port::BINDINGS_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    process::check_writable(keys, capacity * 8)?;
+    let port = port_of(port, rights::RECEIVE)?;
+    let deadline = (deadline != abi::wait::FOREVER).then_some(deadline);
+    loop {
+        let taken = port.take(capacity as usize);
+        if !taken.is_empty() {
+            let bytes: Vec<u8> = taken.iter().flat_map(|k| k.to_le_bytes()).collect();
+            process::copy_to_user(keys, &bytes)?;
+            return Ok(taken.len() as u64);
+        }
+        match crate::threads::wait_any_until(&[&port.waiters], deadline, || !port.has_pending()) {
+            crate::threads::Waited::Done => {}
+            crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
+            crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
+        }
+    }
 }

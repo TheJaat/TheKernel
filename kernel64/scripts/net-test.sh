@@ -12,9 +12,10 @@
 # Then the same machine with the cable going nowhere: niccheck must say
 # that nobody answers, and send one frame only.
 #
-# NIC (x86_64 only) is the card QEMU gives the machine: virtio-net-pci
-# (the default, driven by `nic`), or an Intel one - e1000 (82540EM,
-# polled) or e1000e (82574L, MSI) - driven by `e1000`.
+# NIC is the card QEMU gives the machine: virtio-net-pci (x86_64's
+# default, driven by `nic`), or an Intel one - e1000 (82540EM, polled)
+# or e1000e (82574L, MSI) - driven by `e1000`. On aarch64 the default
+# is a virtio-mmio card; any other is on its PCI Express bus (K167).
 
 set -u
 ARCH=$1
@@ -22,29 +23,33 @@ IMAGE=$2
 DISK=$3
 LOG=$4
 HERE=$(dirname "$0")
-NIC=${NIC:-virtio-net-pci}
+if [ "$ARCH" = aarch64 ]; then NIC=${NIC:-virtio-net-device}; else NIC=${NIC:-virtio-net-pci}; fi
 case "$NIC" in
     e1000*) DRIVER=e1000 ;;
     *) DRIVER=nic ;;
 esac
 # `niccheck`, and when it is over `niccheck restart`: the driver made
 # to hang, stopped by init, started again.
-KEYS="n i c c h e c k ret ~ n i c c h e c k spc r e s t a r t ret ~~"
+# Once the network service has its address: until then it asks for one
+# (DHCP, K30), and its frames would be counted with niccheck's.
+KEYS="see:this,machine,is n i c c h e c k ret ~ n i c c h e c k spc r e s t a r t ret ~~"
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
     exit 1
 }
 
-# boot LOG OURS THEIRS: the machine, its card's frames going to UDP
-# port OURS on this host and coming from whoever sends to THEIRS.
+# boot LOG OURS THEIRS [MORE]: the machine, its card's frames going to
+# UDP port OURS on this host and coming from whoever sends to THEIRS;
+# MORE typed after KEYS.
 boot() {
     net="-netdev socket,id=n0,udp=127.0.0.1:$2,localaddr=127.0.0.1:$3"
+    keys="$KEYS ${4:-}"
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 $net -device virtio-net-device,netdev=n0" \
+        KEYS="$keys" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 $net -device $NIC,netdev=n0" \
             "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 40
     else
-        DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="$net -device $NIC,netdev=n0" \
+        DISK="$DISK" SMP=1 KEYS="$keys" QEMU_ARGS="$net -device $NIC,netdev=n0" \
             "$HERE/qemu-boot.sh" "$IMAGE" "$1" 40
     fi
 }
@@ -89,7 +94,17 @@ grep -aq "\[init\] $DRIVER ended with code -1001 - restarting it" "$LOG" || fail
 grep -aq '\[niccheck\] restart: [0-9]* checks, all passed' "$LOG" || fail "the card did not work again after its driver was restarted"
 
 echo "Booting it again with the cable going nowhere (log: $LOG.alone)..."
-boot "$LOG.alone" "$ours" "$theirs"
+# On a PC, also the cable pulled out and put back (K32), through QEMU's
+# monitor: the network service says so, and asks DHCP again when it is
+# back (nobody answers here: the address stays).
+LINK=
+[ "$ARCH" = aarch64 ] || LINK="!set_link,n0,off see:the,link,is,down !set_link,n0,on see~~:no,DHCP,server,answered:,still"
+boot "$LOG.alone" "$ours" "$theirs" "$LINK"
 grep -aq '\[niccheck\] nobody answers on this network' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not say so"; }
 grep -aq 'niccheck.* exited with code 77' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not end with code 77"; }
+if [ -n "$LINK" ]; then
+    grep -aq '\[net\] the link is down: nothing reaches the network until it is back' "$LOG.alone" || { LOG="$LOG.alone"; fail "the network service did not notice the cable pulled out (K32)"; }
+    grep -aq '\[net\] the link is back: asking DHCP again' "$LOG.alone" || { LOG="$LOG.alone"; fail "the network service did not notice the cable put back (K32)"; }
+    grep -aq '\[net\] no DHCP server answered: still ' "$LOG.alone" || { LOG="$LOG.alone"; fail "the address did not stay when no DHCP server answered (K32)"; }
+fi
 exit 0

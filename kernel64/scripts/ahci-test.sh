@@ -13,7 +13,8 @@
 #           and the disk on port 3
 #
 # On each: the disk's size, `disk check` (256 sectors at once against
-# one by one, and the requests the driver must refuse), files read and
+# one by one; 8 reads in flight at once - NCQ, K9 - against the same
+# sectors; the requests the driver must refuse), files read and
 # written, programs loaded from it. On pc also the watchdog: the driver
 # goes silent (`disk stall`), init stops it and starts a new one, which
 # takes the controller over from the old one and works. Then the files
@@ -84,7 +85,9 @@ wait $Q35_BOOT
 tr -d '\r' < "$LOG.pc" > "$LOG.pc.text"
 tr -d '\r' < "$LOG.q35" > "$LOG.q35.text"
 part() { # part MACHINE NAME: the lines after "== NAME ==", to the next mark
-    awk -v start="== $2 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$LOG.$1.text"
+    # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
+    # when the prompt is written just as the echo runs): a part not found, once.
+    awk -v start="== $2 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$LOG.$1.text"
 }
 has() { # has MACHINE NAME PATTERN WHY
     part "$1" "$2" | grep -aEq "$3" || fail "$1: $4"
@@ -97,22 +100,24 @@ for machine in pc q35; do
     grep -aq '^== end ==$' "$LOG.$machine.text" || fail "$machine: the steps did not all run"
     grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.$machine.text" && fail "$machine: the kernel stopped"
     grep -aq '\[blk\]' "$LOG.$machine.text" && fail "$machine: blk ran - there should be no virtio disk"
-    logged $machine '^\[pci\] [0-9a-f:.]+ AHCI controller: registers 0x[0-9a-f]+\+0x[0-9a-f]+, 132 KiB DMA at 0x[0-9a-f]+, MSI - handed to init$' \
-        "the kernel did not hand the AHCI controller to init, with its registers and an MSI interrupt"
+    # K75: ahci asks for BAR 5 and an interrupt (MSI-X, else MSI: this
+    # controller has MSI), and says what it got.
+    logged $machine '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), 1028 KiB DMA at 0x[0-9a-f]+, MSI$' \
+        "ahci was not given the controller's registers and an MSI interrupt"
     logged $machine '^\[init\] started: .* ahci ' "init did not start ahci"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the SATA disk"
-    has $machine info '^disk: 8192 sectors of 512 bytes \(4096 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
-    has $machine check '^disk check: all 9 checks passed$' "disk check failed through ahci"
+    has $machine info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
+    has $machine check '^disk check: all 10 checks passed$' "disk check failed through ahci (check 2: 8 reads in flight at once, by NCQ)"
     has $machine files '^Hello from the host$' "a file on the SATA disk could not be read"
     grep -aE '\[ahci\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 2: QEMU HARDDISK, 8192 sectors \(4 MiB\), MSI interrupts$' \
-    "ahci did not find the disk on port 2, past the CD drive on port 0"
-logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, 8192 sectors \(4 MiB\), MSI interrupts$' \
-    "ahci did not find the disk on the q35's own controller, port 3, past the boot CD on port 2"
+logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 2: QEMU HARDDISK, 24576 sectors \(12 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
+    "ahci did not find the disk on port 2, past the CD drive on port 0, or did not use NCQ"
+logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, 24576 sectors \(12 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
+    "ahci did not find the disk on the q35's own controller, port 3, past the boot CD on port 2, or did not use NCQ"
 
 has pc files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
 has pc files '^Read me, from the host$' "a file in a directory could not be read"
@@ -125,7 +130,7 @@ has pc stall '\[init\] ahci ended with code -1001 - restarting it' "init did not
 [ "$(grep -ac '^\[ahci\] AHCI 1\.0 controller' "$LOG.pc.text")" = 2 ] \
     || fail "pc: the restarted ahci did not take the controller over"
 has pc after '^0000  4a 41 46 53 ' "the restarted driver did not read sector 0 (TaajFS's JAFS)"
-has pc after '^disk check: all 9 checks passed$' "disk check failed through the restarted driver"
+has pc after '^disk check: all 10 checks passed$' "disk check failed through the restarted driver"
 has pc after '^kept$' "a file written before the restart was not there after it"
 
 # What the guests wrote, read off the disk images by the host.

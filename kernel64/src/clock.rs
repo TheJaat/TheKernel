@@ -58,7 +58,25 @@ pub fn monotonic() -> u64 {
     (u128::from(counted) * u128::from(NANOS) / u128::from(hz)) as u64
 }
 
+/// The counter's value at `ns` nanoseconds since `start`: what a timer is
+/// set to, to interrupt then. u64::MAX before the clock starts - no time
+/// can be reached yet.
+pub fn counter_at(ns: u64) -> u64 {
+    let hz = HZ.load(Ordering::Acquire);
+    if hz == 0 {
+        return u64::MAX;
+    }
+    let steps = u128::from(ns) * u128::from(hz) / u128::from(NANOS);
+    START.load(Ordering::Relaxed).saturating_add(u64::try_from(steps).unwrap_or(u64::MAX))
+}
+
 /// The time of day, in nanoseconds since 1 January 1970 UTC.
+/// The time of day is `nanoseconds` since 1970 from now on (K156):
+/// MONOTONIC goes on as it was; REALTIME jumps.
+pub fn set_realtime(nanoseconds: u64) {
+    EPOCH.store(nanoseconds.saturating_sub(monotonic()), Ordering::Relaxed);
+}
+
 pub fn realtime() -> u64 {
     EPOCH.load(Ordering::Relaxed) + monotonic()
 }
@@ -74,6 +92,7 @@ pub fn read(which: u64) -> Result<u64, abi::Error> {
     match which {
         abi::clock::MONOTONIC => Ok(monotonic()),
         abi::clock::REALTIME => Ok(realtime()),
+        abi::clock::PROCESS_CPU => crate::threads::process_cpu_ns().ok_or(abi::Error::InvalidArgument),
         _ => Err(abi::Error::InvalidArgument),
     }
 }

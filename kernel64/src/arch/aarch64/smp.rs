@@ -113,7 +113,7 @@ fn delay_us(us: u64) {
 /// # Safety
 /// `function` must be a PSCI function and the arguments what it takes:
 /// the firmware does what it is asked.
-unsafe fn firmware(call: FirmwareCall, function: u64, first: u64, second: u64, third: u64) -> u64 {
+pub(super) unsafe fn firmware(call: FirmwareCall, function: u64, first: u64, second: u64, third: u64) -> u64 {
     let answer: u64;
     // SAFETY: the caller's promise. The calling convention lets the
     // firmware change x0 to x17 and no more, which is no more than a
@@ -290,13 +290,13 @@ pub fn release() {
     }
 }
 
-/// Interrupts the CPUs in `cpus` (a bit each, by the kernel's numbers)
+/// Interrupts the CPUs in `cpus` (by the kernel's numbers)
 /// so that they look at the scheduler's queue. Returns at once.
-pub fn poke(cpus: u64) {
+pub fn poke(cpus: kernel64::smp::CpuSet) {
     // `enumerate` gives each element with its position: the CPU's
     // number, and the name the hardware knows it by.
     for (cpu, mpidr) in MPIDRS.iter().enumerate() {
-        if cpus & (1 << cpu) != 0 {
+        if cpus.contains(cpu) {
             gic::send(cpu, mpidr.load(Ordering::Relaxed), SOFTWARE_RESCHEDULE);
         }
     }
@@ -324,6 +324,8 @@ extern "C" fn secondary_main(index: u64) -> ! {
     unsafe {
         // From here a fault on this CPU is a message, as on the first.
         vectors::init();
+        // PAN, as on the boot CPU (K84).
+        let _ = super::mmu::enable_pan();
         mmu::low_half_off();
         gic::init_here(index as usize);
     }

@@ -34,6 +34,12 @@ pub static SPIN: &[u8] = program!("spin");
 pub static ECHOD: &[u8] = program!("echod");
 pub static ECHOC: &[u8] = program!("echoc");
 pub static FS: &[u8] = program!("fs");
+/// /dev's devices (J65).
+pub static DEV: &[u8] = program!("dev");
+/// /proc (J66).
+pub static PROC: &[u8] = program!("proc");
+/// /mnt (J67): the FAT volume on another disk.
+pub static MNT: &[u8] = program!("mnt");
 pub static FSCHECK: &[u8] = program!("fscheck");
 pub static MEMRO: &[u8] = program!("memro");
 pub static HEAPCHECK: &[u8] = program!("heapcheck");
@@ -48,33 +54,71 @@ pub static NET: &[u8] = program!("net");
 /// The screen: the PC's framebuffer, or the one QEMU's AArch64 machine
 /// gets with `-device ramfb`.
 pub static DISPLAY: &[u8] = program!("display");
+/// The terminal (K115): the text console in a window of its own, so
+/// that a crash in it leaves the screen and the other windows.
+pub static TERM: &[u8] = program!("term");
+/// The window manager (K?-window-manager): what the pointer does to the
+/// windows, decided in a program of its own; the display draws it.
+pub static WM: &[u8] = program!("wm");
 
 /// The system's own programs: the first process, and what it starts.
 pub static INIT: &[u8] = program!("init");
+/// The first process (K147): it keeps what init must find again, and
+/// starts init again when it ends.
+pub static KEEPER: &[u8] = program!("keeper");
+/// The machine's settings (K150).
+pub static SETTINGSD: &[u8] = program!("settingsd");
+/// The audit log (K113).
+pub static AUDITD: &[u8] = program!("auditd");
+/// The swap service (E5).
+pub static SWAPD: &[u8] = program!("swapd");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
 /// on a PC, the POWER call (PSCI) on AArch64 (src/power.rs).
 pub static POWER: &[u8] = program!("power");
+/// The system log service (K136): the kernel's log ring, kept in a file.
+pub static LOGD: &[u8] = program!("logd");
 
-/// PC only: they use I/O ports, a segment register, or devices only
-/// the PC kernel knows how to hand out so far.
+/// Marks the kernel that came up good (K132): init starts it, with the
+/// slot the loader named. Built in, so that it runs whatever the disk
+/// holds; the shell runs the copy in /bin. The UEFI loader is a PC's.
+#[cfg(target_arch = "x86_64")]
+pub static KERNELS: &[u8] = program!("kernels");
+
+/// PC only: they use I/O ports, a segment register, or a PC's own
+/// keyboard controller.
 #[cfg(target_arch = "x86_64")]
 mod pc {
     pub static GS: &[u8] = program!("gs");
     pub static PORT: &[u8] = program!("port");
     pub static KBD: &[u8] = program!("kbd");
-    /// The SATA disk driver: an AHCI controller is a PCI device, and
-    /// only the PC kernel hands PCI devices on so far.
-    pub static AHCI: &[u8] = program!("ahci");
-    /// The NVMe disk driver, the same way.
-    pub static NVME: &[u8] = program!("nvme");
-    /// The Intel Ethernet card's driver, the same way.
-    pub static E1000: &[u8] = program!("e1000");
-    /// The USB driver (an xHCI controller, its keyboards and mice), the
-    /// same way.
-    pub static USB: &[u8] = program!("usb");
 }
+
+/// The drivers of PCI devices: on a PC, and on AArch64 machines with a
+/// PCI Express bus (K167). The SATA disk driver (AHCI).
+pub static AHCI: &[u8] = program!("ahci");
+/// The NVMe disk driver.
+pub static NVME: &[u8] = program!("nvme");
+/// The Intel Ethernet card's driver.
+pub static E1000: &[u8] = program!("e1000");
+/// The USB bus driver (an xHCI controller and its hubs), and its class
+/// drivers: keyboards and mice, sticks (K78).
+pub static USB: &[u8] = program!("usb");
+pub static USBHID: &[u8] = program!("usbhid");
+pub static USBSTORAGE: &[u8] = program!("usbstorage");
+/// A virtio GPU's driver (K123): the screen, where the firmware made
+/// none.
+pub static GPU: &[u8] = program!("gpu");
+/// The sound card's driver (K47): an HD Audio controller.
+pub static AUDIO: &[u8] = program!("audio");
+/// The audio service (K47): several programs' sound mixed for the
+/// driver.
+pub static MIXER: &[u8] = program!("mixer");
+/// The test device's driver (K27, K80): QEMU's edu, its DMA checked
+/// through the IOMMU. The PC's only: VT-d is the PC's.
+#[cfg(target_arch = "x86_64")]
+pub static EDU: &[u8] = program!("edu");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
 
@@ -125,16 +169,34 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("kbd", KBD),
     ("shell", SHELL),
     ("display", DISPLAY),
+    ("term", TERM),
+    ("wm", WM),
+    // keeper starts it, and starts it again (K147).
+    ("init", INIT),
+    ("settingsd", SETTINGSD),
+    ("auditd", AUDITD),
+    ("swapd", SWAPD),
     ("fs", FS),
+    ("mnt", MNT),
+    ("dev", DEV),
+    ("proc", PROC),
     ("blk", BLK),
     ("ahci", AHCI),
     ("nvme", NVME),
     ("e1000", E1000),
     ("usb", USB),
+    ("usbhid", USBHID),
+    ("usbstorage", USBSTORAGE),
+    ("gpu", GPU),
+    ("audio", AUDIO),
+    ("mixer", MIXER),
+    ("edu", EDU),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),
     ("power", POWER),
+    ("logd", LOGD),
+    ("kernels", KERNELS),
     ("echod", ECHOD),
     ("echoc", ECHOC),
     ("hello", HELLO),
@@ -147,14 +209,34 @@ static PROGRAMS: &[(&str, &[u8])] = &[
 static PROGRAMS: &[(&str, &[u8])] = &[
     ("serial", SERIAL),
     ("display", DISPLAY),
+    ("term", TERM),
+    ("wm", WM),
     ("hid", HID),
     ("shell", SHELL),
+    // keeper starts it, and starts it again (K147).
+    ("init", INIT),
+    ("settingsd", SETTINGSD),
+    ("auditd", AUDITD),
+    ("swapd", SWAPD),
     ("fs", FS),
+    ("mnt", MNT),
+    ("dev", DEV),
+    ("proc", PROC),
     ("blk", BLK),
+    ("ahci", AHCI),
+    ("nvme", NVME),
+    ("e1000", E1000),
+    ("usb", USB),
+    ("usbhid", USBHID),
+    ("usbstorage", USBSTORAGE),
+    ("gpu", GPU),
+    ("audio", AUDIO),
+    ("mixer", MIXER),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),
     ("power", POWER),
+    ("logd", LOGD),
     ("echod", ECHOD),
     ("echoc", ECHOC),
     ("hello", HELLO),

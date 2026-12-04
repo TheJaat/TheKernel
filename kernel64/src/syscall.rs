@@ -19,70 +19,124 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
     arch::enable_interrupts();
-    let result = match number {
-        call::EXIT => process::exit_current(args[0] as i64),
-        call::DEBUG_WRITE => debug_write(args[0], args[1]),
-        call::YIELD => {
-            threads::yield_now();
-            Ok(0)
-        }
-        call::SLEEP if args[0] <= MAX_SLEEP => {
-            if threads::sleep(args[0]) {
+    crate::tracing::point(abi::trace::kind::SYSCALL, number);
+    // A call that allocates in the kernel is refused here, before it has
+    // taken anything, when the kernel's reserve is half gone (K85): one
+    // let through finds what it needs in the other half, so no request
+    // can run the kernel itself out of memory.
+    let refused = allocates(number) && !crate::mm::kernel_room();
+    let result = if refused {
+        Err(Error::OutOfMemory)
+    } else {
+        match number {
+            call::EXIT => process::exit_current(args[0] as i64),
+            call::DEBUG_WRITE => debug_write(args[0], args[1]),
+            call::ABI_VERSION => abi_version(args[0]),
+            call::YIELD => {
+                threads::yield_now();
                 Ok(0)
-            } else {
-                Err(Error::Interrupted)
             }
+            call::SLEEP if args[0] <= MAX_SLEEP => {
+                if threads::sleep(args[0]) {
+                    Ok(0)
+                } else {
+                    Err(Error::Interrupted)
+                }
+            }
+            call::SLEEP => Err(Error::InvalidArgument),
+            call::PROCESS_ID => Ok(process::current().map_or(0, |p| p.pid)),
+            call::TICKS => Ok(interrupts::ticks()),
+            call::CHANNEL_CREATE => ipc::create(args[0]),
+            call::CHANNEL_SEND => ipc::send(args[0], args[1], args[2], args[3], args[4]),
+            call::CHANNEL_RECEIVE => ipc::receive(args[0], args[1], args[2], args[3], args[4]),
+            call::HANDLE_CLOSE => ipc::close(args[0]),
+            call::HANDLE_DUPLICATE => ipc::duplicate(args[0], args[1]),
+            call::INTERRUPT_WAIT => ipc::interrupt_wait(args[0]),
+            call::IOPORTS_ENABLE => ipc::ioports_enable(args[0]),
+            call::PROCESS_SPAWN => ipc::spawn(args[0], args[1], args[2], args[3], args[4], args[5]),
+            call::PROCESS_WAIT => ipc::wait(args[0], args[1], args[2]),
+            call::MEMORY_CREATE => ipc::memory_create(args[0]),
+            call::MEMORY_MAP => ipc::memory_map(args[0], args[1]),
+            call::MEMORY_UNMAP => process::unmap_memory(args[0]),
+            call::PAGE_SIZE => Ok(kernel64::memory::addr::PAGE_SIZE),
+            call::DMA_SYNC => ipc::dma_sync(args[0], args[1], args[2], args[3]),
+            call::MEMORY_PAGED => ipc::memory_paged(args[0], args[1], args[2], args[3]),
+            call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2]),
+            call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
+            call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
+            call::PROCESS_LIST => ipc::process_list(args[0], args[1], args[2]),
+            call::PROCESS_SPAWN_IMAGE => ipc::spawn_image(args[0], args[1], args[2]),
+            call::PROCESS_KILL => ipc::kill(args[0]),
+            call::PROCESS_DEBUG => crate::debug::call(args[0], args[1], args[2], args[3], args[4]),
+            call::MEMORY_SIZE => ipc::memory_size(args[0]),
+            call::OBJECT_WAIT_UNTIL => ipc::object_wait_until(args[0], args[1], Some(args[2])),
+            call::POWER => crate::power::system_power(args[0], args[1]),
+            call::THREAD_CREATE => process::create_thread(args[0], args[1], args[2], args[3]),
+            call::THREAD_EXIT => process::exit_thread(args[0]),
+            call::THREAD_POINTER if args[0] < abi::USER_END => {
+                threads::set_pointer(args[0]);
+                Ok(0)
+            }
+            call::THREAD_POINTER => Err(Error::BadAddress),
+            call::FUTEX_WAIT => crate::futex::wait(args[0], args[1], crate::futex::Deadline::Tick(args[2])),
+            call::FUTEX_WAIT_NS => crate::futex::wait(args[0], args[1], crate::futex::Deadline::Nanoseconds(args[2])),
+            call::FUTEX_WAKE => crate::futex::wake_here(args[0], args[1]),
+            call::FUTEX_REQUEUE => crate::futex::requeue_here(args[0], args[1], args[2], args[3], args[4]),
+            call::MEMORY_RESERVE => process::reserve_memory(args[0], args[1]),
+            call::MEMORY_LIMIT => process::memory_limit(args[0]),
+            call::MEMORY_USED => process::memory_used(),
+            call::CLOCK => crate::clock::read(args[0]),
+            call::CLOCK_SET => ipc::clock_set(args[0], args[1]),
+            call::SIGNAL_SETUP => process::signal_setup(args[0], args[1], args[2], args[3]),
+            call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
+            call::ALARM => crate::alarms::set(args[0], args[1], args[2]),
+            call::SLEEP_UNTIL => {
+                if threads::sleep_until_ns(args[0]) {
+                    Ok(0)
+                } else {
+                    Err(Error::Interrupted)
+                }
+            }
+            call::RANDOM => crate::random::fill(args[0], args[1]),
+            call::PROGRAM_HEADERS => process::program_headers(args[0], args[1]),
+            call::SIGNAL_STACK => threads::set_signal_stack(args[0], args[1]),
+            call::SIGNALS_REFUSE => threads::set_refuses_signals(args[0]),
+            call::THREAD_INTERRUPT => ipc::thread_interrupt(args[0]),
+            call::SCHED_CONTEXT_CREATE => ipc::sched_context_create(args[0], args[1], args[2]),
+            call::SCHED_CONTEXT_BIND => ipc::sched_context_bind(args[0], args[1]),
+            call::PROCESS_NOTIFY => ipc::notify(args[0], args[1]),
+            call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2]),
+            call::MEMORY_DISCARD => process::discard_memory(args[0], args[1]),
+            call::SCHED_SET => ipc::sched_set(args[0], args[1], args[2], args[3]),
+            call::SCHED_GET => ipc::sched_get(args[0], args[1], args[2]),
+            call::DEVICE => crate::device::call(args[0], args[1], args[2], args[3]),
+            call::MEMORY_PRESSURE => crate::ipc::memory_pressure(),
+            call::OBJECT_WAIT_FOR => ipc::object_wait_for(args[0], args[1], args[2]),
+            call::OBJECT_WAIT_FOR_NS => ipc::object_wait_for_ns(args[0], args[1], args[2]),
+            call::CHANNEL_CALL => ipc::call(args[0], args[1]),
+            call::MEMORY_SEAL => ipc::memory_seal(args[0]),
+            call::PORT_CREATE => ipc::port_create(),
+            call::PORT_BIND => ipc::port_bind(args[0], args[1], args[2], args[3]),
+            call::PORT_WAIT => ipc::port_wait(args[0], args[1], args[2], args[3]),
+            // Taken before dispatch, by the architecture's own code: it
+            // changes every register. Here only if that code did not.
+            call::SIGNAL_RETURN => Err(Error::UnknownCall),
+            _ => Err(Error::UnknownCall),
         }
-        call::SLEEP => Err(Error::InvalidArgument),
-        call::PROCESS_ID => Ok(process::current().map_or(0, |p| p.pid)),
-        call::TICKS => Ok(interrupts::ticks()),
-        call::CHANNEL_CREATE => ipc::create(args[0]),
-        call::CHANNEL_SEND => ipc::send(args[0], args[1], args[2], args[3], args[4]),
-        call::CHANNEL_RECEIVE => ipc::receive(args[0], args[1], args[2], args[3], args[4]),
-        call::HANDLE_CLOSE => ipc::close(args[0]),
-        call::HANDLE_DUPLICATE => ipc::duplicate(args[0], args[1]),
-        call::INTERRUPT_WAIT => ipc::interrupt_wait(args[0]),
-        call::IOPORTS_ENABLE => ipc::ioports_enable(args[0]),
-        call::PROCESS_SPAWN => ipc::spawn(args[0], args[1], args[2], args[3], args[4], args[5]),
-        call::PROCESS_WAIT => ipc::wait(args[0], args[1], args[2]),
-        call::MEMORY_CREATE => ipc::memory_create(args[0]),
-        call::MEMORY_MAP => ipc::memory_map(args[0], args[1]),
-        call::MEMORY_UNMAP => process::unmap_memory(args[0]),
-        call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
-        call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
-        call::PROCESS_LIST => ipc::process_list(args[0], args[1], args[2]),
-        call::PROCESS_SPAWN_IMAGE => ipc::spawn_image(args[0], args[1], args[2]),
-        call::PROCESS_KILL => ipc::kill(args[0]),
-        call::MEMORY_SIZE => ipc::memory_size(args[0]),
-        call::OBJECT_WAIT_UNTIL => ipc::object_wait_until(args[0], args[1], Some(args[2])),
-        call::POWER => crate::power::system_power(args[0], args[1]),
-        call::THREAD_CREATE => process::create_thread(args[0], args[1], args[2], args[3]),
-        call::THREAD_EXIT => process::exit_thread(args[0]),
-        call::THREAD_POINTER if args[0] < abi::USER_END => {
-            threads::set_pointer(args[0]);
-            Ok(0)
-        }
-        call::THREAD_POINTER => Err(Error::BadAddress),
-        call::FUTEX_WAIT => crate::futex::wait(args[0], args[1], args[2]),
-        call::FUTEX_WAKE => crate::futex::wake_here(args[0], args[1]),
-        call::MEMORY_RESERVE => process::reserve_memory(args[0], args[1]),
-        call::MEMORY_LIMIT => process::memory_limit(args[0]),
-        call::MEMORY_USED => process::memory_used(),
-        call::CLOCK => crate::clock::read(args[0]),
-        call::SIGNAL_SETUP => process::signal_setup(args[0], args[1], args[2], args[3]),
-        call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
-        call::ALARM => crate::alarms::set(args[0]),
-        call::RANDOM => crate::random::fill(args[0], args[1]),
-        call::PROGRAM_HEADERS => process::program_headers(args[0], args[1]),
-        call::SIGNAL_STACK => threads::set_signal_stack(args[0], args[1]),
-        call::PROCESS_NOTIFY => ipc::notify(args[0], args[1]),
-        call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2]),
-        call::MEMORY_DISCARD => process::discard_memory(args[0], args[1]),
-        // Taken before dispatch, by the architecture's own code: it
-        // changes every register. Here only if that code did not.
-        call::SIGNAL_RETURN => Err(Error::UnknownCall),
-        _ => Err(Error::UnknownCall),
     };
+    // The heap's free tail given back, if a free made one (K85): here,
+    // where waiting for the other CPUs is safe.
+    crate::mm::trim_heap();
+    // Memory short: pages of paged objects given back (K89, E5), here
+    // too, where waiting for the other CPUs is safe.
+    crate::reclaim::run();
+    // A call that woke a thread more important than this one, here on
+    // this CPU (a futex, a channel), has asked this CPU to choose again:
+    // it does so now, not at the next timer tick (journal entry 124).
+    threads::preempt_if_asked();
+    // A thread whose scheduling context's budget is spent waits here
+    // for its next period (K97).
+    threads::throttle_if_spent();
     // The way back to user mode: where a process someone asked to end,
     // ends. Every call comes through here - one that was waiting when
     // the kill came has just returned Interrupted - with nothing of the
@@ -92,7 +146,26 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     abi::encode(result)
 }
 
+/// call::ABI_VERSION (K153): the version of the system calls the
+/// program was built against, noted; refused if this kernel does not
+/// know it yet. The kernel's own version is the answer.
+fn abi_version(version: u64) -> Result<u64, Error> {
+    if version == 0 || version > abi::SYSCALLS_VERSION {
+        return Err(Error::InvalidArgument);
+    }
+    if let Some(process) = process::current() {
+        process.set_abi_version(version);
+    }
+    Ok(abi::SYSCALLS_VERSION)
+}
+
 fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
+    // Behind a right (K111): whoever was not given it cannot fill the
+    // console or the system log. (0 bytes: the way to ask whether one
+    // may.)
+    if !process::current().is_some_and(|process| process.may_log()) {
+        return Err(Error::AccessDenied);
+    }
     if length > abi::DEBUG_WRITE_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -104,4 +177,31 @@ fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
     let pid = process::current().map_or(0, |process| process.pid);
     crate::console::write_later(pid, String::from_utf8_lossy(&bytes).as_bytes());
     Ok(length)
+}
+
+/// The calls that may allocate kernel memory: they make objects, queue
+/// messages, add handles, build page tables or lists. The others only
+/// read, wait, or give back - which must work even when memory is short,
+/// so that a program can free what it holds.
+fn allocates(number: u64) -> bool {
+    matches!(
+        number,
+        call::CHANNEL_CREATE
+            | call::CHANNEL_SEND
+            | call::CHANNEL_CALL
+            | call::PORT_CREATE
+            | call::PORT_BIND
+            | call::HANDLE_DUPLICATE
+            | call::PROCESS_SPAWN
+            | call::PROCESS_SPAWN_IMAGE
+            | call::THREAD_CREATE
+            | call::MEMORY_CREATE
+            | call::MEMORY_MAP
+            | call::MEMORY_RESERVE
+            | call::DEVICE
+            | call::MEMORY_PRESSURE
+            | call::ALARM
+            | call::PROCESS_LIST
+            | call::PROCESS_NOTIFY
+    )
 }

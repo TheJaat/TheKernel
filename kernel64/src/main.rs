@@ -37,17 +37,24 @@ mod console; // first, so its macros are visible in every later module
 mod alarms;
 mod arch;
 mod clock;
-#[cfg(target_arch = "x86_64")]
+mod device;
 mod devices;
 mod interrupts;
+#[cfg(target_arch = "x86_64")]
+mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
+mod logtap;
+mod tracing;
+mod debug;
 mod futex;
 mod ipc;
 mod memory_object;
 mod mm;
 mod power;
+mod pressure;
+mod reclaim;
 mod process;
 mod signals;
 #[cfg(target_arch = "aarch64")]
@@ -55,8 +62,10 @@ mod mmio_devices;
 mod programs;
 mod random;
 mod selftest;
+mod backtrace;
 mod syscall;
 mod threads;
+mod spaces;
 mod tlb;
 
 #[cfg(target_arch = "x86_64")]
@@ -94,6 +103,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         Ok(info) => info,
         Err(error) => panic!("boot info at {boot_info_address:#x} is unusable: {error}"),
     };
+    // Where the image really is (K135): before the memory manager maps it.
+    arch::mmu::set_image_place(info.kernel_physical, info.kernel_virtual);
 
     report(info);
 
@@ -108,19 +119,45 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         lastwords::prepare(fb);
     }
 
+    // The system log's ring (K136): from here on, everything written to
+    // the debug log is kept for the log service, the self-tests too.
+    logtap::start();
+    // A kernel built for gdb (K198) waits for it here, on COM2.
+    #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+    arch::gdb::wait_at_boot();
     selftest::run();
 
     // Interrupts: find the controllers, set them up, switch on.
     kprintln!();
     let madt = read_madt(info.acpi_rsdp);
-    let ids: alloc::vec::Vec<u8> = madt.processors.iter().filter(|p| p.enabled).map(|p| p.apic_id).collect();
+    let ids: alloc::vec::Vec<u32> = madt.processors.iter().filter(|p| p.enabled).map(|p| p.apic_id).collect();
     kprintln!("[acpi] {} CPU(s), APIC ids {ids:?}", ids.len());
     // SAFETY: once, on the boot CPU, interrupts still disabled.
     let platform = unsafe { arch::platform::init(&madt, interrupts::HZ) };
     report_platform(&platform);
+    // The IOMMU (K27), its tables made, translation still off: devices
+    // get their domains as they are handed out (`devices::offer`).
+    match iommu::init(info.acpi_rsdp) {
+        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
+        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
+        iommu::Found::Unit { registers, version, levels, domains } => kprintln!(
+            "[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains",
+            version >> 4 & 0xF,
+            version & 0xF
+        ),
+    }
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
+
+    // Separate tables for programs, if this CPU leaks kernel memory
+    // (K94): decided, and set up on this CPU, before the others start.
+    // SAFETY: once, on the boot CPU, its tables loaded, before any other
+    // CPU or process.
+    unsafe {
+        arch::split::init();
+        arch::split::init_cpu(arch::split::boot_double_fault_stack());
+    }
 
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
@@ -140,6 +177,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     arch::smp::release();
     selftest::smp();
     selftest::wakeups();
+    selftest::pressure();
+    selftest::serial();
 
     // User mode: programs in their own address spaces, in ring 3.
     selftest::user();
@@ -176,6 +215,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
 fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+    use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED};
 
     let regions = info.memory_map();
     let info_range = info_address..info_address + size_of::<BootInfo>() as u64;
@@ -192,6 +232,35 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
         let size = u64::from(fb.pitch) * u64::from(fb.height);
         fb.address..fb.address + size
     });
+    // The crash record's place (K188): the loader's map, and one more
+    // region over it - reserved, so the allocator never hands it out
+    // (where regions overlap, the one that is not usable wins). Below
+    // 4 GiB, which is all in the direct map.
+    const REGIONS_MAX: usize = 256;
+    let mut with_crash = [MemoryRegion::new(0, 0, MEMORY_RESERVED); REGIONS_MAX + 1];
+    let usable = regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
+    // Clear of what is in use: below 1 MiB, the ramdisk, the boot info
+    // and its map, the screen, the kernel, and what is not usable.
+    let mut avoid: [core::ops::Range<u64>; REGIONS_MAX + 6] = core::array::from_fn(|_| 0..0);
+    let mut avoided = 0;
+    let kernel = info.kernel_physical..info.kernel_physical + info.kernel_size;
+    let ramdisk = info.ramdisk_address..info.ramdisk_address + info.ramdisk_size;
+    let not_usable = regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length);
+    for range in [0..MIB, ramdisk, info_range.clone(), map_range.clone(), screen.clone(), kernel].into_iter().chain(not_usable) {
+        if avoided < avoid.len() {
+            avoid[avoided] = range;
+            avoided += 1;
+        }
+    }
+    let regions = match kernel64::crashrecord::place(usable, &avoid[..avoided], 4 * GIB) {
+        Some(area) if regions.len() <= REGIONS_MAX => {
+            with_crash[..regions.len()].copy_from_slice(regions);
+            with_crash[regions.len()] = MemoryRegion::new(area.start, area.end - area.start, MEMORY_RESERVED);
+            logtap::set_crash_area(area.start);
+            &with_crash[..regions.len() + 1]
+        }
+        _ => regions,
+    };
     mm::init(&mm::BootMemory {
         regions,
         taken: [
@@ -274,13 +343,28 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     // come after the memory they lie in; where regions overlap, the
     // one that is not usable wins.
     kprintln!();
-    let mut regions = [MemoryRegion::new(0, 0, MEMORY_RESERVED); Machine::MEMORY_MAX + Machine::RESERVED_MAX];
+    let mut regions = [MemoryRegion::new(0, 0, MEMORY_RESERVED); Machine::MEMORY_MAX + Machine::RESERVED_MAX + 1];
     let mut count = 0;
     let usable = machine.memory().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_USABLE));
     let reserved = machine.reserved().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_RESERVED));
     for region in usable.chain(reserved) {
         regions[count] = region;
         count += 1;
+    }
+    // The crash record's place (K188): kept out of the allocator, and in
+    // the direct map, where the kernel writes its last words.
+    // Clear of what firmware keeps (the tree's reserved ranges) and of
+    // the tree itself; the kernel is at the bottom of memory.
+    let mut avoid: [core::ops::Range<u64>; Machine::RESERVED_MAX + 1] = core::array::from_fn(|_| 0..0);
+    for (n, range) in machine.reserved().iter().enumerate().take(Machine::RESERVED_MAX) {
+        avoid[n] = range.start..range.start + range.size;
+    }
+    avoid[Machine::RESERVED_MAX] = device_tree..device_tree + tree.as_ref().map_or(0, |t| t.as_ref().map_or(0, |t| u64::from(t.header.total_size)));
+    let crash = kernel64::crashrecord::place(machine.memory().iter().map(|range| range.start..range.start + range.size), &avoid, u64::MAX);
+    if let Some(area) = &crash {
+        regions[count] = MemoryRegion::new(area.start, area.end - area.start, MEMORY_RESERVED);
+        count += 1;
+        logtap::set_crash_area(area.start);
     }
     // The tree itself is in memory the tree calls free.
     let tree_range = match &tree {
@@ -291,7 +375,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     mm::init(&mm::BootMemory {
         regions: &regions[..count],
         taken: [tree_range, 0..0, 0..0, 0..0],
-        also_mapped: [0..0, 0..0],
+        also_mapped: [crash.unwrap_or(0..0), 0..0],
     });
 
     // The low addresses are gone, and the tree was read through them:
@@ -311,6 +395,12 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     }
     kprintln!("[tree] read again through the direct map: the same {} nodes, in memory kept out of the allocator", machine.nodes);
 
+    // The system log's ring (K136): from here on, everything written to
+    // the debug log is kept for the log service, the self-tests too.
+    logtap::start();
+    // A kernel built for gdb (K198) waits for it here, on COM2.
+    #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+    arch::gdb::wait_at_boot();
     selftest::run();
     arch::mmu::selftest();
 
@@ -319,13 +409,16 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     // interrupt, and so waits for the controller.
     kprintln!();
     let devices = mmio_devices::find(&machine);
+    let handed = mmio_devices::hand_out(&devices);
+    // A PCI Express bus, if the tree has one (K167): its functions go
+    // to init as a PC's do.
+    if let Some(host) = &machine.pci {
+        arch::pci::init(host);
+    }
 
     // Interrupts: the controller the tree describes, and the CPU's
     // own timer.
     kprintln!();
-    let mut disk = None;
-    let mut network = None;
-    let mut inputs = alloc::vec::Vec::new();
     let mut screen = None;
     // SAFETY: once, on the only CPU running, interrupts still masked.
     let threads_run = match unsafe { arch::init_interrupts(&machine) } {
@@ -341,6 +434,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
                 interrupts.timer_interrupt,
                 interrupts::HZ
             );
+            report_irq();
             start_clock(machine.rtc.and_then(arch::pl031_seconds), "the PL031");
             arch::enable_interrupts();
             selftest::timer();
@@ -352,6 +446,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };
+            // What speculation the CPU and its firmware guard against (K110).
+            arch::spec::init(machine.firmware_call);
 
             // Threads: the code running now becomes thread 1, "boot";
             // thread 0 is the idle thread. They need the tick, so they
@@ -367,6 +463,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             arch::smp::release();
             selftest::smp();
             selftest::wakeups();
+            selftest::pressure();
+            selftest::serial();
 
             // Programs: in their own address spaces, at exception
             // level 0, asking for things with `svc`.
@@ -375,17 +473,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             selftest::files();
             selftest::kill();
 
-            // A device, driven by a program.
+            // A device, driven by a program: the first disk. The
+            // others - and this one again - go to init, every one the
+            // same way (K75): it picks their drivers.
             kprintln!();
-            disk = mmio_devices::first_disk(&devices);
-            selftest::disk(disk.as_ref());
-            // A network card is only made ready here: its driver needs
-            // someone on the wire to be tested against, which is a
-            // test of the whole system's.
-            network = mmio_devices::first_network(&devices);
-            // Keyboards, mice and tablets: each made ready for the one
-            // driver that serves them all.
-            inputs = mmio_devices::inputs(&devices);
+            selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
             // And a screen, if the machine was given one.
             screen = match &tree {
                 Some(Ok(tree)) => ramfb(tree),
@@ -447,7 +539,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 
     // The rest is programs: init, and what init starts. They need
     // threads, and a terminal to be of any use.
-    if threads_run && start_init(&machine, screen, disk.into_iter().chain(network).chain(inputs)) {
+    if threads_run && start_init(&machine, screen, handed) {
         idle()
     }
     kprintln!();
@@ -478,7 +570,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
-    devices: impl IntoIterator<Item = mmio_devices::Ready>,
+    devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<device::Device>)>,
 ) -> bool {
     use ipc::Object;
     use kernel64::cap::Rights;
@@ -489,7 +581,7 @@ fn start_init(
         kprintln!("[kernel] the device tree gives the serial port no interrupt: no terminal, and so no init");
         return false;
     };
-    let Some(line) = arch::device_interrupt(interrupt, edge) else {
+    let Some(line) = arch::interrupt_controller().wired(interrupt, edge) else {
         kprintln!("[kernel] the serial port's interrupt {interrupt} is not one the controller has: no terminal, and so no init");
         return false;
     };
@@ -511,31 +603,47 @@ fn start_init(
             Err(error) => kprintln!("framebuffer: could not hand it to init: {error:?}"),
         }
     }
-    for device in devices {
-        let what = match device.info.device {
-            virtio::mmio::DEVICE_NETWORK => "network card",
-            virtio::mmio::DEVICE_INPUT => "input device",
-            _ => "block device",
-        };
+    // Every device found, the same way (K75): init picks the drivers.
+    let found = devices.len();
+    let mut handed = 0;
+    for (info, device) in devices {
         let mut message = b"mmio".to_vec();
-        message.extend_from_slice(&device.info.to_bytes());
-        match ipc::kernel_send(&to_init, &message, device.handles) {
-            Ok(()) => kprintln!("[virtio] {:#x} {what}: handed to init", device.info.registers),
-            Err(error) => kprintln!("[virtio] {:#x} {what}: could not hand it to init: {error:?}", device.info.registers),
+        message.extend_from_slice(&info.to_bytes());
+        match ipc::kernel_send(&to_init, &message, alloc::vec![(Object::Device(device), Rights::ALL)]) {
+            Ok(()) => handed += 1,
+            Err(error) => kprintln!("[virtio] {:#x}: could not hand it to init: {error:?}", info.registers),
+        }
+    }
+    kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
+    if machine.pci.is_some() {
+        devices::offer(&to_init);
+    }
+    // The command line (K133's menu on AArch64), as the PC's kernel
+    // gives it: init reads "recovery" from it.
+    if let Some(line) = machine.command_line.get() {
+        let mut message = b"cmdline".to_vec();
+        message.extend_from_slice(line.as_bytes());
+        if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
+            kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
     }
     power::offer(&to_init, machine.firmware_call);
+    logtap::offer(&to_init);
+    tracing::offer(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
+    // keeper's (K147): init's handles, which it hands each init it
+    // starts - the launcher with the right to do that.
     let handles = alloc::vec![
-        (Object::Launcher, Rights(0)),
+        (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
         (Object::Interrupt(line), Rights::ALL),
         (Object::Memory(alloc::sync::Arc::new(registers)), Rights::ALL),
         (from_kernel, Rights(abi::rights::RECEIVE)),
         (Object::System, Rights::ALL),
     ];
-    let (init, _) = process::spawn("init", programs::INIT, handles).expect("starting init");
-    process::set_essential(&init);
+    alarms::start();
+    let (keeper, _) = process::spawn("keeper", programs::KEEPER, handles).expect("starting keeper");
+    process::set_essential(&keeper);
     true
 }
 
@@ -561,11 +669,14 @@ fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, mem
         return None;
     }
     let base = mm::map_mmio(registers.start, registers.size);
-    // SAFETY (the three closures): registers of the fw_cfg device,
-    // mapped as device memory just above; volatile, because each access
-    // is an instruction to the device.
+    // The three closures reach registers of the fw_cfg device, mapped as
+    // device memory just above; volatile, because each access is an
+    // instruction to the device.
+    // SAFETY: the selector register, within the mapping.
     let select = |selector: u16| unsafe { ((base + fwcfg::SELECTOR) as *mut u16).write_volatile(selector.to_be()) };
+    // SAFETY: the data register, within the mapping.
     let byte = || unsafe { ((base + fwcfg::DATA) as *const u8).read_volatile() };
+    // SAFETY: the two halves of the DMA address register, within the mapping.
     let dma = |half: u64, value: u32| unsafe { ((base + fwcfg::DMA_ADDRESS + half) as *mut u32).write_volatile(value.to_be()) };
 
     // The directory: a count, then an entry per file. Read whole (it is
@@ -658,6 +769,11 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     if let Some(model) = machine.model {
         kprintln!("[tree] machine     {model:?}");
     }
+    // As the PC's kernel says it (the boot menu's test looks for it).
+    if let Some(line) = machine.command_line.get() {
+        kprintln!("  command line   {line}");
+        options(line);
+    }
     for range in machine.memory() {
         kprintln!(
             "[tree] memory      {:#x} - {:#x} ({} MiB)",
@@ -709,10 +825,12 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     }
 }
 
-/// Only in a `big-image` build: the kernel carries 512 KiB it does not
-/// need, which pushes its end above 2 MiB - where the BIOS loader used
-/// to refuse it. If the loader copied all of it to the right place,
-/// every byte is what the build script wrote.
+/// Only in a `big-image` build: the kernel carries 1 MiB it does not
+/// need (build.rs says why that much), which puts its end past 6 MiB - far past the 3 MiB wall the BIOS
+/// loader had until K130 (it staged the whole file at 3 MiB, and the
+/// segments had to fit below). If the loader read all of it to the right
+/// place, every byte is what the build script wrote. (256 KiB from entry
+/// 122 until K130, to stay under that wall.)
 #[cfg(all(target_arch = "x86_64", feature = "big-image"))]
 fn check_big_image() {
     static BALLAST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ballast.bin"));
@@ -724,13 +842,13 @@ fn check_big_image() {
         .enumerate()
         .filter(|&(i, &byte)| byte != ((i as u32).wrapping_mul(2_654_435_761) >> 13) as u8)
         .count();
-    let start = ballast.as_ptr() as u64 - mm::KERNEL_WINDOW;
+    let start = arch::mmu::kernel_physical(ballast.as_ptr() as u64);
     let end = start + ballast.len() as u64;
-    let image_end = mm::kernel_layout().data.end - mm::KERNEL_WINDOW;
+    let image_end = arch::mmu::kernel_physical(mm::kernel_layout().data.end);
     kprintln!();
-    if wrong == 0 && image_end > 0x20_0000 {
+    if wrong == 0 && image_end > 0x30_0000 {
         kprintln!(
-            "[test] big image: the kernel ends at {image_end:#x}, above 2 MiB; {} KiB of it at {start:#x}-{end:#x} is byte for byte what was built",
+            "[test] big image: the kernel ends at {image_end:#x}, above 3 MiB; {} KiB of it at {start:#x}-{end:#x} is byte for byte what was built",
             ballast.len() / 1024
         );
     } else {
@@ -785,6 +903,12 @@ fn start_clock(rtc: Option<u64>, name: &str) {
     }
 }
 
+/// The interrupt controller and the timer the kernel uses, by the names
+/// `arch::irq` gives them (K165).
+fn report_irq() {
+    kprintln!("[irq] the interrupt controller: {}; the timer: {}", arch::interrupt_controller().name(), arch::timer().name());
+}
+
 #[cfg(target_arch = "x86_64")]
 fn report_platform(p: &arch::platform::Report) {
     kprintln!("[irq] local APIC id {}; legacy PICs remapped and masked", p.cpu_apic_id);
@@ -805,6 +929,7 @@ fn report_platform(p: &arch::platform::Report) {
         p.bus_hz / 1_000_000,
         p.tsc_hz / 1_000_000
     );
+    report_irq();
     match p.keyboard_gsi {
         Some(gsi) => kprintln!("[irq] PS/2 keyboard on GSI {gsi}"),
         None => kprintln!("[irq] no PS/2 keyboard"),
@@ -813,10 +938,22 @@ fn report_platform(p: &arch::platform::Report) {
         Some(gsi) => kprintln!("[irq] PS/2 mouse on GSI {gsi}, sharing the keyboard's vector"),
         None => kprintln!("[irq] no PS/2 mouse"),
     }
+    if let Some(gsi) = p.serial_gsi {
+        kprintln!("[irq] COM1 on GSI {gsi}: programs' output written as its transmitter asks (K22)");
+    }
 }
 
 /// The end of booting: the boot thread's work is done, so it exits and
 /// leaves the CPU to the threads it started - and to the idle thread.
+/// The kernel's own options on its command line; the rest is init's.
+/// Read before the first program is loaded.
+fn options(line: &str) {
+    if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
+        process::set_aslr(false);
+        kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
+    }
+}
+
 fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
@@ -871,23 +1008,48 @@ fn start_init(info: &BootInfo) {
     } else {
         kprintln!("framebuffer: none");
     }
+    // The command line the loader was given (K133's menu, K132's
+    // "slot=a"): init reads it - "recovery", and which kernel this is,
+    // to mark it good. Sent before the devices, while the channel has
+    // room; cut to what init reads.
+    if let Some(line) = info.command_line() {
+        let mut message = b"cmdline".to_vec();
+        message.extend_from_slice(&line.as_bytes()[..line.len().min(abi::COMMAND_LINE_MAX)]);
+        ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
+    }
     devices::offer(&to_init);
+    // Every function has its domain: translation on (K27). From here a
+    // device reaches its own DMA memory, as init asks for it, and what
+    // its driver maps for it (K80) - nothing else.
+    if iommu::enable(arch::platform::boot_apic_id(), arch::platform::IOMMU_VECTOR) {
+        kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+    }
     power::offer(&to_init, info.acpi_rsdp);
+    logtap::offer(&to_init);
+    tracing::offer(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
+    // keeper's (K147): init's handles, which it hands each init it
+    // starts - the launcher with the right to do that.
     let handles = alloc::vec![
-        (Object::Launcher, Rights(0)),
+        (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
         (Object::Interrupt(&interrupts::KEYBOARD), Rights::ALL),
         (Object::IoPorts(0x60..0x61), Rights::ALL),
         (Object::IoPorts(0x64..0x65), Rights::ALL),
         (devices, Rights(abi::rights::RECEIVE)),
         (Object::System, Rights::ALL),
     ];
+    alarms::start();
     // In the fault-init test, "init" is a program that says hello and
-    // ends - to see what the kernel does when init does.
-    let program = if cfg!(feature = "fault-init") { programs::HELLO } else { programs::INIT };
-    let (init, _) = process::spawn("init", program, handles).expect("starting init");
-    process::set_essential(&init);
+    // ends, started as the first process - to see what the kernel does
+    // when that one ends.
+    let (first, _) = if cfg!(feature = "fault-init") {
+        process::spawn("init", programs::HELLO, handles)
+    } else {
+        process::spawn("keeper", programs::KEEPER, handles)
+    }
+    .expect("starting the first process");
+    process::set_essential(&first);
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
@@ -898,6 +1060,15 @@ fn run_fault_test() {
         kprintln!("[test] init is a program that ends: the kernel must stop, and say so");
         return; // it runs once this thread lets it
     }
+    if cfg!(feature = "fault-panic") {
+        // The first boot panics (and resets); the next one finds the
+        // crash record, and goes on as usual - init, logd, the shell.
+        if logtap::found_last_boot() {
+            kprintln!("[test] the boot before this one left its last words: going on as usual");
+            return;
+        }
+        panic!("a deliberate panic, for the crash record (fault-panic)");
+    }
     if cfg!(feature = "fault-double") {
         kprintln!("[test] forcing a double fault...");
         test::double_fault();
@@ -905,6 +1076,15 @@ fn run_fault_test() {
     if cfg!(feature = "fault-rodata") {
         kprintln!("[test] writing to read-only data...");
         test::write_rodata();
+    }
+    if cfg!(feature = "fault-smep") {
+        kprintln!("[test] running a program's page (SMEP)...");
+        test::execute_user();
+    }
+    if cfg!(feature = "fault-smap") {
+        kprintln!("[test] reading a program's page (SMAP)...");
+        let value = test::read_user();
+        kprintln!("[test] FAILED: read {value:#x} from a program's page");
     }
     if cfg!(feature = "fault-nx") {
         kprintln!("[test] executing data...");
@@ -937,12 +1117,12 @@ fn report(info: &BootInfo) {
     kprintln!();
     kprintln!("boot info:");
     kprintln!("  loader         {} ({})", info.loader_name(), info.boot_method_name());
-    kprintln!(
-        "  kernel         {:#x} bytes at physical {:#x}, virtual {:#x}",
-        info.kernel_size,
-        info.kernel_physical,
-        info.kernel_virtual
-    );
+    kprintln!("  kernel         {:#x} bytes at physical {:#x}, virtual {:#x}", info.kernel_size, info.kernel_physical, info.kernel_virtual);
+    // (No heap yet: two lines, not one built.)
+    match arch::mmu::image_moved() {
+        0 => {}
+        moved => kprintln!("                 moved {} MiB up from where it is linked (K135)", moved >> 20),
+    }
 
     match (info.ramdisk_address, info.ramdisk_size) {
         (0, _) => kprintln!("  ramdisk        none"),
@@ -957,6 +1137,7 @@ fn report(info: &BootInfo) {
     }
     if let Some(line) = info.command_line() {
         kprintln!("  command line   {line}");
+        options(line);
     }
     if let Some(fb) = info.framebuffer() {
         kprintln!(
@@ -996,5 +1177,22 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     unsafe { console::break_lock() };
     kprintln!();
     kprintln!("*** KERNEL PANIC: {info}");
+    backtrace::report(None, None, arch::frame_pointer());
+    // With gdb attached (K198): stopped for it, here, to look around.
+    #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+    if arch::gdb::attached() {
+        kprintln!("[gdb] the kernel panicked: stopped for gdb");
+        // SAFETY: a breakpoint: the exception handler takes it to gdb.
+        unsafe { core::arch::asm!("int3") };
+    }
+    // The crash-record test (K188): the machine is reset, so that the
+    // next boot - in the same memory - finds these last words.
+    #[cfg(all(target_arch = "x86_64", feature = "fault-panic"))]
+    {
+        kprintln!("[test] resetting, for the next boot to find the crash record");
+        // SAFETY: the PC's reset control register (0xCF9, "full reset");
+        // nothing runs after it.
+        unsafe { core::arch::asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x06u8, options(nomem, nostack)) };
+    }
     arch::halt_forever()
 }

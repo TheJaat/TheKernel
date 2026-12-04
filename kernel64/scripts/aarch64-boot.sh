@@ -67,6 +67,18 @@ rm -f "$LOG"
 # the image with the loader as a disk the firmware can read but the
 # kernel has no driver for (it is on PCI), so that the kernel sees only
 # the disks QEMU_ARGS gives it.
+# The test disks: cache=unsafe. The machine still sees a disk with a
+# write cache and still flushes it at every commit, but QEMU no longer
+# turns each flush into an fsync of the image on the host. A test's image
+# need not survive the host crashing, and with a dozen boots writing at
+# once an fsync could take over 2 s - long enough for init to stop the
+# disk driver as hung, mid-test (journal entry 117).
+# (Only drives with a file: an empty CD drive refuses a cache mode.)
+QEMU_ARGS=$(printf '%s' "${QEMU_ARGS:-}" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /if=none/ && $i ~ /file=/ && $i !~ /cache=/) $i = $i ",cache=unsafe"; print }')
+# No card but those QEMU_ARGS give: QEMU's own (a virtio-net-pci card
+# on `user` networking) was out of TheTaaJ's sight until the kernel
+# found the PCI bus (K167), and the boots keep the machine they had.
+QEMU_ARGS="-nic none ${QEMU_ARGS:-}"
 MACHINE=${MACHINE:-}
 if [ -n "${UEFI:-}" ]; then
     FIRMWARE=${FIRMWARE:-/usr/share/AAVMF}
@@ -102,8 +114,11 @@ fi
 qemu=$!
 
 # Poll ten times a second: the boot is over when one of the patterns
-# appears, QEMU has gone, or the limit is reached.
+# appears, QEMU has gone, or nothing new has been printed for SECONDS -
+# the count starts again whenever the log grows, so a slow boot that is
+# still printing is not stopped, only a silent one (journal entry 105).
 ticks=0
+size=-1
 while [ $ticks -lt $((LIMIT * 10)) ]; do
     if grep -aEq "$FINISHED" "$LOG" 2>/dev/null; then
         # The line that ended the boot may be followed by more (a
@@ -112,30 +127,36 @@ while [ $ticks -lt $((LIMIT * 10)) ]; do
         break
     fi
     kill -0 $qemu 2>/dev/null || break
+    now=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+    if [ "$now" != "$size" ]; then
+        size=$now
+        ticks=0
+    fi
     sleep 0.1
     ticks=$((ticks + 1))
 done
 
 # The driver is a process that starts after the kernel goes idle: type
-# only once it says it is ready.
+# only once it says it is ready - within 30 s: with many boots at once,
+# or little memory, it can be well past the kernel's last line.
 if [ -n "$SCREEN" ] && grep -aq "\[kernel\] idle" "$LOG"; then
     ticks=0
-    until grep -aq "\[hid\] virtio keyboard" "$LOG" || [ $ticks -ge 50 ]; do
+    until grep -aq "\[hid\] virtio keyboard" "$LOG" || [ $ticks -ge 300 ]; do
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    if [ $ticks -lt 50 ]; then
+    if [ $ticks -lt 300 ]; then
         "$(dirname "$0")/qmp-type.py" "$LOG" "$QMP" "$LOG.ppm" $KEYS
     else
         echo "aarch64-boot: the virtio keyboard's driver never said it was ready - nothing typed" >&2
     fi
 elif [ -n "$KEYS" ] && grep -aq "\[kernel\] idle" "$LOG"; then
     ticks=0
-    until grep -aq "\[serial\] serial port ready" "$LOG" || [ $ticks -ge 50 ]; do
+    until grep -aq "\[serial\] serial port ready" "$LOG" || [ $ticks -ge 300 ]; do
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    if [ $ticks -lt 50 ]; then
+    if [ $ticks -lt 300 ]; then
         "$(dirname "$0")/serial-type.py" "$LOG" "$FIFO" $KEYS
     else
         echo "aarch64-boot: the serial driver never said it was ready - nothing typed" >&2

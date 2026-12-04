@@ -4,27 +4,46 @@
 #
 #   usage: qemu-boot.sh ISO LOG [SECONDS]
 #
+# ISO "none": no CD at all - the machine boots from a disk QEMU_ARGS
+# gives it (K12's installed disk, booted by itself).
+#
 # The kernel never exits, so "done" is read from its serial output: the
 # idle line, a panic, or a CPU exception. SECONDS (default 20) is only
 # the limit for a kernel that hangs silently.
 #
 # Environment:
+#   TAAJ_ACCEL kvm or tcg (default tcg): the Makefile sets it, kvm when
+#              /dev/kvm can be opened
+#   FIRMWARE_SECONDS  how long the firmware and the loader may take before
+#              the kernel's first byte (default 90); SECONDS counts only
+#              the silence after it
+#   MEMORY     the machine's memory (default 512M)
 #   QEMU_ARGS  extra QEMU options (for example the firmware)
+#   TAAJ_CPU   a QEMU CPU model for every boot (default QEMU's own, which
+#              has no PCIDs): `TAAJ_CPU=max make smp64-test` runs a test
+#              on a CPU that has them (K71). A test's own -cpu in
+#              QEMU_ARGS comes after, and wins.
 #   KEYS       QEMU key names to type once the keyboard driver is ready,
 #              through QEMU's monitor (`sendkey`) - e.g. "shift-h i ret".
 #              A "/" waits until a new keyboard driver is ready (after a
 #              crash and restart) before typing on. A "~" waits until
-#              the shell has run every line typed so far - for ten
+#              the shell has run the line just entered - for ten
 #              seconds at most; "~~" waits up to ninety, for a line that
 #              is meant to take a while. The script then waits
 #              for the shell to echo a line. A token starting with "!"
 #              is a monitor command, its commas standing for spaces:
 #              "!mouse_move,100,50" moves the PS/2 mouse, and
 #              "!mouse_button,1" holds its left button down (0 lets go).
+#              A "+" in one stands for a comma, for the options a
+#              command takes after its first word:
+#              "!device_add,usb-kbd+bus=xhci.0+port=1.3+id=k" (K2).
 #              "see:TEXT" waits (ten seconds at most) until TEXT is in
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
-#   DISK       a raw disk image, attached as a virtio block device
+#              "see~~:TEXT" waits up to ninety seconds.
+#   DISK       a raw disk image, attached as a virtio block device -
+#              DISK_DEVICE's model, virtio-blk-pci if not given (a
+#              modern-only one: "virtio-blk-pci,disable-legacy=on")
 #   SMP        how many CPUs the machine has (default 4)
 #   SLOTS      how many host CPUs the boot keeps busy (default: SMP). A
 #              boot that reads a lot from its disk asks for one more:
@@ -45,24 +64,56 @@ LOG=$2
 LIMIT=${3:-20}
 KEYS=${KEYS:-}
 DISK=${DISK:-}
+# The test disks: cache=unsafe. The machine still sees a disk with a
+# write cache and still flushes it at every commit, but QEMU no longer
+# turns each flush into an fsync of the image on the host. A test's image
+# need not survive the host crashing, and with a dozen boots writing at
+# once an fsync could take over 2 s - long enough for init to stop the
+# disk driver as hung, mid-test (journal entry 117).
 DISK_ARGS=
 if [ -n "$DISK" ]; then
-    DISK_ARGS="-drive file=$DISK,format=raw,if=none,id=disk0 -device virtio-blk-pci,drive=disk0"
+    DISK_ARGS="-drive file=$DISK,format=raw,if=none,cache=unsafe,id=disk0 -device ${DISK_DEVICE:-virtio-blk-pci},drive=disk0"
 fi
+# (Only drives with a file: an empty CD drive refuses a cache mode.)
+QEMU_ARGS=$(printf '%s' "${QEMU_ARGS:-}" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /if=none/ && $i ~ /file=/ && $i !~ /cache=/) $i = $i ",cache=unsafe"; print }')
+
+# The screen's size. Since entry 227 the BIOS loader takes the size the
+# screen says is its own (its EDID, K39), and QEMU's screen says
+# 1280x800; the tests' clicks and windows are worked out for 1024x768,
+# what the loader always took before. So a BIOS boot's screen says
+# 1024x768 - the loader's choice is still made, from the EDID, on every
+# boot. A test that brings its own screen (-vga), or UEFI (-bios: OVMF
+# chose 1280x800 from the EDID all along), is left as it is.
+SCREEN_ARGS=
+case " ${QEMU_ARGS:-} " in
+    *" -vga "* | *" -bios "*) ;;
+    # (QEMU's own screen, told its size: it stays where it is, 00:02.0.
+    # Named with -vga std: told its size without it, QEMU's BIOS gave
+    # the loader no mode it took, and the boot had no framebuffer.)
+    *) SCREEN_ARGS="-vga std -global VGA.xres=1024 -global VGA.yres=768" ;;
+esac
 
 FINISHED="\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED"
 # FINISHED_ONLY: wait for this instead (a boot that goes idle and then
 # does something more).
 FINISHED=${FINISHED_ONLY:-$FINISHED}
 MONITOR="$LOG.monitor"
+QMP="$LOG.qmp"
 
 start_qemu() {
-    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$MONITOR"
+    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$MONITOR" "$QMP"
     : > "$LOG"
-    qemu-system-x86_64 -m 512M -cdrom "$ISO" -boot d \
+    # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
+    # /dev/kvm can be opened); emulated when this script runs on its own.
+    if [ "$ISO" = none ]; then
+        CD_ARGS=""
+    else
+        CD_ARGS="-cdrom $ISO -boot d"
+    fi
+    qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m "${MEMORY:-512M}" $CD_ARGS \
         -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
-        -monitor "unix:$MONITOR,server,nowait" \
-        -d cpu_reset -D "$LOG.qemu" $DISK_ARGS ${QEMU_ARGS:-} &
+        -monitor "unix:$MONITOR,server,nowait" -qmp "unix:$QMP,server,nowait" \
+        -d cpu_reset -D "$LOG.qemu" ${TAAJ_CPU:+-cpu $TAAJ_CPU} $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
     qemu=$!
 }
 
@@ -82,16 +133,60 @@ died_in_firmware() {
 
 start_qemu
 
-# Polls (ten times a second) until PATTERN appears in the log or the
-# time runs out; true if it appeared.
+# Types one key, by the monitor's name for it ("h", "shift-h", "ret"):
+# its downs and ups in ONE QMP `input-send-event`, so QEMU queues them
+# together. The monitor's `sendkey` sent the down at once and the up
+# from a timer 100 ms later; under `make test64`'s load that timer ran
+# more than the repeat delay (500 ms) late, and the machine, seeing a
+# key held, repeated it - "withh" (K?-repeat-under-load, journal entry
+# 250). A key QMP does not know by that name is sent with `sendkey`
+# after all. Holding a key on purpose stays `!sendkey,KEY,MS`.
+press() {
+    downs="" ups=""
+    for name in $(echo "$1" | tr '-' ' '); do
+        event() { printf '{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}' "$1" "$name"; }
+        downs="$downs${downs:+,}$(event true)"
+        ups="$(event false)${ups:+,}$ups"
+    done
+    said=$(printf '{"execute":"qmp_capabilities"}\n{"execute":"input-send-event","arguments":{"events":[%s,%s]}}\n' "$downs" "$ups" \
+        | nc -U -N "$QMP" 2>/dev/null)
+    case $said in
+        *'"error"'*|'') echo "sendkey $1" | nc -U -N "$MONITOR" > /dev/null ;;
+    esac
+}
+
+# Polls ten times a second until `pattern` appears in the log (true) or
+# the time runs out (false): for at most `ticks` tenths of a second
+# of SILENCE: the count starts again whenever the log grows. A kernel that
+# hangs prints nothing more and is stopped after SECONDS, as the usage
+# says; a slow one that is still printing is not. Counting the time from
+# the start instead, as this once did, stopped healthy boots under the
+# load of test64's own parallel parts (journal entry 105).
+#
+# Before the kernel's first byte there is nothing to count: the firmware
+# and the BIOS loader write nothing on the serial line, and emulated they
+# take most of a boot - 14 s of 18 on an idle host, up to 64 s on a busy
+# one (measured on MaK). That part gets FIRMWARE_SECONDS (default 90).
 wait_for() {
     pattern=$1
     ticks=$2
-    while [ "$ticks" -gt 0 ]; do
+    left=$ticks
+    firmware=$(( ${FIRMWARE_SECONDS:-90} * 10 ))
+    size=0
+    while [ "$left" -gt 0 ] && [ "$firmware" -gt 0 ]; do
         grep -qE "$pattern" "$LOG" && return 0
         kill -0 $qemu 2>/dev/null || return 1   # QEMU quit (a triple fault resets; -no-reboot quits)
+        now=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+        if [ "$now" -eq 0 ]; then
+            firmware=$((firmware - 1))           # still in the firmware or the loader
+        else
+            if [ "$now" != "$size" ]; then
+                size=$now
+                left=$ticks
+            fi
+            left=$((left - 1))
+        fi
         sleep 0.1
-        ticks=$((ticks - 1))
     done
     return 1
 }
@@ -115,32 +210,68 @@ if [ $finished -eq 0 ]; then
     if [ -n "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && wait_for "\[kbd\] PS/2 keyboard ready" 50; then
         # One key at a time, with a pause: a real typist, not a burst.
         ready="\[kbd\] PS/2 keyboard ready"
+        # What the waits below compare with is counted *before* a key is
+        # sent, not when the wait begins: a driver that crashes at F12 is
+        # back within the 50 ms after it under KVM, and a line can have run
+        # by then too. Counted afterwards, the new line is already there,
+        # and the wait is for one more that never comes - 90 s at "/", 10
+        # at "~", every boot (journal entry 109).
+        ready_before=0
+        ran_before=0
+        started_before=0
+        # For each Enter, what the shell logs once it has run that line
+        # (typed_line.py; empty if its keys are not plain text).
+        python3 "$(dirname "$0")/typed_line.py" $KEYS > "$LOG.lines"
         entered=0
+        last=
+        last_before=0
+        # The line just entered has run: its own "[shell] ran" line if its
+        # text is known, else one "ran" more than at its Enter. Waits up to
+        # $1 tenths of a second; fails if it ran out.
+        has_run() {
+            ticks=$1
+            if [ -n "$last" ]; then
+                while [ "$(grep -acF -- "$last" "$LOG")" -le "$last_before" ] && [ $ticks -gt 0 ]; do
+                    sleep 0.1
+                    ticks=$((ticks - 1))
+                done
+            else
+                while [ "$(grep -c '\[shell\] ran' "$LOG")" -le "$ran_before" ] && [ $ticks -gt 0 ]; do
+                    sleep 0.1
+                    ticks=$((ticks - 1))
+                done
+            fi
+            [ $ticks -gt 0 ]
+        }
         for key in $KEYS; do
             if [ "$key" = "/" ]; then
-                # Wait for one more "ready" line than there is now.
-                seen=$(grep -c "$ready" "$LOG")
-                ticks=100
-                while [ "$(grep -c "$ready" "$LOG")" -le "$seen" ] && [ $ticks -gt 0 ]; do
+                # Wait for one more "ready" line than there was before the
+                # last key. A new driver after a crash comes in a second or
+                # two; after a reboot the firmware and the loader run again
+                # first, printing nothing - FIRMWARE_SECONDS, as for the
+                # first boot (journal entry 105).
+                ticks=$(( ${FIRMWARE_SECONDS:-90} * 10 ))
+                while [ "$(grep -c "$ready" "$LOG")" -le "$ready_before" ] && [ $ticks -gt 0 ]; do
                     sleep 0.1
                     ticks=$((ticks - 1))
                 done
                 continue
             fi
             if [ "$key" = "~" ] || [ "$key" = "~~" ]; then
-                # "~~" is for a line that is meant to take a while.
-                ticks=100
-                [ "$key" = "~~" ] && ticks=900
-                while [ "$(grep -c '\[shell\] ran' "$LOG")" -lt "$entered" ] && [ $ticks -gt 0 ]; do
-                    sleep 0.1
-                    ticks=$((ticks - 1))
-                done
+                # Wait until the line just entered has run. (Not "every line
+                # entered so far": a line typed to a program that reads it is
+                # not the shell's, so that count is never reached.) "~~" is
+                # for a line that is meant to take a while.
+                if [ "$key" = "~~" ]; then has_run 900; else has_run 100; fi
                 continue
             fi
             case $key in
-                see:*)
-                    want=$(echo "${key#see:}" | tr ',' ' ')
-                    ticks=100
+                see:*|see~~:*)
+                    # see~~: ninety seconds - for something that takes a
+                    # while, as K117's fonts read from the disk under TCG
+                    # while test64's other boots run.
+                    if [ "${key#see~~:}" != "$key" ]; then want=${key#see~~:}; ticks=900; else want=${key#see:}; ticks=100; fi
+                    want=$(echo "$want" | tr ',' ' ')
                     until grep -aqF -- "$want" "$LOG" || [ $ticks -le 0 ]; do
                         sleep 0.1
                         ticks=$((ticks - 1))
@@ -151,23 +282,55 @@ if [ $finished -eq 0 ]; then
                 !*)
                     # Not a key: a command for the monitor. A pause after
                     # it, so the mouse's packet is read before the next.
-                    echo "${key#!}" | tr ',' ' ' | nc -U -N "$MONITOR" > /dev/null
+                    echo "${key#!}" | tr ',+' ' ,' | nc -U -N "$MONITOR" > /dev/null
                     sleep 0.2
+                    # A key held on purpose (sendkey,KEY,MS): its up waits in
+                    # QEMU's queue behind the hold, and `press` does not
+                    # queue - a key typed now would come during the hold.
+                    case $key in
+                        '!sendkey,'*,*) sleep "$(echo "${key##*,}" | awk '{ print $1 / 1000 }')" ;;
+                    esac
                     continue
                     ;;
             esac
-            [ "$key" = "ret" ] && entered=$((entered + 1))
-            echo "sendkey $key" | nc -U -N "$MONITOR" > /dev/null
+            ready_before=$(grep -c "$ready" "$LOG")
+            if [ "$key" = "ctrl-c" ]; then
+                # Ctrl+C is pressed at something seen to be running: a
+                # program started since the last Enter, then a moment for it
+                # to say its first line. Sent sooner, under load, it reached
+                # the shell before cat had started, and stopped nothing
+                # (journal entry 117).
+                ticks=100
+                while [ "$(grep -ac 'for the shell' "$LOG")" -le "$started_before" ] && [ $ticks -gt 0 ]; do
+                    sleep 0.1
+                    ticks=$((ticks - 1))
+                done
+                sleep 0.3
+            fi
+            if [ "$key" = "ret" ]; then
+                ran_before=$(grep -c '\[shell\] ran' "$LOG")
+                started_before=$(grep -ac 'for the shell' "$LOG")
+                entered=$((entered + 1))
+                last=$(sed -n "${entered}p" "$LOG.lines")
+                last_before=0
+                [ -z "$last" ] || last_before=$(grep -acF -- "$last" "$LOG")
+            fi
+            press "$key"
             sleep 0.05
         done
-        # Each Enter runs a command; wait until the shell has run them all.
-        commands=$(echo "$KEYS" | tr ' ' '\n' | grep -c '^ret$')
-        ticks=100
-        while [ "$(grep -c '\[shell\] ran' "$LOG")" -lt "$commands" ] && [ $ticks -gt 0 ]; do
-            sleep 0.1
-            ticks=$((ticks - 1))
-        done
-        [ $ticks -gt 0 ] || echo "qemu-boot: the shell did not run all $commands commands" >&2
+        # Wait until the last line typed has run.
+        if ! has_run 100; then
+            echo "qemu-boot: the last line typed did not run (each CPU's registers: $LOG.cpus)" >&2
+            # Where each CPU is, for a machine that stopped answering: a
+            # CPU spinning on a lock, halted, or in a program. Twice, a
+            # second apart - a CPU at the same place both times is stuck
+            # there. (devices-irq-dma's bug 3 left nothing else to go by.)
+            for n in 1 2; do
+                echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
+                echo "--" >> "$LOG.cpus"
+                sleep 1
+            done
+        fi
     fi
     sleep 0.3   # let the rest of a fault report reach the log
     # A picture of the screen, for check-boot.sh to look at.
@@ -175,7 +338,11 @@ if [ $finished -eq 0 ]; then
     sleep 0.3
 else
     if kill -0 $qemu 2>/dev/null; then
-        echo "qemu-boot: no end of output after ${LIMIT}s - killed" >&2
+        if [ -s "$LOG" ]; then
+            echo "qemu-boot: nothing new on the serial line for ${LIMIT}s, and no end - killed" >&2
+        else
+            echo "qemu-boot: not a byte on the serial line in ${FIRMWARE_SECONDS:-90}s (firmware or loader) - killed" >&2
+        fi
         # What was on the screen: the BIOS loader reports only there.
         echo "screendump $LOG.hang.ppm" | nc -U -N "$MONITOR" > /dev/null
         sleep 0.3
@@ -188,5 +355,5 @@ fi
 
 kill $qemu 2>/dev/null
 wait $qemu 2>/dev/null
-rm -f "$MONITOR"
+rm -f "$MONITOR" "$QMP"
 exit 0

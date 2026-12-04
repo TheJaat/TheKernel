@@ -26,7 +26,7 @@
 #              called with smc, and every CPU comes down by itself),
 #              and both
 #   smp8       eight
-#   smp20      twenty, of which the kernel runs sixteen and says so
+#   smp20      twenty: all of them run (the kernel takes up to 256)
 #   dirty      random bytes in the memory the kernel must zero itself
 #   unnamed    a device tree that does not say which serial port to use
 #   clockless  a device tree that does not give the serial port's clock
@@ -97,11 +97,13 @@ need() {
 
 # ---- build ------------------------------------------------------------
 (cd "$HERE" && cargo build --release --quiet --target $TARGET)
+python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/$TARGET/release/kernel64" > /dev/null
 # Put in place in one step: another test may be booting the image that
 # is there now (the same one, unless the sources changed in between).
 "$OBJCOPY" -O binary "$HERE/target/$TARGET/release/kernel64" "$OUT/Image.$$" && mv -f "$OUT/Image.$$" "$OUT/Image"
 for fault in null page rodata nx stack thread-stack; do
     (cd "$HERE" && cargo build --release --quiet --target $TARGET --features fault-$fault --target-dir target/aarch64-fault-$fault)
+    python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/aarch64-fault-$fault/$TARGET/release/kernel64" > /dev/null
     "$OBJCOPY" -O binary "$HERE/target/aarch64-fault-$fault/$TARGET/release/kernel64" "$OUT/Image-fault-$fault"
 done
 
@@ -171,13 +173,14 @@ boot() {
         need "$log" "\[irq\] GIC version $gic: 288 interrupt lines, all off but the timer's"
         need "$log" "\[timer\] the CPU's own: counts at [0-9]+ Hz, interrupt 27, 100 ticks a second"
         need "$log" "\[selftest\] timer: 10 interrupts in (9[0-9]|[12][0-9][0-9]) ms \(expected 100\)"
+        need "$log" "\[selftest\] late interrupts: 35 ms without any, then [0-9]+ came; the tick count moved on by [3-9]"
         need "$log" "\[selftest\] context switch: there and back with a known value in each of 11 registers, none changed"
         need "$log" "\[selftest\] interrupts: 5 taken with a known value in each of 28 registers, none changed"
         need "$log" "\[selftest\] interrupts masked for 35 ms: no tick arrived; unmasked: [3-9] counted at once"
         # The other CPUs: each started by the firmware and saying so
         # itself, all of them counting at once without losing a step
         # under a lock, and then all running threads.
-        used=$((cpus > 16 ? 16 : cpus))
+        used=$cpus
         if [ "$used" -gt 1 ]; then
             n=1
             while [ "$n" -lt "$used" ]; do
@@ -189,9 +192,6 @@ boot() {
             need "$log" "\[smp\] $used CPUs run threads: each has its own timer and idle thread, and all take from one queue"
             need "$log" "\[selftest\] smp: threads ran on all $used CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked"
             need "$log" "\[selftest\] wake-ups: a thread woken by a busy CPU ran on an idle one [0-9]+ us later \(median of 40; slowest [0-9]+ us; [0-9]+ interrupts between CPUs\)"
-            if [ "$cpus" -gt 16 ]; then
-                need "$log" "\[smp\] $((cpus - 16)) more CPU\(s\) than the 16 this kernel uses: left asleep"
-            fi
         else
             need "$log" "\[smp\] 1 CPU: no others to start"
             need "$log" "\[selftest\] smp: 1 CPU; 40000 hand-offs between two threads, none lost; nothing leaked"
@@ -210,7 +210,11 @@ boot() {
         need "$log" "\[process\]   user read at 0xffffffff80100000: protection violation \(at level 3\)"
         need "$log" "\[process\] [0-9]+ \"peek\" killed: data abort in a program"
         need "$log" "\[process\] [0-9]+ \"cli\" killed: trapped system register access"
-        need "$log" "\[process\]   user write at 0x100000000000: protection violation \(at level 3\)"
+        # memro's page is where its memory region begins, which is a
+        # different place each run since K25 (a random base); the write
+        # must fault at the address memro said it mapped.
+        memro_at=$(grep -o "\[memro\] mapped read-only at 0x[0-9a-f]*" "$log" | head -1 | grep -o "0x[0-9a-f]*$")
+        need "$log" "\[process\]   user write at ${memro_at:-0xnone}: protection violation \(at level 3\)"
         need "$log" "\[regs\] at the start: 29 registers zero, the stack pointer a multiple of 16"
         need "$log" "\[regs\] 26 registers and the stack pointer, through system calls and timer interrupts for 5 ticks: none changed"
         need "$log" "\[selftest\] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked"
@@ -226,19 +230,33 @@ boot() {
             ;;
         written | untouched)
             if [ "$DISK_TEST" = written ]; then
-                did="257 written at 1400 and the last one"; mode=""; checks=348
+                did="257 written at 1400 and the last one"; mode=""; checks=390
             else
-                did="read-only - every write refused"; mode=", read-only"; checks=340
+                did="read-only - every write refused"; mode=", read-only"; checks=365
             fi
-            need "$log" "\[virtio\] 0xa003e00 block device: registers in the page at 0xa003000, 192 KiB DMA at 0x4[0-9a-f]+000, interrupt 79, off until its driver waits - ready for a driver"
-            need "$log" "\[blk\] virtio disk at 0xa003e00: 6143 sectors \(3071 KiB\)$mode(, a write cache \(flushed on commit\))?, queue of 1024, interrupts"
+            # K75: the kernel sets the interrupt up when blk asks for it,
+            # and blk says what it was given.
+            need "$log" "\[virtio\] interrupt 79 set up for the device at 0xa003e00's driver, off until it waits"
+            need "$log" "\[blk\] 0xa003e00 virtio kind 2: registers in the page at 0xa003000, 1060 KiB DMA at 0x[0-9a-f]+000, an interrupt"
+            need "$log" "\[blk\] virtio disk at 0xa003e00: 6143 sectors \(3071 KiB\)$mode(, a write cache \(flushed on commit\))?, queue of 1024, 8 at once, interrupts"
             need "$log" "\[blkcheck\] $checks checks, all passed: 6143 sectors, $did"
+            # K10: eight reads sent together, all in flight - the driver
+            # was given room for 8 - and answered in any order.
+            need "$log" "\[blkcheck\] in flight at once: 8 reads, [0-9] answered before one sent earlier; the driver takes 8 at a time"
             # Twice: the second driver takes over the device the first left.
             [ "$(grep -ac "^\[blkcheck\] $checks checks, all passed" "$log")" -eq 2 ] || fail "the disk test did not run exactly twice"
             [ "$(grep -ac '"blk" exited with code 0' "$log")" -eq 2 ] || fail "the driver did not end cleanly twice"
             need "$log" "\[selftest\] disk: blk and blkcheck, twice on one device - every check passed; [0-9]{2,} interrupts passed to the driver; nothing leaked"
             "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 "$DISK_TEST" | sed 's/^/  /'
             "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 "$DISK_TEST" > /dev/null 2>&1 || fail "the disk image is not what the test should have left"
+            ;;
+        driven)
+            # A disk the kernel's own test leaves (it takes version 1
+            # places only), driven by init's blk - TheTaaJ's K81 - and,
+            # with no file system on it, never written.
+            need "$log" "\[blk\] virtio disk at 0xa003e00, the modern interface: 6143 sectors \(3071 KiB\)"
+            "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 untouched | sed 's/^/  /'
+            "$HERE/scripts/disk-pattern.py" check "$DISK_IMAGE" 6143 untouched > /dev/null 2>&1 || fail "the disk image changed"
             ;;
         unrun)
             # A disk no driver is started for: nothing may touch it.
@@ -256,13 +274,36 @@ boot() {
         fail "the serial port was guessed though the tree describes it"
     fi
     free=$((mib - ${KEPT:-0}))
-    top=$(printf '%x' $((0x40000000 + free * 1048576 - 4096)))
-    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($((free - 4))|$((free - 3))|$((free - 2))|$((free - 1))) MiB\), bitmap [0-9]+ KiB at 0x4"
-    need "$log" "\[memory\] own page tables at 0x4[0-9a-f]+: direct map 0xffff800000000000, NX on"
+    # Where the kernel's own frames are (page tables, DMA, the paging
+    # test's pages) is the allocator's choice, so any address: the buddy
+    # allocator gives single frames from the small blocks at the top of
+    # memory first (K90), which on the boots with more memory is above
+    # 4 GiB.
+    # The highest free frame: below the crash record's 64 KiB, which is
+    # at the top of what is free (K188). Not that frame itself: what is
+    # free there is not a whole 4 MiB block, so the buddy allocator (K90)
+    # holds it as small blocks, and gives the boot's single frames from
+    # them first, smallest first. So the highest free frame is in the top
+    # 4 MiB below the crash record.
+    top=$((0x40000000 + free * 1048576 - 65536 - 4096))
+    # Free: what the tree gives, less the kernel's image (the programs
+    # it starts are in it) and the bitmap - under 16 MiB. (Under 4 until
+    # TheTaaJ's K115 added the terminal, `term`, to the programs: the
+    # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
+    # where 6124 to 6127 were allowed. Under 8 until K25 made every
+    # program a static PIE, its relocations in its file: the image grew
+    # by 128 KiB, and that boot found 6119 MiB where 6120 to 6127 were.
+    # K36's IPv6 took it 64 KiB lower again, inside the 16.)
+    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 16)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
+    need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
-    need "$log" "\[selftest\] frames: allocate, free, reuse; the kernel's own are not free"
-    need "$log" "\[selftest\] top of memory: the highest free frame, at 0x$top, written and read back"
+    need "$log" "\[selftest\] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free"
+    need "$log" "\[selftest\] top of memory: the highest free frame, at 0x[0-9a-f]+000, written and read back"
+    got=$(grep -aEo "the highest free frame, at 0x[0-9a-f]+" "$log" | head -1 | sed 's/.* at //')
+    if [ $((got)) -gt $top ] || [ $((got)) -le $((top - 4194304)) ]; then
+        fail "the highest free frame, at $got, is not in the 4 MiB up to $(printf '%#x' $top)"
+    fi
     need "$log" "\[selftest\] paging: map, alias through the direct map, unmap"
     need "$log" "\[selftest\] protections: code RX, rodata R, data RW\+NX, null and stack guard unmapped"
     need "$log" "\[selftest\] heap: Box, Vec, String; grew from 1024 KiB to [0-9]+ KiB"
@@ -270,7 +311,7 @@ boot() {
     need "$log" "\[paging\] the kernel's own tables, read by the kernel and by the CPU: 8 lookups, all the same"
     need "$log" "\[paging\] the CPU refuses a write to code and to constants, and allows one to variables and the heap"
     need "$log" "\[paging\] the low half is off: address 0 and 0x4[0-9a-f]+, where this code really is, translate to nothing"
-    need "$log" "\[paging\] one address mapped to the page at 0x4[0-9a-f]+, then to the one at 0x4[0-9a-f]+: the CPU reads the new page there"
+    need "$log" "\[paging\] one address mapped to the page at 0x[0-9a-f]+, then to the one at 0x[0-9a-f]+: the CPU reads the new page there"
     # The places for virtio devices: all thirty-two looked at, and as
     # many found occupied as this machine was given devices.
     devices=${DEVICES:-0}
@@ -313,6 +354,10 @@ fault() {
     need "$log" "$what"
     need "$log" "from the kernel \(vector 4\)"
     need "$log" "    pc  0xffffffff"
+    # Where it happened, in words: the backtrace names kernel_main (the
+    # fault tests run there), from the kernel's own symbols (journal
+    # entry 122).
+    need "$log" "^    (#[0-3]|lr ) +0x[0-9a-f]+  (kernel64::)?kernel_main\\+0x"
     if grep -aEq "FAILED|\[kernel\] idle|\[kernel\] no programs can run" "$log"; then
         fail "the kernel carried on after the fault"
     fi
@@ -394,7 +439,7 @@ TIMER="not described" QEMU_ARGS="-dtb $OUT/notimer.dtb" job notimer boot notimer
 "$HERE/scripts/dtb-reserve.py" "$OUT/reserved-top.dtb" "$OUT/reserved.dtb" 0x40000000 0x10000
 KEPT=16 QEMU_ARGS="-dtb $OUT/reserved.dtb" ALSO="\[tree\] reserved    0x40000000 - 0x40010000
 \[tree\] reserved    0x5f000000 - 0x60000000
-bitmap 48 KiB at 0x40010000" job reserved boot reserved 1 512 1 2 hvc
+bitmap 143 KiB at 0x40010000" job reserved boot reserved 1 512 1 2 hvc
 # The same at the top of 6 GiB: memory the kernel is only given in the
 # second go, where what is reserved has to be taken out a second time.
 "$HERE/scripts/dtb-reserve.py" "$OUT/virt.dtb" "$OUT/reserved-high.dtb" 0x1bf000000 0x1000000
@@ -424,10 +469,19 @@ DEVICES=1 DISK_TEST=untouched DISK_IMAGE="$OUT/disk-ro.img" QEMU_ARGS="$(disk di
 # the driver, a program, has answered.
 "$HERE/scripts/dtb-set.py" "$OUT/virt.dtb" "$OUT/level.dtb" virtio_mmio@a003e00 interrupts 0 0x2f 4
 DEVICES=1 DISK_TEST=written DISK_IMAGE="$OUT/disk-level.img" QEMU_ARGS="-dtb $OUT/level.dtb $(disk disk-level)" ALSO="$FOUND \(level\)" job disk-level boot disk-level 1 512 1 2 hvc
-# The same disk on a machine told to offer the newer interface: found,
-# said to have no driver, and not touched.
-DEVICES=1 DISK_TEST=unrun DISK_IMAGE="$OUT/modern.img" QEMU_ARGS="-global virtio-mmio.force-legacy=false $(disk modern)" ALSO="\[virtio\] 0xa003e00: block device \(modern interface\), 6143 sectors \(3071 KiB\), interrupt 79 \(edge\)
-\[virtio\] 0xa003e00 block device: the modern interface - no driver speaks it yet
+# The tree does not call the disk "dma-coherent" (K164): its driver
+# makes its DMA memory agree with the caches around every request
+# (DMA_SYNC), and the disk is read and written as ever. (QEMU's devices
+# see the caches all the same: this shows the syncing is done and does
+# no harm, not that it was needed.)
+"$HERE/scripts/dtb-without.py" "$OUT/virt.dtb" "$OUT/noncoherent.dtb" virtio_mmio@a003e00 dma-coherent
+DEVICES=1 DISK_TEST=written DISK_IMAGE="$OUT/disk-noncoherent.img" QEMU_ARGS="-dtb $OUT/noncoherent.dtb $(disk disk-noncoherent)" ALSO="$FOUND \(edge\)
+\[blk\] its DMA does not see the caches: memory synced around every request \(K164\)" job disk-noncoherent boot disk-noncoherent 1 512 1 2 hvc
+# The same disk on a machine told to offer the newer interface: found;
+# not tested by the kernel, whose own test speaks the legacy interface
+# only; driven by blk, which speaks both since TheTaaJ's K81 (until
+# then: no driver for it); and not written.
+DEVICES=1 DISK_TEST=driven DISK_IMAGE="$OUT/modern.img" QEMU_ARGS="-global virtio-mmio.force-legacy=false $(disk modern)" ALSO="\[virtio\] 0xa003e00: block device \(modern interface\), 6143 sectors \(3071 KiB\), interrupt 79 \(edge\)
 \[selftest\] disk: no block device a driver exists for - not run" job modern boot modern 1 512 1 2 hvc
 
 # ---- the faults -------------------------------------------------------

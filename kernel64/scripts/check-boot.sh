@@ -23,12 +23,16 @@ if [ "$ARCH" = aarch64 ]; then
     INPUT_READY="\[serial\] serial port ready"
     # A CPU there is named by its affinity register, not an APIC id.
     CPU_AWAKE="named 0x"
-    DISK_OFFERED="\[virtio\] .* block device: handed to init"
+    # The disk's driver says what it was given (K75: the kernel hands
+    # every device over the same way, and blk asks for its resources).
+    DISK_OFFERED="\[blk\] 0x[0-9a-f]* virtio kind 2: registers in the page at"
     # What is expected of the commands typed is the PC's list. A few
     # lines of it name the PC's drivers: there the serial port's one
     # driver is keyboard and screen both, and the disk's interrupt is
-    # not a message. One line has no counterpart - a new display shows
-    # again the text the old one had; a terminal still has it. And the
+    # not a message. One line has no counterpart - after a new display
+    # the terminal program (`term`, K115) shows its text again; a serial
+    # terminal still has it - and the new display's count of the keys
+    # typed while there was none (K?-replaced-display-keys). And the
     # shell's note of a line it read does not begin a line of this log:
     # here the log is the screen, and the typed line is in front of it.
     # So may the next prompt be in front of what a program started in
@@ -37,7 +41,8 @@ if [ "$ARCH" = aarch64 ]; then
     EXPECT=$(printf '%s' "${EXPECT:-}" | sed \
         -e 's/\\\[display\\\] asked to stall/\\[serial\\] asked to stall/' \
         -e 's/\\\[init\\\] display /\\[init\\] serial /g' \
-        -e 's/\\\[display\\\] the text on the screen was kept: [^;]*/\\[serial\\] serial port ready/' \
+        -e 's/\\\[term\\\] the display was replaced: [^;]*/\\[serial\\] serial port ready/' \
+        -e 's/\\\[display\\\] \[0-9\]+ key events from before[^;]*;//' \
         -e 's/\^\\\[shell\\\] line:/\\[shell\\] line:/g' \
         -e 's/\^forever: yield until stopped/forever: yield until stopped/' \
         -e 's/\\\[kbd\\\] F11/\\[serial\\] F11/' \
@@ -47,7 +52,7 @@ else
     INPUT_DRIVER=kbd
     INPUT_READY="\[kbd\] PS/2 keyboard ready"
     CPU_AWAKE="APIC id"
-    DISK_OFFERED="\[pci\] .* virtio block device: .* handed to init"
+    DISK_OFFERED="\[blk\] [0-9a-f:.]* 1af4:[0-9a-f]*: ports 0x[0-9a-f]*+0x[0-9a-f]* (BAR 0)"
 fi
 
 fail() {
@@ -60,6 +65,7 @@ grep -q "Hello from TheTaaJ" "$LOG"                || fail "no greeting"
 grep -q "resumed after the breakpoint" "$LOG"      || fail "exception path broken"
 grep -q "\[selftest\] memory: all passed" "$LOG"   || fail "memory self-test"
 grep -q "\[selftest\] timer" "$LOG"               || fail "timer self-test"
+grep -q "\[selftest\] late interrupts: 35 ms without any" "$LOG" || fail "late-interrupts self-test (J53): the tick count did not keep the time"
 CPUS=${SMP:-4}
 if [ "$CPUS" -eq 1 ]; then
     grep -q "\[smp\] 1 CPU: no others to start" "$LOG" || fail "one CPU: the kernel did not say there were no others"
@@ -139,7 +145,7 @@ sys.exit(1 if re.search(rb"^taaj:/> .*([a-z])\1([a-z])\2([a-z])\3([a-z])\4", ope
     fi
 fi
 if [ -n "${DISK:-}" ]; then
-    grep -q "$DISK_OFFERED" "$LOG" || fail "the kernel did not offer the disk"
+    grep -q "$DISK_OFFERED" "$LOG" || fail "blk was not given the disk"
     grep -q "\[blk\] virtio disk" "$LOG"           || fail "the disk driver did not start"
     if [ -n "${TFSTOOL:-}" ]; then
         # Proof that files reached the disk itself, in a form another
@@ -192,8 +198,8 @@ first
 second" ] || fail "\"both\" is not the two files, one after the other"
         get procs | grep -q "init  *running" || fail "the output of ps did not go into \"procs\""
         get long3 | cmp -s - "$DISK.long" || fail "\"long3\" is not \"long\": cat < long > long3 changed it"
-        { get ls; get ls; } > "$LOG.twice"
-        get big | cmp -s - "$LOG.twice"  || fail "\"big\" is not the program ls twice over: cat ls ls > big lost or changed bytes"
+        { get bin/ls; get bin/ls; } > "$LOG.twice"
+        get big | cmp -s - "$LOG.twice"  || fail "\"big\" is not the program /bin/ls twice over: cat bin/ls bin/ls > big lost or changed bytes"
         get big2 | cmp -s - "$LOG.twice" || fail "\"big2\" is not \"big\": 50 messages did not come through an input and an output whole"
         # A complaint is not output: it went to standard error, the
         # screen, and the file the output went to holds nothing.
@@ -206,7 +212,7 @@ second" ] || fail "\"both\" is not the two files, one after the other"
         # programs.
         [ "$(get piped)" = "300 lines, 1200 words, 4692 bytes
 300 lines, 1200 words, 4692 bytes" ] || fail "\"piped\" does not hold what wc counted of cat's output, twice"
-        get big3 | cmp -s - "$LOG.twice" || fail "\"big3\" is not \"big\": cat ls ls | cat | cat > big3 lost or changed bytes"
+        get big3 | cmp -s - "$LOG.twice" || fail "\"big3\" is not \"big\": cat bin/ls bin/ls | cat | cat > big3 lost or changed bytes"
         # And background jobs: 50 KB written by a pipeline nobody
         # waited for, while other lines ran; the one line a program
         # printed into a file before it was killed; and a count made
@@ -294,9 +300,13 @@ fi
 if [ -n "${EXPECT:-}" ] && echo "$EXPECT" | grep -q "registry"; then
     # The registry was made to crash once. The one init started in its
     # place must have been told everything again: both namespaces are
-    # announced a second time.
-    [ "$(grep -c "^\[registry\] shell may ask for:" "$LOG")" -ge 2 ] || fail "the new registry was not told the shell's namespace"
-    [ "$(grep -c "^\[registry\] fs may ask for:" "$LOG")" -ge 2 ]    || fail "the new registry was not told fs's namespace"
+    # announced a second time. Counted anywhere in a line, not only at
+    # its start: another program's line can be cut in two on the serial
+    # line, its end landing first ("er[registry] fs may ask for: disk",
+    # aarch64-keys-test, journal entry 153, bug 7) - as entry 104 found
+    # for cprimes' answers.
+    [ "$(grep -c "\[registry\] shell may ask for:" "$LOG")" -ge 2 ] || fail "the new registry was not told the shell's namespace"
+    [ "$(grep -c "\[registry\] fs may ask for:" "$LOG")" -ge 2 ]    || fail "the new registry was not told fs's namespace"
 fi
 if [ -n "${EXPECT:-}" ]; then
     # The output of the commands typed: each pattern must appear.
@@ -311,7 +321,47 @@ if [ -n "${EXPECT:-}" ]; then
     # program left something behind - a handle the shell or init forgot.
     [ "$(grep -cE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG")" -ge 2 ] \
         || fail "ps did not run twice"
-    [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -eq 1 ] \
-        || fail "running programs left processes, threads or channels behind"
+    # One difference is no leak: a log write on its way at one `ps` and
+    # not at the other. logd writes the system log every fifth of a
+    # second when there is something new (K136), and typing `ps` is
+    # something new - so either `ps` may find a write passing through
+    # logd, fs and the disk's driver, each holding its part of the
+    # request: logd one handle, fs and the driver two each, two channels
+    # in all (K?-ps-channels: the two tables showed exactly this, once
+    # at the first `ps` and once at the last). That difference, and only
+    # it - the same processes and threads, nobody else's handles changed
+    # - is let through, and said.
+    in_flight=$(tr -d '\r' < "$LOG" | awk '
+        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
+        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
+            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
+        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
+        END {
+            if (n < 2 || sum[1] != sum[n]) exit
+            d = channels[n] - channels[1]
+            if (d != 2 && d != -2) exit
+            s = d / 2; driver = ""
+            for (name in names) {
+                c = handles[n, name] - handles[1, name]
+                if (c == 0) continue
+                if (name == "logd" && c == s) { logd = 1; continue }
+                if (name == "fs" && c == 2 * s) { fs = 1; continue }
+                if (name ~ /^(blk|ahci|nvme|usb)$/ && c == 2 * s && driver == "") { driver = name; continue }
+                exit
+            }
+            if (logd && fs && driver != "") print (s > 0 ? "the last" : "the first") " ps, through logd, fs and " driver
+        }')
+    if [ -n "$in_flight" ]; then
+        echo "check-boot: the channels differ by a log write on its way at $in_flight - not a leak"
+    elif [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -ne 1 ]; then
+        # Both tables, so that the log says whose handles changed: the
+        # first `ps` and the last, each process with what it holds
+        # (K?-ps-channels, TheTaaJ entry 173).
+        tr -d '\r' < "$LOG" | awk '/PID  NAME +STATE +CPU +HANDLES/ { inside = 1; table = "" }
+            inside { table = table $0 "\n" }
+            inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ { if (++tables == 1) first = table; last = table; inside = 0 }
+            END { printf "the first ps:\n%sthe last ps:\n%s", first, last }'
+        fail "running programs left processes, threads or channels behind"
+    fi
 fi
 sed -n '/Hello from TheTaaJ/,$p' "$LOG"

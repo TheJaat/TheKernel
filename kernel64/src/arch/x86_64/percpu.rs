@@ -43,8 +43,12 @@ const GS_BASE: u32 = 0xC000_0101;
 const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// One CPU's block. `repr(C)`: the assembly in syscall.rs reads the
-/// first fields by their offsets, so the order is the layout.
-#[repr(C)]
+/// first fields by their offsets, so the order is the layout. A page of
+/// its own (K94): with separate tables for user mode, this page is one of
+/// the few of the kernel's a program's tables still map, and nothing else
+/// may share it; the rest of the page is the stack an interrupt from user
+/// mode arrives on.
+#[repr(C, align(4096))]
 pub struct PerCpu {
     /// Where this block is - so that `gs:[0]` gives a pointer Rust can
     /// use. (Reading the GS base itself needs a slow MSR read.)
@@ -58,18 +62,59 @@ pub struct PerCpu {
     pub index: usize,
     /// This CPU's GDT and TSS.
     pub(super) tables: *mut CpuTables,
+    /// With separate tables for user mode (K94, split.rs): CR3's value
+    /// for the kernel and for the program, loaded on the way in and out.
+    pub(super) kernel_cr3: u64,
+    pub(super) user_cr3: u64,
+    /// Where the way out parks a register of the program's.
+    scratch: u64,
+    /// 1 if this CPU runs programs with separate tables (K94).
+    pub(super) split: u64,
+    /// 1 if what the TLB holds under the program's user-mode tag may be
+    /// stale: the way out loads CR3 so that it is forgotten.
+    pub(super) user_flush: u64,
+    /// The rest of the page: the stack an interrupt from user mode
+    /// arrives on, with separate tables (K94).
+    entry_stack: [u8; ENTRY_STACK],
 }
+
+const ENTRY_STACK: usize = 4096 - 80;
+const _: () = assert!(size_of::<PerCpu>() == 4096);
 
 /// Offsets for the assembly, checked against the struct.
 pub const KERNEL_RSP: usize = 8;
 pub const USER_RSP: usize = 16;
+pub const KERNEL_CR3: usize = 40;
+pub const USER_CR3: usize = 48;
+pub const SCRATCH: usize = 56;
+pub const SPLIT: usize = 64;
+pub const USER_FLUSH: usize = 72;
+/// The top of the entry stack, from the block's start.
+pub const ENTRY_STACK_TOP: usize = 4096;
+const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_cr3) == KERNEL_CR3);
+const _: () = assert!(core::mem::offset_of!(PerCpu, user_cr3) == USER_CR3);
+const _: () = assert!(core::mem::offset_of!(PerCpu, scratch) == SCRATCH);
+const _: () = assert!(core::mem::offset_of!(PerCpu, split) == SPLIT);
+const _: () = assert!(core::mem::offset_of!(PerCpu, user_flush) == USER_FLUSH);
 const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == KERNEL_RSP);
 const _: () = assert!(core::mem::offset_of!(PerCpu, user_rsp) == USER_RSP);
 const _: () = assert!(core::mem::offset_of!(PerCpu, this) == 0);
 
 impl PerCpu {
     pub const fn new(index: usize) -> PerCpu {
-        PerCpu { this: core::ptr::null_mut(), kernel_rsp: 0, user_rsp: 0, index, tables: core::ptr::null_mut() }
+        PerCpu {
+            this: core::ptr::null_mut(),
+            kernel_rsp: 0,
+            user_rsp: 0,
+            index,
+            tables: core::ptr::null_mut(),
+            kernel_cr3: 0,
+            user_cr3: 0,
+            scratch: 0,
+            split: 0,
+            user_flush: 0,
+            entry_stack: [0; ENTRY_STACK],
+        }
     }
 }
 

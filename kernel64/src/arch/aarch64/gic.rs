@@ -19,6 +19,11 @@ static VERSION: AtomicU8 = AtomicU8::new(0);
 /// How many interrupt numbers the controller has.
 static LINES: AtomicU32 = AtomicU32::new(0);
 
+/// 2 or 3: which GIC `init` found (0 before it ran).
+pub fn version() -> u8 {
+    VERSION.load(Ordering::Relaxed)
+}
+
 /// Whether `id` is a shared interrupt this controller really has.
 pub fn has_shared(id: u32) -> bool {
     gic::kind(id) == Kind::Shared && id < LINES.load(Ordering::Relaxed)
@@ -41,6 +46,51 @@ static TARGET: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
 /// The boot CPU's `MPIDR_EL1`: where devices' interrupts are sent,
 /// whichever CPU happens to run the code that sets one up.
 static BOOT_MPIDR: AtomicU64 = AtomicU64::new(0);
+
+/// The GICv2m frame (K167): a device's message - a write of a shared
+/// interrupt's number to its SETSPI register - raises that interrupt.
+/// Its physical address (what devices write to), the first of its
+/// interrupts, how many, and how many are given out.
+static V2M_FRAME: AtomicU64 = AtomicU64::new(0);
+static V2M_FIRST: AtomicU32 = AtomicU32::new(0);
+static V2M_COUNT: AtomicU32 = AtomicU32::new(0);
+static V2M_GIVEN: AtomicU32 = AtomicU32::new(0);
+/// The frame's registers: its interrupts [MSI_TYPER], and the one a
+/// message is written to [MSI_SETSPI_NS].
+const V2M_TYPER: usize = 0x008;
+const V2M_SETSPI: u64 = 0x040;
+
+/// Sets up the v2m frame at `frame` (physical), after `init`: the
+/// interrupts it raises, (first, count). None if it says it has none.
+pub fn init_v2m(frame: kernel64::devicetree::Range) -> Option<(u32, u32)> {
+    let registers = mm::map_mmio(frame.start, frame.size.max(0x1000)) as *mut u8;
+    // SAFETY: the frame's registers, just mapped uncached; reading its
+    // type has no side effect.
+    let typer = unsafe { read(registers, V2M_TYPER) };
+    let (first, count) = ((typer >> 16) & 0x3FF, typer & 0x3FF);
+    if count == 0 || !has_shared(first) {
+        return None;
+    }
+    V2M_FIRST.store(first, Ordering::Relaxed);
+    V2M_COUNT.store(count, Ordering::Relaxed);
+    V2M_FRAME.store(frame.start, Ordering::Release);
+    Some((first, count))
+}
+
+/// A shared interrupt of the v2m frame's not given out yet, and the
+/// address a device writes its number to, to raise it. None without a
+/// frame, or when all are given.
+pub fn v2m_message() -> Option<(u32, u64)> {
+    let frame = V2M_FRAME.load(Ordering::Acquire);
+    if frame == 0 {
+        return None;
+    }
+    let n = V2M_GIVEN.fetch_add(1, Ordering::Relaxed);
+    if n >= V2M_COUNT.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some((V2M_FIRST.load(Ordering::Relaxed) + n, frame + V2M_SETSPI))
+}
 
 /// This CPU's own part of the controller.
 fn per_cpu() -> *mut u8 {
@@ -104,9 +154,9 @@ pub unsafe fn init(controller: InterruptController) -> Info {
     let dist = mm::map_mmio(controller.distributor.start, controller.distributor.size.max(0x1_0000)) as *mut u8;
     let version = controller.version;
 
-    // SAFETY (for the whole of this function): the registers were
-    // mapped a moment ago from the addresses the machine gave, and
-    // every offset is one the controller's manual defines.
+    // SAFETY: (this block is the whole of the set-up) the registers were
+    // mapped a moment ago from the addresses the machine gave, and every
+    // offset is one the controller's manual defines.
     let lines = unsafe {
         // Off while it is set up.
         write(dist, distributor::CONTROL, 0);

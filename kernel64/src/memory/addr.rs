@@ -10,7 +10,15 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// A page, the kernel's unit of memory: a constant for each CPU (K161).
+/// 4 KiB on both today: AArch64's 16 and 64 KiB granules are not set up.
+/// Programs ask for it at run time (`call::PAGE_SIZE`), so a kernel with
+/// bigger pages runs them unchanged.
+#[cfg(target_arch = "aarch64")]
 pub const PAGE_SIZE: u64 = 4096;
+#[cfg(not(target_arch = "aarch64"))]
+pub const PAGE_SIZE: u64 = 4096;
+const _: () = assert!(PAGE_SIZE >= abi::PAGE_SIZE_MIN && PAGE_SIZE.is_power_of_two());
 
 /// Rounds down to a multiple of `align`, which must be a power of two.
 pub const fn align_down(value: u64, align: u64) -> u64 {

@@ -3,19 +3,30 @@
 //! The rest of the kernel calls only what is re-exported here, never an
 //! arch module directly. Adding AArch64 means adding `arch/aarch64/`
 //! with the same functions - and nothing outside `arch/` changes.
+//!
+//! What each function must do, what `arch/` may call back, what is still
+//! per CPU outside it, and a checklist for a new CPU: TheTaaJ's
+//! `docs/port-contract.md` (K160).
+
+// The interrupt controller and the timer, behind one interface (K165):
+// each CPU's `interrupt_controller()` and `timer()` give them.
+pub mod irq;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::{
-    breakpoint, clock, clock_hz, cmos, hardware_random, hardware_random_name, console_write, console_write_bytes, cpu, disable_interrupts, enable_interrupts, halt_forever, init_cpu,
-    init_early_console, mmu, pci, platform, context, syscall, rearm_interrupt, restore_interrupts, set_io_bitmap, smp, stop_other_cpus,
-    wait_for_interrupt,
+    breakpoint, clock, clock_hz, cmos, hardware_random, hardware_random_name, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, cpu, disable_interrupts, frame_pointer, enable_interrupts, halt_forever, init_cpu,
+    init_early_console, interrupt_controller, mmu, pci, platform, context, syscall, restore_interrupts, set_io_bitmap, smp, spec, split, stop_other_cpus,
+    timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, dma_sync,
 };
 
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;
+
+#[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
+pub use self::x86_64::gdb;
 
 // AArch64 exports only what it has so far. The list grows towards the
 // one above as the port goes on; when the two are the same, nothing
@@ -25,10 +36,10 @@ mod aarch64;
 
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::{
-    breakpoint, clock, clock_hz, console_write, console_write_bytes, context, cpu, device_interrupt, hardware_random, hardware_random_name, device_interrupts, device_tree,
-    disable_interrupts, rearm_interrupt,
-    enable_interrupts, halt_forever, init_cpu, init_early_console, init_interrupts, mmu, pl031_seconds, report, restore_interrupts,
-    selftest_interrupts, set_io_bitmap, smp, stop_other_cpus, syscall, wait_for_interrupt,
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts,
+    enable_interrupts, frame_pointer, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pl031_seconds, pl031_set, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, pci, dma_sync,
 };
 
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]

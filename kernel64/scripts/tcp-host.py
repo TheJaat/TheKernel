@@ -23,8 +23,8 @@ Once `tcpecho` says (in LOG) that it listens:
     1 MB must come back, and then the end
   - three connections at once, 20000 bytes each: tcpecho serves one at
     a time, so two wait - and all three must come back whole
-  - after the machine has tried `cnet serve 7` (refused: the port is
-    taken), one connection that sends nothing: it must just end
+  - after the machine has tried `cnet serve 7` (refused: a port below
+    1024, K56), one connection that sends nothing: it must just end
 
 Then, once `cnet serve 8000` listens: two connections, each sending a
 line and expecting "you sent N bytes: " and the line in upper case.
@@ -159,10 +159,11 @@ def main():
         for thread in threads:
             thread.join(300)
         check(results == datas, "three connections at once to tcpecho: each comes back whole")
-        if said(b"cnet: port 7: another program has that port"):
+        # (K56: cnet has "net", and port 7 is below 1024: refused.)
+        if said(b"cnet: port 7: this program was not given that"):
             check(exchange(echo_port, b"") == b"", "a connection that sends nothing just ends")
         else:
-            wrong.append("cnet never said port 7 was taken")
+            wrong.append("cnet was never refused port 7")
         if said(b"cnet: listening on port 8000"):
             for line in [b"hello cnet\n", b"from the host " * 20]:
                 expected = b"you sent %d bytes: " % len(line) + line.upper()[:255]

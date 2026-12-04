@@ -17,15 +17,17 @@
 //!
 //!   1. the page table entries are taken out (under the process's locks);
 //!   2. every other CPU now running the process's tables is marked, and
-//!      sent TLB_VECTOR; each reloads CR3 - forgetting all it held for
-//!      the process - and clears its mark;
+//!      sent TLB_VECTOR; each forgets the pages taken out - page by page
+//!      (`invlpg`) if they are few, else all it held for the process (a
+//!      reload of CR3) - and clears its mark;
 //!   3. the sender waits until every mark is clear, and only then are
 //!      the frames freed.
 //!
 //! Which CPUs: those whose ACTIVE_ROOT (threads.rs) is the process's.
-//! One that loads the tables after step 1 reads the new entries, as a
-//! reload starts with an empty TLB. A CPU that ran the process and has
-//! moved on reloaded CR3 when it did.
+//! A CPU that ran the process and has moved on may still hold its
+//! entries, under its PCID (K71): the shootdown moves the process to a
+//! new generation first, and such a CPU forgets the PCID's entries when
+//! it next runs it (spaces.rs).
 //!
 //! The sender waits with interrupts off, so it cannot be moved to
 //! another CPU meanwhile, and holds no lock: a CPU waiting for a lock
@@ -35,39 +37,93 @@
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
+    use core::ops::Range;
     use core::sync::atomic::{AtomicBool, Ordering};
 
+    use kernel64::memory::addr::PAGE_SIZE;
     use kernel64::smp::MAX_CPUS;
 
     use crate::arch;
+    use crate::irqlock::IrqLock;
+    use crate::process::Process;
 
-    /// Set by a CPU that wants this one to reload CR3; cleared by this
+    /// Set by a CPU that wants this one to forget pages; cleared by this
     /// one once it has.
     static PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+    /// The pages it is to forget (K71): all asked for since it last
+    /// looked, as one range; empty if none.
+    static PAGES: [IrqLock<Range<u64>>; MAX_CPUS] = [const { IrqLock::new(u64::MAX..0) }; MAX_CPUS];
+    /// Past this many pages a CPU forgets all it holds of the tables
+    /// (a reload of CR3) rather than page by page (`invlpg`).
+    const PAGE_BY_PAGE: u64 = 32;
+    /// The same for the kernel's own (global) pages (K85): set when the
+    /// kernel took pages out of its heap; the CPU then forgets all it
+    /// remembered, global pages too.
+    static KERNEL_PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
-    /// Every CPU now running the tables at `root` forgets what it
-    /// remembered of them, this one included. Returns when they have.
-    /// Called after page table entries were removed, before what they
-    /// pointed at is reused.
-    pub fn shootdown(root: u64) {
+    /// Every CPU now running `process`'s tables forgets what it
+    /// remembered of `pages` in them, this one included; returns when
+    /// they have. A CPU that ran them before forgets them when it next
+    /// runs them (K71, spaces.rs). Called after page table entries were
+    /// removed or changed, before what they pointed at is reused.
+    pub fn shootdown(process: &Process, pages: Range<u64>) {
         let were_enabled = arch::disable_interrupts();
         let me = arch::cpu();
+        let root = process.root();
+        // A new generation before the CPUs are chosen: one that starts
+        // running the tables after this forgets (spaces.rs).
+        process.space().moved_on();
         // The removals must be seen before the CPUs are chosen: a CPU
         // that loads the tables after this sees them.
         core::sync::atomic::fence(Ordering::SeqCst);
-        let others = crate::threads::cpus_running(root) & !(1 << me);
+        let running = crate::threads::cpus_running(root);
+        let others = running.without(me);
         for (cpu, pending) in PENDING.iter().enumerate() {
-            if others & (1 << cpu) != 0 {
+            if others.contains(cpu) {
+                {
+                    let mut asked = PAGES[cpu].lock();
+                    *asked = asked.start.min(pages.start)..asked.end.max(pages.end);
+                }
                 pending.store(true, Ordering::SeqCst);
             }
         }
-        if others != 0 {
-            arch::smp::send_tlb_flush(others);
+        if !others.is_empty() {
+            arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
         }
-        reload();
-        while PENDING.iter().enumerate().any(|(cpu, pending)| others & (1 << cpu) != 0 && pending.load(Ordering::SeqCst)) {
+        if running.contains(me) {
+            forget(pages);
+        }
+        while PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
             // Another CPU may be waiting on this one, with its
             // interrupts off too: answer it here.
+            answer();
+            core::hint::spin_loop();
+        }
+        arch::restore_interrupts(were_enabled);
+    }
+
+    /// Every CPU forgets what it remembered of the kernel's own pages
+    /// (K85), this one included; returns when they have. Called after the
+    /// kernel unmapped pages of its own, before their frames are reused.
+    /// The kernel's pages are global - CR3's reload keeps them - so each
+    /// CPU drops everything it remembered (`forget_all`).
+    pub fn shootdown_kernel() {
+        let were_enabled = arch::disable_interrupts();
+        let me = arch::cpu();
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Before the threads start, the boot CPU is the only one.
+        let cpus = crate::threads::try_cpus().unwrap_or(1);
+        let others = kernel64::smp::CpuSet::first(cpus).without(me);
+        for (cpu, pending) in KERNEL_PENDING.iter().enumerate() {
+            if others.contains(cpu) {
+                pending.store(true, Ordering::SeqCst);
+            }
+        }
+        if !others.is_empty() {
+            arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
+        }
+        forget_all();
+        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
             answer();
             core::hint::spin_loop();
         }
@@ -78,14 +134,59 @@ mod x86 {
     /// it forgets.
     pub fn answer() {
         let me = arch::cpu();
-        // Cleared first, then reloaded: a request made after the clear
-        // is answered by the reload, or by the next interrupt.
+        // Cleared first, then the pages taken: a request made after the
+        // clear is answered here, or by the next interrupt.
         if PENDING[me].swap(false, Ordering::SeqCst) {
+            let pages = core::mem::replace(&mut *PAGES[me].lock(), u64::MAX..0);
+            forget(pages);
+        }
+        if KERNEL_PENDING[me].swap(false, Ordering::SeqCst) {
+            forget_all();
+        }
+    }
+
+    /// Everything this CPU remembered, the kernel's global pages too: CR4's
+    /// global-pages bit (PGE) switched off and on again does that.
+    fn forget_all() {
+        const PGE: u64 = 1 << 7;
+        // SAFETY: CR4 written back as it was, the bit flipped for a
+        // moment - any change of it forgets everything, whichever way
+        // (off with separate tables, K94); nothing else about the CPU
+        // changes, only what it remembered.
+        unsafe {
+            core::arch::asm!(
+                "mov {c}, cr4",
+                "mov {t}, {c}",
+                "xor {t}, {mask}",
+                "mov cr4, {t}",
+                "mov cr4, {c}",
+                c = out(reg) _,
+                t = out(reg) _,
+                mask = in(reg) PGE,
+                options(nostack, preserves_flags)
+            );
+        }
+        crate::arch::mmu::user_tag_stale();
+    }
+
+    /// This CPU forgets `pages` of the tables it runs: page by page if
+    /// they are few, else all it holds of them.
+    fn forget(pages: Range<u64>) {
+        let count = pages.end.saturating_sub(pages.start).div_ceil(PAGE_SIZE);
+        if count == 0 {
+            return;
+        }
+        if count > PAGE_BY_PAGE {
             reload();
+        } else {
+            for page in (pages.start & !(PAGE_SIZE - 1)..pages.end).step_by(PAGE_SIZE as usize) {
+                crate::arch::mmu::flush(page);
+            }
         }
     }
 
     fn reload() {
+        crate::arch::mmu::user_tag_stale();
         // SAFETY: CR3 written with what it holds - the tables do not
         // change, only what the CPU remembered of them (all but global
         // pages, which are the kernel's) is dropped.
@@ -98,6 +199,25 @@ mod x86 {
 #[cfg(target_arch = "x86_64")]
 pub use x86::{answer, shootdown};
 
-/// AArch64: mmu::flush was already seen by every CPU.
+/// The kernel took the pages `start..end` (virtual) out of its own map
+/// (K85, the heap giving back): every CPU forgets them before their
+/// frames go back. x86_64: each CPU forgets everything (`shootdown_kernel`).
+#[cfg(target_arch = "x86_64")]
+pub fn kernel_unmapped(_start: u64, _end: u64) {
+    x86::shootdown_kernel();
+}
+
+/// AArch64: the broadcast TLB instruction reaches every CPU, a page at a
+/// time.
 #[cfg(target_arch = "aarch64")]
-pub fn shootdown(_root: u64) {}
+pub fn kernel_unmapped(start: u64, end: u64) {
+    let mut page = start;
+    while page < end {
+        crate::arch::mmu::flush(page);
+        page += kernel64::memory::addr::PAGE_SIZE;
+    }
+}
+
+/// AArch64: mmu::flush was already seen by every CPU, for every ASID.
+#[cfg(target_arch = "aarch64")]
+pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u64>) {}

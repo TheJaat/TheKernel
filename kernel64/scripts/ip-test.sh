@@ -32,6 +32,16 @@ HERE=$(dirname "$0")
 # e1000 or e1000e (driven by `e1000`).
 DRIVER=nic
 case "${NIC:-}" in e1000*) DRIVER=e1000 ;; esac
+# VIRTIO_MODERN=1 (TheTaaJ's K81): the virtio disk and card speak only
+# the modern interface (virtio 1.x) - on the PC, devices with their
+# legacy half switched off; on AArch64, places of version 2 - and the
+# drivers must say they speak it.
+MODERN_A64=
+if [ -n "${VIRTIO_MODERN:-}" ]; then
+    NIC=${NIC:-virtio-net-pci,disable-legacy=on}
+    export DISK_DEVICE="virtio-blk-pci,disable-legacy=on"
+    MODERN_A64="-global virtio-mmio.force-legacy=false"
+fi
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -44,10 +54,12 @@ keys() {
     echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g'
 }
 
-# typed PORT: everything the test types. PORT is where the datagram to
-# the router goes.
+# typed PORT CLOSED: everything the test types. PORT is where the
+# datagram to the router goes; CLOSED a port nobody has there (K34: its
+# ICMP error should reach udpsend).
 typed() {
     echo "$(keys 'udpecho') spc shift-7 ret $(keys 'ping 10.0.2.2 2') ret ~ $(keys "udpsend 10.0.2.2 $1 hello from taaj") ret ~" \
+         "$(keys "udpsend 10.0.2.2 $2 anyone") ret ~" \
          "$(keys 'ping 10.0.2.99 1') ret ~ $(keys 'udpecho 4002 1') ret ~~ $(keys 'netinfo') ret ~" \
          "$(keys 'udpecho 7 1') ret ~ $(keys 'udpecho 4002 0') ret ~" \
          "$(keys 'niccheck stall') ret ~~ $(keys 'ping 10.0.2.2 1') ret ~"
@@ -56,7 +68,7 @@ typed() {
 # boot LOG NETDEV KEYS
 boot() {
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$3" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $2 -device virtio-net-device,netdev=n0" \
+        KEYS="$3" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $2 -device virtio-net-device,netdev=n0 $MODERN_A64" \
             "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 60
     else
         DISK="$DISK" SMP=1 KEYS="$3" QEMU_ARGS="-netdev $2 -device ${NIC:-virtio-net-pci},netdev=n0" \
@@ -88,6 +100,10 @@ said() {
 
 # What both boots must show, whoever is on the other side.
 common() {
+    if [ -n "${VIRTIO_MODERN:-}" ]; then
+        said "$1" '\[blk\] virtio disk at .*the modern interface' "the disk was not driven through the modern interface"
+        said "$1" '\[nic\] virtio network card at .*the modern interface' "the card was not driven through the modern interface"
+    fi
     said "$1" '\[net\] this machine is 10\.0\.2\.15/24 on card ..:..:..:..:..:.., with its router at 10\.0\.2\.2' "the network service did not start"
     said "$1" "^56 bytes from 10\.0\.2\.2: seq=1 ttl=$2 time" "the first ping to the router was not answered"
     said "$1" "^56 bytes from 10\.0\.2\.2: seq=2 ttl=$2 time" "the second ping to the router was not answered"
@@ -95,6 +111,8 @@ common() {
     said "$1" '^udpsend: 15 bytes from port 49152 to 10\.0\.2\.2:' "udpsend did not send from the first free port"
     said "$1" '^udpsend: 21 bytes back from 10\.0\.2\.2:[0-9]+: pong: hello from taaj' "the datagram to the router was not answered"
     said "$1" '^10\.0\.2\.99 cannot be reached: seq=1' "a ping to an address nobody has did not say so"
+    # K34: the "port unreachable" that came back reached the program.
+    said "$1" '^udpsend: 10\.0\.2\.2:[0-9]+: nothing is listening on that port there' "udpsend was not told that nothing had its port (an ICMP error)"
     # (No "^": udpecho runs in the background, and what it says can
     # land in the middle of a line being typed.)
     said "$1" 'udpecho: 1018 bytes from 10\.0\.2\.2:' "udpecho did not get the longest datagram"
@@ -112,7 +130,7 @@ common() {
 peer wire-ip.py "$LOG.ports" "$LOG.wire" "$LOG"
 read -r ours theirs < "$LOG.ports"
 echo "Booting $ARCH with its card wired to a router made by hand (log: $LOG)..."
-boot "$LOG" "socket,id=n0,udp=127.0.0.1:$ours,localaddr=127.0.0.1:$theirs" "$(typed 4000)"
+boot "$LOG" "socket,id=n0,udp=127.0.0.1:$ours,localaddr=127.0.0.1:$theirs" "$(typed 4000 4001)"
 kill -TERM $peer 2>/dev/null
 wait $peer
 cat "$LOG.wire" 2>/dev/null
@@ -121,19 +139,29 @@ common "$LOG" 64
 # The machine's own count of what the router sent it: every packet that
 # should have been dropped was, and for the reason it should have been.
 said "$LOG" '^answered 1 questions for this address, 3 pings' "the service did not count one question and three pings answered"
-said "$LOG" '^datagrams 7 in; 1 for a port no program has, 1 a program did not take' "the service's count of datagrams is not what was sent"
-said "$LOG" '^dropped  2 damaged, 1 for others, 2 of a kind not spoken here' "the service's count of what it dropped is not what was sent"
+# (K34: the datagram of 1200 bytes is taken now, the one of 3000 came
+# in pieces; the one of 17000 and the one whose pieces overlap were
+# dropped as pieces - and the second's last piece may still wait.)
+said "$LOG" '^datagrams 8 in; 1 for a port no program has, 0 a program did not take' "the service's count of datagrams is not what was sent"
+said "$LOG" '^pieces   1 packets put together, [23] dropped; 1 ICMP errors about what was sent' "the service's count of pieces and ICMP errors is not what was sent"
+# (The piece of a cut-up packet is damaged since K34, which puts pieces
+# together: 28 bytes with more to follow is not a piece - every piece
+# but the last is a multiple of 8.)
+said "$LOG" '^dropped  3 damaged, 1 for others, 1 of a kind not spoken here' "the service's count of what it dropped is not what was sent"
 # Both ends name the card.
 card=$(grep -ao 'on card ..:..:..:..:..:..' "$LOG" | head -1 | sed 's/on card //')
 grep -q "frames from $card;" "$LOG.wire" || fail "the service says its card is $card, and its frames say otherwise"
 
 peer udp-host.py "$LOG.ports" "$LOG.host" "$LOG.user"
-read -r echo_port done_port ask_port < "$LOG.ports"
+read -r echo_port done_port ask_port closed_port < "$LOG.ports"
 echo "Booting it again on QEMU's own network (log: $LOG.user)..."
-boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002" "$(typed "$ask_port")"
+boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002" "$(typed "$ask_port" "$closed_port")"
 kill -TERM $peer 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
-grep -q '^host: ok: 5 checks; 1 datagrams from the machine answered' "$LOG.host" || { LOG="$LOG.user"; fail "over QEMU's own network, datagrams did not get through both ways"; }
+grep -q '^host: ok: 7 checks; 1 datagrams from the machine answered' "$LOG.host" || { LOG="$LOG.user"; fail "over QEMU's own network, datagrams did not get through both ways"; }
 common "$LOG.user" 255
+# K34: the 5000 bytes came in pieces and went back whole; the 17000 were
+# dropped as pieces.
+said "$LOG.user" '^pieces   1 packets put together, 1 dropped; 1 ICMP errors about what was sent' "over QEMU's own network, the service's count of pieces is not what was sent"
 exit 0

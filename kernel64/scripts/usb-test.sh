@@ -11,12 +11,14 @@
 #           a key is held down for a second, and must repeat; the mouse
 #           is moved and clicked, and the display must see the clicks
 #           where the pointer is; the stick must be started (the system's
-#           disk is the virtio one, so it is not used). A tablet (an
+#           disk is the virtio one, so it is not used), and a second one
+#           too (K78: usbstorage starts every stick). A tablet (an
 #           absolute pointer without the boot protocol, as VMware's mouse
-#           is) and a hub are there too: not driven, and each named once -
-#           not again on every port event, as VMware showed they were.
+#           is) is there too: not driven, and named once - not again
+#           on every port event, as VMware showed it was. And a hub
+#           (K2): driven, its ports powered, nothing on them.
 #   q35     the q35 under UEFI, with NEC's controller (MSI and MSI-X:
-#           MSI is used), and a stick on it. The firmware drives both
+#           MSI is used), and a stick on it - behind a hub (K2), on its first port. The firmware drives both
 #           before the kernel starts, and the driver must take them over.
 #   polled  NEC's controller with MSI and MSI-X off: the driver polls.
 #           No disk at all: usb serves the disk's requests, with nothing
@@ -26,12 +28,15 @@
 #           PS/2 keyboard types again.
 #   stick   no disk but a USB stick: it is the system's disk. fs finds
 #           TaajFS on it; `disk check`, files read, written and copied,
-#           programs loaded from it; then usb goes silent (`disk stall`),
-#           init's watchdog restarts it, and the new usb takes the
-#           controller over and serves the stick again. Then `poweroff`:
-#           usb, the disk's driver now, is stopped after fs, not with the
-#           keyboards. The files written are read off the stick's image
-#           on the host.
+#           programs loaded from it; then usbstorage, the sticks' class
+#           driver, goes silent (`disk stall`), init's watchdog restarts
+#           it, and the new one is handed the stick again by usb and
+#           serves it. Everything is typed on a USB keyboard, on the same
+#           controller: it types on through the stick driver's restart -
+#           usb, the bus driver, and usbhid are not restarted (K78).
+#           Then `poweroff`: usbstorage and usb, the disk's drivers now,
+#           are stopped after fs, not with the keyboards. The files
+#           written are read off the stick's image on the host.
 #
 # QEMU sends the keys typed through its monitor to the keyboard that
 # came last, and pointer moves to the mouse that came last - here the
@@ -61,10 +66,10 @@ has() { # has LOG PATTERN WHY
 }
 
 # What most machines do first: wait for the USB keyboard, type a line.
-TYPED="see:keyboard,(0627:0001 $(keys 'echo typed on usb') ret ~"
+TYPED="see:keys,from,0627:0001 $(keys 'echo typed on usb') ret ~"
 KBD="-device usb-kbd,bus=xhci.0"
 
-echo "Booting x86_64 five times with USB (logs: $LOG.*)..."
+echo "Booting x86_64 six times with USB (logs: $LOG.*)..."
 boot() { # boot NAME KEYS QEMU_ARGS [no-disk]
     [ "${4:-}" = no-disk ] && disk= || disk="$DISK.$1"
     DISK="$disk" SMP=2 KEYS="$2" QEMU_ARGS="$3" "$HERE/qemu-boot.sh" "$ISO" "$LOG.$1" 90 > /dev/null 2> "$LOG.$1.err"
@@ -79,7 +84,7 @@ step() { # step NAME COMMAND...
 }
 [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 # A disk each (QEMU locks an image it writes), and the sticks.
-for copy in pc q35 polled hot stick q35stick sole; do
+for copy in pc q35 polled hot hothub stick stick2 q35stick sole; do
     cp "$DISK" "$DISK.$copy" || fail "cannot copy the disk"
 done
 click() { echo "!mouse_button,$1 !mouse_button,0"; }
@@ -88,35 +93,42 @@ HELD="$(keys 'echo ') !sendkey,a,1000 ret ~"
 # (A monitor command's commas stand for spaces, so the keyboard has no
 # id: it is found where QEMU puts devices without one - after the disk,
 # which qemu-boot.sh adds without one too.)
-HOTPLUG="!device_add,usb-kbd see:keyboard,(0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
-boot pc "$TYPED $HELD $MOUSE" \
-    "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0" &
-boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,drive=stick" &
+HOTPLUG="!device_add,usb-kbd see:keys,from,0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
+boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
+    "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -drive if=none,id=stick2,format=raw,file=$DISK.stick2 -device usb-storage,bus=xhci.0,drive=stick2 -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0" &
+boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick" &
 boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &
 boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
-SOLE="$(step info 'disk')"
+# K2: plugged in behind a hub, once the hub is driven - QEMU's port 1.3,
+# the hub's third - typed on, and pulled out. The hub's status-change
+# report is all the driver hears of either.
+HOTHUB="see:a,hub,(0409:55aa !device_add,usb-kbd+bus=xhci.0+port=1.3+id=late see:keys,from,0627:0001 $(keys 'echo behind the hub') ret ~ !device_del,late see:unplugged $(keys 'echo ps2 after the hub') ret ~"
+boot hothub "$HOTHUB" "-device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1" &
+# Typed on the USB keyboard (the last one QEMU has): first, wait for it.
+SOLE="see:keys,from,0627:0001 $(step info 'disk')"
 SOLE="$SOLE $(step check 'disk check')"
 SOLE="$SOLE $(step files 'cat welcome' 'wc long' 'cat docs/readme')"
 SOLE="$SOLE $(step write 'write saved kept' 'cp long copy' 'wc copy')"
-# Silent for 3 s: init gives a disk driver 2. Then the new usb resets
-# the controller, finds the stick again, and serves it.
-SOLE="$SOLE $(step stall 'disk stall 3') see:usb,ended,with,code,-1001"
+# Silent for 3 s: init gives a disk driver 2. Then the new usbstorage
+# says Hello, usb hands it the stick again, and it serves it - typed on
+# the same USB keyboard all along.
+SOLE="$SOLE $(step stall 'disk stall 3') see:usbstorage,ended,with,code,-1001"
 SOLE="$SOLE $(step after 'disk read 0' 'disk check' 'cat saved')"
 SOLE="$SOLE $(keys 'echo == end ==') ret ~ $(keys poweroff) ret"
 # No DISK: the stick is the only disk. SLOTS=3: QEMU's disk thread.
 # (Its QEMU options are made first: in "DISK= ... QEMU_ARGS=...$DISK",
 # the second would see DISK already empty.)
-SOLE_ARGS="-device qemu-xhci,id=xhci -drive if=none,id=stick,format=raw,file=$DISK.sole -device usb-storage,bus=xhci.0,drive=stick"
+SOLE_ARGS="-device qemu-xhci,id=xhci $KBD -drive if=none,id=stick,format=raw,file=$DISK.sole -device usb-storage,bus=xhci.0,drive=stick"
 DISK= SMP=2 SLOTS=3 KEYS="$SOLE" QEMU_ARGS="$SOLE_ARGS" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.stick" 90 > /dev/null 2> "$LOG.stick.err" &
 wait
 
 for machine in pc q35 polled hot; do
     L="$LOG.$machine"
-    has "$L" '^\[pci\] .* USB controller: registers 0x[0-9a-f]+\+0x[0-9a-f]+, [0-9]+ KiB DMA at 0x[0-9a-f]+, .* - handed to init$' "the kernel did not hand the xHCI controller on"
+    has "$L" '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' "usb was not given the xHCI controller's registers"
     has "$L" '^\[usb\] xHCI [0-9]+\.[0-9a-f]+ controller at ..:..\..: [0-9]+ ports, [0-9]+ scratchpad pages, ' "the driver did not start the controller"
     has "$L" '^\[usb\] port [0-9]+: keyboard \(0627:0001, [a-zA-Z ]+\) ready$' "the keyboard was not enumerated"
-    text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked)' && fail "$L: something failed"
+    text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb(hid|storage)? ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked|refused)' && fail "$L: something failed"
 done
 for machine in pc q35 polled; do
     has "$LOG.$machine" '^typed on usb$' "the line typed on the USB keyboard did not arrive"
@@ -134,23 +146,41 @@ has "$LOG.pc" '^\[usb\] port [0-9]+: mouse \(0627:0001, [a-zA-Z ]+\) ready$' "th
 got=$(grep -aoE '\[display\] [a-z]+ button at \([0-9]+, [0-9]+\)' "$LOG.pc" | sed -e 's/\[display\] //' -e 's/ button at//' | paste -sd ';')
 [ "$got" = "left (512, 384);right (612, 434);middle (492, 314)" ] || fail "$LOG.pc: the clicks were seen at: $got"
 # The devices not driven: named, once each.
-for what in 'an input device without the boot protocol \(class 0x03\)' 'a hub \(class 0x09\)'; do
+for what in 'an input device without the boot protocol \(class 0x03\)'; do
     count=$(text "$LOG.pc" | grep -acE "^\[usb\] port [0-9]+: [0-9a-f]{4}:[0-9a-f]{4}, [a-z ]+, $what - not driven$")
     [ "$count" = 1 ] || fail "$LOG.pc: \"$what - not driven\" was logged $count times, not once"
 done
-# The stick: started, though the system's disk is the virtio one.
+# The hubs (K2): driven, once each; QEMU's has 8 ports.
 for machine in pc q35; do
-    has "$LOG.$machine" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 8192 sectors \(4 MiB\) ready$' "the USB stick was not started"
+    count=$(text "$LOG.$machine" | grep -acE '^\[usb\] port [0-9]+: a hub \(0409:55aa, full speed\), 8 ports$')
+    [ "$count" = 1 ] || fail "$LOG.$machine: the hub was named $count times, not once"
 done
+# The sticks: handed by usb to usbstorage (K78), and started there,
+# though the system's disk is the virtio one - both on the PC; on q35
+# behind the hub, on its first port (K2).
+[ "$(text "$LOG.pc" | grep -acE '^\[usb\] port [0-9]+: a stick \(46f4:0001, [a-zA-Z ]+\) - to usbstorage$')" = 2 ] || fail "$LOG.pc: usb did not hand both sticks to usbstorage"
+has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the USB stick was not started"
+has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready - another stick, not the disk$' "the second USB stick was not started"
+has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 24576 sectors \(12 MiB\) ready$' "the USB stick behind the hub was not started"
 # Plugged in while running, typed on, pulled out.
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
 has "$LOG.hot" '^\[usb\] port [0-9]+: unplugged$' "the keyboard was not seen to go"
 has "$LOG.hot" '^ps2 again$' "the PS/2 keyboard did not type after the USB one went"
+# Plugged in behind a hub while running, typed on, pulled out (K2).
+L="$LOG.hothub"
+has "$L" '^\[usb\] port [0-9]+: a hub \(0409:55aa, full speed\), 8 ports$' "the hub was not driven"
+has "$L" '^\[usb\] port [0-9]+\.3: keyboard \(0627:0001, [a-zA-Z ]+\) ready$' "the keyboard plugged into the hub's third port later was not enumerated"
+has "$L" '^behind the hub$' "the line typed on the keyboard behind the hub did not arrive"
+has "$L" '^\[usb\] port [0-9]+\.3: unplugged$' "the keyboard behind the hub was not seen to go"
+has "$L" '^ps2 after the hub$' "the PS/2 keyboard did not type after the one behind the hub went"
+text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb(hid|storage)? ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked|refused)' && fail "$L: something failed"
 
 # The stick as the system's disk.
 tr -d '\r' < "$LOG.stick" > "$LOG.stick.text"
 part() { # part NAME: the lines after "== NAME ==", to the next mark
-    awk -v start="== $1 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$LOG.stick.text"
+    # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
+    # when the prompt is written just as the echo runs): a part not found, once.
+    awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$LOG.stick.text"
 }
 step_has() { # step_has NAME PATTERN WHY
     part "$1" | grep -aEq "$2" || fail "$LOG.stick: $3"
@@ -159,24 +189,31 @@ S="$LOG.stick.text"
 grep -aq '^== end ==$' "$S" || fail "$S: the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$S" && fail "$S: the kernel stopped"
 grep -aEq '\[(blk|ahci|nvme)\]' "$S" && fail "$S: another disk driver ran"
-grep -aE '^\[usb\] the disk: ' "$S" && fail "$S: the stick reported an error"
-has "$S" '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 8192 sectors \(4 MiB\) ready$' "the stick was not started"
+grep -aE '^\[usbstorage\] the disk: |^\[usb\] .*refused' "$S" && fail "$S: the stick reported an error"
+has "$S" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the stick was not started"
 has "$S" '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the stick"
-step_has info '^disk: 8192 sectors of 512 bytes \(4096 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
-step_has check '^disk check: all 9 checks passed$' "disk check failed through usb"
+step_has info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
+step_has check '^disk check: all 10 checks passed$' "disk check failed through usbstorage"
 step_has files '^Hello from the host$' "a file on the stick could not be read"
 step_has files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
 step_has files '\[init\] started wc for the shell, from a file' "wc was not loaded from the stick"
 step_has write '^copy: 300 lines, 1200 words, 4692 bytes$' "the copy, written to the stick, is not the file it was copied from"
-step_has stall '\[usb\] asked to stall' "usb did not stall"
-step_has stall '\[init\] usb has not answered for 2 s - stopping it' "init did not notice that usb stopped answering"
-step_has stall '\[init\] usb ended with code -1001 - restarting it' "init did not restart usb"
-order=$(grep -aoE '^\[init\] stopped (shell|kbd|fs|usb)$' "$S" | sed 's/.* //' | paste -sd ' ')
-[ "$order" = "shell kbd fs usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
-[ "$(grep -ac '^\[usb\] xHCI ' "$S")" = 2 ] || fail "$S: the restarted usb did not take the controller over"
-step_has after '^0000  4a 41 46 53 ' "the restarted usb did not read sector 0 (TaajFS's JAFS)"
-step_has after '^disk check: all 9 checks passed$' "disk check failed through the restarted usb"
+step_has stall '\[usbstorage\] asked to stall' "usbstorage did not stall"
+step_has stall '\[init\] usbstorage has not answered for 2 s - stopping it' "init did not notice that usbstorage stopped answering"
+step_has stall '\[init\] usbstorage ended with code -1001 - restarting it' "init did not restart usbstorage"
+order=$(grep -aoE '^\[init\] stopped (shell|kbd|fs|usb|usbhid|usbstorage)$' "$S" | sed 's/.* //' | paste -sd ' ')
+# The reverse of the start order (K149): the keyboards and the shell,
+# then the file service, and usbstorage and usb - the disk's drivers
+# here - after it.
+[ "$order" = "usbhid kbd shell fs usbstorage usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
+# K78: the stick's driver restarted alone - the bus and the keyboard's
+# driver never stopped, and the keyboard typed every step after it.
+[ "$(grep -ac '^\[usb\] xHCI ' "$S")" = 1 ] || fail "$S: usb, the bus driver, started more than once"
+grep -aEq '\[init\] (usb|usbhid) (ended|has not answered)' "$S" && fail "$S: the bus or the keyboard's driver stopped with the stick's"
+[ "$(grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" .* ready$' "$S")" = 2 ] || fail "$S: the restarted usbstorage was not handed the stick again"
+step_has after '^0000  4a 41 46 53 ' "the restarted usbstorage did not read sector 0 (TaajFS's JAFS)"
+step_has after '^disk check: all 10 checks passed$' "disk check failed through the restarted usbstorage"
 step_has after '^kept$' "a file written before the restart was not there after it"
 [ "$("$TFSTOOL" get "$DISK.sole" saved 2>&1)" = "kept" ] || fail "the stick's image: \"saved\" does not hold \"kept\""
 "$TFSTOOL" get "$DISK.sole" copy > "$LOG.copy" 2>&1 && cmp -s "$LOG.copy" "$DISK.long" || fail "the stick's image: \"copy\" is not \"long\""
-echo "USB worked: a keyboard typed (MSI-X, MSI under UEFI, polled), a held key repeated, a mouse clicked where it was, a keyboard came and went, and a stick was the system's disk - across a restart of its driver"
+echo "USB worked: a keyboard typed (MSI-X, MSI under UEFI, polled), a held key repeated, a mouse clicked where it was, a keyboard came and went, two sticks were started, and a stick was the system's disk - across a restart of its class driver, the keyboard on the same controller typing on (K78)"

@@ -10,7 +10,14 @@
  *
  * which starts pages again as a child, to be
  *   pages exit-shared      maps p.exit shared, writes "by exit" at 3
- *                          and exits without unmapping it */
+ *                          and exits without unmapping it
+ *   pages cow              writes its initialised data, which is still
+ *                          its sealed file's (K87): each page written is
+ *                          copied then, and holds what was written; a
+ *                          read() into it is copied the same way
+ *   pages used             writes to p.used what it held at the start
+ *                          of main: started by posix_spawn, from a
+ *                          sealed file, its code is the file's (J29) */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -167,6 +174,13 @@ static void discard_checks(void)
     memset(m, 'x', size);
     long touched = used();
     check(touched - before >= size, "touched, it counts");
+    /* Filled in 2 MiB pages (K91): one page of one made read-only splits
+     * it, and only that page changes. */
+    char *inside = m + 4 * MIB + P;
+    check(mprotect(inside, P, PROT_READ) == 0 && inside[0] == 'x', "one page inside a big one read-only");
+    check(faults(inside, 1) && !faults(inside - P, 1) && !faults(inside + P, 1), "it alone refuses a write");
+    check(mprotect(inside, P, PROT_READ | PROT_WRITE) == 0 && !faults(inside, 1) && used() == touched,
+          "writable again; nothing more counted");
     check(madvise(m + 16 * MIB, 16 * MIB, MADV_DONTNEED) == 0, "16 MiB of it given back");
     check(touched - used() >= 16 * MIB && touched - used() < 17 * MIB, "16 MiB less counted");
     check(all(m + 16 * MIB, 16 * MIB, 0) && all(m + 15 * MIB, MIB, 'x') && all(m + 32 * MIB, MIB, 'x'),
@@ -182,6 +196,43 @@ static void discard_checks(void)
     check(used() - before < MIB, "and all of it counted no more");
     errno = 0;
     check(madvise(m + 1, P, MADV_DONTNEED) == -1 && errno == EINVAL, "madvise on an address not on a page (EINVAL)");
+}
+
+/* ---- K92: the shared zero page ---------------------------------------- */
+
+static void zero_checks(void)
+{
+    long size = 16 * MIB;
+    char *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(m != MAP_FAILED, "16 MiB mapped, to be read first");
+    if (m == MAP_FAILED)
+        return;
+    long before = used();
+    check(all(m, size, 0), "read before written: zeros");
+    long looked = used();
+    check(looked - before < 64 * 1024, "reading 16 MiB took no frames, only page tables");
+    m[5 * P + 7] = 'z';
+    check(used() - looked == P && m[5 * P + 7] == 'z' && all(m + 4 * P, P, 0) && all(m + 6 * P, P, 0),
+          "a write gives its page alone a frame; its neighbours still read zeros");
+    check(mprotect(m, 4 * P, PROT_READ) == 0 && faults(m + 2 * P, 1) && m[2 * P] == 0,
+          "a page of zeros made read-only refuses a write");
+    check(mprotect(m, 4 * P, PROT_READ | PROT_WRITE) == 0 && !faults(m + 2 * P, 1) && m[2 * P] == 'w',
+          "writable again, the write gets a frame");
+    int fd = open("p.zero", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int wrote = fd >= 0 && write(fd, "kernel", 6) == 6;
+    if (fd >= 0)
+        close(fd);
+    fd = open("p.zero", O_RDONLY);
+    check(wrote && fd >= 0 && read(fd, m + 9 * P, 6) == 6 && memcmp(m + 9 * P, "kernel", 6) == 0 && m[10 * P] == 0,
+          "read() into a page of zeros: the kernel's write gets a frame too");
+    if (fd >= 0)
+        close(fd);
+    unlink("p.zero");
+    long held = used();
+    check(munmap(m, size) == 0 && held - used() == 3 * P, "unmapped: the three written pages given back, nothing for the zero page");
+    char *again = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(again != MAP_FAILED && all(again, size, 0) && munmap(again, size) == 0,
+          "and the zero page is still zeros, for the next");
 }
 
 /* ---- J31: the heap gives freed memory back -------------------------- */
@@ -378,6 +429,199 @@ static void shared_checks(void)
     unlink("p.exit");
 }
 
+/* K201: a private mapping of a file is copy-on-write - the file's
+ * bytes read once into a sealed object, whose pages two such mappings
+ * share until one writes a page: that page, and only it, becomes the
+ * writer's own copy. */
+static void private_checks(void)
+{
+    check(make_file("p.priv", 4 * P, 'v') == 0, "a file of four pages");
+    int fd = open("p.priv", O_RDWR);
+    check(fd >= 0, "opened");
+    if (fd < 0)
+        return;
+    char *a = mmap(NULL, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(a != MAP_FAILED && a[0] == 'v' && a[4 * P - 1] == 'v', "mapped privately: the file's bytes");
+    long before_b = used();
+    char *b = mmap(NULL, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(b != MAP_FAILED && b != a && b[0] == 'v' && b[3 * P] == 'v', "mapped again");
+    long b_cost = used() - before_b;
+    if (a == MAP_FAILED || b == MAP_FAILED)
+        return;
+    check(b_cost < 4 * P, "the second mapping shares the first's pages");
+    long before = used();
+    a[5] = 'A';
+    long one = used() - before;
+    check(one == P, "a page written costs one page");
+    check(a[5] == 'A' && a[6] == 'v' && b[5] == 'v', "the writer sees its write; the other mapping does not");
+    check(byte_at("p.priv", 5) == 'v', "nor does the file");
+    b[P] = 'B';
+    check(b[P] == 'B' && a[P] == 'v' && a[5] == 'A', "and the other way round");
+    printf("pages: private file mapping: the second cost %ld KiB, a written page %ld KiB\n", b_cost / 1024, one / 1024);
+
+    char *r = mmap(NULL, 4 * P, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(r != MAP_FAILED && r[5] == 'v', "a read-only private mapping");
+    if (r != MAP_FAILED) {
+        check(faults(r + 5, 1), "a write to it faults");
+        check(munmap(r, 4 * P) == 0, "unmapped");
+    }
+    errno = 0;
+    check(mprotect(a, P, PROT_READ) == -1 && errno == EACCES, "mprotect to other than it was mapped: EACCES");
+    check(mprotect(a, P, PROT_READ | PROT_WRITE) == 0, "to the same: done");
+
+    /* The file changed: a new mapping reads it again. */
+    check(pwrite(fd, "N", 1, 7) == 1, "the file changed");
+    char *c = mmap(NULL, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(c != MAP_FAILED && c[7] == 'N' && b[7] == 'v', "a new mapping sees the change; the old ones do not");
+    close(fd);
+    check(munmap(a, 4 * P) == 0 && munmap(b, 4 * P) == 0, "unmapped, after the descriptor was closed");
+    if (c != MAP_FAILED) {
+        c[0] = 'C';
+        check(c[7] == 'N' && munmap(c, 4 * P) == 0, "the last one written and unmapped");
+    }
+    unlink("p.priv");
+}
+
+/* J79: a private mapping of a file is the file service's sealed copy,
+ * counted against the service - the same copy for every program that
+ * maps the same bytes of the same file, unchanged since. */
+static void service_copy_checks(void)
+{
+    check(make_file("p.copy", 64 * P, 's') == 0, "a file of 64 pages");
+    int fd = open("p.copy", O_RDONLY);
+    check(fd >= 0, "opened to read");
+    if (fd < 0)
+        return;
+    long before = used();
+    char *a = mmap(NULL, 64 * P, PROT_READ, MAP_PRIVATE, fd, 0);
+    long cost = used() - before;
+    check(a != MAP_FAILED && a[0] == 's' && a[64 * P - 1] == 's', "mapped: the file's bytes");
+    check(cost < 16 * P, "the file service's copy: not counted against this program");
+    pid_t child;
+    char *argv[] = {"pages", "map-copy", NULL};
+    int status = 0;
+    check(posix_spawnp(&child, "pages", NULL, NULL, argv, environ) == 0 && waitpid(child, &status, 0) == child
+              && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "another program mapping the same bytes is given the same copy");
+    /* Changed: the next mapping is a new copy; the first keeps its own. */
+    int writer = open("p.copy", O_WRONLY);
+    check(writer >= 0 && pwrite(writer, "T", 1, P + 3) == 1, "the file changed");
+    if (writer >= 0)
+        close(writer);
+    char *b = mmap(NULL, 64 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(b != MAP_FAILED && b[P + 3] == 'T' && a != MAP_FAILED && a[P + 3] == 's', "a new mapping sees the change; the old one does not");
+    if (b != MAP_FAILED) {
+        b[0] = 'W';
+        check(b[0] == 'W' && a[0] == 's' && byte_at("p.copy", 0) == 's', "a copy-on-write page written: the writer's own");
+        munmap(b, 64 * P);
+    }
+    /* Shorter, within the same last page: the file's bytes to the page's
+     * end, not zeros - whichever mapping made the copy. */
+    char *c = mmap(NULL, 100, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *d = mmap(NULL, 200, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(c != MAP_FAILED && d != MAP_FAILED && c[150] == 's' && d[150] == 's' && d[P - 1] == 's', "the last page holds the file's bytes to its end");
+    if (c != MAP_FAILED)
+        munmap(c, 100);
+    if (d != MAP_FAILED)
+        munmap(d, 200);
+    if (a != MAP_FAILED)
+        munmap(a, 64 * P);
+    close(fd);
+    printf("pages: the file service's copy: the first mapping cost %ld KiB\n", cost / 1024);
+    unlink("p.copy");
+}
+
+/* The child of J79's check: maps p.copy as its parent did. Exits 0 if
+ * the bytes are the file's and the mapping cost it next to nothing. */
+static int map_copy(void)
+{
+    int fd = open("p.copy", O_RDONLY);
+    if (fd < 0)
+        return 1;
+    long before = used();
+    char *m = mmap(NULL, 64 * P, PROT_READ, MAP_PRIVATE, fd, 0);
+    long cost = used() - before;
+    int right = m != MAP_FAILED && m[0] == 's' && m[32 * P] == 's' && m[64 * P - 1] == 's';
+    printf("pages: another program's mapping of the same bytes cost it %ld KiB; %s\n", cost / 1024, right ? "the file's bytes" : "WRONG bytes");
+    close(fd);
+    return right && cost < 16 * P ? 0 : 1;
+}
+
+/* Initialised data over three pages, which a program started from a
+ * sealed file shares with it until it writes them (K87). */
+static char cow_data[3 * 4096] = {'c', 'o', 'w'};
+
+/* The child of K87's check: writes the data, a page at a time; then
+ * read()s a file into it. Exits 0 if all held. */
+static int cow(void)
+{
+    long before = used();
+    int right = cow_data[0] == 'c' && cow_data[2] == 'w' && cow_data[4096] == 0;
+    cow_data[0] = 'C';
+    long after_one = used();
+    cow_data[4096] = 'D';
+    cow_data[2 * 4096 + 5] = 'E';
+    right = right && cow_data[0] == 'C' && cow_data[1] == 'o' && cow_data[4096] == 'D' && cow_data[2 * 4096 + 5] == 'E';
+    int fd = open("p.cow", O_RDONLY);
+    right = right && fd >= 0 && read(fd, cow_data + 100, 5) == 5 && memcmp(cow_data + 100, "fresh", 5) == 0;
+    if (fd >= 0)
+        close(fd);
+    printf("pages: cow: a written page of the file's data cost %ld KiB; %s\n", (after_one - before) / 1024,
+           right ? "every byte as written" : "WRONG bytes");
+    return right && after_one > before ? 0 : 1;
+}
+
+/* What this program held at the start of main (J29's check). */
+static uint64_t used_at_start;
+
+/* J29: a child started by posix_spawn - which seals the program file it
+ * read - has the file's pages as its code and constants, not copies; the
+ * shell, which started this one, does not seal it. The same program at
+ * the same point holds less by those pages. */
+static void sharing_checks(void)
+{
+    unlink("p.used");
+    pid_t child;
+    char *argv[] = {"pages", "used", NULL};
+    int status = 0;
+    int ran = posix_spawnp(&child, "pages", NULL, NULL, argv, environ) == 0 && waitpid(child, &status, 0) == child
+              && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    unsigned long child_used = 0;
+    FILE *f = fopen("p.used", "r");
+    if (f) {
+        if (fscanf(f, "%lu", &child_used) != 1)
+            child_used = 0;
+        fclose(f);
+    }
+    printf("pages: held at the start of main: %lu KiB started by the shell, %lu KiB by posix_spawn\n",
+           (unsigned long)(used_at_start / 1024), child_used / 1024);
+    check(ran && child_used > 0 && child_used + 16 * P <= used_at_start, "a child from a sealed file has its code shared with it");
+    unlink("p.used");
+
+    /* K87: its data too, until written. */
+    int fd = open("p.cow", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        if (write(fd, "fresh", 5) != 5)
+            failures++, printf("pages: failed: p.cow not written\n");
+        close(fd);
+    }
+    char *cow_argv[] = {"pages", "cow", NULL};
+    status = 0;
+    check(posix_spawnp(&child, "pages", NULL, NULL, cow_argv, environ) == 0 && waitpid(child, &status, 0) == child
+              && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a child's data shared with its file is copied when written, by it or by read()");
+    unlink("p.cow");
+}
+
+static int write_used(void)
+{
+    FILE *f = fopen("p.used", "w");
+    if (!f)
+        return 1;
+    fprintf(f, "%lu\n", (unsigned long)used_at_start);
+    return fclose(f) != 0;
+}
+
 /* The child: maps p.exit, writes, and exits without unmapping. */
 static int exit_shared(void)
 {
@@ -391,8 +635,15 @@ static int exit_shared(void)
 
 int main(int argc, char **argv)
 {
+    used_at_start = __taaj_memory_used();
     if (argc > 1 && strcmp(argv[1], "exit-shared") == 0)
         return exit_shared();
+    if (argc > 1 && strcmp(argv[1], "used") == 0)
+        return write_used();
+    if (argc > 1 && strcmp(argv[1], "cow") == 0)
+        return cow();
+    if (argc > 1 && strcmp(argv[1], "map-copy") == 0)
+        return map_copy();
 
     struct sigaction action;
     memset(&action, 0, sizeof action);
@@ -401,9 +652,13 @@ int main(int argc, char **argv)
 
     protect_checks();
     discard_checks();
+    zero_checks();
     heap_checks();
     race_checks();
     shared_checks();
+    private_checks();
+    service_copy_checks();
+    sharing_checks();
     if (failures == 0)
         printf("pages: %d checks, all passed\n", checks);
     else

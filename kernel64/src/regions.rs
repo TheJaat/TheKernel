@@ -27,6 +27,10 @@ pub const PAGE: u64 = 4096;
 
 pub struct Regions<T> {
     area: Range<u64>,
+    /// Where searching for room begins (K25): a random place in the
+    /// area, so that a program's memory is not where it was last time.
+    /// The area's start until `set_base`.
+    base: u64,
     /// Sorted by start; ranges exclude their guard page.
     used: Vec<(Range<u64>, T)>,
 }
@@ -34,30 +38,56 @@ pub struct Regions<T> {
 impl<T> Regions<T> {
     pub fn new(area: Range<u64>) -> Regions<T> {
         assert!(area.start.is_multiple_of(PAGE) && area.end.is_multiple_of(PAGE));
-        Regions { area, used: Vec::new() }
+        Regions { base: area.start, area, used: Vec::new() }
+    }
+
+    /// Where searching begins (K25).
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Searches for room from `base` on (K25), rounded down to a page
+    /// and kept in the area; past its end it goes on from the start.
+    pub fn set_base(&mut self, base: u64) {
+        self.base = (base & !(PAGE - 1)).clamp(self.area.start, self.area.end);
     }
 
     /// Finds room for `bytes` (rounded up to pages) and records `value`
-    /// there. Returns the start, or None if the area is full.
+    /// there: the first room at or after the base, else the first from
+    /// the area's start. Returns the start, or None if the area is full.
     pub fn allocate(&mut self, bytes: u64, value: T) -> Option<u64> {
+        self.allocate_aligned(bytes, PAGE, value)
+    }
+
+    /// The same, the region starting on a multiple of `align` (a power
+    /// of two, at least a page): for memory mapped in 2 MiB pages (K93).
+    pub fn allocate_aligned(&mut self, bytes: u64, align: u64, value: T) -> Option<u64> {
         let size = bytes.checked_add(PAGE - 1)? & !(PAGE - 1);
-        if size == 0 {
+        if size == 0 || !align.is_power_of_two() || align < PAGE {
             return None;
         }
-        let mut start = self.area.start;
-        let mut position = self.used.len();
-        for (n, (range, _)) in self.used.iter().enumerate() {
-            if start.checked_add(size + PAGE)? <= range.start {
-                position = n;
-                break;
-            }
-            start = range.end + PAGE; // past it and its guard
-        }
-        if start.checked_add(size + PAGE)? > self.area.end {
-            return None;
-        }
+        let start = self.fit(size, align, self.base).or_else(|| self.fit(size, align, self.area.start))?;
+        let position = self.used.partition_point(|(range, _)| range.start < start);
         self.used.insert(position, (start..start + size, value));
         Some(start)
+    }
+
+    /// The first place at or after `from` with room for `size` bytes and
+    /// a guard page after them, none of it in a region or its guard.
+    fn fit(&self, size: u64, align: u64, from: u64) -> Option<u64> {
+        // Starts on a multiple of `align` (K93's 2 MiB pages; a page else).
+        let up = |at: u64| at.checked_add(align - 1).map(|a| a & !(align - 1));
+        let mut start = up(from)?;
+        for (range, _) in &self.used {
+            if range.end + PAGE <= start {
+                continue; // wholly before, its guard too
+            }
+            if start.checked_add(size + PAGE)? <= range.start {
+                return Some(start);
+            }
+            start = up(start.max(range.end + PAGE))?; // past it and its guard
+        }
+        (start.checked_add(size + PAGE)? <= self.area.end).then_some(start)
     }
 
     /// Removes the region starting at `start`.
@@ -83,6 +113,12 @@ impl<T> Regions<T> {
         if range.contains(&address) { Some((&*range, value)) } else { None }
     }
 
+    /// Every region and its value, lowest first - for a program's crash
+    /// report (K138), which lists its memory.
+    pub fn iter(&self) -> impl Iterator<Item = (&Range<u64>, &T)> {
+        self.used.iter().map(|(range, value)| (range, value))
+    }
+
     pub fn len(&self) -> usize {
         self.used.len()
     }
@@ -94,6 +130,30 @@ impl<T> Regions<T> {
 
 #[cfg(test)]
 mod tests {
+
+    /// K25: with a base in the middle, room is found from there on; what
+    /// is past the end comes from the start; regions keep their guards.
+    #[test]
+    fn a_base_moves_where_room_is_found_first() {
+        let mut r: Regions<u8> = Regions::new(0x10000..0x20000);
+        r.set_base(0x18123);
+        let a = r.allocate(0x1000, 1).unwrap();
+        assert_eq!(a, 0x18000, "at the base, rounded down to a page");
+        let b = r.allocate(0x1000, 2).unwrap();
+        assert_eq!(b, 0x1A000, "after a and its guard");
+        // 0x5000 and a guard do not fit after b's guard (0x1C000) before
+        // the end: from the start.
+        let c = r.allocate(0x5000, 3).unwrap();
+        assert_eq!(c, 0x10000, "past the end: from the start");
+        let d = r.allocate(0x2000, 4).unwrap();
+        assert_eq!(d, 0x1C000, "but a smaller one still fits after b");
+        assert_eq!(r.find(0x18000).map(|(_, v)| *v), Some(1));
+        assert_eq!(r.find(0x10000).map(|(_, v)| *v), Some(3));
+        assert!(r.allocate(0x8000, 5).is_none(), "no room anywhere");
+        r.set_base(0x5000);
+        assert_eq!(r.allocate(0x1000, 6), Some(0x16000), "a base below the area is its start; after c and its guard");
+    }
+
     use super::*;
 
     const AREA: Range<u64> = 0x10_0000..0x20_0000; // 256 pages
@@ -156,5 +216,17 @@ mod tests {
         assert_eq!(r.allocate(256 * PAGE, ()), None, "no room for its guard");
         assert!(r.allocate(255 * PAGE, ()).is_some());
         assert_eq!(r.allocate(1, ()), None);
+    }
+
+    #[test]
+    fn a_region_can_start_on_a_bigger_boundary() {
+        let mut r = Regions::new(0x10_1000..0x100_0000);
+        let small = r.allocate(PAGE, 1).unwrap();
+        assert_eq!(small, 0x10_1000);
+        let big = r.allocate_aligned(0x20_0000, 0x20_0000, 2).unwrap();
+        assert_eq!(big, 0x20_0000, "the first 2 MiB boundary past the small one and its guard");
+        let next = r.allocate(PAGE, 3).unwrap();
+        assert_eq!(next, small + 2 * PAGE, "the gap below is still used");
+        assert_eq!(r.allocate_aligned(PAGE, 3 * PAGE, 4), None, "not a power of two");
     }
 }

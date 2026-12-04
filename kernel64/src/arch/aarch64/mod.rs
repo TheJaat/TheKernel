@@ -5,11 +5,14 @@
 //! and a timer, context switches, system calls, and the other CPUs.
 
 pub mod context;
+mod controller;
 mod entry;
 mod gic;
 pub mod mmu;
+pub mod pci;
 mod pl011;
 pub mod smp;
+pub mod spec;
 pub mod timer;
 mod vectors;
 
@@ -46,6 +49,23 @@ pub fn console_write_bytes(bytes: &[u8]) {
     pl011::write_bytes(bytes);
 }
 
+/// Whether the console could take a chunk (console::CHUNK, twice that
+/// with every "\n" a "\r\n") without waiting (K22): the PL011's
+/// transmit queue, 32 bytes deep, is empty.
+pub fn console_empty() -> bool {
+    pl011::transmit_empty()
+}
+
+/// No transmit interrupt here (K22): the PL011's one line is the
+/// `serial` driver's, receiving. The tick writes while the transmit
+/// queue is empty instead - `console::transmit_by_interrupt` is never
+/// called, so these two are never used.
+pub fn console_transmit_interrupt(_on: bool) {}
+
+pub fn console_fill(_next: impl FnMut() -> Option<u8>) -> usize {
+    0
+}
+
 /// Points the CPU at the kernel's exception vectors: from here on a
 /// fault is a message rather than silence.
 pub fn init_cpu() {
@@ -54,6 +74,13 @@ pub fn init_cpu() {
     unsafe {
         vectors::init();
         context::enable_fpu();
+        // PAN (K84): the kernel touches programs' memory only through
+        // its copies.
+        if mmu::enable_pan() {
+            kprintln!("[memory] PAN on: the kernel touches user memory only through its copies");
+        } else {
+            kprintln!("[memory] PAN off: this CPU does not have it");
+        }
     }
 }
 
@@ -106,6 +133,17 @@ pub fn enable_interrupts() {
 /// thing: `TPIDR_EL1`, "thread ID register" for exception level 1,
 /// which the CPU itself never reads or changes. Each CPU's first
 /// instructions put its number there (entry.rs).
+/// This function's caller's frame pointer, for a backtrace: the frame
+/// record of whoever called this (always inlined, so: of the function it
+/// is written in).
+#[inline(always)]
+pub fn frame_pointer() -> u64 {
+    let frame: u64;
+    // SAFETY: reads a register; touches no memory.
+    unsafe { core::arch::asm!("mov {}, x29", out(reg) frame, options(nomem, nostack, preserves_flags)) };
+    frame
+}
+
 pub fn cpu() -> usize {
     let number: u64;
     // SAFETY: reading a register that holds only what was put in it.
@@ -113,14 +151,41 @@ pub fn cpu() -> usize {
     number as usize
 }
 
+/// The interrupt controller and the timer, as `arch::irq` has them
+/// (K165): the GIC; the generic timer.
+pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
+    &controller::CONTROLLER
+}
+
+pub fn timer() -> &'static dyn crate::arch::irq::Timer {
+    &controller::TIMER
+}
+
 /// The clock to measure short times with: the counter the timer
-/// compares against, and how many of its steps make a second.
+/// compares against, and how many of its steps make a second. Not
+/// through `timer()`: they are called often.
 pub fn clock() -> u64 {
-    timer::counter()
+    crate::arch::irq::Timer::now(&controller::TIMER)
 }
 
 pub fn clock_hz() -> u64 {
-    timer::frequency()
+    crate::arch::irq::Timer::hz(&controller::TIMER)
+}
+
+/// Makes this CPU's timer interrupt by the time `clock()` reads `at`, if
+/// it is set for later (K24). With interrupts masked.
+pub fn timer_wake_by(at: u64) {
+    crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
+}
+
+/// This CPU idles: its ticks stop (K72). With interrupts off.
+pub fn timer_stop_ticks() {
+    crate::arch::irq::Timer::stop_ticks(&controller::TIMER);
+}
+
+/// This CPU has work: its ticks start again (K72). With interrupts off.
+pub fn timer_resume_ticks() {
+    crate::arch::irq::Timer::resume_ticks(&controller::TIMER);
 }
 
 /// Whether the CPU has RNDR (FEAT_RNG): ID_AA64ISAR0_EL1's bits 63:60.
@@ -235,6 +300,34 @@ const USUAL_TIMER_INTERRUPT: u32 = 27;
 ///
 /// # Safety
 /// Once, on the boot CPU, after `mm::init`, interrupts masked.
+/// Makes `length` bytes at `virt` (the direct map) agree between the
+/// caches and memory, for a device that does not see the caches (K164):
+/// written back (`dc cvac`) before the device reads, written back and
+/// forgotten (`dc civac`) around its writing; then a barrier, so that
+/// the device's access comes after.
+pub fn dma_sync(virt: u64, length: u64, to_device: bool) {
+    let ctr: u64;
+    // SAFETY: reads the cache type register; EL1 may.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    // DminLine: log2 of the smallest data cache line, in words.
+    let line = 4u64 << ((ctr >> 16) & 0xF);
+    let mut at = virt & !(line - 1);
+    while at < virt + length {
+        // SAFETY: cache maintenance by address on memory the kernel
+        // maps (the direct map); it changes no data.
+        unsafe {
+            if to_device {
+                core::arch::asm!("dc cvac, {}", in(reg) at, options(nostack));
+            } else {
+                core::arch::asm!("dc civac, {}", in(reg) at, options(nostack));
+            }
+        }
+        at += line;
+    }
+    // SAFETY: a barrier only.
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
 pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option<Interrupts> {
     let controller = machine.interrupt_controller?;
     // SAFETY: the caller's promises are these functions' conditions.
@@ -247,6 +340,13 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
         // even on a machine with one CPU: nobody sends them there.
         gic::enable(kernel64::gic::SOFTWARE_RESCHEDULE);
         gic::enable(kernel64::gic::SOFTWARE_STOP);
+        // Messages from PCI devices (K167), where the GIC has a v2m frame.
+        if let Some(frame) = machine.msi_frame.filter(|_| info.version == 2) {
+            match gic::init_v2m(frame) {
+                Some((first, count)) => kprintln!("[irq] v2m frame at {:#x}: device messages raise interrupts {first} to {}", frame.start, first + count - 1),
+                None => kprintln!("[irq] v2m frame at {:#x} has no interrupts: no device messages", frame.start),
+            }
+        }
         Some(Interrupts { version: info.version, lines: info.lines, timer_interrupt, timer_hz })
     }
 }
@@ -260,27 +360,6 @@ pub fn device_interrupts() -> u64 {
     DEVICE_INTERRUPTS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// A line for the device interrupt the controller calls `id`, read as
-/// the machine's description says. It is not let through yet: that
-/// happens when a driver first waits for it. None if the controller
-/// has no such interrupt, or no line is left.
-pub fn device_interrupt(id: u32, edge: bool) -> Option<&'static crate::interrupts::InterruptLine> {
-    if !gic::has_shared(id) {
-        return None;
-    }
-    let line = crate::interrupts::allocate_device_line_for(id)?;
-    // Set up - how it is read, where it goes - and then off again
-    // until someone waits.
-    gic::enable_shared(id, edge);
-    gic::disable(id);
-    Some(line)
-}
-
-/// Lets device interrupt `id` through again: its driver is waiting.
-pub fn rearm_interrupt(id: u32) {
-    gic::enable(id);
-}
-
 /// Called from the vectors when the CPU's interrupt input is raised:
 /// ask the controller which, handle, say done - until it has no more.
 /// Then, last, let the scheduler take the CPU from the interrupted
@@ -288,6 +367,7 @@ pub fn rearm_interrupt(id: u32) {
 /// handler, and the interrupt "returns" when the thread next runs.
 fn interrupt() {
     while let Some((id, raw)) = gic::acknowledge() {
+        crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(id));
         if id == timer::interrupt() {
             timer::on_interrupt();
         } else if id == kernel64::gic::SOFTWARE_RESCHEDULE {
@@ -304,7 +384,7 @@ fn interrupt() {
             // program, which will not have dealt with the device by
             // the time this returns, and a line still raised would
             // interrupt again at once, for ever. It comes back on
-            // when the driver waits again (`rearm_interrupt`).
+            // when the driver waits again (the controller's `rearm`).
             gic::disable(id);
             crate::interrupts::source_fired(id)
         } {
@@ -350,22 +430,34 @@ pub fn selftest_interrupts() {
     assert!(changed == 0, "{changed} of 28 registers were changed by interrupts");
     kprintln!("[selftest] interrupts: 5 taken with a known value in each of 28 registers, none changed");
 
-    // 2. Masked for 35 ms: three ticks' worth. None may arrive; and
-    // once unmasked, all three must be counted - by the one interrupt
-    // that was waiting.
+    // 2. Masked for 35 ms: three ticks' worth. No interrupt may arrive;
+    // and once unmasked, the one that was waiting must come at once, and
+    // the tick count must have all three. (Since K24 the count is read
+    // from the counter - journal entry 128 - so it has them even before
+    // that interrupt; what the interrupt still does is wake sleepers.)
+    let taken = timer::interrupts_taken();
     disable_interrupts();
     let (before, start) = (ticks(), timer::counter());
+    let interrupts_before = taken.load(Ordering::Relaxed);
     while timer::milliseconds_since(start) < 35 {
         core::hint::spin_loop();
     }
-    let during = ticks() - before;
+    let during = taken.load(Ordering::Relaxed) - interrupts_before;
     enable_interrupts();
-    let start = timer::counter();
-    while ticks() < before + 3 && timer::milliseconds_since(start) < 5 {
+    // "At once" counted in this CPU's own steps, not the clock's: the
+    // interrupt is pending, so it comes within a few instructions. Five
+    // milliseconds of the clock was the limit, and a busy host that
+    // stopped this emulated CPU for longer failed it (K194's `make
+    // test64`; K?-under-load, journal entry 250).
+    let mut spins = 0u32;
+    while taken.load(Ordering::Relaxed) == interrupts_before + during && spins < 1_000_000 {
         core::hint::spin_loop();
+        spins += 1;
     }
+    let came = taken.load(Ordering::Relaxed) - interrupts_before;
     let after = ticks() - before;
-    assert!(during == 0, "{during} ticks arrived while interrupts were masked");
+    assert!(during == 0, "{during} timer interrupts arrived while interrupts were masked");
+    assert!(came >= 1, "no timer interrupt came within a million spins of unmasking");
     assert!(after >= 3, "after 35 ms masked only {after} ticks were counted, not the 3 that passed");
     kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once");
 
@@ -515,11 +607,33 @@ pub mod fault_tests {
     }
 }
 
+/// Where the PL031 is mapped, once `pl031_seconds` has read it (K156).
+static PL031: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the PL031 to `seconds` since 1970 (K156): its load register, at
+/// offset 8, is where the count starts again. What it then says, or
+/// None if there is none, or a count past 32 bits.
+pub fn pl031_set(seconds: u64) -> Option<u64> {
+    let base = PL031.load(core::sync::atomic::Ordering::Relaxed);
+    let seconds = u32::try_from(seconds).ok();
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the PL031's registers, mapped by `pl031_seconds` as device
+    // memory: writing the load register sets the count.
+    unsafe {
+        ((base + 8) as *mut u32).write_volatile(seconds?);
+        let now = (base as *const u32).read_volatile();
+        (now != 0).then_some(u64::from(now))
+    }
+}
+
 /// What the PL031 real-time clock at `registers` says: its data
 /// register, at offset 0, counts seconds since 1970. None if it reads
 /// 0 - a clock never set.
 pub fn pl031_seconds(registers: kernel64::devicetree::Range) -> Option<u64> {
     let base = crate::mm::map_mmio(registers.start, registers.size.max(0x1000));
+    PL031.store(base as usize, core::sync::atomic::Ordering::Relaxed);
     // SAFETY: mapped just now as device memory; reading the data
     // register only reads the count.
     let seconds = unsafe { (base as *const u32).read_volatile() };

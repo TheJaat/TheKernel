@@ -92,6 +92,12 @@ pub fn return_from(frame: &mut impl UserFrame, pointer: u64) {
 /// What every return to user mode does: the process ends there if it
 /// was asked to; otherwise a caught signal is delivered there.
 pub fn on_return(frame: &mut impl UserFrame) {
+    // Stopped by a debugger (K142): here, until let go.
+    crate::debug::checkpoint(frame);
+    // Its scheduling context's budget spent (K97): it waits here for
+    // the next period - every way back passes, a program that never
+    // makes a system call included (the timer's interrupt).
+    crate::threads::throttle_if_spent();
     process::stop_if_killed();
     deliver_pending(frame);
 }

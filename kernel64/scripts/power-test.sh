@@ -48,14 +48,15 @@ has() { # has LOG PATTERN WHY
 count() { # count LOG PATTERN: how many lines match
     text "$1" | grep -acE "$2"
 }
-# The services stopped in order: the shell first, the file service
-# after it, the disk driver after that (if there is one), the registry
-# last - and then power's line.
+# The services stopped in the reverse of their start order (K149): the
+# input drivers and the shell, the file service after them, the disk
+# driver right after it (if there is one), the registry last - and then
+# power's line.
 stopped_in_order() { # stopped_in_order LOG DRIVER
     order=$(text "$1" | grep -aE '^\[init\] stopped [a-z]+' | sed 's/^\[init\] stopped \([a-z]*\).*/\1/' | tr '\n' ' ')
     case "$order" in
-        "shell "*"fs ${2:+$2 }"*"registry ") ;;
-        *) fail "$1: the services were not stopped shell first, then fs${2:+, then $2}, the registry last: $order" ;;
+        *"shell "*"fs ${2:+$2 }"*"registry ") ;;
+        *) fail "$1: the services were not stopped the shell, then fs${2:+, then $2}, the registry last: $order" ;;
     esac
     text "$1" | grep -aE '^\[init\] stopped .*(did not)' && fail "$1: a service was not stopped cleanly"
     return 0
@@ -68,7 +69,7 @@ if [ "$MODE" = x86 ]; then
     OVMF=${OVMF:?the UEFI firmware}
     [ -f "$DISK" ] || fail "no test disk at $DISK"
     cp "$DISK" "$DISK.off" || fail "cannot copy the disk"
-    echo "Booting x86_64 five times to switch it off and reset it: a PC and a q35, and a PC without ACPI (logs: $LOG.*)..."
+    echo "Booting x86_64 six times to switch it off and reset it: a PC and a q35, a PC without ACPI, and a PC whose power button is pressed (logs: $LOG.*)..."
     boot() { # boot NAME LIMIT KEYS QEMU_ARGS [DISK]
         DISK=${5:-} KEYS="$3" QEMU_ARGS="$4" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$ISO" "$LOG.$1" "$2" 2> "$LOG.$1.err" > /dev/null
     }
@@ -78,21 +79,31 @@ if [ "$MODE" = x86 ]; then
     # would otherwise end QEMU before the machine has started again.
     boot pc-reboot 60 "$(keys 'reboot') ret /" "-action reboot=reset" &
     boot pc-none 40 "$(keys 'poweroff') ret ~ $(keys 'echo still here') ret ~" "-machine pc,acpi=off" &
-    boot q35-off 90 "$(keys 'poweroff') ret" "$Q35" &
-    boot q35-reboot 120 "$(keys 'reboot') ret /" "$Q35 -action reboot=reset" &
+    # K15: the power button, pressed through QEMU's monitor once power
+    # has armed it - the PIIX4 raises the SCI, as a PC's button would.
+    boot pc-button 60 "see:power,button:,armed !system_powerdown" "" &
+    # The q35's AHCI controller has no disk: its driver ends at once, five
+    # times, and init gives up on it (checked below). The shell is ready
+    # before that - typed at once, under load, `poweroff` came first, the
+    # services were stopped, and the give-up line never came: "ahci did
+    # not give up" (the second night, entry 156). So: that line first.
+    GAVE_UP="see:ahci,ended,(code,5),5,times,in,30,s,-,giving,up,on,it"
+    boot q35-off 90 "$GAVE_UP $(keys 'poweroff') ret" "$Q35" &
+    boot q35-reboot 120 "$GAVE_UP $(keys 'reboot') ret /" "$Q35 -action reboot=reset" &
     wait
 
     # The kernel's part: what it found, and handed on.
-    for machine in pc-off pc-reboot; do
-        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0x6 \(the PC.s; the FADT names none\), DSDT [0-9]+ bytes at 0x[0-9a-f]+ - handed to init$' \
+    for machine in pc-off pc-reboot pc-button; do
+        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0x6 \(the PC.s; the FADT names none\), DSDT [0-9]+ bytes at 0x[0-9a-f]+, SCI on IRQ 9, PM1a events 0x600 - handed to init$' \
             "the kernel did not hand on the PC's PM1a control, the DSDT and 0xCF9"
     done
     for machine in q35-off q35-reboot; do
-        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0xf, DSDT [0-9]+ bytes at 0x[0-9a-f]+ - handed to init$' \
+        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0xf, DSDT [0-9]+ bytes at 0x[0-9a-f]+, SCI on IRQ 9, PM1a events 0x600 - handed to init$' \
             "the kernel did not hand on the q35's PM1a control, the DSDT and the FADT's own reset register"
     done
-    for machine in pc-off pc-reboot q35-off q35-reboot; do
+    for machine in pc-off pc-reboot pc-button q35-off q35-reboot; do
         has "$LOG.$machine" '^\[init\] started: .* power; supervising$' "init did not start power"
+        has "$LOG.$machine" '^\[power\] the power button: armed \(PM1 events at 0x600, the SCI\)$' "power did not arm the power button"
         has "$LOG.$machine" '^\[power\] ACPI: off is sleep type 0/0 \(\\_S5\); reset is 0x[6f] into port 0xcf9; ready$' \
             "power did not read \\_S5 from the DSDT"
         text "$LOG.$machine" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[init\] could not' && fail "$LOG.$machine: something failed"
@@ -108,7 +119,10 @@ if [ "$MODE" = x86 ]; then
     done
 
     # Off: the services stopped, then S5, and QEMU ended by itself.
-    for machine in pc-off q35-off; do
+    # K15: the button, told to init, and then as `poweroff`.
+    has "$LOG.pc-button" '^\[power\] the power button was pressed - telling init$' "power did not see the button pressed"
+    has "$LOG.pc-button" '^\[init\] the power button was pressed: switching off$' "init did not switch off for the button"
+    for machine in pc-off pc-button q35-off; do
         has "$LOG.$machine" '^\[init\] switching off: stopping the services$' "init did not stop the services"
         stopped_in_order "$LOG.$machine" "$([ $machine = pc-off ] && echo blk)"
         [ "$(text "$LOG.$machine" | grep -av '^$' | tail -1)" = "[power] switching off: sleep type 0/0 into PM1 control (ACPI S5)" ] \
@@ -116,6 +130,9 @@ if [ "$MODE" = x86 ]; then
         grep -q "terminating on signal" "$LOG.$machine.err" && fail "$LOG.$machine: QEMU was still running - the machine did not switch off"
     done
     [ "$("$TFSTOOL" get "$DISK.off" saved 2>&1)" = "before-off" ] || fail "pc-off: the file written before poweroff is not on the disk"
+    # K8: before blk was stopped, init asked it to shut the disk down -
+    # for virtio, a flush.
+    has "$LOG.pc-off" '^\[init\] the disk: shut down$' "init did not have the disk shut down before stopping its driver"
 
     # Reset: the services stopped, the reset written, and a second boot.
     for machine in pc-reboot q35-reboot; do
@@ -130,7 +147,7 @@ if [ "$MODE" = x86 ]; then
     has "$LOG.pc-none" '^error: this machine cannot be switched off or reset from here$' "poweroff was not refused"
     has "$LOG.pc-none" '^still here$' "the shell did not go on after the refusal"
     text "$LOG.pc-none" | grep -aq '^\[init\] stopped' && fail "pc-none: services were stopped although nothing could switch off"
-    echo "poweroff and reboot worked on a PC and a q35: the services stopped in order (shell, fs, disk driver, registry), S5 from \\_S5 switched the machine off with the file written before it on the disk, the reset register reset it, and a PC without ACPI refused"
+    echo "poweroff and reboot worked on a PC and a q35: the services stopped in order (shell, fs, disk driver, registry), S5 from \\_S5 switched the machine off with the file written before it on the disk, the reset register reset it, a PC without ACPI refused, and the power button switched a PC off"
 else
     IMAGE=$2
     LOG=$3

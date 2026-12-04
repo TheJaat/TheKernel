@@ -18,6 +18,12 @@
 #   append ctype.c, make        ctype.c alone compiled again, libc.a,
 #                               and the 12 programs linked again
 #   ../programs/sh -c '...'     the shell built there: a loop, $((...))
+#   with programs make install  libc.a over /lib's, the programs into
+#                               /bin (J46); then /bin/sh, the one just
+#                               installed, runs
+#
+# CP and MV, in the environment, are the cp and mv programs for ARCH:
+# make install uses them.
 
 set -u
 ARCH=$1
@@ -32,6 +38,8 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 APPEND=${APPEND:?the append program, built for $ARCH}
 SH=${SH:?the sh program, built for $ARCH}
+CP=${CP:?the cp program, built for $ARCH}
+MV=${MV:?the mv program, built for $ARCH}
 PROGRAMS="chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib sh"
 
 fail() {
@@ -48,11 +56,15 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 rm -f "$DISK"
-"$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+# 64 MiB: two C libraries and every program, built twice (16 filled up
+# once libc-rust.o carried the C files tcc is not given:
+# tools/build-tcc.sh), and since J46 installed once more in /lib and
+# /bin (32 filled up then).
+"$TFSTOOL" mkfs "$DISK" 16384 > /dev/null && truncate -s 64M "$DISK" || fail "cannot make the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-sources.sh" "$DISK" "$ARCH" "$TCC_DIR" || fail "cannot put the sources on the disk"
-for program in make append sh; do
-    case $program in make) from=$MAKE ;; append) from=$APPEND ;; sh) from=$SH ;; esac
+for program in make append sh cp mv; do
+    case $program in make) from=$MAKE ;; append) from=$APPEND ;; sh) from=$SH ;; cp) from=$CP ;; mv) from=$MV ;; esac
     "$TFSTOOL" put "$DISK" "$program" "$from" > /dev/null || fail "cannot put $program on the disk"
 done
 
@@ -74,6 +86,8 @@ steps="$steps $(step first 40 'time with programs make')"
 steps="$steps $(step again 2 'with programs make')"
 steps="$steps $(step change 20 'with files append ctype.c /* changed */' 'time with programs make')"
 steps="$steps $(step shell 2 "with programs ../programs/sh -c 'for i in 1 2; do echo \"built here: \$i \$((i * 21))\"; done'")"
+steps="$steps $(step install 5 'with programs make install')"
+steps="$steps $(step installed 2 "with programs /bin/sh -c 'echo installed: \$((6 * 7))'")"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH to build the C library and its programs with make, there (log: $LOG)..."
@@ -86,7 +100,9 @@ fi
 
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
-    awk -v start="== $1 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
+    # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
+    # when the prompt is written just as the echo runs): a part not found, once.
+    awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
 }
 has() { # has NAME PATTERN WHY
     part "$1" | grep -aEq "$2" || fail "$3"
@@ -111,6 +127,9 @@ has change '^tcc -ar rcs \.\./libc\.a ' "after ctype.c changed, make did not put
 [ "$(count change '^cd libm && tcc -r ')" = 0 ] || fail "after ctype.c changed, make joined libm.o again"
 has shell '^built here: 1 21$' "the sh make built did not run its loop"
 has shell '^built here: 2 42$' "the sh make built did not run its loop to the end"
+has install '^cp \.\./libc\.a /lib/libc\.a\.new && mv /lib/libc\.a\.new /lib/libc\.a$' "make install did not put libc.a over /lib's"
+has install '"make" exited with code 0' "make install did not exit with code 0"
+has installed '^installed: 42$' "the sh installed in /bin did not run"
 grep -aE '"(make|tcc|sh)" killed' "$WORK/log" && fail "make, tcc or sh was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 
@@ -132,11 +151,15 @@ sed -e "s|^tcc |$TCC_DIR/cross/taaj-tcc |" -e "s|/src/|$WORK/src/|g" -e "s|/lib/
 (cd "$WORK/src/libc/programs" && "$TCC_DIR/cross/taaj-tcc" -L.. sh.c -o sh) || fail "the cross compiler on the host failed on sh.c"
 
 FILES="src/libc/libc.a"
-for f in "$ROOT"/libc/c/*.c; do
-    case $f in *_test.c) ;; *) FILES="$FILES src/libc/c/$(basename "${f%.c}").o" ;; esac
+# The C files tcc compiles: libc/build.taaj's (the others come in
+# libc-rust.o, as clang built them: tools/build-tcc.sh).
+for f in $(awk '/^cd \/src\/libc\/c$/ { on = 1; next } /^cd / { on = 0 } on && /^tcc -c / { for (i = 3; i <= NF; i++) print $i }' "$ROOT/libc/build.taaj"); do
+    FILES="$FILES src/libc/c/${f%.c}.o"
 done
 FILES="$FILES src/libc/c/libm.o src/libc/c/libm/first.o src/libc/c/libm/second.o"
-for f in "$ROOT"/libc/c/libm/*.c; do FILES="$FILES src/libc/c/libm/$(basename "${f%.c}").o"; done
+for f in $(awk '/^cd \/src\/libc\/c\/libm/ { on = 1; next } /^cd / { on = 0 } on && /^tcc -c / { for (i = 3; i <= NF; i++) print $i }' "$ROOT/libc/build.taaj"); do
+    FILES="$FILES src/libc/c/libm/${f%.c}.o"
+done
 for p in $PROGRAMS; do FILES="$FILES src/libc/programs/$p"; done
 n=0
 for file in $FILES; do
@@ -144,6 +167,14 @@ for file in $FILES; do
     cmp -s "$WORK/$file" "$WORK/got" || fail "$file, built by make on TheTaaJ, is not what tcc on the host writes (see $WORK)"
     n=$((n + 1))
 done
+# What make install put in /lib and /bin is what make built.
+for file in lib/libc.a $(for p in $PROGRAMS; do echo bin/$p; done); do
+    case $file in lib/*) built=src/libc/libc.a ;; *) built=src/libc/programs/${file#bin/} ;; esac
+    "$TFSTOOL" get "$DISK" "$file" > "$WORK/installed" || fail "$file, installed, cannot be read off the disk"
+    cmp -s "$WORK/$built" "$WORK/installed" || fail "$file is not what make built ($built)"
+    n=$((n + 1))
+done
+"$TFSTOOL" get "$DISK" lib/libc.a.new > /dev/null 2>&1 && fail "make install left lib/libc.a.new behind"
 took=$(part first | grep -a '^took' | head -1)
 
-echo "make on TheTaaJ ($ARCH) built the C library and its 12 programs (sh one of them, which then ran), then after one change only ctype.o, libc.a and the links; all $n files byte for byte the host's tcc's ($took)"
+echo "make on TheTaaJ ($ARCH) built the C library and its 12 programs (sh one of them, which then ran), then after one change only ctype.o, libc.a and the links, and installed them over /lib's and into /bin; all $n files byte for byte the host's tcc's ($took)"

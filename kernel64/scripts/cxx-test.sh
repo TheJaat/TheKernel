@@ -29,6 +29,9 @@
 #                              the first C++ program, its usual lines
 #   cxxhello antidisestablishmentarianism
 #                              an exception thrown and caught
+#   with files cxxfs           <filesystem> on TheTaaJ's files,
+#                              std::random_device and wide characters
+#                              (J40): "c++ files: N checks, all passed"
 #   echo done
 
 set -u
@@ -65,12 +68,13 @@ fi
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 4M "$DISK" || fail "cannot make the disk"
-for program in cxxlib cxxhello; do
+for program in cxxlib cxxhello cxxfs; do
     "$TFSTOOL" put "$DISK" "$program" "$BIN_DIR/$program" > /dev/null || fail "cannot put $program on the disk"
 done
 
 steps="$(keys 'cxxlib') ret ~~ $(keys 'cxxlib throw') ret ~"
 steps="$steps $(keys 'cxxhello pear apple pear fig') ret ~ $(keys 'cxxhello antidisestablishmentarianism') ret ~"
+steps="$steps $(keys 'with files cxxfs') ret ~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to run C++ programs (log: $LOG)..."
@@ -90,6 +94,8 @@ said "^libc\+\+abi: terminating due to uncaught exception of type std::runtime_e
     "an uncaught exception did not say what it was"
 said '"cxxlib" ended by signal 6 \(SIGABRT\)' "an uncaught exception did not end the program by abort's SIGABRT"
 said '^Hello from C\+\+' "cxxhello did not say hello"
+said '^c\+\+ files: [0-9]+ checks, all passed' "cxxfs did not pass its checks (<filesystem>, random_device, wide characters)"
+grep -a "cxxfs: FAILED" "$LOG" && fail "cxxfs failed checks"
 said '^4 words, 3 different, in order: apple fig pear pear' "cxxhello did not sort its words"
 said '^pear 2, apple 1, fig 1' "cxxhello did not count its words"
 said '^caught: no word may be longer than 12 letters, and "antidisestablishmentarianism" is 28' \

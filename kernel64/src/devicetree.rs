@@ -496,7 +496,7 @@ pub struct Machine<'a> {
     pub reserved: [Range; Machine::RESERVED_MAX],
     pub reserved_count: usize,
     /// Each CPU's identifier (what its `MPIDR_EL1` register reads).
-    pub cpus: [u64; Machine::CPUS_MAX],
+    pub cpus: CpuIds,
     pub cpu_count: usize,
     pub serial: Option<Serial>,
     pub interrupt_controller: Option<InterruptController>,
@@ -513,8 +513,62 @@ pub struct Machine<'a> {
     /// The real-time clock's registers, if the machine has a PL031
     /// ("arm,pl031"): its first register counts seconds since 1970.
     pub rtc: Option<Range>,
+    /// A PCI Express bus reached through ECAM (K167), if the tree has
+    /// one: "pci-host-ecam-generic", QEMU's `virt` and many boards.
+    pub pci: Option<PciHost>,
+    /// The GICv2m frame that turns a device's message (MSI) into a
+    /// shared interrupt (K167), if there is one.
+    pub msi_frame: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
+    /// The command line (`/chosen`, `bootargs`): what the loader's menu
+    /// chose (K133), or QEMU's `-append`. Copied, not borrowed: init is
+    /// told it after the tree's memory may be another's.
+    pub command_line: CommandLine,
+}
+
+/// A command line, up to `abi::COMMAND_LINE_MAX` bytes of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandLine {
+    bytes: [u8; abi::COMMAND_LINE_MAX],
+    length: usize,
+}
+
+impl Default for CommandLine {
+    fn default() -> CommandLine {
+        CommandLine { bytes: [0; abi::COMMAND_LINE_MAX], length: 0 }
+    }
+}
+
+impl CommandLine {
+    /// `text`, cut to what fits - at a character's edge.
+    pub fn new(text: &str) -> CommandLine {
+        let mut length = text.len().min(abi::COMMAND_LINE_MAX);
+        while !text.is_char_boundary(length) {
+            length -= 1;
+        }
+        let mut line = CommandLine::default();
+        line.bytes[..length].copy_from_slice(&text.as_bytes()[..length]);
+        line.length = length;
+        line
+    }
+
+    /// The line; None if there is none, or it is empty.
+    pub fn get(&self) -> Option<&str> {
+        core::str::from_utf8(&self.bytes[..self.length]).ok().filter(|line| !line.is_empty())
+    }
+}
+
+/// The CPU identifiers the tree lists, as many as the kernel can run
+/// (`smp::MAX_CPUS`). An array of its own type only because `Default`
+/// is not there for arrays longer than 32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuIds(pub [u64; Machine::CPUS_MAX]);
+
+impl Default for CpuIds {
+    fn default() -> CpuIds {
+        CpuIds([0; Machine::CPUS_MAX])
+    }
 }
 
 /// A place where a virtio device may be found ("virtio,mmio"): a few
@@ -529,6 +583,8 @@ pub struct DeviceSlot {
     /// How the interrupt is signalled: by a change of the line (an
     /// "edge") or by the line being held (a "level").
     pub edge: bool,
+    /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164).
+    pub coherent: bool,
 }
 
 /// One entry of an `interrupts` property as Arm's interrupt controller
@@ -537,8 +593,15 @@ pub struct DeviceSlot {
 /// controller's own number for it - private interrupts are 16 to 31,
 /// shared ones follow from 32 - and whether it is edge-triggered
 /// (flags 1 and 2; 4 and 8 are levels).
-pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> (u32, bool) {
-    (number + if kind == 1 { 16 } else { 32 }, flags & 0b11 != 0)
+///
+/// None for a number the controller cannot have: it numbers interrupts
+/// below 1020, so a private one must be under 16 and a shared one under
+/// 988. Unchecked, `number + 32` for a number near 2^32 wrapped round
+/// in the kernel's build to a small, wrong interrupt - silently (K196,
+/// found by `ci`'s fuzzing, entry 162; journal entry 260).
+pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> Option<(u32, bool)> {
+    let (base, count) = if kind == 1 { (16, 16) } else { (32, 1020 - 32) };
+    (number < count).then(|| (number + base, flags & 0b11 != 0))
 }
 
 /// A PL011 serial port.
@@ -554,6 +617,52 @@ pub struct Serial {
     /// whether it is signalled by an edge (else by a level) - as for a
     /// `DeviceSlot`. None if the tree does not give one.
     pub interrupt: Option<(u32, bool)>,
+}
+
+/// A PCI Express host bridge (K167): its configuration space, a MiB a
+/// bus (ECAM), and the windows of the CPU's addresses its devices'
+/// registers may be put in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PciHost {
+    pub ecam: Range,
+    pub first_bus: u8,
+    pub last_bus: u8,
+    pub windows: [PciWindow; PciHost::WINDOWS_MAX],
+    pub window_count: usize,
+    /// Whether its devices' memory accesses see the CPUs' caches
+    /// ("dma-coherent"): if not, a driver must clean and invalidate
+    /// them around DMA (K164).
+    pub coherent: bool,
+}
+
+impl PciHost {
+    pub const WINDOWS_MAX: usize = 4;
+
+    /// The windows kept.
+    pub fn windows(&self) -> &[PciWindow] {
+        &self.windows[..self.window_count.min(PciHost::WINDOWS_MAX)]
+    }
+}
+
+/// One window of a host bridge's `ranges`: addresses `pci..pci + size`
+/// on the bus are the CPU's `cpu..cpu + size`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PciWindow {
+    pub space: PciSpace,
+    pub prefetchable: bool,
+    pub pci: u64,
+    pub cpu: u64,
+    pub size: u64,
+}
+
+/// What a window holds: the bus's port numbers, or memory below or
+/// above 4 GiB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PciSpace {
+    #[default]
+    Io,
+    Memory32,
+    Memory64,
 }
 
 /// Arm's "generic interrupt controller".
@@ -579,7 +688,10 @@ pub enum FirmwareCall {
 impl<'a> Machine<'a> {
     pub const MEMORY_MAX: usize = 8;
     pub const RESERVED_MAX: usize = 16;
-    pub const CPUS_MAX: usize = 16;
+    /// As many as the kernel runs: when this was 16 and `MAX_CPUS` was
+    /// raised to 256 (K74), a 20-CPU machine still ran 16 and said
+    /// "4 more than the 256" (`aarch64-test`'s smp20 boot).
+    pub const CPUS_MAX: usize = crate::smp::MAX_CPUS;
     pub const VIRTIO_MAX: usize = 32;
 
     pub fn read(tree: &Tree<'a>) -> Machine<'a> {
@@ -602,7 +714,7 @@ impl<'a> Machine<'a> {
                 }
                 Some("cpu") => {
                     if let Some(id) = node.reg().next() {
-                        if let Some(slot) = machine.cpus.get_mut(machine.cpu_count) {
+                        if let Some(slot) = machine.cpus.0.get_mut(machine.cpu_count) {
                             *slot = id.start;
                         }
                         machine.cpu_count += 1;
@@ -631,7 +743,7 @@ impl<'a> Machine<'a> {
                     let (Some(kind), Some(number), Some(flags)) = (numbers.next(), numbers.next(), numbers.next()) else {
                         break;
                     };
-                    *slot = Some(gic_interrupt(kind, number, flags).0);
+                    *slot = gic_interrupt(kind, number, flags).map(|(interrupt, _)| interrupt);
                 }
             }
 
@@ -639,17 +751,25 @@ impl<'a> Machine<'a> {
                 if let Some(registers) = node.reg().next().filter(|range| range.size > 0) {
                     let mut numbers = node.numbers("interrupts");
                     let (interrupt, edge) = match (numbers.next(), numbers.next(), numbers.next()) {
-                        (Some(kind), Some(number), Some(flags)) => {
-                            let (interrupt, edge) = gic_interrupt(kind, number, flags);
-                            (Some(interrupt), edge)
-                        }
+                        (Some(kind), Some(number), Some(flags)) => match gic_interrupt(kind, number, flags) {
+                            Some((interrupt, edge)) => (Some(interrupt), edge),
+                            None => (None, false),
+                        },
                         _ => (None, false),
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
-                        *slot = DeviceSlot { registers, interrupt, edge };
+                        *slot = DeviceSlot { registers, interrupt, edge, coherent: node.property("dma-coherent").is_some() };
                     }
                     machine.virtio_count += 1;
                 }
+            }
+
+            if node.is_compatible("pci-host-ecam-generic") && machine.pci.is_none() {
+                machine.pci = Machine::pci_host(tree, &node);
+            }
+
+            if node.is_compatible("arm,gic-v2m-frame") && machine.msi_frame.is_none() {
+                machine.msi_frame = node.reg().next().filter(|range| range.size > 0);
             }
 
             if node.is_compatible("arm,pl031") && node.direct && machine.rtc.is_none() {
@@ -686,7 +806,58 @@ impl<'a> Machine<'a> {
         }
 
         machine.serial = Machine::find_serial(tree);
+        if let Some(line) = tree.find("/chosen").and_then(|chosen| chosen.text("bootargs")) {
+            machine.command_line = CommandLine::new(line);
+        }
         machine
+    }
+
+    /// A host bridge's ECAM, buses and windows. Its `ranges` are three
+    /// cells of bus address (the first says which space), the parent's
+    /// cells of CPU address, and its own of size.
+    fn pci_host(tree: &Tree<'a>, node: &Node<'a>) -> Option<PciHost> {
+        let ecam = node.reg().next().filter(|range| range.size >= 1 << 20)?;
+        let mut buses = node.numbers("bus-range");
+        let (first_bus, last_bus) = match (buses.next(), buses.next()) {
+            (Some(first), Some(last)) if first <= last && last <= 255 => (first as u8, last as u8),
+            _ => (0, 255),
+        };
+        // No more buses than the ECAM has room for.
+        let room = (ecam.size >> 20).min(256) as u32;
+        let last_bus = last_bus.min((u32::from(first_bus) + room - 1).min(255) as u8);
+        let parent_cells = tree.root().and_then(|root| root.number("#address-cells")).unwrap_or(2) as usize;
+        let size_cells = node.number("#size-cells").unwrap_or(2) as usize;
+        let mut host = PciHost { ecam, first_bus, last_bus, coherent: node.property("dma-coherent").is_some(), ..PciHost::default() };
+        let wide = |part: &[u32]| part.iter().fold(0u64, |value, &cell| value << 32 | u64::from(cell));
+        let mut cells = node.numbers("ranges");
+        let mut buffer = [0u32; 12];
+        let entry = buffer.get_mut(..3 + parent_cells + size_cells)?;
+        'entries: loop {
+            for slot in entry.iter_mut() {
+                match cells.next() {
+                    Some(cell) => *slot = cell,
+                    None => break 'entries,
+                }
+            }
+            let space = match (entry[0] >> 24) & 3 {
+                1 => PciSpace::Io,
+                2 => PciSpace::Memory32,
+                3 => PciSpace::Memory64,
+                _ => continue, // configuration space: ECAM's
+            };
+            let window = PciWindow {
+                space,
+                prefetchable: entry[0] & (1 << 30) != 0,
+                pci: wide(&entry[1..3]),
+                cpu: wide(&entry[3..3 + parent_cells]),
+                size: wide(&entry[3 + parent_cells..]),
+            };
+            if let Some(slot) = host.windows.get_mut(host.window_count) {
+                *slot = window;
+                host.window_count += 1;
+            }
+        }
+        Some(host)
     }
 
     /// The console the tree names, if it is a PL011; else the first
@@ -711,7 +882,7 @@ impl<'a> Machine<'a> {
             .and_then(|clock| clock.number("clock-frequency"));
         let mut numbers = node.numbers("interrupts");
         let interrupt = match (numbers.next(), numbers.next(), numbers.next()) {
-            (Some(kind), Some(number), Some(flags)) => Some(gic_interrupt(kind, number, flags)),
+            (Some(kind), Some(number), Some(flags)) => gic_interrupt(kind, number, flags),
             _ => None,
         };
         Some(Serial { registers, clock_hz, chosen, interrupt })
@@ -733,7 +904,7 @@ impl<'a> Machine<'a> {
     }
 
     pub fn cpus(&self) -> &[u64] {
-        &self.cpus[..self.cpu_count.min(Machine::CPUS_MAX)]
+        &self.cpus.0[..self.cpu_count.min(Machine::CPUS_MAX)]
     }
 }
 
@@ -1110,6 +1281,44 @@ mod tests {
     }
 
     #[test]
+    fn every_cpu_of_a_big_machine_is_kept() {
+        let mut builder = Builder::new().begin("").begin("cpus").cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+        for n in 0..20u32 {
+            builder = builder.begin(&format!("cpu@{n:x}")).text("device_type", &["cpu"]).cells("reg", &[n]).end();
+        }
+        let blob = builder.end().end().blob();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(machine.cpu_count, 20);
+        assert_eq!(machine.cpus(), (0..20).collect::<Vec<u64>>(), "all twenty, not the first sixteen");
+    }
+
+    #[test]
+    fn the_command_line_is_chosen_s_bootargs() {
+        let line = |chosen: Option<&str>| {
+            let mut builder = Builder::new().begin("").begin("chosen").text("stdout-path", &["/pl011"]);
+            if let Some(text) = chosen {
+                builder = builder.text("bootargs", &[text]);
+            }
+            let blob = builder.end().end().blob();
+            Machine::read(&Tree::new(&blob).unwrap()).command_line
+        };
+        assert_eq!(line(Some("recovery debug")).get(), Some("recovery debug"));
+        assert_eq!(line(None).get(), None);
+        assert_eq!(line(Some("")).get(), None, "an empty one is none");
+        // Cut to what init reads, at a character's edge.
+        let long = "\u{e9}".repeat(100);
+        let cut = line(Some(&long));
+        assert_eq!(cut.get().map(str::len), Some(126));
+        assert_eq!(small_machine_line(), None, "the small tree has no bootargs");
+    }
+
+    fn small_machine_line() -> Option<&'static str> {
+        let blob = small();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        machine.command_line.get().map(|_| "some")
+    }
+
+    #[test]
     fn the_machine_is_read_from_the_small_tree() {
         let blob = small();
         let machine = Machine::read(&Tree::new(&blob).unwrap());
@@ -1261,6 +1470,48 @@ mod tests {
     }
 
     #[test]
+    fn qemus_pci_express_bus_and_its_msi_frame() {
+        let machine = Machine::read(&Tree::new(VIRT).unwrap());
+        let pci = machine.pci.expect("a PCIe host bridge");
+        assert_eq!(pci.ecam, Range { start: 0x40_1000_0000, size: 0x1000_0000 });
+        assert_eq!((pci.first_bus, pci.last_bus), (0, 255));
+        assert!(pci.coherent);
+        assert_eq!(
+            pci.windows(),
+            [
+                PciWindow { space: PciSpace::Io, prefetchable: false, pci: 0, cpu: 0x3eff_0000, size: 0x1_0000 },
+                PciWindow { space: PciSpace::Memory32, prefetchable: false, pci: 0x1000_0000, cpu: 0x1000_0000, size: 0x2eff_0000 },
+                PciWindow { space: PciSpace::Memory64, prefetchable: false, pci: 0x80_0000_0000, cpu: 0x80_0000_0000, size: 0x80_0000_0000 },
+            ]
+        );
+        assert_eq!(machine.msi_frame, Some(Range { start: 0x802_0000, size: 0x1000 }));
+        // GICv3's machine has an ITS instead: no v2m frame.
+        assert_eq!(Machine::read(&Tree::new(VIRT_BIG).unwrap()).msi_frame, None);
+    }
+
+    #[test]
+    fn a_small_ecam_limits_the_buses() {
+        let blob = Builder::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("pcie")
+            .text("compatible", &["pci-host-ecam-generic"])
+            .cells("#address-cells", &[3])
+            .cells("#size-cells", &[2])
+            .cells("reg", &[0, 0x3000_0000, 0, 0x40_0000])
+            .cells("bus-range", &[2, 0xff])
+            .cells("ranges", &[0x4200_0000, 0, 0x2000_0000, 0, 0x2000_0000, 0, 0x100_0000, 0, 0, 0, 0, 0, 0, 0])
+            .end()
+            .end()
+            .blob();
+        let pci = Machine::read(&Tree::new(&blob).unwrap()).pci.unwrap();
+        assert_eq!((pci.first_bus, pci.last_bus), (2, 5), "4 MiB of ECAM: four buses");
+        assert!(!pci.coherent);
+        assert_eq!(pci.windows(), [PciWindow { space: PciSpace::Memory32, prefetchable: true, pci: 0x2000_0000, cpu: 0x2000_0000, size: 0x100_0000 }]);
+    }
+
+    #[test]
     fn an_address_of_three_cells_keeps_its_last_two() {
         // A PCI bus: three cells of address, two of size.
         let blob = Builder::new()
@@ -1356,6 +1607,7 @@ mod tests {
         assert_eq!(starts[31], 0xA00_3E00);
         for slot in slots {
             assert_eq!(slot.registers.size, 0x200);
+            assert!(slot.coherent, "QEMU's virtio devices see the caches (K164)");
             let n = (slot.registers.start - 0xA00_0000) / 0x200;
             assert_eq!(slot.interrupt, Some(48 + n as u32), "slot {n}");
             assert!(slot.edge, "slot {n}");
@@ -1364,9 +1616,21 @@ mod tests {
 
     #[test]
     fn interrupt_numbers_are_the_controllers_own() {
-        assert_eq!(gic_interrupt(1, 11, 0xF08), (27, false)); // the virtual timer: private, level
-        assert_eq!(gic_interrupt(0, 16, 1), (48, true)); // the first virtio slot: shared, rising edge
-        assert_eq!(gic_interrupt(0, 1, 4), (33, false)); // the serial port: shared, level
+        assert_eq!(gic_interrupt(1, 11, 0xF08), Some((27, false))); // the virtual timer: private, level
+        assert_eq!(gic_interrupt(0, 16, 1), Some((48, true))); // the first virtio slot: shared, rising edge
+        assert_eq!(gic_interrupt(0, 1, 4), Some((33, false))); // the serial port: shared, level
+    }
+
+    /// K196: numbers the controller cannot have are refused, not
+    /// wrapped round - the fuzzer's `interrupts = <0 0xffffffff 4>` gave
+    /// interrupt 31.
+    #[test]
+    fn interrupt_numbers_out_of_the_controllers_range_are_refused() {
+        assert_eq!(gic_interrupt(0, 0xffff_ffff, 4), None);
+        assert_eq!(gic_interrupt(0, 988, 4), None);
+        assert_eq!(gic_interrupt(0, 987, 4), Some((1019, false)));
+        assert_eq!(gic_interrupt(1, 16, 4), None);
+        assert_eq!(gic_interrupt(1, 15, 4), Some((31, false)));
     }
 
     #[test]
@@ -1398,8 +1662,8 @@ mod tests {
         assert_eq!(
             machine.virtio(),
             [
-                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false },
-                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false },
+                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false, coherent: false },
+                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false, coherent: false },
             ]
         );
     }
@@ -1417,6 +1681,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
     fn a_damaged_tree_is_never_a_panic() {
         // Cut short at every length: the header may refuse it, or the
         // walk may end early - either is fine; panicking is not.

@@ -15,16 +15,180 @@
 //!
 //! Most objects own their frames. A device object instead names fixed
 //! physical memory - the framebuffer - and frees nothing.
+//!
+//! A paged object (K88) has no frames to begin with: each page is asked
+//! of a program, its pager, the first time it is touched, and may be
+//! dropped again when memory runs low (K89) - after the pager has been
+//! given its bytes, for a swap object (E5). Its pages are in `Paged`.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 
 use kernel64::account::Account;
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, PAGE_SIZE};
 use kernel64::paging::Flags;
 
+use crate::irqlock::IrqLock;
 use crate::mm;
+use crate::threads::WaitQueue;
+
+/// A page of a paged object (K88).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// Not there; the pager not asked yet.
+    Missing,
+    /// Not there; the pager asked.
+    Asked,
+    /// There.
+    Present(PhysAddr),
+    /// Being taken out of every mapping and given back (K89, E5): wait.
+    Evicting(PhysAddr),
+}
+
+/// A paged object's pages, and its pager (K88).
+pub struct Paged {
+    size: u64,
+    pages: IrqLock<Vec<Page>>,
+    /// The channel end the kernel asks on; the pager reads the other.
+    pager: crate::ipc::Object,
+    key: u64,
+    /// A swap object (E5): pages written by programs, kept by the pager.
+    pub swap: bool,
+    /// Woken when a page arrives or an eviction ends.
+    pub changed: WaitQueue,
+    /// Where it is mapped: (process, start), for an eviction to take a
+    /// page out of every mapping. Stale entries are passed over.
+    mapped: IrqLock<Vec<(Weak<crate::process::Process>, u64)>>,
+    /// Where the next eviction looks first.
+    pub hand: AtomicU64,
+}
+
+impl Paged {
+    pub fn pages(&self) -> u64 {
+        self.size / PAGE_SIZE
+    }
+
+    /// Page `n`'s state.
+    pub fn page(&self, n: u64) -> Page {
+        self.pages.lock().get(n as usize).copied().unwrap_or(Page::Missing)
+    }
+
+    /// `work` with the pages locked: what maps a page holds this, so an
+    /// eviction cannot start between the look and the mapping.
+    pub fn with_pages<R>(&self, work: impl FnOnce(&mut [Page]) -> R) -> R {
+        work(&mut self.pages.lock())
+    }
+
+    /// Asks the pager for page `n` if nobody has. QueueFull if its
+    /// channel has no room now (pages on their way to it, say: ask again
+    /// in a moment); PeerClosed if the pager is gone.
+    pub fn ask(&self, n: u64) -> Result<(), abi::Error> {
+        let mut pages = self.pages.lock();
+        match pages.get(n as usize) {
+            Some(Page::Missing) => {}
+            Some(_) => return Ok(()),
+            None => return Err(abi::Error::InvalidArgument),
+        }
+        let message = abi::pager::encode(abi::pager::FILL, self.key, n * PAGE_SIZE);
+        crate::ipc::kernel_send(&self.pager, &message, Vec::new())?;
+        pages[n as usize] = Page::Asked;
+        Ok(())
+    }
+
+    /// The pager's answer: page `n` from `bytes`. Nothing if it is
+    /// there already (or being evicted). OutOfMemory without a frame.
+    pub fn supply(&self, n: u64, bytes: &[u8], account: Option<&Arc<Account>>) -> Result<(), abi::Error> {
+        if n >= self.pages() || bytes.len() != PAGE_SIZE as usize {
+            return Err(abi::Error::InvalidArgument);
+        }
+        if matches!(self.page(n), Page::Present(_) | Page::Evicting(_)) {
+            return Ok(());
+        }
+        if account.is_some_and(|account| !account.charge(1)) {
+            return Err(abi::Error::OutOfMemory);
+        }
+        let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
+            if let Some(account) = account {
+                account.uncharge(1);
+            }
+            return Err(abi::Error::OutOfMemory);
+        };
+        // SAFETY: a fresh frame, through the direct map.
+        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().copy_from_nonoverlapping(bytes.as_ptr(), PAGE_SIZE as usize) };
+        let taken = {
+            let mut pages = self.pages.lock();
+            let slot = &mut pages[n as usize];
+            match slot {
+                Page::Missing | Page::Asked => {
+                    *slot = Page::Present(frame);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !taken {
+            mm::with_frames(|frames| frames.free(frame));
+            if let Some(account) = account {
+                account.uncharge(1);
+            }
+        }
+        self.changed.wake_all();
+        Ok(())
+    }
+
+    /// Notes a mapping of the object at `start` in `process`.
+    pub fn mapped_at(&self, process: &Arc<crate::process::Process>, start: u64) {
+        let mut mapped = self.mapped.lock();
+        mapped.retain(|(process, _)| process.strong_count() > 0);
+        mapped.push((Arc::downgrade(process), start));
+    }
+
+    /// Its mappings now: (process, start), of the processes still alive.
+    pub fn mappings(&self) -> Vec<(Arc<crate::process::Process>, u64)> {
+        self.mapped.lock().iter().filter_map(|(process, start)| process.upgrade().map(|process| (process, *start))).collect()
+    }
+
+    /// Starts evicting page `n` if it is there: its frame, now Evicting.
+    pub fn begin_eviction(&self, n: u64) -> Option<PhysAddr> {
+        let mut pages = self.pages.lock();
+        match pages.get(n as usize).copied() {
+            Some(Page::Present(frame)) => {
+                pages[n as usize] = Page::Evicting(frame);
+                Some(frame)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends an eviction: page `n` missing again (or, if `kept`, there
+    /// still - a STORE could not be sent); waiters look again.
+    pub fn end_eviction(&self, n: u64, kept: bool) {
+        {
+            let mut pages = self.pages.lock();
+            if let Some(Page::Evicting(frame)) = pages.get(n as usize).copied() {
+                pages[n as usize] = if kept { Page::Present(frame) } else { Page::Missing };
+            }
+        }
+        self.changed.wake_all();
+    }
+
+    /// Sends the pager page `n`'s bytes, read from `frame`, before it is
+    /// dropped (E5). False if the channel would not take them.
+    pub fn store(&self, n: u64, frame: PhysAddr) -> bool {
+        let mut message = Vec::new();
+        if message.try_reserve_exact(abi::pager::HEADER + PAGE_SIZE as usize).is_err() {
+            return false;
+        }
+        message.extend_from_slice(&abi::pager::encode(abi::pager::STORE, self.key, n * PAGE_SIZE));
+        // SAFETY: the page's frame, through the direct map; nothing maps
+        // it any more, so nothing changes it while it is read.
+        message.extend_from_slice(unsafe { core::slice::from_raw_parts(phys_to_virt(frame).as_ptr::<u8>(), PAGE_SIZE as usize) });
+        crate::ipc::kernel_send(&self.pager, &message, Vec::new()).is_ok()
+    }
+}
 
 pub struct MemoryObject {
     frames: Vec<PhysAddr>,
@@ -34,22 +198,71 @@ pub struct MemoryObject {
     /// The account its pages are counted against, if any: its maker's
     /// (MEMORY_CREATE). They are given back when it goes.
     account: Option<Arc<Account>>,
+    /// Its maker's priority (MEMORY_CREATE), for a program started from
+    /// it: a child takes its parent's `nice` (K190, journal entry 130).
+    maker_priority: Option<i64>,
+    /// Its writable mappings, and SEALED (J58): sealed, no writable
+    /// mapping can be made again. One word, so that a seal and a writable
+    /// mapping cannot both pass their checks at once.
+    writers: AtomicU64,
+    /// Whether it can be sealed: only plain memory. A device's, or DMA
+    /// memory, can be written by hardware or the kernel whatever the
+    /// mappings say.
+    sealable: bool,
+    /// A paged object's pages (K88); None for every other.
+    paged: Option<Box<Paged>>,
 }
+
+/// Frames in a 2 MiB page.
+pub const BIG_FRAMES: u64 = 512;
+
+/// `writers`' bit for a sealed object.
+const SEALED: u64 = 1 << 63;
 
 impl MemoryObject {
     /// `pages` fresh, zeroed frames. None if memory runs out.
     pub fn new(pages: u64) -> Option<MemoryObject> {
-        let mut object = MemoryObject { frames: Vec::new(), owned: true, cache: Flags::NONE, account: None };
+        let mut object = MemoryObject {
+            frames: Vec::new(),
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(0),
+            sealable: true,
+            paged: None,
+        };
+        // The list's room first, refused rather than a panic if the heap
+        // has none (K85); then a program's frames, outside the kernel's
+        // reserve.
+        object.frames.try_reserve_exact(pages as usize).ok()?;
+        // The frames taken under the allocator's lock; zeroed after it,
+        // with interrupts on. The lock is an IrqLock: zeroing bigobj's
+        // 1.5 GiB inside it took 1.46 s, in which this CPU took no
+        // interrupt and every other CPU wanting a page waited - CPU 0
+        // "had no tick for 1470 ms", and a service init pinged then
+        // could not answer in its 2 s once the host was busy too
+        // (K?-watchdog-under-load). Nobody else can
+        // see these frames yet. Should taking them fail part-way, the
+        // object is dropped, and gives back what it had.
         mm::with_frames(|frames| {
-            for _ in 0..pages {
-                let frame = frames.allocate()?;
-                // SAFETY: a fresh frame, through the direct map. Zeroed:
-                // whatever the last owner left there must not leak.
-                unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+            // 2 MiB at a time while it can (K93): 512 frames side by side,
+            // which a mapping can then map as one big page.
+            while pages - object.frames.len() as u64 >= BIG_FRAMES && frames.program_can_take(BIG_FRAMES as usize) {
+                let Some(block) = frames.allocate_block(9) else { break };
+                object.frames.extend((0..BIG_FRAMES).map(|n| PhysAddr::new(block.as_u64() + n * PAGE_SIZE)));
+            }
+            while (object.frames.len() as u64) < pages {
+                let frame = frames.allocate_for_program()?;
                 object.frames.push(frame);
             }
             Some(())
         })?;
+        for &frame in &object.frames {
+            // SAFETY: a fresh frame of this object's, through the direct
+            // map. Zeroed: whatever the last owner left there must not leak.
+            unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        }
         Some(object)
     }
 
@@ -58,11 +271,23 @@ impl MemoryObject {
     /// physical addresses, and a buffer must be one unbroken range of
     /// them. None if no run that long is free.
     pub fn contiguous(pages: u64) -> Option<(MemoryObject, u64)> {
-        let start = mm::with_frames(|frames| frames.allocate_contiguous(pages as usize))?;
-        let frames: Vec<PhysAddr> = (0..pages).map(|n| PhysAddr::new(start.as_u64() + n * PAGE_SIZE)).collect();
+        let mut frames: Vec<PhysAddr> = Vec::new();
+        frames.try_reserve_exact(pages as usize).ok()?;
+        let start = mm::with_frames(|frames| frames.allocate_contiguous_for_program(pages as usize))?;
+        frames.extend((0..pages).map(|n| PhysAddr::new(start.as_u64() + n * PAGE_SIZE)));
         // SAFETY: fresh frames, through the direct map.
         unsafe { phys_to_virt(start).as_mut_ptr::<u8>().write_bytes(0, (pages * PAGE_SIZE) as usize) };
-        Some((MemoryObject { frames, owned: true, cache: Flags::NONE, account: None }, start.as_u64()))
+        let object = MemoryObject {
+            frames,
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(0),
+            sealable: false,
+            paged: None,
+        };
+        Some((object, start.as_u64()))
     }
 
     /// Fixed physical memory - a device's - starting at `physical`.
@@ -70,7 +295,41 @@ impl MemoryObject {
         let first = physical & !(PAGE_SIZE - 1);
         let end = (physical + bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let frames = (first..end).step_by(PAGE_SIZE as usize).map(PhysAddr::new).collect();
-        MemoryObject { frames, owned: false, cache, account: None }
+        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None }
+    }
+
+    /// A paged object of `pages` pages, none there yet (K88): asked of
+    /// the pager through `pager` as they are touched. None if the list
+    /// of its pages has no room.
+    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool) -> Option<MemoryObject> {
+        let mut list = Vec::new();
+        list.try_reserve_exact(pages as usize).ok()?;
+        list.resize(pages as usize, Page::Missing);
+        let paged = Paged {
+            size: pages * PAGE_SIZE,
+            pages: IrqLock::new(list),
+            pager,
+            key,
+            swap,
+            changed: WaitQueue::new(),
+            mapped: IrqLock::new(Vec::new()),
+            hand: AtomicU64::new(0),
+        };
+        Some(MemoryObject {
+            frames: Vec::new(),
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(0),
+            sealable: false,
+            paged: Some(Box::new(paged)),
+        })
+    }
+
+    /// Its pages and pager, if it is a paged object (K88).
+    pub fn pager(&self) -> Option<&Paged> {
+        self.paged.as_deref()
     }
 
     /// Counts its pages against `account` from now on - they were
@@ -79,9 +338,52 @@ impl MemoryObject {
         self.account = Some(account);
     }
 
+    /// Records its maker's priority, for a program started from it.
+    pub fn made_at(&mut self, priority: i64) {
+        self.maker_priority = Some(priority);
+    }
+
+    /// Its maker's priority, if a program made it.
+    pub fn maker_priority(&self) -> Option<i64> {
+        self.maker_priority
+    }
+
     /// The account its pages are counted against: its maker's.
     pub fn account(&self) -> Option<&Arc<Account>> {
         self.account.as_ref()
+    }
+
+    /// Seals it (J58): no writable mapping from now on. AccessDenied while
+    /// one exists; InvalidArgument if it is not plain memory.
+    pub fn seal(&self) -> Result<(), abi::Error> {
+        if !self.sealable {
+            return Err(abi::Error::InvalidArgument);
+        }
+        match self.writers.compare_exchange(0, SEALED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            Err(SEALED) => Ok(()),
+            Err(_) => Err(abi::Error::AccessDenied),
+        }
+    }
+
+    pub fn sealed(&self) -> bool {
+        self.writers.load(Ordering::Acquire) & SEALED != 0
+    }
+
+    /// Counts a writable mapping about to be made; false if sealed. Each
+    /// true is given back by `writable_unmapped`.
+    pub fn writable_mapped(&self) -> bool {
+        self.writers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n & SEALED == 0).then_some(n + 1)).is_ok()
+    }
+
+    /// Whether nothing maps it writable now (and it is not sealed: a
+    /// sealed one is never written either).
+    pub fn writable_mapped_now_none(&self) -> bool {
+        self.writers.load(Ordering::Acquire) & !SEALED == 0
+    }
+
+    pub fn writable_unmapped(&self) {
+        self.writers.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Whether the object's frames are its own (not a device's).
@@ -113,7 +415,10 @@ impl MemoryObject {
     }
 
     pub fn size(&self) -> u64 {
-        self.frames.len() as u64 * PAGE_SIZE
+        match &self.paged {
+            Some(paged) => paged.size,
+            None => self.frames.len() as u64 * PAGE_SIZE,
+        }
     }
 }
 
@@ -141,6 +446,24 @@ impl kernel64::elf::Source for MemoryObject {
 
 impl Drop for MemoryObject {
     fn drop(&mut self) {
+        // A paged object's pages that are there (K88): charged one by
+        // one as they came.
+        if let Some(paged) = &self.paged {
+            let frames: Vec<PhysAddr> = paged
+                .pages
+                .lock()
+                .iter()
+                .filter_map(|page| match page {
+                    Page::Present(frame) | Page::Evicting(frame) => Some(*frame),
+                    _ => None,
+                })
+                .collect();
+            if let Some(account) = &self.account {
+                account.uncharge(frames.len() as u64);
+            }
+            mm::with_frames(|allocator| frames.iter().for_each(|&frame| allocator.free(frame)));
+            return;
+        }
         if let Some(account) = &self.account {
             account.uncharge(self.frames.len() as u64);
         }

@@ -21,7 +21,7 @@ use crate::{interrupts, mm, threads};
 
 mod system;
 mod user;
-pub use system::{smp, wakeups};
+pub use system::{pressure, serial, smp, wakeups};
 pub use user::{files, ipc, kill, user};
 #[cfg(target_arch = "aarch64")]
 pub use user::disk;
@@ -42,10 +42,16 @@ fn frames() {
         let b = frames.allocate().expect("no free frame");
         assert_ne!(a, b);
         frames.free(a);
-        assert_eq!(frames.allocate(), Some(a), "a freed frame is reused first");
-        frames.free(a);
+        assert!(frames.is_free(a), "a freed frame is not free");
         frames.free(b);
         assert_eq!(frames.free_frames(), before);
+        // A block for a 2 MiB page (K90): on its own boundary, and given
+        // back whole.
+        let blocks = frames.free_blocks();
+        let big = frames.allocate_block(9).expect("no free 2 MiB block");
+        assert_eq!(big.as_u64() % (2 << 20), 0, "a 2 MiB block off its boundary");
+        frames.free_block(big, 9);
+        assert_eq!(frames.free_blocks(), blocks, "a block given back did not join its buddies again");
 
         // The kernel's own memory must never be handed out: first
         // page, last page, and the page under the boot stack (not
@@ -56,10 +62,10 @@ fn frames() {
             assert!(!frames.is_free(physical), "the kernel's page at {address:#x} is free memory");
         }
     });
-    kprintln!("[selftest] frames: allocate, free, reuse; the kernel's own are not free");
+    kprintln!("[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free");
 }
 
-/// The frame allocator hands out the lowest frame first, so nothing
+/// The frame allocator hands out the lowest blocks first, so nothing
 /// else at boot goes near the top of memory - where a memory map read
 /// wrongly, or a direct map that stops short, would show. Take the
 /// highest free frame and use it.
@@ -159,8 +165,22 @@ fn heap() {
         assert!(total > total_before, "the heap did not grow");
         kprintln!("[selftest] heap: Box, Vec, String; grew from {} KiB to {} KiB", total_before / 1024, total / 1024);
     }
-    let (used_after, _) = mm::heap_usage();
+    let (used_after, total_after) = mm::heap_usage();
     assert_eq!(used_after, used_before, "dropping everything did not free everything");
+    // The 4 MiB gone left a free tail: given back, its frames free again
+    // (K85).
+    let free_before = mm::with_frames(|frames| frames.free_frames());
+    let pages = mm::trim_heap();
+    let (_, total_trimmed) = mm::heap_usage();
+    let free_after = mm::with_frames(|frames| frames.free_frames());
+    assert!(pages > 0, "the heap gave nothing back");
+    assert_eq!(total_trimmed + pages * 4096, total_after, "the heap's size did not come down by what it gave back");
+    assert!(free_after >= free_before + pages, "the frames given back are not free");
+    // And it grows again.
+    let again: Vec<u64> = (0..256 * 1024).collect();
+    assert_eq!(again[256 * 1024 - 1], 256 * 1024 - 1);
+    drop(again);
+    kprintln!("[selftest] heap: gave back {} KiB it no longer used, and grew again", pages * 4);
 }
 
 /// The timer interrupt arrives, at the rate it was set to: ten ticks,
@@ -179,6 +199,7 @@ pub fn timer() {
     }
     let start_interrupts = interrupts::timer_interrupts();
     let start = arch::clock();
+    let start_ticks = interrupts::ticks();
     while interrupts::timer_interrupts() < start_interrupts + 10 {
         arch::wait_for_interrupt();
     }
@@ -188,14 +209,58 @@ pub fn timer() {
     assert!(ms >= expected / 2 && ms <= expected * 3, "10 timer interrupts took {ms} ms, expected {expected}");
     // And the clock: the ticks it counted in that time, and its two
     // readings agreeing with each other.
+    // Ten interrupts are ten periods; the clock's ticks are whole periods
+    // since boot, so rounding can lose one at an end: at least 9 across
+    // them. (It was "at least 10 since boot", which counted on the
+    // interrupt lined up with being past the first tick: 10 was the
+    // usual answer on AArch64, and 9 failed a boot once - journal entry
+    // 119.)
     let ticks = interrupts::ticks();
+    let counted = ticks - start_ticks;
     let (monotonic, realtime) = (crate::clock::monotonic(), crate::clock::realtime());
     assert!(realtime >= monotonic, "the time of day is before boot");
-    assert!(ticks >= 10, "the clock counted {ticks} ticks in ten interrupts");
+    // Counted against the time measured, not against the ten interrupts:
+    // the ticks are the counter's, so across `ms` they are ms * HZ / 1000,
+    // less one for rounding at an end. "At least 9" held only when the ten
+    // came a period apart; when the host stalls QEMU, its timer delivers
+    // the interrupts it owes close together, and two boots of a night test
+    // started in the same second counted 8 (while the bounds above allow
+    // ten interrupts in half their time). The bounds above check the rate;
+    // this checks that the tick count follows the clock.
+    let least = (ms * interrupts::HZ / 1000).saturating_sub(1);
+    assert!(counted >= least, "the clock counted {counted} ticks in {ms} ms ({least} at least), across ten interrupts");
     kprintln!(
         "[selftest] timer: 10 interrupts in {ms} ms (expected {expected}); the clock says {} ms since it started, {ticks} ticks",
         monotonic / 1_000_000
     );
+
+    // Late interrupts (J53, journal entry 128). A virtual machine whose
+    // host is busy delivers timer interrupts late, two or three at once
+    // as one; the tick count must keep the time all the same - it is
+    // read from the counter (clock.rs), not counted from interrupts. Here
+    // the lateness is made on purpose: this CPU ignores interrupts for
+    // 35 ms, three ticks and a half, and then the tick count must have
+    // moved on by at least three, at once - one interrupt, waiting, comes
+    // then. Counting interrupts again (the mutation of entry 097, which
+    // no test caught) makes it one, on x86, where a late interrupt is one
+    // call of timer_tick.
+    let hz = arch::clock_hz().max(1);
+    let were_enabled = arch::disable_interrupts();
+    let (before, start) = (interrupts::ticks(), arch::clock());
+    while (arch::clock() - start) * 1000 / hz < 35 {
+        core::hint::spin_loop();
+    }
+    let interrupts_before = interrupts::timer_interrupts();
+    arch::restore_interrupts(were_enabled);
+    // The interrupt that waited, then the count.
+    let waited = arch::clock();
+    while interrupts::timer_interrupts() == interrupts_before && (arch::clock() - waited) * 1000 / hz < 20 {
+        core::hint::spin_loop();
+    }
+    let came = interrupts::timer_interrupts() - interrupts_before;
+    let moved = interrupts::ticks() - before;
+    assert!(moved >= 3, "after 35 ms without interrupts the tick count moved on by {moved}, not the 3 ticks that passed");
+    kprintln!("[selftest] late interrupts: 35 ms without any, then {came} came; the tick count moved on by {moved} (at least 3)");
 }
 
 /// Threads: they take turns, a thread that never yields is still
@@ -224,6 +289,10 @@ pub fn threads() {
     assert_ne!(log, b"aaabbb", "yield did not hand over the CPU");
     kprintln!("[selftest] threads: two yielding threads ran as {:?}", core::str::from_utf8(&log).unwrap());
 
+    // Rule 3 of threads.rs: waking does not take a waiter out of its
+    // queue. (Rule 1 is checked at every switch.)
+    assert!(threads::rule_3_holds(), "rule 3 of threads.rs: a wake-up took a waiter out of its queue");
+
     // 2. Preemption: this thread never yields. If the timer did not take
     // the CPU from it, nothing else - including this test - would ever
     // run again; it gives up after two seconds and says so.
@@ -244,10 +313,23 @@ pub fn threads() {
     kprintln!("[selftest] threads: a thread that never yields was preempted");
 
     // 3. Sleeping.
-    let start = interrupts::ticks();
-    threads::sleep(5);
-    let slept = interrupts::ticks() - start;
-    assert!((5..=7).contains(&slept), "sleep(5) took {slept} ticks");
+    // Never shorter than asked, and not much longer: the upper bound is
+    // tried up to three times. Ticks follow the CPU's counter (clock.rs),
+    // so a host that stops this virtual machine for a moment - as a busy
+    // host running many of them does - makes one sleep late although the
+    // kernel did nothing wrong; a kernel that wakes sleepers late does it
+    // every time (journal entry 105).
+    let mut slept = 0;
+    for _ in 0..3 {
+        let start = interrupts::ticks();
+        threads::sleep(5);
+        slept = interrupts::ticks() - start;
+        assert!(slept >= 5, "sleep(5) took only {slept} ticks");
+        if slept <= 7 {
+            break;
+        }
+    }
+    assert!(slept <= 7, "sleep(5) took {slept} ticks, three times over");
 
     // 4. Churn: 100 threads come and go. Their stacks must be recycled -
     // no growth in slots or frames after the first round.

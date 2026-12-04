@@ -1,0 +1,80 @@
+//! The PC's interrupt controller and timer, as `arch::irq` asks for them
+//! (TheTaaJ K165): the local APIC, which every interrupt reaches a CPU
+//! through, and the time-stamp counter with the local APIC's timer.
+
+use super::{platform, smp};
+use crate::arch::irq::{CrossCpu, InterruptController, Timer};
+use crate::interrupts::{self, InterruptLine};
+
+pub struct LocalApic;
+pub struct TscAndApicTimer;
+
+pub static CONTROLLER: LocalApic = LocalApic;
+pub static TIMER: TscAndApicTimer = TscAndApicTimer;
+
+impl InterruptController for LocalApic {
+    fn name(&self) -> &'static str {
+        "local APIC"
+    }
+
+    /// None: every device on the PC TheTaaJ drives interrupts with a
+    /// message. The I/O APIC's inputs carry only the PS/2 keyboard and
+    /// mouse, which `platform` routes to their own vectors.
+    fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {
+        None
+    }
+
+    /// A device line, its vector, and the message that raises it on
+    /// CPU `cpu` (round the CPUs there are; MSI and MSI-X write the
+    /// same). A device's several queues each on a CPU of its own (K79):
+    /// their interrupts taken, and their waiters woken, in parallel.
+    fn message(&self, cpu: usize) -> Option<(&'static InterruptLine, u64, u32)> {
+        let (n, line) = interrupts::allocate_device_line()?;
+        let (vector, boot) = platform::device_vector(n);
+        let apic = smp::apic_id_of(cpu).map_or(boot, |id| id as u8);
+        let (address, data) = kernel64::pci::msi_message(apic, vector);
+        Some((line, address, data))
+    }
+
+    /// A message is one event, and needs no switching off: nothing. A
+    /// wired line (`platform::wire_isa`, source = its GSI + 1) is
+    /// switched on again at the I/O APIC.
+    fn rearm(&self, source: u32) {
+        if source != 0 {
+            platform::set_masked(source - 1, false);
+        }
+    }
+
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
+        match what {
+            CrossCpu::Reschedule => smp::poke(cpus),
+            CrossCpu::FlushTlb => smp::send_tlb_flush(cpus),
+        }
+    }
+}
+
+impl Timer for TscAndApicTimer {
+    fn name(&self) -> &'static str {
+        "TSC and local APIC timer"
+    }
+
+    fn now(&self) -> u64 {
+        super::tsc()
+    }
+
+    fn hz(&self) -> u64 {
+        platform::tsc_hz()
+    }
+
+    fn wake_by(&self, at: u64) {
+        platform::timer_wake_by(at);
+    }
+
+    fn stop_ticks(&self) {
+        platform::stop_ticks();
+    }
+
+    fn resume_ticks(&self) {
+        platform::resume_ticks();
+    }
+}

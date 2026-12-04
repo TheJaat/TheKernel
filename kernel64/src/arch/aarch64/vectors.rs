@@ -435,6 +435,9 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
     }
     // Slots 1, 5, 9 and 13 are interrupts.
     if vector % 4 == 1 {
+        // The profiler's sample (K140): where the interrupt found this
+        // CPU - at every interrupt here, which is mostly the timer's.
+        crate::tracing::point(abi::trace::kind::SAMPLE, frame.elr);
         super::interrupt();
         // About to return to a program - possibly long after the
         // interrupt, if it took the CPU away. A program that never
@@ -450,6 +453,12 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
     let synchronous = vector.is_multiple_of(4);
 
     if synchronous && syndrome.class() == Syndrome::BREAKPOINT {
+        // A program's, under a debugger (K142): it stops here, at the
+        // `brk` (the address saved is its own).
+        if frame.spsr & 0xf == 0 && crate::debug::breakpoint(frame.elr) {
+            crate::signals::on_return(frame);
+            return;
+        }
         kprintln!("[cpu] breakpoint at {:#x} - continuing", frame.elr);
         // On AArch64 the saved address is that of the `brk` itself, not
         // of the instruction after it as on x86. Returning there would
@@ -481,7 +490,10 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
         // A read or write that found no page: reserved memory not yet
         // touched, perhaps - filled, and the instruction runs again.
         if let Some(abort) = syndrome.abort() {
-            if matches!(abort.cause, Cause::NotMapped { .. }) && abort.access != Access::Execute {
+            // Or a write a page there does not allow: a program's page
+            // still shared with its file, copied now (K87).
+            let copy = matches!(abort.cause, Cause::NotAllowed { .. }) && abort.access == Access::Write;
+            if (matches!(abort.cause, Cause::NotMapped { .. }) || copy) && abort.access != Access::Execute {
                 match crate::process::fault_in(fault_address(), abort.access == Access::Write) {
                     crate::process::Fault::Filled => {
                         crate::signals::on_return(frame);
@@ -509,6 +521,23 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
         if let Some(abort) = syndrome.abort() {
             kprintln!("[process]   {abort} at {:#x}: {}", fault_address(), abort.cause);
         }
+        // Its crash report, for the system log (K138).
+        let what = match syndrome.abort() {
+            Some(abort) => alloc::format!("{name} at {:#x}: {abort} at {:#x}: {}", frame.elr, fault_address(), abort.cause),
+            None => alloc::format!("{name} at {:#x}", frame.elr),
+        };
+        const NAMES: [&str; 31] = [
+            "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+            "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+        ];
+        let mut registers = [("", 0u64); 34];
+        registers[0] = ("pc", frame.elr);
+        registers[1] = ("sp", frame.sp);
+        registers[2] = ("spsr", frame.spsr);
+        for (n, name) in NAMES.iter().enumerate() {
+            registers[3 + n] = (name, frame.x[n]);
+        }
+        crate::process::report_current(&what, &registers, frame.sp);
         crate::process::kill_current(name);
     }
 
@@ -528,6 +557,7 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
     }
     kprintln!("    from {source} (vector {vector}), syndrome {:#010x}", syndrome.0);
     dump(frame);
+    crate::backtrace::report(Some(frame.elr), Some(frame.x[30]), frame.x[29]);
     crate::arch::halt_forever()
 }
 

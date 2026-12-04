@@ -79,7 +79,9 @@ for machine in bios uefi sata; do
     tr -d '\r' < "$LOG.$machine" > "$LOG.$machine.text"
 done
 part() { # part MACHINE NAME: the lines after "== NAME ==", to the next mark
-    awk -v start="== $2 ==" '$0 == start { on = 1; next } /^== [a-z-]+ ==$/ { on = 0 } on' "$LOG.$1.text"
+    # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
+    # when the prompt is written just as the echo runs): a part not found, once.
+    awk -v start="== $2 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$LOG.$1.text"
 }
 has() { # has MACHINE NAME PATTERN WHY
     part "$1" "$2" | grep -aEq "$3" || fail "$LOG.$1: $4"
@@ -96,7 +98,7 @@ logged uefi '^  loader +TheTaaJBoot \(UEFI\)$' "the UEFI loader did not boot the
 logged sata '^  loader +TheTaaJBoot \(BIOS\)$' "the BIOS loader did not boot the kernel from the SATA CD"
 for machine in bios uefi; do
     grep -aEq '\[(blk|ahci|nvme)\]' "$LOG.$machine.text" && fail "$LOG.$machine: another disk driver ran"
-    logged $machine '^\[usb\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), [0-9]+ sectors \([0-9]+ MiB\) ready$' "usb did not start the stick"
+    logged $machine '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), [0-9]+ sectors \([0-9]+ MiB\) ready$' "usbstorage did not start the stick"
     logged $machine '^\[fs\] TaajFS partition: sectors [0-9]+ to [0-9]+$' "fs did not find the TaajFS partition"
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not mount TaajFS from the stick"
     has $machine files '^Hello from the host$' "a file in the stick's TaajFS partition could not be read"

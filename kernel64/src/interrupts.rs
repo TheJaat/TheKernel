@@ -17,6 +17,11 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 /// The boot CPU's timer interrupts: how many came, which is not quite
 /// how many ticks there have been (clock.rs).
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+/// The tick count at the boot CPU's last timer interrupt: to see when
+/// the next one came late.
+static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+/// A gap past this between two of CPU 0's ticks is said in the log.
+const LATE_TICKS: u64 = HZ / 4;
 
 /// A timer interrupt, on whichever CPU it arrived. Every CPU has its
 /// own timer, at the same rate, for its own time slices. Time itself -
@@ -32,13 +37,24 @@ pub fn timer_tick() {
     if crate::arch::cpu() == 0 {
         let interrupts = INTERRUPTS.fetch_add(1, Ordering::Relaxed) + 1;
         let counted = if crate::clock::started() { crate::clock::ticks() } else { interrupts };
-        // Only this CPU writes it, with interrupts off.
-        let now = counted.max(TICKS.load(Ordering::Relaxed));
-        TICKS.store(now, Ordering::Relaxed);
+        // CPU 0 never stops its ticks (threads.rs, K72): a gap of more
+        // than a quarter second between two of them means it did not run
+        // - the host did not run the emulated machine, or CPU 0 kept its
+        // interrupts off. Said, so that a service that "has not answered"
+        // in that time can be told from one that was stuck while the
+        // machine ran (K?-watchdog-under-load).
+        let before = LAST_TICK.swap(counted, Ordering::Relaxed);
+        if crate::clock::started() && before != 0 && counted > before + LATE_TICKS {
+            kprintln!("[clock] CPU 0 had no tick for {} ms", (counted - before) * 1000 / HZ);
+        }
+        // Raised only: `ticks()` on any CPU raises it too.
+        TICKS.fetch_max(counted, Ordering::Relaxed);
         // When exactly the tick came, to the counter's step: a little
         // of the unpredictable, for the random numbers.
         crate::random::add(crate::arch::clock());
-        crate::threads::on_tick(now);
+        crate::threads::on_tick();
+        // Memory turning low wakes who waits for it (K86).
+        crate::pressure::check();
         // Programs' output waits in a queue for an idle moment; on a
         // busy machine this is the only moment there is.
         crate::console::write_on_tick();
@@ -67,8 +83,23 @@ pub fn interrupt_done() {
     crate::threads::preempt_if_needed();
 }
 
+/// The tick count, now. Read from the counter, not left at what the boot
+/// CPU's last interrupt wrote: a sleeper woken by its own CPU's timer, a
+/// hair before the boot CPU's tick, must not find the count a tick short
+/// (K24, journal entry 128). It never goes back, whichever CPU reads it.
 pub fn ticks() -> u64 {
-    TICKS.load(Ordering::Relaxed)
+    if crate::clock::started() {
+        let counted = crate::clock::ticks();
+        TICKS.fetch_max(counted, Ordering::Relaxed).max(counted)
+    } else {
+        TICKS.load(Ordering::Relaxed)
+    }
+}
+
+/// A timer interrupt that is no tick: this CPU's timer was set for a
+/// sleeper due before its next tick (K24).
+pub fn timer_early() {
+    crate::threads::on_timer_early();
 }
 
 /// The boot CPU's timer interrupts so far.
@@ -130,7 +161,7 @@ impl InterruptLine {
     fn rearm(&self) {
         let source = self.source.load(Ordering::Relaxed);
         if source != 0 {
-            crate::arch::rearm_interrupt(source);
+            crate::arch::interrupt_controller().rearm(source);
         }
     }
 
@@ -170,8 +201,11 @@ impl InterruptLine {
 pub static KEYBOARD: InterruptLine = InterruptLine::new();
 
 /// Lines for devices that interrupt with messages (MSI-X): one per
-/// vector, handed out as devices are set up, never reused.
-pub const DEVICE_LINES: usize = 16;
+/// vector, handed out as devices are set up, never reused. 48 (K79):
+/// a device may have one per queue now - an NVMe controller one per
+/// CPU, up to `nvme::QUEUES_MAX` - and the PC's vectors 0x30..0x60
+/// are all free for them.
+pub const DEVICE_LINES: usize = 48;
 static DEVICES: [InterruptLine; DEVICE_LINES] = [const { InterruptLine::new() }; DEVICE_LINES];
 static DEVICES_USED: AtomicUsize = AtomicUsize::new(0);
 
@@ -181,19 +215,20 @@ pub fn allocate_device_line() -> Option<(usize, &'static InterruptLine)> {
     DEVICES.get(n).map(|line| (n, line))
 }
 
-#[cfg(target_arch = "aarch64")]
-/// A free device line for the interrupt the controller calls `source`
-/// (not 0), which is to be switched off each time it fires.
+/// A free device line for the wired interrupt the controller calls
+/// `source` (not 0), which is to be switched off each time it fires: for
+/// a controller with wired lines (the GIC; arch::irq, K165).
+#[allow(dead_code)] // a controller with none (the PC's) has no use for it
 pub fn allocate_device_line_for(source: u32) -> Option<&'static InterruptLine> {
     let (_, line) = allocate_device_line()?;
     line.source.store(source, Ordering::Relaxed);
     Some(line)
 }
 
-#[cfg(target_arch = "aarch64")]
 /// From the interrupt handler: the controller's interrupt `source`
 /// arrived, and the handler has switched it off. Counts it on its
 /// line; false if no line has that source.
+#[allow(dead_code)] // as allocate_device_line_for
 pub fn source_fired(source: u32) -> bool {
     match DEVICES.iter().find(|line| line.source.load(Ordering::Relaxed) == source) {
         Some(line) => {
@@ -202,6 +237,20 @@ pub fn source_fired(source: u32) -> bool {
         }
         None => false,
     }
+}
+
+/// A free device line for a wired interrupt the controller calls
+/// `source` (not 0), switched off each time it fires: its number and
+/// the line (x86's I/O APIC inputs, K15).
+pub fn allocate_wired_line(source: u32) -> Option<(usize, &'static InterruptLine)> {
+    let (n, line) = allocate_device_line()?;
+    line.source.store(source, Ordering::Relaxed);
+    Some((n, line))
+}
+
+/// Device line `n`'s wired source, or 0 for one that comes by message.
+pub fn device_source(n: usize) -> u32 {
+    DEVICES.get(n).map_or(0, |line| line.source.load(Ordering::Relaxed))
 }
 
 /// From the interrupt handler, for device line `n`.

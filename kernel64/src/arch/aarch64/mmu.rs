@@ -221,28 +221,17 @@ pub unsafe fn low_half_off() {
     }
 }
 
-/// Switches the low half of the address space to the tree at physical
-/// `root` - a process's - or, given the kernel's own root, to nothing.
-///
-/// The kernel's half never changes: it is in the other root register
-/// (`TTBR1_EL1`), which is why a process's tree holds no copy of the
-/// kernel's mappings here, as it must on x86.
-///
-/// The order is the one the change of the kernel's tables used
-/// (`replace_kernel_tables`), for the same reason: the low half is
-/// switched off, what the CPU remembers of it is forgotten, and only
-/// then does the new tree go in - so there is no moment at which the
-/// CPU could hold one process's translation for an address while
-/// walking another's tables. Forgetting *everything* at each switch is
-/// the plain way to do it; the cheaper way is to give each process a
-/// number (an ASID) that tags what the CPU remembers, which can come
-/// when it matters.
+/// Switches the low half of the address space to nothing: the kernel's
+/// own root (it has no low half, TTBR1 holds the kernel's). The low half
+/// is switched off (EPD0), TTBR0 gets ASID 0 - no process's (K71) - and
+/// what is remembered under ASID 0 is forgotten: the entries of a
+/// process that had no ASID of its own. The other ASIDs' entries stay,
+/// for when their processes run again.
 ///
 /// # Safety
-/// The tree must be a process's, made by `new_user`, or the kernel's.
 /// The caller must not be using a low address.
 pub unsafe fn activate(root: u64) {
-    let off = root == mm::kernel_root();
+    debug_assert_eq!(root, mm::kernel_root());
     // SAFETY: the caller's promise. This code, its stack and its data
     // are in the kernel's half, which none of this touches.
     unsafe {
@@ -251,20 +240,73 @@ pub unsafe fn activate(root: u64) {
             "orr {t}, {t}, #(1 << 7)",  // EPD0: look nothing up through TTBR0
             "msr tcr_el1, {t}",
             "isb",
-            "tlbi vmalle1",
+            "msr ttbr0_el1, {root}",    // ASID 0 (bits 48-63 clear)
+            "isb",
+            "tlbi aside1, xzr",         // forget ASID 0's entries
             "dsb nsh",
             "isb",
-            "cbnz {off}, 2f",
-            "msr ttbr0_el1, {root}",
-            "bic {t}, {t}, #(1 << 7)",
-            "msr tcr_el1, {t}",
-            "isb",
-            "2:",
             t = out(reg) _,
-            off = in(reg) u64::from(off),
-            root = in(reg) root,
+            root = in(reg) root & 0x0000_FFFF_FFFF_FFFF,
             options(nostack),
         );
+    }
+}
+
+/// ASIDs are always there: 8 bits of them on every AArch64 CPU (K71).
+pub fn tags_on() -> bool {
+    true
+}
+
+/// Switches the low half to a process's tree at physical `root`, tagged
+/// `tag` (its ASID, K71). `forget`: drop what this CPU remembers under
+/// the tag first.
+///
+/// The tables and the ASID are one register (TTBR0), so they change in
+/// one write: there is no moment at which the CPU could walk one
+/// process's tables under another's tag. Coming from the kernel's root,
+/// the low half is switched on last.
+///
+/// # Safety
+/// The tree must be a process's, made by `new_user`. The caller must not
+/// be using a low address.
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
+    let asid = u64::from(tag) << 48;
+    // SAFETY: as `activate`.
+    unsafe {
+        asm!(
+            "msr ttbr0_el1, {value}",
+            "isb",
+            "cbz {forget}, 2f",
+            "tlbi aside1, {asid}",
+            "dsb nsh",
+            "isb",
+            "2:",
+            "mrs {t}, tcr_el1",
+            "bic {t}, {t}, #(1 << 7)",  // the low half on
+            "msr tcr_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            value = in(reg) (root & 0x0000_FFFF_FFFF_FFFF) | asid,
+            asid = in(reg) asid,
+            forget = in(reg) u64::from(forget),
+            options(nostack),
+        );
+    }
+}
+
+/// A process's table for user mode (K94): none on AArch64 yet - its CPUs
+/// that QEMU has do not leak (spec.rs).
+pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
+    Ok(0)
+}
+
+/// A tag given back (K71): every CPU forgets what it remembers under it,
+/// before another process can be given it.
+pub fn forget_tag(tag: u16) {
+    // SAFETY: only discards remembered translations; `dsb ish` waits
+    // until every CPU has.
+    unsafe {
+        asm!("tlbi aside1is, {}", "dsb ish", "isb", in(reg) u64::from(tag) << 48, options(nostack, preserves_flags));
     }
 }
 
@@ -439,4 +481,38 @@ pub fn selftest() {
         first.as_u64(),
         second.as_u64()
     );
+}
+
+/// PAN is on (K84): the kernel cannot read or write a program's memory
+/// through its user addresses - only through its explicit copies, which
+/// go through the frames in the direct map.
+static PAN_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turns PAN on for this CPU, if it has it (ID_AA64MMFR1_EL1.PAN), and
+/// clears SCTLR_EL1.SPAN so that every exception taken to the kernel
+/// sets it again - a program cannot leave it off. Every CPU, as its
+/// vectors are installed. Returns whether it is on.
+///
+/// # Safety
+/// The kernel must not reach user memory through user addresses.
+pub unsafe fn enable_pan() -> bool {
+    let features: u64;
+    core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) features, options(nomem, nostack));
+    if (features >> 20) & 0xf == 0 {
+        return false;
+    }
+    let mut sctlr: u64;
+    core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
+    sctlr &= !(1 << 23); // SPAN: 0, PAN set on taking an exception
+    core::arch::asm!("msr sctlr_el1, {}", "isb", in(reg) sctlr, options(nostack));
+    // MSR PAN, #1 - encoded by hand: the assembler takes it only with
+    // the v8.1 extension named.
+    core::arch::asm!(".inst 0xd500419f", options(nomem, nostack));
+    PAN_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Whether PAN is on.
+pub fn pan_on() -> bool {
+    PAN_ON.load(core::sync::atomic::Ordering::Relaxed)
 }

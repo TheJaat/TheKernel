@@ -20,7 +20,152 @@ use crate::acpi::Processor;
 
 /// The most CPUs the kernel will use. Each one costs a stack and its
 /// own descriptor tables; more than this are left asleep, and said so.
-pub const MAX_CPUS: usize = 16;
+/// 16 until K74 (journal entry 251); sets of CPUs were one `u64` until
+/// K102, which held it at 64. Now `CpuSet` is as wide as this says.
+pub const MAX_CPUS: usize = 256;
+
+/// How many 64-bit words a set of MAX_CPUS CPUs takes.
+const WORDS: usize = MAX_CPUS.div_ceil(64);
+
+/// A set of CPUs, by the kernel's numbers (K102): a bit each, as wide as
+/// MAX_CPUS. Was a `u64` everywhere - a thread's affinity, the CPUs to
+/// interrupt, those to flush - which held the kernel to 64 CPUs.
+///
+/// Programs still name CPUs with a `u64` (the system calls' affinity):
+/// `from_mask` takes one, all ones meaning every CPU there will ever be,
+/// not just the first 64.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuSet([u64; WORDS]);
+
+impl CpuSet {
+    pub const EMPTY: CpuSet = CpuSet([0; WORDS]);
+    pub const ALL: CpuSet = CpuSet([u64::MAX; WORDS]);
+
+    /// Just `cpu`.
+    pub const fn one(cpu: usize) -> CpuSet {
+        let mut words = [0; WORDS];
+        words[cpu / 64] = 1 << (cpu % 64);
+        CpuSet(words)
+    }
+
+    /// CPUs 0 to `count` - 1.
+    pub fn first(count: usize) -> CpuSet {
+        let mut set = CpuSet::EMPTY;
+        for cpu in 0..count.min(MAX_CPUS) {
+            set.insert(cpu);
+        }
+        set
+    }
+
+    /// A program's mask: bit n for CPU n, of the first 64; all ones is
+    /// every CPU.
+    pub const fn from_mask(mask: u64) -> CpuSet {
+        if mask == u64::MAX {
+            return CpuSet::ALL;
+        }
+        let mut words = [0; WORDS];
+        words[0] = mask;
+        CpuSet(words)
+    }
+
+    /// The set as a program's mask: all ones if it is every CPU, else
+    /// its first 64 CPUs.
+    pub fn to_mask(&self) -> u64 {
+        if *self == CpuSet::ALL { u64::MAX } else { self.0[0] }
+    }
+
+    pub const fn contains(&self, cpu: usize) -> bool {
+        cpu < MAX_CPUS && self.0[cpu / 64] & (1 << (cpu % 64)) != 0
+    }
+
+    pub fn insert(&mut self, cpu: usize) {
+        if cpu < MAX_CPUS {
+            self.0[cpu / 64] |= 1 << (cpu % 64);
+        }
+    }
+
+    pub fn remove(&mut self, cpu: usize) {
+        if cpu < MAX_CPUS {
+            self.0[cpu / 64] &= !(1 << (cpu % 64));
+        }
+    }
+
+    /// The set without `cpu`.
+    pub fn without(mut self, cpu: usize) -> CpuSet {
+        self.remove(cpu);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&word| word == 0)
+    }
+
+    pub fn intersection(&self, other: &CpuSet) -> CpuSet {
+        let mut words = self.0;
+        for (word, theirs) in words.iter_mut().zip(other.0) {
+            *word &= theirs;
+        }
+        CpuSet(words)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    /// The CPUs in it, lowest first.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..MAX_CPUS).filter(|&cpu| self.contains(cpu))
+    }
+}
+
+impl core::fmt::Debug for CpuSet {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+/// A set of CPUs that several CPUs add to at once, and one takes.
+pub struct AtomicCpuSet([core::sync::atomic::AtomicU64; WORDS]);
+
+impl AtomicCpuSet {
+    pub const fn new() -> AtomicCpuSet {
+        AtomicCpuSet([const { core::sync::atomic::AtomicU64::new(0) }; WORDS])
+    }
+
+    pub fn insert(&self, cpu: usize) {
+        if cpu < MAX_CPUS {
+            self.0[cpu / 64].fetch_or(1 << (cpu % 64), core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Everything in it, which is left empty.
+    pub fn take(&self) -> CpuSet {
+        let mut words = [0; WORDS];
+        for (word, atomic) in words.iter_mut().zip(&self.0) {
+            *word = atomic.swap(0, core::sync::atomic::Ordering::SeqCst);
+        }
+        CpuSet(words)
+    }
+
+    /// What is in it now, left as it is.
+    pub fn get(&self) -> CpuSet {
+        let mut words = [0; WORDS];
+        for (word, atomic) in words.iter_mut().zip(&self.0) {
+            *word = atomic.load(core::sync::atomic::Ordering::SeqCst);
+        }
+        CpuSet(words)
+    }
+
+    pub fn contains(&self, cpu: usize) -> bool {
+        cpu < MAX_CPUS && self.0[cpu / 64].load(core::sync::atomic::Ordering::SeqCst) & (1 << (cpu % 64)) != 0
+    }
+}
+
+impl Default for AtomicCpuSet {
+    fn default() -> AtomicCpuSet {
+        AtomicCpuSet::new()
+    }
+}
 
 /// One CPU the kernel will use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,8 +173,9 @@ pub struct Cpu {
     /// The kernel's own number for it: 0 is the boot CPU, the others
     /// count up in the order the firmware lists them.
     pub index: usize,
-    /// The hardware's name for it: where messages to it are sent.
-    pub apic_id: u8,
+    /// The hardware's name for it: where messages to it are sent. 32
+    /// bits: an x2APIC id can be above 255 (K7).
+    pub apic_id: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,7 +193,7 @@ pub struct Plan {
 /// is not there to start. A CPU listed twice is started once: firmware
 /// tables are somebody else's code, and starting a CPU that is already
 /// running would reset it under the kernel's feet.
-pub fn plan(processors: &[Processor], boot_apic_id: u8, max: usize) -> Plan {
+pub fn plan(processors: &[Processor], boot_apic_id: u32, max: usize) -> Plan {
     let mut cpus = Vec::new();
     cpus.push(Cpu { index: 0, apic_id: boot_apic_id });
     let mut left_asleep = 0;
@@ -87,16 +233,20 @@ pub const fn startup_message(page: u64) -> Option<u32> {
     Some(KIND_STARTUP | ASSERT | (page >> 12) as u32)
 }
 
-/// "Everyone but me": bits 18-19 of the command register name a set of
-/// CPUs instead of one, and the destination is then ignored.
-const ALL_BUT_SELF: u32 = 0b11 << 18;
 const KIND_NMI: u32 = 0b100 << 8;
 
-/// A non-maskable interrupt to every other CPU: the one message a CPU
-/// cannot refuse, whatever it is doing - even with interrupts off,
-/// spinning on a lock that will never be released.
-pub const fn nmi_to_all_others() -> u32 {
-    KIND_NMI | ASSERT | ALL_BUT_SELF
+/// A non-maskable interrupt, to the one CPU `destination` names: the one
+/// message a CPU cannot refuse, whatever it is doing - even with
+/// interrupts off, spinning on a lock that will never be released.
+///
+/// Not "everyone but me" (the shorthand in bits 18-19), though that is
+/// one message instead of one per CPU: everyone includes the CPUs this
+/// kernel left asleep - more than MAX_CPUS - which the firmware parked
+/// in real mode, with an interrupt table in memory the kernel has used
+/// since. An NMI there is a triple fault, which resets the machine
+/// before a panic has said a word (journal entry 119).
+pub const fn nmi_message() -> u32 {
+    KIND_NMI | ASSERT
 }
 
 /// An ordinary interrupt, raised on another CPU as `vector`: delivery
@@ -108,20 +258,82 @@ pub const fn interrupt_message(vector: u8) -> u32 {
 
 /// What goes in the high half of the command register: who the message
 /// is for.
-pub const fn destination(apic_id: u8) -> u32 {
-    (apic_id as u32) << 24
+pub const fn destination(apic_id: u32) -> u32 {
+    (apic_id & 0xFF) << 24
+}
+
+/// The same message for an x2APIC (K7): one 64-bit register, the full
+/// 32-bit id in its high half - and no "still sending" bit to wait on.
+pub const fn x2apic_command(apic_id: u32, message: u32) -> u64 {
+    (apic_id as u64) << 32 | message as u64
+}
+
+/// The highest id an xAPIC can be sent to: 255 is "every CPU".
+pub const XAPIC_MAX_ID: u32 = 254;
+
+/// Whether the CPUs listed need the x2APIC to be reached (K7): one has
+/// an id the xAPIC's 8-bit destination cannot name.
+pub fn needs_x2apic(processors: &[Processor]) -> bool {
+    processors.iter().any(|p| p.enabled && p.apic_id > XAPIC_MAX_ID)
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// K7: ids past 255 are planned for, and need the x2APIC; its
+    /// command register takes the whole id.
+    #[test]
+    fn ids_past_255_need_the_x2apic() {
+        let low = [Processor { apic_id: 1, enabled: true }, Processor { apic_id: 400, enabled: false }];
+        assert!(!needs_x2apic(&low), "a CPU not enabled is not started");
+        let high = [Processor { apic_id: 1, enabled: true }, Processor { apic_id: 300, enabled: true }];
+        assert!(needs_x2apic(&high));
+        let plan = plan(&high, 0, MAX_CPUS);
+        assert_eq!(plan.cpus.iter().map(|c| c.apic_id).collect::<Vec<_>>(), [0, 1, 300]);
+        assert_eq!(x2apic_command(300, interrupt_message(0x40)), 300 << 32 | u64::from(interrupt_message(0x40)));
+        assert_eq!(destination(7), 7 << 24);
+    }
+
+    /// K102: sets past CPU 63 - and a program's all-ones mask is every
+    /// CPU, not the first 64.
+    #[test]
+    fn cpu_sets_reach_past_64_and_a_programs_mask_maps_onto_them() {
+        let mut set = CpuSet::EMPTY;
+        assert!(set.is_empty());
+        for cpu in [0, 63, 64, 130, MAX_CPUS - 1] {
+            set.insert(cpu);
+            assert!(set.contains(cpu));
+        }
+        assert_eq!(set.len(), 5);
+        assert_eq!(set.iter().collect::<Vec<_>>(), [0, 63, 64, 130, MAX_CPUS - 1]);
+        assert!(!set.contains(MAX_CPUS), "past the end is never in a set");
+        assert_eq!(set.without(64).len(), 4);
+        assert_eq!(CpuSet::one(200).iter().collect::<Vec<_>>(), [200]);
+        assert_eq!(CpuSet::first(70).len(), 70);
+        assert!(CpuSet::first(70).contains(69) && !CpuSet::first(70).contains(70));
+        assert_eq!(CpuSet::from_mask(u64::MAX), CpuSet::ALL);
+        assert!(CpuSet::from_mask(u64::MAX).contains(200), "all ones: every CPU");
+        assert_eq!(CpuSet::from_mask(0b1010).iter().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(CpuSet::ALL.to_mask(), u64::MAX);
+        assert_eq!(CpuSet::from_mask(0b1010).to_mask(), 0b1010);
+        assert_eq!(CpuSet::first(200).intersection(&CpuSet::from_mask(0b110)).iter().collect::<Vec<_>>(), [1, 2]);
+        let atomic = AtomicCpuSet::new();
+        atomic.insert(3);
+        atomic.insert(150);
+        assert!(atomic.contains(150));
+        assert_eq!(atomic.get().len(), 2, "get leaves it");
+        assert_eq!(atomic.take().iter().collect::<Vec<_>>(), [3, 150]);
+        assert!(atomic.take().is_empty(), "taken, it is empty");
+    }
+
     use super::*;
 
     fn listed(ids: &[(u8, bool)]) -> Vec<Processor> {
-        ids.iter().map(|&(apic_id, enabled)| Processor { apic_id, enabled }).collect()
+        ids.iter().map(|&(apic_id, enabled)| Processor { apic_id: u32::from(apic_id), enabled }).collect()
     }
 
     fn ids(plan: &Plan) -> Vec<(usize, u8)> {
-        plan.cpus.iter().map(|cpu| (cpu.index, cpu.apic_id)).collect()
+        plan.cpus.iter().map(|cpu| (cpu.index, cpu.apic_id as u8)).collect()
     }
 
     #[test]
@@ -169,9 +381,9 @@ mod tests {
     #[test]
     fn cpus_over_the_limit_are_counted_and_left_asleep() {
         let many: Vec<(u8, bool)> = (0..40).map(|id| (id, true)).collect();
-        let plan = plan(&listed(&many), 0, MAX_CPUS);
-        assert_eq!(plan.cpus.len(), MAX_CPUS);
-        assert_eq!(plan.left_asleep, 40 - MAX_CPUS);
+        let plan = plan(&listed(&many), 0, 16);
+        assert_eq!(plan.cpus.len(), 16);
+        assert_eq!(plan.left_asleep, 40 - 16);
         // Numbers have no holes.
         for (n, cpu) in plan.cpus.iter().enumerate() {
             assert_eq!(cpu.index, n);
@@ -193,8 +405,8 @@ mod tests {
         assert_eq!(startup_message(0x9F000), Some(0x469F));
         assert_eq!(destination(3), 0x0300_0000);
         assert_eq!(destination(255), 0xFF00_0000);
-        // Delivery mode 100 (NMI), level assert, shorthand 11.
-        assert_eq!(nmi_to_all_others(), 0x000C_4400);
+        // Delivery mode 100 (NMI), level assert, no shorthand: to one CPU.
+        assert_eq!(nmi_message(), 0x4400);
         // Delivery mode 000 (fixed): only the vector and the level.
         assert_eq!(interrupt_message(0xF0), 0x40F0);
         assert_eq!(interrupt_message(0x20), 0x4020);

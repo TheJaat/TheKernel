@@ -35,6 +35,19 @@
 /// time (the C library's `time` and `gettimeofday`).
 pub const TICKS_PER_SECOND: u64 = 100;
 
+/// The system log's ring, shared by the kernel and the log service
+/// (TheTaaJ K136).
+pub mod log;
+/// Tracing's per-CPU rings, shared by the kernel and whoever holds the
+/// tracing handle (TheTaaJ K139).
+pub mod trace;
+/// The debugger's call: its operations and why a process stopped
+/// (TheTaaJ K142).
+pub mod debug;
+/// The kernel's symbol table: its format and lookup, shared by the
+/// kernel's backtraces and the profiler (TheTaaJ K140).
+pub mod symbols;
+
 pub mod call {
     /// exit(code) - ends the process. Never returns.
     pub const EXIT: u64 = 0;
@@ -92,9 +105,11 @@ pub mod call {
     /// memory_create(size) - a new memory object of `size` bytes (rounded
     /// up to whole pages), zeroed. Returns a handle with all rights.
     pub const MEMORY_CREATE: u64 = 15;
-    /// memory_map(handle, writable) - maps the whole object into this
-    /// process, at an address the kernel chooses; returns it. Needs READ,
-    /// and WRITE too if `writable`. Never executable.
+    /// memory_map(handle, mode) - maps the whole object into this
+    /// process, at an address the kernel chooses; returns it. `mode`
+    /// (`memory_map::...`): READ_ONLY, WRITABLE (needs WRITE), or PRIVATE:
+    /// writable, each page the object's until this process writes it,
+    /// then a copy of its own (K201). Needs READ. Never executable.
     pub const MEMORY_MAP: u64 = 16;
     /// memory_unmap(address) - removes the mapping that starts there.
     pub const MEMORY_UNMAP: u64 = 17;
@@ -203,9 +218,9 @@ pub mod call {
     /// memory_used() - the bytes counted against this process now.
     pub const MEMORY_USED: u64 = 33;
     /// clock(which) - nanoseconds on one of the clocks in `clock`:
-    /// since boot, or since 1970 (the time of day). Read from the CPU's
-    /// counter, so finer than a tick; InvalidArgument for another
-    /// `which`.
+    /// since boot, since 1970 (the time of day), or the CPU time the
+    /// calling process has used. Read from the CPU's counter, so finer
+    /// than a tick; InvalidArgument for another `which`.
     pub const CLOCK: u64 = 34;
     /// signal_setup(entry, caught, ignored, on_stack) - how this
     /// process takes signals (see `signal`): `entry` is where a caught
@@ -228,10 +243,14 @@ pub mod call {
     /// register as the `signal::Context` at `context` says, the flags
     /// only as far as a program may set them. Does not return.
     pub const SIGNAL_RETURN: u64 = 37;
-    /// alarm(nanoseconds) - SIGALRM to this process that long from now
-    /// (to the tick, rounded up), in place of any alarm it had set; 0
-    /// only cancels. Returns the nanoseconds the earlier one had left,
-    /// or 0. At most ALARM_MAX.
+    /// alarm(nanoseconds, interval, keep) - SIGALRM to this process that
+    /// long from now, in place of any alarm it had set; 0 only cancels.
+    /// Then, if `interval` is not 0, again every `interval` nanoseconds
+    /// (C's setitimer; stepped from the last, so it does not drift). With
+    /// `keep` 1 nothing changes - the other two are ignored - and the call
+    /// only reads (getitimer). Returns the nanoseconds the earlier one had
+    /// left, or 0. Each at most ALARM_MAX. Exact to the nanosecond the
+    /// timer can give since K24 (journal entry 128), to the tick before.
     pub const ALARM: u64 = 38;
     /// random(buffer, length) - fills `length` bytes at `buffer` (at
     /// most RANDOM_MAX) with random bytes from the kernel's generator
@@ -273,6 +292,297 @@ pub mod call {
     /// again when next touched. madvise(MADV_DONTNEED). Whole pages, in
     /// one reservation, as for MEMORY_PROTECT.
     pub const MEMORY_DISCARD: u64 = 44;
+    /// sched_set(target, id, what, value) - sets a thread's or a
+    /// process's scheduling (`sched`): its priority, the CPUs it may run
+    /// on, or a process's ceiling. `target` is sched::THREAD (`id` 0 for
+    /// the calling thread, else a thread of the caller's own process, as
+    /// THREAD_CREATE named it) or sched::PROCESS (`id` 0 for the caller's
+    /// own, else a process handle with KILL: whoever started it). A
+    /// priority or ceiling more important than the caller's own ceiling
+    /// is AccessDenied; an affinity with no CPU there is, InvalidArgument
+    /// (journal entry 124).
+    pub const SCHED_SET: u64 = 45;
+    /// sched_get(target, id, what) - what SCHED_SET sets, read back; and
+    /// sched::THREAD_ID, the calling thread's own number.
+    pub const SCHED_GET: u64 = 46;
+    /// sleep_until(nanoseconds) - sleeps until the monotonic clock
+    /// (clock::MONOTONIC) reads at least that: to the nanosecond the
+    /// timer gives, not to the tick (K24, journal entry 128). Interrupted
+    /// if a caught signal or a kill cuts it short; 0 at once if the time
+    /// has passed.
+    pub const SLEEP_UNTIL: u64 = 47;
+    /// process_debug(process, op, a, b, c) - the debugger's call (K142):
+    /// `op` is one of `debug::op`, on a process handle with DEBUG - which
+    /// only whoever started it holds. See `debug`.
+    pub const PROCESS_DEBUG: u64 = 48;
+    /// device(handle, op, argument, out) - asks the device a handle
+    /// names (a device the kernel found and handed to init: one PCI
+    /// function, or one place in memory the device tree describes) for
+    /// one of its resources, `op` one of `device`'s: its configuration
+    /// space read, a BAR, its interrupt, DMA memory. The kernel knows no
+    /// kind of device: a driver asks for what its device needs (K75,
+    /// TheTaaJ entry 171; 49, since K142 merged first with 48). WrongType
+    /// if the handle is not a device.
+    pub const DEVICE: u64 = 49;
+    /// futex_requeue(address, wake, more, to, expected) - if the u32 at
+    /// `address` still holds `expected` (else `Changed`), wakes up to
+    /// `wake` threads waiting there, and moves up to `more` of the rest
+    /// to wait at `to` instead, without waking them; returns how many
+    /// were woken plus moved (K70). For a condition variable's
+    /// broadcast: one waiter woken, the others moved to the mutex, where
+    /// each unlock wakes one - not all woken to fight for the mutex.
+    pub const FUTEX_REQUEUE: u64 = 50;
+    /// futex_wait_ns(address, expected, deadline) - futex_wait with the
+    /// deadline in nanoseconds of the monotonic clock (CLOCK's), not a
+    /// tick: exact to the one-shot timer, as SLEEP_UNTIL is (K191).
+    /// 0 means no deadline.
+    pub const FUTEX_WAIT_NS: u64 = 51;
+    /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
+    /// memory is running low: free frames under twice what the kernel
+    /// keeps for itself, before the calls that allocate are refused. A
+    /// program with a cache gives some back. It stays ready while memory
+    /// is low (K86, TheTaaJ memory-1).
+    pub const MEMORY_PRESSURE: u64 = 52;
+    /// object_wait_for(entries, count, deadline) - as object_wait_until,
+    /// but each of the `count` entries is two u64s: a handle and what to
+    /// wait for, one of `wait`'s - READY (as object_wait) or WRITABLE (a
+    /// channel a send would not find full: room, or a closed peer; its
+    /// handle needs SEND). `deadline` is a tick count, or wait::FOREVER.
+    /// Returns the index of an entry that is ready (K64, TheTaaJ ipc-1).
+    pub const OBJECT_WAIT_FOR: u64 = 53;
+    /// channel_call(handle, request) - sends a request on a channel end
+    /// and waits for the next message at the same end, its reply: a send
+    /// and a receive in one call (K61, TheTaaJ ipc-1). The handle needs
+    /// SEND and RECEIVE. `request` points at CALL_REQUEST_WORDS u64s: the
+    /// request's data pointer and length, its handles' pointer and count
+    /// (as channel_send's), the reply's buffer and capacity, its handles'
+    /// buffer and capacity (as channel_receive's), and a deadline (a tick
+    /// count, or wait::FOREVER). Returns as channel_receive. A send that
+    /// fails waits for nothing; TimedOut if no reply came by the deadline
+    /// (the request stays sent).
+    pub const CHANNEL_CALL: u64 = 54;
+    /// memory_seal(handle) - makes a memory object read-only for good
+    /// (J58, TheTaaJ memory-2): from then on nobody maps it writable,
+    /// whatever their handle's rights, so the kernel may share its frames
+    /// as what nobody changes - a program's code. The handle needs WRITE.
+    /// AccessDenied while any writable mapping of it exists, anywhere;
+    /// InvalidArgument for an object that is not plain memory (a
+    /// device's, or DMA memory a device may write). Sealing a sealed
+    /// object does nothing.
+    pub const MEMORY_SEAL: u64 = 55;
+    /// port_create() -> handle - a port (K?-port, TheTaaJ ipc-2): one
+    /// wait for any number of channels. The handle has SEND (bind),
+    /// RECEIVE (wait), DUPLICATE and TRANSFER. Counted as a channel
+    /// against the maker's limits.
+    pub const PORT_CREATE: u64 = 56;
+    /// port_bind(port, handle, key, what) - the channel end `handle`
+    /// tells the port, under `key`, when it is ready for `what`
+    /// (wait::READY: a message or a closed peer, needs RECEIVE on it;
+    /// wait::WRITABLE: room to send, needs SEND). A key is handed out by
+    /// port_wait once, then sleeps until bound again: binding a key again
+    /// re-arms it (and may name another end or `what`). what =
+    /// port::UNBIND forgets the key (`handle` unused). The binding lasts
+    /// while the end is open somewhere; it holds nothing open itself.
+    /// TooManyHandles past port::BINDINGS_MAX keys.
+    pub const PORT_BIND: u64 = 57;
+    /// port_wait(port, keys, capacity, deadline) -> count - waits until
+    /// at least one bound key is ready, writes up to `capacity` of them
+    /// (u64s) at `keys`, and disarms each written: the caller binds it
+    /// again when it wants to hear of it again. Several threads may wait
+    /// on one port; a key goes to one of them. deadline: a tick count, or
+    /// wait::FOREVER; TimedOut past it.
+    pub const PORT_WAIT: u64 = 58;
+    /// clock_set(system, nanoseconds) - sets the time of day (the
+    /// REALTIME clock) to `nanoseconds` since 1970, UTC, and writes it to
+    /// the machine's real-time clock, which keeps it while the machine
+    /// is off (K156, TheTaaJ net-4: what network time found). `system`
+    /// is a handle to the system with WRITE - init's, and what it gives
+    /// on; a copy with no rights (what programs get, to look) is
+    /// AccessDenied. MONOTONIC does not move.
+    pub const CLOCK_SET: u64 = 59;
+    /// object_wait_for_ns(entries, count, deadline) - object_wait_for
+    /// with the deadline in nanoseconds of the monotonic clock (CLOCK's),
+    /// not a tick: exact to the one-shot timer, as FUTEX_WAIT_NS is
+    /// (K191: `poll` and `select` to the nanosecond). 0 means no
+    /// deadline.
+    pub const OBJECT_WAIT_FOR_NS: u64 = 60;
+    /// signals_refuse(refuse) - 1: this thread takes none of its
+    /// process's signals; 0: it takes them again. For a library's own
+    /// helper thread (libc's timer thread), as other systems block every
+    /// signal in theirs: a program's handlers then run on the program's
+    /// threads, and `raise` runs the handler on the thread that called
+    /// it before it returns - not, by chance, on the helper. A fault's
+    /// signal still goes to the thread that faulted.
+    pub const SIGNALS_REFUSE: u64 = 61;
+    /// abi_version(version) -> the kernel's version (K153): the version
+    /// of the system calls (`SYSCALLS_VERSION`) a program was built
+    /// against, which it states as it starts. A kernel serves its own
+    /// and the older ones it still knows; a newer one is refused
+    /// (InvalidArgument), and the program ends saying so.
+    pub const ABI_VERSION: u64 = 62;
+    /// page_size() - the size of a page on this machine, in bytes
+    /// (K161): what memory objects, reservations, protections and
+    /// mappings are counted in. Asked at run time: a program is not
+    /// built for one page size.
+    pub const PAGE_SIZE: u64 = 63;
+    /// dma_sync(memory, offset, length, direction) - makes `length`
+    /// bytes at `offset` of a DMA memory object agree between the CPUs'
+    /// caches and memory, for a device that does not see the caches
+    /// (K164, `device::COHERENT`): `dma::TO_DEVICE` before the device
+    /// reads them (written back), `dma::FROM_DEVICE` around the device
+    /// writing them (written back and forgotten, so the CPU reads what
+    /// it wrote). Nothing to do where devices see the caches. Needs READ.
+    pub const DMA_SYNC: u64 = 64;
+    /// memory_paged(size, channel, key, flags) - a memory object whose
+    /// pages are filled by a program, its pager (K88): a page touched
+    /// while missing is asked for through `channel` (an end the caller
+    /// made; the pager reads the other) with a `pager::FILL` message,
+    /// and the toucher waits until the pager answers with
+    /// MEMORY_SUPPLY. `key` comes back in every message, to tell the
+    /// pager's objects apart. `flags`: `pager::SWAP` - its pages are
+    /// written by programs, and under pressure each goes to the pager
+    /// (`pager::STORE`) before it is dropped (E5); without it, pages are
+    /// dropped only while nothing maps the object writable, and asked for
+    /// again when next touched (K89). Returns a handle with all rights.
+    pub const MEMORY_PAGED: u64 = 65;
+    /// memory_supply(handle, offset, page) - the pager's answer: the
+    /// page at `offset` of a paged object becomes a copy of the page at
+    /// `page` in the caller's memory, and whoever waits for it runs on.
+    /// Nothing if it is there already. Needs WRITE.
+    pub const MEMORY_SUPPLY: u64 = 66;
+    /// thread_interrupt(thread) - a thread of this process (its kernel
+    /// number, THREAD_ID's) stops its wait: a futex wait, a sleep, a
+    /// wait on handles end with Interrupted. A thread waiting for
+    /// nothing yet has its next wait ended so - once, however often it
+    /// was asked. What a thread library needs to cancel one thread's
+    /// wait (`pthread_cancel`) or to hand it a signal (`pthread_kill`)
+    /// without touching the others (J59).
+    pub const THREAD_INTERRUPT: u64 = 67;
+    /// SCHED_CONTEXT_CREATE(level, capacity_ns, period_ns) -> handle
+    /// (K97): a scheduling context - a priority (as SCHED_SET's level,
+    /// no more important than the caller's ceiling) and a budget of
+    /// `capacity_ns` in every `period_ns` (at most ten seconds; a
+    /// capacity of the whole period is none). Threads that take it on
+    /// run at its priority, and wait, once its budget is spent, for the
+    /// next period. A handle like any other: it may be sent.
+    pub const SCHED_CONTEXT_CREATE: u64 = 68;
+    /// SCHED_CONTEXT_BIND(context, leave) (K97): the calling thread
+    /// takes the context on (`leave` 0), or leaves the one it has and
+    /// gets back its own priority (`leave` 1). While a thread on a
+    /// context is served by another (a call that lends its priority,
+    /// K65), the server's time is charged to that budget (K98).
+    pub const SCHED_CONTEXT_BIND: u64 = 69;
+}
+
+/// A pager's messages (K88, E5): a kind byte, the object's key (u64)
+/// and the page's offset (u64), little-endian; a STORE then has the
+/// page's bytes.
+pub mod pager {
+    /// A page is wanted: answer with MEMORY_SUPPLY.
+    pub const FILL: u8 = 1;
+    /// A page is about to be dropped: keep its bytes, which follow, for
+    /// when it is asked for again. Only for SWAP objects.
+    pub const STORE: u8 = 2;
+    /// MEMORY_PAGED's flag: a swap object.
+    pub const SWAP: u64 = 1;
+    /// A message's bytes before a STORE's page.
+    pub const HEADER: usize = 17;
+
+    /// (kind, key, offset) of a message, if it is one.
+    pub fn decode(message: &[u8]) -> Option<(u8, u64, u64)> {
+        let header = message.get(..HEADER)?;
+        let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or([0; 8]));
+        Some((header[0], word(1), word(9)))
+    }
+
+    /// A message's header.
+    pub fn encode(kind: u8, key: u64, offset: u64) -> [u8; HEADER] {
+        let mut out = [0u8; HEADER];
+        out[0] = kind;
+        out[1..9].copy_from_slice(&key.to_le_bytes());
+        out[9..17].copy_from_slice(&offset.to_le_bytes());
+        out
+    }
+}
+
+/// DMA_SYNC's directions (K164).
+pub mod dma {
+    pub const TO_DEVICE: u64 = 0;
+    pub const FROM_DEVICE: u64 = 1;
+}
+
+/// The version of the system calls this crate describes (K153), which
+/// every program states as it starts (call::ABI_VERSION). Raised when a
+/// call changes in a way an older program would not understand; the
+/// kernel then keeps serving the older versions it knows.
+pub const SYSCALLS_VERSION: u64 = 1;
+
+/// PORT_BIND's words (K?-port).
+/// MEMORY_MAP's modes.
+pub mod memory_map {
+    /// The object's pages, read-only.
+    pub const READ_ONLY: u64 = 0;
+    /// The object's pages, written by this process for everyone who
+    /// maps them. Needs WRITE; refused for a sealed object.
+    pub const WRITABLE: u64 = 1;
+    /// Copy-on-write (K201): read from the object's pages until written;
+    /// a page written becomes this process's own, a copy, and the
+    /// object never changes. Plain memory only; sealed objects too.
+    pub const PRIVATE: u64 = 2;
+}
+
+pub mod port {
+    /// `what`: forget the key.
+    pub const UNBIND: u64 = 2;
+    /// Keys one port may have.
+    pub const BINDINGS_MAX: usize = 4096;
+}
+
+/// What an entry of object_wait_for waits for (K64).
+pub mod wait {
+    /// What object_wait waits for: a message, an end, an interrupt.
+    pub const READY: u64 = 0;
+    /// A channel that a send would not find full.
+    pub const WRITABLE: u64 = 1;
+    /// No deadline.
+    pub const FOREVER: u64 = u64::MAX;
+}
+
+/// SCHED_SET's and SCHED_GET's words (journal entry 124). Priorities run
+/// from HIGHEST (-20, the most important) to LOWEST (19), DEFAULT 0, as
+/// `nice` counts; in the calls they travel as levels, 0 to 39 (`level`,
+/// `priority`), so that no value looks like an error.
+pub mod sched {
+    /// Targets.
+    pub const THREAD: u64 = 0;
+    pub const PROCESS: u64 = 1;
+    /// What is set or read.
+    pub const PRIORITY: u64 = 0;
+    /// One bit per CPU the thread (or each of the process's threads) may
+    /// run on.
+    pub const AFFINITY: u64 = 1;
+    /// A process's ceiling: the most important priority it may give
+    /// itself, its threads or a process it started. The first process's
+    /// (keeper's, K147) is HIGHEST, and keeper gives init the same; every
+    /// other process's is DEFAULT until whoever started it changes it -
+    /// never above their own.
+    pub const CEILING: u64 = 2;
+    /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
+    pub const THREAD_ID: u64 = 3;
+
+    pub const HIGHEST: i64 = -20;
+    pub const LOWEST: i64 = 19;
+    pub const DEFAULT: i64 = 0;
+
+    /// A priority as it travels in the calls.
+    pub fn level(priority: i64) -> u64 {
+        (priority.clamp(HIGHEST, LOWEST) - HIGHEST) as u64
+    }
+
+    /// A level back to its priority.
+    pub fn priority(level: u64) -> i64 {
+        level.min((LOWEST - HIGHEST) as u64) as i64 + HIGHEST
+    }
 }
 
 /// MEMORY_PROTECT's `access`.
@@ -523,6 +833,14 @@ pub mod clock {
     /// Since 1 January 1970, UTC: the machine's real-time clock at boot
     /// plus the time since. A machine without one reads boot as 1970.
     pub const REALTIME: u64 = 1;
+    /// The CPU time the calling process has used, all its threads
+    /// together: the time they were on a CPU, user mode and system calls
+    /// alike (journal entry 114). Counted when a thread leaves a CPU and
+    /// at every tick, and read with the part now running added, so it is
+    /// as fine as the other clocks. It is read from the CPU's counter, so
+    /// a moment in which a host stops a virtual CPU counts to the thread
+    /// that was on it.
+    pub const PROCESS_CPU: u64 = 2;
 }
 
 /// The most threads one process may have at once (THREAD_CREATE says
@@ -612,6 +930,10 @@ pub mod startup {
     /// The flags that each stand for one startup handle: the ones
     /// below the two that do not, and DESCRIPTORS.
     pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS;
+    /// No handle: the new program may write the kernel's log
+    /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
+    /// here. The kernel's first process may; every other only so.
+    pub const LOG: u64 = 1 << 9;
 
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
@@ -627,28 +949,42 @@ pub mod startup {
 /// channel the parent fills and closes before the child starts.
 ///
 ///   [descriptor] [FILE] [flags, 4 bytes] [offset, 8 bytes] [path]
+///                             + one handle: the file's own channel
 ///   [descriptor] [READ]       + one handle: a stream to read from
 ///   [descriptor] [WRITE]      + one handle: a stream to write to
+///   [0]          [MOUNT] [path] + one handle: a directory, mounted
 ///
-/// A file is no more than its name, where the parent had got to, and
-/// how it was opened (a C library keeps nothing else for one: the file
-/// service remembers nothing between requests), so it travels as those,
-/// and the child's copy moves on its own from there. A pipe's end, or
-/// another stream, is a channel: the handle itself goes down. Numbers
-/// are little-endian; `flags` are open's (Linux's values); `path` is
-/// from the root.
+/// A MOUNT is not a descriptor: it is one of the parent's mounts (J62,
+/// a namespace per process: `taaj::files::Files::mounted`), handed down
+/// with the descriptors because the same library reads both - a
+/// directory's channel, seen at `path` in the child's namespace too.
+///
+/// A file is its channel to the file service (J60), which stays that
+/// file through renames and removals; with it come where the parent had
+/// got to and how it was opened, and the child's place moves on its own
+/// from there. `path` is the name it was opened by, kept for what still
+/// goes by name (fchdir). A pipe's end, or another stream, is a
+/// channel: the handle itself goes down. Numbers are little-endian;
+/// `flags` are open's (Linux's values); `path` is from the root.
 pub mod descriptors {
     pub const FILE: u8 = 1;
     pub const READ: u8 = 2;
     pub const WRITE: u8 = 3;
+    pub const MOUNT: u8 = 4;
 
     /// One descriptor, as a message says it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Entry<'a> {
+        /// An open file: its channel to the file service travels with
+        /// the message (J60); the name it was opened by, where it had
+        /// got to and its open flags are in it.
         File { descriptor: u8, flags: i32, offset: u64, path: &'a str },
         /// A stream end; its handle travels with the message.
         Read { descriptor: u8 },
         Write { descriptor: u8 },
+        /// A directory mounted at `path` (from the root) in the
+        /// parent's namespace; its channel travels with the message.
+        Mount { path: &'a str },
     }
 
     impl<'a> Entry<'a> {
@@ -666,6 +1002,16 @@ pub mod descriptors {
                     out[2..6].copy_from_slice(&flags.to_le_bytes());
                     out[6..14].copy_from_slice(&offset.to_le_bytes());
                     out[14..length].copy_from_slice(path.as_bytes());
+                    Some(length)
+                }
+                Entry::Mount { path } => {
+                    let length = 2 + path.len();
+                    if length > out.len() {
+                        return None;
+                    }
+                    out[0] = 0;
+                    out[1] = MOUNT;
+                    out[2..length].copy_from_slice(path.as_bytes());
                     Some(length)
                 }
                 Entry::Read { descriptor } | Entry::Write { descriptor } => {
@@ -692,6 +1038,10 @@ pub mod descriptors {
                 }
                 READ if rest.is_empty() => Some(Entry::Read { descriptor }),
                 WRITE if rest.is_empty() => Some(Entry::Write { descriptor }),
+                MOUNT if descriptor == 0 => {
+                    let path = core::str::from_utf8(rest).ok().filter(|path| path.starts_with('/'))?;
+                    Some(Entry::Mount { path })
+                }
                 _ => None,
             }
         }
@@ -699,12 +1049,15 @@ pub mod descriptors {
         pub fn descriptor(&self) -> u8 {
             match *self {
                 Entry::File { descriptor, .. } | Entry::Read { descriptor } | Entry::Write { descriptor } => descriptor,
+                // Not a descriptor: 0, which no entry is ever for.
+                Entry::Mount { .. } => 0,
             }
         }
 
-        /// Whether a handle comes with it.
+        /// Whether a handle comes with it: every kind has one (a file
+        /// its channel, since J60; a mount its directory's).
         pub fn has_handle(&self) -> bool {
-            !matches!(self, Entry::File { .. })
+            true
         }
     }
 }
@@ -736,6 +1089,20 @@ pub mod stream {
     pub const DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
     /// From the reader: it is waiting for input.
     pub const WANT: u8 = 0x57;
+
+    /// On a shell's keys, from its terminal (K119): start a program, as
+    /// the panel's menu asked - LAUNCH, then the program's name (letters,
+    /// digits, '-', at most LAUNCH_NAME_MAX). Not typed: a key's bytes
+    /// never begin with a zero byte followed by "launch".
+    pub const LAUNCH: &[u8] = b"\0launch\0";
+    pub const LAUNCH_NAME_MAX: usize = 32;
+
+    /// The program a LAUNCH message names; None if it is not one.
+    pub fn launched(message: &[u8]) -> Option<&str> {
+        let name = message.strip_prefix(LAUNCH)?;
+        let ok = !name.is_empty() && name.len() <= LAUNCH_NAME_MAX && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+        ok.then(|| core::str::from_utf8(name).ok()).flatten()
+    }
 }
 
 /// How a program's arguments travel: each one followed by a zero byte.
@@ -801,7 +1168,100 @@ pub mod arguments {
 /// and the reply goes there. The shell is the one asker on its channel;
 /// programs that start programs share theirs, and each asks with a new
 /// channel, so that one never reads another's reply.
+/// The machine's settings (K150), on "settings" (to read and watch) and
+/// "settings.change" (to change too). A request is one byte, then text,
+/// with a channel for the answer first among its handles. A setting is
+/// a name (letters, digits, '.', '-', '_') and a value (text without a
+/// line break). The answer is one byte - OK, NO_SUCH or REFUSED - and
+/// text: GET's value; LIST's `name=value` lines (names beginning with
+/// the text asked). WATCH comes with a second channel, on which CHANGED
+/// and `name=value` arrive each time a setting beginning with the text
+/// asked changes. abi::PING is answered OK, for the watchdog.
+pub mod settings {
+    pub const GET: u8 = 2;
+    /// SET's text: `name=value`. Only on "settings.change".
+    pub const SET: u8 = 3;
+    pub const LIST: u8 = 4;
+    pub const WATCH: u8 = 5;
+    pub const CHANGED: u8 = 6;
+    pub const OK: u8 = 0;
+    pub const NO_SUCH: u8 = 1;
+    pub const REFUSED: u8 = 2;
+    pub const NAME_MAX: usize = 64;
+    pub const VALUE_MAX: usize = 256;
+}
+
+/// The audit log (K113): what was done with power - a program started
+/// with powers, a service stopped or started, the machine switched off,
+/// names granted. RECORD (on "audit.in", which only init and the
+/// registry hold) is one byte and a line of text, unanswered. READ (on
+/// "audit", which only the `audit` program is given) is one byte and a
+/// record's number, 8 bytes little-endian, with a channel for the answer:
+/// OK and the records from that number on, each `NUMBER TICKS TEXT`, a
+/// line each, as many as fit. abi::PING is answered OK, for the watchdog.
+pub mod audit {
+    pub const RECORD: u8 = 2;
+    pub const READ: u8 = 3;
+    pub const OK: u8 = 0;
+    pub const REFUSED: u8 = 2;
+    pub const LINE_MAX: usize = 200;
+}
+
+/// keeper (K147): the first process, which starts init and starts it
+/// again when it ends. init keeps with it, by name, every handle a new
+/// init must find again - its channels, the services' processes - on a
+/// channel to keeper that is init's last startup handle. A request is
+/// one byte, the name's length in one byte, and the name; KEEP adds
+/// bytes to keep (DATA_MAX at most - a DMA buffer's physical address,
+/// say) and comes with the handles to keep, replacing whatever was kept
+/// under that name. TAKE is answered on the same channel: OK, the bytes
+/// kept, and copies of the handles - or NONE. An init that finds
+/// STARTED kept knows an init ran before it: it takes what was kept,
+/// and adopts the services still running.
+///
+/// The same protocol is a service's "hold" channel to init (K146): a
+/// service leaves its clients' channels there - an open file's, say -
+/// and takes them back when it is started again. LIST answers OK and the
+/// names kept that begin with the name asked (one per line); FORGET lets
+/// go of what is kept under a name.
+pub mod keeper {
+    pub const KEEP: u8 = 1;
+    pub const TAKE: u8 = 2;
+    pub const LIST: u8 = 3;
+    pub const FORGET: u8 = 4;
+    pub const OK: u8 = 0;
+    pub const NONE: u8 = 1;
+    /// The longest name a handle is kept under.
+    pub const NAME_MAX: usize = 64;
+    /// The most bytes kept with a name.
+    pub const DATA_MAX: usize = 256;
+    /// Kept, with no handles, by the first init.
+    pub const STARTED: &str = "init.started";
+}
+
 pub mod init {
+    /// The services init supervises, asked about and changed on the
+    /// channel "init.services" (K144): a request is one byte, then a
+    /// service's name for all but LIST, with a channel for the answer.
+    /// The answer is one byte - OK, NO_SUCH or REFUSED - then text: for
+    /// LIST and STATUS a line per service, `NAME STATE` and what else is
+    /// known (STATE: running, stopped, given-up, absent); else why not.
+    /// The registry gives the channel to whom init.conf and the shell
+    /// say: the shell gives it to the `service` program only.
+    pub mod services {
+        pub const LIST: u8 = 1;
+        pub const STATUS: u8 = 2;
+        /// Stopped, and left stopped - not restarted - until START.
+        pub const STOP: u8 = 3;
+        pub const START: u8 = 4;
+        /// Stopped and started again at once: its restarts forgotten.
+        pub const RESTART: u8 = 5;
+
+        pub const OK: u8 = 0;
+        pub const NO_SUCH: u8 = 1;
+        pub const REFUSED: u8 = 2;
+    }
+
     pub const BUILT_IN: u8 = 1;
     pub const IMAGE: u8 = 2;
     /// Added to `kind`: reply on the last handle (see above).
@@ -816,6 +1276,9 @@ pub mod init {
     /// 0, 1 and 2 (`super::descriptors`), which init hands down as
     /// startup::DESCRIPTORS.
     pub const DESCRIPTORS: u8 = 0x20;
+    /// Added to `kind`: the program may write the kernel's log (K111,
+    /// startup::LOG) - init passes on what it may.
+    pub const LOG: u8 = 0x10;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -846,7 +1309,12 @@ pub mod init {
         /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
+        }
+
+        /// Whether the program is to write the kernel's log too (LOG).
+        pub fn may_log(&self) -> bool {
+            self.kind & LOG != 0
         }
 
         /// Whether a channel of descriptors comes with it (DESCRIPTORS).
@@ -906,7 +1374,7 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
@@ -929,33 +1397,59 @@ pub mod rights {
     /// End a process. Whoever started it holds this; a copy of the
     /// handle made without it can only wait.
     pub const KILL: u32 = 1 << 6;
-    pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL;
+    /// Debug a process: stop it, read and write its memory and its
+    /// registers, set breakpoints (K142, `call::PROCESS_DEBUG`). Whoever
+    /// started it holds this, as KILL; a copy made without it cannot.
+    pub const DEBUG: u32 = 1 << 7;
+    pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL | DEBUG;
 }
 
-/// Most bytes in one message.
-pub const MESSAGE_MAX: u64 = 1024;
+/// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).
+/// A file read, a stream's piece, a pipe's write go in one message of up
+/// to this. Not more: a channel's queue of CHANNEL_QUEUE_MAX full
+/// messages is then 512 KiB, an eighth of what a program may have queued
+/// in all; and programs keep buffers of this size, often on the stack.
+pub const MESSAGE_MAX: u64 = 16 << 10;
+/// What MESSAGE_MAX was before K63: the protocols that keep their
+/// pieces to it (a NIC's frame pieces, a datagram) say so with this.
+pub const MESSAGE_SMALL: u64 = 1024;
+/// The u64s channel_call's request is made of (K61).
+pub const CALL_REQUEST_WORDS: usize = 9;
 /// Most handles in one message.
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
 pub const CHANNEL_QUEUE_MAX: usize = 32;
+
+/// The longest command line the kernel hands init, in bytes (as the
+/// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
+pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
 /// process_wait may watch.
 pub const SPAWN_HANDLES_MAX: u64 = 8;
 /// Most handles one object_wait may watch. More than a process can be
-/// started with: init watches every service, and an answer from each.
-pub const WAIT_HANDLES_MAX: u64 = 32;
+/// started with: init watches every service, and an answer from each;
+/// and a file service watches every file its clients have open (J60).
+/// A wait joins the wait queue of each handle, so it costs in
+/// proportion: a port (PORT_CREATE) - one queue for many channels - is
+/// the way past that.
+pub const WAIT_HANDLES_MAX: u64 = 256;
 /// Longest program name.
 pub const PROGRAM_NAME_MAX: u64 = 64;
 
-/// Largest memory object: 512 MiB, as big as a program file may be
-/// (PROGRAM_IMAGE_MAX), which travels in one. What a process may take
-/// in all is its memory limit (MEMORY_LIMIT); this only bounds one call.
-pub const MEMORY_MAX: u64 = 512 << 20;
+/// Largest memory object: 4 GiB (K93, TheTaaJ memory-4; 512 MiB before,
+/// as big as a program file may be). A model's weights are 1 to 3 GiB.
+/// What a process may take in all is its memory limit (MEMORY_LIMIT);
+/// this only bounds one call.
+pub const MEMORY_MAX: u64 = 4 << 30;
 /// The most one MEMORY_RESERVE may ask for: 64 GiB of address space.
 /// Reserving takes no memory, so this can be far more than the machine
 /// has; it only stops a nonsense size.
 pub const RESERVE_MAX: u64 = 64 << 30;
-pub const PAGE_SIZE: u64 = 4096;
+/// The smallest page of any CPU TheTaaJ runs on: for what must fit in
+/// one page when a program is built. The page size itself is asked at
+/// run time (`call::PAGE_SIZE`, K161): it may be bigger (AArch64's 16
+/// and 64 KiB pages).
+pub const PAGE_SIZE_MIN: u64 = 4096;
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
@@ -1062,20 +1556,169 @@ pub const NO_READER: i64 = -1002;
 /// The display service's messages: the first byte says which.
 pub mod display {
     /// Followed by a FramebufferInfo: what to draw on. Sent by init to
-    /// each display it starts, before anything else.
+    /// each display it starts, before anything else - and to each
+    /// terminal (`term`, K115), which works out its window's size and
+    /// cells from the screen's (`gui::terminal`).
     pub const INFO: u8 = 1;
-    /// Followed by terminal bytes to show.
+    /// Followed by terminal bytes to show. Since K115 the display only
+    /// passes them on, in order, to the terminal (`term`), which draws
+    /// them in its window.
     pub const TEXT: u8 = 2;
     /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a
     /// test - the display does nothing for that long, as if stuck.
     pub const STALL: u8 = 3;
-    /// The size of the memory init keeps for the display's text, so
-    /// that it outlives any one display process: 64 KiB.
-    pub const KEPT_SIZE: u64 = 64 * 1024;
+    /// The size of the memory init keeps for the terminal's text, so
+    /// that it outlives any one terminal process (`term`, K115; the
+    /// display's own text before it): 256 KiB - since K43 each of the
+    /// grid's 320 x 120 cells is a whole character, four bytes (150 KiB),
+    /// and since K117 its table of marks is kept beside them, 4096
+    /// entries of 16 bytes (64 KiB).
+    pub const KEPT_SIZE: u64 = 256 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
     /// hid for virtio ones), on a send-only copy of this channel.
     pub const POINTER: u8 = 4;
+    /// Nothing follows. The desktop benchmark (K114): the display times
+    /// one composition of the whole screen, and a window dragged a pixel
+    /// at a time, and prints what they cost. Sent by the shell
+    /// (`display bench`).
+    pub const BENCH: u8 = 5;
+    /// Followed by a count (u32 LE, at most KEYS_MAX): the desktop
+    /// benchmark's key to screen - the display times each of the next
+    /// that many keys from its arrival to the screen showing the
+    /// terminal's echo of it, and prints the median and the worst. Sent
+    /// by the shell (`display keys N`).
+    pub const KEYS: u8 = 6;
+    /// The most keys one KEYS measures.
+    pub const KEYS_MAX: u32 = 200;
+    /// Followed by a key code (u16 LE, Linux's numbering: 42 left Shift,
+    /// 29 left Control, 30 A) and 1 if it went down, 0 if up: every key
+    /// pressed or released, Shift and Control alone included - besides
+    /// the bytes the same key makes for a terminal (K42). Sent by the
+    /// keyboard drivers (kbd, hid, usb) on their copy of this channel.
+    pub const KEY: u8 = 7;
+    pub const KEY_SIZE: usize = 4;
+
+    /// A KEY message.
+    pub fn key_message(code: u16, down: bool) -> [u8; KEY_SIZE] {
+        let code = code.to_le_bytes();
+        [KEY, code[0], code[1], u8::from(down)]
+    }
+
+    /// Followed by a keyboard layout's name (ASCII, 1 to LAYOUT_NAME_MAX
+    /// bytes, "us" or "dvorak"): the characters keys make from now on
+    /// (K116). The display turns every keyboard's keys into characters
+    /// itself, so the layout is chosen there, while running. Sent by the
+    /// shell (`display layout NAME`), which checks the name first.
+    pub const LAYOUT: u8 = 8;
+    pub const LAYOUT_NAME_MAX: usize = 16;
+
+    /// Nothing follows. A test (K115): the display passes it on to the
+    /// terminal (`term`), which crashes on it - to show that the screen
+    /// and the other windows stay, and that init starts a new terminal
+    /// with the text as it was. Sent by the shell (`display crash
+    /// terminal`).
+    pub const CRASH_TERMINAL: u8 = 9;
+
+    /// Nothing follows, and one handle comes with it: the sending end of
+    /// a channel for the answer (K44). The terminal says how big it is -
+    /// SIZE, then its columns and rows (u16 LE each), `size_answer` - as
+    /// a Unix terminal answers TIOCGWINSZ. Sent by whoever has the
+    /// screen (the shell's `stty size`, a C program's `ioctl`) to the
+    /// terminal: `term` where there is a screen, the serial port's driver
+    /// where there is not.
+    pub const SIZE: u8 = 10;
+    pub const SIZE_ANSWER: usize = 5;
+
+    /// A terminal's answer to SIZE.
+    pub fn size_answer(columns: u16, rows: u16) -> [u8; SIZE_ANSWER] {
+        let (c, r) = (columns.to_le_bytes(), rows.to_le_bytes());
+        [SIZE, c[0], c[1], r[0], r[1]]
+    }
+
+    /// Followed by a number of ticks (u64 LE, at most STALL_MAX): a test
+    /// (K?-lost-key) - the display reads none of its messages for that
+    /// long, keys included, but answers init's pings, so it is not
+    /// replaced. The keyboards' drivers find its queue full, and must
+    /// hold the keys typed meanwhile, not drop them. Sent by the shell
+    /// (`display deaf SECONDS`).
+    pub const DEAF: u8 = 11;
+
+    /// Followed by one byte of mode flags (K?-line-discipline): how the
+    /// terminal treats the keys typed - termios's `c_lflag`, its part
+    /// that is here. Sent by whoever has the screen to the terminal
+    /// (`term`, or the serial port's driver): the shell's `stty raw`, a C
+    /// program's `tcsetattr` (J85). The shell sends MODE_DEFAULT again
+    /// after a job in the foreground has ended, as a Unix shell puts the
+    /// terminal back after a program that left it raw.
+    ///
+    ///   MODE_CANONICAL  the terminal edits the line (Backspace, Ctrl+D)
+    ///                   and sends it whole at Enter - ICANON; without
+    ///                   it each key is sent as it comes
+    ///   MODE_ECHO       the terminal shows what is typed - ECHO
+    ///   MODE_SIGNALS    Ctrl+C is not a key: the line is dropped, and
+    ///                   Ctrl+C sent alone, which the shell turns into
+    ///                   SIGINT for the job in the foreground - ISIG
+    pub const MODE: u8 = 12;
+    pub const MODE_CANONICAL: u8 = 1;
+    pub const MODE_ECHO: u8 = 2;
+    pub const MODE_SIGNALS: u8 = 4;
+    /// A terminal's mode when it starts: all three, as a Unix terminal's.
+    pub const MODE_DEFAULT: u8 = MODE_CANONICAL | MODE_ECHO | MODE_SIGNALS;
+
+    /// Nothing follows (K?-line-discipline): the reader of the keys waits
+    /// for the next piece - a line, or in a raw mode a key. Until it
+    /// says so the terminal keeps what is typed, unseen, and edits and
+    /// shows it only then: a command shows up where the shell takes it,
+    /// not in the middle of the output of the one before. Ctrl+C is not
+    /// kept. Sent by the shell to its screen when it waits for a line, or
+    /// for a program that asked for input (abi::stream::WANT). Saying it
+    /// twice is saying it once; a terminal starts as if it had been said.
+    pub const READ: u8 = 13;
+
+    /// Nothing follows. A test (K?-window-manager): the display passes it
+    /// on to the window manager (`wm`), which crashes on it - to show that
+    /// the screen, the windows and the keys stay, and that init starts a
+    /// new manager which finds the windows where they were. Sent by the
+    /// shell (`display crash wm`), along the terminal's link.
+    pub const CRASH_WM: u8 = 14;
+
+    /// One byte follows: the pointer's acceleration (K46), 0 (off: a
+    /// mouse's every count a pixel) to ACCEL_MAX. A tablet is never
+    /// accelerated. Sent by the shell (`display accel LEVEL`), along the
+    /// terminal's link; the tests that click at exact pixels after a
+    /// mouse's moves set 0 first.
+    pub const ACCEL: u8 = 15;
+    pub const ACCEL_MAX: u8 = 3;
+
+    /// One byte follows, 1 or 0 (K127): high contrast on or off - the
+    /// frames, the panel and the menu in black, white and yellow. From
+    /// the shell (`display contrast on|off`), along the terminal's link.
+    pub const CONTRAST: u8 = 16;
+
+    /// One byte follows, 1 to 3 (K127): the magnifier - the desktop round
+    /// the pointer that many times bigger, 1 for none (`display zoom N`).
+    pub const ZOOM: u8 = 17;
+
+    /// The columns and rows in an answer to SIZE; None if it is not one.
+    pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
+        match *answer {
+            [SIZE, c0, c1, r0, r1] => Some((u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))),
+            _ => None,
+        }
+    }
+
+    /// A LAYOUT message and its length; None for a name that is empty,
+    /// too long, or not ASCII.
+    pub fn layout_message(name: &[u8]) -> Option<([u8; 1 + LAYOUT_NAME_MAX], usize)> {
+        if name.is_empty() || name.len() > LAYOUT_NAME_MAX || !name.is_ascii() {
+            return None;
+        }
+        let mut message = [0u8; 1 + LAYOUT_NAME_MAX];
+        message[0] = LAYOUT;
+        message[1..1 + name.len()].copy_from_slice(name);
+        Some((message, 1 + name.len()))
+    }
 
     /// A pointer's report: moved by (x, y) pixels (`absolute` false,
     /// right and down positive), or is at (x, y), each 0..=ABSOLUTE_MAX
@@ -1087,6 +1730,8 @@ pub mod display {
         pub x: i32,
         pub y: i32,
         pub buttons: u8,
+        /// The scroll wheel's clicks, positive away from the user (K46).
+        pub wheel: i8,
     }
 
     /// The range of an absolute position on each axis.
@@ -1094,8 +1739,8 @@ pub mod display {
 
     impl Pointer {
         /// The whole message: POINTER, then whether absolute (0 or 1),
-        /// x and y (i32 LE), the buttons.
-        pub const SIZE: usize = 1 + 1 + 4 + 4 + 1;
+        /// x and y (i32 LE), the buttons, the wheel (i8, K46).
+        pub const SIZE: usize = 1 + 1 + 4 + 4 + 1 + 1;
 
         pub fn to_message(&self) -> [u8; Pointer::SIZE] {
             let mut message = [0u8; Pointer::SIZE];
@@ -1104,6 +1749,7 @@ pub mod display {
             message[2..6].copy_from_slice(&self.x.to_le_bytes());
             message[6..10].copy_from_slice(&self.y.to_le_bytes());
             message[10] = self.buttons;
+            message[11] = self.wheel as u8;
             message
         }
 
@@ -1120,7 +1766,7 @@ pub mod display {
             if absolute && !((0..=ABSOLUTE_MAX).contains(&x) && (0..=ABSOLUTE_MAX).contains(&y)) {
                 return None;
             }
-            Some(Pointer { absolute, x, y, buttons: message[10] })
+            Some(Pointer { absolute, x, y, buttons: message[10], wheel: message[11] as i8 })
         }
     }
 }
@@ -1259,22 +1905,41 @@ pub struct ProcessEntry {
     pub name: [u8; 16],
     /// None while it runs.
     pub exit_code: Option<i64>,
+    /// The CPU time its threads have used, in nanoseconds (as
+    /// clock::PROCESS_CPU); for an ended process, all it ever used.
+    pub cpu_ns: u64,
+    /// The memory charged to it, in bytes: its program's pages, its
+    /// stack, what it reserved and touched, the memory objects it made
+    /// (its account, TheTaaJ K141).
+    pub memory: u64,
+    /// Its threads that have not ended.
+    pub threads: u64,
+    /// The handles it holds.
+    pub handles: u64,
 }
 
 impl ProcessEntry {
-    pub const WORDS: usize = 4;
+    pub const WORDS: usize = 8;
     const RUNNING: u64 = i64::MIN as u64;
 
     pub fn to_words(&self) -> [u64; Self::WORDS] {
         let name = |half: usize| u64::from_le_bytes(self.name[half * 8..half * 8 + 8].try_into().unwrap());
-        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64)]
+        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles]
     }
 
     pub fn from_words(w: [u64; Self::WORDS]) -> ProcessEntry {
         let mut name = [0; 16];
         name[..8].copy_from_slice(&w[1].to_le_bytes());
         name[8..].copy_from_slice(&w[2].to_le_bytes());
-        ProcessEntry { pid: w[0], name, exit_code: (w[3] != Self::RUNNING).then_some(w[3] as i64) }
+        ProcessEntry {
+            pid: w[0],
+            name,
+            exit_code: (w[3] != Self::RUNNING).then_some(w[3] as i64),
+            cpu_ns: w[4],
+            memory: w[5],
+            threads: w[6],
+            handles: w[7],
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -1371,6 +2036,136 @@ impl PciDeviceInfo {
     }
 }
 
+/// What a device handle (call::DEVICE) can be asked (K75, TheTaaJ
+/// entry 171). The kernel hands every PCI function and every virtio
+/// place it finds to init, the same way: a description and this one
+/// handle. Which driver gets it is init's business, and what the
+/// device needs - which BAR, which kind of interrupt, how much DMA
+/// memory - the driver's and init's: no kind of device is known to the
+/// kernel, and a new driver needs no change to it.
+pub mod device {
+    /// Reads its configuration space (PCI only): `argument` is the
+    /// offset, plus the width (1, 2 or 4 bytes, aligned to it) shifted
+    /// left by 16. The value. Reading changes nothing a driver can use
+    /// against anyone else, so any of its first 256 bytes may be read
+    /// (the PC's configuration ports reach no further);
+    /// writing is not offered - the BARs, the command register and the
+    /// interrupt structures are the kernel's.
+    pub const CONFIG_READ: u64 = 1;
+    /// BAR `argument` (0 to 5; for a place in memory, 0 is its
+    /// registers): a handle to it - I/O ports, or a memory object of it,
+    /// mapped uncached - and a `Bar` at `out`. The first BAR asked for
+    /// turns the device's decoding on (its DMA only BUS_MASTER does). A
+    /// memory BAR holding MSI-X structures stops short of the first, whole pages
+    /// only: an interrupt message is a memory write, and whoever could
+    /// write the table could make the device write anywhere - unless
+    /// the device's interrupt is MSI (asked for first), and MSI-X then
+    /// stays off for good, its table inert. InvalidArgument for a BAR
+    /// that is not there.
+    pub const BAR: u64 = 2;
+    /// Its interrupt, of the kind `argument` says (MSIX, MSI; WIRED
+    /// for a place in memory, the line the device tree names): a
+    /// handle to wait for it. A device has one kind of interrupt for
+    /// good: asked again - a restarted driver - the same one, if of the
+    /// same kind; NotFound if of another, as if the device had none of
+    /// that kind (as it has not, from then on), and if it has none of
+    /// that kind.
+    ///
+    /// With MSI-X, a device has several (K79): `interrupt(MSIX, n)`
+    /// asks for its table's entry n, each a line of its own, raised on
+    /// a CPU of its own where there are several (entry n on CPU n, round
+    /// the CPUs) - an NVMe controller's queue n, a network card's ring
+    /// n. NotFound past the device's table, or when the kernel has no
+    /// line left. Entry 0 is `interrupt(MSIX, 0)`, which is `MSIX`.
+    pub const INTERRUPT: u64 = 3;
+    /// `argument` pages of physically contiguous memory for the device
+    /// to read and write: a memory object, and its physical address (a
+    /// u64) at `out`. At most DMA_PAGES_MAX pages for one device in all.
+    /// Whoever asks keeps it: init does, so that a restarted driver
+    /// gets the same memory, and memory the device may still write is
+    /// never freed (journal entry 66).
+    pub const DMA: u64 = 4;
+    /// The device may do DMA while the handle this returns, or a copy of
+    /// it, is open (K77, TheTaaJ entry 172): bus mastering is switched on
+    /// with the first, and off when the last closes - its driver ended,
+    /// whatever the way - so that a device whose driver died writes no
+    /// more memory until a new driver asks again. The driver resets its
+    /// device first thing, as it does. A place in memory (virtio-mmio)
+    /// has no such switch: there the handle changes nothing.
+    pub const BUS_MASTER: u64 = 5;
+    /// Whether the device's DMA sees the CPUs' caches (K164): 1 if so -
+    /// every PC's, and an AArch64 device the device tree calls
+    /// "dma-coherent" - or 0, when its driver must call `dma_sync`
+    /// around each transfer. Nothing at `out`.
+    pub const COHERENT: u64 = 6;
+    /// Memory of the driver's own - the memory object `argument`, held
+    /// with WRITE, plain memory (not a pager's, not sealed, not a
+    /// device's) - for the device to read and write (K80): a handle
+    /// to the mapping, and the address the device knows it by, at
+    /// `out`. In: the u64 at `out` is how many bits of address the
+    /// device can make (32 for a 32-bit device; 0 for 64), and the
+    /// address is below that. The pages are the device's, one unbroken
+    /// run in its addresses however scattered they are in memory, until
+    /// the handle closes: then the device reaches them no more, and the
+    /// object can be sealed again.
+    ///
+    /// Only through an IOMMU (K27), which confines the device to what is
+    /// mapped: NotFound without one - a driver then copies through the
+    /// device's DMA memory, as before.
+    pub const DMA_MAP: u64 = 7;
+
+    /// The kinds of interrupt.
+    pub const MSIX: u64 = 1;
+    pub const MSI: u64 = 2;
+    pub const WIRED: u64 = 3;
+
+    /// Most DMA pages for one device: 2 MiB.
+    pub const DMA_PAGES_MAX: u64 = 512;
+
+    /// INTERRUPT's argument: the kind, and which of its entries (K79;
+    /// only MSI-X has more than entry 0).
+    pub const fn interrupt(kind: u64, index: u64) -> u64 {
+        kind | index << 16
+    }
+
+    /// CONFIG_READ's argument.
+    pub const fn config(offset: u64, width: u64) -> u64 {
+        offset | width << 16
+    }
+
+    /// A BAR, as BAR describes it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Bar {
+        /// Its first port, or its physical address.
+        pub base: u64,
+        /// How many ports, or bytes - for memory, what the handle
+        /// covers (short of any MSI-X structure).
+        pub size: u64,
+        /// I/O ports, not memory.
+        pub io: bool,
+    }
+
+    impl Bar {
+        pub const SIZE: usize = 17;
+
+        pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+            let mut b = [0; Self::SIZE];
+            b[0..8].copy_from_slice(&self.base.to_le_bytes());
+            b[8..16].copy_from_slice(&self.size.to_le_bytes());
+            b[16] = u8::from(self.io);
+            b
+        }
+
+        pub fn from_bytes(b: &[u8]) -> Option<Bar> {
+            if b.len() != Self::SIZE {
+                return None;
+            }
+            let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
+            Some(Bar { base: u64_at(0), size: u64_at(8), io: b[16] != 0 })
+        }
+    }
+}
+
 /// Switching the machine off and resetting it.
 ///
 /// The kernel describes the machine's way to `power` (the program) as a
@@ -1391,12 +2186,17 @@ pub mod power {
     pub const ASK_OFF: &[u8] = b"power off";
     /// To init: "reset the machine".
     pub const ASK_RESET: &[u8] = b"reboot";
+    /// From power to init, unasked: the power button was pressed (K15).
+    /// init switches the machine off, as for ASK_OFF.
+    pub const BUTTON: u8 = 3;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
     /// PM1a's control register, then PM1b's if `pm1b_control` is not 0,
     /// then the SMI command port if `smi_command` is not 0, then the
-    /// reset port.
+    /// reset port. If `sci` is not 0 (K15): then PM1a's event registers,
+    /// PM1b's if `pm1b_event` is not 0, and last the SCI's interrupt
+    /// line.
     pub const ACPI: u8 = 1;
     /// PowerInfo::kind: PSCI firmware calls. One handle: the power
     /// handle (call::POWER).
@@ -1428,10 +2228,18 @@ pub struct PowerInfo {
     /// Whether the reset port is the one the FADT names (true), or
     /// 0xCF9, the PC's reset control register, because it names none.
     pub reset_from_fadt: bool,
+    /// The PM1 event registers' ports (status, then enable, each half
+    /// the length; 0: none) and their whole length (K15). With them
+    /// comes the SCI, ACPI's interrupt: `sci` is its ISA number (0: not
+    /// handed on), and its line is the last handle.
+    pub pm1a_event: u16,
+    pub pm1b_event: u16,
+    pub pm1_event_length: u8,
+    pub sci: u16,
 }
 
 impl PowerInfo {
-    pub const SIZE: usize = 25;
+    pub const SIZE: usize = 32;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
@@ -1446,6 +2254,10 @@ impl PowerInfo {
         b[21..23].copy_from_slice(&self.reset_port.to_le_bytes());
         b[23] = self.reset_value;
         b[24] = u8::from(self.reset_from_fadt);
+        b[25..27].copy_from_slice(&self.pm1a_event.to_le_bytes());
+        b[27..29].copy_from_slice(&self.pm1b_event.to_le_bytes());
+        b[29] = self.pm1_event_length;
+        b[30..32].copy_from_slice(&self.sci.to_le_bytes());
         b
     }
 
@@ -1466,13 +2278,23 @@ impl PowerInfo {
             reset_port: u16_at(21),
             reset_value: b[23],
             reset_from_fadt: b[24] != 0,
+            pm1a_event: u16_at(25),
+            pm1b_event: u16_at(27),
+            pm1_event_length: b[29],
+            sci: u16_at(30),
         })
     }
 
     /// How many handles come with it.
     pub fn handles(&self) -> usize {
         match self.kind {
-            power::ACPI => 3 + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0),
+            // The DSDT, PM1a control, reset; PM1b control and the SMI
+            // command port if there are; with the SCI, the event ports
+            // and its line.
+            power::ACPI => {
+                let events = if self.sci != 0 { 2 + usize::from(self.pm1b_event != 0) } else { 0 };
+                3 + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0) + events
+            }
             _ => 1,
         }
     }
@@ -1552,8 +2374,26 @@ impl MmioDeviceInfo {
 pub mod block {
     pub const SECTOR: usize = 512;
 
-    /// Payload: the number of sectors (u64 LE), then 1 if read-only.
+    /// Payload: the number of sectors (u64 LE), then 1 if read-only,
+    /// then how many requests the driver takes at once (K10): 1 for a
+    /// driver that answers one before it looks at the next. A client
+    /// reading only the first two still works.
+    ///
+    /// Several at once (K10): a client may send up to that many
+    /// requests before the first is answered, and the answers come in
+    /// whatever order the disk finishes them - each on its own reply
+    /// channel, which is how the client tells them apart. Two rules
+    /// keep that safe:
+    ///   - requests in flight together are not ordered against each
+    ///     other: a client that writes a sector and then reads or
+    ///     writes it again waits for the first answer before sending
+    ///     the second (the disk may do them the other way round);
+    ///   - FLUSH and SHUT_DOWN are answered only when every write
+    ///     answered or received before them is done and on the medium.
+    /// More than the depth may be sent: the rest wait in the channel.
     pub const INFO: u8 = 1;
+    /// INFO's answer, after the status byte: sectors, read-only, depth.
+    pub const INFO_SIZE: usize = 8 + 1 + 1;
     /// Payload: the sector. One sector, carried in the messages: the
     /// reply holds it (READ), or the request does (WRITE).
     pub const READ: u8 = 2;
@@ -1581,6 +2421,65 @@ pub mod block {
     /// as soon as it has the data; without this, "written" says nothing
     /// about surviving. Only on the channel that may write.
     pub const FLUSH: u8 = 7;
+    /// Payload: a count of writes, N (u64 LE, 1 to CRASH_MAX). A test
+    /// (K82): answered, and then the driver dies in the middle of the
+    /// Nth WRITE or WRITE_MANY it is asked for from now - after writing
+    /// the first half of a WRITE_MANY's sectors, before answering - as a
+    /// driver killed mid-I/O would. On either channel, as STALL: the
+    /// shell, which may only read the disk, asks; the writes counted are
+    /// fs's.
+    pub const CRASH: u8 = 8;
+    pub const CRASH_MAX: u64 = 1_000_000;
+
+    /// Payload: a sector (u64 LE). The same test as CRASH, at a place,
+    /// not a count: the driver dies in the next WRITE or WRITE_MANY that
+    /// covers this sector, whoever's it is (K?-kill-points, TheTaaJ entry
+    /// 174). Since logd writes the system log to the disk in the
+    /// background (entry 163), the Nth write from now is anyone's; the
+    /// two superblock slots (sectors 0 and 8), which TaajFS's commits
+    /// write in turn, are where a test can count on dying.
+    pub const CRASH_AT: u8 = 9;
+    /// No payload. The machine is about to be switched off (K8): FLUSH,
+    /// then whatever the disk wants told before its power goes - NVMe's
+    /// shutdown notification, ATA's STANDBY IMMEDIATE (heads parked,
+    /// cache written). Answered when done; a request after it may wake
+    /// the disk again. Only on the channel that may write; init sends it.
+    pub const SHUT_DOWN: u8 = 10;
+
+    /// A CRASH_AT request.
+    pub fn crash_at_request(sector: u64) -> [u8; REQUEST_SIZE] {
+        let mut request = [0u8; REQUEST_SIZE];
+        request[0] = CRASH_AT;
+        request[1..].copy_from_slice(&sector.to_le_bytes());
+        request
+    }
+
+    /// The sector a CRASH_AT request names; None if it is not one.
+    pub fn crash_at_sector(request: &[u8]) -> Option<u64> {
+        let request: &[u8; REQUEST_SIZE] = request.try_into().ok()?;
+        (request[0] == CRASH_AT).then(|| u64::from_le_bytes(request[1..].try_into().unwrap_or([0; 8])))
+    }
+
+    /// A CRASH request: none for a count of 0 or past CRASH_MAX.
+    pub fn crash_request(writes: u64) -> Option<[u8; REQUEST_SIZE]> {
+        if !(1..=CRASH_MAX).contains(&writes) {
+            return None;
+        }
+        let mut request = [0u8; REQUEST_SIZE];
+        request[0] = CRASH;
+        request[1..].copy_from_slice(&writes.to_le_bytes());
+        Some(request)
+    }
+
+    /// The count a CRASH request carries, if it is one.
+    pub fn crash_count(request: &[u8]) -> Option<u64> {
+        let request: &[u8; REQUEST_SIZE] = request.try_into().ok()?;
+        if request[0] != CRASH {
+            return None;
+        }
+        let writes = u64::from_le_bytes(request[1..].try_into().ok()?);
+        (1..=CRASH_MAX).contains(&writes).then_some(writes)
+    }
 
     pub const OK: u8 = 0;
     /// The disk reported an error.
@@ -1663,9 +2562,18 @@ pub mod nic {
     pub const BROADCAST: [u8; ADDRESS] = [0xFF; ADDRESS];
 
     /// Reply payload: the card's address (6 bytes), then 1 if the link
-    /// is up.
+    /// is up, then what the card does itself (OFFLOAD_ bits, K58).
     pub const INFO: u8 = 1;
-    pub const INFO_SIZE: usize = ADDRESS + 1;
+    pub const INFO_SIZE: usize = ADDRESS + 2;
+    /// The card fills in a frame's TCP or UDP checksum, as a HINT says
+    /// (K58). Without it, the driver does, in software.
+    pub const OFFLOAD_CHECKSUM: u8 = 1;
+    /// The card checks the checksums of what it receives, and the
+    /// driver says CHECKED before a frame whose checksums were right.
+    pub const OFFLOAD_CHECKED: u8 = 2;
+    /// The card cuts a TCP segment longer than a frame into frames of
+    /// a HINT's `segment` bytes of data (TSO).
+    pub const OFFLOAD_SEGMENT: u8 = 4;
     /// Bytes of a frame, with more to come.
     pub const PART: u8 = 2;
     /// The last bytes of a frame - or all of it.
@@ -1678,12 +2586,159 @@ pub mod nic {
     pub const STALL: u8 = 6;
     /// The pieces so far are of a frame that will not be finished.
     pub const DROP: u8 = 7;
+    /// Payload: a count of frames, N (u64 LE, 1 to CRASH_MAX). A test
+    /// (K82): answered, and then the driver dies in the middle of the
+    /// Nth frame it is given to send from now - the frame whole, not
+    /// yet on the wire - as a driver killed mid-I/O would.
+    pub const CRASH: u8 = 8;
+    pub const CRASH_MAX: u64 = 1_000_000;
+
+    /// Before the pieces of a frame to send (K58): `[HINT, Hint's
+    /// bytes]` - its checksum is the card's to finish, and perhaps the
+    /// segment the card's to cut up. For that frame only.
+    pub const HINT: u8 = 9;
+    /// The last bytes of a frame received, as LAST, from the driver -
+    /// and the card checked its IP and TCP or UDP checksums, and they
+    /// were right (K58). In place of LAST, not a message of its own: a
+    /// listener's queue would hold a third fewer frames.
+    pub const CHECKED: u8 = 10;
+
+    /// What a HINT says of the frame after it (K58).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Hint {
+        /// Where the checksummed bytes begin (the TCP or UDP header),
+        /// from the frame's start; the checksum field holds the
+        /// pseudo-header's sum, not inverted.
+        pub checksum_start: u16,
+        /// Where the checksum goes, from `checksum_start`.
+        pub checksum_offset: u16,
+        /// For a TCP segment longer than a frame: the data in each frame
+        /// the card cuts it into (TSO). 0: one frame, as it is.
+        pub segment: u16,
+    }
+
+    impl Hint {
+        pub const SIZE: usize = 6;
+
+        pub fn to_message(&self) -> [u8; 1 + Hint::SIZE] {
+            let [a, b] = self.checksum_start.to_le_bytes();
+            let [c, d] = self.checksum_offset.to_le_bytes();
+            let [e, f] = self.segment.to_le_bytes();
+            [HINT, a, b, c, d, e, f]
+        }
+
+        pub fn from_message(message: &[u8]) -> Option<Hint> {
+            let &[HINT, a, b, c, d, e, f] = message else { return None };
+            Some(Hint { checksum_start: u16::from_le_bytes([a, b]), checksum_offset: u16::from_le_bytes([c, d]), segment: u16::from_le_bytes([e, f]) })
+        }
+
+        /// The checksum finished in software, as a card would: the
+        /// ones'-complement sum of the frame from `checksum_start` on
+        /// (the pseudo-header's sum already in the field), inverted, in
+        /// its place. False if the hint does not fit the frame.
+        pub fn finish(&self, frame: &mut [u8]) -> bool {
+            let (start, at) = (usize::from(self.checksum_start), usize::from(self.checksum_start) + usize::from(self.checksum_offset));
+            if start > frame.len() || at + 2 > frame.len() {
+                return false;
+            }
+            let mut sum = 0u32;
+            for pair in frame[start..].chunks(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+            }
+            while sum > 0xFFFF {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let mut done = !(sum as u16);
+            // UDP's 0 means "no checksum": a sum of 0 is sent as all ones.
+            if done == 0 {
+                done = 0xFFFF;
+            }
+            frame[at..at + 2].copy_from_slice(&done.to_be_bytes());
+            true
+        }
+    }
+    /// The longest frame a HINT with a segment may come with: a TCP
+    /// segment of up to 16 KiB of data and its headers (K58's TSO).
+    pub const SEGMENTED_MAX: usize = 16 * 1024 + FRAME_MAX - 1460;
+
+    /// Frames through shared rings (K54), in place of messages: `[
+    /// LISTEN_RING, types as LISTEN's]` with two handles, the channel
+    /// for doorbells and a memory object of RING_MEMORY bytes, zeroed.
+    /// Not answered, as LISTEN: the client asks INFO after it, and the
+    /// driver has set the RING_TAKEN word by then if it took the rings
+    /// (one that did not - an older driver - closed both handles, and
+    /// the client listens with messages instead). From then on the
+    /// listener's frames are records in the ring at RING_IN (the driver
+    /// writes, the client reads), and the client's frames to send are
+    /// records in the ring at RING_OUT (the other way) - the `ring`
+    /// crate's layout, RING_CAPACITY bytes of data each.
+    pub const LISTEN_RING: u8 = 11;
+    /// A doorbell, from the driver on the listener's channel: frames
+    /// are in its ring. Sent only when the client said it sleeps.
+    pub const RING_READY: u8 = 12;
+    /// A doorbell, from a client on the driver's channel: frames to
+    /// send are in its ring. Sent only when the driver said it sleeps.
+    pub const RING_SEND: u8 = 13;
+    /// Each ring's data: 256 KiB, a little over 170 whole frames.
+    pub const RING_CAPACITY: usize = 256 * 1024;
+
+    /// Payload: card addresses of groups, ADDRESS bytes each (K36):
+    /// frames to these are taken from now on, as well as the card's own
+    /// and everyone's, in place of the groups before. IPv6's Neighbour
+    /// Discovery speaks to groups. Answered OK, or BAD_REQUEST for more
+    /// than GROUPS_MAX or an address that is not a group's.
+    pub const GROUPS: u8 = 14;
+    pub const GROUPS_MAX: usize = 16;
+
+    /// Whether `address` is a group's: its first bit set, and not
+    /// everyone's.
+    pub fn is_group(address: &[u8; ADDRESS]) -> bool {
+        address[0] & 1 != 0 && *address != BROADCAST
+    }
+    /// The positions and the sleeper's flag before a ring's data
+    /// (`ring::HEADER`).
+    pub const RING_HEADER: usize = 192;
+    /// Where the driver says it took the rings: RING_TAKEN, a u32.
+    pub const RING_TAKEN_AT: usize = 0;
+    pub const RING_TAKEN: u32 = 0x4B35_3421;
+    /// The ring of frames received, then the ring of frames to send.
+    pub const RING_IN: usize = 64;
+    pub const RING_OUT: usize = RING_IN + RING_HEADER + RING_CAPACITY;
+    pub const RING_MEMORY: usize = RING_OUT + RING_HEADER + RING_CAPACITY;
+    /// A frame received's tag: the card checked its checksums and found
+    /// them right (as CHECKED).
+    pub const RING_CHECKED: u32 = 1;
+    /// A frame to send's tag: a HINT's Hint::SIZE bytes come before it.
+    pub const RING_HINTED: u32 = 2;
+
+    /// A CRASH request: none for a count of 0 or past CRASH_MAX.
+    pub fn crash_request(frames: u64) -> Option<[u8; 9]> {
+        if !(1..=CRASH_MAX).contains(&frames) {
+            return None;
+        }
+        let mut request = [0u8; 9];
+        request[0] = CRASH;
+        request[1..].copy_from_slice(&frames.to_le_bytes());
+        Some(request)
+    }
+
+    /// The count a CRASH request carries, if it is one.
+    pub fn crash_count(request: &[u8]) -> Option<u64> {
+        let request: &[u8; 9] = request.try_into().ok()?;
+        if request[0] != CRASH {
+            return None;
+        }
+        let frames = u64::from_le_bytes(request[1..].try_into().ok()?);
+        (1..=CRASH_MAX).contains(&frames).then_some(frames)
+    }
 
     pub const OK: u8 = 0;
     pub const BAD_REQUEST: u8 = 1;
 
-    /// Most bytes of a frame in one message.
-    pub const PIECE_MAX: usize = super::MESSAGE_MAX as usize - 1;
+    /// Most bytes of a frame in one message: kept to MESSAGE_SMALL's,
+    /// though a message may now carry a whole frame - that is the
+    /// network lane's K54, with its tests at these boundaries.
+    pub const PIECE_MAX: usize = super::MESSAGE_SMALL as usize - 1;
 
     /// What the driver has counted since it started.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1735,20 +2790,37 @@ pub mod nic {
     /// `frame` as the messages it travels in: (op, bytes) pairs, the
     /// last one LAST. An empty frame is one empty LAST.
     pub fn split(frame: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-        let pieces = frame.len().div_ceil(PIECE_MAX).max(1);
+        split_by(frame, PIECE_MAX)
+    }
+
+    /// As `split`, in pieces of `most` bytes: a segment for the card to
+    /// cut up (K58) goes in pieces as big as a message, two for the
+    /// longest - in PIECE_MAX it would be seventeen, half a channel's
+    /// queue.
+    pub fn split_by(frame: &[u8], most: usize) -> impl Iterator<Item = (u8, &[u8])> {
+        let most = most.max(1);
+        let pieces = frame.len().div_ceil(most).max(1);
         (0..pieces).map(move |n| {
-            let piece = &frame[n * PIECE_MAX..frame.len().min((n + 1) * PIECE_MAX)];
+            let piece = &frame[n * most..frame.len().min((n + 1) * most)];
             (if n + 1 == pieces { LAST } else { PART }, piece)
         })
     }
 
-    /// Puts a frame together from its messages.
+    /// Puts a frame together from its messages - and its HINT or
+    /// CHECKED, if one came before it (K58).
     pub struct Assembler {
-        frame: [u8; FRAME_MAX],
+        frame: [u8; SEGMENTED_MAX],
         length: usize,
         /// The frame so far is longer than a frame may be: what is left
         /// of it is thrown away, up to and with its LAST.
         too_long: bool,
+        /// The HINT for the frame being put together, and the one for
+        /// the frame last made whole.
+        hint: Option<Hint>,
+        last_hint: Option<Hint>,
+        /// Whether the frame last made whole ended with CHECKED.
+        checked: bool,
+        last_checked: bool,
     }
 
     /// What one message did.
@@ -1760,27 +2832,74 @@ pub mod nic {
         Frame(&'a [u8]),
         /// The frame this message ended was longer than FRAME_MAX.
         TooLong,
-        /// Not a PART, a LAST or a DROP.
+        /// Not a PART, a LAST, a DROP, a HINT or a CHECKED.
         NotAFrame,
     }
 
     impl Assembler {
         pub const fn new() -> Assembler {
-            Assembler { frame: [0; FRAME_MAX], length: 0, too_long: false }
+            Assembler { frame: [0; SEGMENTED_MAX], length: 0, too_long: false, hint: None, last_hint: None, checked: false, last_checked: false }
+        }
+
+        /// The HINT that came with the frame last made whole (K58).
+        pub fn hint(&self) -> Option<Hint> {
+            self.last_hint
+        }
+
+        /// Whether a CHECKED came with the frame last made whole (K58).
+        pub fn checked(&self) -> bool {
+            self.last_checked
         }
 
         /// One message, as it was received (the op first).
         pub fn feed(&mut self, message: &[u8]) -> Fed<'_> {
+            self.feed_with(message).0
+        }
+
+        /// As `feed`, and with a frame made whole, its HINT and whether
+        /// it was CHECKED (K58).
+        pub fn feed_with(&mut self, message: &[u8]) -> (Fed<'_>, Option<Hint>, bool) {
+            let fed = self.take(message);
+            let (hint, checked) = (self.last_hint, self.last_checked);
+            let fed = match fed {
+                Taken::More => Fed::More,
+                Taken::Frame(length) => Fed::Frame(&self.frame[..length]),
+                Taken::TooLong => Fed::TooLong,
+                Taken::NotAFrame => Fed::NotAFrame,
+            };
+            (fed, hint, checked)
+        }
+
+        fn take(&mut self, message: &[u8]) -> Taken {
+            type Fed = Taken;
             let Some((&op, piece)) = message.split_first() else { return Fed::NotAFrame };
             if op == DROP {
                 self.length = 0;
                 self.too_long = false;
+                self.hint = None;
+                self.checked = false;
                 return Fed::More;
             }
-            if op != PART && op != LAST {
+            // Before a frame's first piece only.
+            if op == HINT && self.length == 0 {
+                return match Hint::from_message(message) {
+                    Some(hint) => {
+                        self.hint = Some(hint);
+                        Fed::More
+                    }
+                    None => Fed::NotAFrame,
+                };
+            }
+            if op == CHECKED {
+                self.checked = true;
+            }
+            if op != PART && op != LAST && op != CHECKED {
                 return Fed::NotAFrame;
             }
-            match self.frame.get_mut(self.length..self.length + piece.len()) {
+            // A frame may be longer than FRAME_MAX only if the card is
+            // to cut it up.
+            let most = if self.hint.is_some_and(|hint| hint.segment != 0) { SEGMENTED_MAX } else { FRAME_MAX };
+            match self.frame[..most].get_mut(self.length..self.length + piece.len()) {
                 Some(room) if !self.too_long => {
                     room.copy_from_slice(piece);
                     self.length += piece.len();
@@ -1790,15 +2909,26 @@ pub mod nic {
             if op == PART {
                 return Fed::More;
             }
+            // LAST, or CHECKED: the frame is whole.
             let (length, too_long) = (self.length, self.too_long);
             self.length = 0;
             self.too_long = false;
+            self.last_hint = self.hint.take();
+            self.last_checked = core::mem::take(&mut self.checked);
             if too_long {
                 Fed::TooLong
             } else {
-                Fed::Frame(&self.frame[..length])
+                Fed::Frame(length)
             }
         }
+    }
+
+    /// `Fed`, with a length for the frame: what `take` found.
+    enum Taken {
+        More,
+        Frame(usize),
+        TooLong,
+        NotAFrame,
     }
 
     impl Default for Assembler {
@@ -1944,6 +3074,14 @@ pub mod nic {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_group_is_neither_one_card_nor_everyone() {
+            assert!(is_group(&[0x33, 0x33, 0xFF, 0x12, 0x34, 0x56]));
+            assert!(is_group(&[0x01, 0x00, 0x5E, 0, 0, 1]));
+            assert!(!is_group(&BROADCAST), "everyone's is taken anyway");
+            assert!(!is_group(&[0x52, 0x54, 0, 0x12, 0x34, 0x56]), "one card's");
+        }
         extern crate std;
         use std::vec::Vec;
 
@@ -2048,6 +3186,60 @@ pub mod nic {
                 let frame = pattern(length);
                 assert_eq!(round_trip(&mut assembler, &frame), frame, "{length} bytes");
             }
+        }
+
+        #[test]
+        fn a_hint_or_checked_goes_with_the_next_frame_only() {
+            let mut assembler = Assembler::new();
+            let hint = Hint { checksum_start: 34, checksum_offset: 16, segment: 1460 };
+            assert_eq!(Hint::from_message(&hint.to_message()), Some(hint));
+            assert_eq!(Hint::from_message(&[HINT, 1, 2]), None);
+            // A segment longer than a frame: only with a hint that says so.
+            let long = pattern(8000);
+            assert_eq!(assembler.feed(&hint.to_message()), Fed::More);
+            assert_eq!(round_trip(&mut assembler, &long), long);
+            assert_eq!(assembler.hint(), Some(hint));
+            assert!(!assembler.checked());
+            let frame = pattern(100);
+            assert_eq!(round_trip(&mut assembler, &frame), frame);
+            assert_eq!(assembler.hint(), None, "for that frame only");
+            assert!(matches!(assembler.feed(&[PART, 1]), Fed::More));
+            let mut tail = std::vec![LAST];
+            tail.extend_from_slice(&long[..FRAME_MAX]);
+            assert_eq!(assembler.feed(&tail), Fed::TooLong, "longer than a frame, with no hint");
+            // CHECKED ends a frame as LAST does, and says so of it alone.
+            assert_eq!(assembler.feed(&[PART, 1, 2]), Fed::More);
+            assert_eq!(assembler.feed(&[CHECKED, 3]), Fed::Frame(&[1, 2, 3]));
+            assert!(assembler.checked());
+            assert_eq!(round_trip(&mut assembler, &frame), frame);
+            assert!(!assembler.checked());
+            // A hint only before a frame's first piece.
+            assert_eq!(assembler.feed(&[PART, 1]), Fed::More);
+            assert_eq!(assembler.feed(&hint.to_message()), Fed::NotAFrame);
+            assert_eq!(assembler.feed(&[DROP]), Fed::More);
+        }
+
+        #[test]
+        fn a_checksum_finished_as_a_card_would() {
+            // A UDP header (ports 1 and 2, length 10) and two bytes, the
+            // field holding a pseudo-header sum of 0x1234.
+            let mut frame = std::vec![0u8; 14];
+            frame[4..].copy_from_slice(&[0, 1, 0, 2, 0, 10, 0x12, 0x34, 0xAB, 0xCD]);
+            let hint = Hint { checksum_start: 4, checksum_offset: 6, segment: 0 };
+            assert!(hint.finish(&mut frame));
+            // The sum over what was summed, the result in it, is all ones.
+            let mut sum = 0u32;
+            for pair in frame[4..].chunks(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            let field = u16::from_be_bytes([frame[10], frame[11]]);
+            let rest = sum - u32::from(field) + 0x1234;
+            let mut folded = rest;
+            while folded > 0xFFFF {
+                folded = (folded & 0xFFFF) + (folded >> 16);
+            }
+            assert_eq!(field, !(folded as u16));
+            assert!(!Hint { checksum_start: 13, checksum_offset: 6, segment: 0 }.finish(&mut frame), "past the end");
         }
 
         #[test]
@@ -2161,6 +3353,61 @@ pub mod nic {
 /// No reply for a datagram: a network promises nothing about one, and
 /// neither does this. A datagram a program has no room for is dropped
 /// and counted.
+/// Sound out (TheTaaJ K47): what a program says to the `audio` driver,
+/// which it finds by the name "audio". Each request carries, as its
+/// one handle, the channel its answer goes back on: a status byte
+/// (OK, or one of the errors below), then the payload said.
+///
+/// Samples are 16-bit signed, little-endian, the channels interleaved.
+/// One program at a time: a START ends whatever was playing.
+pub mod audio {
+    /// Reply payload: the card's description, as text.
+    pub const INFO: u8 = 1;
+    /// Payload: the rate in Hz (u32 LE), then the channels (1 byte: 1
+    /// or 2). The sound is silent until samples come.
+    pub const START: u8 = 2;
+    /// Payload: samples. Answered once they are all in the card's ring
+    /// - at most a fraction of a second ahead of what is being heard,
+    /// which is how a program keeps pace with the sound.
+    pub const SAMPLES: u8 = 3;
+    /// Answered once everything sent has been played; then the sound
+    /// stops.
+    pub const DRAIN: u8 = 4;
+    /// Stops at once.
+    pub const STOP: u8 = 5;
+    /// Recording (K48), payload as START's: from the card's input - a
+    /// microphone or a line in - from now on. What was recorded and not
+    /// taken before is dropped.
+    pub const RECORD: u8 = 6;
+    /// Reply payload: what has been recorded since the last TAKE, as
+    /// much as a message holds - nothing, if nothing new has come. A
+    /// program takes at least once every third of a second (the ring),
+    /// or the oldest is lost.
+    pub const TAKE: u8 = 7;
+    /// Recording stopped. Reply payload: the bytes recorded and the
+    /// bytes lost (taken too late), u64 LE each.
+    pub const RECORD_STOP: u8 = 8;
+    /// A stream of the program's own (K47's audio service, `mixer`):
+    /// sent with two handles - where to answer, and one end of a
+    /// channel. The requests above then go on that channel, and its
+    /// sound is mixed with every other program's. Closing it ends its
+    /// sound. (The driver itself does not take it: BAD_REQUEST.)
+    pub const OPEN: u8 = 9;
+
+    pub const OK: u8 = 0;
+    /// A rate or a number of channels the card cannot play.
+    pub const UNSUPPORTED: u8 = 1;
+    /// Samples, or a DRAIN, with no START before them.
+    pub const NOT_STARTED: u8 = 2;
+    /// The card did not do what it was told.
+    pub const DEVICE: u8 = 3;
+    pub const BAD_REQUEST: u8 = 4;
+    /// The card has no way in (RECORD, TAKE), or was not recording.
+    pub const NO_INPUT: u8 = 5;
+    /// OPEN: as many programs play at once as there can be.
+    pub const BUSY: u8 = 6;
+}
+
 pub mod net {
     pub const INFO: u8 = 1;
     pub const PING: u8 = 2;
@@ -2180,6 +3427,63 @@ pub mod net {
     pub const TCP_LISTEN: u8 = 5;
     /// On a listener's channel, from the program: "one more".
     pub const LISTENER_ACCEPT: u8 = 1;
+    /// `[FILTER_SET, rules...]` (K56), each rule FilterRule::SIZE bytes:
+    /// the packet filter's rules from now on, in place of the old. Only
+    /// on "net.admin"'s channel. Answer: `[OK]`, NOT_ALLOWED, or
+    /// NO_ROOM (more than FILTER_RULES_MAX).
+    pub const FILTER_SET: u8 = 6;
+    /// `[FILTER_GET]`: the rules. Answer: `[OK, rules...]`.
+    pub const FILTER_GET: u8 = 7;
+    /// `[TIME_SYNC, address (4), port (2)]` (K156), on "net.admin"'s
+    /// channel: the service asks the time server there (SNTP) and sets
+    /// the clock. Answer, when it has: `[OK, the time now (8: ns since
+    /// 1970), how far the clock moved (8: i64 ns), the server's stratum
+    /// (1)]`; or TIMED_OUT (no answer in two tries), NOT_ALLOWED (not
+    /// net.admin's channel, or the service was not given the clock),
+    /// NO_ROOM (another is being asked), IN_USE (a program has NTP's
+    /// port, 123, which the question goes from).
+    pub const TIME_SYNC: u8 = 8;
+    /// `[LOSS_SET, percent]`, net.admin's (K35's test): that many frames
+    /// in a hundred dropped on purpose from now on, each way; at most
+    /// LOSS_MAX. Answer: `[OK]`.
+    pub const LOSS_SET: u8 = 9;
+    pub const LOSS_MAX: u8 = 50;
+    pub const TIME_SYNC_REPLY: usize = 1 + 8 + 8 + 1;
+    pub const FILTER_RULES_MAX: usize = 16;
+    /// Ports below this are for programs given "net.admin" only (K56):
+    /// a program with "net" may bind or listen on those from here up.
+    pub const PORTS_FOR_ALL: u16 = 1024;
+
+    /// A rule of the packet filter (K56): packets from `address`/`prefix`
+    /// (prefix 0: from anywhere), of `protocol` (0 any, 1 ICMP, 6 TCP,
+    /// 17 UDP), to `port` here (0: any) are dropped.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FilterRule {
+        pub address: [u8; 4],
+        pub prefix: u8,
+        pub protocol: u8,
+        pub port: u16,
+    }
+
+    impl FilterRule {
+        pub const SIZE: usize = 8;
+
+        pub fn to_bytes(&self) -> [u8; FilterRule::SIZE] {
+            let [a, b, c, d] = self.address;
+            let [low, high] = self.port.to_le_bytes();
+            [a, b, c, d, self.prefix, self.protocol, low, high]
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> Option<FilterRule> {
+            let bytes: &[u8; FilterRule::SIZE] = bytes.try_into().ok()?;
+            (bytes[4] <= 32).then(|| FilterRule {
+                address: [bytes[0], bytes[1], bytes[2], bytes[3]],
+                prefix: bytes[4],
+                protocol: bytes[5],
+                port: u16::from_le_bytes([bytes[6], bytes[7]]),
+            })
+        }
+    }
 
     pub const OK: u8 = 0;
     pub const BAD_REQUEST: u8 = 1;
@@ -2199,6 +3503,9 @@ pub mod net {
     pub const REFUSED: u8 = 8;
     /// The other side cut the connection off, or forgot it.
     pub const RESET: u8 = 9;
+    /// Only a program given "net.admin" may do that (K56): a port below
+    /// PORTS_FOR_ALL, or the filter's rules.
+    pub const NOT_ALLOWED: u8 = 10;
 
     pub fn describe(status: u8) -> &'static str {
         match status {
@@ -2211,6 +3518,7 @@ pub mod net {
             NO_ROUTE => "that address is not on this network, and there is no way out of it",
             REFUSED => "nothing is listening on that port there",
             RESET => "the other side cut the connection off",
+            NOT_ALLOWED => "only a program given net.admin may do that (a port below 1024, or the filter)",
             _ => "the network service did not understand",
         }
     }
@@ -2218,9 +3526,39 @@ pub mod net {
     /// The first bytes of a socket's message: an address and a port.
     pub const DATAGRAM_HEADER: usize = 6;
     /// The most data in one datagram here: what a message carries.
-    /// (A packet could carry 1472 bytes; a datagram that arrives with
-    /// more than this is dropped and counted.)
+    /// A frame carries 1472 bytes; more goes in pieces, and is put
+    /// together again on arrival (IP fragments, TheTaaJ K34). A datagram
+    /// that arrives with more than this is dropped and counted.
     pub const DATAGRAM_MAX: usize = super::MESSAGE_MAX as usize - DATAGRAM_HEADER;
+
+    /// On a socket's channel, to its program (K34): a datagram it sent
+    /// could not be delivered - an ICMP error came back. The message is
+    /// "from" 255.255.255.255 port 0, which no datagram is (the service
+    /// drops packets from there), then the status - REFUSED (nothing
+    /// there has the port) or UNREACHABLE - and where the datagram was
+    /// going (address, port):
+    /// `[255, 255, 255, 255, 0, 0, status, address (4), port (2)]`.
+    pub const DATAGRAM_ERROR_FROM: [u8; DATAGRAM_HEADER] = [255, 255, 255, 255, 0, 0];
+    pub const DATAGRAM_ERROR_SIZE: usize = DATAGRAM_HEADER + 1 + 6;
+
+    pub fn datagram_error_encode(status: u8, address: [u8; 4], port: u16) -> [u8; DATAGRAM_ERROR_SIZE] {
+        let mut message = [0u8; DATAGRAM_ERROR_SIZE];
+        message[..DATAGRAM_HEADER].copy_from_slice(&DATAGRAM_ERROR_FROM);
+        message[DATAGRAM_HEADER] = status;
+        message[DATAGRAM_HEADER + 1..DATAGRAM_HEADER + 5].copy_from_slice(&address);
+        message[DATAGRAM_HEADER + 5..].copy_from_slice(&port.to_le_bytes());
+        message
+    }
+
+    /// A socket's message that is an error, not a datagram: the status,
+    /// and where the datagram was going.
+    pub fn datagram_error_decode(message: &[u8]) -> Option<(u8, [u8; 4], u16)> {
+        if message.len() != DATAGRAM_ERROR_SIZE || message[..DATAGRAM_HEADER] != DATAGRAM_ERROR_FROM {
+            return None;
+        }
+        let at = DATAGRAM_HEADER + 1;
+        Some((message[DATAGRAM_HEADER], [message[at], message[at + 1], message[at + 2], message[at + 3]], u16::from_le_bytes([message[at + 4], message[at + 5]])))
+    }
 
     /// Writes a socket's message into `out`; its length. None if the
     /// data is more than DATAGRAM_MAX or `out` too small.
@@ -2273,6 +3611,186 @@ pub mod net {
         match *request {
             [TCP_CONNECT, a, b, c, d, low, high] if (low, high) != (0, 0) => Some(([a, b, c, d], u16::from_le_bytes([low, high]))),
             _ => None,
+        }
+    }
+
+    // IPv6 (K36). An address is its sixteen bytes in order. A socket,
+    // a connection or a listener asked for by these requests speaks
+    // IPv6's addresses, and IPv4's too, as "::ffff:a.b.c.d" (bytes 10
+    // and 11 0xFF, the IPv4 address in the last four): one program can
+    // talk to machines of either kind.
+
+    /// `[PING6, to (16), sequence (2), length (2), wait (4)]`: as PING.
+    /// Answer: `[OK, from (16), hop limit]`.
+    pub const PING6: u8 = 10;
+    /// `[UDP_BIND6, port (2)]`: as UDP_BIND; the socket's messages are
+    /// `datagram6_encode`'s.
+    pub const UDP_BIND6: u8 = 11;
+    /// `[TCP_CONNECT6, address (16), port (2)]`: as TCP_CONNECT.
+    pub const TCP_CONNECT6: u8 = 12;
+    /// `[TCP_LISTEN6, port (2)]`: as TCP_LISTEN; connections arrive on
+    /// the listener's channel as `[address (16), port (2)]` and a handle.
+    pub const TCP_LISTEN6: u8 = 13;
+    /// `[INFO6]`: IPv6's side of INFO. Answer: `[OK, router (16), name
+    /// server (16), then each address: address (16), prefix (1), state
+    /// (1: ADDRESS_*)]`; a router or name server of all zeros is none.
+    pub const INFO6: u8 = 14;
+    /// `[RESTART]`, net.admin's (K59's test): the service answers
+    /// `[OK]` and ends, and init starts it again - as if it had crashed.
+    /// Its sockets and listeners are taken back by the new one; its
+    /// connections end, each program told the network went away.
+    pub const RESTART: u8 = 15;
+    /// An address's state, in INFO6's answer.
+    pub const ADDRESS_TENTATIVE: u8 = 0;
+    pub const ADDRESS_PREFERRED: u8 = 1;
+    pub const ADDRESS_DUPLICATE: u8 = 2;
+    pub const INFO6_ADDRESS: usize = 18;
+    pub const INFO6_ADDRESSES_MAX: usize = 8;
+    /// A ping's answer, after the status: who (16) and the hop limit.
+    pub const PING6_REPLY_SIZE: usize = 17;
+    /// An IPv6 socket's message: the address (16), the port (2), the
+    /// data.
+    pub const DATAGRAM6_HEADER: usize = 18;
+    pub const DATAGRAM6_MAX: usize = super::MESSAGE_MAX as usize - DATAGRAM6_HEADER;
+    /// An IPv6 socket's error message: from ffff:...:ffff port 0 - no
+    /// machine's address - then the status and where the datagram was
+    /// going.
+    pub const DATAGRAM6_ERROR_FROM: [u8; DATAGRAM6_HEADER] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0];
+    pub const DATAGRAM6_ERROR_SIZE: usize = DATAGRAM6_HEADER + 1 + 18;
+
+    /// The sixteen bytes an IPv4 address is in an IPv6 socket's message.
+    pub fn ipv4_mapped(v4: [u8; 4]) -> [u8; 16] {
+        let mut v6 = [0u8; 16];
+        v6[10] = 0xFF;
+        v6[11] = 0xFF;
+        v6[12..].copy_from_slice(&v4);
+        v6
+    }
+
+    fn address16(bytes: &[u8]) -> [u8; 16] {
+        let mut address = [0u8; 16];
+        address.copy_from_slice(&bytes[..16]);
+        address
+    }
+
+    pub fn datagram6_encode(out: &mut [u8], address: [u8; 16], port: u16, data: &[u8]) -> Option<usize> {
+        let length = DATAGRAM6_HEADER + data.len();
+        if data.len() > DATAGRAM6_MAX || out.len() < length {
+            return None;
+        }
+        out[..16].copy_from_slice(&address);
+        out[16..18].copy_from_slice(&port.to_le_bytes());
+        out[18..length].copy_from_slice(data);
+        Some(length)
+    }
+
+    pub fn datagram6_decode(message: &[u8]) -> Option<([u8; 16], u16, &[u8])> {
+        let (header, data) = message.split_at_checked(DATAGRAM6_HEADER)?;
+        Some((address16(header), u16::from_le_bytes([header[16], header[17]]), data))
+    }
+
+    pub fn datagram6_error_encode(status: u8, address: [u8; 16], port: u16) -> [u8; DATAGRAM6_ERROR_SIZE] {
+        let mut message = [0u8; DATAGRAM6_ERROR_SIZE];
+        message[..DATAGRAM6_HEADER].copy_from_slice(&DATAGRAM6_ERROR_FROM);
+        message[DATAGRAM6_HEADER] = status;
+        message[DATAGRAM6_HEADER + 1..DATAGRAM6_HEADER + 17].copy_from_slice(&address);
+        message[DATAGRAM6_HEADER + 17..].copy_from_slice(&port.to_le_bytes());
+        message
+    }
+
+    pub fn datagram6_error_decode(message: &[u8]) -> Option<(u8, [u8; 16], u16)> {
+        if message.len() != DATAGRAM6_ERROR_SIZE || message[..DATAGRAM6_HEADER] != DATAGRAM6_ERROR_FROM {
+            return None;
+        }
+        let at = DATAGRAM6_HEADER + 1;
+        Some((message[DATAGRAM6_HEADER], address16(&message[at..]), u16::from_le_bytes([message[at + 16], message[at + 17]])))
+    }
+
+    pub fn connect6_encode(to: [u8; 16], port: u16) -> [u8; 19] {
+        let mut request = [0u8; 19];
+        request[0] = TCP_CONNECT6;
+        request[1..17].copy_from_slice(&to);
+        request[17..].copy_from_slice(&port.to_le_bytes());
+        request
+    }
+
+    /// None if `request` is not a TCP_CONNECT6, or names port 0.
+    pub fn connect6_decode(request: &[u8]) -> Option<([u8; 16], u16)> {
+        let request: &[u8; 19] = request.try_into().ok()?;
+        let port = u16::from_le_bytes([request[17], request[18]]);
+        (request[0] == TCP_CONNECT6 && port != 0).then(|| (address16(&request[1..]), port))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Ping6 {
+        pub to: [u8; 16],
+        pub sequence: u16,
+        pub length: u16,
+        pub wait: u32,
+    }
+
+    impl Ping6 {
+        pub const SIZE: usize = 1 + 16 + 2 + 2 + 4;
+
+        pub fn to_bytes(&self) -> [u8; Ping6::SIZE] {
+            let mut bytes = [0u8; Ping6::SIZE];
+            bytes[0] = PING6;
+            bytes[1..17].copy_from_slice(&self.to);
+            bytes[17..19].copy_from_slice(&self.sequence.to_le_bytes());
+            bytes[19..21].copy_from_slice(&self.length.to_le_bytes());
+            bytes[21..25].copy_from_slice(&self.wait.to_le_bytes());
+            bytes
+        }
+
+        /// As Ping::from_bytes.
+        pub fn from_bytes(request: &[u8]) -> Option<Ping6> {
+            let bytes: &[u8; Ping6::SIZE] = request.try_into().ok()?;
+            let ping = Ping6 {
+                to: address16(&bytes[1..]),
+                sequence: u16::from_le_bytes([bytes[17], bytes[18]]),
+                length: u16::from_le_bytes([bytes[19], bytes[20]]),
+                wait: u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]),
+            };
+            (bytes[0] == PING6 && ping.length <= PING_DATA_MAX && (1..=PING_WAIT_MAX).contains(&ping.wait)).then_some(ping)
+        }
+    }
+
+    /// INFO6's answer, after the status.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Info6 {
+        pub router: [u8; 16],
+        pub dns: [u8; 16],
+        /// (address, prefix, ADDRESS_* state), `count` of them.
+        pub addresses: [([u8; 16], u8, u8); INFO6_ADDRESSES_MAX],
+        pub count: usize,
+    }
+
+    impl Info6 {
+        /// Its bytes into `out`: their length.
+        pub fn write(&self, out: &mut [u8]) -> usize {
+            out[..16].copy_from_slice(&self.router);
+            out[16..32].copy_from_slice(&self.dns);
+            let mut at = 32;
+            for (address, prefix, state) in &self.addresses[..self.count.min(INFO6_ADDRESSES_MAX)] {
+                out[at..at + 16].copy_from_slice(address);
+                out[at + 16] = *prefix;
+                out[at + 17] = *state;
+                at += INFO6_ADDRESS;
+            }
+            at
+        }
+
+        pub fn read(bytes: &[u8]) -> Option<Info6> {
+            let (fixed, rest) = bytes.split_at_checked(32)?;
+            if rest.len() % INFO6_ADDRESS != 0 || rest.len() / INFO6_ADDRESS > INFO6_ADDRESSES_MAX {
+                return None;
+            }
+            let mut info = Info6 { router: address16(fixed), dns: address16(&fixed[16..]), ..Info6::default() };
+            for (n, one) in rest.chunks_exact(INFO6_ADDRESS).enumerate() {
+                info.addresses[n] = (address16(one), one[16], one[17]);
+            }
+            info.count = rest.len() / INFO6_ADDRESS;
+            Some(info)
         }
     }
 
@@ -2330,10 +3848,12 @@ pub mod net {
         pub prefix: u8,
         pub gateway: [u8; 4],
         pub counters: [u64; COUNTERS],
+        /// The name server DHCP named (K30); 0.0.0.0 if none.
+        pub dns: [u8; 4],
     }
 
     /// `Info::counters`, in this order.
-    pub const COUNTERS: usize = 14;
+    pub const COUNTERS: usize = 18;
     pub const FRAMES_IN: usize = 0;
     pub const FRAMES_OUT: usize = 1;
     /// "Who has this address?" answered.
@@ -2359,9 +3879,18 @@ pub mod net {
     pub const SEGMENTS_AGAIN: usize = 12;
     /// TCP segments answered "no such connection here".
     pub const SEGMENTS_REFUSED: usize = 13;
+    /// Packets put together from pieces (K34).
+    pub const REASSEMBLED: usize = 14;
+    /// Packets whose pieces were dropped: never all came, overlapped,
+    /// or too long (K34).
+    pub const PIECES_DROPPED: usize = 15;
+    /// ICMP errors about what was sent from here, believed (K34).
+    pub const ICMP_ERRORS: usize = 16;
+    /// Packets the filter dropped (K56).
+    pub const FILTERED: usize = 17;
 
     impl Info {
-        pub const SIZE: usize = 6 + 4 + 1 + 4 + COUNTERS * 8;
+        pub const SIZE: usize = 6 + 4 + 1 + 4 + COUNTERS * 8 + 4;
 
         pub fn to_bytes(&self) -> [u8; Info::SIZE] {
             let mut bytes = [0u8; Info::SIZE];
@@ -2372,6 +3901,7 @@ pub mod net {
             for (chunk, counter) in bytes[15..].as_chunks_mut::<8>().0.iter_mut().zip(self.counters) {
                 *chunk = counter.to_le_bytes();
             }
+            bytes[15 + COUNTERS * 8..].copy_from_slice(&self.dns);
             bytes
         }
 
@@ -2381,9 +3911,10 @@ pub mod net {
             info.mac.copy_from_slice(&bytes[..6]);
             info.address.copy_from_slice(&bytes[6..10]);
             info.gateway.copy_from_slice(&bytes[11..15]);
-            for (counter, chunk) in info.counters.iter_mut().zip(bytes[15..].as_chunks::<8>().0) {
+            for (counter, chunk) in info.counters.iter_mut().zip(bytes[15..15 + COUNTERS * 8].as_chunks::<8>().0) {
                 *counter = u64::from_le_bytes(*chunk);
             }
+            info.dns.copy_from_slice(&bytes[15 + COUNTERS * 8..]);
             Some(info)
         }
     }
@@ -2391,6 +3922,55 @@ pub mod net {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ipv6_requests_and_messages_there_and_back() {
+            let far = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+            // Connect.
+            let request = connect6_encode(far, 8080);
+            assert_eq!((request[0], &request[1..17], &request[17..]), (TCP_CONNECT6, &far[..], &[0x90, 0x1F][..]));
+            assert_eq!(connect6_decode(&request), Some((far, 8080)));
+            assert_eq!(connect6_decode(&request[..18]), None);
+            assert_eq!(connect6_decode(&connect6_encode(far, 0)), None, "there is no port 0");
+            assert_eq!(connect6_decode(&connect_encode([10, 0, 2, 2], 80)), None, "an IPv4 request is not one");
+            // Ping6: as Ping's limits.
+            let ping = Ping6 { to: far, sequence: 3, length: PING_DATA_MAX, wait: PING_WAIT_MAX };
+            assert_eq!(Ping6::from_bytes(&ping.to_bytes()), Some(ping));
+            for wrong in [Ping6 { length: PING_DATA_MAX + 1, ..ping }, Ping6 { wait: 0, ..ping }, Ping6 { wait: PING_WAIT_MAX + 1, ..ping }] {
+                assert_eq!(Ping6::from_bytes(&wrong.to_bytes()), None, "{wrong:?}");
+            }
+            assert_eq!(Ping6::from_bytes(&ping.to_bytes()[..Ping6::SIZE - 1]), None);
+            let mut not = ping.to_bytes();
+            not[0] = PING;
+            assert_eq!(Ping6::from_bytes(&not), None);
+            // A datagram, and one too long; an error, and what is not one.
+            let mut out = [0u8; 64];
+            let n = datagram6_encode(&mut out, far, 53, b"name").unwrap();
+            assert_eq!(datagram6_decode(&out[..n]), Some((far, 53, &b"name"[..])));
+            assert_eq!(datagram6_decode(&out[..DATAGRAM6_HEADER - 1]), None);
+            assert_eq!(datagram6_encode(&mut out, far, 53, &[0; 64]), None, "more than `out` holds");
+            assert_eq!(datagram6_encode(&mut [0u8; 70000], far, 53, &[0; DATAGRAM6_MAX + 1]), None, "more than a message carries");
+            let error = datagram6_error_encode(REFUSED, far, 53);
+            assert_eq!(datagram6_error_decode(&error), Some((REFUSED, far, 53)));
+            assert_eq!(datagram6_error_decode(&out[..n]), None, "a datagram is not an error");
+            assert_eq!(datagram6_error_decode(&error[..DATAGRAM6_ERROR_SIZE - 1]), None);
+            // An IPv4 address, as an IPv6 socket has it.
+            assert_eq!(ipv4_mapped([10, 0, 2, 2])[10..], [0xFF, 0xFF, 10, 0, 2, 2]);
+            // Info6: written and read; the wrong lengths are not one.
+            let mut info = Info6 { router: far, dns: far, ..Info6::default() };
+            for n in 0..INFO6_ADDRESSES_MAX {
+                info.addresses[n] = (far, 64, ADDRESS_PREFERRED);
+            }
+            info.count = INFO6_ADDRESSES_MAX;
+            let mut bytes = [0u8; 32 + INFO6_ADDRESSES_MAX * INFO6_ADDRESS + 1];
+            let length = info.write(&mut bytes);
+            assert_eq!(length, 32 + INFO6_ADDRESSES_MAX * INFO6_ADDRESS);
+            assert_eq!(Info6::read(&bytes[..length]), Some(info));
+            assert_eq!(Info6::read(&bytes[..31]), None);
+            assert_eq!(Info6::read(&bytes[..length - 1]), None, "a part of an address");
+            assert_eq!(Info6::read(&bytes[..length + 1]), None, "more than INFO6_ADDRESSES_MAX");
+            assert_eq!(Info6::read(&bytes[..32]).map(|info| info.count), Some(0));
+        }
 
         #[test]
         fn a_connect_request_there_and_back() {
@@ -2403,7 +3983,7 @@ pub mod net {
             assert_eq!(connect_decode(&connect_encode([10, 0, 2, 2], 0)), None, "there is no port 0");
             // A stream's message is a whole message: one byte of kind,
             // the rest data.
-            assert_eq!(STREAM_DATA_MAX, 1023);
+            assert_eq!(STREAM_DATA_MAX, crate::MESSAGE_MAX as usize - 1);
             // Every status has words of its own.
             let words: [&str; 10] = core::array::from_fn(|status| describe(status as u8));
             for (n, text) in words.iter().enumerate() {
@@ -2420,11 +4000,26 @@ pub mod net {
             assert_eq!(datagram_decode(&message[..6]), Some(([10, 0, 2, 2], 5000, &b""[..])));
             assert_eq!(datagram_decode(&message[..5]), None);
             // The most, and one more.
-            assert_eq!(datagram_encode(&mut message, [0; 4], 1, &[7; DATAGRAM_MAX]), Some(1024));
+            assert_eq!(datagram_encode(&mut message, [0; 4], 1, &[7; DATAGRAM_MAX]), Some(super::super::MESSAGE_MAX as usize));
             assert_eq!(datagram_encode(&mut message, [0; 4], 1, &[7; DATAGRAM_MAX + 1]), None);
             assert_eq!(datagram_encode(&mut [0u8; 8], [0; 4], 1, b"abc"), None);
             // However much room there is: a message carries no more.
-            assert_eq!(datagram_encode(&mut [0u8; 2048], [0; 4], 1, &[7; DATAGRAM_MAX + 1]), None);
+            assert_eq!(datagram_encode(&mut [0u8; 32768], [0; 4], 1, &[7; DATAGRAM_MAX + 1]), None);
+            // An error (K34): not a datagram, and a datagram is not one.
+            let error = datagram_error_encode(REFUSED, [10, 0, 2, 2], 53);
+            assert_eq!(datagram_error_decode(&error), Some((REFUSED, [10, 0, 2, 2], 53)));
+            assert_eq!(datagram_error_decode(&message[..length]), None);
+            let seven = datagram_encode(&mut message, [10, 0, 2, 2], 53, &[0; 7]).unwrap();
+            assert_eq!(datagram_error_decode(&message[..seven]), None);
+        }
+
+        #[test]
+        fn a_filter_rule_there_and_back() {
+            let rule = FilterRule { address: [10, 0, 2, 0], prefix: 24, protocol: 17, port: 53 };
+            assert_eq!(rule.to_bytes(), [10, 0, 2, 0, 24, 17, 53, 0]);
+            assert_eq!(FilterRule::from_bytes(&rule.to_bytes()), Some(rule));
+            assert_eq!(FilterRule::from_bytes(&[0, 0, 0, 0, 33, 0, 0, 0]), None, "a prefix past 32");
+            assert_eq!(FilterRule::from_bytes(&[0; 7]), None);
         }
 
         #[test]
@@ -2449,7 +4044,7 @@ pub mod net {
 
         #[test]
         fn info_there_and_back() {
-            let mut info = Info { mac: [1, 2, 3, 4, 5, 6], address: [10, 0, 2, 15], prefix: 24, gateway: [10, 0, 2, 2], counters: [0; COUNTERS] };
+            let mut info = Info { mac: [1, 2, 3, 4, 5, 6], address: [10, 0, 2, 15], prefix: 24, gateway: [10, 0, 2, 2], counters: [0; COUNTERS], dns: [10, 0, 2, 3] };
             for (n, counter) in info.counters.iter_mut().enumerate() {
                 *counter = 1000 + n as u64;
             }
@@ -2463,6 +4058,48 @@ pub mod net {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_crash_at_request_names_its_sector() {
+        use super::block::{crash_at_request, crash_at_sector, crash_count, crash_request};
+        for sector in [0, 8, 4608, u64::MAX] {
+            assert_eq!(crash_at_sector(&crash_at_request(sector)), Some(sector));
+            assert_eq!(crash_count(&crash_at_request(sector)), None, "not a CRASH");
+        }
+        assert_eq!(crash_at_sector(&crash_request(3).unwrap()), None, "a CRASH is not a CRASH_AT");
+        assert_eq!(crash_at_sector(&[super::block::CRASH_AT]), None, "too short");
+    }
+
+    #[test]
+    fn a_device_bar_survives_its_bytes() {
+        use super::device::{config, Bar};
+        for bar in [Bar::default(), Bar { base: 0xc000, size: 0x40, io: true }, Bar { base: 0xfebf_0000, size: 0x2000, io: false }] {
+            assert_eq!(Bar::from_bytes(&bar.to_bytes()), Some(bar));
+        }
+        assert_eq!(Bar::from_bytes(&[0; Bar::SIZE - 1]), None, "a short one is no BAR");
+        assert_eq!(config(0x34, 1), 0x1_0034, "the offset low, the width above");
+        assert_eq!(config(0x100, 4) >> 16, 4);
+    }
+
+    #[test]
+    fn a_priority_survives_its_level() {
+        for priority in super::sched::HIGHEST..=super::sched::LOWEST {
+            assert_eq!(super::sched::priority(super::sched::level(priority)), priority);
+        }
+        assert_eq!(super::sched::level(-100), 0, "clamped to HIGHEST");
+        assert_eq!(super::sched::priority(1000), super::sched::LOWEST, "clamped to LOWEST");
+    }
+
+    #[test]
+    fn a_process_entry_survives_its_words() {
+        let mut name = [0u8; 16];
+        name[..7].copy_from_slice(b"cprimes");
+        for exit_code in [None, Some(0), Some(-1), Some(i64::MAX)] {
+            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9 };
+            assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
+        }
+        assert_eq!(super::ProcessEntry::default().name(), "");
+    }
+
     #[test]
     fn startup_handles_are_found_past_the_flags_that_bring_none() {
         use super::startup::*;
@@ -2486,7 +4123,7 @@ mod tests {
         let file = Entry::File { descriptor: 3, flags: 0o2101, offset: 1 << 40, path: "/docs/log" };
         let n = file.encode(&mut out).unwrap();
         assert_eq!(Entry::decode(&out[..n]), Some(file.clone()));
-        assert!(!file.has_handle());
+        assert!(file.has_handle(), "its channel travels with it");
         for entry in [Entry::Read { descriptor: 7 }, Entry::Write { descriptor: 31 }] {
             let n = entry.encode(&mut out).unwrap();
             assert_eq!(n, 2);
@@ -2502,6 +4139,24 @@ mod tests {
         assert_eq!(Entry::decode(&[3, 9]), None);
         assert_eq!(Entry::decode(&[3, READ, 0]), None);
         assert_eq!(Entry::decode(&[3, FILE, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_mount_goes_with_the_descriptors() {
+        use super::descriptors::*;
+        let mount = Entry::Mount { path: "/data" };
+        let mut out = [0u8; 16];
+        let n = mount.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], b"\0\x04/data");
+        assert_eq!(Entry::decode(&out[..n]), Some(mount.clone()));
+        assert!(mount.has_handle());
+        assert_eq!(mount.descriptor(), 0, "for no descriptor");
+        assert_eq!(Entry::decode(b"\x03\x04/data"), None, "a mount is for no descriptor");
+        assert_eq!(Entry::decode(b"\0\x04data"), None, "a path from the root");
+        assert_eq!(mount.encode(&mut [0u8; 6]), None);
+        let root = Entry::Mount { path: "/" };
+        let n = root.encode(&mut out).unwrap();
+        assert_eq!(Entry::decode(&out[..n]), Some(root), "the root itself can be mounted over");
     }
 
     #[test]
@@ -2523,18 +4178,18 @@ mod tests {
     fn a_pointer_message_goes_there_and_back() {
         use crate::display::{self, Pointer, ABSOLUTE_MAX};
         for pointer in [
-            Pointer { absolute: false, x: -256, y: 255, buttons: 1 },
-            Pointer { absolute: false, x: i32::MIN, y: i32::MAX, buttons: 7 },
-            Pointer { absolute: true, x: 0, y: ABSOLUTE_MAX, buttons: 0 },
+            Pointer { absolute: false, x: -256, y: 255, buttons: 1, wheel: 0 },
+            Pointer { absolute: false, x: i32::MIN, y: i32::MAX, buttons: 0x1F, wheel: -128 },
+            Pointer { absolute: true, x: 0, y: ABSOLUTE_MAX, buttons: 0, wheel: 0 },
         ] {
             let message = pointer.to_message();
             assert_eq!(message[0], display::POINTER);
             assert_eq!(Pointer::from_message(&message), Some(pointer));
         }
-        let good = Pointer { absolute: true, x: 5, y: 6, buttons: 2 }.to_message();
-        assert_eq!(Pointer::from_message(&good[..10]), None);
-        let mut longer = [0u8; 12];
-        longer[..11].copy_from_slice(&good);
+        let good = Pointer { absolute: true, x: 5, y: 6, buttons: 2, wheel: 0 }.to_message();
+        assert_eq!(Pointer::from_message(&good[..Pointer::SIZE - 1]), None);
+        let mut longer = [0u8; Pointer::SIZE + 1];
+        longer[..Pointer::SIZE].copy_from_slice(&good);
         assert_eq!(Pointer::from_message(&longer), None);
         let mut wrong = good;
         wrong[0] = display::TEXT;
@@ -2543,10 +4198,89 @@ mod tests {
         wrong[1] = 2;
         assert_eq!(Pointer::from_message(&wrong), None);
         // Absolute, and off the range: refused. Relative: any number.
-        let outside = Pointer { absolute: true, x: ABSOLUTE_MAX + 1, y: 0, buttons: 0 }.to_message();
+        let outside = Pointer { absolute: true, x: ABSOLUTE_MAX + 1, y: 0, buttons: 0, wheel: 0 }.to_message();
         assert_eq!(Pointer::from_message(&outside), None);
-        let outside = Pointer { absolute: true, x: 0, y: -1, buttons: 0 }.to_message();
+        let outside = Pointer { absolute: true, x: 0, y: -1, buttons: 0, wheel: 0 }.to_message();
         assert_eq!(Pointer::from_message(&outside), None);
+    }
+
+    // K42's KEY message, byte for byte as display.rs reads it (KEY, the
+    // code u16 LE, 1 down / 0 up). The night run's coverage floor found
+    // it untested (kernel/abi 86.6% < 87%, 2026-11-28).
+    #[test]
+    fn a_key_message_is_its_code_and_whether_down() {
+        use crate::display::{key_message, KEY, KEY_SIZE};
+        assert_eq!(key_message(42, true), [KEY, 42, 0, 1]);
+        assert_eq!(key_message(29, false), [KEY, 29, 0, 0]);
+        // Codes past 255 (KEY_OK is 352): the high byte second.
+        assert_eq!(key_message(0x0160, true), [KEY, 0x60, 0x01, 1]);
+        assert_eq!(key_message(u16::MAX, false), [KEY, 0xFF, 0xFF, 0]);
+        for (code, down) in [(0u16, false), (30, true), (0x1234, true), (u16::MAX, true)] {
+            let message = key_message(code, down);
+            assert_eq!(message.len(), KEY_SIZE);
+            assert_eq!(message[0], KEY);
+            assert!(message[3] <= 1);
+            assert_eq!(u16::from_le_bytes([message[1], message[2]]), code);
+            assert_eq!(message[3] == 1, down);
+        }
+    }
+
+    #[test]
+    fn a_layout_message_is_its_name() {
+        use crate::display::{layout_message, LAYOUT, LAYOUT_NAME_MAX};
+        let (message, n) = layout_message(b"dvorak").unwrap();
+        assert_eq!(&message[..n], b"\x08dvorak");
+        assert_eq!(message[0], LAYOUT);
+        let longest = [b'x'; LAYOUT_NAME_MAX];
+        assert_eq!(layout_message(&longest).unwrap().1, 1 + LAYOUT_NAME_MAX);
+        assert_eq!(layout_message(&[b'x'; LAYOUT_NAME_MAX + 1]), None);
+        assert_eq!(layout_message(b""), None);
+        assert_eq!(layout_message("\u{e9}".as_bytes()), None);
+    }
+
+    #[test]
+    fn a_size_answer_goes_there_and_back() {
+        use crate::display::{size_answer, size_of_answer, SIZE};
+        let answer = size_answer(81, 31);
+        assert_eq!(answer, [SIZE, 81, 0, 31, 0]);
+        assert_eq!(size_of_answer(&answer), Some((81, 31)));
+        assert_eq!(size_of_answer(&size_answer(300, 2)), Some((300, 2)));
+        assert_eq!(size_of_answer(&answer[..4]), None);
+        assert_eq!(size_of_answer(&[SIZE + 1, 81, 0, 31, 0]), None);
+    }
+
+    #[test]
+    fn a_crash_request_carries_its_count() {
+        use crate::block::{crash_count, crash_request, CRASH, CRASH_MAX, REQUEST_SIZE, STALL};
+        let request = crash_request(5).unwrap();
+        assert_eq!(request[0], CRASH);
+        assert_eq!(crash_count(&request), Some(5));
+        assert_eq!(crash_count(&crash_request(CRASH_MAX).unwrap()), Some(CRASH_MAX));
+        assert_eq!(crash_request(0), None);
+        assert_eq!(crash_request(CRASH_MAX + 1), None);
+        // Not a CRASH, the wrong length, or a count out of range: none.
+        let mut stall = request;
+        stall[0] = STALL;
+        assert_eq!(crash_count(&stall), None);
+        assert_eq!(crash_count(&request[..REQUEST_SIZE - 1]), None);
+        let mut zero = request;
+        zero[1..].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(crash_count(&zero), None);
+    }
+
+    #[test]
+    fn a_nic_crash_request_carries_its_count() {
+        use crate::nic::{crash_count, crash_request, CRASH, CRASH_MAX, STALL};
+        let request = crash_request(300).unwrap();
+        assert_eq!(request[0], CRASH);
+        assert_eq!(crash_count(&request), Some(300));
+        assert_eq!(crash_count(&crash_request(CRASH_MAX).unwrap()), Some(CRASH_MAX));
+        assert_eq!(crash_request(0), None);
+        assert_eq!(crash_request(CRASH_MAX + 1), None);
+        let mut stall = request;
+        stall[0] = STALL;
+        assert_eq!(crash_count(&stall), None);
+        assert_eq!(crash_count(&request[..8]), None);
     }
 
     #[test]
@@ -2564,8 +4298,14 @@ mod tests {
             reset_port: 0xCF9,
             reset_value: 0x0F,
             reset_from_fadt: true,
+            pm1a_event: 0x600,
+            pm1b_event: 0,
+            pm1_event_length: 4,
+            sci: 9,
         };
         assert_eq!(PowerInfo::from_bytes(&info.to_bytes()), Some(info));
+        assert_eq!(info.handles(), 6, "DSDT, PM1a, SMI, reset, PM1a events, the SCI");
+        let info = PowerInfo { sci: 0, ..info };
         assert_eq!(info.handles(), 4, "DSDT, PM1a, SMI, reset");
         assert_eq!(PowerInfo { pm1b_control: 0x704, smi_command: 0, ..info }.handles(), 4);
         assert_eq!(PowerInfo { kind: power::PSCI, ..PowerInfo::default() }.handles(), 1);
@@ -2656,6 +4396,18 @@ mod tests {
     }
 
     use super::init::{Run, BUILT_IN, IMAGE, REPLY};
+
+    #[test]
+    fn a_launch_names_a_program_and_typing_is_not_one() {
+        assert_eq!(super::stream::launched(b"\0launch\0terminal"), Some("terminal"));
+        assert_eq!(super::stream::launched(b"\0launch\0my-app2"), Some("my-app2"));
+        assert_eq!(super::stream::launched(b"terminal\n"), None, "a typed line");
+        assert_eq!(super::stream::launched(b"\0launch\0"), None, "no name");
+        assert_eq!(super::stream::launched(b"\0launch\0rm -rf"), None, "a name is one word");
+        assert_eq!(super::stream::launched(b"\0launch\0a/b"), None);
+        let long = [super::stream::LAUNCH, &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
+        assert_eq!(super::stream::launched(&long), None);
+    }
 
     #[test]
     fn arguments_round_trip() {

@@ -187,7 +187,9 @@ impl Acpi {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Processor {
-    pub apic_id: u8,
+    /// Its local APIC id: 8 bits in a Local APIC entry, 32 in a Local
+    /// x2APIC entry (K7) - which firmware lists for ids above 254.
+    pub apic_id: u32,
     /// Usable now, or could be brought online.
     pub enabled: bool,
 }
@@ -253,9 +255,16 @@ impl Madt {
             let entry = &entries[..length];
             match (kind, length) {
                 (0, 8..) => madt.processors.push(Processor {
-                    apic_id: entry[3],
+                    apic_id: u32::from(entry[3]),
                     // bit 0: enabled; bit 1: online-capable
                     enabled: u32_at(entry, 4) & 0b11 != 0,
+                }),
+                // Local x2APIC (K7): reserved 2-3, id 4-7, flags 8-11,
+                // the processor's ACPI number 12-15. A CPU listed in
+                // both is started once (smp::plan).
+                (9, 16..) => madt.processors.push(Processor {
+                    apic_id: u32_at(entry, 4),
+                    enabled: u32_at(entry, 8) & 0b11 != 0,
                 }),
                 (1, 12..) => madt.io_apics.push(IoApic {
                     id: entry[2],
@@ -326,6 +335,14 @@ pub struct Fadt {
     /// The reset register, if the FADT names one in I/O space: its port
     /// and the value that resets.
     pub reset: Option<(u16, u8)>,
+    /// The SCI, ACPI's interrupt: its ISA number (K15). The power
+    /// button, among others, raises it.
+    pub sci: u16,
+    /// The PM1 event registers (PM1b: 0 if none; either 0 if not in I/O
+    /// space): status, then enable, each half `pm1_event_length` bytes.
+    pub pm1a_event: u16,
+    pub pm1b_event: u16,
+    pub pm1_event_length: u8,
 }
 
 /// FADT flags: the reset register is there and works.
@@ -387,6 +404,12 @@ impl Fadt {
         } else {
             None
         };
+        // The event blocks (K15): not needed to switch off, so one that
+        // is not an I/O port is no error - there is then no button.
+        let event = |wide: usize, narrow: usize| match gas(wide) {
+            Some(address) => port(address, "").unwrap_or(0),
+            None => u16::try_from(u32_at(b, narrow)).unwrap_or(0),
+        };
         Ok(Fadt {
             dsdt,
             smi_command,
@@ -395,6 +418,10 @@ impl Fadt {
             pm1b_control,
             pm1_control_length: match b[89] { 0 => 2, n => n },
             reset,
+            sci: u16_at(b, 46),
+            pm1a_event: event(148, 56),
+            pm1b_event: event(160, 60),
+            pm1_event_length: match b[88] { 0 => 4, n => n },
         })
     }
 }
@@ -451,6 +478,8 @@ mod tests {
         body.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT
         body.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]); // CPU 0, APIC 0, enabled
         body.extend_from_slice(&[0, 8, 1, 1, 0, 0, 0, 0]); // CPU 1, APIC 1, disabled
+        // CPU 2, x2APIC 300, enabled (K7)
+        body.extend_from_slice(&[9, 16, 0, 0, 0x2C, 0x01, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
         body.extend_from_slice(&[1, 12, 0, 0]);
         body.extend_from_slice(&0xFEC0_0000u32.to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
@@ -518,7 +547,11 @@ mod tests {
         assert!(madt.has_legacy_pics);
         assert_eq!(
             madt.processors,
-            vec![Processor { apic_id: 0, enabled: true }, Processor { apic_id: 1, enabled: false }]
+            vec![
+                Processor { apic_id: 0, enabled: true },
+                Processor { apic_id: 1, enabled: false },
+                Processor { apic_id: 300, enabled: true }
+            ]
         );
         assert_eq!(madt.io_apics, vec![IoApic { id: 0, address: 0xFEC0_0000, gsi_base: 0 }]);
 
@@ -573,6 +606,9 @@ mod tests {
         b[52] = 0xF1;
         b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
         b[89] = 2;
+        b[46..48].copy_from_slice(&9u16.to_le_bytes()); // the SCI
+        b[56..60].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a events
+        b[88] = 4;
         Table { address: 0x1000, bytes: b }
     }
 
@@ -594,6 +630,10 @@ mod tests {
             pm1b_control: 0,
             pm1_control_length: 2,
             reset: None,
+            sci: 9,
+            pm1a_event: 0x600,
+            pm1b_event: 0,
+            pm1_event_length: 4,
         });
     }
 
@@ -606,7 +646,10 @@ mod tests {
         t.bytes[140..148].copy_from_slice(&0x1_0000_2000u64.to_le_bytes()); // X_DSDT
         put_gas(&mut t, 172, GAS_IO, 0x1804); // X_PM1a_CNT
         put_gas(&mut t, 184, GAS_IO, 0x1904); // X_PM1b_CNT
+        put_gas(&mut t, 148, GAS_IO, 0x1800); // X_PM1a_EVT
+        put_gas(&mut t, 160, 0, 0xFED0_0000); // X_PM1b_EVT, in memory: none
         let f = Fadt::parse(&t).unwrap();
+        assert_eq!((f.pm1a_event, f.pm1b_event, f.sci), (0x1800, 0, 9));
         assert_eq!((f.dsdt, f.pm1a_control, f.pm1b_control), (0x1_0000_2000, 0x1804, 0x1904));
         assert_eq!(f.reset, Some((0xCF9, 0x0F)));
         // The reset register without the flag that says it works: not taken.
