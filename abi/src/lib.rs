@@ -1103,6 +1103,23 @@ pub mod stream {
         let ok = !name.is_empty() && name.len() <= LAUNCH_NAME_MAX && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
         ok.then(|| core::str::from_utf8(name).ok()).flatten()
     }
+
+    /// On a shell's keys, from its terminal in a raw mode (J85): LITERAL,
+    /// then one key - Ctrl+C or Ctrl+D - that is a key for the program
+    /// reading, not what it would be alone: SIGINT (the shell sends it
+    /// for "\x03") or the end of the input ("\x04"). The shell, which
+    /// hands the keys on, takes the mark off (`as_typed`). Not typed: a
+    /// key's bytes never begin with a zero byte followed by "key".
+    pub const LITERAL: &[u8] = b"\0key\0";
+
+    /// A piece of keys as the program reading is to have it: a LITERAL
+    /// key's mark taken off, anything else as it is.
+    pub fn as_typed(piece: &[u8]) -> &[u8] {
+        match piece.strip_prefix(LITERAL) {
+            Some(key) if key.len() == 1 => key,
+            _ => piece,
+        }
+    }
 }
 
 /// How a program's arguments travel: each one followed by a zero byte.
