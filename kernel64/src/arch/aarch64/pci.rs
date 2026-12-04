@@ -50,11 +50,12 @@ pub fn init(host: &PciHost) -> bool {
     COHERENT.store(host.coherent, Ordering::Relaxed);
     ECAM.store(mapped, Ordering::Release);
     kprintln!(
-        "[pci] PCI Express: configuration space at {:#x}, bus {}; {}device memory {}",
+        "[pci] PCI Express: configuration space at {:#x}, bus {}; {}",
         host.ecam.start,
         host.first_bus,
-        if host.coherent { "" } else { "NOT coherent, " },
-        if host.coherent { "coherent with the caches" } else { "(K164)" }
+        // Not coherent: each driver's DMA memory is mapped uncached
+        // (K206, `device.rs`'s `uncached_for_device`).
+        if host.coherent { "device memory coherent with the caches" } else { "devices do NOT see the caches: their DMA memory uncached" }
     );
     true
 }

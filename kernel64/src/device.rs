@@ -162,10 +162,13 @@ impl Device {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             return Err(Error::InvalidArgument);
         }
-        let (memory, physical) = MemoryObject::contiguous(pages).ok_or_else(|| {
+        let (mut memory, physical) = MemoryObject::contiguous(pages).ok_or_else(|| {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             Error::OutOfMemory
         })?;
+        if !self.coherent {
+            uncached_for_device(&mut memory, physical, pages);
+        }
         // (On the PC every device is a PCI function.)
         #[cfg(target_arch = "x86_64")]
         {
@@ -177,6 +180,46 @@ impl Device {
         Ok((memory, physical))
     }
 }
+
+/// DMA memory for a device that does not see the CPUs' caches (K206):
+/// every mapping of it - its driver's, and any other process's it is
+/// handed to - is ordinary memory that is not cached (AArch64's memory
+/// kind 2, what `WRITE_THROUGH` maps to there), so what the CPU writes
+/// reaches memory and what it reads comes from memory, with no syncs.
+///
+/// Why not syncs around each transfer, as virtio's queues do (K164):
+/// a sync works on whole cache lines, and the drivers' structures share
+/// lines between what the CPU writes and what the device writes - four
+/// 16-byte e1000 descriptors to a 64-byte line, the CPU handing one
+/// back while the card writes its neighbour. Writing back that line
+/// (`dc civac`, needed for the CPU's half) would put the neighbour's
+/// old bytes over the card's. Uncached memory has no lines to write
+/// back. It is what Linux's `dma_alloc_coherent` gives a device like
+/// this on arm64. Copies through it are slower; no board here needs it
+/// yet, and correctness comes first.
+///
+/// The frames were just zeroed through the kernel's direct map, which
+/// is cached: those zeros are written back and the lines forgotten
+/// now, or a dirty line could be written back later, over what the
+/// device wrote. Nothing of the kernel's writes the memory through the
+/// direct map after this (`DMA_SYNC` only cleans and forgets lines).
+///
+/// Never on the PC: every device there sees the caches.
+fn uncached_for_device(memory: &mut MemoryObject, physical: u64, pages: u64) {
+    memory.cache = kernel64::paging::Flags::WRITE_THROUGH;
+    let page = kernel64::memory::addr::PAGE_SIZE;
+    for &frame in memory.frames() {
+        let virt = kernel64::memory::addr::phys_to_virt(frame).as_u64();
+        crate::arch::dma_sync(virt, page, false);
+    }
+    if DMA_UNCACHED.fetch_add(1, Ordering::Relaxed) == 0 {
+        kprintln!("[dma] {pages} pages at {physical:#x} for a device that does not see the caches: mapped uncached (K206)");
+    }
+}
+
+/// DMA memories mapped uncached for devices that do not see the caches
+/// (K206); the first is told in the log.
+pub static DMA_UNCACHED: AtomicU64 = AtomicU64::new(0);
 
 /// Memory of a program's mapped for its device (K80): the device reaches
 /// it, at `at`, while this is alive - a driver's handle, or a copy. The

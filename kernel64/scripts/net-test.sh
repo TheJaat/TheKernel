@@ -16,6 +16,11 @@
 # default, driven by `nic`), or an Intel one - e1000 (82540EM, polled)
 # or e1000e (82574L, MSI) - driven by `e1000`. On aarch64 the default
 # is a virtio-mmio card; any other is on its PCI Express bus (K167).
+#
+# NONCOHERENT=1 (aarch64, K206): the tree's PCI bridge is not
+# "dma-coherent" - a card that does not see the CPUs' caches; the
+# kernel maps its driver's DMA memory uncached, and every check below
+# must pass the same.
 
 set -u
 ARCH=$1
@@ -28,6 +33,15 @@ case "$NIC" in
     e1000*) DRIVER=e1000 ;;
     *) DRIVER=nic ;;
 esac
+TREE=
+if [ "${NONCOHERENT:-0}" = 1 ]; then
+    [ "$ARCH" = aarch64 ] || { echo "FAIL: NONCOHERENT is for aarch64's tree"; exit 1; }
+    qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2>/dev/null \
+        || { echo "FAIL: QEMU did not write out its device tree"; exit 1; }
+    python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent \
+        || { echo "FAIL: the tree without the bridge's dma-coherent could not be made"; exit 1; }
+    TREE="-dtb $LOG.noncoherent.dtb"
+fi
 # `niccheck`, and when it is over `niccheck restart`: the driver made
 # to hang, stopped by init, started again.
 # Once the network service has its address: until then it asks for one
@@ -46,7 +60,7 @@ boot() {
     net="-netdev socket,id=n0,udp=127.0.0.1:$2,localaddr=127.0.0.1:$3"
     keys="$KEYS ${4:-}"
     if [ "$ARCH" = aarch64 ]; then
-        KEYS="$keys" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 $net -device $NIC,netdev=n0" \
+        KEYS="$keys" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 $net -device $NIC,netdev=n0 $TREE" \
             "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 40
     else
         DISK="$DISK" SMP=1 KEYS="$keys" QEMU_ARGS="$net -device $NIC,netdev=n0" \
@@ -71,6 +85,12 @@ kill -TERM $wire 2>/dev/null
 wait $wire
 
 grep -aq "\[$DRIVER\] .* at .*: address ..:..:..:..:..:.., link up" "$LOG" || fail "the card's driver ($DRIVER) did not start"
+if [ -n "$TREE" ]; then
+    grep -aq '^\[pci\] PCI Express: .*; devices do NOT see the caches: their DMA memory uncached' "$LOG" \
+        || fail "the kernel did not read the bridge as not dma-coherent"
+    grep -aq '^\[dma\] [0-9]* pages at 0x[0-9a-f]* for a device that does not see the caches: mapped uncached (K206)' "$LOG" \
+        || fail "the card's DMA memory was not mapped uncached"
+fi
 grep -aq '\[niccheck\] FAILED' "$LOG" && { grep -a '\[niccheck\] FAILED' "$LOG"; fail "niccheck found a fault"; }
 grep -aq '\[niccheck\] [0-9]* checks, all passed: card' "$LOG" || fail "niccheck did not finish"
 cat "$LOG.wire" 2>/dev/null

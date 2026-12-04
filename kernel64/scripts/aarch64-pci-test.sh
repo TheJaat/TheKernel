@@ -15,6 +15,13 @@
 # loaded from it; then the host reads back what was written. (The
 # e1000 network card is `aarch64-e1000-test`: net-test.sh with NIC.)
 #
+# NONCOHERENT=1 (K206): the same three, on a tree whose PCI bridge is
+# not "dma-coherent" - devices that do not see the CPUs' caches, as on
+# many ARM boards. The kernel then maps each driver's DMA memory
+# uncached; every check below must pass the same. (QEMU's devices see
+# the caches whatever the tree says: this shows the drivers work on
+# uncached memory, not that a stale cache would have broken them.)
+#
 #   usage: aarch64-pci-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk (make-test-disk-from, AArch64's programs).
@@ -46,16 +53,31 @@ step() { # step NAME COMMAND...
 
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 
+TREE=
+BRIDGE='device memory coherent with the caches'
+HOW=
+if [ "${NONCOHERENT:-0}" = 1 ]; then
+    # QEMU writes out the tree it would make, for aarch64-boot.sh's
+    # machine; the copy without the bridge's "dma-coherent" is passed on.
+    qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2>/dev/null \
+        || fail "QEMU did not write out its device tree"
+    python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent \
+        || fail "the tree without the bridge's dma-coherent could not be made"
+    TREE="-dtb $LOG.noncoherent.dtb"
+    BRIDGE='devices do NOT see the caches: their DMA memory uncached'
+    HOW=", on a bridge whose devices do not see the caches (their DMA memory uncached)"
+fi
+
 typed="$(step info 'disk')"
 typed="$typed $(step check 'disk check')"
 typed="$typed $(step files 'cat welcome' 'wc long')"
 typed="$typed $(step write 'write saved kept' 'cat saved')"
 typed="$typed $(keys 'echo == end ==') ret ~"
 
-echo "Booting AArch64 three times with the disk on PCI: AHCI, NVMe and a USB stick on xHCI (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)..."
+echo "Booting AArch64 three times with the disk on PCI: AHCI, NVMe and a USB stick on xHCI$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)..."
 boot() { # boot NAME QEMU_ARGS
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
-    KEYS="$typed" QEMU_ARGS="$2" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+    KEYS="$typed" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
 boot ahci "-device ahci,id=sata -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
 AHCI=$!
@@ -85,8 +107,14 @@ for machine in ahci nvme usb; do
     printf '%s\n' "$text" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "$machine: the kernel stopped"
     printf '%s\n' "$text" | grep -aEq "\[init\] $machine ended|has not answered for" && fail "$machine: the driver ended or stopped answering"
     # The kernel's part: the bus from the device tree, the v2m frame.
-    logged $machine '^\[pci\] PCI Express: configuration space at 0x4010000000, bus 0; device memory coherent with the caches$' \
-        "the kernel did not find the PCI Express bus in the device tree"
+    logged $machine "^\\[pci\\] PCI Express: configuration space at 0x4010000000, bus 0; $BRIDGE\$" \
+        "the kernel did not find the PCI Express bus in the device tree (or not as the tree says: $BRIDGE)"
+    if [ -n "$TREE" ]; then
+        logged $machine '^\[dma\] [0-9]+ pages at 0x[0-9a-f]+ for a device that does not see the caches: mapped uncached \(K206\)$' \
+            "the driver's DMA memory was not mapped uncached"
+    else
+        tr -d '\r' < "$LOG.$machine" | grep -aq '^\[dma\] ' && fail "$machine: DMA memory mapped uncached on a bridge that sees the caches"
+    fi
     logged $machine '^\[irq\] v2m frame at 0x8020000: device messages raise interrupts [0-9]+ to [0-9]+$' "the v2m frame was not set up"
     logged $machine '^\[pci\] [0-9]+ of [0-9]+ functions handed to init' "the bus's functions were not handed to init"
     logged $machine "^\\[init\\] started: .* $machine " "init did not start $machine"
@@ -114,4 +142,4 @@ logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\
     "usb was not given the xHCI controller's registers"
 logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X was not used"
 
-echo "PCI Express on AArch64: the bus from the device tree, BARs placed by the kernel, interrupts through the v2m frame; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
+echo "PCI Express on AArch64$HOW: the bus from the device tree, BARs placed by the kernel, interrupts through the v2m frame; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
