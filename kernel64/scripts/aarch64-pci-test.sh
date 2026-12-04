@@ -11,6 +11,9 @@
 #   nvme    the disk on an NVMe controller - behind a switch, behind a
 #           root port: three bridges, one inside another
 #   usb     the disk a USB stick on an xHCI controller, on the first bus
+#   legacy  the disk a legacy-only virtio disk behind a root port: its
+#           registers are I/O ports (K207) - in the bridges' I/O windows,
+#           reached by the driver as memory, a page of its own mapped
 #
 # On each: the kernel's bus and the driver's registers and interrupt,
 # the disk's size, `disk check`, files read and written, a program
@@ -42,7 +45,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)"
+    echo "FAIL: $1 (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)"
     exit 1
 }
 
@@ -90,7 +93,7 @@ typed="$typed $(step write 'write saved kept' 'cat saved')"
 typed="$typed $(keys 'echo == end ==') ret ~"
 
 [ "${GIC:-2}" = 3 ] && HOW="$HOW, on a GICv3 (messages through its ITS, as LPIs)"
-echo "Booting AArch64 three times with the disk on PCI: AHCI, NVMe and a USB stick on xHCI$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)..."
+echo "Booting AArch64 four times with the disk on PCI: AHCI, NVMe, a USB stick on xHCI and a legacy virtio disk$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)..."
 boot() { # boot NAME QEMU_ARGS
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
     KEYS="$typed" MACHINE="$GIC_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
@@ -101,9 +104,14 @@ boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,
 NVME=$!
 boot usb "-device qemu-xhci,id=xhci -drive file=$DISK.usb,format=raw,if=none,id=d0 -device usb-storage,bus=xhci.0,drive=d0" &
 USB=$!
+# Legacy only: on a PCI Express port QEMU makes a virtio device modern
+# only, unless told.
+boot legacy "-device pcie-root-port,id=rp0,chassis=1 -drive file=$DISK.legacy,format=raw,if=none,id=d0 -device virtio-blk-pci,disable-modern=on,disable-legacy=off,drive=d0,bus=rp0" &
+LEGACY=$!
 wait $AHCI
 wait $NVME
 wait $USB
+wait $LEGACY
 
 part() { # part MACHINE NAME: the lines after "== NAME ==", to the next mark
     # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
@@ -117,17 +125,22 @@ logged() { # logged MACHINE PATTERN WHY: anywhere in the log
     tr -d '\r' < "$LOG.$1" | grep -aEq "$2" || fail "$1: $3"
 }
 
-for machine in ahci nvme usb; do
+for machine in ahci nvme usb legacy; do
+    # The driver: named as the machine, but the legacy virtio disk's,
+    # which is blk.
+    driver=$machine
+    [ $machine = legacy ] && driver=blk
     text=$(tr -d '\r' < "$LOG.$machine")
     printf '%s\n' "$text" | grep -aq '^== end ==$' || fail "$machine: the steps did not all run"
     printf '%s\n' "$text" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "$machine: the kernel stopped"
-    printf '%s\n' "$text" | grep -aEq "\[init\] $machine ended|has not answered for" && fail "$machine: the driver ended or stopped answering"
+    printf '%s\n' "$text" | grep -aEq "\[init\] $driver ended|has not answered for" && fail "$machine: the driver ended or stopped answering"
     # The kernel's part: the bus from the device tree, the v2m frame.
     # And the bridges in front of the disk's controller (K207): numbered,
     # and the BARs behind them placed in their windows.
     case $machine in
         ahci) bridges='; 1 bridge numbered, buses 0 to 1, [1-9][0-9]* BARs? behind them placed' ;;
         nvme) bridges='; 3 bridges numbered, buses 0 to 3, [1-9][0-9]* BARs? behind them placed' ;;
+        legacy) bridges='; 1 bridge numbered, buses 0 to 1, [2-9][0-9]* BARs? behind them placed' ;;
         *) bridges= ;;
     esac
     logged $machine "^\\[pci\\] PCI Express: configuration space at 0x4010000000, bus 0$bridges; $BRIDGE\$" \
@@ -142,7 +155,7 @@ for machine in ahci nvme usb; do
     # Every message given a way to arrive: none refused by the ITS.
     tr -d '\r' < "$LOG.$machine" | grep -aq '^\[irq\] ITS: no message' && fail "$machine: the ITS refused a device's message"
     logged $machine '^\[pci\] [0-9]+ of [0-9]+ functions handed to init' "the bus's functions were not handed to init"
-    logged $machine "^\\[init\\] started: .* $machine " "init did not start $machine"
+    logged $machine "^\\[init\\] started: .* $driver " "init did not start $driver"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the disk"
@@ -166,5 +179,10 @@ logged nvme '^\[nvme\] 03:00\.0 [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+
 logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' \
     "usb was not given the xHCI controller's registers"
 logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X was not used"
+# Its ports in the bridge's I/O window, a page of their own (from 0x1000:
+# the first page is the PC's legacy ports), and driven through them.
+logged legacy '^\[blk\] 01:00\.0 1af4:1001: ports 0x1000\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    "the legacy virtio disk was not given its ports in the bridge's I/O window"
+logged legacy '^\[blk\] virtio disk at 01:00\.0: 24576 sectors \(12288 KiB\).*MSI-X interrupts$' "blk did not drive the legacy virtio disk through its ports"
 
-echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch), interrupts as messages; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
+echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch, a legacy virtio disk's ports in a root port's I/O window), interrupts as messages; ahci, nvme, usb (xHCI, a stick) and blk (legacy virtio, through ports) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"

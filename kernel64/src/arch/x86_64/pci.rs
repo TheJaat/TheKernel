@@ -68,6 +68,18 @@ pub fn to_cpu(pci: u64) -> Option<u64> {
     Some(pci)
 }
 
+/// A PC's I/O BARs stay where the firmware put them: a port is reached
+/// by its own instructions, and a driver allowed port by port.
+pub fn place_io_bar(_bus: u8, base: u64, _size: u32) -> Option<u64> {
+    Some(base)
+}
+
+/// Ports are not memory on a PC.
+#[allow(dead_code)] // only the AArch64 side maps ports (process::map_ports)
+pub fn ports_page(_port: u32) -> Option<u64> {
+    None
+}
+
 /// Never needed on a PC: the firmware places every BAR.
 pub fn place_bar(_size: u64, _wide: bool) -> Option<(u64, u64)> {
     None

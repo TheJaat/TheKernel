@@ -39,6 +39,16 @@ static NUMBERED: AtomicU8 = AtomicU8::new(0);
 static COHERENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The windows for memory BARs: (above 4 GiB, the window).
 static WINDOWS: SpinLock<Vec<(bool, Window)>> = SpinLock::new(Vec::new());
+/// The host bridge's I/O window (K207): ports, which on AArch64 are
+/// memory - port `p` is at the CPU's `cpu + p - pci`. What is left of
+/// it for the first bus's I/O BARs, after the bridges'.
+static IO: SpinLock<Option<Window>> = SpinLock::new(None);
+/// The CPU's address of port 0, and the end of the ports the window
+/// has: for mapping a driver's ports (`ports_page`). 0, 0: none.
+static PORT_ZERO: AtomicU64 = AtomicU64::new(0);
+static PORTS_END: AtomicU64 = AtomicU64::new(0);
+/// Ports below this are the PC's legacy ones; never given to a BAR.
+const FIRST_PORT: u64 = 0x1000;
 
 /// Maps the host bridge's first bus and keeps its windows. False if
 /// there is no memory window to place devices in.
@@ -48,7 +58,17 @@ pub fn init(host: &PciHost) -> bool {
         match window.space {
             PciSpace::Memory32 => windows.push((false, Window::new(window.pci, window.cpu, window.size))),
             PciSpace::Memory64 => windows.push((true, Window::new(window.pci, window.cpu, window.size))),
-            PciSpace::Io => {} // ports: no instruction reaches them here
+            // Ports: no instruction reaches them here, but the window
+            // is memory too (K207). 16-bit ports only, from FIRST_PORT.
+            PciSpace::Io if IO.lock().is_none() && window.cpu >= window.pci && window.pci + window.size <= 0x1_0000 => {
+                let skip = FIRST_PORT.saturating_sub(window.pci).min(window.size);
+                if window.size > skip {
+                    *IO.lock() = Some(Window::new(window.pci + skip, window.cpu + skip, window.size - skip));
+                    PORT_ZERO.store(window.cpu - window.pci, Ordering::Relaxed);
+                    PORTS_END.store(window.pci + window.size, Ordering::Relaxed);
+                }
+            }
+            PciSpace::Io => {}
         }
     }
     if windows.is_empty() {
@@ -65,7 +85,8 @@ pub fn init(host: &PciHost) -> bool {
     // below 4 GiB, before any device on the first bus is placed in it.
     let done = {
         let mut windows = WINDOWS.lock();
-        windows.iter_mut().find(|(above, _)| !above).map(|(_, window)| pci::assign_bridges(&mut Numbering, host.first_bus, host.last_bus, window))
+        let mut io = IO.lock();
+        windows.iter_mut().find(|(above, _)| !above).map(|(_, window)| pci::assign_bridges(&mut Numbering, host.first_bus, host.last_bus, window, io.as_mut()))
     };
     kprintln!(
         "[pci] PCI Express: configuration space at {:#x}, bus {}{}; {}",
@@ -166,6 +187,32 @@ pub fn scan(config: &mut Config) -> Vec<Device> {
 /// The CPU's address for a BAR at `pci` on the bus, if a window holds it.
 pub fn to_cpu(pci: u64) -> Option<u64> {
     WINDOWS.lock().iter().find_map(|(_, window)| window.to_cpu(pci))
+}
+
+/// The port an I/O BAR on `bus` is to have (K207). Behind a bridge:
+/// where `pci::assign_bridges` put it, inside the bridge's I/O window - a
+/// page of its own already. On the first bus: a page of ports of its own
+/// (`pci::IO_SLOT`), always - wherever firmware put it, since firmware
+/// packs several devices' ports in a page, and a driver is given its
+/// ports by the page (`ports_page`). None if it has no place: no window,
+/// no room, or more than a page of ports.
+pub fn place_io_bar(bus: u8, base: u64, size: u32) -> Option<u64> {
+    if u64::from(size) > pci::IO_SLOT || IO.lock().is_none() {
+        return None;
+    }
+    if bus != FIRST_BUS.load(Ordering::Relaxed) {
+        // 0: the bridges had no room for it - left unplaced, unused.
+        return (base != 0).then_some(base);
+    }
+    IO.lock().as_mut()?.place(pci::IO_SLOT)
+}
+
+/// The CPU's address of the 4 KiB page of ports holding `port`, if the
+/// I/O window has it: what a process given that port maps (K207).
+pub fn ports_page(port: u32) -> Option<u64> {
+    let page = u64::from(port) & !0xFFF;
+    let end = PORTS_END.load(Ordering::Relaxed);
+    (page + 0x1000 <= end && page >= FIRST_PORT).then(|| PORT_ZERO.load(Ordering::Relaxed) + page)
 }
 
 /// A place for a memory BAR of `size` bytes: in a window below 4 GiB,
