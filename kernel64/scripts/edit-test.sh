@@ -47,8 +47,10 @@
 #   cat utf8                   the terminal draws it, beyond ASCII too
 #   calc                       (K121) 12+3*4 Ctrl+J: 24; Alt+F4
 #   view pics/pic.jpg          a JPEG (K122) fitted; + at its own size
-#   fileman pics               Down twice: pic.jpg's preview; Delete,
-#                              Ctrl+J: removed, after asking; Alt+F4
+#   cd pics, fileman           Down twice: pic.jpg's preview; Delete,
+#                              Ctrl+J: removed, after asking; Alt+F4;
+#                              cd. Started in pics: it lists /pics, not
+#                              /pics/pics (fixed 2026-12-04)
 #   settings                   Ctrl+J on its first button: pointer speed 0,
 #                              done by the display; Alt+F4
 #   echo done                  the shell has the keys again
@@ -160,7 +162,7 @@ steps="$steps $(keys 'display contrast on') ret see:high,contrast,on"
 steps="$steps $(keys 'calc') spc shift-7 ret see:[calc],window see:[app],high,contrast,on !screendump,$LOG.calc.ppm 1 2 shift-equal 3 shift-8 4 ctrl-j see:12+3*4,=,24 alt-f4 see:[calc],closed"
 steps="$steps $(keys 'display contrast off') ret see:high,contrast,off"
 steps="$steps $(keys 'view pics') slash $(keys 'pic') dot $(keys 'jpg') spc shift-7 ret see:[view],pics/pic.jpg: shift-equal see:own,size alt-f4 see:[view],closed"
-steps="$steps $(keys 'fileman pics') spc shift-7 ret see:[fileman],window down down see:preview,of,pic.jpg !screendump,$LOG.fileman.ppm delete see:asked:,Remove ctrl-j see:removed alt-f4 see:[fileman],closed"
+steps="$steps $(keys 'cd pics') ret ~ $(keys 'fileman') spc shift-7 ret see:[fileman],window down down see:preview,of,pic.jpg !screendump,$LOG.fileman.ppm delete see:asked:,Remove ctrl-j see:removed alt-f4 see:[fileman],closed $(keys 'cd') ret ~"
 steps="$steps $(keys 'settings') spc shift-7 ret see:[settings],window ctrl-j see:asked:,Pointer alt-f4 see:[settings],closed"
 steps="$steps $(keys 'echo done') ret ~"
 
@@ -214,10 +216,10 @@ said '\[term\] characters beyond ASCII: ' "the terminal did not draw cat's chara
 said '\[calc\] 12\+3\*4 = 24' "calc did not work out 12+3*4 (K121)"
 said '\[view\] pics/pic.jpg: 37x29, shown at 37x29' "view did not decode the JPEG (K122)"
 said '\[view\] at its own size' "view did not show the picture at its own size"
-said '\[fileman\] pics: 4 entries' "fileman did not list pics: .., note.txt, pic.jpg, pic.png"
+said '\[fileman\] /pics: 4 entries' "fileman did not list pics: .., note.txt, pic.jpg, pic.png"
 said '\[fileman\] preview of pic.jpg: a picture, 37x29' "fileman did not preview the JPEG"
 said '\[fileman\] asked: Remove pic.jpg\?' "fileman did not ask before removing"
-said '\[fileman\] removed pics/pic.jpg' "fileman did not remove pic.jpg"
+said '\[fileman\] removed /pics/pic.jpg' "fileman did not remove pic.jpg"
 said '\[settings\] asked: Pointer speed 0' "settings did not ask for pointer speed 0"
 said '\[display\] a window asked for a setting: 15 0' "the display did not take the setting from the window"
 [ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 4 ] || fail "edit did not end cleanly four times"
