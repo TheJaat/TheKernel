@@ -91,6 +91,7 @@ global_asm!(
     .global ap_trampoline_end
     .global ap_trampoline_cr3
     .global ap_trampoline_efer
+    .global ap_trampoline_cr4
     .global ap_trampoline_stack
     .global ap_trampoline_entry
     .global ap_trampoline_argument
@@ -126,8 +127,10 @@ ap_trampoline_start:
     movw    %ax, %ds
     movw    %ax, %es
     movw    %ax, %ss
-    movl    %cr4, %eax
-    orl     $0x20, %eax             # PAE
+    # PAE, and LA57 if the boot CPU walks five levels (K205): the boot
+    # CPU's bits, from ap_trampoline_cr4. Only those two: the rest of
+    # CR4 is copied once in long mode (mmu::set_control).
+    movl    (ap_trampoline_cr4 - ap_trampoline_start)(%ebx), %eax
     movl    %eax, %cr4
     movl    (ap_trampoline_cr3 - ap_trampoline_start)(%ebx), %eax
     movl    %eax, %cr3
@@ -170,6 +173,7 @@ ap_trampoline_start:
     .balign 8
 ap_trampoline_cr3:      .quad 0
 ap_trampoline_efer:     .quad 0
+ap_trampoline_cr4:      .quad 0
 ap_trampoline_stack:    .quad 0
 ap_trampoline_entry:    .quad 0
 ap_trampoline_argument: .quad 0
@@ -185,6 +189,7 @@ extern "C" {
     static ap_trampoline_end: u8;
     static ap_trampoline_cr3: u8;
     static ap_trampoline_efer: u8;
+    static ap_trampoline_cr4: u8;
     static ap_trampoline_stack: u8;
     static ap_trampoline_entry: u8;
     static ap_trampoline_argument: u8;
@@ -345,6 +350,9 @@ pub unsafe fn start(madt: &Madt) {
     phys_to_virt(PhysAddr::new(page)).as_mut_ptr::<u8>().copy_from_nonoverlapping(trampoline, length);
     set_field(page, &raw const ap_trampoline_cr3, climb.root().as_u64());
     set_field(page, &raw const ap_trampoline_efer, control.efer & !EFER_LMA);
+    const CR4_PAE: u64 = 1 << 5;
+    const CR4_LA57: u64 = 1 << 12;
+    set_field(page, &raw const ap_trampoline_cr4, CR4_PAE | (control.cr4 & CR4_LA57));
     set_field(page, &raw const ap_trampoline_entry, ap_main as *const () as u64);
 
     // The kernel's numbers of the CPUs that woke, in order: CPU n is

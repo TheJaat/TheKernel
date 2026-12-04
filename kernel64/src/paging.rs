@@ -211,6 +211,9 @@ mod rv {
     pub const KIND_MASK: u64 = 3 << 61;
 }
 
+/// Whether `Format::native()` is five levels (K205).
+static FIVE_LEVELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Which CPU's entries to write, and the shape of its tree (K162).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -231,6 +234,23 @@ impl Format {
     /// The format of the CPU this is compiled for. (The host tests are
     /// compiled for a PC and ask for the others by name.)
     pub const NATIVE: Format = if cfg!(target_arch = "aarch64") { Format::AArch64 } else { Format::X86_64 };
+
+    /// The format every new tree is made in: `NATIVE`, or x86_64's five
+    /// levels once `use_five_levels` was called (K205) - the loader
+    /// switched LA57 on, and the CPU walks every root as five levels.
+    pub fn native() -> Format {
+        if FIVE_LEVELS.load(core::sync::atomic::Ordering::Relaxed) && Format::NATIVE == Format::X86_64 {
+            Format::X86_64La57
+        } else {
+            Format::NATIVE
+        }
+    }
+
+    /// From now on `native()` is five levels. Called once, at boot, when
+    /// the CPU was found walking five, before any tree is made.
+    pub fn use_five_levels() {
+        FIVE_LEVELS.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
 
     /// How many levels the tree has: the root is level `levels()`, the
     /// last (4 KiB pages) level 1.
@@ -557,7 +577,7 @@ impl PageTables {
     /// `frame + offset` must be a writable virtual address of that frame.
     pub unsafe fn new(frames: &mut impl FrameSource, offset: u64) -> Option<PageTables> {
         // SAFETY: the caller's promise, passed on.
-        unsafe { PageTables::new_in(frames, offset, Format::NATIVE) }
+        unsafe { PageTables::new_in(frames, offset, Format::native()) }
     }
 
     /// `new`, for a named format.

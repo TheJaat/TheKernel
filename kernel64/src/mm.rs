@@ -349,6 +349,15 @@ pub fn init(memory: &BootMemory) {
     let nx = mmu::supports_no_execute();
     NO_EXECUTE.store(nx, Ordering::Relaxed);
 
+    // The shape the loader started the CPU on (K205): with five levels
+    // (LA57) CR3 is the root of a five-level tree, and so must be every
+    // tree made from here on - this one first.
+    if mmu::five_levels() {
+        kernel64::paging::Format::use_five_levels();
+    }
+    let format = kernel64::paging::Format::native();
+    kprintln!("[memory] page tables of {} levels ({:?})", format.levels(), format);
+
     // SAFETY: every frame the allocator has so far is in the reach, so
     // each new table can be written at its physical address (offset 0).
     let mut tables = unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table");

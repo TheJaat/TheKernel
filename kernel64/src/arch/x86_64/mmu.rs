@@ -72,6 +72,18 @@ pub fn supports_no_execute() -> bool {
     leaf.edx & (1 << 20) != 0
 }
 
+/// Whether the CPU walks five levels of page tables (CR4.LA57, K205).
+/// The loader decides: the bit can only change while paging is off, so
+/// the kernel finds it set or not, and makes every table it builds the
+/// same shape as the one it was started on.
+pub fn five_levels() -> bool {
+    const CR4_LA57: u64 = 1 << 12;
+    let cr4: u64;
+    // SAFETY: reading CR4 changes nothing.
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    cr4 & CR4_LA57 != 0
+}
+
 /// Turns on the protections the kernel's page tables rely on:
 ///   - EFER.NXE: the NO_EXECUTE bit means something (if supported)
 ///   - CR0.WP: read-only pages are read-only for the kernel too. Without

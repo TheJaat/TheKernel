@@ -124,6 +124,11 @@ pub fn supports_no_execute() -> bool {
     true
 }
 
+/// Four levels of 4 KiB pages here (bigger pages are K205's second part).
+pub fn five_levels() -> bool {
+    false
+}
+
 /// Maps the devices `map_early_device` mapped again, in `tables`, at
 /// the same addresses - so that whoever was given a pointer to one can
 /// go on using it when `tables` take over. From here on

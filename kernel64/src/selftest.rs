@@ -117,6 +117,39 @@ fn paging() {
         frames.free(frame);
     });
     kprintln!("[selftest] paging: map, alias through the direct map, unmap");
+    if kernel64::paging::Format::native().levels() == 5 {
+        five_level_page();
+    }
+}
+
+/// Above the 48-bit kernel half: an address a four-level CPU cannot
+/// even form (not canonical there), in the fifth level's first kernel
+/// entry (K205).
+const FIVE_LEVEL_PAGE: u64 = 0xFF00_0000_0000_0000;
+
+fn five_level_page() {
+    mm::with_memory(|tables, frames| {
+        let virt = VirtAddr::new(FIVE_LEVEL_PAGE);
+        let frame = frames.allocate().expect("no free frame");
+        tables
+            .map(virt, frame, PageSize::Size4K, Flags::WRITABLE | mm::no_execute(), frames)
+            .expect("mapping the five-level test page failed");
+        mmu::commit_mappings();
+        let page = virt.as_mut_ptr::<u64>();
+        let alias = phys_to_virt(frame).as_ptr::<u64>();
+        // SAFETY: both point at the frame just mapped, which nothing else
+        // uses; a CPU not walking five levels faults here, with the
+        // address in the report.
+        unsafe {
+            page.write_volatile(0x4C41_3537_0000_0005);
+            assert_eq!(alias.read_volatile(), 0x4C41_3537_0000_0005);
+        }
+        assert_eq!(tables.unmap(virt), Some(frame));
+        mmu::flush(FIVE_LEVEL_PAGE);
+        assert_eq!(tables.translate(virt), None);
+        frames.free(frame);
+    });
+    kprintln!("[selftest] paging: five levels - a page at {FIVE_LEVEL_PAGE:#x} mapped, written, read through the direct map, unmapped");
 }
 
 /// An immutable static, so it lands in .rodata.
