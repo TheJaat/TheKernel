@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use kernel64::devicetree::{PciHost, PciSpace};
+use kernel64::memory::addr::PAGE_SIZE;
 use kernel64::pci::{self, Address, ConfigSpace, Device, Window};
 use kernel64::sync::SpinLock;
 
@@ -47,8 +48,10 @@ static IO: SpinLock<Option<Window>> = SpinLock::new(None);
 /// has: for mapping a driver's ports (`ports_page`). 0, 0: none.
 static PORT_ZERO: AtomicU64 = AtomicU64::new(0);
 static PORTS_END: AtomicU64 = AtomicU64::new(0);
-/// Ports below this are the PC's legacy ones; never given to a BAR.
-const FIRST_PORT: u64 = 0x1000;
+/// Ports below this are the PC's legacy ones; never given to a BAR. A
+/// whole page of them (`IO_SLOT`): with 16 or 64 KiB pages the page that
+/// holds the legacy ones may not be given to a driver either (K205).
+pub const FIRST_PORT: u64 = pci::IO_SLOT;
 
 /// Maps the host bridge's first bus and keeps its windows. False if
 /// there is no memory window to place devices in.
@@ -207,17 +210,25 @@ pub fn place_io_bar(bus: u8, base: u64, size: u32) -> Option<u64> {
     IO.lock().as_mut()?.place(pci::IO_SLOT)
 }
 
-/// The CPU's address of the 4 KiB page of ports holding `port`, if the
-/// I/O window has it: what a process given that port maps (K207).
+/// The CPU's address of the page of ports holding `port`, if the I/O
+/// window has it: what a process given that port maps (K207). A page
+/// of the kernel's size, as the mapping is (K205).
 pub fn ports_page(port: u32) -> Option<u64> {
-    let page = u64::from(port) & !0xFFF;
+    let page = u64::from(port) & !(PAGE_SIZE - 1);
     let end = PORTS_END.load(Ordering::Relaxed);
-    (page + 0x1000 <= end && page >= FIRST_PORT).then(|| PORT_ZERO.load(Ordering::Relaxed) + page)
+    (page + PAGE_SIZE <= end && page >= FIRST_PORT).then(|| PORT_ZERO.load(Ordering::Relaxed) + page)
 }
 
 /// A place for a memory BAR of `size` bytes: in a window below 4 GiB,
 /// or, for a 64-bit BAR, above it if that is full. (bus, CPU) addresses.
+///
+/// At least a page of its own: a driver maps its BAR in whole pages
+/// (`MemoryObject::device`), and a small BAR packed next to another
+/// device's would hand it that device's registers too. With 4 KiB pages
+/// QEMU's BARs are 4 KiB or more anyway; with 16 or 64 KiB pages (K205)
+/// they are not.
 pub fn place_bar(size: u64, wide: bool) -> Option<(u64, u64)> {
+    let size = size.max(PAGE_SIZE);
     let mut windows = WINDOWS.lock();
     for high in [false, true] {
         if high && !wide {

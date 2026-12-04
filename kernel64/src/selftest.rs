@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr};
+use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_ORDER, BIG_PAGE_SIZE};
 use kernel64::paging::{Flags, PageSize};
 
 use crate::arch::{self, mmu};
@@ -48,9 +48,11 @@ fn frames() {
         // A block for a 2 MiB page (K90): on its own boundary, and given
         // back whole.
         let blocks = frames.free_blocks();
-        let big = frames.allocate_block(9).expect("no free 2 MiB block");
-        assert_eq!(big.as_u64() % (2 << 20), 0, "a 2 MiB block off its boundary");
-        frames.free_block(big, 9);
+        // (32 or 512 MiB with AArch64's bigger pages: K205.)
+        let order = BIG_PAGE_ORDER as usize;
+        let big = frames.allocate_block(order).expect("no free block for a big page");
+        assert_eq!(big.as_u64() % BIG_PAGE_SIZE, 0, "a big page's block off its boundary");
+        frames.free_block(big, order);
         assert_eq!(frames.free_blocks(), blocks, "a block given back did not join its buddies again");
 
         // The kernel's own memory must never be handed out: first
@@ -207,7 +209,7 @@ fn heap() {
     let (_, total_trimmed) = mm::heap_usage();
     let free_after = mm::with_frames(|frames| frames.free_frames());
     assert!(pages > 0, "the heap gave nothing back");
-    assert_eq!(total_trimmed + pages * 4096, total_after, "the heap's size did not come down by what it gave back");
+    assert_eq!(total_trimmed + pages * kernel64::memory::addr::PAGE_SIZE as usize, total_after, "the heap's size did not come down by what it gave back");
     assert!(free_after >= free_before + pages, "the frames given back are not free");
     // And it grows again.
     let again: Vec<u64> = (0..256 * 1024).collect();

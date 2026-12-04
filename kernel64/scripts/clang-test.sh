@@ -189,10 +189,10 @@ echo "$sources" > "$WORK/sources"
 # The build's linker options (TAAJ_LDFLAGS, and for AArch64 the 4 KiB
 # pages of TAAJ_A64_LDFLAGS), and what they name.
 echo "-static -nostdlib --gc-sections -s -T user.ld" > "$WORK/ldflags"
-[ "$ARCH" = aarch64 ] && echo "-z max-page-size=4096" >> "$WORK/ldflags"
+[ "$ARCH" = aarch64 ] && echo "-z max-page-size=4096 --defsym=TAAJ_SEGMENT_SPACING=0x10000" >> "$WORK/ldflags"
 "$TFSTOOL" put "$DISK" ldflags "$WORK/ldflags" > /dev/null || fail "cannot put ldflags on the disk"
 echo "-static -nostdlib -Wl,--gc-sections -s -T user.ld" > "$WORK/lflags"
-[ "$ARCH" = aarch64 ] && echo "-Wl,-z,max-page-size=4096" >> "$WORK/lflags"
+[ "$ARCH" = aarch64 ] && echo "-Wl,-z,max-page-size=4096 -Wl,--defsym=TAAJ_SEGMENT_SPACING=0x10000" >> "$WORK/lflags"
 "$TFSTOOL" put "$DISK" lflags "$WORK/lflags" > /dev/null || fail "cannot put lflags on the disk"
 "$TFSTOOL" put "$DISK" user.ld "$ROOT/user/user.ld" > /dev/null || fail "cannot put user.ld on the disk"
 "$TFSTOOL" put "$DISK" lib/libc.a "$C_BIN/libc.a" > /dev/null || fail "cannot put libc.a on the disk"

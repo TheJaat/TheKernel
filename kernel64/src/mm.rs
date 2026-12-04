@@ -228,19 +228,50 @@ pub fn with_memory<R>(f: impl FnOnce(&mut PageTables, &mut FrameAllocator) -> R)
     )
 }
 
-/// Maps `range` (physical) into the direct map with 2 MiB pages,
-/// skipping 2 MiB pages already there.
+/// Maps `range` (physical) into the direct map, rounded out to 2 MiB
+/// steps, skipping what is mapped already.
+///
+/// With 4 KiB pages every step is one big page. With AArch64's 16 or
+/// 64 KiB pages (K205) a big page is 32 or 512 MiB: rounding out to
+/// that would map up to 512 MiB that is not this memory - a device's
+/// registers, as ordinary cached memory, which the CPU may read ahead
+/// at any time. So the range is still rounded to 2 MiB, as it always
+/// was, and inside it a big page goes wherever one fits whole, pages
+/// everywhere else.
 fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range<u64>) {
-    let size = PageSize::Size2M.bytes();
+    const STEP: u64 = 2 * 1024 * 1024;
+    let big = PageSize::Size2M.bytes();
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
-    let mut physical = align_down(range.start, size);
-    while physical < align_up(range.end, size) {
+    let end = align_up(range.end, STEP);
+    let mut physical = align_down(range.start, STEP);
+    while physical < end {
         let virt = VirtAddr::new(DIRECT_MAP + physical);
-        match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
-            Ok(()) | Err(MapError::AlreadyMapped) => {}
-            Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
+        if physical % big == 0 && physical + big <= end {
+            match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
+                Ok(()) => {
+                    physical += big;
+                    continue;
+                }
+                // A big page there already: done. A table of pages
+                // (an earlier range's edge): fill it, below.
+                Err(MapError::AlreadyMapped) if tables.translate(virt).map(|t| t.page_size) == Some(big) => {
+                    physical += big;
+                    continue;
+                }
+                Err(MapError::AlreadyMapped) => {}
+                Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
+            }
         }
-        physical += size;
+        // Pages, to the next big page's boundary or the end.
+        let stop = align_up(physical + 1, big).min(end);
+        while physical < stop {
+            let virt = VirtAddr::new(DIRECT_MAP + physical);
+            match tables.map(virt, PhysAddr::new(physical), PageSize::Size4K, flags, frames) {
+                Ok(()) | Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => {}
+                Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
+            }
+            physical += PAGE_SIZE;
+        }
     }
 }
 
@@ -356,7 +387,7 @@ pub fn init(memory: &BootMemory) {
         kernel64::paging::Format::use_five_levels();
     }
     let format = kernel64::paging::Format::native();
-    kprintln!("[memory] page tables of {} levels ({:?})", format.levels(), format);
+    kprintln!("[memory] page tables of {} levels ({:?}), pages of {} KiB", format.levels(), format, PAGE_SIZE / 1024);
 
     // SAFETY: every frame the allocator has so far is in the reach, so
     // each new table can be written at its physical address (offset 0).
@@ -758,8 +789,12 @@ impl PhysicalMemory for DirectMap {
 /// belongs to someone else. Never unmapping means there is nothing to
 /// forget. The price is that the memory for the most threads there
 /// have ever been at once stays stacks.
-const STACK_SLOT: u64 = 64 * 1024;
-const STACK_SLOTS: u64 = 16 * 1024; // 1 GiB of address space
+///
+/// A slot is 64 KiB, or two pages if that is more (128 KiB with 64 KiB
+/// pages, K205): a guard page and at least one page of stack. A power
+/// of two, which the AArch64 vectors rely on (vectors.rs).
+pub const STACK_SLOT: u64 = if 2 * PAGE_SIZE > 64 * 1024 { 2 * PAGE_SIZE } else { 64 * 1024 };
+const STACK_SLOTS: u64 = (1 << 30) / STACK_SLOT; // 1 GiB of address space
 const STACK_PAGES: u64 = STACK_SLOT / PAGE_SIZE - 1;
 /// The bytes of a kernel stack below its top, all mapped.
 pub const STACK_BYTES: u64 = STACK_PAGES * PAGE_SIZE;

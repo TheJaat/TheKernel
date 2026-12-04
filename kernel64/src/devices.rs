@@ -186,7 +186,8 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
             // controller's table is usually among its registers.
             let msi_for_good = device.interrupt_kind() == Some(op::MSI);
             if let Some(start) = pci::msix(&mut config, address).and_then(|msix| msix.first_in(n as u8)).filter(|_| !msi_for_good) {
-                size = size.min(u64::from(start) & !0xFFF);
+                // Whole pages of the kernel's size: the mapping is.
+                size = size.min(u64::from(start) & !(kernel64::memory::addr::PAGE_SIZE - 1));
             }
             if size == 0 {
                 return Err(Error::AccessDenied); // all of it the kernel's

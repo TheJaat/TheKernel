@@ -170,7 +170,7 @@ impl Account {
 /// a sixteenth, at least 16 MiB - that no single program can take, so
 /// the services and the kernel's own page tables always find some.
 pub fn default_limit(free_pages: u64) -> u64 {
-    let reserve = (free_pages / 16).max(16 << 20 >> 12);
+    let reserve = (free_pages / 16).max((16 << 20) / crate::memory::addr::PAGE_SIZE);
     free_pages.saturating_sub(reserve)
 }
 

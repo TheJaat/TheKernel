@@ -30,10 +30,12 @@
 //! heap and page tables always find frames, and a program that runs the
 //! machine out of memory is told so instead of the kernel panicking.
 
-use super::addr::{PhysAddr, PAGE_SIZE};
+use super::addr::{PhysAddr, BIG_PAGE_ORDER, PAGE_SIZE};
 
-/// The biggest block: 2^10 frames, 4 MiB.
-pub const MAX_ORDER: usize = 10;
+/// The biggest block: 2^10 frames, 4 MiB - or, with AArch64's 16 or
+/// 64 KiB pages (K205), one order above a big page (2^12 or 2^14
+/// frames), so that a big page's block can be had at all.
+pub const MAX_ORDER: usize = if (BIG_PAGE_ORDER as usize) < 10 { 10 } else { BIG_PAGE_ORDER as usize + 1 };
 const ORDERS: usize = MAX_ORDER + 1;
 
 /// u64 words for `bits` bits, at least one.

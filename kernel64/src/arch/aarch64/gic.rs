@@ -525,13 +525,18 @@ unsafe fn write64(base: *mut u8, offset: usize, value: u64) {
     unsafe { base.add(offset).cast::<u64>().write_volatile(value) }
 }
 
-/// Memory for the ITS or the redistributor: 2^`order` pages, zeroed,
-/// written back to memory in case they read it past the caches. Its
-/// physical address and where the kernel sees it.
+/// Memory for the ITS or the redistributor: 2^`order` pages of 4 KiB -
+/// the GIC's unit, whatever the kernel's page (K205) - zeroed, written
+/// back to memory in case they read it past the caches. On its own size's
+/// boundary, as a block of frames is. Its physical address and where the
+/// kernel sees it.
 fn its_memory(order: usize) -> Option<(u64, *mut u8)> {
-    let physical = mm::with_frames(|frames| frames.allocate_block(order))?.as_u64();
+    // The same bytes in the kernel's pages: fewer of them, at least one.
+    let page_order = (kernel64::memory::addr::PAGE_SIZE.trailing_zeros() - 12) as usize;
+    let kernel_order = order.saturating_sub(page_order);
+    let physical = mm::with_frames(|frames| frames.allocate_block(kernel_order))?.as_u64();
     let virt = mm::DIRECT_MAP + physical;
-    let bytes = 4096u64 << order;
+    let bytes = kernel64::memory::addr::PAGE_SIZE << kernel_order;
     // SAFETY: frames just given to the kernel alone, in the direct map.
     unsafe { core::ptr::write_bytes(virt as *mut u8, 0, bytes as usize) };
     super::dma_sync(virt, bytes, true);

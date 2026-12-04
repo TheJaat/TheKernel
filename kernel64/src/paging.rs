@@ -44,7 +44,7 @@
 use core::fmt;
 use core::ops::{BitOr, BitOrAssign};
 
-use crate::memory::addr::{PhysAddr, VirtAddr, PAGE_SIZE};
+use crate::memory::addr::{PhysAddr, VirtAddr, BIG_PAGE_SIZE, PAGE_SIZE};
 use crate::memory::frame::FrameAllocator;
 
 /// What a mapping allows, and how it is to be treated.
@@ -179,7 +179,10 @@ mod a64 {
     /// Ignored by the CPU (bits 55-58 are the OS's): see `Flags::OWNED`.
     pub const OWNED: u64 = 1 << 55;
     /// The physical address: bits 12-47.
-    pub const ADDRESS_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+    /// Bits 12 to 47, less those inside a page: with 16 or 64 KiB pages
+    /// (K205) the low ones are not part of the address (with 64 KiB and
+    /// 52-bit addresses, bits 12-15 hold bits 48-51 - not used here).
+    pub const ADDRESS_MASK: u64 = 0x0000_FFFF_FFFF_F000 & !(super::PAGE_SIZE - 1);
 }
 
 /// The bits of a RISC-V entry (the privileged manual's names, Sv39,
@@ -253,12 +256,23 @@ impl Format {
     }
 
     /// How many levels the tree has: the root is level `levels()`, the
-    /// last (4 KiB pages) level 1.
+    /// last (pages) level 1. As many as the address's bits above the page
+    /// need, `index_bits` each: on AArch64 with 48-bit addresses 4 with
+    /// 4 KiB pages (12 + 4 x 9), 4 with 16 KiB (14 + 3 x 11, and a root of
+    /// 2 entries) and 3 with 64 KiB (16 + 2 x 13, and a root of 64) - K205.
     pub const fn levels(self) -> u32 {
+        let above = self.va_bits() - PAGE_SIZE.trailing_zeros();
+        above.div_ceil(self.index_bits())
+    }
+
+    /// How many bits of virtual address the tree translates: 48 on
+    /// x86_64 and AArch64, 57 with LA57, 39, 48 and 57 for RISC-V's Sv39,
+    /// Sv48, Sv57.
+    pub const fn va_bits(self) -> u32 {
         match self {
-            Format::Sv39 => 3,
-            Format::X86_64 | Format::AArch64 | Format::Sv48 => 4,
-            Format::X86_64La57 | Format::Sv57 => 5,
+            Format::Sv39 => 39,
+            Format::X86_64 | Format::AArch64 | Format::Sv48 => 48,
+            Format::X86_64La57 | Format::Sv57 => 57,
         }
     }
 
@@ -283,9 +297,15 @@ impl Format {
         PAGE_SIZE << (self.index_bits() * (level - 1))
     }
 
-    /// The entry at `level` for `virt`.
+    /// The entry at `level` for `virt`. The root takes only the bits
+    /// left below `va_bits` - fewer than a full table's when the levels
+    /// do not divide the address evenly (AArch64's 16 and 64 KiB pages):
+    /// the bits above are the sign, not an index.
     pub const fn index(self, virt: VirtAddr, level: u32) -> usize {
-        ((virt.as_u64() >> (PAGE_SIZE.trailing_zeros() + self.index_bits() * (level - 1))) as usize) & (self.entries() - 1)
+        let shift = PAGE_SIZE.trailing_zeros() + self.index_bits() * (level - 1);
+        let left = self.va_bits() - shift;
+        let bits = if left < self.index_bits() { left } else { self.index_bits() };
+        ((virt.as_u64() >> shift) as usize) & ((1usize << bits) - 1)
     }
 
     /// The root's entries for the kernel's half: its upper half.
@@ -509,7 +529,7 @@ impl PageSize {
     pub const fn bytes(self) -> u64 {
         match self {
             PageSize::Size4K => PAGE_SIZE,
-            PageSize::Size2M => 2 * 1024 * 1024,
+            PageSize::Size2M => BIG,
         }
     }
 }
@@ -558,8 +578,10 @@ pub struct Translation {
 /// is the format's).
 type Table = [u64];
 
-/// A big page's size: 2 MiB.
-const BIG: u64 = 2 * 1024 * 1024;
+/// A big page's size: 2 MiB with 4 KiB pages; 32 or 512 MiB with
+/// AArch64's 16 or 64 KiB (K205). `PageSize::Size2M` is this size,
+/// whatever it is: the name is the common case's.
+const BIG: u64 = BIG_PAGE_SIZE;
 
 /// One address space: a PML4 and everything under it.
 pub struct PageTables {

@@ -7,7 +7,11 @@
 //! entry.rs left one table empty: `boot_l2_device`, 512 entries of
 //! 2 MiB each, covering the top 1 GiB of the address space
 //! (`DEVICE_WINDOW`). `map_early_device` fills the next free entry and
-//! returns where the device now is.
+//! returns where the device now is. With 16 or 64 KiB pages (K205) the
+//! same GiB is the end of a bigger level 2 table: 32 entries of 32 MiB,
+//! or 2 of 512 MiB (`DEVICE_SLOTS`, `BLOCK_SIZE`). With so few, a device
+//! in a block already mapped shares it rather than take another: on
+//! QEMU's virt machine every early device is in one 512 MiB block.
 //!
 //! Why not reach the device at its physical address, through the low
 //! mapping entry.rs also made? That mapping is ordinary cached memory,
@@ -44,7 +48,7 @@ use core::arch::{asm, global_asm};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use kernel64::aarch64::{descriptor, BLOCK_SIZE, DEVICE_WINDOW, KERNEL_WINDOW, TEXT_OFFSET};
+use kernel64::aarch64::{descriptor, BLOCK_SIZE, DEVICE_SLOTS, DEVICE_WINDOW, KERNEL_WINDOW, TEXT_OFFSET};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
 use kernel64::memory::frame::FrameAllocator;
 use kernel64::paging::{Flags, PageSize, PageTables};
@@ -52,8 +56,8 @@ use kernel64::paging::{Flags, PageSize, PageTables};
 use crate::mm;
 
 extern "C" {
-    /// The table, in entry.rs.
-    static mut boot_l2_device: [u64; 512];
+    /// The device window's first entry, in entry.rs; `DEVICE_SLOTS` of them.
+    static mut boot_device_slots: [u64; DEVICE_SLOTS];
 }
 
 /// The next entry of the table not yet used.
@@ -62,17 +66,28 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// no longer part of what the CPU uses, and writing to it maps nothing.
 static EARLY_OVER: AtomicBool = AtomicBool::new(false);
 
-/// Maps the 2 MiB step that holds `physical` as device memory, and
-/// returns the address at which `physical` itself can now be used.
+/// Maps the block (2 MiB, or 32 or 512 MiB with bigger pages) that
+/// holds `physical` as device memory, and returns the address at which
+/// `physical` itself can now be used.
 ///
-/// Never undone, and at most 512 times: this is for the handful of
-/// devices needed before memory management starts. After it has
-/// started, `mm::map_mmio` is the way.
+/// Never undone, and at most `DEVICE_SLOTS` blocks: this is for the
+/// handful of devices needed before memory management starts. After it
+/// has started, `mm::map_mmio` is the way. Only the boot CPU calls it,
+/// before any other runs.
 pub fn map_early_device(physical: u64) -> *mut u8 {
     assert!(!EARLY_OVER.load(Ordering::Relaxed), "map_early_device after the memory manager started");
-    let slot = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(slot < 512, "no room left in the early device window");
     let step = physical & !(BLOCK_SIZE - 1);
+    // A block mapped already for an earlier device: the same entry.
+    // (Bits from the block size to 47 of an entry are where it points.)
+    for slot in 0..NEXT.load(Ordering::Relaxed).min(DEVICE_SLOTS) {
+        // SAFETY: the table is in the kernel's .bss and `slot` is inside it.
+        let entry = unsafe { (&raw const boot_device_slots).cast::<u64>().add(slot).read_volatile() };
+        if entry & 0x0000_FFFF_FFFF_FFFF & !(BLOCK_SIZE - 1) == step {
+            return (DEVICE_WINDOW + slot as u64 * BLOCK_SIZE + (physical - step)) as *mut u8;
+        }
+    }
+    let slot = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(slot < DEVICE_SLOTS, "no room left in the early device window");
     // SAFETY: the table is in the kernel's .bss, mapped and writable;
     // `slot` is inside it and - NEXT only counts up - was never used,
     // so no CPU can be relying on what the entry held. Going from "not
@@ -80,7 +95,7 @@ pub fn map_early_device(physical: u64) -> *mut u8 {
     // remembers a missing entry. `dsb` waits for the write to have
     // happened and `isb` makes the next instruction see it.
     unsafe {
-        (&raw mut boot_l2_device).cast::<u64>().add(slot).write_volatile(step | descriptor::DEVICE_BLOCK);
+        (&raw mut boot_device_slots).cast::<u64>().add(slot).write_volatile(step | descriptor::DEVICE_BLOCK);
         asm!("dsb ishst", "isb", options(nostack, preserves_flags));
     }
     (DEVICE_WINDOW + slot as u64 * BLOCK_SIZE + (physical - step)) as *mut u8
@@ -124,7 +139,8 @@ pub fn supports_no_execute() -> bool {
     true
 }
 
-/// Four levels of 4 KiB pages here (bigger pages are K205's second part).
+/// Never on AArch64: 48-bit addresses, in four levels of 4 or 16 KiB
+/// pages or three of 64 KiB (K205).
 pub fn five_levels() -> bool {
     false
 }
@@ -136,12 +152,12 @@ pub fn five_levels() -> bool {
 pub fn map_early_devices(tables: &mut PageTables, frames: &mut FrameAllocator) {
     EARLY_OVER.store(true, Ordering::Relaxed);
     let flags = Flags::WRITABLE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL | Flags::NO_EXECUTE;
-    for slot in 0..NEXT.load(Ordering::Relaxed).min(512) {
+    for slot in 0..NEXT.load(Ordering::Relaxed).min(DEVICE_SLOTS) {
         // SAFETY: the table is in the kernel's .bss and `slot` is
         // inside it; nothing writes to it any more.
-        let entry = unsafe { (&raw const boot_l2_device).cast::<u64>().add(slot).read_volatile() };
-        // Bits 21-47 of a 2 MiB entry are where it points.
-        let physical = PhysAddr::new(entry & 0x0000_FFFF_FFE0_0000);
+        let entry = unsafe { (&raw const boot_device_slots).cast::<u64>().add(slot).read_volatile() };
+        // Bits from the block size to 47 of a block entry are where it points.
+        let physical = PhysAddr::new(entry & 0x0000_FFFF_FFFF_FFFF & !(BLOCK_SIZE - 1));
         let virt = VirtAddr::new(DEVICE_WINDOW + slot as u64 * BLOCK_SIZE);
         tables
             .map(virt, physical, PageSize::Size2M, flags, frames)

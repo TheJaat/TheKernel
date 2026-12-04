@@ -101,6 +101,12 @@ python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/$TARGET/release/kernel64" 
 # Put in place in one step: another test may be booting the image that
 # is there now (the same one, unless the sources changed in between).
 "$OBJCOPY" -O binary "$HERE/target/$TARGET/release/kernel64" "$OUT/Image.$$" && mv -f "$OUT/Image.$$" "$OUT/Image"
+# The kernel with bigger pages (K205): 16 and 64 KiB, the same sources.
+for pages in 16k 64k; do
+    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features pages-$pages --target-dir target/aarch64-pages-$pages)
+    python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/aarch64-pages-$pages/$TARGET/release/kernel64" > /dev/null
+    "$OBJCOPY" -O binary "$HERE/target/aarch64-pages-$pages/$TARGET/release/kernel64" "$OUT/Image-pages-$pages"
+done
 for fault in null page rodata nx stack thread-stack; do
     (cd "$HERE" && cargo build --release --quiet --target $TARGET --features fault-$fault --target-dir target/aarch64-fault-$fault)
     python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/aarch64-fault-$fault/$TARGET/release/kernel64" > /dev/null
@@ -144,7 +150,7 @@ boot() {
     echo "aarch64: boot '$name'"
     # One boot slot for each CPU the machine has, as far as the kernel
     # will use them: they all run at once.
-    if ! SLOTS=$((cpus > 16 ? 16 : cpus)) "$HERE/scripts/aarch64-boot.sh" "$OUT/Image" "$log"; then
+    if ! SLOTS=$((cpus > 16 ? 16 : cpus)) "$HERE/scripts/aarch64-boot.sh" "$OUT/${IMAGE:-Image}" "$log"; then
         fail "the boot did not finish"
         return
     fi
@@ -393,6 +399,15 @@ MACHINE=,virtualization=on,gic-version=3 job el2v3 boot el2v3 2 512 1 3 smc
 # has memory handed over in the second go.
 CPU=cortex-a53 MEMORY=6G job a53 boot a53 1 6144 1 2 hvc
 CPU=max MEMORY=128M MACHINE=,gic-version=3 job max boot max 1 128 1 3 hvc
+# Bigger pages (K205): the whole boot as above, with 16 KiB pages (four
+# levels; QEMU's "max" CPU, as a cortex-a72 has no 16 KiB granule) and
+# with 64 KiB (three levels; the cortex-a72 has those), on four CPUs, the
+# two interrupt controllers and both levels the loader may enter at.
+CPU=max IMAGE=Image-pages-16k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k boot pages-16k 1 512 4 2 hvc
+CPU=max IMAGE=Image-pages-16k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k-el2v3 boot pages-16k-el2v3 2 512 4 3 smc
+IMAGE=Image-pages-64k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k boot pages-64k 1 512 4 2 hvc
+CPU=max IMAGE=Image-pages-64k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k-el2v3 boot pages-64k-el2v3 2 512 4 3 smc
+# And the plain 4 KiB kernel says so.
 # More CPUs than one. Four, on each version of the interrupt controller
 # (CPUs interrupt each other in a different way on each) and entered
 # at each level (the firmware is asked by a different instruction,

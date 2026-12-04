@@ -699,9 +699,10 @@ fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, mem
 
     let (width, height) = SCREEN;
     let stride = width * 4;
-    let pages = (u64::from(stride) * u64::from(height)).div_ceil(4096);
+    let page_size = kernel64::memory::addr::PAGE_SIZE;
+    let pages = (u64::from(stride) * u64::from(height)).div_ceil(page_size);
     let Some((pixels, physical)) = MemoryObject::contiguous(pages) else {
-        kprintln!("[screen] no {} KiB of contiguous memory for the pixels", pages * 4);
+        kprintln!("[screen] no {} KiB of contiguous memory for the pixels", pages * page_size / 1024);
         return None;
     };
     // The request and the description it carries, in one page of its
@@ -740,7 +741,7 @@ fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, mem
             return None;
         }
     }
-    kprintln!("[screen] ramfb: {width}x{height}, 32 bits a pixel, {} KiB at {physical:#x}", pages * 4);
+    kprintln!("[screen] ramfb: {width}x{height}, 32 bits a pixel, {} KiB at {physical:#x}", pages * page_size / 1024);
     let description = abi::FramebufferInfo {
         width,
         height,

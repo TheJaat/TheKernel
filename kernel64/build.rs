@@ -11,6 +11,18 @@ fn main() {
     let script = if arch == "aarch64" { "linker-aarch64.ld" } else { "linker.ld" };
     println!("cargo:rustc-link-arg-bins=-T{dir}/{script}");
     println!("cargo:rerun-if-changed={script}");
+    // The page size the image's parts are aligned to (linker-aarch64.ld):
+    // memory/addr.rs's PAGE_SIZE, which the features choose (K205).
+    if arch == "aarch64" {
+        let page = if std::env::var_os("CARGO_FEATURE_PAGES_64K").is_some() {
+            0x10000
+        } else if std::env::var_os("CARGO_FEATURE_PAGES_16K").is_some() {
+            0x4000
+        } else {
+            0x1000
+        };
+        println!("cargo:rustc-link-arg-bins=--defsym=KERNEL_PAGE={page:#x}");
+    }
 
     // For the `big-image` feature: megabytes of ballast that
     // cannot be compressed away or mistaken for zeroes, and that the

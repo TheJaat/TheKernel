@@ -30,6 +30,11 @@ PHDRS
     data   PT_LOAD FLAGS(6);    /* RW- */
 }
 
+/* KERNEL_PAGE is the kernel's page size, given by build.rs: 4K, or
+ * 16K or 64K with `pages-16k`/`pages-64k` (K205). mm.rs maps each part
+ * of the image page by page with its own permissions, so no page may
+ * hold two parts. */
+
 SECTIONS
 {
     . = KERNEL_WINDOW + TEXT_OFFSET;
@@ -42,7 +47,7 @@ SECTIONS
         *(.text .text.*)
     } :text
 
-    . = ALIGN(4K);
+    . = ALIGN(KERNEL_PAGE);
     __text_end = .;
     __rodata_start = .;
     .rodata :
@@ -50,7 +55,7 @@ SECTIONS
         *(.rodata .rodata.*)
     } :rodata
 
-    . = ALIGN(4K);
+    . = ALIGN(KERNEL_PAGE);
     __rodata_end = .;
     __data_start = .;
     .data :
@@ -63,7 +68,7 @@ SECTIONS
      * kernel's first instructions zero this range themselves - eight
      * bytes at a time, which is why both ends are aligned. The header
      * tells the loader how much memory to leave for it. */
-    . = ALIGN(4K);
+    . = ALIGN(KERNEL_PAGE);
     __bss_start = .;
     .bss (NOLOAD) :
     {
@@ -73,7 +78,7 @@ SECTIONS
         *(COMMON)
     } :data
 
-    . = ALIGN(4K);
+    . = ALIGN(KERNEL_PAGE);
     __bss_end = .;
     __data_end = .;
     __kernel_end = .;

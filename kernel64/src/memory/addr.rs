@@ -27,6 +27,15 @@ compile_error!("one page size: pages-16k or pages-64k, not both");
 compile_error!("bigger pages are AArch64's: an x86_64 page is 4 KiB");
 const _: () = assert!(PAGE_SIZE >= abi::PAGE_SIZE_MIN && PAGE_SIZE.is_power_of_two());
 
+/// A big page (K90, K91): what one entry of the table above the last
+/// maps - a table is one page of 8-byte entries, so `PAGE_SIZE / 8`
+/// pages. 2 MiB with 4 KiB pages (x86_64, and AArch64's default);
+/// 32 MiB with 16 KiB, 512 MiB with 64 KiB (K205). `BIG_PAGE_ORDER` is
+/// its size in the frame allocator's orders: 9, 11 or 13.
+pub const BIG_PAGE_ORDER: u32 = PAGE_SIZE.trailing_zeros() - 3;
+pub const BIG_PAGE_FRAMES: u64 = 1 << BIG_PAGE_ORDER;
+pub const BIG_PAGE_SIZE: u64 = PAGE_SIZE * BIG_PAGE_FRAMES;
+
 /// Rounds down to a multiple of `align`, which must be a power of two.
 pub const fn align_down(value: u64, align: u64) -> u64 {
     value & !(align - 1)
