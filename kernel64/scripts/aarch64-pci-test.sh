@@ -6,9 +6,11 @@
 # interrupts are messages through the GIC's v2m frame. Three machines,
 # booted at once:
 #
-#   ahci    the disk on an AHCI controller, port 0
-#   nvme    the disk on an NVMe controller
-#   usb     the disk a USB stick on an xHCI controller
+#   ahci    the disk on an AHCI controller, port 0 - behind a PCI
+#           Express root port (K207: a bridge the kernel numbers)
+#   nvme    the disk on an NVMe controller - behind a switch, behind a
+#           root port: three bridges, one inside another
+#   usb     the disk a USB stick on an xHCI controller, on the first bus
 #
 # On each: the kernel's bus and the driver's registers and interrupt,
 # the disk's size, `disk check`, files read and written, a program
@@ -79,9 +81,9 @@ boot() { # boot NAME QEMU_ARGS
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
     KEYS="$typed" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
-boot ahci "-device ahci,id=sata -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
+boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
 AHCI=$!
-boot nvme "-drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0" &
+boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down" &
 NVME=$!
 boot usb "-device qemu-xhci,id=xhci -drive file=$DISK.usb,format=raw,if=none,id=d0 -device usb-storage,bus=xhci.0,drive=d0" &
 USB=$!
@@ -107,8 +109,15 @@ for machine in ahci nvme usb; do
     printf '%s\n' "$text" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "$machine: the kernel stopped"
     printf '%s\n' "$text" | grep -aEq "\[init\] $machine ended|has not answered for" && fail "$machine: the driver ended or stopped answering"
     # The kernel's part: the bus from the device tree, the v2m frame.
-    logged $machine "^\\[pci\\] PCI Express: configuration space at 0x4010000000, bus 0; $BRIDGE\$" \
-        "the kernel did not find the PCI Express bus in the device tree (or not as the tree says: $BRIDGE)"
+    # And the bridges in front of the disk's controller (K207): numbered,
+    # and the BARs behind them placed in their windows.
+    case $machine in
+        ahci) bridges='; 1 bridge numbered, buses 0 to 1, [1-9][0-9]* BARs? behind them placed' ;;
+        nvme) bridges='; 3 bridges numbered, buses 0 to 3, [1-9][0-9]* BARs? behind them placed' ;;
+        *) bridges= ;;
+    esac
+    logged $machine "^\\[pci\\] PCI Express: configuration space at 0x4010000000, bus 0$bridges; $BRIDGE\$" \
+        "the kernel did not find the PCI Express bus in the device tree (or not as the tree says: bridges '$bridges', $BRIDGE)"
     if [ -n "$TREE" ]; then
         logged $machine '^\[dma\] [0-9]+ pages at 0x[0-9a-f]+ for a device that does not see the caches: mapped uncached \(K206\)$' \
             "the driver's DMA memory was not mapped uncached"
@@ -134,12 +143,12 @@ done
 # a message.
 logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI' \
     "ahci was not given the controller's registers and a message interrupt"
-logged ahci '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), .*MSI' \
+logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), .*MSI' \
     "ahci did not find the disk on port 0"
-logged nvme '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+logged nvme '^\[nvme\] 03:00\.0 [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "nvme was not given the controller's registers and an MSI-X interrupt"
 logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' \
     "usb was not given the xHCI controller's registers"
 logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X was not used"
 
-echo "PCI Express on AArch64$HOW: the bus from the device tree, BARs placed by the kernel, interrupts through the v2m frame; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
+echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch), interrupts through the v2m frame; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
