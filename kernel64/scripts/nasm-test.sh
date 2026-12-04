@@ -132,12 +132,27 @@ grep -a 'has not answered for' "$LOG" && fail "a service stopped answering durin
 sed -e "s|^cd /bl\$|cd $WORK/bl|" -e "s|^nasm |$HOST_NASM |" -e "s|^ndisasm |$HOST_NDISASM |" \
     "$WORK/bl/assemble" > "$WORK/assemble.sh"
 (sh -e "$WORK/assemble.sh" > "$WORK/assemble.out" 2>&1) || fail "the host's nasm failed (see $WORK/assemble.out)"
+# A listing with -Lm shows NASM's own macros, the clock's among them
+# (__?TIME?__, __?POSIX_TIME?__ ...: NASM always defines them, and has
+# no SOURCE_DATE_EPOCH): two runs seconds apart differ there and only
+# there. In the listings those lines are left out of the comparison;
+# the code itself - every other file - is compared whole.
+CLOCK='%define __[?](UTC_)?(DATE|TIME)(_NUM)?[?]__|%define __[?]POSIX_TIME[?]__'
 count=0
 for file in $OUTPUTS; do
     "$TFSTOOL" get "$DISK" "bl/$file" > "$WORK/got" || fail "bl/$file cannot be read off the disk"
-    cmp -s "$WORK/bl/$file" "$WORK/got" \
-        || fail "$file, written by nasm on TheTaaJ, is not what the same nasm on the host writes (see $WORK)"
+    case $file in
+    *.lst)
+        grep -avE "$CLOCK" "$WORK/bl/$file" > "$WORK/want.lst"
+        grep -avE "$CLOCK" "$WORK/got" > "$WORK/got.lst"
+        [ "$(grep -acE "$CLOCK" "$WORK/got")" -ge 5 ] || fail "$file, written by nasm on TheTaaJ, has not the clock's macros it should (see $WORK)"
+        cmp -s "$WORK/want.lst" "$WORK/got.lst" \
+            || fail "$file, written by nasm on TheTaaJ, is not what the same nasm on the host writes, the clock aside (see $WORK)" ;;
+    *)
+        cmp -s "$WORK/bl/$file" "$WORK/got" \
+            || fail "$file, written by nasm on TheTaaJ, is not what the same nasm on the host writes (see $WORK)" ;;
+    esac
     count=$((count + 1))
 done
-echo "nasm on TheTaaJ ($ARCH) assembled the BIOS loader: all $count files byte for byte as on the host ($OUTPUTS), and bad.asm's error said where"
+echo "nasm on TheTaaJ ($ARCH) assembled the BIOS loader: all $count files byte for byte as on the host ($OUTPUTS; the listing but for the clock's macros), and bad.asm's error said where"
 exit 0
