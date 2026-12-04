@@ -109,7 +109,10 @@ has limit '^bigmem: limit lowered to 64 MiB, raising it refused$' "the limit was
 has limit '^bigmem: my limit is 64 MiB$' "the program bigmem started did not get its lowered limit"
 has limit '"bigmem" killed: out of memory - 64 MiB used, its limit is 64 MiB' "bigmem was not ended at its limit"
 has overflow '"bigmem" killed: ' "running off a thread's stack did not end the program"
-has exhaust '^bigmem: holding 2048 MiB' "bigmem hold did not hold its 2 GiB"
+# (No "^": bigmem hold runs in the background, and what it says can
+# land after the shell's prompt - "taaj:/> bigmem: holding 2048 MiB",
+# twice on the night of 2026-12-02 and once on net-7's test.)
+has exhaust 'bigmem: holding 2048 MiB' "bigmem hold did not hold its 2 GiB"
 has exhaust 'bigmem: exhaust: memory low after [0-9]+ MiB' "bigmem exhaust never saw the pressure signal"
 has exhaust 'bigmem: hold: memory is running low - the signal came' "bigmem hold was never woken by the pressure signal"
 has exhaust '"bigmem" killed: out of memory - the machine has none left' "bigmem exhaust was not ended when the machine ran out"
