@@ -170,6 +170,10 @@ class Wire:
                 else:
                     self.unasked += 1
             return ("arp", operation, sender_mac, sender_ip, target_mac, target_ip, to)
+        # The network service's IPv6 (K36): its address checked, routers
+        # asked for. This router speaks IPv4 alone, and says nothing.
+        if kind == b"\x86\xdd":
+            return None
         if kind != IPV4:
             self.fault(f"a frame of type {kind.hex()}, which this machine should not send")
             return None

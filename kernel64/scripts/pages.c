@@ -482,6 +482,71 @@ static void private_checks(void)
     unlink("p.priv");
 }
 
+/* J79: a private mapping of a file is the file service's sealed copy,
+ * counted against the service - the same copy for every program that
+ * maps the same bytes of the same file, unchanged since. */
+static void service_copy_checks(void)
+{
+    check(make_file("p.copy", 64 * P, 's') == 0, "a file of 64 pages");
+    int fd = open("p.copy", O_RDONLY);
+    check(fd >= 0, "opened to read");
+    if (fd < 0)
+        return;
+    long before = used();
+    char *a = mmap(NULL, 64 * P, PROT_READ, MAP_PRIVATE, fd, 0);
+    long cost = used() - before;
+    check(a != MAP_FAILED && a[0] == 's' && a[64 * P - 1] == 's', "mapped: the file's bytes");
+    check(cost < 16 * P, "the file service's copy: not counted against this program");
+    pid_t child;
+    char *argv[] = {"pages", "map-copy", NULL};
+    int status = 0;
+    check(posix_spawnp(&child, "pages", NULL, NULL, argv, environ) == 0 && waitpid(child, &status, 0) == child
+              && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "another program mapping the same bytes is given the same copy");
+    /* Changed: the next mapping is a new copy; the first keeps its own. */
+    int writer = open("p.copy", O_WRONLY);
+    check(writer >= 0 && pwrite(writer, "T", 1, P + 3) == 1, "the file changed");
+    if (writer >= 0)
+        close(writer);
+    char *b = mmap(NULL, 64 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(b != MAP_FAILED && b[P + 3] == 'T' && a != MAP_FAILED && a[P + 3] == 's', "a new mapping sees the change; the old one does not");
+    if (b != MAP_FAILED) {
+        b[0] = 'W';
+        check(b[0] == 'W' && a[0] == 's' && byte_at("p.copy", 0) == 's', "a copy-on-write page written: the writer's own");
+        munmap(b, 64 * P);
+    }
+    /* Shorter, within the same last page: the file's bytes to the page's
+     * end, not zeros - whichever mapping made the copy. */
+    char *c = mmap(NULL, 100, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *d = mmap(NULL, 200, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(c != MAP_FAILED && d != MAP_FAILED && c[150] == 's' && d[150] == 's' && d[P - 1] == 's', "the last page holds the file's bytes to its end");
+    if (c != MAP_FAILED)
+        munmap(c, 100);
+    if (d != MAP_FAILED)
+        munmap(d, 200);
+    if (a != MAP_FAILED)
+        munmap(a, 64 * P);
+    close(fd);
+    printf("pages: the file service's copy: the first mapping cost %ld KiB\n", cost / 1024);
+    unlink("p.copy");
+}
+
+/* The child of J79's check: maps p.copy as its parent did. Exits 0 if
+ * the bytes are the file's and the mapping cost it next to nothing. */
+static int map_copy(void)
+{
+    int fd = open("p.copy", O_RDONLY);
+    if (fd < 0)
+        return 1;
+    long before = used();
+    char *m = mmap(NULL, 64 * P, PROT_READ, MAP_PRIVATE, fd, 0);
+    long cost = used() - before;
+    int right = m != MAP_FAILED && m[0] == 's' && m[32 * P] == 's' && m[64 * P - 1] == 's';
+    printf("pages: another program's mapping of the same bytes cost it %ld KiB; %s\n", cost / 1024, right ? "the file's bytes" : "WRONG bytes");
+    close(fd);
+    return right && cost < 16 * P ? 0 : 1;
+}
+
 /* Initialised data over three pages, which a program started from a
  * sealed file shares with it until it writes them (K87). */
 static char cow_data[3 * 4096] = {'c', 'o', 'w'};
@@ -577,6 +642,8 @@ int main(int argc, char **argv)
         return write_used();
     if (argc > 1 && strcmp(argv[1], "cow") == 0)
         return cow();
+    if (argc > 1 && strcmp(argv[1], "map-copy") == 0)
+        return map_copy();
 
     struct sigaction action;
     memset(&action, 0, sizeof action);
@@ -590,6 +657,7 @@ int main(int argc, char **argv)
     race_checks();
     shared_checks();
     private_checks();
+    service_copy_checks();
     sharing_checks();
     if (failures == 0)
         printf("pages: %d checks, all passed\n", checks);
