@@ -1,0 +1,80 @@
+#!/bin/sh
+# vector-test.sh - the vector registers kept per thread (sched-6: XSAVE).
+#
+#   usage: vector-test.sh IMAGE DISK LOG VECTOR
+#
+# VECTOR is vector.c (next to this script) built for x86_64. Two boots:
+#
+#   1. QEMU's usual CPU, which has neither XSAVE nor AVX: the kernel
+#      saves with fxsave, says so, and vector finds no AVX offered.
+#   2. -cpu max, which has both (under KVM the host's CPU, under TCG
+#      QEMU's): the kernel saves with xsave, x87 SSE AVX at least, and
+#      vector's threads and signal handlers keep every YMM register.
+
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+VECTOR=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
+rm -rf "$WORK"
+mkdir -p "$WORK"
+
+rm -f "$DISK"
+"$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+"$TFSTOOL" put "$DISK" vector "$VECTOR" > /dev/null || fail "cannot put vector on the disk"
+
+boot() { # boot LOG CPU
+    cpu=
+    [ "$2" = max ] && cpu="-cpu max"
+    DISK="$DISK" KEYS="$steps" QEMU_ARGS="$cpu" "$HERE/qemu-boot.sh" "$IMAGE" "$1" 60
+}
+healthy() { # healthy LOG
+    grep -aq 'not reached' "$1" && fail "$(grep -a 'not reached' "$1" | head -1)"
+    grep -a 'has not answered for' "$1" && fail "a service stopped answering during the test"
+    grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$1" && fail "the kernel failed"
+    grep -aE '"vector" (killed|stopped)|vector was (killed|ended)' "$1" && fail "vector did not end by itself"
+    return 0
+}
+
+steps="$(keys 'vector') ret ~~ $(keys 'echo == end ==') ret ~"
+
+echo "Booting x86_64 on QEMU's usual CPU: no XSAVE, no AVX (log: $LOG)..."
+boot "$LOG" usual
+tr -d '\r' < "$LOG" > "$WORK/log"
+grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
+grep -aEq '^\[cpu\] each thread.s registers: x87 SSE, by FXSAVE \(512 bytes\)' "$WORK/log" \
+    || fail "on QEMU's usual CPU the kernel did not say it saves x87 and SSE with fxsave"
+grep -aEq '^vector: no AVX here \(OSXSAVE 0, AVX 0\)' "$WORK/log" || fail "vector did not find AVX turned off"
+healthy "$WORK/log"
+
+echo "Booting x86_64 again on -cpu max: XSAVE and AVX (log: $LOG.max)..."
+boot "$LOG.max" max
+tr -d '\r' < "$LOG.max" > "$WORK/max"
+grep -aq '^== end ==$' "$WORK/max" || fail "the second boot's steps did not all run"
+SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE \([0-9]+ bytes\)' "$WORK/max" | head -1)
+[ -n "$SAVED" ] || fail "on -cpu max the kernel did not save AVX's registers with xsave"
+grep -aEq '^vector: AVX on: XCR0 0x[0-9a-f]+' "$WORK/max" || fail "vector did not find AVX on"
+grep -a '^vector: ' "$WORK/max" | grep -av 'AVX on\|threads:\|signals:' | head -5
+grep -aEq '^vector: threads: 8 threads x 300 switches, every YMM register kept' "$WORK/max" \
+    || fail "threads did not keep their YMM registers across switches"
+grep -aEq '^vector: signals: 20 handlers that used AVX, the interrupted code.s YMM registers kept' "$WORK/max" \
+    || fail "a signal handler's AVX changed the YMM registers of the code it interrupted"
+healthy "$WORK/max"
+
+echo "$SAVED"
+grep -a '^vector: ' "$WORK/max"
+echo "the vector registers (x86_64): fxsave on a CPU without XSAVE, xsave with AVX on one with it; 8 threads kept every YMM register across switches, and 20 signal handlers using AVX left the interrupted code's alone"

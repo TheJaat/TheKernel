@@ -93,6 +93,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // From here on, a CPU fault is a message rather than a reboot.
     arch::init_cpu();
     kprintln!("[cpu] GDT, TSS and IDT loaded");
+    let (how, parts, bytes) = arch::context::saved_state();
+    kprintln!("[cpu] each thread's registers: {parts}, by {how} ({bytes} bytes)");
     arch::breakpoint();
     kprintln!("[cpu] resumed after the breakpoint - exceptions round-trip");
 
