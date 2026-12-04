@@ -292,7 +292,8 @@ boot() {
     # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
     # where 6124 to 6127 were allowed. Under 8 until K25 made every
     # program a static PIE, its relocations in its file: the image grew
-    # by 128 KiB, and that boot found 6119 MiB where 6120 to 6127 were.)
+    # by 128 KiB, and that boot found 6119 MiB where 6120 to 6127 were.
+    # K36's IPv6 took it 64 KiB lower again, inside the 16.)
     need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 16)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
