@@ -717,6 +717,12 @@ impl Scheduler {
         (0..self.cpu_count()).find(|&c| self.cpus[c].current.load(SeqCst) == id)
     }
 
+    /// Whether `cpu` runs its idle thread now (as published at its last
+    /// switch): a wake-up for it would need an interrupt.
+    pub fn idling(&self, cpu: usize) -> bool {
+        cpu < self.cpu_count() && self.cpus[cpu].idling.load(SeqCst)
+    }
+
     /// Whether `id` is some CPU's idle thread.
     pub fn is_idle(&self, id: ThreadId) -> bool {
         (0..self.cpu_count()).any(|c| self.cpus[c].idle.load(SeqCst) == id)

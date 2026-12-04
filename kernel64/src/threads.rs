@@ -647,6 +647,11 @@ pub fn names() -> Vec<&'static str> {
 }
 
 /// How many CPUs run threads.
+/// Whether `cpu` is idling right now (the wake-up self-test).
+pub fn cpu_idling(cpu: usize) -> bool {
+    policy().idling(cpu)
+}
+
 pub fn cpus() -> usize {
     policy().cpu_count()
 }

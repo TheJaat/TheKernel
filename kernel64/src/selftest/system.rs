@@ -154,6 +154,14 @@ pub fn wakeups() {
     };
     let pokes = interrupts::pokes();
     let mut times: Vec<u64> = Vec::with_capacity(ROUNDS);
+    // Rounds woken while another CPU idled. Only those need an interrupt:
+    // a CPU busy with another thread (a service starting, a worker of
+    // the boot) takes the sleeper at its next switch, with no interrupt.
+    // Counting every round asked for an interrupt per round however busy
+    // the machine was: on a host running many boots, "only 18 CPUs were
+    // interrupted in 40 wake-ups" stopped a whole boot (2026-12-04, as
+    // "only 0" did on AArch64 in the night of 2026-12-01).
+    let mut judged = 0usize;
     for round in 1..=ROUNDS {
         // Long enough for the sleeper to be asleep and off its CPU.
         threads::sleep(2);
@@ -162,6 +170,17 @@ pub fn wakeups() {
         // different part of the 10 ms each round - one lucky distance
         // would make every round look quick.
         spin_until(arch::clock() + (round as u64 * 37 % 10) * 1000 * per_microsecond);
+        // Another CPU idling, waited for a little (up to 2 ms): then this
+        // round is one an interrupt must start. This thread's CPU asked
+        // each round: its sleep may have ended on another.
+        let me = arch::cpu();
+        let deadline = arch::clock() + 2000 * per_microsecond;
+        while !(0..threads::cpus()).any(|c| c != me && threads::cpu_idling(c)) && arch::clock() < deadline {
+            core::hint::spin_loop();
+        }
+        if (0..threads::cpus()).any(|c| c != me && threads::cpu_idling(c)) {
+            judged += 1;
+        }
         let start = arch::clock();
         shared.asked.store(round, Ordering::Release);
         shared.queue.wake_all();
@@ -182,9 +201,18 @@ pub fn wakeups() {
     // a tick is 10 000 microseconds and the median here is usually a
     // few hundred, but on an emulator sharing a busy host it has been
     // three thousand, and no limit tells that from a lucky run of ticks.
-    assert!(told >= ROUNDS as u64 / 2, "only {told} CPUs were interrupted in {ROUNDS} wake-ups");
+    // What is required: about one interrupt for each round woken while
+    // another CPU idled - half of them at least, for an idler that woke
+    // by itself between the look and the wake-up. Too few such rounds
+    // (every other CPU busy nearly all the time) judge nothing, and say
+    // so: a quiet boot still catches a kernel that never interrupts.
+    if judged >= ROUNDS / 4 {
+        assert!(told >= judged as u64 / 2, "only {told} CPUs were interrupted in {judged} wake-ups with a CPU idling");
+    } else {
+        kprintln!("[selftest] wake-ups: other CPUs were busy in {} of {ROUNDS} rounds - the interrupts not judged", ROUNDS - judged);
+    }
     kprintln!(
-        "[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one {median} us later (median of {ROUNDS}; slowest {slowest} us; {told} interrupts between CPUs)"
+        "[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one {median} us later (median of {ROUNDS}; slowest {slowest} us; {told} interrupts between CPUs, {judged} rounds with a CPU idling)"
     );
 }
 
