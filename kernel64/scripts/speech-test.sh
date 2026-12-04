@@ -1,0 +1,77 @@
+#!/bin/sh
+# speech-test.sh - the voice and the screen reader (K127): a PC with
+# QEMU's Intel HD Audio card, whose sound QEMU writes to a WAV file, as
+# audio-test.sh's.
+#
+# `say` speaks a sentence with the `speech` crate's synthesizer, through
+# the mixer. Then the screen reader: `display reader on` turns it on, the
+# display tells its windows (the terminal says so), and says what has
+# happened - which the terminal's own text, the command's answer, cuts
+# off and is said instead. The voice is the terminal's (`Event::Speak`):
+# its thread (taaj::speaker) logs each utterance's length, never its
+# words. `display reader off` turns it off again.
+#
+# The recording is then measured on the host (speech-wav.py): a voice is
+# sound whose frames repeat at a period - its pitch - and the synthesizer's
+# is about 115 Hz, falling over each phrase; a beep, noise or silence is
+# not that. At least two utterances (`say`'s and the reader's), voiced
+# for 1.5 s at least, at a median pitch of 90 to 145 Hz; the first as
+# long as `say` said it made, within a quarter.
+#
+#   usage: speech-test.sh IMAGE DISK LOG
+#
+# DISK is a test disk with `say` on it (make-test-disk).
+
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG, $LOG.wav, $LOG.voice)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+rm -f "$LOG.wav" "$LOG.voice"
+# "~~" for `say`: it returns once it has been heard. After `display
+# reader on`, the first utterance said whole (see~~): the reader's.
+typed="$(keys 'say hello from the taaj, one two three') ret ~~ $(keys 'say') ret ~ $(keys 'display reader on') ret see~~:[speaker],said: $(keys 'display reader off') ret ~ see:[display],screen,reader,off $(keys 'echo == end ==') ret ~"
+
+echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
+SOUND="-audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
+KEYS="$typed" DISK="$DISK" QEMU_ARGS="$SOUND" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
+
+tr -d '\r' < "$LOG" > "$LOG.text"
+logged() { # logged PATTERN WHY
+    grep -aEq "$1" "$LOG.text" || fail "$2"
+}
+grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
+logged '^say: [0-9]+ ms at 22050 Hz, played$' "say did not speak"
+logged '^usage: say TEXT\.\.\.$' "say without words did not say how it is used"
+logged '\[display\] screen reader on$' "the display did not turn the screen reader on"
+logged '\[display\] screen reader told to [1-9][0-9]* windows$' "the display did not tell its windows"
+logged '\[term\] window [0-9]+: screen reader on$' "the terminal was not told"
+logged '\[speaker\] said: [0-9]+ ms$' "the screen reader said nothing whole"
+logged '\[display\] screen reader off$' "the display did not turn the screen reader off"
+grep -aE '\[(display|term)\] the screen reader has no voice|\[speaker\] (no sound card|the sound card failed)' "$LOG.text" \
+    && fail "the screen reader's voice did not reach the card"
+
+[ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
+said=$(grep -aEo '^say: [0-9]+ ms' "$LOG.text" | grep -aEo '[0-9]+')
+python3 -I "$HERE/speech-wav.py" "$LOG.wav" > "$LOG.voice" 2>&1 || fail "the recording could not be read"
+python3 -I - "$LOG.voice" "$said" <<'PY' || fail "the recording does not hold the voice (see $LOG.voice)"
+import re, sys
+text, said = open(sys.argv[1]).read(), int(sys.argv[2])
+utterances = [int(m) for m in re.findall(r"utterance at \d+ ms: (\d+) ms", text)]
+voiced, pitch = map(int, re.search(r"voiced: (\d+) ms, median pitch (\d+) Hz", text).groups())
+ok = len(utterances) >= 2 and voiced >= 1500 and 90 <= pitch <= 145
+ok = ok and abs(utterances[0] - said) <= said / 4
+sys.exit(0 if ok else 1)
+PY

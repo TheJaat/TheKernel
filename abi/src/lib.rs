@@ -1717,6 +1717,11 @@ pub mod display {
     /// the pointer that many times bigger, 1 for none (`display zoom N`).
     pub const ZOOM: u8 = 17;
 
+    /// One byte follows, 1 or 0 (K127): the screen reader on or off -
+    /// the focus, the menus, the system's screen and the windows' new
+    /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
+    pub const READER: u8 = 18;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
