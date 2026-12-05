@@ -201,8 +201,9 @@ pub fn pressure() {
     });
     // Long enough for the waiter to be asleep.
     threads::sleep(2);
-    let free = crate::mm::with_frames(|frames| frames.free_frames());
-    pressure::pretend_taken(free);
+    // All of them, however many are freed meanwhile: a count read first
+    // could be passed by frames freed before the look.
+    pressure::pretend_taken(usize::MAX);
     assert!(pressure::ready(), "memory pretended gone, and no pressure");
     threads::join(waiter);
     pressure::pretend_taken(0);

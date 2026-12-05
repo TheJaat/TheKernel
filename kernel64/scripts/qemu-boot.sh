@@ -230,13 +230,18 @@ if [ $finished -eq 0 ]; then
         # $1 tenths of a second; fails if it ran out.
         has_run() {
             ticks=$1
+            # A line that ends the machine (poweroff, reboot) has run when
+            # QEMU is gone: the shell's "ran" line never comes. Waited for
+            # as the others were, it cost every such boot test 10 s and a
+            # false "did not run" (and nc's complaints at a monitor that
+            # was no longer there).
             if [ -n "$last" ]; then
-                while [ "$(grep -acF -- "$last" "$LOG")" -le "$last_before" ] && [ $ticks -gt 0 ]; do
+                while [ "$(grep -acF -- "$last" "$LOG")" -le "$last_before" ] && [ $ticks -gt 0 ] && kill -0 $qemu 2>/dev/null; do
                     sleep 0.1
                     ticks=$((ticks - 1))
                 done
             else
-                while [ "$(grep -c '\[shell\] ran' "$LOG")" -le "$ran_before" ] && [ $ticks -gt 0 ]; do
+                while [ "$(grep -c '\[shell\] ran' "$LOG")" -le "$ran_before" ] && [ $ticks -gt 0 ] && kill -0 $qemu 2>/dev/null; do
                     sleep 0.1
                     ticks=$((ticks - 1))
                 done
@@ -333,8 +338,11 @@ if [ $finished -eq 0 ]; then
         fi
     fi
     sleep 0.3   # let the rest of a fault report reach the log
-    # A picture of the screen, for check-boot.sh to look at.
-    echo "screendump $LOG.ppm" | nc -U -N "$MONITOR" > /dev/null
+    # A picture of the screen, for check-boot.sh to look at - while
+    # there is a machine to take it of (a poweroff ends QEMU).
+    if kill -0 $qemu 2>/dev/null; then
+        echo "screendump $LOG.ppm" | nc -U -N "$MONITOR" > /dev/null
+    fi
     sleep 0.3
 else
     if kill -0 $qemu 2>/dev/null; then
