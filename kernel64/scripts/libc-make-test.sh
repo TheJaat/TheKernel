@@ -113,7 +113,7 @@ count() { # count NAME PATTERN: how many lines match
 
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
 compiled=$(count first '^cd (\.|libm) && tcc -c [a-z0-9_]+\.c$')
-[ "$compiled" = 58 ] || fail "the first make compiled $compiled files, not 58 (19 and libm's 39)"
+[ "$compiled" = 59 ] || fail "the first make compiled $compiled files, not 59 (20 and libm's 39)"
 has first '^tcc -ar rcs \.\./libc\.a /lib/libc-rust\.o format\.o ' "the first make did not put libc.a together"
 linked=$(count first '^cd \.\./programs && tcc -L\.\. [a-z]+\.c -o [a-z]+$')
 [ "$linked" = 12 ] || fail "the first make linked $linked programs, not 12"

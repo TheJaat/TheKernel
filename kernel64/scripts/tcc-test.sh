@@ -355,7 +355,7 @@ sys.exit(0 if data == text and "%08x" % zlib.crc32(text) == sys.argv[2] else 1)
 
 FILES="hello chello2 zhello clib.o clib2 hi src/libc/libc.a"
 LIBC_OBJECTS=0
-for f in format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix libm; do
+for f in format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale fenv atexit signal mmap users unix libm; do
     FILES="$FILES src/libc/c/$f.o"
     LIBC_OBJECTS=$((LIBC_OBJECTS + 1))
 done
