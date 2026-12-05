@@ -1390,6 +1390,21 @@ impl Scheduler {
 
     /// `pick_next`, with the mechanism's handles of the two threads.
     pub fn pick_next_with_handles(&self, cpu: usize) -> Option<(Switch, usize, usize)> {
+        self.pick_next_as(cpu, false)
+    }
+
+    /// `pick_next` for a thread that yields: it goes to the back of its
+    /// level's queue (the rules at the top), so any waiting thread of
+    /// its level or a more important one takes the CPU. A fair thread
+    /// does not keep it for an earlier deadline, as it does at a tick
+    /// (`bound`): it asked to give it up. (Linux's EEVDF does the same
+    /// by moving a yielding task's deadline a slice on.) Its virtual
+    /// time is not changed: the next choice is as fair as before.
+    pub fn pick_next_yielding(&self, cpu: usize) -> Option<(Switch, usize, usize)> {
+        self.pick_next_as(cpu, true)
+    }
+
+    fn pick_next_as(&self, cpu: usize, yielding: bool) -> Option<(Switch, usize, usize)> {
         let this = &self.cpus[cpu];
         let mut guard = this.local.lock();
         let l = local(&mut guard);
@@ -1406,7 +1421,12 @@ impl Scheduler {
         // The best waiting thread - unless the one running comes before
         // it (`bound`: a more important class or priority, or a fair
         // thread with the earlier deadline), and keeps the CPU.
-        let bound = if may_stay && !from.idle { self.bound(cpu, l) } else { ANYONE };
+        let bound = match (may_stay && !from.idle, yielding) {
+            (false, _) => ANYONE,
+            (true, false) => self.bound(cpu, l),
+            // Yielding: the end of its own level, whatever its deadline.
+            (true, true) => key(level(l.priority), PLACE),
+        };
         let (mut chosen, mut missed) = self.choose(cpu, l, bound);
         if chosen.is_none() && !may_stay && !from.idle {
             // The host tests widen the race this closes (see `race_window`).
@@ -3338,6 +3358,42 @@ mod tests {
         s.pick_next(0);
         let had = run_ticks(&s, 400);
         assert!(had[&1] < 250, "the sleeper ran {} of 400 ticks on its return", had[&1]);
+    }
+
+    /// A fair thread that yields gives the CPU to a waiting fair thread
+    /// even when its own deadline is the earlier - a tick would have let
+    /// it stay - and gets it back when that one yields. The kernel's
+    /// self-test of two yielding threads panicked ("yield did not hand
+    /// over the CPU", "aaabbb") about one AArch64 boot in 200, after K99.
+    #[test]
+    fn a_yielding_fair_thread_gives_way_whatever_its_deadline() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        s.add_with(2, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        // 2 waits with the later deadline: 1 has run little.
+        s.account(0, 1_000_000);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 2);
+        s.account(0, 15_000_000);
+        s.wake(1, 0);
+        s.take_reschedule(0);
+        assert_eq!(next(&s), 1, "1, owed time, did not take the CPU");
+        // A tick's choice keeps 1 (its deadline is the earlier) ...
+        assert_eq!(s.pick_next(0), None, "a fair thread with the earlier deadline lost the CPU at a tick");
+        // ... a yield does not.
+        let yielded = s.pick_next_yielding(0).map(|(switch, _, _)| switch);
+        assert_eq!(yielded, Some(Switch { from: 1, to: 2 }), "a yield did not hand over the CPU");
+        let back = s.pick_next_yielding(0).map(|(switch, _, _)| switch);
+        assert_eq!(back, Some(Switch { from: 2, to: 1 }), "the other's yield did not hand it back");
+        // Alone, a yielding thread keeps its CPU; and it never gives it
+        // to a less important one.
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        assert_eq!(s.pick_next_yielding(0), None, "a thread alone left its CPU for the idle thread");
+        s.add_with(3, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.pick_next_yielding(0), None, "a yield gave the CPU to a background thread");
     }
 
     /// K99: a woken fair thread takes the CPU from a fair thread with a
