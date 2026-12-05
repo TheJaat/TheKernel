@@ -731,10 +731,12 @@ pub fn count() -> usize {
     with(|policy, _| policy.thread_count())
 }
 
-/// Lets the scheduler pick again - possibly this thread again, if nobody
-/// else is ready.
+/// Gives the CPU to another thread of this one's level or a more
+/// important one, if one is ready - this thread again only if none is.
+/// (A fair thread does not keep it for an earlier deadline here, as it
+/// would at a tick: `Scheduler::pick_next_yielding`.)
 pub fn yield_now() {
-    schedule();
+    schedule_as(true);
 }
 
 /// Says that the current thread will leave the CPU into `state` at the
@@ -877,6 +879,11 @@ fn current_waker() -> Waker {
 /// Asks the policy for the next thread and switches to it, if it is a
 /// different one.
 fn schedule() {
+    schedule_as(false);
+}
+
+/// `schedule`, for a thread that yields (`yielding`) or not.
+fn schedule_as(yielding: bool) {
     let were_enabled = arch::disable_interrupts();
     let cpu = arch::cpu();
     // Ticks back on before choosing (K72): the thread chosen needs its
@@ -892,7 +899,8 @@ fn schedule() {
     // (rule 4); its fields are this CPU's until `switched` clears the
     // flag set here. The same holds for every `*leaving` below.
     unsafe { (*leaving).leaving.store(true, Ordering::SeqCst) };
-    let mut decision = policy.pick_next_with_handles(cpu);
+    let choose = |policy: &Scheduler| if yielding { policy.pick_next_yielding(cpu) } else { policy.pick_next_with_handles(cpu) };
+    let mut decision = choose(policy);
     // Nothing chosen, yet asked to choose again: the policy passed over a
     // lower-numbered CPU's queue whose lock was busy (sched.rs, "Locks")
     // - or somebody asked meanwhile. Choose again now, with this CPU's
@@ -904,7 +912,7 @@ fn schedule() {
         if decision.is_some() || !policy.take_reschedule(cpu) {
             break;
         }
-        decision = policy.pick_next_with_handles(cpu);
+        decision = choose(policy);
     }
     // The thread that gives way here may be one an idling CPU can run.
     tell_idle_cpus(policy, cpu);
