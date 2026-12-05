@@ -78,12 +78,21 @@ static START: Start = Start {
 const STARTING: usize = 0;
 const AWAKE: usize = 1;
 const ABANDONED: usize = 2;
-/// Where the CPU being started has got to.
+const ARRIVED: usize = 3;
+/// Where the CPU being started has got to: STARTING until it says
+/// ARRIVED (its first act, before it touches anything shared) or the
+/// boot CPU, tired of waiting, says ABANDONED; then ARRIVED until it
+/// says AWAKE, set up, or the boot CPU says ABANDONED. Whoever changes
+/// it first wins, so a CPU that comes too late does nothing at all.
 static STATE: AtomicUsize = AtomicUsize::new(STARTING);
 
-/// How long a CPU is given to answer. On real hardware it takes
-/// milliseconds; an emulator short of host CPUs can take much longer.
-const START_TIMEOUT_US: u64 = 1_000_000;
+/// How long a CPU is given to arrive, and again to set itself up. On
+/// real hardware it takes milliseconds; an emulator short of host CPUs
+/// can take much longer, and a busy host can stop a virtual CPU for a
+/// second or more (the night test saw 1.2 s). One that comes late is
+/// lost, with every CPU after it (see `start`), so the wait is long:
+/// only a dead CPU costs it, once.
+const START_TIMEOUT_US: u64 = 5_000_000;
 
 extern "C" {
     /// entry.rs. Never called: its address is given to the firmware.
@@ -214,7 +223,7 @@ pub unsafe fn start(machine: &Machine) {
     // the tree lists stays silent.
     let mut awake = 1;
     let mut others = String::new();
-    for &name in &plan.start {
+    for (n, &name) in plan.start.iter().enumerate() {
         let Some(stack) = mm::allocate_stack() else {
             kprintln!("[smp] no memory for CPU {awake}'s stack: not started");
             continue;
@@ -235,14 +244,11 @@ pub unsafe fn start(machine: &Machine) {
                 continue; // the stack goes back: nobody is on it
             }
         }
-        let mut waited = 0;
-        while STATE.load(Ordering::Acquire) == STARTING && waited < START_TIMEOUT_US {
-            delay_us(50);
-            waited += 50;
-        }
-        // Giving up is a compare-and-exchange: it fails if the CPU
-        // answered in this very moment, and then it did answer.
-        if STATE.compare_exchange(STARTING, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        let answered = wait_for(STARTING) && wait_for(ARRIVED);
+        // Awake or only slow, the CPU has its stack for as long as the
+        // machine is on.
+        core::mem::forget(stack);
+        if answered {
             if !others.is_empty() {
                 others.push_str(", ");
             }
@@ -250,10 +256,16 @@ pub unsafe fn start(machine: &Machine) {
             awake += 1;
         } else {
             kprintln!("[smp] the CPU named {name:#x} was started and did not answer: left out");
+            // It may still come, late, reading START. Were START and
+            // STATE made ready for the next CPU, it would take that
+            // CPU's stack and number, and two CPUs would run on one
+            // stack. So no other CPU is started.
+            let left = plan.start.len() - 1 - n;
+            if left > 0 {
+                kprintln!("[smp] {left} more CPU(s) not started: what they start with may still be in use");
+            }
+            break;
         }
-        // Awake or only slow, the CPU has its stack for as long as the
-        // machine is on.
-        core::mem::forget(stack);
     }
     OTHERS.store(awake - 1, Ordering::Release);
     if awake == 1 {
@@ -262,6 +274,20 @@ pub unsafe fn start(machine: &Machine) {
     }
     kprintln!("[smp] {awake} CPUs awake: CPU {others} started by the firmware (PSCI {major}.{minor}, asked by {by})");
     count_together(awake);
+}
+
+/// Waits, up to START_TIMEOUT_US, for the CPU being started to leave
+/// state `from`; then gives up on it if it has not. True if it moved
+/// on - it arrived, or is awake - false if it is now ABANDONED.
+fn wait_for(from: usize) -> bool {
+    let mut waited = 0;
+    while STATE.load(Ordering::Acquire) == from && waited < START_TIMEOUT_US {
+        delay_us(50);
+        waited += 50;
+    }
+    // Giving up is a compare-and-exchange: it fails if the CPU
+    // answered in this very moment, and then it did answer.
+    STATE.compare_exchange(from, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err()
 }
 
 /// Lets the started CPUs into the scheduler: gives it an idle thread
@@ -319,6 +345,12 @@ pub fn stop_others() {
 /// which `super::cpu()` already returns.
 #[no_mangle]
 extern "C" fn secondary_main(index: u64) -> ! {
+    // First, before anything shared is touched (the console, the
+    // interrupt controller, memory): is this CPU still wanted? One the
+    // boot CPU gave up on stops here, silently.
+    if STATE.compare_exchange(STARTING, ARRIVED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        super::halt_forever();
+    }
     // SAFETY: this CPU is being set up for the first time, with
     // interrupts off; the low half was needed only to get here.
     unsafe {
@@ -331,9 +363,9 @@ extern "C" fn secondary_main(index: u64) -> ! {
     }
     kprintln!("[smp] CPU {} awake: named {:#x}, stack below {:#x}", super::cpu(), psci::name(own_mpidr()), START.stack_top.load(Ordering::Relaxed));
     // Release: the boot CPU, seeing this, also sees everything above.
-    if STATE.compare_exchange(STARTING, AWAKE, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        // The boot CPU gave up waiting and has gone on without this
-        // one; its number may be another CPU's by now.
+    if STATE.compare_exchange(ARRIVED, AWAKE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // The boot CPU gave up waiting while this one set itself up,
+        // and has gone on without it.
         kprintln!("[smp] ...too late: the boot CPU had stopped waiting. Halted.");
         super::halt_forever();
     }

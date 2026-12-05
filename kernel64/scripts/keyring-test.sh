@@ -1,0 +1,122 @@
+#!/bin/sh
+# keyring-test.sh - the keyring (TheTaaJ K182): keys a program may use
+# but never read, kept by keyd. Two boots of one machine on one disk:
+#
+#   first   keycheck - its checks through keyd's channels: sealing and
+#           opening, signing, deriving, wrong kinds and lengths, the
+#           ring made by the first unlock, a wrong passphrase refused and
+#           unlocking paused after it, kept keys, lock closing their
+#           channels, 200 keys let go of; then `keyring list`
+#   second  the ring found on the disk, locked; `keycheck kept keycheck`
+#           opens the kept key; keyd restarted (`service restart keyd`)
+#           is locked again; `keyring unlock` refuses a passphrase typed
+#           at the keyboard (the screen's lines are in the system log),
+#           and takes one from a file (`keyring unlock < pass`, the file
+#           put on the disk from the host and removed after); a signing
+#           key made, its public key shown, and forgotten; a sealing key
+#           has no public key
+#
+# Then, from the host: /var/keys holds the ring and the kept key, of the
+# sizes the format says, and the passphrase is not in /var/keys nor in
+# the system log. (The whole disk would not do: keycheck's program holds
+# it, and the file it was given in was there.)
+#
+#   usage: keyring-test.sh ARCH IMAGE DISK LOG
+
+set -u
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+PASSPHRASE=keycheck-passphrase
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+
+# boot LOG STEPS: one boot of the machine on the disk, two CPUs.
+boot() {
+    if [ "$ARCH" = aarch64 ]; then
+        KEYS="$2" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+            "$HERE/aarch64-boot.sh" "$IMAGE" "$1" 240 > /dev/null 2> "$1.err"
+    else
+        DISK=$DISK KEYS="$2" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$1" 240 > /dev/null 2> "$1.err"
+    fi
+    tr -d '\r' < "$1" > "$1.text"
+}
+# keyd's lines are its own process's, written while the shell writes
+# its prompt: one can come after "taaj:/> " on the same line (the
+# night of 2026-12-04, twice on AArch64). They may follow a prompt.
+PROMPT='(taaj:[^>]*> )?'
+
+has() { # has FILE PATTERN WHY
+    grep -aEq "$2" "$1.text" || fail "$3"
+}
+stopped() {
+    grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$1.text" && fail "the kernel stopped"
+    grep -aq 'has not answered for' "$1.text" && fail "a service stopped answering"
+    # The registry had room for 32 names; the keyring's made 34, and the
+    # last two were dropped with this line alone.
+    grep -aq 'a registration was dropped' "$1.text" && fail "the registry dropped a service's name"
+}
+
+echo "Booting $ARCH twice on one disk: keycheck, then the ring kept (log: $LOG.first, $LOG.second)..."
+# Each Argon2id (8 MiB, 3 passes) takes seconds under TCG: keycheck's
+# line waited for (see~~, ninety seconds each), not quiet.
+boot "$LOG.first" "see:[shell],ready see:[keyd],ready $(keys 'keycheck') ret see~~:[keycheck],checks see~~:[keycheck],checks \
+$(keys 'keyring list') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.first"
+has "$LOG.first" '^== end ==$' "the first boot's steps did not all run"
+has "$LOG.first" '^'"$PROMPT"'\[keyd\] ready: locked; no ring yet \(the first unlock makes one\)$' "keyd did not start on a disk with no ring"
+has "$LOG.first" '^'"$PROMPT"'\[keyd\] unlocked: a new ring made$' "the first unlock did not make the ring"
+has "$LOG.first" '^'"$PROMPT"'\[keyd\] a wrong passphrase \(1 in a row\)$' "a wrong passphrase was not refused"
+has "$LOG.first" '^'"$PROMPT"'\[keyd\] locked: [0-9]+ channels to kept keys closed$' "lock did not close the kept keys' channels"
+has "$LOG.first" '^\[keycheck\] [0-9]+ checks, all passed$' "keycheck's checks did not all pass"
+has "$LOG.first" '^keycheck$' "keyring list did not list the kept key"
+
+printf '%s\n' "$PASSPHRASE" > "$LOG.pass"
+"$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "cannot put the passphrase's file on the disk"
+rm -f "$LOG.pass"
+boot "$LOG.second" "see:[shell],ready see:[keyd],ready $(keys 'keyring state') ret ~ $(keys 'keycheck kept keycheck') ret see~~:[keycheck],kept \
+$(keys 'service restart keyd') ret see:[keyd],ready ~ $(keys 'keyring state') ret ~ \
+$(keys 'keyring unlock') ret ~ $(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked $(keys 'rm pass') ret ~ \
+$(keys 'keyring make sign signer') ret ~ $(keys 'keyring public signer') ret ~ $(keys 'keyring public keycheck') ret ~ \
+$(keys 'keyring forget signer') ret ~ $(keys 'keyring list') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.second"
+has "$LOG.second" '^== end ==$' "the second boot's steps did not all run"
+has "$LOG.second" '^'"$PROMPT"'\[keyd\] ready: locked; a ring in /var/keys$' "keyd did not find the ring on the disk"
+[ "$(grep -ac '^keyring: locked$' "$LOG.second.text")" -ge 2 ] || fail "keyring state did not say locked, at the boot and after keyd was restarted"
+has "$LOG.second" '^\[keycheck\] kept: keycheck opened from the disk.s ring, [0-9]+ checks, all passed$' "the kept key did not open after a restart"
+has "$LOG.second" '^keyring: give it from a file \(keyring unlock < FILE\), or say .keyring unlock shown.$' "keyring unlock took a passphrase typed at the keyboard"
+has "$LOG.second" '^keyring: unlocked$' "keyring unlock < pass did not unlock"
+has "$LOG.second" '^keyring: made signer, a sign key$' "keyring make did not make a kept key"
+has "$LOG.second" '^[0-9a-f]{64}$' "keyring public did not show a 32-byte public key"
+has "$LOG.second" '^keyring: not something this kind of key does$' "a sealing key's public key was not refused"
+has "$LOG.second" '^keyring: forgot signer$' "keyring forget did not forget"
+
+# From the host: the ring's file and the kept key's, their sizes; and
+# the passphrase nowhere on the disk.
+ring=$("$TFSTOOL" get "$DISK" var/keys/ring 2>/dev/null | wc -c)
+key=$("$TFSTOOL" get "$DISK" var/keys/keycheck.key 2>/dev/null | wc -c)
+[ "$ring" -eq 94 ] || fail "/var/keys/ring is $ring bytes, not 94"
+[ "$key" -eq 81 ] || fail "/var/keys/keycheck.key is $key bytes, not 81"
+"$TFSTOOL" get "$DISK" var/keys/signer.key > /dev/null 2>&1 && fail "the forgotten key is still on the disk"
+"$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the passphrase's file was not removed"
+for file in var/keys/ring var/keys/keycheck.key; do
+    "$TFSTOOL" get "$DISK" "$file" 2>/dev/null | grep -aq "$PASSPHRASE" && fail "the passphrase is in /$file"
+done
+"$TFSTOOL" get "$DISK" var/log/system.log > "$LOG.system" 2>/dev/null || fail "no system log on the disk"
+grep -aq "$PASSPHRASE" "$LOG.system" && fail "the passphrase is in the system log"
+grep -aq 'keyring unlock' "$LOG.system" || fail "the system log does not hold this boot's lines (so its lack of the passphrase says nothing)"
+rm -f "$LOG.system"
+
+grep -a '^\[keycheck\]' "$LOG.first.text" "$LOG.second.text" | sed 's/^[^:]*://'
+echo "$ARCH: keys used through keyd's channels and never read; the ring made, kept on the disk ($ring + $key bytes), found again and unlocked; the passphrase in neither /var/keys nor the system log"

@@ -77,9 +77,15 @@ UEFI=$ESP SLOTS=4 KEYS="e c h o spc b o o t e d spc b y spc u e f i ret c h e l 
     QEMU_ARGS="-smp 4 -drive file=$BUILD/uefi.disk,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
     uefi_boot "$BUILD/uefi.log" || fail "the boot through UEFI did not finish"
 check "$BUILD/uefi.log" 1 4 hvc
-grep -aq "^booted by uefi" "$BUILD/uefi.log" || fail "uefi: the shell did not answer"
+# The answers at a line's start, or right after the shell's prompt: the
+# keyboard's shell (sh, with its line editor) writes "taaj:/> " before
+# it reads the next line, and a program's output can come after it on the
+# same line ("taaj:/> booted by uefi", the night test of 2026-12-04, on
+# 4 CPUs). Not anywhere in a line: the typed line itself, echoed, has
+# the words too ("taaj:/> echo booted by uefi").
+grep -aEq "(^|> )booted by uefi" "$BUILD/uefi.log" || fail "uefi: the shell did not answer"
 grep -aq "\[init\] started chello for the shell, from a file" "$BUILD/uefi.log" || fail "uefi: no program was run from the disk"
-grep -aq "^Hello from C" "$BUILD/uefi.log" || fail "uefi: the program from the disk did not run"
+grep -aEq "(^|> )Hello from C" "$BUILD/uefi.log" || fail "uefi: the program from the disk did not run"
 
 echo "Again with the firmware at exception level 2 (log: $BUILD/uefi-el2.log)..."
 UEFI=$ESP SLOTS=4 MACHINE=",virtualization=on,gic-version=3" QEMU_ARGS="-smp 4" \

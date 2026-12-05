@@ -234,11 +234,28 @@ pub fn channel() -> (Object, Object) {
     channel_for(None)
 }
 
+/// The kernel's channel to init at boot: room for every message it
+/// sends there - the framebuffer, the command line, each PCI function,
+/// power, the log, tracing - however many the machine has. They are all
+/// sent before init (or keeper) runs, so a send that found the queue
+/// full would be a device lost for good: VMware's 32 PCI Express root
+/// ports filled CHANNEL_QUEUE_MAX (32), and its disk, network card, USB
+/// controller, power button, log and tracing never reached init. The
+/// kernel sends a known set, once; a program's channels keep the limit.
+pub fn boot_channel() -> (Object, Object) {
+    channel_with(None, usize::MAX)
+}
+
 /// A new channel counted against `account` while it lives (K103).
 fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
+    channel_with(account, abi::CHANNEL_QUEUE_MAX)
+}
+
+/// A new channel whose ends each hold up to `room` messages.
+fn channel_with(account: Option<Arc<Account>>, room: usize) -> (Object, Object) {
     LIVE.fetch_add(1, Ordering::Relaxed);
     let shared = Arc::new(Shared {
-        state: IrqLock::new(State { channel: Channel::new(abi::CHANNEL_QUEUE_MAX), waiting: [None, None] }),
+        state: IrqLock::new(State { channel: Channel::new(room), waiting: [None, None] }),
         readable: [WaitQueue::new(), WaitQueue::new()],
         writable: [WaitQueue::new(), WaitQueue::new()],
         carried: AtomicUsize::new(0),
