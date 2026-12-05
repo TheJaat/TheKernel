@@ -119,7 +119,7 @@ fail() {
 }
 
 said() {
-    grep -aEq "$1" "$LOG" || fail "$2"
+    grep -aEq "$1" "${PLAIN:-$LOG}" || fail "$2"
 }
 
 keys() {
@@ -242,21 +242,26 @@ else
     DISK="$DISK" SMP=2 SLOTS=3 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 fi
 
+# clang 23 colours what it says on a terminal (TheTaaJ's is one), as
+# on any system: the checks read the log without the colours' escapes.
+PLAIN=$LOG.plain
+sed 's/\x1b\[[0-9;]*m//g' "$LOG" > "$PLAIN" || fail "cannot read the log"
+
 said '\[shell\] line: "with readonly clang --version"' "the keys did not reach the shell"
 said '^TheTaaJ clang version 23\.1\.5' "clang did not say its version"
 said "^Target: $ARCH-unknown-taaj" "clang did not say it is for TheTaaJ on $ARCH"
 # Found from the file it was started from: /clang, so /lib/clang/23.
 said '^/lib/clang/23[[:space:]]*$' "clang did not find its headers from its own file (-print-resource-dir)"
-[ "$(grep -ac '"clang" exited with code 0' "$LOG")" -eq 7 ] \
+[ "$(grep -ac '"clang" exited with code 0' "$PLAIN")" -eq 7 ] \
     || fail "clang did not finish all seven of its jobs with exit code 0"
 said "^bad\.c:2:12: error: use of undeclared identifier 'x'" "clang did not say what is wrong in bad.c, and where"
 # argv[0] is the name clang was started by, as on the host: "clang:".
 said "^clang: error: no such file or directory: 'nothere\.c'" "clang did not sign its complaint about nothere.c with its name"
-[ "$(grep -ac '"clang" exited with code 1' "$LOG")" -eq 4 ] \
+[ "$(grep -ac '"clang" exited with code 1' "$PLAIN")" -eq 4 ] \
     || fail "clang did not fail on bad.c, on nothere.c, linking without the C library and without the right to start ld.lld"
 said '\[shell\] line: "echo done"' "the shell did not get its keys back"
 said '^TheTaaJ LLD 23\.1\.5 \(compatible with GNU linkers\)' "ld.lld did not say its version"
-[ "$(grep -ac '"ld.lld" exited with code 0' "$LOG")" -eq 12 ] \
+[ "$(grep -ac '"ld.lld" exited with code 0' "$PLAIN")" -eq 12 ] \
     || fail "ld.lld did not say its version and link all eleven programs with exit code 0"
 # The program linked on TheTaaJ, run there.
 said '^Hello from C' "chello, linked on TheTaaJ, did not run"
@@ -266,18 +271,18 @@ said "^ld\.lld: error: undefined symbol: [a-z_]+" "ld.lld did not say which symb
 said '"ld.lld" exited with code 1' "ld.lld did not fail without the C library"
 # clang starting ld.lld itself: the program it was asked for, run.
 said '\[init\] started /ld\.lld for a program, from a file' "clang did not start ld.lld"
-[ "$(grep -ac '"/ld.lld" exited with code 0' "$LOG")" -eq 1 ] || fail "the ld.lld clang started did not link chello2"
+[ "$(grep -ac '"/ld.lld" exited with code 0' "$PLAIN")" -eq 1 ] || fail "the ld.lld clang started did not link chello2"
 said '"bin/chello2" exited with code 0' "chello2, compiled and linked by clang on TheTaaJ, did not run"
 said '"/ld.lld" exited with code 1' "the ld.lld clang started did not fail without the C library"
 # Twice: the link without the C library, and the one clang was not let
 # start (clang says "exit code 1" for that too). An exit code read wrong
 # would make the first "failed due to signal".
-[ "$(grep -ac '^clang: error: ld\.lld command failed with exit code 1' "$LOG")" -eq 2 ] \
+[ "$(grep -ac '^clang: error: ld\.lld command failed with exit code 1' "$PLAIN")" -eq 2 ] \
     || fail "clang did not say its linker failed with exit code 1, the code ld.lld exited with"
 said '^clang: error: unable to execute command: posix_spawn failed: not permitted' \
     "clang, not given the right to start programs, was not refused"
-grep -aE '"/?(clang|ld\.lld)" killed' "$LOG" && fail "clang or ld.lld was killed"
-grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
+grep -aE '"/?(clang|ld\.lld)" killed' "$PLAIN" && fail "clang or ld.lld was killed"
+grep -a 'has not answered for' "$PLAIN" && fail "a service stopped answering during the test"
 
 same=""
 for output in $(for program in $PROGRAMS; do echo $program.o; done) other.o cwords.s cstdio.i; do
@@ -296,7 +301,7 @@ for program in $PROGRAMS; do
         || fail "bin/$program, linked by ld.lld on TheTaaJ, is not the program the build links on the host ($C_BIN/$program)"
     linked="$linked $program"
 done
-times=$(grep -aEo '^took [0-9.]+ s' "$LOG" | sed 's/took //' | tr '\n' ' ')
+times=$(grep -aEo '^took [0-9.]+ s' "$PLAIN" | sed 's/took //' | tr '\n' ' ')
 echo "clang on TheTaaJ ($ARCH) wrote, byte for byte as the host's:$same"
 echo "ld.lld on TheTaaJ ($ARCH) linked, byte for byte as the build's own programs:$linked"
 echo "clang on TheTaaJ ($ARCH) compiled and linked chello in one, starting ld.lld itself: the build's chello, byte for byte"
