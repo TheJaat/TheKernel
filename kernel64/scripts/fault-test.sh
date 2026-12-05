@@ -12,6 +12,8 @@
 # nothing else would notice, so each one gets a boot of its own.
 
 set -eu
+# TheTaaJ's own ISO writer (J24, tools/mkiso): MKISO from the Makefile.
+MKISO=${MKISO:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/mkiso/target/release/mkiso}
 
 STAGE1=$1
 STAGE2=$2
@@ -68,8 +70,7 @@ for test in $TESTS; do
     cp "$STAGE1" "$STAGE2" "$iso_dir/"
     strip --strip-debug -o "$iso_dir/kernel/kernel.elf" \
         "$target/x86_64-unknown-none/release/kernel64"
-    xorriso -as mkisofs -R -J -b stage1.bin -iso-level 3 -no-emul-boot \
-        -boot-load-size 4 -o "$iso" "$iso_dir" 2>/dev/null
+    "$MKISO" -b stage1.bin -o "$iso" "$iso_dir"
 
     # Host CPUs: one per emulated CPU (qemu-boot.sh's default), but at
     # most 4. page-20's machine has 20, and the kernel stops at its first

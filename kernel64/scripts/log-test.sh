@@ -50,7 +50,12 @@ boot() {
         DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"
     fi
 }
-boot "$LOG.first" 60 "$(keys 'log -s hello') ret ~ $(keys 'log -s kernel -n 2') ret ~ $(keys 'ls /var/log/crashes') ret ~ \
+# Each boot's first key waits for logd to say the system log is on the
+# disk: typed before, on a loaded host, `log` found no file yet - logd
+# writes the crash reports first, in the same pass (the night test of
+# 2026-12-04, aarch64-log-test, twice).
+KEPT='see~~:[logd],the,system,log,is,on,the,disk:'
+boot "$LOG.first" 60 "$KEPT $(keys 'log -s hello') ret ~ $(keys 'log -s kernel -n 2') ret ~ $(keys 'ls /var/log/crashes') ret ~ \
 $(keys 'log -s peek -n 20') ret ~ $(keys 'cat /var/log/crashes/latest') ret ~ $(keys 'poweroff') ret"
 has "$LOG.first" '^\[kernel\] system log: 256 KiB ring, handed to init$' "the kernel did not hand the system log to init"
 has "$LOG.first" '^\[init\] started: .* logd' "init did not start logd"
@@ -86,7 +91,7 @@ has "$LOG.first" '^the last lines it printed \([0-9]+\):$' "the latest report di
 has "$LOG.first" '^\[init\] stopped logd' "init did not stop logd when switching off"
 text "$LOG.first" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[logd\] (could not|no system)' && fail "$LOG.first: something failed"
 
-boot "$LOG.second" 40 "$(keys 'log -a -s logd') ret ~ $(keys 'log -b -s logd') ret ~ $(keys 'log -a -s hello') ret ~"
+boot "$LOG.second" 40 "$KEPT $(keys 'log -a -s logd') ret ~ $(keys 'log -b -s logd') ret ~ $(keys 'log -a -s hello') ret ~"
 [ "$(count "$LOG.second" "${LINE}logd +info +--- the system started ---$")" -eq 3 ] \
     || fail "$LOG.second: log -a -s logd did not show both boots' start, and log -b this one's only (the first boot's log not kept?)"
 [ "$(count "$LOG.second" "$HELLO")" -eq 4 ] || fail "$LOG.second: log -a -s hello did not show both boots' two hellos"
