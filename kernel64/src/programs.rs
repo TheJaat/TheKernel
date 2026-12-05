@@ -72,6 +72,8 @@ pub static SETTINGSD: &[u8] = program!("settingsd");
 pub static AUDITD: &[u8] = program!("auditd");
 /// The swap service (E5).
 pub static SWAPD: &[u8] = program!("swapd");
+/// The keyring (K182): keys a program may use, never read.
+pub static KEYD: &[u8] = program!("keyd");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -176,6 +178,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
     ("swapd", SWAPD),
+    ("keyd", KEYD),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
@@ -218,6 +221,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
     ("swapd", SWAPD),
+    ("keyd", KEYD),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),

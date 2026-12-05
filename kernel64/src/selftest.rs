@@ -227,43 +227,60 @@ pub fn timer() {
     // worked out from the counter (clock.rs), and measuring it with the
     // counter would measure nothing.
     let tsc_hz = arch::clock_hz();
-    let first = interrupts::timer_interrupts();
-    // Line up with an interrupt, then count ten.
-    while interrupts::timer_interrupts() == first {
-        arch::wait_for_interrupt();
-    }
-    let start_interrupts = interrupts::timer_interrupts();
-    let start = arch::clock();
-    let start_ticks = interrupts::ticks();
-    while interrupts::timer_interrupts() < start_interrupts + 10 {
-        arch::wait_for_interrupt();
-    }
-    let ms = (arch::clock() - start) * 1000 / tsc_hz.max(1);
     let expected = 10 * 1000 / interrupts::HZ;
-    // Generous bounds: a VM's clocks can stretch under load.
-    assert!(ms >= expected / 2 && ms <= expected * 3, "10 timer interrupts took {ms} ms, expected {expected}");
-    // And the clock: the ticks it counted in that time, and its two
-    // readings agreeing with each other.
-    // Ten interrupts are ten periods; the clock's ticks are whole periods
-    // since boot, so rounding can lose one at an end: at least 9 across
-    // them. (It was "at least 10 since boot", which counted on the
-    // interrupt lined up with being past the first tick: 10 was the
-    // usual answer on AArch64, and 9 failed a boot once - journal entry
-    // 119.)
-    let ticks = interrupts::ticks();
-    let counted = ticks - start_ticks;
-    let (monotonic, realtime) = (crate::clock::monotonic(), crate::clock::realtime());
-    assert!(realtime >= monotonic, "the time of day is before boot");
-    // Counted against the time measured, not against the ten interrupts:
-    // the ticks are the counter's, so across `ms` they are ms * HZ / 1000,
-    // less one for rounding at an end. "At least 9" held only when the ten
-    // came a period apart; when the host stalls QEMU, its timer delivers
-    // the interrupts it owes close together, and two boots of a night test
-    // started in the same second counted 8 (while the bounds above allow
-    // ten interrupts in half their time). The bounds above check the rate;
-    // this checks that the tick count follows the clock.
-    let least = (ms * interrupts::HZ / 1000).saturating_sub(1);
-    assert!(counted >= least, "the clock counted {counted} ticks in {ms} ms ({least} at least), across ten interrupts");
+    // Up to TIMER_TRIES times: a host that stops the virtual CPU for a
+    // quarter of a second or more (the night test saw 270 ms, making ten
+    // interrupts take 326 ms) is not a broken timer, and a stall does not
+    // come twice in a row for long. A timer that is wrong is wrong every
+    // time, so it still fails here.
+    const TIMER_TRIES: usize = 5;
+    let mut tries = 0;
+    let (ms, ticks, monotonic) = loop {
+        tries += 1;
+        let first = interrupts::timer_interrupts();
+        // Line up with an interrupt, then count ten.
+        while interrupts::timer_interrupts() == first {
+            arch::wait_for_interrupt();
+        }
+        let start_interrupts = interrupts::timer_interrupts();
+        let start = arch::clock();
+        let start_ticks = interrupts::ticks();
+        while interrupts::timer_interrupts() < start_interrupts + 10 {
+            arch::wait_for_interrupt();
+        }
+        let ms = (arch::clock() - start) * 1000 / tsc_hz.max(1);
+        // And the clock: the ticks it counted in that time, and its two
+        // readings agreeing with each other.
+        // Ten interrupts are ten periods; the clock's ticks are whole periods
+        // since boot, so rounding can lose one at an end: at least 9 across
+        // them. (It was "at least 10 since boot", which counted on the
+        // interrupt lined up with being past the first tick: 10 was the
+        // usual answer on AArch64, and 9 failed a boot once - journal entry
+        // 119.)
+        let ticks = interrupts::ticks();
+        let counted = ticks - start_ticks;
+        let (monotonic, realtime) = (crate::clock::monotonic(), crate::clock::realtime());
+        assert!(realtime >= monotonic, "the time of day is before boot");
+        // Counted against the time measured, not against the ten interrupts:
+        // the ticks are the counter's, so across `ms` they are ms * HZ / 1000,
+        // less one for rounding at an end. "At least 9" held only when the ten
+        // came a period apart; when the host stalls QEMU, its timer delivers
+        // the interrupts it owes close together, and two boots of a night test
+        // started in the same second counted 8 (while the bounds below allow
+        // ten interrupts in half their time). The bounds check the rate;
+        // `least` checks that the tick count follows the clock.
+        let least = (ms * interrupts::HZ / 1000).saturating_sub(1);
+        // Generous bounds: a VM's clocks can stretch under load.
+        let rate_ok = ms >= expected / 2 && ms <= expected * 3;
+        if rate_ok && counted >= least {
+            break (ms, ticks, monotonic);
+        }
+        if tries == TIMER_TRIES {
+            assert!(rate_ok, "10 timer interrupts took {ms} ms, expected {expected} ({tries} tries)");
+            panic!("the clock counted {counted} ticks in {ms} ms ({least} at least), across ten interrupts ({tries} tries)");
+        }
+        kprintln!("[selftest] timer: 10 interrupts took {ms} ms (expected {expected}), {counted} ticks: measuring again (a busy host?)");
+    };
     kprintln!(
         "[selftest] timer: 10 interrupts in {ms} ms (expected {expected}); the clock says {} ms since it started, {ticks} ticks",
         monotonic / 1_000_000
