@@ -1,7 +1,7 @@
 #!/bin/sh
 # tools-test.sh - the everyday tools on TheTaaJ (TheTaaJ J47, J91):
-# head, tail, sort, grep, find, diff, sed, awk, xargs and tar, from the
-# C library's programs, and cp -r, rm -r and mv with several names, on
+# head, tail, sort, grep, find, diff, sed, awk, xargs, tar and patch,
+# from the C library's programs, and cp -r, rm -r and mv with several names, on
 # both CPUs.
 #
 #   usage: tools-test.sh ISO A64_IMAGE DISK A64_DISK LOG HOST_TOOLS
@@ -38,9 +38,11 @@ printf 'one\ntwo\nthree\nfour\n' > "$FILES/t/a.c"
 printf 'one\n2\nthree\nfour\nfive\n' > "$FILES/t/b.c"
 printf 'deep\n' > "$FILES/t/sub/c.h"
 printf 't/a.c\nt/b.c\n' > "$FILES/t/names"
+# What makes b.c of a.c, for patch (J50); without the dates.
+(cd "$FILES" && diff -u t/a.c t/b.c | sed 's/^\(---\|+++\) \([^\t]*\)\t.*/\1 \2/' > t/ab.diff)
 for disk in "$DISK" "$A64_DISK"; do
     "$TFSTOOL" mkdir "$disk" t > /dev/null && "$TFSTOOL" mkdir "$disk" t/sub > /dev/null || fail "cannot make /t on $disk"
-    for f in fruit a.c b.c names sub/c.h; do
+    for f in fruit a.c b.c names ab.diff sub/c.h; do
         "$TFSTOOL" put "$disk" "t/$f" "$FILES/t/$f" > /dev/null || fail "cannot put t/$f on $disk"
     done
 done
@@ -66,7 +68,11 @@ with readonly sort t/fruit | awk '{ print NR \": \" \$1 }'
 with programs xargs -a t/names head -n 1
 with files tar -cf t.tar t
 with readonly tar -tf t.tar t/sub
-with readonly tar -tf t.tar"
+with readonly tar -tf t.tar
+with files patch -i t/ab.diff -o t/a.out t/a.c
+with readonly head -n 5 t/a.out
+with files patch -R -i t/ab.diff t/a.out
+with readonly head -n 5 t/a.out"
 EXPECTED=$FILES/expected
 : > "$EXPECTED"
 (cd "$FILES" && echo "$COMMANDS" | while IFS= read -r command; do

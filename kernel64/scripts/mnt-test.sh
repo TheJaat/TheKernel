@@ -3,7 +3,13 @@
 # on a second disk, read and written by the machine's programs, and
 # then checked here by the tools everyone else uses.
 #
-#   usage: mnt-test.sh IMAGE DISK LOG
+#   usage: mnt-test.sh ARCH IMAGE DISK LOG
+#
+# ARCH: x86_64, or aarch64 (K168): there, the system disk on virtio-mmio
+# and the second disk on virtio over the virt machine's PCIe, both times
+# (in place of the PC's NVMe for the partitioned one). A second disk on
+# virtio-mmio is not driven: AArch64's blk takes one virtio-mmio disk,
+# and took the FAT one for the system's (docs/tier1-tests.md).
 #
 # Two boots of the PC, the system disk as for every test and a second
 # disk beside it:
@@ -29,9 +35,10 @@
 # and fsck.fat finds nothing wrong.
 
 set -u
-IMAGE=$1
-DISK=$2
-LOG=$3
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
 HERE=$(dirname "$0")
 
 fail() {
@@ -63,9 +70,14 @@ fill() {
 # then the volume checked.
 boot() {
     what=$1 device=$2 file=$3 offset=$4 kind=$5 start=$6 log="$LOG.$1"
-    echo "Booting the PC with $what on a second disk (log: $log)..."
-    DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
-        "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
+    echo "Booting $ARCH with $what on a second disk (log: $log)..."
+    if [ "$ARCH" = aarch64 ]; then
+        KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
+            "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 90
+    else
+        DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
+            "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
+    fi
     said() {
         grep -aEq "$1" "$log" || fail "$what: $2"
     }
@@ -88,7 +100,8 @@ boot() {
 rm -f "$LOG.whole.img"
 mkfs.fat -F 32 -C -n TAAJMNT "$LOG.whole.img" 65536 > /dev/null || fail "mkfs.fat could not make the volume"
 fill "$LOG.whole.img" 0 || fail "mtools could not fill the volume"
-boot whole virtio-blk-pci "$LOG.whole.img" 0 Fat32 0
+if [ "$ARCH" = aarch64 ]; then WHOLE_DEVICE=virtio-blk-pci PARTED_DEVICE=virtio-blk-pci; else WHOLE_DEVICE=virtio-blk-pci PARTED_DEVICE="nvme,serial=taajmnt"; fi
+boot whole $WHOLE_DEVICE "$LOG.whole.img" 0 Fat32 0
 
 # 2: an MBR, and a FAT16 partition at 1 MiB.
 rm -f "$LOG.parted.img" "$LOG.part.img"
@@ -98,7 +111,7 @@ mkfs.fat -F 16 -C -n TAAJPART "$LOG.part.img" 30720 > /dev/null || fail "mkfs.fa
 fill "$LOG.part.img" 0 || fail "mtools could not fill the partition"
 dd if="$LOG.part.img" of="$LOG.parted.img" bs=512 seek=2048 conv=notrunc 2>/dev/null
 rm -f "$LOG.part.img"
-boot parted "nvme,serial=taajmnt" "$LOG.parted.img" $((2048 * 512)) Fat16 2048
+boot parted "$PARTED_DEVICE" "$LOG.parted.img" $((2048 * 512)) Fat16 2048
 
 rm -f "$LOG.hello" "$LOG.long" "$LOG.note"
 exit 0
