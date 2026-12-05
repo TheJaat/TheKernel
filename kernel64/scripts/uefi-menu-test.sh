@@ -19,6 +19,8 @@
 # keyboard driver is ready - far too late for a menu in the firmware.
 
 set -eu
+# TheTaaJ's own ISO writer (J24, tools/mkiso): MKISO from the Makefile.
+MKISO=${MKISO:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/mkiso/target/release/mkiso}
 ISO_DIR=$1
 BUILD=$2
 OVMF=$3
@@ -31,8 +33,7 @@ mkdir -p "$OUT/iso"
 cp -r "$ISO_DIR"/. "$OUT/iso/"
 printf '# the boot menu test (uefi-menu-test.sh)\ntimeout 1\nentry TheTaaJ | \\kernel\\kernel.elf |\nentry Recovery | \\kernel\\kernel.elf | recovery\nentry Missing | \\kernel\\nothere.elf |\n' > "$OUT/menu.cfg"
 mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
-xorriso -as mkisofs -R -J -iso-level 3 -b stage1.bin -no-emul-boot -boot-load-size 4 \
-    -eltorito-alt-boot -e efiboot.img -no-emul-boot -o "$OUT/menu.iso" "$OUT/iso" 2>/dev/null
+"$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/menu.iso" "$OUT/iso"
 
 # boot N KEYS UNTIL: boots, types KEYS (QEMU key names, a short pause
 # after each; or "") once the menu is up, and stops when the log has
