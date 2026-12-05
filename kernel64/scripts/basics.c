@@ -391,9 +391,24 @@ static int speed(void)
         return 1;
     }
     int64_t before = nanoseconds(CLOCK_MONOTONIC);
-    for (int n = 0; n < 64; n++)
-        write(fd, chunk, sizeof chunk);
-    close(fd);
+    /* Each write checked: unchecked, a full disk refused them all and
+     * this still said "4 MiB" (the night of 2026-12-04, when the file
+     * service then ended). */
+    for (int n = 0; n < 64; n++) {
+        ssize_t wrote = write(fd, chunk, sizeof chunk);
+        if (wrote != (ssize_t)sizeof chunk) {
+            printf("basics: write %d of 64 wrote %lld bytes, not %zu: %s\n", n + 1, (long long)wrote, sizeof chunk,
+                   wrote < 0 ? strerror(errno) : "short");
+            close(fd);
+            unlink("basics-speed");
+            return 1;
+        }
+    }
+    if (close(fd) != 0) {
+        printf("basics: closing what was written failed: %s\n", strerror(errno));
+        unlink("basics-speed");
+        return 1;
+    }
     int64_t took = nanoseconds(CLOCK_MONOTONIC) - before;
     unlink("basics-speed");
     printf("basics: 4 MiB in 64 writes took %lld ms: %lld KiB/s\n", (long long)(took / 1000000),

@@ -80,7 +80,10 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # file's 5512 frames at 22.05 kHz made 11024 (44096), the two beeps
 # mixed - as long as the 3 s one (529200) - and the 500 ms recording
 # played back (88200). More would be silence the mixer put in.
-played=$(grep -aE '^\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
+# Anywhere in a line, not only at its start: the driver's line can come
+# while the test is still typing, after the echo of what it typed
+# ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
+played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
 [ "$played" = "88200 52920 44096 529200 88200 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
 logged '^\[mixer\] 44100 Hz stereo, up to 15 streams at once$' "the audio service did not start"
