@@ -14,7 +14,8 @@
 #   TCC_DIR  what tools/build-tcc.sh built for ARCH
 #   LIBC_A   the C library for ARCH
 #
-# and EDIT in the environment: the editor, built for ARCH.
+# and EDIT in the environment: the editor, built for ARCH; and LIBZ_A,
+# zlib for ARCH (tools/put-zlib.sh installs it on the disk).
 #
 # The disk has what tcc needs, where it looks for it (tools/put-tcc.sh
 # puts it there); the C library's and programs' sources in /src, with
@@ -26,6 +27,10 @@
 #   tcc hello.c -o hello       compile and link in one go
 #   hello                      "hello from tcc: 6 * 7 = 42, 1/8 = 0.125"
 #   tcc chello.c -o chello2    chello, the first C program, again
+#   tcc zhello.c -lz -o zhello a program using zlib, as installed on the
+#                              disk (J56: /include/zlib.h, /lib/libz.a)
+#   with files zhello          compresses and back, and writes hello.gz,
+#                              which the host's Python then reads
 #   chello2 one two            its usual lines
 #   tcc -c clib.c              compile only: clib.o
 #   tcc clib.o -o clib2        and link it: an object file read back,
@@ -81,6 +86,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 EDIT=${EDIT:?the editor program, built for $ARCH}
+LIBZ_A=${LIBZ_A:?zlib, built for $ARCH}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -118,6 +124,45 @@ int main(void)
     return 0;
 }
 EOF
+# zlib as a program on TheTaaJ uses it, with only its header and -lz.
+cat > "$WORK/zhello.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <zlib.h>
+
+#define TIMES 50
+
+static const char line[] = "zlib on TheTaaJ, compiled there by tcc.\n";
+static char text[TIMES * (sizeof line - 1)], back[sizeof text], packed[sizeof text + 128];
+
+static int failed(const char *what)
+{
+    printf("zhello: FAILED: %s\n", what);
+    return 1;
+}
+
+int main(void)
+{
+    for (int i = 0; i < TIMES; i++)
+        memcpy(text + i * (sizeof line - 1), line, sizeof line - 1);
+    uLongf size = sizeof packed, length = sizeof back;
+    if (compress2((Bytef *)packed, &size, (const Bytef *)text, sizeof text, 9) != Z_OK)
+        return failed("compress2");
+    if (uncompress((Bytef *)back, &length, (const Bytef *)packed, size) != Z_OK || length != sizeof text
+        || memcmp(back, text, sizeof text))
+        return failed("uncompress did not give back what was compressed");
+    gzFile out = gzopen("hello.gz", "wb9");
+    if (!out || gzwrite(out, text, sizeof text) != (int)sizeof text || gzclose(out) != Z_OK)
+        return failed("hello.gz not written");
+    memset(back, 0, sizeof back);
+    gzFile in = gzopen("hello.gz", "rb");
+    if (!in || gzread(in, back, sizeof back) != (int)sizeof text || gzclose(in) != Z_OK || memcmp(back, text, sizeof text))
+        return failed("hello.gz did not read back as written");
+    printf("zhello: zlib %s, %u bytes in %lu and back, crc32 %08lx; hello.gz written and read back\n",
+           zlibVersion(), (unsigned)sizeof text, (unsigned long)size, crc32(0L, (const Bytef *)text, sizeof text));
+    return 0;
+}
+EOF
 printf 'int main(void)\n{\n    return nothing;\n}\n' > "$WORK/bad.c"
 # A script that fails part way: source must stop at line 3.
 printf '# a script with a mistake in it\necho first line\ntcc nofile.c\necho never printed\n' > "$WORK/broken"
@@ -135,8 +180,9 @@ rm -f "$DISK"
 # given: tools/build-tcc.sh).
 "$TFSTOOL" mkfs "$DISK" 8192 > /dev/null && truncate -s 32M "$DISK" || fail "cannot make the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
+TFSTOOL="$TFSTOOL" "$ROOT/tools/put-zlib.sh" "$DISK" "$LIBZ_A" || fail "cannot put zlib on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-sources.sh" "$DISK" "$ARCH" "$TCC_DIR" || fail "cannot put the sources on the disk"
-for file in hello.c chello.c clib.c bad.c welcome broken; do put "$file" "$WORK/$file"; done
+for file in hello.c chello.c zhello.c clib.c bad.c welcome broken; do put "$file" "$WORK/$file"; done
 put edit "$EDIT"
 "$TFSTOOL" mkdir "$DISK" docs > /dev/null || fail "cannot make docs on the disk"
 put docs/readme "$WORK/readme"
@@ -147,6 +193,7 @@ put docs/readme "$WORK/readme"
 # before typing on.
 steps="$(keys 'tcc hello.c -o hello') ret ~~ $(keys 'hello') ret ~"
 steps="$steps $(keys 'tcc chello.c -o chello2') ret ~~ $(keys 'chello2 one two') ret ~"
+steps="$steps $(keys 'tcc zhello.c -lz -o zhello') ret ~~ $(keys 'with files zhello') ret ~"
 steps="$steps $(keys 'tcc -c clib.c') ret ~~ $(keys 'tcc clib.o -o clib2') ret ~~"
 steps="$steps $(keys 'with files clib2') ret ~ $(keys 'tcc bad.c') ret ~~ $(keys 'source broken') ret ~~"
 # The build: one line for the shell, 23 commands, 68 files compiled.
@@ -214,6 +261,9 @@ said '\[shell\] line: "tcc hello.c -o hello"' "the keys did not reach the shell"
 said '^hello from tcc: 6 \* 7 = 42, 1/8 = 0\.125' "the program tcc compiled on TheTaaJ did not print its line"
 said '^Hello from C' "chello, compiled by tcc on TheTaaJ, did not say hello"
 said '^argv\[2\] two' "chello, compiled by tcc on TheTaaJ, did not get its arguments"
+said '^zhello: zlib 1\.3\.2, 2000 bytes in [0-9]+ and back, crc32 [0-9a-f]{8}; hello\.gz written and read back' \
+    "zhello, compiled by tcc on TheTaaJ with zlib from the disk, did not compress, or did not write hello.gz"
+grep -a "zhello: FAILED" "$LOG" && fail "zhello, compiled by tcc on TheTaaJ, failed"
 said '^library: [0-9]+ checks, all passed' "clib, compiled by tcc on TheTaaJ, did not pass its checks"
 grep -a "clib: FAILED" "$LOG" && fail "clib, compiled by tcc on TheTaaJ, failed checks"
 said '^bad\.c:3: error: .nothing. undeclared' "tcc did not say what is wrong in bad.c, and where"
@@ -252,8 +302,11 @@ grep -a 'has not answered for' "$EDIT_LOG" && fail "a service stopped answering 
 # The same command lines, in a directory of the same sources, so that
 # the names written into the files (each object's file symbol) are the
 # same too.
+mkdir -p "$WORK/zinclude"
+"$ROOT/tools/put-zlib.sh" --headers "$WORK/zinclude" || fail "cannot write zlib's headers"
 (cd "$WORK" && "$TCC_DIR/cross/taaj-tcc" hello.c -o hello \
     && "$TCC_DIR/cross/taaj-tcc" chello.c -o chello2 \
+    && "$TCC_DIR/cross/taaj-tcc" -I zinclude zhello.c -lz -o zhello \
     && "$TCC_DIR/cross/taaj-tcc" -c clib.c && "$TCC_DIR/cross/taaj-tcc" clib.o -o clib2) \
     || fail "the cross compiler on the host failed"
 # The build script, made to run here: the cross compiler for tcc,
@@ -289,7 +342,18 @@ cmp -s "$WORK/hi.c" "$WORK/hi.c.typed" || fail "hi.c on the disk is not what was
 "$TFSTOOL" get "$DISK.edit" hi.out > "$WORK/hi.out" || fail "hi.out cannot be read off the disk"
 [ "$(cat "$WORK/hi.out")" = 0.125 ] || fail "the program typed in the editor printed $(cat "$WORK/hi.out"), not 0.125"
 
-FILES="hello chello2 clib.o clib2 hi src/libc/libc.a"
+# hello.gz, written by zlib on TheTaaJ, read by the host's zlib: the
+# text, with the crc32 zhello printed.
+"$TFSTOOL" get "$DISK" hello.gz > "$WORK/hello.gz" || fail "hello.gz cannot be read off the disk"
+crc=$(grep -a '^zhello: zlib' "$LOG" | sed 's/.*crc32 \([0-9a-f]*\);.*/\1/')
+python3 -I -c '
+import gzip, sys, zlib
+text = b"zlib on TheTaaJ, compiled there by tcc.\n" * 50
+data = gzip.decompress(open(sys.argv[1], "rb").read())
+sys.exit(0 if data == text and "%08x" % zlib.crc32(text) == sys.argv[2] else 1)
+' "$WORK/hello.gz" "$crc" || fail "hello.gz, written on TheTaaJ, is not the text as the host's zlib reads it, or its crc32 is not $crc"
+
+FILES="hello chello2 zhello clib.o clib2 hi src/libc/libc.a"
 LIBC_OBJECTS=0
 for f in format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix libm; do
     FILES="$FILES src/libc/c/$f.o"
@@ -317,5 +381,5 @@ for file in $FILES; do
         || fail "$file, written by tcc on TheTaaJ, is not what the same tcc on the host writes (see $WORK)"
     count=$((count + 1))
 done
-echo "tcc on TheTaaJ wrote all $count files byte for byte as tcc on the host does: hello, chello2, clib.o, clib2, hi, and the C library (libc.a, its $LIBC_OBJECTS objects, and the 39 that libm.o joins) and 11 programs built by source /src/build, and tcc2, tcc3 (the same file: TCC compiled by itself), libtcc1.a and its objects, and hello3 built by source /src/tcc/build"
+echo "tcc on TheTaaJ wrote all $count files byte for byte as tcc on the host does: hello, chello2, zhello (with zlib from /lib/libz.a), clib.o, clib2, hi, and the C library (libc.a, its $LIBC_OBJECTS objects, and the 39 that libm.o joins) and 11 programs built by source /src/build, and tcc2, tcc3 (the same file: TCC compiled by itself), libtcc1.a and its objects, and hello3 built by source /src/tcc/build"
 exit 0
