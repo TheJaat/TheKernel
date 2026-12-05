@@ -592,7 +592,7 @@ fn start_init(
         if edge { "edge" } else { "level" }
     );
 
-    let (from_kernel, to_init) = ipc::channel();
+    let (from_kernel, to_init) = ipc::boot_channel();
     // The screen first, described as the PC's is: init cannot tell
     // which kind of machine drew it.
     if let Some((description, memory)) = screen {
@@ -982,7 +982,7 @@ fn start_init(info: &BootInfo) {
     use kernel64::paging::Flags;
     use memory_object::MemoryObject;
 
-    let (devices, to_init) = ipc::channel();
+    let (devices, to_init) = ipc::boot_channel();
     if let Some(fb) = info.framebuffer() {
         let description = abi::FramebufferInfo {
             width: fb.width,

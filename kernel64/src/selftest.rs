@@ -192,43 +192,60 @@ pub fn timer() {
     // worked out from the counter (clock.rs), and measuring it with the
     // counter would measure nothing.
     let tsc_hz = arch::clock_hz();
-    let first = interrupts::timer_interrupts();
-    // Line up with an interrupt, then count ten.
-    while interrupts::timer_interrupts() == first {
-        arch::wait_for_interrupt();
-    }
-    let start_interrupts = interrupts::timer_interrupts();
-    let start = arch::clock();
-    let start_ticks = interrupts::ticks();
-    while interrupts::timer_interrupts() < start_interrupts + 10 {
-        arch::wait_for_interrupt();
-    }
-    let ms = (arch::clock() - start) * 1000 / tsc_hz.max(1);
     let expected = 10 * 1000 / interrupts::HZ;
-    // Generous bounds: a VM's clocks can stretch under load.
-    assert!(ms >= expected / 2 && ms <= expected * 3, "10 timer interrupts took {ms} ms, expected {expected}");
-    // And the clock: the ticks it counted in that time, and its two
-    // readings agreeing with each other.
-    // Ten interrupts are ten periods; the clock's ticks are whole periods
-    // since boot, so rounding can lose one at an end: at least 9 across
-    // them. (It was "at least 10 since boot", which counted on the
-    // interrupt lined up with being past the first tick: 10 was the
-    // usual answer on AArch64, and 9 failed a boot once - journal entry
-    // 119.)
-    let ticks = interrupts::ticks();
-    let counted = ticks - start_ticks;
-    let (monotonic, realtime) = (crate::clock::monotonic(), crate::clock::realtime());
-    assert!(realtime >= monotonic, "the time of day is before boot");
-    // Counted against the time measured, not against the ten interrupts:
-    // the ticks are the counter's, so across `ms` they are ms * HZ / 1000,
-    // less one for rounding at an end. "At least 9" held only when the ten
-    // came a period apart; when the host stalls QEMU, its timer delivers
-    // the interrupts it owes close together, and two boots of a night test
-    // started in the same second counted 8 (while the bounds above allow
-    // ten interrupts in half their time). The bounds above check the rate;
-    // this checks that the tick count follows the clock.
-    let least = (ms * interrupts::HZ / 1000).saturating_sub(1);
-    assert!(counted >= least, "the clock counted {counted} ticks in {ms} ms ({least} at least), across ten interrupts");
+    // Up to TIMER_TRIES times: a host that stops the virtual CPU for a
+    // quarter of a second or more (the night test saw 270 ms, making ten
+    // interrupts take 326 ms) is not a broken timer, and a stall does not
+    // come twice in a row for long. A timer that is wrong is wrong every
+    // time, so it still fails here.
+    const TIMER_TRIES: usize = 5;
+    let mut tries = 0;
+    let (ms, ticks, monotonic) = loop {
+        tries += 1;
+        let first = interrupts::timer_interrupts();
+        // Line up with an interrupt, then count ten.
+        while interrupts::timer_interrupts() == first {
+            arch::wait_for_interrupt();
+        }
+        let start_interrupts = interrupts::timer_interrupts();
+        let start = arch::clock();
+        let start_ticks = interrupts::ticks();
+        while interrupts::timer_interrupts() < start_interrupts + 10 {
+            arch::wait_for_interrupt();
+        }
+        let ms = (arch::clock() - start) * 1000 / tsc_hz.max(1);
+        // And the clock: the ticks it counted in that time, and its two
+        // readings agreeing with each other.
+        // Ten interrupts are ten periods; the clock's ticks are whole periods
+        // since boot, so rounding can lose one at an end: at least 9 across
+        // them. (It was "at least 10 since boot", which counted on the
+        // interrupt lined up with being past the first tick: 10 was the
+        // usual answer on AArch64, and 9 failed a boot once - journal entry
+        // 119.)
+        let ticks = interrupts::ticks();
+        let counted = ticks - start_ticks;
+        let (monotonic, realtime) = (crate::clock::monotonic(), crate::clock::realtime());
+        assert!(realtime >= monotonic, "the time of day is before boot");
+        // Counted against the time measured, not against the ten interrupts:
+        // the ticks are the counter's, so across `ms` they are ms * HZ / 1000,
+        // less one for rounding at an end. "At least 9" held only when the ten
+        // came a period apart; when the host stalls QEMU, its timer delivers
+        // the interrupts it owes close together, and two boots of a night test
+        // started in the same second counted 8 (while the bounds below allow
+        // ten interrupts in half their time). The bounds check the rate;
+        // `least` checks that the tick count follows the clock.
+        let least = (ms * interrupts::HZ / 1000).saturating_sub(1);
+        // Generous bounds: a VM's clocks can stretch under load.
+        let rate_ok = ms >= expected / 2 && ms <= expected * 3;
+        if rate_ok && counted >= least {
+            break (ms, ticks, monotonic);
+        }
+        if tries == TIMER_TRIES {
+            assert!(rate_ok, "10 timer interrupts took {ms} ms, expected {expected} ({tries} tries)");
+            panic!("the clock counted {counted} ticks in {ms} ms ({least} at least), across ten interrupts ({tries} tries)");
+        }
+        kprintln!("[selftest] timer: 10 interrupts took {ms} ms (expected {expected}), {counted} ticks: measuring again (a busy host?)");
+    };
     kprintln!(
         "[selftest] timer: 10 interrupts in {ms} ms (expected {expected}); the clock says {} ms since it started, {ticks} ticks",
         monotonic / 1_000_000
@@ -266,13 +283,27 @@ pub fn timer() {
 /// Threads: they take turns, a thread that never yields is still
 /// interrupted, sleep sleeps, and dead threads give everything back.
 pub fn threads() {
-    // 1. Taking turns: two threads that yield after every step.
+    // 1. Taking turns: two threads that yield after every step - once
+    // both have started. Before that, a yield of the first may rightly
+    // come back to it: the second does not exist yet, and the boot
+    // thread, still in `spawn`, may give the CPU back (the order
+    // "aaabbb" then, with nothing wrong; about one AArch64 boot in 100).
+    // After it, one thread's three in a row would be a yield that kept
+    // the CPU while the other waited: the boot thread can come between
+    // them only once, before it blocks in `join`, and no other thread
+    // exists yet (this runs just after `threads::init`, on one CPU).
     let log = Arc::new(IrqLock::new(Vec::new()));
+    let started = Arc::new(AtomicU64::new(0));
     let ids: Vec<_> = (*b"ab")
         .into_iter()
         .map(|tag| {
             let log = Arc::clone(&log);
+            let started = Arc::clone(&started);
             threads::spawn("turns", move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                while started.load(Ordering::SeqCst) < 2 {
+                    threads::yield_now();
+                }
                 for _ in 0..3 {
                     log.lock().push(tag);
                     threads::yield_now();
@@ -286,7 +317,7 @@ pub fn threads() {
     let log = log.lock().clone();
     assert_eq!(log.iter().filter(|&&b| b == b'a').count(), 3);
     assert_eq!(log.iter().filter(|&&b| b == b'b').count(), 3);
-    assert_ne!(log, b"aaabbb", "yield did not hand over the CPU");
+    assert!(log != b"aaabbb" && log != b"bbbaaa", "yield did not hand over the CPU: {log:?}");
     kprintln!("[selftest] threads: two yielding threads ran as {:?}", core::str::from_utf8(&log).unwrap());
 
     // Rule 3 of threads.rs: waking does not take a waiter out of its

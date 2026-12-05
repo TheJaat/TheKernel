@@ -43,7 +43,11 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 rm -f "$DISK"
-"$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+# 2048 blocks (8 MiB): `basics speed` writes 4 MiB, and on 1024 the
+# volume had one block to spare - a program 4 KiB longer (the C
+# library mounting /mnt, J67) filled it, fs ended, and auditd, which
+# writes there, stopped answering.
+"$TFSTOOL" mkfs "$DISK" 2048 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" put "$DISK" basics "$BASICS" > /dev/null || fail "cannot put basics on the disk"
 
 steps="$(keys 'echo == date ==') ret ~ $(keys 'basics date') ret ~"

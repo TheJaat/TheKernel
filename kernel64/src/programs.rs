@@ -38,6 +38,8 @@ pub static FS: &[u8] = program!("fs");
 pub static DEV: &[u8] = program!("dev");
 /// /proc (J66).
 pub static PROC: &[u8] = program!("proc");
+/// /mnt (J67): the FAT volume on another disk.
+pub static MNT: &[u8] = program!("mnt");
 pub static FSCHECK: &[u8] = program!("fscheck");
 pub static MEMRO: &[u8] = program!("memro");
 pub static HEAPCHECK: &[u8] = program!("heapcheck");
@@ -70,6 +72,8 @@ pub static SETTINGSD: &[u8] = program!("settingsd");
 pub static AUDITD: &[u8] = program!("auditd");
 /// The swap service (E5).
 pub static SWAPD: &[u8] = program!("swapd");
+/// The keyring (K182): keys a program may use, never read.
+pub static KEYD: &[u8] = program!("keyd");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -174,7 +178,9 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
     ("swapd", SWAPD),
+    ("keyd", KEYD),
     ("fs", FS),
+    ("mnt", MNT),
     ("dev", DEV),
     ("proc", PROC),
     ("blk", BLK),
@@ -215,7 +221,9 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
     ("swapd", SWAPD),
+    ("keyd", KEYD),
     ("fs", FS),
+    ("mnt", MNT),
     ("dev", DEV),
     ("proc", PROC),
     ("blk", BLK),
