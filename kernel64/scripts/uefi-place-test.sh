@@ -18,6 +18,8 @@
 # 1 GiB of memory, so that there are some 500 places to choose from.
 
 set -eu
+# TheTaaJ's own ISO writer (J24, tools/mkiso): MKISO from the Makefile.
+MKISO=${MKISO:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/mkiso/target/release/mkiso}
 ISO_DIR=$1
 BUILD=$2
 OVMF=$3
@@ -30,8 +32,7 @@ mkdir -p "$OUT/iso"
 cp -r "$ISO_DIR"/. "$OUT/iso/"
 printf '# the kernel place test (uefi-place-test.sh)\ntimeout 1\nentry Linked | \\kernel\\kernel.elf |\nentry Random | \\kernel\\kernel.elf | place=random\n' > "$OUT/menu.cfg"
 mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
-xorriso -as mkisofs -R -J -iso-level 3 -b stage1.bin -no-emul-boot -boot-load-size 4 \
-    -eltorito-alt-boot -e efiboot.img -no-emul-boot -o "$OUT/menu.iso" "$OUT/iso" 2>/dev/null
+"$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/menu.iso" "$OUT/iso"
 
 # boot N KEYS UNTIL: boots, types KEYS (QEMU key names, a short pause
 # after each; or "") once the menu is up, and stops when the log has

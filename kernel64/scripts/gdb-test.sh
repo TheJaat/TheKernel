@@ -12,6 +12,8 @@
 # boot must then go on to the end, as if nobody had looked.
 
 set -eu
+# TheTaaJ's own ISO writer (J24, tools/mkiso): MKISO from the Makefile.
+MKISO=${MKISO:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/mkiso/target/release/mkiso}
 STAGE1=$1
 STAGE2=$2
 BUILD=$3
@@ -35,8 +37,7 @@ rm -rf "$iso_dir"
 mkdir -p "$iso_dir/kernel"
 cp "$STAGE1" "$STAGE2" "$iso_dir/"
 strip --strip-debug -o "$iso_dir/kernel/kernel.elf" "$ELF"
-xorriso -as mkisofs -R -J -b stage1.bin -iso-level 3 -no-emul-boot \
-    -boot-load-size 4 -o "$BUILD/gdb64.iso" "$iso_dir" 2>/dev/null
+"$MKISO" -b stage1.bin -o "$BUILD/gdb64.iso" "$iso_dir"
 
 RUN=$(nm -C "$ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::selftest::run$/0x\1/p' | head -1)
 [ -n "$RUN" ] || fail "no kernel64::selftest::run in the kernel's symbols"

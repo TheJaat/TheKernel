@@ -2,7 +2,10 @@
 # trace-test.sh - tracing (TheTaaJ K139): the kernel's trace points on
 # every CPU, recorded by `trace` for a span and shown.
 #
-#   usage: trace-test.sh ISO DISK LOG
+#   usage: trace-test.sh ARCH ISO DISK LOG
+#
+# ARCH: x86_64 (ISO the PC's image) or aarch64 (ISO the kernel's Image;
+# the disk on virtio-mmio) - K168, every Tier 1 test on both CPUs.
 #
 # One PC with two CPUs and a test disk: `trace -s 2` in the background,
 # and meanwhile `ls` - a program started, files read through fs, its
@@ -11,26 +14,36 @@
 # and the last events shown with their time, CPU, process and value.
 
 set -u
-ISO=$1
-DISK=$2
-LOG=$3
+ARCH=$1
+ISO=$2
+DISK=$3
+LOG=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
     exit 1
 }
-text() { tr -d '\r' < "$LOG"; }
+# A clear screen is a form feed on the PC's console and ESC [2J ESC [H on
+# AArch64's serial port: neither is text.
+ESC=$(printf '\033')
+text() { tr -d '\r\f' < "$LOG" | sed "s/${ESC}\\[2J${ESC}\\[H//g"; }
 has() { text | grep -aEq "$1" || fail "$2"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
-echo "Booting x86_64 for tracing (log: $LOG)..."
-DISK=$DISK SMP=2 KEYS="$(keys 'trace -s 2 -e 12 &') ret ~ $(keys 'ls') ret ~ see:the,last $(keys 'trace -x') ret ~" \
-    "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+echo "Booting $ARCH for tracing (log: $LOG)..."
+STEPS="$(keys 'trace -s 2 -e 12 &') ret ~ $(keys 'ls') ret ~ see:the,last $(keys 'trace -x') ret ~"
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$STEPS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+else
+    DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+fi
 
 has '^\[kernel\] tracing: 2 rings of [0-9]+ events, handed to init$' "the kernel did not hand tracing to init"
-has '^trace: [12]\.[0-9]{2} s on 2 CPUs: [0-9]+ events \(0 lost\)$' "trace did not record two seconds on both CPUs, none lost"
+# (In the background: its first line may come right after the prompt.)
+has '^(taaj:[^ ]*> )?trace: [12]\.[0-9]{2} s on 2 CPUs: [0-9]+ events \(0 lost\)$' "trace did not record two seconds on both CPUs, none lost"
 # Every kind, more than none.
 KINDS=$(text | grep -a '^  by kind:') || fail "trace did not count the events by kind"
 for k in syscall send receive switch fault interrupt sample; do

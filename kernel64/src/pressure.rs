@@ -12,6 +12,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::irqlock::IrqLock;
 use crate::threads::WaitQueue;
 
 /// The threads waiting on a pressure handle.
@@ -34,12 +35,25 @@ pub fn ready() -> bool {
     LOW.load(Ordering::Relaxed)
 }
 
+/// One look at a time. The tick's look and the self-test's raced: the
+/// tick read PRETEND_TAKEN as 0, the self-test set it and found memory
+/// low, and the tick then put its own answer - not low - over that one,
+/// so the self-test's next `ready()` said no (a boot panicked so in a
+/// whole `make test64`). Held, the count read, the frames counted and
+/// LOW set go together, so the last look's answer is a whole one.
+static LOOKING: IrqLock<()> = IrqLock::new(());
+
 /// Looks again; wakes the waiters if memory has just turned low. The
 /// timer tick's (boot CPU), and the self-test's.
 pub fn check() {
-    let taken = PRETEND_TAKEN.load(Ordering::Relaxed);
-    let now = crate::mm::with_frames(|frames| low(frames.free_frames().saturating_sub(taken), frames.reserve()));
-    if LOW.swap(now, Ordering::Relaxed) != now && now {
+    let turned_low = {
+        let _looking = LOOKING.lock();
+        let taken = PRETEND_TAKEN.load(Ordering::Relaxed);
+        let now = crate::mm::with_frames(|frames| low(frames.free_frames().saturating_sub(taken), frames.reserve()));
+        LOW.swap(now, Ordering::Relaxed) != now && now
+    };
+    // Woken outside the lock: the waiters' queue has a lock of its own.
+    if turned_low {
         WAITERS.wake_all();
     }
 }
@@ -47,5 +61,7 @@ pub fn check() {
 /// The self-test's: pretends `frames` more are gone (0: none).
 pub fn pretend_taken(frames: usize) {
     PRETEND_TAKEN.store(frames, Ordering::Relaxed);
+    // A look that read the old count ends before this one starts, or
+    // starts after it and reads the new count.
     check();
 }
