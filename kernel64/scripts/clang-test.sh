@@ -277,7 +277,7 @@ said '"/ld.lld" exited with code 1' "the ld.lld clang started did not fail witho
 # Twice: the link without the C library, and the one clang was not let
 # start (clang says "exit code 1" for that too). An exit code read wrong
 # would make the first "failed due to signal".
-[ "$(grep -ac '^clang: error: ld\.lld command failed with exit code 1' "$PLAIN")" -eq 2 ] \
+[ "$(grep -ac '^clang: error: linker command failed with exit code 1' "$PLAIN")" -eq 2 ] \
     || fail "clang did not say its linker failed with exit code 1, the code ld.lld exited with"
 said '^clang: error: unable to execute command: posix_spawn failed: not permitted' \
     "clang, not given the right to start programs, was not refused"
