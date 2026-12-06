@@ -9,8 +9,8 @@
 # three tones there, at its frequency, for its time.
 #
 # K47's audio service: programs reach `mixer`, which mixes them for the
-# driver. Two at once: `beep 440 3000 &` in the background, and while it
-# plays `beep 1000 300`. The recording's fourth tone is 3 s long, and
+# driver. Two at once, on one line: `beep 440 3000 &` in the background, and
+# while it plays `beep 1000 300`. The recording's fourth tone is 3 s long, and
 # for about 300 ms of it both frequencies are in it (mixed-tones.py).
 #
 # K48's microphone: a second codec, QEMU's `hda-micro` (a speaker and a
@@ -56,7 +56,13 @@ PY
 "$TFSTOOL" put "$DISK" tone.wav "$LOG.tone.wav" > /dev/null || fail "cannot put the WAV file on the disk"
 rm -f "$LOG.wav" "$LOG.tones"
 # "~~": a line that takes a while (the tone, then its draining).
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 &') ret ~ $(keys 'beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~"
+# The two beeps at once are one line, `beep 440 3000 & beep 1000 300`:
+# typed as two, the second line's 14 keys - each sent through QEMU's
+# monitor and waited on - took most of the 3 s, and on a busy night all
+# of it; the second beep then started after the first had ended, played
+# alone, and nothing was mixed ("88200 52920 44096 529200 52920 88200",
+# trace-read's night test, 2026-12-06, twice).
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"

@@ -235,6 +235,14 @@ impl Trace {
     /// this read stopped, for the next. Returns how many were lost: the
     /// ring came round before they were read, or they were being
     /// written over. Read often enough, a span can be any length.
+    ///
+    /// An event still being written stops the read of its CPU there, and
+    /// the next read starts with it. `written` counts up to the highest
+    /// number finished, and an interrupt in the middle of an event
+    /// finishes a higher number first (`numbers_taken_out_of_order...`):
+    /// read in that moment, the unfinished one was counted lost and
+    /// stepped over, though it was whole a moment later - `trace` said
+    /// "1 lost" now and then (trace64-test, 2026-12-04).
     pub fn read(&self, from: &mut [u64], mut each: impl FnMut(Event)) -> u64 {
         let mut lost = 0;
         for (cpu, place) in from.iter_mut().enumerate().take(self.cpus) {
@@ -243,13 +251,17 @@ impl Trace {
             // Only the last `slots` can still be there.
             let first = start.max(end.saturating_sub(self.slots));
             lost += first - start;
+            *place = end.max(start);
             for number in first..end {
                 match self.get(cpu, number) {
                     Ok(event) => each(event),
-                    Err(_) => lost += 1,
+                    Err(true) => lost += 1,
+                    Err(false) => {
+                        *place = number;
+                        break;
+                    }
                 }
             }
-            *place = end.max(start);
         }
         lost
     }
@@ -327,6 +339,30 @@ mod tests {
         assert_eq!(kernel.read(&mut [0], |e| got.push(e.kind)), 0);
         assert_eq!(got, [kind::SYSCALL, kind::INTERRUPT]);
         assert_eq!(kernel.written(0), 2);
+    }
+
+    #[test]
+    fn an_event_being_written_is_read_next_time_not_lost() {
+        // Read in the middle: number 1 (the interrupt's) is finished, so
+        // `written` says 2, but number 0 is not.
+        let mut m = memory(1, 16);
+        let kernel = unsafe { Trace::create(m.as_mut_ptr().cast(), m.len() * 8, 1) }.unwrap();
+        kernel.put(0, 1, 20, kind::INTERRUPT, 0, 32);
+        let mut from = [0];
+        let mut got = Vec::new();
+        assert_eq!(kernel.read(&mut from, |e| got.push(e.number)), 0);
+        assert_eq!((got.len(), from), (0, [0]));
+        // Finished: both come, in order, and nothing was lost.
+        kernel.put(0, 0, 10, kind::SYSCALL, 3, 1);
+        assert_eq!(kernel.read(&mut from, |e| got.push(e.number)), 0);
+        assert_eq!((got, from), (std::vec![0, 1], [2]));
+        // A slot the ring came round past while unread is still lost.
+        for n in 2..40 {
+            kernel.put(0, n, n, kind::SWITCH, 1, n);
+        }
+        let mut late = Vec::new();
+        assert_eq!(kernel.read(&mut from, |e| late.push(e.number)), 22);
+        assert_eq!(late, (24..40).collect::<Vec<_>>());
     }
 
     #[test]
