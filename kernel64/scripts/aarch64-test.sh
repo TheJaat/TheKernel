@@ -291,7 +291,10 @@ boot() {
     # holds it as small blocks, and gives the boot's single frames from
     # them first, smallest first. So the highest free frame is in the top
     # 4 MiB below the crash record.
-    top=$((0x40000000 + free * 1048576 - 65536 - 4096))
+    # PAGE_KIB: the kernel's page size, for the boots of the kernels built
+    # with bigger pages (K205); the frames are counted in it.
+    page=$((${PAGE_KIB:-4} * 1024))
+    top=$((0x40000000 + free * 1048576 - 65536 - page))
     # Free: what the tree gives, less the kernel's image (the programs
     # it starts are in it) and the bitmap - under 16 MiB. (Under 4 until
     # TheTaaJ's K115 added the terminal, `term`, to the programs: the
@@ -300,7 +303,7 @@ boot() {
     # program a static PIE, its relocations in its file: the image grew
     # by 128 KiB, and that boot found 6119 MiB where 6120 to 6127 were.
     # K36's IPv6 took it 64 KiB lower again, inside the 16.)
-    need "$log" "\[memory\] [0-9]+ frames free of $((mib * 256 + 262144)) \(($(seq -s '|' $((free - 16)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
+    need "$log" "\[memory\] [0-9]+ frames free of $(((mib + 1024) * 1048576 / page)) \(($(seq -s '|' $((free - 16)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
@@ -403,10 +406,14 @@ CPU=max MEMORY=128M MACHINE=,gic-version=3 job max boot max 1 128 1 3 hvc
 # levels; QEMU's "max" CPU, as a cortex-a72 has no 16 KiB granule) and
 # with 64 KiB (three levels; the cortex-a72 has those), on four CPUs, the
 # two interrupt controllers and both levels the loader may enter at.
-CPU=max IMAGE=Image-pages-16k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k boot pages-16k 1 512 4 2 hvc
-CPU=max IMAGE=Image-pages-16k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k-el2v3 boot pages-16k-el2v3 2 512 4 3 smc
-IMAGE=Image-pages-64k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k boot pages-64k 1 512 4 2 hvc
-CPU=max IMAGE=Image-pages-64k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k-el2v3 boot pages-64k-el2v3 2 512 4 3 smc
+# The 64 KiB boots have 2 GiB: a big page is then 512 MiB, and the
+# frames self-test takes one - in 512 MiB of memory there is none
+# ("no free block for a big page", their first night test, 2026-12-06).
+# PAGE_KIB counts the frames in the kernel's own pages.
+PAGE_KIB=16 CPU=max IMAGE=Image-pages-16k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k boot pages-16k 1 512 4 2 hvc
+PAGE_KIB=16 CPU=max IMAGE=Image-pages-16k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k-el2v3 boot pages-16k-el2v3 2 512 4 3 smc
+PAGE_KIB=64 MEMORY=2G IMAGE=Image-pages-64k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k boot pages-64k 1 2048 4 2 hvc
+PAGE_KIB=64 MEMORY=2G CPU=max IMAGE=Image-pages-64k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k-el2v3 boot pages-64k-el2v3 2 2048 4 3 smc
 # And the plain 4 KiB kernel says so.
 # More CPUs than one. Four, on each version of the interrupt controller
 # (CPUs interrupt each other in a different way on each) and entered
