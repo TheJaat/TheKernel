@@ -491,6 +491,9 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         // The same protections as the boot CPU - write protection for
         // the kernel among them - and off the borrowed page tables.
         mmu::set_control(start.control);
+        // XCR0 is each CPU's own: the parts the boot CPU's switches save
+        // (CR4.OSXSAVE came with the control registers just copied).
+        super::context::enable_fpu_here();
         mmu::activate(mm::kernel_root());
         gdt::load(start.tables, start.double_fault_stack);
         percpu::install(start.block, start.tables);

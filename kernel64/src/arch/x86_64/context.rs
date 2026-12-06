@@ -20,31 +20,62 @@
 //! A brand-new thread was never inside it, so `initial_stack` fakes the
 //! frame: six zeros and a return address of `thread_trampoline`.
 //!
-//! The floating-point and vector registers - the x87 FPU, and the
-//! sixteen XMM registers with MXCSR - are the exception to "the calling
-//! convention saves the rest". The kernel never touches them (it is
-//! built for the soft-float target), so when a thread enters the kernel
-//! its program's values are still in them, and they would leak into the
-//! next thread run. So every switch also saves them, with one
-//! instruction - `fxsave64` writes all of them as a 512-byte block -
-//! below the six on the old stack, and `fxrstor64` loads the new
-//! thread's block. A new thread's block is the state the CPU has after
-//! a reset: nothing in the FPU, every exception masked.
+//! The floating-point and vector registers - the x87 FPU, the XMM
+//! registers with MXCSR, and where the CPU has them the upper halves of
+//! the YMM registers (AVX) and AVX-512's ZMM and mask registers - are
+//! the exception to "the calling convention saves the rest". The kernel
+//! never touches them (it is built for the soft-float target), so when a
+//! thread enters the kernel its program's values are still in them, and
+//! they would leak into the next thread run. So every switch also saves
+//! them, below the six on the old stack, and loads the new thread's:
+//!
+//!   with XSAVE (sched-6)  `xsave64` writes every part XCR0 turns on - a
+//!                         block whose size CPUID gives, 64-byte aligned
+//!                         - and `xrstor64` loads it
+//!   without it            `fxsave64`'s 512 bytes: x87 and SSE only, all
+//!                         a CPU without XSAVE has
+//!
+//! The block's size is the CPU's, so it is found at boot, and the block
+//! is placed at the next 64 bytes down: the stack pointer from before
+//! it is kept in the word just above the block, and taken back from
+//! there. A new thread's block is the state the CPU has after a reset:
+//! nothing in the FPU, every exception masked, the vector registers 0.
 
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The `fxsave64` block, and 8 bytes that keep it 16-byte aligned: on
-/// entry to switch_context RSP is 8 past a multiple of 16 (the call
-/// pushed the return address), the six pushes keep it so, and 520 more
-/// make it a multiple of 16, which `fxsave64` requires.
-const FPU_AREA: u64 = 520;
 /// Offsets in the block, and the reset values: the x87 control word
 /// (every exception masked, 64-bit precision, round to nearest) and
-/// MXCSR (the same, for SSE).
+/// MXCSR (the same, for SSE). The first 512 bytes are the same in both
+/// forms.
 const FCW: usize = 0;
 const FCW_DEFAULT: u16 = 0x037F;
 const MXCSR: usize = 24;
 const MXCSR_DEFAULT: u32 = 0x1F80;
+/// XSAVE's header, after the 512: XSTATE_BV, which parts the block holds
+/// (the others are loaded as at reset); everything else in it 0.
+const XSTATE_BV: usize = 512;
+/// fxsave64's block.
+const LEGACY_AREA: u64 = 512;
+
+/// XCR0's parts (Intel SDM vol. 1, 13.1): x87 and SSE, which every
+/// x86_64 CPU has; AVX's upper halves of the YMM registers; AVX-512's
+/// mask registers, upper halves of ZMM0-15, and ZMM16-31 - the three
+/// together or none. Not AMX's tiles (8 KiB a thread) nor the parts
+/// that are the kernel's to manage (MPX, PKRU, the supervisor states):
+/// nothing here uses them.
+const X87: u64 = 1 << 0;
+const SSE: u64 = 1 << 1;
+const AVX: u64 = 1 << 2;
+const AVX512: u64 = (1 << 5) | (1 << 6) | (1 << 7);
+
+/// Whether switches use xsave64 (CR4.OSXSAVE is on), and XCR0: set on
+/// the boot CPU, copied to each CPU started later (`enable_fpu_here`).
+static XSAVE: AtomicBool = AtomicBool::new(false);
+static XCR0: AtomicU64 = AtomicU64::new(X87 | SSE);
+/// The block's size, a multiple of 64: CPUID's for XCR0's parts, or
+/// fxsave64's 512. Read by switch_context.
+static AREA: AtomicU64 = AtomicU64::new(LEGACY_AREA);
 
 const CR0_MP: u64 = 1 << 1;
 const CR0_EM: u64 = 1 << 2;
@@ -52,17 +83,26 @@ const CR0_TS: u64 = 1 << 3;
 const CR0_NE: u64 = 1 << 5;
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
+const CR4_OSXSAVE: u64 = 1 << 18;
+/// CPUID leaf 1, ECX: the CPU has XSAVE; it has AVX.
+const CPUID_XSAVE: u32 = 1 << 26;
+const CPUID_AVX: u32 = 1 << 28;
 
-/// Lets programs use the FPU and SSE: CR0.EM off (the instructions run
-/// instead of faulting), MP and NE on (FPU errors are reported as
-/// exceptions, the modern way), TS off (no lazy switching: every switch
-/// saves and loads); CR4.OSFXSR (the OS saves this state with fxsave,
-/// so SSE may be used) and OSXMMEXCPT (SSE errors come as their own
-/// exception, #XM). The other CPUs copy CR0 and CR4 from this one.
+/// Lets programs use the FPU, SSE and - where the CPU has them - AVX
+/// and AVX-512: CR0.EM off (the instructions run instead of faulting),
+/// MP and NE on (FPU errors are reported as exceptions, the modern way),
+/// TS off (no lazy switching: every switch saves and loads); CR4.OSFXSR
+/// (the OS saves this state, so SSE may be used) and OSXMMEXCPT (SSE
+/// errors come as their own exception, #XM). With XSAVE: CR4.OSXSAVE
+/// (the OS saves with xsave - programs check it, through CPUID, before
+/// they use AVX) and XCR0, the parts it saves. The other CPUs copy CR0
+/// and CR4 from this one, and XCR0 with `enable_fpu_here`.
 ///
 /// # Safety
 /// Once, on the boot CPU, before any thread is created.
 pub unsafe fn enable_fpu() {
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    let xsave = leaf1.ecx & CPUID_XSAVE != 0;
     // SAFETY: the bits above are the documented way to turn the FPU and
     // SSE on; the kernel itself never uses them.
     unsafe {
@@ -72,9 +112,73 @@ pub unsafe fn enable_fpu() {
         asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
+        if xsave {
+            cr4 |= CR4_OSXSAVE;
+        }
         asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
         asm!("fninit", options(nomem, nostack));
     }
+    if !xsave {
+        return;
+    }
+    // The parts this CPU can save (leaf 13's EDX:EAX), of the ones wanted.
+    let leaf13 = core::arch::x86_64::__cpuid_count(13, 0);
+    let can = u64::from(leaf13.eax) | (u64::from(leaf13.edx) << 32);
+    let mut xcr0 = X87 | SSE;
+    if leaf1.ecx & CPUID_AVX != 0 && can & AVX != 0 {
+        xcr0 |= AVX;
+        if can & AVX512 == AVX512 {
+            xcr0 |= AVX512;
+        }
+    }
+    // SAFETY: CR4.OSXSAVE is on (above), and XCR0 holds only parts the
+    // CPU says it can save, x87 among them - what XSETBV requires.
+    unsafe { set_xcr0(xcr0) };
+    // Leaf 13's EBX: the block's size for the parts XCR0 has now.
+    let size = u64::from(core::arch::x86_64::__cpuid_count(13, 0).ebx).max(LEGACY_AREA);
+    AREA.store(size.next_multiple_of(64), Ordering::Relaxed);
+    XCR0.store(xcr0, Ordering::Relaxed);
+    XSAVE.store(true, Ordering::Release);
+}
+
+/// A CPU started after the boot CPU (its CR0 and CR4 already copied):
+/// the same XCR0, so its threads' blocks are the same size and hold the
+/// same parts.
+///
+/// # Safety
+/// On the CPU being started, with CR4 copied from the boot CPU.
+pub unsafe fn enable_fpu_here() {
+    if XSAVE.load(Ordering::Acquire) {
+        // SAFETY: CR4.OSXSAVE was copied from the boot CPU, where this
+        // XCR0 was accepted; the CPUs of one machine have the same parts.
+        unsafe { set_xcr0(XCR0.load(Ordering::Relaxed)) };
+    }
+    // SAFETY: resets this CPU's x87 state; nothing has used it yet.
+    unsafe { asm!("fninit", options(nomem, nostack)) };
+}
+
+/// # Safety
+/// CR4.OSXSAVE on, `value` parts this CPU supports, x87 included.
+unsafe fn set_xcr0(value: u64) {
+    // SAFETY: the caller's conditions are XSETBV's.
+    unsafe {
+        asm!("xsetbv", in("ecx") 0u32, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack));
+    }
+}
+
+/// What the switches save, for the log: "XSAVE x87 SSE AVX (832 bytes)",
+/// or "FXSAVE x87 SSE (512 bytes)".
+pub fn saved_state() -> (&'static str, &'static str, u64) {
+    let xcr0 = XCR0.load(Ordering::Relaxed);
+    let parts = if xcr0 & AVX512 != 0 {
+        "x87 SSE AVX AVX-512"
+    } else if xcr0 & AVX != 0 {
+        "x87 SSE AVX"
+    } else {
+        "x87 SSE"
+    };
+    let how = if XSAVE.load(Ordering::Relaxed) { "XSAVE" } else { "FXSAVE" };
+    (how, parts, AREA.load(Ordering::Relaxed))
 }
 
 global_asm!(
@@ -86,12 +190,48 @@ global_asm!(
     "    push r13",
     "    push r14",
     "    push r15",
-    "    sub rsp, {fpu}",
-    "    fxsave64 [rsp]",
-    "    mov [rdi], rsp",
+    // The block: AREA bytes, 64-byte aligned, below; the stack pointer
+    // from before it in the word above it. (RAX, RCX and RDX are the
+    // caller's to lose: this is an ordinary call.)
+    "    mov rax, rsp",
+    "    mov rcx, [rip + {area}]",
+    "    sub rsp, rcx",
+    "    sub rsp, 64",
+    "    and rsp, -64",
+    "    mov [rsp + rcx], rax",
+    "    cmp byte ptr [rip + {xsave}], 0",
+    "    je 1f",
+    // The whole 64-byte header zeroed first: this block is stack, with
+    // whatever an earlier call left in it, and xsave64 does not clear
+    // it - it writes XSTATE_BV's bits only for the parts it saves,
+    // keeping the others (SDM vol. 1, 13.7), and leaves XCOMP_BV and
+    // the reserved bytes alone. xrstor64 faults (#GP) on a bit in
+    // XSTATE_BV that XCR0 lacks, or on anything but 0 after it.
+    "    xor eax, eax",
+    "    mov [rsp + 512], rax",
+    "    mov [rsp + 520], rax",
+    "    mov [rsp + 528], rax",
+    "    mov [rsp + 536], rax",
+    "    mov [rsp + 544], rax",
+    "    mov [rsp + 552], rax",
+    "    mov [rsp + 560], rax",
+    "    mov [rsp + 568], rax",
+    "    mov eax, -1", // every part XCR0 has
+    "    mov edx, -1",
+    "    xsave64 [rsp]",
+    "    jmp 2f",
+    "1:  fxsave64 [rsp]",
+    "2:  mov [rdi], rsp",
     "    mov rsp, rsi",
-    "    fxrstor64 [rsp]",
-    "    add rsp, {fpu}",
+    "    cmp byte ptr [rip + {xsave}], 0",
+    "    je 3f",
+    "    mov eax, -1",
+    "    mov edx, -1",
+    "    xrstor64 [rsp]",
+    "    jmp 4f",
+    "3:  fxrstor64 [rsp]",
+    "4:  mov rcx, [rip + {area}]",
+    "    mov rsp, [rsp + rcx]",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -110,7 +250,8 @@ global_asm!(
     "    call {entry}",
     "    ud2", // thread_entry never returns
     entry = sym crate::threads::thread_entry,
-    fpu = const FPU_AREA,
+    area = sym AREA,
+    xsave = sym XSAVE,
 );
 
 extern "C" {
@@ -134,26 +275,38 @@ pub unsafe fn switch(save: *mut u64, load: u64) {
 /// `thread_trampoline`. Returns the stack pointer to switch to.
 ///
 /// From the top down: the return address (where a real call would have
-/// left it, 8 below a multiple of 16), the six registers, and the FPU
-/// block at a multiple of 16 - exactly what switch_context leaves.
+/// left it, 8 below a multiple of 16), the six registers, and the block
+/// at a multiple of 64 with the stack pointer above it - exactly what
+/// switch_context leaves.
 ///
 /// # Safety
-/// `top` must be the 16-byte aligned end of a mapped, writable stack.
+/// `top` must be the 16-byte aligned end of a mapped, writable stack of
+/// more than a page; `enable_fpu` has run.
 pub unsafe fn initial_stack(top: u64) -> u64 {
     let stack = top as *mut u64;
-    let fpu = top - 8 * 7 - FPU_AREA;
-    // SAFETY: everything written is within the top 576 bytes of the
-    // stack the caller vouches for.
+    let area = AREA.load(Ordering::Relaxed);
+    // Where switch_context's six pushes leave the stack pointer.
+    let pushed = top - 8 * 7;
+    let block = (pushed - area - 64) & !63;
+    // SAFETY: everything written is within the top AREA + 192 bytes of
+    // the stack the caller vouches for (at most a few KiB: the stack is
+    // tens).
     unsafe {
         stack.sub(1).write(&raw const thread_trampoline as u64); // ret target
         for slot in 2..=7 {
             stack.sub(slot).write(0); // rbp, rbx, r12-r15
         }
-        core::ptr::write_bytes(fpu as *mut u8, 0, FPU_AREA as usize);
-        (fpu as *mut u8).add(FCW).cast::<u16>().write(FCW_DEFAULT);
-        (fpu as *mut u8).add(MXCSR).cast::<u32>().write(MXCSR_DEFAULT);
+        core::ptr::write_bytes(block as *mut u8, 0, area as usize);
+        (block as *mut u8).add(FCW).cast::<u16>().write(FCW_DEFAULT);
+        (block as *mut u8).add(MXCSR).cast::<u32>().write(MXCSR_DEFAULT);
+        if XSAVE.load(Ordering::Relaxed) {
+            // x87 and SSE as written above (registers 0, the control
+            // words at reset); every other part as at reset.
+            (block as *mut u8).add(XSTATE_BV).cast::<u64>().write(X87 | SSE);
+        }
+        ((block + area) as *mut u64).write(pushed);
     }
-    fpu
+    block
 }
 
 /// The MSR that holds FS's base: the thread pointer of the program
