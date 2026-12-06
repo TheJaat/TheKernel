@@ -71,7 +71,18 @@ rm -f "$LOG.net.got1" "$LOG.net.got2" "$LOG.net.curl1" "$LOG.net.curl2"
 # NAME:HOW - HOW is `disk crash`'s argument, commas for spaces.
 SETS="a:at,0 b:17 c:at,8"
 
-steps=""
+# The services that write on their own stopped first. logd appends the
+# system log whenever the log has been quiet a moment, and each command
+# typed logs lines - so the next write to the superblock after `disk
+# crash at 0` could be logd's commit, not killcheck's. On a slow boot it
+# was (TheTaaJ trace-read, bug 2): the driver died in logd's write, fs
+# ended, and killcheck could not even be started while fs restarted
+# ("run: killcheck the disk failed") - set a never written. auditd
+# before logd: init sends auditd a record of each stop, which auditd
+# writes when it gets to it - with auditd gone, logd's stop writes
+# nothing. Then killcheck is the only one writing, and the kills land
+# in its writes.
+steps="$(keys 'service stop auditd') ret ~ $(keys 'service stop logd') ret ~"
 for set in $SETS; do
     steps="$steps $(keys "disk crash $(echo "${set#*:}" | tr , ' ')") ret ~ $(keys "with files killcheck write ${set%:*} 12") ret ~~"
 done
