@@ -6,14 +6,31 @@
 # interrupts are messages through the GIC's v2m frame. Three machines,
 # booted at once:
 #
-#   ahci    the disk on an AHCI controller, port 0
-#   nvme    the disk on an NVMe controller
-#   usb     the disk a USB stick on an xHCI controller
+#   ahci    the disk on an AHCI controller, port 0 - behind a PCI
+#           Express root port (K207: a bridge the kernel numbers)
+#   nvme    the disk on an NVMe controller - behind a switch, behind a
+#           root port: three bridges, one inside another
+#   usb     the disk a USB stick on an xHCI controller, on the first bus
+#   legacy  the disk a legacy-only virtio disk behind a root port: its
+#           registers are I/O ports (K207) - in the bridges' I/O windows,
+#           reached by the driver as memory, a page of its own mapped
 #
 # On each: the kernel's bus and the driver's registers and interrupt,
 # the disk's size, `disk check`, files read and written, a program
 # loaded from it; then the host reads back what was written. (The
 # e1000 network card is `aarch64-e1000-test`: net-test.sh with NIC.)
+#
+# NONCOHERENT=1 (K206): the same three, on a tree whose PCI bridge is
+# not "dma-coherent" - devices that do not see the CPUs' caches, as on
+# many ARM boards. The kernel then maps each driver's DMA memory
+# uncached; every check below must pass the same. (QEMU's devices see
+# the caches whatever the tree says: this shows the drivers work on
+# uncached memory, not that a stale cache would have broken them.)
+#
+# GIC=3 (K207): the same three on a GICv3 machine, which has no v2m
+# frame but an ITS: each driver's messages become LPIs, and the ITS
+# tells the devices apart by their requester IDs - each behind its own
+# bridge here, on buses 1 and 3, and the USB controller on bus 0.
 #
 #   usage: aarch64-pci-test.sh IMAGE DISK LOG
 #
@@ -28,7 +45,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)"
+    echo "FAIL: $1 (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)"
     exit 1
 }
 
@@ -46,26 +63,55 @@ step() { # step NAME COMMAND...
 
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 
+GIC_MACHINE=
+MESSAGES='^\[irq\] v2m frame at 0x8020000: device messages raise interrupts [0-9]+ to [0-9]+$'
+MESSAGES_WHY='the v2m frame was not set up'
+if [ "${GIC:-2}" = 3 ]; then
+    GIC_MACHINE=,gic-version=3
+    MESSAGES='^\[irq\] ITS at 0x8080000: device messages raise LPIs 8192 to 16383$'
+    MESSAGES_WHY='the ITS was not set up'
+fi
+TREE=
+BRIDGE='device memory coherent with the caches'
+HOW=
+if [ "${NONCOHERENT:-0}" = 1 ]; then
+    # QEMU writes out the tree it would make, for aarch64-boot.sh's
+    # machine; the copy without the bridge's "dma-coherent" is passed on.
+    qemu-system-aarch64 -M "virt$GIC_MACHINE" -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2>/dev/null \
+        || fail "QEMU did not write out its device tree"
+    python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent \
+        || fail "the tree without the bridge's dma-coherent could not be made"
+    TREE="-dtb $LOG.noncoherent.dtb"
+    BRIDGE='devices do NOT see the caches: their DMA memory uncached'
+    HOW=", on a bridge whose devices do not see the caches (their DMA memory uncached)"
+fi
+
 typed="$(step info 'disk')"
 typed="$typed $(step check 'disk check')"
 typed="$typed $(step files 'cat welcome' 'wc long')"
 typed="$typed $(step write 'write saved kept' 'cat saved')"
 typed="$typed $(keys 'echo == end ==') ret ~"
 
-echo "Booting AArch64 three times with the disk on PCI: AHCI, NVMe and a USB stick on xHCI (logs: $LOG.ahci, $LOG.nvme, $LOG.usb)..."
+[ "${GIC:-2}" = 3 ] && HOW="$HOW, on a GICv3 (messages through its ITS, as LPIs)"
+echo "Booting AArch64 four times with the disk on PCI: AHCI, NVMe, a USB stick on xHCI and a legacy virtio disk$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)..."
 boot() { # boot NAME QEMU_ARGS
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
-    KEYS="$typed" QEMU_ARGS="$2" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+    KEYS="$typed" MACHINE="$GIC_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
-boot ahci "-device ahci,id=sata -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
+boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
 AHCI=$!
-boot nvme "-drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0" &
+boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down" &
 NVME=$!
 boot usb "-device qemu-xhci,id=xhci -drive file=$DISK.usb,format=raw,if=none,id=d0 -device usb-storage,bus=xhci.0,drive=d0" &
 USB=$!
+# Legacy only: on a PCI Express port QEMU makes a virtio device modern
+# only, unless told.
+boot legacy "-device pcie-root-port,id=rp0,chassis=1 -drive file=$DISK.legacy,format=raw,if=none,id=d0 -device virtio-blk-pci,disable-modern=on,disable-legacy=off,drive=d0,bus=rp0" &
+LEGACY=$!
 wait $AHCI
 wait $NVME
 wait $USB
+wait $LEGACY
 
 part() { # part MACHINE NAME: the lines after "== NAME ==", to the next mark
     # A mark may come after the shell's prompt, on its line ("taaj:/> == info ==",
@@ -79,17 +125,37 @@ logged() { # logged MACHINE PATTERN WHY: anywhere in the log
     tr -d '\r' < "$LOG.$1" | grep -aEq "$2" || fail "$1: $3"
 }
 
-for machine in ahci nvme usb; do
+for machine in ahci nvme usb legacy; do
+    # The driver: named as the machine, but the legacy virtio disk's,
+    # which is blk.
+    driver=$machine
+    [ $machine = legacy ] && driver=blk
     text=$(tr -d '\r' < "$LOG.$machine")
     printf '%s\n' "$text" | grep -aq '^== end ==$' || fail "$machine: the steps did not all run"
     printf '%s\n' "$text" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "$machine: the kernel stopped"
-    printf '%s\n' "$text" | grep -aEq "\[init\] $machine ended|has not answered for" && fail "$machine: the driver ended or stopped answering"
+    printf '%s\n' "$text" | grep -aEq "\[init\] $driver ended|has not answered for" && fail "$machine: the driver ended or stopped answering"
     # The kernel's part: the bus from the device tree, the v2m frame.
-    logged $machine '^\[pci\] PCI Express: configuration space at 0x4010000000, bus 0; device memory coherent with the caches$' \
-        "the kernel did not find the PCI Express bus in the device tree"
-    logged $machine '^\[irq\] v2m frame at 0x8020000: device messages raise interrupts [0-9]+ to [0-9]+$' "the v2m frame was not set up"
+    # And the bridges in front of the disk's controller (K207): numbered,
+    # and the BARs behind them placed in their windows.
+    case $machine in
+        ahci) bridges='; 1 bridge numbered, buses 0 to 1, [1-9][0-9]* BARs? behind them placed' ;;
+        nvme) bridges='; 3 bridges numbered, buses 0 to 3, [1-9][0-9]* BARs? behind them placed' ;;
+        legacy) bridges='; 1 bridge numbered, buses 0 to 1, [2-9][0-9]* BARs? behind them placed' ;;
+        *) bridges= ;;
+    esac
+    logged $machine "^\\[pci\\] PCI Express: configuration space at 0x4010000000, bus 0$bridges; $BRIDGE\$" \
+        "the kernel did not find the PCI Express bus in the device tree (or not as the tree says: bridges '$bridges', $BRIDGE)"
+    if [ -n "$TREE" ]; then
+        logged $machine '^\[dma\] [0-9]+ pages at 0x[0-9a-f]+ for a device that does not see the caches: mapped uncached \(K206\)$' \
+            "the driver's DMA memory was not mapped uncached"
+    else
+        tr -d '\r' < "$LOG.$machine" | grep -aq '^\[dma\] ' && fail "$machine: DMA memory mapped uncached on a bridge that sees the caches"
+    fi
+    logged $machine "$MESSAGES" "$MESSAGES_WHY"
+    # Every message given a way to arrive: none refused by the ITS.
+    tr -d '\r' < "$LOG.$machine" | grep -aq '^\[irq\] ITS: no message' && fail "$machine: the ITS refused a device's message"
     logged $machine '^\[pci\] [0-9]+ of [0-9]+ functions handed to init' "the bus's functions were not handed to init"
-    logged $machine "^\\[init\\] started: .* $machine " "init did not start $machine"
+    logged $machine "^\\[init\\] started: .* $driver " "init did not start $driver"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the disk"
@@ -106,12 +172,17 @@ done
 # a message.
 logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI' \
     "ahci was not given the controller's registers and a message interrupt"
-logged ahci '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), .*MSI' \
+logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), .*MSI' \
     "ahci did not find the disk on port 0"
-logged nvme '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+logged nvme '^\[nvme\] 03:00\.0 [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "nvme was not given the controller's registers and an MSI-X interrupt"
 logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' \
     "usb was not given the xHCI controller's registers"
 logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X was not used"
+# Its ports in the bridge's I/O window, a page of their own (from 0x1000:
+# the first page is the PC's legacy ports), and driven through them.
+logged legacy '^\[blk\] 01:00\.0 1af4:1001: ports 0x1000\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    "the legacy virtio disk was not given its ports in the bridge's I/O window"
+logged legacy '^\[blk\] virtio disk at 01:00\.0: 24576 sectors \(12288 KiB\).*MSI-X interrupts$' "blk did not drive the legacy virtio disk through its ports"
 
-echo "PCI Express on AArch64: the bus from the device tree, BARs placed by the kernel, interrupts through the v2m frame; ahci, nvme and usb (xHCI, a stick) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
+echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch, a legacy virtio disk's ports in a root port's I/O window), interrupts as messages; ahci, nvme, usb (xHCI, a stick) and blk (legacy virtio, through ports) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"

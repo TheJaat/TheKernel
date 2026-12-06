@@ -689,12 +689,20 @@ pub fn ioports_enable(handle: Handle) -> Result<u64, Error> {
         _ => return Err(Error::WrongType),
     };
     let mut map = process.io_ports.lock();
-    if !map.allow(ports) {
+    if !map.allow(ports.clone()) {
         return Err(Error::InvalidArgument);
     }
     // This process is running: load the change now, not at the next switch.
     arch::set_io_bitmap(&map);
-    Ok(0)
+    drop(map);
+    // Where ports are memory (AArch64, K207), the pages of these mapped:
+    // the answer is where port 0 would be, for the program's `port`
+    // functions. On a PC, 0: the bitmap is all.
+    if cfg!(target_arch = "x86_64") {
+        Ok(0)
+    } else {
+        process::map_ports(ports)
+    }
 }
 
 /// Starts one of the programs built into the kernel image, giving it

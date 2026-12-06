@@ -170,12 +170,15 @@ pub enum Kind {
     Private,
     /// A device's.
     Shared,
+    /// A device's message, through GICv3's ITS (K207).
+    Lpi,
 }
 
 pub fn kind(id: u32) -> Kind {
     match id {
         0..=15 => Kind::Software,
         16..=31 => Kind::Private,
+        FIRST_LPI.. => Kind::Lpi,
         _ => Kind::Shared,
     }
 }
@@ -274,6 +277,169 @@ pub fn milliseconds(steps: u64, frequency: u64) -> u64 {
     (u128::from(steps) * 1000 / u128::from(frequency)) as u64
 }
 
+/// The first LPI: message-signalled interrupts, through GICv3's ITS
+/// (K207). Below it are the software, private and shared interrupts.
+pub const FIRST_LPI: u32 = 8192;
+
+/// Whether `id` is an LPI.
+pub fn is_lpi(id: u32) -> bool {
+    id >= FIRST_LPI
+}
+
+/// The LPIs' redistributor registers (in its first frame, RD_base), and
+/// the distributor's word on them.
+pub mod lpi {
+    /// GICR_CTLR: bit 0 lets LPIs in.
+    pub const CONTROL: usize = 0x0000;
+    pub const ENABLE_LPIS: u32 = 1 << 0;
+    /// GICR_TYPER bit 0: the redistributor takes LPIs; bits 8-23 its
+    /// processor number (an ITS without PTA names a CPU by it).
+    pub const PHYSICAL_LPIS: u64 = 1 << 0;
+    /// GICR_PROPBASER: the LPIs' configuration table, a byte each - its
+    /// priority, and bit 0, enabled - and how many ID bits it covers.
+    pub const PROPERTIES: usize = 0x0070;
+    /// GICR_PENDBASER: the LPIs' pending table, a bit each, on a 64 KiB
+    /// boundary.
+    pub const PENDING: usize = 0x0078;
+    /// The configuration byte's "enabled".
+    pub const ENABLED: u8 = 1 << 0;
+    /// GICD_TYPER bit 17: the controller has LPIs.
+    pub const DISTRIBUTOR_HAS_LPIS: u32 = 1 << 17;
+    /// The tables' memory: inner-shareable, normal write-back - the
+    /// kernel's own memory, which the controller reads as the CPUs do.
+    /// PROPBASER's and PENDBASER's cache field is bits 7-9; BASER's and
+    /// CBASER's bits 59-61. Shareability is bits 10-11 in all.
+    pub const INNER_SHAREABLE: u64 = 1 << 10;
+    pub const WRITE_BACK_LOW: u64 = 0b111 << 7;
+    pub const WRITE_BACK_HIGH: u64 = 0b111 << 59;
+    /// How many ID bits the kernel gives LPIs: 8192 of them, 8192 to
+    /// 16383 - a configuration table of 8 KiB, a pending table of 2.
+    pub const ID_BITS: u32 = 14;
+    /// How many LPIs that is: 8192 to 16383.
+    pub const COUNT: u32 = (1 << ID_BITS) - super::FIRST_LPI;
+
+    /// GICR_PROPBASER's value for a table at `physical`.
+    pub fn properties(physical: u64) -> u64 {
+        physical & 0x000F_FFFF_FFFF_F000 | INNER_SHAREABLE | WRITE_BACK_LOW | u64::from(ID_BITS - 1)
+    }
+
+    /// GICR_PENDBASER's value for a table at `physical` (64 KiB-aligned),
+    /// already zeroed.
+    pub fn pending(physical: u64) -> u64 {
+        physical & 0x000F_FFFF_FFFF_0000 | INNER_SHAREABLE | WRITE_BACK_LOW
+    }
+}
+
+/// The Interrupt Translation Service (K207): GICv3's way to turn a
+/// device's message - its ID, and an event number it writes - into an
+/// LPI. It is driven by commands in a queue in memory, and keeps its
+/// tables there too.
+pub mod its {
+    /// GITS_CTLR: bit 0 on; bit 31 quiescent.
+    pub const CONTROL: usize = 0x0000;
+    pub const ENABLED: u32 = 1 << 0;
+    /// GITS_TYPER (64 bits): what this ITS is.
+    pub const TYPE: usize = 0x0008;
+    /// GITS_CBASER, CWRITER, CREADR: the command queue.
+    pub const COMMANDS: usize = 0x0080;
+    pub const WRITE: usize = 0x0088;
+    pub const READ: usize = 0x0090;
+    /// GITS_BASER0-7: its tables, 8 bytes each.
+    pub const TABLES: usize = 0x0100;
+    /// GITS_TRANSLATER, in the second 64 KiB frame: what a device writes
+    /// its event number to.
+    pub const TRANSLATER: u64 = 0x1_0040;
+    /// A command is 32 bytes.
+    pub const COMMAND_SIZE: usize = 32;
+    /// CREADR bit 0: the ITS stopped at a command it could not do.
+    pub const STALLED: u64 = 1 << 0;
+
+    /// What GITS_TYPER says.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Type {
+        /// Bytes an interrupt translation table entry takes.
+        pub itt_entry: u64,
+        /// Bits a device ID may have.
+        pub device_bits: u32,
+        /// Whether a collection names its redistributor by physical
+        /// address (PTA), or by processor number.
+        pub physical_target: bool,
+    }
+
+    pub fn typer(value: u64) -> Type {
+        Type { itt_entry: ((value >> 4) & 0xF) + 1, device_bits: ((value >> 13) & 0x1F) as u32 + 1, physical_target: value & (1 << 19) != 0 }
+    }
+
+    /// A table register's kinds (GITS_BASER bits 56-58).
+    pub const TABLE_NONE: u64 = 0;
+    pub const TABLE_DEVICES: u64 = 1;
+    pub const TABLE_COLLECTIONS: u64 = 4;
+
+    /// A table register's kind, and its entries' size in bytes.
+    pub fn table_kind(value: u64) -> (u64, u64) {
+        ((value >> 56) & 0x7, ((value >> 48) & 0x1F) + 1)
+    }
+
+    /// GITS_BASER's value: a flat table of `pages` 4 KiB pages at
+    /// `physical`, keeping the register's read-only kind and entry size.
+    pub fn table(old: u64, physical: u64, pages: u64) -> u64 {
+        const VALID: u64 = 1 << 63;
+        let kept = old & (0x7 << 56 | 0x1F << 48);
+        VALID | kept | super::lpi::WRITE_BACK_HIGH | physical & 0x0000_FFFF_FFFF_F000 | super::lpi::INNER_SHAREABLE | (pages - 1).min(0xFF)
+    }
+
+    /// GITS_CBASER's value: a queue of `pages` 4 KiB pages at `physical`.
+    pub fn queue(physical: u64, pages: u64) -> u64 {
+        const VALID: u64 = 1 << 63;
+        VALID | super::lpi::WRITE_BACK_HIGH | physical & 0x000F_FFFF_FFFF_F000 | super::lpi::INNER_SHAREABLE | (pages - 1).min(0xFF)
+    }
+
+    /// A command: four 64-bit words.
+    pub type Command = [u64; 4];
+
+    /// MAPD: device `device`'s events are translated through the table
+    /// at `itt` (256-byte aligned), for event numbers of `bits` bits.
+    pub fn map_device(device: u32, itt: u64, bits: u32) -> Command {
+        [0x08 | u64::from(device) << 32, u64::from(bits.max(1) - 1), 1 << 63 | itt & 0x000F_FFFF_FFFF_FF00, 0]
+    }
+
+    /// MAPC: collection `collection`'s LPIs go to the redistributor
+    /// `target` names (its physical address, or its processor number <<
+    /// 16, as `Type::physical_target` says).
+    pub fn map_collection(collection: u16, target: u64) -> Command {
+        [0x09, 0, 1 << 63 | target & 0x0007_FFFF_FFFF_0000 | u64::from(collection), 0]
+    }
+
+    /// MAPTI: device `device`'s event `event` raises LPI `lpi`, sent to
+    /// collection `collection`.
+    pub fn map_event(device: u32, event: u32, lpi: u32, collection: u16) -> Command {
+        [0x0A | u64::from(device) << 32, u64::from(event) | u64::from(lpi) << 32, u64::from(collection), 0]
+    }
+
+    /// INV: the ITS reads LPI configuration again for `device`'s `event`.
+    pub fn invalidate(device: u32, event: u32) -> Command {
+        [0x0C | u64::from(device) << 32, u64::from(event), 0, 0]
+    }
+
+    /// INVALL: the ITS reads again the configuration of every LPI
+    /// collection `collection` takes.
+    pub fn invalidate_all(collection: u16) -> Command {
+        [0x0D, 0, u64::from(collection), 0]
+    }
+
+    /// SYNC: everything before it is done, for the redistributor
+    /// `target` (as `map_collection`'s).
+    pub fn sync(target: u64) -> Command {
+        [0x05, 0, target & 0x0007_FFFF_FFFF_0000, 0]
+    }
+
+    /// A target for `map_collection` and `sync`: the redistributor's
+    /// physical address, or its processor number.
+    pub fn target(physical_target: bool, redistributor: u64, processor: u64) -> u64 {
+        if physical_target { redistributor } else { processor << 16 }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +507,8 @@ mod tests {
         assert_eq!(kind(27), Kind::Private);
         assert_eq!(kind(31), Kind::Private);
         assert_eq!(kind(32), Kind::Shared);
+        assert_eq!(kind(FIRST_LPI - 1), Kind::Shared);
+        assert_eq!(kind(FIRST_LPI), Kind::Lpi);
     }
 
     #[test]
@@ -428,5 +596,40 @@ mod tests {
         assert_eq!(route(0x0000_0000_8000_0003), 3);
         assert_eq!(route(0x0000_0001_C000_0102), 0x0000_0001_0000_0102);
         assert_eq!(distributor::ROUTE + 8 * 79, 0x6278);
+    }
+
+    #[test]
+    fn its_commands_are_encoded_as_the_specification_says() {
+        // Words as GICv3's architecture lays them out (IHI 0069, 5.3).
+        assert_eq!(its::map_device(0x0100, 0x4567_8900, 5), [0x0000_0100_0000_0008, 4, 0x8000_0000_4567_8900, 0]);
+        assert_eq!(its::map_collection(0, 0x0808_0000), [0x09, 0, 0x8000_0000_0808_0000, 0]);
+        assert_eq!(its::map_collection(3, its::target(false, 0x080A_0000, 2)), [0x09, 0, 0x8000_0000_0002_0003, 0]);
+        assert_eq!(its::map_event(0x0300, 1, 8193, 0), [0x0000_0300_0000_000A, 0x0000_2001_0000_0001, 0, 0]);
+        assert_eq!(its::invalidate(0x0300, 1), [0x0000_0300_0000_000C, 1, 0, 0]);
+        assert_eq!(its::sync(0x0002_0000), [0x05, 0, 0x0002_0000, 0]);
+        assert_eq!(its::invalidate_all(0), [0x0D, 0, 0, 0]);
+        assert_eq!(lpi::COUNT, 8192);
+        // An ITT address keeps only bits 8-51.
+        assert_eq!(its::map_device(1, 0xFFF0_0000_1234_56FF, 1)[2], 0x8000_0000_1234_5600);
+    }
+
+    #[test]
+    fn its_registers_are_read_and_made() {
+        // QEMU's ITS: 8-byte ITT entries (field 7), 16 device bits (15), no PTA.
+        let t = its::typer(0x0000_0000_0001_E070 | 1);
+        assert_eq!(t, its::Type { itt_entry: 8, device_bits: 16, physical_target: false });
+        assert!(its::typer(1 << 19).physical_target);
+        // A device table register: kind 1, 8-byte entries.
+        let baser = 1 << 56 | 7 << 48;
+        assert_eq!(its::table_kind(baser), (its::TABLE_DEVICES, 8));
+        let made = its::table(baser, 0x4000_0000, 128);
+        assert_eq!(made >> 63, 1, "valid");
+        assert_eq!(its::table_kind(made), (its::TABLE_DEVICES, 8), "kind and entry size kept");
+        assert_eq!(made & 0xFF, 127);
+        assert_eq!(made & 0x0000_FFFF_FFFF_F000, 0x4000_0000);
+        assert_eq!(its::queue(0x5000_0000, 4) & 0xFF, 3);
+        assert_eq!(lpi::properties(0x6000_0000) & 0x1F, 13, "14 ID bits");
+        assert_eq!(lpi::pending(0x6001_2345) & 0x000F_FFFF_FFFF_0000, 0x6001_0000, "64 KiB aligned");
+        assert!(is_lpi(FIRST_LPI) && !is_lpi(FIRST_LPI - 1));
     }
 }

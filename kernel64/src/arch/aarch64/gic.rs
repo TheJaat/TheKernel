@@ -342,6 +342,11 @@ pub fn send(cpu: usize, mpidr: u64, id: u32) {
 pub fn enable(id: u32) {
     let version = VERSION.load(Ordering::Relaxed);
     assert!(version != 0, "gic::enable before gic::init");
+    if gic::is_lpi(id) {
+        // An LPI is on from when it is given out (`its_message`) and
+        // stays on: a message is one event, never a level held.
+        return;
+    }
     let dist = DISTRIBUTOR.load(Ordering::Relaxed);
     // Where the interrupt's registers are: a shared one's in the
     // distributor; a private one's too in version 2, but in this CPU's
@@ -428,6 +433,10 @@ pub fn end(raw: u32) {
 /// that nothing here knows how to handle: left enabled, a device that
 /// keeps its line raised would interrupt for ever.
 pub fn disable(id: u32) {
+    if gic::is_lpi(id) {
+        disable_lpi(id);
+        return;
+    }
     let version = VERSION.load(Ordering::Relaxed);
     let base = if version == 3 && gic::kind(id) != Kind::Shared {
         // SAFETY: as in `enable`.
@@ -438,4 +447,332 @@ pub fn disable(id: u32) {
     let (offset, mask) = gic::bit(distributor::CLEAR_ENABLE, id);
     // SAFETY: as in `enable`.
     unsafe { write(base, offset, mask) };
+}
+
+// ---- GICv3's ITS: device messages as LPIs (K207) ---------------------------
+//
+// A GICv3 machine has no v2m frame: a device's message is written to
+// the ITS, as (who the device is, an event number). The ITS looks the
+// pair up in tables the kernel gives it and raises an LPI - an
+// interrupt that is not a line but a byte in a table in memory (its
+// priority, and enabled) and a bit in another (pending). The ITS is
+// told what to put in its tables by commands in a queue, also in
+// memory.
+//
+// Here: every LPI goes to the boot CPU (collection 0), as every shared
+// interrupt does. Each device gets a translation table of
+// `ITS_EVENTS` events, each message of it one event and one LPI. An
+// LPI is never switched off and on as a shared line is: a message is
+// one event, not a level that stays raised, so it cannot interrupt for
+// ever; a second one while the first is handled is counted.
+
+use crate::irqlock::IrqLock;
+
+/// Events (messages) each device may have: MSI-X entries, one per CPU
+/// at most (K79), or MSI's one.
+const ITS_EVENTS: u32 = 32;
+/// Devices the ITS is told of; a machine with more PCI functions that
+/// interrupt is not one this kernel meets.
+const ITS_DEVICES: usize = 64;
+/// How long to wait for the ITS to read a command: in spins. QEMU's is
+/// done before the write returns; a real one in microseconds.
+const ITS_PATIENCE: u32 = 50_000_000;
+
+struct Its {
+    registers: *mut u8,
+    /// Physical: what a device's message is written to.
+    translater: u64,
+    /// The command queue (direct map) and its size; where the next
+    /// command goes.
+    queue: *mut u64,
+    queue_size: usize,
+    next: usize,
+    /// The LPIs' configuration bytes (direct map), one for each from
+    /// `FIRST_LPI`.
+    properties: *mut u8,
+    /// Collection 0's redistributor, as commands name it.
+    target: u64,
+    /// LPIs given out so far.
+    lpis: u32,
+    device_bits: u32,
+    itt_entry: u64,
+    /// Each device told of: (its ID, the events given out).
+    devices: [(u32, u32); ITS_DEVICES],
+    device_count: usize,
+    /// The PCI bus's msi-map (`PciHost::device_id`).
+    pci: kernel64::devicetree::PciHost,
+}
+
+// SAFETY: the pointers are to device registers and the direct map,
+// the same for every CPU; the lock is what makes using them safe.
+unsafe impl Send for Its {}
+
+static ITS: IrqLock<Option<Its>> = IrqLock::new(None);
+
+/// A 64-bit register, read as one access (GICv3's registers allow it).
+///
+/// # Safety
+/// As for `read`.
+unsafe fn read64(base: *mut u8, offset: usize) -> u64 {
+    // SAFETY: the caller's promise.
+    unsafe { base.add(offset).cast::<u64>().read_volatile() }
+}
+
+/// # Safety
+/// As for `read`.
+unsafe fn write64(base: *mut u8, offset: usize, value: u64) {
+    // SAFETY: the caller's promise.
+    unsafe { base.add(offset).cast::<u64>().write_volatile(value) }
+}
+
+/// Memory for the ITS or the redistributor: 2^`order` pages, zeroed,
+/// written back to memory in case they read it past the caches. Its
+/// physical address and where the kernel sees it.
+fn its_memory(order: usize) -> Option<(u64, *mut u8)> {
+    let physical = mm::with_frames(|frames| frames.allocate_block(order))?.as_u64();
+    let virt = mm::DIRECT_MAP + physical;
+    let bytes = 4096u64 << order;
+    // SAFETY: frames just given to the kernel alone, in the direct map.
+    unsafe { core::ptr::write_bytes(virt as *mut u8, 0, bytes as usize) };
+    super::dma_sync(virt, bytes, true);
+    Some((physical, virt as *mut u8))
+}
+
+/// Why the ITS was not set up, for the boot log.
+pub type ItsRefusal = &'static str;
+
+/// Sets up the ITS at `range` (physical) for the PCI bus `pci`, after
+/// `init` on a GICv3: its tables and command queue; the LPIs' tables in
+/// the boot CPU's redistributor, LPIs let in there; collection 0 pointed
+/// at it. Returns how many LPIs there are, or why there are none.
+///
+/// # Safety
+/// Once, on the boot CPU, interrupts masked, after `init` found a
+/// version 3 controller; `range` must be the machine's ITS.
+pub unsafe fn init_its(range: kernel64::devicetree::Range, pci: kernel64::devicetree::PciHost, redistributors: u64) -> Result<u32, ItsRefusal> {
+    use kernel64::gic::{its, lpi};
+    if VERSION.load(Ordering::Relaxed) != 3 {
+        return Err("not a GICv3");
+    }
+    let dist = DISTRIBUTOR.load(Ordering::Relaxed);
+    let mine = PER_CPU[0].load(Ordering::Relaxed);
+    // SAFETY: (this block is the whole of the set-up) the distributor
+    // and redistributor were mapped by `init`; the ITS is mapped here;
+    // every offset is one the architecture defines.
+    unsafe {
+        if read(dist, distributor::TYPE) & lpi::DISTRIBUTOR_HAS_LPIS == 0 {
+            return Err("the GIC has no LPIs");
+        }
+        if read64(mine, redistributor::TYPE) & lpi::PHYSICAL_LPIS == 0 {
+            return Err("the redistributor takes no LPIs");
+        }
+        // Once let in, LPIs cannot be let out again, nor the tables
+        // moved: a loader that did so has tables we do not know.
+        if read(mine, lpi::CONTROL) & lpi::ENABLE_LPIS != 0 {
+            return Err("LPIs already on (a loader's tables)");
+        }
+        let registers = mm::map_mmio(range.start, range.size.max(0x2_0000)) as *mut u8;
+        // Off, and quiet, while it is set up.
+        write(registers, its::CONTROL, 0);
+        let mut spins = 0;
+        while read(registers, its::CONTROL) & (1 << 31) == 0 {
+            spins += 1;
+            if spins > ITS_PATIENCE {
+                return Err("the ITS never went quiet");
+            }
+            core::hint::spin_loop();
+        }
+        let kind = its::typer(read64(registers, its::TYPE));
+
+        // Its tables: one for devices, one for collections. Flat, of
+        // 4 KiB pages: enough for every requester ID (16 bits), and at
+        // most 256 pages, what one register can say.
+        for n in 0..8 {
+            let at = its::TABLES + 8 * n;
+            let old = read64(registers, at);
+            let (table, entry) = its::table_kind(old);
+            let bytes = match table {
+                its::TABLE_DEVICES => entry << kind.device_bits.min(16),
+                its::TABLE_COLLECTIONS => entry * 16,
+                _ => continue,
+            };
+            let pages = bytes.div_ceil(4096).next_power_of_two();
+            if pages > 256 {
+                return Err("an ITS table would need more than 1 MiB");
+            }
+            let Some((physical, _)) = its_memory(pages.trailing_zeros() as usize) else {
+                return Err("no memory for the ITS's tables");
+            };
+            write64(registers, at, its::table(old, physical, pages));
+            // A register that does not keep what it was told - another
+            // page size, or no valid bit - is an ITS this does not know.
+            let now = read64(registers, at);
+            if now >> 63 == 0 || now & 0x0000_FFFF_FFFF_F000 != physical || (now >> 8) & 3 != 0 {
+                return Err("an ITS table register did not take a flat table of 4 KiB pages");
+            }
+        }
+
+        // The command queue: one page, 128 commands.
+        let Some((queue_physical, queue)) = its_memory(0) else {
+            return Err("no memory for the ITS's command queue");
+        };
+        write64(registers, its::COMMANDS, its::queue(queue_physical, 1));
+        write64(registers, its::WRITE, 0);
+
+        // The LPIs' tables, in the boot CPU's redistributor: their
+        // configuration (a byte each from 8192: 8 KiB) and pending bits
+        // (a bit for every number below 2^ID_BITS, on a 64 KiB boundary
+        // - a block of 16 pages is on one).
+        let (Some((properties_physical, properties)), Some((pending_physical, _))) = (its_memory(1), its_memory(4)) else {
+            return Err("no memory for the LPIs' tables");
+        };
+        write64(mine, lpi::PROPERTIES, lpi::properties(properties_physical));
+        write64(mine, lpi::PENDING, lpi::pending(pending_physical));
+        write(mine, lpi::CONTROL, read(mine, lpi::CONTROL) | lpi::ENABLE_LPIS);
+
+        write(registers, its::CONTROL, its::ENABLED);
+
+        // Collection 0: the boot CPU's redistributor - by its address,
+        // or by its processor number (TYPE bits 8-23), as the ITS asks.
+        let physical = redistributors + (mine as u64 - FRAMES.load(Ordering::Relaxed) as u64);
+        let processor = (read64(mine, redistributor::TYPE) >> 8) & 0xFFFF;
+        let target = its::target(kind.physical_target, physical, processor);
+
+        let mut state = Its {
+            registers,
+            translater: range.start + its::TRANSLATER,
+            queue: queue.cast(),
+            queue_size: 4096,
+            next: 0,
+            properties,
+            target,
+            lpis: 0,
+            device_bits: kind.device_bits,
+            itt_entry: kind.itt_entry,
+            devices: [(0, 0); ITS_DEVICES],
+            device_count: 0,
+            pci,
+        };
+        state.command(its::map_collection(0, target))?;
+        state.command(its::sync(target))?;
+        *ITS.lock() = Some(state);
+    }
+    Ok(lpi::COUNT)
+}
+
+impl Its {
+    /// Puts `command` on the queue and waits until the ITS has read it.
+    fn command(&mut self, command: kernel64::gic::its::Command) -> Result<(), ItsRefusal> {
+        use kernel64::gic::its;
+        // SAFETY: slot `next` of the queue, which the ITS has read past
+        // (every command is waited for), in the direct map.
+        unsafe {
+            let slot = self.queue.add(self.next / 8);
+            for (n, word) in command.iter().enumerate() {
+                slot.add(n).write_volatile(*word);
+            }
+        }
+        super::dma_sync(self.queue as u64 + self.next as u64, its::COMMAND_SIZE as u64, true);
+        self.next = (self.next + its::COMMAND_SIZE) % self.queue_size;
+        // SAFETY: the ITS's registers, mapped by `init_its`.
+        unsafe {
+            write64(self.registers, its::WRITE, self.next as u64);
+            let mut spins = 0;
+            loop {
+                let read = read64(self.registers, its::READ);
+                if read & its::STALLED != 0 {
+                    return Err("the ITS stopped at a command");
+                }
+                if read & 0xF_FFE0 == self.next as u64 {
+                    return Ok(());
+                }
+                spins += 1;
+                if spins > ITS_PATIENCE {
+                    return Err("the ITS did not read a command");
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// A new LPI for the next event of device `device`, which is told of
+    /// first if it is new: (the LPI, the event).
+    fn map(&mut self, device: u32) -> Result<(u32, u32), ItsRefusal> {
+        use kernel64::gic::{its, lpi, FIRST_LPI};
+        if device >> self.device_bits != 0 {
+            return Err("a device ID the ITS has no room for");
+        }
+        if self.lpis >= lpi::COUNT {
+            return Err("no LPI left");
+        }
+        let index = match self.devices[..self.device_count].iter().position(|&(id, _)| id == device) {
+            Some(index) => index,
+            None => {
+                if self.device_count == ITS_DEVICES {
+                    return Err("too many devices for the ITS");
+                }
+                // Its translation table: ITS_EVENTS entries, 256-byte
+                // aligned (a page is). One page holds 32 of up to 16
+                // bytes each.
+                let bytes = u64::from(ITS_EVENTS) * self.itt_entry;
+                if bytes > 4096 {
+                    return Err("the ITS's translation entries are too big");
+                }
+                let (itt, _) = its_memory(0).ok_or("no memory for a translation table")?;
+                self.command(its::map_device(device, itt, ITS_EVENTS.trailing_zeros()))?;
+                self.devices[self.device_count] = (device, 0);
+                self.device_count += 1;
+                self.device_count - 1
+            }
+        };
+        let event = self.devices[index].1;
+        if event >= ITS_EVENTS {
+            return Err("the device has no event left");
+        }
+        let id = FIRST_LPI + self.lpis;
+        // Its configuration first: priority, and enabled. Bit 1 must be 0.
+        let byte = (kernel64::gic::PRIORITY & 0xFC) | lpi::ENABLED;
+        let at = (id - FIRST_LPI) as usize;
+        // SAFETY: inside the 8 KiB table (`id` is below 2^ID_BITS).
+        unsafe { self.properties.add(at).write_volatile(byte) };
+        super::dma_sync(self.properties as u64 + at as u64, 1, true);
+        self.command(its::map_event(device, event, id, 0))?;
+        // The redistributor may have read the byte before: read again.
+        self.command(its::invalidate(device, event))?;
+        self.command(its::sync(self.target))?;
+        self.devices[index].1 += 1;
+        self.lpis += 1;
+        Ok((id, event))
+    }
+}
+
+/// An LPI for a message of the PCI function whose requester ID (bus,
+/// device, function) is `requester`, and the address and data it must
+/// write. None without an ITS, or with no LPI left.
+pub fn its_message(requester: u16) -> Option<(u32, u64, u32)> {
+    let (device, answer) = {
+        let mut its = ITS.lock();
+        let its = its.as_mut()?;
+        let device = its.pci.device_id(requester)?;
+        (device, its.map(device).map(|(id, event)| (id, its.translater, event)))
+    };
+    // Said outside the lock, which keeps interrupts off.
+    answer.map_err(|why| kprintln!("[irq] ITS: no message for device {device:#x}: {why}")).ok()
+}
+
+/// Switches LPI `id` off, for one that arrived and nothing handles:
+/// its configuration byte, then every LPI's read again.
+fn disable_lpi(id: u32) {
+    use kernel64::gic::{its, FIRST_LPI};
+    let mut its = ITS.lock();
+    let Some(its) = its.as_mut() else { return };
+    let at = (id - FIRST_LPI) as usize;
+    if at >= kernel64::gic::lpi::COUNT as usize {
+        return;
+    }
+    // SAFETY: inside the table, checked above.
+    unsafe { its.properties.add(at).write_volatile(0) };
+    super::dma_sync(its.properties as u64 + at as u64, 1, true);
+    let _ = its.command(its::invalidate_all(0));
+    let _ = its.command(its::sync(its.target));
 }

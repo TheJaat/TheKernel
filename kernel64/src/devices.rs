@@ -118,8 +118,16 @@ fn size_bars(config: &mut Config, device: &pci::Device) -> [Option<Bar>; 6] {
                     Bar::Memory { base: cpu, size, prefetchable }
                 }),
             },
-            // Ports: only a PC has instructions that reach them.
-            Some(Bar::Io { .. }) if cfg!(not(target_arch = "x86_64")) => None,
+            // Ports. A PC's stay where firmware put them. Elsewhere they are
+            // memory, in the host bridge's I/O window: each BAR is given
+            // a page of its own there (K207), as its driver is given its
+            // ports by the page. None if there is no window, or no room.
+            Some(Bar::Io { base, size }) => bus::place_io_bar(device.address.bus, u64::from(base), size).map(|at| {
+                if at != u64::from(base) {
+                    pci::set_bar(config, device.address, index, at, false);
+                }
+                Bar::Io { base: at as _, size }
+            }),
             other => other,
         };
         index += if wide { 2 } else { 1 };
@@ -252,7 +260,7 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
     if u64::from(msix.table_offset) + entry + pci::MSIX_ENTRY_SIZE > size {
         return None;
     }
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index))?;
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
 
     // The table: in the BAR's memory, device registers, uncached.
     let table = mm::map_mmio(base + u64::from(msix.table_offset) + entry, pci::MSIX_ENTRY_SIZE) as *mut u32;
@@ -278,7 +286,7 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
 /// on. None if it has no MSI, or no line is left.
 fn msi_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msi = pci::msi(config, address)?;
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(0)?;
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(0, address.requester())?;
     pci::enable_msi(config, address, &msi, message_address, message_data);
     Some(line)
 }

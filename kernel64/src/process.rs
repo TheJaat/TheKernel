@@ -160,6 +160,12 @@ pub struct Process {
     /// The I/O ports it may use directly; loaded into the TSS whenever
     /// it runs. Granted for the life of the process.
     pub io_ports: IrqLock<PortBitmap>,
+    /// Where its ports are mapped, on a machine whose ports are memory
+    /// (AArch64, K207): 64 KiB, port `p` at `start + p`, only the pages
+    /// of the ports it was allowed mapped. With the object, to tell the
+    /// mapping from another put where it was, should it be unmapped.
+    #[allow(dead_code)] // the PC's ports are not memory
+    ports: IrqLock<Option<(u64, Arc<MemoryObject>)>>,
     /// Mapped memory objects and reserved memory. Taken before `tables`.
     mappings: IrqLock<Regions<Mapping>>,
     /// The stack of its first thread: reserved, filled as touched.
@@ -535,6 +541,57 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
         process.private_mappings.fetch_add(1, Ordering::Relaxed);
     }
     Ok(start)
+}
+
+/// Maps the pages of ports `ports` into the current process, on a
+/// machine whose ports are memory (AArch64, K207): where all its ports
+/// are - port `p` at the returned address + `p`. The 64 KiB for them is
+/// reserved on the first call; each page is mapped as it is allowed, and
+/// a port on a page not mapped faults, as an `in` of a port not allowed
+/// does on a PC. Uncached: they are a device's registers.
+#[allow(dead_code)] // the PC's ports are not memory
+pub fn map_ports(ports: core::ops::Range<u32>) -> Result<u64, Error> {
+    const ALL: u64 = 0x1_0000;
+    let process = current().ok_or(Error::InvalidArgument)?;
+    if ports.is_empty() || u64::from(ports.end) > ALL {
+        return Err(Error::InvalidArgument);
+    }
+    // Every page asked for must be one the bus has.
+    let first = ports.start & !0xFFF;
+    let pages: Vec<(u64, u64)> = (first..ports.end)
+        .step_by(PAGE_SIZE as usize)
+        .map(|page| crate::arch::pci::ports_page(page).map(|physical| (u64::from(page), physical)))
+        .collect::<Option<_>>()
+        .ok_or(Error::NotFound)?;
+    let cache = Flags::NO_CACHE | Flags::WRITE_THROUGH;
+    let mut mappings = process.mappings.lock();
+    let mut held = process.ports.lock();
+    // Still there? Unmapped since, or never made: made now.
+    let start = match held.as_ref() {
+        Some((start, object)) if matches!(mappings.find(*start), Some((range, Mapping::Object(m))) if range.start == *start && Arc::ptr_eq(&m.object, object)) => *start,
+        _ => {
+            // The object stands for the 64 KiB; its frames are never all
+            // mapped - only those of ports allowed.
+            let zero = crate::arch::pci::ports_page(0x1000).ok_or(Error::NotFound)? - 0x1000;
+            let object = Arc::new(MemoryObject::device(zero, ALL, cache));
+            let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(&object), writable: true, private: false });
+            let start = mappings.allocate_aligned(ALL, ALL, mapping).ok_or(Error::OutOfMemory)?;
+            *held = Some((start, object));
+            start
+        }
+    };
+    let flags = Flags::USER | Flags::WRITABLE | mm::no_execute() | cache;
+    let mut tables = process.tables.lock();
+    let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
+    mm::with_frames(|frames| {
+        for (page, physical) in pages {
+            let at = VirtAddr::new(start + page);
+            if tables.translate(at).is_none() {
+                tables.map(at, PhysAddr::new(physical), PageSize::Size4K, flags, frames).map_err(|_| Error::OutOfMemory)?;
+            }
+        }
+        Ok(start)
+    })
 }
 
 /// Removes the current process's mapping, or reserved memory, that
@@ -1392,6 +1449,7 @@ fn load_from(
         interrupts_asked: AtomicUsize::new(0),
         handles: IrqLock::new(CapTable::new(abi::HANDLES_MAX)),
         io_ports: IrqLock::new(PortBitmap::NONE),
+        ports: IrqLock::new(None),
         mappings: IrqLock::new(mappings),
         stack: stack_top - image.stack..stack_top,
         account,

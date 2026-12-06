@@ -347,6 +347,19 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
                 None => kprintln!("[irq] v2m frame at {:#x} has no interrupts: no device messages", frame.start),
             }
         }
+        // GICv3's ITS (K207), where there is one: device messages as
+        // LPIs. Without a PCI bus nothing would send any.
+        if let (Some(range), Some(pci), 3) = (machine.its, machine.pci, info.version) {
+            match gic::init_its(range, pci, controller.per_cpu.start) {
+                Ok(count) => kprintln!(
+                    "[irq] ITS at {:#x}: device messages raise LPIs {} to {}",
+                    range.start,
+                    kernel64::gic::FIRST_LPI,
+                    kernel64::gic::FIRST_LPI + count - 1
+                ),
+                Err(why) => kprintln!("[irq] ITS at {:#x} not used: {why}; no device messages", range.start),
+            }
+        }
         Some(Interrupts { version: info.version, lines: info.lines, timer_interrupt, timer_hz })
     }
 }
@@ -379,6 +392,12 @@ fn interrupt() {
             // The kernel is stopping, on another CPU, and says so there.
             gic::end(raw);
             halt_forever();
+        } else if kernel64::gic::is_lpi(id) && crate::interrupts::source_fired(id) {
+            // A device's message, through the ITS (K207). Left on: a
+            // message is one event, so it cannot keep interrupting as a
+            // raised line would; one more while its driver is busy is
+            // counted by the line, and seen when the driver waits.
+            DEVICE_INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         } else if gic::has_shared(id) && {
             // A device's. Off first, then counted: its driver is a
             // program, which will not have dealt with the device by

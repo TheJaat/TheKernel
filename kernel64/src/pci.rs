@@ -32,6 +32,15 @@ pub struct Address {
     pub function: u8,
 }
 
+impl Address {
+    /// Its requester ID: how a message or DMA from it names it on the
+    /// bus (bus << 8 | device << 3 | function) - what GICv3's ITS tells
+    /// devices apart by (K207).
+    pub fn requester(&self) -> u16 {
+        u16::from(self.bus) << 8 | u16::from(self.device & 0x1F) << 3 | u16::from(self.function & 7)
+    }
+}
+
 impl core::fmt::Display for Address {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         write!(f, "{:02x}:{:02x}.{}", self.bus, self.device, self.function)
@@ -255,6 +264,242 @@ impl Window {
     }
 }
 
+/// PCI-to-PCI bridges (header type 1), numbered and given windows by
+/// the kernel (K207): firmware does it on a PC, but a machine started
+/// without firmware (QEMU's `virt` with `-kernel`) leaves every bridge
+/// at bus 0 to 0, so nothing behind one can be seen.
+///
+/// Bus numbers first, depth first, as firmware gives them: a bridge's
+/// secondary bus is the next number free, and its subordinate the
+/// highest number behind it. Then memory: each bridge's window is
+/// sized for everything behind it - its devices' memory BARs and its
+/// own bridges' windows - and placed in `window`, and the BARs inside
+/// it. A window is a power of two, at least the 1 MiB a bridge's
+/// window counts in, aligned to its size: placed largest first, the
+/// things in it then need no gaps. Every memory BAR behind a bridge
+/// goes in the bridge's one memory window, below 4 GiB: a 64-bit or
+/// prefetchable BAR may live there too, and the prefetchable window is
+/// left shut. I/O BARs behind a bridge go in its I/O window, placed in
+/// `io` - the host bridge's I/O window, where there is one - each in a
+/// 4 KiB page of its own (`IO_SLOT`); without `io`, I/O windows stay shut.
+///
+/// Devices on `first` itself are not placed here: the caller places
+/// theirs as it always has, after this, from what is left of `window`.
+pub fn assign_bridges(config: &mut impl ConfigSpace, first: u8, last: u8, window: &mut Window, io: Option<&mut Window>) -> Bridges {
+    let mut done = Bridges { last_bus: first, bridges: 0, placed: 0, dropped: 0 };
+    let mut next = first.checked_add(1);
+    let items = number(config, first, last, true, &mut next, &mut done);
+    // The root bus's own things (its bridges) in the caller's windows.
+    place_all(config, &items, Some(window), io, &mut done);
+    done
+}
+
+/// What `assign_bridges` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bridges {
+    /// The highest bus number given (the first bus if none was).
+    pub last_bus: u8,
+    pub bridges: usize,
+    /// BARs behind bridges given a place; and those not (no room).
+    pub placed: usize,
+    pub dropped: usize,
+}
+
+const BRIDGE_BUSES: u8 = 0x18;
+const BRIDGE_IO: u8 = 0x1C;
+const BRIDGE_MEMORY: u8 = 0x20;
+const BRIDGE_PREFETCH: u8 = 0x24;
+const BRIDGE_PREFETCH_BASE_HIGH: u8 = 0x28;
+const BRIDGE_PREFETCH_LIMIT_HIGH: u8 = 0x2C;
+const BRIDGE_IO_HIGH: u8 = 0x30;
+/// A bridge's memory window counts in MiB.
+const BRIDGE_GRANULE: u64 = 1 << 20;
+/// A bridge's I/O window counts in 4 KiB.
+const BRIDGE_IO_GRANULE: u64 = 1 << 12;
+/// What an I/O BAR is given where the kernel places them (K207): a
+/// 4 KiB page of ports of its own, whatever its size (at most 256). On
+/// a machine whose ports are memory (AArch64), a driver is given its
+/// ports by the page, and must not be given another device's with them.
+pub const IO_SLOT: u64 = 1 << 12;
+
+/// A thing to be placed: a device's BAR (memory, or I/O), or a bridge's
+/// windows with what is behind them.
+#[derive(Debug)]
+enum Item {
+    Bar { address: Address, index: u8, size: u64, wide: bool, io: bool },
+    Bridge { address: Address, memory: u64, io: u64, inside: Vec<Item> },
+}
+
+impl Item {
+    /// What it needs of a memory window (`io` false) or an I/O one.
+    fn size(&self, of_io: bool) -> u64 {
+        match self {
+            Item::Bar { size, io, .. } => {
+                if *io == of_io {
+                    *size
+                } else {
+                    0
+                }
+            }
+            Item::Bridge { memory, io, .. } => {
+                if of_io {
+                    *io
+                } else {
+                    *memory
+                }
+            }
+        }
+    }
+}
+
+/// The functions in a slot: one, or eight if the first says so.
+fn functions(config: &mut impl ConfigSpace, bus: u8, device: u8) -> Vec<Address> {
+    let first = Address { bus, device, function: 0 };
+    if config.read16(first, VENDOR) == 0xFFFF {
+        return Vec::new();
+    }
+    let count = if config.read8(first, HEADER_TYPE) & 0x80 != 0 { 8 } else { 1 };
+    (0..count).map(|function| Address { bus, device, function }).filter(|&a| config.read16(a, VENDOR) != 0xFFFF).collect()
+}
+
+/// A window's size for what is behind a bridge: a power of two, at
+/// least `granule`; 0 for nothing.
+fn window_for(needed: u64, granule: u64) -> u64 {
+    if needed == 0 {
+        0
+    } else {
+        needed.max(granule).next_power_of_two()
+    }
+}
+
+/// Numbers the bridges on `bus` and behind them, and returns what is to
+/// be placed in windows for `bus`'s things: its bridges always, and -
+/// not on the first bus (`root`: its devices are the caller's) - its
+/// devices' BARs.
+fn number(config: &mut impl ConfigSpace, bus: u8, last: u8, root: bool, next: &mut Option<u8>, done: &mut Bridges) -> Vec<Item> {
+    let mut items = Vec::new();
+    for device in 0..32u8 {
+        for address in functions(config, bus, device) {
+            match config.read8(address, HEADER_TYPE) & 0x7F {
+                1 => {
+                    let Some(secondary) = next.filter(|&n| n <= last) else {
+                        // No bus number left: the bridge stays shut.
+                        continue;
+                    };
+                    *next = secondary.checked_add(1);
+                    done.bridges += 1;
+                    done.last_bus = done.last_bus.max(secondary);
+                    // Keep the latency timer (bits 31:24); everything
+                    // behind it may be reached while it is numbered.
+                    let keep = config.read32(address, BRIDGE_BUSES) & 0xFF00_0000;
+                    config.write32(address, BRIDGE_BUSES, keep | u32::from(last) << 16 | u32::from(secondary) << 8 | u32::from(bus));
+                    let inside = number(config, secondary, last, false, next, done);
+                    let subordinate = next.map_or(last, |n| n - 1);
+                    config.write32(address, BRIDGE_BUSES, keep | u32::from(subordinate) << 16 | u32::from(secondary) << 8 | u32::from(bus));
+                    let memory = window_for(inside.iter().map(|item| item.size(false)).sum(), BRIDGE_GRANULE);
+                    let io = window_for(inside.iter().map(|item| item.size(true)).sum(), BRIDGE_IO_GRANULE);
+                    items.push(Item::Bridge { address, memory, io, inside });
+                }
+                0 if !root => {
+                    let mut index = 0;
+                    while index < 6 {
+                        let raw = config.read32(address, BAR0 + 4 * index);
+                        let wide = raw & 1 == 0 && (raw >> 1) & 0x3 == 0x2;
+                        match bar(config, address, index) {
+                            Some(Bar::Memory { size, .. }) if size.is_power_of_two() => {
+                                items.push(Item::Bar { address, index, size, wide, io: false });
+                            }
+                            Some(Bar::Io { size, .. }) if size.is_power_of_two() && u64::from(size) <= IO_SLOT => {
+                                items.push(Item::Bar { address, index, size: IO_SLOT, wide: false, io: true });
+                            }
+                            _ => {}
+                        }
+                        index += if wide { 2 } else { 1 };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    items
+}
+
+/// Places `items` - the things of one bus - in its windows: memory ones
+/// in `memory`, I/O ones in `io`, each largest first (all powers of two,
+/// so none leaves a gap). A BAR is set; a bridge's windows are set,
+/// opened, and what is behind them placed inside.
+fn place_all(config: &mut impl ConfigSpace, items: &[Item], mut memory: Option<&mut Window>, mut io: Option<&mut Window>, done: &mut Bridges) {
+    let mut at: Vec<(Option<u64>, Option<u64>)> = alloc::vec![(None, None); items.len()];
+    for of_io in [false, true] {
+        let window = if of_io { io.as_deref_mut() } else { memory.as_deref_mut() };
+        let Some(window) = window else { continue };
+        let mut order: Vec<usize> = (0..items.len()).filter(|&n| items[n].size(of_io) > 0).collect();
+        order.sort_by(|&a, &b| items[b].size(of_io).cmp(&items[a].size(of_io)));
+        for n in order {
+            let size = items[n].size(of_io);
+            // Memory below 4 GiB: a bridge's one memory window says 32 bits.
+            let place = window.place(size).filter(|&p| of_io || p + size <= 1 << 32);
+            let cpu = place.and_then(|p| window.to_cpu(p));
+            if of_io {
+                at[n].1 = place.zip(cpu).map(|(p, _)| p);
+            } else {
+                at[n].0 = place.zip(cpu).map(|(p, _)| p);
+            }
+        }
+    }
+    for (item, &(memory_at, io_at)) in items.iter().zip(&at) {
+        match item {
+            Item::Bar { address, index, wide, io: is_io, .. } => match if *is_io { io_at } else { memory_at } {
+                Some(place) => {
+                    set_bar(config, *address, *index, place, *wide);
+                    done.placed += 1;
+                }
+                None => done.dropped += 1,
+            },
+            Item::Bridge { address, memory: memory_size, io: io_size, inside } => {
+                // Shut first: the prefetchable window (base above limit,
+                // high halves 0) - it is never used - and the others,
+                // until they are set below.
+                config.write32(*address, BRIDGE_PREFETCH, 0x0000_FFF0);
+                config.write32(*address, BRIDGE_PREFETCH_BASE_HIGH, 0);
+                config.write32(*address, BRIDGE_PREFETCH_LIMIT_HIGH, 0);
+                // The secondary status (high half) is kept as read: its
+                // bits are cleared by writing 1s, which says nothing here.
+                let status = config.read32(*address, BRIDGE_IO) & 0xFFFF_0000;
+                config.write32(*address, BRIDGE_IO, status | 0x00F0);
+                config.write32(*address, BRIDGE_IO_HIGH, 0);
+                config.write32(*address, BRIDGE_MEMORY, 0x0000_FFF0);
+                let mut command = command(config, *address);
+                let mut inner_memory = None;
+                let mut inner_io = None;
+                if let (Some(place), Some(window)) = (memory_at, memory.as_deref()) {
+                    let limit = place + memory_size - 1;
+                    config.write32(*address, BRIDGE_MEMORY, ((limit >> 16) as u32 & 0xFFF0) << 16 | ((place >> 16) as u32 & 0xFFF0));
+                    inner_memory = Some(Window::new(place, window.to_cpu(place).unwrap_or(place), *memory_size));
+                    command |= COMMAND_MEMORY;
+                }
+                if let (Some(place), Some(window)) = (io_at, io.as_deref()) {
+                    // 16-bit I/O: base and limit bits 15:12 in two bytes.
+                    let limit = place + io_size - 1;
+                    config.write32(*address, BRIDGE_IO, status | ((limit >> 8) as u32 & 0xF0) << 8 | ((place >> 8) as u32 & 0xF0));
+                    inner_io = Some(Window::new(place, window.to_cpu(place).unwrap_or(place), *io_size));
+                    command |= COMMAND_IO;
+                }
+                // What could not be placed inside (no window for it) is
+                // counted as dropped by the recursion: a BAR finds no
+                // window, so it is not set.
+                place_all(config, inside, inner_memory.as_mut(), inner_io.as_mut(), done);
+                // Passes what it has windows for both ways: to its
+                // devices, and theirs (DMA, MSI) upstream. A bridge with
+                // no window open is left as it was: nothing passes.
+                if command & (COMMAND_MEMORY | COMMAND_IO) != 0 {
+                    set_command(config, *address, command | COMMAND_BUS_MASTER);
+                }
+            }
+        }
+    }
+}
+
 /// The capability list: (id, offset) of each. At most 48 entries - the
 /// most 192 bytes of capabilities can hold - so a corrupt list that
 /// loops cannot hang the kernel.
@@ -407,9 +652,12 @@ mod tests {
         fn write32(&mut self, address: Address, offset: u8, value: u32) {
             let Some(f) = self.0.get_mut(&address) else { return };
             let word = offset as usize / 4;
+            // A bridge (header type 1) has two BARs; its 0x18 on are its
+            // buses and windows.
+            let last_bar = if (f.words[3] >> 16) & 0x7F == 1 { 5 } else { 9 };
             match word {
                 1 => f.words[1] = (f.words[1] & 0xFFFF_0000) | (value & 0xFFFF), // status read-only here
-                4..=9 => {
+                4..=9 if word <= last_bar => {
                     let slot = word - 4;
                     let (size, flags_mask, high) = match f.sizes[slot] {
                         u64::MAX => (f.sizes[slot - 1], 0, true),
@@ -434,6 +682,161 @@ mod tests {
 
     fn at(bus: u8, device: u8, function: u8) -> Address {
         Address { bus, device, function }
+    }
+
+    /// A PCI-to-PCI bridge, as QEMU's pcie-root-port: header type 1,
+    /// its buses all 0 until numbered.
+    fn bridge() -> Function {
+        let mut f = function(0x1B36, 0x000C, 0x06_04_00, false);
+        f.words[3] = 0x01 << 16;
+        f
+    }
+
+    /// A device with a 32-bit memory BAR 0 of `bar0` bytes and, if not
+    /// 0, a 64-bit prefetchable BAR 2 of `bar2`.
+    fn device(bar0: u64, bar2: u64) -> Function {
+        let mut f = function(0x8086, 0x10D3, 0x02_00_00, false);
+        f.sizes[0] = bar0;
+        if bar2 != 0 {
+            f.words[6] = 0xC; // 64-bit, prefetchable, at 0
+            f.sizes[2] = bar2;
+            f.sizes[3] = u64::MAX; // the high half
+        }
+        f
+    }
+
+    #[test]
+    fn a_functions_requester_id_is_its_bus_device_and_function() {
+        assert_eq!(Address { bus: 3, device: 0, function: 0 }.requester(), 0x0300);
+        assert_eq!(Address { bus: 0, device: 2, function: 1 }.requester(), 0x0011);
+        assert_eq!(Address { bus: 0xFF, device: 31, function: 7 }.requester(), 0xFFFF);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
+    fn bridges_are_numbered_and_given_windows_with_their_devices_inside() {
+        // Bus 0: a host bridge, root port A (to bus 1), a device of its
+        // own, root port B with nothing behind it. Behind A, on bus 1: a
+        // device with a 16 KiB and a 1 MiB BAR, and another port (to bus
+        // 2) with a 4 KiB device. The buses are where depth first puts
+        // them: A's 1, its port's 2, B's 3.
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 0, 0), function(0x1B36, 0x0008, 0x06_00_00, false));
+        bus.0.insert(at(0, 1, 0), bridge());
+        bus.0.insert(at(0, 2, 0), device(0x1000, 0));
+        bus.0.insert(at(0, 3, 0), bridge());
+        bus.0.insert(at(1, 0, 0), device(0x4000, 0x10_0000));
+        bus.0.insert(at(1, 1, 0), bridge());
+        bus.0.insert(at(2, 0, 0), device(0x1000, 0));
+        let mut window = Window::new(0x1000_0000, 0x1000_0000, 0x1000_0000);
+
+        let done = assign_bridges(&mut bus, 0, 255, &mut window, None);
+        assert_eq!(done, Bridges { last_bus: 3, bridges: 3, placed: 3, dropped: 0 });
+        let buses = |bus: &mut Bus, a| bus.read32(a, BRIDGE_BUSES) & 0xFF_FFFF;
+        assert_eq!(buses(&mut bus, at(0, 1, 0)), 0x02_01_00, "A: primary 0, secondary 1, subordinate 2");
+        assert_eq!(buses(&mut bus, at(1, 1, 0)), 0x02_02_01, "A's port: 1, 2, 2");
+        assert_eq!(buses(&mut bus, at(0, 3, 0)), 0x03_03_00, "B: 0, 3, 3");
+
+        // Behind A: 1 MiB + 1 MiB (its port's window, for 4 KiB) + 16
+        // KiB, rounded up: 4 MiB, at the window's start.
+        let memory = |bus: &mut Bus, a| bus.read32(a, BRIDGE_MEMORY);
+        assert_eq!(memory(&mut bus, at(0, 1, 0)), 0x1030_1000, "A forwards 0x1000_0000 to 0x103F_FFFF");
+        assert_eq!(memory(&mut bus, at(1, 1, 0)), 0x1010_1010, "its port forwards 0x1010_0000 to 0x101F_FFFF");
+        assert_eq!(memory(&mut bus, at(0, 3, 0)) & 0xFFFF, 0xFFF0, "B, with nothing behind it, is shut");
+        // The devices' BARs inside their bridges' windows, largest first.
+        assert_eq!(bar(&mut bus, at(1, 0, 0), 2), Some(Bar::Memory { base: 0x1000_0000, size: 0x10_0000, prefetchable: true }));
+        assert_eq!(bar(&mut bus, at(1, 0, 0), 0), Some(Bar::Memory { base: 0x1020_0000, size: 0x4000, prefetchable: false }));
+        assert_eq!(bar(&mut bus, at(2, 0, 0), 0), Some(Bar::Memory { base: 0x1010_0000, size: 0x1000, prefetchable: false }));
+        // The first bus's own device is left to the caller, which places
+        // it after the bridges, in what is left.
+        assert_eq!(bar(&mut bus, at(0, 2, 0), 0), Some(Bar::Memory { base: 0, size: 0x1000, prefetchable: false }));
+        assert_eq!(window.place(0x1000), Some(0x1040_0000));
+        // Each open bridge passes memory both ways; prefetch and I/O shut.
+        assert_eq!(command(&mut bus, at(0, 1, 0)) & (COMMAND_MEMORY | COMMAND_BUS_MASTER), COMMAND_MEMORY | COMMAND_BUS_MASTER);
+        assert_eq!(bus.read32(at(0, 1, 0), BRIDGE_PREFETCH), 0x0000_FFF0);
+        assert_eq!(bus.read32(at(0, 1, 0), BRIDGE_IO) & 0xFFFF, 0x00F0);
+        // And a scan of the numbered buses finds all of it.
+        assert_eq!(scan_buses(&mut bus, 0..=done.last_bus).len(), 7);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
+    fn bridges_past_the_last_bus_or_the_window_are_left_shut() {
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 1, 0), bridge());
+        bus.0.insert(at(1, 0, 0), device(0x4000, 0));
+        bus.0.insert(at(0, 2, 0), bridge());
+        // Bus numbers 0 and 1 only: the second bridge gets none.
+        let mut window = Window::new(0x1000_0000, 0x1000_0000, 0x10_0000);
+        let done = assign_bridges(&mut bus, 0, 1, &mut window, None);
+        assert_eq!((done.last_bus, done.bridges), (1, 1));
+        assert_eq!(bus.read32(at(0, 2, 0), BRIDGE_BUSES) & 0xFF_FFFF, 0, "no number for it");
+        // A window of 1 MiB holds the first bridge's; nothing is left.
+        assert_eq!((done.placed, done.dropped), (1, 0));
+        let mut small = Window::new(0x1000_0000, 0x1000_0000, 0x8_0000);
+        let mut bus2 = Bus::default();
+        bus2.0.insert(at(0, 1, 0), bridge());
+        bus2.0.insert(at(1, 0, 0), device(0x4000, 0));
+        let done = assign_bridges(&mut bus2, 0, 255, &mut small, None);
+        assert_eq!((done.placed, done.dropped), (0, 1), "512 KiB cannot hold a bridge's 1 MiB");
+        assert_eq!(bus2.read32(at(0, 1, 0), BRIDGE_MEMORY) & 0xFFFF, 0xFFF0);
+    }
+
+    /// A device with an I/O BAR 0 of `ports` ports and a memory BAR 1
+    /// of 4 KiB - as a legacy virtio device.
+    fn ported(ports: u64) -> Function {
+        let mut f = function(0x1AF4, 0x1001, 0x01_00_00, false);
+        f.words[4] = 1; // I/O
+        f.sizes[0] = ports;
+        f.sizes[1] = 0x1000;
+        f
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
+    fn io_bars_behind_bridges_get_a_page_each_in_the_bridges_io_windows() {
+        // Root port A (bus 1): a device with 32 ports, and another port
+        // (bus 2) with a device of 256. Root port B (bus 3): a device
+        // with only memory - its I/O window stays shut.
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 1, 0), bridge());
+        bus.0.insert(at(1, 0, 0), ported(0x20));
+        bus.0.insert(at(1, 1, 0), bridge());
+        bus.0.insert(at(2, 0, 0), ported(0x100));
+        bus.0.insert(at(0, 2, 0), bridge());
+        bus.0.insert(at(3, 0, 0), device(0x1000, 0));
+        let mut window = Window::new(0x1000_0000, 0x1000_0000, 0x1000_0000);
+        // QEMU's virt: ports 0 to 0xFFFF at 0x3EFF_0000; the first page
+        // left alone (the legacy ports).
+        let mut io = Window::new(0x1000, 0x3EFF_1000, 0xF000);
+        let done = assign_bridges(&mut bus, 0, 255, &mut window, Some(&mut io));
+        assert_eq!(done, Bridges { last_bus: 3, bridges: 3, placed: 5, dropped: 0 });
+        // A: a page for its device, a page for its port's window: 8 KiB,
+        // aligned to it - 0x2000 to 0x3FFF. Its port: 0x3000 to 0x3FFF.
+        assert_eq!(bus.read32(at(0, 1, 0), BRIDGE_IO) & 0xFFFF, 0x3020);
+        assert_eq!(bus.read32(at(1, 1, 0), BRIDGE_IO) & 0xFFFF, 0x3030);
+        assert_eq!(bus.read32(at(0, 1, 0), BRIDGE_IO_HIGH), 0);
+        assert_eq!(bar(&mut bus, at(1, 0, 0), 0), Some(Bar::Io { base: 0x2000, size: 0x20 }));
+        assert_eq!(bar(&mut bus, at(2, 0, 0), 0), Some(Bar::Io { base: 0x3000, size: 0x100 }));
+        // Both pass ports and memory; B passes memory only.
+        let both = COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER;
+        assert_eq!(command(&mut bus, at(0, 1, 0)) & both, both);
+        assert_eq!(command(&mut bus, at(1, 1, 0)) & both, both);
+        assert_eq!(command(&mut bus, at(0, 2, 0)) & both, COMMAND_MEMORY | COMMAND_BUS_MASTER);
+        assert_eq!(bus.read32(at(0, 2, 0), BRIDGE_IO) & 0xFFFF, 0x00F0, "B's I/O window shut");
+        // What is left of the I/O window: from 0x4000, for bus 0's own.
+        assert_eq!(io.place(IO_SLOT), Some(0x4000));
+
+        // Without an I/O window (the caller has none): I/O windows shut,
+        // the I/O BARs not placed.
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 1, 0), bridge());
+        bus.0.insert(at(1, 0, 0), ported(0x20));
+        let mut window = Window::new(0x1000_0000, 0x1000_0000, 0x1000_0000);
+        let done = assign_bridges(&mut bus, 0, 255, &mut window, None);
+        assert_eq!((done.placed, done.dropped), (1, 1), "the memory BAR placed, the ports not");
+        assert_eq!(bus.read32(at(0, 1, 0), BRIDGE_IO) & 0xFFFF, 0x00F0);
+        assert_eq!(command(&mut bus, at(0, 1, 0)) & COMMAND_IO, 0);
     }
 
     #[test]
