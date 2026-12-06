@@ -22,7 +22,12 @@
 # paths are remapped to /src/taajfs on both (a remapped path is recorded,
 # and hashed, as such - remapping only on the host differs in the crate's
 # hash), and the host's rustc runs in /, as the shell on TheTaaJ does (the
-# directory is written beside each source's path).
+# directory is written beside each source's path). The release's own
+# library sources are /rustc/COMMIT/library in its rlibs; a host toolchain
+# with the rust-src component has them under its sysroot, and then writes
+# that local path into inlined code's panic locations (core's slices, for
+# one) - so the host maps it back to /rustc/COMMIT, which changes nothing
+# where rust-src is absent (MaK-WSL's finding, 2026-12-06).
 
 set -u
 IMAGE=$1
@@ -51,13 +56,16 @@ put() {
 SYSROOT=$($REF_RUSTC --print sysroot) || fail "no host rustc 1.100.0 ($REF_RUSTC)"
 $REF_RUSTC -V | grep -q '^rustc 1\.100\.0 ' || fail "the host's rustc is not 1.100.0: $($REF_RUSTC -V)"
 LIBS=$SYSROOT/lib/rustlib/$TARGET/lib
+COMMIT=$($REF_RUSTC -vV | sed -n 's/^commit-hash: //p')
+[ -n "$COMMIT" ] || fail "the host's rustc -vV says no commit-hash"
 ls "$LIBS"/libcore-*.rlib > /dev/null 2>&1 || fail "the host's rustc 1.100.0 has no $TARGET (rustup target add $TARGET --toolchain 1.100.0)"
 
 # The host's: the rlib, and what rustc -vV says.
 WORK=$LOG.work
 rm -rf "$WORK" && mkdir -p "$WORK/host"
 WORK=$(cd "$WORK" && pwd)
-(cd / && $REF_RUSTC $FLAGS --remap-path-prefix="$ROOT/taajfs/src=/src/taajfs" -o "$WORK/host/libtaajfs.rlib" "$ROOT/taajfs/src/lib.rs") \
+(cd / && $REF_RUSTC $FLAGS --remap-path-prefix="$ROOT/taajfs/src=/src/taajfs" \
+    --remap-path-prefix="$SYSROOT/lib/rustlib/src/rust=/rustc/$COMMIT" -o "$WORK/host/libtaajfs.rlib" "$ROOT/taajfs/src/lib.rs") \
     || fail "the host's rustc did not compile taajfs"
 $REF_RUSTC -vV | sed 's/^host: .*/host: x86_64-unknown-taaj/' > "$WORK/host/version"
 
