@@ -194,9 +194,13 @@ extern "C" {
 /// write.
 const EFER_LMA: u64 = 1 << 10;
 
-/// How long a CPU gets to say it is awake after being told to start.
-/// A working one takes microseconds; this is for one that never will.
-const START_TIMEOUT_US: u64 = 500_000;
+/// How long a CPU gets to arrive after being told to start, and again
+/// to finish setting itself up. A working one takes microseconds; this
+/// is for one that never will. It is long because a virtual CPU can
+/// stand still for a second or more when its host is busy (the night
+/// test saw 1.2 s), and one that comes late is lost: no other CPU is
+/// started after it (see `start`). Only a dead CPU costs the wait, once.
+const START_TIMEOUT_US: u64 = 5_000_000;
 
 /// Everything a new CPU is handed. Made by the boot CPU, never freed.
 struct Start {
@@ -205,15 +209,19 @@ struct Start {
     double_fault_stack: u64,
     stack_top: u64,
     control: Control,
-    /// STARTING until the new CPU says AWAKE or the boot CPU, tired of
-    /// waiting, says ABANDONED. Whoever changes it first wins, so the
-    /// two always agree on whether this CPU is in use.
+    /// STARTING until the new CPU says ARRIVED (its first act, before it
+    /// touches anything shared) or the boot CPU, tired of waiting, says
+    /// ABANDONED; then ARRIVED until the CPU, set up, says AWAKE, or the
+    /// boot CPU says ABANDONED. Whoever changes it first wins, so the
+    /// two always agree on whether this CPU is in use, and a CPU that
+    /// comes too late does nothing at all - not even take memory.
     state: AtomicUsize,
 }
 
 const STARTING: usize = 0;
 const AWAKE: usize = 1;
 const ABANDONED: usize = 2;
+const ARRIVED: usize = 3;
 
 /// How many CPUs besides the boot CPU are awake.
 /// Where to send a message for each CPU, by the kernel's number for
@@ -352,7 +360,7 @@ pub unsafe fn start(madt: &Madt) {
     // the firmware listed stays silent.
     let mut awake: Vec<usize> = alloc::vec![0];
     let mut silent = 0;
-    for &listed in &plan.cpus[1..] {
+    for (n, &listed) in plan.cpus[1..].iter().enumerate() {
         let cpu = smp::Cpu { index: awake.len(), apic_id: listed.apic_id };
         // Two stacks of its own, each with a guard page below it: the
         // one it runs on, and the one for a double fault.
@@ -385,20 +393,22 @@ pub unsafe fn start(madt: &Madt) {
             super::delay_us(200);
         }
 
-        let mut waited = 0;
-        while start.state.load(Ordering::Acquire) == STARTING && waited < START_TIMEOUT_US {
-            super::delay_us(50);
-            waited += 50;
-        }
-        // Giving up is a compare-and-exchange: it fails if the CPU
-        // answered in this very moment, and then it did answer.
-        if start.state.compare_exchange(STARTING, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if wait_for(start, STARTING) && wait_for(start, ARRIVED) {
             APIC_IDS[cpu.index].store(cpu.apic_id, Ordering::Relaxed);
             ANSWERED.store(cpu.index + 1, Ordering::Release);
             awake.push(cpu.index);
         } else {
             kprintln!("[smp] the CPU with APIC id {} did not answer: left out", cpu.apic_id);
             silent += 1;
+            // It may still come, late, through the trampoline's page -
+            // reading its fields. Were they rewritten for the next CPU,
+            // it would take that CPU's stack and `Start`, and two CPUs
+            // would run on one stack. So no other CPU is started.
+            let left = plan.cpus.len() - 2 - n;
+            if left > 0 {
+                kprintln!("[smp] {left} more CPU(s) not started: the page they start through may still be in use");
+            }
+            break;
         }
     }
     OTHERS.store(awake.len() - 1, Ordering::Release);
@@ -422,6 +432,20 @@ pub unsafe fn start(madt: &Madt) {
     }
     kprintln!("[smp] {} CPUs awake: CPU {others} started through the page at {page:#x}", awake.len());
     count_together(awake.len());
+}
+
+/// Waits, up to START_TIMEOUT_US, for `start` to leave state `from`;
+/// then gives up on it if it has not. True if the CPU moved on - it
+/// arrived, or is awake - false if it is now ABANDONED.
+fn wait_for(start: &Start, from: usize) -> bool {
+    let mut waited = 0;
+    while start.state.load(Ordering::Acquire) == from && waited < START_TIMEOUT_US {
+        super::delay_us(50);
+        waited += 50;
+    }
+    // Giving up is a compare-and-exchange: it fails if the CPU
+    // answered in this very moment, and then it did answer.
+    start.state.compare_exchange(from, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err()
 }
 
 /// Lets the started CPUs into the scheduler: gives it an idle thread
@@ -454,12 +478,22 @@ pub fn release() {
 /// mode, on this CPU's own stack, in the address space made for the
 /// climb. Interrupts are off and stay off.
 extern "C" fn ap_main(start: &'static Start) -> ! {
+    // First, before anything shared is touched (the console, memory,
+    // the kernel's tables): is this CPU still wanted? One the boot CPU
+    // gave up on stops here, silently - it cannot even print, and
+    // memory it took now would be counted missing by whoever counts.
+    if start.state.compare_exchange(STARTING, ARRIVED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        super::halt_forever();
+    }
     // SAFETY: this CPU is being set up for the first time, with
     // interrupts off, with what the boot CPU prepared for it alone.
     unsafe {
         // The same protections as the boot CPU - write protection for
         // the kernel among them - and off the borrowed page tables.
         mmu::set_control(start.control);
+        // XCR0 is each CPU's own: the parts the boot CPU's switches save
+        // (CR4.OSXSAVE came with the control registers just copied).
+        super::context::enable_fpu_here();
         mmu::activate(mm::kernel_root());
         gdt::load(start.tables, start.double_fault_stack);
         percpu::install(start.block, start.tables);
@@ -480,9 +514,9 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         start.stack_top
     );
     // Release: the boot CPU, seeing this, also sees everything above.
-    if start.state.compare_exchange(STARTING, AWAKE, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        // The boot CPU gave up waiting and has gone on without this
-        // one; its number may be another CPU's by now.
+    if start.state.compare_exchange(ARRIVED, AWAKE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // The boot CPU gave up waiting while this one set itself up,
+        // and has gone on without it.
         kprintln!("[smp] ...too late: the boot CPU had stopped waiting. Halted.");
         super::halt_forever();
     }

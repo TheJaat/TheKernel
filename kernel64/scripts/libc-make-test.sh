@@ -84,7 +84,9 @@ step() { # step NAME WAITS COMMAND...
 steps="$(keys 'cd /src/libc/c') ret ~"
 steps="$steps $(step first 40 'time with programs make')"
 steps="$steps $(step again 2 'with programs make')"
-steps="$steps $(step change 20 'with files append ctype.c /* changed */' 'time with programs make')"
+# The C text typed is quoted: the keyboard's shell reads sh (J82), where
+# `;` ends a command, `(` begins a subshell and `/*` is a wildcard.
+steps="$steps $(step change 20 'with files append ctype.c "/* changed */"' 'time with programs make')"
 steps="$steps $(step shell 2 "with programs ../programs/sh -c 'for i in 1 2; do echo \"built here: \$i \$((i * 21))\"; done'")"
 steps="$steps $(step install 5 'with programs make install')"
 steps="$steps $(step installed 2 "with programs /bin/sh -c 'echo installed: \$((6 * 7))'")"
@@ -113,7 +115,7 @@ count() { # count NAME PATTERN: how many lines match
 
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
 compiled=$(count first '^cd (\.|libm) && tcc -c [a-z0-9_]+\.c$')
-[ "$compiled" = 58 ] || fail "the first make compiled $compiled files, not 58 (19 and libm's 39)"
+[ "$compiled" = 59 ] || fail "the first make compiled $compiled files, not 59 (20 and libm's 39)"
 has first '^tcc -ar rcs \.\./libc\.a /lib/libc-rust\.o format\.o ' "the first make did not put libc.a together"
 linked=$(count first '^cd \.\./programs && tcc -L\.\. [a-z]+\.c -o [a-z]+$')
 [ "$linked" = 12 ] || fail "the first make linked $linked programs, not 12"

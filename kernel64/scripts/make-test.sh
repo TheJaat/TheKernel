@@ -105,13 +105,15 @@ step() { # step NAME COMMAND...
 steps="$(keys 'cd proj') ret ~"
 steps="$steps $(step first 'with programs make' './prog')"
 steps="$steps $(step again 'with programs make')"
-steps="$steps $(step source 'with files append util.c int unused;' 'with programs make')"
-steps="$steps $(step header 'with files append util.h int other(void);' 'with programs make')"
-steps="$steps $(step dry 'with files append main.c /* dry */' 'with programs make -n' 'echo == dry-then ==' 'with programs make')"
-steps="$steps $(step touch 'with files append main.c /* touch */' 'with programs make -t' 'echo == touch-then ==' 'with programs make')"
+# The C text typed is quoted: the keyboard's shell reads sh (J82), where
+# `;` ends a command, `(` begins a subshell and `/*` is a wildcard.
+steps="$steps $(step source 'with files append util.c "int unused;"' 'with programs make')"
+steps="$steps $(step header 'with files append util.h "int other(void);"' 'with programs make')"
+steps="$steps $(step dry 'with files append main.c "/* dry */"' 'with programs make -n' 'echo == dry-then ==' 'with programs make')"
+steps="$steps $(step touch 'with files append main.c "/* touch */"' 'with programs make -t' 'echo == touch-then ==' 'with programs make')"
 steps="$steps $(step fails 'with programs make fails')"
 steps="$steps $(step shell 'with programs make shell')"
-steps="$steps $(step refused 'with files append main.c /* refused */' 'with files make')"
+steps="$steps $(step refused 'with files append main.c "/* refused */"' 'with files make')"
 steps="$steps $(step end './prog')"
 steps="$steps $(keys 'echo done') ret ~"
 

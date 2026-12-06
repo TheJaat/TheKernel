@@ -130,6 +130,10 @@ if [ "$MODE" = x86 ]; then
         grep -q "terminating on signal" "$LOG.$machine.err" && fail "$LOG.$machine: QEMU was still running - the machine did not switch off"
     done
     [ "$("$TFSTOOL" get "$DISK.off" saved 2>&1)" = "before-off" ] || fail "pc-off: the file written before poweroff is not on the disk"
+    # J83: `poweroff` keeps the lines typed - the shell's history file,
+    # written before init is asked - with the line before it.
+    "$TFSTOOL" get "$DISK.off" .sh_history 2>/dev/null | grep -qx 'write saved before-off' \
+        || fail "pc-off: the shell's history (.sh_history) does not have the line typed before poweroff"
     # K8: before blk was stopped, init asked it to shut the disk down -
     # for virtio, a flush.
     has "$LOG.pc-off" '^\[init\] the disk: shut down$' "init did not have the disk shut down before stopping its driver"
