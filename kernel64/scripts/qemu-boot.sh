@@ -336,6 +336,26 @@ if [ $finished -eq 0 ]; then
                 sleep 1
             done
         fi
+    elif [ -z "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && grep -q "framebuffer: .*handed to init" "$LOG"; then
+        # Nothing to type: the screen is taken once the shell is up and
+        # the terminal has drawn its first lines. "[kernel] idle" comes
+        # before init's services start, and the screenshot taken 0.3 s
+        # after it, as it was, showed the terminal empty whenever the
+        # services were slower than that: la57-64-test's BIOS boot (TCG,
+        # QEMU's "max" CPU) on 2026-12-07, twice in a row - the shell's
+        # "ready" 35 lines after the idle, 5 pixels of text on the screen.
+        # The shell's line is written before the terminal draws, so the
+        # screen is then looked at until it has text (check-screen.py's
+        # own test of it), for up to 6 s; the last picture is the one
+        # check-boot.sh judges.
+        wait_for "\[shell\] ready" 300 || echo "qemu-boot: no \"[shell] ready\" after the kernel's idle" >&2
+        tries=30
+        while [ $tries -gt 0 ] && kill -0 $qemu 2>/dev/null; do
+            echo "screendump $LOG.ppm" | nc -U -N "$MONITOR" > /dev/null
+            sleep 0.2
+            python3 -I "$(dirname "$0")/check-screen.py" "$LOG.ppm" > /dev/null 2>&1 && break
+            tries=$((tries - 1))
+        done
     fi
     sleep 0.3   # let the rest of a fault report reach the log
     # A picture of the screen, for check-boot.sh to look at - while
