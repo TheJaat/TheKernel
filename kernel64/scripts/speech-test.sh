@@ -64,14 +64,22 @@ grep -aE '\[(display|term)\] the screen reader has no voice|\[speaker\] (no soun
     && fail "the screen reader's voice did not reach the card"
 
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
-said=$(grep -aEo '^say: [0-9]+ ms' "$LOG.text" | grep -aEo '[0-9]+')
+# What was said, in ms: say's, then the screen reader's.
+said=$(grep -aEo '^say: [0-9]+ ms|\[speaker\] said: [0-9]+ ms' "$LOG.text" | grep -aEo '[0-9]+ ms' | grep -aEo '[0-9]+' | paste -sd+ -)
 python3 -I "$HERE/speech-wav.py" "$LOG.wav" > "$LOG.voice" 2>&1 || fail "the recording could not be read"
 python3 -I - "$LOG.voice" "$said" <<'PY' || fail "the recording does not hold the voice (see $LOG.voice)"
+# The utterances, end to end: QEMU's wav recording holds only what the
+# card played, and the speaker starts its stream for each utterance and
+# stops it after, so the silences between them are not in the file - say's
+# 1531 ms and the screen reader's 2653 and 1122 were one utterance of
+# 5360 ms (desktop-2's night test, 2026-12-07). So: their whole length,
+# within a quarter of what say and the speaker said they made, voiced for
+# 1.5 s at least, at a man's pitch.
 import re, sys
-text, said = open(sys.argv[1]).read(), int(sys.argv[2])
+text, said = open(sys.argv[1]).read(), sum(int(n) for n in sys.argv[2].split("+"))
 utterances = [int(m) for m in re.findall(r"utterance at \d+ ms: (\d+) ms", text)]
 voiced, pitch = map(int, re.search(r"voiced: (\d+) ms, median pitch (\d+) Hz", text).groups())
-ok = len(utterances) >= 2 and voiced >= 1500 and 90 <= pitch <= 145
-ok = ok and abs(utterances[0] - said) <= said / 4
+ok = utterances and voiced >= 1500 and 90 <= pitch <= 145
+ok = ok and abs(sum(utterances) - said) <= said / 4
 sys.exit(0 if ok else 1)
 PY
