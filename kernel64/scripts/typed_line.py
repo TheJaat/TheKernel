@@ -32,6 +32,9 @@ NAMED = {
     # Home and End as the keyboard drivers send them (input's
     # terminal_bytes): the shell's line editor takes them (J83).
     "home": b"\x1b[H", "end": b"\x1b[F",
+    # A word back and forward in the line editor: Ctrl with the arrows,
+    # and Alt+B and F, as the drivers send them (ESC [ 1 ; 5, Alt as ESC).
+    "ctrl-left": b"\x1b[1;5D", "ctrl-right": b"\x1b[1;5C", "alt-b": b"\x1bb", "alt-f": b"\x1bf",
     "f11": b"\x1b[23~", "f12": b"\x1b[24~",
 }
 # The rest of a US keyboard's punctuation, as key-names.py names it, so
@@ -102,7 +105,8 @@ def lines(keys):
             # The shell's search back through its history (J83): what
             # the line comes to is the line found, not the keys.
             plain = False
-        elif key.startswith("ctrl-"):
+        elif key.startswith("ctrl-") and key not in NAMED:
+            # (Ctrl with an arrow, NAMED, moves in the line: not plain.)
             # Ctrl+C abandons the line; Ctrl+D ends a program's input. Either
             # way the shell's next line starts here.
             text, plain = b"", True
