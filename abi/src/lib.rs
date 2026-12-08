@@ -1441,8 +1441,12 @@ pub const CHANNEL_QUEUE_MAX: usize = 32;
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
 pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
-/// process_wait may watch.
-pub const SPAWN_HANDLES_MAX: u64 = 8;
+/// process_wait may watch. Was 8, which the display reached (its screen,
+/// messages, pings, keys, windows, the terminal's link, the window
+/// manager's two channels) before it could be given a crash record and
+/// a hold for its windows (K204). Raising it takes nothing from a
+/// program built for 8: it passes at most that.
+pub const SPAWN_HANDLES_MAX: u64 = 16;
 /// Most handles one object_wait may watch. More than a process can be
 /// started with: init watches every service, and an answer from each;
 /// and a file service watches every file its clients have open (J60).
@@ -1721,6 +1725,13 @@ pub mod display {
     /// the focus, the menus, the system's screen and the windows' new
     /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
     pub const READER: u8 = 18;
+
+    /// Nothing follows. A test (K204): the display ends at once, as a
+    /// crash would end it, and init starts it again - to show that the
+    /// programs' windows are kept in its hold and come back where they
+    /// were, their programs never knowing. Sent by the shell (`display
+    /// crash`), along the terminal's link.
+    pub const CRASH: u8 = 19;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
