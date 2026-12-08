@@ -448,6 +448,21 @@ impl Drop for Process {
     }
 }
 
+/// Where the u32 at `address` is in a memory object mapped shared - not
+/// copy-on-write - into the current process: the object (a reference,
+/// which keeps it and its frames while held) and the offset in it
+/// (K211). An object is always mapped whole, from its start. None for
+/// reserved memory, a private mapping or no mapping: a futex there is
+/// the process's own.
+pub fn shared_word(address: u64) -> Result<Option<(Arc<MemoryObject>, u64)>, Error> {
+    let process = current().ok_or(Error::InvalidArgument)?;
+    let mappings = process.mappings.lock();
+    Ok(match mappings.find(address) {
+        Some((range, Mapping::Object(mapping))) if !mapping.private => Some((Arc::clone(&mapping.object), address - range.start)),
+        _ => None,
+    })
+}
+
 /// Maps all of `object` into the current process; returns the address.
 /// `private` (K201): read-only, each page copied when first written.
 pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> Result<u64, Error> {
