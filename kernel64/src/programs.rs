@@ -68,6 +68,8 @@ pub static INIT: &[u8] = program!("init");
 pub static KEEPER: &[u8] = program!("keeper");
 /// The machine's settings (K150).
 pub static SETTINGSD: &[u8] = program!("settingsd");
+/// /system (J99, packagefs): the packages in use, read-only.
+pub static PACKAGES: &[u8] = program!("packages");
 /// The audit log (K113).
 pub static AUDITD: &[u8] = program!("auditd");
 /// The swap service (E5).
@@ -183,6 +185,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("mnt", MNT),
     ("dev", DEV),
     ("proc", PROC),
+    ("packages", PACKAGES),
     ("blk", BLK),
     ("ahci", AHCI),
     ("nvme", NVME),
@@ -226,6 +229,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("mnt", MNT),
     ("dev", DEV),
     ("proc", PROC),
+    ("packages", PACKAGES),
     ("blk", BLK),
     ("ahci", AHCI),
     ("nvme", NVME),
