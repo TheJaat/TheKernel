@@ -25,13 +25,14 @@
 //! every new driver was a kernel change. Those choices are the drivers'
 //! now (`user/src/device.rs` and each driver's start).
 //!
-//! What this does not protect against: a device does DMA to whatever
-//! physical address its driver tells it, so a malicious disk driver could
-//! have the disk overwrite the kernel. Confining DMA needs an IOMMU
-//! (Intel VT-d, AMD-Vi), programmed so that each device can reach only
-//! its own memory objects - Era 15's K78. Until then, a user-space driver
-//! is protected from by the CPU (it cannot touch anything else directly)
-//! but not by the bus.
+//! DMA: a device does DMA to whatever address its driver tells it, so a
+//! malicious disk driver could have the disk overwrite the kernel. With
+//! an IOMMU (Intel VT-d, iommu.rs, K27) each device handed out gets a
+//! domain of its own and reaches only its DMA memory and what its driver
+//! maps for it; anything else is refused and logged. Without one (or
+//! with more than one remapping unit, which iommu.rs does not handle) a
+//! user-space driver is confined by the CPU but not by the bus, and the
+//! boot log says so.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
