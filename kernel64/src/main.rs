@@ -27,6 +27,9 @@
 // AArch64 that leaves parts of the shared modules unused for now, which
 // is not a mistake to warn about.
 #![cfg_attr(target_arch = "aarch64", allow(dead_code))]
+// RISC-V 64 (K169) has come less far still: no programs yet, so more of
+// the shared modules go unused there.
+#![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -59,6 +62,8 @@ mod process;
 mod signals;
 #[cfg(target_arch = "aarch64")]
 mod mmio_devices;
+#[cfg(target_arch = "riscv64")]
+mod boot_riscv64;
 mod programs;
 mod random;
 mod selftest;

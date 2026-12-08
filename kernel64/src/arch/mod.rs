@@ -44,3 +44,17 @@ pub use self::aarch64::{
 
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]
 pub use self::aarch64::fault_tests;
+
+#[cfg(target_arch = "riscv64")]
+mod riscv64;
+
+// RISC-V 64 (K169): as far as the port has come - no programs, one hart.
+#[cfg(target_arch = "riscv64")]
+pub use self::riscv64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, goldfish_seconds, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
+};
+
+#[cfg(all(target_arch = "riscv64", feature = "fault-tests"))]
+pub use self::riscv64::fault_tests;

@@ -525,6 +525,9 @@ pub struct Machine<'a> {
     pub its: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
+    /// What only a RISC-V machine's tree says (K169): its timer's rate,
+    /// its interrupt controller (a PLIC), its CPUs' extensions.
+    pub riscv: Riscv,
     /// The command line (`/chosen`, `bootargs`): what the loader's menu
     /// chose (K133), or QEMU's `-append`. Copied, not borrowed: init is
     /// told it after the tree's memory may be another's.
@@ -608,7 +611,24 @@ pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> Option<(u32, bool)> 
     (number < count).then(|| (number + base, flags & 0b11 != 0))
 }
 
-/// A PL011 serial port.
+/// A device node's interrupt, as `gic_interrupt` gives it: three cells
+/// under a GIC; one under a RISC-V PLIC, whose lines are counted from 1
+/// and, on the machines this kernel knows, raised as levels.
+fn node_interrupt(node: &Node<'_>) -> Option<(u32, bool)> {
+    let mut numbers = node.numbers("interrupts");
+    match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(kind), Some(number), Some(flags)) => gic_interrupt(kind, number, flags),
+        (Some(line), None, None) if line != 0 => Some((line, false)),
+        _ => None,
+    }
+}
+
+/// A 16550-compatible serial port, by any of the names trees give one.
+fn is_ns16550(node: &Node<'_>) -> bool {
+    ["ns16550a", "ns16550", "ns16450", "snps,dw-apb-uart"].iter().any(|name| node.is_compatible(name))
+}
+
+/// A serial port: a PL011, or a 16550.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Serial {
     pub registers: Range,
@@ -621,6 +641,9 @@ pub struct Serial {
     /// whether it is signalled by an edge (else by a level) - as for a
     /// `DeviceSlot`. None if the tree does not give one.
     pub interrupt: Option<(u32, bool)>,
+    /// A 16550-compatible port ("ns16550a", RISC-V's `virt`), not a
+    /// PL011.
+    pub ns16550: bool,
 }
 
 /// A PCI Express host bridge (K167): its configuration space, a MiB a
@@ -707,6 +730,53 @@ pub struct InterruptController {
     pub per_cpu: Range,
 }
 
+/// What a RISC-V machine's tree says that no other's does (K169).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Riscv {
+    /// How fast the `time` counter counts (`/cpus`, `timebase-frequency`):
+    /// 10 MHz on QEMU's `virt`.
+    pub timebase_hz: Option<u64>,
+    /// The platform-level interrupt controller ("riscv,plic0").
+    pub plic: Option<Plic>,
+    /// The first CPU has Sstc: its own timer compare register
+    /// (`stimecmp`), so the timer is set without asking the firmware.
+    pub sstc: bool,
+    /// The first CPU has Svpbmt: page-table entries say what kind of
+    /// memory a page is (a device's, not cached). Without it those bits
+    /// must be zero, and the platform decides by address.
+    pub svpbmt: bool,
+    /// SiFive's test device ("sifive,test0"), QEMU `virt`'s way to switch
+    /// the machine off or reset it when the firmware's is not used.
+    pub test_device: Option<Range>,
+    /// The Goldfish real-time clock ("google,goldfish-rtc"): nanoseconds
+    /// since 1970 in two 32-bit registers.
+    pub rtc: Option<Range>,
+}
+
+/// A RISC-V platform-level interrupt controller: one register block
+/// for every device line and every "context" - a CPU in one privilege
+/// mode - that may take them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plic {
+    pub registers: Range,
+    /// How many device lines it has (`riscv,ndev`); line 0 is no line.
+    pub sources: u32,
+    /// Each CPU's supervisor-mode context, by the CPU's place in
+    /// `Machine::cpus`: the index of its pair in `interrupts-extended`
+    /// whose cause is 9 (a supervisor external interrupt). `NO_CONTEXT`
+    /// where the tree gives none.
+    pub contexts: [u16; Machine::CPUS_MAX],
+}
+
+impl Plic {
+    pub const NO_CONTEXT: u16 = u16::MAX;
+
+    /// The supervisor context of the CPU at `index` in `Machine::cpus`.
+    pub fn context(&self, index: usize) -> Option<u32> {
+        self.contexts.get(index).filter(|&&context| context != Plic::NO_CONTEXT).map(|&context| u32::from(context))
+    }
+}
+
 /// The instruction that reaches the firmware: `hvc` calls exception
 /// level 2, `smc` level 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -726,6 +796,12 @@ impl<'a> Machine<'a> {
 
     pub fn read(tree: &Tree<'a>) -> Machine<'a> {
         let mut machine = Machine { model: tree.root().and_then(|root| root.text("model")), ..Machine::default() };
+        // RISC-V: each CPU's own interrupt controller (its phandle, and
+        // the CPU's place in `cpus`), and the PLIC's node, read after
+        // the pass - the CPUs may come after it.
+        let mut cpu_intcs = [(0u32, 0usize); Machine::CPUS_MAX];
+        let mut cpu_intc_count = 0;
+        let mut plic_node = None;
 
         for node in tree.nodes() {
             machine.nodes += 1;
@@ -779,13 +855,9 @@ impl<'a> Machine<'a> {
 
             if node.is_compatible("virtio,mmio") && node.direct {
                 if let Some(registers) = node.reg().next().filter(|range| range.size > 0) {
-                    let mut numbers = node.numbers("interrupts");
-                    let (interrupt, edge) = match (numbers.next(), numbers.next(), numbers.next()) {
-                        (Some(kind), Some(number), Some(flags)) => match gic_interrupt(kind, number, flags) {
-                            Some((interrupt, edge)) => (Some(interrupt), edge),
-                            None => (None, false),
-                        },
-                        _ => (None, false),
+                    let (interrupt, edge) = match node_interrupt(&node) {
+                        Some((interrupt, edge)) => (Some(interrupt), edge),
+                        None => (None, false),
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
                         *slot = DeviceSlot { registers, interrupt, edge, coherent: node.property("dma-coherent").is_some() };
@@ -808,6 +880,40 @@ impl<'a> Machine<'a> {
 
             if node.is_compatible("arm,pl031") && node.direct && machine.rtc.is_none() {
                 machine.rtc = node.reg().next().filter(|range| range.size > 0);
+            }
+
+            // RISC-V (K169). A CPU's own interrupt controller, a child of
+            // its node: which CPU a PLIC context belongs to is said by
+            // pointing at it.
+            if node.is_compatible("riscv,cpu-intc") {
+                if let (Some(phandle), Some(index)) = (node.number("phandle"), machine.cpu_count.checked_sub(1)) {
+                    if let Some(slot) = cpu_intcs.get_mut(cpu_intc_count) {
+                        *slot = (phandle, index);
+                        cpu_intc_count += 1;
+                    }
+                }
+            }
+            if node.text("device_type") == Some("cpu") && node.is_compatible("riscv") && machine.cpu_count == 1 {
+                let has = |extension: &str| {
+                    node.texts("riscv,isa-extensions").any(|name| name == extension)
+                        || node.text("riscv,isa").is_some_and(|isa| isa.split('_').skip(1).any(|name| name == extension))
+                };
+                machine.riscv.sstc = has("sstc");
+                machine.riscv.svpbmt = has("svpbmt");
+            }
+            if node.name == "cpus" || node.name.starts_with("cpus@") {
+                if let Some(hz) = node.number("timebase-frequency") {
+                    machine.riscv.timebase_hz = Some(u64::from(hz));
+                }
+            }
+            if (node.is_compatible("riscv,plic0") || node.is_compatible("sifive,plic-1.0.0")) && node.direct && plic_node.is_none() {
+                plic_node = Some(node);
+            }
+            if node.is_compatible("sifive,test0") && node.direct && machine.riscv.test_device.is_none() {
+                machine.riscv.test_device = node.reg().next().filter(|range| range.size > 0);
+            }
+            if node.is_compatible("google,goldfish-rtc") && node.direct && machine.riscv.rtc.is_none() {
+                machine.riscv.rtc = node.reg().next().filter(|range| range.size > 0);
             }
 
             if node.is_compatible("arm,psci") || node.is_compatible("arm,psci-0.2") || node.is_compatible("arm,psci-1.0") {
@@ -837,6 +943,29 @@ impl<'a> Machine<'a> {
                 *slot = range;
             }
             machine.reserved_count += 1;
+        }
+
+        // The PLIC's contexts: `interrupts-extended` is a list of pairs,
+        // (a CPU's interrupt controller, the cause it raises there), one
+        // per context, in the PLIC's order. Cause 9 is a supervisor
+        // external interrupt: the kernel's own context on that CPU.
+        if let Some(node) = plic_node {
+            if let (Some(registers), Some(sources)) = (node.reg().next(), node.number("riscv,ndev")) {
+                let mut plic = Plic { registers, sources, contexts: [Plic::NO_CONTEXT; Machine::CPUS_MAX] };
+                let mut cells = node.numbers("interrupts-extended");
+                let mut context = 0u16;
+                while let (Some(phandle), Some(cause)) = (cells.next(), cells.next()) {
+                    const SUPERVISOR_EXTERNAL: u32 = 9;
+                    let cpu = cpu_intcs[..cpu_intc_count].iter().find(|(intc, _)| *intc == phandle).map(|&(_, index)| index);
+                    if let (SUPERVISOR_EXTERNAL, Some(cpu)) = (cause, cpu) {
+                        if let Some(slot) = plic.contexts.get_mut(cpu) {
+                            *slot = context;
+                        }
+                    }
+                    context = context.saturating_add(1);
+                }
+                machine.riscv.plic = Some(plic);
+            }
         }
 
         machine.serial = Machine::find_serial(tree);
@@ -908,7 +1037,7 @@ impl<'a> Machine<'a> {
     /// The console the tree names, if it is a PL011; else the first
     /// PL011 there is.
     fn find_serial(tree: &Tree<'a>) -> Option<Serial> {
-        let usable = |node: &Node<'a>| node.is_compatible("arm,pl011") && node.direct && node.enabled();
+        let usable = |node: &Node<'a>| (node.is_compatible("arm,pl011") || is_ns16550(node)) && node.direct && node.enabled();
         let named = tree
             .find("/chosen")
             .and_then(|chosen| chosen.text("stdout-path"))
@@ -920,17 +1049,17 @@ impl<'a> Machine<'a> {
         let registers = node.reg().next()?;
         // `clocks` is a list of pointers to clock nodes; the first is
         // the one the baud rate comes from.
-        let clock_hz = node
-            .numbers("clocks")
-            .next()
-            .and_then(|phandle| tree.by_phandle(phandle))
-            .and_then(|clock| clock.number("clock-frequency"));
-        let mut numbers = node.numbers("interrupts");
-        let interrupt = match (numbers.next(), numbers.next(), numbers.next()) {
-            (Some(kind), Some(number), Some(flags)) => gic_interrupt(kind, number, flags),
-            _ => None,
+        let ns16550 = is_ns16550(&node);
+        // A PL011's `clocks` is a list of pointers to clock nodes; the
+        // first is the one the baud rate comes from. A 16550 says its
+        // clock itself.
+        let clock_hz = if ns16550 {
+            node.number("clock-frequency")
+        } else {
+            node.numbers("clocks").next().and_then(|phandle| tree.by_phandle(phandle)).and_then(|clock| clock.number("clock-frequency"))
         };
-        Some(Serial { registers, clock_hz, chosen, interrupt })
+        let interrupt = node_interrupt(&node);
+        Some(Serial { registers, clock_hz, chosen, interrupt, ns16550 })
     }
 
     /// The memory ranges kept.
@@ -1375,7 +1504,7 @@ mod tests {
         // its clock found through a phandle.
         assert_eq!(
             machine.serial,
-            Some(Serial { registers: Range { start: 0x1000, size: 0x100 }, clock_hz: Some(48_000_000), chosen: true, interrupt: Some((37, true)) })
+            Some(Serial { registers: Range { start: 0x1000, size: 0x100 }, clock_hz: Some(48_000_000), chosen: true, interrupt: Some((37, true)), ns16550: false })
         );
         assert_eq!(machine.interrupt_controller, None);
         assert_eq!(machine.firmware_call, None);
@@ -1467,7 +1596,7 @@ mod tests {
         let machine = Machine::read(&Tree::new(&blob).unwrap());
         assert_eq!(
             machine.serial,
-            Some(Serial { registers: Range { start: 0x9000, size: 0x1000 }, clock_hz: None, chosen: false, interrupt: None })
+            Some(Serial { registers: Range { start: 0x9000, size: 0x1000 }, clock_hz: None, chosen: false, interrupt: None, ns16550: false })
         );
     }
 
@@ -1642,6 +1771,7 @@ mod tests {
                 chosen: true,
                 // "Shared, number 1, level, high": the controller's 33.
                 interrupt: Some((33, false)),
+                ns16550: false,
             })
         );
         assert_eq!(
@@ -1783,5 +1913,85 @@ mod tests {
     fn errors_say_what_was_found() {
         let text = format!("{}", Error::NotADeviceTree { found: 0x1234 });
         assert_eq!(text, "not a device tree: it begins 0x00001234, not 0xd00dfeed");
+    }
+
+    /// A RISC-V machine as QEMU's `virt` describes one (K169): two CPUs,
+    /// each with its own interrupt controller; a PLIC whose contexts
+    /// alternate machine and supervisor mode; a 16550 with one interrupt
+    /// cell.
+    #[test]
+    fn a_risc_v_machine() {
+        let blob = Builder::new()
+            .begin("")
+            .begin("chosen")
+            .text("stdout-path", &["/soc/serial@10000000"])
+            .end()
+            .begin("cpus")
+            .cells("#address-cells", &[1])
+            .cells("#size-cells", &[0])
+            .cells("timebase-frequency", &[10_000_000])
+            .begin("cpu@0")
+            .text("device_type", &["cpu"])
+            .text("compatible", &["riscv"])
+            .text("riscv,isa-extensions", &["i", "m", "a", "sstc", "zicsr"])
+            .cells("reg", &[0])
+            .begin("interrupt-controller")
+            .text("compatible", &["riscv,cpu-intc"])
+            .cells("phandle", &[3])
+            .end()
+            .end()
+            .begin("cpu@1")
+            .text("device_type", &["cpu"])
+            .text("compatible", &["riscv"])
+            .cells("reg", &[1])
+            .begin("interrupt-controller")
+            .text("compatible", &["riscv,cpu-intc"])
+            .cells("phandle", &[1])
+            .end()
+            .end()
+            .end()
+            .begin("soc")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .text("ranges", &[])
+            .begin("serial@10000000")
+            .text("compatible", &["ns16550a"])
+            .cells("reg", &[0, 0x1000_0000, 0, 0x100])
+            .cells("clock-frequency", &[3_686_400])
+            .cells("interrupts", &[10])
+            .end()
+            .begin("plic@c000000")
+            .text("compatible", &["sifive,plic-1.0.0", "riscv,plic0"])
+            .cells("reg", &[0, 0xc00_0000, 0, 0x60_0000])
+            .cells("riscv,ndev", &[95])
+            .cells("interrupts-extended", &[1, 11, 1, 9, 3, 11, 3, 9])
+            .end()
+            .begin("test@100000")
+            .text("compatible", &["sifive,test1", "sifive,test0", "syscon"])
+            .cells("reg", &[0, 0x10_0000, 0, 0x1000])
+            .end()
+            .end()
+            .end()
+            .blob();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(machine.cpus(), [0, 1]);
+        assert_eq!(machine.riscv.timebase_hz, Some(10_000_000));
+        assert!(machine.riscv.sstc && !machine.riscv.svpbmt);
+        let plic = machine.riscv.plic.unwrap();
+        assert_eq!((plic.registers.start, plic.sources), (0xc00_0000, 95));
+        // CPU 0's intc is phandle 3: its supervisor context is the
+        // fourth pair; CPU 1's (phandle 1) the second.
+        assert_eq!((plic.context(0), plic.context(1), plic.context(2)), (Some(3), Some(1), None));
+        assert_eq!(machine.riscv.test_device.map(|range| range.start), Some(0x10_0000));
+        assert_eq!(
+            machine.serial,
+            Some(Serial {
+                registers: Range { start: 0x1000_0000, size: 0x100 },
+                clock_hz: Some(3_686_400),
+                chosen: true,
+                interrupt: Some((10, false)),
+                ns16550: true,
+            })
+        );
     }
 }

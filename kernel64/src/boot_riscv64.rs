@@ -1,0 +1,227 @@
+//! The kernel's start on RISC-V 64 (K169): `kernel_main`, called by
+//! arch/riscv64/entry.rs with the device tree's physical address, the
+//! hart's number, and where the image was loaded.
+//!
+//! The same steps as AArch64's (main.rs), as far as the port has come:
+//! the tree, the console, traps, memory, the self-tests, interrupts and
+//! the timer, threads. Then it says where the port stops - programs are
+//! the port contract's next step - and switches the machine off.
+
+use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
+use kernel64::devicetree::{Machine, Tree};
+use kernel64::memory::addr::PhysAddr;
+use kernel64::riscv64::{KERNEL_WINDOW, TEXT_OFFSET};
+
+use crate::{arch, interrupts, logtap, mm, selftest, threads};
+
+#[no_mangle]
+extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
+    arch::mmu::set_load_address(loaded_at);
+
+    // The tree first, and silently: it says where the console is.
+    let tree = arch::device_tree(device_tree).map(Tree::new);
+    let machine = match &tree {
+        Some(Ok(tree)) => Machine::read(tree),
+        _ => Machine::default(),
+    };
+    let console_from_tree = arch::init_early_console(machine.serial);
+
+    kprintln!();
+    kprintln!("Hello from TheTaaJ!");
+    kprintln!("64-bit kernel on RISC-V, kernel_main at {:p}", kernel_main as *const ());
+
+    arch::init_cpu();
+    kprintln!("[cpu] trap entry loaded");
+    arch::breakpoint();
+    kprintln!("[cpu] resumed after the breakpoint - traps round-trip");
+
+    let cpu = arch::report();
+    kprintln!(
+        "[cpu] hart {hart}, in supervisor mode under {} (SBI {}.{}); vendor {:#x}, architecture {:#x}, implementation {:#x}",
+        cpu.firmware,
+        cpu.sbi_version.0,
+        cpu.sbi_version.1,
+        cpu.vendor,
+        cpu.architecture,
+        cpu.implementation
+    );
+    kprintln!("[cpu] Sv48 on, the kernel loaded at {loaded_at:#x} and running at {:#x}", KERNEL_WINDOW + TEXT_OFFSET);
+
+    kprintln!();
+    match &tree {
+        Some(Ok(tree)) => report_machine(device_tree, tree, &machine),
+        Some(Err(error)) => kprintln!("[tree] at {device_tree:#x} the firmware left {error}"),
+        None => kprintln!("[tree] no device tree: the firmware passed {device_tree:#x}"),
+    }
+    if !console_from_tree {
+        kprintln!("[tree] no 16550 described: the console goes through the firmware");
+    }
+    // Page-table entries may say what memory is a device's only with
+    // Svpbmt; without it those bits must stay clear.
+    kernel64::paging::set_riscv_memory_kinds(machine.riscv.svpbmt);
+
+    // Memory, as on AArch64: the tree's ranges, reserved ones after.
+    kprintln!();
+    let mut regions = [MemoryRegion::new(0, 0, MEMORY_RESERVED); Machine::MEMORY_MAX + Machine::RESERVED_MAX];
+    let mut count = 0;
+    let usable = machine.memory().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_USABLE));
+    let reserved = machine.reserved().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_RESERVED));
+    for region in usable.chain(reserved) {
+        regions[count] = region;
+        count += 1;
+    }
+    let tree_range = match &tree {
+        Some(Ok(tree)) => device_tree..device_tree + u64::from(tree.header.total_size),
+        _ => 0..0,
+    };
+    let nodes = machine.nodes;
+    mm::init(&mm::BootMemory { regions: &regions[..count], taken: [tree_range, 0..0, 0..0, 0..0], also_mapped: [0..0, 0..0] });
+
+    // The low mapping is gone: read the tree again, through the direct map.
+    let tree = arch::device_tree(device_tree).map(Tree::new);
+    let machine = match &tree {
+        Some(Ok(tree)) => Machine::read(tree),
+        _ => Machine::default(),
+    };
+    assert_eq!(machine.nodes, nodes, "the device tree reads differently through the direct map");
+    if let Some(Ok(tree)) = &tree {
+        let last = device_tree + u64::from(tree.header.total_size) - 1;
+        let kept = mm::with_frames(|frames| ![device_tree, last].iter().any(|&byte| frames.is_free(PhysAddr::new(byte))));
+        assert!(kept, "the device tree is in memory the frame allocator will hand out");
+    }
+    kprintln!("[tree] read again through the direct map: the same {} nodes, in memory kept out of the allocator", machine.nodes);
+
+    logtap::start();
+    selftest::run();
+    arch::mmu::selftest();
+
+    if let Some(host) = &machine.pci {
+        kprintln!();
+        arch::pci::init(host);
+    }
+
+    kprintln!();
+    // SAFETY: once, on the only hart running, interrupts still masked.
+    match unsafe { arch::init_interrupts(&machine) } {
+        Some(found) => {
+            kprintln!("[irq] PLIC: {} device lines, all off", found.lines);
+            kprintln!(
+                "[timer] the hart's own: counts at {} Hz, {} ticks a second, compared {}",
+                found.timer_hz,
+                interrupts::HZ,
+                if found.sstc { "by the hart itself (Sstc)" } else { "by the firmware (SBI)" }
+            );
+            crate::report_irq();
+            crate::start_clock(machine.riscv.rtc.and_then(arch::goldfish_seconds), "the Goldfish clock");
+            arch::enable_interrupts();
+            selftest::timer();
+            arch::selftest_interrupts();
+
+            kprintln!();
+            // SAFETY: once, on the boot hart, interrupts set up.
+            unsafe { arch::smp::start(&machine) };
+            arch::spec::init(None);
+
+            kprintln!();
+            threads::init();
+            selftest::threads();
+            arch::smp::release();
+            selftest::wakeups();
+            selftest::pressure();
+        }
+        None => kprintln!("[irq] the device tree describes no PLIC with a context for this hart, or no timer rate: no interrupts, no threads"),
+    }
+
+    // The fault tests (`riscv64-test`'s fault boots): each must be
+    // caught and reported by the trap entry, and the kernel stop there.
+    #[cfg(feature = "fault-page")]
+    {
+        kprintln!();
+        kprintln!("[test] forcing a page fault...");
+        let value = arch::fault_tests::page_fault();
+        kprintln!("[test] FAILED: read {value:#x} from unmapped memory");
+    }
+    #[cfg(feature = "fault-null")]
+    {
+        kprintln!();
+        kprintln!("[test] reading through a null pointer...");
+        let value = arch::fault_tests::null_read();
+        kprintln!("[test] FAILED: read {value:#x} from address 0");
+    }
+    #[cfg(feature = "fault-stack")]
+    {
+        kprintln!();
+        kprintln!("[test] overflowing the boot stack...");
+        let depth = arch::fault_tests::overflow_stack(0);
+        kprintln!("[test] FAILED: recursion returned {depth}");
+    }
+    #[cfg(feature = "fault-rodata")]
+    {
+        kprintln!();
+        kprintln!("[test] writing to read-only data...");
+        arch::fault_tests::write_rodata();
+        kprintln!("[test] FAILED: the fault did not happen");
+    }
+    #[cfg(feature = "fault-nx")]
+    {
+        kprintln!();
+        kprintln!("[test] executing data...");
+        arch::fault_tests::execute_data();
+        kprintln!("[test] FAILED: the fault did not happen");
+    }
+
+    kprintln!();
+    kprintln!("[kernel] RISC-V: this is as far as the port has come - programs (user mode, system calls) are its next step");
+    kprintln!("[kernel] switching the machine off");
+    arch::smp::system_power(false)
+}
+
+fn report_machine(address: u64, tree: &Tree, machine: &Machine) {
+    kprintln!(
+        "[tree] device tree at {address:#x}: {} bytes, version {}, {} nodes, the deepest {} down",
+        tree.header.total_size,
+        tree.header.version,
+        machine.nodes,
+        machine.deepest
+    );
+    if let Some(model) = machine.model {
+        kprintln!("[tree] machine     {model:?}");
+    }
+    if let Some(line) = machine.command_line.get() {
+        kprintln!("  command line   {line}");
+    }
+    for range in machine.memory() {
+        kprintln!("[tree] memory      {:#x} - {:#x} ({} MiB)", range.start, range.start + range.size, range.size / (1024 * 1024));
+    }
+    for range in tree.reserved() {
+        kprintln!("[tree] reserved    {:#x} - {:#x}", range.start, range.start + range.size);
+    }
+    kprintln!("[tree] harts       {}, with ids {:x?}", machine.cpu_count, machine.cpus());
+    match machine.serial {
+        Some(serial) => kprintln!(
+            "[tree] serial      {} at {:#x}, {}",
+            if serial.ns16550 { "16550" } else { "PL011 (not driven here)" },
+            serial.registers.start,
+            if serial.chosen { "named as the console" } else { "the first one found" }
+        ),
+        None => kprintln!("[tree] serial      none that this kernel knows"),
+    }
+    match &machine.riscv.plic {
+        Some(plic) => kprintln!(
+            "[tree] interrupts  PLIC at {:#x}, {} lines; this hart's supervisor context {:?}",
+            plic.registers.start,
+            plic.sources,
+            plic.context(0)
+        ),
+        None => kprintln!("[tree] interrupts  no PLIC"),
+    }
+    match machine.riscv.timebase_hz {
+        Some(hz) => kprintln!("[tree] timer       {hz} Hz{}", if machine.riscv.sstc { ", Sstc" } else { "" }),
+        None => kprintln!("[tree] timer       rate not given"),
+    }
+    kprintln!(
+        "[tree] extensions  Svpbmt {}; test device {}",
+        if machine.riscv.svpbmt { "yes" } else { "no" },
+        if machine.riscv.test_device.is_some() { "yes" } else { "no" }
+    );
+}

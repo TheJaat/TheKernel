@@ -1,0 +1,137 @@
+#!/bin/sh
+# riscv64-test.sh - boots the RISC-V 64 kernel (K169) in
+# QEMU's `virt` machine, and checks what it says.
+#
+#   usage: riscv64-test.sh IMAGE OBJCOPY
+#
+# IMAGE is the flat kernel image `make kernel-riscv64` makes; OBJCOPY
+# LLVM's objcopy, for the fault kernels this script builds itself.
+#
+# The port has come as far as threads on one hart: the kernel says how
+# far, and switches the machine off (SiFive's test device), which ends
+# QEMU. No programs yet - so no disk, no keys.
+#
+# The boots:
+#   plain     the virt machine as QEMU makes it: OpenSBI below, a hart
+#             with Sstc (its own timer compare register)
+#   sbi-timer a hart without Sstc: the timer is set through the firmware
+#   smp2      two harts in the tree: the kernel runs on the first, and
+#             says so
+#   fault-page, fault-null, fault-stack, fault-rodata, fault-nx
+#             kernels built to fault on purpose (as fault64-test's and
+#             aarch64-test's): each fault must be caught by the trap
+#             entry and reported - which, what address, the registers, a
+#             backtrace; a stack overflow from a stack of its own. The
+#             kernel then stops, and QEMU is ended here.
+set -eu
+
+IMAGE=$1
+OBJCOPY=$2
+OUT=$(dirname "$IMAGE")
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+TARGET=riscv64imac-unknown-none-elf
+
+# Every boot must say these, in this order.
+EXPECT='Hello from TheTaaJ!
+64-bit kernel on RISC-V
+[cpu] resumed after the breakpoint - traps round-trip
+[cpu] Sv48 on
+[tree] memory      0x80000000
+[memory] page tables of 4 levels (Sv48)
+[paging] the low half is empty
+[paging] one address mapped to the page at
+[irq] PLIC:
+[selftest] interrupts: 5 taken with a known value in each of 26 registers, none changed
+[selftest] interrupts masked for 35 ms: no tick arrived
+[kernel] RISC-V: this is as far as the port has come
+[kernel] switching the machine off'
+
+failed=0
+boot() {
+    name=$1
+    shift
+    log=$OUT/$name.log
+    # The kernel switches the machine off itself; the timeout is for a
+    # kernel that does not get that far.
+    if ! timeout 120 qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot "$@" -kernel "$IMAGE" > "$log" 2>&1; then
+        echo "riscv64-test: $name: QEMU did not end by itself (the kernel never switched it off) - see $log"
+        failed=1
+        return
+    fi
+    tr -d '\r' < "$log" > "$log.text"
+    if ! python3 - "$log.text" "$EXPECT" <<'CHECK'
+import sys
+text = open(sys.argv[1], errors="replace").read()
+at = 0
+for line in sys.argv[2].split("\n"):
+    found = text.find(line, at)
+    if found < 0:
+        print(f"  missing, or out of order: {line!r}")
+        sys.exit(1)
+    at = found + len(line)
+for bad in ("panicked", "[cpu] kernel stack overflow", " in the kernel at "):
+    if bad in text:
+        print(f"  the kernel says {bad!r}")
+        sys.exit(1)
+CHECK
+    then
+        echo "riscv64-test: $name: FAILED - see $log"
+        failed=1
+        return
+    fi
+    extra=""
+    case $name in
+    sbi-timer) grep -q "compared by the firmware (SBI)" "$log.text" || { echo "riscv64-test: $name: the timer was not set through the firmware"; failed=1; return; } ;;
+    plain) grep -q "compared by the hart itself (Sstc)" "$log.text" || { echo "riscv64-test: $name: the timer was not Sstc's"; failed=1; return; } ;;
+    smp2) grep -q "2 harts in the tree" "$log.text" || { echo "riscv64-test: $name: the second hart was not seen"; failed=1; return; } ;;
+    esac
+    echo "riscv64-test: $name passed$extra"
+}
+
+boot plain
+boot sbi-timer -cpu rv64,sstc=false
+boot smp2 -smp 2
+
+# A fault kernel: built with the feature, booted until its report is
+# complete (the backtrace's last line, or the overflow's one), then
+# QEMU is stopped - the kernel has halted, as it does after any fault.
+fault() {
+    name=$1
+    want=$2
+    dir=$HERE/target/riscv64-$name
+    (cd "$HERE" && CARGO_TARGET_DIR=$dir cargo build --release --quiet --target $TARGET --features "$name")
+    python3 "$HERE/scripts/fill-symbols.py" "$dir/$TARGET/release/kernel64" > /dev/null
+    "$OBJCOPY" -O binary "$dir/$TARGET/release/kernel64" "$OUT/$name.Image"
+    log=$OUT/$name.log
+    qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -kernel "$OUT/$name.Image" > "$log" 2>&1 &
+    qemu=$!
+    waited=0
+    while [ $waited -lt 120 ]; do
+        if grep -q "__kernel_start\|kernel stack overflow" "$log" 2>/dev/null; then
+            sleep 1
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    tr -d '\r' < "$log" > "$log.text"
+    if grep -q "\[test\] FAILED" "$log.text" || ! grep -q "$want" "$log.text"; then
+        echo "riscv64-test: $name: FAILED - no \"$want\" - see $log"
+        failed=1
+        return
+    fi
+    echo "riscv64-test: $name passed"
+}
+
+fault fault-page "load page fault in the kernel at 0x[0-9a-f]*, address 0xffffffff00000000"
+fault fault-null "load page fault in the kernel at 0x[0-9a-f]*, address 0x0 "
+fault fault-stack "kernel stack overflow: .*(the stack's guard page)"
+fault fault-rodata "store page fault in the kernel at"
+fault fault-nx "instruction page fault in the kernel at"
+
+if [ $failed -ne 0 ]; then
+    exit 1
+fi
+echo "riscv64-test: all passed"
