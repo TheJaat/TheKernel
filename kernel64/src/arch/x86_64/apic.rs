@@ -194,24 +194,79 @@ pub fn end_of_interrupt() {
     write(EOI, 0);
 }
 
-/// How fast the APIC timer and the TSC run, measured against the PIT:
-/// (timer ticks per second, TSC cycles per second).
+use kernel64::tscrate::{self, Source, Window};
+
+/// One window measured against the PIT: its length in PIT clocks, and
+/// how far the TSC and the APIC timer (bus clock / 16) counted.
 ///
 /// # Safety
 /// Interrupts disabled; uses PIT channel 2.
-pub unsafe fn calibrate() -> (u64, u64) {
-    const WINDOW_US: u64 = 10_000;
+unsafe fn window(microseconds: u64) -> Window {
     write(TIMER_DIVIDE, DIVIDE_BY_16);
     write(LVT_TIMER, MASKED); // count, but raise nothing
-    pit::start(WINDOW_US);
+    let count = pit::start(microseconds);
     let tsc_start = super::tsc();
     write(TIMER_INITIAL, u32::MAX);
     pit::wait();
     let remaining = read(TIMER_CURRENT);
     let tsc_end = super::tsc();
     write(TIMER_INITIAL, 0); // stop
-    let per_window = u64::from(u32::MAX - remaining);
-    (per_window * 1_000_000 / WINDOW_US, (tsc_end - tsc_start) * 1_000_000 / WINDOW_US)
+    Window { pit_clocks: tscrate::pit_clocks(count), tsc: tsc_end - tsc_start, apic: u64::from(u32::MAX - remaining) }
+}
+
+/// Windows measured for `calibrate`: three short, three long, taken in
+/// turn (a stretch of host load then spoils one of each, not all of
+/// one). 90 ms in all - it was one window of 10 ms, too often wrong by
+/// a thousand ppm and more under KVM (tsc-1; `kernel64::tscrate`).
+pub const SHORT_US: u64 = 5_000;
+pub const LONG_US: u64 = 25_000;
+const EACH: usize = 3;
+
+/// How fast the APIC timer and the TSC run, and where that was learnt:
+/// (timer ticks per second, TSC cycles per second, source, what the PIT
+/// measured when something else was believed).
+///
+/// # Safety
+/// Interrupts disabled; uses PIT channel 2.
+pub unsafe fn calibrate() -> (u64, u64, Source, Option<(u64, u64)>) {
+    let mut short = [Window { pit_clocks: 0, tsc: 0, apic: 0 }; EACH];
+    let mut long = short;
+    for n in 0..EACH {
+        short[n] = window(SHORT_US);
+        long[n] = window(LONG_US);
+    }
+    let measured = tscrate::from_windows(&short, &long);
+    if let Some((bus, tsc)) = stated_frequencies() {
+        return (bus, tsc, Source::Hypervisor, measured);
+    }
+    if let Some(tsc) = stated_tsc() {
+        if let Some(bus) = tscrate::bus_from_windows(tsc, &long) {
+            return (bus, tsc, Source::Cpuid15, measured);
+        }
+    }
+    // The PIT's own answer; if even that failed (the windows did not
+    // grow: a PIT that does not count), the longest window alone.
+    let (bus, tsc) = measured.unwrap_or_else(|| {
+        let w = long[0];
+        let rate = |n: u64| n * tscrate::PIT_HZ / w.pit_clocks.max(1);
+        (rate(w.apic), rate(w.tsc))
+    });
+    (bus, tsc, Source::Pit, None)
+}
+
+/// The TSC's frequency as the CPU states it: CPUID leaf 0x15, with leaf
+/// 0x16's base frequency when no crystal is given
+/// (`kernel64::tscrate::cpuid_15`). None on CPUs without the leaves
+/// (AMD's; Intel's before Skylake) or when they are zeros.
+pub fn stated_tsc() -> Option<u64> {
+    use core::arch::x86_64::__cpuid;
+    let highest = __cpuid(0).eax; // CPUID exists on every x86_64 CPU
+    if highest < 0x15 {
+        return None;
+    }
+    let leaf = __cpuid(0x15);
+    let base = if highest >= 0x16 { __cpuid(0x16).eax } else { 0 };
+    tscrate::cpuid_15(leaf.eax, leaf.ebx, leaf.ecx, base)
 }
 
 /// The same two numbers, when a hypervisor states them: VMware answers

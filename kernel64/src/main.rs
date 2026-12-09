@@ -918,19 +918,24 @@ fn report_platform(p: &arch::platform::Report) {
     for &(id, address, gsi_base, inputs) in &p.io_apics {
         kprintln!("[irq] I/O APIC {id} at {address:#x}: GSIs {gsi_base}-{}", gsi_base + inputs - 1);
     }
+    // tsc-1: which source, and what the PIT measured beside it (in ppm
+    // from the rate believed), so every boot log shows how far apart
+    // they are.
     let source = match p.measured {
         Some((bus, tsc)) => alloc::format!(
-            "stated by the hypervisor (the PIT measured {} and {} MHz)",
-            bus / 1_000_000,
-            tsc / 1_000_000
+            "{}; the PIT measured {} and {} Hz ({:+} ppm)",
+            p.source.describe(),
+            bus,
+            tsc,
+            kernel64::tscrate::ppm(tsc, p.tsc_hz)
         ),
-        None => String::from("measured against the PIT"),
+        None => String::from(p.source.describe()),
     };
     kprintln!(
-        "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} MHz: {source}",
+        "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
         p.timer_hz,
         p.bus_hz / 1_000_000,
-        p.tsc_hz / 1_000_000
+        p.tsc_hz
     );
     report_irq();
     match p.keyboard_gsi {

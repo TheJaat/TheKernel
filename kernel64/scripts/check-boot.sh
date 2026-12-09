@@ -65,6 +65,21 @@ grep -q "Hello from TheTaaJ" "$LOG"                || fail "no greeting"
 grep -q "resumed after the breakpoint" "$LOG"      || fail "exception path broken"
 grep -q "\[selftest\] memory: all passed" "$LOG"   || fail "memory self-test"
 grep -q "\[selftest\] timer" "$LOG"               || fail "timer self-test"
+if [ "$ARCH" = pc ]; then
+    # tsc-1: the clock's rate says where it came from; and when it was
+    # stated (by the hypervisor or the CPU), the PIT's measurement beside
+    # it must agree to 1000 ppm. The old single window was 270-1400 ppm
+    # high under KVM, and 10% when the host was loaded (soak-1); 1000
+    # leaves room for a boot whose every window the host delayed (the
+    # clock then uses the stated rate, so only this check would notice).
+    rate=$(grep -a "\[irq\] APIC timer at" "$LOG" | head -1)
+    printf '%s' "$rate" | grep -qE "TSC [0-9]+ Hz: (stated by the hypervisor|stated by the CPU|measured against the PIT)" \
+        || fail "the TSC's rate does not say where it came from"
+    ppm=$(printf '%s' "$rate" | sed -n 's/.*(\([-+][0-9]*\) ppm).*/\1/p')
+    if [ -n "$ppm" ]; then
+        [ "${ppm#[-+]}" -le 1000 ] || fail "the PIT measured the TSC $ppm ppm from the rate stated"
+    fi
+fi
 grep -q "\[selftest\] late interrupts: 35 ms without any" "$LOG" || fail "late-interrupts self-test (J53): the tick count did not keep the time"
 CPUS=${SMP:-4}
 if [ "$CPUS" -eq 1 ]; then

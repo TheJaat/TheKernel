@@ -18,11 +18,14 @@ const CHANNEL_2: u16 = 0x42;
 const COMMAND: u16 = 0x43;
 const SPEAKER: u16 = 0x61; // bit 0: channel 2 gate; bit 1: speaker on; bit 5: channel 2 output
 
-/// Starts a one-shot countdown of `microseconds` on channel 2.
+/// Starts a one-shot countdown of `microseconds` on channel 2. Returns
+/// the count programmed: the window lasts `tscrate::pit_clocks(count)`
+/// of the PIT's clocks exactly (tsc-1: the rate is computed from that,
+/// not from the microseconds asked for).
 ///
 /// # Safety
 /// Programs timer hardware; nothing else may be using channel 2.
-pub unsafe fn start(microseconds: u64) {
+pub unsafe fn start(microseconds: u64) -> u16 {
     let count = (FREQUENCY * microseconds / 1_000_000).min(0xFFFF) as u16;
     // Gate off and speaker off while programming.
     let control = inb(SPEAKER) & !0b11;
@@ -34,6 +37,7 @@ pub unsafe fn start(microseconds: u64) {
     outb(CHANNEL_2, (count >> 8) as u8);
     // Raising the gate starts the count.
     outb(SPEAKER, control | 1);
+    count
 }
 
 /// Waits until the countdown started by `start` reaches zero.

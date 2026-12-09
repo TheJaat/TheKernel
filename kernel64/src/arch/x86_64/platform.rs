@@ -67,6 +67,8 @@ pub struct Report {
     /// When the frequencies were stated by a hypervisor: what the PIT
     /// measured (timer, TSC), for comparison.
     pub measured: Option<(u64, u64)>,
+    /// Where the rates came from (tsc-1).
+    pub source: kernel64::tscrate::Source,
     pub keyboard_gsi: Option<u32>,
     pub mouse_gsi: Option<u32>,
     pub serial_gsi: Option<u32>,
@@ -113,6 +115,7 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         bus_hz: 0,
         tsc_hz: 0,
         measured: None,
+        source: kernel64::tscrate::Source::Pit,
         keyboard_gsi: None,
         mouse_gsi: None,
         serial_gsi: None,
@@ -157,12 +160,12 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         }
     }
 
-    // What the hypervisor states, if it states it; else measured. The
-    // PIT is still read either way, so the log can show both.
-    let measured = apic::calibrate();
-    let stated = apic::stated_frequencies();
-    report.measured = stated.map(|_| measured);
-    let (bus_hz, tsc_hz) = stated.unwrap_or(measured);
+    // What the hypervisor or the CPU states, if either does; else
+    // measured (tsc-1). The PIT is read either way, so the log can show
+    // both.
+    let (bus_hz, tsc_hz, source, measured) = apic::calibrate();
+    report.source = source;
+    report.measured = measured;
     report.bus_hz = bus_hz;
     report.tsc_hz = tsc_hz;
     TSC_HZ.store(tsc_hz, core::sync::atomic::Ordering::Relaxed);
