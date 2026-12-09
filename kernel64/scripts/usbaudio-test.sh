@@ -77,6 +77,10 @@ played=$(grep -aoE '\[usbaudio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[
 [ "$played" = "192000 115200 95992 " ] || fail "usbaudio played $played bytes, not 192000 115200 95992"
 leads=$(grep -aoE 'ahead of the speaker [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun\(s\), [0-9]+ missed' "$LOG.text")
 MISSED=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $17; sep = "/" }')
+# No batch answered with an error: each sound's last batch is padded to
+# whole packets (QEMU's usb-audio takes only packets of its nominal
+# size, and said Short Packet to the last one before - sound-4).
+[ "$MISSED" = "0/0/0" ] || fail "usbaudio's batches were answered with errors: $MISSED"
 [ "$(printf '%s\n' "$leads" | grep -c .)" = 3 ] || fail "usbaudio did not say how far ahead of the speaker each sound was"
 printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1 } END { exit bad }' \
     || fail "the sound was too far ahead of the speaker: $(printf '%s\n' "$leads" | awk '{ printf "%s ", $9 }')ms on average"
