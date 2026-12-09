@@ -19,6 +19,15 @@
 # that file back, and the file is read off the disk and checked here:
 # its header, its length to the byte, and that it is silence.
 #
+# K238's FLAC: `play tone.flac`, a file made by the reference encoder
+# (flac/testdata, tools/flac-fixtures.py) - 24 bits, stereo, 300 ms of
+# 612.5 Hz - decoded on TheTaaJ, and found in the recording.
+#
+# K237's volume: `volume 70` and the WAV file played again - its tone in
+# the recording at 49% of the first time's peak (70% is 0.7 squared of
+# the power, hda::mix::gain); then `volume mute` and once more -
+# played, its bytes sent, but silent, so no tone in the recording.
+#
 #   usage: audio-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk with `beep` on it (make-test-disk).
@@ -54,6 +63,7 @@ chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"LIST" + struct.pack("<I
 open(sys.argv[1], "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
 PY
 "$TFSTOOL" put "$DISK" tone.wav "$LOG.tone.wav" > /dev/null || fail "cannot put the WAV file on the disk"
+"$TFSTOOL" put "$DISK" tone.flac "$ROOT/flac/testdata/tone24.flac" > /dev/null || fail "cannot put the FLAC file on the disk"
 rm -f "$LOG.wav" "$LOG.tones"
 # "~~": a line that takes a while (the tone, then its draining).
 # The two beeps at once are one line, `beep 440 3000 & beep 1000 300`:
@@ -62,7 +72,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # of it; the second beep then started after the first had ended, played
 # alone, and nothing was mixed ("88200 52920 44096 529200 52920 88200",
 # trace-read's night test, 2026-12-06, twice).
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~"
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -85,12 +95,16 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # 4 bytes a frame, to the byte: 500 ms (88200), 300 ms (52920), the
 # file's 5512 frames at 22.05 kHz made 11024 (44096), the two beeps
 # mixed - as long as the 3 s one (529200) - and the 500 ms recording
-# played back (88200). More would be silence the mixer put in.
+# played back (88200), the FLAC file (52920), then the WAV file twice
+# more at other volumes (K237: 44096 each - a muted stream is still
+# played, silent). More would be
+# silence the mixer put in.
 # Anywhere in a line, not only at its start: the driver's line can come
 # while the test is still typing, after the echo of what it typed
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "88200 52920 44096 529200 88200 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200"
+[ "$played" = "88200 52920 44096 529200 88200 52920 44096 44096 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200 52920 44096 44096"
+logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
 logged '^\[mixer\] 44100 Hz stereo, up to 15 streams at once$' "the audio service did not start"
 logged '^\[mixer\] stream [0-9]+: 22050 Hz, 1 channel\(s\)$' "the audio service did not take the file's rate"
@@ -108,6 +122,11 @@ logged '^\[audio\] recorded [0-9]+ bytes, 0 lost$' "the driver lost some of the 
 logged '^play: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the recording back"
 logged '^record: 1 to 60000 ms, one or two channels$' "record took 0 ms"
 grep -aE '\[audio\].*(would not|cannot|did not|not all)' "$LOG.text" && fail "the driver reported a failure"
+logged '^volume: 70%$' "volume 70 did not set the volume"
+logged '^\[mixer\] volume: 70%$' "the audio service did not take volume 70"
+logged '^volume: 70%, muted$' "volume mute did not mute"
+logged '^\[mixer\] volume: 70%, muted$' "the audio service did not mute"
+grep -aEq '^volume: [0-9]+$' "$LOG.text" && fail "volume printed a level without its percent sign"
 # The recording, off the disk: a 44-byte header for 22050 Hz mono
 # 16-bit PCM and 22050 bytes; QEMU's "none" audio is silence.
 "$TFSTOOL" get "$DISK" mic.wav > "$LOG.mic.wav" 2>/dev/null || fail "mic.wav is not on the disk"
@@ -126,13 +145,20 @@ PY
 # recording's rate).
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
 python3 -I "$HERE/wav-tones.py" "$LOG.wav" > "$LOG.tones" 2>&1 || fail "the recording could not be read"
-python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the three tones (see $LOG.tones)"
+python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the tones, or the quieter one at 70% (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
+peaks = [int(m) for m in re.findall(r"peak (\d+)", open(sys.argv[1]).read())]
 near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # A fourth: the two beeps mixed, as long as the longer (its frequency,
 # by sign changes, is neither's).
-sys.exit(0 if len(tones) == 4 and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
+# A fifth: the FLAC file, 300 ms of 612 Hz, as loud as the WAV file.
+# A sixth: the WAV file again at volume 70 - as long, the same pitch,
+# and 0.49 of the first time's peak (within 5 points: QEMU's resampling
+# rounds). The muted seventh is silence: no tone.
+fifth = len(tones) == 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and peaks[4] == peaks[2]
+sixth = fifth and near(tones[5][0], 250) and near(tones[5][1], 735) and abs(peaks[5] / peaks[2] - 0.49) <= 0.05
+sys.exit(0 if sixth and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
 PY
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"

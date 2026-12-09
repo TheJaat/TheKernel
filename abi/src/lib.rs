@@ -3415,6 +3415,17 @@ pub mod audio {
     /// sound is mixed with every other program's. Closing it ends its
     /// sound. (The driver itself does not take it: BAD_REQUEST.)
     pub const OPEN: u8 = 9;
+    /// The volume (K237), the audio service's (the driver itself does
+    /// not take it: BAD_REQUEST): `[VOLUME, which, level, muted]` -
+    /// `which` VOLUME_ALL (the sum of every program's sound) or
+    /// VOLUME_STREAM (this session's own), `level` 0 to 100 (more is
+    /// 100), `muted` 0 or 1. Kept until changed, or the service ends.
+    pub const VOLUME: u8 = 10;
+    /// Reply payload: `[level, muted]` of the whole sound, then of this
+    /// session's own - four bytes.
+    pub const VOLUME_GET: u8 = 11;
+    pub const VOLUME_ALL: u8 = 0;
+    pub const VOLUME_STREAM: u8 = 1;
 
     pub const OK: u8 = 0;
     /// A rate or a number of channels the card cannot play.

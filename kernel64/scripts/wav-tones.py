@@ -3,9 +3,10 @@
 
 A tone is a run of samples louder than a twentieth of full volume (in
 the first channel), gaps of under 10 ms inside it allowed. For each:
-its start and length in milliseconds, and its frequency - from how
+its start and length in milliseconds, its frequency - from how
 often the wave changes sign, so a square wave and a sine give the
-same. Used by audio-test.sh on what QEMU's `wav` audiodev recorded.
+same - and its peak, the loudest sample (K237's volume is checked by
+it). Used by audio-test.sh on what QEMU's `wav` audiodev recorded.
 """
 import struct
 import sys
@@ -37,4 +38,5 @@ for a, b in tones:
     piece = samples[a:b + 1]
     changes = sum(1 for x, y in zip(piece, piece[1:]) if (x < 0) != (y < 0) and abs(x - y) > loud)
     seconds = (b - a + 1) / rate
-    print(f"tone at {1000 * a // rate} ms: {round(1000 * seconds)} ms, {round(changes / 2 / seconds)} Hz")
+    peak = max(abs(x) for x in piece)
+    print(f"tone at {1000 * a // rate} ms: {round(1000 * seconds)} ms, {round(changes / 2 / seconds)} Hz, peak {peak}")
