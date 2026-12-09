@@ -401,7 +401,8 @@ python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
 python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
 
-# The input method (K234), and the software rasteriser's demo (K230), on x86_64 (the state machine is the same on
+# The input method (K234), the software rasteriser's demo (K230) and the
+# reader of local pages (K235), on x86_64 (the state machine is the same on
 # both, and tested on the host): `ime pinyin &` gives the display its
 # window, put away; "echo " typed as ever; Ctrl+Space turns it on, and
 # "nihao" is composed in its window - not sent to the terminal - until
@@ -412,7 +413,7 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -428,5 +429,15 @@ if [ "$ARCH" = x86_64 ]; then
     said '\[gldemo\] window [0-9]+ open, 320x240' "gldemo did not open its window"
     said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, [0-9]+ culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
     grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
+    # The reader of local pages (K235's first step): the site's front
+    # page laid out; Tab to its first link (https: not followed - no
+    # HTTP yet, K228), Tab to the second and Enter: the about page, its
+    # path from the site's root; Backspace: back.
+    said '\[browse\] /www/index.html: "TheTaaJ", [0-9]+ bytes, [0-9]+ nodes, [0-9]+ words, 2 links' "browse did not lay out the site's front page"
+    said '\[browse\] https://www.thejat.in is off this machine' "browse did not refuse the link off the machine"
+    said '\[browse\] following /about/ to /www/about/index.html' "browse did not follow the site's link from its root"
+    said '\[browse\] /www/about/index.html: "About this server - TheTaaJ"' "browse did not lay out the about page"
+    said '\[browse\] back to /www/index.html' "Backspace did not go back"
+    grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
 fi
 exit 0
