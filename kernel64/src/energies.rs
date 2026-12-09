@@ -13,7 +13,9 @@ use kernel64::energy::{self, Absent, Counter, Profile, Source};
 use kernel64::smp::MAX_CPUS;
 
 /// What the machine has: set once, at boot.
-static SOURCE: IrqLock<Source> = IrqLock::new(Source::None(Absent::NotThisCpu));
+// Before `init` - and for good on AArch64, whose boot does not call it
+// (no counters read there yet): the reason that is true there.
+static SOURCE: IrqLock<Source> = IrqLock::new(Source::None(if cfg!(target_arch = "x86_64") { Absent::NotThisCpu } else { Absent::NotX86 }));
 static SHIFT: AtomicU8 = AtomicU8::new(0);
 static HWP: AtomicU8 = AtomicU8::new(0);
 
