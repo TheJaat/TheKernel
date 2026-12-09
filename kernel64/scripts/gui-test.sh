@@ -422,10 +422,11 @@ if [ "$ARCH" = x86_64 ]; then
     said '\[display\] input method off' "Ctrl+Space did not turn the input method off"
     grep -aqF '[shell] line: "echo 你好"' "$LOG" || fail "the shell did not get \"echo 你好\" (the letters went through, or the characters did not)"
     # The software rasteriser (K230) in a window: gldemo's turning cube,
-    # 120 frames - twelve triangles each, six facing away. Its speed is
-    # printed, not checked (KVM and TCG differ tenfold).
+    # 120 frames - twelve triangles each; in perspective one to three
+    # faces show, so how many are culled varies (gl-1's bug 3). Its speed
+    # is printed, not checked (KVM and TCG differ tenfold).
     said '\[gldemo\] window [0-9]+ open, 320x240' "gldemo did not open its window"
-    said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, 360 culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
+    said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, [0-9]+ culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
     grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
 fi
 exit 0
