@@ -118,21 +118,61 @@ for y in range(0, height, 2):
 
     # A screen that is a virtio GPU alone (K123): no VGA, so the loader
     # finds no screen mode and the firmware gives no framebuffer; init
-    # starts the GPU's driver, which makes the screen - the biggest size
-    # that fits its 2 MiB of DMA memory, 800x600 - and the display draws
-    # into it, each change flushed to the host. QEMU's screendump reads
-    # the GPU's scanout: the band's amber there is the flushes arriving.
+    # starts the GPU's driver, which makes the screen - the device's own
+    # size, 1280x800, in the screens' memory the kernel gives a display
+    # controller in pieces of at most 2 MiB (K232; until then the
+    # biggest that fitted 2 MiB, 800x600) - and the display draws into
+    # it, each change flushed to the host. QEMU's screendump reads the
+    # GPU's scanout: the band's amber there is the flushes arriving.
     GPU="$LOG.gpu"
     cp "$DISK" "$GPU.disk" || fail "cannot copy the disk"
     echo "Booting again with a virtio GPU for a screen (log: $GPU)..."
     DISK="$GPU.disk" SMP=1 KEYS="$(keys 'echo gpu') ret ~ see:first,flush !screendump,$GPU.ppm" \
         QEMU_ARGS="-vga none -device virtio-gpu-pci" "$HERE/qemu-boot.sh" "$IMAGE" "$GPU" 60
     LOG=$GPU
-    said '\[gpu\] virtio GPU at [0-9a-f:.]+: a 800x600 screen' "the GPU's driver did not make an 800x600 screen"
-    said '\[display\] painted the 800x600 screen from ring 3' "the display did not draw on the GPU's screen"
+    said '\[gpu\] virtio GPU at [0-9a-f:.]+: 1 screen\(s\) side by side, 1280x800, one 1280x800 framebuffer in [0-9]+ pieces' "the GPU's driver did not make its 1280x800 screen in pieces"
+    said '\[display\] painted the 1280x800 screen from ring 3' "the display did not draw on the GPU's screen"
     said '\[gpu\] the display.s first flush shown' "the display's changes were not flushed to the GPU"
     said '\[shell\] ran "echo gpu"' "the shell did not run a line typed on the GPU's screen"
     [ -s "$GPU.ppm" ] || fail "no picture of the GPU's screen"
     python3 -I "$HERE/check-pixels.py" "$GPU.ppm" "5,5=E8A838:the band, amber, on the GPU's screen" || fail "the GPU's screen does not show the desktop"
+
+    # Two monitors (K232): a GPU with two outputs, the first a 2560x1440
+    # panel (doubled: its desktop 1280x720). QEMU shows nothing on the
+    # second until it is given a picture - a monitor it reports as not
+    # connected - so Ctrl+Alt+P turns it on, at 1024x768, as `xrandr
+    # --auto` does on Linux: the driver lays the screen out again, the
+    # two side by side in one resource, each output shown its part, and
+    # the desktop spans them - 1280 + 1024 wide, each part at its own
+    # monitor's scale. The pointer, moved 1000 to the right from the
+    # middle of the first, clicks on the second; both outputs are read
+    # back; and the benchmark runs on the two.
+    TWO="$LOG.two"
+    cp "$DISK" "$TWO.disk" || fail "cannot copy the disk"
+    echo "Booting again with a GPU of two outputs, a second monitor turned on (log: $TWO)..."
+    DISK="$TWO.disk" SMP=1 KEYS="$(keys 'display accel 0') ret see:[display],pointer,acceleration,0 ctrl-alt-p see:2,monitor(s) !mouse_move,1000,0 !mouse_button,1 !mouse_button,0 see:left,button !screendump,$TWO.0.ppm,gpu0,0 !screendump,$TWO.1.ppm,gpu0,1 $(keys 'display bench') ret see:part,3: ~" \
+        QEMU_ARGS="-vga none -device virtio-gpu-pci,id=gpu0,max_outputs=2,xres=2560,yres=1440" "$HERE/qemu-boot.sh" "$IMAGE" "$TWO" 120
+    LOG=$TWO
+    said '\[gpu\] virtio GPU at [0-9a-f:.]+: 1 screen\(s\) side by side, 2560x1440,' "the GPU's driver did not make the first output's 2560x1440"
+    said '\[display\] a screen of many pixels: the desktop is 1280x720, each of its pixels 2x2' "the 2560x1440 output was not doubled"
+    said '\[gpu\] the screen laid out again: 2 output\(s\), 2560x1440 1024x768, 3584x1440 in all' "Ctrl+Alt+P did not lay the GPU's screen out on two outputs"
+    said '\[display\] 2 monitor\(s\): 2560x1440 at 0 \(scale 2\), 1024x768 at 2560 \(scale 1\), one desktop 2304x768' "the desktop does not span the two monitors, each at its own scale"
+    said '\[display\] left button at \(1640, 360\)' "the pointer did not reach the second monitor (a click at (1640, 360) of the desktop)"
+    grep -aq 'the new layout could not be shown' "$LOG" && fail "the GPU's driver refused the new layout"
+    for head in 0 1; do [ -s "$TWO.$head.ppm" ] || fail "no picture of output $head"; done
+    python3 -I - "$TWO.0.ppm" "$TWO.1.ppm" <<'PY' || fail "the outputs do not show the desktop's two parts"
+import sys
+def size(path):
+    return tuple(map(int, open(path, "rb").read().split(b"\n", 3)[1].split()))
+assert size(sys.argv[1]) == (2560, 1440), size(sys.argv[1])
+assert size(sys.argv[2]) == (1024, 768), size(sys.argv[2])
+PY
+    python3 -I "$HERE/check-pixels.py" "$TWO.0.ppm" "5,5=E8A838:the band on the first monitor" || fail "the first monitor does not show the desktop"
+    python3 -I "$HERE/check-pixels.py" "$TWO.1.ppm" "5,5=E8A838:the band, on across the second monitor" || fail "the second monitor does not show the desktop"
+    for part in 1 2 3; do
+        grep -aEq "\\[gpu\\] bench part $part: " "$LOG" || fail "the benchmark on two monitors: no part $part"
+    done
+    echo "  two monitors, 1 CPU:"
+    grep -aoE '\[(display|gpu)\] (one composition|dragging|two corners|bench part).*' "$LOG" | sed 's/^/    /'
 fi
 exit 0

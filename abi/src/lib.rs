@@ -1739,6 +1739,13 @@ pub mod display {
     /// contrast, when on, wins over both. 20 is power-1's BLANK.
     pub const THEME: u8 = 21;
 
+    /// One byte follows, 1 to 4 (K232): the desktop on that many of a
+    /// virtio GPU's outputs, side by side - those the host has enabled
+    /// at their own size, the others (a monitor it reports as not
+    /// connected, as Linux's `xrandr --output ... --auto` does) at
+    /// 1024x768. Ctrl+Alt+P switches between one and two.
+    pub const MONITORS: u8 = 22;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
@@ -2175,9 +2182,9 @@ pub mod device {
     /// The most runs DMA_PIECES makes: room for runs shorter than
     /// DMA_PAGES_MAX when memory has no long one free.
     pub const PIECES_MAX: usize = 64;
-    /// The most DMA_PIECES pages for one display controller: 16 MiB -
-    /// two 1920x1080 screens, or one 2560x1600.
-    pub const SCREENS_PAGES_MAX: u64 = 8 * DMA_PAGES_MAX;
+    /// The most DMA_PIECES pages for one display controller: 32 MiB -
+    /// two 2560x1600 screens, or a 2560x1440 one beside a 1024x768.
+    pub const SCREENS_PAGES_MAX: u64 = 16 * DMA_PAGES_MAX;
 
     /// INTERRUPT's argument: the kind, and which of its entries (K79;
     /// only MSI-X has more than entry 0).
