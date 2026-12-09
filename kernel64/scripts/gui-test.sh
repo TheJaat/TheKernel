@@ -400,4 +400,26 @@ python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
 python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
+
+# The input method (K234), on x86_64 (the state machine is the same on
+# both, and tested on the host): `ime pinyin &` gives the display its
+# window, put away; "echo " typed as ever; Ctrl+Space turns it on, and
+# "nihao" is composed in its window - not sent to the terminal - until
+# space chooses 你好, which is typed into the terminal; Ctrl+Space turns
+# it off, and Enter goes to the shell as ever: it runs "echo 你好". On a
+# fresh boot, so that it stands alone (the disk has no Chinese font -
+# the window draws boxes, the text is right all the same).
+if [ "$ARCH" = x86_64 ]; then
+    IME="$LOG.ime"
+    echo "Booting again to type Chinese through the input method (log: $IME)..."
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret ~" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
+    LOG=$IME
+    said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
+    said '\[display\] input method on, typing into window 1' "Ctrl+Space did not turn the input method on for the terminal"
+    grep -aqF '[ime] committed "你好"' "$LOG" || fail "the input method did not make 你好 of \"nihao\""
+    grep -aqF '[display] the input method typed "你好" into window 1' "$LOG" || fail "你好 was not typed into the terminal"
+    said '\[display\] input method off' "Ctrl+Space did not turn the input method off"
+    grep -aqF '[shell] line: "echo 你好"' "$LOG" || fail "the shell did not get \"echo 你好\" (the letters went through, or the characters did not)"
+fi
 exit 0
