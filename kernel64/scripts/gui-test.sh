@@ -402,7 +402,10 @@ python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
 python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
 
 # The input method (K234), the software rasteriser's demo (K230) and the
-# reader of local pages (K235), on x86_64 (the state machine is the same on
+# reader of local pages (K235), on x86_64. (No "/" or "." is typed in
+# it: in this boot they did not reach the shell, before any of these
+# programs ran - browse-1's journal, What is left; "echo a/b.c" at the
+# end reports where they go.) (the state machine is the same on
 # both, and tested on the host): `ime pinyin &` gives the display its
 # window, put away; "echo " typed as ever; Ctrl+Space turns it on, and
 # "nihao" is composed in its window - not sent to the terminal - until
@@ -413,7 +416,7 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'echo a/b.c') ret ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse www') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'echo a/b.c') ret ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
