@@ -80,6 +80,7 @@ steps="$steps $(keys 'with programs devtest') ret ~~"
 steps="$steps $(keys 'echo dev-hidden > /dev/null') ret ~ $(keys 'echo dev-after') ret ~"
 steps="$steps $(keys 'with programs proctest') ret ~~"
 steps="$steps $(keys 'echo == proc ==') ret ~ $(keys 'cat /proc/uptime') ret ~"
+steps="$steps $(keys 'cat /proc/version') ret ~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 echo "Booting $ARCH to check open files as handles (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -119,6 +120,9 @@ grep -aq '^\[proc\] ready: ' "$WORK" || fail "init did not start /proc's service
 grep -aq '^proc: written to /proc/self/fd/1$' "$WORK" || fail "what proctest wrote to /proc/self/fd/1 did not appear"
 # The shell's cat /proc/uptime: a line of two numbers, after the marker.
 sed -n '/^== proc ==$/,$p' "$WORK" | grep -aqE '^[0-9]+\.[0-9][0-9] [0-9]+\.[0-9][0-9]$' || fail "the shell's cat /proc/uptime did not print two numbers"
+# cat /proc/version (K227): the release and both commits - the Makefile
+# gives them, so they are known here, not "unknown".
+sed -n '/^== proc ==$/,$p' "$WORK" | grep -aqE "^TheTaaJ [0-9.]+ \(TheTaaJ [0-9a-f]{7,}, TheKernel [0-9a-f]{7,}, built [0-9]{4}-[0-9]{2}-[0-9]{2}\) $ARCH\$" || fail "the shell's cat /proc/version did not say the release, both commits, the day and $ARCH"
 grep -aq 'not reached' "$WORK" && fail "$(grep -a 'not reached' "$WORK" | head -1)"
 grep -a 'has not answered for' "$WORK" && fail "a service stopped answering during the test"
 grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
@@ -129,4 +133,4 @@ echo "a namespace per process ($ARCH): $MOUNTS checks of mounts, .., EXDEV, a re
 echo "names from a directory ($ARCH): $ATS checks of the *at calls, a directory moved while open, and a child in a tree of its own passed"
 echo "/tmp in memory ($ARCH): $TMPS checks, the shell's /tmp, and nothing of it on the disk"
 echo "/dev ($ARCH): $DEVS checks of null, zero, full, random, urandom and the program's own, and the shell's > /dev/null"
-echo "/proc ($ARCH): $PROCS checks of uptime, meminfo, cpuinfo, stat, PID/status, self, exe and fd, and the shell's cat /proc/uptime"
+echo "/proc ($ARCH): $PROCS checks of uptime, meminfo, cpuinfo, stat, PID/status, self, exe and fd, version, devices and cpuinfo's description (K227), and the shell's cat /proc/uptime and /proc/version"
