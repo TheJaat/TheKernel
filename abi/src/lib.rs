@@ -1733,6 +1733,12 @@ pub mod display {
     /// crash`), along the terminal's link.
     pub const CRASH: u8 = 19;
 
+    /// One byte follows, 0 or 1 (K231): the dark theme or the light one
+    /// - the frames, the panel, the menu and the desktop, and every
+    /// window's program told (`gui::protocol::Event::Light`). High
+    /// contrast, when on, wins over both. 20 is power-1's BLANK.
+    pub const THEME: u8 = 21;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
