@@ -10,13 +10,13 @@
 # sets it up and hands it to usbaudio with the sound buffer. `beep`
 # then plays 440 Hz for 500 ms, `beep 1000 300` 1000 Hz for 300 ms, and
 # `play tone.wav` a 22.05 kHz mono file - each through the mixer
-# (44.1 kHz stereo), made 48 kHz by usbaudio and sent in batches of
-# five packets.
+# (48 kHz stereo, 24 bits in 32: K242), made the speaker's 16 bits by
+# usbaudio (its rate already) and sent in batches of five packets.
 #
 # Checked: the speaker named by usb and by usbaudio; each sound played
-# to its last byte (the mixer's 44.1 kHz stereo: 88200, 52920, 44096
-# bytes); how far ahead of the speaker the sound was kept (K239's
-# measure: none above 100 ms on average); and in QEMU's recording the
+# to its last byte (the mixer's 48 kHz stereo, 24 bits in 32 - K242:
+# 192000, 115200, 95992 bytes); how far ahead of the speaker the sound
+# was kept (K239's measure: none above 100 ms on average); and in QEMU's recording the
 # three tones, each at its frequency (within 5%) and for its time.
 #
 #   usage: usbaudio-test.sh IMAGE DISK LOG
@@ -61,17 +61,20 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fai
 logged '\[usb\] port [0-9.]+: a speaker \(46f4:0002, [a-z]+ speed\): 2 channel\(s\), 16-bit, 48000 Hz, packets of 192 bytes every 1000 us - to usbaudio' \
     "usb did not find the speaker and hand it over"
 logged '\[usbaudio\] port [0-9.]+: speaker 46f4:0002 - 2 channel\(s\), 16-bit, 48000 Hz, 1000 us packets' "usbaudio did not take the speaker"
-logged '\[mixer\] 44100 Hz stereo' "the audio service did not start"
-logged '\[usbaudio\] playing: 44100 Hz, 2 channel\(s\), made 48000 Hz, 2 channel\(s\), 16-bit' "usbaudio did not start a stream"
+logged '\[mixer\] 48000 Hz stereo' "the audio service did not start"
+# The mixer's 32-bit stream taken (K242), and at the speaker's own
+# rate: nothing to resample.
+logged '\[usbaudio\] playing: 48000 Hz, 2 channel\(s\), 32-bit, made 48000 Hz, 2 channel\(s\), 16-bit' "usbaudio did not start a stream"
 logged '^beep: 440 Hz for 500 ms, played$' "beep (440 Hz, 500 ms) did not finish"
 logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
 grep -aE '\[usb\].*refused' "$LOG.text" && fail "usb refused one of usbaudio's batches"
 grep -aE '\[usbaudio\].*(given up|not used|not driven|could not)' "$LOG.text" && fail "usbaudio reported a failure"
-# Each sound to its last byte, in the mixer's 44.1 kHz stereo: 500 ms,
-# 300 ms, and the file's 5512 frames at 22.05 kHz made 11024.
+# Each sound to its last byte, in the mixer's 48 kHz stereo, 8 bytes a
+# frame: 500 ms, 300 ms, and the file's 5512 frames at 22.05 kHz made
+# 11999 (ceil(5512 * 48000 / 22050)).
 played=$(grep -aoE '\[usbaudio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "88200 52920 44096 " ] || fail "usbaudio played $played bytes, not 88200 52920 44096"
+[ "$played" = "192000 115200 95992 " ] || fail "usbaudio played $played bytes, not 192000 115200 95992"
 leads=$(grep -aoE 'ahead of the speaker [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun\(s\), [0-9]+ missed' "$LOG.text")
 MISSED=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $17; sep = "/" }')
 [ "$(printf '%s\n' "$leads" | grep -c .)" = 3 ] || fail "usbaudio did not say how far ahead of the speaker each sound was"

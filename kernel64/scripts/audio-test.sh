@@ -86,24 +86,29 @@ grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 logged '^\[audio\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), 136 KiB DMA' \
     "audio was not given the controller's registers and 136 KiB of DMA memory"
-logged '^\[audio\] Intel HD Audio 1\.0: codec 0, DAC [0-9]+ to pin [0-9]+, a ring of 64 KiB; in: codec 1, pin [0-9]+ to ADC [0-9]+$' \
+# The codec's vendor:device id and the quirk table's name for it (K241:
+# QEMU's codecs are its first entries), and the DAC's largest sample
+# (K242: QEMU's take 16 bits only).
+logged '^\[audio\] Intel HD Audio 1\.0: codec 0 \(1af4:00[0-9a-f]{2}, QEMU hda-output[^)]*\), DAC [0-9]+ \(16-bit\) to pin [0-9]+, a ring of 64 KiB; in: codec 1, pin [0-9]+ to ADC [0-9]+$' \
     "audio did not find the first codec's way out and the second's way in"
-logged '\[audio\] playing: 44100 Hz, 2 channel\(s\)' "the driver did not start a stream"
+# The mixer asked for 32-bit samples first; the DAC takes 16 only, so
+# the driver said no and was started at 16 (K242).
+logged '\[audio\] playing: 48000 Hz, 2 channel\(s\), 16-bit' "the driver did not start a stream"
 logged '^beep: 440 Hz for 500 ms, played$' "beep (440 Hz, 500 ms) did not finish"
 logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
-# What the driver played, sound by sound - the mixer's 44.1 kHz stereo,
-# 4 bytes a frame, to the byte: 500 ms (88200), 300 ms (52920), the
-# file's 5512 frames at 22.05 kHz made 11024 (44096), the two beeps
-# mixed - as long as the 3 s one (529200) - and the 500 ms recording
-# played back (88200), the FLAC file (52920), then the WAV file twice
-# more at other volumes (K237: 44096 each - a muted stream is still
-# played, silent). More would be
-# silence the mixer put in.
+# What the driver played, sound by sound - the mixer's 48 kHz stereo
+# (K242), 16 bits, 4 bytes a frame, to the byte: 500 ms (96000), 300 ms
+# (57600), the file's 5512 frames at 22.05 kHz made 11999 (47996: the
+# resampler gives ceil(N * 48000 / 22050) frames), the two beeps mixed
+# - as long as the 3 s one (576000) - and the 500 ms recording played
+# back (96000), the FLAC file (57600), then the WAV file twice more at
+# other volumes (K237: 47996 each - a muted stream is still played,
+# silent). More would be silence the mixer put in.
 # Anywhere in a line, not only at its start: the driver's line can come
 # while the test is still typing, after the echo of what it typed
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "88200 52920 44096 529200 88200 52920 44096 44096 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200 52920 44096 44096"
+[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996"
 # K239: how far ahead of the card each sound was as it was fed. Before
 # K239 it was 66 to 83 ms on average; now the lead is 20 ms, longer only
 # after underruns (10 ms each, 100 ms at most - a loaded machine under
@@ -115,13 +120,15 @@ printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1; if ($9 <= 30) quick = 1 }
 AHEAD=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $9; sep = "/" }')
 logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
-logged '^\[mixer\] 44100 Hz stereo, up to 15 streams at once$' "the audio service did not start"
+logged '^\[mixer\] 48000 Hz stereo, 24-bit, up to 15 streams at once$' "the audio service did not start"
+# The 24-bit FLAC file went to the mixer as 24 bits (K242).
+logged '^\[mixer\] stream [0-9]+: 44100 Hz, 2 channel\(s\), 24-bit$' "the FLAC file was not played at 24 bits"
 logged '^\[mixer\] stream [0-9]+: 22050 Hz, 1 channel\(s\)$' "the audio service did not take the file's rate"
 logged '^\[mixer\] stream [0-9]+: 44100 Hz, 2 channel\(s\), with others playing$' "the second beep was not mixed with the first"
 logged '^beep: 440 Hz for 3000 ms, played$' "the background beep did not finish"
-# The driver plays the mixer's stream: 44.1 kHz stereo, whatever the
+# The driver plays the mixer's stream: 48 kHz stereo, whatever the
 # programs' rates.
-grep -aE '\[audio\] playing: ' "$LOG.text" | grep -avq '44100 Hz, 2 channel' && fail "the driver was started at another rate than the mixer's"
+grep -aE '\[audio\] playing: ' "$LOG.text" | grep -avq '48000 Hz, 2 channel' && fail "the driver was started at another rate than the mixer's"
 logged '^beep: 20 to 20000 Hz, for 1 to 10000 ms$' "beep took 5 Hz"
 logged '^play: welcome: not a WAV file$' "play did not refuse a text file"
 logged '\[audio\] recording: 22050 Hz, 1 channel\(s\)' "the driver did not start recording"
@@ -162,11 +169,19 @@ peaks = [int(m) for m in re.findall(r"peak (\d+)", open(sys.argv[1]).read())]
 near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # A fourth: the two beeps mixed, as long as the longer (its frequency,
 # by sign changes, is neither's).
-# A fifth: the FLAC file, 300 ms of 612 Hz, as loud as the WAV file.
+# A fifth: the FLAC file, 300 ms of 612 Hz, about as loud as the WAV
+# file - within 15%. Both are square waves, and since K242's windowed-
+# sinc resampler (and QEMU's own, 48 kHz to the recording's 44.1) a
+# square wave's sampled peak - its Gibbs overshoot - depends on where
+# its edges fall between samples: in three runs the WAV tone peaked at
+# 10427, 10263 and 10306, the FLAC tone at 10419, 10450 and 9295. The
+# linear resampler before gave them all exactly the same peak. (The
+# volume's check, the sixth, compares the same file with itself, and
+# stays within 5 points.)
 # A sixth: the WAV file again at volume 70 - as long, the same pitch,
 # and 0.49 of the first time's peak (within 5 points: QEMU's resampling
 # rounds). The muted seventh is silence: no tone.
-fifth = len(tones) == 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and peaks[4] == peaks[2]
+fifth = len(tones) == 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and abs(peaks[4] - peaks[2]) <= peaks[2] * 15 // 100
 sixth = fifth and near(tones[5][0], 250) and near(tones[5][1], 735) and abs(peaks[5] / peaks[2] - 0.49) <= 0.05
 sys.exit(0 if sixth and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
 PY
