@@ -130,7 +130,7 @@ fn say_display(config: &mut Config, d: &pci::Device, bars: &[Option<Bar>; 6]) {
         let _ = write!(stolen, "; stolen memory {} at {base:#x}, GTT {}", Size(bytes), Size(gtt));
     }
     kprintln!(
-        "[display] {} {:04x}:{:04x}: {}{generation}{memory}{stolen} - the firmware's framebuffer is used, no driver changes modes yet",
+        "[gpu] {} {:04x}:{:04x}: {}{generation}{memory}{stolen} - the firmware's framebuffer is used, no driver changes modes yet",
         d.address, d.vendor, d.device, card.family
     );
 }
