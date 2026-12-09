@@ -1417,6 +1417,21 @@ pub fn system_info(system: Handle, out: u64) -> Result<u64, Error> {
     Ok(0)
 }
 
+/// THERMAL_INFO (K243): the temperatures `thermals` keeps.
+pub fn thermal_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
+    require_system(system)?;
+    if capacity > abi::thermal::CPUS_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut header = [0u64; abi::thermal::HEADER_WORDS];
+    let mut cpus = alloc::vec![0u64; capacity as usize];
+    let count = crate::thermals::info(&mut header, &mut cpus);
+    let mut words = header.to_vec();
+    words.extend_from_slice(&cpus);
+    process::copy_to_user(out, &words_to_bytes(&words))?;
+    Ok(count as u64)
+}
+
 pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
     require_system(system)?;
     if capacity > 256 {

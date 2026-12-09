@@ -13,6 +13,7 @@ pub mod pci;
 mod pl011;
 pub mod smp;
 pub mod spec;
+pub mod thermal;
 pub mod timer;
 mod vectors;
 

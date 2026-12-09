@@ -64,6 +64,7 @@ mod random;
 mod selftest;
 mod backtrace;
 mod syscall;
+mod thermals;
 mod threads;
 mod spaces;
 mod tlb;
@@ -193,6 +194,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
 
     // Kill: ending a program from outside, whatever it is doing.
     selftest::kill();
+
+    // The CPU's temperature (K243): which sensors there are.
+    thermals::init();
 
     start_init(info);
 

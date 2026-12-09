@@ -472,6 +472,25 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
+    /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
+    /// reading, `capacity` of them at most (at most 256) - on the
+    /// system handle. Returns how many CPUs there are. 72: 70 and 71
+    /// are taken by `sched-7`'s futex calls, not yet merged.
+    pub const THERMAL_INFO: u64 = 72;
+}
+
+/// THERMAL_INFO's answer (K243): words, temperatures in °C, 0 for "no
+/// reading". The header: the sensor (SENSOR_*), TjMax (where the CPU
+/// starts slowing itself), the package's reading, and where the kernel
+/// warns; then one reading a CPU.
+pub mod thermal {
+    pub const HEADER_WORDS: usize = 4;
+    /// No sensor the kernel can read: an emulator, KVM, AMD, AArch64.
+    pub const SENSOR_NONE: u64 = 0;
+    /// Intel's digital thermal sensors (IA32_THERM_STATUS).
+    pub const SENSOR_INTEL: u64 = 1;
+    pub const CPUS_MAX: usize = 256;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -1721,6 +1740,14 @@ pub mod display {
     /// the focus, the menus, the system's screen and the windows' new
     /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
     pub const READER: u8 = 18;
+
+    /// One byte follows, minutes (0 never, at most 240): how long
+    /// without a key or the pointer before the screen goes off (K244).
+    /// For now a window's Setting only (the window protocol's `kind`):
+    /// not yet a request of the display protocol, whose released
+    /// layouts (idl/abi.lock) are not to be changed this week - the
+    /// number is kept for it, and `display blank` waits for it.
+    pub const BLANK: u8 = 19;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
