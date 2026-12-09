@@ -4,7 +4,7 @@
 # on a disk of its own.
 #
 # The host gives three files under docs a `from` attribute and indexes
-# it (tfstool setattr, mkindex: the disk is format version 11 before
+# it (tfstool setattr, mkindex: the disk is format version 12 before
 # the boot). Then, typed at the shell:
 #
 #   index                                       the index the host made
