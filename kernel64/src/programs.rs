@@ -111,6 +111,8 @@ pub static E1000: &[u8] = program!("e1000");
 pub static USB: &[u8] = program!("usb");
 pub static USBHID: &[u8] = program!("usbhid");
 pub static USBSTORAGE: &[u8] = program!("usbstorage");
+/// The USB Bluetooth radios' class driver (K219).
+pub static USBBT: &[u8] = program!("usbbt");
 /// A virtio GPU's driver (K123): the screen, where the firmware made
 /// none.
 pub static GPU: &[u8] = program!("gpu");
@@ -193,6 +195,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
+    ("usbbt", USBBT),
     ("gpu", GPU),
     ("audio", AUDIO),
     ("mixer", MIXER),
@@ -237,6 +240,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
+    ("usbbt", USBBT),
     ("gpu", GPU),
     ("audio", AUDIO),
     ("mixer", MIXER),
