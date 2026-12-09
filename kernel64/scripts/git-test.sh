@@ -14,9 +14,9 @@
 # The disk: /bin/git; /repo with two files to commit (hello.txt and
 # notes/plan.txt); /g/run, the script below, which the shell sources -
 # git init, config, add, commit, status, diff, commit -a, log, cat-file,
-# hash-object, ls-files, tag, fsck, each a line - and /g/more, a line to
-# add to hello.txt. Then `git cat-file -p` of an object that is not
-# there: git's error, and its exit code 128.
+# hash-object, ls-files, tag, fsck, each a line (the shell's echo adds a
+# line to hello.txt: the test disk has no cat). Then `git cat-file -p`
+# of an object that is not there: git's error, and its exit code 128.
 #
 # On the host: the repository is copied off the disk, and the host's
 # git must find it whole (fsck --strict), show both commits with their
@@ -62,7 +62,7 @@ git config maintenance.auto false
 git add hello.txt notes/plan.txt
 git commit -q -m "First commit, made on TheTaaJ"
 git status --short --branch
-cat /g/more >> hello.txt
+echo "A second line, from git commit -a." >> hello.txt
 git status --short
 git --no-pager diff
 git commit -q -a -m "Second commit: hello.txt grows"
@@ -93,7 +93,6 @@ directory bin
 put bin/git "$GIT"
 directory g
 put g/run "$WORK/g/run"
-put g/more "$WORK/g/more"
 directory repo
 directory repo/notes
 put repo/hello.txt "$WORK/repo/hello.txt"
