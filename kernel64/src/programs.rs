@@ -114,6 +114,8 @@ pub static USBSTORAGE: &[u8] = program!("usbstorage");
 /// A virtio GPU's driver (K123): the screen, where the firmware made
 /// none.
 pub static GPU: &[u8] = program!("gpu");
+/// QEMU's standard VGA's driver (K217): the screen's mode, when asked.
+pub static BOCHS: &[u8] = program!("bochs");
 /// The sound card's driver (K47): an HD Audio controller.
 pub static AUDIO: &[u8] = program!("audio");
 /// The audio service (K47): several programs' sound mixed for the
@@ -194,6 +196,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
     ("gpu", GPU),
+    ("bochs", BOCHS),
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("edu", EDU),
@@ -238,6 +241,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
     ("gpu", GPU),
+    ("bochs", BOCHS),
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("nic", NIC),
