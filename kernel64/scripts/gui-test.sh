@@ -215,6 +215,12 @@ steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on s
 # wrong zoom is in all three.
 steps="$steps $(keys 'display zoom 2') ret see:[display],zoom,2 !screendump,$LOG.zoom.ppm !screendump,$LOG.zoom-b.ppm !screendump,$LOG.zoom-c.ppm"
 steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:[counter],high,contrast,off see:window,1:,high,contrast,off !screendump,$LOG.contrast-off.ppm"
+# The terminal's zoom and search (K272, K274), with the terminal's
+# focus: Ctrl+= to DejaVu Sans Mono at 20 pixels per em, Ctrl+0 back to
+# the bitmap font; Ctrl+Shift+F, "printf" (typed above) found in the
+# output, Escape.
+steps="$steps ctrl-equal see:zoom:,DejaVu,Sans,Mono,20 !screendump,$LOG.term-zoom.ppm ctrl-0 see:zoom:,the,bitmap,font"
+steps="$steps ctrl-shift-f see:window,1:,find $(keys 'printf') see:found,\"printf\" esc"
 # The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
@@ -340,6 +346,9 @@ said '\[display\] the system.s screen: not the passphrase: still locked' "a wron
 said '\[display\] the system.s screen: unlocked' "the passphrase did not unlock the screen"
 grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
 grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
+said '\[term\] window 1: zoom: DejaVu Sans Mono 20 pixels per em, cells 12x25' "Ctrl+= did not zoom the terminal to DejaVu Sans Mono (K272)"
+said '\[term\] window 1: zoom: the bitmap font, cells 12x20' "Ctrl+0 did not bring the bitmap font back (K272)"
+said '\[term\] found "printf"' "Ctrl+Shift+F did not find printf in the terminal (K274)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"

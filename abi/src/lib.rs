@@ -1104,6 +1104,22 @@ pub mod stream {
         ok.then(|| core::str::from_utf8(name).ok()).flatten()
     }
 
+    /// On a shell's keys, from its terminal (K274): open a file, as a
+    /// Ctrl+click on a path asked - OPEN, then the path: absolute, at
+    /// most OPEN_PATH_MAX bytes, of the characters a path the terminal
+    /// recognises is made of (no blank, no quote, no control). The
+    /// shell chooses the program by what the path is. Not typed, as
+    /// LAUNCH.
+    pub const OPEN: &[u8] = b"\0open\0";
+    pub const OPEN_PATH_MAX: usize = 200;
+
+    /// The path an OPEN message names; None if it is not one.
+    pub fn opened(message: &[u8]) -> Option<&str> {
+        let path = message.strip_prefix(OPEN)?;
+        let ok = path.len() > 1 && path.len() <= OPEN_PATH_MAX && path[0] == b'/' && path.iter().all(|&b| b.is_ascii_graphic() && b != b'\'' && b != b'"' && b != b'\\');
+        ok.then(|| core::str::from_utf8(path).ok()).flatten()
+    }
+
     /// On a shell's keys, from its terminal in a raw mode (J85): LITERAL,
     /// then one key - Ctrl+C or Ctrl+D - that is a key for the program
     /// reading, not what it would be alone: SIGINT (the shell sends it
@@ -4433,6 +4449,20 @@ mod tests {
         assert_eq!(super::stream::launched(b"\0launch\0a/b"), None);
         let long = [super::stream::LAUNCH, &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
         assert_eq!(super::stream::launched(&long), None);
+    }
+
+    #[test]
+    fn an_open_names_a_path_and_nothing_else() {
+        assert_eq!(super::stream::opened(b"\0open\0/bin/ls"), Some("/bin/ls"));
+        assert_eq!(super::stream::opened(b"\0open\0/a/(b)-c.png"), Some("/a/(b)-c.png"));
+        assert_eq!(super::stream::opened(b"/bin/ls\n"), None, "a typed line");
+        assert_eq!(super::stream::opened(b"\0open\0/"), None, "the root alone");
+        assert_eq!(super::stream::opened(b"\0open\0bin/ls"), None, "not absolute");
+        assert_eq!(super::stream::opened(b"\0open\0/a b"), None, "a blank");
+        assert_eq!(super::stream::opened(b"\0open\0/a'b"), None, "a quote");
+        assert_eq!(super::stream::opened(b"\0open\0/a\nrm"), None);
+        let long = [super::stream::OPEN, b"/", &[b'a'; super::stream::OPEN_PATH_MAX][..]].concat();
+        assert_eq!(super::stream::opened(&long), None);
     }
 
     #[test]
