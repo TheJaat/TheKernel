@@ -462,8 +462,10 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     drop(state);
     drop(nesting);
     drop(table);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::QUEUED);
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(peer(end.end), priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
     Ok(0)
 }
 
@@ -492,6 +494,9 @@ fn send_direct(
         (Arc::clone(&waiting.process), waiting.buffer)
     };
     let copied = process::copy_between(&receiver, buffer, data, length);
+    if copied.is_ok() {
+        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::COPIED);
+    }
     {
         let mut state = end.shared.state.lock();
         if let Some(waiting) = state.waiting[to].as_mut() {
@@ -506,6 +511,7 @@ fn send_direct(
     copied.ok()?;
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(to, priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
     Some(Ok(0))
 }
 
@@ -517,6 +523,7 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
 pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     let words = handles_from_user(request, abi::CALL_REQUEST_WORDS as u64)?;
     me()?.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?;
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::LOOKED_UP);
     // The request carries the caller's priority (K65, K98's first step):
     // the server works at it until it takes its next message. Only a
     // call's: its caller waits for the answer, so the server is working
@@ -578,6 +585,7 @@ fn receive_serving(
             crate::threads::served();
         }
         let queue = &end.shared.readable[end.end];
+        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
         let waited = match deadline {
             None => {
                 if queue.wait_while(empty) {
