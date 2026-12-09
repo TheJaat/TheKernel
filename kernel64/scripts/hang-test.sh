@@ -1,0 +1,67 @@
+#!/bin/sh
+# hang-test.sh - the watchdog (TheTaaJ K223): a kernel whose CPU hangs
+# - spins with its interrupts off - is found by another CPU's beat after
+# 10 s; where every CPU was goes into the crash record, and the ICH9's
+# TCO timer (q35's hardware watchdog) resets the machine. The next boot,
+# in the same memory, finds the record and goes on.
+#
+#   usage: hang-test.sh STAGE1_BIN STAGE2_BIN DISK BUILD_DIR
+#
+# The kernel is built with `fault-hang`: a boot that finds no crash
+# record hangs CPU 1 at its next tick, inside the timer interrupt. CPU 0
+# - never idle, its ticks never stopped - finds it. The first boot does
+# not reset the machine itself when there is a TCO: so a second boot
+# proves the hardware did. On q35 (the ICH9 is its chipset); QEMU told
+# to reset rather than quit, and `noreboot=off` said (QEMU's default, but
+# the TCO is what this tests).
+
+set -eu
+MKISO=${MKISO:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/mkiso/target/release/mkiso}
+STAGE1=$1
+STAGE2=$2
+DISK=$3
+BUILD=$4
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+LOG=$BUILD/hang64.log
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+text() { tr -d '\r' < "$LOG"; }
+has() { text | grep -aEq "$1" || fail "$2"; }
+keys() { python3 -I "$HERE/scripts/key-names.py" "$1" || fail "no keys for: $1"; }
+
+target="$HERE/target/fault-hang"
+(cd "$HERE" && cargo build --release --quiet --features fault-hang --target-dir "$target")
+python3 "$HERE/scripts/fill-symbols.py" "$target/x86_64-unknown-none/release/kernel64" > /dev/null
+iso_dir="$BUILD/hang64"
+rm -rf "$iso_dir"
+mkdir -p "$iso_dir/kernel"
+cp "$STAGE1" "$STAGE2" "$iso_dir/"
+strip --strip-debug -o "$iso_dir/kernel/kernel.elf" "$target/x86_64-unknown-none/release/kernel64"
+"$MKISO" -b stage1.bin -o "$BUILD/hang64.iso" "$iso_dir"
+
+echo "Booting x86_64 to hang a CPU, be reset by the watchdog, and find where each CPU was (log: $LOG)..."
+set +e
+DISK=$DISK SMP=2 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset" \
+    KEYS="see:[shell],ready see~~:[logd],the,last,boot's,last,words,are,in,the,system,log $(keys 'log -a -s crash') ret ~" \
+    "$HERE/scripts/qemu-boot.sh" "$BUILD/hang64.iso" "$LOG" 120 > /dev/null 2> "$LOG.err"
+set -e
+
+LINE='^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]{3} '
+has '^\[watchdog\] the ICH9.s TCO timer: the machine resets 24 s after the kernel stops feeding it' "the TCO was not armed"
+has '^\[test\] CPU [1-9] hangs now, its interrupts off' "no CPU hung"
+has '^\*\*\* KERNEL HUNG: CPU [1-9] has had no timer interrupt for [0-9]+ ms' "the watchdog did not find the hung CPU"
+has '^\[dump\] CPU [1-9]: in the kernel at .*hang_here' "the record does not say where the hung CPU was"
+has '^\[dump\] CPU 0: here, in the kernel' "the record does not say where CPU 0 was"
+has '^\[watchdog\] the hardware resets the machine in [0-9]+ ms$' "the watchdog did not leave the reset to the hardware"
+text | grep -aq '^\[watchdog\] resetting the machine' && fail "the kernel reset the machine itself"
+has '^\[kernel\] the boot before this one stopped: "\*\*\* KERNEL HUNG: CPU [1-9] has had no timer interrupt for [0-9]+ ms' \
+    "the second boot did not find the record (was the machine reset?)"
+has '^\[test\] the boot before this one left its last words: going on as usual$' "the second boot did not go on"
+has '^\[watchdog\] the hardware watchdog reset the machine before this boot$' "the second boot did not see that the TCO reset it"
+has "${LINE}crash +crit +\*\*\* KERNEL HUNG: CPU [1-9] " "log -s crash did not show the hang"
+has "${LINE}crash +crit +\[dump\] CPU [1-9]: in the kernel at .*hang_here" "log -s crash did not show where the hung CPU was"
+[ "$(text | grep -acE '^\*\*\* KERNEL HUNG')" -eq 1 ] || fail "the watchdog fired more than once"
+echo "the watchdog: a hung CPU found, where each CPU was in the crash record, the machine reset by the TCO"

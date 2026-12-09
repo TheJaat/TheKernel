@@ -1345,6 +1345,10 @@ pub fn report_all() {
             Some(State::Ready) => alloc::string::String::from("ready"),
             // The scheduler keeps a sleeper's time in nanoseconds of
             // uptime (`now_ns`), not ticks.
+            // A wait with no time limit is kept as the last instant there
+            // is: "for ever", not 18446744073709 ms (seen in the watchdog's
+            // record, K223).
+            Some(State::Sleeping(until)) if until > u64::MAX / 2 => alloc::string::String::from("sleeping, with no time to wake"),
             Some(State::Sleeping(until)) => alloc::format!("sleeping until {} ms after boot", until / 1_000_000),
             Some(State::Blocked) => alloc::string::String::from("blocked (waiting)"),
             Some(State::Exited) => alloc::string::String::from("ended"),

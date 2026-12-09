@@ -49,6 +49,7 @@ mod logtap;
 mod tracing;
 mod debug;
 mod dump;
+mod watchdog;
 mod futex;
 mod ipc;
 mod memory_object;
@@ -645,6 +646,9 @@ fn start_init(
         (Object::System, Rights::ALL),
     ];
     alarms::start();
+    // Every CPU is up and the clock runs: from now, a CPU that hangs is
+    // found, and the hardware watchdog is fed (K223).
+    watchdog::start();
     let (keeper, _) = process::spawn("keeper", programs::KEEPER, handles).expect("starting keeper");
     process::set_essential(&keeper);
     true
@@ -1044,6 +1048,9 @@ fn start_init(info: &BootInfo) {
         (Object::System, Rights::ALL),
     ];
     alarms::start();
+    // Every CPU is up and the clock runs: from now, a CPU that hangs is
+    // found, and the hardware watchdog is fed (K223).
+    watchdog::start();
     // In the fault-init test, "init" is a program that says hello and
     // ends, started as the first process - to see what the kernel does
     // when that one ends.
@@ -1072,6 +1079,19 @@ fn run_fault_test() {
             return;
         }
         panic!("a deliberate panic, for the crash record (fault-panic)");
+    }
+    if cfg!(feature = "fault-hang") {
+        // The first boot hangs a CPU (not 0: the one that is never idle,
+        // and finds it) at its next tick; the watchdog writes where each
+        // CPU was and the TCO resets the machine. The next boot finds the
+        // record and goes on (K223).
+        if logtap::found_last_boot() {
+            kprintln!("[test] the boot before this one left its last words: going on as usual");
+            return;
+        }
+        #[cfg(feature = "fault-hang")]
+        watchdog::hang_soon();
+        return;
     }
     if cfg!(feature = "fault-double") {
         kprintln!("[test] forcing a double fault...");

@@ -12,7 +12,14 @@
 # have echoed nothing for it anyway, so the proof is the dump's own
 # "asked from" line once, and the system answering after it).
 #
-#   usage: sysrq-test.sh IMAGE DISK LOG
+# And the other keyboards (watchdog-1, K222's rest), at the same time:
+#   - a USB keyboard (x86_64, qemu-xhci): `usbhid` sees it and asks
+#     `usb`, which holds the controller's interrupt, to ask the kernel;
+#   - a virtio keyboard (AArch64's `virt`, if an AArch64 kernel and disk
+#     are given): `hid` asks with its own interrupt. AArch64 has no NMI
+#     here: the other CPUs are said not to have been asked.
+#
+#   usage: sysrq-test.sh IMAGE DISK LOG [A64_IMAGE A64_DISK]
 set -u
 IMAGE=$1
 DISK=$2
@@ -26,9 +33,21 @@ keys() {
     python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 [ -f "$DISK" ] || fail "no test disk at $DISK"
+A64_IMAGE=${4:-}
+A64_DISK=${5:-}
 typed="$(keys 'echo before') ret ~ ctrl-alt-sysrq ~~ $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 with 4 CPUs, Ctrl+Alt+SysRq pressed (log: $LOG)..."
-KEYS="$typed" DISK="$DISK" SMP=4 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
+# Each boot its own copy of the disk: they run at once.
+cp "$DISK" "$LOG.usb.disk"
+KEYS="$typed" DISK="$DISK" SMP=4 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60 &
+KEYS="see:keys,from,0627:0001 $typed" DISK="$LOG.usb.disk" SMP=2 QEMU_ARGS="-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0" \
+    "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.usb" 60 &
+if [ -n "$A64_IMAGE" ]; then
+    cp "$A64_DISK" "$LOG.a64.disk"
+    SCREEN=1 SLOTS=2 KEYS="$typed" QEMU_ARGS="-smp 2 -drive file=$LOG.a64.disk,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
+-device ramfb -device virtio-keyboard-device" "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.a64" 90 &
+fi
+wait
 tr -d '\r' < "$LOG" > "$LOG.text"
 logged() { # logged PATTERN WHY
     grep -aEq "$1" "$LOG.text" || fail "$2"
@@ -49,4 +68,24 @@ logged '^\[dump\]   thread [0-9]+ "idle[^"]*" \(the kernel.s\): ' "the idle thre
 logged '^\[dump\] done$' "the dump did not finish"
 # And the system goes on.
 logged '^== end ==$' "the system did not go on after the dump"
-echo "sysrq-test: 4 CPUs and $(grep -ac '^\[dump\]   thread ' "$LOG.text") threads reported; the system went on"
+
+# The USB keyboard: usbhid asks usb, usb asks the kernel.
+tr -d '\r' < "$LOG.usb" > "$LOG.usb.text"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.usb.text" && fail "the kernel stopped (USB keyboard)"
+grep -aEq '^\[usbhid\] Ctrl\+Alt\+SysRq: the kernel.s state, asked of usb' "$LOG.usb.text" || fail "usbhid did not take Ctrl+Alt+SysRq (log: $LOG.usb)"
+[ "$(grep -ac '^\[dump\] the kernel.s state, asked from CPU [0-1] (Ctrl+Alt+SysRq): 2 CPUs' "$LOG.usb.text")" = 1 ] || fail "the USB keyboard's Ctrl+Alt+SysRq did not dump once (log: $LOG.usb)"
+grep -aEq '^\[dump\]   thread [0-9]+ "[^"]*" of usb \(process [0-9]+\): running on CPU [0-1]$' "$LOG.usb.text" || fail "usb, which asked, is not listed as running (log: $LOG.usb)"
+grep -aEq '^== end ==$' "$LOG.usb.text" || fail "the system did not go on after the USB keyboard's dump (log: $LOG.usb)"
+said="4 CPUs and $(grep -ac '^\[dump\]   thread ' "$LOG.text") threads reported; the system went on; the USB keyboard's too"
+# The virtio keyboard (AArch64): hid asks with its interrupt.
+if [ -n "$A64_IMAGE" ]; then
+    tr -d '\r' < "$LOG.a64" > "$LOG.a64.text"
+    grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.a64.text" && fail "the kernel stopped (AArch64)"
+    grep -aEq '^\[hid\] Ctrl\+Alt\+SysRq: the kernel.s state' "$LOG.a64.text" || fail "hid did not take Ctrl+Alt+SysRq (log: $LOG.a64)"
+    [ "$(grep -ac '^\[dump\] the kernel.s state, asked from CPU [0-1] (Ctrl+Alt+SysRq): 2 CPUs' "$LOG.a64.text")" = 1 ] || fail "the virtio keyboard's Ctrl+Alt+SysRq did not dump once (log: $LOG.a64)"
+    # With a screen, what the shell prints is in its window, not on the
+    # serial line: the shell's own line that it ran is the proof.
+    grep -aEq '^\[shell\] ran "echo == end =="$' "$LOG.a64.text" || fail "AArch64 did not go on after the dump (log: $LOG.a64)"
+    said="$said; and AArch64's virtio keyboard's"
+fi
+echo "sysrq-test: $said"

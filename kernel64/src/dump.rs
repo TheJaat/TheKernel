@@ -100,6 +100,11 @@ pub fn on_nmi(cpu: Option<usize>, rip: u64, rsp: u64, frame: u64, ring: u64) -> 
 
 /// KERNEL_DUMP: everything printed. Refused (QueueFull) while another runs.
 pub fn dump() -> Result<(), abi::Error> {
+    dump_for("Ctrl+Alt+SysRq")
+}
+
+/// `dump`, saying who asked (`why`): the keys, or the watchdog (K223).
+pub fn dump_for(why: &str) -> Result<(), abi::Error> {
     if BUSY.swap(true, Ordering::AcqRel) {
         return Err(abi::Error::QueueFull);
     }
@@ -108,7 +113,7 @@ pub fn dump() -> Result<(), abi::Error> {
     for slot in SLOTS.iter().take(cpus) {
         slot.done.store(false, Ordering::Relaxed);
     }
-    kprintln!("[dump] the kernel's state, asked from CPU {me} (Ctrl+Alt+SysRq): {cpus} CPUs, at tick {}", crate::interrupts::ticks());
+    kprintln!("[dump] the kernel's state, asked from CPU {me} ({why}): {cpus} CPUs, at tick {}", crate::interrupts::ticks());
     // This CPU: where this call is.
     record(me, 0, 0, arch::frame_pointer(), 0);
     WANTED.store(true, Ordering::Release);

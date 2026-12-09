@@ -49,3 +49,4 @@ pub mod smp;
 pub mod sync;
 pub mod vtd;
 pub mod symbols;
+pub mod hangs;
