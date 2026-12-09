@@ -417,7 +417,7 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday right see:March,2026: esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday right see:March,2026: esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -435,8 +435,9 @@ if [ "$ARCH" = x86_64 ]; then
     grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
     # Two everyday applications on the toolkit (K236): the calendar's
     # February 2026 (28 days from a Sunday), Right to March; the clock's
-    # two-second timer done (its window asks for attention), then its
-    # stopwatch started and stopped with Space; Escape closes each.
+    # two-second timer done (its window asks for attention), then T to
+    # its stopwatch, started and stopped with Space (Space alone works
+    # the timer shown - desktop-7's bug 3); Escape closes each.
     said '\[calendar\] window [0-9]+ open, 340x300' "calendar did not open its window"
     said '\[calendar\] February 2026: 28 days, starts on Sunday' "calendar did not lay out February 2026"
     said '\[calendar\] March 2026: 31 days, starts on Sunday' "Right did not take the calendar to March"
