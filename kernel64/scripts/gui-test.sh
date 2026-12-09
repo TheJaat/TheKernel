@@ -417,7 +417,7 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -466,6 +466,39 @@ if [ "$ARCH" = x86_64 ]; then
     said '\[browse\] following /about/ to /www/about/index.html' "browse did not follow the site's link from its root"
     said '\[browse\] /www/about/index.html: "About this server - TheTaaJ"' "browse did not lay out the about page"
     said '\[browse\] back to /www/index.html' "Backspace did not go back"
+    said '\[browse\] forward to /www/about/index.html' "Right did not go forward again (browse-2)"
+    # The look page (browse-2): its linked sheet and its own, a PNG and a
+    # JPEG; on the screen, the banner's background, the PNG's two colours
+    # and the narrow box's background, counted on a screendump of it.
+    said '\[browse\] picture /www/look/tile.png: 64x32' "browse did not decode the look page's PNG"
+    said '\[browse\] picture /www/look/photo.jpg: 29x37' "browse did not decode the look page's JPEG"
+    said '\[browse\] /www/look/index.html: 1 style sheet\(s\) linked, [0-9]+ CSS rules in all, 2 picture\(s\)' "browse did not read the look page's style sheets and pictures"
+    said '\[browse\] /www/look/index.html: "A page with a look - TheTaaJ"' "browse did not lay out the look page"
+    [ -s "$IME.look.ppm" ] || fail "no picture of the look page"
+    python3 -I - "$IME.look.ppm" <<'PY' || fail "the look page's colours are not on the screen (CSS backgrounds, the PNG)"
+import sys
+data = open(sys.argv[1], "rb").read()
+# P6, width, height, 255, then the pixels.
+fields, at = [], 0
+while len(fields) < 4:
+    while data[at:at + 1].isspace():
+        at += 1
+    end = at
+    while not data[end:end + 1].isspace():
+        end += 1
+    fields.append(data[at:end])
+    at = end
+pixels = data[at + 1:]
+count = {}
+for i in range(0, len(pixels) - 2, 3):
+    rgb = pixels[i:i + 3]
+    count[rgb] = count.get(rgb, 0) + 1
+want = {"the banner's background": (bytes.fromhex("1e5a3c"), 5000), "the PNG's red": (bytes.fromhex("e03030"), 1000), "the PNG's blue": (bytes.fromhex("3060e0"), 1000), "the narrow box's background": (bytes.fromhex("303848"), 3000)}
+bad = [f"{name}: {count.get(rgb, 0)} pixels, not {least}" for name, (rgb, least) in want.items() if count.get(rgb, 0) < least]
+for line in bad:
+    print("  " + line)
+sys.exit(1 if bad else 0)
+PY
     grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
 fi
 exit 0
