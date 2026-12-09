@@ -41,7 +41,7 @@ drive() { echo "-drive file=$LOG.$1.img,format=raw,if=none,id=$1,discard=unmap";
 MACHINE="$(drive blk) -device virtio-blk-pci,drive=blk \
 $(drive nvme) -device nvme,serial=taajtrim,drive=nvme \
 $(drive ahci) -device ahci,id=sata -device ide-hd,drive=ahci,bus=sata.0"
-KEYS="$(echo 'discardcheck' | sed -e 's/./& /g') ret see:[discardcheck],every,check"
+KEYS="$(echo 'discardcheck' | sed -e 's/./& /g') ret see:every,check,held"
 echo "Booting a PC with three disks to discard on (log: $LOG)..."
 DISK="$DISK" SMP=2 KEYS="$KEYS" QEMU_ARGS="$MACHINE" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 90
 
