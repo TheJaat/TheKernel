@@ -31,11 +31,14 @@ keys() {
     echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g'
 }
 
-STEPS="$(keys 'mode') ret see:[bochs],asked,modes \
-$(keys 'mode 800x600') ret see:[display],painted,800x600 !screendump,$LOG.800.ppm \
-$(keys 'mode 1280x800') ret see:[display],painted,1280x800 !screendump,$LOG.1280.ppm \
-$(keys 'mode 801x600') ret see:[bochs],801x600,refused \
-$(keys 'echo still here') ret see:[shell],ran,still"
+# (A see: is the exact text, its commas spaces: the first version's
+# "see:[display],painted,800x600" was never seen, and each step
+# waited its ten seconds instead of the screen.)
+STEPS="$(keys 'mode') ret see:[bochs],asked,for,the,modes \
+$(keys 'mode 800x600') ret see:painted,the,800x600,screen !screendump,$LOG.800.ppm \
+$(keys 'mode 1280x800') ret see:painted,the,1280x800,screen !screendump,$LOG.1280.ppm \
+$(keys 'mode 801x600') ret see:801x600:,refused \
+$(keys 'echo still here') ret see:still,here"
 echo "Booting a PC with QEMU's standard VGA, its mode changed twice (log: $LOG)..."
 DISK="$DISK" SMP=1 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 90
 
@@ -58,11 +61,12 @@ magic, size, depth, pixels = data.split(b"\n", 3)
 want = tuple(map(int, sys.argv[2].split("x")))
 got = tuple(map(int, size.split()))
 assert got == want, "the screen is %dx%d, not %dx%d" % (got + want)
-row = got[0] * 3
-# The desktop painted: the top band is not all one colour as a blank
-# screen would be - the title is drawn on it.
-band = pixels[:row * 16]
-assert len(set(band[i:i + 3] for i in range(0, len(band), 3))) > 1, "nothing painted at the top"
+# The desktop painted: many colours, not the one of a blank screen or
+# the firmware black. (Not the top rows alone: at 1280x800 the bar
+# there is one colour for its first 16 rows - the first check failed
+# on a screen that was right.)
+colours = set(pixels[i:i + 3] for i in range(0, len(pixels), 21))
+assert len(colours) > 8, "only %d colours: nothing painted" % len(colours)
 ' "$file" "$size" || fail "the $size screen is not what was set"
 done
 echo "mode: 1024x768 at boot, then 800x600, then 1280x800; 801x600 refused"
