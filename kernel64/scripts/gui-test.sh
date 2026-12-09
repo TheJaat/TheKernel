@@ -203,6 +203,10 @@ steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctr
 steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
 # The windows' programs are told too (K127): the picture waits for the
 # counter and the terminal to have drawn in it.
+# The terminal's colours (K269): three cells on xterm's red (SGR 41,
+# 205,0,0) - drawn red in the picture after high contrast is off again,
+# and not at all while it is on (entry 240: its own colours win).
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[41m   \033[0m\n"') ret ~"
 steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on see:window,1:,high,contrast,on !screendump,$LOG.contrast.ppm"
 # Three pictures of the magnified screen, a moment apart: in zoom the
 # display copies the whole screen again at every change, and on the
@@ -365,6 +369,18 @@ for why in filter(None, said):
     print("zoom: torn, and another picture whole: " + why)
 ' "$LOG.zoom.ppm" "$LOG.zoom-b.ppm" "$LOG.zoom-c.ppm" || fail "zoom 2 did not show every desktop pixel as a 2x2 square in any of three pictures (K127)"
 
+red_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(sum(1 for i in range(0, len(pixels) - 2, 3) if pixels[i:i + 3] == b"\xcd\x00\x00"))
+' "$1"
+}
+red=$(red_cells "$LOG.contrast-off.ppm"); dark=$(red_cells "$LOG.contrast.ppm")
+echo "the terminal's red cells (K269): $red pixels in colour, $dark in high contrast"
+[ "$red" -ge 100 ] || fail "printf's red cells are not drawn red (K269): $red pixels"
+[ "$dark" -eq 0 ] || fail "high contrast shows a program's colours (K269): $dark red pixels"
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
