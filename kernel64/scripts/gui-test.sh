@@ -417,7 +417,7 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday right see:March,2026: esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -434,16 +434,23 @@ if [ "$ARCH" = x86_64 ]; then
     said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, [0-9]+ culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
     grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
     # Two everyday applications on the toolkit (K236): the calendar's
-    # February 2026 (28 days from a Sunday), Right to March; the clock's
+    # February 2026 (28 days from a Sunday) in the toolkit's Grid (1.1,
+    # desktop-9); Page Down to March, Right twice and Enter: the 2nd
+    # chosen; Left off the 1st: February again, its 28th selected, and
+    # Enter chooses it. The clock's
     # two-second timer done (its window asks for attention), then T to
     # its stopwatch, started and stopped with Space (Space alone works
     # the timer shown - desktop-7's bug 3); Escape closes each.
     said '\[calendar\] window [0-9]+ open, 340x300' "calendar did not open its window"
     said '\[calendar\] February 2026: 28 days, starts on Sunday' "calendar did not lay out February 2026"
-    said '\[calendar\] March 2026: 31 days, starts on Sunday' "Right did not take the calendar to March"
+    said '\[calendar\] March 2026: 31 days, starts on Sunday' "Page Down did not take the calendar to March"
+    said '\[calendar\] 2026-03-02 chosen, a Monday' "Right, Right and Enter in the calendar's grid did not choose 2 March"
+    [ "$(grep -ac '\[calendar\] February 2026: 28 days' "$LOG")" -ge 2 ] || fail "Left off the 1st did not take the calendar's grid back to February"
+    said '\[calendar\] 2026-02-28 chosen, a Saturday' "Left off the month did not select February's last day"
     said '\[calendar\] closed' "Escape did not close the calendar"
     said '\[clock\] window [0-9]+ open, 300x200' "clock did not open its window"
     said '\[clock\] the timer of 2 s is done' "the clock's two-second timer was not done"
+    said '\[display\] notification: clock: the timer is done' "the clock's timer did not notify (App::notify, toolkit 1.1)"
     said '\[clock\] stopwatch started at 0:00.0' "Space did not start the clock's stopwatch"
     said '\[clock\] stopwatch stopped at [0-9]+:[0-9]{2}\.[0-9]' "Space did not stop the clock's stopwatch"
     said '\[clock\] closed' "Escape did not close the clock"
