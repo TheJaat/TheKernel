@@ -48,4 +48,7 @@ pub mod sched;
 pub mod smp;
 pub mod sync;
 pub mod vtd;
+pub mod amdvi;
+pub mod iotables;
+pub mod smmuv3;
 pub mod symbols;

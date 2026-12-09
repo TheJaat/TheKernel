@@ -27,6 +27,14 @@
 # the caches whatever the tree says: this shows the drivers work on
 # uncached memory, not that a stale cache would have broken them.)
 #
+# SMMU=1 (K221): the same four behind QEMU virt's SMMUv3 (`iommu=smmuv3`):
+# each controller's DMA and its messages translated through the SMMU,
+# each device in a domain of its own; the queued disk drivers (ahci,
+# nvme, blk) giving their controllers the clients' memory itself (K80);
+# and not one refusal on any of the four. (QEMU's edu device, which
+# shows a refusal on the PC, is not here yet: its driver is not among
+# AArch64's programs - left in iommu-2's journal entry.)
+#
 # GIC=3 (K207): the same three on a GICv3 machine, which has no v2m
 # frame but an ITS: each driver's messages become LPIs, and the ITS
 # tells the devices apart by their requester IDs - each behind its own
@@ -86,6 +94,13 @@ if [ "${NONCOHERENT:-0}" = 1 ]; then
     HOW=", on a bridge whose devices do not see the caches (their DMA memory uncached)"
 fi
 
+SMMU_MACHINE=
+EDU=
+if [ "${SMMU:-0}" = 1 ]; then
+    SMMU_MACHINE=,iommu=smmuv3
+    HOW="$HOW, behind an SMMUv3 (each device's DMA translated)"
+fi
+
 typed="$(step info 'disk')"
 typed="$typed $(step check 'disk check')"
 typed="$typed $(step files 'cat welcome' 'wc long')"
@@ -96,9 +111,9 @@ typed="$typed $(keys 'echo == end ==') ret ~"
 echo "Booting AArch64 four times with the disk on PCI: AHCI, NVMe, a USB stick on xHCI and a legacy virtio disk$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)..."
 boot() { # boot NAME QEMU_ARGS
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
-    KEYS="$typed" MACHINE="$GIC_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+    KEYS="$typed" MACHINE="$GIC_MACHINE$SMMU_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
-boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
+boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0 $EDU" &
 AHCI=$!
 boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down" &
 NVME=$!
@@ -165,6 +180,17 @@ for machine in ahci nvme usb legacy; do
     has $machine files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
     has $machine files '\[init\] started wc for the shell, from a file' "wc was not loaded from the disk"
     has $machine write '^kept$' "a file written could not be read back"
+    if [ -n "$SMMU_MACHINE" ]; then
+        logged $machine '^\[iommu\] SMMUv3 at 0x9050000: 4-level tables, [0-9]+ domains, 15-bit stream IDs$' "the kernel did not find the SMMU"
+        logged $machine '^\[iommu\] translation on: each device reaches only the memory given to it$' "the SMMU's translation was not switched on"
+        # ahci and nvme mapped the clients' memory; the USB stick's
+        # driver copies (it is not a block_service queue), and so does
+        # blk for a legacy virtio disk, which ignores the IOMMU.
+        [ $machine = usb ] || [ $machine = legacy ] || logged $machine '\[block\] clients. memory mapped for the device through the IOMMU \(K80\): no copies$' \
+            "$driver copied the clients' memory instead of mapping it for its controller"
+        refusals=$(tr -d '\r' < "$LOG.$machine" | grep -ac '\[iommu\] refused')
+        [ "$refusals" = 0 ] || fail "$machine: the SMMU refused a device's DMA ($refusals refusals)"
+    fi
     [ "$("$TFSTOOL" get "$DISK.$machine" saved 2>&1)" = "kept" ] || fail "$machine: \"saved\" on the disk does not hold \"kept\""
 done
 
