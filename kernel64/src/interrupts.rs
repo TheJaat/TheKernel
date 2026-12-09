@@ -63,6 +63,9 @@ pub fn timer_tick() {
     }
     // Every CPU's own temperature, once a second (K243).
     crate::thermals::on_tick(ticks());
+    // The energy counters once a second, and a new power profile's
+    // speed preference on each CPU (K247, K246).
+    crate::energies::on_tick(ticks());
 }
 
 /// How many times a CPU was interrupted by another to choose again.

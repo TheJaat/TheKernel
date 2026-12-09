@@ -64,6 +64,7 @@ mod random;
 mod selftest;
 mod backtrace;
 mod syscall;
+mod energies;
 mod thermals;
 mod threads;
 mod spaces;
@@ -197,6 +198,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
 
     // The CPU's temperature (K243): which sensors there are.
     thermals::init();
+    energies::init();
 
     start_init(info);
 

@@ -1417,6 +1417,17 @@ pub fn system_info(system: Handle, out: u64) -> Result<u64, Error> {
     Ok(0)
 }
 
+/// ENERGY_INFO (K247, K246): what `energies` keeps; the profile set
+/// first unless `profile` is abi::energy::KEEP.
+pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error> {
+    require_system(system)?;
+    if profile != abi::energy::KEEP && !crate::energies::set_profile(profile) {
+        return Err(Error::InvalidArgument);
+    }
+    process::copy_to_user(out, &words_to_bytes(&crate::energies::info()))?;
+    Ok(abi::energy::WORDS as u64)
+}
+
 /// THERMAL_INFO (K243): the temperatures `thermals` keeps.
 pub fn thermal_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
     require_system(system)?;
@@ -1452,6 +1463,7 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
             memory: p.account.used() * kernel64::memory::addr::PAGE_SIZE,
             threads: p.thread_count() as u64,
             handles: p.handles.lock().len() as u64,
+            wakeups: p.wakeups(),
         };
         words.extend_from_slice(&entry.to_words());
     }

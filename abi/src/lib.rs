@@ -478,6 +478,38 @@ pub mod call {
     /// system handle. Returns how many CPUs there are. 72: 70 and 71
     /// are taken by `sched-7`'s futex calls, not yet merged.
     pub const THERMAL_INFO: u64 = 72;
+    /// ENERGY_INFO(system, out, profile) (K247, K246): what the CPU's
+    /// energy counters came to and the power profile - abi::energy's
+    /// WORDS words at `out` - on the system handle; the profile set
+    /// first to `profile` (abi::energy::PROFILE_*) unless it is
+    /// abi::energy::KEEP. The profile is a preference (the CPU's speed
+    /// policy, where the CPU takes one), not a danger: the system's
+    /// handle, as given to `top` and `ps`, may set it. 75: 73 and 74
+    /// are taken on other branches (the mailbox's ids).
+    pub const ENERGY_INFO: u64 = 75;
+}
+
+/// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there
+/// is none (ABSENT_*, 0 if there is), the package's and the cores'
+/// energy since boot in microjoules, the last second's power of each in
+/// milliwatts, the profile, and whether the CPU takes a speed
+/// preference (HWP: 1).
+pub mod energy {
+    pub const WORDS: usize = 8;
+    pub const SOURCE_NONE: u64 = 0;
+    /// Intel's RAPL MSRs.
+    pub const SOURCE_INTEL: u64 = 1;
+    /// AMD's.
+    pub const SOURCE_AMD: u64 = 2;
+    pub const ABSENT_VIRTUAL_MACHINE: u64 = 1;
+    pub const ABSENT_NOT_THIS_CPU: u64 = 2;
+    pub const ABSENT_NOT_X86: u64 = 3;
+    /// The power profiles (K246).
+    pub const PROFILE_SAVER: u64 = 0;
+    pub const PROFILE_BALANCED: u64 = 1;
+    pub const PROFILE_PERFORMANCE: u64 = 2;
+    /// ENERGY_INFO's `profile` that sets none.
+    pub const KEEP: u64 = u64::MAX;
 }
 
 /// THERMAL_INFO's answer (K243): words, temperatures in °C, 0 for "no
@@ -1964,15 +1996,19 @@ pub struct ProcessEntry {
     pub threads: u64,
     /// The handles it holds.
     pub handles: u64,
+    /// How many times its threads waited and were woken (K247: each
+    /// wake-up costs power - a CPU brought out of its idle state -
+    /// beyond its CPU time).
+    pub wakeups: u64,
 }
 
 impl ProcessEntry {
-    pub const WORDS: usize = 8;
+    pub const WORDS: usize = 9;
     const RUNNING: u64 = i64::MIN as u64;
 
     pub fn to_words(&self) -> [u64; Self::WORDS] {
         let name = |half: usize| u64::from_le_bytes(self.name[half * 8..half * 8 + 8].try_into().unwrap());
-        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles]
+        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles, self.wakeups]
     }
 
     pub fn from_words(w: [u64; Self::WORDS]) -> ProcessEntry {
@@ -1987,6 +2023,7 @@ impl ProcessEntry {
             memory: w[5],
             threads: w[6],
             handles: w[7],
+            wakeups: w[8],
         }
     }
 
@@ -4142,7 +4179,7 @@ mod tests {
         let mut name = [0u8; 16];
         name[..7].copy_from_slice(b"cprimes");
         for exit_code in [None, Some(0), Some(-1), Some(i64::MAX)] {
-            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9 };
+            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9, wakeups: 77 };
             assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
         }
         assert_eq!(super::ProcessEntry::default().name(), "");

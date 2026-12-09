@@ -1,0 +1,48 @@
+//! The CPU's energy counters (K247) and its speed preference (K246),
+//! x86's: what CPUID says, and the MSRs read and written on the CPU
+//! that calls. The decoding is `kernel64::energy`'s, tested on the host.
+
+use core::arch::x86_64::__cpuid;
+use kernel64::energy::{self, Cpuid, Source};
+
+/// What CPUID says about this machine (every CPU of it says the same).
+pub fn cpuid() -> Cpuid {
+    let leaf0 = __cpuid(0);
+    let vendor = (leaf0.ebx, leaf0.edx, leaf0.ecx);
+    let word = |s: &[u8; 4]| u32::from_le_bytes(*s);
+    let intel = vendor == (word(b"Genu"), word(b"ineI"), word(b"ntel"));
+    let amd = vendor == (word(b"Auth"), word(b"enti"), word(b"cAMD"));
+    let leaf1 = __cpuid(1);
+    let (family, model) = Cpuid::from_leaf1(leaf1.eax);
+    let leaf6_eax = if leaf0.eax >= 6 { __cpuid(6).eax } else { 0 };
+    let ext_power = if __cpuid(0x8000_0000).eax >= 0x8000_0007 { __cpuid(0x8000_0007).edx } else { 0 };
+    Cpuid { intel, amd, family, model, hypervisor: leaf1.ecx & (1 << 31) != 0, ext_power, leaf6_eax }
+}
+
+/// The unit MSR, and the package's and the cores' counters, of
+/// `source` (not None). Only where `energy::source` said so.
+pub fn read(source: Source) -> (u64, u64, u64) {
+    let (unit, package, cores) = match source {
+        Source::Intel => (energy::MSR_RAPL_POWER_UNIT, energy::MSR_PKG_ENERGY_STATUS, energy::MSR_PP0_ENERGY_STATUS),
+        Source::Amd => (energy::AMD_RAPL_POWER_UNIT, energy::AMD_PKG_ENERGY_STATUS, energy::AMD_CORE_ENERGY_STATUS),
+        Source::None(_) => return (0, 0, 0),
+    };
+    // SAFETY: CPUID said these MSRs are there (`energy::source`), and
+    // no hypervisor is between.
+    unsafe { (super::mmu::read_msr(unit), super::mmu::read_msr(package), super::mmu::read_msr(cores)) }
+}
+
+/// This CPU's speed preference (HWP's EPP) set to `epp`, HWP turned on
+/// first if it is off. Only where `energy::hwp` said so - and not
+/// under a hypervisor (KVM does not offer HWP; one that did would get
+/// what it asked).
+pub fn set_epp(epp: u8) {
+    // SAFETY: CPUID leaf 6 said HWP and EPP are there.
+    unsafe {
+        if super::mmu::read_msr(energy::IA32_PM_ENABLE) & 1 == 0 {
+            super::mmu::write_msr(energy::IA32_PM_ENABLE, 1);
+        }
+        let request = super::mmu::read_msr(energy::IA32_HWP_REQUEST);
+        super::mmu::write_msr(energy::IA32_HWP_REQUEST, energy::with_epp(request, epp));
+    }
+}

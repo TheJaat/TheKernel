@@ -105,6 +105,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::SCHED_CONTEXT_CREATE => ipc::sched_context_create(args[0], args[1], args[2]),
             call::SCHED_CONTEXT_BIND => ipc::sched_context_bind(args[0], args[1]),
             call::THERMAL_INFO => ipc::thermal_info(args[0], args[1], args[2]),
+            call::ENERGY_INFO => ipc::energy_info(args[0], args[1], args[2]),
             call::PROCESS_NOTIFY => ipc::notify(args[0], args[1]),
             call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2]),
             call::MEMORY_DISCARD => process::discard_memory(args[0], args[1]),

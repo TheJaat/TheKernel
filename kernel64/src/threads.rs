@@ -629,6 +629,17 @@ pub fn current() -> ThreadId {
     with(|policy, cpu| policy.current(cpu))
 }
 
+/// A wait of the running thread's ended in a wake-up (or a sleep's
+/// time came): counted to its process, for `top`'s share of the power
+/// (K247). Interrupts are off (it is called straight after `schedule`).
+fn count_wakeup() {
+    // SAFETY: as in `charge`: the running thread's record lives while
+    // it runs.
+    if let Some(process) = unsafe { (*here()).process.as_ref() } {
+        process.add_wakeup();
+    }
+}
+
 /// The process the running thread belongs to, if any.
 pub fn current_process() -> Option<Arc<Process>> {
     let were_enabled = arch::disable_interrupts();
@@ -825,6 +836,7 @@ pub fn sleep_until_ns(until: u64) -> bool {
         stay();
     } else {
         schedule();
+        count_wakeup();
     }
     arch::restore_interrupts(were_enabled);
     now_ns() >= until
@@ -1426,7 +1438,10 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
             Some(_) => stay(),
             // If a wake-up came since the look, this returns at once:
             // the thread is no longer marked, and keeps its CPU.
-            None => schedule(),
+            None => {
+                schedule();
+                count_wakeup();
+            }
         }
         for queue in queues {
             queue.remove(me);
