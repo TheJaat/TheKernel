@@ -10,7 +10,9 @@
  *                       computes (every register as it was after), by
  *                       an alarm while it waits in read (which then
  *                       goes on) and in pause, sigsuspend and nanosleep
- *                       (EINTR); a blocked signal waits; SIGSEGV caught;
+ *                       (EINTR); sigsuspend, ppoll and pselect letting a
+ *                       pending one in, or one that comes while they
+ *                       wait; a blocked signal waits; SIGSEGV caught;
  *                       children ended by a signal, or catching it, or
  *                       by abort, as waitpid tells; a file written,
  *                       fsync'd and read back
@@ -24,6 +26,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
@@ -31,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -223,6 +227,53 @@ static void signal_checks(void)
     check(sigismember(&now, SIGALRM), "and the mask is as it was");
     sigprocmask(SIG_UNBLOCK, &alrm, NULL);
     read(pipe_ends[0], &byte, 1);
+
+    /* A signal already pending, let in by sigsuspend's mask: its handler
+     * is the one waited for (it once waited on for the next). */
+    sigprocmask(SIG_BLOCK, &alrm, NULL);
+    alarms = 0;
+    raise(SIGALRM);
+    check(alarms == 0, "a raised signal that is blocked waits");
+    int64_t at = nanoseconds(CLOCK_MONOTONIC);
+    check(sigsuspend(&none) == -1 && errno == EINTR && alarms == 1, "sigsuspend runs a pending signal it lets in, and returns");
+    check(nanoseconds(CLOCK_MONOTONIC) - at < 500000000, "at once");
+    read(pipe_ends[0], &byte, 1);
+
+    /* ppoll and pselect: the mask while they wait (as ninja waits for its
+     * commands' output with SIGINT blocked but in ppoll). */
+    struct pollfd watch = {pipe_ends[0], POLLIN, 0};
+    struct timespec two = {2, 0}, tenth = {0, 100000000};
+    alarms = 0;
+    raise(SIGALRM);
+    at = nanoseconds(CLOCK_MONOTONIC);
+    check(ppoll(&watch, 1, &two, &none) == -1 && errno == EINTR && alarms == 1, "ppoll runs a pending signal its mask lets in: EINTR");
+    check(nanoseconds(CLOCK_MONOTONIC) - at < 500000000, "at once, not after its timeout");
+    read(pipe_ends[0], &byte, 1);
+    alarms = 0;
+    alarm(1);
+    at = nanoseconds(CLOCK_MONOTONIC);
+    check(ppoll(&watch, 1, NULL, &none) == -1 && errno == EINTR && alarms == 1, "ppoll is ended by a signal its mask lets in while it waits");
+    int64_t took = nanoseconds(CLOCK_MONOTONIC) - at;
+    check(took > 900000000 && took < 3000000000LL, "after the alarm's second");
+    read(pipe_ends[0], &byte, 1);
+    check(ppoll(&watch, 1, &tenth, &none) == 0, "ppoll with nothing to read ends at its timeout: 0");
+    alarms = 0;
+    raise(SIGALRM);
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(pipe_ends[0], &readable);
+    check(pselect(pipe_ends[0] + 1, &readable, NULL, NULL, &two, &none) == -1 && errno == EINTR && alarms == 1,
+          "pselect runs a pending signal its mask lets in: EINTR");
+    read(pipe_ends[0], &byte, 1);
+    write(pipe_ends[1], "b", 1);
+    FD_ZERO(&readable);
+    FD_SET(pipe_ends[0], &readable);
+    check(pselect(pipe_ends[0] + 1, &readable, NULL, NULL, &two, &none) == 1 && FD_ISSET(pipe_ends[0], &readable),
+          "pselect says what is ready");
+    read(pipe_ends[0], &byte, 1);
+    sigprocmask(SIG_SETMASK, NULL, &now);
+    check(sigismember(&now, SIGALRM), "after them all the mask is as it was");
+    sigprocmask(SIG_UNBLOCK, &alrm, NULL);
 
     /* nanosleep cut short: EINTR, and what was left. */
     alarms = 0;
