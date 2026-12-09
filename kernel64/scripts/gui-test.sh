@@ -228,9 +228,10 @@ steps="$steps ctrl-shift-t see:pane,1,opened see:[shell],a,new,pane $(keys 'echo
 steps="$steps ctrl-pgup see:tab,1,of,2 ctrl-pgdn see:tab,2,of,2 ctrl-shift-d see:pane,2,opened $(keys 'exit') ret see:pane,2's,shell,has,ended ctrl-shift-w see:pane,1,closed"
 # xterm's mouse reports (K273): with 1000 set, a click in the terminal
 # is the program's - here the shell's own raw read (`stty raw 2`), which
-# says the press's and the release's bytes.
+# ends when it has the press's and the release's reports. (What it says
+# of their bytes goes to the terminal's screen; the terminal logs each.)
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000h"') ret ~ $(keys 'stty raw 2') ret see:reading,2,keys"
-go 600 500; steps="$steps $MOVES $(click) see:raw:,1b,5b,4d,20 $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000l"') ret ~"
+go 600 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,release $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000l"') ret ~"
 # The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
@@ -365,7 +366,9 @@ said '\[term\] window 1: tab 1 of 2' "Ctrl+Page Up did not go to the first tab (
 said '\[term\] window 1: pane 2 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+D did not split the tab (K271)"
 said "\\[term\\] window 1: pane 2's shell has ended - its pane closes" "the pane's shell's exit did not close it (K271)"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
-said 'raw: 1b 5b 4d 20 [0-9a-f]{2} [0-9a-f]{2} \| 1b 5b 4d 23' "a click did not come to the program as xterm's mouse report (K273)"
+said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
+said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
+grep -aA3 'line: "stty raw 2"' "$LOG" | grep -aq 'ran "stty raw 2"' || fail "stty raw 2 did not get the click's two reports (K273)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
