@@ -1429,6 +1429,32 @@ pub fn machine_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
     Ok(text.len() as u64)
 }
 
+/// ENERGY_INFO (K247, K246): what `energies` keeps; the profile set
+/// first unless `profile` is abi::energy::KEEP.
+pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error> {
+    require_system(system)?;
+    if profile != abi::energy::KEEP && !crate::energies::set_profile(profile) {
+        return Err(Error::InvalidArgument);
+    }
+    process::copy_to_user(out, &words_to_bytes(&crate::energies::info()))?;
+    Ok(abi::energy::WORDS as u64)
+}
+
+/// THERMAL_INFO (K243): the temperatures `thermals` keeps.
+pub fn thermal_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
+    require_system(system)?;
+    if capacity > abi::thermal::CPUS_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut header = [0u64; abi::thermal::HEADER_WORDS];
+    let mut cpus = alloc::vec![0u64; capacity as usize];
+    let count = crate::thermals::info(&mut header, &mut cpus);
+    let mut words = header.to_vec();
+    words.extend_from_slice(&cpus);
+    process::copy_to_user(out, &words_to_bytes(&words))?;
+    Ok(count as u64)
+}
+
 pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
     require_system(system)?;
     if capacity > 256 {
@@ -1449,6 +1475,7 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
             memory: p.account.used() * kernel64::memory::addr::PAGE_SIZE,
             threads: p.thread_count() as u64,
             handles: p.handles.lock().len() as u64,
+            wakeups: p.wakeups(),
         };
         words.extend_from_slice(&entry.to_words());
     }

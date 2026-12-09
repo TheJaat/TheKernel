@@ -1,0 +1,140 @@
+//! Measuring power (K247) and the power profile's CPU side (K246), the
+//! kernel's part: CPU 0 reads the energy counters once a second at its
+//! tick and adds them up; ENERGY_INFO (`energy`, `top`) says what they
+//! came to, and sets the profile. Each CPU applies a new profile's
+//! speed preference itself at its next tick (an MSR is the CPU's own).
+//! The decoding and the rules are `kernel64::energy`'s, tested on the
+//! host.
+
+use crate::arch;
+use crate::irqlock::IrqLock;
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use kernel64::energy::{self, Absent, Counter, Profile, Source};
+use kernel64::smp::MAX_CPUS;
+
+/// What the machine has: set once, at boot.
+static SOURCE: IrqLock<Source> = IrqLock::new(Source::None(Absent::NotThisCpu));
+static SHIFT: AtomicU8 = AtomicU8::new(0);
+static HWP: AtomicU8 = AtomicU8::new(0);
+
+struct Counters {
+    package: Counter,
+    cores: Counter,
+    /// The last second's: microjoules each, over nanoseconds.
+    last: (u64, u64, u64),
+    read_at: u64,
+}
+
+static COUNTERS: IrqLock<Counters> = IrqLock::new(Counters { package: Counter::new(), cores: Counter::new(), last: (0, 0, 0), read_at: 0 });
+/// When CPU 0 last read them (ticks).
+static LAST: AtomicU64 = AtomicU64::new(0);
+
+/// The profile (abi::energy::PROFILE_*), and how many times it has been
+/// set: each CPU applies it when its own count is behind.
+static PROFILE: AtomicU64 = AtomicU64::new(1);
+static SET: AtomicU64 = AtomicU64::new(0);
+static APPLIED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Which counters there are, found once on the boot CPU.
+pub fn init() {
+    let cpuid = arch::energy::cpuid();
+    let mut source = if cfg!(target_arch = "x86_64") { energy::source(&cpuid) } else { Source::None(Absent::NotX86) };
+    if source != Source::None(Absent::NotX86) && energy::hwp(cpuid.leaf6_eax) && !cpuid.hypervisor {
+        HWP.store(1, Ordering::Relaxed);
+    }
+    if matches!(source, Source::Intel | Source::Amd) {
+        let (unit, _, _) = arch::energy::read(source);
+        match energy::energy_shift(unit) {
+            Some(shift) => SHIFT.store(shift as u8, Ordering::Relaxed),
+            // A unit MSR of nothing: as good as none.
+            None => source = Source::None(Absent::NotThisCpu),
+        }
+    }
+    *SOURCE.lock() = source;
+    let hwp = if HWP.load(Ordering::Relaxed) != 0 { "; the CPU chooses its own speed (HWP), guided by the power profile" } else { "" };
+    match source {
+        Source::Intel | Source::Amd => {
+            kprintln!("[energy] {} RAPL counters: the package's and the cores', in units of 1/2^{} J{hwp}", if source == Source::Intel { "Intel's" } else { "AMD's" }, SHIFT.load(Ordering::Relaxed))
+        }
+        Source::None(why) => kprintln!("[energy] no energy counters: {}{hwp}", absent(why)),
+    }
+}
+
+pub fn absent(why: Absent) -> &'static str {
+    match why {
+        Absent::VirtualMachine => "a virtual machine (a hypervisor counts no energy for its guests)",
+        Absent::NotThisCpu => "this CPU has none the kernel knows (RAPL: Intel's from Sandy Bridge, AMD's from Zen)",
+        Absent::NotX86 => "not read on this architecture yet",
+    }
+}
+
+/// At each timer tick, on every CPU: a new profile's preference set on
+/// this CPU; and on CPU 0, once a second, the counters read.
+pub fn on_tick(now: u64) {
+    let cpu = arch::cpu();
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let set = SET.load(Ordering::Acquire);
+    if APPLIED[cpu].load(Ordering::Relaxed) != set {
+        APPLIED[cpu].store(set, Ordering::Relaxed);
+        if HWP.load(Ordering::Relaxed) != 0 {
+            if let Some(profile) = Profile::from_number(PROFILE.load(Ordering::Relaxed)) {
+                arch::energy::set_epp(profile.epp());
+            }
+        }
+    }
+    if cpu != 0 || now < LAST.load(Ordering::Relaxed) + crate::interrupts::HZ {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let source = *SOURCE.lock();
+    if !matches!(source, Source::Intel | Source::Amd) {
+        return;
+    }
+    let (_, package, cores) = arch::energy::read(source);
+    let shift = u32::from(SHIFT.load(Ordering::Relaxed));
+    let at = crate::threads::now_ns();
+    let mut c = COUNTERS.lock();
+    let p = c.package.see(package);
+    let k = c.cores.see(cores);
+    if c.read_at != 0 {
+        c.last = (energy::to_microjoules(p, shift), energy::to_microjoules(k, shift), at - c.read_at);
+    }
+    c.read_at = at;
+}
+
+/// Sets the profile (abi::energy::PROFILE_*); each CPU applies it at
+/// its next tick. False for a number that is none.
+pub fn set_profile(n: u64) -> bool {
+    if Profile::from_number(n).is_none() {
+        return false;
+    }
+    PROFILE.store(n, Ordering::Relaxed);
+    SET.fetch_add(1, Ordering::Release);
+    true
+}
+
+/// ENERGY_INFO's answer: abi::energy's words.
+pub fn info() -> [u64; abi::energy::WORDS] {
+    let source = *SOURCE.lock();
+    let c = COUNTERS.lock();
+    let shift = u32::from(SHIFT.load(Ordering::Relaxed));
+    let (kind, why) = match source {
+        Source::Intel => (abi::energy::SOURCE_INTEL, 0),
+        Source::Amd => (abi::energy::SOURCE_AMD, 0),
+        Source::None(Absent::VirtualMachine) => (abi::energy::SOURCE_NONE, abi::energy::ABSENT_VIRTUAL_MACHINE),
+        Source::None(Absent::NotThisCpu) => (abi::energy::SOURCE_NONE, abi::energy::ABSENT_NOT_THIS_CPU),
+        Source::None(Absent::NotX86) => (abi::energy::SOURCE_NONE, abi::energy::ABSENT_NOT_X86),
+    };
+    [
+        kind,
+        why,
+        c.package.microjoules(shift),
+        c.cores.microjoules(shift),
+        energy::milliwatts(c.last.0, c.last.2),
+        energy::milliwatts(c.last.1, c.last.2),
+        PROFILE.load(Ordering::Relaxed),
+        u64::from(HWP.load(Ordering::Relaxed)),
+    ]
+}
