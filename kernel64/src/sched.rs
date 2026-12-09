@@ -518,6 +518,9 @@ struct Cpu {
     /// number share one core's execution units (hyper-threads). Until
     /// `set_core` says otherwise, each CPU is a core of its own.
     core: AtomicUsize,
+    /// Its NUMA node (K256): where the memory nearest it is. 0 until
+    /// `set_node`, as on a machine with one.
+    node: AtomicUsize,
 }
 
 impl Cpu {
@@ -537,6 +540,7 @@ impl Cpu {
             floor_running: AtomicU64::new(u64::MAX),
             running_key: AtomicU64::new(ANYONE),
             core: AtomicUsize::new(usize::MAX),
+            node: AtomicUsize::new(0),
         }
     }
 }
@@ -607,6 +611,13 @@ pub struct Scheduler {
     /// Whether any two CPUs share a core (K256): only then does placing
     /// a thread look at a CPU's siblings.
     smt: AtomicBool,
+    /// Whether the CPUs are on more than one NUMA node: only then does
+    /// a wake-up look for a CPU near the memory its thread used.
+    numa: AtomicBool,
+    /// Energy-aware placement (K257): with hyper-threads, a woken thread
+    /// takes an idle sibling of a busy CPU first, so that whole idle
+    /// cores stay asleep. Off: whole idle cores first, for speed.
+    saving: AtomicBool,
 }
 
 /// A thread, as a wait queue keeps it to wake it later: its record,
@@ -660,6 +671,8 @@ impl Scheduler {
             reference: AtomicU64::new(0),
             pokes: AtomicCpuSet::new(),
             smt: AtomicBool::new(false),
+            numa: AtomicBool::new(false),
+            saving: AtomicBool::new(false),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
         s.threads.lock().insert(idle, idle_rec.clone());
@@ -720,6 +733,24 @@ impl Scheduler {
 
     /// CPU `cpu`'s core: its own number's mirror until `set_core`, so
     /// that no two unset CPUs - nor an unset and a set one - share one.
+    /// The placement policy's hook for power (K257): on, a woken thread
+    /// is packed onto cores already awake; off (the default), spread
+    /// onto idle cores. Which threads it is used for - those that wake
+    /// often for little work, by power-2's per-process wake-up counts -
+    /// is the next step.
+    pub fn set_energy_saving(&self, on: bool) {
+        self.saving.store(on, SeqCst);
+    }
+
+    /// Tells the scheduler CPU `cpu`'s NUMA node (from ACPI's SRAT).
+    pub fn set_node(&self, cpu: usize, node: usize) {
+        self.cpus[cpu].node.store(node, SeqCst);
+        let count = self.cpu_count();
+        if (0..count).any(|other| self.cpus[other].node.load(SeqCst) != node) {
+            self.numa.store(true, SeqCst);
+        }
+    }
+
     fn core_of(&self, cpu: usize) -> usize {
         match self.cpus[cpu].core.load(SeqCst) {
             usize::MAX => usize::MAX - 1 - cpu,
@@ -1268,13 +1299,21 @@ impl Scheduler {
                     !this.reschedule.load(SeqCst)
                 }
         };
-        // An idle CPU whose whole core idles first (K256), then any:
+        // An idle CPU whose whole core idles first (K256) - or, saving
+        // energy (K257), one whose core is already awake - then any:
         // with no hyper-threads the first pass takes every idle CPU, and
         // the second finds none.
-        for whole_core in [true, false] {
-            let order = [cpu, last].into_iter().chain((0..count).map(|n| (cpu + n) % count));
+        let pack = self.saving.load(SeqCst);
+        for first in [true, false] {
+            // Then, on a NUMA machine, the CPUs on the node where the
+            // thread last ran - its memory's (K256) - before the rest.
+            let near = self.numa.load(SeqCst).then(|| self.cpus[last.min(MAX_CPUS - 1)].node.load(SeqCst));
+            let order = [cpu, last]
+                .into_iter()
+                .chain((0..count).map(|n| (cpu + n) % count).filter(move |&c| near.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node)))
+                .chain((0..count).map(|n| (cpu + n) % count));
             for c in order {
-                if whole_core && !self.core_idles(c, count) {
+                if first && self.core_idles(c, count) == pack {
                     continue;
                 }
                 if claim(c) {
@@ -2209,6 +2248,73 @@ mod tests {
         let poked = s.take_pokes().to_mask();
         assert!(poked == 1 << 2 || poked == 1 << 3, "an idle core's CPU interrupted, not CPU 1: {poked:#b}");
         assert_eq!(s.current(0), a);
+    }
+
+    /// Saving energy (K257), the same wake-up as above goes to CPU 1, the
+    /// idle sibling of busy CPU 0, and leaves core 1 asleep.
+    #[test]
+    fn saving_energy_a_woken_thread_takes_a_busy_cores_idle_sibling() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_cpu(200);
+        s.add_cpu(300);
+        for (cpu, core) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            s.set_core(cpu, core);
+        }
+        s.set_energy_saving(true);
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let (a, b) = (s.current(0), s.current(1));
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        for cpu in 2..4 {
+            s.take_reschedule(cpu);
+            s.pick_next(cpu);
+        }
+        s.take_pokes();
+        assert!(s.wake(b, 0));
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+        assert_eq!(s.current(0), a);
+    }
+
+    /// On two NUMA nodes, a thread woken goes to an idle CPU on the node
+    /// where it last ran (its memory's), not the first idle one; on one
+    /// node, the first idle one, as before.
+    #[test]
+    fn a_woken_thread_stays_on_its_numa_node() {
+        let poked = |nodes: bool| {
+            let s = Scheduler::new(IDLE);
+            s.add_cpu(100);
+            s.add_cpu(200);
+            s.add_cpu(300);
+            if nodes {
+                for (cpu, node) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+                    s.set_node(cpu, node);
+                }
+            }
+            s.add(1, 0);
+            s.add(2, 2);
+            s.pick_next(0);
+            s.pick_next(2);
+            let b = s.current(2);
+            for cpu in [1, 3] {
+                s.take_reschedule(cpu);
+                s.pick_next(cpu);
+            }
+            s.suspend_current(2, State::Blocked);
+            // Another thread, held to CPU 2, takes it: b's own CPU is busy.
+            s.add_with(3, 2, DEFAULT, 1 << 2);
+            s.take_reschedule(2);
+            s.pick_next(2);
+            assert_eq!(s.current(2), 3);
+            s.take_pokes();
+            assert!(s.wake(b, 0));
+            s.take_pokes().to_mask()
+        };
+        assert_eq!(poked(true), 1 << 3, "the idle CPU on b's node");
+        assert_eq!(poked(false), 1 << 1, "the first idle CPU");
     }
 
     /// Without cores set (or with every CPU its own core), the same

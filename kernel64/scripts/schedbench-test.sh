@@ -65,6 +65,14 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     if [ -n "${SCHEDBENCH_CORES:-}" ]; then
         grep -aEq "\[smp\] topology: $cpus CPUs on $SCHEDBENCH_CORES cores" "$T" || fail "the kernel did not find $SCHEDBENCH_CORES cores (K256)"
     fi
+    # K256: NUMA nodes (`QEMU_ARGS="-object memory-backend-ram,id=m0,
+    # size=256M -object memory-backend-ram,id=m1,size=256M -numa node,
+    # nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1"
+    # SCHEDBENCH_CPUS=4 SCHEDBENCH_NODES=2`): the kernel read the SRAT and
+    # placed every CPU on its node.
+    if [ -n "${SCHEDBENCH_NODES:-}" ]; then
+        grep -aEq "\[smp\] NUMA: $SCHEDBENCH_NODES nodes, $cpus of $cpus CPUs placed" "$T" || fail "the kernel did not place the CPUs on $SCHEDBENCH_NODES nodes (K256)"
+    fi
     grep -aq '"schedbench" exited with code 0' "$T" || fail "schedbench did not exit with code 0"
     grep -aE '"schedbench" (killed|ended by signal)' "$T" && fail "a schedbench program was killed"
     grep -aiE 'panic|page fault in kernel' "$T" && fail "the kernel failed"

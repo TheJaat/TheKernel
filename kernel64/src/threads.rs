@@ -299,6 +299,17 @@ pub fn set_core(cpu: usize, core: usize) {
     policy().set_core(cpu, core);
 }
 
+/// The placement policy's hook for power (K257): pack woken threads
+/// onto cores already awake, or spread them (the default).
+pub fn set_energy_saving(on: bool) {
+    policy().set_energy_saving(on);
+}
+
+/// Tells the scheduler CPU `cpu`'s NUMA node (K256).
+pub fn set_node(cpu: usize, node: usize) {
+    policy().set_node(cpu, node);
+}
+
 /// What a started CPU does for the rest of its life: it is its idle
 /// thread from here on, and everything else it ever runs it reaches by
 /// an interrupt switching away from this loop.
