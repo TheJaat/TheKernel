@@ -20,6 +20,9 @@
 #   query 'nothing == 1'                        no index answers it
 #   index make -t raw blob                      raw has no order
 #   query -d /tmp 'from == "x"'                 /tmp keeps no indexes
+#   index make size                             a file's own size, int64:
+#                                               the volume becomes 14
+#   query -d /docs 'size == 6 && name == "c*"'  answered from it
 #   index
 #
 # After the boots, the host asks the disks the same (tfstool query) and
@@ -68,6 +71,7 @@ KEYS="$KEYS $(line 'attr set -t int32 docs/bravo rating 5') $(line 'query -d /do
 KEYS="$KEYS $(line 'cp docs/alpha docs/copy') $(line 'mv docs/old docs/archive')"
 KEYS="$KEYS $(line 'query -d /docs '\''from == "alice" && name == "c*"'\''') $(line 'query '\''from =='\''')"
 KEYS="$KEYS $(line 'query '\''nothing == 1'\''') $(line 'index make -t raw blob') $(line 'query -d /tmp '\''from == "x"'\''')"
+KEYS="$KEYS $(line 'index make size') $(line 'query -d /docs '\''size == 6 && name == "c*"'\''')"
 KEYS="$KEYS $(line 'echo == two ==') $(line 'index') $(line 'echo == end ==')"
 
 echo "Booting x86_64 and AArch64 to check indexes and queries (logs: $LOG.*)..."
@@ -92,9 +96,12 @@ query: not a query: it ends after from, where a value goes
 query: no index answers it
 index: raw: bytes have no order
 query: /tmp: this file system keeps no indexes
+/docs/archive/charlie
+/docs/copy
 == two ==
 from  string
 rating  int32
+size  int64
 == end =='
 for arch in x86_64 aarch64; do
     log=$LOG.$arch
@@ -110,11 +117,15 @@ for arch in x86_64 aarch64; do
     # The disk, as the boot left it: asked again, by the host.
     image=$DISK.$arch
     "$TFSTOOL" fsck "$image" > "$log.fsck" 2>&1 || fail "$arch: the disk does not check clean (see $log.fsck)"
+    grep -q "version 14 - live" "$log.fsck" || fail "$arch: index make size did not make the disk version 14 (see $log.fsck)"
     alice=$("$TFSTOOL" query "$image" "" 'from == "alice"' 2>&1)
     [ "$alice" = "docs/alpha
 docs/archive/charlie
 docs/copy" ] || fail "$arch: from == \"alice\" on the disk: $alice"
     rated=$("$TFSTOOL" query "$image" docs 'rating >= 5' 2>&1)
     [ "$rated" = "bravo" ] || fail "$arch: rating >= 5 on the disk: $rated"
+    sized=$("$TFSTOOL" query "$image" docs 'size == 6 && name == "c*"' 2>&1)
+    [ "$sized" = "archive/charlie
+copy" ] || fail "$arch: size == 6 && name == c* on the disk: $sized"
     echo "query-test: $arch: $(echo "$IN_ORDER" | wc -l) answers as they should be; the disk's indexes answer the host and check clean"
 done
