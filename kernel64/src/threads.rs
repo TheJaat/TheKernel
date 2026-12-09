@@ -293,6 +293,12 @@ pub fn add_cpus(count: usize) {
     }
 }
 
+/// Tells the scheduler which core CPU `cpu` is a hardware thread of
+/// (K256), read from the CPU's topology by the architecture's code.
+pub fn set_core(cpu: usize, core: usize) {
+    policy().set_core(cpu, core);
+}
+
 /// What a started CPU does for the rest of its life: it is its idle
 /// thread from here on, and everything else it ever runs it reaches by
 /// an interrupt switching away from this loop.

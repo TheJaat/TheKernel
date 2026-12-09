@@ -456,6 +456,36 @@ fn wait_for(start: &Start, from: usize) -> bool {
     start.state.compare_exchange(from, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err()
 }
 
+/// The CPUs' cores (K256), told to the scheduler: CPUID leaf 0xB's
+/// first level, when it is the SMT level, says how many low bits of an
+/// x2APIC id number a core's threads - CPUs whose ids differ only there
+/// share a core. (The xAPIC id the kernel keeps is the x2APIC id's low
+/// byte; below 256 CPUs they are the same.) Without leaf 0xB every CPU
+/// is a core of its own, as before.
+fn topology(cpus: usize) {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let shift = if __cpuid(0).eax >= 0xB {
+        let level = __cpuid_count(0xB, 0);
+        // ECX bits 15:8 = 1: this level is the SMT one; EBX: its CPUs.
+        if level.ebx & 0xFFFF != 0 && (level.ecx >> 8) & 0xFF == 1 { level.eax & 0x1F } else { 0 }
+    } else {
+        0
+    };
+    if shift == 0 {
+        return;
+    }
+    let mut cores = alloc::vec::Vec::new();
+    for cpu in 0..cpus {
+        let Some(id) = apic_id_of(cpu) else { return };
+        let core = (id >> shift) as usize;
+        crate::threads::set_core(cpu, core);
+        if !cores.contains(&core) {
+            cores.push(core);
+        }
+    }
+    kprintln!("[smp] topology: {cpus} CPUs on {} cores (CPUID 0xB: {} bit(s) of thread); an idle core is chosen before an idle sibling", cores.len(), shift);
+}
+
 /// Lets the started CPUs into the scheduler: gives it an idle thread
 /// for each, and tells them. Returns when every one has its timer
 /// running. Before this they wait; after it, any thread may run on any
@@ -468,6 +498,7 @@ pub fn release() {
         return;
     }
     crate::threads::add_cpus(others);
+    topology(others + 1);
     RELEASED.store(true, Ordering::Release);
     let mut waited = 0;
     while IDLING.load(Ordering::Acquire) < others && waited < START_TIMEOUT_US {

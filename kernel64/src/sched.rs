@@ -514,6 +514,10 @@ struct Cpu {
     /// and for a fair thread its deadline (K99). A thread made ready
     /// with an earlier key may take the CPU (`offer_from`).
     running_key: AtomicU64,
+    /// The core it is a hardware thread of (K256): CPUs with the same
+    /// number share one core's execution units (hyper-threads). Until
+    /// `set_core` says otherwise, each CPU is a core of its own.
+    core: AtomicUsize,
 }
 
 impl Cpu {
@@ -532,6 +536,7 @@ impl Cpu {
             floor_queued: AtomicU64::new(u64::MAX),
             floor_running: AtomicU64::new(u64::MAX),
             running_key: AtomicU64::new(ANYONE),
+            core: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -599,6 +604,9 @@ pub struct Scheduler {
     /// The policy cannot interrupt anyone; the caller collects this
     /// with `take_pokes` and does.
     pokes: AtomicCpuSet,
+    /// Whether any two CPUs share a core (K256): only then does placing
+    /// a thread look at a CPU's siblings.
+    smt: AtomicBool,
 }
 
 /// A thread, as a wait queue keeps it to wake it later: its record,
@@ -651,6 +659,7 @@ impl Scheduler {
             joined: AtomicU64::new(0),
             reference: AtomicU64::new(0),
             pokes: AtomicCpuSet::new(),
+            smt: AtomicBool::new(false),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
         s.threads.lock().insert(idle, idle_rec.clone());
@@ -694,6 +703,38 @@ impl Scheduler {
         this.reschedule.store(work, SeqCst);
         self.count.store(cpu + 1, SeqCst);
         cpu
+    }
+
+    /// Says CPU `cpu` is a hardware thread of core `core` (K256: read
+    /// from the CPU's topology - CPUID leaf 0xB on x86). CPUs given the
+    /// same core are siblings: a thread made ready goes to an idle CPU
+    /// whose siblings idle too before one whose sibling is busy, as a
+    /// whole core runs one thread faster than half of a busy one.
+    pub fn set_core(&self, cpu: usize, core: usize) {
+        self.cpus[cpu].core.store(core, SeqCst);
+        let count = self.cpu_count();
+        if (0..count).any(|other| other != cpu && self.core_of(other) == core) {
+            self.smt.store(true, SeqCst);
+        }
+    }
+
+    /// CPU `cpu`'s core: its own number's mirror until `set_core`, so
+    /// that no two unset CPUs - nor an unset and a set one - share one.
+    fn core_of(&self, cpu: usize) -> usize {
+        match self.cpus[cpu].core.load(SeqCst) {
+            usize::MAX => usize::MAX - 1 - cpu,
+            core => core,
+        }
+    }
+
+    /// Whether CPU `c`'s whole core idles: every sibling idling too.
+    /// Always true when no two CPUs share a core.
+    fn core_idles(&self, c: usize, count: usize) -> bool {
+        if !self.smt.load(SeqCst) {
+            return true;
+        }
+        let core = self.core_of(c);
+        (0..count).all(|other| other == c || self.core_of(other) != core || self.cpus[other].idling.load(SeqCst))
     }
 
     pub fn cpu_count(&self) -> usize {
@@ -1227,13 +1268,24 @@ impl Scheduler {
                     !this.reschedule.load(SeqCst)
                 }
         };
-        let order = [cpu, last].into_iter().chain((0..count).map(|n| (cpu + n) % count));
-        for c in order {
-            if claim(c) {
-                if ask && c != cpu {
-                    self.pokes.insert(c);
+        // An idle CPU whose whole core idles first (K256), then any:
+        // with no hyper-threads the first pass takes every idle CPU, and
+        // the second finds none.
+        for whole_core in [true, false] {
+            let order = [cpu, last].into_iter().chain((0..count).map(|n| (cpu + n) % count));
+            for c in order {
+                if whole_core && !self.core_idles(c, count) {
+                    continue;
                 }
-                return Some(c);
+                if claim(c) {
+                    if ask && c != cpu {
+                        self.pokes.insert(c);
+                    }
+                    return Some(c);
+                }
+            }
+            if !self.smt.load(SeqCst) {
+                break;
             }
         }
         let mut victim: Option<(usize, u64)> = None;
@@ -2125,6 +2177,65 @@ mod tests {
         s.pick_next(1);
         assert_eq!(s.current(1), b);
         assert_eq!(s.current(0), a);
+    }
+
+    /// K256: four CPUs, two cores of two threads ({0, 1}, {2, 3}). a
+    /// runs on CPU 0; b last ran on CPU 1, its sibling, and blocked
+    /// there. Woken, b goes to the idle core (CPU 2 or 3), not back to
+    /// CPU 1, whose core is half busy.
+    #[test]
+    fn a_woken_thread_takes_a_whole_idle_core_before_a_busy_cores_sibling() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_cpu(200);
+        s.add_cpu(300);
+        for (cpu, core) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            s.set_core(cpu, core);
+        }
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let (a, b) = (s.current(0), s.current(1));
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        assert_eq!(s.current(1), 100);
+        for cpu in 2..4 {
+            s.take_reschedule(cpu);
+            s.pick_next(cpu);
+        }
+        s.take_pokes();
+        assert!(s.wake(b, 0));
+        let poked = s.take_pokes().to_mask();
+        assert!(poked == 1 << 2 || poked == 1 << 3, "an idle core's CPU interrupted, not CPU 1: {poked:#b}");
+        assert_eq!(s.current(0), a);
+    }
+
+    /// Without cores set (or with every CPU its own core), the same
+    /// wake-up goes back to CPU 1, as before K256.
+    #[test]
+    fn without_hyper_threads_a_woken_thread_still_goes_back_where_it_ran() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_cpu(200);
+        s.add_cpu(300);
+        for cpu in 0..4 {
+            s.set_core(cpu, cpu);
+        }
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let b = s.current(1);
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        for cpu in 2..4 {
+            s.take_reschedule(cpu);
+            s.pick_next(cpu);
+        }
+        s.take_pokes();
+        assert!(s.wake(b, 0));
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
     }
 
     /// K192: two CPUs, a busy on CPU 0 and b blocked after running on

@@ -59,6 +59,12 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     grep -aEq 'schedbench: (create|spawn) failed' "$T" && fail "a thread or a program could not be started"
     # K253: every check of the real-time calls says what failed.
     grep -aEq 'schedbench: realtime: .* failed' "$T" && fail "a real-time call (K253) did not do what POSIX and the ceiling say"
+    # K256: a machine of hyper-threads (`QEMU_ARGS="-smp 4,sockets=1,
+    # cores=2,threads=2" SCHEDBENCH_CPUS=4 SCHEDBENCH_CORES=2`): the
+    # kernel must have read its cores. Not set in the usual run.
+    if [ -n "${SCHEDBENCH_CORES:-}" ]; then
+        grep -aEq "\[smp\] topology: $cpus CPUs on $SCHEDBENCH_CORES cores" "$T" || fail "the kernel did not find $SCHEDBENCH_CORES cores (K256)"
+    fi
     grep -aq '"schedbench" exited with code 0' "$T" || fail "schedbench did not exit with code 0"
     grep -aE '"schedbench" (killed|ended by signal)' "$T" && fail "a schedbench program was killed"
     grep -aiE 'panic|page fault in kernel' "$T" && fail "the kernel failed"
