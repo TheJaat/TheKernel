@@ -1385,6 +1385,18 @@ pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
     Ok(0)
 }
 
+/// KERNEL_DUMP (K222): every CPU's and thread's state to the log -
+/// for whoever holds an interrupt line, a device's driver: the
+/// keyboard's, on Ctrl+Alt+SysRq. Anyone else could fill the log.
+pub fn kernel_dump(interrupt: Handle) -> Result<u64, Error> {
+    match me()?.handles.lock().get(interrupt, Rights(0))? {
+        Object::Interrupt(_) => {}
+        _ => return Err(Error::WrongType),
+    }
+    crate::dump::dump()?;
+    Ok(0)
+}
+
 fn require_system(handle: Handle) -> Result<(), Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::System => Ok(()),

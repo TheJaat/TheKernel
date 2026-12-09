@@ -39,6 +39,17 @@ fn table() -> Option<Table<'static>> {
     Table::parse(unsafe { core::slice::from_raw_parts(at, BLOCK_SIZE) })
 }
 
+/// An address in words: the kernel function it is in and how far in,
+/// or the bare address. `returned_to`: a return address, looked up one
+/// byte back (the call), as `report` does. For the state dump (K222).
+pub fn name(address: u64, returned_to: bool) -> alloc::string::String {
+    let look = if returned_to { address.saturating_sub(1) } else { address };
+    match table().as_ref().and_then(|t| t.lookup(look)) {
+        Some((name, offset)) => alloc::format!("{address:#018x}  {name}+{:#x}", offset + (look != address) as u64),
+        None => alloc::format!("{address:#018x}"),
+    }
+}
+
 /// Says which thread this is and how it got here: `at`, if given, is
 /// where it stopped (the faulting instruction); `link`, on AArch64, the
 /// link register - where the function it stopped in returns to, which a

@@ -259,6 +259,21 @@ pub fn nmi_others() {
     }
 }
 
+/// The state dump (K222): an NMI to every other CPU this kernel
+/// started, as `nmi_others`, for each to write down where it was. True:
+/// they were asked.
+pub fn nmi_others_for_dump() -> bool {
+    nmi_others();
+    true
+}
+
+/// This CPU's number, from its APIC's ID - for an NMI, where GS may be
+/// a program's and `cpu()` cannot be used. None if not found.
+pub fn cpu_by_apic() -> Option<usize> {
+    let me = apic::local_id_if_mapped()?;
+    APIC_IDS.iter().take(ANSWERED.load(Ordering::Acquire)).position(|id| id.load(Ordering::Relaxed) == me)
+}
+
 /// Interrupts each CPU in `cpus`, so that it chooses
 /// again which thread to run. May be called with interrupts off and
 /// locks held: it waits only for each message to leave this CPU's

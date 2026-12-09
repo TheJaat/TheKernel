@@ -472,6 +472,13 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// KERNEL_DUMP(interrupt) (K222): every CPU's state and backtrace,
+    /// and every thread's state, printed to the serial line and the
+    /// log - for the holder of an interrupt line's handle (a device's
+    /// driver: the keyboard's, on Ctrl+Alt+SysRq). QueueFull while
+    /// another dump is being taken. 73: 70 and 71 are `sched-7`'s, 72
+    /// `power-1`'s, none merged yet.
+    pub const KERNEL_DUMP: u64 = 73;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
