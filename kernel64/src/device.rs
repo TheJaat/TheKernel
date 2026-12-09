@@ -59,6 +59,10 @@ pub struct Device {
     /// The bus-master object its driver holds, if one is alive (K77):
     /// bus mastering is on exactly while one is.
     master: SpinLock<Weak<BusMaster>>,
+    /// The program that last asked for one of its BARs or its interrupt
+    /// - its driver (K227, for `machine_info`'s list): its id and name.
+    /// Only noted, never used to decide anything.
+    driver: SpinLock<Option<(u64, alloc::string::String)>>,
 }
 
 /// While one of these is alive - a driver's handle to it, or a copy -
@@ -116,7 +120,14 @@ impl Device {
             dma_pages: AtomicU64::new(0),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
+            driver: SpinLock::new(None),
         }
+    }
+
+    /// Its driver, if one has asked for its BARs or interrupt: the
+    /// process's id and name, whether or not it still runs.
+    pub fn driver(&self) -> Option<(u64, alloc::string::String)> {
+        self.driver.lock().clone()
     }
 
     /// The kind of interrupt it was given, if any.
@@ -295,6 +306,11 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         return Err(Error::TooManyHandles);
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
+    // Its driver is who asks for its registers or its interrupt: init,
+    // which hands it out and keeps its DMA memory, asks for neither.
+    if matches!(which, op::BAR | op::INTERRUPT) {
+        *device.driver.lock() = Some((process.pid, process.name.clone()));
+    }
     match which {
         op::CONFIG_READ => config_read(&device, argument),
         op::BAR => {

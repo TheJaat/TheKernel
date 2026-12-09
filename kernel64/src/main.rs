@@ -46,6 +46,7 @@ mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
 mod logtap;
+mod machine;
 mod tracing;
 mod debug;
 mod futex;
@@ -148,6 +149,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
             version & 0xF
         ),
     }
+    // What the machine is (K227): the loader, and the firmware's own
+    // description of it, for `machine_info`.
+    machine::set_loader(&alloc::format!("{} ({})", info.loader_name(), info.boot_method_name()));
+    machine::set_firmware(info.smbios());
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -402,6 +407,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         assert!(kept, "the device tree is in memory the frame allocator will hand out");
     }
     kprintln!("[tree] read again through the direct map: the same {} nodes, in memory kept out of the allocator", machine.nodes);
+    // For `machine_info` (K227): the tree's own name for the machine.
+    // Here, not where the tree is first read: that is before the heap,
+    // and keeping the name takes memory from it.
+    machine::set_tree(machine.model, None);
 
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
