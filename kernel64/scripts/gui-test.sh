@@ -225,7 +225,17 @@ steps="$steps ctrl-shift-f see:window,1:,find $(keys 'printf') see:found,\"print
 # typed to; Ctrl+Page Up and Down between the tabs; Ctrl+Shift+D a pane
 # beside it, whose shell's exit closes it; Ctrl+Shift+W the tab's last.
 steps="$steps ctrl-shift-t see:pane,1,opened see:[shell],a,new,pane $(keys 'echo in tab two') ret see:\"echo,in,tab,two\""
-steps="$steps ctrl-pgup see:tab,1,of,2 ctrl-pgdn see:tab,2,of,2 ctrl-shift-d see:pane,2,opened $(keys 'exit') ret see:pane,2's,shell,has,ended ctrl-shift-w see:pane,1,closed"
+# Since term-4 split again: Ctrl+Shift+E puts pane 3 below pane 2, the
+# right half split top and bottom; `exit` there closes it, and in pane 1
+# (the keys go back to the tab's first) closes that, pane 2 taking its
+# place and number.
+steps="$steps ctrl-pgup see:tab,1,of,2 ctrl-pgdn see:tab,2,of,2 ctrl-shift-d see:pane,2,opened"
+steps="$steps ctrl-shift-e see:pane,below,this,one see:pane,3,opened $(keys 'exit') ret see:pane,3's,shell,has,ended"
+steps="$steps $(keys 'exit') ret see:pane,1's,shell,has,ended ctrl-shift-w see:pane,1,closed"
+# The light theme (K231, term-4): the terminal's own colours dark on pale,
+# drawn again in them; and dark again.
+steps="$steps $(keys 'display theme light') ret see:window,1:,light,theme,on !screendump,$LOG.light.ppm"
+steps="$steps $(keys 'display theme dark') ret see:window,1:,light,theme,off"
 # xterm's mouse reports (K273): with 1000 set, a click in the terminal
 # is the program's - here the shell's own raw read (`stty raw 2`), which
 # ends when it has the press's and the release's reports. (What it says
@@ -236,6 +246,19 @@ go 600 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,rele
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
 go 707 511; steps="$steps $MOVES"
+# The picture the windows are checked in, before the display crashes
+# below (its arrow starts again in the middle, the terminal where it
+# goes).
+steps="$steps !screendump,$LOG.end.ppm"
+# A display that crashes (K204): a counter's window is kept in the
+# display's hold and comes back with the display init starts again, its
+# program never knowing - asked to paint again, and given keys (Alt+Tab
+# to it, then +).
+# The new counter takes the focus: Alt+Tab back to the terminal before
+# typing (else "display crash" goes to counter - seen in the first run).
+steps="$steps $(keys 'counter') spc shift-7 ret see:[counter],window alt-tab see:focus:,window,1"
+steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
+steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -364,7 +387,33 @@ said '\[term\] window 1: pane 1 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shif
 said '\[shell\] line: "echo in tab two"' "the new tab's shell did not get its keys (K271)"
 said '\[term\] window 1: tab 1 of 2' "Ctrl+Page Up did not go to the first tab (K271)"
 said '\[term\] window 1: pane 2 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+D did not split the tab (K271)"
-said "\\[term\\] window 1: pane 2's shell has ended - its pane closes" "the pane's shell's exit did not close it (K271)"
+said '\[term\] window 1: asked for a pane below this one' "Ctrl+Shift+E did not ask for a pane below (term-4)"
+# Pane 3 below pane 2: as wide, about half as tall.
+python3 -I -c '
+import re, sys
+log = open(sys.argv[1], "rb").read().decode("latin-1")
+size = {int(p): (int(c), int(r)) for p, c, r in re.findall(r"\[term\] window 1: pane (\d) opened, (\d+)x(\d+), in tab 2", log)}
+two, three = size.get(2), size.get(3)
+ok = two and three and three[0] == two[0] and 2 * three[1] <= two[1] + 1
+print("panes 2 and 3 (term-4):", two, three)
+sys.exit(0 if ok else 1)
+' "$LOG" || fail "Ctrl+Shift+E did not split pane 2 top and bottom (term-4)"
+said "\\[term\\] window 1: pane 3's shell has ended - its pane closes" "the lower pane's shell's exit did not close it (term-4)"
+said "\\[term\\] window 1: pane 1's shell has ended - its pane closes" "the pane's shell's exit did not close it (K271)"
+said '\[term\] window 1: light theme on' "display theme light did not reach the terminal (term-4)"
+said '\[term\] window 1: light theme off' "display theme dark did not reach the terminal (term-4)"
+light_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(sum(1 for i in range(0, len(pixels) - 2, 3) if pixels[i:i + 3] == b"\xf4\xf6\xfa"))
+' "$1"
+}
+pale=$(light_cells "$LOG.light.ppm"); before=$(light_cells "$LOG.contrast-off.ppm")
+echo "the terminal's light theme (term-4): $pale pale pixels, $before before"
+[ "$pale" -ge 100000 ] || fail "the light theme did not draw the terminal pale (term-4): $pale pixels"
+[ "$before" -lt 1000 ] || fail "the dark theme's picture has the light theme's background (term-4): $before pixels"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
 said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
 said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
@@ -411,15 +460,26 @@ red=$(red_cells "$LOG.contrast-off.ppm"); dark=$(red_cells "$LOG.contrast.ppm")
 echo "the terminal's red cells (K269): $red pixels in colour, $dark in high contrast"
 [ "$red" -ge 100 ] || fail "printf's red cells are not drawn red (K269): $red pixels"
 [ "$dark" -eq 0 ] || fail "high contrast shows a program's colours (K269): $dark red pixels"
+# K204: the display crashed on purpose; counter's window came back.
+said '\[display\] asked to crash: ending, for init to start it again' "display crash did not end the display (K204)"
+said '\[init\] display ended with code 1 - restarting it' "init did not start the display again (K204)"
+said '\[display\] window [0-9]+ "counter" kept across the restart: 240x110 at \(-?[0-9]+, [0-9]+\)' "counter's window did not come back with the new display (K204)"
+said '\[term\] the display was replaced' "the terminal did not open its window on the new display"
+AFTER=$(sed -n '/kept across the restart/,$p' "$LOG")
+echo "$AFTER" | grep -aq '\[counter\] high contrast off' || fail "counter was not asked to paint again after the restart (K204)"
+echo "$AFTER" | grep -aq '\[counter\] key +' || fail "counter's kept window did not get the + typed after the restart (K204)"
+echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "counter ended with the display: its window was not kept (K204)"
+
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
+[ -s "$LOG.end.ppm" ] || fail "no picture of the screen before the display crashed"
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
 # where the new terminal's grip was let go (K40), and nowhere else.
-python3 -I "$HERE/check-pixels.py" "$LOG.ppm" \
+python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
     "100,90=101C37:the desktop where the terminal was" \
     "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
-python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 707 511 || fail "the arrow is not where the pointer is"
+python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
 exit 0

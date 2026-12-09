@@ -1463,8 +1463,12 @@ pub const CHANNEL_QUEUE_MAX: usize = 32;
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
 pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
-/// process_wait may watch.
-pub const SPAWN_HANDLES_MAX: u64 = 8;
+/// process_wait may watch. Was 8, which the display reached (its screen,
+/// messages, pings, keys, windows, the terminal's link, the window
+/// manager's two channels) before it could be given a crash record and
+/// a hold for its windows (K204). Raising it takes nothing from a
+/// program built for 8: it passes at most that.
+pub const SPAWN_HANDLES_MAX: u64 = 16;
 /// Most handles one object_wait may watch. More than a process can be
 /// started with: init watches every service, and an answer from each;
 /// and a file service watches every file its clients have open (J60).
@@ -1748,11 +1752,23 @@ pub mod display {
     /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
     pub const READER: u8 = 18;
 
+    /// Nothing follows. A test (K204): the display ends at once, as a
+    /// crash would end it, and init starts it again - to show that the
+    /// programs' windows are kept in its hold and come back where they
+    /// were, their programs never knowing. Sent by the shell (`display
+    /// crash`), along the terminal's link.
+    pub const CRASH: u8 = 19;
+
+    /// One byte follows, 0 or 1 (K231): the dark theme or the light one
+    /// - the frames, the panel, the menu and the desktop, and every
+    /// window's program told (`gui::protocol::Event::Light`). High
+    /// contrast, when on, wins over both. 20 is power-1's BLANK.
+    pub const THEME: u8 = 21;
+
     /// To a terminal, from one of its shells (K271): a new pane's shell,
     /// asked for by `stream::PANE` - two handles, the channel its screen
     /// comes on (the receiving end) and the one its keys go to (the
-    /// sending end). Nothing else follows. (19 is CRASH, 20 BLANK, 21
-    /// THEME, on branches not yet merged: see the mailbox, MaK-WSL 10.)
+    /// sending end). Nothing else follows.
     pub const PANE: u8 = 22;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
@@ -4227,7 +4243,6 @@ mod tests {
         let n = plain.encode(&mut out).unwrap();
         assert!(!Run::decode(&out[..n]).unwrap().has_descriptors());
     }
-
 
     #[test]
     fn a_pointer_message_goes_there_and_back() {
