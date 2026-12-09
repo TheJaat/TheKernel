@@ -104,6 +104,15 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
 [ "$played" = "88200 52920 44096 529200 88200 52920 44096 44096 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200 52920 44096 44096"
+# K239: how far ahead of the card each sound was as it was fed. Before
+# K239 it was 66 to 83 ms on average; now the lead is 20 ms, longer only
+# after underruns (10 ms each, 100 ms at most - a loaded machine under
+# TCG may need them). All eight said; none past 100 ms; one at 30 or less.
+leads=$(grep -aoE 'ahead of the card [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun' "$LOG.text")
+[ "$(printf '%s\n' "$leads" | grep -c .)" = 8 ] || fail "the driver did not say how far ahead of the card each sound was"
+printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1; if ($9 <= 30) quick = 1 } END { exit !(quick && !bad) }' \
+    || fail "the sound was too far ahead of the card: $(printf '%s\n' "$leads" | awk '{ printf "%s ", $9 }')ms on average"
+AHEAD=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $9; sep = "/" }')
 logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
 logged '^\[mixer\] 44100 Hz stereo, up to 15 streams at once$' "the audio service did not start"
@@ -162,3 +171,4 @@ sixth = fifth and near(tones[5][0], 250) and near(tones[5][1], 735) and abs(peak
 sys.exit(0 if sixth and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
 PY
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
+echo "audio-test: every sound heard; ahead of the card on average (ms): $AHEAD"
