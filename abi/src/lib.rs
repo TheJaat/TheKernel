@@ -1743,11 +1743,10 @@ pub mod display {
 
     /// One byte follows, minutes (0 never, at most 240): how long
     /// without a key or the pointer before the screen goes off (K244).
-    /// For now a window's Setting only (the window protocol's `kind`):
-    /// not yet a request of the display protocol, whose released
-    /// layouts (idl/abi.lock) are not to be changed this week - the
-    /// number is kept for it, and `display blank` waits for it.
-    pub const BLANK: u8 = 19;
+    /// A request of the display protocol (`Blank`, `display blank N`)
+    /// and a window's Setting (the window protocol's `kind`). 20, not
+    /// 19: 19 is `desktop-3`'s CRASH (agreed in the mailbox, MaK-WSL 10).
+    pub const BLANK: u8 = 20;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
