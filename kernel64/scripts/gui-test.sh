@@ -183,7 +183,9 @@ steps="$steps $(keys 'echo done') ret ~"
 steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
 go 1007 611; steps="$steps $MOVES $(press)"
 go 707 511; steps="$steps $MOVES $(release) see:now,39x15 $(keys 'stty size') ret ~"
-steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
+# Its shell's EXIT trap (J120) runs as it ends (shell-6): notify logs it.
+steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify bye from the trap' EXIT") ret ~"
+steps="$steps $(keys 'exit') ret see:bye,from,the,trap see:its,shell,has,ended $(keys 'echo three') ret ~"
 # The panel, the keys, notifications, the lock (K119, K125-K127).
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
@@ -340,6 +342,7 @@ said '\[display\] the system.s screen: not the passphrase: still locked' "a wron
 said '\[display\] the system.s screen: unlocked' "the passphrase did not unlock the screen"
 grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
 grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
+said '\[display\] notification: bye from the trap' "a terminal's shell ended without running its EXIT trap (shell-6)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
