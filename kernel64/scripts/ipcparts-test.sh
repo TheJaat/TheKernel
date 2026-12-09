@@ -11,7 +11,8 @@
 # -c` in the background and meanwhile `with programs ipcbench calls`:
 # the same requests by channel_call and by a send and a receive, which
 # must get the same answers and the same refusals; then channel_calls to
-# another program, ten a tick, for two seconds. This checks that the
+# another program, ten a tick, for two seconds; and once more when
+# trace is done, untraced. This checks that the
 # answers were the same, that the calls ran, that trace saw them and took most of them
 # apart step by step with no event lost - never how fast: a busy host or
 # an emulated CPU is slower, and that is not a failure. The numbers go
@@ -37,15 +38,15 @@ disk() { # disk FROM TO PROGRAM
     cp "$1" "$2" && "$TFSTOOL" put "$2" ipcbench "$3" > /dev/null || fail "cannot make $2"
 }
 # ~~ waits up to 90 s for the line just entered.
-STEPS="$(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
+STEPS="$(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == untraced ==') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 and AArch64 on 1 and 2 CPUs to take round trips apart (logs: $LOG.*)..."
 for cpus in 1 2; do
     disk "$DISK" "$LOG.x86_64.$cpus.disk" "$IPCBENCH"
-    DISK="$LOG.x86_64.$cpus.disk" SMP=$cpus KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64.$cpus" 60 > /dev/null 2>&1 &
+    DISK="$LOG.x86_64.$cpus.disk" SMP=$cpus KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64.$cpus" 90 > /dev/null 2>&1 &
     disk "$A64_DISK" "$LOG.aarch64.$cpus.disk" "$A64_IPCBENCH"
     SLOTS=$cpus KEYS="$STEPS" QEMU_ARGS="-smp $cpus -drive file=$LOG.aarch64.$cpus.disk,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
-        "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64.$cpus" 90 > /dev/null 2>&1 &
+        "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64.$cpus" 150 > /dev/null 2>&1 &
 done
 wait
 
@@ -63,7 +64,10 @@ for arch in x86_64 aarch64; do
             && fail "$T: $(grep -aE 'ipcbench: (could not|no |a call|the channel)|^trace: (this|the handle|tracing)|PANIC|EXCEPTION|STOPPED' "$T.text" | head -1)"
         grep -aq '^ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals$' "$T.text" \
             || fail "$T: $(grep -a 'ipcbench: a call and a send' "$T.text" | head -1) (the fast way and the general one, K251)"
-        grep -aEq '^ipcbench: calls, 10 a tick: [0-9]+ round trips, median [0-9]+ ns, 99% [0-9]+ ns$' "$T.text" || fail "$T: ipcbench did not make its calls"
+        # Twice: traced, then with tracing off (the second, after the line
+        # `== untraced ==`) - what a trace point costs while on is not
+        # what it costs while off.
+        [ "$(grep -acE '^ipcbench: calls, 10 a tick: [0-9]+ round trips, median [0-9]+ ns, 99% [0-9]+ ns$' "$T.text")" -eq 2 ] || fail "$T: ipcbench did not make its calls twice"
         grep -aEq '^ipcbench: an empty system call \(process_id\), timed from the program: median [0-9]+ ns, 99% [0-9]+ ns \(100 at a time\)$' "$T.text" || fail "$T: no empty system call timed"
         seen=$(sed -n 's/^.*trace: round trips by channel_call: \([0-9]*\) seen, \([0-9]*\) taken apart (\([0-9]*\) events lost)$/\1 \2 \3/p' "$T.text")
         [ -n "$seen" ] || fail "$T: trace did not take round trips apart"
@@ -82,9 +86,13 @@ for arch in x86_64 aarch64; do
         HEAD="$HEAD $machine |"
         RULE="$RULE---|"
         sed -n 's/^trace:   \(.*[^ ]\) *median *\([0-9]*\) ns.*/\1|\2/p' "$T.text" > "$T.steps"
-        sed -n 's/^ipcbench: calls, 10 a tick: [0-9]* round trips, median \([0-9]*\) ns.*/the round trip, timed from the program|\1/p' "$T.text" >> "$T.steps"
+        untraced=$(sed -n '/^== untraced ==$/,$p' "$T.text")
+        traced=$(sed '/^== untraced ==$/q' "$T.text")
+        echo "$traced" | sed -n 's/^ipcbench: calls, 10 a tick: [0-9]* round trips, median \([0-9]*\) ns.*/the round trip, timed from the program (traced)|\1/p' >> "$T.steps"
+        echo "$untraced" | sed -n 's/^ipcbench: calls, 10 a tick: [0-9]* round trips, median \([0-9]*\) ns.*/the round trip, timed from the program, not traced|\1/p' >> "$T.steps"
         echo "round trips taken apart, of those seen (events lost)|$2 of $1 ($3)" >> "$T.steps"
-        sed -n 's/^ipcbench: an empty system call (process_id), timed from the program: median \([0-9]*\) ns.*/an empty system call, timed from the program|\1/p' "$T.text" >> "$T.steps"
+        echo "$traced" | sed -n 's/^ipcbench: an empty system call (process_id), timed from the program: median \([0-9]*\) ns.*/an empty system call (traced)|\1/p' >> "$T.steps"
+        echo "$untraced" | sed -n 's/^ipcbench: an empty system call (process_id), timed from the program: median \([0-9]*\) ns.*/an empty system call, not traced|\1/p' >> "$T.steps"
     done
 done
 {
