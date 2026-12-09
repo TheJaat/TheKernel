@@ -14,8 +14,10 @@
 #   DISK   the disk to make and boot with
 #   ROOT   tools/build-python.sh's root for ARCH: bin/python3 and
 #          lib/python3.14
+#   SH     (in the environment) the sh program for ARCH: /sh, which
+#          subprocess's shell=True runs, as on the system's own disk
 #
-# The disk: /bin/python3, /lib/python3.14 (the standard library), and
+# The disk: /sh, /bin/python3, /lib/python3.14 (the standard library), and
 # /p with the scripts and /p/run, which the shell sources. On the host:
 # the file the script wrote is taken off the disk and compared.
 
@@ -25,6 +27,7 @@ IMAGE=$2
 DISK=$3
 LOG=$4
 PYROOT=$5
+SH=${SH:?the sh program, built for $ARCH}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -34,8 +37,10 @@ fail() {
     exit 1
 }
 
+# The log without the terminal's colours (Python colours its
+# tracebacks on a terminal) or line ends' \r: what said() reads.
 said() {
-    grep -aEq "$1" "$LOG" || fail "$2"
+    sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$LOG" | grep -aEq "$1" || fail "$2"
 }
 
 keys() {
@@ -186,6 +191,7 @@ put_tree() { # put_tree FROM TO: every file under FROM, at TO on the disk
 BLOCKS=16384
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" "$BLOCKS" > /dev/null && truncate -s 64M "$DISK" || fail "cannot make the disk"
+put sh "$SH"
 directory bin
 put bin/python3 "$PYROOT/bin/python3"
 directory lib
@@ -212,7 +218,7 @@ said '\[shell\] line: "time source /p/run"' "the keys did not reach the shell"
 said '^python 3\.14\.4 on thetaaj from /' "python3 -c did not say its version, platform and prefix"
 # Every line the host's Python printed, in the log (the log's lines may
 # end in \r).
-tr -d '\r' < "$LOG" | grep -a '^py: ' > "$WORK/got"
+sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$LOG" | grep -a '^py: ' > "$WORK/got"
 missing=$(grep -vxFf "$WORK/got" "$WORK/want" | head -3)
 [ -z "$missing" ] || { echo "$missing"; fail "Python on TheTaaJ did not print what the host's prints (above: the first lines missing; all: $WORK/want)"; }
 said '^python script: all done' "the script did not get to its end"
