@@ -1428,6 +1428,79 @@ pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error>
     Ok(abi::energy::WORDS as u64)
 }
 
+/// HIBERNATE_SNAPSHOT (K245): every used frame from 1 MiB up copied,
+/// with interrupts off on the only CPU running, into a new memory
+/// object (kernel64::hibernate's layout), handed to the caller. Not
+/// charged to it: it is the system's, asked on the system handle, and
+/// given back when its handle is closed.
+pub fn hibernate_snapshot(system: Handle) -> Result<u64, Error> {
+    use kernel64::hibernate;
+    use kernel64::memory::addr::{phys_to_virt, PhysAddr, PAGE_SIZE};
+    require_system(system)?;
+    if !cfg!(target_arch = "x86_64") {
+        return Err(Error::UnknownCall);
+    }
+    if crate::threads::cpus() != 1 {
+        return Err(Error::AccessDenied);
+    }
+    let process = me()?;
+    if process.handles.lock().room() == 0 {
+        return Err(Error::TooManyHandles);
+    }
+    let (total, free) = crate::mm::with_frames(|f| (f.total_frames() as u64, f.free_frames() as u64));
+    let pages = hibernate::pages_for(total - free, PAGE_SIZE, 1024);
+    let object = MemoryObject::new(pages).ok_or(Error::OutOfMemory)?;
+    // The snapshot's own frames, by number: not copied.
+    let mut own = alloc::vec![0u64; (total as usize).div_ceil(64)];
+    for frame in object.frames() {
+        let n = frame.as_u64() / PAGE_SIZE;
+        if let Some(word) = own.get_mut(n as usize / 64) {
+            *word |= 1 << (n % 64);
+        }
+    }
+    let count_most = pages - hibernate::index_pages(pages, PAGE_SIZE);
+    let index = hibernate::index_pages(count_most, PAGE_SIZE);
+    let frames = object.frames();
+    let page = |n: u64| phys_to_virt(frames[n as usize]).as_mut_ptr::<u8>();
+    // The copy: nothing else runs on this, the only CPU, while it is
+    // made - not the timer, not a device's interrupt.
+    let were_enabled = arch::disable_interrupts();
+    let copied = crate::mm::with_frames(|f| {
+        let mut count = 0u64;
+        for n in hibernate::FIRST_FRAME..total {
+            let at = PhysAddr::new(n * PAGE_SIZE);
+            if f.is_free(at) || own[n as usize / 64] & (1 << (n % 64)) != 0 {
+                continue;
+            }
+            // Out of room: more became used than the slack allowed.
+            if count >= count_most || index + count >= pages {
+                return None;
+            }
+            // SAFETY: a used frame of RAM, through the direct map, read
+            // only; the destination is this object's own frame, which
+            // nothing else can see yet.
+            unsafe {
+                core::ptr::copy_nonoverlapping(phys_to_virt(at).as_ptr::<u8>(), page(index + count), PAGE_SIZE as usize);
+                let word = (hibernate::HEADER_WORDS as u64 + count) * 8;
+                page(word / PAGE_SIZE).add((word % PAGE_SIZE) as usize).cast::<u64>().write_unaligned(n);
+            }
+            count += 1;
+        }
+        Some(count)
+    });
+    arch::restore_interrupts(were_enabled);
+    let count = copied.ok_or(Error::OutOfMemory)?;
+    // The header: the index as laid out (room for `count_most`
+    // numbers), which may be more than `count` needs.
+    let words = hibernate::header(total, count, index, PAGE_SIZE);
+    for (i, w) in words.iter().enumerate() {
+        // SAFETY: the object's first page, its own.
+        unsafe { page(0).cast::<u64>().add(i).write(*w) };
+    }
+    let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), Rights::ALL);
+    handle
+}
+
 /// THERMAL_INFO (K243): the temperatures `thermals` keeps.
 pub fn thermal_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
     require_system(system)?;
