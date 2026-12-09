@@ -131,6 +131,11 @@ for y in range(0, height, 2):
         QEMU_ARGS="-vga none -device virtio-gpu-pci" "$HERE/qemu-boot.sh" "$IMAGE" "$GPU" 60
     LOG=$GPU
     said '\[gpu\] virtio GPU at [0-9a-f:.]+: 1 screen\(s\) side by side, 1280x800, one 1280x800 framebuffer in [0-9]+ pieces' "the GPU's driver did not make its 1280x800 screen in pieces"
+    # One output, one screen's memory (desktop-7): 1280x800x4 is 4000
+    # KiB; until then every GPU had 32 MiB, whatever its outputs.
+    kib=$(grep -aoE '1280x800 framebuffer in [0-9]+ pieces \([0-9]+ KiB\)' "$LOG" | grep -oE '[0-9]+ KiB' | head -1 | cut -d' ' -f1)
+    [ -n "$kib" ] && [ "$kib" -le 4096 ] || fail "a GPU of one output was given ${kib:-no} KiB for its screen, not one screen's 4000"
+    echo "  the screen's memory, one output: $kib KiB"
     said '\[display\] painted the 1280x800 screen from ring 3' "the display did not draw on the GPU's screen"
     said '\[gpu\] the display.s first flush shown' "the display's changes were not flushed to the GPU"
     said '\[shell\] ran "echo gpu"' "the shell did not run a line typed on the GPU's screen"
@@ -159,6 +164,12 @@ for y in range(0, height, 2):
     said '\[gpu\] virtio GPU at [0-9a-f:.]+: 1 screen\(s\) side by side, 2560x1440,' "the GPU's driver did not make the first output's 2560x1440"
     said '\[display\] a screen of many pixels: the desktop is 1280x720, each of its pixels 2x2' "the 2560x1440 output was not doubled"
     said '\[gpu\] the screen laid out again: 2 output\(s\), 2560x1440 1024x768, 3584x1440 in all' "Ctrl+Alt+P did not lay the GPU's screen out on two outputs"
+    # Two outputs, memory for both from the start (desktop-7): the
+    # second's turned-on size, 1024x768, beside the first - 3584x1440x4,
+    # 20160 KiB - and no more.
+    kib=$(grep -aoE 'framebuffer in [0-9]+ pieces \([0-9]+ KiB\)' "$LOG" | grep -oE '[0-9]+ KiB' | head -1 | cut -d' ' -f1)
+    [ -n "$kib" ] && [ "$kib" -ge 20160 ] && [ "$kib" -le 20480 ] || fail "a GPU of two outputs was given ${kib:-no} KiB, not the 20160 its two screens need"
+    echo "  the screens' memory, two outputs: $kib KiB"
     said '\[display\] 2 monitor\(s\): 2560x1440 at 0 \(scale 2\), 1024x768 at 2560 \(scale 1\), one desktop 2304x768' "the desktop does not span the two monitors, each at its own scale"
     said '\[display\] left button at \(1640, 360\)' "the pointer did not reach the second monitor (a click at (1640, 360) of the desktop)"
     grep -aq 'the new layout could not be shown' "$LOG" && fail "the GPU's driver refused the new layout"

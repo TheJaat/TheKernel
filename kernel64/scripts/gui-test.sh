@@ -92,9 +92,13 @@ said() {
     grep -aEq "$1" "$LOG" || fail "$2"
 }
 
-# keys WORDS: letters and spaces as key names.
+# keys TEXT: the QEMU key names that type it (key-names.py, as every
+# other boot test has it). Not each character as a name of its own: to
+# qemu-boot.sh a "/" is "wait for a new keyboard driver" and a "." no
+# key at all - so "/" and "." typed in this test never arrived (the
+# finding browse-1 left open; desktop-7's bug 1).
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g'
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 
 # The pointer's moves, as tokens for this machine's key list: `go X Y`
@@ -402,11 +406,8 @@ python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
 python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
 
 # The input method (K234), the software rasteriser's demo (K230) and the
-# reader of local pages (K235), on x86_64. (No "/" or "." is typed in
-# it: in this boot they did not reach the shell, before any of these
-# programs ran - browse-1's journal, What is left; "echo a/b.c" at the
-# end reports where they go.) (the state machine is the same on
-# both, and tested on the host): `ime pinyin &` gives the display its
+# reader of local pages (K235), on x86_64 (the state machine is the same
+# on both, and tested on the host): `ime pinyin &` gives the display its
 # window, put away; "echo " typed as ever; Ctrl+Space turns it on, and
 # "nihao" is composed in its window - not sent to the terminal - until
 # space chooses 你好, which is typed into the terminal; Ctrl+Space turns
@@ -416,7 +417,7 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse www') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'echo a/b.c') ret ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to q see:[browse],quit $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday right see:March,2026: esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -432,19 +433,29 @@ if [ "$ARCH" = x86_64 ]; then
     said '\[gldemo\] window [0-9]+ open, 320x240' "gldemo did not open its window"
     said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, [0-9]+ culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
     grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
+    # Two everyday applications on the toolkit (K236): the calendar's
+    # February 2026 (28 days from a Sunday), Right to March; the clock's
+    # two-second timer done (its window asks for attention), then its
+    # stopwatch started and stopped with Space; Escape closes each.
+    said '\[calendar\] window [0-9]+ open, 340x300' "calendar did not open its window"
+    said '\[calendar\] February 2026: 28 days, starts on Sunday' "calendar did not lay out February 2026"
+    said '\[calendar\] March 2026: 31 days, starts on Sunday' "Right did not take the calendar to March"
+    said '\[calendar\] closed' "Escape did not close the calendar"
+    said '\[clock\] window [0-9]+ open, 300x200' "clock did not open its window"
+    said '\[clock\] the timer of 2 s is done' "the clock's two-second timer was not done"
+    said '\[clock\] stopwatch started at 0:00.0' "Space did not start the clock's stopwatch"
+    said '\[clock\] stopwatch stopped at [0-9]+:[0-9]{2}\.[0-9]' "Space did not stop the clock's stopwatch"
+    said '\[clock\] closed' "Escape did not close the clock"
     # The reader of local pages (K235's first step): the site's front
     # page laid out; Tab to its first link (https: not followed - no
     # HTTP yet, K228), Tab to the second and Enter: the about page, its
     # path from the site's root; Backspace: back.
+    grep -aqF '[shell] line: "browse /www/index.html"' "$LOG" || fail "\"browse /www/index.html\" did not reach the shell as typed (its \"/\" and \".\")"
     said '\[browse\] /www/index.html: "TheTaaJ", [0-9]+ bytes, [0-9]+ nodes, [0-9]+ words, 2 links' "browse did not lay out the site's front page"
     said '\[browse\] https://www.thejat.in is off this machine' "browse did not refuse the link off the machine"
     said '\[browse\] following /about/ to /www/about/index.html' "browse did not follow the site's link from its root"
     said '\[browse\] /www/about/index.html: "About this server - TheTaaJ"' "browse did not lay out the about page"
     said '\[browse\] back to /www/index.html' "Backspace did not go back"
     grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
-    # An open finding (ime-1's journal, What is left): in an earlier run
-    # of this boot "/" and "." typed after the input method was used
-    # never reached the shell. Reported here, not failed, until found.
-    grep -aqF '[shell] line: "echo a/b.c"' "$LOG" || echo "  FINDING: \"echo a/b.c\" typed after the input method reached the shell as: $(grep -ao '\[shell\] line: "echo a[^"]*"' "$LOG" | tail -1)"
 fi
 exit 0
