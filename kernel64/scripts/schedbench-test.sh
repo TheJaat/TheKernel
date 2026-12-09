@@ -52,11 +52,13 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     for what in "on $cpus CPUs" "yield [0-9]+ ns each" "handoff [0-9]+ ns one way" "create [0-9]+ us each" \
         "spawn [0-9]+ us each" "wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+ us" "scale 1 thread [0-9]+ ms" \
         "scale 8 threads [0-9]+ ms" "fair done" "nice done" "inherit: a child of a program at nice 7 runs at nice 7" "pinned (skipped|2 threads)" \
-        "loaded wake, [0-9]+ busy at nice 0: median" "loaded wake, [0-9]+ busy at nice 10: median" "done in [0-9]+ ms"; do
+        "loaded wake, [0-9]+ busy at nice 0: median" "loaded wake, [0-9]+ busy at nice 10: median" "wake split(, [0-9]+ busy: same CPU median| skipped)" "realtime: FIFO and RR 1..99" "done in [0-9]+ ms"; do
         grep -aEq "schedbench: $what" "$T" || fail "no \"schedbench: $what\""
     done
     [ "$(grep -acE 'schedbench: busy 2000 ms, [0-9]+ ms cpu' "$T")" -eq 8 ] || fail "not all eight busy programs (fair, nice) reported"
     grep -aEq 'schedbench: (create|spawn) failed' "$T" && fail "a thread or a program could not be started"
+    # K253: every check of the real-time calls says what failed.
+    grep -aEq 'schedbench: realtime: .* failed' "$T" && fail "a real-time call (K253) did not do what POSIX and the ceiling say"
     grep -aq '"schedbench" exited with code 0' "$T" || fail "schedbench did not exit with code 0"
     grep -aE '"schedbench" (killed|ended by signal)' "$T" && fail "a schedbench program was killed"
     grep -aiE 'panic|page fault in kernel' "$T" && fail "the kernel failed"
@@ -95,6 +97,9 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
         echo "nice_cpu_ms=$(echo "$nice_section" | grep -aEo 'busy 2000 ms, [0-9]+ ms cpu at nice [0-9]+' | awk '{printf "%s%s(%s) ", sep, $4, $9}' | sed 's/ $//')"
         echo "pinned_ms=$(grep -aEo 'pinned 2 threads to CPU 0: [0-9]+ ms cpu in 1000 ms; free: [0-9]+' "$T" | grep -Eo '[0-9]+' | awk 'NR==3{p=$1} NR==5{f=$1} END {print (p == "" ? "-" : p "/" f)}')"
         echo "loaded0=$(grep -aEo 'loaded wake, [0-9]+ busy at nice 0: median [0-9]+ us, worst [0-9]+' "$T" | grep -Eo '[0-9]+' | awk 'NR==3{m=$1} NR==4{w=$1} END {print m "/" w}')"
+        # K252: a loaded wake-up to the waker's own CPU, to another, and
+        # to another with nothing busy (medians, us).
+        echo "split=$(grep -aEo 'wake split, [0-9]+ busy: same CPU median [0-9]+ us, worst [0-9]+ us; other CPU median [0-9]+ us, worst [0-9]+ us; other CPU, none busy: median [0-9]+' "$T" | grep -Eo '[0-9]+' | awk 'NR==2{s=$1} NR==4{o=$1} NR==6{i=$1} END {print (s == "" ? "-" : s "/" o "/" i)}')"
         echo "loaded10=$(grep -aEo 'loaded wake, [0-9]+ busy at nice 10: median [0-9]+ us, worst [0-9]+' "$T" | grep -Eo '[0-9]+' | awk 'NR==3{m=$1} NR==4{w=$1} END {print m "/" w}')"
     } >> "$SUMMARY"
 done
@@ -117,7 +122,8 @@ rows = [("CPUs", "cpus", ""), ("yield (a switch)", "yield_ns", " ns"), ("hand-of
         ("same, two at nice 10: CPU each (nice)", "nice_cpu_ms", " ms"),
         ("2 threads pinned to CPU 0 / free: CPU", "pinned_ms", " ms"),
         ("wake, every CPU busy at nice 0: median/worst", "loaded0", " us"),
-        ("wake, every CPU busy at nice 10: median/worst", "loaded10", " us")]
+        ("wake, every CPU busy at nice 10: median/worst", "loaded10", " us"),
+        ("busy wake to the same CPU/another/another idle: median", "split", " us")]
 print(f"schedbench ({sys.argv[2]}):")
 print("| " + " | ".join(r[0] for r in rows[:1]) + " | " + " | ".join(f"{r['cpus']}" for r in runs) + " |")
 print("|---|" + "---|" * len(runs))

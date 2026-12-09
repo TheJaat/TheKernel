@@ -448,6 +448,136 @@ static void loaded_wake(int count, int level)
            samples[N / 2] / 1000, samples[N - 1] / 1000);
 }
 
+/* ---- K252: where a loaded wake-up's time goes ---------------------------
+ *
+ * With every CPU busy, a woken thread takes a CPU from a busy program
+ * (EEVDF's wake-up preemption, sched.rs `offer_from`). If that CPU is
+ * not the waker's, the kernel interrupts it (an IPI) and it switches. To
+ * see what that costs, the waker is pinned to CPU 0 and the sleeper to
+ * CPU 0 (the same: no interrupt - it runs when the waker blocks) or to
+ * CPU 1 (another: an interrupt and a switch there), with the CPUs busy
+ * and with them idle. Same programs, same kernel: only the placement
+ * differs. */
+
+static int pin_to;
+
+static void pin(int cpu, int cpus)
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (cpu >= 0)
+        CPU_SET(cpu, &set);
+    else
+        for (int c = 0; c < cpus && c < CPU_SETSIZE; c++)
+            CPU_SET(c, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+}
+
+static void *pinned_sleeper(void *rounds)
+{
+    pin(pin_to, 0);
+    return sleeper_n(rounds);
+}
+
+/* 100 wake-ups 2 ms apart from CPU 0 to a thread on `to`: the median
+ * and worst, in us, through `median_us` and `worst_us`. */
+static void wakes_to(int to, int cpus, long long *median_us, long long *worst_us)
+{
+    enum { N = 100 };
+    static long long samples[N];
+    pthread_t other;
+    pin(0, cpus);
+    pin_to = to;
+    wake_round = wake_seen = 0;
+    pthread_create(&other, NULL, pinned_sleeper, (void *)(long)N);
+    for (int round = 1; round <= N; round++) {
+        struct timespec gap = {0, 2000000};
+        nanosleep(&gap, NULL);
+        pthread_mutex_lock(&wake_lock);
+        wake_round = round;
+        signalled_at = now_ns();
+        pthread_cond_signal(&wake_up);
+        while (wake_seen < round)
+            pthread_cond_wait(&woken, &wake_lock);
+        samples[round - 1] = ran_at - signalled_at;
+        pthread_mutex_unlock(&wake_lock);
+    }
+    pthread_join(other, NULL);
+    pin(-1, cpus);
+    qsort(samples, N, sizeof samples[0], by_value);
+    *median_us = samples[N / 2] / 1000;
+    *worst_us = samples[N - 1] / 1000;
+}
+
+static void wake_split(int cpus)
+{
+    if (cpus < 2) {
+        printf("schedbench: wake split skipped (one CPU)\n");
+        return;
+    }
+    long long idle_m, idle_w, same_m, same_w, other_m, other_w;
+    wakes_to(1, cpus, &idle_m, &idle_w);
+    pid_t pids[16];
+    int count = cpus > 16 ? 16 : cpus;
+    long long begin = now_ns() + 300000000LL;
+    /* 3 s: two rounds of 100 wake-ups 2 ms apart, with time to spare. */
+    start_busy(pids, count, begin, begin + 3000000000LL, 0, 0);
+    while (now_ns() < begin + 100000000LL) {
+        struct timespec nap = {0, 10000000};
+        nanosleep(&nap, NULL);
+    }
+    wakes_to(0, cpus, &same_m, &same_w);
+    wakes_to(1, cpus, &other_m, &other_w);
+    wait_all(pids, count);
+    printf("schedbench: wake split, %d busy: same CPU median %lld us, worst %lld us; other CPU median %lld us, "
+           "worst %lld us; other CPU, none busy: median %lld us, worst %lld us\n",
+           count, same_m, same_w, other_m, other_w, idle_m, idle_w);
+}
+
+/* ---- K253: POSIX's real-time calls ------------------------------------
+ *
+ * SCHED_FIFO and SCHED_RR are the kernel's real-time class (priorities
+ * -20 to -1), POSIX's 1..99 mapped onto it, within the caller's ceiling.
+ * A program the shell starts has the default ceiling, so every
+ * real-time request must be EPERM here - and nothing may change; a bad
+ * priority is EINVAL whatever the ceiling; SCHED_OTHER keeps working.
+ * (The mapping itself, both ways, is checked on the host: abi's tests.) */
+static void bench_realtime(void)
+{
+    struct sched_param fifo = {50}, low = {0}, high = {100}, other = {0}, got = {-1};
+    int policy = -1, failures = 0;
+#define EXPECT(what, ok)                                                                                               \
+    do {                                                                                                               \
+        if (!(ok)) {                                                                                                   \
+            printf("schedbench: realtime: %s failed (errno %d)\n", what, errno);                                       \
+            failures++;                                                                                                \
+        }                                                                                                              \
+    } while (0)
+    EXPECT("min/max", sched_get_priority_min(SCHED_FIFO) == 1 && sched_get_priority_max(SCHED_FIFO) == 99 &&
+                          sched_get_priority_min(SCHED_RR) == 1 && sched_get_priority_max(SCHED_RR) == 99 &&
+                          sched_get_priority_max(SCHED_OTHER) == 0);
+    errno = 0;
+    EXPECT("FIFO above the ceiling is EPERM", sched_setscheduler(0, SCHED_FIFO, &fifo) == -1 && errno == EPERM);
+    errno = 0;
+    EXPECT("RR above the ceiling is EPERM", sched_setscheduler(0, SCHED_RR, &fifo) == -1 && errno == EPERM);
+    errno = 0;
+    EXPECT("priority 0 for FIFO is EINVAL", sched_setscheduler(0, SCHED_FIFO, &low) == -1 && errno == EINVAL);
+    errno = 0;
+    EXPECT("priority 100 for FIFO is EINVAL", sched_setscheduler(0, SCHED_FIFO, &high) == -1 && errno == EINVAL);
+    EXPECT("pthread FIFO is EPERM", pthread_setschedparam(pthread_self(), SCHED_FIFO, &fifo) == EPERM);
+    EXPECT("SCHED_OTHER is set", sched_setscheduler(0, SCHED_OTHER, &other) == 0);
+    EXPECT("still SCHED_OTHER", sched_getscheduler(0) == SCHED_OTHER);
+    EXPECT("its priority 0", sched_getparam(0, &got) == 0 && got.sched_priority == 0);
+    EXPECT("pthread reads SCHED_OTHER, 0",
+           pthread_getschedparam(pthread_self(), &policy, &got) == 0 && policy == SCHED_OTHER && got.sched_priority == 0);
+    setpriority(PRIO_PROCESS, 0, 5);
+    EXPECT("SCHED_OTHER keeps nice 5", sched_setscheduler(0, SCHED_OTHER, &other) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
+    setpriority(PRIO_PROCESS, 0, 0);
+#undef EXPECT
+    if (failures == 0)
+        printf("schedbench: realtime: FIFO and RR 1..99, EPERM above the ceiling, EINVAL out of range, SCHED_OTHER kept (K253)\n");
+}
+
 static int busy(long long from, long long to)
 {
     while (now_ns() < from) {
@@ -491,6 +621,8 @@ int main(int argc, char **argv)
         int count = cpus < 1 ? 1 : cpus > 16 ? 16 : cpus;
         loaded_wake(count, 0);
         loaded_wake(count, 10);
+        wake_split(cpus);
+        bench_realtime();
         printf("schedbench: done in %lld ms, %lld ms cpu\n", (now_ns() - start) / 1000000, (cpu_ns() - cpu0) / 1000000);
         return 0;
     }
