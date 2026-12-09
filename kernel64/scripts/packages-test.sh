@@ -1,0 +1,134 @@
+#!/bin/sh
+# packages-test.sh - packagefs (TheTaaJ J99): packages shown at /system,
+# never unpacked, on both CPUs, each on a disk of its own.
+#
+# The host makes the packages with pkgtool and a key of the test's own.
+# The disk starts with two in its list: `base`, good, and `broken`, a
+# byte changed after it was signed - the boot must use the first and
+# say why not the second. Then, typed at the shell:
+#
+#   pkgcheck base         /system has base's files, and nothing changes
+#   pkg add /needy.pkg    refused: it needs a package not in use
+#   pkg add /forged.pkg   refused: signed by a key not trusted
+#   pkg add /hello1.pkg   hello 1.0.0 in use      -> pkgcheck one
+#   pkg add /hello2.pkg   2.0.0 in its place      -> pkgcheck two
+#   pkg remove hello      gone again              -> pkgcheck gone
+#   pkg list              what is in use
+#
+#   usage: packages-test.sh ISO A64_IMAGE DISK LOG PKG PKGCHECK A64_PKG A64_PKGCHECK
+
+set -u
+ISO=$1
+A64_IMAGE=$2
+DISK=$3
+LOG=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
+
+fail() {
+    echo "FAIL: $1"
+    exit 1
+}
+keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
+
+# The packages, made once for both disks.
+WORK=$LOG.work
+rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
+(
+    cd "$WORK" || exit 1
+    "$PKGTOOL" key trusted > /dev/null && "$PKGTOOL" key other > /dev/null || exit 1
+    printf 'the base package\n' > note
+    printf 'hello, version one\n' > greeting1
+    printf 'only in version one\n' > only-one
+    printf 'hello, version two\n' > greeting2
+    "$PKGTOOL" pack base.pkg --key trusted.seed --name base --version 1.0.0 --summary "the base package" \
+        --dir share --dir share/base --file share/base/note=note || exit 1
+    "$PKGTOOL" pack broken.pkg --key trusted.seed --name broken --version 1.0.0 --file share/broken/note=note || exit 1
+    "$PKGTOOL" pack hello1.pkg --key trusted.seed --name hello --version 1.0.0 --needs base:1.0.0 \
+        --file share/hello/greeting=greeting1 --file share/hello/only-one=only-one --link share/hello/hi=greeting || exit 1
+    "$PKGTOOL" pack hello2.pkg --key trusted.seed --name hello --version 2.0.0 --needs base:1.0.0 \
+        --file share/hello/greeting=greeting2 --link share/hello/hi=greeting || exit 1
+    "$PKGTOOL" pack needy.pkg --key trusted.seed --name needy --version 1.0.0 --needs absent --file share/needy=note || exit 1
+    "$PKGTOOL" pack forged.pkg --key other.seed --name hello --version 3.0.0 --file share/hello/greeting=greeting2 || exit 1
+    # A byte of broken's file changed after it was signed: in its last
+    # file's bytes, so that what it says it is can still be read.
+    size=$(stat -c %s broken.pkg)
+    printf 'X' | dd of=broken.pkg bs=1 seek=$((size - 102 - 2)) conv=notrunc 2> /dev/null || exit 1
+    printf 'base 1.0.0\nbroken 1.0.0\n' > active
+) > "$WORK/make.log" 2>&1 || fail "cannot make the packages (see $WORK/make.log)"
+
+disk() { # disk FILE PKG PKGCHECK
+    rm -f "$1"
+    "$TFSTOOL" mkfs "$1" 2048 > /dev/null && truncate -s 8M "$1" || fail "cannot make $1"
+    for dir in bin packages packages/trusted; do
+        "$TFSTOOL" mkdir "$1" "$dir" > /dev/null || fail "cannot make $dir on $1"
+    done
+    for pair in "bin/pkg=$2" "bin/pkgcheck=$3" "packages/trusted/test.pub=$WORK/trusted.pub" \
+        "packages/active=$WORK/active" "packages/base-1.0.0.pkg=$WORK/base.pkg" "packages/broken-1.0.0.pkg=$WORK/broken.pkg" \
+        "hello1.pkg=$WORK/hello1.pkg" "hello2.pkg=$WORK/hello2.pkg" "needy.pkg=$WORK/needy.pkg" "forged.pkg=$WORK/forged.pkg"; do
+        "$TFSTOOL" put "$1" "${pair%%=*}" "${pair#*=}" > /dev/null || fail "cannot put ${pair%%=*} on $1"
+    done
+}
+
+line() { echo "$(keys "$1") ret ~"; }
+long() { echo "$(keys "$1") ret ~~"; }
+KEYS="see~~:in,use,at,/system $(long 'pkgcheck base') $(line 'pkg add /needy.pkg') $(line 'pkg add /forged.pkg')"
+KEYS="$KEYS $(line 'pkg add /hello1.pkg') $(long 'pkgcheck one') $(line 'pkg add /hello2.pkg') $(long 'pkgcheck two')"
+KEYS="$KEYS $(line 'pkg remove hello') $(long 'pkgcheck gone') $(line 'pkg list') $(line 'echo == end ==')"
+
+echo "Booting x86_64 and AArch64 to check packagefs (logs: $LOG.*)..."
+disk "$DISK.x86_64" "$5" "$6"
+disk "$DISK.aarch64" "$7" "$8"
+DISK="$DISK.x86_64" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64" 150 > /dev/null 2>&1
+KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK.aarch64,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+    "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64" 400 > /dev/null 2>&1
+
+# What the commands typed say, in this order; and what the service
+# says, in any order among them - it reads a new list while the next
+# command may already be printing.
+IN_ORDER='pkgcheck: 8 checks passed
+pkg: needy needs absent, which is not in use
+pkg: /forged.pkg: signed by a key not trusted
+pkg: hello 1.0.0 in use
+pkgcheck: 11 checks passed
+pkg: hello 2.0.0 in use, in place of 1.0.0
+pkgcheck: 8 checks passed
+pkg: hello 2.0.0 no longer in use
+pkgcheck: 9 checks passed
+base 1.0.0  the base package
+== end =='
+ANYWHERE='[packages] broken 1.0.0: not used: its signature does not check
+[packages] in use at /system: base 1.0.0, hello 1.0.0
+[packages] in use at /system: base 1.0.0, hello 2.0.0'
+for arch in x86_64 aarch64; do
+    log=$LOG.$arch
+    grep -aq "== end ==" "$log" || fail "$arch: the test did not finish (log: $log)"
+    grep -aq "pkgcheck: FAILED" "$log" && fail "$arch: $(grep -a 'pkgcheck: FAILED' "$log" | head -1)"
+    # The first set in use, before anything was typed.
+    first=$(grep -a "\[packages\] in use at /system" "$log" | head -1 | tr -d '\r')
+    [ "$first" = "[packages] in use at /system: base 1.0.0" ] || fail "$arch: the boot's set was \"$first\" (log: $log)"
+    # A package not used is said once, not at every reading of the list
+    # (four more: each pkg add and remove).
+    said=$(grep -ac "broken 1.0.0: not used" "$log")
+    [ "$said" = 1 ] || fail "$arch: broken's refusal was said $said times, not once (log: $log)"
+    echo "$ANYWHERE" | while IFS= read -r want; do
+        grep -aqF -- "$want" "$log" || { echo "FAIL: $arch: never saw \"$want\" (log: $log)"; exit 1; }
+    done || exit 1
+    # Each after the one before it.
+    at=0
+    echo "$IN_ORDER" | while IFS= read -r want; do
+        found=$(grep -anF -- "$want" "$log" | awk -F: -v after="$at" '$1 > after { print $1; exit }')
+        [ -n "$found" ] || { echo "FAIL: $arch: never saw \"$want\" after line $at (log: $log)"; exit 1; }
+        at=$found
+    done || exit 1
+    echo "packagefs ($arch): checked at boot, added, replaced, removed, refused twice"
+done
+for arch in x86_64 aarch64; do
+    listing=$("$TFSTOOL" ls "$DISK.$arch" packages 2>&1)
+    echo "$listing" | grep -q "hello-" && fail "$arch: a hello package is still in /packages: $listing"
+    echo "$listing" | grep -q "base-1.0.0.pkg" || fail "$arch: base's package is gone from /packages: $listing"
+    "$TFSTOOL" ls "$DISK.$arch" share > /dev/null 2>&1 && fail "$arch: something was unpacked into /share"
+done
+echo "packagefs: the disks hold the packages whole, and nothing unpacked"
