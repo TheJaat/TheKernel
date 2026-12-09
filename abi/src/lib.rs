@@ -1113,6 +1113,12 @@ pub mod stream {
     pub const OPEN: &[u8] = b"\0open\0";
     pub const OPEN_PATH_MAX: usize = 200;
 
+    /// On a shell's keys, from its terminal (K271): start another shell
+    /// for a new tab or pane, and send its screen's receiving end and
+    /// its keys' sending end back on this shell's screen, in a
+    /// `display::PANE`. Not typed, as LAUNCH.
+    pub const PANE: &[u8] = b"\0pane\0";
+
     /// The path an OPEN message names; None if it is not one.
     pub fn opened(message: &[u8]) -> Option<&str> {
         let path = message.strip_prefix(OPEN)?;
@@ -1741,6 +1747,13 @@ pub mod display {
     /// the focus, the menus, the system's screen and the windows' new
     /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
     pub const READER: u8 = 18;
+
+    /// To a terminal, from one of its shells (K271): a new pane's shell,
+    /// asked for by `stream::PANE` - two handles, the channel its screen
+    /// comes on (the receiving end) and the one its keys go to (the
+    /// sending end). Nothing else follows. (19 is CRASH, 20 BLANK, 21
+    /// THEME, on branches not yet merged: see the mailbox, MaK-WSL 10.)
+    pub const PANE: u8 = 22;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
