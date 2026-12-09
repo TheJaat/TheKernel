@@ -2152,6 +2152,18 @@ pub mod device {
     /// mapped: NotFound without one - a driver then copies through the
     /// device's DMA memory, as before.
     pub const DMA_MAP: u64 = 7;
+    /// `argument` pages for a display controller's screens (K232): one
+    /// memory object made of runs of contiguous pages, each at most
+    /// DMA_PAGES_MAX - the CPU maps it as one, as one framebuffer; the
+    /// GPU takes it as a list of pieces (virtio-gpu's
+    /// RESOURCE_ATTACH_BACKING has one entry a run). At `out`, room for
+    /// `1 + 2 * PIECES_MAX` u64s: how many runs, then each run's physical
+    /// address and pages. Only a display controller (PCI class 3): a
+    /// screen is the one buffer a device needs that is bigger than
+    /// DMA_PAGES_MAX - one 1024x768 screen is 3 MiB - and at most
+    /// SCREENS_PAGES_MAX in all, besides its DMA. Kept by whoever asks,
+    /// as DMA is. NotFound for any other device.
+    pub const DMA_PIECES: u64 = 8;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -2160,6 +2172,12 @@ pub mod device {
 
     /// Most DMA pages for one device: 2 MiB.
     pub const DMA_PAGES_MAX: u64 = 512;
+    /// The most runs DMA_PIECES makes: room for runs shorter than
+    /// DMA_PAGES_MAX when memory has no long one free.
+    pub const PIECES_MAX: usize = 64;
+    /// The most DMA_PIECES pages for one display controller: 16 MiB -
+    /// two 1920x1080 screens, or one 2560x1600.
+    pub const SCREENS_PAGES_MAX: u64 = 8 * DMA_PAGES_MAX;
 
     /// INTERRUPT's argument: the kind, and which of its entries (K79;
     /// only MSI-X has more than entry 0).

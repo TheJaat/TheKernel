@@ -291,6 +291,48 @@ impl MemoryObject {
         Some((object, start.as_u64()))
     }
 
+    /// `pages` fresh, zeroed frames in runs side by side of at most
+    /// `run_max` each, and the runs (where each starts, how many pages) -
+    /// for a GPU's screens (K232): bigger than one contiguous block may
+    /// be, mapped as one by the CPU, and a list of pieces for the device.
+    /// A run shorter than `run_max` when no run that long is free, down
+    /// to 16 pages. None if memory runs out, or it takes more than
+    /// `runs_max` runs (what it took is given back as it is dropped).
+    pub fn pieces(pages: u64, run_max: u64, runs_max: usize) -> Option<(MemoryObject, Vec<(u64, u64)>)> {
+        const RUN_MIN: u64 = 16;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        runs.try_reserve_exact(runs_max).ok()?;
+        let mut object = MemoryObject {
+            frames: Vec::new(),
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(0),
+            sealable: false,
+            paged: None,
+        };
+        object.frames.try_reserve_exact(pages as usize).ok()?;
+        let mut want = run_max.max(1);
+        while (object.frames.len() as u64) < pages {
+            if runs.len() == runs_max {
+                return None;
+            }
+            let size = want.min(pages - object.frames.len() as u64);
+            match mm::with_frames(|frames| frames.allocate_contiguous_for_program(size as usize)) {
+                Some(start) => {
+                    // SAFETY: fresh frames, through the direct map.
+                    unsafe { phys_to_virt(start).as_mut_ptr::<u8>().write_bytes(0, (size * PAGE_SIZE) as usize) };
+                    object.frames.extend((0..size).map(|n| PhysAddr::new(start.as_u64() + n * PAGE_SIZE)));
+                    runs.push((start.as_u64(), size));
+                }
+                None if size > RUN_MIN => want = (size / 2).max(RUN_MIN),
+                None => return None,
+            }
+        }
+        Some((object, runs))
+    }
+
     /// Fixed physical memory - a device's - starting at `physical`.
     pub fn device(physical: u64, bytes: u64, cache: Flags) -> MemoryObject {
         let first = physical & !(PAGE_SIZE - 1);
