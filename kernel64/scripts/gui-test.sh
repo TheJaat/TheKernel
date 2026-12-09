@@ -215,6 +215,19 @@ steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display 
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
 go 707 511; steps="$steps $MOVES"
+# The picture the windows are checked in, before the display crashes
+# below (its arrow starts again in the middle, the terminal where it
+# goes).
+steps="$steps !screendump,$LOG.end.ppm"
+# A display that crashes (K204): a counter's window is kept in the
+# display's hold and comes back with the display init starts again, its
+# program never knowing - asked to paint again, and given keys (Alt+Tab
+# to it, then +).
+# The new counter takes the focus: Alt+Tab back to the terminal before
+# typing (else "display crash" goes to counter - seen in the first run).
+steps="$steps $(keys 'counter') spc shift-7 ret see:[counter],window alt-tab see:focus:,window,1"
+steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
+steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -365,15 +378,26 @@ for why in filter(None, said):
     print("zoom: torn, and another picture whole: " + why)
 ' "$LOG.zoom.ppm" "$LOG.zoom-b.ppm" "$LOG.zoom-c.ppm" || fail "zoom 2 did not show every desktop pixel as a 2x2 square in any of three pictures (K127)"
 
+# K204: the display crashed on purpose; counter's window came back.
+said '\[display\] asked to crash: ending, for init to start it again' "display crash did not end the display (K204)"
+said '\[init\] display ended with code 1 - restarting it' "init did not start the display again (K204)"
+said '\[display\] window [0-9]+ "counter" kept across the restart: 240x110 at \(-?[0-9]+, [0-9]+\)' "counter's window did not come back with the new display (K204)"
+said '\[term\] the display was replaced' "the terminal did not open its window on the new display"
+AFTER=$(sed -n '/kept across the restart/,$p' "$LOG")
+echo "$AFTER" | grep -aq '\[counter\] high contrast off' || fail "counter was not asked to paint again after the restart (K204)"
+echo "$AFTER" | grep -aq '\[counter\] key +' || fail "counter's kept window did not get the + typed after the restart (K204)"
+echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "counter ended with the display: its window was not kept (K204)"
+
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
+[ -s "$LOG.end.ppm" ] || fail "no picture of the screen before the display crashed"
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
 # where the new terminal's grip was let go (K40), and nowhere else.
-python3 -I "$HERE/check-pixels.py" "$LOG.ppm" \
+python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
     "100,90=101C37:the desktop where the terminal was" \
     "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
-python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 707 511 || fail "the arrow is not where the pointer is"
+python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
 exit 0

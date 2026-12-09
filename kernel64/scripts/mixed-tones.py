@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""mixed-tones.py WAV A B: whether the recording's last tone has
+"""mixed-tones.py WAV A B: whether the recording's longest tone has
 frequency A all through it and frequency B in a part of it (K47's audio
 service: two programs' sound mixed).
 
-The last tone is found as wav-tones.py finds tones. It is cut in
+The longest tone is found as wav-tones.py finds tones. It is cut in
 windows of 50 ms; in each, the Goertzel power at A and at B (the
 strength of one frequency, as one bin of a Fourier transform) - square
 waves at 440 and 1000 Hz have no harmonics on each other. Each power
@@ -37,7 +37,9 @@ if start is not None:
 tones = [t for t in tones if t[1] - t[0] >= rate // 50]
 if not tones:
     sys.exit("mixed-tones: no tone")
-first, end = tones[-1]
+# The longest: the mixed one (3 s). It was the last until K237's test
+# played a quieter tone after it.
+first, end = max(tones, key=lambda t: t[1] - t[0])
 
 
 def power(piece, frequency):
@@ -57,6 +59,6 @@ for at in range(first, end - window, window):
     with_a += power(piece, a) / energy >= 0.15
     with_b += power(piece, b) / energy >= 0.15
 ms_b = with_b * 50
-print(f"mixed: last tone at {1000 * first // rate} ms, {1000 * (end - first) // rate} ms long; "
+print(f"mixed: longest tone at {1000 * first // rate} ms, {1000 * (end - first) // rate} ms long; "
       f"{a} Hz in {with_a} of {count} windows; {b} Hz in {with_b} windows ({ms_b} ms)")
 sys.exit(0 if with_a == count and count > 0 and 200 <= ms_b <= 400 else 1)
