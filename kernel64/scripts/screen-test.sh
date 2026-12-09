@@ -145,12 +145,15 @@ for y in range(0, height, 2):
     # two side by side in one resource, each output shown its part, and
     # the desktop spans them - 1280 + 1024 wide, each part at its own
     # monitor's scale. The pointer, moved 1000 to the right from the
-    # middle of the first, clicks on the second; both outputs are read
+    # middle of the first (in ten moves: QEMU's PS/2 mouse sends 127 at
+    # most a report and keeps the rest until the next move - in one move
+    # of 1000 the pointer went 635), clicks on the second; both outputs
+    # are read
     # back; and the benchmark runs on the two.
     TWO="$LOG.two"
     cp "$DISK" "$TWO.disk" || fail "cannot copy the disk"
     echo "Booting again with a GPU of two outputs, a second monitor turned on (log: $TWO)..."
-    DISK="$TWO.disk" SMP=1 KEYS="$(keys 'display accel 0') ret see:[display],pointer,acceleration,0 ctrl-alt-p see:2,monitor(s) !mouse_move,1000,0 !mouse_button,1 !mouse_button,0 see:left,button !screendump,$TWO.0.ppm,gpu0,0 !screendump,$TWO.1.ppm,gpu0,1 $(keys 'display bench') ret see:part,3: ~" \
+    DISK="$TWO.disk" SMP=1 KEYS="$(keys 'display accel 0') ret see:[display],pointer,acceleration,0 ctrl-alt-p see:2,monitor(s) !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_button,1 !mouse_button,0 see:left,button !screendump,$TWO.0.ppm,gpu0,0 !screendump,$TWO.1.ppm,gpu0,1 $(keys 'display bench') ret see:part,3: ~" \
         QEMU_ARGS="-vga none -device virtio-gpu-pci,id=gpu0,max_outputs=2,xres=2560,yres=1440" "$HERE/qemu-boot.sh" "$IMAGE" "$TWO" 120
     LOG=$TWO
     said '\[gpu\] virtio GPU at [0-9a-f:.]+: 1 screen\(s\) side by side, 2560x1440,' "the GPU's driver did not make the first output's 2560x1440"
