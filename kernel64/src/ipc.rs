@@ -1436,7 +1436,13 @@ pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error>
 pub fn hibernate_snapshot(system: Handle) -> Result<u64, Error> {
     use kernel64::hibernate;
     use kernel64::memory::addr::{phys_to_virt, PhysAddr, PAGE_SIZE};
-    require_system(system)?;
+    // DEBUG: this reads all of memory, keys included - not a right the
+    // handle every `uses system` program gets has (init keeps it for
+    // "system.debug").
+    match me()?.handles.lock().get(system, Rights(abi::rights::DEBUG))? {
+        Object::System => {}
+        _ => return Err(Error::WrongType),
+    }
     if !cfg!(target_arch = "x86_64") {
         return Err(Error::UnknownCall);
     }

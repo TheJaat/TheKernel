@@ -487,7 +487,9 @@ pub mod call {
     /// handle, as given to `top` and `ps`, may set it. 75: 73 and 74
     /// are taken on other branches (the mailbox's ids).
     pub const ENERGY_INFO: u64 = 75;
-    /// HIBERNATE_SNAPSHOT(system) (K245): a consistent copy of every used
+    /// HIBERNATE_SNAPSHOT(system) (K245): on the system handle **with
+    /// DEBUG** (init's "system.debug"; the "system" others get has not):
+    /// a consistent copy of every used
     /// frame of memory, made with interrupts off, as a new memory object
     /// (its layout: kernel64::hibernate) - for `hibernate`. Only with one
     /// CPU running (AccessDenied otherwise: the other CPUs are not yet
