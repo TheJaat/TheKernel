@@ -1,0 +1,313 @@
+//! Hibernation's two jumps on x86-64 (K245): saving the CPU where a
+//! snapshot is made, and coming back to it from another boot.
+//!
+//! The snapshot side (`save`): the callee-saved registers and the
+//! FPU's state are pushed exactly as `switch_context` pushes them, the
+//! stack pointer and the CPU's tables (CR3, GDTR, IDTR, TR, the MSRs
+//! the kernel sets) are kept in `CONTEXT`, and only then is the copy of
+//! memory made - so the copy holds all of it, `CONTEXT` included. The
+//! copy returns its count through `save`, as any call would.
+//!
+//! The resume side, in the next boot of the same kernel: ipc.rs's
+//! `hibernate_restore` puts the image's pages, a list of where each
+//! goes, `TRAMPOLINE`'s code and page tables of its own in frames none
+//! of the image's pages go to, and jumps to the trampoline. With
+//! nothing of the running kernel needed any more - no stack, no data -
+//! it copies every page to its frame, then jumps to `hibernate_resume`
+//! *in the copied kernel* (the old kernel's address of it, mapped in
+//! the trampoline's own tables to the old kernel's frame). That loads
+//! the old CR3 and tables and returns from `save` a second time, with
+//! RESUMED: the old kernel goes on from where the snapshot was made.
+//! Linux does the same (arch/x86/power/hibernate_asm_64.S): the boot
+//! kernel copies, the image kernel resumes itself.
+
+use core::arch::global_asm;
+
+use super::mmu::read_msr;
+
+/// What `save` returns the second time: abi's RESUMED.
+pub const RESUMED: u64 = abi::hibernate::RESUMED;
+
+/// The MSRs the kernel sets at boot whose values differ from one boot
+/// to the next (per-CPU blocks and the entry point move with the
+/// layout): FS_BASE, GS_BASE, KERNEL_GS_BASE, LSTAR, STAR, FMASK.
+/// EFER, PAT, SPEC_CTRL and the APIC's are the same in every boot of
+/// one kernel on one machine, and set by the boot that restores.
+const MSRS: [u32; 6] = [0xC000_0100, 0xC000_0101, 0xC000_0102, 0xC000_0082, 0xC000_0081, 0xC000_0084];
+
+/// The CPU at the snapshot. Offsets are the assembly's.
+#[repr(C, align(64))]
+pub struct Context {
+    /// 0: the stack pointer `save` left (the FPU block's address).
+    rsp: u64,
+    /// 8: CR3.
+    cr3: u64,
+    /// 16: GDTR (limit, then base at 18).
+    gdtr: [u8; 16],
+    /// 32: IDTR.
+    idtr: [u8; 16],
+    /// 48: the task register's selector.
+    tr: u64,
+    /// 56: how many of `msrs`.
+    msr_count: u64,
+    /// 64: (number, value) pairs.
+    msrs: [[u64; 2]; 8],
+}
+
+#[no_mangle]
+static mut HIBERNATE_CONTEXT: Context = Context { rsp: 0, cr3: 0, gdtr: [0; 16], idtr: [0; 16], tr: 0, msr_count: 0, msrs: [[0; 2]; 8] };
+
+global_asm!(
+    // save(copy: extern "C" fn(*mut u8) -> u64 = rdi, argument = rsi) -> u64
+    ".global hibernate_save",
+    "hibernate_save:",
+    "    push rbp",
+    "    push rbx",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    // The FPU block below, as switch_context makes it (see there).
+    "    mov rax, rsp",
+    "    mov rcx, [rip + {area}]",
+    "    sub rsp, rcx",
+    "    sub rsp, 64",
+    "    and rsp, -64",
+    "    mov [rsp + rcx], rax",
+    "    cmp byte ptr [rip + {xsave}], 0",
+    "    je 1f",
+    "    xor eax, eax",
+    "    mov [rsp + 512], rax",
+    "    mov [rsp + 520], rax",
+    "    mov [rsp + 528], rax",
+    "    mov [rsp + 536], rax",
+    "    mov [rsp + 544], rax",
+    "    mov [rsp + 552], rax",
+    "    mov [rsp + 560], rax",
+    "    mov [rsp + 568], rax",
+    "    mov eax, -1",
+    "    mov edx, -1",
+    "    xsave64 [rsp]",
+    "    jmp 2f",
+    "1:  fxsave64 [rsp]",
+    "2:  lea r8, [rip + HIBERNATE_CONTEXT]",
+    "    mov [r8], rsp",
+    "    mov rax, cr3",
+    "    mov [r8 + 8], rax",
+    "    sgdt [r8 + 16]",
+    "    sidt [r8 + 32]",
+    "    xor eax, eax",
+    "    str ax",
+    "    mov [r8 + 48], rax",
+    // The copy, on this stack below the block (64-byte aligned, so 16
+    // at the call as the ABI wants).
+    "    mov rax, rdi",
+    "    mov rdi, rsi",
+    "    call rax",
+    // Back from the copy: its count in RAX; the block left as it was.
+    "    mov rcx, [rip + {area}]",
+    "    mov rsp, [rsp + rcx]",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbx",
+    "    pop rbp",
+    "    ret",
+    "",
+    // The copied kernel's way back in (old CR3 = rdi), jumped to by the
+    // trampoline under its own page tables, which map this page too.
+    ".global hibernate_resume",
+    "hibernate_resume:",
+    "    mov cr3, rdi",
+    // Every TLB entry dropped, global ones too (the boot that restored
+    // had its own kernel at these addresses): CR4.PGE off and on.
+    "    mov rax, cr4",
+    "    mov rcx, rax",
+    "    xor rcx, 0x80",
+    "    mov cr4, rcx",
+    "    mov cr4, rax",
+    "    lea r8, [rip + HIBERNATE_CONTEXT]",
+    "    lgdt [r8 + 16]",
+    "    lidt [r8 + 32]",
+    // The TSS's descriptor is marked busy in the copied GDT (it was
+    // loaded when copied): ltr faults on a busy one, so clear it.
+    "    mov rax, [r8 + 48]",
+    "    mov rdx, [r8 + 18]",
+    "    and byte ptr [rdx + rax + 5], 0xFD",
+    "    ltr ax",
+    "    mov r9, [r8 + 56]",
+    "    lea r10, [r8 + 64]",
+    "3:  test r9, r9",
+    "    jz 4f",
+    "    mov ecx, [r10]",
+    "    mov eax, [r10 + 8]",
+    "    mov edx, [r10 + 12]",
+    "    wrmsr",
+    "    add r10, 16",
+    "    dec r9",
+    "    jmp 3b",
+    "4:  mov rsp, [r8]",
+    "    cmp byte ptr [rip + {xsave}], 0",
+    "    je 5f",
+    "    mov eax, -1",
+    "    mov edx, -1",
+    "    xrstor64 [rsp]",
+    "    jmp 6f",
+    "5:  fxrstor64 [rsp]",
+    "6:  mov rcx, [rip + {area}]",
+    "    mov rsp, [rsp + rcx]",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbx",
+    "    pop rbp",
+    "    mov rax, {resumed}",
+    "    ret",
+    ".global hibernate_resume_end",
+    "hibernate_resume_end:",
+    "",
+    // The trampoline: copied into a free page and run from there.
+    // (list = rdi: the first list page, by the direct map; offset =
+    // rsi: the direct map's; old CR3 = rdx; hibernate_resume's old
+    // address = rcx; its own tables = r8). Uses no stack and no data
+    // but its arguments: everything else is overwritten as it runs.
+    // A list page: [count, next page (physical, 0 at the end), then
+    // count (destination, source) pairs, physical].
+    ".global hibernate_trampoline",
+    "hibernate_trampoline:",
+    "    mov cr3, r8",
+    "    cld",
+    "    mov r12, rdi",
+    "    mov r13, rsi",
+    "    mov r14, rdx",
+    "    mov r15, rcx",
+    "7:  mov rbx, [r12]",
+    "    lea rbp, [r12 + 16]",
+    "8:  test rbx, rbx",
+    "    jz 9f",
+    "    mov rdi, [rbp]",
+    "    add rdi, r13",
+    "    mov rsi, [rbp + 8]",
+    "    add rsi, r13",
+    "    mov ecx, 512",
+    "    rep movsq",
+    "    add rbp, 16",
+    "    dec rbx",
+    "    jmp 8b",
+    "9:  mov r12, [r12 + 8]",
+    "    test r12, r12",
+    "    jz 10f",
+    "    add r12, r13",
+    "    jmp 7b",
+    // Global TLB entries of the boot that restored may map the old
+    // kernel's addresses to its own frames: dropped before the jump.
+    "10: mov rax, cr4",
+    "    mov rcx, rax",
+    "    xor rcx, 0x80",
+    "    mov cr4, rcx",
+    "    mov cr4, rax",
+    "    mov rdi, r14",
+    "    jmp r15",
+    ".global hibernate_trampoline_end",
+    "hibernate_trampoline_end:",
+    area = sym super::context::AREA,
+    xsave = sym super::context::XSAVE,
+    resumed = const RESUMED,
+);
+
+// The way into the trampoline. This kernel's direct map is not
+// executable (NX), so the trampoline - in a frame reached through it -
+// cannot be called there: this stub, in the kernel's text, switches to
+// the trampoline's own tables (which map that frame executable, and
+// this page as it is) and jumps. A page of its own, so that mapping it
+// never collides with the image kernel's `hibernate_resume`, mapped at
+// the same address to the frame the image kernel had it in. (The first
+// boot of power-4's test: "kernel instruction fetch at 0xffff8000...:
+// protection violation".)
+global_asm!(
+    ".pushsection .text.hibernate_enter, \"ax\"",
+    ".balign 4096",
+    ".global hibernate_enter",
+    "hibernate_enter:", // (the trampoline's five arguments, its address = r9)
+    "    mov cr3, r8",
+    "    jmp r9",
+    ".balign 4096",
+    ".popsection",
+);
+
+extern "C" {
+    static hibernate_enter: u8;
+    fn hibernate_save(copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8) -> u64;
+    static hibernate_resume: u8;
+    static hibernate_resume_end: u8;
+    static hibernate_trampoline: u8;
+    static hibernate_trampoline_end: u8;
+}
+
+/// Saves the CPU and calls `copy(argument)`: its result - or RESUMED
+/// when the copy it made is resumed in a later boot.
+///
+/// # Safety
+/// Interrupts off, one CPU running; `copy` must not switch threads.
+pub unsafe fn save(copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8) -> u64 {
+    // SAFETY: one CPU, interrupts off (the caller's word): nothing else
+    // touches the context.
+    unsafe {
+        let context = &mut *(&raw mut HIBERNATE_CONTEXT);
+        for (slot, msr) in context.msrs.iter_mut().zip(MSRS) {
+            *slot = [u64::from(msr), read_msr(msr)];
+        }
+        context.msr_count = MSRS.len() as u64;
+        hibernate_save(copy, argument)
+    }
+}
+
+/// The CR3 `save` kept: the copied kernel's tables.
+pub fn saved_cr3() -> u64 {
+    // SAFETY: a plain read; written only by `save`, on this CPU.
+    unsafe { (*(&raw const HIBERNATE_CONTEXT)).cr3 }
+}
+
+/// `hibernate_resume`'s address, and its code (to check the image's
+/// kernel is this one, byte for byte, where it will be jumped to).
+pub fn resume_entry() -> (u64, &'static [u8]) {
+    // SAFETY: two labels of this module's assembly, the first before
+    // the second, in the kernel's text.
+    unsafe {
+        let start = &raw const hibernate_resume;
+        let end = &raw const hibernate_resume_end;
+        (start as u64, core::slice::from_raw_parts(start, end as usize - start as usize))
+    }
+}
+
+/// The stub that enters the trampoline: its (page-aligned) address.
+pub fn enter() -> u64 {
+    &raw const hibernate_enter as u64
+}
+
+/// The trampoline's code, to copy into a page of its own.
+pub fn trampoline() -> &'static [u8] {
+    // SAFETY: as for `resume_entry`.
+    unsafe {
+        let start = &raw const hibernate_trampoline;
+        let end = &raw const hibernate_trampoline_end;
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
+/// The kernel's code, from the linker script's marks: hashed into an
+/// image, to restore only an image of this kernel.
+pub fn text() -> &'static [u8] {
+    extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+    }
+    // SAFETY: the linker script's two marks around .text, mapped for
+    // as long as the kernel runs, read only.
+    unsafe {
+        let start = &raw const __text_start;
+        core::slice::from_raw_parts(start, &raw const __text_end as usize - start as usize)
+    }
+}

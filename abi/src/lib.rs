@@ -497,6 +497,17 @@ pub mod call {
     /// much memory free as is used (OutOfMemory). 76: claimed in the
     /// mailbox with this branch.
     pub const HIBERNATE_SNAPSHOT: u64 = 76;
+    /// HIBERNATE_RESTORE(system, memory) (K245's resume, power-4): on the
+    /// system handle with DEBUG, the image of a snapshot (laid out as
+    /// HIBERNATE_SNAPSHOT's object, by `hibernate resume`) replaces all
+    /// of memory, and the kernel and every program in it go on from the
+    /// snapshot - its HIBERNATE_SNAPSHOT returning hibernate::RESUMED.
+    /// Returns only if refused: AccessDenied with more than one CPU,
+    /// InvalidArgument for an image of another kernel (its text's hash)
+    /// or of a machine with other memory, OutOfMemory without room to
+    /// work. x86 only (UnknownCall elsewhere). 77: claimed in the
+    /// mailbox with power-4.
+    pub const HIBERNATE_RESTORE: u64 = 77;
 }
 
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there
@@ -1593,6 +1604,13 @@ impl Error {
             _ => None,
         }
     }
+}
+
+/// Hibernation (K245).
+pub mod hibernate {
+    /// What HIBERNATE_SNAPSHOT returns in the program that asked for the
+    /// snapshot when a later boot restores it: no handle is this big.
+    pub const RESUMED: u64 = 1 << 62;
 }
 
 /// Packs a result into RAX.
