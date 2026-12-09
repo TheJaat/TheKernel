@@ -70,6 +70,8 @@ struct Intel {
     /// "Every function not named by another unit" (INCLUDE_PCI_ALL).
     all: bool,
     scope: Vec<(u8, u8, u8)>,
+    /// Buses below a bridge its scope names as a bridge.
+    below: Vec<(u8, u8)>,
     /// RMRRs for its functions: (bus, device, function, start, end
     /// inclusive).
     reserved: Vec<(u8, u8, u8, u64, u64)>,
@@ -119,7 +121,7 @@ impl Unit for Intel {
         true
     }
     fn claims(&self, address: Address) -> Claim {
-        if self.scope.contains(&(address.bus, address.device, address.function)) {
+        if self.scope.contains(&(address.bus, address.device, address.function)) || self.below.iter().any(|&(first, last)| (first..=last).contains(&address.bus)) {
             Claim::Named
         } else if self.all {
             Claim::All
@@ -182,10 +184,23 @@ impl Unit for Intel {
 pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
     let memory = mm::DirectMap;
     let table = Acpi::new(&memory, rsdp).and_then(|acpi| acpi.find(&memory, b"DMAR")).ok()?;
-    let dmar = match Dmar::parse(&table) {
+    let mut dmar = match Dmar::parse(&table) {
         Ok(dmar) => dmar,
         Err(_) => return Some(Err("its DMAR table is malformed")),
     };
+    // Scopes that name a device behind a bridge (a root port's device,
+    // say) by its path: followed through the bridges' bus numbers, as
+    // the firmware left them - read before any driver can change them.
+    dmar.resolve(|bus, device, function| {
+        let address = Address { bus, device, function };
+        let mut config = crate::arch::pci::Config;
+        use kernel64::pci::ConfigSpace;
+        if config.read16(address, 0) == 0xFFFF || config.read8(address, 0x0E) & 0x7F != 1 {
+            return None; // nothing there, or not a bridge
+        }
+        let buses = config.read32(address, 0x18);
+        Some(((buses >> 8) as u8, (buses >> 16) as u8))
+    });
     let mut units: Vec<Box<dyn Unit>> = Vec::new();
     let mut lines = Vec::new();
     for unit in &dmar.units {
@@ -193,7 +208,11 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
             "[iommu] DMAR: a remapping unit at {:#x}, segment {}, for {}",
             unit.registers,
             unit.segment,
-            if unit.all { alloc::format!("every function ({} named)", unit.scope.len()) } else { alloc::format!("{} named function(s)", unit.scope.len()) }
+            if unit.all {
+                alloc::format!("every function ({} named)", unit.scope.len())
+            } else {
+                alloc::format!("{} named function(s){}", unit.scope.len(), if unit.below.is_empty() { "" } else { " and the buses below a bridge" })
+            }
         );
         // QEMU 10's names each function on the bus rather than saying
         // "all" (bug 1 of entry 317): with one unit, it takes them all,
@@ -208,7 +227,7 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
             kprintln!("[iommu] more than {MOST} units: the one at {:#x} and those after are not used", unit.registers);
             break;
         }
-        match start(unit.registers, all, unit.scope.clone(), &dmar, units.len()) {
+        match start(unit.registers, all, (unit.scope.clone(), unit.below.clone()), &dmar, units.len()) {
             Ok((intel, line)) => {
                 units.push(Box::new(intel));
                 lines.push(line);
@@ -223,7 +242,7 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
 }
 
 /// One unit set up: its root table taken, translation off.
-fn start(registers: u64, all: bool, scope: Vec<(u8, u8, u8)>, dmar: &Dmar, slot: usize) -> Result<(Intel, String), &'static str> {
+fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8, u8)>), dmar: &Dmar, slot: usize) -> Result<(Intel, String), &'static str> {
     let base = mm::map_mmio(registers, PAGE);
     let (version, cap, ecap) = (read32(base, reg::VERSION), read64(base, reg::CAPABILITY), read64(base, reg::EXTENDED));
     let levels = if reg::walks(cap, 4) {
@@ -237,7 +256,7 @@ fn start(registers: u64, all: bool, scope: Vec<(u8, u8, u8)>, dmar: &Dmar, slot:
     // Its RMRRs: those for the functions it claims. (With several units
     // a function's RMRR is kept by each; only the claiming unit maps.)
     let reserved = dmar.reserved.clone();
-    let unit = Intel { base, cap, ecap, levels, root, all, scope, reserved, on: false };
+    let unit = Intel { base, cap, ecap, levels, root, all, scope, below, reserved, on: false };
     // Off, if the firmware left it on, before the tables change.
     if read32(base, reg::STATUS) & reg::TRANSLATION != 0 {
         let status = read32(base, reg::STATUS);
