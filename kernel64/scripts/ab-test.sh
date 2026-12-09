@@ -75,7 +75,10 @@ state() { # boot.state, as the host reads it
 # What this script makes, from a run before - not "$LOG".*, which the
 # test disk is among ($LOG.disk, and make-test-disk's files beside it).
 rm -f "$LOG.esp" "$LOG.drive" "$LOG.state" "$LOG.junk" "$LOG.menu" "$LOG.a" "$LOG".bios-*
-"$MKFS_FAT" -C -n TAAJESP "$LOG.esp" 16384 > /dev/null || fail "cannot make the EFI system partition"
+# 24 MiB: kernels try copies a new kernel beside A and B, three kernels
+# at once, and at 16 MiB three of 5436 KiB (TheTaaJ query-1, whose file
+# service the kernel carries) did not fit: "no room left".
+"$MKFS_FAT" -C -n TAAJESP "$LOG.esp" 24576 > /dev/null || fail "cannot make the EFI system partition"
 mmd -i "$LOG.esp" ::/EFI ::/EFI/BOOT ::/kernel || fail "mmd"
 mcopy -i "$LOG.esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$LOG.esp" "$KERNEL" ::/kernel/kernel.elf \
     && mcopy -i "$LOG.esp" "$KERNEL" ::/kernel/kernel-b.elf || fail "mcopy"
