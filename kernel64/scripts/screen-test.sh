@@ -32,7 +32,9 @@ said() {
 
 # keys WORDS: a command line of letters and spaces, as key names.
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g'
+    # key-names.py, as every boot test should: a lone "/" or "." is a
+    # qemu-boot.sh step, not a key (desktop-7's bug 1).
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 
 # The mouse's moves are checked to the pixel, so its acceleration (K46)
@@ -127,8 +129,18 @@ for y in range(0, height, 2):
     GPU="$LOG.gpu"
     cp "$DISK" "$GPU.disk" || fail "cannot copy the disk"
     echo "Booting again with a virtio GPU for a screen (log: $GPU)..."
-    DISK="$GPU.disk" SMP=1 KEYS="$(keys 'echo gpu') ret ~ see:first,flush !screendump,$GPU.ppm" \
-        QEMU_ARGS="-vga none -device virtio-gpu-pci" "$HERE/qemu-boot.sh" "$IMAGE" "$GPU" 60
+    # Then its driver ended nine times (desktop-8: `service restart gpu`,
+    # init's kill), each time started again by init on the same screen:
+    # the same memory and size, the display none the wiser - more times
+    # than the kernel's budget would have allowed fresh screens (eight
+    # of 1280x800 in 32 MiB) had they been asked for again and not
+    # given back. A picture after the last.
+    RESTARTS=""
+    for n in 1 2 3 4 5 6 7 8 9; do
+        RESTARTS="$RESTARTS $(keys 'service restart gpu') ret see:[gpu],started,again,($n)"
+    done
+    DISK="$GPU.disk" SMP=1 KEYS="$(keys 'echo gpu') ret ~ see:first,flush !screendump,$GPU.ppm$RESTARTS $(keys 'echo after') ret ~ !screendump,$GPU.again.ppm" \
+        QEMU_ARGS="-vga none -device virtio-gpu-pci" "$HERE/qemu-boot.sh" "$IMAGE" "$GPU" 120
     LOG=$GPU
     said '\[gpu\] virtio GPU at [0-9a-f:.]+: 1 screen\(s\) side by side, 1280x800, one 1280x800 framebuffer in [0-9]+ pieces' "the GPU's driver did not make its 1280x800 screen in pieces"
     # One output, one screen's memory (desktop-7): 1280x800x4 is 4000
@@ -140,6 +152,17 @@ for y in range(0, height, 2):
     said '\[gpu\] the display.s first flush shown' "the display's changes were not flushed to the GPU"
     said '\[shell\] ran "echo gpu"' "the shell did not run a line typed on the GPU's screen"
     [ -s "$GPU.ppm" ] || fail "no picture of the GPU's screen"
+    # The kernel gives a display controller's screens' budget back when
+    # their memory is freed (desktop-8): its own check, before init.
+    said '\[selftest\] [0-9a-f:.]+: its screens. memory, a quarter of the budget 9 times, each given back when freed' "the kernel did not give the screens' budget back when their memory was freed"
+    for n in 1 2 3 4 5 6 7 8 9; do
+        said "\\[init\\] the GPU's driver ended: starting it again \\($n\\), on the same screen" "init did not start the GPU's driver again (restart $n)"
+        said "\\[gpu\\] started again \\($n\\): the screen as before, 1280x800 on 1 output\\(s\\), in the same [0-9]+ pieces" "the GPU's driver, started again ($n), did not show the same 1280x800 screen"
+    done
+    grep -aq "not started again\|would not start again\|could not be shown" "$LOG" && fail "the GPU's driver was not started again on its screen"
+    said '\[shell\] ran "echo after"' "the shell did not run a line typed after the GPU's driver restarts"
+    [ -s "$GPU.again.ppm" ] || fail "no picture of the GPU's screen after its driver's restarts"
+    python3 -I "$HERE/check-pixels.py" "$GPU.again.ppm" "5,5=E8A838:the band, amber, after nine restarts of the GPU's driver" || fail "the GPU's screen does not show the desktop after its driver's restarts"
     python3 -I "$HERE/check-pixels.py" "$GPU.ppm" "5,5=E8A838:the band, amber, on the GPU's screen" || fail "the GPU's screen does not show the desktop"
 
     # Two monitors (K232): a GPU with two outputs, the first a 2560x1440

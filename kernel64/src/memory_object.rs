@@ -211,6 +211,12 @@ pub struct MemoryObject {
     sealable: bool,
     /// A paged object's pages (K88); None for every other.
     paged: Option<Box<Paged>>,
+    /// What it holds of something else, given back when it goes - before
+    /// its frames are: a display controller's screens hold the device's
+    /// budget for them and its IOMMU mappings (`device::ScreensGrant`).
+    /// Without this a restarted GPU driver's new screens counted against
+    /// a budget never given back.
+    on_free: Option<Box<dyn Send + Sync>>,
 }
 
 /// Frames in a big page: 512, a 2 MiB page (fewer bigger ones with
@@ -232,6 +238,7 @@ impl MemoryObject {
             writers: AtomicU64::new(0),
             sealable: true,
             paged: None,
+            on_free: None,
         };
         // The list's room first, refused rather than a panic if the heap
         // has none (K85); then a program's frames, outside the kernel's
@@ -287,6 +294,7 @@ impl MemoryObject {
             writers: AtomicU64::new(0),
             sealable: false,
             paged: None,
+            on_free: None,
         };
         Some((object, start.as_u64()))
     }
@@ -298,6 +306,12 @@ impl MemoryObject {
     /// A run shorter than `run_max` when no run that long is free, down
     /// to 16 pages. None if memory runs out, or it takes more than
     /// `runs_max` runs (what it took is given back as it is dropped).
+    /// Gives `grant` back when this object goes (dropped before its
+    /// frames are freed).
+    pub fn hold_until_freed(&mut self, grant: Box<dyn Send + Sync>) {
+        self.on_free = Some(grant);
+    }
+
     pub fn pieces(pages: u64, run_max: u64, runs_max: usize) -> Option<(MemoryObject, Vec<(u64, u64)>)> {
         const RUN_MIN: u64 = 16;
         let mut runs: Vec<(u64, u64)> = Vec::new();
@@ -311,6 +325,7 @@ impl MemoryObject {
             writers: AtomicU64::new(0),
             sealable: false,
             paged: None,
+            on_free: None,
         };
         object.frames.try_reserve_exact(pages as usize).ok()?;
         let mut want = run_max.max(1);
@@ -338,7 +353,7 @@ impl MemoryObject {
         let first = physical & !(PAGE_SIZE - 1);
         let end = (physical + bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let frames = (first..end).step_by(PAGE_SIZE as usize).map(PhysAddr::new).collect();
-        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None }
+        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None, on_free: None }
     }
 
     /// A paged object of `pages` pages, none there yet (K88): asked of
@@ -367,6 +382,7 @@ impl MemoryObject {
             writers: AtomicU64::new(0),
             sealable: false,
             paged: Some(Box::new(paged)),
+            on_free: None,
         })
     }
 
@@ -489,6 +505,9 @@ impl kernel64::elf::Source for MemoryObject {
 
 impl Drop for MemoryObject {
     fn drop(&mut self) {
+        // First what it holds of others (its device's mappings of it),
+        // so that nothing reaches its frames once they are free.
+        drop(self.on_free.take());
         // A paged object's pages that are there (K88): charged one by
         // one as they came.
         if let Some(paged) = &self.paged {

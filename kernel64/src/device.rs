@@ -51,9 +51,12 @@ pub struct Device {
     interrupts: SpinLock<Vec<(u64, u16, &'static InterruptLine)>>,
     /// DMA pages given for it so far, at most op::DMA_PAGES_MAX.
     dma_pages: AtomicU64,
-    /// A display controller's screens' pages given so far (K232,
-    /// DMA_PIECES), at most op::SCREENS_PAGES_MAX.
-    screen_pages: AtomicU64,
+    /// A display controller's screens' pages alive now (K232,
+    /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
+    /// gives its pages back when it is freed (`ScreensGrant`), so a
+    /// restarted driver - or one that lays its screens out again - has
+    /// the whole budget, not what earlier ones left.
+    screen_pages: Arc<AtomicU64>,
     /// Whether its decoding is on (PCI).
     decoding: AtomicBool,
     /// Whether its DMA sees the CPUs' caches (K164): if not, its driver
@@ -62,6 +65,32 @@ pub struct Device {
     /// The bus-master object its driver holds, if one is alive (K77):
     /// bus mastering is on exactly while one is.
     master: SpinLock<Weak<BusMaster>>,
+}
+
+/// A display controller's screens' hold on its device (K232): the
+/// pages counted in its budget, and the runs mapped for it in the
+/// IOMMU. Kept by the screens' memory object, and given back when the
+/// object is freed - the last handle closed, its maps gone - so that a
+/// driver restarted any number of times has its whole budget.
+struct ScreensGrant {
+    budget: Arc<AtomicU64>,
+    pages: u64,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    address: kernel64::pci::Address,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    runs: Vec<(u64, u64)>,
+}
+
+impl Drop for ScreensGrant {
+    fn drop(&mut self) {
+        // The device's view first (it reaches the frames no more once
+        // this returns), then the budget.
+        #[cfg(target_arch = "x86_64")]
+        for &(physical, run) in &self.runs {
+            crate::iommu::unmap(self.address, physical, run);
+        }
+        self.budget.fetch_sub(self.pages, Ordering::AcqRel);
+    }
 }
 
 /// While one of these is alive - a driver's handle to it, or a copy -
@@ -117,7 +146,7 @@ impl Device {
             coherent,
             interrupts: SpinLock::new(Vec::new()),
             dma_pages: AtomicU64::new(0),
-            screen_pages: AtomicU64::new(0),
+            screen_pages: Arc::new(AtomicU64::new(0)),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
         }
@@ -190,7 +219,31 @@ impl Device {
                 kprintln!("[iommu] {address}: its screens' memory could not be mapped for it");
             }
         }
+        let mut held = Vec::new();
+        held.try_reserve_exact(runs.len()).map_err(|_| Error::OutOfMemory)?;
+        held.extend_from_slice(&runs);
+        memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held }));
         Ok((memory, runs))
+    }
+
+    /// Asks for a quarter of the screens' budget nine times, freeing
+    /// each before the next: with the budget given back (ScreensGrant)
+    /// every ask succeeds and nothing is counted after; without it the
+    /// fifth fails. Run once per display controller, before its driver
+    /// has anything. How many asks succeeded, or what went wrong.
+    pub fn screens_selftest(&self) -> Result<u32, &'static str> {
+        const TIMES: u32 = 9;
+        for _ in 0..TIMES {
+            let (memory, runs) = self.dma_pieces(op::SCREENS_PAGES_MAX / 4).map_err(|_| "an ask was refused: the budget was not given back")?;
+            if runs.iter().map(|r| r.1).sum::<u64>() != op::SCREENS_PAGES_MAX / 4 {
+                return Err("its runs do not add up to what was asked");
+            }
+            drop(memory);
+        }
+        match self.screen_pages.load(Ordering::Acquire) {
+            0 => Ok(TIMES),
+            _ => Err("pages still counted after every object was freed"),
+        }
     }
 
     /// Contiguous memory for it to DMA to, and where it is - mapped for
