@@ -385,7 +385,7 @@ FIRST=$(grep -aoE '\[shell\] line: "echo done" \(process [0-9]+\)' "$LOG" | grep
 SECOND=$(grep -aoE '\[shell\] line: "echo two" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tr -d ')')
 [ -n "$SECOND" ] || fail "\"echo two\", typed into the new terminal, was not run"
 [ "$SECOND" != "$FIRST" ] || fail "\"echo two\" was run by the first terminal's shell (process $FIRST), not the new one's"
-said "\\[term\\] window $EXTRA: now 39x15" "the new terminal did not take 39x15 cells for its new size (K40)"
+said "\\[term\\] window $EXTRA: now 39x15, its text wrapped again" "the new terminal did not take 39x15 cells for its new size, its text wrapped again (K40, term-19)"
 said "\\[display\\] window $EXTRA resized to 480x312" "the new terminal's window did not take its new size (K40)"
 said "\\[term\\] window $EXTRA: told its size, 39x15" "stty size in the new terminal did not say 39x15 (K40)"
 said '\[shell\] exit: this terminal.s shell ends' "\"exit\" did not end the new terminal's shell"
