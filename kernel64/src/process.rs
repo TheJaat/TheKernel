@@ -870,6 +870,19 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
     let mut shoot = false;
     let fault = {
         let mappings = process.mappings.lock();
+        // Its pages are being changed, a chunk at a time with the locks
+        // let go between (K?-long-unmap): the instruction runs again
+        // once the walker has had the CPU - by then this page is
+        // settled, or will be at a later try. Not NotOurs: the memory
+        // is still the program's. The CPU is given up first (below, no
+        // lock held), so that on one CPU the toucher does not spin its
+        // whole time slice while the walker waits to run; a fault may
+        // wait here, as a paged one already does (`paged_fault`).
+        if matches!(mappings.find(address), Some((_, Mapping::Reserved(protections))) if protections.walked(address)) {
+            drop(mappings);
+            crate::threads::yield_now();
+            return Fault::Filled;
+        }
         let mut tables = process.tables.lock();
         let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
         fill(&process, &mappings, tables, address, write, &mut shoot)
@@ -1177,11 +1190,6 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         Access::ReadWrite
     } else {
         match mappings.find(address) {
-            // Its pages are being changed, a chunk at a time with the
-            // locks let go between (K?-long-unmap): run the instruction
-            // again - by then this page is settled, or will be at a
-            // later try. Not NotOurs: the memory is still the program's.
-            Some((_, Mapping::Reserved(protections))) if protections.walked(address) => return Fault::Filled,
             Some((_, Mapping::Reserved(protections))) => protections.at(address),
             _ => return Fault::NotOurs,
         }
