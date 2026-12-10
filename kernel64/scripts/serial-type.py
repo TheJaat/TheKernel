@@ -20,10 +20,15 @@ LOG is the machine's serial output, read to know when to go on:
   see~~:WORD
        the same, ninety seconds at most: for something that takes a
        while (netbench's measurements, K53)
+  next:WORD
+       wait until WORD is in the log after the last key was sent - ten
+       seconds at most: for what that key makes happen, when the same
+       words were said before (focus-check-1; as in qemu-boot.sh)
 
 One key at a time, with a pause: a person typing, not a burst. Before
 Ctrl+C the pause is longer: what it stops is given time to start.
 """
+import os
 import sys
 import time
 
@@ -57,10 +62,26 @@ def wait_until(condition, seconds):
     return False
 
 
+def size(log):
+    try:
+        return os.path.getsize(log)
+    except OSError:
+        return 0
+
+
+def count_after(log, what, offset):
+    try:
+        with open(log, "rb") as f:
+            f.seek(offset)
+            return f.read().count(what)
+    except OSError:
+        return 0
+
+
 def main():
     log, fifo, keys = sys.argv[1], sys.argv[2], sys.argv[3:]
     for key in keys:
-        if key not in ("/", "~", "~~") and not key.startswith(("see:", "see~~:")):
+        if key not in ("/", "~", "~~") and not key.startswith(("see:", "see~~:", "next:")):
             key_bytes(key)      # a key with no bytes: said before anything is typed
     # Counted before a key is sent, not when a wait begins: a driver that
     # crashes is back, and a line has run, within moments under KVM, and a
@@ -84,6 +105,8 @@ def main():
 
     # The log as it was at the last Enter, for "see:".
     before = b""
+    # Its size when the last key was sent, for "next:".
+    mark = size(log)
     with open(fifo, "wb", buffering=0) as line:
         for key in keys:
             if key == "/":
@@ -93,6 +116,9 @@ def main():
                 # far: one typed to a program that reads it is not the
                 # shell's, and that count is never reached.)
                 has_run(90 if key == "~~" else 10)
+            elif key.startswith("next:"):
+                word = key[5:].replace(",", " ").encode()
+                wait_until(lambda: count_after(log, word, mark) > 0, 10)
             elif key.startswith(("see:", "see~~:")):
                 long_wait = key.startswith("see~~:")
                 word = key.split(":", 1)[1].replace(",", " ").encode()
@@ -119,6 +145,7 @@ def main():
                     # not have said its first line yet.
                     wait_until(lambda: count(log, STARTED) > started_before, 10)
                     time.sleep(0.3)
+                mark = size(log)
                 line.write(key_bytes(key))
                 time.sleep(0.02)
         # Wait until the last line typed has run.

@@ -83,7 +83,7 @@ def lines(keys):
     text, plain = b"", True
     layout = None  # US: the keys' own characters
     for key in keys:
-        if key in NOT_KEYS or key[:4] == "see:":
+        if key in NOT_KEYS or key[:4] == "see:" or key[:5] == "next:":
             continue
         if key[:1] in ("!", "@"):
             # The pointer, or a monitor command: whatever was typed before it

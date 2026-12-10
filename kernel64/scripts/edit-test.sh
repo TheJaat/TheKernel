@@ -127,7 +127,7 @@ steps="$steps $(keys 'edit note') ret see:window,4,open"
 # 72 pixels in.
 go 183 273; steps="$steps $MOVES $(click) $(keys 'big ') ctrl-s see:note:,26,bytes z"
 # Its close box: 14x14 at (1005, 219).
-go 1012 226; steps="$steps $MOVES $(click) see:asked,again $(click) see:window,4,closed"
+go 1012 226; steps="$steps $MOVES $(click) next:asked,again $(click) see:window,4,closed"
 # J49 and K43, in window 5 (above). The file is put on the disk here.
 FIRST='Grüße Ж ש 中 and more'
 printf '%s\nsecond line\nthird line' "$FIRST" > "$LOG.utf8"
@@ -138,7 +138,7 @@ steps="$steps down see:nothing,selected home ctrl-shift-v see:[edit],pasted"
 steps="$steps ctrl-z see:[edit],undone ctrl-y see:[edit],redone"
 steps="$steps ctrl-f $(keys 'third') ctrl-j see:[edit],found"
 steps="$steps ctrl-l 1 ctrl-j see:went,to,a,line ctrl-w see:[edit],wrapped"
-steps="$steps ctrl-l 3 ctrl-j shift-end see:to,line,3 ctrl-shift-x see:[edit],cut"
+steps="$steps ctrl-l 3 ctrl-j shift-end next:to,line,3 ctrl-shift-x see:[edit],cut"
 # The menu bar (K118): F10, Right twice to Search, its third entry -
 # Go to line, asked in a dialog (K121) - and line 2.
 # Each picture after edit says it has drawn what it shows: the log line
@@ -146,7 +146,7 @@ steps="$steps ctrl-l 3 ctrl-j shift-end see:to,line,3 ctrl-shift-x see:[edit],cu
 # dialog is window 5's fourth: find, two go-tos, this one.
 steps="$steps f10 see:menu,bar,opened right right down down see:drawn:,the,Search,menu,with,Go,to,line,selected !screendump,$LOG.menu.ppm"
 steps="$steps ctrl-j see:menu:,Search,Go,to,line see:drawn:,dialog,4 !screendump,$LOG.dialog.ppm"
-steps="$steps 2 ctrl-j see:answered:,2 f10 esc see:menu,bar,opened"
+steps="$steps 2 ctrl-j see:answered:,2 f10 next:menu,bar,opened esc"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
 # The applications (K121) and the pictures (K122): in pics/, a JPEG, a

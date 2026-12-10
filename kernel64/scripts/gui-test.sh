@@ -135,7 +135,7 @@ steps="$(keys 'counter') spc shift-7 ret see:[counter],window"
 [ "$ARCH" = aarch64 ] && steps="$steps @use,Tablet"
 go 265 247; steps="$steps $MOVES $(click) see:clicks:,1 shift-equal a see:key,a"
 # Shift alone and Control alone (K42): no byte, but the window is told.
-steps="$steps shift see:key,code,42,up ctrl see:key,code,29,up"
+steps="$steps shift next:key,code,42,up ctrl see:key,code,29,up"
 # A held key (K116): QEMU holds b down for 1.2 s and repeats nothing
 # itself; the display repeats it, the same on every keyboard.
 steps="$steps !sendkey,b,1200 see:key,code,48,up"
@@ -145,9 +145,9 @@ steps="$steps !sendkey,b,1200 see:key,code,48,up"
 # sign), on AArch64 the tablet's (`wheel-up`, a button QEMU turns into
 # REL_WHEEL).
 if [ "$ARCH" = aarch64 ]; then
-    steps="$steps @btn,wheel-up see:wheel"
+    steps="$steps @btn,wheel-up next:wheel"
 else
-    steps="$steps !mouse_move,0,0,1 see:wheel"
+    steps="$steps !mouse_move,0,0,1 next:wheel"
 fi
 # Copy (K120): Ctrl+Shift+C while counter has the focus - it copies
 # what it shows; the display keeps it.
@@ -177,7 +177,7 @@ go 585 32; steps="$steps $MOVES $(click) see:window,2,restored"
 go 412 162; steps="$steps $MOVES $(click) see:window,2,resized,to,1022x696"
 go 994 60; steps="$steps $MOVES $(click) see:window,2,resized,to,240x110"
 go 435 277; steps="$steps $MOVES $(press)"
-go 495 317; steps="$steps $MOVES $(release) see:window,2,resized"
+go 495 317; steps="$steps $MOVES $(release) next:window,2,resized"
 go 490 162; steps="$steps $MOVES $(click) see:window,2,closed"
 steps="$steps $(keys 'echo done') ret ~"
 steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
@@ -187,8 +187,8 @@ steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') re
 # The panel, the keys, notifications, the lock (K119, K125-K127).
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter next:[counter],window"
-steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
-steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
+steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,close,box"
+steps="$steps ctrl-esc next:menu,opened esc next:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -207,14 +207,14 @@ steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase 
 # 205,0,0) - drawn red in the picture after high contrast is off again,
 # and not at all while it is on (entry 240: its own colours win).
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[41m   \033[0m\n"') ret ~"
-steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on see:window,1:,high,contrast,on !screendump,$LOG.contrast.ppm"
+steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on next:window,1:,high,contrast,on !screendump,$LOG.contrast.ppm"
 # Three pictures of the magnified screen, a moment apart: in zoom the
 # display copies the whole screen again at every change, and on the
 # emulated AArch64 a picture can catch that copy half done (the
 # zoom-tear journal entry). A torn copy is gone by the next picture; a
 # wrong zoom is in all three.
 steps="$steps $(keys 'display zoom 2') ret see:[display],zoom,2 !screendump,$LOG.zoom.ppm !screendump,$LOG.zoom-b.ppm !screendump,$LOG.zoom-c.ppm"
-steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:[counter],high,contrast,off see:window,1:,high,contrast,off !screendump,$LOG.contrast-off.ppm"
+steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:[counter],high,contrast,off next:window,1:,high,contrast,off !screendump,$LOG.contrast-off.ppm"
 # The terminal's zoom and search (K272, K274), with the terminal's
 # focus: Ctrl+= to DejaVu Sans Mono at 20 pixels per em, Ctrl+0 back to
 # the bitmap font; Ctrl+Shift+F, "printf" (typed above) found in the
@@ -224,19 +224,19 @@ steps="$steps ctrl-shift-f see:window,1:,find $(keys 'printf') see:found,\"print
 # Tabs and panes (K271): Ctrl+Shift+T a tab with a shell of its own,
 # typed to; Ctrl+Page Up and Down between the tabs; Ctrl+Shift+D a pane
 # beside it, whose shell's exit closes it; Ctrl+Shift+W the tab's last.
-steps="$steps ctrl-shift-t see:pane,1,opened see:[shell],a,new,pane $(keys 'echo in tab two') ret see:\"echo,in,tab,two\""
+steps="$steps ctrl-shift-t see:pane,1,opened next:[shell],a,new,pane $(keys 'echo in tab two') ret see:\"echo,in,tab,two\""
 # Since term-4 split again: Ctrl+Shift+E puts pane 3 below pane 2, the
 # right half split top and bottom; `exit` there closes it.
-steps="$steps ctrl-pgup see:tab,1,of,2 ctrl-pgdn see:tab,2,of,2 ctrl-shift-d see:pane,2,opened"
-steps="$steps ctrl-shift-e see:pane,below,this,one see:pane,3,opened $(keys 'exit') ret see:pane,3's,shell,has,ended"
+steps="$steps ctrl-pgup next:tab,1,of,2 ctrl-pgdn next:tab,2,of,2 ctrl-shift-d next:pane,2,opened"
+steps="$steps ctrl-shift-e next:pane,below,this,one next:pane,3,opened $(keys 'exit') ret see:pane,3's,shell,has,ended"
 # Then `exit` in pane 1 (the keys went back to it), whose shell started
 # panes 2 and 3: it closes like any other (term-5), pane 2 taking its
 # number; Ctrl+Shift+W closes that, the tab's last.
 steps="$steps $(keys 'exit') ret see:pane,1's,shell,has,ended ctrl-shift-w see:pane,1,closed"
 # The light theme (K231, term-4): the terminal's own colours dark on pale,
 # drawn again in them; and dark again.
-steps="$steps $(keys 'display theme light') ret see:window,1:,light,theme,on !screendump,$LOG.light.ppm"
-steps="$steps $(keys 'display theme dark') ret see:window,1:,light,theme,off"
+steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on !screendump,$LOG.light.ppm"
+steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
 # xterm's mouse reports (K273): with 1000 set, a click in the terminal
 # is the program's - here the shell's own raw read (`stty raw 2`), which
 # ends when it has the press's and the release's reports. (What it says
@@ -259,7 +259,7 @@ steps="$steps !screendump,$LOG.end.ppm"
 # typing (else "display crash" goes to counter - seen in the first run).
 steps="$steps $(keys 'counter') spc shift-7 ret next:[counter],has,the,focus alt-tab next:focus:,window,1"
 steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
-steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
+steps="$steps alt-tab next:focus:,window,6 shift-equal next:[counter],key,+"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
