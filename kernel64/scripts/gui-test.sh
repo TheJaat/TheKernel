@@ -696,4 +696,35 @@ sys.exit(1 if bad else 0)
 PY
     grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
 fi
+
+# term-15: the panes' layout put back at a start on purpose - a third
+# boot on the same disk (x86_64, as the second; Track C's lid-setting-1
+# boots thermal-test again the same way). The first boot's terminal
+# wrote its layout to /etc/settings as it changed, and ended with one
+# pane (Ctrl+Shift+W closed the last other one): its own last value,
+# whole on the disk - settingsd's write-then-rename leaving no
+# settings.new. The value is then made two tabs, the second split
+# (panes 1 and 2 side by side), and shown - as a terminal that was split
+# would have left it - and the terminal must open three panes, a new
+# shell in each, and put the shapes back.
+if [ "$ARCH" = x86_64 ]; then
+    TFSTOOL=${TFSTOOL:-tools/tfstool-rs/target/release/tfstool}
+    SETTINGS="$LOG.settings"
+    "$TFSTOOL" get "$DISK" etc/settings > "$SETTINGS" 2> /dev/null || fail "/etc/settings cannot be read off the disk (term-15)"
+    grep -aq '^terminal\.layout=0:5000$' "$SETTINGS" || fail "the terminal's last layout, one pane, is not on the disk (term-15): $(grep -a '^terminal' "$SETTINGS")"
+    "$TFSTOOL" ls "$DISK" etc | grep -q 'settings\.new' && fail "settingsd left /etc/settings.new behind (term-13)"
+    grep -av '^terminal\.layout=' "$SETTINGS" > "$SETTINGS.new"
+    echo 'terminal.layout=1:5000,4250015002' >> "$SETTINGS.new"
+    "$TFSTOOL" rm "$DISK" etc/settings > /dev/null && "$TFSTOOL" put "$DISK" etc/settings "$SETTINGS.new" > /dev/null || fail "/etc/settings cannot be written (term-15)"
+    LAYOUT="$LOG.layout"
+    echo "Booting again: the terminal opens the panes it kept (log: $LAYOUT)..."
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\"" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$LAYOUT" 60
+    LOG=$LAYOUT
+    said '\[term\] the layout kept in the settings has 3 panes in 2 tabs: a new shell asked for each' "the terminal did not read the kept layout (term-15)"
+    said '\[term\] window 1: the kept layout put back: 3 panes in 2 tabs' "the terminal did not put the kept layout back (term-15)"
+    said '\[shell\] line: "echo restored"' "the keys did not reach a shell in the restored layout (term-15)"
+    grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"
+    "$TFSTOOL" get "$DISK" etc/settings | grep -aq '^terminal\.layout=1:5000,4250015002$' || fail "the restored layout was not kept as it was (term-15)"
+fi
 exit 0
