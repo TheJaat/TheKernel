@@ -178,10 +178,14 @@ pub unsafe fn start(machine: &Machine) {
             kprintln!("[smp] hart {hart} has no supervisor context in the PLIC: not started");
             continue;
         };
-        let Some(stack) = mm::allocate_stack() else {
-            kprintln!("[smp] no memory for CPU {awake}'s stack: not started");
+        // Two stacks: its own, and one for when that runs out - each
+        // hart its own (traps.rs), so two overflowing at once each say
+        // what happened.
+        let (Some(stack), Some(overflow)) = (mm::allocate_stack(), mm::allocate_stack()) else {
+            kprintln!("[smp] no memory for CPU {awake}'s stacks: not started");
             continue;
         };
+        traps::OVERFLOW_TOPS[awake].store(overflow.top(), Ordering::Relaxed);
         START.stack_top.store(stack.top(), Ordering::Relaxed);
         START.index.store(awake as u64, Ordering::Relaxed);
         HART_IDS[awake].store(hart, Ordering::Relaxed);
@@ -191,12 +195,14 @@ pub unsafe fn start(machine: &Machine) {
 
         if let Err(error) = sbi::hart_start(hart, entry, 0) {
             kprintln!("[smp] the firmware would not start hart {hart}: {error:?}");
-            continue; // the stack goes back: nobody is on it
+            traps::OVERFLOW_TOPS[awake].store(0, Ordering::Relaxed);
+            continue; // the stacks go back: nobody is on them
         }
         let answered = wait_for(Handshake::STARTING) && wait_for(Handshake::ARRIVED);
         // Awake or only slow, the hart has its stack for as long as the
         // machine is on.
         core::mem::forget(stack);
+        core::mem::forget(overflow);
         if answered {
             if !others.is_empty() {
                 others.push_str(", ");

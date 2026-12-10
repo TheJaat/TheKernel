@@ -22,13 +22,16 @@
 //! page, or in the page above it, would push its frame into the hole
 //! and fault again, for ever. So the entry looks first: in that part of
 //! a slot, the bits `OVERFLOW_MASK` picks out are all zero, and the
-//! trap is handled on a stack of its own, to say what happened.
+//! trap is handled on a stack of its own - each hart's own - to say what
+//! happened.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel64::memory::addr::PAGE_SIZE;
 use kernel64::riscv64::{cause, instruction_length};
+
+use kernel64::smp::MAX_CPUS;
 
 use crate::mm::STACK_SLOT;
 
@@ -107,9 +110,22 @@ trap_entry:
     sret
 
 .Loverflow:
-    // The stack has run out: say so from a stack that has not.
+    // The stack has run out: say so from a stack that has not - this
+    // hart's own (`OVERFLOW_TOPS[tp]`), so that two harts running out
+    // at once do not write their reports over each other; the image's
+    // for a hart that has none (the boot hart, or a `tp` out of range).
+    // t0 and t1 are lost, as a0-a3 are: the report gives the four
+    // registers that say what happened, not the others.
     mv      a0, sp
-    lla     sp, overflow_stack_top
+    li      t0, {max_cpus}
+    bgeu    tp, t0, 2f
+    lla     t0, {tops}
+    slli    t1, tp, 3
+    add     t0, t0, t1
+    ld      sp, 0(t0)
+    bnez    sp, 3f
+2:  lla     sp, overflow_stack_top
+3:
     csrr    a1, sepc
     csrr    a2, scause
     csrr    a3, stval
@@ -208,7 +224,14 @@ interrupt_round_trip:
     overflow_mask = const OVERFLOW_MASK,
     trap = sym trap,
     ran_out = sym stack_ran_out,
+    tops = sym OVERFLOW_TOPS,
+    max_cpus = const MAX_CPUS,
 );
+
+/// Each hart's stack for a stack that has run out, by the kernel's
+/// number for it: the top, or 0 for the image's one (`overflow_stack_top`,
+/// entry.rs - the boot hart's). Set by smp.rs before it starts a hart.
+pub static OVERFLOW_TOPS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 extern "C" {
     static trap_entry: u8;
