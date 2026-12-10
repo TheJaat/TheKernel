@@ -440,8 +440,11 @@ said '\[term\] window 1: pane 1 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shif
 said '\[shell\] line: "echo in tab two"' "the new tab's shell did not get its keys (K271)"
 said '\[shell\] started in /bin' "the pane split from a shell in /bin did not start there (shell-16)"
 # term-18: the tab's shell told its terminal it is in /bin, and the
-# terminal kept it as pane 1's directory.
-said '\[settings\] terminal\.directory\.1=/bin' "the terminal did not keep pane 1's directory, /bin (term-18)"
+# terminal kept it as pane 1's directory. A directory is private (home
+# paths): settingsd logs only its length (settings-private-1) - "/bin"
+# is 4 bytes - and never the path itself.
+said '\[settings\] terminal\.directory\.1=\(4 bytes, private\)' "the terminal did not keep pane 1's directory, /bin, or settingsd logged it other than as private (term-18, settings-private-1)"
+grep -aq '\[settings\] terminal\.directory\.[0-9]*=/' "$LOG" && fail "settingsd logged a terminal's directory in full (settings-private-1)"
 said '\[term\] window 1: tab 1 of 2' "Ctrl+Page Up did not go to the first tab (K271)"
 said '\[term\] window 1: pane 2 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+D did not split the tab (K271)"
 said '\[term\] window 1: asked for a pane below this one' "Ctrl+Shift+E did not ask for a pane below (term-4)"
