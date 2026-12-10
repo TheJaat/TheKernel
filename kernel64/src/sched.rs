@@ -1588,8 +1588,10 @@ impl Scheduler {
         // CPU's speed goes up at once (K157, perf::governor's boost), not
         // after the windows the load rule takes to climb. Chosen, not
         // woken: a woken thread another CPU takes boosts that one.
+        // Not for a thread that wakes periodically (the sound services):
+        // `perf::governor::Recent`.
         if l.current.idle && i64::from(priority) <= abi::sched::INTERACTIVE {
-            crate::perf::GOVERNOR.boost(cpu);
+            crate::perf::GOVERNOR.ask_boost(cpu, to_id);
         }
         to.rq.store(cpu, SeqCst);
         l.current = to;

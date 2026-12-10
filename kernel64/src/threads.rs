@@ -362,6 +362,9 @@ fn charge(cpu: usize, now: u64) {
 /// only when the entry changes. Interrupts off, on `cpu` itself.
 fn choose_speed(cpu: usize, now: u64) {
     use kernel64::perf;
+    // A boost the scheduler asked for, judged now: not for a thread
+    // that wakes periodically (perf::governor::Recent).
+    perf::GOVERNOR.take_asked(cpu, now, &perf::governor::RECENT);
     if !perf::GOVERNOR.due(cpu, now) {
         return;
     }

@@ -22,7 +22,12 @@
 //!   (abi::sched::INTERACTIVE or more important) on a CPU that was
 //!   idling, the CPU goes to the fastest entry allowed for one window,
 //!   so that a key press is never handled at the speed of an idle
-//!   machine while the rule catches up.
+//!   machine while the rule catches up. Not for a thread that comes
+//!   back out of idle within BOOST_GUARD_NS of its last time
+//!   (`Recent`): a periodic waker - the mixer and the audio driver, every
+//!   few milliseconds - would otherwise hold the CPU at full speed while
+//!   sound plays, defeating saver on battery. Such a thread keeps its
+//!   priority; only its first wake-up in a quiet spell boosts.
 //! - **Never waiting**: the table is read with `try_read`; while power
 //!   writes a new one, nothing changes until the next look.
 //!
@@ -55,6 +60,47 @@ impl Policy {
         }
     }
 }
+
+/// A thread chosen out of idle again within this of its last time does
+/// not boost: it wakes periodically, and its work is light. 100 ms, the
+/// longest window: a person's key presses in a quiet spell are further
+/// apart, a sound period (5-50 ms) is closer.
+pub const BOOST_GUARD_NS: u64 = WINDOW_MAX_NS;
+
+/// When each thread was last chosen out of idle, by a few slots of
+/// (thread, time) - a thread's number picks its slot. Two threads that
+/// share one overwrite each other: the worst is a boost too many, never
+/// a missed rule.
+pub struct Recent<const SLOTS: usize> {
+    thread: [AtomicU64; SLOTS],
+    at: [AtomicU64; SLOTS],
+}
+
+impl<const SLOTS: usize> Recent<SLOTS> {
+    pub const fn new() -> Self {
+        Recent { thread: [const { AtomicU64::new(u64::MAX) }; SLOTS], at: [const { AtomicU64::new(0) }; SLOTS] }
+    }
+
+    /// `thread` was chosen out of idle at `now`: whether it may boost -
+    /// not if it was last chosen so within BOOST_GUARD_NS. Each time
+    /// counts, so a thread that keeps waking within the guard never
+    /// boosts again until it is quiet for a whole guard.
+    pub fn may_boost(&self, thread: u64, now: u64) -> bool {
+        let slot = (thread % SLOTS as u64) as usize;
+        let before = self.at[slot].swap(now, Relaxed);
+        let same = self.thread[slot].swap(thread, Relaxed) == thread;
+        !(same && now.saturating_sub(before) < BOOST_GUARD_NS)
+    }
+}
+
+impl<const SLOTS: usize> Default for Recent<SLOTS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Every thread's, for the boost.
+pub static RECENT: Recent<64> = Recent::new();
 
 /// A busy share's scale: FULL is busy all the time.
 pub const FULL: u64 = 1024;
@@ -136,8 +182,11 @@ struct Cpu {
     window: AtomicU64,
     /// No choice by the rule before this (the boost holds).
     boosted_until: AtomicU64,
-    /// The scheduler chose an interactive thread here, out of idle:
-    /// taken by the next `decide`.
+    /// The scheduler chose an interactive thread here, out of idle: its
+    /// number + 1 (0: none), until `take_asked` judges it (the scheduler
+    /// has no clock).
+    asked: AtomicU64,
+    /// The boost, judged: taken by the next `decide`.
     boost: AtomicBool,
 }
 
@@ -157,6 +206,7 @@ impl<const CPUS: usize> Governor<CPUS> {
                     busy_at_start: AtomicU64::new(0),
                     window: AtomicU64::new(WINDOW_MIN_NS),
                     boosted_until: AtomicU64::new(0),
+                    asked: AtomicU64::new(0),
                     boost: AtomicBool::new(false),
                 }
             }; CPUS],
@@ -175,11 +225,32 @@ impl<const CPUS: usize> Governor<CPUS> {
         self.cpus.get(cpu).map_or(0, |c| c.busy.load(Relaxed))
     }
 
-    /// The scheduler chose an interactive thread on `cpu`, which was
-    /// idling: its next `decide` goes to the fastest allowed.
-    pub fn boost(&self, cpu: usize) {
+    /// The scheduler chose interactive thread `thread` on `cpu`, which
+    /// was idling, at `now`: its next `decide` goes to the fastest
+    /// allowed - unless the thread wakes periodically (`recent`).
+    pub fn boost<const SLOTS: usize>(&self, cpu: usize, thread: u64, now: u64, recent: &Recent<SLOTS>) {
         if let Some(c) = self.cpus.get(cpu) {
-            c.boost.store(true, Relaxed);
+            if recent.may_boost(thread, now) {
+                c.boost.store(true, Relaxed);
+            }
+        }
+    }
+
+    /// The scheduler chose interactive thread `thread` on `cpu`, which
+    /// was idling: judged (`boost`) by the next `take_asked`.
+    pub fn ask_boost(&self, cpu: usize, thread: u64) {
+        if let Some(c) = self.cpus.get(cpu) {
+            c.asked.store(thread.wrapping_add(1), Relaxed);
+        }
+    }
+
+    /// Judges a boost `ask_boost` left, at `now`.
+    pub fn take_asked<const SLOTS: usize>(&self, cpu: usize, now: u64, recent: &Recent<SLOTS>) {
+        if let Some(c) = self.cpus.get(cpu) {
+            let asked = c.asked.swap(0, Relaxed);
+            if asked != 0 {
+                self.boost(cpu, asked - 1, now, recent);
+            }
         }
     }
 
@@ -389,7 +460,7 @@ mod tests {
         assert_eq!(g.decide(0, 10 * MS, reading(&t, 1, 1), Policy::Balanced), Some(Change::To { index: 4, control: 8 << 8 }));
         // An interactive thread chosen out of idle, 2 ms into a window:
         // at once, and to the limit (_PPC 1), not to turbo.
-        g.boost(0);
+        g.boost(0, 7, 0, &Recent::<4>::new());
         assert!(g.due(0, 12 * MS));
         assert_eq!(g.decide(0, 12 * MS, reading(&t, 1, 1), Policy::Balanced), Some(Change::To { index: 1, control: 26 << 8 }));
         // Held for the window, however idle.
@@ -399,8 +470,46 @@ mod tests {
         g.busy(0, MS);
         assert_eq!(g.decide(0, 22 * MS, reading(&t, 1, 1), Policy::Balanced), Some(Change::To { index: 4, control: 8 << 8 }));
         // Saver's boost is to saver's fastest.
-        g.boost(0);
+        g.boost(0, 7, 0, &Recent::<4>::new());
         assert_eq!(g.decide(0, 23 * MS, reading(&t, 1, 1), Policy::Saver), Some(Change::To { index: 3, control: 14 << 8 }));
+    }
+
+    #[test]
+    fn a_periodic_waker_never_holds_the_boost() {
+        let g: Governor<1> = Governor::new();
+        let recent: Recent<64> = Recent::new();
+        let t = table();
+        let mut writes = 0;
+        let mut boosts = 0;
+        let mut fast_ms = 0;
+        // The mixer, at INTERACTIVE, woken every 10 ms for a second on an
+        // otherwise idle CPU, 0.5 ms of work each time.
+        for period in 0..100u64 {
+            let now = 1000 * MS + period * 10 * MS;
+            g.boost(0, 42, now, &recent);
+            if g.due(0, now) {
+                boosts += u64::from(period > 0 && g.cpus[0].boost.load(Relaxed));
+                if g.decide(0, now, reading(&t, 0, 1), Policy::Saver).is_some() {
+                    writes += 1;
+                }
+            }
+            g.busy(0, MS / 2);
+            fast_ms += u64::from(g.written(0) < 4) * 10;
+        }
+        assert_eq!(boosts, 0, "only the first wake-up boosts");
+        assert!(writes <= 3, "a boost, then down to the slowest: {writes} writes");
+        assert!(fast_ms <= 20, "{fast_ms} ms of the second away from the slowest");
+        // A sound period of 50 ms is inside the guard too.
+        assert!(recent.may_boost(43, 0));
+        assert!(!recent.may_boost(43, 50 * MS));
+        assert!(!recent.may_boost(43, 100 * MS), "each wake-up restarts the guard");
+        // A key press after a quiet spell boosts; the same thread again at
+        // once does not; another thread is its own.
+        assert!(recent.may_boost(43, 250 * MS));
+        assert!(!recent.may_boost(43, 260 * MS));
+        assert!(recent.may_boost(44, 260 * MS));
+        // Two threads in one slot: a boost too many, never one too few.
+        assert!(recent.may_boost(42 + 64, 261 * MS));
     }
 
     #[test]
@@ -417,7 +526,7 @@ mod tests {
         g.busy(0, 10 * MS);
         assert_eq!(g.decide(0, 21 * MS, reading(&t, 2, 2), Policy::Balanced), Some(Change::To { index: 2, control: 20 << 8 }));
         // A boost with a new table acts at once.
-        g.boost(0);
+        g.boost(0, 7, 0, &Recent::<4>::new());
         assert_eq!(g.decide(0, 22 * MS, reading(&t, 0, 3), Policy::Balanced), Some(Change::To { index: 0, control: 34 << 8 }));
         // The table taken away: stop, once.
         assert_eq!(g.decide(0, 40 * MS, reading(&[], 0, 4), Policy::Balanced), Some(Change::Stop));

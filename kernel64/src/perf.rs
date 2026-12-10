@@ -12,11 +12,11 @@
 //! speed.
 
 use abi::perf::{ENTRIES_MAX, ENTRY_BYTES, LATENCY_MAX_US};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 /// The choice of each CPU's speed from its load (Track A's half).
 pub mod governor;
 pub use governor::{choose, Change, Policy, GOVERNOR};
-use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
