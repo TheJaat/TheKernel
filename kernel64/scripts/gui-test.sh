@@ -246,6 +246,18 @@ steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
 # started nowhere before in this boot, so its lines here are new ones (a
 # `see` takes any earlier line; there is no wait for only the next).
 steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret see:menu:,start,calc see:[calc],window"
+# A wallpaper (K231, desktop-13), after that - it changes every desktop
+# pixel the checks above count on. x86_64 only: the picture is the web
+# site's (put-site), which only that disk has. Alt+Tab goes to the next
+# window by number, round from calc (the highest) to the terminal (1).
+# view's `w` gives the display its picture, `W` takes it away. Each wait
+# is for a line only this step makes (view is not run before it). Two
+# pictures of each state: the frame may follow its log line.
+if [ "$ARCH" = x86_64 ]; then
+    steps="$steps alt-tab $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
+    steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
+    steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
+fi
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -446,6 +458,38 @@ python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
 python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
+
+# The wallpaper (K231): given by view's w, the desk below the band
+# (768 / 12 = 64 rows) changed in most of its pixels not under a window;
+# taken away by W, the desk as it was. The best of each state's two
+# pictures counts. A window drawn late changes at most a window's worth
+# (view's is 200x120), far below the bounds.
+if [ "$ARCH" = x86_64 ]; then
+    said '\[display\] wallpaper 64x32, from window [0-9]+' "view's w did not give the display a wallpaper (K231)"
+    said '\[display\] wallpaper: none, from window [0-9]+' "view's W did not take the wallpaper away (K231)"
+    python3 -I -c '
+import sys
+def load(name):
+    data = open(name, "rb").read()
+    parts = data.split(b"\n", 3)
+    width, height = map(int, parts[1].split())
+    return width, height, parts[3]
+def differ(a, b):
+    (w, h, p), (_, _, q) = a, b
+    start = 64 * w * 3
+    return sum(1 for i in range(start, w * h * 3, 3) if p[i:i + 3] != q[i:i + 3])
+base = [load(n) for n in sys.argv[1:3]]
+wall = [load(n) for n in sys.argv[3:5]]
+none = [load(n) for n in sys.argv[5:7]]
+changed = max(differ(b, w) for b in base for w in wall)
+back = min(differ(b, n) for b in base for n in none)
+print("wallpaper: %d desk pixels changed by it, %d left changed after it was taken away" % (changed, back))
+if changed < 100000:
+    sys.exit("the wallpaper changed only %d desk pixels" % changed)
+if back > 30000:
+    sys.exit("%d desk pixels still not as before after the wallpaper was taken away" % back)
+' "$LOG.wall-0.ppm" "$LOG.wall-0b.ppm" "$LOG.wall-1.ppm" "$LOG.wall-1b.ppm" "$LOG.wall-2.ppm" "$LOG.wall-2b.ppm" || fail "the wallpaper was not drawn, or not taken away (K231)"
+fi
 
 # The input method (K234), the software rasteriser's demo (K230) and the
 # reader of local pages (K235), on x86_64 (the state machine is the same
