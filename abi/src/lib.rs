@@ -1747,6 +1747,13 @@ pub mod display {
     /// `PANE`, Track B's term-3, which took it first (the mailbox).
     pub const MONITORS: u8 = 23;
 
+    /// One byte follows, 1 or 0 (K231): reduce motion - the windows'
+    /// animations (opening, minimising, restoring) off, or on again.
+    /// High contrast turns them off too, whatever this says. For people
+    /// whom movement on the screen makes unwell, and for slow machines.
+    /// From a window's setting (`search`'s "reduce motion on").
+    pub const REDUCE_MOTION: u8 = 24;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
