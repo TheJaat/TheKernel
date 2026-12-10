@@ -29,6 +29,16 @@ macro_rules! program {
     };
 }
 
+/// RISC-V 64 (K169): no programs yet - user mode is the port's next
+/// step, and `user/` is not built for it. Every program is empty here,
+/// which the loader refuses as it would a broken file.
+#[cfg(target_arch = "riscv64")]
+macro_rules! program {
+    ($name:literal) => {
+        &[]
+    };
+}
+
 pub static HELLO: &[u8] = program!("hello");
 pub static PEEK: &[u8] = program!("peek");
 pub static CLI: &[u8] = program!("cli");
@@ -168,6 +178,13 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("heapcheck", HEAPCHECK, 0),
     ("regs", REGS, 0),
 ];
+
+#[cfg(target_arch = "riscv64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+
+/// None on RISC-V yet (see `program!`).
+#[cfg(target_arch = "riscv64")]
+static PROGRAMS: &[(&str, &[u8])] = &[];
 
 /// The programs a launcher can start, by name.
 #[cfg(target_arch = "x86_64")]

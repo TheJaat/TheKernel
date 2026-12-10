@@ -185,6 +185,17 @@ mod a64 {
     pub const ADDRESS_MASK: u64 = 0x0000_FFFF_FFFF_F000 & !(super::PAGE_SIZE - 1);
 }
 
+/// Whether RISC-V entries may say what kind of memory a page is (the
+/// Svpbmt extension, K169). On unless the kernel finds its CPU lacks it
+/// (`set_riscv_memory_kinds`).
+static RV_MEMORY_KINDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Says whether this RISC-V CPU has Svpbmt. Once, before the kernel's
+/// own tables are made.
+pub fn set_riscv_memory_kinds(on: bool) {
+    RV_MEMORY_KINDS.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The bits of a RISC-V entry (the privileged manual's names, Sv39,
 /// Sv48 and Sv57 alike).
 mod rv {
@@ -236,7 +247,14 @@ pub enum Format {
 impl Format {
     /// The format of the CPU this is compiled for. (The host tests are
     /// compiled for a PC and ask for the others by name.)
-    pub const NATIVE: Format = if cfg!(target_arch = "aarch64") { Format::AArch64 } else { Format::X86_64 };
+    pub const NATIVE: Format = if cfg!(target_arch = "aarch64") {
+        Format::AArch64
+    } else if cfg!(target_arch = "riscv64") {
+        // Sv48 (K169): the same 48-bit halves as x86's four levels.
+        Format::Sv48
+    } else {
+        Format::X86_64
+    };
 
     /// The format every new tree is made in: `NATIVE`, or x86_64's five
     /// levels once `use_five_levels` was called (K205) - the loader
@@ -448,7 +466,12 @@ impl Format {
                 if flags.contains(Flags::OWNED) {
                     entry |= rv::OWNED;
                 }
-                entry |= if flags.contains(Flags::NO_CACHE) {
+                entry |= if !RV_MEMORY_KINDS.load(core::sync::atomic::Ordering::Relaxed) {
+                    // No Svpbmt: the bits are reserved, and a CPU faults
+                    // on an entry with them set. The machine then says
+                    // by address what is a device (its PMAs).
+                    0
+                } else if flags.contains(Flags::NO_CACHE) {
                     rv::KIND_DEVICE
                 } else if flags.contains(Flags::WRITE_THROUGH) {
                     rv::KIND_UNCACHED

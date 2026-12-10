@@ -1373,6 +1373,9 @@ pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
     let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
     #[cfg(target_arch = "aarch64")]
     let (rtc, name) = (crate::arch::pl031_set(seconds), "the PL031");
+    // RISC-V (K169): the Goldfish clock is read at boot, not set yet.
+    #[cfg(target_arch = "riscv64")]
+    let (rtc, name) = (None::<u64>, "no real-time clock that the kernel sets");
     let moved = nanoseconds as i128 - was as i128;
     kprintln!(
         "[clock] set to {} UTC by process {} ({} ms from what it said); {} now says {}",

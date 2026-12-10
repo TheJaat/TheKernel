@@ -30,8 +30,10 @@ def functions(path):
         address, kind, name = int(parts[0], 16), parts[1], parts[2]
         if name == "TAAJ_SYMBOLS":
             block = address
-        # Functions only; not AArch64's mapping symbols ($x code, $d data).
-        if kind in "Tt" and not name.startswith("$"):
+        # Functions only; not AArch64's mapping symbols ($x code, $d data),
+        # nor RISC-V's local labels (.L...), which its assembler keeps in
+        # the symbol table for the linker's relaxation (K169).
+        if kind in "Tt" and not name.startswith(("$", ".L")):
             # The end of the code, where the linker starts the read-only
             # data: anything there is not in a function (a jump into
             # data, as the nx fault test makes).

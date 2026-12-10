@@ -179,7 +179,8 @@ fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
 }
 
 /// A PC has no power handles: its power is ACPI's ports, in user space.
-#[cfg(target_arch = "x86_64")]
+/// RISC-V (K169) hands out none yet: no program runs to ask.
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 fn firmware_power(_reset: bool) -> Result<u64, abi::Error> {
     Err(abi::Error::InvalidArgument)
 }
