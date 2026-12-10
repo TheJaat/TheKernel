@@ -46,6 +46,7 @@ mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
 mod logtap;
+mod machine;
 mod tracing;
 mod debug;
 mod futex;
@@ -150,6 +151,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
             version & 0xF
         ),
     }
+    // What the machine is (K227): the loader, and the firmware's own
+    // description of it, for `machine_info`.
+    machine::set_loader(&alloc::format!("{} ({})", info.loader_name(), info.boot_method_name()));
+    machine::set_firmware(info.smbios());
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -174,27 +179,33 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     threads::init();
     // Still on one CPU: these checks are about taking turns, and turns
     // are only taken where there is one CPU to share.
-    selftest::threads();
+    if selftest::full() {
+        selftest::threads();
+    }
 
     // Now all of them. Everything after this runs on whichever CPU is
     // free.
     arch::smp::release();
-    selftest::smp();
-    selftest::wakeups();
-    selftest::pressure();
-    selftest::serial();
+    if selftest::full() {
+        selftest::smp();
+        selftest::wakeups();
+        selftest::pressure();
+        selftest::serial();
 
-    // User mode: programs in their own address spaces, in ring 3.
-    selftest::user();
+        // User mode: programs in their own address spaces, in ring 3.
+        selftest::user();
 
-    // IPC: processes talking through channels, by capability.
-    selftest::ipc();
+        // IPC: processes talking through channels, by capability.
+        selftest::ipc();
 
-    // Files: the file service, tested by a client in ring 3.
-    selftest::files();
+        // Files: the file service, tested by a client in ring 3.
+        selftest::files();
 
-    // Kill: ending a program from outside, whatever it is doing.
-    selftest::kill();
+        // Kill: ending a program from outside, whatever it is doing.
+        selftest::kill();
+    } else {
+        selftest::say_skipped();
+    }
 
     // The CPU's temperature (K243): which sensors there are.
     thermals::init();
@@ -402,6 +413,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         assert!(kept, "the device tree is in memory the frame allocator will hand out");
     }
     kprintln!("[tree] read again through the direct map: the same {} nodes, in memory kept out of the allocator", machine.nodes);
+    // For `machine_info` (K227): the tree's own name for the machine.
+    // Here, not where the tree is first read: that is before the heap,
+    // and keeping the name takes memory from it.
+    machine::set_tree(machine.model, None);
 
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
@@ -464,28 +479,34 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             threads::init();
             // Still on one CPU: these checks are about taking turns,
             // and turns are only taken where there is one CPU to share.
-            selftest::threads();
+            if selftest::full() {
+                selftest::threads();
+            }
 
             // Now all of them. Everything after this runs on
             // whichever CPU is free.
             arch::smp::release();
-            selftest::smp();
-            selftest::wakeups();
-            selftest::pressure();
-            selftest::serial();
+            if selftest::full() {
+                selftest::smp();
+                selftest::wakeups();
+                selftest::pressure();
+                selftest::serial();
 
-            // Programs: in their own address spaces, at exception
-            // level 0, asking for things with `svc`.
-            selftest::user();
-            selftest::ipc();
-            selftest::files();
-            selftest::kill();
+                // Programs: in their own address spaces, at exception
+                // level 0, asking for things with `svc`.
+                selftest::user();
+                selftest::ipc();
+                selftest::files();
+                selftest::kill();
 
-            // A device, driven by a program: the first disk. The
-            // others - and this one again - go to init, every one the
-            // same way (K75): it picks their drivers.
-            kprintln!();
-            selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
+                // A device, driven by a program: the first disk. The
+                // others - and this one again - go to init, every one
+                // the same way (K75): it picks their drivers.
+                kprintln!();
+                selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
+            } else {
+                selftest::say_skipped();
+            }
             // And a screen, if the machine was given one.
             screen = match &tree {
                 Some(Ok(tree)) => ramfb(tree),
@@ -952,17 +973,21 @@ fn report_platform(p: &arch::platform::Report) {
     }
 }
 
-/// The end of booting: the boot thread's work is done, so it exits and
-/// leaves the CPU to the threads it started - and to the idle thread.
 /// The kernel's own options on its command line; the rest is init's.
-/// Read before the first program is loaded.
+/// Read before the first self-test and the first program.
 fn options(line: &str) {
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
     }
+    if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
+        selftest::set_quick();
+        kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
+    }
 }
 
+/// The end of booting: the boot thread's work is done, so it exits and
+/// leaves the CPU to the threads it started - and to the idle thread.
 fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));

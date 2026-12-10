@@ -1843,6 +1843,18 @@ pub fn thermal_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
     Ok(count as u64)
 }
 
+/// call::MACHINE_INFO (K227): what the machine is, as text
+/// (`machine.rs`); written only if it fits, its length returned either
+/// way.
+pub fn machine_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
+    require_system(system)?;
+    let text = crate::machine::text();
+    if text.len() as u64 <= capacity {
+        process::copy_to_user(out, text.as_bytes())?;
+    }
+    Ok(text.len() as u64)
+}
+
 pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
     require_system(system)?;
     if capacity > 256 {

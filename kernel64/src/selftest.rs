@@ -26,6 +26,35 @@ pub use user::{files, ipc, kill, user};
 #[cfg(target_arch = "aarch64")]
 pub use user::disk;
 
+/// `selftest=quick` on the kernel's command line (K259): a boot for use,
+/// not for testing. The memory checks (`run`) and the timer's still run
+/// - they are quick, and a machine whose memory or tick is wrong should
+/// stop before anything else starts - but the checks that start threads,
+/// programs and services of their own (threads, CPUs, wake-ups, memory
+/// pressure, the serial interrupt, programs, IPC, files, kill, the first
+/// disk) are left out: they check the kernel's wiring, which the tests
+/// do on every change, not this machine. Off unless asked for: no test's
+/// boot has the option, so every `[selftest]` line a check looks for is
+/// still printed.
+static QUICK: AtomicBool = AtomicBool::new(false);
+
+/// Called for the command line's `selftest=quick`.
+pub fn set_quick() {
+    QUICK.store(true, Ordering::Relaxed);
+}
+
+/// Whether this boot runs every self-test (the default) or only the
+/// quick ones.
+pub fn full() -> bool {
+    !QUICK.load(Ordering::Relaxed)
+}
+
+/// What a quick boot says instead of the checks it leaves out - not a
+/// `[selftest]` line, so nothing counting those mistakes it for one.
+pub fn say_skipped() {
+    kprintln!("[kernel] self-tests: the quick ones only (selftest=quick) - threads, CPUs, programs, IPC, files and kill not checked this boot");
+}
+
 pub fn run() {
     frames();
     top_of_memory();
