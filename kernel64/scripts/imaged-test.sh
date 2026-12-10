@@ -23,6 +23,16 @@
 #   dynmissing     the same program, needing libmissing.so, which no
 #                  package has: refused
 #
+# and, from the build (tools/build-libc-so.sh, C_DIR):
+#
+#   libc.so        the C library as a shared library, in the same package
+#                  (/system/lib/libc.so)
+#   dchello        chello linked with libc.so: says hello, exits 0
+#   clib, dclib    libc's own checks (libc/programs/clib.c), linked with
+#                  libc.a and with libc.so: the same checks must give the
+#                  same answers - constructors and atexit among them
+#                  (libc.so runs the program's, dynamic_start.c)
+#
 # TheTaaJ runs:
 #
 #   with programs imagedask chello chello-interp dynmissing
@@ -31,9 +41,16 @@
 #   with programs sh -c '...'
 #                  posix_spawn's path end to end: chello starts as it
 #                  always has (imaged not asked), chello-interp from its
-#                  image, dynhello linked with libdyn.so and run, and
-#                  dynmissing refused (ENOEXEC, the reason on standard
-#                  error)
+#                  image, dynhello linked with libdyn.so and run, dchello
+#                  linked with libc.so and run, and dynmissing refused
+#                  (ENOEXEC, the reason on standard error)
+#   with programs sh -c clib, then dclib
+#                  the same answers from libc.a's and libc.so's
+#   TAAJ_SPAWN_TIMES=1 chello, dchello, twice
+#                  libc's own timing of each start: printed, for the
+#                  journal (K212). dchello's image is the one kept when
+#                  it was first linked: its library's package says its
+#                  hash (TAAJ:sha256, pkgfs-hash), and it has not changed
 
 set -u
 ARCH=$1
@@ -47,6 +64,10 @@ TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 SH=${SH:?the sh program, built for $ARCH}
 IMAGEDASK=${IMAGEDASK:?the imagedask program, built for $ARCH}
 PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
+C_DIR=${C_DIR:?the C build directory, with libc.so and dynamic/ (tools/build-libc-so.sh)}
+for file in libc.so dynamic/chello dynamic/clib clib; do
+    [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
+done
 case $ARCH in
     aarch64) TRIPLE=aarch64-unknown-none-elf ;;
     *) TRIPLE=x86_64-unknown-none-elf ;;
@@ -118,7 +139,7 @@ PY
         ld.lld -pie -z now -e _start dynhello.o libmissing.so -o dynmissing &&
         "$PKGTOOL" key trusted > /dev/null &&
         "$PKGTOOL" pack dynlib.pkg --key trusted.seed --name dynlib --version 1.0.0 --summary "imaged-test's library" \
-            --dir lib --file lib/libdyn.so=libdyn.so &&
+            --dir lib --file lib/libdyn.so=libdyn.so --file "lib/libc.so=$C_DIR/libc.so" &&
         printf 'dynlib 1.0.0\n' > active
 ) > "$WORK/make.log" 2>&1 || fail "cannot build dynlink/'s program and library (see $WORK/make.log)"
 
@@ -135,6 +156,13 @@ put chello "$CHELLO"
 put chello-interp "$WORK/chello-interp"
 put dynhello "$WORK/dynhello"
 put dynmissing "$WORK/dynmissing"
+put dchello "$C_DIR/dynamic/chello"
+put clib "$C_DIR/clib"
+put dclib "$C_DIR/dynamic/clib"
+# What clib's file checks read: `welcome`, 20 bytes, and a `docs/`.
+printf 'Hello from the host\n' > "$WORK/welcome"
+put welcome "$WORK/welcome"
+"$TFSTOOL" mkdir "$DISK" docs > /dev/null || fail "cannot make docs on the disk"
 for dir in packages packages/trusted; do
     "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null || fail "cannot make $dir on the disk"
 done
@@ -143,10 +171,12 @@ put packages/active "$WORK/active"
 put packages/dynlib-1.0.0.pkg "$WORK/dynlib.pkg"
 
 steps="$(keys 'echo == asked ==') ret ~ $(keys 'with programs imagedask chello chello-interp dynmissing') ret ~~"
-steps="$steps $(keys 'echo == spawned ==') ret ~ $(keys "with programs sh -c 'chello; echo static \$?; chello-interp; echo interp \$?; dynhello; echo dyn \$?; dynmissing; echo missing \$?'") ret ~~"
+steps="$steps $(keys 'echo == spawned ==') ret ~ $(keys "with programs sh -c 'chello; echo static \$?; chello-interp; echo interp \$?; dynhello; echo dyn \$?; dchello; echo dchello \$?; dynmissing; echo missing \$?'") ret ~~"
+steps="$steps $(keys 'echo == clib ==') ret ~ $(keys 'with programs sh -c clib') ret ~~"
+steps="$steps $(keys 'echo == dclib ==') ret ~ $(keys 'with programs sh -c dclib') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
-steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dynhello; chello; dynhello'") ret ~~"
+steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to ask imaged for images and start programs from them (log: $LOG)..."
@@ -178,20 +208,37 @@ has asked '^imagedask: dynmissing: refused: its library libmissing.so is not in 
 has asked '^imagedask: imaged speaks version 1$' "imaged did not say its version"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
-[ "$(part spawned | grep -ac '^Hello from C')" -eq 2 ] || fail "chello and chello-interp did not both say hello"
+[ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"
 has spawned '^static 0$' "chello did not exit with 0"
 has spawned '^\[imaged\] prepared /chello-interp: ' "imaged did not prepare chello-interp for posix_spawn"
 has spawned '^interp 0$' "chello-interp, started from its image, did not exit with 0"
 has spawned '\[imaged\] linked /dynhello with libdyn.so ahead of time' "imaged did not link dynhello with libdyn.so"
 has spawned 'dynhello: 42 from libdyn.so' "dynhello, linked with libdyn.so, did not say 42"
 has spawned '^dyn 0$' "dynhello did not exit with 0"
+has spawned '\[imaged\] linked /dchello with libc.so ahead of time' "imaged did not link dchello with libc.so"
+has spawned '^dchello 0$' "dchello, linked with libc.so, did not exit with 0"
+# libc.so against libc.a: the same summary and the same failures, if any
+# (the disk is the same for both), and atexit's handlers run by both.
+STATIC=$(part clib | grep -a '^library: [0-9]')
+DYNAMIC=$(part dclib | grep -a '^library: [0-9]')
+[ -n "$STATIC" ] || fail "clib (libc.a) did not finish its checks"
+[ "$DYNAMIC" = "$STATIC" ] || fail "dclib (libc.so) said \"$DYNAMIC\", clib (libc.a) \"$STATIC\""
+[ "$(part dclib | grep -a '^clib: FAILED' | sort)" = "$(part clib | grep -a '^clib: FAILED' | sort)" ] ||
+    fail "dclib (libc.so) and clib (libc.a) failed different checks"
+has dclib 'atexit ran its handlers, newest first' "dclib's atexit handlers did not run"
+has dclib '\[imaged\] linked /dclib with libc.so ahead of time' "imaged did not link dclib with libc.so"
+echo "imaged-test: libc.a and libc.so: $STATIC"
 has spawned '^posix_spawn: imaged refused /dynmissing: its library libmissing.so is not in /system/lib' "posix_spawn did not say imaged refused dynmissing"
 part spawned | grep -aq '^missing 0$' && fail "dynmissing ran, though imaged refused it"
 has spawned '^missing [1-9][0-9]*$' "sh did not say dynmissing failed"
+# Kept (cache.rs): made once, when first started, then taken.
+has spawned '\[imaged\] linked /dchello with libc.so ahead of time: .*, kept$' "imaged did not keep dchello's image"
+[ "$(part timed | grep -ac '\[imaged\] /dchello from its kept image')" -eq 2 ] || fail "imaged did not start dchello from its kept image twice"
+part timed | grep -aq '\[imaged\] linked /dchello' && fail "imaged linked dchello again, though its image was kept"
 # The timings are for the journal: printed, not judged.
-part timed | grep -a 'spawn times:\|\[imaged\] linked' | sed 's/^/imaged-test: /'
+part timed | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/imaged-test: /'
 part spawned | grep -aq '\[imaged\] prepared /chello$' && fail "posix_spawn asked imaged about a static program"
-grep -aE '"(imaged|imagedask|sh|chello[a-z-]*)" killed' "$WORK/log" && fail "a program was killed"
+grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 
-echo "imaged on TheTaaJ ($ARCH): not dynamic, a sealed image, and refused, asked directly; through posix_spawn a static program started as always, one naming an interpreter it does not need from its image, a program linked ahead of time with its library from /system/lib, and one needing a library nobody has refused"
+echo "imaged on TheTaaJ ($ARCH): not dynamic, a sealed image, and refused, asked directly; through posix_spawn a static program started as always, one naming an interpreter it does not need from its image, programs linked ahead of time with their libraries from /system/lib - libc.so's giving libc.a's answers - and one needing a library nobody has refused"
