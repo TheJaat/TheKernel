@@ -369,3 +369,89 @@ pub fn set_masked(gsi: u32, masked: bool) {
         io.set_masked(gsi, masked);
     }
 }
+
+// ---- The rate refined (tsc-2) -------------------------------------------
+//
+// When nobody states the TSC's rate, the PIT's windows give it to about
+// 100 ppm under KVM (tsc-1): 8.6 seconds a day. The CMOS clock's seconds,
+// over a few of them, give it to a few ppm: their edges are seen to a few
+// microseconds, and 4 seconds between them make that a few millionths.
+
+/// Seconds between the two edges.
+const REFINE_SECONDS: u64 = 4;
+/// The most a refined rate may differ from the PIT's: more than this is a
+/// CMOS clock that is not keeping time, not a better answer.
+const REFINE_MOST_PPM: i64 = 2000;
+/// The most an edge's window may be, in microseconds; more, and the edge
+/// is looked for again at the next second.
+const EDGE_WORST_US: u64 = 50;
+/// How sure the answer must be to be used, in ppm.
+const REFINE_SURE_PPM: u64 = 20;
+
+/// The TSC's rate refined against the CMOS clock (tsc-2), for a kernel
+/// thread a few seconds after boot: two edges of its seconds, REFINE_SECONDS
+/// apart, each found by sleeping until just before it and then reading
+/// back to back. On success the clock counts on at the new rate from now
+/// (`clock::refine_rate`, no jump), and the APIC timer's tick with it.
+/// Returns what to log.
+pub fn refine_tsc_rate() -> alloc::string::String {
+    use alloc::format;
+    use kernel64::tscrate;
+    let old = TSC_HZ.load(Ordering::Relaxed).max(1);
+    let us = |n: u64| old / 1_000_000 * n;
+    let worst = us(EDGE_WORST_US);
+    // An edge: first any edge, by sleeping a tick at a time - within a
+    // tick (10 ms) of it; then the next one, a second on, closely.
+    let edge_after = |coarse: u64, seconds: u64| -> Option<tscrate::Edge> {
+        for extra in 0..4 {
+            let due = coarse + old * (seconds + extra);
+            let wake = due.saturating_sub(us(30_000));
+            while super::tsc() < wake {
+                crate::threads::sleep(1);
+            }
+            if let Some(edge) = super::cmos::second_edge(us(60_000), worst) {
+                return Some(edge);
+            }
+        }
+        None
+    };
+    // The first edge only roughly: a look each tick, asleep between.
+    let Some(first) = super::cmos::second_changed_within(150) else {
+        return format!("[clock] the TSC's rate not refined: the CMOS clock's seconds did not change");
+    };
+    let Some(a) = edge_after(first, 1) else {
+        return format!("[clock] the TSC's rate not refined: no clear edge of the CMOS clock's seconds");
+    };
+    let Some(b) = edge_after(a.high, REFINE_SECONDS) else {
+        return format!("[clock] the TSC's rate not refined: no clear second edge of the CMOS clock's seconds");
+    };
+    let seconds = tscrate::seconds_between(a, b, old);
+    let Some((hz, sure)) = tscrate::from_edges(a, b, seconds) else {
+        return format!("[clock] the TSC's rate not refined: the edges were out of order");
+    };
+    let off = tscrate::ppm(old, hz);
+    if off.abs() > REFINE_MOST_PPM || sure > REFINE_SURE_PPM {
+        return format!("[clock] the TSC's rate not refined: the CMOS clock gave {hz} Hz to within {sure} ppm, {off:+} ppm from the PIT's");
+    }
+    // The APIC timer's input clock was measured as a ratio to the TSC:
+    // it keeps that ratio.
+    let bus = BUS_HZ.load(Ordering::Relaxed);
+    let bus = (u128::from(bus) * u128::from(hz) / u128::from(old)) as u64;
+    let were_enabled = super::disable_interrupts();
+    if !crate::clock::refine_rate(hz) {
+        super::restore_interrupts(were_enabled);
+        return format!("[clock] the TSC's rate not refined: the clock was refined already");
+    }
+    TSC_HZ.store(hz, Ordering::Relaxed);
+    BUS_HZ.store(bus, Ordering::Relaxed);
+    let tick = TICK_TSC.load(Ordering::Relaxed);
+    TICK_TSC.store((u128::from(tick) * u128::from(hz) / u128::from(old)).max(1) as u64, Ordering::Relaxed);
+    super::restore_interrupts(were_enabled);
+    format!("[clock] the TSC's rate refined against the CMOS clock over {seconds} s: {hz} Hz, to within {sure} ppm; the PIT's was {off:+} ppm")
+}
+
+/// Whether kvmclock, when it gave the rate, said the TSC is stable on
+/// every vCPU (tsc-2).
+pub fn kvmclock_stable() -> bool {
+    apic::kvmclock_stable()
+}

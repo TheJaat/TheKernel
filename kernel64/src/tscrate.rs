@@ -36,6 +36,8 @@ pub const PIT_HZ: u64 = 1_193_182;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Hypervisor,
+    /// KVM's kvmclock page: the scale it turns the TSC into time with (tsc-2).
+    KvmClock,
     Cpuid15,
     Pit,
 }
@@ -44,6 +46,7 @@ impl Source {
     pub fn describe(self) -> &'static str {
         match self {
             Source::Hypervisor => "stated by the hypervisor (CPUID 0x4000_0010)",
+            Source::KvmClock => "stated by KVM (kvmclock's scale), the APIC timer measured against the TSC",
             Source::Cpuid15 => "stated by the CPU (CPUID 0x15), the APIC timer measured against the TSC",
             Source::Pit => "measured against the PIT (the shortest of several windows of two lengths)",
         }
@@ -117,6 +120,40 @@ pub fn ppm(measured: u64, true_hz: u64) -> i64 {
     ((i128::from(measured) - i128::from(true_hz)) * 1_000_000 / i128::from(true_hz.max(1))) as i64
 }
 
+/// A second's edge on the CMOS clock, as the TSC saw it (tsc-2): the
+/// seconds register changed after `low` (the start of the last read that
+/// still gave the old second) and before `high` (the end of the read that
+/// gave the new one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub low: u64,
+    pub high: u64,
+}
+
+/// The TSC's rate from two edges of the CMOS clock's seconds, `seconds`
+/// apart, with how sure it is: (Hz, the most it can be off, in ppm).
+/// The edges are taken at the middle of their windows; each can be
+/// off by half its window.
+pub fn from_edges(a: Edge, b: Edge, seconds: u64) -> Option<(u64, u64)> {
+    if seconds == 0 || a.high < a.low || b.high < b.low || b.low <= a.high {
+        return None;
+    }
+    let middle = |e: Edge| e.low + (e.high - e.low) / 2;
+    let counted = middle(b) - middle(a);
+    let hz = counted / seconds;
+    let slack = (a.high - a.low) / 2 + (b.high - b.low) / 2;
+    let ppm = (u128::from(slack) * 1_000_000 / u128::from(counted.max(1))) as u64 + 1;
+    Some((hz, ppm))
+}
+
+/// How many whole seconds of a `hz` counter lie between two edges: the
+/// nearest whole number, so a rate a few percent off still counts the
+/// seconds right.
+pub fn seconds_between(a: Edge, b: Edge, hz: u64) -> u64 {
+    let counted = b.low.saturating_sub(a.low);
+    (counted + hz / 2) / hz.max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +216,26 @@ mod tests {
         assert_eq!(cpuid_15(2, 216, 0, 0), None);
         assert_eq!(cpuid_15(1, 1, 1000, 0), None, "a 1 kHz TSC");
         assert_eq!(Source::Pit.describe().starts_with("measured"), true);
+    }
+    #[test]
+    fn rate_from_cmos_edges() {
+        // 2918.4 MHz; edges 4 s apart, each seen through a 3 us window.
+        let hz = 2_918_400_000u64;
+        let a = Edge { low: 1_000_000, high: 1_000_000 + 3 * 2918 };
+        let b = Edge { low: a.low + 4 * hz, high: a.high + 4 * hz };
+        assert_eq!(seconds_between(a, b, hz + hz / 50), 4);
+        let (got, ppm) = from_edges(a, b, 4).unwrap();
+        assert_eq!(got, hz);
+        assert!(ppm <= 2, "{ppm}");
+        // A late second edge, by 40 us in a 100 us window: 10 ppm off, and it says up to 13.
+        let late = Edge { low: b.low - 10 * 2918, high: b.low + 90 * 2918 };
+        let (got, ppm) = from_edges(a, late, 4).unwrap();
+        assert!(ppm >= ppm_of(got, hz).unsigned_abs(), "{got} {ppm}");
+        assert_eq!(from_edges(b, a, 4), None);
+        assert_eq!(from_edges(a, b, 0), None);
+    }
+
+    fn ppm_of(a: u64, b: u64) -> i64 {
+        ppm(a, b)
     }
 }
