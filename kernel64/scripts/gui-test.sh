@@ -445,6 +445,7 @@ said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's f
 # stty raw 2 ends only when it has read both: after the release's report.
 awk '/a mouse report for the program: release/ { r = 1 } r && /ran "stty raw 2"/ { found = 1 } END { exit !found }' "$LOG" || fail "stty raw 2 did not end with the click's two reports (K273)"
 said '\[display\] notification: bye from the trap' "a terminal's shell ended without running its EXIT trap (shell-6)"
+said '\[term\] found "printf": line [0-9]+ of [0-9]+, column [0-9]+, [1-9][0-9]* in sight' "the search's matches in sight were not counted for highlighting (term-10)"
 said '\[term\] window [0-9]*: pane 2 has the keys (Right)' "Ctrl+Shift+Right did not give pane 2 the keys (term-9)"
 grep -ac 'pane 1 has the keys (Left)' "$LOG" | grep -qx 1 || fail "Ctrl+Shift+Left gave pane 1 the keys other than once: at the window's edge the keys stay (term-9)"
 said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
