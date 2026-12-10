@@ -146,7 +146,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // rewritten). Only VT-d's for now; an AMD-Vi unit says why not.
     if units {
         match arch::platform::remap_interrupts() {
-            Ok(inputs) => kprintln!("[iommu] interrupt remapping on: each device raises only its own interrupts ({inputs} I/O APIC input(s) remapped)"),
+            Ok(inputs) if iommu::remapping_confirmed() => kprintln!("[iommu] interrupt remapping on: each device raises only its own interrupts ({inputs} I/O APIC input(s) remapped)"),
+            // AMD-Vi: set up, but no bit says the unit acts on it - not
+            // claimed as isolation.
+            Ok(inputs) => kprintln!("[iommu] interrupt tables set up; remapping not confirmed by the hardware: a device's message may still raise any interrupt ({inputs} I/O APIC input(s) given entries)"),
             Err(why) => kprintln!("[iommu] interrupt remapping not used - {why}: a device's message may raise any interrupt"),
         }
     }

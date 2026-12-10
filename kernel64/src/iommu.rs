@@ -135,6 +135,17 @@ mod remap {
         }
     }
 
+    /// Whether the hardware itself says remapping is on: VT-d's GSTS.IRES
+    /// does, and `start_remapping` waited for it. AMD-Vi has no such bit
+    /// (remapping is IV in each device table entry, and a unit that
+    /// cannot remap ignores it), and the kernel has no interrupt it can
+    /// raise through the unit at will to see where it lands - so its
+    /// tables are set up, but not confirmed, and the log must not say
+    /// a device is confined when that is not known.
+    pub fn remapping_confirmed() -> bool {
+        !amd::in_use() && intel::remapping()
+    }
+
     /// Whether the I/O APICs' entries are rewritten in a remappable
     /// format (VT-d's) - AMD-Vi's are left as they are: their vector
     /// field is the index.

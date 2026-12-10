@@ -76,8 +76,9 @@ case $IOMMU in
         ;;
     amd)
         # intremap=on (amdvi-ir-1): each device ID's interrupts through
-        # a table of its own; kernel-irqchip=split as for VT-d.
-        REMAPS=yes
+        # a table of its own; kernel-irqchip=split as for VT-d. Not
+        # confirmed by the hardware (no status bit): the log says so.
+        REMAPS=unconfirmed
         # dma-remap=on: QEMU 10's AMD-Vi translates a device's DMA
         # only when asked (its default is off: every device's DMA passes
         # untranslated, the tables never read - bug 2 of iommu-2).
@@ -128,6 +129,11 @@ logged "$STARTED" "$CONTROLLER did not start, through the IOMMU"
 logged '\[block\] clients. memory mapped for the device through the IOMMU \(K80\): no copies$' "$CONTROLLER copied the clients' memory instead of mapping it for the controller"
 if [ "$REMAPS" = yes ]; then
     logged '^\[iommu\] interrupt remapping on: each device raises only its own interrupts \([1-9][0-9]* I/O APIC input\(s\) remapped\)$' "interrupt remapping was not switched on"
+fi
+# AMD-Vi: the tables set up, but - no status bit - never claimed as on.
+if [ "$REMAPS" = unconfirmed ]; then
+    logged '^\[iommu\] interrupt tables set up; remapping not confirmed by the hardware: a device.s message may still raise any interrupt \([1-9][0-9]* I/O APIC input\(s\) given entries\)$' "AMD-Vi's interrupt tables were not set up"
+    grep -aq '^\[iommu\] interrupt remapping on' "$TEXT" && fail "remapping claimed on, on AMD-Vi, where the hardware cannot confirm it"
 fi
 part check | grep -aEq '^disk check: all 10 checks passed$' || fail "disk check failed through the IOMMU"
 part files | grep -aEq '^long: 300 lines, 1200 words, 4692 bytes$' || fail "a file could not be read through the IOMMU"
