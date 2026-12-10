@@ -79,6 +79,8 @@ pub const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const STATUS_CAPABILITIES: u16 = 1 << 4;
 pub const CAPABILITY_MSIX: u8 = 0x11;
 pub const CAPABILITY_MSI: u8 = 0x05;
+/// PCI Power Management (K83): the D-states.
+pub const CAPABILITY_PM: u8 = 0x01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Device {
@@ -521,6 +523,107 @@ pub fn capabilities(config: &mut impl ConfigSpace, address: Address) -> Vec<(u8,
     list
 }
 
+// ---- Device power states (K83, devpower-1) ------------------------------
+//
+// PCI Power Management 1.2: a function with the capability (id 1) has
+// a control/status register (PMCSR, at the capability + 4) whose low
+// two bits are its state - D0 on, D3hot off but still answering
+// configuration cycles - and D1/D2 if its capabilities say so. Going
+// from D3hot to D0 takes 10 ms, and resets the function unless it says
+// "No_Soft_Reset": its configuration (BARs, command, MSI) must then be
+// written again - `save_config` and `restore_config`.
+
+/// D0 (on) to D3hot: PMCSR's PowerState.
+pub const D0: u8 = 0;
+pub const D1: u8 = 1;
+pub const D2: u8 = 2;
+pub const D3HOT: u8 = 3;
+
+/// A function's power management capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerManagement {
+    pub capability: u8,
+    pub d1: bool,
+    pub d2: bool,
+    /// Its state survives D3hot -> D0: nothing to write again.
+    pub no_soft_reset: bool,
+}
+
+const PMCSR_STATE: u32 = 0x3;
+const PMCSR_NO_SOFT_RESET: u32 = 1 << 3;
+/// Write 1 to clear: never written as 1 here, so a wake event the
+/// function recorded is not lost.
+const PMCSR_PME_STATUS: u32 = 1 << 15;
+
+pub fn power_management(config: &mut impl ConfigSpace, address: Address) -> Option<PowerManagement> {
+    let (_, capability) = capabilities(config, address).into_iter().find(|&(id, _)| id == CAPABILITY_PM)?;
+    let pmc = config.read32(address, capability) >> 16;
+    let pmcsr = config.read32(address, capability + 4);
+    Some(PowerManagement { capability, d1: pmc & (1 << 9) != 0, d2: pmc & (1 << 10) != 0, no_soft_reset: pmcsr & PMCSR_NO_SOFT_RESET != 0 })
+}
+
+/// The function's D-state now.
+pub fn power_state(config: &mut impl ConfigSpace, address: Address, pm: &PowerManagement) -> u8 {
+    (config.read32(address, pm.capability + 4) & PMCSR_STATE) as u8
+}
+
+/// Puts the function in `state`; false (and nothing written) for a
+/// state it does not have. The wait the change needs is the caller's
+/// (`transition_wait_us`).
+pub fn set_power_state(config: &mut impl ConfigSpace, address: Address, pm: &PowerManagement, state: u8) -> bool {
+    let allowed = match state {
+        D0 | D3HOT => true,
+        D1 => pm.d1,
+        D2 => pm.d2,
+        _ => false,
+    };
+    if !allowed {
+        return false;
+    }
+    let word = config.read32(address, pm.capability + 4);
+    config.write32(address, pm.capability + 4, (word & !PMCSR_STATE & !PMCSR_PME_STATUS) | u32::from(state));
+    true
+}
+
+/// How long a function needs after going from `from` to `to` before it
+/// may be touched again (PCI PM 1.2, table 18): 10 ms out of D3hot (and
+/// into it), 200 us out of D2, none otherwise.
+pub fn transition_wait_us(from: u8, to: u8) -> u64 {
+    match (from, to) {
+        (D3HOT, _) | (_, D3HOT) if from != to => 10_000,
+        (D2, _) | (_, D2) if from != to => 200,
+        _ => 0,
+    }
+}
+
+/// A function's whole configuration space (the 256 bytes the PC's ports
+/// reach), as it is: to write again after a reset (D3hot -> D0, S3).
+pub fn save_config(config: &mut impl ConfigSpace, address: Address) -> [u32; 64] {
+    let mut words = [0u32; 64];
+    for (i, w) in words.iter_mut().enumerate() {
+        *w = config.read32(address, (i * 4) as u8);
+    }
+    words
+}
+
+/// `saved` written back: the capabilities first (MSI's address and data,
+/// MSI-X's enable, PCI Express' control) - but never PMCSR, which would
+/// change the state - then the header from the end down, the BARs before
+/// the command register, which is last: a function decodes only once
+/// its addresses are right. Its ids and status (words 0 and 2, and the
+/// status half of 1) are not written.
+pub fn restore_config(config: &mut impl ConfigSpace, address: Address, saved: &[u32; 64]) {
+    let pmcsr = power_management(config, address).map(|pm| usize::from(pm.capability) / 4 + 1);
+    for i in (16..64).rev().filter(|&i| Some(i) != pmcsr) {
+        config.write32(address, (i * 4) as u8, saved[i]);
+    }
+    for i in (4..16).rev() {
+        config.write32(address, (i * 4) as u8, saved[i]);
+    }
+    config.write32(address, 0x0C, saved[3]);
+    config.write32(address, 0x04, saved[1] & 0xFFFF);
+}
+
 /// A function's MSI-X capability: where its table of messages is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsiX {
@@ -913,6 +1016,71 @@ mod tests {
         enable_msix(&mut bus, a, &m);
         assert_eq!(bus.read32(a, 0x50) >> 16, 0x8001, "enabled, entry count kept");
         assert_eq!(msi_message(3, 0x30), (0xFEE0_3000, 0x30));
+    }
+
+    /// A function with PM at 0x40 (D1 and D2 offered when `d12`), then
+    /// MSI at 0x50.
+    fn with_pm(d12: bool) -> Function {
+        let mut f = function(0x1AF4, 0x1041, 0x02_00_00, false);
+        f.words[1] = 0x0010_0007;
+        f.words[CAPABILITIES as usize / 4] = 0x40;
+        f.words[0x40 / 4] = 0x0003_5001 | if d12 { 0x0600 << 16 } else { 0 };
+        f.words[0x44 / 4] = 0x0000_8000; // D0, a PME recorded
+        f.words[0x50 / 4] = 0x0081_0005; // MSI, 64-bit, enabled
+        f.words[0x54 / 4] = 0xFEE0_0000;
+        f.words[0x5C / 4] = 0x0000_0031;
+        f
+    }
+
+    #[test]
+    fn power_states_are_set_through_pmcsr() {
+        let mut bus = Bus::default();
+        let a = at(0, 5, 0);
+        bus.0.insert(a, with_pm(false));
+        let pm = power_management(&mut bus, a).unwrap();
+        assert_eq!(pm, PowerManagement { capability: 0x40, d1: false, d2: false, no_soft_reset: false });
+        assert_eq!(power_state(&mut bus, a, &pm), D0);
+        assert!(set_power_state(&mut bus, a, &pm, D3HOT));
+        assert_eq!(bus.read32(a, 0x44), 0x0000_0003, "D3hot; the PME status not written as 1 (not cleared)");
+        assert_eq!(power_state(&mut bus, a, &pm), D3HOT);
+        assert!(!set_power_state(&mut bus, a, &pm, D1), "D1 not offered");
+        assert!(!set_power_state(&mut bus, a, &pm, 4));
+        assert_eq!(power_state(&mut bus, a, &pm), D3HOT, "nothing written for a refused state");
+        let mut b = Bus::default();
+        b.0.insert(a, with_pm(true));
+        let pm = power_management(&mut b, a).unwrap();
+        assert!(pm.d1 && pm.d2 && set_power_state(&mut b, a, &pm, D2));
+        assert_eq!((transition_wait_us(D3HOT, D0), transition_wait_us(D0, D3HOT), transition_wait_us(D2, D0), transition_wait_us(D0, D0)), (10_000, 10_000, 200, 0));
+        let mut none = Bus::default();
+        none.0.insert(a, function(0x8086, 0x100E, 0x02_00_00, false));
+        assert_eq!(power_management(&mut none, a), None);
+    }
+
+    #[test]
+    fn a_reset_function_gets_its_configuration_back_but_not_its_state() {
+        let mut bus = Bus::default();
+        let a = at(0, 5, 0);
+        let mut f = with_pm(false);
+        f.sizes[0] = 0x1000;
+        f.words[4] = 0xFEB0_0000;
+        bus.0.insert(a, f);
+        let saved = save_config(&mut bus, a);
+        let pm = power_management(&mut bus, a).unwrap();
+        set_power_state(&mut bus, a, &pm, D3HOT);
+        // D3hot -> D0 without No_Soft_Reset: the function is reset.
+        {
+            let f = bus.0.get_mut(&a).unwrap();
+            f.words[1] &= 0xFFFF_0000;
+            f.words[4] = 0;
+            f.words[0x50 / 4] &= !(1 << 16);
+            f.words[0x54 / 4] = 0;
+            f.words[0x5C / 4] = 0;
+        }
+        restore_config(&mut bus, a, &saved);
+        assert_eq!(bus.read32(a, 0x04) & 0xFFFF, 0x0007, "decoding and bus mastering back");
+        assert_eq!(bus.read32(a, 0x10), 0xFEB0_0000, "BAR 0 back");
+        assert_eq!((bus.read32(a, 0x50) >> 16 & 1, bus.read32(a, 0x54), bus.read32(a, 0x5C)), (1, 0xFEE0_0000, 0x31), "MSI back");
+        assert_eq!(power_state(&mut bus, a, &pm), D3HOT, "PMCSR not written by the restore");
     }
 
     #[test]

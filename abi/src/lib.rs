@@ -2257,6 +2257,19 @@ pub mod device {
     /// mapped: NotFound without one - a driver then copies through the
     /// device's DMA memory, as before.
     pub const DMA_MAP: u64 = 7;
+    /// The device's power state (K83, devpower-1): `argument` is the
+    /// D-state, D0 (on) or D3HOT (off, still answering its
+    /// configuration; D1/D2 where it has them) - for a driver whose
+    /// device is idle. Its state before. Returns once the device may be
+    /// used again: back in D0, a device the change reset has its BARs,
+    /// command register and MSI as before - the driver sets up the rest
+    /// of it, as after its own reset. A device left asleep is woken when
+    /// a driver next asks for a BAR. NotFound without PCI power
+    /// management; InvalidArgument for a state it does not have. 8:
+    /// claimed with devpower-1.
+    pub const POWER: u64 = 8;
+    pub const D0: u64 = 0;
+    pub const D3HOT: u64 = 3;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;

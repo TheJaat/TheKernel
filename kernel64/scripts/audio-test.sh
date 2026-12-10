@@ -19,6 +19,10 @@
 # that file back, and the file is read off the disk and checked here:
 # its header, its length to the byte, and that it is silence.
 #
+# K83's idle power: left alone 5 s, the driver puts the card in D3hot
+# (if its PCI function has power management) and the first beep wakes
+# it - D0, set up again - and everything after plays as before.
+#
 #   usage: audio-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk with `beep` on it (make-test-disk).
@@ -62,7 +66,10 @@ rm -f "$LOG.wav" "$LOG.tones"
 # of it; the second beep then started after the first had ended, played
 # alone, and nothing was mixed ("88200 52920 44096 529200 52920 88200",
 # trace-read's night test, 2026-12-06, twice).
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~"
+# First the card left idle for 5 s (K83, devpower-1): its driver puts
+# it in D3hot - or says it has no power management - and the first beep
+# wakes it.
+typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -79,6 +86,14 @@ logged '^\[audio\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0
 logged '^\[audio\] Intel HD Audio 1\.0: codec 0, DAC [0-9]+ to pin [0-9]+, a ring of 64 KiB; in: codec 1, pin [0-9]+ to ADC [0-9]+$' \
     "audio did not find the first codec's way out and the second's way in"
 logged '\[audio\] playing: 44100 Hz, 2 channel\(s\)' "the driver did not start a stream"
+# Idle power (K83): asleep and woken, or said it cannot sleep.
+if grep -aq '\[audio\] idle for 5 s: the card is in D3hot' "$LOG.text"; then
+    logged '\[pci\] [0-9a-f:.]+: D0 -> D3, for its driver' "the kernel did not put the card in D3hot"
+    logged '\[audio\] asked something: the card is in D0 again, set up anew' "the first request did not wake the card"
+    logged '\[pci\] [0-9a-f:.]+: D3 -> D0, for its driver' "the kernel did not bring the card back to D0"
+else
+    logged '\[audio\] idle, and the card has no power state to go to' "the idle card was neither put to sleep nor said to have no power management"
+fi
 logged '^beep: 440 Hz for 500 ms, played$' "beep (440 Hz, 500 ms) did not finish"
 logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # What the driver played, sound by sound - the mixer's 44.1 kHz stereo,
