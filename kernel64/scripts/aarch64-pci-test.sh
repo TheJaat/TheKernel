@@ -175,15 +175,16 @@ logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]
 logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), .*MSI' \
     "ahci did not find the disk on port 0"
 # K79: NVMe's four queues, an MSI-X entry each, on four CPUs - entry n
-# raised on CPU n (the PC's rule), each line's CPU said by the kernel.
-# Through the v2m frame only: the ITS (GIC=3) still sends every LPI to
-# the boot CPU.
-if [ "${GIC:-2}" = 2 ]; then
-    for entry in 0 1 2 3; do
-        logged nvme "^\\[irq\\] message interrupt [0-9]+ \\(v2m\\), entry $entry: raised on CPU $entry\$" \
-            "NVMe's MSI-X entry $entry was not raised on CPU $entry (K79)"
-    done
-fi
+# raised on CPU n (the PC's rule), each line's CPU said by the kernel:
+# through the v2m frame (a shared interrupt routed to the CPU), or
+# through the ITS (GIC=3, K79-its: the LPI in that CPU's collection).
+VIA=v2m
+[ "${GIC:-2}" = 3 ] && VIA=ITS
+for entry in 0 1 2 3; do
+    logged nvme "^\\[irq\\] message interrupt [0-9]+ \\($VIA\\), entry $entry: raised on CPU $entry\$" \
+        "NVMe's MSI-X entry $entry was not raised on CPU $entry (K79, $VIA)"
+done
+if tr -d '\r' < "$LOG.nvme" | grep -aq '^\[irq\] ITS: CPU [0-9]* takes no LPIs'; then fail "nvme: a CPU took no LPIs (K79-its)"; fi
 logged nvme '^\[nvme\] 03:00\.0 [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "nvme was not given the controller's registers and an MSI-X interrupt"
 logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' \

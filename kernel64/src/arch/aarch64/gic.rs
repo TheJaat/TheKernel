@@ -101,6 +101,7 @@ pub fn place(id: u32, cpu: usize) -> usize {
 /// the lines whose home it is go there.
 pub fn cpu_back(cpu: usize) {
     HOMES.back(cpu, LINES.load(Ordering::Relaxed), &mut route);
+    its_rehome();
 }
 
 /// Before CPU `cpu` stops taking interrupts (it goes offline): the
@@ -108,6 +109,7 @@ pub fn cpu_back(cpu: usize) {
 /// offline on AArch64 - nothing does yet.
 pub fn cpu_leaving(cpu: usize) {
     HOMES.leaving(cpu, LINES.load(Ordering::Relaxed), &mut route);
+    its_rehome();
 }
 
 /// Before the machine suspends: every line to the boot CPU. After it
@@ -115,10 +117,12 @@ pub fn cpu_leaving(cpu: usize) {
 /// there is one (x86's is suspend-1..3's; this machine has none yet).
 pub fn before_suspend() {
     HOMES.before_suspend(LINES.load(Ordering::Relaxed), &mut route);
+    its_rehome();
 }
 
 pub fn after_resume() {
     HOMES.after_resume(LINES.load(Ordering::Relaxed), &mut route);
+    its_rehome();
 }
 
 /// The GICv2m frame (K167): a device's message - a write of a shared
@@ -397,6 +401,7 @@ pub unsafe fn init_here(cpu: usize) {
             PER_CPU[cpu].store(mine, Ordering::Relaxed);
             wake_v3(mine);
         }
+        its_cpu_up(cpu);
         cpu_back(cpu);
     }
 }
@@ -534,8 +539,14 @@ pub fn disable(id: u32) {
 // told what to put in its tables by commands in a queue, also in
 // memory.
 //
-// Here: every LPI goes to the boot CPU (collection 0), as every shared
-// interrupt does. Each device gets a translation table of
+// Here (K79-its): a collection per CPU, the first `its::COLLECTIONS`
+// of them, each mapped to its CPU's redistributor as the CPU starts
+// (`its_cpu_up`; every redistributor's LPI tables set up then too).
+// An event goes to its home CPU's collection - a device's MSI-X entry
+// n is homed on CPU n, round the CPUs - while that CPU is online and
+// its collection mapped, else to collection 0, the boot CPU's; when a
+// CPU leaves or returns, or the machine suspends or resumes, events
+// move (MOVI, a SYNC for each redistributor). Each device gets a translation table of
 // `ITS_EVENTS` events, each message of it one event and one LPI. An
 // LPI is never switched off and on as a shared line is: a message is
 // one event, not a level that stays raised, so it cannot interrupt for
@@ -565,8 +576,16 @@ struct Its {
     /// The LPIs' configuration bytes (direct map), one for each from
     /// `FIRST_LPI`.
     properties: *mut u8,
-    /// Collection 0's redistributor, as commands name it.
-    target: u64,
+    /// Each collection's redistributor, as commands name it (collection
+    /// n is CPU n's); which of them are mapped, a bit each.
+    targets: [u64; kernel64::gic::its::COLLECTIONS],
+    mapped: u32,
+    /// Whether collections name redistributors by address (PTA).
+    physical_target: bool,
+    /// The redistributors' physical base, to name one by address.
+    redistributors: u64,
+    /// The LPIs' configuration table, which every redistributor shares.
+    properties_physical: u64,
     /// LPIs given out so far.
     lpis: u32,
     device_bits: u32,
@@ -574,6 +593,11 @@ struct Its {
     /// Each device told of: (its ID, the events given out).
     devices: [(u32, u32); ITS_DEVICES],
     device_count: usize,
+    /// Each device's events: (its home CPU, the collection it is in).
+    /// A byte each, to keep this small (it is built on the boot stack):
+    /// a home past 255 is kept as 255, which goes to collection 0 as
+    /// any past `its::COLLECTIONS` does.
+    places: [[(u8, u8); ITS_EVENTS as usize]; ITS_DEVICES],
     /// The PCI bus's msi-map (`PciHost::device_id`).
     pci: kernel64::devicetree::PciHost,
 }
@@ -673,7 +697,7 @@ pub unsafe fn init_its(range: kernel64::devicetree::Range, pci: kernel64::device
             let (table, entry) = its::table_kind(old);
             let bytes = match table {
                 its::TABLE_DEVICES => entry << kind.device_bits.min(16),
-                its::TABLE_COLLECTIONS => entry * 16,
+                its::TABLE_COLLECTIONS => entry * its::COLLECTIONS as u64,
                 _ => continue,
             };
             let pages = bytes.div_ceil(4096).next_power_of_two();
@@ -699,24 +723,15 @@ pub unsafe fn init_its(range: kernel64::devicetree::Range, pci: kernel64::device
         write64(registers, its::COMMANDS, its::queue(queue_physical, 1));
         write64(registers, its::WRITE, 0);
 
-        // The LPIs' tables, in the boot CPU's redistributor: their
-        // configuration (a byte each from 8192: 8 KiB) and pending bits
-        // (a bit for every number below 2^ID_BITS, on a 64 KiB boundary
-        // - a block of 16 pages is on one).
-        let (Some((properties_physical, properties)), Some((pending_physical, _))) = (its_memory(1), its_memory(4)) else {
+        // The LPIs' configuration table (a byte each from 8192: 8 KiB),
+        // which every redistributor shares; each has pending bits of
+        // its own (`lpis_on`).
+        let Some((properties_physical, properties)) = its_memory(1) else {
             return Err("no memory for the LPIs' tables");
         };
-        write64(mine, lpi::PROPERTIES, lpi::properties(properties_physical));
-        write64(mine, lpi::PENDING, lpi::pending(pending_physical));
-        write(mine, lpi::CONTROL, read(mine, lpi::CONTROL) | lpi::ENABLE_LPIS);
+        lpis_on(mine, properties_physical)?;
 
         write(registers, its::CONTROL, its::ENABLED);
-
-        // Collection 0: the boot CPU's redistributor - by its address,
-        // or by its processor number (TYPE bits 8-23), as the ITS asks.
-        let physical = redistributors + (mine as u64 - FRAMES.load(Ordering::Relaxed) as u64);
-        let processor = (read64(mine, redistributor::TYPE) >> 8) & 0xFFFF;
-        let target = its::target(kind.physical_target, physical, processor);
 
         let mut state = Its {
             registers,
@@ -725,16 +740,21 @@ pub unsafe fn init_its(range: kernel64::devicetree::Range, pci: kernel64::device
             queue_size: 4096,
             next: 0,
             properties,
-            target,
+            targets: [0; its::COLLECTIONS],
+            mapped: 0,
+            physical_target: kind.physical_target,
+            redistributors,
+            properties_physical,
             lpis: 0,
             device_bits: kind.device_bits,
             itt_entry: kind.itt_entry,
             devices: [(0, 0); ITS_DEVICES],
             device_count: 0,
+            places: [[(0, 0); ITS_EVENTS as usize]; ITS_DEVICES],
             pci,
         };
-        state.command(its::map_collection(0, target))?;
-        state.command(its::sync(target))?;
+        // Collection 0: the boot CPU's redistributor.
+        state.map_collection(0, mine)?;
         *ITS.lock() = Some(state);
     }
     Ok(lpi::COUNT)
@@ -753,18 +773,16 @@ impl Its {
             }
         }
         super::dma_sync(self.queue as u64 + self.next as u64, its::COMMAND_SIZE as u64, true);
-        self.next = (self.next + its::COMMAND_SIZE) % self.queue_size;
+        self.next = its::advance(self.next, self.queue_size);
         // SAFETY: the ITS's registers, mapped by `init_its`.
         unsafe {
             write64(self.registers, its::WRITE, self.next as u64);
             let mut spins = 0;
             loop {
-                let read = read64(self.registers, its::READ);
-                if read & its::STALLED != 0 {
-                    return Err("the ITS stopped at a command");
-                }
-                if read & 0xF_FFE0 == self.next as u64 {
-                    return Ok(());
+                match its::progress(read64(self.registers, its::READ), self.next) {
+                    its::Progress::Stalled => return Err("the ITS stopped at a command"),
+                    its::Progress::Done => return Ok(()),
+                    its::Progress::Waiting => {}
                 }
                 spins += 1;
                 if spins > ITS_PATIENCE {
@@ -777,7 +795,7 @@ impl Its {
 
     /// A new LPI for the next event of device `device`, which is told of
     /// first if it is new: (the LPI, the event).
-    fn map(&mut self, device: u32) -> Result<(u32, u32), ItsRefusal> {
+    fn map(&mut self, device: u32, home: usize) -> Result<(u32, u32, u16), ItsRefusal> {
         use kernel64::gic::{its, lpi, FIRST_LPI};
         if device >> self.device_bits != 0 {
             return Err("a device ID the ITS has no room for");
@@ -816,25 +834,138 @@ impl Its {
         // SAFETY: inside the 8 KiB table (`id` is below 2^ID_BITS).
         unsafe { self.properties.add(at).write_volatile(byte) };
         super::dma_sync(self.properties as u64 + at as u64, 1, true);
-        self.command(its::map_event(device, event, id, 0))?;
+        let collection = self.collection_for(home);
+        self.command(its::map_event(device, event, id, collection))?;
         // The redistributor may have read the byte before: read again.
         self.command(its::invalidate(device, event))?;
-        self.command(its::sync(self.target))?;
+        self.command(its::sync(self.targets[usize::from(collection)]))?;
+        self.places[index][event as usize] = (home.min(255) as u8, collection as u8);
         self.devices[index].1 += 1;
         self.lpis += 1;
-        Ok((id, event))
+        Ok((id, event, collection))
+    }
+
+    /// The collection an event homed on `home` goes to now.
+    fn collection_for(&self, home: usize) -> u16 {
+        use kernel64::gic::its;
+        let mapped = home < its::COLLECTIONS && self.mapped & 1 << home != 0;
+        its::collection_for(home, HOMES.is_online(home), mapped)
+    }
+
+    /// Collection `cpu` mapped to the redistributor at `redistributor`
+    /// (mapped, in the kernel's view): named by its address or its
+    /// processor number, as the ITS asks; then a SYNC.
+    fn map_collection(&mut self, cpu: usize, redistributor: *mut u8) -> Result<(), ItsRefusal> {
+        use kernel64::gic::its;
+        if cpu >= its::COLLECTIONS {
+            return Err("a CPU past the collections kept");
+        }
+        let physical = self.redistributors + (redistributor as u64 - FRAMES.load(Ordering::Relaxed) as u64);
+        // SAFETY: a redistributor's registers, mapped by `init`.
+        let processor = (unsafe { read64(redistributor, redistributor::TYPE) } >> 8) & 0xFFFF;
+        let target = its::target(self.physical_target, physical, processor);
+        self.command(its::map_collection(cpu as u16, target))?;
+        self.command(its::sync(target))?;
+        self.targets[cpu] = target;
+        self.mapped |= 1 << cpu;
+        Ok(())
+    }
+
+    /// Every event not in the collection it should be in now - its
+    /// home's, or the boot CPU's - moved there.
+    fn rehome(&mut self) -> Result<u32, ItsRefusal> {
+        let mut moved = 0;
+        for index in 0..self.device_count {
+            let (device, events) = self.devices[index];
+            for event in 0..events {
+                let (home, now) = self.places[index][event as usize];
+                let (home, now) = (usize::from(home), u16::from(now));
+                let want = self.collection_for(home);
+                if want != now {
+                    let (old, new) = (self.targets[usize::from(now)], self.targets[usize::from(want)]);
+                    for command in kernel64::gic::its::move_sequence(device, event, want, old, new) {
+                        self.command(command)?;
+                    }
+                    self.places[index][event as usize].1 = want as u8;
+                    moved += 1;
+                }
+            }
+        }
+        Ok(moved)
+    }
+}
+
+/// LPIs let in at the redistributor `redistributor`: the shared
+/// configuration table at `properties` (physical), pending bits of its
+/// own (a bit for every number below 2^ID_BITS, on a 64 KiB boundary -
+/// a block of 16 pages is on one).
+///
+/// # Safety
+/// `redistributor` must be a redistributor's registers, mapped.
+unsafe fn lpis_on(redistributor: *mut u8, properties: u64) -> Result<(), ItsRefusal> {
+    use kernel64::gic::lpi;
+    // SAFETY: the caller's promise; the offsets are the architecture's.
+    unsafe {
+        if read64(redistributor, redistributor::TYPE) & lpi::PHYSICAL_LPIS == 0 {
+            return Err("the redistributor takes no LPIs");
+        }
+        // Once let in, LPIs cannot be let out again, nor the tables
+        // moved: a loader that did so has tables we do not know.
+        if read(redistributor, lpi::CONTROL) & lpi::ENABLE_LPIS != 0 {
+            return Err("LPIs already on (a loader's tables)");
+        }
+        let Some((pending, _)) = its_memory(4) else {
+            return Err("no memory for the LPIs' pending table");
+        };
+        write64(redistributor, lpi::PROPERTIES, lpi::properties(properties));
+        write64(redistributor, lpi::PENDING, lpi::pending(pending));
+        write(redistributor, lpi::CONTROL, read(redistributor, lpi::CONTROL) | lpi::ENABLE_LPIS);
+    }
+    Ok(())
+}
+
+/// K79-its: CPU `cpu`, just started (version 3, an ITS set up), takes
+/// LPIs: its redistributor's tables, and its collection mapped to it.
+/// Its events (none yet, unless it is back) go there by `cpu_back`.
+fn its_cpu_up(cpu: usize) {
+    let mine = PER_CPU[cpu].load(Ordering::Relaxed);
+    let answer = {
+        let mut its = ITS.lock();
+        let Some(its) = its.as_mut() else { return };
+        if cpu < kernel64::gic::its::COLLECTIONS && its.mapped & 1 << cpu != 0 {
+            return;
+        }
+        // SAFETY: this CPU's redistributor, found and mapped by `init_here`.
+        unsafe { lpis_on(mine, its.properties_physical) }.and_then(|()| its.map_collection(cpu, mine))
+    };
+    if let Err(why) = answer {
+        kprintln!("[irq] ITS: CPU {cpu} takes no LPIs ({why}): its devices' messages go to the boot CPU");
+    }
+}
+
+/// K79-its: every event moved to where it should be now.
+fn its_rehome() {
+    let answer = {
+        let mut its = ITS.lock();
+        let Some(its) = its.as_mut() else { return };
+        its.rehome()
+    };
+    if let Err(why) = answer {
+        kprintln!("[irq] ITS: events not moved: {why}");
     }
 }
 
 /// An LPI for a message of the PCI function whose requester ID (bus,
 /// device, function) is `requester`, and the address and data it must
 /// write. None without an ITS, or with no LPI left.
-pub fn its_message(requester: u16) -> Option<(u32, u64, u32)> {
+/// Its home is CPU `home` (K79-its); the collection it went to - the
+/// CPU it is raised on - is the last of the answer.
+pub fn its_message(requester: u16, home: usize) -> Option<(u32, u64, u32, u16)> {
     let (device, answer) = {
         let mut its = ITS.lock();
         let its = its.as_mut()?;
         let device = its.pci.device_id(requester)?;
-        (device, its.map(device).map(|(id, event)| (id, its.translater, event)))
+        (device, its.map(device, home).map(|(id, event, collection)| (id, its.translater, event, collection)))
     };
     // Said outside the lock, which keeps interrupts off.
     answer.map_err(|why| kprintln!("[irq] ITS: no message for device {device:#x}: {why}")).ok()
@@ -853,6 +984,11 @@ fn disable_lpi(id: u32) {
     // SAFETY: inside the table, checked above.
     unsafe { its.properties.add(at).write_volatile(0) };
     super::dma_sync(its.properties as u64 + at as u64, 1, true);
-    let _ = its.command(its::invalidate_all(0));
-    let _ = its.command(its::sync(its.target));
+    // Every collection's LPIs read again: the LPI may be in any.
+    for cpu in 0..its::COLLECTIONS {
+        if its.mapped & 1 << cpu != 0 {
+            let _ = its.command(its::invalidate_all(cpu as u16));
+            let _ = its.command(its::sync(its.targets[cpu]));
+        }
+    }
 }

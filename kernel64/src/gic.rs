@@ -438,6 +438,63 @@ pub mod its {
     pub fn target(physical_target: bool, redistributor: u64, processor: u64) -> u64 {
         if physical_target { redistributor } else { processor << 16 }
     }
+
+    /// MOVI: device `device`'s event `event` goes to collection
+    /// `collection` from now on (K79-its).
+    pub fn move_event(device: u32, event: u32, collection: u16) -> Command {
+        [0x01 | u64::from(device) << 32, u64::from(event), u64::from(collection), 0]
+    }
+
+    /// Moving an event's LPI from the redistributor `old` names to the
+    /// one `new` names: MOVI, then a SYNC for each - the old one's, so
+    /// that what it held of the LPI (pending, or being taken) is done
+    /// with before anything else; the new one's, so that it is there
+    /// before the next command.
+    pub fn move_sequence(device: u32, event: u32, collection: u16, old: u64, new: u64) -> [Command; 3] {
+        [move_event(device, event, collection), sync(old), sync(new)]
+    }
+
+    /// Collections the kernel keeps: one per CPU, for the first this
+    /// many CPUs (the collection table is sized for them); a CPU past
+    /// them takes no LPIs - its events stay on collection 0, the boot
+    /// CPU's.
+    pub const COLLECTIONS: usize = 16;
+    const _: () = assert!(COLLECTIONS <= 32, "a bit each in a u32; a byte each in the ITS's places");
+
+    /// The collection an event whose home is CPU `home` goes to: the
+    /// home's own, if that CPU takes interrupts (`online`) and its
+    /// collection is mapped; else the boot CPU's, 0.
+    pub fn collection_for(home: usize, online: bool, mapped: bool) -> u16 {
+        if home < COLLECTIONS && online && mapped { home as u16 } else { 0 }
+    }
+
+    /// The command queue: where the command after the one at `next`
+    /// goes, in a queue of `size` bytes (it wraps).
+    pub fn advance(next: usize, size: usize) -> usize {
+        (next + COMMAND_SIZE) % size
+    }
+
+    /// How far the ITS has read, from GITS_CREADR, against `next` -
+    /// where the last command written ends.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Progress {
+        /// Read up to `next`: every command done.
+        Done,
+        /// Still reading.
+        Waiting,
+        /// Stopped at a command it could not do.
+        Stalled,
+    }
+
+    pub fn progress(read: u64, next: usize) -> Progress {
+        if read & STALLED != 0 {
+            Progress::Stalled
+        } else if read & 0xF_FFE0 == next as u64 {
+            Progress::Done
+        } else {
+            Progress::Waiting
+        }
+    }
 }
 
 /// K79: where each shared interrupt goes - its home CPU (the kernel's
@@ -564,6 +621,43 @@ pub mod homes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_its_queue_wraps_and_its_reading_is_read_right() {
+        // A page: 128 commands of 32 bytes; the 128th's end is the start.
+        let mut next = 0;
+        for _ in 0..127 {
+            next = its::advance(next, 4096);
+        }
+        assert_eq!(next, 4064);
+        assert_eq!(its::advance(next, 4096), 0);
+        // CREADR: bits 5-19 the offset; bit 0 stalled; the rest ignored.
+        assert_eq!(its::progress(4064, 4064), its::Progress::Done);
+        assert_eq!(its::progress(0xFFF0_0000 | 4064, 4064), its::Progress::Done, "bits above 19 are not the offset");
+        assert_eq!(its::progress(4032, 4064), its::Progress::Waiting);
+        assert_eq!(its::progress(4032 | its::STALLED, 4064), its::Progress::Stalled);
+        assert_eq!(its::progress(0, 0), its::Progress::Done);
+    }
+
+    #[test]
+    fn an_event_moves_by_movi_then_a_sync_for_each_redistributor() {
+        // MOVI (IHI 0069, 5.3.13): DW0 the opcode 0x01 and the device ID
+        // in bits 32-63; DW1 the event; DW2 the collection in bits 0-15.
+        assert_eq!(its::move_event(0x0300, 2, 3), [0x0000_0300_0000_0001, 2, 3, 0]);
+        let old = its::target(false, 0, 0);
+        let new = its::target(false, 0, 2);
+        let moves = its::move_sequence(0x0300, 2, 2, old, new);
+        assert_eq!(moves[0], its::move_event(0x0300, 2, 2));
+        assert_eq!(moves[1], its::sync(old), "the old redistributor's SYNC first");
+        assert_eq!(moves[2], its::sync(new));
+        assert_eq!(moves[2], [0x05, 0, 0x0002_0000, 0]);
+        // Which collection: the home's while it is online and mapped;
+        // else the boot CPU's; past the kept collections, the boot CPU's.
+        assert_eq!(its::collection_for(3, true, true), 3);
+        assert_eq!(its::collection_for(3, false, true), 0);
+        assert_eq!(its::collection_for(3, true, false), 0);
+        assert_eq!(its::collection_for(its::COLLECTIONS, true, true), 0);
+    }
 
     #[test]
     fn lines_go_to_their_home_cpu_only_while_it_is_online() {
