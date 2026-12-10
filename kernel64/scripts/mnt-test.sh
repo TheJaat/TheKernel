@@ -30,6 +30,9 @@
 #   cp /mnt/hello.txt /mnt/made/copy.txt a file copied into it
 #   rm /mnt/dir/note.txt                 a file removed
 #   ls /mnt/made
+#   echo /mnt/h*                         a wildcard into the mount: the
+#                                        shell's own listing (shell-glob-1)
+#   cd /mnt/made; echo in c*; cd /    cd into it, a wildcard there
 #
 # Then here: mtype finds what was written, mdir what was removed gone,
 # and fsck.fat finds nothing wrong.
@@ -52,7 +55,8 @@ keys() {
 
 KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cat /mnt/alongername.text') ret ~ \
 $(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'mkdir /mnt/made') ret ~ $(keys 'cp /mnt/hello.txt /mnt/made/copy.txt') ret ~ \
-$(keys 'rm /mnt/dir/note.txt') ret ~ $(keys 'ls /mnt/made') ret ~"
+$(keys 'rm /mnt/dir/note.txt') ret ~ $(keys 'ls /mnt/made') ret ~ \
+$(keys 'echo /mnt/h') shift-8 ret ~ $(keys 'cd /mnt/made') semicolon $(keys ' echo in c') shift-8 semicolon $(keys ' cd /') ret ~"
 
 # A FAT volume's files, made here: at OFFSET bytes into FILE.
 fill() {
@@ -87,6 +91,10 @@ boot() {
     said '^hello from the host' "cat did not read hello.txt"
     said '^a name longer than eight and three' "cat did not read the file with a long name"
     said ' copy\.txt.?$' "ls /mnt/made did not list the copy"
+    # The shell's own wildcards reach into the mount (shell-glob-1): it
+    # lists /mnt through the same mount table as its programs.
+    said '^/mnt/hello\.txt\s*$' "the shell's wildcard /mnt/h* did not match /mnt/hello.txt"
+    said '^in copy\.txt\s*$' "after cd /mnt/made, the wildcard c* did not match copy.txt"
     MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" ::/made.txt 2>/dev/null | grep -q '^written by taaj$' || fail "$what: made.txt is not on the disk as written"
     MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" ::/made/copy.txt 2>/dev/null | grep -q '^hello from the host$' || fail "$what: the copy is not on the disk"
     MTOOLS_SKIP_CHECK=1 mdir -i "$file@@$offset" ::/dir 2>/dev/null | grep -qi 'note' && fail "$what: dir/note.txt was not removed"
