@@ -79,7 +79,10 @@ if [ "$MODE" = x86 ]; then
     TERM_TRAP=$(python3 -I "$HERE/key-names.py" "trap 'write termsaved on-term; exit' TERM")
     # stop-2: a background job, which the shell asks to end with SIGTERM
     # when its trap exits - before init would kill it.
-    boot pc-off 60 "$(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'forever sleep &') ret ~ $(keys 'poweroff') ret" "" "$DISK.off" &
+    # The history file put there first, as an earlier session would
+    # have left it with a mistyped line, and `history -c` before the
+    # rest: the file must be gone at once (shell-17).
+    boot pc-off 60 "$(keys 'write /.sh_history typed-by-mistake') ret ~ $(keys 'history -c') ret ~ $(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'forever sleep &') ret ~ $(keys 'poweroff') ret" "" "$DISK.off" &
     # "/": wait for the second boot's keyboard driver - the boot script
     # would otherwise end QEMU before the machine has started again.
     boot pc-reboot 60 "$(keys 'reboot') ret /" "-action reboot=reset" &
@@ -150,6 +153,13 @@ if [ "$MODE" = x86 ]; then
     # written before init is asked - with the line before it.
     "$TFSTOOL" get "$DISK.off" .sh_history 2>/dev/null | grep -qx 'write saved before-off' \
         || fail "pc-off: the shell's history (.sh_history) does not have the line typed before poweroff"
+    # shell-17: `history -c` removed the file at once - not left for
+    # poweroff's save, which then wrote only the lines typed after it.
+    has "$LOG.pc-off" '^history: forgotten, and the file removed$' "pc-off: history -c did not remove the history file (shell-17)"
+    "$TFSTOOL" get "$DISK.off" .sh_history 2>/dev/null | grep -aq 'typed-by-mistake' \
+        && fail "pc-off: the line cleared by history -c is still in .sh_history (shell-17)"
+    "$TFSTOOL" get "$DISK.off" .sh_history 2>/dev/null | grep -aq '^history -c$' \
+        && fail "pc-off: history -c itself was kept in .sh_history (shell-17)"
     # K8: before blk was stopped, init asked it to shut the disk down -
     # for virtio, a flush.
     has "$LOG.pc-off" '^\[init\] the disk: shut down$' "init did not have the disk shut down before stopping its driver"
