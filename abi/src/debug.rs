@@ -24,9 +24,11 @@ pub mod op {
     pub const STOP: u64 = 1;
     /// Let every stopped thread go on (with its registers as last set).
     pub const CONTINUE: u64 = 2;
-    /// Wait up to `a` ticks for a stopped thread: returns its number
-    /// (0 to 255), and writes `Stop` (3 words) at `b`. `TimedOut` if
-    /// none stopped by then.
+    /// Wait up to `a` ticks for a stopped thread: returns its id, and
+    /// writes `Stop` (3 words) at `b`. `TimedOut` if none stopped by
+    /// then. The id is the thread's own (THREAD_CREATE's answer, the
+    /// kernel's thread id): the same at every stop of that thread, for
+    /// as long as it lives, and never given to another thread.
     pub const WAIT: u64 = 3;
     /// Read `c` bytes of the process's memory at address `a` into the
     /// caller's at `b`. Only memory the process has (pages it touched).
@@ -34,12 +36,17 @@ pub mod op {
     /// Write `c` bytes from the caller's memory at `b` into the
     /// process's at `a` - its code too: how a breakpoint is set.
     pub const WRITE: u64 = 5;
-    /// The registers of stopped thread `a` (a `WAIT` number), as a
+    /// The registers of stopped thread `a` (its id, as `WAIT` said), as a
     /// `signal::Context`, at `b` (`signal::CONTEXT_SIZE` bytes).
     pub const GET_REGISTERS: u64 = 6;
     /// Sets stopped thread `a`'s registers from the `signal::Context`
     /// at `b`: they are what it goes back to.
     pub const SET_REGISTERS: u64 = 7;
+    /// The process's threads (debug-server-1's request): up to `c` of
+    /// their ids written at `b`, as u64s; returns how many it has (which
+    /// may be more than `c`). Stopped or running, each id the one `WAIT`
+    /// gives for it.
+    pub const THREADS: u64 = 8;
 }
 
 /// Why a thread stopped.
@@ -48,6 +55,12 @@ pub mod reason {
     pub const ASKED: u64 = 1;
     /// It reached a breakpoint: `Stop::address` is the breakpoint's.
     pub const BREAKPOINT: u64 = 2;
+    /// It was started stopped (`SPAWN_STOPPED`): the process's first
+    /// thread, before its first instruction; `Stop::address` is the
+    /// program's entry. Its registers are those it starts with; of a
+    /// change to them, only the pc, the stack pointer and the first two
+    /// argument registers count (what a program's start is given).
+    pub const ENTRY: u64 = 4;
 }
 
 /// `int3`.

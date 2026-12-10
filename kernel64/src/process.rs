@@ -432,6 +432,8 @@ impl Process {
     /// to read the exit code).
     fn close_all_handles(&self) {
         let objects = self.handles.lock().take_all();
+        // What it was debugging goes on without it (debug.rs).
+        crate::debug::ended(self, &objects);
         drop(objects); // outside the lock: closing channels wakes threads
     }
 }
@@ -1546,8 +1548,13 @@ pub fn start(loaded: &Loaded, handles: Vec<(Object, Rights)>, argument: u64) -> 
     // and take itself for the last.
     let mut list = process.threads.lock();
     let thread = threads::spawn_in(Some(Arc::clone(process)), "user", move || {
+        // Started stopped (abi::SPAWN_STOPPED): it waits here for its
+        // debugger, who may move where it starts.
+        let (entry, stack, count, argument) = crate::debug::entry(entry, stack, count, argument);
         // SAFETY: this thread runs in `process`'s address space (the
-        // switch loaded its CR3 and kernel stack), which maps both.
+        // switch loaded its CR3 and kernel stack), which maps both -
+        // or, moved by a debugger, the program faults in user mode, and
+        // is killed for it, as for any fault.
         unsafe { syscall::enter_user(entry, stack, count, argument) }
     });
     list.push(thread);

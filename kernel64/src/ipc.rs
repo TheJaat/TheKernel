@@ -664,7 +664,14 @@ fn receive_serving(
 
 pub fn close(handle: Handle) -> Result<u64, Error> {
     let process = me()?;
-    let (object, _) = process.handles.lock().remove(handle)?;
+    let (object, rights) = process.handles.lock().remove(handle)?;
+    // A debugger letting go of what it debugs (debug.rs): detached once
+    // it holds no handle with DEBUG to it.
+    if let Object::Process(target) = &object {
+        if rights.contains(Rights(rights::DEBUG)) {
+            crate::debug::closed(target, &process);
+        }
+    }
     drop(object); // outside the table's lock: closing may wake and bury
     Ok(0)
 }
@@ -727,6 +734,9 @@ fn spawn_from(
     count: u64,
     argument: u64,
 ) -> Result<u64, Error> {
+    // Started stopped, for its starter to debug (debug.rs, `entry`).
+    let stopped = count & abi::SPAWN_STOPPED != 0;
+    let count = count & !abi::SPAWN_STOPPED;
     if name_length > abi::PROGRAM_NAME_MAX || count > abi::SPAWN_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -842,6 +852,9 @@ fn spawn_from(
     let handles: Vec<Handle> = pairs.iter().map(|&(h, _)| h).collect();
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
     let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
+    if stopped {
+        crate::debug::stop_at_entry(&loaded, process.pid, loaded.entry());
+    }
     process::start(&loaded, given, argument);
     // The handle lets its holder wait for the process, end it, and debug
     // it (K142); and pass it on (the shell's `run` relies on it), so that

@@ -1443,6 +1443,12 @@ pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
 /// process_wait may watch.
 pub const SPAWN_HANDLES_MAX: u64 = 8;
+/// In process_spawn's handle count (and process_spawn_image's): start
+/// the program stopped, for its starter to debug (debug::reason::ENTRY)
+/// - its first thread waits before its first instruction until the
+/// starter's handle lets it go (debug::op::CONTINUE). A kernel without
+/// it refuses the count, as above SPAWN_HANDLES_MAX.
+pub const SPAWN_STOPPED: u64 = 1 << 63;
 /// Most handles one object_wait may watch. More than a process can be
 /// started with: init watches every service, and an answer from each;
 /// and a file service watches every file its clients have open (J60).
