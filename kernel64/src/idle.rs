@@ -256,6 +256,39 @@ impl Default for Published {
 /// The table every CPU's idle loop reads.
 pub static TABLE: Published = Published::new();
 
+/// ENERGY_INFO's idle part (idle-stats-1): abi::energy's IDLE_HEADER
+/// words for the table in force, then IDLE_PER_CPU words for each of
+/// the first `room` of `cpus` CPUs - `counters(cpu)` gives how often
+/// each state was entered and the TSC's steps in it, turned into
+/// microseconds at `tsc_hz` (0: unknown, the time reported as 0).
+pub fn stats_words(
+    table: Option<([Entry; ENTRIES_MAX], usize)>,
+    cpus: usize,
+    room: usize,
+    tsc_hz: u64,
+    counters: impl Fn(usize) -> ([u64; ENTRIES_MAX], [u64; ENTRIES_MAX]),
+) -> alloc::vec::Vec<u64> {
+    use abi::energy::{IDLE_HEADER, IDLE_PER_CPU, IDLE_VERSION};
+    let reported = cpus.min(room);
+    let (entries, count) = table.unwrap_or(([Entry::default(); ENTRIES_MAX], 0));
+    let mut words = alloc::vec::Vec::with_capacity(IDLE_HEADER + IDLE_PER_CPU * reported);
+    words.extend([IDLE_VERSION, cpus as u64, reported as u64, count as u64]);
+    for (n, e) in entries.iter().enumerate() {
+        let e = if n < count { *e } else { Entry::default() };
+        words.extend([u64::from(e.kind), u64::from(e.hint), u64::from(e.exit_latency_us)]);
+    }
+    for cpu in 0..reported {
+        let (entered, tsc) = counters(cpu);
+        for n in 0..ENTRIES_MAX {
+            // u128: the TSC's steps times a million overflow u64 after
+            // ~5 hours at 1 GHz.
+            let us = if tsc_hz == 0 { 0 } else { (u128::from(tsc[n]) * 1_000_000 / u128::from(tsc_hz)) as u64 };
+            words.extend([entered[n], us]);
+        }
+    }
+    words
+}
+
 /// One line for the kernel's log: `C1 halt; C2 mwait 0x10 (50 us)`.
 pub fn describe(entries: &[Entry]) -> alloc::string::String {
     use core::fmt::Write;
@@ -448,5 +481,34 @@ mod tests {
             r.join().unwrap();
         }
         assert!(reads.load(Ordering::Relaxed) >= 20_000, "the readers hardly ran: {} reads", reads.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_idle_stats_are_laid_out_as_abi_energy_says() {
+        use abi::energy::{IDLE_HEADER, IDLE_PER_CPU};
+        let mwait = Entry { kind: KIND_MWAIT, hint: 0x10, exit_latency_us: 80, target_residency_us: 240 };
+        let mut entries = [Entry::default(); ENTRIES_MAX];
+        entries[0] = halt(1);
+        entries[1] = mwait;
+        // CPU n entered C1 n times and C2 10n times, 3n seconds in C2 at 2 GHz.
+        let counters = |cpu: usize| {
+            let n = cpu as u64;
+            ([n, 10 * n, 0, 0], [0, 3 * n * 2_000_000_000, 0, 0])
+        };
+        let words = stats_words(Some((entries, 2)), 4, 3, 2_000_000_000, counters);
+        assert_eq!(words.len(), IDLE_HEADER + 3 * IDLE_PER_CPU, "room for 3 of 4 CPUs");
+        assert_eq!(&words[..4], &[abi::energy::IDLE_VERSION, 4, 3, 2]);
+        assert_eq!(&words[4..10], &[u64::from(KIND_HALT), 0, 1, u64::from(KIND_MWAIT), 0x10, 80]);
+        assert!(words[10..IDLE_HEADER].iter().all(|&w| w == 0), "states not in force are zeros");
+        let cpu2 = &words[IDLE_HEADER + 2 * IDLE_PER_CPU..];
+        assert_eq!(&cpu2[..4], &[2, 0, 20, 6_000_000]);
+        // No table, an unknown TSC: the counters still, times 0.
+        let words = stats_words(None, 2, 8, 0, counters);
+        assert_eq!(words.len(), IDLE_HEADER + 2 * IDLE_PER_CPU);
+        assert_eq!(words[3], 0);
+        assert_eq!(&words[IDLE_HEADER + IDLE_PER_CPU..][..4], &[1, 0, 10, 0]);
+        // Hours at a high TSC rate do not overflow.
+        let long = stats_words(None, 1, 1, 4_000_000_000, |_| ([1; ENTRIES_MAX], [u64::MAX / 2; ENTRIES_MAX]));
+        assert_eq!(long[IDLE_HEADER + 1], (u128::from(u64::MAX / 2) * 1_000_000 / 4_000_000_000) as u64);
     }
 }
