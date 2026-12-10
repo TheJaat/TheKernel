@@ -68,6 +68,8 @@ const CLASS: u8 = 0x08;
 const HEADER_TYPE: u8 = 0x0E;
 const BAR0: u8 = 0x10;
 const CAPABILITIES: u8 = 0x34;
+/// Which pin the function interrupts on: 1-4 for INTA#-INTD#, 0 for none (K14).
+pub const INTERRUPT_PIN: u8 = 0x3D;
 
 /// Command register bits.
 pub const COMMAND_IO: u16 = 1 << 0;

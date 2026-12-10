@@ -241,6 +241,25 @@ pub fn interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static inte
         // MSI's several messages share one address and differ in their
         // low data bits, all to one CPU: not worth having. One line.
         op::MSI => return Err(Error::NotFound),
+        // Its pin (K14): where the firmware's routing says it arrives,
+        // told by the power service (abi::device::ROUTE). Not told, or a
+        // function with no pin: NotFound, as for a kind it lacks.
+        op::WIRED if index == 0 => {
+            let pin = config.read8(address, pci::INTERRUPT_PIN);
+            match (device.route(), pin) {
+                (Some((gsi, level, active_low)), 1..=4) => {
+                    let line = crate::arch::wire_pci(gsi, level, active_low);
+                    if line.is_some() {
+                        // The pin may now raise its line: INTx on.
+                        let command = pci::command(&mut config, address);
+                        pci::set_command(&mut config, address, command & !pci::COMMAND_INTX_DISABLE);
+                        kprintln!("[pci] {address}: pin INT{}# wired to GSI {gsi} ({}, active {})", (b'A' + pin - 1) as char, if level { "level" } else { "edge" }, if active_low { "low" } else { "high" });
+                    }
+                    line
+                }
+                _ => None,
+            }
+        }
         _ => return Err(Error::InvalidArgument),
     };
     line.ok_or(Error::NotFound)

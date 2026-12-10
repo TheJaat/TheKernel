@@ -59,6 +59,9 @@ pub struct Device {
     /// The bus-master object its driver holds, if one is alive (K77):
     /// bus mastering is on exactly while one is.
     master: SpinLock<Weak<BusMaster>>,
+    /// Where its wired interrupt arrives, once told (K14, abi::device::
+    /// ROUTE): the argument as given, with bit 63 set; 0 until then.
+    route: AtomicU64,
 }
 
 /// While one of these is alive - a driver's handle to it, or a copy -
@@ -116,6 +119,29 @@ impl Device {
             dma_pages: AtomicU64::new(0),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
+            route: AtomicU64::new(0),
+        }
+    }
+
+    /// Records where its wired interrupt arrives (K14): once, and not
+    /// after an interrupt was given.
+    pub fn set_route(&self, argument: u64) -> Result<(), Error> {
+        abi::device::route_of(argument).ok_or(Error::InvalidArgument)?;
+        let interrupts = self.interrupts.lock();
+        if !interrupts.is_empty() {
+            return Err(Error::AccessDenied);
+        }
+        self.route
+            .compare_exchange(0, argument | 1 << 63, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| Error::AccessDenied)
+    }
+
+    /// Where its wired interrupt arrives, if told: (gsi, level, active_low).
+    pub fn route(&self) -> Option<(u32, bool, bool)> {
+        match self.route.load(Ordering::Acquire) {
+            0 => None,
+            value => abi::device::route_of(value & !(1 << 63)),
         }
     }
 
@@ -330,6 +356,11 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             insert(Object::DmaMapping(Arc::new(mapping)))
         }
         op::COHERENT => Ok(u64::from(device.coherent)),
+        op::ROUTE => match device.bus {
+            Bus::Pci(_) => device.set_route(argument).map(|()| 0),
+            #[cfg(target_arch = "aarch64")]
+            Bus::Mmio { .. } => Err(Error::InvalidArgument),
+        },
         _ => Err(Error::InvalidArgument),
     }
 }
