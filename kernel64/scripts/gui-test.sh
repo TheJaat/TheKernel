@@ -186,8 +186,8 @@ go 707 511; steps="$steps $MOVES $(release) see:now,39x15 $(keys 'stty size') re
 steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
 # The panel, the keys, notifications, the lock (K119, K125-K127).
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
-go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
-steps="$steps alt-tab see:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
+go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter next:[counter],window"
+steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
 steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
@@ -197,7 +197,7 @@ steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(551 
 steps="$steps alt-f7 left left kp_enter $(keys 'echo k') ret ~ alt-f7 down esc $(keys 'echo k') ret ~"
 steps="$steps alt-f8 right down kp_enter $(keys 'echo k') ret ~ alt-f8 left up kp_enter $(keys 'echo k') ret ~"
 steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
-steps="$steps $(keys 'counter attention 2') spc shift-7 ret see:[counter],window"
+steps="$steps $(keys 'counter attention 2') spc shift-7 ret next:[counter],window"
 go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
 steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
@@ -257,7 +257,7 @@ steps="$steps !screendump,$LOG.end.ppm"
 # to it, then +).
 # The new counter takes the focus: Alt+Tab back to the terminal before
 # typing (else "display crash" goes to counter - seen in the first run).
-steps="$steps $(keys 'counter') spc shift-7 ret see:[counter],window alt-tab see:focus:,window,1"
+steps="$steps $(keys 'counter') spc shift-7 ret next:[counter],has,the,focus alt-tab next:focus:,window,1"
 steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
 steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
 
@@ -297,8 +297,12 @@ B_UPS=$(grep -ac '\[counter\] key code 48 up' "$LOG")
 [ "$B_DOWNS" -eq "$B_KEYS" ] || fail "b came $B_KEYS times but counter was told it went down $B_DOWNS times (K116)"
 [ "$B_UPS" -eq 1 ] || fail "counter was told b came up $B_UPS times, not once (K116)"
 # The Enter that started counter went down in the terminal: counter is
-# not told it came up (K116; seen in entry 151's first log).
-grep -aq '\[counter\] key code 28 up' "$LOG" && fail "counter was told Enter came up, but its down went to the terminal (K116)"
+# not told it came up (K116; seen in entry 151's first log). Counted, not
+# just looked for: a counter may be typed to - an Enter down and up, both
+# its own - and that is not this fault (focus-check-1).
+ENTER_DOWNS=$(grep -ac '\[counter\] key code 28 down' "$LOG")
+ENTER_UPS=$(grep -ac '\[counter\] key code 28 up' "$LOG")
+[ "$ENTER_UPS" -le "$ENTER_DOWNS" ] || fail "counter was told Enter came up $ENTER_UPS times but went down $ENTER_DOWNS: a down went to the terminal (K116)"
 said '\[counter\] wheel 1 at \(64, 74\)' "counter was not told the wheel turned up once, under the pointer at (265, 247) (K46)"
 said '\[display\] focus: window 1 "terminal"' "the click on the terminal did not give it the focus"
 said '\[counter\] lost the focus' "counter was not told it lost the focus"
