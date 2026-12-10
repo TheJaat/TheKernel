@@ -101,7 +101,7 @@ MONITOR="$LOG.monitor"
 QMP="$LOG.qmp"
 
 start_qemu() {
-    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$MONITOR" "$QMP"
+    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$LOG.stall" "$MONITOR" "$QMP"
     : > "$LOG"
     # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
     # /dev/kvm can be opened); emulated when this script runs on its own.
@@ -335,6 +335,42 @@ if [ $finished -eq 0 ]; then
                 echo "--" >> "$LOG.cpus"
                 sleep 1
             done
+            # K?-cat-stall: more than where each CPU is (no stall had left
+            # any of it yet). All of it in $LOG.stall, the log untouched:
+            # - every register of every CPU - RFLAGS says whether it
+            #   takes interrupts, CR3 whose memory it is in;
+            # - the interrupt controllers: the PIC and each CPU's local
+            #   APIC (a request waiting, or masked: COM1's IRQ 4, a
+            #   cross-CPU interrupt), and how many of each came;
+            # - the kernel's own state dump (K222, Ctrl+Alt+SysRq, once
+            #   debug-1 is in): every CPU's backtrace and every thread's
+            #   state, if the keyboard's driver can still run;
+            # - if no dump came, an NMI, which debug-1's kernel answers
+            #   with the same dump from every CPU - one the keyboard
+            #   cannot reach (a CPU stuck with interrupts off).
+            # The test has failed already; none of this changes its result.
+            {
+                echo "== info registers -a"
+                echo "info registers -a" | nc -U -N "$MONITOR"
+                echo "== info pic"
+                echo "info pic" | nc -U -N "$MONITOR"
+                echo "== info irq"
+                echo "info irq" | nc -U -N "$MONITOR"
+                n=0
+                while [ $n -lt "${SMP:-4}" ]; do
+                    echo "== info lapic (CPU $n)"
+                    printf 'cpu %d\ninfo lapic\n' $n | nc -U -N "$MONITOR"
+                    n=$((n + 1))
+                done
+            } > "$LOG.stall" 2>&1
+            dumps=$(grep -ac '^\[dump\] done' "$LOG")
+            press ctrl-alt-sysrq
+            sleep 2
+            if [ "$(grep -ac '^\[dump\] done' "$LOG")" -le "$dumps" ]; then
+                echo "nmi" | nc -U -N "$MONITOR" > /dev/null
+                sleep 2
+            fi
+            echo "qemu-boot: more on the stall in $LOG.stall, and any [dump] lines in $LOG" >&2
         fi
     elif [ -z "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && grep -q "framebuffer: .*handed to init" "$LOG"; then
         # Nothing to type: the screen is taken once the shell is up and
