@@ -632,6 +632,7 @@ fn start_init(
     power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
+    ipc::offer_linker(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it
@@ -1030,6 +1031,7 @@ fn start_init(info: &BootInfo) {
     power::offer(&to_init, info.acpi_rsdp);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
+    ipc::offer_linker(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it

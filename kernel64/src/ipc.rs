@@ -55,6 +55,10 @@ pub enum Object {
     Memory(Arc<MemoryObject>),
     /// The authority to start programs. Only init has one.
     Launcher,
+    /// The authority to say an image was linked by imaged (shlib-8,
+    /// MEMORY_MARK_LINKED), which PROCESS_MAP_IMAGE asks of what it maps.
+    /// Offered to init ("linker"), which gives it to imaged only.
+    Linker,
     /// A process: lets its holder wait for it to end. A process holding
     /// a handle to itself would be a cycle - but a process's handles
     /// are all closed the moment it ends, which breaks it.
@@ -1227,6 +1231,64 @@ pub fn memory_seal(handle: Handle) -> Result<u64, Error> {
         _ => return Err(Error::WrongType),
     };
     object.seal().map(|()| 0)
+}
+
+/// Offers init the linker handle (shlib-8): a message "linker" with it.
+/// init passes it to imaged and keeps no other copy.
+pub fn offer_linker(to_init: &Object) {
+    let rights = Rights(rights::DUPLICATE | rights::TRANSFER);
+    if let Err(error) = kernel_send(to_init, b"linker", alloc::vec![(Object::Linker, rights)]) {
+        kprintln!("[kernel] could not hand the linker handle to init: {error:?}");
+    }
+}
+
+/// call::MEMORY_MARK_LINKED (shlib-8): `image`, a sealed memory object,
+/// marked as one imaged linked - by the holder of the linker handle.
+pub fn memory_mark_linked(linker: Handle, image: Handle) -> Result<u64, Error> {
+    let process = me()?;
+    let table = process.handles.lock();
+    if !matches!(table.get(linker, Rights(0))?, Object::Linker) {
+        return Err(Error::WrongType);
+    }
+    let object = match table.get(image, Rights(rights::READ))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    drop(table);
+    object.mark_linked().map(|()| 0)
+}
+
+/// call::PROCESS_IMAGE (shlib-8): a handle to the caller's own image
+/// number `index`, READ and TRANSFER only.
+pub fn process_image(index: u64) -> Result<u64, Error> {
+    let process = me()?;
+    let object = process::image_object(&process, index).ok_or(Error::NotFound)?;
+    let handle = process.handles.lock().insert(Object::Memory(object), Rights(rights::READ | rights::TRANSFER))?;
+    Ok(handle as u64)
+}
+
+/// call::PROCESS_MAP_IMAGE (shlib-8): maps the late image `image` into
+/// the caller; its load bias. Only an image imaged linked (the mark
+/// MEMORY_MARK_LINKED sets): a sealed object made any other way is
+/// AccessDenied - this is the one door code comes into a running
+/// process by, and it opens only for what imaged took from the signed
+/// libraries.
+pub fn process_map_image(image: Handle) -> Result<u64, Error> {
+    let process = me()?;
+    let object = match process.handles.lock().get(image, Rights(rights::READ))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    if !may_map_late(object.sealed(), object.linked()) {
+        return Err(Error::AccessDenied);
+    }
+    process::map_image(&process, &object)
+}
+
+/// Whether PROCESS_MAP_IMAGE maps an object (shlib-8): sealed, and
+/// marked by imaged. One place, so the rule is read where it is used.
+fn may_map_late(sealed: bool, linked: bool) -> bool {
+    sealed && linked
 }
 
 /// How big a memory object is. No right needed: whoever holds the
