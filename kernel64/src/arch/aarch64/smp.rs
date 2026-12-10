@@ -309,12 +309,32 @@ fn wait_for(from: usize) -> bool {
 /// of them.
 ///
 /// Called once by the boot CPU, after `threads::init`.
+/// Which CPUs share a core (K256), from each one's `MPIDR_EL1`: told to
+/// the scheduler only if the register says there are hardware threads.
+fn topology(cpus: usize) {
+    use kernel64::topology::mpidr_core;
+    let named: alloc::vec::Vec<(u64, bool)> = (0..cpus).map(|cpu| mpidr_core(MPIDRS[cpu].load(Ordering::Relaxed))).collect();
+    if !named.iter().any(|&(_, threads)| threads) {
+        return;
+    }
+    let mut cores = alloc::vec::Vec::new();
+    for (cpu, &(core, _)) in named.iter().enumerate() {
+        let index = cores.iter().position(|&known| known == core).unwrap_or_else(|| {
+            cores.push(core);
+            cores.len() - 1
+        });
+        crate::threads::set_core(cpu, index);
+    }
+    kprintln!("[smp] topology: {cpus} CPUs on {} cores (MPIDR_EL1's MT bit); an idle core is chosen before an idle sibling", cores.len());
+}
+
 pub fn release() {
     let others = OTHERS.load(Ordering::Acquire);
     if others == 0 {
         return;
     }
     crate::threads::add_cpus(others);
+    topology(others + 1);
     RELEASED.store(true, Ordering::Release);
     let mut waited = 0;
     while IDLING.load(Ordering::Acquire) < others && waited < START_TIMEOUT_US {

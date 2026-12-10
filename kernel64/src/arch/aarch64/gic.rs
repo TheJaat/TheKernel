@@ -328,6 +328,16 @@ pub unsafe fn init_here(cpu: usize) {
 /// whose `MPIDR_EL1` is `mpidr`. Returns at once: the other CPU takes
 /// it when it next can.
 pub fn send(cpu: usize, mpidr: u64, id: u32) {
+    // What this CPU wrote before - a thread queued, the other CPU's
+    // `reschedule` set - must be seen by the other CPU when it takes the
+    // interrupt (K?-cpu2-idle). Atomics order memory, not the writing of
+    // a system register (version 3) nor, by themselves, a device's
+    // register (version 2): without this the other CPU could take the
+    // interrupt, find no request yet, and halt again - and, its
+    // `reschedule` set by then, be passed over by every later offer.
+    // Linux has the same barrier in both drivers.
+    // SAFETY: a barrier; touches nothing.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
     if VERSION.load(Ordering::Relaxed) == 2 {
         let target = TARGET[cpu].load(Ordering::Relaxed);
         // SAFETY: the distributor, mapped by `init`; one write sends.

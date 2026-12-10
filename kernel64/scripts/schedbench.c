@@ -18,11 +18,24 @@
  *   yield     two threads taking turns with sched_yield: the cost of a
  *             switch between two threads of one process (on one CPU each
  *             yield is a switch; on more, a yield may find nobody waiting)
+ *   gone      nanosleep of no time: a wait whose deadline is already
+ *             gone when the kernel sees it - median and 99th centile of
+ *             GONE, in ns (K254: answered at once, with no timer set)
  *   handoff   two threads passing a turn back and forth through a mutex
  *             and a condition: a wake-up through the kernel's futexes, and
  *             the woken thread's way back to a CPU - one way, in ns
  *   create    pthread_create and pthread_join of a thread that returns
  *   spawn     posix_spawn of a program that exits at once, and waitpid
+ *   spawn steps   the same, taken apart (K212's first step): what a
+ *             program can see of a start from outside libc and init -
+ *             finding the file on PATH, reading it (mapped and every page
+ *             touched, as posix_spawn reads it into a memory object),
+ *             posix_spawnp's call as a whole, and its return to waitpid's;
+ *             then a start with a pipe for the child's stdout, through
+ *             which the child says when its main began and when it
+ *             returned. Medians of SPAWNS
+ *   load PATH [ARGS...]   (by hand, K265) how long a big program's file
+ *             takes to read, and to start and finish with ARGS
  *   wake      wake-to-run latency: the time from pthread_cond_signal to
  *             the woken thread running, median, 99th centile and worst
  *   scale     a fixed amount of arithmetic shared among 1, 2, 4 and 8
@@ -48,6 +61,9 @@
  * CPU time is CLOCK_PROCESS_CPUTIME_ID (journal entry 114). */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
@@ -73,6 +89,26 @@ static long long cpu_ns(void)
     struct timespec t;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
     return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* ---- gone: a wait whose deadline has passed ---------------------------- */
+
+#define GONE 2000
+
+static int by_value(const void *a, const void *b);
+
+static void bench_gone(void)
+{
+    static long long took[GONE];
+    struct timespec none = { 0, 0 };
+    for (int n = 0; n < GONE; n++) {
+        long long from = now_ns();
+        nanosleep(&none, NULL);
+        took[n] = now_ns() - from;
+    }
+    qsort(took, GONE, sizeof took[0], by_value);
+    printf("schedbench: gone %lld ns median, 99%% %lld ns (nanosleep of no time, %d times)\n",
+           took[GONE / 2], took[GONE * 99 / 100], GONE);
 }
 
 /* ---- yield: two threads taking turns ---------------------------------- */
@@ -194,6 +230,224 @@ static void bench_spawn(void)
     }
     long long took = now_ns() - start_ns;
     printf("schedbench: spawn %lld us each (%d programs, started and waited for)\n", took / SPAWNS / 1000, SPAWNS);
+}
+
+/* ---- spawn steps: a start taken apart (K212) ---------------------------
+ *
+ * posix_spawnp, as TheTaaJ's libc does it (libc/src/spawn.rs): each PATH
+ * directory asked for the file until one has it; its size; a memory
+ * object made and the file read into it (READ_INTO), then sealed; the
+ * request to init, which asks the kernel (spawn_image: the ELF checked,
+ * page tables made, the writable parts copied) and answers with the
+ * process. This program cannot time the steps inside libc and init
+ * without changing them, so it times what it can do itself the same way
+ * - the PATH search with stat, the file mapped and every page touched -
+ * and what it can see from outside: the call as a whole, its return to
+ * waitpid's, and, in a start with a pipe for the child's stdout, the
+ * child's main reached and its return to waitpid's (the child writes
+ * the times; CLOCK_MONOTONIC is one clock for all programs). "init and
+ * kernel" is the call less the search and the read. Mapping asks for a
+ * page at a time where READ_INTO asks once, so the read is over-counted
+ * and that rest is "at least". (read() into a buffer was tried first: it
+ * took 3-4 ms for a file the whole call starts in 1.3-2.6, so it says
+ * nothing of READ_INTO - `load` prints it, for K265.) */
+
+static int by_value(const void *a, const void *b);
+
+static long long median(long long *values, int count)
+{
+    qsort(values, count, sizeof values[0], by_value);
+    return values[count / 2];
+}
+
+/* The file posix_spawnp would start for NAME, found the way it looks:
+ * the first PATH directory where it is a regular file. */
+static int find_on_path(const char *name, char *found, size_t room)
+{
+    const char *path = getenv("PATH");
+    if (path == NULL)
+        path = "/:/bin"; /* libc's search_path() with no PATH: the root, then /bin */
+    while (*path) {
+        const char *end = strchr(path, ':');
+        size_t length = end ? (size_t)(end - path) : strlen(path);
+        struct stat info;
+        int slash = length > 0 && path[length - 1] != '/';
+        snprintf(found, room, "%.*s%s%s", (int)length, path, slash ? "/" : "", name);
+        if (stat(found, &info) == 0 && S_ISREG(info.st_mode))
+            return 0;
+        path += length + (end ? 1 : 0);
+    }
+    return -1;
+}
+
+/* The whole file read, as posix_spawn reads it into a memory object -
+ * which C cannot ask for (READ_INTO is libc's), so: by read() into a
+ * buffer (`mapped` 0), or mapped and each page touched (`mapped` 1: a
+ * fault and a request to the file service for each page). The bytes
+ * are added so the reads happen. -1 if it cannot be read. */
+static long long read_whole(const char *file, long long *size_out, int mapped)
+{
+    int fd = open(file, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    struct stat info;
+    if (fstat(fd, &info) != 0 || info.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned sum = 0;
+    if (mapped) {
+        const volatile unsigned char *bytes = mmap(NULL, (size_t)info.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (bytes == MAP_FAILED)
+            return -1;
+        for (long long at = 0; at < info.st_size; at += page)
+            sum += bytes[at];
+        munmap((void *)bytes, (size_t)info.st_size);
+    } else {
+        unsigned char *bytes = malloc((size_t)info.st_size);
+        long long got = 0;
+        ssize_t n;
+        while (bytes && got < info.st_size && (n = read(fd, bytes + got, (size_t)(info.st_size - got))) > 0)
+            got += n;
+        close(fd);
+        if (bytes == NULL || got != info.st_size) {
+            free(bytes);
+            return -1;
+        }
+        for (long long at = 0; at < got; at += page)
+            sum += bytes[at];
+        free(bytes);
+    }
+    if (size_out)
+        *size_out = info.st_size;
+    return sum;
+}
+
+/* The child's half: the time main was reached, written at once, then
+ * the time it is about to return. Written with write(), not stdio: a
+ * buffer flushed at exit would be counted in "exit to waitpid". */
+static int stamp(void)
+{
+    char line[32];
+    long long entered = now_ns();
+    int n = snprintf(line, sizeof line, "%lld\n", entered);
+    write(1, line, (size_t)n);
+    long long leaving = now_ns();
+    n = snprintf(line, sizeof line, "%lld\n", leaving);
+    write(1, line, (size_t)n);
+    return 0;
+}
+
+static void bench_spawn_steps(void)
+{
+    long long find[SPAWNS], reading[SPAWNS], call[SPAWNS], rest[SPAWNS], after[SPAWNS];
+    long long piped[SPAWNS], to_main[SPAWNS], to_wait[SPAWNS];
+    char file[256];
+    long long size = 0;
+    char *quits[] = {"schedbench", "exit", NULL};
+    char *stamps[] = {"schedbench", "stamp", NULL};
+    for (int i = 0; i < SPAWNS; i++) {
+        /* The plain start, as `spawn` above: its pieces. */
+        long long t0 = now_ns();
+        if (find_on_path("schedbench", file, sizeof file) != 0) {
+            printf("schedbench: spawn steps: schedbench not found on PATH\n");
+            return;
+        }
+        long long t1 = now_ns();
+        if (read_whole(file, &size, 1) < 0) {
+            printf("schedbench: spawn steps: %s could not be mapped\n", file);
+            return;
+        }
+        long long t2 = now_ns();
+        pid_t pid = -1;
+        int failed = posix_spawnp(&pid, "schedbench", NULL, NULL, quits, environ);
+        long long t3 = now_ns();
+        int status;
+        if (failed != 0 || pid < 0 || waitpid(pid, &status, 0) != pid) {
+            printf("schedbench: spawn failed at step %d\n", i);
+            return;
+        }
+        long long t4 = now_ns();
+        find[i] = t1 - t0;
+        reading[i] = t2 - t1;
+        call[i] = t3 - t2;
+        rest[i] = call[i] - find[i] - reading[i];
+        after[i] = t4 - t3;
+
+        /* The same start with a pipe for its stdout, to hear from the
+         * child: when its main began, and when it returned. */
+        int ends[2];
+        posix_spawn_file_actions_t actions;
+        if (pipe(ends) != 0 || posix_spawn_file_actions_init(&actions) != 0) {
+            printf("schedbench: spawn steps: no pipe\n");
+            return;
+        }
+        posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+        posix_spawn_file_actions_addclose(&actions, ends[0]);
+        long long t5 = now_ns();
+        failed = posix_spawnp(&pid, "schedbench", &actions, NULL, stamps, environ);
+        long long t6 = now_ns();
+        posix_spawn_file_actions_destroy(&actions);
+        close(ends[1]);
+        char line[64] = {0};
+        size_t got = 0;
+        ssize_t n;
+        while (got < sizeof line - 1 && (n = read(ends[0], line + got, sizeof line - 1 - got)) > 0)
+            got += (size_t)n;
+        close(ends[0]);
+        if (failed != 0 || pid < 0 || waitpid(pid, &status, 0) != pid) {
+            printf("schedbench: spawn failed at step %d\n", i);
+            return;
+        }
+        long long t7 = now_ns();
+        long long entered = 0, leaving = 0;
+        if (sscanf(line, "%lld %lld", &entered, &leaving) != 2 || entered < t5 || leaving < entered) {
+            printf("schedbench: spawn steps: the child's times did not come (\"%s\")\n", line);
+            return;
+        }
+        piped[i] = t6 - t5;
+        to_main[i] = entered - t5;
+        to_wait[i] = t7 - leaving;
+    }
+    printf("schedbench: spawn steps: find %lld us, read %lld us, call %lld us (init and kernel at least %lld us), "
+           "call to waitpid %lld us; with a pipe: call %lld us, to the child's main %lld us, exit to waitpid %lld us "
+           "(medians of %d; the file %lld KiB)\n",
+           median(find, SPAWNS) / 1000, median(reading, SPAWNS) / 1000, median(call, SPAWNS) / 1000,
+           median(rest, SPAWNS) / 1000, median(after, SPAWNS) / 1000, median(piped, SPAWNS) / 1000,
+           median(to_main, SPAWNS) / 1000, median(to_wait, SPAWNS) / 1000, SPAWNS, size / 1024);
+}
+
+/* ---- load: a big program's file read, and the program run (K265) ----- */
+
+static int load(int argc, char **argv)
+{
+    long long size = 0, t0 = now_ns();
+    if (read_whole(argv[2], &size, 0) < 0) {
+        printf("schedbench: load: %s could not be read\n", argv[2]);
+        return 1;
+    }
+    long long t1 = now_ns();
+    if (read_whole(argv[2], &size, 1) < 0) {
+        printf("schedbench: load: %s could not be mapped\n", argv[2]);
+        return 1;
+    }
+    long long t2 = now_ns();
+    pid_t pid = -1;
+    if (posix_spawn(&pid, argv[2], NULL, NULL, argv + 2, environ) != 0) {
+        printf("schedbench: load: %s could not be started\n", argv[2]);
+        return 1;
+    }
+    long long t3 = now_ns();
+    int status;
+    waitpid(pid, &status, 0);
+    long long t4 = now_ns();
+    printf("schedbench: load %s: %lld KiB; read() in %lld ms, mapped and touched in %lld ms; "
+           "posix_spawn returned in %lld ms, the program done in %lld ms\n",
+           argv[2], size / 1024, (t1 - t0) / 1000000, (t2 - t1) / 1000000, (t3 - t2) / 1000000, (t4 - t2) / 1000000);
+    (void)argc;
+    return 0;
 }
 
 /* ---- wake: from the signal to the woken thread running ----------------- */
@@ -448,6 +702,136 @@ static void loaded_wake(int count, int level)
            samples[N / 2] / 1000, samples[N - 1] / 1000);
 }
 
+/* ---- K252: where a loaded wake-up's time goes ---------------------------
+ *
+ * With every CPU busy, a woken thread takes a CPU from a busy program
+ * (EEVDF's wake-up preemption, sched.rs `offer_from`). If that CPU is
+ * not the waker's, the kernel interrupts it (an IPI) and it switches. To
+ * see what that costs, the waker is pinned to CPU 0 and the sleeper to
+ * CPU 0 (the same: no interrupt - it runs when the waker blocks) or to
+ * CPU 1 (another: an interrupt and a switch there), with the CPUs busy
+ * and with them idle. Same programs, same kernel: only the placement
+ * differs. */
+
+static int pin_to;
+
+static void pin(int cpu, int cpus)
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (cpu >= 0)
+        CPU_SET(cpu, &set);
+    else
+        for (int c = 0; c < cpus && c < CPU_SETSIZE; c++)
+            CPU_SET(c, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+}
+
+static void *pinned_sleeper(void *rounds)
+{
+    pin(pin_to, 0);
+    return sleeper_n(rounds);
+}
+
+/* 100 wake-ups 2 ms apart from CPU 0 to a thread on `to`: the median
+ * and worst, in us, through `median_us` and `worst_us`. */
+static void wakes_to(int to, int cpus, long long *median_us, long long *worst_us)
+{
+    enum { N = 100 };
+    static long long samples[N];
+    pthread_t other;
+    pin(0, cpus);
+    pin_to = to;
+    wake_round = wake_seen = 0;
+    pthread_create(&other, NULL, pinned_sleeper, (void *)(long)N);
+    for (int round = 1; round <= N; round++) {
+        struct timespec gap = {0, 2000000};
+        nanosleep(&gap, NULL);
+        pthread_mutex_lock(&wake_lock);
+        wake_round = round;
+        signalled_at = now_ns();
+        pthread_cond_signal(&wake_up);
+        while (wake_seen < round)
+            pthread_cond_wait(&woken, &wake_lock);
+        samples[round - 1] = ran_at - signalled_at;
+        pthread_mutex_unlock(&wake_lock);
+    }
+    pthread_join(other, NULL);
+    pin(-1, cpus);
+    qsort(samples, N, sizeof samples[0], by_value);
+    *median_us = samples[N / 2] / 1000;
+    *worst_us = samples[N - 1] / 1000;
+}
+
+static void wake_split(int cpus)
+{
+    if (cpus < 2) {
+        printf("schedbench: wake split skipped (one CPU)\n");
+        return;
+    }
+    long long idle_m, idle_w, same_m, same_w, other_m, other_w;
+    wakes_to(1, cpus, &idle_m, &idle_w);
+    pid_t pids[16];
+    int count = cpus > 16 ? 16 : cpus;
+    long long begin = now_ns() + 300000000LL;
+    /* 3 s: two rounds of 100 wake-ups 2 ms apart, with time to spare. */
+    start_busy(pids, count, begin, begin + 3000000000LL, 0, 0);
+    while (now_ns() < begin + 100000000LL) {
+        struct timespec nap = {0, 10000000};
+        nanosleep(&nap, NULL);
+    }
+    wakes_to(0, cpus, &same_m, &same_w);
+    wakes_to(1, cpus, &other_m, &other_w);
+    wait_all(pids, count);
+    printf("schedbench: wake split, %d busy: same CPU median %lld us, worst %lld us; other CPU median %lld us, "
+           "worst %lld us; other CPU, none busy: median %lld us, worst %lld us\n",
+           count, same_m, same_w, other_m, other_w, idle_m, idle_w);
+}
+
+/* ---- K253: POSIX's real-time calls ------------------------------------
+ *
+ * SCHED_FIFO and SCHED_RR are the kernel's real-time class (priorities
+ * -20 to -1), POSIX's 1..99 mapped onto it, within the caller's ceiling.
+ * A program the shell starts has the default ceiling, so every
+ * real-time request must be EPERM here - and nothing may change; a bad
+ * priority is EINVAL whatever the ceiling; SCHED_OTHER keeps working.
+ * (The mapping itself, both ways, is checked on the host: abi's tests.) */
+static void bench_realtime(void)
+{
+    struct sched_param fifo = {50}, low = {0}, high = {100}, other = {0}, got = {-1};
+    int policy = -1, failures = 0;
+#define EXPECT(what, ok)                                                                                               \
+    do {                                                                                                               \
+        if (!(ok)) {                                                                                                   \
+            printf("schedbench: realtime: %s failed (errno %d)\n", what, errno);                                       \
+            failures++;                                                                                                \
+        }                                                                                                              \
+    } while (0)
+    EXPECT("min/max", sched_get_priority_min(SCHED_FIFO) == 1 && sched_get_priority_max(SCHED_FIFO) == 99 &&
+                          sched_get_priority_min(SCHED_RR) == 1 && sched_get_priority_max(SCHED_RR) == 99 &&
+                          sched_get_priority_max(SCHED_OTHER) == 0);
+    errno = 0;
+    EXPECT("FIFO above the ceiling is EPERM", sched_setscheduler(0, SCHED_FIFO, &fifo) == -1 && errno == EPERM);
+    errno = 0;
+    EXPECT("RR above the ceiling is EPERM", sched_setscheduler(0, SCHED_RR, &fifo) == -1 && errno == EPERM);
+    errno = 0;
+    EXPECT("priority 0 for FIFO is EINVAL", sched_setscheduler(0, SCHED_FIFO, &low) == -1 && errno == EINVAL);
+    errno = 0;
+    EXPECT("priority 100 for FIFO is EINVAL", sched_setscheduler(0, SCHED_FIFO, &high) == -1 && errno == EINVAL);
+    EXPECT("pthread FIFO is EPERM", pthread_setschedparam(pthread_self(), SCHED_FIFO, &fifo) == EPERM);
+    EXPECT("SCHED_OTHER is set", sched_setscheduler(0, SCHED_OTHER, &other) == 0);
+    EXPECT("still SCHED_OTHER", sched_getscheduler(0) == SCHED_OTHER);
+    EXPECT("its priority 0", sched_getparam(0, &got) == 0 && got.sched_priority == 0);
+    EXPECT("pthread reads SCHED_OTHER, 0",
+           pthread_getschedparam(pthread_self(), &policy, &got) == 0 && policy == SCHED_OTHER && got.sched_priority == 0);
+    setpriority(PRIO_PROCESS, 0, 5);
+    EXPECT("SCHED_OTHER keeps nice 5", sched_setscheduler(0, SCHED_OTHER, &other) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
+    setpriority(PRIO_PROCESS, 0, 0);
+#undef EXPECT
+    if (failures == 0)
+        printf("schedbench: realtime: FIFO and RR 1..99, EPERM above the ceiling, EINVAL out of range, SCHED_OTHER kept (K253)\n");
+}
+
 static int busy(long long from, long long to)
 {
     while (now_ns() < from) {
@@ -467,6 +851,10 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "exit") == 0)
         return 0;
+    if (argc >= 2 && strcmp(argv[1], "stamp") == 0)
+        return stamp();
+    if (argc >= 3 && strcmp(argv[1], "load") == 0)
+        return load(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "priority") == 0)
         return getpriority(PRIO_PROCESS, 0);
     if (argc >= 4 && strcmp(argv[1], "busy") == 0) {
@@ -478,9 +866,11 @@ int main(int argc, char **argv)
         long long cpu0 = cpu_ns(), start = now_ns();
         printf("schedbench: on %s CPUs\n", argv[2]);
         bench_yield();
+        bench_gone();
         bench_handoff();
         bench_create();
         bench_spawn();
+        bench_spawn_steps();
         bench_wake();
         bench_scale();
         bench_fair();
@@ -491,9 +881,11 @@ int main(int argc, char **argv)
         int count = cpus < 1 ? 1 : cpus > 16 ? 16 : cpus;
         loaded_wake(count, 0);
         loaded_wake(count, 10);
+        wake_split(cpus);
+        bench_realtime();
         printf("schedbench: done in %lld ms, %lld ms cpu\n", (now_ns() - start) / 1000000, (cpu_ns() - cpu0) / 1000000);
         return 0;
     }
-    printf("usage: schedbench all CPUS | exit | busy FROM TO\n");
+    printf("usage: schedbench all CPUS | exit | stamp | busy FROM TO [NICE] | load PATH [ARGS...]\n");
     return 2;
 }

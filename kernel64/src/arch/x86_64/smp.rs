@@ -506,18 +506,90 @@ fn wait_for(start: &Start, from: usize) -> bool {
     start.state.compare_exchange(from, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err()
 }
 
+/// The CPUs' cores (K256), told to the scheduler: CPUID leaf 0xB's
+/// first level, when it is the SMT level, says how many low bits of an
+/// x2APIC id number a core's threads - CPUs whose ids differ only there
+/// share a core. (The xAPIC id the kernel keeps is the x2APIC id's low
+/// byte; below 256 CPUs they are the same.) Without leaf 0xB every CPU
+/// is a core of its own, as before.
+fn topology(cpus: usize) {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let shift = if __cpuid(0).eax >= 0xB {
+        let level = __cpuid_count(0xB, 0);
+        // ECX bits 15:8 = 1: this level is the SMT one; EBX: its CPUs.
+        if level.ebx & 0xFFFF != 0 && (level.ecx >> 8) & 0xFF == 1 { level.eax & 0x1F } else { 0 }
+    } else {
+        0
+    };
+    note_kind(0);
+    let kinds: alloc::vec::Vec<u8> = KINDS[..cpus.min(KINDS.len())].iter().map(|kind| kind.load(Ordering::Relaxed)).collect();
+    if kinds.iter().any(|&kind| kind != 0) {
+        // Seen and said; placement by kind waits for a hybrid machine
+        // to measure on (none here: QEMU shows no hybrid CPU).
+        let performance = kinds.iter().filter(|&&kind| kind == 1).count();
+        kprintln!("[smp] hybrid CPU: {performance} performance and {} efficiency cores (CPUID 0x1A)", kinds.iter().filter(|&&kind| kind == 2).count());
+    }
+    if shift == 0 {
+        return;
+    }
+    let mut cores = alloc::vec::Vec::new();
+    for cpu in 0..cpus {
+        let Some(id) = apic_id_of(cpu) else { return };
+        let core = (id >> shift) as usize;
+        crate::threads::set_core(cpu, core);
+        if !cores.contains(&core) {
+            cores.push(core);
+        }
+    }
+    kprintln!("[smp] topology: {cpus} CPUs on {} cores (CPUID 0xB: {} bit(s) of thread); an idle core is chosen before an idle sibling", cores.len(), shift);
+}
+
 /// Lets the started CPUs into the scheduler: gives it an idle thread
 /// for each, and tells them. Returns when every one has its timer
 /// running. Before this they wait; after it, any thread may run on any
 /// of them.
 ///
 /// Called once by the boot CPU, after `threads::init`.
+/// Each CPU's NUMA node, from ACPI's SRAT (K256), told to the scheduler:
+/// a woken thread then prefers an idle CPU on the node it last ran on,
+/// where its memory is. Nothing with one node, or no SRAT.
+pub fn numa(rsdp: u64) {
+    use kernel64::acpi::Acpi;
+    let memory = mm::DirectMap;
+    let Ok(table) = Acpi::new(&memory, rsdp).and_then(|acpi| acpi.find(&memory, b"SRAT")) else {
+        return;
+    };
+    let Some(srat) = kernel64::topology::Srat::parse(&table.bytes) else {
+        kprintln!("[smp] SRAT unreadable: NUMA nodes not used");
+        return;
+    };
+    if srat.domains() < 2 {
+        return;
+    }
+    // The CPUs that answered (`apic_id_of` wraps around past them).
+    let cpus = ANSWERED.load(Ordering::Acquire);
+    let mut named = 0;
+    for cpu in 0..cpus {
+        if let Some(domain) = apic_id_of(cpu).and_then(|id| srat.domain_of(id)) {
+            crate::threads::set_node(cpu, domain as usize);
+            named += 1;
+        }
+    }
+    let megabytes: alloc::vec::Vec<alloc::string::String> = srat.memory.iter().map(|&(_, length, domain)| alloc::format!("{} MiB on node {domain}", length >> 20)).collect();
+    kprintln!(
+        "[smp] NUMA: {} nodes, {named} of {cpus} CPUs placed ({}); a woken thread prefers its node",
+        srat.domains(),
+        megabytes.join(", ")
+    );
+}
+
 pub fn release() {
     let others = OTHERS.load(Ordering::Acquire);
     if others == 0 {
         return;
     }
     crate::threads::add_cpus(others);
+    topology(others + 1);
     RELEASED.store(true, Ordering::Release);
     let mut waited = 0;
     while IDLING.load(Ordering::Acquire) < others && waited < START_TIMEOUT_US {
@@ -535,6 +607,28 @@ pub fn release() {
 /// The first Rust a started CPU runs: called by the trampoline, in long
 /// mode, on this CPU's own stack, in the address space made for the
 /// climb. Interrupts are off and stay off.
+/// Each CPU's core kind on a hybrid CPU (K255), from CPUID 0x1A, which
+/// each CPU must read itself: 0 not known, 1 performance, 2 efficiency.
+static KINDS: [core::sync::atomic::AtomicU8; kernel64::smp::MAX_CPUS] = [const { core::sync::atomic::AtomicU8::new(0) }; kernel64::smp::MAX_CPUS];
+
+/// This CPU's kind, kept for `topology`: only on a hybrid CPU (CPUID 7's
+/// EDX bit 15), where leaf 0x1A says it.
+fn note_kind(cpu: usize) {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    use kernel64::topology::{core_kind, CoreKind};
+    if __cpuid(0).eax < 0x1A || __cpuid_count(7, 0).edx & (1 << 15) == 0 {
+        return;
+    }
+    let kind = match core_kind(__cpuid_count(0x1A, 0).eax) {
+        CoreKind::Performance => 1,
+        CoreKind::Efficiency => 2,
+        CoreKind::Unknown => 0,
+    };
+    if let Some(slot) = KINDS.get(cpu) {
+        slot.store(kind, Ordering::Relaxed);
+    }
+}
+
 extern "C" fn ap_main(start: &'static Start) -> ! {
     // First, before anything shared is touched (the console, memory,
     // the kernel's tables): is this CPU still wanted? One the boot CPU
@@ -562,6 +656,7 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         // Separate tables for programs (K94), if on: this CPU's pages.
         super::split::init_cpu(start.double_fault_stack - mm::STACK_BYTES..start.double_fault_stack);
     }
+    note_kind(super::cpu());
     apic::enable_local(platform::SPURIOUS_VECTOR);
 
     kprintln!(

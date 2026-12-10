@@ -22,6 +22,11 @@ pub use self::x86_64::{
     energy, hibernate, suspend, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, dma_sync,
 };
 
+// The idle loop's halt (K?-cpu2-idle): a line of its own, so that
+// branches adding to the list above do not meet it.
+#[cfg(target_arch = "x86_64")]
+pub use self::x86_64::halt_masked;
+
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;
 
@@ -41,6 +46,9 @@ pub use self::aarch64::{
     enable_interrupts, frame_pointer, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pl031_seconds, pl031_set, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, pci, dma_sync,
 };
+
+#[cfg(target_arch = "aarch64")]
+pub use self::aarch64::halt_masked;
 
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]
 pub use self::aarch64::fault_tests;
