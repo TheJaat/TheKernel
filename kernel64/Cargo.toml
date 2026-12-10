@@ -76,3 +76,9 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 debug = true    # keep symbols - addresses in a fault mean nothing without them
+# K277: an arithmetic overflow is a panic here too, as in the host
+# tests (debug), not a wrong size or index that goes on silently. Where
+# wrapping is meant, the code says so (wrapping_add and the rest). Its
+# cost is measured in the sched-19 journal (size here; schedbench at
+# night), and it stays unless that is large.
+overflow-checks = true
