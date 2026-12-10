@@ -112,6 +112,10 @@ for machine in pc q35; do
     logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1136 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
         "nvme was not given the controller's registers short of the MSI-X table, and an MSI-X interrupt"
     logged $machine '^\[init\] started: .* nvme ' "init did not start nvme"
+    # QEMU's controller has one power state and no APST: the driver says
+    # so and asks for nothing (on a laptop SSD it gives the table).
+    logged $machine '^\[nvme\] APST: not offered by the controller \(1 power state\(s\)\)$' \
+        "nvme did not read the controller's power states, or asked QEMU's for APST"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the NVMe disk"
