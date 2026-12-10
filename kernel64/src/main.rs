@@ -647,7 +647,9 @@ fn start_init(
         (Object::Interrupt(line), Rights::ALL),
         (Object::Memory(alloc::sync::Arc::new(registers)), Rights::ALL),
         (from_kernel, Rights(abi::rights::RECEIVE)),
-        (Object::System, Rights::ALL),
+        // With POWER (K157), which ALL leaves out: init passes it on
+        // only in "system.power", the power service's.
+        (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
     ];
     alarms::start();
     let (keeper, _) = process::spawn("keeper", programs::KEEPER, handles).expect("starting keeper");
@@ -1046,7 +1048,9 @@ fn start_init(info: &BootInfo) {
         (Object::IoPorts(0x60..0x61), Rights::ALL),
         (Object::IoPorts(0x64..0x65), Rights::ALL),
         (devices, Rights(abi::rights::RECEIVE)),
-        (Object::System, Rights::ALL),
+        // With POWER (K157), which ALL leaves out: init passes it on
+        // only in "system.power", the power service's.
+        (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
     ];
     alarms::start();
     // In the fault-init test, "init" is a program that says hello and

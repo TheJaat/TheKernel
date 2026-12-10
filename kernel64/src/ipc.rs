@@ -670,7 +670,7 @@ pub fn close(handle: Handle) -> Result<u64, Error> {
 }
 
 pub fn duplicate(handle: Handle, rights: u64) -> Result<u64, Error> {
-    let rights = u32::try_from(rights).ok().filter(|r| r & !abi::rights::ALL == 0).ok_or(Error::InvalidArgument)?;
+    let rights = u32::try_from(rights).ok().filter(|r| r & !abi::rights::KNOWN == 0).ok_or(Error::InvalidArgument)?;
     me()?.handles.lock().duplicate(handle, Rights(rights))
 }
 
@@ -1451,6 +1451,49 @@ pub fn hibernate_snapshot(system: Handle) -> Result<u64, Error> {
     return hibernate::snapshot();
     #[cfg(not(target_arch = "x86_64"))]
     Err(Error::UnknownCall)
+}
+
+/// The system handle with POWER (K157): the power hardware - which idle
+/// states the CPUs may enter. Only init's "system.power", the power
+/// service's (rights::POWER is not in rights::ALL).
+fn require_system_power(system: Handle) -> Result<(), Error> {
+    match me()?.handles.lock().get(system, Rights(abi::rights::POWER))? {
+        Object::System => Ok(()),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// IDLE_STATES (K157, idle-states-1): the power service's table of idle
+/// states, checked against this CPU's CPUID (kernel64::idle, host-tested)
+/// and published whole for the idle loop, or refused whole, said in the
+/// log either way. One table for every CPU (abi::idle::ALL_CPUS) for now.
+pub fn idle_states(system: Handle, cpu: u64, table: u64, count: u64) -> Result<u64, Error> {
+    require_system_power(system)?;
+    if cpu != abi::idle::ALL_CPUS || count > abi::idle::ENTRIES_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let bytes = if count == 0 { Vec::new() } else { process::copy_from_user(table, count * abi::idle::ENTRY_BYTES as u64)? };
+        let features = crate::arch::energy::idle_features();
+        let checked = kernel64::idle::parse(&bytes).and_then(|(entries, n)| kernel64::idle::check(&entries[..n], &features).map(|()| (entries, n)));
+        match checked {
+            Ok((entries, n)) => {
+                kernel64::idle::TABLE.publish(&entries[..n]);
+                kprintln!("[idle] every CPU: {}", kernel64::idle::describe(&entries[..n]));
+                Ok(n as u64)
+            }
+            Err(why) => {
+                kprintln!("[idle] a table refused: {why}");
+                Err(Error::InvalidArgument)
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (table, count);
+        Err(Error::UnknownCall)
+    }
 }
 
 /// HIBERNATE_RESTORE (K245's resume): replaces this boot's memory with

@@ -519,6 +519,35 @@ pub mod call {
     /// lost. x86
     /// only (UnknownCall elsewhere). 78: claimed with suspend-1.
     pub const SUSPEND: u64 = 78;
+    /// IDLE_STATES(system, cpu, table, count) (K157, idle-states-1): the
+    /// idle states the CPUs may enter, on the system handle **with
+    /// POWER** (the power service's, from the firmware's `_CST`).
+    /// `table` is `count` (at most abi::idle::ENTRIES_MAX) entries of
+    /// abi::idle::ENTRY_BYTES; `cpu` is abi::idle::ALL_CPUS (one table
+    /// for every CPU; per-CPU tables are a later step). The kernel checks
+    /// every entry against what the CPU says it can do, and takes the
+    /// whole table or none of it: the entries taken, or InvalidArgument.
+    /// `count` 0: halt only, as before any table. x86 only (UnknownCall
+    /// elsewhere). 80 (79 is shlib-3's MEMORY_COMPOSE).
+    pub const IDLE_STATES: u64 = 80;
+}
+
+/// IDLE_STATES' table (K157, idle-states-1): an entry per state, 16
+/// bytes, little-endian - kind (u32), the mwait hint (u32, 0 for a
+/// halt), the worst exit latency in microseconds (u32), the least time
+/// in the state worth entering it for (u32, at least the latency). In
+/// the order of depth: latencies never decreasing. No state entered by
+/// reading a port: the firmware's System I/O states are the power
+/// service's to drop, and there is no kind for them.
+pub mod idle {
+    pub const ALL_CPUS: u64 = u64::MAX;
+    pub const ENTRIES_MAX: usize = 4;
+    pub const ENTRY_BYTES: usize = 16;
+    pub const KIND_HALT: u32 = 1;
+    pub const KIND_MWAIT: u32 = 2;
+    /// The longest exit latency taken: 10 ms. A state slower than that
+    /// is no idle state for an interactive system.
+    pub const LATENCY_MAX_US: u32 = 10_000;
 }
 
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there
@@ -1522,6 +1551,14 @@ pub mod rights {
     /// started it holds this, as KILL; a copy made without it cannot.
     pub const DEBUG: u32 = 1 << 7;
     pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL | DEBUG;
+    /// The machine's power hardware, on the system handle: what idle
+    /// states the CPUs may enter (`call::IDLE_STATES`, K157). **Not in
+    /// ALL**: a copy made "with every right" does not get it - only
+    /// init's own copy for "system.power", which only the power service
+    /// is granted.
+    pub const POWER: u32 = 1 << 8;
+    /// Every right there is: what a duplicate may ask for.
+    pub const KNOWN: u32 = ALL | POWER;
 }
 
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).

@@ -50,5 +50,6 @@ pub mod sync;
 pub mod vtd;
 pub mod symbols;
 pub mod energy;
+pub mod idle;
 pub mod hibernate;
 pub mod thermal;
