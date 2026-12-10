@@ -437,6 +437,7 @@ impl Process {
     /// an exec put in its place. Never more than two hops (exec moves
     /// every stub on); a chain longer than `exec::HOPS_MAX` means a bug,
     /// and is said - and this record kept.
+    #[allow(dead_code)] // for the exec (j57-4) and pid lookups
     pub fn now(self: &Arc<Process>) -> Arc<Process> {
         kernel64::exec::now(self).unwrap_or_else(|| {
             kprintln!("[process] {}: the line of execs is longer than {}: a bug", self.pid, kernel64::exec::HOPS_MAX);
@@ -1805,18 +1806,21 @@ pub fn kill(target: &Arc<Process>) {
 /// `kill`, ending the process with `code` - unless a kill is already
 /// on its way, whose code stays.
 fn kill_with(target: &Arc<Process>, code: i64) {
-    // The process as it is now (J57): a handle may name a record an exec
-    // replaced.
-    let target = &target.now();
-    if target.exit_code().is_some() {
-        return; // already ended
-    }
-    if !target.kill_requested() {
-        target.kill_code.store(code, Ordering::Release);
-    }
-    // The flag first (in `stop_other_threads`): a thread woken before
-    // it was set would only go back to waiting.
-    stop_other_threads(target);
+    // Delivered (J57, Track A's review): set on the record, then the
+    // forward read again, and set again on the record an exec put in its
+    // place meanwhile - an exec carries the kill over (`replace`'s carry),
+    // but one set on the old record after the carry would be lost.
+    kernel64::exec::deliver(target, |at| {
+        if at.link.life.get() == kernel64::exec::ENDED {
+            return; // already ended
+        }
+        if !at.kill_requested() {
+            at.kill_code.store(code, Ordering::Release);
+        }
+        // The flag first (in `stop_other_threads`): a thread woken before
+        // it was set would only go back to waiting.
+        stop_other_threads(at);
+    });
 }
 
 /// Ends the current process if a kill was asked for. Called only where
@@ -1871,18 +1875,23 @@ pub fn signal_on_stack(signal: u64) -> bool {
 /// PROCESS_NOTIFY's work: `signal` to `watcher` when `target` ends - at
 /// once, if it has.
 pub fn notify_on_end(target: &Arc<Process>, watcher: &Arc<Process>, signal: u64) {
-    // The record it is now (J57): an exec moves the list on (j57-4).
-    let target = &target.now();
-    {
-        // Under the lock: end_current takes the list (leaving None) under
-        // it too, so either it finds this entry, or this finds the list
-        // gone and tells the watcher itself.
-        if let Some(list) = target.notify.lock().as_mut() {
-            list.push((Arc::downgrade(watcher), signal));
-            return;
+    // Under the record's lock: end_current takes the list (leaving None)
+    // under it too, so either it finds this entry, or this finds the list
+    // gone. Gone, it may also have been moved by an exec (J57, Track A's
+    // review): then the entry goes on the record the process is now
+    // (`exec::register`), and only a process that has ended tells the
+    // watcher at once.
+    let entry = (Arc::downgrade(watcher), signal);
+    let put = kernel64::exec::register(target, entry, |at: &Process, entry| match at.notify.lock().as_mut() {
+        Some(list) => {
+            list.push(entry);
+            Ok(())
         }
+        None => Err(entry),
+    });
+    if put.is_err() {
+        send_signal(watcher, signal);
     }
-    send_signal(watcher, signal);
 }
 
 /// PROGRAM_HEADERS: as many of the program headers as fit in `length`
@@ -1900,28 +1909,30 @@ pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
 /// Sends `signal` to `target` (see above for what that does).
 pub fn send_signal(target: &Arc<Process>, signal: u64) {
     use abi::signal::{bit, exit_code, IGNORED_BY_DEFAULT, SIGKILL};
-    let target = &target.now();
-    if target.exit_code().is_some() {
-        return;
-    }
     if signal == SIGKILL {
         return kill_with(target, exit_code(SIGKILL));
     }
     let bit = bit(signal);
-    if target.signals_caught.load(Ordering::Acquire) & bit != 0 {
-        // Pending first, then the wake-up: a thread woken looks for it
-        // (threads.rs, rule 2), and one that was not waiting finds it
-        // on its way back to user mode.
-        // Set, then the forward read again (J57, `exec::send`): an exec
-        // that replaced the target meanwhile gets the bit too. The threads
-        // woken are those of the record it reached.
-        let target = &kernel64::exec::send(target, bit, |p: &Process| &p.signals_pending);
-        for &thread in target.threads.lock().iter() {
-            threads::wake(thread);
+    // Decided by each record it reaches (J57, Track A's review): an exec
+    // that replaced the target meanwhile has the new program's handlers,
+    // and the signal is decided again there - pending if caught, an end
+    // if it ends a program by default, nothing if ignored.
+    kernel64::exec::deliver(target, |at| {
+        if at.link.life.get() == kernel64::exec::ENDED {
+            return;
         }
-    } else if (target.signals_ignored.load(Ordering::Acquire) | IGNORED_BY_DEFAULT) & bit == 0 {
-        kill_with(target, exit_code(signal));
-    }
+        if at.signals_caught.load(Ordering::Acquire) & bit != 0 {
+            // Pending first, then the wake-up: a thread woken looks for
+            // it (threads.rs, rule 2), and one that was not waiting finds
+            // it on its way back to user mode.
+            at.signals_pending.fetch_or(bit, Ordering::AcqRel);
+            for &thread in at.threads.lock().iter() {
+                threads::wake(thread);
+            }
+        } else if (at.signals_ignored.load(Ordering::Acquire) | IGNORED_BY_DEFAULT) & bit == 0 {
+            kill_with(at, exit_code(signal));
+        }
+    });
 }
 
 /// Whether the current process has a caught signal waiting: a wait it

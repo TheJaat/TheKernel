@@ -27,6 +27,16 @@
 //!   once more. Whichever comes first, every bit reaches the new record.
 //! - **No exit code from an exec** (`end_seen`): a waiter on an old record
 //!   sees an end only when the record `now` finds has ended.
+//! - **Acts on a process are delivered** (`deliver`, Track A's review of
+//!   j57-2): a kill, a signal's decision, a watcher's entry - done on the
+//!   record, then the forward read again and done again on the record an
+//!   exec put in its place. The exec's carry must move the kill (its flag
+//!   and code) as it moves signal bits, and the new main thread must look
+//!   for a kill before its first instruction.
+//! - **The list of whom to tell** (`register`): an exec moves it under its
+//!   lock and leaves None, then sets the forward; a watcher finding None
+//!   follows the forward, or waits while the record is Execing - only a
+//!   record that has ended tells the watcher at once.
 
 use crate::sync::SpinLock;
 use alloc::sync::{Arc, Weak};
@@ -200,22 +210,67 @@ pub fn replace<T: Record>(old: &Arc<T>, new: &Arc<T>, mut carry: impl FnMut(&T, 
     old.link().life.replaced();
 }
 
-/// A signal's bit sent to `target` (J57): set, then the forward read
-/// again - if `target` was replaced meanwhile, the bit is set on the
-/// record it is now, too. `pending` is the record's word of bits.
-/// Returns the record the bit was last set on.
-pub fn send<T: Record>(target: &Arc<T>, bit: u64, pending: impl Fn(&T) -> &AtomicU64) -> Arc<T> {
+/// Something done to a process (J57): `act` on `target`, then the
+/// forward read again - and, if an exec replaced the record meanwhile,
+/// `act` again on the record it is now, and so on. An exec carries over
+/// what `act` set (`replace`'s `carry`, before and after the forward is
+/// set), so whichever comes first, the act reaches the process as it is
+/// now: a signal's bit, a kill (Track A's review: a kill set on the old
+/// record after the exec's carry would be lost), a decision made again
+/// by the new program's handlers. Returns the record acted on last.
+pub fn deliver<T: Record>(target: &Arc<T>, mut act: impl FnMut(&Arc<T>)) -> Arc<T> {
     let mut at = target.clone();
     for _ in 0..=HOPS_MAX {
-        // AcqRel: pairs with the exec's carry, an RMW of the same word -
-        // if the carry came first, its forward is seen below.
-        pending(&at).fetch_or(bit, Ordering::AcqRel);
+        act(&at);
         match at.link().next() {
             None => return at,
             Some(next) => at = next,
         }
     }
     at
+}
+
+/// A signal's bit sent to `target` (J57): `deliver`ed, set on each
+/// record it meets. `pending` is the record's word of bits.
+pub fn send<T: Record>(target: &Arc<T>, bit: u64, pending: impl Fn(&T) -> &AtomicU64) -> Arc<T> {
+    // AcqRel: pairs with the exec's carry, an RMW of the same word - if
+    // the carry came first, its forward is seen after.
+    deliver(target, |at| {
+        pending(at).fetch_or(bit, Ordering::AcqRel);
+    })
+}
+
+/// Something put on a record's list that an exec moves (J57): whom to
+/// tell when the process ends. `push` puts `item` on a record's list
+/// under its lock, or gives it back if the record has no list - ended,
+/// or an exec has moved its list. An exec moves the list under that
+/// lock, then sets the forward: so a record with no list and no forward
+/// is either ended (Err: tell the watcher now) or in the moment between
+/// an exec's move and its forward - its state Execing, which waits here
+/// for the forward. Returns the record the item went on.
+pub fn register<T: Record, L>(target: &Arc<T>, mut item: L, mut push: impl FnMut(&T, L) -> Result<(), L>) -> Result<Arc<T>, L> {
+    let mut at = target.clone();
+    let mut hops = 0;
+    loop {
+        item = match push(&at, item) {
+            Ok(()) => return Ok(at),
+            Err(item) => item,
+        };
+        // The state before the forward: an exec sets the forward before it
+        // says Replaced, so a state read as Replaced has its forward seen
+        // below - read the other way round, an exec finishing between the
+        // two reads looked like an end (found by this test, 1 run in 12).
+        let execing = at.link().life.get();
+        match at.link().next() {
+            Some(next) if hops < HOPS_MAX => {
+                at = next;
+                hops += 1;
+            }
+            Some(_) => return Err(item),
+            None if execing == EXECING => core::hint::spin_loop(),
+            None => return Err(item),
+        }
+    }
 }
 
 /// Moves `old`'s pending bits to `new` (a `carry` for `replace`).
@@ -380,6 +435,120 @@ mod tests {
             // runs nothing, and its bits are never delivered.)
             assert_eq!(current.pending.load(Ordering::SeqCst), u64::MAX, "round {round}");
         }
+    }
+
+    struct Killable {
+        link: Link<Killable>,
+        killed: AtomicU64,
+        list: SpinLock<Option<Vec<u32>>>,
+    }
+
+    impl Record for Killable {
+        fn link(&self) -> &Link<Killable> {
+            &self.link
+        }
+    }
+
+    fn killable() -> Arc<Killable> {
+        Arc::new(Killable { link: Link::new(), killed: AtomicU64::new(0), list: SpinLock::new(Some(Vec::new())) })
+    }
+
+    /// An exec as the kernel's must do it: the kill carried as the bits
+    /// are, and the list moved under its lock (the forward is set by
+    /// `replace` right after).
+    fn exec_killable(old: &Arc<Killable>) -> Arc<Killable> {
+        let new = killable();
+        old.link.life.begin_exec().expect("running");
+        let mut moved = false;
+        replace(old, &new, |o, n| {
+            carry_bits(&o.killed, &n.killed);
+            if !moved {
+                let list = o.list.lock().take().expect("a running record has its list");
+                n.list.lock().as_mut().expect("new").extend(list);
+                moved = true;
+            }
+        });
+        new
+    }
+
+    fn kill(target: &Arc<Killable>) {
+        deliver(target, |at| {
+            at.killed.store(1, Ordering::Release);
+        });
+    }
+
+    fn push(at: &Killable, item: u32) -> Result<(), u32> {
+        match at.list.lock().as_mut() {
+            Some(list) => {
+                list.push(item);
+                Ok(())
+            }
+            None => Err(item),
+        }
+    }
+
+    #[test]
+    fn a_kill_sent_while_a_process_execs_is_never_lost() {
+        for round in 0..20000 {
+            let first = killable();
+            let target = first.clone();
+            // Both start together, so that the kill falls inside the
+            // execs as often as can be.
+            let ready = Arc::new(std::sync::Barrier::new(2));
+            let go = ready.clone();
+            let killer = thread::spawn(move || {
+                go.wait();
+                for _ in 0..round % 4 {
+                    core::hint::spin_loop();
+                }
+                kill(&target);
+            });
+            ready.wait();
+            let mut current = first.clone();
+            for _ in 0..3 {
+                current = exec_killable(&current);
+            }
+            killer.join().unwrap();
+            assert_eq!(current.killed.load(Ordering::SeqCst), 1, "round {round}: the kill was lost");
+        }
+    }
+
+    #[test]
+    fn a_watcher_registered_while_a_process_execs_is_told_once() {
+        for round in 0..500 {
+            let first = killable();
+            let watchers: Vec<_> = (0..4u32)
+                .map(|t| {
+                    let target = first.clone();
+                    thread::spawn(move || {
+                        for k in 0..8u32 {
+                            register(&target, t * 8 + k, push).expect("never ended");
+                            if (k + round) % 2 == 0 {
+                                thread::yield_now();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut current = first.clone();
+            for _ in 0..6 {
+                current = exec_killable(&current);
+                thread::yield_now();
+            }
+            for w in watchers {
+                w.join().unwrap();
+            }
+            // Each of the 32 exactly once, on the process as it is now.
+            let mut list = current.list.lock().clone().unwrap();
+            list.sort();
+            assert_eq!(list, (0..32).collect::<Vec<u32>>(), "round {round}");
+        }
+        // An ended process has no list: told at once (Err).
+        let ended = killable();
+        ended.list.lock().take();
+        assert_eq!(ended.link.life.begin_end(), Begin::Won);
+        ended.link.life.ended();
+        assert_eq!(register(&ended, 7, push).err(), Some(7));
     }
 
     #[test]
