@@ -115,7 +115,7 @@ for machine in pc q35; do
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the NVMe disk"
-    has $machine info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
+    has $machine info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
     has $machine check '^disk check: all 10 checks passed$' "disk check failed through nvme"
     has $machine files '^Hello from the host$' "a file on the NVMe disk could not be read"
     has $machine files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
@@ -123,9 +123,9 @@ for machine in pc q35; do
     grep -aE '\[nvme\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 512 bytes, 128 KiB a command, 8 at once in 4 queue\(s\), MSI-X interrupts$' \
+logged pc '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 32768 sectors \(16 MiB\), blocks of 512 bytes, 128 KiB a command, 8 at once in 4 queue\(s\), MSI-X interrupts$' \
     "nvme did not find namespace 1, moving a whole request in one command, in four queues"
-logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 24576 sectors \(12 MiB\), blocks of 4096 bytes, 16 KiB a command, 8 at once in 4 queue\(s\), MSI-X interrupts$' \
+logged q35 '^\[nvme\] NVMe 1\.4 controller at 00:0[0-9a-f]\.0: QEMU NVMe Ctrl; namespace 1, 32768 sectors \(16 MiB\), blocks of 4096 bytes, 16 KiB a command, 8 at once in 4 queue\(s\), MSI-X interrupts$' \
     "nvme did not take the q35 controller's limit of 16 KiB a command, or its 4 KiB blocks"
 # K79: four queues, each its own MSI-X entry, round the two CPUs - the
 # PC's APIC ids 0 and 1: entries 1 and 3 to CPU 1, entry 2 to CPU 0.
