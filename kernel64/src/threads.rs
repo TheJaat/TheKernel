@@ -902,6 +902,8 @@ fn schedule() {
 /// `schedule`, for a thread that yields (`yielding`) or not.
 fn schedule_as(yielding: bool) {
     let were_enabled = arch::disable_interrupts();
+    // K254: from here to `CHOSEN` is the choosing of the next thread.
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::SCHEDULING);
     let cpu = arch::cpu();
     // Ticks back on before choosing (K72): the thread chosen needs its
     // slice counted. Nothing if they were not stopped.
@@ -969,6 +971,9 @@ fn schedule_as(yielding: bool) {
                 unsafe { context::load_thread_pointer(next.pointer) };
             }
             let load = next.rsp;
+            // Chosen (K254): from here to `SWITCH` below is the change of
+            // address space, the kernel stack and the I/O ports.
+            crate::tracing::point(abi::trace::kind::CHOSEN, next.process.as_ref().map_or(0, |p| p.pid));
             let root = next.process.as_ref().map_or_else(mm::kernel_root, |p| p.root());
             // The next thread's world: its kernel stack for entries from
             // user mode, and its address space. Both are safe to change

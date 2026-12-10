@@ -309,7 +309,31 @@ fn level_of_key(key: u64) -> usize {
 const EMPTY: u64 = u64::MAX;
 /// Never a key either (its level byte is past every level): in
 /// `choose`, a queue not yet looked into.
-const UNSEEN: u64 = u64::MAX - 1;
+/// What `choose` has found in other CPUs' queues, by CPU: nothing until
+/// looked into. A bit per CPU says which were (32 bytes); the keys are
+/// written only for those. It was a word per CPU, all set to "unseen"
+/// at every choice: with MAX_CPUS at 256 (K74), 2 KiB written on every
+/// switch, whatever the number of CPUs (K254).
+struct Seen {
+    looked: CpuSet,
+    keys: [core::mem::MaybeUninit<u64>; MAX_CPUS],
+}
+
+impl Seen {
+    fn new() -> Seen {
+        Seen { looked: CpuSet::EMPTY, keys: [const { core::mem::MaybeUninit::uninit() }; MAX_CPUS] }
+    }
+
+    fn get(&self, cpu: usize) -> Option<u64> {
+        // SAFETY: a key is read only once written (`set` marks it).
+        self.looked.contains(cpu).then(|| unsafe { self.keys[cpu].assume_init() })
+    }
+
+    fn set(&mut self, cpu: usize, key: u64) {
+        self.keys[cpu].write(key);
+        self.looked.insert(cpu);
+    }
+}
 
 /// One CPU's runnable threads that are on no CPU: a queue per level
 /// (`LEVELS`), the most important first - a FIFO each, but the fair
@@ -1502,13 +1526,11 @@ impl Scheduler {
     fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
         let count = self.cpu_count();
         // What each other queue has for this CPU, once looked into.
-        // UNSEEN until then: a word per CPU, not an Option's two - with
-        // MAX_CPUS at 256 (K74) this is on the stack of every choice.
-        let mut seen: [u64; MAX_CPUS] = [UNSEEN; MAX_CPUS];
+        let mut seen = Seen::new();
         let mut missed = false;
-        let judged = |seen: &[u64; MAX_CPUS], c: usize| {
-            if seen[c] != UNSEEN {
-                return seen[c];
+        let judged = |seen: &Seen, c: usize| {
+            if let Some(key) = seen.get(c) {
+                return key;
             }
             let head = self.cpus[c].head.load(SeqCst);
             if head <= bound { head } else { EMPTY }
@@ -1532,13 +1554,13 @@ impl Scheduler {
             let Some((c, _)) = other else { break };
             let Some(mut guard) = self.lock_second(cpu, c) else {
                 missed = true;
-                seen[c] = EMPTY; // busy: passed over this time
+                seen.set(c, EMPTY); // busy: passed over this time
                 continue;
             };
             let theirs = local(&mut guard);
             let found = theirs.queue.best_for(cpu, bound);
             let key = found.map_or(EMPTY, |place| theirs.queue.key_at(place));
-            seen[c] = key;
+            seen.set(c, key);
             let beaten = key >= own_key || (0..count).any(|o| o != cpu && o != c && judged(&seen, o) < key);
             if let (Some(place), false) = (found, beaten) {
                 let (entry, priority) = theirs.queue.take(place);
