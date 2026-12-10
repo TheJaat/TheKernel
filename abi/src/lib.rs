@@ -1771,6 +1771,14 @@ pub mod display {
     /// sending end). Nothing else follows.
     pub const PANE: u8 = 22;
 
+    /// One byte follows, 1 to 4 (K232): the desktop on that many of a
+    /// virtio GPU's outputs, side by side - those the host has enabled
+    /// at their own size, the others (a monitor it reports as not
+    /// connected, as Linux's `xrandr --output ... --auto` does) at
+    /// 1024x768. Ctrl+Alt+P switches between one and two. 23: 22 is
+    /// `PANE`, Track B's term-3, which took it first (the mailbox).
+    pub const MONITORS: u8 = 23;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
@@ -2184,6 +2192,18 @@ pub mod device {
     /// mapped: NotFound without one - a driver then copies through the
     /// device's DMA memory, as before.
     pub const DMA_MAP: u64 = 7;
+    /// `argument` pages for a display controller's screens (K232): one
+    /// memory object made of runs of contiguous pages, each at most
+    /// DMA_PAGES_MAX - the CPU maps it as one, as one framebuffer; the
+    /// GPU takes it as a list of pieces (virtio-gpu's
+    /// RESOURCE_ATTACH_BACKING has one entry a run). At `out`, room for
+    /// `1 + 2 * PIECES_MAX` u64s: how many runs, then each run's physical
+    /// address and pages. Only a display controller (PCI class 3): a
+    /// screen is the one buffer a device needs that is bigger than
+    /// DMA_PAGES_MAX - one 1024x768 screen is 3 MiB - and at most
+    /// SCREENS_PAGES_MAX in all, besides its DMA. Kept by whoever asks,
+    /// as DMA is. NotFound for any other device.
+    pub const DMA_PIECES: u64 = 8;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -2192,6 +2212,12 @@ pub mod device {
 
     /// Most DMA pages for one device: 2 MiB.
     pub const DMA_PAGES_MAX: u64 = 512;
+    /// The most runs DMA_PIECES makes: room for runs shorter than
+    /// DMA_PAGES_MAX when memory has no long one free.
+    pub const PIECES_MAX: usize = 64;
+    /// The most DMA_PIECES pages for one display controller: 32 MiB -
+    /// two 2560x1600 screens, or a 2560x1440 one beside a 1024x768.
+    pub const SCREENS_PAGES_MAX: u64 = 16 * DMA_PAGES_MAX;
 
     /// INTERRUPT's argument: the kind, and which of its entries (K79;
     /// only MSI-X has more than entry 0).

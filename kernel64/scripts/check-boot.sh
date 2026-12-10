@@ -84,6 +84,9 @@ else
 fi
 ! grep -qE "\[smp\].*(FAILED|did not answer|not started|staying with 1 CPU)" "$LOG" || fail "a CPU could not be started"
 grep -q "\[selftest\] threads: sleep" "$LOG"      || fail "threads self-test"
+# hardfloat-1: each thread its own FP and vector registers, new threads
+# clean - the selftest asserts, so a kernel without the save panics first.
+grep -qE "\[selftest\] fpu: new threads start with the reset FP state; two threads on one CPU kept their (16|32) vector registers" "$LOG" || fail "FP registers self-test (hardfloat-1)"
 if [ "$CPUS" -eq 1 ]; then
     grep -q "\[selftest\] smp: 1 CPU; 40000 hand-offs" "$LOG" || fail "SMP self-test (one CPU)"
     grep -q "\[selftest\] wake-ups: 1 CPU" "$LOG" || fail "wake-up self-test (one CPU)"

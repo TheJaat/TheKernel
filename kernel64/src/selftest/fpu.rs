@@ -1,0 +1,251 @@
+//! The floating-point and vector registers are each thread's own
+//! (hardfloat-1): checked at every boot, with the registers themselves,
+//! not by reading the switch's code.
+//!
+//! User programs are built hard float: every one keeps numbers in the
+//! XMM (x86_64) or V (AArch64) registers and counts on them across any
+//! interrupt. The switch saves and loads them (arch/*/context.rs); this
+//! proves it on the machine:
+//!
+//! - **A new thread starts clean:** spawned after another thread filled
+//!   the registers, it finds the reset state - every vector register 0,
+//!   MXCSR 0x1F80 and the x87 control word 0x037F on the PC, FPCR and
+//!   FPSR 0 on AArch64 - not what the other left.
+//! - **Two threads keep their own across preemption:** both pinned to
+//!   CPU 0, never yielding, each with its own values in every register
+//!   and a different rounding mode. The timer takes the CPU from one and
+//!   gives it to the other; a thread sees the other's counter move only
+//!   after it was switched out and back, and then checks every register.
+//!
+//! The kernel itself is built soft float, so nothing between `load` and
+//! `store` here - the loop, the atomics, the interrupts that come - may
+//! touch these registers; only a switch that failed to save them could.
+//! A kernel without the save fails this (hardfloat-1's journal entry:
+//! the save taken out in a scratch build, the boot stopped here).
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::{arch, threads};
+
+/// The registers, as `load` and `store` read and write them: every
+/// vector register (16 on the PC, 32 on AArch64; 128 bits each), then
+/// two control words - MXCSR and the x87 control word on the PC, FPCR
+/// and FPSR on AArch64.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct State {
+    v: [[u64; 2]; 32],
+    control: [u64; 2],
+}
+
+#[cfg(target_arch = "x86_64")]
+const VECTORS: usize = 16;
+#[cfg(target_arch = "aarch64")]
+const VECTORS: usize = 32;
+
+/// What a thread starts with: the reset state.
+#[cfg(target_arch = "x86_64")]
+const RESET: [u64; 2] = [0x1F80, 0x037F];
+#[cfg(target_arch = "aarch64")]
+const RESET: [u64; 2] = [0, 0];
+
+/// Thread `seed`'s values: each register different, and different from
+/// the other thread's; its own rounding mode (round down for 1, up for
+/// 2) - in MXCSR and the x87's control word, or FPCR - and, on AArch64,
+/// FPSR's cumulative flags.
+fn values(seed: u64) -> State {
+    let mut v = [[0; 2]; 32];
+    for (i, r) in v.iter_mut().enumerate().take(VECTORS) {
+        let x = (seed << 56) | (0x5EED_0000 + i as u64) | (seed << 32);
+        *r = [x, !x];
+    }
+    #[cfg(target_arch = "x86_64")]
+    let control = [0x1F80 | (seed << 13), 0x037F | (seed << 10)];
+    #[cfg(target_arch = "aarch64")]
+    let control = [seed << 22, seed];
+    State { v, control }
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .global selftest_fpu_load
+selftest_fpu_load:
+    movdqu xmm0, [rdi]
+    movdqu xmm1, [rdi + 16]
+    movdqu xmm2, [rdi + 32]
+    movdqu xmm3, [rdi + 48]
+    movdqu xmm4, [rdi + 64]
+    movdqu xmm5, [rdi + 80]
+    movdqu xmm6, [rdi + 96]
+    movdqu xmm7, [rdi + 112]
+    movdqu xmm8, [rdi + 128]
+    movdqu xmm9, [rdi + 144]
+    movdqu xmm10, [rdi + 160]
+    movdqu xmm11, [rdi + 176]
+    movdqu xmm12, [rdi + 192]
+    movdqu xmm13, [rdi + 208]
+    movdqu xmm14, [rdi + 224]
+    movdqu xmm15, [rdi + 240]
+    ldmxcsr [rdi + 512]
+    fldcw [rdi + 520]
+    ret
+
+    .global selftest_fpu_store
+selftest_fpu_store:
+    movdqu [rdi], xmm0
+    movdqu [rdi + 16], xmm1
+    movdqu [rdi + 32], xmm2
+    movdqu [rdi + 48], xmm3
+    movdqu [rdi + 64], xmm4
+    movdqu [rdi + 80], xmm5
+    movdqu [rdi + 96], xmm6
+    movdqu [rdi + 112], xmm7
+    movdqu [rdi + 128], xmm8
+    movdqu [rdi + 144], xmm9
+    movdqu [rdi + 160], xmm10
+    movdqu [rdi + 176], xmm11
+    movdqu [rdi + 192], xmm12
+    movdqu [rdi + 208], xmm13
+    movdqu [rdi + 224], xmm14
+    movdqu [rdi + 240], xmm15
+    mov qword ptr [rdi + 512], 0
+    mov qword ptr [rdi + 520], 0
+    stmxcsr [rdi + 512]
+    fnstcw [rdi + 520]
+    ret
+"#
+);
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .arch_extension fp
+    .arch_extension simd
+    .global selftest_fpu_load
+selftest_fpu_load:
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ldp q8, q9, [x0, #128]
+    ldp q10, q11, [x0, #160]
+    ldp q12, q13, [x0, #192]
+    ldp q14, q15, [x0, #224]
+    ldp q16, q17, [x0, #256]
+    ldp q18, q19, [x0, #288]
+    ldp q20, q21, [x0, #320]
+    ldp q22, q23, [x0, #352]
+    ldp q24, q25, [x0, #384]
+    ldp q26, q27, [x0, #416]
+    ldp q28, q29, [x0, #448]
+    ldp q30, q31, [x0, #480]
+    ldr x1, [x0, #512]
+    msr fpcr, x1
+    ldr x1, [x0, #520]
+    msr fpsr, x1
+    ret
+
+    .global selftest_fpu_store
+selftest_fpu_store:
+    stp q0, q1, [x0, #0]
+    stp q2, q3, [x0, #32]
+    stp q4, q5, [x0, #64]
+    stp q6, q7, [x0, #96]
+    stp q8, q9, [x0, #128]
+    stp q10, q11, [x0, #160]
+    stp q12, q13, [x0, #192]
+    stp q14, q15, [x0, #224]
+    stp q16, q17, [x0, #256]
+    stp q18, q19, [x0, #288]
+    stp q20, q21, [x0, #320]
+    stp q22, q23, [x0, #352]
+    stp q24, q25, [x0, #384]
+    stp q26, q27, [x0, #416]
+    stp q28, q29, [x0, #448]
+    stp q30, q31, [x0, #480]
+    mrs x1, fpcr
+    str x1, [x0, #512]
+    mrs x1, fpsr
+    str x1, [x0, #520]
+    ret
+"#
+);
+
+extern "C" {
+    fn selftest_fpu_load(state: *const State);
+    fn selftest_fpu_store(state: *mut State);
+}
+
+fn load(state: &State) {
+    // SAFETY: reads the State it is given, and writes only the FP and
+    // vector registers, which the kernel never uses.
+    unsafe { selftest_fpu_load(state) }
+}
+
+fn store() -> State {
+    let mut state = State { v: [[0; 2]; 32], control: [0; 2] };
+    // SAFETY: writes only into `state`.
+    unsafe { selftest_fpu_store(&mut state) };
+    state
+}
+
+/// Switches each thread must see before the test ends; and the most
+/// time it may take (the timer's tick is a few milliseconds).
+const SWITCHES: u64 = 8;
+
+pub fn fpu() {
+    let reset = State { v: [[0; 2]; 32], control: RESET };
+    let counters = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let seen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let filled = Arc::new(AtomicU64::new(0));
+    let spawn = |me: usize| {
+        let (counters, seen, filled) = (Arc::clone(&counters), Arc::clone(&seen), Arc::clone(&filled));
+        threads::spawn("fpu", move || {
+            // Its registers before it set any: the reset state, though
+            // the first thread had filled them when this one was made.
+            let start = store();
+            assert_eq!(start, reset, "a new thread's FP registers are not the reset state (thread {me})");
+            threads::set_affinity(threads::current(), 1);
+            threads::yield_now();
+            let mine = values(me as u64 + 1);
+            load(&mine);
+            filled.fetch_add(1, Ordering::SeqCst);
+            let other = 1 - me;
+            let mut last = counters[other].load(Ordering::SeqCst);
+            let deadline = arch::clock() + 5 * arch::clock_hz();
+            while seen[0].load(Ordering::SeqCst) < SWITCHES || seen[1].load(Ordering::SeqCst) < SWITCHES {
+                counters[me].fetch_add(1, Ordering::SeqCst);
+                let now = counters[other].load(Ordering::SeqCst);
+                if now != last {
+                    // The other ran: on this one CPU, this thread was
+                    // switched out and back since it last looked.
+                    last = now;
+                    let got = store();
+                    assert!(got == mine, "thread {me}'s FP registers changed across a switch: {:?} became {:?}", (mine.v[0], mine.control), (got.v[0], got.control));
+                    seen[me].fetch_add(1, Ordering::SeqCst);
+                }
+                assert!(arch::clock() < deadline, "the FP threads were not switched {SWITCHES} times in 5 s: {:?}", (seen[0].load(Ordering::SeqCst), seen[1].load(Ordering::SeqCst)));
+                core::hint::spin_loop();
+            }
+            assert!(store() == mine, "thread {me}'s FP registers changed at the end");
+        })
+    };
+    let first = spawn(0);
+    // The second made only once the first has filled its registers: so
+    // that a new thread inheriting the CPU's registers would show it.
+    while filled.load(Ordering::SeqCst) == 0 {
+        threads::yield_now();
+    }
+    let second = spawn(1);
+    threads::join(first);
+    threads::join(second);
+    kprintln!(
+        "[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their {VECTORS} vector registers and rounding modes across {} and {} switches",
+        seen[0].load(Ordering::SeqCst),
+        seen[1].load(Ordering::SeqCst)
+    );
+}

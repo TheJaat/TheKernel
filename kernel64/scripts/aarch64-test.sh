@@ -210,6 +210,7 @@ boot() {
         need "$log" "\[selftest\] threads: two yielding threads ran as \"[ab]+\""
         need "$log" "\[selftest\] threads: a thread that never yields was preempted"
         need "$log" "\[selftest\] threads: sleep\(5\) took [567] ticks; 200 threads spawned and reaped, nothing leaked"
+        need "$log" "\[selftest\] fpu: new threads start with the reset FP state; two threads on one CPU kept their 32 vector registers and rounding modes across [0-9]+ and [0-9]+ switches"
         # Programs, at exception level 0: the ones that keep to the
         # rules end with their own codes, and each of the others is
         # ended for the rule it broke - reading the kernel's memory,

@@ -51,6 +51,12 @@ pub struct Device {
     interrupts: SpinLock<Vec<(u64, u16, &'static InterruptLine)>>,
     /// DMA pages given for it so far, at most op::DMA_PAGES_MAX.
     dma_pages: AtomicU64,
+    /// A display controller's screens' pages alive now (K232,
+    /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
+    /// gives its pages back when it is freed (`ScreensGrant`), so a
+    /// restarted driver - or one that lays its screens out again - has
+    /// the whole budget, not what earlier ones left.
+    screen_pages: Arc<AtomicU64>,
     /// Whether its decoding is on (PCI).
     decoding: AtomicBool,
     /// Whether its DMA sees the CPUs' caches (K164): if not, its driver
@@ -59,6 +65,32 @@ pub struct Device {
     /// The bus-master object its driver holds, if one is alive (K77):
     /// bus mastering is on exactly while one is.
     master: SpinLock<Weak<BusMaster>>,
+}
+
+/// A display controller's screens' hold on its device (K232): the
+/// pages counted in its budget, and the runs mapped for it in the
+/// IOMMU. Kept by the screens' memory object, and given back when the
+/// object is freed - the last handle closed, its maps gone - so that a
+/// driver restarted any number of times has its whole budget.
+struct ScreensGrant {
+    budget: Arc<AtomicU64>,
+    pages: u64,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    address: kernel64::pci::Address,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    runs: Vec<(u64, u64)>,
+}
+
+impl Drop for ScreensGrant {
+    fn drop(&mut self) {
+        // The device's view first (it reaches the frames no more once
+        // this returns), then the budget.
+        #[cfg(target_arch = "x86_64")]
+        for &(physical, run) in &self.runs {
+            crate::iommu::unmap(self.address, physical, run);
+        }
+        self.budget.fetch_sub(self.pages, Ordering::AcqRel);
+    }
 }
 
 /// While one of these is alive - a driver's handle to it, or a copy -
@@ -114,6 +146,7 @@ impl Device {
             coherent,
             interrupts: SpinLock::new(Vec::new()),
             dma_pages: AtomicU64::new(0),
+            screen_pages: Arc::new(AtomicU64::new(0)),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
         }
@@ -149,6 +182,68 @@ impl Device {
         let line = make()?;
         given.push((kind, index, line));
         Ok(line)
+    }
+
+    /// A display controller's screens (K232, DMA_PIECES): `pages` in
+    /// runs of at most DMA_PAGES_MAX, each mapped for it as `dma` maps
+    /// its one. Only a display controller (PCI class 3): no other device
+    /// needs a buffer bigger than DMA_PAGES_MAX.
+    fn dma_pieces(&self, pages: u64) -> Result<(MemoryObject, Vec<(u64, u64)>), Error> {
+        let address = match self.bus {
+            Bus::Pci(address) => address,
+            #[cfg(target_arch = "aarch64")]
+            Bus::Mmio { .. } => return Err(Error::NotFound),
+        };
+        if crate::devices::config_read(address, 0x0B, 1) != Ok(3) {
+            return Err(Error::NotFound);
+        }
+        if pages == 0 || pages > op::SCREENS_PAGES_MAX {
+            return Err(Error::InvalidArgument);
+        }
+        let before = self.screen_pages.fetch_add(pages, Ordering::AcqRel);
+        if before + pages > op::SCREENS_PAGES_MAX {
+            self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
+            return Err(Error::InvalidArgument);
+        }
+        let (mut memory, runs) = MemoryObject::pieces(pages, op::DMA_PAGES_MAX, op::PIECES_MAX).ok_or_else(|| {
+            self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
+            Error::OutOfMemory
+        })?;
+        if !self.coherent {
+            // (Every frame of it, whatever the run.)
+            uncached_for_device(&mut memory, runs[0].0, pages);
+        }
+        #[cfg(target_arch = "x86_64")]
+        for &(physical, run) in &runs {
+            if !crate::iommu::map_own(address, physical, run) {
+                kprintln!("[iommu] {address}: its screens' memory could not be mapped for it");
+            }
+        }
+        let mut held = Vec::new();
+        held.try_reserve_exact(runs.len()).map_err(|_| Error::OutOfMemory)?;
+        held.extend_from_slice(&runs);
+        memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held }));
+        Ok((memory, runs))
+    }
+
+    /// Asks for a quarter of the screens' budget nine times, freeing
+    /// each before the next: with the budget given back (ScreensGrant)
+    /// every ask succeeds and nothing is counted after; without it the
+    /// fifth fails. Run once per display controller, before its driver
+    /// has anything. How many asks succeeded, or what went wrong.
+    pub fn screens_selftest(&self) -> Result<u32, &'static str> {
+        const TIMES: u32 = 9;
+        for _ in 0..TIMES {
+            let (memory, runs) = self.dma_pieces(op::SCREENS_PAGES_MAX / 4).map_err(|_| "an ask was refused: the budget was not given back")?;
+            if runs.iter().map(|r| r.1).sum::<u64>() != op::SCREENS_PAGES_MAX / 4 {
+                return Err("its runs do not add up to what was asked");
+            }
+            drop(memory);
+        }
+        match self.screen_pages.load(Ordering::Acquire) {
+            0 => Ok(TIMES),
+            _ => Err("pages still counted after every object was freed"),
+        }
     }
 
     /// Contiguous memory for it to DMA to, and where it is - mapped for
@@ -291,7 +386,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         Object::Device(device) => Arc::clone(device),
         _ => return Err(Error::WrongType),
     };
-    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP) {
+    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES) {
         return Err(Error::TooManyHandles);
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
@@ -315,6 +410,21 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             crate::process::check_writable(out, 8)?;
             let (memory, physical) = device.dma(argument)?;
             crate::process::copy_to_user(out, &physical.to_le_bytes())?;
+            insert(Object::Memory(Arc::new(memory)))
+        }
+        op::DMA_PIECES => {
+            // How many runs, then each run's address and pages.
+            let room = 8 * (1 + 2 * op::PIECES_MAX) as u64;
+            crate::process::check_writable(out, room)?;
+            let (memory, runs) = device.dma_pieces(argument)?;
+            let mut words: Vec<u8> = Vec::new();
+            words.try_reserve_exact(room as usize).map_err(|_| Error::OutOfMemory)?;
+            words.extend_from_slice(&(runs.len() as u64).to_le_bytes());
+            for (physical, pages) in runs {
+                words.extend_from_slice(&physical.to_le_bytes());
+                words.extend_from_slice(&pages.to_le_bytes());
+            }
+            crate::process::copy_to_user(out, &words)?;
             insert(Object::Memory(Arc::new(memory)))
         }
         op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device))),
