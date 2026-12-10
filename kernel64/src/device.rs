@@ -232,19 +232,25 @@ pub struct DmaMapping {
     memory: Arc<MemoryObject>,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     at: u64,
+    /// The device may write it (counted among the object's writable
+    /// mappings until dropped), or only read it.
+    write: bool,
 }
 
 impl Drop for DmaMapping {
     fn drop(&mut self) {
         #[cfg(target_arch = "x86_64")]
         crate::iommu::unmap(self.address, self.at, self.memory.frames().len() as u64);
-        self.memory.writable_unmapped();
+        if self.write {
+            self.memory.writable_unmapped();
+        }
     }
 }
 
 /// abi::device::DMA_MAP: memory object `handle` mapped for `device`,
-/// below 2^`bits` in its addresses.
-fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64) -> Result<DmaMapping, Error> {
+/// below 2^`bits` in its addresses; for the device to read only, if
+/// not `write` (abi::device::DMA_READ_ONLY).
+fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64, write: bool) -> Result<DmaMapping, Error> {
     let limit = match bits {
         0 | 64 => u64::MAX,
         // A device that cannot reach a page's worth of addresses is none.
@@ -252,7 +258,8 @@ fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64) -> Result<DmaM
         _ => return Err(Error::InvalidArgument),
     };
     // Plain memory: a pager's pages come and go, a device's are not the
-    // program's, and a sealed object is written by nobody.
+    // program's, and a sealed object is written by nobody (a device that
+    // only reads it may have it).
     if memory.pager().is_some() || !memory.owned() || memory.frames().is_empty() {
         return Err(Error::InvalidArgument);
     }
@@ -261,20 +268,23 @@ fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64) -> Result<DmaM
         #[allow(unreachable_patterns)] // the PC has no other kind
         _ => return Err(Error::NotFound),
     };
-    if !memory.writable_mapped() {
+    if write && !memory.writable_mapped() {
         return Err(Error::AccessDenied); // sealed
     }
+    let access = if write { kernel64::vtd::Access::Both } else { kernel64::vtd::Access::Read };
     #[cfg(target_arch = "x86_64")]
-    let at = crate::iommu::map(address, memory.frames(), limit);
+    let at = crate::iommu::map(address, memory.frames(), limit, access);
     #[cfg(not(target_arch = "x86_64"))]
     let at: Option<u64> = {
-        let _ = limit;
+        let _ = (limit, access);
         None
     };
     match at {
-        Some(at) => Ok(DmaMapping { address, memory, at }),
+        Some(at) => Ok(DmaMapping { address, memory, at, write }),
         None => {
-            memory.writable_unmapped();
+            if write {
+                memory.writable_unmapped();
+            }
             // No IOMMU (or no room in the device's addresses).
             Err(Error::NotFound)
         }
@@ -321,11 +331,16 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         op::DMA_MAP => {
             let bits = crate::process::copy_from_user(out, 8)?;
             let bits = u64::from_le_bytes(bits[..8].try_into().map_err(|_| Error::BadAddress)?);
-            let memory = match process.handles.lock().get(argument, Rights(abi::rights::WRITE))? {
+            // Read only: the memory needs only READ, and the device gets
+            // no write to it (vtd::Access::Read).
+            let write = bits & op::DMA_READ_ONLY == 0;
+            let bits = bits & !op::DMA_READ_ONLY;
+            let needed = if write { abi::rights::WRITE } else { abi::rights::READ };
+            let memory = match process.handles.lock().get(argument, Rights(needed))? {
                 Object::Memory(memory) => Arc::clone(memory),
                 _ => return Err(Error::WrongType),
             };
-            let mapping = dma_map(&device, memory, bits)?;
+            let mapping = dma_map(&device, memory, bits, write)?;
             crate::process::copy_to_user(out, &mapping.at.to_le_bytes())?;
             insert(Object::DmaMapping(Arc::new(mapping)))
         }

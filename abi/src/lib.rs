@@ -2129,12 +2129,18 @@ pub mod device {
     /// address is below that. The pages are the device's, one unbroken
     /// run in its addresses however scattered they are in memory, until
     /// the handle closes: then the device reaches them no more, and the
-    /// object can be sealed again.
+    /// object can be sealed again. With DMA_READ_ONLY in that u64: held
+    /// with READ is enough, sealed or not, and the device only reads.
     ///
     /// Only through an IOMMU (K27), which confines the device to what is
     /// mapped: NotFound without one - a driver then copies through the
     /// device's DMA memory, as before.
     pub const DMA_MAP: u64 = 7;
+    /// DMA_MAP's flag, in the word of address bits: for the device to
+    /// read only. The memory then needs only READ (a client's data to be
+    /// written to a disk), and the IOMMU refuses - and reports - every
+    /// write the device makes to it. A kernel before it: InvalidArgument.
+    pub const DMA_READ_ONLY: u64 = 1 << 8;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;

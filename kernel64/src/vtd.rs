@@ -209,6 +209,63 @@ pub const fn table_entry(address: u64, write: bool) -> u64 {
 
 pub const ENTRY_ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 
+/// What a device may do to memory mapped for it (K80). Said in the
+/// last level's entry: VT-d grants a device the access every level on
+/// the way allows, so a leaf without the write bit refuses its writes
+/// however the tables above it are marked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// The device reads it only: memory a driver may only read (a
+    /// client's data to be written to a disk). Its writes are refused
+    /// and reported as faults.
+    Read,
+    Both,
+}
+
+/// Where second-level tables are, for `map_page` and `leaf`: the
+/// kernel's frames, or a test's.
+pub trait Tables {
+    fn read(&self, table: u64, index: usize) -> u64;
+    fn write(&mut self, table: u64, index: usize, value: u64);
+    /// A new table page, zeroed: its address. None: no memory.
+    fn new_table(&mut self) -> Option<u64>;
+}
+
+/// Maps the 4 KiB page at `virt` in the device's addresses to
+/// `physical`, in the tables under `top` (`levels` deep), giving the
+/// device `access`. Tables on the way are made as needed; false if one
+/// could not be.
+pub fn map_page(tables: &mut impl Tables, top: u64, levels: u32, virt: u64, physical: u64, access: Access) -> bool {
+    let mut table = top;
+    for level in (2..=levels).rev() {
+        let at = index(virt, level);
+        let value = tables.read(table, at);
+        table = if value & 3 != 0 {
+            value & ENTRY_ADDRESS
+        } else {
+            let Some(next) = tables.new_table() else { return false };
+            tables.write(table, at, table_entry(next, true));
+            next
+        };
+    }
+    tables.write(table, index(virt, 1), table_entry(physical, access == Access::Both));
+    true
+}
+
+/// The last level's entry for `virt`, if the tables on the way are
+/// there (0 in it: not mapped).
+pub fn leaf(tables: &impl Tables, top: u64, levels: u32, virt: u64) -> Option<u64> {
+    let mut table = top;
+    for level in (2..=levels).rev() {
+        let value = tables.read(table, index(virt, level));
+        if value & 3 == 0 {
+            return None;
+        }
+        table = value & ENTRY_ADDRESS;
+    }
+    Some(tables.read(table, index(virt, 1)))
+}
+
 /// The index into a level's table (level 1 = the last, 4 KiB pages).
 pub const fn index(address: u64, level: u32) -> usize {
     ((address >> (12 + 9 * (level - 1))) & 0x1FF) as usize
@@ -386,6 +443,53 @@ mod tests {
         let mut body = qemu();
         body[14] = 2; // shorter than its own header
         assert_eq!(Dmar::parse(&table(&body)), Err(AcpiError::BadLength(0x1000)));
+    }
+
+    /// Tables in a map: (table, index) to entry; new tables numbered
+    /// from 0x10_0000 up, a page apart.
+    #[derive(Default)]
+    struct Memory {
+        entries: std::collections::BTreeMap<(u64, usize), u64>,
+        next: u64,
+    }
+
+    impl Tables for Memory {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            self.entries.get(&(table, index)).copied().unwrap_or(0)
+        }
+        fn write(&mut self, table: u64, index: usize, value: u64) {
+            self.entries.insert((table, index), value);
+        }
+        fn new_table(&mut self) -> Option<u64> {
+            self.next += 0x1000;
+            Some(0x10_0000 + self.next)
+        }
+    }
+
+    #[test]
+    fn a_read_only_mapping_has_no_write_bit_and_a_read_write_one_has_both() {
+        let mut tables = Memory::default();
+        let top = 0x1000;
+        for levels in [3, 4] {
+            let (reads, both) = (0x100_0000 + u64::from(levels) * 0x10_0000, 0x100_1000 + u64::from(levels) * 0x10_0000);
+            assert!(map_page(&mut tables, top, levels, reads, 0x5000_0000, Access::Read));
+            assert!(map_page(&mut tables, top, levels, both, 0x5000_1000, Access::Both));
+            // The leaf: present and readable (bit 0) for both; writable
+            // (bit 1) only for Both. The address is the page's.
+            let read_leaf = leaf(&tables, top, levels, reads).unwrap();
+            let both_leaf = leaf(&tables, top, levels, both).unwrap();
+            assert_eq!(read_leaf & 3, 1, "a read-only mapping: read, not write");
+            assert_eq!(both_leaf & 3, 3, "a read-write mapping: both");
+            assert_eq!(read_leaf & ENTRY_ADDRESS, 0x5000_0000);
+            assert_eq!(both_leaf & ENTRY_ADDRESS, 0x5000_1000);
+            // Mapped again the other way: the bit follows.
+            assert!(map_page(&mut tables, top, levels, reads, 0x5000_0000, Access::Both));
+            assert_eq!(leaf(&tables, top, levels, reads).unwrap() & 3, 3);
+            assert!(map_page(&mut tables, top, levels, reads, 0x5000_0000, Access::Read));
+            assert_eq!(leaf(&tables, top, levels, reads).unwrap() & 3, 1);
+        }
+        // Nothing mapped there: no tables on the way, or an empty leaf.
+        assert_eq!(leaf(&tables, top, 4, 0x7000_0000_0000), None);
     }
 
     #[test]

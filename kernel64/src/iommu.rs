@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kernel64::acpi::Acpi;
 use kernel64::memory::addr::{phys_to_virt, PhysAddr};
 use kernel64::pci::Address;
-use kernel64::vtd::{self, reg, Dmar, Fault, Window};
+use kernel64::vtd::{self, reg, Access, Dmar, Fault, Window};
 
 use crate::irqlock::IrqLock;
 use crate::mm;
@@ -119,6 +119,23 @@ fn entries(table: u64) -> *mut u64 {
     phys_to_virt(PhysAddr::new(table)).as_mut_ptr::<u64>()
 }
 
+/// The unit's tables, in the kernel's frames, for vtd::map_page.
+struct Frames;
+
+impl vtd::Tables for Frames {
+    fn read(&self, table: u64, index: usize) -> u64 {
+        // SAFETY: an entry of a table page of the unit's (index < 512).
+        unsafe { entries(table).add(index).read_volatile() }
+    }
+    fn write(&mut self, table: u64, index: usize, value: u64) {
+        // SAFETY: as above.
+        unsafe { entries(table).add(index).write_volatile(value) }
+    }
+    fn new_table(&mut self) -> Option<u64> {
+        table_page()
+    }
+}
+
 impl Unit {
     /// A GCMD bit set, and waited for in GSTS (`wanted` the bits that
     /// should then be in it).
@@ -153,28 +170,10 @@ impl Unit {
         self.domains.iter_mut().find(|d| d.address == address)
     }
 
-    /// Maps `pages` pages at `at` in `top`'s tables to `physical` on.
-    fn map(&self, top: u64, at: u64, physical: u64, pages: u64, write: bool) -> bool {
-        for n in 0..pages {
-            let (virt, phys) = (at + n * 4096, physical + n * 4096);
-            let mut table = top;
-            for level in (2..=self.levels).rev() {
-                let entry = entries(table).wrapping_add(vtd::index(virt, level));
-                // SAFETY: an entry of a table page of this unit's.
-                let value = unsafe { entry.read_volatile() };
-                table = if value & 3 != 0 {
-                    value & vtd::ENTRY_ADDRESS
-                } else {
-                    let Some(next) = table_page() else { return false };
-                    // SAFETY: as above.
-                    unsafe { entry.write_volatile(vtd::table_entry(next, true)) };
-                    next
-                };
-            }
-            // SAFETY: as above.
-            unsafe { entries(table).add(vtd::index(virt, 1)).write_volatile(vtd::table_entry(phys, write)) };
-        }
-        true
+    /// Maps `pages` pages at `at` in `top`'s tables to `physical` on,
+    /// giving the device `access` (vtd::map_page; host-tested there).
+    fn map(&self, top: u64, at: u64, physical: u64, pages: u64, access: Access) -> bool {
+        (0..pages).all(|n| vtd::map_page(&mut Frames, top, self.levels, at + n * 4096, physical + n * 4096, access))
     }
 
     /// Takes `pages` pages at `at` out of `top`'s tables. (The tables
@@ -316,7 +315,7 @@ pub fn attach(address: Address) -> bool {
         .map(|r| (r.3 & !0xFFF, (r.4 | 0xFFF) + 1))
         .collect();
     for (start, end) in reserved {
-        unit.map(top, start, start, (end - start) / 4096, true);
+        unit.map(top, start, start, (end - start) / 4096, Access::Both);
         domain.window.remove(start, end);
     }
     unit.domains.push(domain);
@@ -334,7 +333,7 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
     let Some(domain) = unit.domains.iter_mut().find(|d| d.address == address) else { return false };
     domain.window.remove(physical, physical + pages * 4096);
     let top = domain.top;
-    let mapped = unit.map(top, physical, physical, pages, true);
+    let mapped = unit.map(top, physical, physical, pages, Access::Both);
     if unit.on {
         unit.invalidate();
     }
@@ -343,9 +342,13 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
 
 /// Memory of a program's for function `address` (K80): its `frames`,
 /// in order, at an address of the device's own below `limit`, taken
-/// from its window. None without a unit (nothing to confine with), or
-/// with no room.
-pub fn map(address: Address, frames: &[PhysAddr], limit: u64) -> Option<u64> {
+/// from its window, with `access`: Access::Read leaves the write bit
+/// out of every page's entry, so the device's writes there are refused
+/// and reported. None without a unit (nothing to confine with), or
+/// with no room. (Any other IOMMU added here must express Read as
+/// well, or refuse it: DMA_MAP's read-only mapping is given to a driver
+/// that holds the memory with READ only.)
+pub fn map(address: Address, frames: &[PhysAddr], limit: u64, access: Access) -> Option<u64> {
     let mut held = UNIT.lock();
     let unit = held.as_mut()?;
     let levels = unit.levels;
@@ -355,7 +358,7 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64) -> Option<u64> {
     let top = domain.top;
     let mut mapped = true;
     for (n, frame) in frames.iter().enumerate() {
-        mapped &= unit.map(top, at + n as u64 * 4096, frame.as_u64(), 1, true);
+        mapped &= unit.map(top, at + n as u64 * 4096, frame.as_u64(), 1, access);
     }
     if !mapped {
         unit.unmap(top, at, pages);

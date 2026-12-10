@@ -82,20 +82,28 @@ part files | grep -aEq '^long: 300 lines, 1200 words, 4692 bytes$' || fail "a fi
 part files | grep -aEq '^copy: 300 lines, 1200 words, 4692 bytes$' || fail "a file written through the IOMMU did not read back"
 # K80: NVMe's reads go straight into the client's memory, mapped for
 # the controller through the IOMMU - disk check's READ_MANYs above.
-logged '^\[nvme\] clients. memory mapped for the controller \(IOMMU\): reads land in it with no copy$' "NVMe did not read into its clients' memory (K80)"
+logged '^\[nvme\] clients. memory mapped for the controller \(IOMMU\): reads and writes with no copy$' "NVMe did not use its clients' memory (K80)"
 logged '\[edu\] its own DMA memory: a pattern to the device and back$' "edu's own DMA memory did not work through the IOMMU"
 logged '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's page was not mapped for the device (K80)"
 logged '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
 logged '\[edu\] after the mapping closed, the device.s write did not land$' "the device wrote a page no longer mapped for it"
+logged '\[edu\] a page mapped for the device to read only, at 0x[0-9a-f]+: read$' "the device could not read a page mapped read-only (K80)"
+logged '\[edu\] the device.s write to its read-only page did not land$' "the device wrote a page mapped for it to read only"
 logged '\[edu\] all passed$' "edu's checks did not all pass"
 grep -aE '\[edu\] FAILED' "$TEXT" && fail "edu failed"
-# Exactly one refusal: edu's write after its mapping closed, at the
-# address the page had - nobody else's DMA was refused.
+# Two refusals: edu's write after its mapping closed, at the address
+# the page had, and (below) its write to a read-only page - nobody
+# else's DMA was refused.
 at=$(sed -n 's/.*\[edu\] a page of its own mapped for the device at \(0x[0-9a-f]*\)$/\1/p' "$TEXT" | head -1)
 edu=$(sed -n 's/^\[pci\] \([0-9a-f:.]*\) 1234:11e8 .*/\1/p' "$TEXT" | head -1)
 [ -n "$edu" ] || fail "the edu device was not found on the bus"
 # (A fault names the page: the mapping's start, where edu wrote +0x200.)
 refused=$at
 logged "\\[iommu\\] refused: $edu writing $refused - " "the IOMMU did not say it refused edu's write to $refused"
-[ "$(grep -ac '\[iommu\] refused' "$TEXT")" = 1 ] || fail "DMA other than edu's last write was refused"
-echo "the IOMMU confined each device: NVMe's disk worked through it, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused"
+# And the second (K80's read-only mapping): edu's write to the page it
+# may only read, at that page's address - refused and reported.
+read_only=$(sed -n 's/.*\[edu\] a page mapped for the device to read only, at \(0x[0-9a-f]*\): read$/\1/p' "$TEXT" | head -1)
+[ -n "$read_only" ] || fail "edu did not say where its read-only page is"
+logged "\\[iommu\\] refused: $edu writing $read_only - " "the IOMMU did not say it refused edu's write to its read-only page at $read_only"
+[ "$(grep -ac '\[iommu\] refused' "$TEXT")" = 2 ] || fail "DMA other than edu's two refused writes was refused"
+echo "the IOMMU confined each device: NVMe's disk worked through it, edu reached its own memory and a page mapped for it, its write after the mapping closed was refused, and so was its write to a page mapped read-only"
