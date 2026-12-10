@@ -35,7 +35,7 @@ use abi::Error;
 
 use crate::irqlock::IrqLock;
 use crate::process;
-use crate::threads::{self, WaitQueue, Waited};
+use crate::threads::{WaitQueue, Waited};
 
 struct Waiter {
     pid: u64,
@@ -90,8 +90,9 @@ pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Erro
 
     let woken = || !waiter.woken.load(Ordering::Acquire);
     let how = match deadline {
-        Deadline::Tick(at) => threads::wait_any_until(&[&waiter.queue], (at != 0).then_some(at), woken),
-        Deadline::Nanoseconds(at) => threads::wait_any_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
+        // A deadline gone answers at once (portwait-1): no timer set.
+        Deadline::Tick(at) => crate::ipc::wait_until(&[&waiter.queue], (at != 0).then_some(at), woken),
+        Deadline::Nanoseconds(at) => crate::ipc::wait_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
     };
     if how == Waited::Done {
         return Ok(0);

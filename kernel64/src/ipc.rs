@@ -635,7 +635,7 @@ fn receive_serving(
                     Err(Error::Interrupted)
                 }
             }
-            Some(_) => match crate::threads::wait_any_until(&[queue], deadline, empty) {
+            Some(_) => match wait_until(&[queue], deadline, empty) {
                 crate::threads::Waited::Done => Ok(()),
                 crate::threads::Waited::Interrupted => Err(Error::Interrupted),
                 crate::threads::Waited::TimedOut => Err(Error::TimedOut),
@@ -1387,7 +1387,7 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
             .collect::<Result<_, _>>()?
     };
     let queues: Vec<&crate::threads::WaitQueue> = waitables.iter().map(Waitable::queue).collect();
-    match crate::threads::wait_any_until_ns(&queues, deadline, || !waitables.iter().any(Waitable::ready)) {
+    match wait_until_ns(&queues, deadline, || !waitables.iter().any(Waitable::ready)) {
         crate::threads::Waited::Done => {}
         crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
         crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
@@ -1681,6 +1681,37 @@ pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u6
     Ok(0)
 }
 
+/// A wait until `deadline` (ns of `threads::now_ns`), that first asks
+/// whether it need wait at all (portwait-1, `kernel64::waits`): what it
+/// waits for there already, or its deadline gone, it answers at once as
+/// `threads::wait_any_until_ns` would have - without joining the queues,
+/// marking the thread asleep and setting this CPU's timer for a time
+/// already past (about 18 us a wait under KVM).
+pub(crate) fn wait_until_ns(queues: &[&crate::threads::WaitQueue], deadline: Option<u64>, mut nothing_yet: impl FnMut() -> bool) -> crate::threads::Waited {
+    use crate::threads::Waited;
+    use kernel64::waits::{before_waiting, Before};
+    match before_waiting(nothing_yet(), deadline, crate::threads::now_ns(), interrupted_now) {
+        Before::Ready => Waited::Done,
+        Before::Interrupted => Waited::Interrupted,
+        Before::TimedOut => Waited::TimedOut,
+        Before::Wait => crate::threads::wait_any_until_ns(queues, deadline, nothing_yet),
+    }
+}
+
+/// `wait_until_ns`, the deadline a tick.
+pub(crate) fn wait_until(queues: &[&crate::threads::WaitQueue], deadline: Option<u64>, nothing_yet: impl FnMut() -> bool) -> crate::threads::Waited {
+    wait_until_ns(queues, deadline.map(crate::threads::tick_ns), nothing_yet)
+}
+
+/// Whether a wait of the running thread's would end Interrupted: the
+/// test the waiting path makes (`threads::interrupted`, the scheduler's)
+/// - its process killed, a caught signal waiting, or the thread asked to
+/// stop its wait (THREAD_INTERRUPT), which is taken, as a wait takes it.
+pub(crate) fn interrupted_now() -> bool {
+    let Some(process) = process::current() else { return false };
+    process.kill_requested() || process::signal_waiting() || process.take_interrupt(crate::threads::current())
+}
+
 /// call::PORT_WAIT.
 pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Result<u64, Error> {
     if capacity == 0 || capacity > abi::port::BINDINGS_MAX as u64 {
@@ -1696,7 +1727,7 @@ pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Resul
             process::copy_to_user(keys, &bytes)?;
             return Ok(taken.len() as u64);
         }
-        match crate::threads::wait_any_until(&[&port.waiters], deadline, || !port.has_pending()) {
+        match wait_until(&[&port.waiters], deadline, || !port.has_pending()) {
             crate::threads::Waited::Done => {}
             crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
             crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
