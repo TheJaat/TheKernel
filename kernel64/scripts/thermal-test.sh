@@ -30,7 +30,12 @@
 #           and `power` must run _E02 by the SCI - its body reads QEMU's
 #           CPU hotplug ports, which `power` does not have, so it fails,
 #           and says so: the dispatch is what is tested. Then the power
-#           button, on the same shared SCI, still switches off.
+#           button, on the same shared SCI, still switches off;
+#   boot 6: a lid (lid-1) that reads open for its first 30 readings (2 s
+#           apart: about a minute) and closed after. `lid` shows the
+#           default - suspend, which this machine cannot yet, so nothing
+#           - `lid off` sets switching off, and the close then switches
+#           the machine off through init.
 set -u
 ISO=$1
 DISK=$2
@@ -39,7 +44,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -51,6 +56,7 @@ python3 -I "$TOOL" "$LOG.warm.aml" --tmp 70 --crt 100 --psv 60 --ac0 40 || fail 
 python3 -I "$TOOL" "$LOG.empty.aml" || fail "the empty SSDT could not be made"
 python3 -I "$TOOL" "$LOG.hot.aml" --tmp 105 --crt 100 --psv 60 --ac0 40 || fail "the critical SSDT could not be made"
 python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the EC SSDT could not be made"
+python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
@@ -98,7 +104,16 @@ has "$LOG.5" '^\[power\] the power button was pressed - telling init$' "the butt
 has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off"
 text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5"; do
+echo "Booting with a lid that closes (log: $LOG.6)..."
+STEPS="see~~:LID0:,open ~ $(keys 'lid') ret ~ $(keys 'lid off') ret ~"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.6" 180 > /dev/null 2> "$LOG.6.err"
+has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - this machine cannot suspend yet \(K18\): nothing is done$' "the lid was not read, or its default not suspend-else-nothing"
+has "$LOG.6" '^lid: on close: suspend - ' "the shell's lid did not show the default"
+has "$LOG.6" '^lid: on close: off - the machine is switched off, through init$' "lid off was not set"
+has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: closed; on close: off' "the close was not seen"
+has "$LOG.6" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the close did not switch the machine off"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set"
