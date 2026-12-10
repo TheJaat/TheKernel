@@ -7,10 +7,11 @@
 # IMAGE is the flat kernel image `make kernel-riscv64` makes; OBJCOPY
 # LLVM's objcopy, for the fault kernels this script builds itself.
 #
-# The port has come as far as threads on every hart: the kernel says how
-# far, and switches the machine off (SiFive's test device), which ends
-# QEMU. Its first programs are built in (user mode's checks, and ctls
-# for the C library's thread-locals: K169's step 6); no disk, no keys.
+# The kernel runs its checks - threads on every hart, the programs' own
+# (user mode, ctls for the C library's thread-locals, IPC, files, kill),
+# a disk where there is one - and, told `noinit`, switches the machine
+# off (SiFive's test device), which ends QEMU. The `init` boot goes on
+# to init and the shell, and is typed at (K169's steps 6 and 7).
 #
 # The boots:
 #   plain     the virt machine as QEMU makes it: OpenSBI below, a hart
@@ -24,6 +25,9 @@
 #             the tree
 #   disk      two harts and a virtio disk: blk drives it from user mode,
 #             through its PLIC line, and blkcheck checks it, twice
+#   init      no `noinit` (which the boots above are given): init starts,
+#             with the serial port's driver and the shell; a command is
+#             typed and answered
 #
 # Every boot also runs the programs' checks - user mode, IPC, files,
 # kill - and the disk check where there is a disk.
@@ -59,7 +63,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked
 [selftest] disk: 
-[kernel] RISC-V: this is as far as the port has come
+[kernel] RISC-V: the checks done; no init (the command line says noinit)
 [kernel] switching the machine off'
 
 failed=0
@@ -69,7 +73,7 @@ boot() {
     log=$OUT/$name.log
     # The kernel switches the machine off itself; the timeout is for a
     # kernel that does not get that far.
-    if ! timeout 120 qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot "$@" -kernel "$IMAGE" > "$log" 2>&1; then
+    if ! timeout 120 qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -append noinit "$@" -kernel "$IMAGE" > "$log" 2>&1; then
         echo "riscv64-test: $name: QEMU did not end by itself (the kernel never switched it off) - see $log"
         failed=1
         return
@@ -142,6 +146,54 @@ boot smp4 -smp 4
 # of a known pattern, which must then be as the test leaves it.
 "$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
 boot disk -smp 2 -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
+
+# init (rv-devices-2): no `noinit`, so after its checks the kernel
+# starts init, which starts the serial port's driver (a 16550 here) and
+# the shell. Something is typed at the prompt, through QEMU's serial
+# line, and its answer must come back; then QEMU is stopped - the
+# system runs until it is told otherwise, and nothing here may tell it.
+init_boot() {
+    log=$OUT/init.log
+    keys=$OUT/init.keys
+    rm -f "$keys"
+    mkfifo "$keys"
+    qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -smp 2 -kernel "$IMAGE" < "$keys" > "$log" 2>&1 &
+    qemu=$!
+    exec 3> "$keys"
+    waited=0
+    until grep -aq "taaj:/> " "$log" 2>/dev/null || [ $waited -ge 300 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    printf 'echo risc-v says hello\r' >&3
+    waited=0
+    until grep -aq "^risc-v says hello" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    exec 3>&-
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    rm -f "$keys"
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "[kernel] serial port at 0x10000000, interrupt 10 (level): handed to init, for a driver" \
+        "[kernel] idle - the services take it from here" \
+        "[serial] serial port ready: keys in, text out" \
+        "taaj:/> "; do
+        grep -qF "$want" "$log.text" || { echo "riscv64-test: init: missing: $want - see $log"; failed=1; return; }
+    done
+    grep -q "^risc-v says hello" "$log.text" || { echo "riscv64-test: init: the shell did not answer what was typed - see $log"; failed=1; return; }
+    for bad in "panicked" " in the kernel at " "unexpected interrupt"; do
+        if grep -qF "$bad" "$log.text"; then
+            echo "riscv64-test: init: the kernel says \"$bad\" - see $log"
+            failed=1
+            return
+        fi
+    done
+    echo "riscv64-test: init passed"
+}
+init_boot
 
 # A fault kernel: built with the feature, booted until its report is
 # complete (the backtrace's last line, or the overflow's one), then

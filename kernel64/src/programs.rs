@@ -29,36 +29,17 @@ macro_rules! program {
     };
 }
 
-/// RISC-V 64 (K169): its first programs only - the boot's checks of
-/// programs (`USER_CHECK`, IPC, files, kill, the disk), which the Makefile's `kernel-riscv64` builds before
-/// the kernel. Every other program is empty here, which the loader
-/// refuses as it would a broken file; they come with a disk.
+/// RISC-V 64 (K169): every program, as on AArch64 (rv-devices-2) - from
+/// the RISC-V build's own target directory (the Makefile's RV64_CARGO
+/// says why), built by `kernel-riscv64` before the kernel.
 #[cfg(target_arch = "riscv64")]
 macro_rules! program {
-    ("hello") => { riscv_first!("hello") };
-    ("peek") => { riscv_first!("peek") };
-    ("cli") => { riscv_first!("cli") };
-    ("memro") => { riscv_first!("memro") };
-    ("spin") => { riscv_first!("spin") };
-    ("heapcheck") => { riscv_first!("heapcheck") };
-    ("regs") => { riscv_first!("regs") };
-    // The boot's IPC, files, kill and disk checks (rv-devices-1).
-    ("echod") => { riscv_first!("echod") };
-    ("echoc") => { riscv_first!("echoc") };
-    ("fs") => { riscv_first!("fs") };
-    ("fscheck") => { riscv_first!("fscheck") };
-    ("forever") => { riscv_first!("forever") };
-    ("blk") => { riscv_first!("blk") };
-    ("blkcheck") => { riscv_first!("blkcheck") };
-    ($name:literal) => { &[] };
-}
-
-/// One of RISC-V's first programs, from `user/`'s build for it (in a
-/// target directory of its own: the Makefile's RV64_CARGO says why).
-#[cfg(target_arch = "riscv64")]
-macro_rules! riscv_first {
     ($name:literal) => {
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/riscv64-cc/riscv64gc-unknown-none-elf/release/", $name))
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/riscv64-cc/riscv64gc-unknown-none-elf/release/",
+            $name
+        ))
     };
 }
 
@@ -173,13 +154,14 @@ pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..
 /// holds the system's files, and is tested by using them.)
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static BLKCHECK: &[u8] = program!("blkcheck");
-/// AArch64 only: the serial port's driver - keyboard and screen in one.
-#[cfg(target_arch = "aarch64")]
+/// AArch64 and RISC-V: the serial port's driver - keyboard and screen in
+/// one (a PL011 or a 16550).
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static SERIAL: &[u8] = program!("serial");
-/// AArch64 only, so far: the virtio keyboards' and pointers' driver.
+/// AArch64 and RISC-V, so far: the virtio keyboards' and pointers' driver.
 /// (The PC's QEMU offers them only through the modern PCI interface,
 /// which no driver here speaks; its PS/2 mouse is kbd's.)
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static HID: &[u8] = program!("hid");
 
 /// The programs the user-mode self-test runs, and how each must end:
@@ -220,9 +202,6 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("ctls", CTLS, 0),
 ];
 
-/// None on RISC-V yet: a launcher needs init and a disk (see `program!`).
-#[cfg(target_arch = "riscv64")]
-static PROGRAMS: &[(&str, &[u8])] = &[];
 
 /// The programs a launcher can start, by name.
 #[cfg(target_arch = "x86_64")]
@@ -266,9 +245,10 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("peek", PEEK),
 ];
 
-/// On AArch64 the serial port's driver is keyboard and screen in one -
+/// On AArch64 and RISC-V (K169) the serial port's driver is keyboard
+/// and screen in one -
 /// unless the machine has a screen, and virtio devices to type with.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 static PROGRAMS: &[(&str, &[u8])] = &[
     ("serial", SERIAL),
     ("display", DISPLAY),

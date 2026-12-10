@@ -573,8 +573,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 ///
 /// False - and nothing started - if the device tree describes no
 /// serial port with an interrupt.
-#[cfg(target_arch = "aarch64")]
-fn start_init(
+/// The same on RISC-V (K169, rv-devices-2), whose `virt` has a 16550
+/// where AArch64's has a PL011 (`serial` drives either) and no screen
+/// yet.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
     devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<device::Device>)>,
@@ -634,6 +637,7 @@ fn start_init(
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
     }
+    #[cfg(target_arch = "aarch64")]
     power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
@@ -962,7 +966,7 @@ fn options(line: &str) {
     }
 }
 
-fn idle() -> ! {
+pub(crate) fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
     kprintln!("[kernel] idle - the services take it from here");

@@ -4,10 +4,10 @@
 //!
 //! The same steps as AArch64's (main.rs), as far as the port has come:
 //! the tree, the console, traps, memory, the self-tests, interrupts and
-//! the timer, threads, the virtio devices, and the first programs (built
-//! in: user mode's checks, IPC, files, kill, a disk driver). Then it
-//! says where the port stops - init and a shell are next - and switches
-//! the machine off.
+//! the timer, threads, the virtio devices, the programs' checks (user
+//! mode, IPC, files, kill, a disk driver). Then init, which starts the
+//! serial port's driver and the shell - or, with `noinit` on the command
+//! line (the checks' boots), the machine is switched off.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
 use kernel64::devicetree::{Machine, Tree};
@@ -115,7 +115,7 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
 
     kprintln!();
     // SAFETY: once, on the only hart running, interrupts still masked.
-    match unsafe { arch::init_interrupts(&machine) } {
+    let threads_run = match unsafe { arch::init_interrupts(&machine) } {
         Some(found) => {
             kprintln!("[irq] PLIC: {} device lines, all off", found.lines);
             kprintln!(
@@ -154,9 +154,13 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             selftest::kill();
             kprintln!();
             selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
+            true
         }
-        None => kprintln!("[irq] the device tree describes no PLIC with a context for this hart, or no timer rate: no interrupts, no threads"),
-    }
+        None => {
+            kprintln!("[irq] the device tree describes no PLIC with a context for this hart, or no timer rate: no interrupts, no threads");
+            false
+        }
+    };
 
     // The fault tests (`riscv64-test`'s fault boots): each must be
     // caught and reported by the trap entry, and the kernel stop there.
@@ -196,8 +200,21 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         kprintln!("[test] FAILED: the fault did not happen");
     }
 
+    // Then init, and what it starts - the serial port's driver for a
+    // terminal, the file service, the shell - as on AArch64
+    // (rv-devices-2). Unless the command line says `noinit`: the
+    // checks' boots (riscv64-test) end here, switching the machine off,
+    // so that QEMU ends by itself.
+    let noinit = machine.command_line.get().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
+    if threads_run && !noinit && crate::start_init(&machine, None, handed) {
+        crate::idle()
+    }
     kprintln!();
-    kprintln!("[kernel] RISC-V: this is as far as the port has come - programs run, built in, and drive a disk; init and a shell are its next steps");
+    if noinit {
+        kprintln!("[kernel] RISC-V: the checks done; no init (the command line says noinit)");
+    } else {
+        kprintln!("[kernel] RISC-V: no programs can run on this machine");
+    }
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
 }
