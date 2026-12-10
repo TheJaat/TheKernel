@@ -32,6 +32,10 @@
 #                  libc.a and with libc.so: the same checks must give the
 #                  same answers - constructors and atexit among them
 #                  (libc.so runs the program's, dynamic_start.c)
+#   dyntls, libtls.so
+#                  thread-locals in a program and in its library (shlib-3):
+#                  one block, the library's reached by __tls_get_addr
+#                  (x86_64) or a TLS descriptor (AArch64), in two threads
 #
 # TheTaaJ runs:
 #
@@ -46,6 +50,8 @@
 #                  (ENOEXEC, the reason on standard error)
 #   with programs sh -c clib, then dclib
 #                  the same answers from libc.a's and libc.so's
+#   with programs sh -c dyntls
+#                  "dyntls: thread-locals right"
 #   TAAJ_SPAWN_TIMES=1 chello, dchello, twice
 #                  libc's own timing of each start: printed, for the
 #                  journal (K212). dchello's image is the one kept when
@@ -139,7 +145,8 @@ PY
         ld.lld -pie -z now -e _start dynhello.o libmissing.so -o dynmissing &&
         "$PKGTOOL" key trusted > /dev/null &&
         "$PKGTOOL" pack dynlib.pkg --key trusted.seed --name dynlib --version 1.0.0 --summary "imaged-test's library" \
-            --dir lib --file lib/libdyn.so=libdyn.so --file "lib/libc.so=$C_DIR/libc.so" &&
+            --dir lib --file lib/libdyn.so=libdyn.so --file "lib/libc.so=$C_DIR/libc.so" \
+            --file "lib/libtls.so=$C_DIR/dynamic/libtls.so" &&
         printf 'dynlib 1.0.0\n' > active
 ) > "$WORK/make.log" 2>&1 || fail "cannot build dynlink/'s program and library (see $WORK/make.log)"
 
@@ -159,6 +166,7 @@ put dynmissing "$WORK/dynmissing"
 put dchello "$C_DIR/dynamic/chello"
 put clib "$C_DIR/clib"
 put dclib "$C_DIR/dynamic/clib"
+put dyntls "$C_DIR/dynamic/dyntls"
 # What clib's file checks read: `welcome`, 20 bytes, and a `docs/`.
 printf 'Hello from the host\n' > "$WORK/welcome"
 put welcome "$WORK/welcome"
@@ -174,6 +182,7 @@ steps="$(keys 'echo == asked ==') ret ~ $(keys 'with programs imagedask chello c
 steps="$steps $(keys 'echo == spawned ==') ret ~ $(keys "with programs sh -c 'chello; echo static \$?; chello-interp; echo interp \$?; dynhello; echo dyn \$?; dchello; echo dchello \$?; dynmissing; echo missing \$?'") ret ~~"
 steps="$steps $(keys 'echo == clib ==') ret ~ $(keys 'with programs sh -c clib') ret ~~"
 steps="$steps $(keys 'echo == dclib ==') ret ~ $(keys 'with programs sh -c dclib') ret ~~"
+steps="$steps $(keys 'echo == dyntls ==') ret ~ $(keys 'with programs sh -c dyntls') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
 steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
@@ -227,6 +236,9 @@ DYNAMIC=$(part dclib | grep -a '^library: [0-9]')
     fail "dclib (libc.so) and clib (libc.a) failed different checks"
 has dclib 'atexit ran its handlers, newest first' "dclib's atexit handlers did not run"
 has dclib '\[imaged\] linked /dclib with libc.so ahead of time' "imaged did not link dclib with libc.so"
+# shlib-3: thread-locals of the program and of libtls.so in one block.
+has dyntls '\[imaged\] linked /dyntls with libtls.so, libc.so ahead of time' "imaged did not link dyntls with libtls.so and libc.so"
+has dyntls '^dyntls: thread-locals right' "dyntls's thread-locals were wrong: $(part dyntls | grep -a '^dyntls:' | head -1)"
 # spawn-5: both images composed of libc.so's own pages - the same
 # frames, from imaged's one sealed copy of it - and a few of their own.
 has spawned "\[imaged\] linked /dchello with libc.so ahead of time: .*, [1-9][0-9]* of [0-9]+ pages the libraries' own, [0-9]+ its own" "dchello's image does not share libc.so's pages (spawn-5)"
