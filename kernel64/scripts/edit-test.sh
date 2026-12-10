@@ -149,6 +149,9 @@ steps="$steps ctrl-l 3 ctrl-j shift-end next:to,line,3 ctrl-shift-x see:[edit],c
 steps="$steps f10 see:menu,bar,opened right right down down see:drawn:,the,Search,menu,with,Go,to,line,selected !screendump,$LOG.menu.ppm"
 steps="$steps ctrl-j see:menu:,Search,Go,to,line see:drawn:,dialog,4 !screendump,$LOG.dialog.ppm"
 steps="$steps 2 ctrl-j see:answered:,2 f10 next:menu,bar,opened esc"
+# Replace (edit-1), from line 2: "line" with "LINE" - asked in three
+# dialogs, the match replaced, then nothing more to replace.
+steps="$steps ctrl-r see:asked,in,a,dialog:,replace $(keys 'line') ctrl-j see:dialog:,replace,with shift-l shift-i shift-n shift-e ctrl-j see:replace,this,one ctrl-j see:nothing,more,to,replace"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
 # The applications (K121) and the pictures (K122): in pics/, a JPEG, a
@@ -213,6 +216,9 @@ said '\[edit\] menu: Search Go to line' "the menu bar's Search, Go to line was n
 said '\[edit\] the dialog answered: 2' "the go-to dialog did not take 2 (K121)"
 said '\[edit\] went to a line: cursor at line 2, column 1' "the menu's Go to line did not go to line 2 (K118)"
 said '\[edit\] wrapped: ' "Ctrl+W did not wrap the long lines"
+said '\[edit\] asked in a dialog: replace this one' "Ctrl+R did not select a match and ask (edit-1)"
+said '\[edit\] replace: This' "the replace dialog's Replace was not taken (edit-1)"
+said '\[edit\] nothing more to replace: ' "the replacing did not end after the one match (edit-1)"
 said '\[edit\] cut 10 bytes' "Ctrl+Shift+X did not cut line 3's 10 bytes"
 said '\[edit\] saved utf8: 65 bytes, 3 lines' "the UTF-8 file was not saved as edited"
 said '\[display\] cut: window 5' "the display did not ask window 5 for a cut"
@@ -240,9 +246,10 @@ cmp -s "$LOG.note" "$LOG.note.got" || fail "note on the disk is not what was typ
 seq 300 | sed -e 's/.*/line & of 300/' -e '45s/^/XYZ /' > "$LOG.long"
 "$TFSTOOL" get "$DISK" long > "$LOG.long.got" || fail "long cannot be read off the disk"
 cmp -s "$LOG.long" "$LOG.long.got" || fail "long on the disk is not the file with XYZ on line 45 (see $LOG.long.got)"
-printf '%s\n%ssecond line\n' "$FIRST" "$FIRST" > "$LOG.utf8.want"
+# "line" replaced with "LINE" (edit-1).
+printf '%s\n%ssecond LINE\n' "$FIRST" "$FIRST" > "$LOG.utf8.want"
 "$TFSTOOL" get "$DISK" utf8 > "$LOG.utf8.got" || fail "utf8 cannot be read off the disk"
-cmp -s "$LOG.utf8.want" "$LOG.utf8.got" || fail "utf8 on the disk is not the first line, it pasted before the second, and an empty third (see $LOG.utf8.got)"
+cmp -s "$LOG.utf8.want" "$LOG.utf8.got" || fail "utf8 on the disk is not the first line, it pasted before the second (its line replaced with LINE), and an empty third (see $LOG.utf8.got)"
 "$TFSTOOL" ls "$DISK" pics > "$LOG.pics" || fail "pics cannot be listed off the disk"
 grep -q 'pic.jpg' "$LOG.pics" && fail "fileman's removed pic.jpg is still on the disk"
 grep -q 'pic.png' "$LOG.pics" || fail "pic.png, not removed, is gone from the disk"
