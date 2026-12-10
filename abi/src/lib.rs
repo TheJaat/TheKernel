@@ -47,6 +47,9 @@ pub mod debug;
 /// The kernel's symbol table: its format and lookup, shared by the
 /// kernel's backtraces and the profiler (TheTaaJ K140).
 pub mod symbols;
+/// The exec that keeps the pid, as libc does it (TheTaaJ J57): the order
+/// of its steps, which keeps the caller whole if any fails.
+pub mod exec;
 
 pub mod call {
     /// exit(code) - ends the process. Never returns.
@@ -473,20 +476,29 @@ pub mod call {
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
     /// process_prepare(launcher, image, request) - J57, exec that keeps
-    /// the pid: builds the caller's next self from `image` (a program
-    /// file's memory object, as PROCESS_SPAWN_IMAGE takes) and init's
-    /// Run `request` - a new record with the caller's pid and account,
-    /// and everything it needs allocated (main thread, stack, handle
-    /// table, startup handles), so that PROCESS_EXEC cannot fail. Returns
-    /// a handle to the prepared process, which only the process that
-    /// asked can use. Taken (mailbox 147); the kernel answers it from
-    /// j57-2 - until then, NotSupported.
+    /// the pid. Two uses:
+    /// - All three 0: the caller's ticket, a handle (TRANSFER, DUPLICATE)
+    ///   that names it to init. Only this makes one.
+    /// - init's: builds the asker's next self from `image` (a program
+    ///   file's memory object, as PROCESS_SPAWN_IMAGE takes; 0 for a
+    ///   built-in) and `request`, EXEC_REQUEST_WORDS u64s - a spawn's,
+    ///   then the ticket. A new record with the asker's pid and account,
+    ///   everything it needs allocated (main thread, stack, handle table,
+    ///   the startup handles, which leave the caller), so that
+    ///   PROCESS_EXEC cannot fail. Returns a handle to the prepared
+    ///   process (TRANSFER), which only the asker can exec. WrongType if
+    ///   the ticket is not one (a process handle is not).
     pub const PROCESS_PREPARE: u64 = 85;
     /// process_exec(prepared, blocked) - J57: the caller becomes the
-    /// prepared process: same pid, its other threads ended, its handles
-    /// closed but those the request passes on; `blocked`, the signal
-    /// mask, kept. Does not return on success. Taken (mailbox 147); from
-    /// j57-2. (82-84 are Track A's, shlib-8.)
+    /// prepared process: same pid, its other threads ended, all its
+    /// handles closed at once (close-on-exec is this: what the new
+    /// program gets was handed down as copies), `blocked`, the signal
+    /// mask, given to the new program (startup::EXEC). Does not return
+    /// on success. The handle is taken whatever happens once it is a
+    /// Prepared: AccessDenied (not the caller's) or Interrupted (the
+    /// process ending, or another exec first) give the prepared record
+    /// up. WrongType for any other handle, which stays. (82-84 are Track
+    /// A's, shlib-8.)
     pub const PROCESS_EXEC: u64 = 86;
 }
 
@@ -955,11 +967,12 @@ pub mod startup {
     pub const LOG: u64 = 1 << 9;
     /// The program was started by an exec (J57, PROCESS_EXEC): it took
     /// the place of the program before, with the same pid. Two words of
-    /// that program's are above the stack pointer it starts with: at
-    /// `stack pointer + the entry gap` (8 on x86-64, 16 on AArch64) the
-    /// signal mask it had (PROCESS_EXEC's `blocked`), and 8 bytes on
+    /// that program's are at the top of its stack, `EXEC_WORDS` bytes
+    /// below the page boundary above the stack pointer it starts with
+    /// (which is that address minus the entry gap: 8 on x86-64, 16 on
+    /// AArch64): the signal mask it had (PROCESS_EXEC's `blocked`), then
     /// the signals it ignored, which the kernel keeps ignored. A high
-    /// bit, clear of the others' (claimed in the mailbox).
+    /// bit, clear of the others' (claimed in the mailbox, entry 154).
     pub const EXEC: u64 = 1 << 20;
     /// The bytes the kernel keeps at the top of an exec'd program's stack
     /// for those two words and two spare: 32, a multiple of 16.
@@ -1326,6 +1339,13 @@ pub mod init {
     /// Added to `kind`: the program may write the kernel's log (K111,
     /// startup::LOG) - init passes on what it may.
     pub const LOG: u8 = 0x10;
+    /// Added to `kind` (J57): not a new program but the asker's next
+    /// self, prepared for its exec (PROCESS_PREPARE) and sent back for
+    /// PROCESS_EXEC. One more handle, last before the reply's: the
+    /// asker's ticket (its own, from PROCESS_PREPARE with no arguments).
+    /// 0x08 is Track D's STOPPED (branch debug-init-stopped); the kinds,
+    /// BUILT_IN and IMAGE, keep the bits below 0x04.
+    pub const EXEC: u8 = 0x04;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -1356,7 +1376,12 @@ pub mod init {
         /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC)
+        }
+
+        /// Whether it is an exec's preparing, with a ticket (EXEC).
+        pub fn is_exec(&self) -> bool {
+            self.kind & EXEC != 0
         }
 
         /// Whether the program is to write the kernel's log too (LOG).

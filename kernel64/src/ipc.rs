@@ -932,18 +932,29 @@ fn spawn_from(
 }
 
 /// PROCESS_EXEC (J57): the caller becomes the prepared process; does not
-/// return on success. Refused, the handle kept, if the Prepared is not
-/// this process's; given up (the handle gone) if the exec cannot begin.
+/// return on success. The handle is taken whatever happens, once it is
+/// a Prepared (j57-5: so libc never closes a handle number after the
+/// call, which another thread could have been given meanwhile): if the
+/// exec is refused (AccessDenied: not this process's) or cannot begin
+/// (Interrupted), the prepared record is given up. Not a Prepared:
+/// WrongType, the handle left alone.
 pub fn exec(prepared: Handle, blocked: u64) -> Result<u64, Error> {
     let process = me()?;
-    let held = match process.handles.lock().get(prepared, Rights(0))? {
-        Object::Prepared(held) => Arc::clone(held),
-        _ => return Err(Error::WrongType),
+    let held = {
+        let mut table = process.handles.lock();
+        if !matches!(table.get(prepared, Rights(0))?, Object::Prepared(_)) {
+            return Err(Error::WrongType);
+        }
+        match table.remove(prepared)? {
+            (Object::Prepared(held), _) => held,
+            _ => unreachable!("checked above, under the same lock"),
+        }
     };
     if !held.is_for(&process.now()) {
+        drop(process);
+        drop(held); // given up, outside every lock
         return Err(Error::AccessDenied);
     }
-    drop(process.handles.lock().remove(prepared));
     drop(process);
     Err(process::exec(held, blocked))
 }
