@@ -20,7 +20,10 @@
 #
 # With DISK_ON=ahci in the environment, the system disk is on the q35's
 # own AHCI controller instead of NVMe (K80: AHCI's reads and writes in
-# the clients' memory, through the IOMMU).
+# the clients' memory, through the IOMMU). With DISK_ON=blk, on a
+# modern virtio-blk with iommu_platform=on: a virtio device's DMA goes
+# through the IOMMU only when VIRTIO_F_ACCESS_PLATFORM is agreed, and
+# blk maps clients' memory only then.
 #
 # DISK is a test disk (make-test-disk); OVMF, in the environment, the
 # UEFI firmware.
@@ -65,7 +68,8 @@ case $DISK_ON in
     nvme) ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device nvme,serial=taaj0003,drive=n0" ;;
     # The q35's own controller (00:1f.2), its fourth port.
     ahci) ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=ide.3" ;;
-    *) fail "DISK_ON is nvme or ahci, not $DISK_ON" ;;
+    blk) ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=v0 -device virtio-blk-pci,drive=v0,disable-legacy=on,iommu_platform=on" ;;
+    *) fail "DISK_ON is nvme, ahci or blk, not $DISK_ON" ;;
 esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
 KEYS="$run" QEMU_ARGS="$ARGS" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
@@ -86,6 +90,9 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$TEXT" && fail "t
 # QEMU 10's unit walks 4 levels (48-bit addresses), 8.2's 3 (39-bit).
 logged '^\[iommu\] VT-d [0-9]+\.[0-9]+ at 0xfed90000: [34]-level tables, [0-9]+ domains$' "the kernel did not find the VT-d unit"
 logged '^\[iommu\] translation on: each device reaches only the memory given to it$' "translation was not switched on"
+if [ "$DISK_ON" = blk ]; then
+    logged '^\[blk\] the device.s DMA goes through the IOMMU \(ACCESS_PLATFORM\): clients. memory may be mapped for it$' "blk did not agree ACCESS_PLATFORM with an iommu_platform=on device"
+fi
 if [ "$DISK_ON" = nvme ]; then
     logged '^\[nvme\] NVMe 1\.4 controller at .* in 4 queue\(s\), MSI-X interrupts$' "nvme did not start, through the IOMMU"
 fi
@@ -94,7 +101,9 @@ part files | grep -aEq '^long: 300 lines, 1200 words, 4692 bytes$' || fail "a fi
 part files | grep -aEq '^copy: 300 lines, 1200 words, 4692 bytes$' || fail "a file written through the IOMMU did not read back"
 # K80: NVMe's reads go straight into the client's memory, mapped for
 # the controller through the IOMMU - disk check's READ_MANYs above.
-logged "^\\[$DISK_ON\\] clients. memory mapped for the controller \\(IOMMU\\): reads and writes with no copy\$" "$DISK_ON did not use its clients' memory (K80)"
+device=controller
+[ "$DISK_ON" = blk ] && device=device
+logged "^\\[$DISK_ON\\] clients. memory mapped for the $device \\(IOMMU\\): reads and writes with no copy\$" "$DISK_ON did not use its clients' memory (K80)"
 logged '\[edu\] its own DMA memory: a pattern to the device and back$' "edu's own DMA memory did not work through the IOMMU"
 logged '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's page was not mapped for the device (K80)"
 logged '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
