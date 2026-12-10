@@ -41,6 +41,10 @@
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
 #              "see~~:TEXT" waits up to ninety seconds.
+#              "asleep" waits (thirty seconds at most) until the
+#              machine is suspended to RAM - QEMU's monitor says
+#              "suspended" - and three seconds more, so that it has
+#              slept a while; then "!system_wakeup" wakes it (K18).
 #   DISK       a raw disk image, attached as a virtio block device -
 #              DISK_DEVICE's model, virtio-blk-pci if not given (a
 #              modern-only one: "virtio-blk-pci,disable-legacy=on")
@@ -271,6 +275,15 @@ if [ $finished -eq 0 ]; then
                 continue
             fi
             case $key in
+                asleep)
+                    ticks=300
+                    until echo "info status" | nc -U -N "$MONITOR" 2>/dev/null | grep -q suspended || [ $ticks -le 0 ]; do
+                        sleep 0.1
+                        ticks=$((ticks - 1))
+                    done
+                    if [ $ticks -gt 0 ]; then sleep 3; else echo "qemu-boot: the machine never went to sleep" >&2; fi
+                    continue
+                    ;;
                 see:*|see~~:*)
                     # see~~: ninety seconds - for something that takes a
                     # while, as K117's fonts read from the disk under TCG

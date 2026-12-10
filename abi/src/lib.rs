@@ -508,6 +508,17 @@ pub mod call {
     /// work. x86 only (UnknownCall elsewhere). 77: claimed in the
     /// mailbox with power-4.
     pub const HIBERNATE_RESTORE: u64 = 77;
+    /// SUSPEND(system, types) (K18, suspend-1): on the system handle,
+    /// suspends the machine to RAM - ACPI S3, with `types` the `\_S3`
+    /// package's two sleep types (PM1a's in bits 0-7, PM1b's in 8-15),
+    /// which the power service reads from the DSDT. Returns, after the
+    /// wake, abi::hibernate::RESUMED with the seconds slept in
+    /// `out` (u64), or an error and nothing done: AccessDenied with more
+    /// than one CPU (until the others can be parked: suspend-1's
+    /// journal), NotFound without a FACS, InvalidArgument if the
+    /// machine did not go to sleep (nothing lost). x86
+    /// only (UnknownCall elsewhere). 78: claimed with suspend-1.
+    pub const SUSPEND: u64 = 78;
 }
 
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there
@@ -2322,6 +2333,15 @@ pub mod power {
     /// From power to init, unasked: the power button was pressed (K15).
     /// init switches the machine off, as for ASK_OFF.
     pub const BUTTON: u8 = 3;
+    /// power to init, unasked (lid-1, suspend-1): the lid asks for the
+    /// machine to be hibernated - init runs `hibernate image`.
+    pub const HIBERNATE: u8 = 4;
+    /// power to init, unasked (suspend-1): the machine is back from S3,
+    /// where every device lost its state - init restarts every driver
+    /// (and what uses them), as after a resume (power-5).
+    pub const WOKE: u8 = 5;
+    /// The shell's `suspend`, on init's power channel: passed to power.
+    pub const ASK_SUSPEND: &[u8] = b"suspend";
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -

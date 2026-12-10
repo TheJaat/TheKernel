@@ -302,6 +302,20 @@ impl IoApic {
         }
     }
 
+    /// Every redirection entry (low, high), to put back after S3
+    /// (suspend-1), when the IOAPIC has lost them all.
+    pub fn entries(&self) -> alloc::vec::Vec<(u32, u32)> {
+        (0..self.inputs).map(|i| (self.read(REDIRECTION_TABLE + 2 * i), self.read(REDIRECTION_TABLE + 2 * i + 1))).collect()
+    }
+
+    /// `entries` written back: the high half first, as `route` does.
+    pub fn restore(&self, entries: &[(u32, u32)]) {
+        for (i, &(low, high)) in (0u32..).zip(entries) {
+            self.write(REDIRECTION_TABLE + 2 * i + 1, high);
+            self.write(REDIRECTION_TABLE + 2 * i, low);
+        }
+    }
+
     pub fn handles(&self, gsi: u32) -> bool {
         (self.gsi_base..self.gsi_base + self.inputs).contains(&gsi)
     }

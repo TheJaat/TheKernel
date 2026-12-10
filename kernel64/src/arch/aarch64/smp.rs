@@ -144,6 +144,19 @@ pub(super) unsafe fn firmware(call: FirmwareCall, function: u64, first: u64, sec
     answer
 }
 
+/// Whether the firmware implements PSCI function `function`: asked by
+/// PSCI_FEATURES, which PSCI 1.0 brought (no before it).
+pub fn psci_has(call: FirmwareCall, function: u64) -> bool {
+    // SAFETY: PSCI_VERSION and PSCI_FEATURES only answer.
+    let version = unsafe { firmware(call, psci::VERSION, 0, 0, 0) };
+    if psci::version(version).is_none_or(|(major, _)| major < 1) {
+        return false;
+    }
+    // SAFETY: as above.
+    let answer = unsafe { firmware(call, psci::FEATURES, function, 0, 0) };
+    (answer as i64) >= 0
+}
+
 /// PSCI's SYSTEM_OFF or SYSTEM_RESET. Returns only if the firmware
 /// refused; its answer.
 pub fn system_power(call: FirmwareCall, reset: bool) -> u64 {

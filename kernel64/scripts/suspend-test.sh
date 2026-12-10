@@ -1,0 +1,74 @@
+#!/bin/sh
+# suspend-test.sh ISO DISK LOG TOOL - suspend to RAM (K18, suspend-1).
+#
+# QEMU's PC offers ACPI S3 when asked (`-global PIIX4_PM.disable_s3=0`;
+# q35's is ICH9-LPC's): its DSDT then has \_S3, and the monitor's
+# `system_wakeup` wakes the machine through the firmware, which jumps to
+# the FACS's waking vector. One CPU: SUSPEND refuses more (the others
+# are not parked yet - suspend-1's journal).
+#   boot 1: `suspend` typed in the shell. Before: `uptime`, a file
+#           written. Asleep (QEMU says "suspended"), three seconds, then
+#           woken. After: the shell answers, `uptime` has gone on by at
+#           least the time asleep (never backwards), the file written
+#           before is read, a new one written and read (the disk driver
+#           restarted), and the network answers a ping (its card's
+#           driver restarted, DHCP again);
+#   boot 2: a lid (TOOL: tools/fake-ssdt.py) that closes after 10
+#           readings, the setting left at its default - suspend: the
+#           close suspends the machine, the wake brings it back, and
+#           the shell answers.
+# TCG or KVM alike; every wait is bounded (qemu-boot.sh's steps).
+set -u
+ISO=$1
+DISK=$2
+LOG=$3
+TOOL=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2)"
+    exit 1
+}
+text() { tr -d '\r\f' < "$1"; }
+has() { text "$1" | grep -aEq "$2" || fail "$3"; }
+keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 10 || fail "the lid SSDT could not be made"
+S3="-global PIIX4_PM.disable_s3=0 -global ICH9-LPC.disable_s3=0"
+
+echo "Booting, suspending from the shell (log: $LOG.1)..."
+STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'echo before-sleep > before.txt') ret ~"
+STEPS="$STEPS $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
+STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'cat before.txt') ret ~ $(keys 'echo after-the-wake > after.txt') ret ~ $(keys 'cat after.txt') ret ~"
+STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
+DISK=$DISK SMP=1 KEYS="$STEPS" QEMU_ARGS="$S3 -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
+    "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
+has "$LOG.1" '^\[power\] suspend: S3 is sleep type [0-9]+/[0-9]+ \(\\_S3\)$' "power did not find S3 (\\_S3 and the kernel's handle)"
+has "$LOG.1" '^\[acpi\] suspend: to S3 ' "the kernel did not start the sleep"
+has "$LOG.1" '^\[acpi\] suspend: awake after [0-9]+ s' "the machine did not come back through the waking vector"
+has "$LOG.1" '^\[power\] suspend: ACPI mode, the button, [0-9]+ GPEs and the EC put back$' "power did not put its registers back"
+has "$LOG.1" '^\[init\] woke from S3: restarted after the resume:.* disk' "init did not restart the disk's driver"
+has "$LOG.1" 'suspend: slept [0-9]+ s, and back$' "the shell's suspend got no answer"
+has "$LOG.1" '^before-sleep$' "the file written before the sleep was not read after it"
+has "$LOG.1" '^after-the-wake$' "a file could not be written and read after the wake"
+has "$LOG.1" 'bytes from 10\.0\.2\.2: seq=' "the network did not answer after the wake"
+# The clock: the second uptime at least 3 s (the time asleep) past the first.
+text "$LOG.1" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.1.uptimes"
+[ "$(wc -l < "$LOG.1.uptimes")" -ge 2 ] || fail "uptime did not answer before and after"
+awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.1.uptimes" \
+    || fail "the clock did not go on across the sleep ($(tr '\n' ' ' < "$LOG.1.uptimes"))"
+
+echo "Booting with a lid that closes, its setting suspend (log: $LOG.2)..."
+STEPS="see~~:LID0:,open asleep !system_wakeup see~~:suspend:,slept $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
+DISK=$DISK SMP=1 KEYS="$STEPS" QEMU_ARGS="$S3 -acpitable file=$LOG.lid.aml" \
+    "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 240 > /dev/null 2> "$LOG.2.err"
+has "$LOG.2" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - the machine is suspended to RAM \(ACPI S3\)$' "the lid's default was not suspend on a machine that has S3"
+has "$LOG.2" '^\[power\] lid \\_SB_\.LID0: closed; on close: suspend' "the close was not seen"
+has "$LOG.2" '^\[acpi\] suspend: awake after [0-9]+ s' "the lid's close did not suspend the machine, or it did not wake"
+has "$LOG.2" '^up [0-9]+\.[0-9]+ s' "the shell did not answer after the wake"
+
+for l in "$LOG.1" "$LOG.2"; do
+    text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
+done
+echo "suspend-test: suspended from the shell and by the lid, woken; the shell, the clock, the disk and the network worked after"

@@ -55,6 +55,13 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         Err(error) => return kprintln!("[acpi] power: {error} - no power control"),
     };
     let (reset_port, reset_value) = fadt.reset.unwrap_or(RESET_CONTROL);
+    // For SUSPEND (suspend-1): the PM1 control ports and the FACS.
+    {
+        use core::sync::atomic::Ordering;
+        SLEEP_PM1A.store(fadt.pm1a_control, Ordering::Relaxed);
+        SLEEP_PM1B.store(fadt.pm1b_control, Ordering::Relaxed);
+        SLEEP_FACS.store(fadt.facs, Ordering::Relaxed);
+    }
     let info = PowerInfo {
         kind: power::ACPI,
         dsdt: dsdt.address,
@@ -192,6 +199,15 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         ),
         Err(error) => kprintln!("[acpi] power: could not hand it to init: {error:?}"),
     }
+    // S3 (suspend-1): a power handle, for SUSPEND, in a message of its
+    // own - the description's 8 handles are full on a laptop (gpe-1).
+    // Only with a FACS: without one there is no waking vector.
+    if fadt.facs != 0 {
+        match ipc::kernel_send(to_init, b"sleep", alloc::vec![(Object::Power, Rights::ALL)]) {
+            Ok(()) => kprintln!("[acpi] power: S3 through the FACS at {:#x} - handed to init", fadt.facs),
+            Err(error) => kprintln!("[acpi] power: could not hand S3 to init: {error:?}"),
+        }
+    }
 }
 
 /// The embedded controller's data and command ports, and where they
@@ -237,12 +253,66 @@ pub fn offer(to_init: &Object, call: Option<kernel64::devicetree::FirmwareCall>)
         return kprintln!("[psci] power: the device tree names no firmware calls - no power control");
     };
     CALL.store(if call == FirmwareCall::Hvc { 1 } else { 2 }, Ordering::Relaxed);
+    // Whether this firmware could suspend the machine (suspend-1):
+    // PSCI_FEATURES(SYSTEM_SUSPEND), a PSCI 1.0 call - said, not used.
+    let suspend = crate::arch::smp::psci_has(call, kernel64::psci::SYSTEM_SUSPEND);
+    kprintln!("[psci] SYSTEM_SUSPEND: {}", if suspend { "offered (not used yet)" } else { "not offered" });
     let info = PowerInfo { kind: power::PSCI, ..PowerInfo::default() };
     let mut message = b"power".to_vec();
     message.extend_from_slice(&info.to_bytes());
     match ipc::kernel_send(to_init, &message, alloc::vec![(Object::Power, Rights::ALL)]) {
         Ok(()) => kprintln!("[psci] power: SYSTEM_OFF and SYSTEM_RESET - handed to init"),
         Err(error) => kprintln!("[psci] power: could not hand it to init: {error:?}"),
+    }
+}
+
+/// What S3 needs from the FADT (suspend-1), kept by `offer`.
+#[cfg(target_arch = "x86_64")]
+static SLEEP_PM1A: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+#[cfg(target_arch = "x86_64")]
+static SLEEP_PM1B: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+#[cfg(target_arch = "x86_64")]
+static SLEEP_FACS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// SUSPEND (K18, suspend-1): on the power handle, the machine to S3
+/// with `types` (abi's call::SUSPEND), the power service having run
+/// `\_PTS(3)`. Returns RESUMED once it is back, the seconds slept
+/// written to `out`.
+pub fn suspend(handle: kernel64::cap::Handle, types: u64, out: u64) -> Result<u64, abi::Error> {
+    ipc::require_power(handle)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::sync::atomic::Ordering;
+        if crate::threads::cpus() != 1 {
+            return Err(abi::Error::AccessDenied);
+        }
+        let facs = SLEEP_FACS.load(Ordering::Relaxed);
+        let pm1a = SLEEP_PM1A.load(Ordering::Relaxed);
+        if facs == 0 || pm1a == 0 {
+            return Err(abi::Error::NotFound);
+        }
+        let types = (types as u8, (types >> 8) as u8);
+        kprintln!("[acpi] suspend: to S3 (SLP_TYP {}/{}), the waking vector in the FACS at {facs:#x}", types.0, types.1);
+        // SAFETY: one CPU (checked above); called from this thread with
+        // interrupts on.
+        match unsafe { crate::arch::suspend::sleep(types, pm1a, SLEEP_PM1B.load(Ordering::Relaxed), facs) } {
+            Ok(slept) => {
+                kprintln!("[acpi] suspend: awake after {slept} s; interrupts, timer and PCI put back");
+                crate::process::copy_to_user(out, &slept.to_le_bytes())?;
+                Ok(abi::hibernate::RESUMED)
+            }
+            Err(why) => {
+                kprintln!("[acpi] suspend: {why}");
+                Err(if why.contains("FACS") { abi::Error::NotFound } else { abi::Error::InvalidArgument })
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // PSCI's SYSTEM_SUSPEND is not used yet: `offer` logs whether
+        // the firmware has it (suspend-1's journal).
+        let _ = (types, out);
+        Err(abi::Error::UnknownCall)
     }
 }
 

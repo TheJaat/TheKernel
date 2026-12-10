@@ -30,6 +30,10 @@ pub const CPU_ON: u64 = 0xC400_0003;
 pub const SYSTEM_OFF: u64 = 0x8400_0008;
 /// SYSTEM_RESET: reset the whole machine. Does not return.
 pub const SYSTEM_RESET: u64 = 0x8400_0009;
+/// PSCI_FEATURES (1.0): 0 or more if the function given is implemented.
+pub const FEATURES: u64 = 0x8400_000A;
+/// SYSTEM_SUSPEND (1.0, the 64-bit call): suspend to RAM.
+pub const SYSTEM_SUSPEND: u64 = 0xC400_000E;
 
 /// Why a CPU could not be switched on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

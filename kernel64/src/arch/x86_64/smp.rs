@@ -300,6 +300,56 @@ unsafe fn set_field(page: u64, field: *const u8, value: u64) {
     phys_to_virt(PhysAddr::new(page + offset)).as_mut_ptr::<u64>().write_unaligned(value);
 }
 
+/// The page S3's waking vector points to (suspend-1): this trampoline
+/// again, which firmware enters in real mode on the way back from S3 as
+/// an AP is entered at its start - the boot CPU then climbs to long
+/// mode and calls `entry(argument)` on `stack`. The low page is the
+/// one the APs started in (free once they have); the climb's tables are
+/// made once and kept. None if there is no low page or no memory.
+pub fn wake_trampoline(entry: u64, argument: u64, stack: u64) -> Option<u64> {
+    static CLIMB: AtomicU64 = AtomicU64::new(0);
+    let page = mm::low_page()?;
+    let mut root = CLIMB.load(Ordering::Relaxed);
+    if root == 0 {
+        let climb = mm::with_memory(|kernel, frames| {
+            // SAFETY: as in `start`: the direct map and the kernel's half.
+            let mut tables = unsafe { PageTables::new_user(frames, mm::DIRECT_MAP, kernel)? };
+            match tables.map(VirtAddr::new(page), PhysAddr::new(page), PageSize::Size4K, Flags::WRITABLE, frames) {
+                Ok(()) => Some(tables),
+                Err(_) => {
+                    tables.destroy(frames);
+                    None
+                }
+            }
+        })?;
+        if climb.root().as_u64() >= 1 << 32 {
+            mm::with_frames(|frames| climb.destroy(frames));
+            return None;
+        }
+        root = climb.root().as_u64();
+        CLIMB.store(root, Ordering::Relaxed);
+        // Kept for every later suspend: its frames are never given back.
+        core::mem::forget(climb);
+    }
+    let trampoline = &raw const ap_trampoline_start;
+    let length = &raw const ap_trampoline_end as usize - trampoline as usize;
+    let control = mmu::control();
+    const CR4_PAE: u64 = 1 << 5;
+    const CR4_LA57: u64 = 1 << 12;
+    // SAFETY: the low page is reserved for this trampoline, reached
+    // through the direct map; no AP is starting (they all have).
+    unsafe {
+        phys_to_virt(PhysAddr::new(page)).as_mut_ptr::<u8>().copy_from_nonoverlapping(trampoline, length);
+        set_field(page, &raw const ap_trampoline_cr3, root);
+        set_field(page, &raw const ap_trampoline_efer, control.efer & !EFER_LMA);
+        set_field(page, &raw const ap_trampoline_cr4, CR4_PAE | (control.cr4 & CR4_LA57));
+        set_field(page, &raw const ap_trampoline_stack, stack);
+        set_field(page, &raw const ap_trampoline_entry, entry);
+        set_field(page, &raw const ap_trampoline_argument, argument);
+    }
+    Some(page)
+}
+
 /// Starts every CPU the firmware listed, one after another, and reports.
 /// Returns once each has either said it is awake or been given up on.
 ///

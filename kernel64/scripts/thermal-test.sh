@@ -33,7 +33,7 @@
 #           button, on the same shared SCI, still switches off;
 #   boot 6: a lid (lid-1) that reads open for its first 30 readings (2 s
 #           apart: about a minute) and closed after. `lid` shows the
-#           default - suspend, which this machine cannot yet, so nothing
+#           default - suspend, which this machine (no \_S3) cannot, so nothing
 #           - `lid off` sets switching off, and the close then switches
 #           the machine off through init.
 set -u
@@ -107,7 +107,7 @@ text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
 echo "Booting with a lid that closes (log: $LOG.6)..."
 STEPS="see~~:LID0:,open ~ $(keys 'lid') ret ~ $(keys 'lid off') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.6" 180 > /dev/null 2> "$LOG.6.err"
-has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - this machine cannot suspend yet \(K18\): nothing is done$' "the lid was not read, or its default not suspend-else-nothing"
+has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - this machine cannot suspend \(no \\_S3, or no FACS\): nothing is done$' "the lid was not read, or its default not suspend-else-nothing"
 has "$LOG.6" '^lid: on close: suspend - ' "the shell's lid did not show the default"
 has "$LOG.6" '^lid: on close: off - the machine is switched off, through init$' "lid off was not set"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: closed; on close: off' "the close was not seen"
