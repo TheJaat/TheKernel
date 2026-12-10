@@ -111,6 +111,13 @@ pub fn zero_frame() -> PhysAddr {
 /// Runs `f` with the frame allocator alone - for work on a process's
 /// page tables, which are not the kernel's.
 pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
+    // Frames zeroed ahead are free memory nobody else can take - not the
+    // kernel, not another CPU's allocation. Short of frames, they all go
+    // back first (spawn-6; TheJat-WSL's condition for ever turning it
+    // on, mailbox 20). Off (AHEAD 0): not even the load.
+    if AHEAD > 0 && ZEROED.load(Ordering::Relaxed) > 0 && short_of_frames() {
+        give_back_zeroed();
+    }
     f(FRAMES.lock().as_mut().expect("memory not initialised"))
 }
 
@@ -180,13 +187,19 @@ static AHEAD_MISSES: AtomicU64 = AtomicU64::new(0);
 pub fn zeroed_program_frame() -> Option<PhysAddr> {
     // Off (AHEAD 0, the default): not even the pool's lock - the fault
     // path exactly as before spawn-6.
-    let ready = if AHEAD > 0 { ZERO_AHEAD[mmu_cpu()].lock().take() } else { None };
-    if let Some(frame) = ready {
-        ZEROED.fetch_sub(1, Ordering::Relaxed);
-        AHEAD_HITS.fetch_add(1, Ordering::Relaxed);
-        return Some(PhysAddr::new(frame));
-    }
-    let frame = program_frame()?;
+    let frame = if AHEAD > 0 {
+        // This CPU's pool, the allocator, then any CPU's pool: with
+        // the allocator down to its reserve, every frame zeroed ahead is
+        // still a program's to have.
+        let (frame, to_zero) = kernel64::memory::ahead::program_frame(&ZeroPools, mmu_cpu(), || program_frame().map(|f| f.as_u64()))?;
+        if !to_zero {
+            AHEAD_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(PhysAddr::new(frame));
+        }
+        PhysAddr::new(frame)
+    } else {
+        program_frame()?
+    };
     // SAFETY: a fresh frame, through the direct map. Zeroed: what its
     // last owner left there must not be seen.
     unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
@@ -194,6 +207,45 @@ pub fn zeroed_program_frame() -> Option<PhysAddr> {
         AHEAD_MISSES.fetch_add(1, Ordering::Relaxed);
     }
     Some(frame)
+}
+
+/// The CPUs' zeroed pools, for `kernel64::memory::ahead`'s choices.
+struct ZeroPools;
+
+impl kernel64::memory::ahead::Pools for ZeroPools {
+    fn cpus(&self) -> usize {
+        ZERO_AHEAD.len()
+    }
+    fn take(&self, cpu: usize) -> Option<u64> {
+        let frame = ZERO_AHEAD[cpu].lock().take();
+        if frame.is_some() {
+            ZEROED.fetch_sub(1, Ordering::Relaxed);
+        }
+        frame
+    }
+    fn try_take(&self, cpu: usize) -> Option<u64> {
+        let frame = ZERO_AHEAD[cpu].try_lock()?.take();
+        if frame.is_some() {
+            ZEROED.fetch_sub(1, Ordering::Relaxed);
+        }
+        frame
+    }
+}
+
+/// Whether the allocator is short enough that the pools give back.
+fn short_of_frames() -> bool {
+    let frames = FRAMES.lock();
+    let frames = frames.as_ref().expect("memory not initialised");
+    kernel64::memory::ahead::short_of_frames(frames.free_frames(), frames.reserve())
+}
+
+/// Every CPU's zeroed frames back to the allocator (a pool whose lock
+/// its CPU holds now is skipped: that CPU is asking the allocator, and
+/// its pool goes at the next look).
+fn give_back_zeroed() {
+    kernel64::memory::ahead::give_back(&ZeroPools, |frame| {
+        FRAMES.lock().as_mut().expect("memory not initialised").free(PhysAddr::new(frame));
+    });
 }
 
 /// One step of an idle CPU's work ahead (spawn-6): zeroes one frame into

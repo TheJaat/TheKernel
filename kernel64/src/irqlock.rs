@@ -34,6 +34,20 @@ impl<T> IrqLock<T> {
         IrqLockGuard { guard: ManuallyDrop::new(self.inner.lock()), were_enabled }
     }
 
+    /// The lock if it is free now, else None at once (interrupts back
+    /// as they were): for a path that must not wait on a lock its own
+    /// CPU may hold further up (mm's giving back of zeroed frames).
+    pub fn try_lock(&self) -> Option<IrqLockGuard<'_, T>> {
+        let were_enabled = arch::disable_interrupts();
+        match self.inner.try_lock() {
+            Some(guard) => Some(IrqLockGuard { guard: ManuallyDrop::new(guard), were_enabled }),
+            None => {
+                arch::restore_interrupts(were_enabled);
+                None
+            }
+        }
+    }
+
     /// Whether someone holds the lock at this moment.
     pub fn is_locked(&self) -> bool {
         self.inner.is_locked()
