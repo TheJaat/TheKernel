@@ -369,6 +369,14 @@ static UNEXPECTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// How many device interrupts were passed on to drivers.
 static DEVICE_INTERRUPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// A shared interrupt the kernel itself handles (the SMMU's, K27): on,
+/// to the boot CPU, and left on.
+pub fn enable_kernel_interrupt(id: u32, edge: bool) {
+    if gic::has_shared(id) {
+        gic::enable_shared(id, edge);
+    }
+}
+
 pub fn device_interrupts() -> u64 {
     DEVICE_INTERRUPTS.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -392,6 +400,10 @@ fn interrupt() {
             // The kernel is stopping, on another CPU, and says so there.
             gic::end(raw);
             halt_forever();
+        } else if crate::iommu::is_fault_line(id) {
+            // The SMMU's (K27): a fault recorded, or an error of its
+            // own - said, and taken off its queue. Edge-triggered: left on.
+            crate::iommu::faults();
         } else if kernel64::gic::is_lpi(id) && crate::interrupts::source_fired(id) {
             // A device's message, through the ITS (K207). Left on: a
             // message is one event, so it cannot keep interrupting as a

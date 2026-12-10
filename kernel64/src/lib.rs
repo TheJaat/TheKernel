@@ -45,6 +45,7 @@ pub mod queue;
 pub mod regions;
 pub mod rtc;
 pub mod sched;
+pub mod smmu;
 pub mod smp;
 pub mod sync;
 pub mod vtd;

@@ -42,6 +42,10 @@ mod devices;
 mod interrupts;
 #[cfg(target_arch = "x86_64")]
 mod iommu;
+// AArch64's IOMMU (K27): Arm's SMMUv3, behind the same functions.
+#[cfg(target_arch = "aarch64")]
+#[path = "iommu_smmu.rs"]
+mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
@@ -417,6 +421,15 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     if let Some(host) = &machine.pci {
         arch::pci::init(host);
     }
+    // Its IOMMU (K27), if the tree has an SMMUv3 the bus is behind:
+    // set up now, translation on once init has every function.
+    match iommu::init(&machine) {
+        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
+        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
+        iommu::Found::Unit { registers, streams } => {
+            kprintln!("[iommu] SMMUv3 at {registers:#x}: stage-1 tables, 4 KiB pages, {streams}-bit stream IDs")
+        }
+    }
 
     // Interrupts: the controller the tree describes, and the CPU's
     // own timer.
@@ -619,6 +632,14 @@ fn start_init(
     kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
     if machine.pci.is_some() {
         devices::offer(&to_init);
+        // Translation on once every function has its domain (K27), as
+        // on the PC; its faults interrupt.
+        if iommu::enable() {
+            for (line, edge) in [machine.smmu.and_then(|s| s.events), machine.smmu.and_then(|s| s.errors)].into_iter().flatten() {
+                arch::enable_kernel_interrupt(line, edge);
+            }
+            kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+        }
     }
     // The command line (K133's menu on AArch64), as the PC's kernel
     // gives it: init reads "recovery" from it.

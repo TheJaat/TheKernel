@@ -169,10 +169,10 @@ impl Device {
         if !self.coherent {
             uncached_for_device(&mut memory, physical, pages);
         }
-        // (On the PC every device is a PCI function.)
-        #[cfg(target_arch = "x86_64")]
-        {
-            let Bus::Pci(address) = self.bus;
+        // A PCI function's, in its IOMMU domain (K27); a device in the
+        // tree (virtio-mmio) is behind none.
+        #[allow(irrefutable_let_patterns)] // the PC has PCI alone
+        if let Bus::Pci(address) = self.bus {
             if !crate::iommu::map_own(address, physical, pages) {
                 kprintln!("[iommu] {address}: its DMA memory could not be mapped for it");
             }
@@ -239,7 +239,6 @@ pub struct DmaMapping {
 
 impl Drop for DmaMapping {
     fn drop(&mut self) {
-        #[cfg(target_arch = "x86_64")]
         crate::iommu::unmap(self.address, self.at, self.memory.frames().len() as u64);
         if self.write {
             self.memory.writable_unmapped();
@@ -272,13 +271,7 @@ fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64, write: bool) -
         return Err(Error::AccessDenied); // sealed
     }
     let access = if write { kernel64::vtd::Access::Both } else { kernel64::vtd::Access::Read };
-    #[cfg(target_arch = "x86_64")]
     let at = crate::iommu::map(address, memory.frames(), limit, access);
-    #[cfg(not(target_arch = "x86_64"))]
-    let at: Option<u64> = {
-        let _ = (limit, access);
-        None
-    };
     match at {
         Some(at) => Ok(DmaMapping { address, memory, at, write }),
         None => {

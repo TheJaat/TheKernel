@@ -27,7 +27,8 @@
 //!
 //! DMA: a device does DMA to whatever address its driver tells it, so a
 //! malicious disk driver could have the disk overwrite the kernel. With
-//! an IOMMU (Intel VT-d, iommu.rs, K27) each device handed out gets a
+//! an IOMMU (K27: Intel VT-d, iommu.rs; Arm's SMMUv3 on AArch64,
+//! iommu_smmu.rs) each device handed out gets a
 //! domain of its own and reaches only its DMA memory and what its driver
 //! maps for it; anything else is refused and logged. Without one (or
 //! with more than one remapping unit, which iommu.rs does not handle) a
@@ -84,7 +85,6 @@ pub fn offer(to_init: &Object) {
         message.extend_from_slice(&info.to_bytes());
         // Its own domain in the IOMMU, empty until memory is given to it
         // (K27); nothing to do without one.
-        #[cfg(target_arch = "x86_64")]
         if !crate::iommu::attach(d.address) {
             kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
         }
