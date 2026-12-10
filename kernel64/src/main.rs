@@ -425,7 +425,19 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         // messages are writes to the interrupt controller's doorbell -
         // through the SMMU on ARM - so that page is every device's.
         let doorbells = machine.msi_frame.iter().map(|frame| frame.start & !0xFFF).chain(machine.its.iter().map(|its| its.start + 0x1_0000)).collect();
-        report_iommu(iommu::init_tree(machine.smmu.map(|smmu| smmu.start), host.iommu_map(), doorbells));
+        let found = iommu::init_tree(machine.smmu.map(|smmu| smmu.start), host.iommu_map(), doorbells);
+        let translating = matches!(found, iommu::Found::Units(_));
+        report_iommu(found);
+        // The SMMU confines a device's DMA, but not which interrupt its
+        // message raises: the v2m frame takes any SPI number from any
+        // writer, and its page is mapped for every device - so a device
+        // can raise any of the frame's interrupts, another driver's
+        // included. The ITS looks the writer's DeviceID up: an event
+        // the device was not given goes nowhere. Said once, so the log
+        // shows how far the isolation goes.
+        if translating && machine.msi_frame.is_some() && machine.its.is_none() {
+            kprintln!("[iommu] MSIs through GICv2m: a device can raise any of the frame's interrupts, not only its own (an ITS would tell devices apart)");
+        }
     }
 
     // Interrupts: the controller the tree describes, and the CPU's

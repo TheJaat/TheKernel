@@ -31,9 +31,14 @@
 # each controller's DMA and its messages translated through the SMMU,
 # each device in a domain of its own; the queued disk drivers (ahci,
 # nvme, blk) giving their controllers the clients' memory itself (K80);
-# and not one refusal on any of the four. (QEMU's edu device, which
-# shows a refusal on the PC, is not here yet: its driver is not among
-# AArch64's programs - left in iommu-2's journal entry.)
+# and no refusal but one: QEMU's edu device, on the AHCI machine, whose
+# driver (`user/src/bin/edu.rs`, among AArch64's programs since
+# `iommu-4`) checks its own DMA memory and a page mapped for it, then
+# writes there after the mapping closed - the SMMU refuses that write
+# and the kernel says so, from the event queue (at CPU 0's next tick).
+# With GICv2's v2m frame the kernel also says that a device's messages
+# are not isolated (any of the frame's interrupts); with an ITS it does
+# not.
 #
 # GIC=3 (K207): the same three on a GICv3 machine, which has no v2m
 # frame but an ITS: each driver's messages become LPIs, and the ITS
@@ -98,6 +103,8 @@ SMMU_MACHINE=
 EDU=
 if [ "${SMMU:-0}" = 1 ]; then
     SMMU_MACHINE=,iommu=smmuv3
+    # edu's DMA reaches 32 bits of address (its default is 28).
+    EDU="-device edu,dma_mask=0xffffffff"
     HOW="$HOW, behind an SMMUv3 (each device's DMA translated)"
 fi
 
@@ -188,8 +195,31 @@ for machine in ahci nvme usb legacy; do
         # blk for a legacy virtio disk, which ignores the IOMMU.
         [ $machine = usb ] || [ $machine = legacy ] || logged $machine '\[block\] clients. memory mapped for the device through the IOMMU \(K80\): no copies$' \
             "$driver copied the clients' memory instead of mapping it for its controller"
+        # GICv2m cannot tell devices' messages apart; the kernel says so.
+        if [ "${GIC:-2}" = 3 ]; then
+            tr -d '\r' < "$LOG.$machine" | grep -aq '^\[iommu\] MSIs through GICv2m' && fail "$machine: the v2m line on a machine with an ITS"
+        else
+            logged $machine '^\[iommu\] MSIs through GICv2m: a device can raise any of the frame.s interrupts' "the kernel did not say v2m's messages are not isolated"
+        fi
         refusals=$(tr -d '\r' < "$LOG.$machine" | grep -ac '\[iommu\] refused')
-        [ "$refusals" = 0 ] || fail "$machine: the SMMU refused a device's DMA ($refusals refusals)"
+        if [ $machine = ahci ]; then
+            # edu, beside the AHCI controller: what it may reach, and
+            # its one write after the mapping closed refused, at the page
+            # the mapping had - nobody else's DMA.
+            logged $machine '\[edu\] its own DMA memory: a pattern to the device and back$' "edu's own DMA memory did not work through the SMMU"
+            logged $machine '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's page was not mapped for the device (K80)"
+            logged $machine '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
+            logged $machine '\[edu\] after the mapping closed, the device.s write did not land$' "the device wrote a page no longer mapped for it"
+            logged $machine '\[edu\] all passed$' "edu's checks did not all pass"
+            tr -d '\r' < "$LOG.$machine" | grep -aq '\[edu\] FAILED' && fail "$machine: edu failed"
+            edu=$(tr -d '\r' < "$LOG.$machine" | sed -n 's/^\[pci\] \([0-9a-f:.]*\) 1234:11e8 .*/\1/p' | head -1)
+            [ -n "$edu" ] || fail "$machine: the edu device was not found on the bus"
+            at=$(tr -d '\r' < "$LOG.$machine" | sed -n 's/.*\[edu\] a page of its own mapped for the device at \(0x[0-9a-f]*\)$/\1/p' | head -1)
+            logged $machine "\\[iommu\\] refused: $edu writing $at - " "the SMMU did not say it refused edu's write to $at"
+            [ "$refusals" = 1 ] || fail "$machine: DMA other than edu's last write was refused ($refusals refusals)"
+        else
+            [ "$refusals" = 0 ] || fail "$machine: the SMMU refused a device's DMA ($refusals refusals)"
+        fi
     fi
     [ "$("$TFSTOOL" get "$DISK.$machine" saved 2>&1)" = "kept" ] || fail "$machine: \"saved\" on the disk does not hold \"kept\""
 done
