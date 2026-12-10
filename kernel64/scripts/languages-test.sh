@@ -24,6 +24,9 @@
 #                            joined by a virama, a vowel sign) - so the
 #                            x goes after the word, not into it
 #     Ctrl+S, Ctrl+Q         saved; read back off the disk
+#   printf é in bold, italic, both
+#                            the terminal's bold and oblique faces,
+#                            loaded from /fonts when it is idle (term-14)
 #
 # Each picture is then searched for the rows as the same code draws them
 # on the host (gui/examples/rows.rs, check-rows.py): every pixel. The
@@ -60,6 +63,13 @@ rm -f "$TERM_PPM" "$EDIT_PPM"
 steps="$(keys 'cat languages') ret ~ see~~:[term],loaded,NotoSansThai-Regular.ttf $(keys 'echo shown') ret ~ !screendump,$TERM_PPM"
 steps="$steps $(keys 'edit languages') ret see~~:[edit],window,2,open see~~:[edit],loaded,NotoSansThai-Regular.ttf f10 see:menu,bar,opened esc see:drawn:,no,menu !screendump,$EDIT_PPM"
 steps="$steps down right right x ctrl-s see:saved,languages ctrl-q see:window,2,closed"
+# term-14: é in bold, bold italic and italic - drawn at once in styles
+# made from the regular face, the three faces then loaded from /fonts
+# when the terminal is idle (its log says how long that took). \303\251
+# is é's UTF-8; sh-1's printf makes a character of each octal byte, so
+# the screen shows two Latin-1 letters for now - beyond ASCII either way,
+# and so drawn by the faces.
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[1m\303\251 \033[3m\303\251 \033[22m\303\251\033[0m\n"') ret see~~:bold,and,italic,faces,loaded"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to show text in every language (log: $LOG)..."
@@ -80,6 +90,13 @@ for font in NotoSansCJK NotoSansDevanagari NotoSansBengali NotoSansGurmukhi Noto
     done
 done
 grep -aE '\[(term|edit)\] .*(could not be read|not a font this reads)' "$LOG" && fail "a font on the disk could not be loaded"
+# The terminal's bold and italic faces (term-14): each loaded once, from
+# /fonts, after the text in them was drawn - and how long it took.
+for face in Bold Oblique BoldOblique; do
+    [ "$(grep -ac "\[term\] loaded DejaVuSansMono-$face.ttf: [0-9]* glyphs" "$LOG")" -eq 1 ] || fail "term did not load DejaVuSansMono-$face.ttf from /fonts once"
+done
+said '\[term\] window [0-9]+: bold and italic faces loaded in [0-9]+ ms' "the terminal did not say how long its bold and italic faces took to load (term-14)"
+grep -ao '\[term\] window [0-9]*: bold and italic faces loaded in [0-9]* ms' "$LOG" | sed 's/^/  /'
 said '\[edit\] opened languages: 8 lines, [0-9]+ bytes' "edit did not read languages"
 said '\[edit\] saved languages: [0-9]+ bytes, 8 lines' "the editor did not save languages"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell"
