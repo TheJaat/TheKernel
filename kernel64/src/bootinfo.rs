@@ -20,6 +20,43 @@ fn reach<T>(address: u64) -> *const T {
 pub const MAGIC: u64 = 0x544F_4F42_4A41_4154; // "TAAJBOOT"
 pub const VERSION: u32 = 1;
 
+/// The boot disk's identity (`BootInfo::boot_disk`): the MBR's disk
+/// signature (4 bytes) or GPT's disk GUID (16).
+pub const BOOT_DISK_MBR: u32 = 1;
+pub const BOOT_DISK_GPT: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootDisk {
+    pub kind: u8,
+    pub length: u8,
+    pub id: [u8; 16],
+}
+
+impl BootDisk {
+    /// As the kernel hands it to init: kind, length, the 16 bytes.
+    pub fn to_bytes(&self) -> [u8; abi::BOOT_DISK_SIZE] {
+        let mut bytes = [0u8; abi::BOOT_DISK_SIZE];
+        bytes[0] = self.kind;
+        bytes[1] = self.length;
+        bytes[2..].copy_from_slice(&self.id);
+        bytes
+    }
+}
+
+impl fmt::Display for BootDisk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if u32::from(self.kind) == BOOT_DISK_MBR { "MBR signature " } else { "GPT disk " })?;
+        if u32::from(self.kind) == BOOT_DISK_MBR {
+            // As fdisk shows it: the little-endian number.
+            return write!(f, "0x{:08x}", u32::from_le_bytes([self.id[0], self.id[1], self.id[2], self.id[3]]));
+        }
+        for byte in &self.id {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 pub const BOOT_BIOS: u32 = 1;
 pub const BOOT_UEFI: u32 = 2;
 
@@ -262,6 +299,23 @@ impl BootInfo {
         }
         // SAFETY: the loader wrote `count` regions there, in its block.
         unsafe { core::slice::from_raw_parts(reach::<MemoryRegion>(address), count as usize) }
+    }
+
+    /// The disk this system booted from, as written on it (K78): its
+    /// kind (`BOOT_DISK_*`) and identity - the MBR's disk signature or
+    /// GPT's disk GUID - for the USB stick driver to tell the system's
+    /// stick from the others by. None from a CD, a disk without one, or
+    /// an older loader.
+    pub fn boot_disk(&self) -> Option<BootDisk> {
+        let kind: u32 = self.after(176 - 136)?;
+        let length: u32 = self.after(180 - 136)?;
+        let id: [u8; 16] = self.after(184 - 136)?;
+        let length = match kind {
+            BOOT_DISK_MBR if length == 4 => 4,
+            BOOT_DISK_GPT if length == 16 => 16,
+            _ => return None,
+        };
+        (id[..length] != [0; 16][..length]).then_some(BootDisk { kind: kind as u8, length: length as u8, id })
     }
 
     pub fn command_line(&self) -> Option<&'static str> {

@@ -99,6 +99,13 @@ logged sata '^  loader +TheTaaJBoot \(BIOS\)$' "the BIOS loader did not boot the
 for machine in bios uefi; do
     grep -aEq '\[(blk|ahci|nvme)\]' "$LOG.$machine.text" && fail "$LOG.$machine: another disk driver ran"
     logged $machine '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), [0-9]+ sectors \([0-9]+ MiB\) ready$' "usbstorage did not start the stick"
+    # The stick's identity (K78, usb-disk-2): its MBR signature, which
+    # mkiso wrote - read by the loader, logged by the kernel, the same
+    # one usbstorage was lent and found on the stick it chose.
+    sig=$(od -An -tx4 -j440 -N4 "$STICK.$machine" | tr -d ' ')
+    logged $machine "^  boot disk +MBR signature 0x$sig\$" "the loader did not pass the stick's MBR signature (0x$sig)"
+    logged $machine "^\\[usbstorage\\] the boot disk: MBR signature 0x$sig\$" "usbstorage was not lent the boot disk's identity"
+    logged $machine "^\\[usbstorage\\] port [0-9]+: the system's disk \\(it bears the boot disk's identity\\)\$" "usbstorage did not choose the stick by what is written on it"
     logged $machine '^\[fs\] TaajFS partition: sectors [0-9]+ to [0-9]+$' "fs did not find the TaajFS partition"
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not mount TaajFS from the stick"
     has $machine files '^Hello from the host$' "a file in the stick's TaajFS partition could not be read"

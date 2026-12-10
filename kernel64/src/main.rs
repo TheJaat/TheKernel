@@ -1078,6 +1078,14 @@ fn start_init(info: &BootInfo) {
         message.extend_from_slice(&line.as_bytes()[..line.len().min(abi::COMMAND_LINE_MAX)]);
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
+    // The disk booted from, as written on it (K78): init hands it to the
+    // USB stick driver, which serves the stick bearing it as the
+    // system's disk - not the first stick found.
+    if let Some(disk) = info.boot_disk() {
+        let mut message = b"bootdisk".to_vec();
+        message.extend_from_slice(&disk.to_bytes());
+        ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
+    }
     devices::offer(&to_init);
     // Every function has its domain: translation on (K27). From here a
     // device reaches its own DMA memory, as init asks for it, and what
@@ -1212,6 +1220,9 @@ fn report(info: &BootInfo) {
     if let Some(line) = info.command_line() {
         kprintln!("  command line   {line}");
         options(line);
+    }
+    if let Some(disk) = info.boot_disk() {
+        kprintln!("  boot disk      {disk}");
     }
     if let Some(fb) = info.framebuffer() {
         kprintln!(
