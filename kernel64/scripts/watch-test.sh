@@ -25,7 +25,14 @@ disk() { # disk FILE PROGRAM: 2048 blocks of 4 KiB, the program in /bin
     "$TFSTOOL" mkfs "$1" 2048 > /dev/null && truncate -s 8M "$1" && "$TFSTOOL" mkdir "$1" bin > /dev/null \
         && "$TFSTOOL" put "$1" bin/watchcheck "$2" > /dev/null || fail "cannot make $1"
 }
-KEYS="$(keys 'with files watchcheck') ret ~~ $(keys 'echo == end ==') ret ~"
+# First (watch-sweep-1, MaK-WSL's finding): a watch on a quiet
+# directory made and closed with nothing changed after it, twice, `ps`
+# after each - the same number of channels: the file service let its
+# end of each watch go when it was closed, not at a change that never
+# comes. (The first `ps`, before any program from the disk, is not
+# compared: the first such program costs a channel, once - on the PC,
+# 99 then 100 then 100.)
+KEYS="$(keys 'ps') ret ~ $(keys 'with files watchcheck quiet') ret ~~ $(keys 'ps') ret ~ $(keys 'with files watchcheck quiet') ret ~~ $(keys 'ps') ret ~ $(keys 'with files watchcheck') ret ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 and AArch64 to check change notification (logs: $LOG.*)..."
 disk "$DISK.x86_64" "$5"
@@ -39,5 +46,11 @@ for arch in x86_64 aarch64; do
     grep -aq "watchcheck: FAILED" "$log" && fail "$arch: $(grep -a 'watchcheck: FAILED' "$log" | head -1)"
     line=$(grep -aoE "watchcheck: [0-9]+ checks passed" "$log" | head -1)
     [ -n "$line" ] || fail "$arch: no 'watchcheck: N checks passed' (log: $log)"
-    echo "change notification ($arch): $line"
+    grep -aq "watchcheck: a watch on wquiet made and closed" "$log" || fail "$arch: the quiet watch was not made and closed (log: $log)"
+    counts=$(tr -d '\r' < "$log" | grep -aoE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" | head -3 | sed 's/.* \([0-9]*\) channels/\1/')
+    first=$(echo "$counts" | sed -n 2p)
+    second=$(echo "$counts" | sed -n 3p)
+    [ -n "$first" ] && [ -n "$second" ] || fail "$arch: ps did not count channels three times (log: $log)"
+    [ "$first" = "$second" ] || fail "$arch: $second channels after a second closed watch on a quiet directory, $first after the first: the service kept its end"
+    echo "change notification ($arch): $line; a closed watch let go at once ($first channels before and after)"
 done
