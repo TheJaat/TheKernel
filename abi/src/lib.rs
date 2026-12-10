@@ -937,8 +937,9 @@ pub mod startup {
     /// last, after standard error's.
     pub const DESCRIPTORS: u64 = 1 << 8;
     /// The flags that each stand for one startup handle: the ones
-    /// below the two that do not, DESCRIPTORS and GROUP.
-    pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS | GROUP;
+    /// below the two that do not, and DESCRIPTORS. (GROUP brings one
+    /// too, always the last: see there.)
+    pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS;
     /// No handle: the new program may write the kernel's log
     /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
     /// here. The kernel's first process may; every other only so.
@@ -947,7 +948,10 @@ pub mod startup {
     /// program is put in it, and keeps the handle - to make groups of
     /// its own in it, for its children. Without it, a program goes
     /// beside whoever started it, in that one's group: no program leaves
-    /// its group by starting another. A handle, after DESCRIPTORS's.
+    /// its group by starting another. Its handle is the last one handed
+    /// over, whatever the other flags: not one of HANDLES, so a service
+    /// whose grants are plain handles (no flags) finds them where they
+    /// always were, and the group after them.
     pub const GROUP: u64 = 1 << 10;
 
     /// Which of the startup handles flag `flag` stands for (counting
@@ -1311,6 +1315,12 @@ pub mod init {
     /// Added to `kind`: the program may write the kernel's log (K111,
     /// startup::LOG) - init passes on what it may.
     pub const LOG: u8 = 0x10;
+    /// Added to `kind`: one more handle, after the descriptors' and
+    /// before the reply's - a group of processes (K100, SchedGroup) to
+    /// start the program in, as startup::GROUP: the shell's job's. Without
+    /// it, init starts the program in a group of its own among the
+    /// sessions'.
+    pub const GROUP: u8 = 0x08;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -1341,7 +1351,12 @@ pub mod init {
         /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | GROUP)
+        }
+
+        /// Whether a group of processes comes with it (GROUP).
+        pub fn has_group(&self) -> bool {
+            self.kind & GROUP != 0
         }
 
         /// Whether the program is to write the kernel's log too (LOG).
@@ -1406,7 +1421,7 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | GROUP), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
@@ -4194,6 +4209,24 @@ mod tests {
         let root = Entry::Mount { path: "/" };
         let n = root.encode(&mut out).unwrap();
         assert_eq!(Entry::decode(&out[..n]), Some(root), "the root itself can be mounted over");
+    }
+
+    /// K100: a run request may carry a group of processes - still an
+    /// image or a built-in program, its group a kind bit of its own; and
+    /// startup's GROUP moves no other startup handle.
+    #[test]
+    fn a_run_with_a_group_is_still_a_program() {
+        use super::init::*;
+        let run = Run { kind: BUILT_IN | LOG | GROUP, flags: 0, name: "hello", directory: "", file: "", arguments: b"" };
+        let mut out = [0u8; 64];
+        let n = run.encode(&mut out).unwrap();
+        let back = Run::decode(&out[..n]).unwrap();
+        assert_eq!(back.what(), BUILT_IN);
+        assert!(back.has_group() && back.may_log() && !back.has_descriptors());
+        use super::startup;
+        let all = startup::HANDLES | startup::GROUP;
+        assert_eq!(startup::index(all, startup::DESCRIPTORS), Some(6));
+        assert_eq!(startup::index(all, startup::GROUP), None, "GROUP's handle is the last, not by index");
     }
 
     #[test]

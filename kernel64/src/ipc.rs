@@ -762,15 +762,15 @@ fn spawn_from(
     }
     // The group it goes in (K100, sched-18): the one handed over with
     // it, or beside its starter.
-    let group = match abi::startup::index(argument, abi::startup::GROUP) {
-        Some(at) => {
-            let &(handle, _) = pairs.get(at as usize).ok_or(Error::InvalidArgument)?;
+    let group = match argument & abi::startup::GROUP != 0 {
+        true => {
+            let &(handle, _) = pairs.last().ok_or(Error::InvalidArgument)?;
             match process.handles.lock().get(handle, Rights(0))? {
                 Object::SchedGroup(group) => kernel64::sched::Group::within(group),
                 _ => return Err(Error::WrongType),
             }
         }
-        None => process.sched_group().sibling(),
+        false => process.sched_group().sibling(),
     };
     // Counted against its starter while it runs (K103): refused at the
     // limit, before anything is loaded.
