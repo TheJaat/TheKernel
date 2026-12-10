@@ -615,11 +615,14 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
         // given back like reserved memory's; the rest are the object's.
         let private = matches!(&mapping, Mapping::Object(ObjectMapping { private: true, .. }));
         if private {
-            for page in range.clone().step_by(PAGE_SIZE as usize) {
-                match tables.translate(VirtAddr::new(page)) {
+            // Only where tables are (K?-oom-stall): see `next_page`.
+            let mut page = range.start;
+            while let Some(at) = next_page(tables, page, range.end) {
+                match tables.translate(VirtAddr::new(at)) {
                     Some(translation) if translation.flags.contains(Flags::OWNED) => taken.push(translation.physical),
                     _ => {}
                 }
+                page = at + PAGE_SIZE;
             }
             process.private_mappings.fetch_sub(1, Ordering::Relaxed);
         }
@@ -710,19 +713,24 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
         let mut tables = process.tables.lock();
         let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
         let flags = reserved_flags(access);
-        mm::with_frames(|frames| {
-            for page in range.clone().step_by(PAGE_SIZE as usize) {
-                let Some(frame) = tables.unmap(VirtAddr::new(page)) else { continue };
-                mmu::flush(page);
-                // The zero page (K92) stays read-only and not owned,
-                // whatever the access: a write still gets its own frame.
-                let flags = if frame == mm::zero_frame() { flags.without(Flags::OWNED).without(Flags::WRITABLE) } else { flags };
-                // The tables for this page are there (it was mapped), so
-                // mapping it again takes no frame and cannot fail.
-                let _ = tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames);
-                changed = true;
-            }
-        });
+        // Only the pages that are there (`next_page`), and without the
+        // frame allocator's lock: no frame is taken here (K?-oom-stall).
+        // It was held for the whole walk - every page of a 64 GiB
+        // `mmap(PROT_NONE)`, seconds under emulation with interrupts off
+        // and every other CPU wanting a frame waiting.
+        let mut page = range.start;
+        while let Some(at) = next_page(tables, page, range.end) {
+            page = at + PAGE_SIZE;
+            let Some(frame) = tables.unmap(VirtAddr::new(at)) else { continue };
+            mmu::flush(at);
+            // The zero page (K92) stays read-only and not owned,
+            // whatever the access: a write still gets its own frame.
+            let flags = if frame == mm::zero_frame() { flags.without(Flags::OWNED).without(Flags::WRITABLE) } else { flags };
+            // The tables for this page are there (it was mapped), so
+            // mapping it again takes no frame and cannot fail.
+            let _ = tables.map(VirtAddr::new(at), frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
+            changed = true;
+        }
         if changed {
             mmu::commit_mappings();
         }
@@ -1019,14 +1027,28 @@ pub static BIG_PAGES: AtomicU64 = AtomicU64::new(0);
 /// cover whole, or every one if `all` (K91): what is done to a part of
 /// one must not be done to the rest.
 fn split_big(tables: &mut PageTables, range: &core::ops::Range<u64>, all: bool) -> Result<(), Error> {
-    let first = range.start & !(BIG - 1);
-    for window in (first..range.end).step_by(BIG as usize) {
+    // Only windows with something in them (`next_page`).
+    let mut window = range.start & !(BIG - 1);
+    while let Some(at) = next_page(tables, window, range.end) {
+        window = at & !(BIG - 1);
         let whole = window >= range.start && window + BIG <= range.end;
         if all || !whole {
             tables.split(VirtAddr::new(window), &mut mm::LockedFrames).map_err(|_| Error::OutOfMemory)?;
         }
+        window += BIG;
     }
     Ok(())
+}
+
+/// The first page at or after `from`, before `end`, that may be mapped
+/// (`PageTables::next_present`): the walks below skip what has no
+/// tables. Page by page, a 64 GiB reservation never touched cost 16M
+/// walks under the process's tables lock, interrupts off - seconds
+/// under emulation, CPU 0 without a tick, services stopped as hung; one
+/// `mmap(PROT_NONE)` from any program could do it (K?-oom-stall). Now a
+/// walk costs what is mapped in the range, not how wide it is.
+fn next_page(tables: &PageTables, from: u64, end: u64) -> Option<u64> {
+    tables.next_present(VirtAddr::new(from), VirtAddr::new(end)).map(|at| at.as_u64())
 }
 
 /// Takes the pages of `range` out of the tables, a big page whole where
@@ -1036,7 +1058,8 @@ fn split_big(tables: &mut PageTables, range: &core::ops::Range<u64>, all: bool) 
 fn unmap_range(tables: &mut PageTables, range: core::ops::Range<u64>) -> Vec<PhysAddr> {
     let mut taken = Vec::new();
     let mut page = range.start;
-    while page < range.end {
+    while let Some(at) = next_page(tables, page, range.end) {
+        page = at;
         if page % BIG == 0 && page + BIG <= range.end {
             if let Some(first) = tables.unmap_big(VirtAddr::new(page)) {
                 mmu::flush(page);
