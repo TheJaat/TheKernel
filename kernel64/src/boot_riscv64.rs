@@ -17,6 +17,7 @@ use crate::{arch, interrupts, logtap, mm, selftest, threads};
 #[no_mangle]
 extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     arch::mmu::set_load_address(loaded_at);
+    arch::smp::set_boot_hart(hart);
 
     // The tree first, and silently: it says where the console is.
     let tree = arch::device_tree(device_tree).map(Tree::new);
@@ -211,7 +212,7 @@ fn report_machine(address: u64, tree: &Tree, machine: &Machine) {
             "[tree] interrupts  PLIC at {:#x}, {} lines; this hart's supervisor context {:?}",
             plic.registers.start,
             plic.sources,
-            plic.context(0)
+            plic.context(arch::smp::boot_place(machine))
         ),
         None => kprintln!("[tree] interrupts  no PLIC"),
     }

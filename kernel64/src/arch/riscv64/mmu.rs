@@ -14,9 +14,9 @@
 //! its own few lines, not paging.rs's code, so the self-test still
 //! compares two readings.
 //!
-//! One CPU so far: `sfence.vma` reaches only the hart that runs it.
-//! When the others start, a change must reach them too (the SBI's
-//! remote fence).
+//! `sfence.vma` reaches only the hart that runs it: a change the other
+//! harts must see goes to them through the SBI's remote fence
+//! (`forget_everywhere`, `commit_mappings`, smp.rs).
 
 use core::arch::asm;
 use core::ops::Range;
@@ -158,17 +158,51 @@ pub fn forget_tag(_tag: u16) {
 }
 
 /// Instructions were written to memory: `fence.i` makes this hart's
-/// instruction fetches see them. (On one hart; with more, each must.)
+/// instruction fetches see them, and the SBI's remote `fence.i` the
+/// other harts' (which, unlike AArch64's cache maintenance, no
+/// instruction of this hart reaches).
 pub fn code_written(_start: *const u8, _length: usize) {
     // SAFETY: a fence only.
     unsafe { asm!("fence.i", options(nostack, preserves_flags)) };
+    super::smp::fence_i_others();
 }
 
 /// Mappings were added. The manual lets a hart remember that an
-/// address had no mapping, so it must be told.
+/// address had no mapping, so every hart must be told - the others by
+/// the SBI's remote fence. (Costly - a trap to the firmware and an
+/// interrupt to each hart - but rare: mm.rs calls it after mapping a
+/// device, a stack or the heap's growth, not per page of a program.)
 pub fn commit_mappings() {
     // SAFETY: a fence only.
     unsafe { asm!("sfence.vma", options(nostack, preserves_flags)) };
+    super::smp::fence_others(0, EVERYTHING);
+}
+
+/// `size` for "every address" in the SBI's remote fence.
+pub const EVERYTHING: u64 = u64::MAX;
+
+/// Beyond this many pages a range is forgotten whole: one `sfence.vma`
+/// instead of a page at a time (and OpenSBI makes the same choice for
+/// the remote half past its own limit).
+const PAGE_BY_PAGE: u64 = 64;
+
+/// Every hart forgets what it remembered of `start..end`; returns when
+/// they have. For pages taken out of a map, before their frames are
+/// reused (tlb.rs).
+pub fn forget_everywhere(start: u64, end: u64) {
+    let size = end.saturating_sub(start);
+    if size / PAGE_SIZE > PAGE_BY_PAGE {
+        // SAFETY: only discards remembered translations.
+        unsafe { asm!("sfence.vma", options(nostack, preserves_flags)) };
+        super::smp::fence_others(0, EVERYTHING);
+        return;
+    }
+    let mut page = start;
+    while page < end {
+        flush(page);
+        page += PAGE_SIZE;
+    }
+    super::smp::fence_others(start, size);
 }
 
 /// What `virt` translates to for the kernel, reading or writing: the

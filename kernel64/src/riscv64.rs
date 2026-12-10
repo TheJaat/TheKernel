@@ -173,6 +173,8 @@ pub const fn instruction_length(low: u16) -> u64 {
     }
 }
 
+pub mod harts;
+
 /// The SBI - the firmware's interface, called with `ecall`: an
 /// extension number in a7, a function in a6.
 pub mod sbi {
@@ -185,6 +187,14 @@ pub mod sbi {
     pub const IPI: u64 = 0x0073_5049;
     /// Harts: starting the others ("HSM").
     pub const HSM: u64 = 0x0048_534D;
+    pub const HSM_HART_START: u64 = 0;
+    pub const HSM_HART_GET_STATUS: u64 = 2;
+    /// Fences done on other harts for the kernel ("RFNC"): `fence.i`,
+    /// and `sfence.vma` for a range. The call returns once each named
+    /// hart has done it.
+    pub const RFENCE: u64 = 0x5246_4E43;
+    pub const RFENCE_FENCE_I: u64 = 0;
+    pub const RFENCE_SFENCE_VMA: u64 = 1;
     /// Resetting or switching off the system ("SRST").
     pub const RESET: u64 = 0x5352_5354;
     /// The base extension: what the firmware has.

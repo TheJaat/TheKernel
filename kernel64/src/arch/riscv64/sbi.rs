@@ -7,20 +7,28 @@
 use core::arch::asm;
 
 pub use kernel64::riscv64::sbi::*;
+use kernel64::riscv64::harts;
 
 /// One call: extension `eid`, function `fid`, up to three arguments.
 /// Returns (error, value); error 0 is success.
 pub fn call(eid: u64, fid: u64, a0: u64, a1: u64, a2: u64) -> (i64, u64) {
+    call5(eid, fid, [a0, a1, a2, 0, 0])
+}
+
+/// As `call`, with five arguments (the remote fences take four).
+pub fn call5(eid: u64, fid: u64, arguments: [u64; 5]) -> (i64, u64) {
     let (error, value): (i64, u64);
-    // SAFETY: the SBI's calling convention: a0-a2 in, a0-a1 out, the
+    // SAFETY: the SBI's calling convention: a0-a5 in, a0-a1 out, the
     // rest of the registers kept. The firmware touches no memory of the
     // kernel's for the calls this kernel makes.
     unsafe {
         asm!(
             "ecall",
-            inlateout("a0") a0 => error,
-            inlateout("a1") a1 => value,
-            in("a2") a2,
+            inlateout("a0") arguments[0] => error,
+            inlateout("a1") arguments[1] => value,
+            in("a2") arguments[2],
+            in("a3") arguments[3],
+            in("a4") arguments[4],
             in("a6") fid,
             in("a7") eid,
             options(nostack),
@@ -54,9 +62,27 @@ pub fn send_ipi(mask: u64, base: u64) {
 }
 
 /// Starts hart `hart` at physical `start`, in supervisor mode, with
-/// `opaque` in a1 (and its number in a0).
-pub fn hart_start(hart: u64, start: u64, opaque: u64) -> i64 {
-    call(HSM, 0, hart, start, opaque).0
+/// `opaque` in a1 (and its id in a0).
+pub fn hart_start(hart: u64, start: u64, opaque: u64) -> Result<(), harts::Error> {
+    harts::result(call(HSM, HSM_HART_START, hart, start, opaque).0)
+}
+
+/// Where hart `hart` is: stopped, started, on its way.
+pub fn hart_state(hart: u64) -> Result<harts::State, harts::Error> {
+    let (error, value) = call(HSM, HSM_HART_GET_STATUS, hart, 0, 0);
+    harts::result(error).map(|()| harts::State::from_status(value))
+}
+
+/// `fence.i` on each hart named by `mask` and `base`; returns once all
+/// have done it.
+pub fn remote_fence_i(mask: u64, base: u64) {
+    let _ = call(RFENCE, RFENCE_FENCE_I, mask, base, 0);
+}
+
+/// `sfence.vma` for `size` bytes from `start` (every address if `size`
+/// is all ones) on each hart named; returns once all have done it.
+pub fn remote_sfence_vma(mask: u64, base: u64, start: u64, size: u64) {
+    let _ = call5(RFENCE, RFENCE_SFENCE_VMA, [mask, base, start, size, 0]);
 }
 
 /// Switches the machine off, or resets it. Returns only if the firmware

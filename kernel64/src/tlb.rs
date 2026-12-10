@@ -208,9 +208,8 @@ pub fn kernel_unmapped(_start: u64, _end: u64) {
 }
 
 /// AArch64: the broadcast TLB instruction reaches every CPU, a page at a
-/// time. RISC-V (K169): one hart so far, so its own `sfence.vma` is all
-/// (when the others start, the SBI's remote fence must reach them).
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+/// time.
+#[cfg(target_arch = "aarch64")]
 pub fn kernel_unmapped(start: u64, end: u64) {
     let mut page = start;
     while page < end {
@@ -220,5 +219,20 @@ pub fn kernel_unmapped(start: u64, end: u64) {
 }
 
 /// AArch64: mmu::flush was already seen by every CPU, for every ASID.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(target_arch = "aarch64")]
 pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u64>) {}
+
+/// RISC-V (K169): `sfence.vma` reaches only its own hart, so the others
+/// are fenced through the firmware (the SBI's RFENCE, which returns once
+/// they have). Every running hart, not only those running the tables:
+/// without address-space tags each forgets everything at a switch
+/// anyway, so the ones not running them lose nothing they would keep.
+#[cfg(target_arch = "riscv64")]
+pub fn kernel_unmapped(start: u64, end: u64) {
+    crate::arch::mmu::forget_everywhere(start, end);
+}
+
+#[cfg(target_arch = "riscv64")]
+pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+}

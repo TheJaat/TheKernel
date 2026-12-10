@@ -17,6 +17,10 @@
 //!      stack;
 //!   4. calls `kernel_main(device_tree, hart, loaded_at)`.
 //!
+//! The other harts start at `secondary_start` (smp.rs says how): the
+//! same boot tables turn their MMU on, then the kernel's own tables
+//! replace them before any Rust runs.
+//!
 //! Until step 3 every address must be found relative to the
 //! instruction using it: `lla` is `auipc` + `addi`, "this far from me".
 //!
@@ -200,6 +204,46 @@ _start:
     wfi
     j       .Lhang
 
+    // ---- another hart (smp.rs) ---------------------------------------
+    // Started by the firmware (the SBI's HSM) at this physical address,
+    // MMU off, its id in a0, the number smp.rs passed (unused) in a1.
+    // The boot tables still map the image where it is and where it was
+    // linked: they turn the MMU on, as for the boot hart, then the
+    // kernel's own tables replace them, from `START`.
+    .global secondary_start
+secondary_start:
+    csrw    sie, zero
+    csrci   sstatus, 2
+    lla     t0, boot_root
+    srli    t0, t0, 12
+    li      t1, {sv48}
+    or      t0, t0, t1
+    sfence.vma
+    csrw    satp, t0
+    sfence.vma
+    ld      t0, .Lsecondary_high_address
+    jr      t0
+
+    .balign 8
+.Lsecondary_high_address:
+    .quad   .Lsecondary_high
+
+.Lsecondary_high:
+    // High now: `START` is read where it was linked.
+    lla     t2, {start}
+    ld      t0, {start_tables}(t2)
+    csrw    satp, t0
+    sfence.vma
+    ld      sp, {start_stack}(t2)
+    ld      tp, {start_index}(t2)
+    csrw    sscratch, zero
+    li      s0, 0
+    li      ra, 0
+    mv      a0, tp
+    call    secondary_main
+1:  wfi
+    j       1b
+
     // The tables: one page each, zeroed with the rest of .bss.
     .section .bss.boot_tables, "aw", @nobits
     .balign {page_size}
@@ -235,6 +279,10 @@ overflow_stack_top:
     stack_size = const BOOT_STACK_SIZE,
     overflow_margin = const super::traps::OVERFLOW_MARGIN,
     overflow_size = const OVERFLOW_STACK_SIZE,
+    start = sym super::smp::START,
+    start_tables = const super::smp::START_TABLES,
+    start_stack = const super::smp::START_STACK,
+    start_index = const super::smp::START_INDEX,
 );
 
 // The link address is the window plus TEXT_OFFSET (linker-riscv64.ld).

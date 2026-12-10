@@ -3,8 +3,8 @@
 //! What the kernel asks of a CPU (docs/port-contract.md), as far as the
 //! port has come: the first instructions and the MMU (entry.rs, mmu.rs),
 //! a console (a 16550, or the firmware's), traps (traps.rs), the PLIC
-//! and the hart's timer, context switches. Not yet: programs (user mode,
-//! system calls), the other harts, PCI. Where the shared kernel asks for
+//! and the hart's timer, context switches, the other harts (smp.rs).
+//! Not yet: programs (user mode, system calls), PCI's interrupts. Where the shared kernel asks for
 //! those, the answers here say "not yet" rather than pretend.
 //!
 //! The kernel runs in supervisor mode, under firmware in machine mode
@@ -233,6 +233,8 @@ pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {
 /// Sets up the PLIC and the timer the tree describes; also the test
 /// device, for switching off. Interrupts stay masked. None if the tree
 /// gives no PLIC with a context for the boot hart, or no timer rate.
+/// The boot hart's context is found by its place in the tree's list
+/// (`smp::boot_place`): it need not be the first listed.
 ///
 /// # Safety
 /// Once, on the boot CPU, after `mm::init`, interrupts masked.
@@ -244,7 +246,7 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
     let hz = machine.riscv.timebase_hz?;
     // SAFETY: the caller's promises are these functions' conditions.
     unsafe {
-        let lines = plic::init(plic)?;
+        let lines = plic::init(plic, smp::boot_place(machine))?;
         asm!("csrs sie, {}", in(reg) interrupt_bit::EXTERNAL | interrupt_bit::SOFTWARE, options(nomem, nostack));
         timer::init(hz, machine.riscv.sstc);
         Some(Interrupts { lines, timer_hz: hz, sstc: machine.riscv.sstc })
@@ -271,6 +273,11 @@ fn interrupt(code: u64) {
         cause::SOFTWARE => {
             // SAFETY: clears this hart's software interrupt (SSIP).
             unsafe { asm!("csrc sip, {}", in(reg) interrupt_bit::SOFTWARE, options(nomem, nostack)) };
+            // One software interrupt for two meanings: after
+            // `stop_others`, it means halt.
+            if smp::stopping() {
+                halt_forever();
+            }
             crate::interrupts::poked();
         }
         cause::EXTERNAL => {

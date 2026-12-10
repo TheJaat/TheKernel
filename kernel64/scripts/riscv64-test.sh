@@ -7,7 +7,7 @@
 # IMAGE is the flat kernel image `make kernel-riscv64` makes; OBJCOPY
 # LLVM's objcopy, for the fault kernels this script builds itself.
 #
-# The port has come as far as threads on one hart: the kernel says how
+# The port has come as far as threads on every hart: the kernel says how
 # far, and switches the machine off (SiFive's test device), which ends
 # QEMU. No programs yet - so no disk, no keys.
 #
@@ -15,8 +15,12 @@
 #   plain     the virt machine as QEMU makes it: OpenSBI below, a hart
 #             with Sstc (its own timer compare register)
 #   sbi-timer a hart without Sstc: the timer is set through the firmware
-#   smp2      two harts in the tree: the kernel runs on the first, and
-#             says so
+#   smp2      two harts: the second started by the firmware (the SBI's
+#             HSM), counting together with the first, then running
+#             threads (its own timer, idle thread and PLIC context)
+#   smp4      four: OpenSBI's boot hart need not be hart 0 (its lottery),
+#             so the boot hart's PLIC context is found by its place in
+#             the tree
 #   fault-page, fault-null, fault-stack, fault-rodata, fault-nx
 #             kernels built to fault on purpose (as fault64-test's and
 #             aarch64-test's): each fault must be caught by the trap
@@ -83,7 +87,18 @@ CHECK
     case $name in
     sbi-timer) grep -q "compared by the firmware (SBI)" "$log.text" || { echo "riscv64-test: $name: the timer was not set through the firmware"; failed=1; return; } ;;
     plain) grep -q "compared by the hart itself (Sstc)" "$log.text" || { echo "riscv64-test: $name: the timer was not Sstc's"; failed=1; return; } ;;
-    smp2) grep -q "2 harts in the tree" "$log.text" || { echo "riscv64-test: $name: the second hart was not seen"; failed=1; return; } ;;
+    smp2 | smp4)
+        harts=${name#smp}
+        for want in "[smp] $harts harts awake" \
+            "[smp] counting together: $harts harts reached ${harts}00000 of ${harts}00000 with a lock" \
+            "[smp] $harts harts run threads"; do
+            grep -qF "$want" "$log.text" || { echo "riscv64-test: $name: missing: $want"; failed=1; return; }
+        done
+        if grep -q "FAILED\|did not answer" "$log.text"; then
+            echo "riscv64-test: $name: a hart failed to start or join"
+            failed=1
+            return
+        fi ;;
     esac
     echo "riscv64-test: $name passed$extra"
 }
@@ -91,6 +106,7 @@ CHECK
 boot plain
 boot sbi-timer -cpu rv64,sstc=false
 boot smp2 -smp 2
+boot smp4 -smp 4
 
 # A fault kernel: built with the feature, booted until its report is
 # complete (the backtrace's last line, or the overflow's one), then

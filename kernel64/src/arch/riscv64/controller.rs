@@ -41,7 +41,8 @@ impl InterruptController for Plic {
     fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
         match what {
             CrossCpu::Reschedule => smp::poke(cpus),
-            // One CPU so far: its own `sfence.vma` is all there is.
+            // Not sent on RISC-V: tlb.rs fences the other harts through
+            // the firmware instead (`mmu::forget_everywhere`).
             CrossCpu::FlushTlb => {}
         }
     }
