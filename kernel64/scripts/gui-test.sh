@@ -471,7 +471,8 @@ if [ "$ARCH" = x86_64 ]; then
     # JPEG; on the screen, the banner's background, the PNG's two colours
     # and the narrow box's background, counted on a screendump of it.
     said '\[browse\] picture /www/look/tile.png: 64x32' "browse did not decode the look page's PNG"
-    said '\[browse\] picture /www/look/photo.jpg: 29x37' "browse did not decode the look page's JPEG"
+    # Width by height, as browse logs it: photo.jpg is 37 wide, 29 high.
+    said '\[browse\] picture /www/look/photo.jpg: 37x29' "browse did not decode the look page's JPEG"
     said '\[browse\] /www/look/index.html: 1 style sheet\(s\) linked, [0-9]+ CSS rules in all, 2 picture\(s\)' "browse did not read the look page's style sheets and pictures"
     said '\[browse\] /www/look/index.html: "A page with a look - TheTaaJ"' "browse did not lay out the look page"
     [ -s "$IME.look.ppm" ] || fail "no picture of the look page"
