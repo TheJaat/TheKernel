@@ -231,6 +231,9 @@ steps="$steps ctrl-shift-f see:window,1:,find $(keys 'printf') see:found,\"print
 # typed to; Ctrl+Page Up and Down between the tabs; Ctrl+Shift+D a pane
 # beside it, whose shell's exit closes it; Ctrl+Shift+W the tab's last.
 steps="$steps ctrl-shift-t see:pane,1,opened next:[shell],a,new,pane $(keys 'echo in tab two') ret see:\"echo,in,tab,two\""
+# shell-16: tab two's shell moves to /bin; the pane split from it below
+# (Ctrl+Shift+D) gets a shell that starts there too.
+steps="$steps $(keys 'cd /bin') ret see:[shell],line:,\"cd,/bin\""
 # Since term-4 split again: Ctrl+Shift+E puts pane 3 below pane 2, the
 # right half split top and bottom; `exit` there closes it.
 steps="$steps ctrl-pgup next:tab,1,of,2 ctrl-pgdn next:tab,2,of,2 ctrl-shift-d next:pane,2,opened"
@@ -435,6 +438,7 @@ grep -aq '\[settings\] could not write' "$LOG" && fail "the settings service cou
 said '\[term\] found "printf"' "Ctrl+Shift+F did not find printf in the terminal (K274)"
 said '\[term\] window 1: pane 1 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+T did not open a tab with a shell (K271)"
 said '\[shell\] line: "echo in tab two"' "the new tab's shell did not get its keys (K271)"
+said '\[shell\] started in /bin' "the pane split from a shell in /bin did not start there (shell-16)"
 said '\[term\] window 1: tab 1 of 2' "Ctrl+Page Up did not go to the first tab (K271)"
 said '\[term\] window 1: pane 2 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+D did not split the tab (K271)"
 said '\[term\] window 1: asked for a pane below this one' "Ctrl+Shift+E did not ask for a pane below (term-4)"
