@@ -1232,7 +1232,13 @@ impl Scheduler {
         here.between();
         here.disable_interrupts();
         // The mask is an instruction the compiler knows nothing of: the
-        // look must not be moved before it.
+        // look must not be moved before it. This fence is all that keeps
+        // the order "mask, then look", on both CPUs: `disable_interrupts`
+        // is `nomem` asm (x86's `cli`, AArch64's `msr daifset`), which
+        // the compiler may otherwise move memory accesses across. The
+        // CPUs themselves keep it: an interrupt is taken between
+        // instructions, in program order, so one that comes before the
+        // mask is handled before the look - the look sees what it did.
         compiler_fence(SeqCst);
         if self.reschedule_pending(cpu) {
             here.enable_interrupts();
