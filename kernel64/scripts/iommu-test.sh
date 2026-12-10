@@ -18,6 +18,10 @@
 #
 #   usage: iommu-test.sh IMAGE DISK LOG
 #
+# With DISK_ON=ahci in the environment, the system disk is on the q35's
+# own AHCI controller instead of NVMe (K80: AHCI's reads and writes in
+# the clients' memory, through the IOMMU).
+#
 # DISK is a test disk (make-test-disk); OVMF, in the environment, the
 # UEFI firmware.
 
@@ -51,12 +55,18 @@ run="$(step check 'disk check')"
 run="$run $(step files 'cat welcome' 'wc long' 'cp long copy' 'wc copy')"
 run="$run $(keys 'echo == end ==') ret ~"
 
-echo "Booting x86_64 on a q35 with an IOMMU, the disk on NVMe and QEMU's edu device (log: $LOG)..."
 # The IOMMU first: QEMU wants it made before the devices it translates.
 # intremap=off: interrupt remapping is not used (iommu.rs). edu's DMA
 # reaches 32 bits of address (its default is 28).
 ARGS="-machine q35 -bios $OVMF -device intel-iommu,intremap=off"
-ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device nvme,serial=taaj0003,drive=n0"
+DISK_ON=${DISK_ON:-nvme}
+echo "Booting x86_64 on a q35 with an IOMMU, the disk on $DISK_ON and QEMU's edu device (log: $LOG)..."
+case $DISK_ON in
+    nvme) ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device nvme,serial=taaj0003,drive=n0" ;;
+    # The q35's own controller (00:1f.2), its fourth port.
+    ahci) ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=ide.3" ;;
+    *) fail "DISK_ON is nvme or ahci, not $DISK_ON" ;;
+esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
 KEYS="$run" QEMU_ARGS="$ARGS" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
 
@@ -76,13 +86,15 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$TEXT" && fail "t
 # QEMU 10's unit walks 4 levels (48-bit addresses), 8.2's 3 (39-bit).
 logged '^\[iommu\] VT-d [0-9]+\.[0-9]+ at 0xfed90000: [34]-level tables, [0-9]+ domains$' "the kernel did not find the VT-d unit"
 logged '^\[iommu\] translation on: each device reaches only the memory given to it$' "translation was not switched on"
-logged '^\[nvme\] NVMe 1\.4 controller at .* in 4 queue\(s\), MSI-X interrupts$' "nvme did not start, through the IOMMU"
+if [ "$DISK_ON" = nvme ]; then
+    logged '^\[nvme\] NVMe 1\.4 controller at .* in 4 queue\(s\), MSI-X interrupts$' "nvme did not start, through the IOMMU"
+fi
 part check | grep -aEq '^disk check: all 10 checks passed$' || fail "disk check failed through the IOMMU"
 part files | grep -aEq '^long: 300 lines, 1200 words, 4692 bytes$' || fail "a file could not be read through the IOMMU"
 part files | grep -aEq '^copy: 300 lines, 1200 words, 4692 bytes$' || fail "a file written through the IOMMU did not read back"
 # K80: NVMe's reads go straight into the client's memory, mapped for
 # the controller through the IOMMU - disk check's READ_MANYs above.
-logged '^\[nvme\] clients. memory mapped for the controller \(IOMMU\): reads and writes with no copy$' "NVMe did not use its clients' memory (K80)"
+logged "^\\[$DISK_ON\\] clients. memory mapped for the controller \\(IOMMU\\): reads and writes with no copy\$" "$DISK_ON did not use its clients' memory (K80)"
 logged '\[edu\] its own DMA memory: a pattern to the device and back$' "edu's own DMA memory did not work through the IOMMU"
 logged '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's page was not mapped for the device (K80)"
 logged '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
