@@ -142,6 +142,11 @@ pub static SERIAL: &[u8] = program!("serial");
 /// which no driver here speaks; its PS/2 mouse is kbd's.)
 #[cfg(target_arch = "aarch64")]
 pub static HID: &[u8] = program!("hid");
+/// AArch64 only, so far: virtio-snd's driver (K127) - sound on a
+/// machine with no HD Audio, served as `audio` serves it. (RISC-V's
+/// `virt` has the same device: one line in its list.)
+#[cfg(target_arch = "aarch64")]
+pub static VSOUND: &[u8] = program!("vsound");
 
 /// The programs the user-mode self-test runs, and how each must end:
 /// with an exit code of its own, or killed for breaking a rule.
@@ -243,6 +248,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("gpu", GPU),
     ("audio", AUDIO),
     ("mixer", MIXER),
+    ("vsound", VSOUND),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),
