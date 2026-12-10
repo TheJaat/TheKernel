@@ -183,7 +183,9 @@ steps="$steps $(keys 'echo done') ret ~"
 steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
 go 1007 611; steps="$steps $MOVES $(press)"
 go 707 511; steps="$steps $MOVES $(release) see:now,39x15 $(keys 'stty size') ret ~"
-steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
+# Its shell's EXIT trap (J120) runs as it ends (shell-6): notify logs it.
+steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify bye from the trap' EXIT") ret ~"
+steps="$steps $(keys 'exit') ret see:bye,from,the,trap see:its,shell,has,ended $(keys 'echo three') ret ~"
 # The panel, the keys, notifications, the lock (K119, K125-K127).
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter next:[counter],window"
@@ -425,6 +427,7 @@ said "\\[term\\] a mouse report for the program: press of button 0 at column [0-
 said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
 # stty raw 2 ends only when it has read both: after the release's report.
 awk '/a mouse report for the program: release/ { r = 1 } r && /ran "stty raw 2"/ { found = 1 } END { exit !found }' "$LOG" || fail "stty raw 2 did not end with the click's two reports (K273)"
+said '\[display\] notification: bye from the trap' "a terminal's shell ended without running its EXIT trap (shell-6)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"

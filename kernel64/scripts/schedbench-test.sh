@@ -50,13 +50,13 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     T="$LOG.$cpus.text"
     grep -aq '^== end ==$' "$T" || fail "the steps did not all run"
     for what in "on $cpus CPUs" "yield [0-9]+ ns each" "handoff [0-9]+ ns one way" "create [0-9]+ us each" \
-        "spawn [0-9]+ us each" "wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+ us" "scale 1 thread [0-9]+ ms" \
+        "spawn [0-9]+ us each" "spawn steps: find [0-9]+ us, read [0-9]+ us, call [0-9]+ us" "wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+ us" "scale 1 thread [0-9]+ ms" \
         "scale 8 threads [0-9]+ ms" "fair done" "nice done" "inherit: a child of a program at nice 7 runs at nice 7" "pinned (skipped|2 threads)" \
         "loaded wake, [0-9]+ busy at nice 0: median" "loaded wake, [0-9]+ busy at nice 10: median" "done in [0-9]+ ms"; do
         grep -aEq "schedbench: $what" "$T" || fail "no \"schedbench: $what\""
     done
     [ "$(grep -acE 'schedbench: busy 2000 ms, [0-9]+ ms cpu' "$T")" -eq 8 ] || fail "not all eight busy programs (fair, nice) reported"
-    grep -aEq 'schedbench: (create|spawn) failed' "$T" && fail "a thread or a program could not be started"
+    grep -aEq 'schedbench: (create|spawn) failed|spawn steps: (schedbench not found|.* could not be mapped|no pipe|the child.s times did not come)' "$T" && fail "a thread or a program could not be started, or the spawn steps could not be measured"
     grep -aq '"schedbench" exited with code 0' "$T" || fail "schedbench did not exit with code 0"
     grep -aE '"schedbench" (killed|ended by signal)' "$T" && fail "a schedbench program was killed"
     grep -aiE 'panic|page fault in kernel' "$T" && fail "the kernel failed"
@@ -87,6 +87,9 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
         echo "handoff_ns=$(v 'handoff [0-9]+')"
         echo "create_us=$(v 'create [0-9]+')"
         echo "spawn_us=$(v 'spawn [0-9]+')"
+        # K212's step 1: the start taken apart (schedbench.c says how).
+        steps=$(grep -aEo 'spawn steps: find [0-9]+ us, read [0-9]+ us, call [0-9]+ us \(init and kernel at least -?[0-9]+ us\), call to waitpid [0-9]+ us; with a pipe: call [0-9]+ us, to the child.s main [0-9]+ us, exit to waitpid [0-9]+' "$T" | head -1 | grep -Eo -- '-?[0-9]+')
+        echo "spawn_steps_us=$(echo $steps | awk '{print $1 "/" $2 "/" $4 "/" $5 " - piped " $7 "/" $8}')"
         echo "wake_us=$(v 'wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+' 1)/$(v 'wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+' 3)/$(v 'wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+' 4)"
         echo "scale1_ms=$(v 'scale 1 thread [0-9]+' 2)"
         echo "scale4=$(grep -aEo 'scale 4 threads [0-9]+ ms, [0-9]+\.[0-9]+ times' "$T" | grep -Eo '[0-9]+\.[0-9]+')"
@@ -111,6 +114,7 @@ for line in open(sys.argv[1]):
 runs.append(run)
 rows = [("CPUs", "cpus", ""), ("yield (a switch)", "yield_ns", " ns"), ("hand-off, one way", "handoff_ns", " ns"),
         ("thread made and joined", "create_us", " us"), ("program started and waited for", "spawn_us", " us"),
+        ("... find/read/init and kernel/to waitpid - piped: to main/exit to waitpid", "spawn_steps_us", " us"),
         ("wake-to-run: median/99%/worst", "wake_us", " us"), ("arithmetic, 1 thread", "scale1_ms", " ms"),
         ("... on 4 threads: speed-up", "scale4", "x"), ("... on 8 threads: speed-up", "scale8", "x"),
         ("4 busy programs, 2 s: CPU each", "fair_cpu_ms", " ms"),
