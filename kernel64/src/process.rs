@@ -139,6 +139,11 @@ pub struct Process {
     signals_pending: AtomicU64,
     signals_caught: AtomicU64,
     signals_ignored: AtomicU64,
+    /// Signals kept pending, not delivered (J57): for a program an exec
+    /// started, the old program's mask, from the swap until the program
+    /// says where its signals go (signal_setup with an entry) - POSIX's
+    /// blocked signals staying pending across an exec. 0 otherwise.
+    signals_held: AtomicU64,
     signal_entry: AtomicU64,
     /// The caught signals delivered on a thread's signal stack, if it
     /// has one (SA_ONSTACK).
@@ -1576,6 +1581,7 @@ fn load_from(
         signals_pending: AtomicU64::new(0),
         signals_caught: AtomicU64::new(0),
         signals_ignored: AtomicU64::new(0),
+        signals_held: AtomicU64::new(0),
         signal_entry: AtomicU64::new(0),
         signals_on_stack: AtomicU64::new(0),
         notify: IrqLock::new(Some(Vec::new())),
@@ -1920,7 +1926,7 @@ pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, R
 /// 5. The gate opened, with the mask and the ignored signals for the new
 ///    program's stack; this thread leaves, quietly. When it is reaped,
 ///    the old record's tables and tag go (`thread_reaped`).
-pub fn exec(prepared: Arc<Prepared>, blocked: u64) -> Error {
+pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     let Some(old) = current() else { return Error::InvalidArgument };
     // 1.
     if !prepared.is_for(&old.now()) || !Arc::ptr_eq(&old.now(), &old) {
@@ -1961,11 +1967,18 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64) -> Error {
     new.may_log.store(new.may_log() && old.may_log(), Ordering::Relaxed);
     let ignored = old.signals_ignored.load(Ordering::Acquire);
     new.signals_ignored.store(ignored, Ordering::Release);
+    // The old mask, held by the kernel from the swap (the coordinator's
+    // rule 1: no window before the new program's library starts): those
+    // signals stay pending - the carried ones and any sent meanwhile -
+    // until the program says where its signals go. Never SIGKILL.
+    let never = abi::signal::bit(abi::signal::SIGKILL) | 1;
+    new.signals_held.store(blocked & !never, Ordering::Release);
     old.account.lower_limit(prepared.limit);
     // 4.
     new.link.life.run();
     let mut list_moved = false;
     kernel64::exec::replace(&old, &new, |old, new| {
+        let list_moved_now = !list_moved;
         if !list_moved {
             // Under the old list's lock, before the forward: a watcher
             // finding it gone waits for the forward (`exec::register`).
@@ -1982,6 +1995,12 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64) -> Error {
             new.kill_requested.store(true, Ordering::Release);
         }
         let mut pending = old.signals_pending.swap(0, Ordering::AcqRel);
+        if list_moved_now {
+            // The signals the program's library kept pending itself
+            // (blocked when they came): POSIX keeps them across the exec,
+            // decided here like the kernel's own.
+            pending |= kept & !(abi::signal::bit(abi::signal::SIGKILL) | 1);
+        }
         while pending != 0 {
             let signal = u64::from(pending.trailing_zeros());
             pending &= pending - 1;
@@ -2048,7 +2067,8 @@ fn decide_signal(target: &Process, signal: u64) {
     }
     let caught = target.signals_caught.load(Ordering::Acquire);
     let ignored = target.signals_ignored.load(Ordering::Acquire);
-    match kernel64::exec::decide(bit, caught, ignored, IGNORED_BY_DEFAULT) {
+    let held = target.signals_held.load(Ordering::Acquire);
+    match kernel64::exec::decide(bit, caught, ignored, held, IGNORED_BY_DEFAULT) {
         kernel64::exec::Decision::Pending => {
             // Pending first, then the wake-up: a thread woken looks for
             // it (threads.rs, rule 2), and one that was not waiting finds
@@ -2302,6 +2322,13 @@ pub fn signal_setup(entry: u64, caught: u64, ignored: u64, on_stack: u64) -> Res
     process.signals_ignored.store(ignored & !never, Ordering::Release);
     process.signals_caught.store(if entry == 0 { 0 } else { caught & !never }, Ordering::Release);
     process.signals_on_stack.store(on_stack & !never, Ordering::Release);
+    // Where signals go is said: the kernel's hold of an exec's mask ends
+    // (J57). The program's library keeps the mask from here - what it
+    // blocks it catches, and keeps until unblocked - so what was held
+    // is delivered to it now.
+    if entry != 0 {
+        process.signals_held.store(0, Ordering::Release);
+    }
     Ok(0)
 }
 
@@ -2363,7 +2390,11 @@ pub fn signal_waiting() -> bool {
     // A thread that refuses signals (SIGNALS_REFUSE) waits on: ended
     // early, it would find nothing to take, wait again and end again, a
     // loop for as long as the signal waits for another thread.
-    crate::threads::takes_signals() && current().is_some_and(|process| process.signals_pending.load(Ordering::Acquire) != 0)
+    // Held signals (J57) do not count: nothing would take them.
+    crate::threads::takes_signals()
+        && current().is_some_and(|process| {
+            kernel64::exec::deliverable(process.signals_pending.load(Ordering::Acquire), process.signals_held.load(Ordering::Acquire)) != 0
+        })
 }
 
 /// Takes the lowest-numbered signal waiting for the current process, if
@@ -2377,15 +2408,31 @@ pub fn take_signal() -> Option<(u64, u64)> {
     }
     let process = current()?;
     let mut pending = process.signals_pending.load(Ordering::Acquire);
-    while pending != 0 {
-        let signal = u64::from(pending.trailing_zeros());
+    loop {
+        let held = process.signals_held.load(Ordering::Acquire);
+        let entry = process.signal_entry.load(Ordering::Acquire);
+        let taken = kernel64::exec::take(pending, held, entry, abi::signal::IGNORED_BY_DEFAULT)?;
+        let signal = match taken {
+            kernel64::exec::Take::Deliver(signal) | kernel64::exec::Take::Default(signal, _) => signal,
+        };
         let bit = abi::signal::bit(signal);
         match process.signals_pending.compare_exchange(pending, pending & !bit, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some((signal, process.signal_entry.load(Ordering::Acquire))),
+            Ok(_) => match taken {
+                kernel64::exec::Take::Deliver(_) => return Some((signal, entry)),
+                // Never a jump to an entry of 0 (J57, the coordinator's
+                // rule 3): with no handler entry, the signal's default,
+                // now - the end (on this way back), or nothing.
+                kernel64::exec::Take::Default(_, kernel64::exec::Decision::End) => {
+                    kill_with(&process, abi::signal::exit_code(signal));
+                    drop(process);
+                    stop_if_killed();
+                    return None;
+                }
+                kernel64::exec::Take::Default(..) => pending &= !bit,
+            },
             Err(now) => pending = now,
         }
     }
-    None
 }
 
 /// Where a fault's signal (SIGSEGV, SIGILL, ...) goes, if the current

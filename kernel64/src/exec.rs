@@ -324,15 +324,52 @@ pub enum Decision {
 }
 
 /// `bit`'s decision with these caught and ignored sets (and the signals
-/// ignored by default).
-pub fn decide(bit: u64, caught: u64, ignored: u64, ignored_by_default: u64) -> Decision {
-    if caught & bit != 0 {
+/// ignored by default), and `held`: the signals the kernel keeps pending
+/// for a program an exec started, until it says where its signals go -
+/// the old program's mask (POSIX: blocked signals stay pending across an
+/// exec; the coordinator's decision). An ignored signal is dropped even
+/// if blocked, as POSIX says.
+pub fn decide(bit: u64, caught: u64, ignored: u64, held: u64, ignored_by_default: u64) -> Decision {
+    if ignored & bit != 0 {
+        Decision::Nothing
+    } else if (caught | held) & bit != 0 {
         Decision::Pending
-    } else if (ignored | ignored_by_default) & bit != 0 {
+    } else if ignored_by_default & bit != 0 {
         Decision::Nothing
     } else {
         Decision::End
     }
+}
+
+/// The pending signals a thread may take now: all but those held.
+pub fn deliverable(pending: u64, held: u64) -> u64 {
+    pending & !held
+}
+
+/// What the way back to the program does with the lowest deliverable
+/// pending signal.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Take {
+    /// To the program's handler entry.
+    Deliver(u64),
+    /// No entry to deliver to (0: never jumped to - the coordinator's
+    /// rule 3): the signal's default, an end or nothing, now.
+    Default(u64, Decision),
+}
+
+/// The lowest signal of `pending` not `held`, and what happens to it:
+/// delivered at `entry`, or - with no entry - its default at once.
+pub fn take(pending: u64, held: u64, entry: u64, ignored_by_default: u64) -> Option<Take> {
+    let ready = deliverable(pending, held);
+    if ready == 0 {
+        return None;
+    }
+    let signal = u64::from(ready.trailing_zeros());
+    if entry != 0 {
+        return Some(Take::Deliver(signal));
+    }
+    let default = if ignored_by_default & (1 << signal) != 0 { Decision::Nothing } else { Decision::End };
+    Some(Take::Default(signal, default))
 }
 
 /// Whether a debugger may act on a record (J57, Track A's review of
@@ -661,11 +698,120 @@ mod tests {
         let (term, chld) = (1 << 15, 1 << 17);
         let by_default = chld;
         // The old program caught both; the new one catches nothing.
-        assert_eq!(decide(term, term | chld, 0, by_default), Decision::Pending);
-        assert_eq!(decide(term, 0, 0, by_default), Decision::End, "never pending without a handler");
-        assert_eq!(decide(chld, 0, 0, by_default), Decision::Nothing);
+        assert_eq!(decide(term, term | chld, 0, 0, by_default), Decision::Pending);
+        assert_eq!(decide(term, 0, 0, 0, by_default), Decision::End, "never pending without a handler");
+        assert_eq!(decide(chld, 0, 0, 0, by_default), Decision::Nothing);
         // Ignored stays ignored across the exec.
-        assert_eq!(decide(term, 0, term, by_default), Decision::Nothing);
+        assert_eq!(decide(term, 0, term, 0, by_default), Decision::Nothing);
+    }
+
+    /// One record's signal state, as the kernel keeps it, through an
+    /// exec and the new program's first steps.
+    struct Signals {
+        pending: u64,
+        caught: u64,
+        ignored: u64,
+        held: u64,
+        entry: u64,
+        ended: Option<u64>,
+        delivered: Vec<u64>,
+    }
+
+    const BY_DEFAULT: u64 = 1 << 17; // SIGCHLD
+    const TERM: u64 = 15;
+    const USR1: u64 = 10;
+
+    impl Signals {
+        /// The record an exec made: no handlers, the old mask held, the
+        /// old pending bits decided again.
+        fn after_exec(old_pending: u64, blocked: u64, ignored: u64) -> Signals {
+            let mut new = Signals { pending: 0, caught: 0, ignored, held: blocked, entry: 0, ended: None, delivered: Vec::new() };
+            for signal in 0..64 {
+                if old_pending & (1 << signal) != 0 {
+                    new.send(signal);
+                }
+            }
+            new
+        }
+
+        fn send(&mut self, signal: u64) {
+            match decide(1 << signal, self.caught, self.ignored, self.held, BY_DEFAULT) {
+                Decision::Pending => self.pending |= 1 << signal,
+                Decision::End => self.ended = self.ended.or(Some(signal)),
+                Decision::Nothing => {}
+            }
+        }
+
+        /// signal_setup: an entry given, the kernel's hold ends (libc
+        /// keeps the mask from then: caught covers what it blocks).
+        fn setup(&mut self, entry: u64, caught: u64) {
+            self.entry = entry;
+            self.caught = caught;
+            if entry != 0 {
+                self.held = 0;
+            }
+        }
+
+        /// The way back to the program, until nothing is left to take.
+        fn back_to_the_program(&mut self) {
+            while let Some(taken) = take(self.pending, self.held, self.entry, BY_DEFAULT) {
+                let signal = match taken {
+                    Take::Deliver(signal) | Take::Default(signal, _) => signal,
+                };
+                self.pending &= !(1 << signal);
+                match taken {
+                    Take::Deliver(signal) => self.delivered.push(signal),
+                    Take::Default(signal, Decision::End) => self.ended = self.ended.or(Some(signal)),
+                    Take::Default(..) => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_signal_survives_an_exec_and_comes_once_unblocked_with_a_handler() {
+        // SIGTERM blocked and pending at the exec.
+        let mut new = Signals::after_exec(1 << TERM, 1 << TERM, 0);
+        assert_eq!(new.pending, 1 << TERM, "kept pending");
+        assert_eq!(new.ended, None);
+        // The new program runs before its library has said anything: the
+        // signal is held, never jumped to at entry 0.
+        new.back_to_the_program();
+        assert!(new.delivered.is_empty() && new.ended.is_none() && new.pending == 1 << TERM);
+        // A second SIGTERM meanwhile: held too, not an end.
+        new.send(TERM);
+        assert_eq!(new.ended, None);
+        // libc starts: its entry, the blocked signal among the caught (it
+        // keeps it in its own pending set until unblocked and handled).
+        new.setup(0x1000, 1 << TERM);
+        new.back_to_the_program();
+        assert_eq!(new.delivered, [TERM], "delivered once, to the entry");
+        assert_eq!(new.ended, None);
+    }
+
+    #[test]
+    fn an_unblocked_signal_with_no_handler_ends_or_is_dropped_at_the_exec() {
+        let new = Signals::after_exec(1 << TERM | BY_DEFAULT, 0, 0);
+        assert_eq!(new.ended, Some(TERM), "its default: the end");
+        assert_eq!(new.pending, 0, "SIGCHLD's default: dropped");
+        // Ignored before: dropped, even if blocked.
+        let new = Signals::after_exec(1 << USR1, 1 << USR1, 1 << USR1);
+        assert_eq!((new.pending, new.ended), (0, None));
+    }
+
+    #[test]
+    fn a_signal_is_never_delivered_to_an_entry_of_0() {
+        // Pending and deliverable with no entry: its default, at once.
+        assert_eq!(take(1 << TERM, 0, 0, BY_DEFAULT), Some(Take::Default(TERM, Decision::End)));
+        assert_eq!(take(BY_DEFAULT, 0, 0, BY_DEFAULT), Some(Take::Default(17, Decision::Nothing)));
+        assert_eq!(take(1 << TERM, 1 << TERM, 0, BY_DEFAULT), None, "held: stays");
+        assert_eq!(take(1 << TERM, 0, 0x1000, BY_DEFAULT), Some(Take::Deliver(TERM)));
+        // Held bits stay while the program has no entry: a held one
+        // released with still no entry takes its default then.
+        let mut new = Signals::after_exec(1 << TERM, 1 << TERM, 0);
+        new.held = 0;
+        new.back_to_the_program();
+        assert_eq!(new.ended, Some(TERM));
     }
 
     #[test]

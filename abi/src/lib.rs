@@ -489,11 +489,17 @@ pub mod call {
     ///   process (TRANSFER), which only the asker can exec. WrongType if
     ///   the ticket is not one (a process handle is not).
     pub const PROCESS_PREPARE: u64 = 85;
-    /// process_exec(prepared, blocked) - J57: the caller becomes the
+    /// process_exec(prepared, blocked, kept) - J57: the caller becomes the
     /// prepared process: same pid, its other threads ended, all its
     /// handles closed at once (close-on-exec is this: what the new
     /// program gets was handed down as copies), `blocked`, the signal
-    /// mask, given to the new program (startup::EXEC). Does not return
+    /// mask, given to the new program (startup::EXEC) and held by the
+    /// kernel from the swap: those signals, pending or sent, stay pending
+    /// until the program says where its signals go; others pending are
+    /// decided by their default (an end, or dropped). A signal is never
+    /// delivered to an entry of 0: with none, its default. `kept`: the
+    /// signals the program's library itself kept pending (blocked when
+    /// they came), carried over and decided as the kernel's own. Does not return
     /// on success. The handle is taken whatever happens once it is a
     /// Prepared: AccessDenied (not the caller's) or Interrupted (the
     /// process ending, or another exec first) give the prepared record
@@ -971,8 +977,12 @@ pub mod startup {
     /// below the page boundary above the stack pointer it starts with
     /// (which is that address minus the entry gap: 8 on x86-64, 16 on
     /// AArch64): the signal mask it had (PROCESS_EXEC's `blocked`), then
-    /// the signals it ignored, which the kernel keeps ignored. A high
-    /// bit, clear of the others' (claimed in the mailbox, entry 154).
+    /// the signals it ignored, which the kernel keeps ignored. The kernel
+    /// itself holds the masked signals pending from the swap (POSIX:
+    /// blocked signals stay pending across an exec) until the program's
+    /// first SIGNAL_SETUP with an entry; the words are for the program's
+    /// library to know its state. A high bit, clear of the others'
+    /// (claimed in the mailbox, entry 154).
     pub const EXEC: u64 = 1 << 20;
     /// The bytes the kernel keeps at the top of an exec'd program's stack
     /// for those two words and two spare: 32, a multiple of 16.

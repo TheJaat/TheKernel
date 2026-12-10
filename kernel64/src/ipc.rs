@@ -938,7 +938,7 @@ fn spawn_from(
 /// exec is refused (AccessDenied: not this process's) or cannot begin
 /// (Interrupted), the prepared record is given up. Not a Prepared:
 /// WrongType, the handle left alone.
-pub fn exec(prepared: Handle, blocked: u64) -> Result<u64, Error> {
+pub fn exec(prepared: Handle, blocked: u64, kept: u64) -> Result<u64, Error> {
     let process = me()?;
     let held = {
         let mut table = process.handles.lock();
@@ -956,7 +956,7 @@ pub fn exec(prepared: Handle, blocked: u64) -> Result<u64, Error> {
         return Err(Error::AccessDenied);
     }
     drop(process);
-    Err(process::exec(held, blocked))
+    Err(process::exec(held, blocked, kept))
 }
 
 /// SCHED_SET's and SCHED_GET's target process: this one (`id` 0), or
