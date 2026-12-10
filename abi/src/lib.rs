@@ -953,6 +953,17 @@ pub mod startup {
     /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
     /// here. The kernel's first process may; every other only so.
     pub const LOG: u64 = 1 << 9;
+    /// The program was started by an exec (J57, PROCESS_EXEC): it took
+    /// the place of the program before, with the same pid. Two words of
+    /// that program's are above the stack pointer it starts with: at
+    /// `stack pointer + the entry gap` (8 on x86-64, 16 on AArch64) the
+    /// signal mask it had (PROCESS_EXEC's `blocked`), and 8 bytes on
+    /// the signals it ignored, which the kernel keeps ignored. A high
+    /// bit, clear of the others' (claimed in the mailbox).
+    pub const EXEC: u64 = 1 << 20;
+    /// The bytes the kernel keeps at the top of an exec'd program's stack
+    /// for those two words and two spare: 32, a multiple of 16.
+    pub const EXEC_WORDS: u64 = 32;
 
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has

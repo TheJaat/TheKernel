@@ -95,7 +95,6 @@ pub enum Object {
     ExecTicket(Arc<process::Process>),
     /// A process's next self, ready for PROCESS_EXEC (J57). Held, until
     /// the exec takes it; dropped, the exec is given up.
-    #[allow(dead_code)]
     Prepared(Arc<process::Prepared>),
 }
 
@@ -930,6 +929,23 @@ fn spawn_from(
     // keeps a copy of each service's with keeper (K147), for an init
     // started again to adopt the service.
     table.insert(Object::Process(Arc::clone(&loaded)), Rights(rights::DUPLICATE | rights::TRANSFER | rights::KILL | rights::DEBUG))
+}
+
+/// PROCESS_EXEC (J57): the caller becomes the prepared process; does not
+/// return on success. Refused, the handle kept, if the Prepared is not
+/// this process's; given up (the handle gone) if the exec cannot begin.
+pub fn exec(prepared: Handle, blocked: u64) -> Result<u64, Error> {
+    let process = me()?;
+    let held = match process.handles.lock().get(prepared, Rights(0))? {
+        Object::Prepared(held) => Arc::clone(held),
+        _ => return Err(Error::WrongType),
+    };
+    if !held.is_for(&process.now()) {
+        return Err(Error::AccessDenied);
+    }
+    drop(process.handles.lock().remove(prepared));
+    drop(process);
+    Err(process::exec(held, blocked))
 }
 
 /// SCHED_SET's and SCHED_GET's target process: this one (`id` 0), or

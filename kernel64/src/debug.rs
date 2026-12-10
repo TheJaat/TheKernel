@@ -52,6 +52,22 @@ struct Stopped {
 /// debugger in WAIT wait on.
 static CHANGED: WaitQueue = WaitQueue::new();
 
+/// Lets go of `process` entirely (J57, an exec): nothing a debugger
+/// asked for stays - its stopped threads go on, threads stop no more, a
+/// breakpoint is passed over. Whether a debugger was attached.
+pub fn detach_all(process: &crate::process::Process) -> bool {
+    let attached = {
+        let mut state = process.debug.lock();
+        let attached = state.attached;
+        state.attached = false;
+        state.stop = false;
+        state.pending = None;
+        attached
+    };
+    CHANGED.wake_all();
+    attached
+}
+
 /// On the way back to the program: if the process is to stop, this
 /// thread stops here until it is let go, its registers given to the
 /// debugger - and back, as the debugger left them.

@@ -309,6 +309,32 @@ pub fn end_seen<T: Record>(record: &Arc<T>) -> Option<Arc<T>> {
     now(record).filter(|now| now.link().life.get() == ENDED)
 }
 
+/// What one record does with a signal, by its own handlers (J57: a bit
+/// carried by an exec is decided again by the new program's, which has
+/// none - Track A's review: kept pending, it would be delivered to a
+/// handler entry of 0).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Decision {
+    /// Caught: pending, for the handler.
+    Pending,
+    /// Its default ends a program.
+    End,
+    /// Ignored, by the program or by default.
+    Nothing,
+}
+
+/// `bit`'s decision with these caught and ignored sets (and the signals
+/// ignored by default).
+pub fn decide(bit: u64, caught: u64, ignored: u64, ignored_by_default: u64) -> Decision {
+    if caught & bit != 0 {
+        Decision::Pending
+    } else if (ignored | ignored_by_default) & bit != 0 {
+        Decision::Nothing
+    } else {
+        Decision::End
+    }
+}
+
 /// What a handle given as an exec's ticket holds (J57), as PREPARE's
 /// init half sees it.
 pub enum Held<P> {
@@ -612,6 +638,18 @@ mod tests {
         assert!(end_seen(&first).is_none(), "still ending");
         current.link.life.ended();
         assert!(Arc::ptr_eq(&end_seen(&first).unwrap(), &current));
+    }
+
+    #[test]
+    fn a_signal_carried_by_an_exec_is_decided_by_the_new_programs_handlers() {
+        let (term, chld) = (1 << 15, 1 << 17);
+        let by_default = chld;
+        // The old program caught both; the new one catches nothing.
+        assert_eq!(decide(term, term | chld, 0, by_default), Decision::Pending);
+        assert_eq!(decide(term, 0, 0, by_default), Decision::End, "never pending without a handler");
+        assert_eq!(decide(chld, 0, 0, by_default), Decision::Nothing);
+        // Ignored stays ignored across the exec.
+        assert_eq!(decide(term, 0, term, by_default), Decision::Nothing);
     }
 
     #[test]

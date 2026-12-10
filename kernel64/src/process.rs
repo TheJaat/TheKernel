@@ -196,6 +196,15 @@ pub struct Process {
     /// one account, and the old record's pages must not stay counted
     /// once they are freed - nor a prepared record's that never ran.
     own_pages: AtomicU64,
+    /// Its threads not yet reaped - off every CPU, their stacks freed
+    /// (J57): when an exec's old record has none, its tables and tag go.
+    alive: AtomicUsize,
+    /// An exec is stopping its other threads (J57): each leaves quietly
+    /// at its next return towards the program, its waits cut short.
+    exec_stopping: AtomicBool,
+    /// The CPU time handed to the record that replaced it (J57): what it
+    /// used after is handed on when it is torn down.
+    cpu_handed: AtomicU64,
     /// Its count in its parent's account (K103), given back when it
     /// ends; None for what the kernel started.
     pub started_by: IrqLock<Option<account::Charge>>,
@@ -461,7 +470,6 @@ impl Process {
     /// an exec put in its place. Never more than two hops (exec moves
     /// every stub on); a chain longer than `exec::HOPS_MAX` means a bug,
     /// and is said - and this record kept.
-    #[allow(dead_code)] // for the exec (j57-4) and pid lookups
     pub fn now(self: &Arc<Process>) -> Arc<Process> {
         kernel64::exec::now(self).unwrap_or_else(|| {
             kprintln!("[process] {}: the line of execs is longer than {}: a bug", self.pid, kernel64::exec::HOPS_MAX);
@@ -484,6 +492,17 @@ impl Process {
     /// Whether someone has asked for this process to end.
     pub fn kill_requested(&self) -> bool {
         self.kill_requested.load(Ordering::Acquire)
+    }
+
+    /// Whether a thread of it (but the exec's own: threads.rs) is to stop:
+    /// a kill, or an exec stopping the others (J57).
+    pub fn must_stop(&self) -> bool {
+        self.kill_requested() || self.exec_stopping.load(Ordering::Acquire)
+    }
+
+    /// A thread made in it (threads.rs).
+    pub fn thread_made(&self) {
+        self.alive.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1293,7 +1312,12 @@ pub fn all() -> Vec<Arc<Process>> {
     // once, as the record it is now, with the same pid.
     // A record prepared for an exec and not yet run (J57) is not the
     // process either.
-    all.iter().filter_map(|p| p.upgrade()).filter(|p| !p.replaced() && p.link.life.get() != kernel64::exec::PREPARED).collect()
+    let live: Vec<Arc<Process>> = all.iter().filter_map(|p| p.upgrade()).filter(|p| !p.replaced() && p.link.life.get() != kernel64::exec::PREPARED).collect();
+    drop(all);
+    // In the moment of a swap both records of a pid are Running and
+    // Execing: the new one is listed (Track A's item 4: never a pid twice).
+    let shown_twice = |p: &Arc<Process>| p.link.life.get() == kernel64::exec::EXECING && live.iter().any(|q| q.pid == p.pid && !Arc::ptr_eq(p, q));
+    live.iter().filter(|p| !shown_twice(p)).cloned().collect()
 }
 
 /// Wakes everyone in `process_wait` whenever any process ends.
@@ -1561,6 +1585,9 @@ fn load_from(
         stack: stack_top - image.stack..stack_top,
         account,
         own_pages: AtomicU64::new(own),
+        alive: AtomicUsize::new(0),
+        exec_stopping: AtomicBool::new(false),
+        cpu_handed: AtomicU64::new(0),
         started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
         image: shared.filter(|_| pages_shared > 0).cloned(),
@@ -1670,8 +1697,8 @@ pub fn create_thread(entry: u64, stack: u64, argument: u64, pointer: u64) -> Res
     }
     let process = current().ok_or(Error::InvalidArgument)?;
     let mut list = process.threads.lock();
-    if process.kill_requested() {
-        return Err(Error::Interrupted); // ending: no new threads
+    if process.must_stop() {
+        return Err(Error::Interrupted); // ending, or exec'ing: no new threads
     }
     if list.len() >= abi::THREADS_MAX {
         return Err(Error::OutOfMemory);
@@ -1723,7 +1750,6 @@ pub fn exit_thread(clear: u64) -> ! {
 /// that process's record itself, not to its pid. Dropped without an
 /// exec - its handle closed, or its process gone - the thread leaves at
 /// the gate, and the record goes with it, its pages given back.
-#[allow(dead_code)] // the exec (j57-4) reads the rest
 pub struct Prepared {
     requester: Weak<Process>,
     process: Arc<Process>,
@@ -1733,14 +1759,16 @@ pub struct Prepared {
     /// smaller of the program file maker's and the requester's at the
     /// time - which holds any limit put on it from outside - in pages.
     pub limit: u64,
-    /// startup::LOG and the rest of the startup word, as given.
-    pub argument: u64,
 }
 
 /// Where a prepared main thread waits (J57).
 pub struct Gate {
     state: core::sync::atomic::AtomicU8,
     queue: threads::WaitQueue,
+    /// The old program's signal mask and ignored signals, set by the
+    /// exec before it opens the gate, for the new program's stack.
+    blocked: AtomicU64,
+    ignored: AtomicU64,
 }
 
 const GATE_SHUT: u8 = 0;
@@ -1749,7 +1777,12 @@ const GATE_ABANDONED: u8 = 2;
 
 impl Gate {
     fn new() -> Gate {
-        Gate { state: core::sync::atomic::AtomicU8::new(GATE_SHUT), queue: threads::WaitQueue::new() }
+        Gate {
+            state: core::sync::atomic::AtomicU8::new(GATE_SHUT),
+            queue: threads::WaitQueue::new(),
+            blocked: AtomicU64::new(0),
+            ignored: AtomicU64::new(0),
+        }
     }
 
     /// Opens it (exec) or abandons it (no exec), once: the first says.
@@ -1777,7 +1810,6 @@ impl Gate {
 impl Prepared {
     /// Whether `process` is the one this was prepared for: the same
     /// record, alive.
-    #[allow(dead_code)] // PROCESS_EXEC's check (j57-4)
     pub fn is_for(&self, process: &Arc<Process>) -> bool {
         core::ptr::eq(self.requester.as_ptr(), Arc::as_ptr(process))
     }
@@ -1814,7 +1846,11 @@ pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, R
         }
     }
     let entry = loaded.entry;
-    let stack = process.stack.end - syscall::ENTRY_STACK_GAP;
+    // The old program's two words (abi::startup::EXEC) at the top of the
+    // stack, the stack pointer below them as for any program.
+    let words = process.stack.end - abi::startup::EXEC_WORDS;
+    let stack = words - syscall::ENTRY_STACK_GAP;
+    let argument = argument | abi::startup::EXEC;
     let gate = Arc::new(Gate::new());
     let parked = Arc::clone(&gate);
     // The thread is the new record's for its whole life (Track A's
@@ -1826,6 +1862,16 @@ pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, R
             // A kill the exec carried over (Track A's review): taken
             // before the program's first instruction.
             stop_if_killed();
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&parked.blocked.load(Ordering::Acquire).to_le_bytes());
+            bytes[8..].copy_from_slice(&parked.ignored.load(Ordering::Acquire).to_le_bytes());
+            drop(parked);
+            // Into its own stack (this thread runs in the new address
+            // space); a page refused - the limit - ends it, as a program
+            // that cannot get its first stack page.
+            if copy_to_user(words, &bytes).is_err() {
+                kill_current("no memory for its stack, after an exec");
+            }
             // SAFETY: as in `start`: this thread runs in its process's
             // address space, which maps both.
             unsafe { syscall::enter_user(entry, stack, count, argument) }
@@ -1841,7 +1887,181 @@ pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, R
     });
     list.push(thread);
     drop(list);
-    Prepared { requester: Arc::downgrade(requester), process, thread, gate, limit, argument }
+    Prepared { requester: Arc::downgrade(requester), process, thread, gate, limit }
+}
+
+/// PROCESS_EXEC's kernel half (J57): the calling thread's process
+/// becomes `prepared`'s record, keeping its pid. Returns only if the
+/// exec cannot begin (the process ending, or exec'ing already): the
+/// Prepared is then dropped - given up.
+///
+/// In order:
+/// 1. The process as it is now must be the one the Prepared was made
+///    for (Track A: its `now()`, compared by pointer), and the state
+///    word Running: Execing by one compare-and-swap - an end begun
+///    first wins, and this backs off.
+/// 2. Its debugger detached ("replaced by exec"), its other threads
+///    stopped and waited for until each is reaped, off every CPU.
+/// 3. The point of no return. The old record's handles closed; what
+///    carries over handed to the new one (CPU time, priority, affinity,
+///    ceiling, the count in its starter's account, the log right, the
+///    ignored signals); the account's limit lowered to the smaller one
+///    (condition 3).
+/// 4. The new record Running, then the swap (`exec::replace`). Its carry
+///    moves a kill (flag and code) and the pending signals - decided
+///    again by the new program's handlers, which are none: each does its
+///    default (Track A) - and, on the first carry, the list of whom to
+///    tell of the end, under its lock, before the forward is set.
+/// 5. The gate opened, with the mask and the ignored signals for the new
+///    program's stack; this thread leaves, quietly. When it is reaped,
+///    the old record's tables and tag go (`thread_reaped`).
+pub fn exec(prepared: Arc<Prepared>, blocked: u64) -> Error {
+    let Some(old) = current() else { return Error::InvalidArgument };
+    // 1.
+    if !prepared.is_for(&old.now()) || !Arc::ptr_eq(&old.now(), &old) {
+        return Error::AccessDenied;
+    }
+    if old.link.life.begin_exec().is_err() {
+        // Ending, or another exec: this one is given up (Track A: the
+        // check at prepare may have gone stale).
+        return Error::Interrupted;
+    }
+    let new = Arc::clone(prepared.process());
+    // 2.
+    detach_for_exec(&old);
+    threads::set_execing();
+    old.exec_stopping.store(true, Ordering::Release);
+    let me = threads::current();
+    let others: Vec<ThreadId> = old.threads.lock().iter().copied().filter(|&t| t != me).collect();
+    for &thread in &others {
+        threads::wake(thread);
+    }
+    for thread in others {
+        threads::join(thread);
+    }
+    // 3. Nothing fails from here on.
+    old.close_all_handles();
+    let cpu = old.cpu_ns();
+    old.cpu_handed.store(cpu, Ordering::Release);
+    new.cpu_ns.store(cpu, Ordering::Relaxed);
+    // The process's, and its new main thread's, made at prepare with
+    // the new record's own (threads take theirs when made).
+    new.set_sched_ceiling(old.sched_ceiling());
+    new.set_sched_priority(old.sched_priority());
+    new.set_sched_affinity(old.sched_affinity());
+    threads::set_priority(prepared.thread, old.sched_priority());
+    threads::set_affinity(prepared.thread, old.sched_affinity());
+    *new.started_by.lock() = old.started_by.lock().take();
+    // Never more than the old program had (the log right, K-may-log).
+    new.may_log.store(new.may_log() && old.may_log(), Ordering::Relaxed);
+    let ignored = old.signals_ignored.load(Ordering::Acquire);
+    new.signals_ignored.store(ignored, Ordering::Release);
+    old.account.lower_limit(prepared.limit);
+    // 4.
+    new.link.life.run();
+    let mut list_moved = false;
+    kernel64::exec::replace(&old, &new, |old, new| {
+        if !list_moved {
+            // Under the old list's lock, before the forward: a watcher
+            // finding it gone waits for the forward (`exec::register`).
+            let moved = old.notify.lock().take().unwrap_or_default();
+            if let Some(list) = new.notify.lock().as_mut() {
+                list.extend(moved);
+            }
+            list_moved = true;
+        }
+        if old.kill_requested() {
+            if !new.kill_requested() {
+                new.kill_code.store(old.kill_code.load(Ordering::Acquire), Ordering::Release);
+            }
+            new.kill_requested.store(true, Ordering::Release);
+        }
+        let mut pending = old.signals_pending.swap(0, Ordering::AcqRel);
+        while pending != 0 {
+            let signal = u64::from(pending.trailing_zeros());
+            pending &= pending - 1;
+            decide_signal(new, signal);
+        }
+    });
+    crate::logtap::started(new.pid, &new.name);
+    kprintln!("[process] {} {:?}: replaced by an exec of {:?}", old.pid, old.name, new.name);
+    // 5.
+    prepared.gate.blocked.store(blocked, Ordering::Release);
+    prepared.gate.ignored.store(ignored, Ordering::Release);
+    prepared.gate.leave(GATE_OPEN);
+    drop(prepared);
+    old.threads.lock().retain(|&thread| thread != me);
+    drop(new);
+    drop(old);
+    threads::exit()
+}
+
+/// The debugger of a process that exec's lets go (Track A, item 8: the
+/// user's decision stands - detached, told "replaced by exec"). Its
+/// stopped threads go on, to be stopped by the exec. (Track D's
+/// `debug::detach`, debug-kernel-1, does this too; when both are merged
+/// this calls it.)
+fn detach_for_exec(process: &Process) {
+    if crate::debug::detach_all(process) {
+        kprintln!("[debug] {} {:?} detached: replaced by exec", process.pid, process.name);
+    }
+}
+
+/// A thread of `process` reaped (threads.rs): off every CPU, its stack
+/// freed. The last of a record an exec replaced tears the record down to
+/// a stub (J57, Track A's items 4 and 7): its tables and its pages, its
+/// tag, its mappings - what is left is the forward and the few words a
+/// waiter reads. The CPU time it used after the hand-over goes to the
+/// process as it is now.
+pub fn thread_reaped(process: Arc<Process>) {
+    let left = process.alive.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left != 0 || !process.replaced() {
+        return;
+    }
+    let late = process.cpu_ns().saturating_sub(process.cpu_handed.load(Ordering::Acquire));
+    if late > 0 {
+        process.now().add_cpu(late);
+    }
+    if let Some(tables) = process.tables.lock().take() {
+        mm::with_frames(|frames| tables.destroy(frames));
+        process.account.uncharge(process.own_pages.swap(0, Ordering::AcqRel));
+    }
+    process.space.release();
+    let mappings = core::mem::replace(&mut *process.mappings.lock(), Regions::new(MAPPING_AREA));
+    drop(mappings); // outside the lock: dropping objects takes theirs
+    drop(process.ports.lock().take());
+}
+
+/// A signal decided by `target`'s own handlers (one record, no forward
+/// followed): pending if caught, an end if it ends a program by default,
+/// nothing if ignored.
+fn decide_signal(target: &Process, signal: u64) {
+    use abi::signal::{bit, exit_code, IGNORED_BY_DEFAULT};
+    let bit = bit(signal);
+    if target.link.life.get() == kernel64::exec::ENDED {
+        return;
+    }
+    let caught = target.signals_caught.load(Ordering::Acquire);
+    let ignored = target.signals_ignored.load(Ordering::Acquire);
+    match kernel64::exec::decide(bit, caught, ignored, IGNORED_BY_DEFAULT) {
+        kernel64::exec::Decision::Pending => {
+            // Pending first, then the wake-up: a thread woken looks for
+            // it (threads.rs, rule 2), and one that was not waiting finds
+            // it on its way back to user mode.
+            target.signals_pending.fetch_or(bit, Ordering::AcqRel);
+            for &thread in target.threads.lock().iter() {
+                threads::wake(thread);
+            }
+        }
+        kernel64::exec::Decision::End => {
+            // As `kill_with` does for one record: the first code stays.
+            if !target.kill_requested() {
+                target.kill_code.store(exit_code(signal), Ordering::Release);
+            }
+            stop_other_threads(target);
+        }
+        kernel64::exec::Decision::Nothing => {}
+    }
 }
 
 /// The process the running thread belongs to.
@@ -2028,6 +2248,18 @@ fn kill_with(target: &Arc<Process>, code: i64) {
 /// Ends the current process if a kill was asked for. Called only where
 /// the thread is about to return to user mode.
 pub fn stop_if_killed() {
+    // An exec stopping the other threads (J57): this one leaves, quietly
+    // - no end of the process, whose exec goes on. Out of its record's
+    // list first, which the exec waits on; the reference dropped before
+    // the thread ends, as below.
+    let leaving = current().filter(|process| process.exec_stopping.load(Ordering::Acquire) && !threads::execing()).map(|process| {
+        let me = threads::current();
+        process.threads.lock().retain(|&thread| thread != me);
+        process.take_interrupt(me);
+    });
+    if leaving.is_some() {
+        threads::exit();
+    }
     // The code only - not the process: end_current never returns, so a
     // reference held across it would never be dropped, and the process
     // never freed.
@@ -2110,31 +2342,14 @@ pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
 
 /// Sends `signal` to `target` (see above for what that does).
 pub fn send_signal(target: &Arc<Process>, signal: u64) {
-    use abi::signal::{bit, exit_code, IGNORED_BY_DEFAULT, SIGKILL};
+    use abi::signal::{exit_code, SIGKILL};
     if signal == SIGKILL {
         return kill_with(target, exit_code(SIGKILL));
     }
-    let bit = bit(signal);
     // Decided by each record it reaches (J57, Track A's review): an exec
     // that replaced the target meanwhile has the new program's handlers,
-    // and the signal is decided again there - pending if caught, an end
-    // if it ends a program by default, nothing if ignored.
-    kernel64::exec::deliver(target, |at| {
-        if at.link.life.get() == kernel64::exec::ENDED {
-            return;
-        }
-        if at.signals_caught.load(Ordering::Acquire) & bit != 0 {
-            // Pending first, then the wake-up: a thread woken looks for
-            // it (threads.rs, rule 2), and one that was not waiting finds
-            // it on its way back to user mode.
-            at.signals_pending.fetch_or(bit, Ordering::AcqRel);
-            for &thread in at.threads.lock().iter() {
-                threads::wake(thread);
-            }
-        } else if (at.signals_ignored.load(Ordering::Acquire) | IGNORED_BY_DEFAULT) & bit == 0 {
-            kill_with(at, exit_code(signal));
-        }
-    });
+    // and the signal is decided again there.
+    kernel64::exec::deliver(target, |at| decide_signal(at, signal));
 }
 
 /// Whether the current process has a caught signal waiting: a wait it
