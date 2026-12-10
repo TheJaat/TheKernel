@@ -35,9 +35,21 @@ pub fn smp() {
             })
             .collect();
         let everyone = kernel64::smp::CpuSet::first(cpus); // K102: past 64 too
+        // Until every CPU is seen - at once, usually - or 20 s. The
+        // limit was 2 s, and once failed with CPUs {0,1,2} of 4 on a host
+        // running ~20 other tests under TCG (aarch64-test's
+        // pages-16k-el2v3): an emulated CPU the host does not run for a
+        // while sees the guest's clock move on without it. The check is
+        // the same - every CPU must run one - only the patience longer;
+        // a slow pass is said, so it is not hidden.
+        const PATIENCE_TICKS: u64 = 2000;
         let start = interrupts::ticks();
-        while seen.get() != everyone && interrupts::ticks() < start + 200 {
+        while seen.get() != everyone && interrupts::ticks() < start + PATIENCE_TICKS {
             threads::sleep(1);
+        }
+        let took = interrupts::ticks() - start;
+        if took > 200 {
+            kprintln!("[selftest] smp: every CPU ran a spinner only after {took} ticks (a busy host?)");
         }
         stop.store(true, Ordering::Relaxed);
         for id in spinners {
