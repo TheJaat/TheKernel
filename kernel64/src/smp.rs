@@ -277,6 +277,36 @@ pub fn needs_x2apic(processors: &[Processor]) -> bool {
     processors.iter().any(|p| p.enabled && p.apic_id > XAPIC_MAX_ID)
 }
 
+/// Which mode the local APICs run in (x86), and why: the one choice,
+/// made once by the boot CPU for every CPU (`apic_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApicMode {
+    /// The x2APIC: registers as MSRs. An interrupt to another CPU is one
+    /// WRMSR of the command register, which KVM takes on its fast path;
+    /// the xAPIC's memory-mapped command register is an APIC-access exit
+    /// (sched-14, K252).
+    X2apic,
+    /// The xAPIC: registers in memory. `unreached` CPUs, with ids above
+    /// XAPIC_MAX_ID, cannot be started.
+    Xapic { unreached: bool },
+}
+
+/// The local APICs' mode (sched-14). The x2APIC when the firmware left
+/// it on (the way back is switching the APIC off) or a CPU's id needs it
+/// (K7) - and, new, when the kernel's command line asks for it
+/// (`apic=x2apic`), as Linux uses it whenever the CPU has one. Asked
+/// for, not yet the default: until sched-14 no boot test ran in x2APIC
+/// mode, and the night's `schedbench` compares the two before the
+/// default changes. Without an x2APIC, the xAPIC, and CPUs with big ids
+/// are not started.
+pub fn apic_mode(supported: bool, firmware_chose: bool, needs: bool, asked_x2apic: bool) -> ApicMode {
+    if supported && (firmware_chose || needs || asked_x2apic) {
+        ApicMode::X2apic
+    } else {
+        ApicMode::Xapic { unreached: needs }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -292,6 +322,18 @@ mod tests {
         assert_eq!(plan.cpus.iter().map(|c| c.apic_id).collect::<Vec<_>>(), [0, 1, 300]);
         assert_eq!(x2apic_command(300, interrupt_message(0x40)), 300 << 32 | u64::from(interrupt_message(0x40)));
         assert_eq!(destination(7), 7 << 24);
+    }
+
+    /// sched-14: the x2APIC when asked for (`apic=x2apic`), as K7 when
+    /// forced; else the xAPIC, as every boot test so far.
+    #[test]
+    fn the_x2apic_when_asked_for_or_forced() {
+        assert_eq!(apic_mode(true, false, false, false), ApicMode::Xapic { unreached: false }, "the default, unchanged");
+        assert_eq!(apic_mode(true, false, false, true), ApicMode::X2apic, "asked for");
+        assert_eq!(apic_mode(true, true, false, false), ApicMode::X2apic, "the firmware's choice stays");
+        assert_eq!(apic_mode(true, false, true, false), ApicMode::X2apic, "a big id needs it");
+        assert_eq!(apic_mode(false, false, false, true), ApicMode::Xapic { unreached: false }, "asked, but none (TCG's qemu64)");
+        assert_eq!(apic_mode(false, false, true, false), ApicMode::Xapic { unreached: true });
     }
 
     /// K102: sets past CPU 63 - and a program's all-ones mask is every

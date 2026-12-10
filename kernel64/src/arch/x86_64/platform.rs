@@ -88,6 +88,15 @@ pub fn tsc_hz() -> u64 {
     TSC_HZ.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// The kernel's command line asked for the x2APIC (`apic=x2apic`): to
+/// compare the two modes on one build (sched-14, K252).
+static X2APIC_ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `apic=x2apic` on the kernel's command line: read before `init`.
+pub fn ask_for_x2apic() {
+    X2APIC_ASKED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Sets up every interrupt source the kernel uses. Interrupts stay
 /// disabled; the caller enables them when it is ready.
 ///
@@ -99,12 +108,26 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
     pic::disable();
 
     let local = mm::map_mmio(madt.local_apic_address, 4096);
-    // x2APIC mode (K7) when a CPU's id needs it, or the firmware chose
-    // it already; else the xAPIC as always - one mode for every CPU.
-    if apic::x2apic_supported() && (apic::firmware_chose_x2apic() || kernel64::smp::needs_x2apic(&madt.processors)) {
-        apic::choose_x2apic();
-    } else if kernel64::smp::needs_x2apic(&madt.processors) {
-        kprintln!("[apic] CPUs with ids above {} and no x2APIC: they are not started", kernel64::smp::XAPIC_MAX_ID);
+    // One mode for every CPU (`kernel64::smp::apic_mode`): the x2APIC
+    // when forced (K7) or asked for (`apic=x2apic`, sched-14), else the
+    // xAPIC.
+    use kernel64::smp::ApicMode;
+    let supported = apic::x2apic_supported();
+    let firmware = supported && apic::firmware_chose_x2apic();
+    let needs = kernel64::smp::needs_x2apic(&madt.processors);
+    let asked = X2APIC_ASKED.load(core::sync::atomic::Ordering::Relaxed) || cfg!(feature = "x2apic");
+    match kernel64::smp::apic_mode(supported, firmware, needs, asked) {
+        ApicMode::X2apic => {
+            apic::choose_x2apic();
+            let why = if firmware { "left on by the firmware" } else if needs { "a CPU's id needs it" } else { "asked for (apic=x2apic, or built with x2apic)" };
+            kprintln!("[apic] x2APIC mode: {why}");
+        }
+        ApicMode::Xapic { unreached } => {
+            kprintln!("[apic] xAPIC mode{}", if asked { ": apic=x2apic asked for, and this CPU has none" } else if supported { "" } else { ": no x2APIC on this CPU" });
+            if unreached {
+                kprintln!("[apic] CPUs with ids above {} and no x2APIC: they are not started", kernel64::smp::XAPIC_MAX_ID);
+            }
+        }
     }
     apic::init_local(local, SPURIOUS_VECTOR);
     let cpu = apic::local_id();

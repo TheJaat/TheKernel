@@ -964,6 +964,12 @@ fn options(line: &str) {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
     }
+    // The x2APIC where the CPU has one (sched-14, K252): to compare the
+    // two modes on one build. Read before the interrupts are set up.
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "apic=x2apic") {
+        arch::platform::ask_for_x2apic();
+    }
 }
 
 fn idle() -> ! {
