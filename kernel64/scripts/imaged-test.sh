@@ -108,7 +108,11 @@ grep -aq '^\[imaged\] ready' "$WORK/log" || fail "imaged did not start"
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
 SIZE=$(wc -c < "$CHELLO")
 has asked '^imagedask: chello: not dynamic$' "imaged did not answer \"not dynamic\" for a static program"
-has asked "^imagedask: chello-interp: an image of $SIZE bytes, sealed\$" "imaged did not prepare a sealed image of chello-interp, $SIZE bytes"
+# A memory object is a whole number of pages: the image is the program's
+# size rounded up to one, never less.
+GOT=$(part asked | sed -n 's/^imagedask: chello-interp: an image of \([0-9]*\) bytes, sealed$/\1/p' | head -1)
+[ -n "$GOT" ] && [ "$GOT" -ge "$SIZE" ] && [ "$GOT" -lt $((SIZE + 65536)) ] ||
+    fail "imaged did not prepare a sealed image of chello-interp of $SIZE bytes, rounded up to a page (got: ${GOT:-none})"
 has asked '^imagedask: chello-pie: refused: a position-independent program' "imaged did not refuse chello-pie, and say why"
 has asked '^imagedask: imaged speaks version 1$' "imaged did not say its version"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
