@@ -35,7 +35,7 @@
 #   tcc -c clib.c              compile only: clib.o
 #   tcc clib.o -o clib2        and link it: an object file read back,
 #                              libc.a and libtcc1.a searched
-#   with files clib2           every check of the C library passes, in
+#   with programs clib2        every check of the C library passes, in
 #                              code TCC wrote: setjmp, long doubles, ...
 #   tcc bad.c                  the error, where it is, exit code 1
 #   source broken              a script whose second command fails: it
@@ -44,7 +44,7 @@
 #                              together with its Rust half into a new
 #                              libc.a, and the 11 C programs compiled
 #                              and linked with that (libc/build.taaj)
-#   cd /, then with files src/libc/programs/clib
+#   cd /, then with programs src/libc/programs/clib
 #                              clib again, now with a C library TCC
 #                              compiled too
 #   src/libc/programs/cprimes 100, src/libc/programs/chello built here
@@ -195,7 +195,7 @@ steps="$(keys 'tcc hello.c -o hello') ret ~~ $(keys 'hello') ret ~"
 steps="$steps $(keys 'tcc chello.c -o chello2') ret ~~ $(keys 'chello2 one two') ret ~"
 steps="$steps $(keys 'tcc zhello.c -lz -o zhello') ret ~~ $(keys 'with files zhello') ret ~"
 steps="$steps $(keys 'tcc -c clib.c') ret ~~ $(keys 'tcc clib.o -o clib2') ret ~~"
-steps="$steps $(keys 'with files clib2') ret ~ $(keys 'tcc bad.c') ret ~~ $(keys 'source broken') ret ~~"
+steps="$steps $(keys 'with programs clib2') ret ~ $(keys 'tcc bad.c') ret ~~ $(keys 'source broken') ret ~~"
 # The build: one line for the shell, 23 commands, 68 files compiled.
 # Each "~~" waits up to ninety seconds, and returns as soon as the
 # command is over, so a spare one costs nothing - and once the keys run
@@ -205,7 +205,7 @@ long() { # long N: N "~~"
     n=0; while [ $n -lt "$1" ]; do printf ' ~~'; n=$((n + 1)); done
 }
 steps="$steps $(keys 'time source /src/build') ret$(long 40)"
-steps="$steps $(keys 'cd /') ret ~ $(keys 'with files src/libc/programs/clib') ret ~"
+steps="$steps $(keys 'cd /') ret ~ $(keys 'with programs src/libc/programs/clib') ret ~"
 steps="$steps $(keys 'src/libc/programs/cprimes 100') ret ~ $(keys 'src/libc/programs/chello built here') ret ~"
 steps="$steps $(keys 'echo done') ret ~"
 
