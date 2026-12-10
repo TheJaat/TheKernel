@@ -132,7 +132,6 @@ fn first_line(text: &[u8]) -> &str {
 /// record has it: no number survives from one boot to the next to count
 /// boots, and the time tells the next boot the two records are of one
 /// stop.
-#[cfg(target_arch = "x86_64")]
 pub fn to_firmware() {
     use kernel64::crashvar;
     static DONE: AtomicBool = AtomicBool::new(false);

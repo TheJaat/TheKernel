@@ -46,7 +46,6 @@ mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
 mod lastboot;
-#[cfg(target_arch = "x86_64")]
 mod efi;
 mod logtap;
 mod machine;
@@ -430,6 +429,17 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,crash-record")) {
         lastboot::keep(bytes);
     }
+    // The firmware's runtime services, for the next crash record (K224):
+    // the loader said where in /chosen; their tables made now, after
+    // `mm::init`, as on a PC.
+    if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,efi-runtime")) {
+        match kernel64::efiruntime::parse(bytes) {
+            Some((table, regions)) => efi::keep(table, regions),
+            None => kprintln!("[efi] /chosen's taaj,efi-runtime is not one ({} bytes): the crash record will not be written", bytes.len()),
+        }
+    }
+    efi::init();
+    efi::test_write();
 
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
@@ -993,7 +1003,6 @@ fn options(line: &str) {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
     }
-    #[cfg(target_arch = "x86_64")]
     if line.split_ascii_whitespace().any(|word| word == "crashrec=write") {
         efi::ask_test_write();
         kprintln!("  crashrec=write: a test crash record is written with SetVariable once memory is up (K224)");
@@ -1245,7 +1254,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     backtrace::report(None, None, arch::frame_pointer());
     // The last words, also into the firmware's variable (K224): kept
     // through a power cut, for the next boot's loader to hand over.
-    #[cfg(target_arch = "x86_64")]
     logtap::to_firmware();
     // With gdb attached (K198): stopped for it, here, to look around.
     #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]

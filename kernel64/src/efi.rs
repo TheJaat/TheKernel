@@ -12,19 +12,26 @@
 //! each where it is - code executable, devices uncached. A call switches
 //! to them with interrupts off, and back.
 //!
-//! On a PC with UEFI only; AArch64 hands the record over (`lastboot`)
-//! but does not write it yet.
+//! On AArch64 the same, through the other root register: the services'
+//! tables go in TTBR0 (the low half, a process's place) for the call,
+//! the kernel stays in TTBR1. The loader says where the services are in
+//! `/chosen`'s `taaj,efi-runtime` (`efiruntime`) instead of the TaajBoot
+//! info. Everything but the call itself is the same code on both.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use kernel64::bootinfo::{BootInfo, MemoryRegion, RUNTIME_CODE, RUNTIME_MMIO};
+#[cfg(target_arch = "x86_64")]
+use kernel64::bootinfo::BootInfo;
+use kernel64::bootinfo::{MemoryRegion, RUNTIME_CODE, RUNTIME_MMIO};
 use kernel64::memory::addr::{PhysAddr, VirtAddr};
 use kernel64::paging::{Flags, MapError, PageSize, PageTables};
 
 use crate::{arch, mm};
 
 const REGIONS_MAX: usize = 64;
-/// x86_64's page, the one UEFI's map counts in.
+/// The kernel's page. UEFI's map counts in 4 KiB; with bigger pages
+/// (AArch64's `pages-16k`, `pages-64k`) a region is mapped in the whole
+/// pages that hold it.
 const PAGE: u64 = kernel64::memory::addr::PAGE_SIZE;
 
 /// The runtime services table, physical; 0 = none.
@@ -41,12 +48,22 @@ static MAPPED_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 /// Keeps what the loader said about the runtime services: called while
 /// the boot info is still readable, before the loader's memory goes.
+#[cfg(target_arch = "x86_64")]
 pub fn take(info: &BootInfo) {
-    let Some(table) = info.runtime_services() else { return };
+    if let Some(table) = info.runtime_services() {
+        keep(table, info.runtime_regions().iter().copied());
+    }
+}
+
+/// Keeps the runtime services table's physical address and the regions
+/// to map for it (at most REGIONS_MAX; OVMF and AAVMF have 10 to 20).
+pub fn keep(table: u64, regions: impl Iterator<Item = MemoryRegion>) {
     let mut kept = REGIONS.lock();
-    let given = info.runtime_regions();
-    let count = given.len().min(REGIONS_MAX);
-    kept.0[..count].copy_from_slice(&given[..count]);
+    let mut count = 0;
+    for region in regions.take(REGIONS_MAX) {
+        kept.0[count] = region;
+        count += 1;
+    }
     kept.1 = count;
     TABLE.store(table, Ordering::Relaxed);
 }
@@ -116,8 +133,6 @@ pub enum Error {
     Status(u64),
 }
 
-type SetVariable = unsafe extern "efiapi" fn(*const u16, *const [u8; 16], u32, usize, *const u8) -> u64;
-
 /// UEFI's SetVariable: `name` NUL-ended UTF-16, `vendor` a GUID as UEFI
 /// lays it out. An empty `data` deletes the variable. Safe to call from
 /// the panic path: it never waits.
@@ -129,45 +144,168 @@ pub fn set_variable(name: &[u16], vendor: &[u8; 16], attributes: u32, data: &[u8
     if BUSY.swap(true, Ordering::Acquire) {
         return Err(Error::Busy);
     }
-    // EFI_RUNTIME_SERVICES: a 24-byte header, then the pointers in the
-    // order the specification lists them; SetVariable is the ninth.
-    const SET_VARIABLE: u64 = 24 + 8 * 8;
     let table = TABLE.load(Ordering::Relaxed);
-    // SAFETY: the table is runtime data, kept out of the allocator, and
-    // below 4 GiB, in the direct map.
-    let entry = unsafe {
-        kernel64::memory::addr::phys_to_virt(PhysAddr::new(table + SET_VARIABLE)).as_ptr::<u64>().read_volatile()
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: interrupts are off: nothing else runs on this CPU until the
+    // kernel's own tables are back. The services' tables map the
+    // firmware's runtime memory where it is, and the kernel's half -
+    // this code, this stack, `name` and `data` - as every address space.
+    let status = unsafe {
+        call(root, table, name.as_ptr(), vendor, attributes, data.len(), if data.is_empty() { core::ptr::null() } else { data.as_ptr() })
     };
-    // SAFETY: the firmware's own pointer, to its runtime code, which the
-    // tables switched to below map where it is.
-    let call: SetVariable = unsafe { core::mem::transmute::<u64, SetVariable>(entry) };
-    let status = {
-        let were_enabled = arch::disable_interrupts();
-        // The vector registers: the firmware may use the ones the calling
-        // convention lets it, and a thread's may be in them now.
-        #[repr(C, align(16))]
-        struct Fx([u8; 512]);
-        let mut saved = Fx([0; 512]);
-        // SAFETY: interrupts are off: nothing else runs on this CPU until
-        // the old CR3 is back. The new tables share the kernel's half -
-        // this code, this stack, `name` and `data` - and map the
-        // firmware's runtime memory where it is.
-        let status = unsafe {
-            core::arch::asm!("fxsave64 [{}]", in(reg) saved.0.as_mut_ptr(), options(nostack));
-            let old: u64;
-            core::arch::asm!("mov {}, cr3", out(reg) old, options(nomem, nostack));
-            core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack));
-            let status = call(name.as_ptr(), vendor, attributes, data.len(), if data.is_empty() { core::ptr::null() } else { data.as_ptr() });
-            core::arch::asm!("mov cr3, {}", in(reg) old, options(nostack));
-            core::arch::asm!("fxrstor64 [{}]", in(reg) saved.0.as_ptr(), options(nostack));
-            status
-        };
-        arch::restore_interrupts(were_enabled);
-        status
-    };
+    arch::restore_interrupts(were_enabled);
     BUSY.store(false, Ordering::Release);
     if status == 0 { Ok(()) } else { Err(Error::Status(status)) }
 }
+
+/// EFI_RUNTIME_SERVICES: a 24-byte header, then the pointers in the
+/// order the specification lists them; SetVariable is the ninth.
+const SET_VARIABLE: u64 = 24 + 8 * 8;
+
+/// SetVariable, on x86_64: the table read through the direct map (it is
+/// runtime data, below 4 GiB, kept out of the allocator), then CR3
+/// switched to the services' tables for the call, and back.
+///
+/// # Safety
+/// Interrupts off; `root` the services' tables (`init`).
+#[cfg(target_arch = "x86_64")]
+unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attributes: u32, size: usize, data: *const u8) -> u64 {
+    type SetVariable = unsafe extern "efiapi" fn(*const u16, *const [u8; 16], u32, usize, *const u8) -> u64;
+    // SAFETY: the caller's promise; the table is in the direct map.
+    let entry = unsafe { kernel64::memory::addr::phys_to_virt(PhysAddr::new(table + SET_VARIABLE)).as_ptr::<u64>().read_volatile() };
+    // SAFETY: the firmware's own pointer, to its runtime code, which the
+    // tables switched to below map where it is.
+    let call: SetVariable = unsafe { core::mem::transmute::<u64, SetVariable>(entry) };
+    // The vector registers: the firmware may use the ones the calling
+    // convention lets it, and a thread's may be in them now.
+    #[repr(C, align(16))]
+    struct Fx([u8; 512]);
+    let mut saved = Fx([0; 512]);
+    // SAFETY: the caller's promise. The new tables share the kernel's
+    // half - this code, this stack, `name` and `data`.
+    unsafe {
+        core::arch::asm!("fxsave64 [{}]", in(reg) saved.0.as_mut_ptr(), options(nostack));
+        let old: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) old, options(nomem, nostack));
+        core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack));
+        let status = call(name, vendor, attributes, size, data);
+        core::arch::asm!("mov cr3, {}", in(reg) old, options(nostack));
+        core::arch::asm!("fxrstor64 [{}]", in(reg) saved.0.as_ptr(), options(nostack));
+        status
+    }
+}
+
+/// SetVariable, on AArch64: `efi_set_variable_through` below.
+///
+/// # Safety
+/// Interrupts off; `root` the services' tables (`init`).
+#[cfg(target_arch = "aarch64")]
+unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attributes: u32, size: usize, data: *const u8) -> u64 {
+    unsafe extern "C" {
+        fn efi_set_variable_through(name: *const u16, vendor: *const [u8; 16], attributes: u32, size: usize, data: *const u8, root: u64, entry: u64) -> u64;
+    }
+    // SAFETY: the caller's promise; the assembly below says what it does.
+    unsafe { efi_set_variable_through(name, vendor, attributes, size, data, root & 0x0000_FFFF_FFFF_FFFF, table + SET_VARIABLE) }
+}
+
+// The call on AArch64, in assembly: every register the firmware may
+// change and the kernel cannot tell Rust about is saved here.
+//
+// 1. The vector registers (q0-q31, FPCR, FPSR): the firmware may use
+//    them (UEFI runs with FP on), and a thread's may be in them now. The
+//    kernel's own code uses none (its target is soft-float); these lines
+//    are allowed them, as `switch_context`'s are.
+// 2. x18: the platform register, which AArch64 UEFI firmware need not
+//    keep.
+// 3. TTBR0 and TCR: the low half switched to the services' tables, ASID
+//    0, and turned on (EPD0 clear); after the call both put back as they
+//    were. The TLB's ASID 0 entries are dropped before (another tree may
+//    have left some) and after (these must not outlive the call). A
+//    process with an ASID of its own keeps its entries.
+// 4. SetVariable's pointer is read from the table through the new tables
+//    (the table is runtime data, mapped where it is), then called with
+//    x0-x4 as the caller gave them.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .arch_extension fp
+    .arch_extension simd
+    .global efi_set_variable_through
+efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariable)
+    sub     sp, sp, #640
+    stp     x29, x30, [sp]
+    stp     x18, x19, [sp, #16]
+    stp     x20, x21, [sp, #32]
+    mov     x29, sp
+    stp     q0, q1, [sp, #48]
+    stp     q2, q3, [sp, #80]
+    stp     q4, q5, [sp, #112]
+    stp     q6, q7, [sp, #144]
+    stp     q8, q9, [sp, #176]
+    stp     q10, q11, [sp, #208]
+    stp     q12, q13, [sp, #240]
+    stp     q14, q15, [sp, #272]
+    stp     q16, q17, [sp, #304]
+    stp     q18, q19, [sp, #336]
+    stp     q20, q21, [sp, #368]
+    stp     q22, q23, [sp, #400]
+    stp     q24, q25, [sp, #432]
+    stp     q26, q27, [sp, #464]
+    stp     q28, q29, [sp, #496]
+    stp     q30, q31, [sp, #528]
+    mrs     x9, fpcr
+    mrs     x10, fpsr
+    str     x9, [sp, #560]          // beyond the reach of stp for x registers
+    str     x10, [sp, #568]
+    mrs     x19, ttbr0_el1
+    mrs     x20, tcr_el1
+    msr     ttbr0_el1, x5           // ASID 0: the caller cleared bits 48-63
+    isb
+    tlbi    aside1, xzr
+    dsb     nsh
+    isb
+    bic     x9, x20, #(1 << 7)      // EPD0 clear: the low half on
+    msr     tcr_el1, x9
+    isb
+    ldr     x9, [x6]                // SetVariable
+    blr     x9
+    mov     x21, x0
+    msr     tcr_el1, x20
+    isb
+    msr     ttbr0_el1, x19
+    isb
+    tlbi    aside1, xzr
+    dsb     nsh
+    isb
+    ldr     x9, [sp, #560]
+    ldr     x10, [sp, #568]
+    msr     fpcr, x9
+    msr     fpsr, x10
+    ldp     q0, q1, [sp, #48]
+    ldp     q2, q3, [sp, #80]
+    ldp     q4, q5, [sp, #112]
+    ldp     q6, q7, [sp, #144]
+    ldp     q8, q9, [sp, #176]
+    ldp     q10, q11, [sp, #208]
+    ldp     q12, q13, [sp, #240]
+    ldp     q14, q15, [sp, #272]
+    ldp     q16, q17, [sp, #304]
+    ldp     q18, q19, [sp, #336]
+    ldp     q20, q21, [sp, #368]
+    ldp     q22, q23, [sp, #400]
+    ldp     q24, q25, [sp, #432]
+    ldp     q26, q27, [sp, #464]
+    ldp     q28, q29, [sp, #496]
+    ldp     q30, q31, [sp, #528]
+    mov     x0, x21
+    ldp     x20, x21, [sp, #32]
+    ldp     x18, x19, [sp, #16]
+    ldp     x29, x30, [sp]
+    add     sp, sp, #640
+    ret
+"#
+);
 
 /// `crashrec=write` on the command line (crashrec-test.sh): at boot,
 /// once the tables are made, the kernel writes a record as a panic

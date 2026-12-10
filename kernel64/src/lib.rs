@@ -24,6 +24,7 @@ pub mod bootinfo;
 pub mod chacha;
 pub mod crashrecord;
 pub mod crashvar;
+pub mod efiruntime;
 pub mod crashreport;
 pub mod cap;
 pub mod channel;
