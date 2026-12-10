@@ -719,15 +719,24 @@ if [ "$ARCH" = x86_64 ]; then
     grep -av '^terminal\.layout=' "$SETTINGS" > "$SETTINGS.new"
     echo 'terminal.layout=1:5000,4250015002' >> "$SETTINGS.new"
     "$TFSTOOL" rm "$DISK" etc/settings > /dev/null && "$TFSTOOL" put "$DISK" etc/settings "$SETTINGS.new" > /dev/null || fail "/etc/settings cannot be written (term-15)"
+    # term-17: a file whose text sets a title (OSC 2, with a bidi
+    # override to be taken out) and the clipboard (OSC 52, "hello") -
+    # cat before and after `terminal.clipboard-write=allow`.
+    printf '\033]2;osc\342\200\256 title\007\033]52;c;aGVsbG8=\007done\n' > "$LOG.osc"
+    "$TFSTOOL" put "$DISK" osc "$LOG.osc" > /dev/null || fail "cannot put osc on the disk (term-17)"
+    OSC_KEYS="$(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
     LAYOUT="$LOG.layout"
     echo "Booting again: the terminal opens the panes it kept (log: $LAYOUT)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\"" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$LAYOUT" 60
     LOG=$LAYOUT
     said '\[term\] the layout kept in the settings has 3 panes in 2 tabs: a new shell asked for each' "the terminal did not read the kept layout (term-15)"
     said '\[term\] window 1: the kept layout put back: 3 panes in 2 tabs' "the terminal did not put the kept layout back (term-15)"
     said '\[shell\] line: "echo restored"' "the keys did not reach a shell in the restored layout (term-15)"
     grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"
+    said '\[term\] window 1: pane [0-9]+.s title: "osc title"' "the terminal did not take OSC 2's title, cleaned of its bidi override (term-17)"
+    said '\[term\] window 1: pane [0-9]+.s program asked to set the clipboard \(5 bytes\): refused' "OSC 52 was not refused while terminal.clipboard-write was not allow (term-17)"
+    said '\[term\] window 1: pane [0-9]+.s program set the clipboard: 5 bytes' "OSC 52 did not set the clipboard once allowed (term-17)"
     "$TFSTOOL" get "$DISK" etc/settings | grep -aq '^terminal\.layout=1:5000,4250015002$' || fail "the restored layout was not kept as it was (term-15)"
 fi
 exit 0
