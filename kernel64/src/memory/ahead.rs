@@ -14,24 +14,33 @@
 //! while the machine has plenty free, so they never take what a program
 //! or the kernel needs.
 
-/// Frames each CPU keeps zeroed: 32, 128 KiB with 4 KiB pages. A start
-/// of a small program touches about this many new pages.
-pub const AHEAD: usize = 32;
+/// How many frames a pool holds when zeroing ahead is on: 32, 128 KiB
+/// with 4 KiB pages. A start of a small program touches about this many
+/// new pages.
+pub const CAPACITY: usize = 32;
+
+/// Frames each CPU keeps zeroed: 0 - off - unless the kernel is built
+/// with the `zero-ahead` feature (the coordinator, 2026-12-10). Measured
+/// on the host, a fault saves about 0.4 us with it, under 0.2 % of a
+/// small program's start, and the frame it gets is cold in the cache. So
+/// it ships off, as code that costs nothing, and the night's `schedbench`
+/// run with it on decides (journal NNN-spawn-6).
+pub const AHEAD: usize = if cfg!(feature = "zero-ahead") { CAPACITY } else { 0 };
 
 /// No zeroing ahead unless programs could still take this many frames
 /// beyond the pool (8 MiB with 4 KiB pages): when memory is short, the
 /// frames are left to whoever asks.
 pub const MARGIN: usize = 2048;
 
-/// One CPU's frames, zeroed, as physical addresses.
-pub struct Ahead {
-    frames: [u64; AHEAD],
+/// One CPU's frames, zeroed, as physical addresses: at most N.
+pub struct Ahead<const N: usize> {
+    frames: [u64; N],
     count: usize,
 }
 
-impl Ahead {
-    pub const fn new() -> Ahead {
-        Ahead { frames: [0; AHEAD], count: 0 }
+impl<const N: usize> Ahead<N> {
+    pub const fn new() -> Ahead<N> {
+        Ahead { frames: [0; N], count: 0 }
     }
 
     /// A zeroed frame, if there is one.
@@ -42,7 +51,7 @@ impl Ahead {
 
     /// Keeps a frame just zeroed; gives it back if the pool is full.
     pub fn put(&mut self, frame: u64) -> Result<(), u64> {
-        if self.count == AHEAD {
+        if self.count == N {
             return Err(frame);
         }
         self.frames[self.count] = frame;
@@ -59,11 +68,11 @@ impl Ahead {
     }
 
     pub fn is_full(&self) -> bool {
-        self.count == AHEAD
+        self.count == N
     }
 }
 
-impl Default for Ahead {
+impl<const N: usize> Default for Ahead<N> {
     fn default() -> Self {
         Ahead::new()
     }
@@ -73,7 +82,7 @@ impl Default for Ahead {
 /// full, and with one more frame taken programs could still take MARGIN
 /// beyond the kernel's reserve (`free` and `reserve` as the frame
 /// allocator has them).
-pub fn worth_zeroing(pool: &Ahead, free: usize, reserve: usize) -> bool {
+pub fn worth_zeroing<const N: usize>(pool: &Ahead<N>, free: usize, reserve: usize) -> bool {
     !pool.is_full() && free > reserve.saturating_add(MARGIN)
 }
 
@@ -83,25 +92,25 @@ mod tests {
 
     #[test]
     fn a_pool_gives_back_what_it_was_given() {
-        let mut pool = Ahead::new();
+        let mut pool = Ahead::<CAPACITY>::new();
         assert_eq!(pool.take(), None, "empty: the fault zeroes its own");
-        for n in 0..AHEAD as u64 {
+        for n in 0..CAPACITY as u64 {
             assert_eq!(pool.put(n * 4096), Ok(()));
         }
         assert!(pool.is_full());
         assert_eq!(pool.put(0x99000), Err(0x99000), "full: the frame goes back");
         let mut taken = 0;
         while let Some(frame) = pool.take() {
-            assert!(frame < AHEAD as u64 * 4096);
+            assert!(frame < CAPACITY as u64 * 4096);
             taken += 1;
         }
-        assert_eq!(taken, AHEAD);
+        assert_eq!(taken, CAPACITY);
         assert!(pool.is_empty());
     }
 
     #[test]
     fn zeroing_ahead_stops_when_memory_is_short() {
-        let mut pool = Ahead::new();
+        let mut pool = Ahead::<CAPACITY>::new();
         let reserve = 1000;
         assert!(worth_zeroing(&pool, reserve + MARGIN + 1, reserve));
         assert!(!worth_zeroing(&pool, reserve + MARGIN, reserve), "at the margin: left for programs");
@@ -109,5 +118,16 @@ mod tests {
         assert!(!worth_zeroing(&pool, usize::MAX, usize::MAX), "no overflow");
         while pool.put(0).is_ok() {}
         assert!(!worth_zeroing(&pool, usize::MAX, 0), "full: nothing to do");
+    }
+
+    #[test]
+    fn off_by_default() {
+        // Built without `zero-ahead` (as every test and normal build is):
+        // a pool of none, always full, so nothing is ever zeroed ahead.
+        if !cfg!(feature = "zero-ahead") {
+            assert_eq!(AHEAD, 0);
+            let pool = Ahead::<AHEAD>::new();
+            assert!(pool.is_full() && !worth_zeroing(&pool, usize::MAX, 0));
+        }
     }
 }

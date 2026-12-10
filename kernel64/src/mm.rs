@@ -47,7 +47,7 @@ use kernel64::bootinfo::{MemoryRegion, MEMORY_ACPI_NVS, MEMORY_ACPI_RECLAIMABLE}
 use kernel64::memory::addr::{
     align_down, align_up, phys_to_virt, set_physical_offset, PhysAddr, VirtAddr, PAGE_SIZE,
 };
-use kernel64::memory::ahead::Ahead;
+use kernel64::memory::ahead::{Ahead, AHEAD};
 use kernel64::memory::frame::FrameAllocator;
 use heap::{magazines, Heap};
 use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
@@ -163,7 +163,8 @@ pub fn program_frame() -> Option<PhysAddr> {
 /// Each CPU's frames zeroed ahead by its idle loop (spawn-6,
 /// `kernel64::memory::ahead`). Taken by that CPU's page faults; the idle
 /// thread, which fills it, never moves. Lock order: as CPU_CACHES.
-static ZERO_AHEAD: [IrqLock<Ahead>; kernel64::smp::MAX_CPUS] = [const { IrqLock::new(Ahead::new()) }; kernel64::smp::MAX_CPUS];
+/// Pools of none unless built with `zero-ahead` (AHEAD is 0: off).
+static ZERO_AHEAD: [IrqLock<Ahead<AHEAD>>; kernel64::smp::MAX_CPUS] = [const { IrqLock::new(Ahead::new()) }; kernel64::smp::MAX_CPUS];
 
 /// Frames in the CPUs' zeroed pools: free, though not the allocator's.
 static ZEROED: AtomicUsize = AtomicUsize::new(0);
@@ -177,7 +178,9 @@ static AHEAD_MISSES: AtomicU64 = AtomicU64::new(0);
 /// loop zeroed ahead, or else `program_frame`'s, zeroed here. None rather
 /// than a frame of the kernel's reserve (K85).
 pub fn zeroed_program_frame() -> Option<PhysAddr> {
-    let ready = ZERO_AHEAD[mmu_cpu()].lock().take();
+    // Off (AHEAD 0, the default): not even the pool's lock - the fault
+    // path exactly as before spawn-6.
+    let ready = if AHEAD > 0 { ZERO_AHEAD[mmu_cpu()].lock().take() } else { None };
     if let Some(frame) = ready {
         ZEROED.fetch_sub(1, Ordering::Relaxed);
         AHEAD_HITS.fetch_add(1, Ordering::Relaxed);
@@ -187,7 +190,9 @@ pub fn zeroed_program_frame() -> Option<PhysAddr> {
     // SAFETY: a fresh frame, through the direct map. Zeroed: what its
     // last owner left there must not be seen.
     unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
-    AHEAD_MISSES.fetch_add(1, Ordering::Relaxed);
+    if AHEAD > 0 {
+        AHEAD_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
     Some(frame)
 }
 
@@ -197,6 +202,9 @@ pub fn zeroed_program_frame() -> Option<PhysAddr> {
 /// are - on, in the idle loop - and no lock held: a thread woken
 /// meanwhile waits for this one frame at most. True if it zeroed one.
 pub fn zero_one_ahead() -> bool {
+    if AHEAD == 0 {
+        return false; // off: the idle loop as before spawn-6
+    }
     let cpu = mmu_cpu();
     let worth = {
         let pool = ZERO_AHEAD[cpu].lock();

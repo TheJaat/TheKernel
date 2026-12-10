@@ -38,6 +38,11 @@ console = { path = "../../console" }
 # for it at run time (K161). Not for x86_64, whose pages are 4 KiB.
 pages-16k = []
 pages-64k = []
+# Frames zeroed ahead by idle CPUs (spawn-6, K212): off by default - the
+# gain measured under 0.2 % of a small program's start, and a frame zeroed
+# ahead is cold in the cache. On for a measuring run:
+# `make schedbench64-test KERNEL64_FEATURES=zero-ahead`; that run decides.
+zero-ahead = []
 # Deliberately fault after booting, to check that each protection holds
 # and each handler reports it correctly. Never in a normal build; `make
 # fault64-test` builds and boots each in turn.

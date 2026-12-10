@@ -77,8 +77,12 @@ pub fn user() {
     // spawn-6: how many of the page faults so far found a frame zeroed
     // ahead by an idle CPU. A measure for the night's logs, not a check:
     // a busy boot leaves its CPUs little idle time.
-    let (ready, own) = mm::zero_ahead_counts();
-    kprintln!("[selftest] zeroed ahead: {ready} page faults took a frame an idle CPU had zeroed, {own} zeroed their own");
+    if kernel64::memory::ahead::AHEAD > 0 {
+        let (ready, own) = mm::zero_ahead_counts();
+        kprintln!("[selftest] zeroed ahead: {ready} page faults took a frame an idle CPU had zeroed, {own} zeroed their own");
+    } else {
+        kprintln!("[selftest] zeroed ahead: off (built without zero-ahead)");
+    }
     if crate::arch::spec::dropping() {
         kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
     }
