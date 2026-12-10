@@ -472,6 +472,15 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// SCHED_GROUP_CREATE(parent) -> handle (K100, sched-18): a group of
+    /// processes that share one fair share between them, as a process's
+    /// threads share one. Made inside `parent`, a group handle - so only
+    /// whoever holds a group makes groups in it; with `parent` 0, beside
+    /// the caller's own process, in the group the caller is in (at the
+    /// top, for a process in none: init). A child is put in a group by
+    /// handing it over at its start (`startup::GROUP`); a group's place
+    /// never changes. Number 87 (claimed in the mailbox, 156).
+    pub const SCHED_GROUP_CREATE: u64 = 87;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -928,12 +937,18 @@ pub mod startup {
     /// last, after standard error's.
     pub const DESCRIPTORS: u64 = 1 << 8;
     /// The flags that each stand for one startup handle: the ones
-    /// below the two that do not, and DESCRIPTORS.
-    pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS;
+    /// below the two that do not, DESCRIPTORS and GROUP.
+    pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS | GROUP;
     /// No handle: the new program may write the kernel's log
     /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
     /// here. The kernel's first process may; every other only so.
     pub const LOG: u64 = 1 << 9;
+    /// A group of processes (call::SCHED_GROUP_CREATE, K100): the new
+    /// program is put in it, and keeps the handle - to make groups of
+    /// its own in it, for its children. Without it, a program goes
+    /// beside whoever started it, in that one's group: no program leaves
+    /// its group by starting another. A handle, after DESCRIPTORS's.
+    pub const GROUP: u64 = 1 << 10;
 
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has

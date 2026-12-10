@@ -462,6 +462,22 @@ impl Group {
         Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()) })
     }
 
+    /// A new group beside this one: in the same parent, or at the top
+    /// if it has none (sched-18). Where a process's child goes when it
+    /// is handed no group of its own, and where an exec's new record
+    /// goes: so that no program leaves its group by starting another.
+    pub fn sibling(&self) -> Arc<Group> {
+        match &self.parent {
+            Some(parent) => Group::within(parent),
+            None => Group::new(),
+        }
+    }
+
+    /// The group this one is part of, if any.
+    pub fn parent(&self) -> Option<&Arc<Group>> {
+        self.parent.as_ref()
+    }
+
     /// How many of its threads are runnable - or, for a group of
     /// groups, how many of its groups have one.
     pub fn runnable(&self) -> usize {
@@ -3459,6 +3475,22 @@ mod tests {
             inner.up();
         }
         assert_eq!((outer.runnable(), middle.runnable(), inner.scale()), (1, 1, MOST_IN_GROUP as u64));
+    }
+
+    /// sched-18: a child handed no group goes beside its starter - in
+    /// the starter's group, counted there - and a top-level process's
+    /// child is at the top too.
+    #[test]
+    fn a_child_handed_no_group_goes_beside_its_starter() {
+        let services = Group::new();
+        let shell = Group::within(&services);
+        let child = shell.sibling();
+        assert!(Arc::ptr_eq(child.parent().unwrap(), &services));
+        child.up();
+        shell.up();
+        assert_eq!(services.runnable(), 2, "both processes counted in the group");
+        let init = Group::new();
+        assert!(init.sibling().parent().is_none(), "beside a top-level process is the top");
     }
 
     /// K100: threads of many processes going runnable and not at once

@@ -86,6 +86,10 @@ pub enum Object {
     /// A scheduling context (K97): a priority and a budget, which a
     /// thread may take on (SCHED_CONTEXT_BIND).
     SchedContext(Arc<kernel64::policy::SchedContext>),
+    /// A group of processes sharing one fair share (K100, sched-18):
+    /// groups are made in it (SCHED_GROUP_CREATE), and a program started
+    /// with it goes in it (abi::startup::GROUP).
+    SchedGroup(Arc<kernel64::sched::Group>),
 }
 
 /// A handle in flight: the object and the rights it travels with.
@@ -756,6 +760,18 @@ fn spawn_from(
             return Err(Error::TooManyHandles);
         }
     }
+    // The group it goes in (K100, sched-18): the one handed over with
+    // it, or beside its starter.
+    let group = match abi::startup::index(argument, abi::startup::GROUP) {
+        Some(at) => {
+            let &(handle, _) = pairs.get(at as usize).ok_or(Error::InvalidArgument)?;
+            match process.handles.lock().get(handle, Rights(0))? {
+                Object::SchedGroup(group) => kernel64::sched::Group::within(group),
+                _ => return Err(Error::WrongType),
+            }
+        }
+        None => process.sched_group().sibling(),
+    };
     // Counted against its starter while it runs (K103): refused at the
     // limit, before anything is loaded.
     let started = account::Charge::take(&process.account, account::Object::Processes, 1).ok_or(Error::OutOfMemory)?;
@@ -826,6 +842,7 @@ fn spawn_from(
 
     // The child holds its count in its starter's account until it ends.
     *loaded.started_by.lock() = Some(started);
+    loaded.set_sched_group(group);
 
     // A child takes the priority of the one who asked for it - its
     // `nice` (K190, journal entry 130) - the way it takes its memory
@@ -970,6 +987,25 @@ pub fn sched_context_create(level: u64, capacity: u64, period: u64) -> Result<u6
     }
     let context = kernel64::policy::SchedContext::new(priority as i8, capacity, period, crate::threads::now_ns());
     let handle = process.handles.lock().insert(Object::SchedContext(Arc::new(context)), Rights(rights::TRANSFER))?;
+    Ok(handle as u64)
+}
+
+/// call::SCHED_GROUP_CREATE (K100, sched-18): a group of processes,
+/// inside the group `parent` names, or (0) beside the caller in its own
+/// group. A group gives no more CPU than its parent's share: making one
+/// only splits what its maker could already have, so it needs no right
+/// but holding the parent.
+pub fn sched_group_create(parent: Handle) -> Result<u64, Error> {
+    let process = me()?;
+    let group = if parent == 0 {
+        process.sched_group().sibling()
+    } else {
+        match process.handles.lock().get(parent, Rights(0))? {
+            Object::SchedGroup(parent) => kernel64::sched::Group::within(parent),
+            _ => return Err(Error::WrongType),
+        }
+    };
+    let handle = process.handles.lock().insert(Object::SchedGroup(group), Rights(rights::DUPLICATE | rights::TRANSFER))?;
     Ok(handle as u64)
 }
 
