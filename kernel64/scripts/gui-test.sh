@@ -448,7 +448,9 @@ if [ "$ARCH" = x86_64 ]; then
     [ "$(grep -ac '\[calendar\] February 2026: 28 days' "$LOG")" -ge 2 ] || fail "Left off the 1st did not take the calendar's grid back to February"
     said '\[calendar\] 2026-02-28 chosen, a Saturday' "Left off the month did not select February's last day"
     said '\[calendar\] closed' "Escape did not close the calendar"
-    said '\[clock\] window [0-9]+ open, 300x200' "clock did not open its window"
+    # 300x230 since toolkit 1.1: the large time (Label::draw_large) needs
+    # 30 more pixels than the label it replaced.
+    said '\[clock\] window [0-9]+ open, 300x230' "clock did not open its window"
     said '\[clock\] the timer of 2 s is done' "the clock's two-second timer was not done"
     said '\[display\] notification: clock: the timer is done' "the clock's timer did not notify (App::notify, toolkit 1.1)"
     said '\[clock\] stopwatch started at 0:00.0' "Space did not start the clock's stopwatch"
