@@ -7,7 +7,9 @@
 # the FACS's waking vector. Boots 1 and 2 have one CPU; boot 3 four,
 # the other three parked before the sleep and started again after it
 # (suspend-2).
-#   boot 1: `suspend` typed in the shell. Before: `uptime`, a file
+#   boot 1: `suspend` typed in the shell, with an SSDT (TOOL's
+#           --device-power) whose device has _PS0/_PS3/_PSW and a wake
+#           GPE, and a lid with one (devpower-2). Before: `uptime`, a file
 #           written. Asleep (QEMU says "suspended"), three seconds, then
 #           woken. After: the shell answers, `uptime` has gone on by at
 #           least the time asleep (never backwards), the file written
@@ -40,6 +42,7 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 10 || fail "the lid SSDT could not be made"
+python3 -I "$TOOL" "$LOG.power.aml" --device-power 1 || fail "the device power SSDT could not be made"
 S3="-global PIIX4_PM.disable_s3=0 -global ICH9-LPC.disable_s3=0"
 
 echo "Booting, suspending from the shell (log: $LOG.1)..."
@@ -47,10 +50,16 @@ STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'echo before-sleep > 
 STEPS="$STEPS $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'cat before.txt') ret ~ $(keys 'echo after-the-wake > after.txt') ret ~ $(keys 'cat after.txt') ret ~"
 STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
-DISK=$DISK SMP=1 KEYS="$STEPS" QEMU_ARGS="$S3 -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
+DISK=$DISK SMP=1 KEYS="$STEPS" QEMU_ARGS="$S3 -acpitable file=$LOG.power.aml -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^\[power\] suspend: S3 is sleep type [0-9]+/[0-9]+ \(\\_S3\)$' "power did not find S3 (\\_S3 and the kernel's handle)"
 has "$LOG.1" '^\[acpi\] suspend: to S3 ' "the kernel did not start the sleep"
+# devpower-2: the fake SSDT's device (_PS0/_PS3/_PSW, wake GPE 0x0e)
+# and lid (wake GPE 0x0d): to D3 and armed before, to D0 after.
+has "$LOG.1" '^\[power\] ACPI: 2 devices with power methods or a wake GPE; waking from S3 by GPE \[d, e\]$' "power did not find the devices' power methods and wake GPEs"
+has "$LOG.1" '^\[power\] suspend: before the sleep, 2 device power methods run$' "the devices were not put to D3 and told to wake"
+has "$LOG.1" '^\[power\] suspend: 2 of 2 wake GPEs enabled$' "the wake GPEs were not enabled"
+has "$LOG.1" '^\[power\] suspend: after the wake, 2 device power methods run$' "the devices were not brought back to D0"
 has "$LOG.1" '^\[acpi\] suspend: awake after [0-9]+ s' "the machine did not come back through the waking vector"
 has "$LOG.1" '^\[power\] suspend: ACPI mode, the button, [0-9]+ GPEs and the EC put back$' "power did not put its registers back"
 has "$LOG.1" '^\[init\] woke from S3: restarted after the resume:.* disk' "init did not restart the disk's driver"
