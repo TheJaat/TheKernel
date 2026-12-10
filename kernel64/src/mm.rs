@@ -41,12 +41,13 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ops::Range;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_ACPI_NVS, MEMORY_ACPI_RECLAIMABLE};
 use kernel64::memory::addr::{
     align_down, align_up, phys_to_virt, set_physical_offset, PhysAddr, VirtAddr, PAGE_SIZE,
 };
+use kernel64::memory::ahead::Ahead;
 use kernel64::memory::frame::FrameAllocator;
 use heap::{magazines, Heap};
 use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
@@ -157,6 +158,79 @@ pub fn program_frame() -> Option<PhysAddr> {
     cache.count -= 1;
     CACHED.fetch_sub(1, Ordering::Relaxed);
     Some(PhysAddr::new(cache.frames[cache.count]))
+}
+
+/// Each CPU's frames zeroed ahead by its idle loop (spawn-6,
+/// `kernel64::memory::ahead`). Taken by that CPU's page faults; the idle
+/// thread, which fills it, never moves. Lock order: as CPU_CACHES.
+static ZERO_AHEAD: [IrqLock<Ahead>; kernel64::smp::MAX_CPUS] = [const { IrqLock::new(Ahead::new()) }; kernel64::smp::MAX_CPUS];
+
+/// Frames in the CPUs' zeroed pools: free, though not the allocator's.
+static ZEROED: AtomicUsize = AtomicUsize::new(0);
+
+/// Faults that found a frame zeroed ahead, and those that zeroed their
+/// own (spawn-6's measure: `zero_ahead_counts`).
+static AHEAD_HITS: AtomicU64 = AtomicU64::new(0);
+static AHEAD_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// A zeroed frame for a program's page (spawn-6): one this CPU's idle
+/// loop zeroed ahead, or else `program_frame`'s, zeroed here. None rather
+/// than a frame of the kernel's reserve (K85).
+pub fn zeroed_program_frame() -> Option<PhysAddr> {
+    let ready = ZERO_AHEAD[mmu_cpu()].lock().take();
+    if let Some(frame) = ready {
+        ZEROED.fetch_sub(1, Ordering::Relaxed);
+        AHEAD_HITS.fetch_add(1, Ordering::Relaxed);
+        return Some(PhysAddr::new(frame));
+    }
+    let frame = program_frame()?;
+    // SAFETY: a fresh frame, through the direct map. Zeroed: what its
+    // last owner left there must not be seen.
+    unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    AHEAD_MISSES.fetch_add(1, Ordering::Relaxed);
+    Some(frame)
+}
+
+/// One step of an idle CPU's work ahead (spawn-6): zeroes one frame into
+/// this CPU's pool, if it is not full and memory is plentiful
+/// (`ahead::worth_zeroing`). The zeroing is done with interrupts as they
+/// are - on, in the idle loop - and no lock held: a thread woken
+/// meanwhile waits for this one frame at most. True if it zeroed one.
+pub fn zero_one_ahead() -> bool {
+    let cpu = mmu_cpu();
+    let worth = {
+        let pool = ZERO_AHEAD[cpu].lock();
+        !pool.is_full() && with_frames(|frames| kernel64::memory::ahead::worth_zeroing(&pool, frames.free_frames(), frames.reserve()))
+    };
+    if !worth {
+        return false;
+    }
+    let Some(frame) = program_frame() else { return false };
+    // SAFETY: as in `zeroed_program_frame`.
+    unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    let kept = ZERO_AHEAD[cpu].lock().put(frame.as_u64());
+    match kept {
+        Ok(()) => {
+            ZEROED.fetch_add(1, Ordering::Relaxed);
+        }
+        // Filled meanwhile (the thread moved): back to the allocator.
+        Err(frame) => with_frames(|frames| frames.free(PhysAddr::new(frame))),
+    }
+    true
+}
+
+/// Free frames wherever they are: the allocator's, and those in the
+/// CPUs' caches and zeroed pools (spawn-6). An idle CPU moves frames
+/// from the first to the others at any moment, so a count of the
+/// allocator's alone can drop while nothing was used.
+pub fn free_frames_anywhere() -> usize {
+    with_frames(|frames| frames.free_frames()) + CACHED.load(Ordering::Relaxed) + ZEROED.load(Ordering::Relaxed)
+}
+
+/// Page faults that found a frame zeroed ahead, and those that zeroed
+/// their own, since boot (spawn-6).
+pub fn zero_ahead_counts() -> (u64, u64) {
+    (AHEAD_HITS.load(Ordering::Relaxed), AHEAD_MISSES.load(Ordering::Relaxed))
 }
 
 fn mmu_cpu() -> usize {
@@ -911,7 +985,7 @@ pub fn boot_free_frames() -> u64 {
 pub fn unused_frames() -> usize {
     let waiting = SLOTS.lock().free.len();
     let heap_pages = HEAP.state.lock().heap.total() / PAGE_SIZE as usize;
-    let cached = CACHED.load(Ordering::Relaxed);
+    let cached = CACHED.load(Ordering::Relaxed) + ZEROED.load(Ordering::Relaxed);
     with_memory(|_, frames| frames.free_frames()) + cached + waiting * STACK_PAGES as usize + heap_pages
 }
 

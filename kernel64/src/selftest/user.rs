@@ -74,6 +74,11 @@ pub fn user() {
         crate::spaces::FORGOT.load(Relaxed),
         if crate::arch::mmu::tags_on() { "" } else { " (no PCIDs on this CPU: every switch forgets)" }
     );
+    // spawn-6: how many of the page faults so far found a frame zeroed
+    // ahead by an idle CPU. A measure for the night's logs, not a check:
+    // a busy boot leaves its CPUs little idle time.
+    let (ready, own) = mm::zero_ahead_counts();
+    kprintln!("[selftest] zeroed ahead: {ready} page faults took a frame an idle CPU had zeroed, {own} zeroed their own");
     if crate::arch::spec::dropping() {
         kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
     }

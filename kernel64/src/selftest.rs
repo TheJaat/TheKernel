@@ -204,10 +204,12 @@ fn heap() {
     assert_eq!(used_after, used_before, "dropping everything did not free everything");
     // The 4 MiB gone left a free tail: given back, its frames free again
     // (K85).
-    let free_before = mm::with_frames(|frames| frames.free_frames());
+    // Counted wherever they are: an idle CPU may move frames from the
+    // allocator to its zeroed pool meanwhile (spawn-6).
+    let free_before = mm::free_frames_anywhere();
     let pages = mm::trim_heap();
     let (_, total_trimmed) = mm::heap_usage();
-    let free_after = mm::with_frames(|frames| frames.free_frames());
+    let free_after = mm::free_frames_anywhere();
     assert!(pages > 0, "the heap gave nothing back");
     assert_eq!(total_trimmed + pages * kernel64::memory::addr::PAGE_SIZE as usize, total_after, "the heap's size did not come down by what it gave back");
     assert!(free_after >= free_before + pages, "the frames given back are not free");

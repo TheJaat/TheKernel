@@ -256,6 +256,10 @@ impl kernel64::sched::IdleCpu for IdleHere {
     fn write_queued(&mut self) -> bool {
         crate::console::write_queued()
     }
+    /// A frame zeroed for the next page fault on this CPU (spawn-6).
+    fn work_ahead(&mut self) -> bool {
+        crate::mm::zero_one_ahead()
+    }
     fn disable_interrupts(&mut self) {
         arch::disable_interrupts();
     }
