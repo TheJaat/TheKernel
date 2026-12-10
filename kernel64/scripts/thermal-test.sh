@@ -16,7 +16,8 @@
 #   boot 3: no zone; a battery at 30000 of 45000 mWh, discharging at
 #           10000 mW, and its adapter unplugged: `power` reads both and
 #           tells the kernel the source is the battery, so `profile auto`
-#           is the saver; `profile balanced` leaves auto;
+#           is the saver; `profile balanced` leaves auto; `battery`
+#           shows it (battery-2: 66%, 3:00 left, on battery);
 #   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
@@ -76,7 +77,7 @@ has "$LOG.2" '^\[power\] thermal: \\_TZ_\.TZ00 at 105\.0 °C, at or over its cri
 has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off cleanly"
 
 echo "Booting on a fake battery (log: $LOG.3)..."
-STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~"
+STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
@@ -84,6 +85,9 @@ has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was n
 has "$LOG.3" '^\[power\] the power source: the battery - told to the kernel$' "the kernel was not told the source"
 has "$LOG.3" '^profile: saver \(auto: on battery\)' "profile auto was not the saver on battery"
 has "$LOG.3" '^profile: balanced - ' "profile balanced did not leave auto"
+# battery-2: the shell's `battery`, power's Batteries through init:
+# 30000 of 45000 mWh is 66%, at 10000 mW three hours left.
+has "$LOG.3" '^battery: 66%, discharging at 10000 mW, 3:00 left; on battery$' "the shell's battery did not show the battery"
 
 echo "Booting with an EC declared and none there (log: $LOG.4)..."
 STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~"
