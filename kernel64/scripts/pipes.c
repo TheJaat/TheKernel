@@ -348,8 +348,9 @@ static int lists(const char *path, const char *name)
     return found;
 }
 
-/* Names longer than 27 bytes, on TaajFS since version 5: up to NAME_MAX
- * (64), in two of a directory's slots. pipe-test.sh reads the files left
+/* Names longer than 27 bytes, on TaajFS since version 5: here up to 64,
+ * in two of a directory's slots (NAME_MAX is 255 since the file
+ * protocol's version 2 - J118; clong checks those). pipe-test.sh reads the files left
  * here off the disk afterwards, with the host's tool. */
 static void long_names(void)
 {
@@ -357,7 +358,7 @@ static void long_names(void)
     const char *most = "the-longest-name-a-file-may-have-here-is-sixty-four-bytes-long.c";
     const char *dir = "a-directory-of-forty-bytes-in-its-name.d";
     char path[160];
-    check(NAME_MAX == 64 && strlen(file) == 50 && strlen(most) == 64 && strlen(dir) == 40, "NAME_MAX is 64");
+    check(NAME_MAX == 255 && strlen(file) == 50 && strlen(most) == 64 && strlen(dir) == 40, "NAME_MAX is 255");
 
     int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0 && write(fd, "long\n", 5) == 5 && close(fd) == 0, "a file of a 50-byte name made and written");
@@ -373,7 +374,7 @@ static void long_names(void)
     memset(too_long, 'n', NAME_MAX + 1);
     too_long[NAME_MAX + 1] = 0;
     errno = 0;
-    check(open(too_long, O_WRONLY | O_CREAT, 0644) == -1 && errno == ENAMETOOLONG, "65 bytes: ENAMETOOLONG");
+    check(open(too_long, O_WRONLY | O_CREAT, 0644) == -1 && errno == ENAMETOOLONG, "NAME_MAX + 1 bytes: ENAMETOOLONG");
     errno = 0;
     check(mkdir(too_long, 0755) == -1 && errno == ENAMETOOLONG && !lists(".", too_long), "for mkdir too, and nothing made");
 
