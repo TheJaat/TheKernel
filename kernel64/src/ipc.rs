@@ -86,6 +86,10 @@ pub enum Object {
     /// A scheduling context (K97): a priority and a budget, which a
     /// thread may take on (SCHED_CONTEXT_BIND).
     SchedContext(Arc<kernel64::policy::SchedContext>),
+    /// A process's next self, ready for PROCESS_EXEC (J57). Held, until
+    /// the exec takes it; dropped, the exec is given up.
+    #[allow(dead_code)]
+    Prepared(Arc<process::Prepared>),
 }
 
 /// A handle in flight: the object and the rights it travels with.
@@ -708,14 +712,43 @@ pub fn ioports_enable(handle: Handle) -> Result<u64, Error> {
 /// Starts one of the programs built into the kernel image, giving it
 /// startup handles taken from the caller.
 pub fn spawn(launcher: Handle, name: u64, name_length: u64, pairs: u64, count: u64, argument: u64) -> Result<u64, Error> {
-    spawn_from(launcher, None, name, name_length, pairs, count, argument)
+    spawn_from(launcher, None, name, name_length, pairs, count, argument, None)
 }
 
 /// Starts a program from an ELF file in the memory object `image`. The
 /// rest of the arguments are in user memory, at `request`.
 pub fn spawn_image(launcher: Handle, image: Handle, request: u64) -> Result<u64, Error> {
     let words = handles_from_user(request, abi::SPAWN_REQUEST_WORDS as u64)?;
-    spawn_from(launcher, Some(image), words[0], words[1], words[2], words[3], words[4])
+    spawn_from(launcher, Some(image), words[0], words[1], words[2], words[3], words[4], None)
+}
+
+/// PROCESS_PREPARE (J57). With no launcher, image or request: a ticket -
+/// a handle to the caller's own process, with no right but TRANSFER,
+/// which it sends with its exec request to init, so that init can name
+/// it here. Otherwise init's half: as PROCESS_SPAWN_IMAGE (or
+/// PROCESS_SPAWN, for an image of 0), the request one word longer - the
+/// handle of the process to prepare for (a ticket) - and the program
+/// loaded as that process's next self: its pid, its account. Returns a
+/// handle to the Prepared, for init to send back; only that process can
+/// exec it (PROCESS_EXEC).
+pub fn prepare(launcher: Handle, image: Handle, request: u64) -> Result<u64, Error> {
+    let process = me()?;
+    if launcher == 0 && image == 0 && request == 0 {
+        let ticket = Object::Process(Arc::clone(&process));
+        return process.handles.lock().insert(ticket, Rights(rights::TRANSFER));
+    }
+    let words = handles_from_user(request, abi::EXEC_REQUEST_WORDS as u64)?;
+    let requester = match process.handles.lock().get(words[abi::SPAWN_REQUEST_WORDS], Rights(0))? {
+        Object::Process(requester) => Arc::clone(requester),
+        _ => return Err(Error::WrongType),
+    };
+    // Running, and not already being moved: an exec that ends it, or an
+    // end, has its own way.
+    if !requester.running() {
+        return Err(Error::InvalidArgument);
+    }
+    let image = (image != 0).then_some(image);
+    spawn_from(launcher, image, words[0], words[1], words[2], words[3], words[4], Some(requester))
 }
 
 fn spawn_from(
@@ -726,6 +759,9 @@ fn spawn_from(
     pairs: u64,
     count: u64,
     argument: u64,
+    // J57: the process this is the next self of (PROCESS_PREPARE), or
+    // None for a new process.
+    exec_for: Option<Arc<process::Process>>,
 ) -> Result<u64, Error> {
     if name_length > abi::PROGRAM_NAME_MAX || count > abi::SPAWN_HANDLES_MAX {
         return Err(Error::InvalidArgument);
@@ -758,7 +794,15 @@ fn spawn_from(
     }
     // Counted against its starter while it runs (K103): refused at the
     // limit, before anything is loaded.
-    let started = account::Charge::take(&process.account, account::Object::Processes, 1).ok_or(Error::OutOfMemory)?;
+    // An exec's next self is no new process: nothing counted (J57).
+    let started = match exec_for {
+        Some(_) => None,
+        None => Some(account::Charge::take(&process.account, account::Object::Processes, 1).ok_or(Error::OutOfMemory)?),
+    };
+    // The limit after an exec (J57, "the one rule"): the smaller of the
+    // file maker's (below) and the requester's now - which holds any
+    // limit put on it from outside.
+    let mut exec_limit = exec_for.as_ref().map(|requester| requester.account.limit());
     let name = core::str::from_utf8(&name).ok().filter(|name| !name.is_empty());
     // The file: built in, or in the caller's memory object.
     //
@@ -777,7 +821,10 @@ fn spawn_from(
     let loaded = match image {
         None => {
             let (program, file) = name.and_then(crate::programs::find).ok_or(Error::NotFound)?;
-            process::load(program, file)
+            match &exec_for {
+                Some(requester) => process::load_limited_as(program, file, None, requester),
+                None => process::load(program, file),
+            }
         }
         Some(image) => {
             let object = match process.handles.lock().get(image, Rights(rights::READ))? {
@@ -791,18 +838,27 @@ fn spawn_from(
             // The limit of whoever made the file's object: the program
             // that asked for this one (process::load_limited says why).
             let limit = object.account().map(|account| account.limit());
+            if let (Some(exec), Some(limit)) = (exec_limit.as_mut(), limit) {
+                *exec = (*exec).min(limit);
+            }
             inherited = object.maker_priority();
             // Sealed, nobody can change it (J58), and its read-only pages
             // are shared (J29). Otherwise held only here and by the
             // caller, whose threads wait in this call, it is read as it
             // is; held anywhere else, it is copied first.
-            if object.sealed() {
-                process::load_sealed(program, &object, limit)
-            } else if Arc::strong_count(&object) == 2 {
-                process::load_limited(program, &*object, limit)
-            } else {
-                let copy = object.copy().ok_or(Error::OutOfMemory)?;
-                process::load_limited(program, &copy, limit)
+            match &exec_for {
+                Some(requester) if object.sealed() => process::load_sealed_as(program, &object, limit, requester),
+                Some(requester) if Arc::strong_count(&object) == 2 => process::load_limited_as(program, &*object, limit, requester),
+                Some(requester) => {
+                    let copy = object.copy().ok_or(Error::OutOfMemory)?;
+                    process::load_limited_as(program, &copy, limit, requester)
+                }
+                None if object.sealed() => process::load_sealed(program, &object, limit),
+                None if Arc::strong_count(&object) == 2 => process::load_limited(program, &*object, limit),
+                None => {
+                    let copy = object.copy().ok_or(Error::OutOfMemory)?;
+                    process::load_limited(program, &copy, limit)
+                }
             }
         }
     };
@@ -825,7 +881,8 @@ fn spawn_from(
     })?;
 
     // The child holds its count in its starter's account until it ends.
-    *loaded.started_by.lock() = Some(started);
+    // (An exec's next self takes the requester's at the exec, j57-4.)
+    *loaded.started_by.lock() = started;
 
     // A child takes the priority of the one who asked for it - its
     // `nice` (K190, journal entry 130) - the way it takes its memory
@@ -842,6 +899,13 @@ fn spawn_from(
     let handles: Vec<Handle> = pairs.iter().map(|&(h, _)| h).collect();
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
     let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
+    // J57: made ready, parked, and handed to init to send back. TRANSFER
+    // only: init passes it on; only the requester can use it.
+    if let (Some(requester), Some(limit)) = (exec_for, exec_limit) {
+        let prepared = process::prepare(loaded, &requester, given, argument, limit);
+        kprintln!("[process] {} {:?}: an exec prepared ({:?})", requester.pid, requester.name, prepared.process().name);
+        return table.insert(Object::Prepared(Arc::new(prepared)), Rights(rights::TRANSFER));
+    }
     process::start(&loaded, given, argument);
     // The handle lets its holder wait for the process, end it, and debug
     // it (K142); and pass it on (the shell's `run` relies on it), so that

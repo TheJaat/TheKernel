@@ -867,6 +867,9 @@ pub const THREADS_MAX: usize = 64;
 
 /// The u64s process_spawn_image's request holds.
 pub const SPAWN_REQUEST_WORDS: usize = 5;
+/// PROCESS_PREPARE's request (J57): SPAWN_REQUEST_WORDS, then the handle
+/// of the process to prepare for (its ticket).
+pub const EXEC_REQUEST_WORDS: usize = SPAWN_REQUEST_WORDS + 1;
 /// The largest program file process_spawn_image accepts: 512 MiB. The
 /// file is read where it lies, in the memory object (copied first only
 /// if someone else could change it), so the limit is a guard against a

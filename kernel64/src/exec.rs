@@ -54,6 +54,11 @@ pub const ENDING: u32 = 2;
 pub const REPLACED: u32 = 3;
 /// Ended: its exit code is final.
 pub const ENDED: u32 = 4;
+/// Prepared for an exec, not yet in its process's place (Track A's
+/// review, item 4): neither an exec nor an end can begin on it, and the
+/// process list does not show it - its pid is still the old record's.
+/// `Life::run` makes it Running, at the swap.
+pub const PREPARED: u32 = 5;
 
 /// The longest forward `now` follows. Each stub alive is moved on to
 /// the newest record at every exec, so the chain is one hop, two while an
@@ -81,6 +86,17 @@ pub enum Begin {
 impl Life {
     pub const fn new() -> Life {
         Life(AtomicU32::new(RUNNING))
+    }
+
+    /// A prepared record's (PREPARED).
+    pub const fn prepared() -> Life {
+        Life(AtomicU32::new(PREPARED))
+    }
+
+    /// A prepared record takes its process's place: Running.
+    pub fn run(&self) {
+        let was = self.0.compare_exchange(PREPARED, RUNNING, Ordering::AcqRel, Ordering::Acquire);
+        debug_assert_eq!(was, Ok(PREPARED), "a record run that was not prepared");
     }
 
     pub fn get(&self) -> u32 {
@@ -143,6 +159,11 @@ pub struct Link<T> {
 impl<T> Link<T> {
     pub const fn new() -> Link<T> {
         Link { life: Life::new(), next: SpinLock::new(None), before: SpinLock::new(Vec::new()) }
+    }
+
+    /// A prepared record's link (PREPARED).
+    pub const fn prepared() -> Link<T> {
+        Link { life: Life::prepared(), next: SpinLock::new(None), before: SpinLock::new(Vec::new()) }
     }
 
     /// The record that replaced this one, if any.
@@ -359,6 +380,12 @@ mod tests {
         life.replaced();
         assert_eq!(life.begin_end(), Begin::No(REPLACED));
         assert_eq!(life.begin_exec(), Err(REPLACED));
+        // A prepared record: nothing begins on it until it runs.
+        let life = Life::prepared();
+        assert_eq!(life.begin_end(), Begin::No(PREPARED));
+        assert_eq!(life.begin_exec(), Err(PREPARED));
+        life.run();
+        assert_eq!(life.begin_end(), Begin::Won);
     }
 
     #[test]

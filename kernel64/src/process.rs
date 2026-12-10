@@ -189,9 +189,33 @@ pub struct Process {
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
+    /// The pages of its own it has counted against `account` and not
+    /// given back (J57): its file's, its stack's, reserved memory's as
+    /// touched - not memory objects', which give theirs back themselves.
+    /// Given back when its tables go (`Drop`): an exec's records share
+    /// one account, and the old record's pages must not stay counted
+    /// once they are freed - nor a prepared record's that never ran.
+    own_pages: AtomicU64,
     /// Its count in its parent's account (K103), given back when it
     /// ends; None for what the kernel started.
     pub started_by: IrqLock<Option<account::Charge>>,
+}
+
+impl Process {
+    /// Counts `pages` of its own against its account, if they fit.
+    fn charge_own(&self, pages: u64) -> bool {
+        let fits = self.account.charge(pages);
+        if fits {
+            self.own_pages.fetch_add(pages, Ordering::AcqRel);
+        }
+        fits
+    }
+
+    /// Gives back `pages` of its own counted earlier.
+    fn uncharge_own(&self, pages: u64) {
+        self.own_pages.fetch_sub(pages, Ordering::AcqRel);
+        self.account.uncharge(pages);
+    }
 }
 
 impl kernel64::exec::Record for Process {
@@ -303,7 +327,7 @@ impl Process {
     /// the page `shared` is in, with the same access: for the debugger's
     /// write (J29). Returns the new frame. The caller tells the CPUs.
     fn own_copy(&self, tables: &mut PageTables, at: u64, shared: PhysAddr, flags: Flags) -> Result<PhysAddr, Error> {
-        if !self.account.charge(1) {
+        if !self.charge_own(1) {
             return Err(Error::OutOfMemory);
         }
         let page = VirtAddr::new(at & !(PAGE_SIZE - 1));
@@ -326,7 +350,7 @@ impl Process {
         match copied {
             Some(frame) => Ok(frame),
             None => {
-                self.account.uncharge(1);
+                self.uncharge_own(1);
                 Err(Error::OutOfMemory)
             }
         }
@@ -445,6 +469,12 @@ impl Process {
         })
     }
 
+    /// Whether this record is its process, running (J57): not prepared,
+    /// replaced, ending or ended.
+    pub fn running(&self) -> bool {
+        self.link.life.get() == kernel64::exec::RUNNING
+    }
+
     /// Whether this record was replaced by an exec (J57): a stub, which
     /// the process list skips.
     pub fn replaced(&self) -> bool {
@@ -475,6 +505,11 @@ impl Drop for Process {
         // with the rest of the fields.
         if let Some(tables) = self.tables.lock().take() {
             mm::with_frames(|frames| tables.destroy(frames));
+            // Its own pages are freed: no longer counted (J57). For a
+            // process with an account of its own this changes nothing
+            // anyone reads; for a record an exec replaced, or one
+            // prepared and never run, the account goes on.
+            self.account.uncharge(self.own_pages.swap(0, Ordering::AcqRel));
         }
     }
 }
@@ -665,7 +700,7 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     crate::tlb::shootdown(&process, range);
     if !taken.is_empty() {
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
-        process.account.uncharge(taken.len() as u64);
+        process.uncharge_own(taken.len() as u64);
     }
     drop(mapping); // an object's last reference, maybe: frees its frames
     Ok(0)
@@ -784,7 +819,7 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     if !taken.is_empty() {
         crate::tlb::shootdown(&process, range);
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
-        process.account.uncharge(taken.len() as u64);
+        process.uncharge_own(taken.len() as u64);
     }
     Ok(0)
 }
@@ -1020,14 +1055,14 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     if window < range.start || window + BIG > range.end || protections.uniform(window..window + BIG) != Some(access) {
         return false;
     }
-    if !tables.window_is_empty(VirtAddr::new(window)) || !process.account.charge(BIG / PAGE_SIZE) {
+    if !tables.window_is_empty(VirtAddr::new(window)) || !process.charge_own(BIG / PAGE_SIZE) {
         return false;
     }
     let block = mm::with_frames(|frames| {
         if frames.program_can_take(BIG_PAGE_FRAMES) { frames.allocate_block(BIG_PAGE_ORDER) } else { None }
     });
     let Some(block) = block else {
-        process.account.uncharge(BIG / PAGE_SIZE);
+        process.uncharge_own(BIG / PAGE_SIZE);
         return false;
     };
     // SAFETY: a fresh block, through the direct map. Zeroed, as every
@@ -1035,7 +1070,7 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     unsafe { phys_to_virt(block).as_mut_ptr::<u8>().write_bytes(0, BIG as usize) };
     if tables.map(VirtAddr::new(window), block, PageSize::Size2M, flags, &mut mm::LockedFrames).is_err() {
         mm::with_frames(|frames| frames.free_block(block, BIG_PAGE_ORDER));
-        process.account.uncharge(BIG / PAGE_SIZE);
+        process.uncharge_own(BIG / PAGE_SIZE);
         return false;
     }
     mmu::commit_mappings();
@@ -1136,7 +1171,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     if fill_big(process, mappings, tables, address, access, flags) {
         return Fault::Filled;
     }
-    if !process.account.charge(1) {
+    if !process.charge_own(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     // A program's page: never one of the kernel's reserve (K85); from
@@ -1153,7 +1188,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         Some(())
     });
     if mapped.is_none() {
-        process.account.uncharge(1);
+        process.uncharge_own(1);
         return Fault::NoMemory;
     }
     mmu::commit_mappings();
@@ -1174,11 +1209,11 @@ fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physic
         mmu::commit_mappings();
         return Fault::Filled;
     }
-    if !process.account.charge(1) {
+    if !process.charge_own(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     let Some(frame) = mm::program_frame() else {
-        process.account.uncharge(1);
+        process.uncharge_own(1);
         return Fault::NoMemory;
     };
     // SAFETY: a fresh frame, through the direct map. Zeroed, as the page
@@ -1256,7 +1291,9 @@ pub fn all() -> Vec<Arc<Process>> {
     all.retain(|p| p.strong_count() > 0);
     // A record an exec replaced (J57) is a stub: the process is listed
     // once, as the record it is now, with the same pid.
-    all.iter().filter_map(|p| p.upgrade()).filter(|p| !p.replaced()).collect()
+    // A record prepared for an exec and not yet run (J57) is not the
+    // process either.
+    all.iter().filter_map(|p| p.upgrade()).filter(|p| !p.replaced() && p.link.life.get() != kernel64::exec::PREPARED).collect()
 }
 
 /// Wakes everyone in `process_wait` whenever any process ends.
@@ -1287,7 +1324,24 @@ pub fn load(name: &str, file: &(impl elf::Source + ?Sized)) -> Result<Loaded, Lo
 /// into an object of its own, and cannot make one counted against
 /// anyone else.
 pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Option<u64>) -> Result<Loaded, LoadError> {
-    load_from(name, file, limit, None)
+    load_from(name, file, limit, None, None)
+}
+
+/// Who a program is loaded as (J57): a process of its own (None), or
+/// the next self of `Some(requester)` - its pid and its account, so that
+/// old and new are counted together until the exec (peak memory is
+/// both) and the pid and account never change.
+pub type LoadAs<'a> = Option<&'a Arc<Process>>;
+
+/// `load_limited` for an exec (J57): the requester's next self.
+pub fn load_limited_as(name: &str, file: &(impl elf::Source + ?Sized), limit: Option<u64>, requester: &Arc<Process>) -> Result<Loaded, LoadError> {
+    load_from(name, file, limit, None, Some(requester))
+}
+
+/// `load_sealed` for an exec (J57).
+pub fn load_sealed_as(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>, requester: &Arc<Process>) -> Result<Loaded, LoadError> {
+    debug_assert!(object.sealed());
+    load_from(name, &**object, limit, Some(object), Some(requester))
 }
 
 /// `load_limited` from a sealed memory object (J29): its read-only pages
@@ -1296,7 +1350,7 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
 /// can exist (J58). The rest is copied, as from any file.
 pub fn load_sealed(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>) -> Result<Loaded, LoadError> {
     debug_assert!(object.sealed());
-    load_from(name, &**object, limit, Some(object))
+    load_from(name, &**object, limit, Some(object), None)
 }
 
 /// The frame of `object` that holds file offset `offset`, if a page of
@@ -1313,6 +1367,7 @@ fn load_from(
     file: &(impl elf::Source + ?Sized),
     limit: Option<u64>,
     shared: Option<&Arc<MemoryObject>>,
+    load_as: LoadAs,
 ) -> Result<Loaded, LoadError> {
     // Below the mapping area, and off its first page's neighbour.
     let mut image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
@@ -1326,7 +1381,13 @@ fn load_from(
     if let Some(limit) = limit {
         pages = pages.min(limit);
     }
-    let account = Arc::new(Account::new(pages));
+    // An exec's (J57): the requester's own account, its limit as it is
+    // - the smaller one (the file's maker's, or the machine's) is put on
+    // it at the exec (`Prepared::limit`), since a limit only goes down.
+    let account = match load_as {
+        Some(requester) => Arc::clone(&requester.account),
+        None => Arc::new(Account::new(pages)),
+    };
 
     // SAFETY: frames are reached through the direct map.
     let mut tables = mm::with_memory(|kernel, frames| unsafe {
@@ -1341,6 +1402,7 @@ fn load_from(
     };
 
     let mut pages_shared = 0u64;
+    let mut own = 0u64;
     let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
     let loaded = mm::with_frames(|frames| -> Result<(), LoadError> {
         // A page at `virt`: zeroed, then `bytes` of the file from
@@ -1372,11 +1434,14 @@ fn load_from(
                     .map(VirtAddr::new(virt), frame, PageSize::Size4K, flags.without(Flags::WRITABLE) | Flags::USER, frames)
                     .map_err(|_| LoadError::OutOfMemory);
             }
-            // Counted before it is taken. (If loading fails, the account
-            // goes with the half-made process: nothing to give back.)
+            // Counted before it is taken, and remembered (J57): the
+            // record's own pages, given back when its tables go - and
+            // here if loading fails, since the account may be a running
+            // process's (an exec's).
             if !account.charge(1) {
                 return Err(LoadError::OverLimit);
             }
+            own += 1;
             let frame = frames.allocate_for_program().ok_or(LoadError::OutOfMemory)?;
             let page = phys_to_virt(frame).as_mut_ptr::<u8>();
             // SAFETY: a fresh frame, reached through the direct map, and
@@ -1444,6 +1509,7 @@ fn load_from(
     });
     if let Err(error) = loaded {
         mm::with_frames(|frames| tables.destroy(frames));
+        account.uncharge(own);
         return Err(error);
     }
 
@@ -1455,14 +1521,17 @@ fn load_from(
     // fixed address stays there.
     let (stack_top, mappings) = randomized_layout();
     let process = Arc::new(Process {
-        pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
+        // An exec's next self keeps the pid (J57).
+        pid: load_as.map_or_else(|| NEXT_PID.fetch_add(1, Ordering::Relaxed), |requester| requester.pid),
         name: String::from(name),
         root: tables.root().as_u64(),
         space: crate::spaces::Space::new(),
         user_root,
         tables: IrqLock::new(Some(tables)),
         exit_code: AtomicI64::new(RUNNING),
-        link: kernel64::exec::Link::new(),
+        // A record prepared for an exec (J57) is Prepared until the swap:
+        // not listed, nothing begins on it.
+        link: if load_as.is_some() { kernel64::exec::Link::prepared() } else { kernel64::exec::Link::new() },
         cpu_ns: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
         sched_affinity: AtomicU64::new(u64::MAX),
@@ -1491,6 +1560,7 @@ fn load_from(
         mappings: IrqLock::new(mappings),
         stack: stack_top - image.stack..stack_top,
         account,
+        own_pages: AtomicU64::new(own),
         started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
         image: shared.filter(|_| pages_shared > 0).cloned(),
@@ -1640,6 +1710,138 @@ pub fn exit_thread(clear: u64) -> ! {
         end_current(0, format_args!("exited with code 0, as its last thread ended"));
     }
     threads::exit()
+}
+
+// ---- exec (J57) -------------------------------------------------------
+
+/// A process's next self, prepared by PROCESS_PREPARE and waiting for
+/// PROCESS_EXEC (J57): everything the exec needs, allocated now, so that
+/// the exec, past its point of no return, cannot fail - the record, its
+/// tables and pages, its handle table and startup handles, its place in
+/// the process list, and its main thread, made and parked at a gate.
+/// Only the process it was prepared for may exec it (`is_for`): tied to
+/// that process's record itself, not to its pid. Dropped without an
+/// exec - its handle closed, or its process gone - the thread leaves at
+/// the gate, and the record goes with it, its pages given back.
+#[allow(dead_code)] // the exec (j57-4) reads the rest
+pub struct Prepared {
+    requester: Weak<Process>,
+    process: Arc<Process>,
+    thread: ThreadId,
+    gate: Arc<Gate>,
+    /// The memory limit after the exec (condition 3, "the one rule"): the
+    /// smaller of the program file maker's and the requester's at the
+    /// time - which holds any limit put on it from outside - in pages.
+    pub limit: u64,
+    /// startup::LOG and the rest of the startup word, as given.
+    pub argument: u64,
+}
+
+/// Where a prepared main thread waits (J57).
+pub struct Gate {
+    state: core::sync::atomic::AtomicU8,
+    queue: threads::WaitQueue,
+}
+
+const GATE_SHUT: u8 = 0;
+const GATE_OPEN: u8 = 1;
+const GATE_ABANDONED: u8 = 2;
+
+impl Gate {
+    fn new() -> Gate {
+        Gate { state: core::sync::atomic::AtomicU8::new(GATE_SHUT), queue: threads::WaitQueue::new() }
+    }
+
+    /// Opens it (exec) or abandons it (no exec), once: the first says.
+    fn leave(&self, how: u8) -> bool {
+        let first = self.state.compare_exchange(GATE_SHUT, how, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        self.queue.wake_all();
+        first
+    }
+
+    /// Waits until it is opened (true) or abandoned (false). A wait cut
+    /// short waits again: nothing can be sent to a thread of a process
+    /// that is not running yet.
+    fn pass(&self) -> bool {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                GATE_SHUT => {
+                    let _ = self.queue.wait_while(|| self.state.load(Ordering::Acquire) == GATE_SHUT);
+                }
+                state => return state == GATE_OPEN,
+            }
+        }
+    }
+}
+
+impl Prepared {
+    /// Whether `process` is the one this was prepared for: the same
+    /// record, alive.
+    #[allow(dead_code)] // PROCESS_EXEC's check (j57-4)
+    pub fn is_for(&self, process: &Arc<Process>) -> bool {
+        core::ptr::eq(self.requester.as_ptr(), Arc::as_ptr(process))
+    }
+
+    /// The record that takes the process's place.
+    pub fn process(&self) -> &Arc<Process> {
+        &self.process
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        // Not exec'd: its thread leaves at the gate. (After an exec the
+        // gate is open, and this does nothing.)
+        if self.gate.leave(GATE_ABANDONED) {
+            kprintln!("[process] {} {:?}: a prepared exec was given up", self.process.pid, self.process.name);
+        }
+    }
+}
+
+/// PROCESS_PREPARE's kernel half (J57): `loaded` (`load_limited_as`,
+/// `load_sealed_as`) made ready to take `requester`'s place - its startup
+/// handles in its table, and its main thread made and parked at a gate.
+/// Nothing runs until the exec opens the gate.
+pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, Rights)>, argument: u64, limit: u64) -> Prepared {
+    let process = loaded.process;
+    debug_assert_eq!(process.link.life.get(), kernel64::exec::PREPARED);
+    let count = handles.len() as u64;
+    {
+        let mut table = process.handles.lock();
+        for (n, (object, rights)) in handles.into_iter().enumerate() {
+            let handle = table.insert(object, rights).expect("a fresh table has room");
+            debug_assert_eq!(handle, n as u64 + 1, "startup handles are 1..=n");
+        }
+    }
+    let entry = loaded.entry;
+    let stack = process.stack.end - syscall::ENTRY_STACK_GAP;
+    let gate = Arc::new(Gate::new());
+    let parked = Arc::clone(&gate);
+    // The thread is the new record's for its whole life (Track A's
+    // sched-16 reads a thread's process at every switch): the exec starts
+    // it, it never moves the caller's.
+    let mut list = process.threads.lock();
+    let thread = threads::spawn_in(Some(Arc::clone(&process)), "user", move || {
+        if parked.pass() {
+            // A kill the exec carried over (Track A's review): taken
+            // before the program's first instruction.
+            stop_if_killed();
+            // SAFETY: as in `start`: this thread runs in its process's
+            // address space, which maps both.
+            unsafe { syscall::enter_user(entry, stack, count, argument) }
+        }
+        // Given up: out of its record's list, and gone - not an end of
+        // a process, which this never was.
+        drop(parked);
+        if let Some(process) = current() {
+            let me = threads::current();
+            process.threads.lock().retain(|&thread| thread != me);
+        }
+        threads::exit()
+    });
+    list.push(thread);
+    drop(list);
+    Prepared { requester: Arc::downgrade(requester), process, thread, gate, limit, argument }
 }
 
 /// The process the running thread belongs to.
