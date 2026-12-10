@@ -495,7 +495,10 @@ pub mod call {
 /// milliwatts, the profile, and whether the CPU takes a speed
 /// preference (HWP: 1).
 pub mod energy {
-    pub const WORDS: usize = 8;
+    /// The words: source, why none, package and cores microjoules,
+    /// package and cores milliwatts, the profile in force, HWP, and
+    /// `FLAG_*` (thermal-1).
+    pub const WORDS: usize = 9;
     pub const SOURCE_NONE: u64 = 0;
     /// Intel's RAPL MSRs.
     pub const SOURCE_INTEL: u64 = 1;
@@ -510,6 +513,23 @@ pub mod energy {
     pub const PROFILE_PERFORMANCE: u64 = 2;
     /// ENERGY_INFO's `profile` that sets none.
     pub const KEEP: u64 = u64::MAX;
+    /// ENERGY_INFO's `profile` (thermal-1, battery-1, K246): follow the
+    /// power source - the saver on battery, balanced on mains or not
+    /// known. `profile auto`.
+    pub const PROFILE_AUTO: u64 = 3;
+    /// ENERGY_INFO's `profile` from the `power` service, not a profile:
+    /// the power source it reads from ACPI (the AC adapter's `_PSR`).
+    pub const SOURCE_MAINS: u64 = 0x10;
+    pub const SOURCE_BATTERY: u64 = 0x11;
+    /// ... and passive cooling (a thermal zone over `_PSV`): the saver
+    /// held, whatever is chosen, until `NORMAL`.
+    pub const THERMAL_SLOW: u64 = 0x20;
+    pub const THERMAL_NORMAL: u64 = 0x21;
+    /// The last word's bits.
+    pub const FLAG_AUTO: u64 = 1 << 0;
+    pub const FLAG_ON_BATTERY: u64 = 1 << 1;
+    pub const FLAG_SOURCE_KNOWN: u64 = 1 << 2;
+    pub const FLAG_SLOWED: u64 = 1 << 3;
 }
 
 /// THERMAL_INFO's answer (K243): words, temperatures in °C, 0 for "no
@@ -2321,10 +2341,15 @@ pub struct PowerInfo {
     pub pm1b_event: u16,
     pub pm1_event_length: u8,
     pub sci: u16,
+    /// How many SSDTs come (thermal-1): each a memory object holding
+    /// one table from its first byte (the kernel's copy), right after
+    /// the DSDT's handle. At most `SSDTS_MAX`.
+    pub ssdts: u8,
 }
 
 impl PowerInfo {
-    pub const SIZE: usize = 32;
+    pub const SIZE: usize = 33;
+    pub const SSDTS_MAX: usize = 8;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
@@ -2343,6 +2368,7 @@ impl PowerInfo {
         b[27..29].copy_from_slice(&self.pm1b_event.to_le_bytes());
         b[29] = self.pm1_event_length;
         b[30..32].copy_from_slice(&self.sci.to_le_bytes());
+        b[32] = self.ssdts;
         b
     }
 
@@ -2367,6 +2393,7 @@ impl PowerInfo {
             pm1b_event: u16_at(27),
             pm1_event_length: b[29],
             sci: u16_at(30),
+            ssdts: b[32],
         })
     }
 
@@ -2378,7 +2405,7 @@ impl PowerInfo {
             // and its line.
             power::ACPI => {
                 let events = if self.sci != 0 { 2 + usize::from(self.pm1b_event != 0) } else { 0 };
-                3 + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0) + events
+                3 + usize::from(self.ssdts) + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0) + events
             }
             _ => 1,
         }
@@ -4387,8 +4414,11 @@ mod tests {
             pm1b_event: 0,
             pm1_event_length: 4,
             sci: 9,
+            ssdts: 3,
         };
         assert_eq!(PowerInfo::from_bytes(&info.to_bytes()), Some(info));
+        assert_eq!(PowerInfo { ssdts: 0, ..info }.handles(), 6, "DSDT, PM1a, SMI, reset, PM1a events, the SCI");
+        let info = PowerInfo { ssdts: 0, ..info };
         assert_eq!(info.handles(), 6, "DSDT, PM1a, SMI, reset, PM1a events, the SCI");
         let info = PowerInfo { sci: 0, ..info };
         assert_eq!(info.handles(), 4, "DSDT, PM1a, SMI, reset");

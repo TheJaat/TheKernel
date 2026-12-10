@@ -72,6 +72,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         pm1b_event: fadt.pm1b_event,
         pm1_event_length: fadt.pm1_event_length,
         sci: 0, // below, once its line is routed
+        ssdts: 0, // below
     };
     // The SCI and the event registers (K15): the power button. Only
     // with an event block in I/O space and a line for the SCI.
@@ -86,10 +87,26 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     let table = MemoryObject::device(dsdt.address, dsdt.bytes.len() as u64, Flags::NONE);
     let ports = |port: u16, width: u8| Object::IoPorts(u32::from(port)..u32::from(port) + u32::from(width));
     let read = Rights(abi::rights::READ | abi::rights::DUPLICATE | abi::rights::TRANSFER);
-    let mut handles = alloc::vec![
-        (Object::Memory(Arc::new(table)), read),
-        (ports(info.pm1a_control, info.pm1_control_length), Rights::ALL),
-    ];
+    let mut handles = alloc::vec![(Object::Memory(Arc::new(table)), read)];
+    // The SSDTs (thermal-1): the rest of the firmware's AML - thermal
+    // zones, batteries, most of a laptop's devices. Each copied into an
+    // object of its own from its first byte (unlike the DSDT, handed
+    // in place), so `power` needs no addresses; read only.
+    let ssdts: alloc::vec::Vec<_> = Acpi::new(&memory, rsdp).map(|acpi| acpi.find_all(&memory, b"SSDT")).unwrap_or_default();
+    let mut count = 0u8;
+    for ssdt in ssdts.iter().take(PowerInfo::SSDTS_MAX) {
+        let pages = (ssdt.bytes.len() as u64).div_ceil(kernel64::memory::addr::PAGE_SIZE);
+        let Some(copy) = MemoryObject::new(pages) else { break };
+        for (frame, chunk) in copy.frames().iter().zip(ssdt.bytes.chunks(kernel64::memory::addr::PAGE_SIZE as usize)) {
+            // SAFETY: the object's own new frame, through the direct
+            // map; a chunk is at most a page.
+            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), kernel64::memory::addr::phys_to_virt(*frame).as_mut_ptr::<u8>(), chunk.len()) };
+        }
+        handles.push((Object::Memory(Arc::new(copy)), read));
+        count += 1;
+    }
+    let info = PowerInfo { ssdts: count, ..info };
+    handles.push((ports(info.pm1a_control, info.pm1_control_length), Rights::ALL));
     if info.pm1b_control != 0 {
         handles.push((ports(info.pm1b_control, info.pm1_control_length), Rights::ALL));
     }
@@ -110,7 +127,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     message.extend_from_slice(&info.to_bytes());
     match ipc::kernel_send(to_init, &message, handles) {
         Ok(()) => kprintln!(
-            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}{} - handed to init",
+            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}, {} SSDTs{} - handed to init",
             info.pm1a_control,
             if info.pm1b_control != 0 { alloc::format!(", PM1b control {:#x}", info.pm1b_control) } else { alloc::string::String::new() },
             info.reset_port,
@@ -118,6 +135,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
             if info.reset_from_fadt { "" } else { " (the PC's; the FADT names none)" },
             info.dsdt_length,
             info.dsdt,
+            info.ssdts,
             if info.sci != 0 { alloc::format!(", SCI on IRQ {}, PM1a events {:#x}", info.sci, info.pm1a_event) } else { alloc::string::String::new() },
         ),
         Err(error) => kprintln!("[acpi] power: could not hand it to init: {error:?}"),

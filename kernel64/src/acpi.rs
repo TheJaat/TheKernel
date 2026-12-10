@@ -171,6 +171,18 @@ impl Acpi {
             .collect()
     }
 
+    /// Every table with this signature (the SSDTs: there may be many).
+    pub fn find_all(&self, memory: &impl PhysicalMemory, signature: &[u8; 4]) -> Vec<Table> {
+        self.tables
+            .iter()
+            .filter(|&&address| {
+                let mut found = [0u8; 4];
+                memory.read(address, &mut found) && &found == signature
+            })
+            .filter_map(|&address| read_table(memory, address).ok())
+            .collect()
+    }
+
     /// The first table with this signature.
     pub fn find(&self, memory: &impl PhysicalMemory, signature: &[u8; 4]) -> Result<Table, AcpiError> {
         for &address in &self.tables {
