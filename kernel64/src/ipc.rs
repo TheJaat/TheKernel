@@ -853,7 +853,7 @@ fn spawn_from(
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
     let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
     if stopped {
-        crate::debug::stop_at_entry(&loaded, process.pid, loaded.entry());
+        crate::debug::stop_at_entry(&loaded, loaded.entry());
     }
     process::start(&loaded, given, argument);
     // The handle lets its holder wait for the process, end it, and debug

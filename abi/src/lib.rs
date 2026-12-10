@@ -1296,6 +1296,12 @@ pub mod init {
     /// Added to `kind`: the program may write the kernel's log (K111,
     /// startup::LOG) - init passes on what it may.
     pub const LOG: u8 = 0x10;
+    /// Added to `kind`: start it stopped before its first instruction
+    /// (SPAWN_STOPPED), for the asker to debug - the process handle init
+    /// sends back carries DEBUG, so the asker is the one who can let it
+    /// go (debug::op::CONTINUE, or by closing the handle). For TheJat-
+    /// WSL's debugserver (K262).
+    pub const STOPPED: u8 = 0x08;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -1323,10 +1329,15 @@ pub mod init {
     }
 
     impl<'a> Run<'a> {
-        /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
+        /// The kind without REPLY, ENVIRONMENT, DESCRIPTORS, LOG and STOPPED:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | STOPPED)
+        }
+
+        /// Whether it is to start stopped, for the asker to debug (STOPPED).
+        pub fn stopped(&self) -> bool {
+            self.kind & STOPPED != 0
         }
 
         /// Whether the program is to write the kernel's log too (LOG).
@@ -1391,7 +1402,7 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | STOPPED), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
@@ -4185,6 +4196,34 @@ mod tests {
         let root = Entry::Mount { path: "/" };
         let n = root.encode(&mut out).unwrap();
         assert_eq!(Entry::decode(&out[..n]), Some(root), "the root itself can be mounted over");
+    }
+
+    #[test]
+    fn a_stopped_run_is_still_what_it_starts_and_says_so() {
+        use super::init::*;
+        // STOPPED is a bit no other kind uses, and changes nothing else.
+        for other in [BUILT_IN, IMAGE, REPLY, ENVIRONMENT, DESCRIPTORS, LOG] {
+            assert_eq!(STOPPED & other, 0);
+        }
+        let run = Run { kind: IMAGE | REPLY | STOPPED, flags: 0, name: "debugee", directory: "", file: "/debugee", arguments: b"" };
+        let mut out = [0u8; 64];
+        let n = run.encode(&mut out).unwrap();
+        let back = Run::decode(&out[..n]).unwrap();
+        assert_eq!(back.what(), IMAGE);
+        assert!(back.stopped() && back.replies_apart() && !back.may_log());
+        let built_in = Run { kind: BUILT_IN | STOPPED, file: "", ..run };
+        let n = built_in.encode(&mut out).unwrap();
+        assert_eq!(Run::decode(&out[..n]).unwrap().what(), BUILT_IN);
+        let plain = Run { kind: IMAGE, ..run };
+        let n = plain.encode(&mut out).unwrap();
+        assert!(!Run::decode(&out[..n]).unwrap().stopped());
+        // STOPPED alone is no kind.
+        let none = Run { kind: STOPPED, ..run };
+        let n = none.encode(&mut out).unwrap();
+        assert!(Run::decode(&out[..n]).is_none());
+        // And the kernel's bit is one no handle count reaches.
+        assert!(crate::SPAWN_STOPPED > crate::SPAWN_HANDLES_MAX);
+        assert_eq!(crate::SPAWN_STOPPED & crate::SPAWN_HANDLES_MAX, 0);
     }
 
     #[test]

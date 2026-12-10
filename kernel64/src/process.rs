@@ -431,7 +431,7 @@ impl Process {
     /// Process goes, which may be much later (a parent still holding it
     /// to read the exit code).
     fn close_all_handles(&self) {
-        let objects = self.handles.lock().take_all();
+        let objects = self.handles.lock().take_all_with_rights();
         // What it was debugging goes on without it (debug.rs).
         crate::debug::ended(self, &objects);
         drop(objects); // outside the lock: closing channels wakes threads

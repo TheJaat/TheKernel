@@ -20,6 +20,10 @@
 #   detach          the handle with DEBUG closed: the kernel lets the
 #                   stopped thread go ("[debug] ... detached")
 #   quit            it ends, killed by request (debug keeps KILL)
+# Then the other way a debugger lets go - by ending: `debug forever for 500`
+# (spin for 500 ticks, then exit with 0), `stop`, and Ctrl+C ends debug
+# itself (`x 0 1` first: its refusal says the stop has been done). The
+# kernel must detach it, and it then runs to its end.
 
 set -u
 ISO=$1
@@ -41,7 +45,8 @@ DISK=$DISK SMP=2 KEYS="$(keys 'debug forever spin') ret see:debug:,started \
 $(keys 'stop') ret see:stopped,as $(keys 'regs') ret see:flags $(keys 'x pc 16') ret see:0x \
 $(keys 'break pc') ret see:a,breakpoint,at $(keys 'cont') ret see:going $(keys 'wait') ret see:at,a,breakpoint \
 $(keys 'regs') ret see:pc $(keys 'cont') ret see:going,on $(keys 'stop') ret see:as,asked $(keys 'threads') ret see:threads: \
-$(keys 'detach') ret see:detached $(keys 'quit') ret see:ended ~" \
+$(keys 'detach') ret see:detached $(keys 'quit') ret see:ended,it \
+$(keys 'debug forever for 500') ret see:spin,for $(keys 'stop') ret $(keys 'x 0 1') ret see:cannot,read ctrl-c see~~:forever\",exited ~" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 
 has '^debug: started forever; commands: ' "debug did not start forever"
@@ -62,5 +67,9 @@ has "^debug: 1 threads: $T$" "threads did not list the one thread, $T"
 has '^debug: detached, it goes on undebugged$' "detach did not let go"
 has '^\[debug\] [0-9]+ "forever" detached: 1 stopped threads let go$' "the kernel did not detach forever, letting its stopped thread go"
 has '^\[process\] [0-9]+ "forever" stopped: killed by request$' "quit did not end forever"
+has '^forever: spin for 500 ticks$' "debug did not start forever for 500"
+[ "$(text | grep -ac '^\[debug\] [0-9]* "forever" detached: 1 stopped threads let go$')" -eq 2 ] \
+    || fail "debug ended, and the kernel did not detach the second forever"
+has '^\[process\] [0-9]+ "forever" exited with code 0$' "the second forever, detached, did not run to its end (exit code 0)"
 text | grep -aEq '"forever" killed: |KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^debug: [A-Za-z]+$' && fail "something failed"
 echo "the debugger: stop, registers, memory, a breakpoint caught and gone past; thread $T by the same id throughout; detached"

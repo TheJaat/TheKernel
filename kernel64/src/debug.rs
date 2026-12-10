@@ -45,7 +45,8 @@ pub struct State {
     stopped: Vec<Stopped>,
     /// Why the next thread to stop does: a breakpoint's, else ASKED.
     pending: Option<(u64, u64)>,
-    /// The debugger's pid: whoever last used the call (0: none).
+    /// The debugger's pid: whoever last used the call - 0 for none yet,
+    /// as for a program started stopped, until its holder uses it.
     debugger: u64,
 }
 
@@ -146,12 +147,15 @@ fn stop_here(process: &Process, context: Context) -> Option<Context> {
     stopped.changed.then_some(stopped.context)
 }
 
-/// `process` is to be started stopped (abi::SPAWN_STOPPED), for
-/// `debugger`: its first thread stops at `entry` (above), reason ENTRY.
-pub fn stop_at_entry(process: &Process, debugger: u64, entry: u64) {
+/// `process` is to be started stopped (abi::SPAWN_STOPPED), for whoever
+/// holds its handle with DEBUG: its first thread stops at `entry` (above), reason ENTRY.
+pub fn stop_at_entry(process: &Process, entry: u64) {
     let mut state = process.debug.lock();
     state.attached = true;
-    state.debugger = debugger;
+    // Not yet claimed: the starter may pass the handle on (init does,
+    // to whoever asked it) - the debugger is whoever uses it first.
+    // Until then, whoever lets go of a handle with DEBUG to it frees it.
+    state.debugger = 0;
     state.stop = true;
     state.pending = Some((reason::ENTRY, entry));
 }
@@ -178,9 +182,10 @@ pub fn detach(target: &Process) {
 }
 
 /// `closer` closed a handle to `target` that had DEBUG: if it is the
-/// debugger and holds no other such handle, `target` is detached.
+/// debugger (or none has claimed `target` yet) and holds no other such
+/// handle, `target` is detached.
 pub fn closed(target: &Arc<Process>, closer: &Process) {
-    if target.debug.lock().debugger != closer.pid {
+    if !lets_go(target, closer.pid) {
         return;
     }
     let still = closer.handles.lock().any(|object, rights| {
@@ -192,15 +197,22 @@ pub fn closed(target: &Arc<Process>, closer: &Process) {
 }
 
 /// `ending` is ending, its handles closed: every process it was
-/// debugging is detached.
-pub fn ended(ending: &Process, objects: &[Object]) {
-    for object in objects {
+/// debugging - or held with DEBUG, not yet claimed - is detached.
+pub fn ended(ending: &Process, objects: &[(Object, Rights)]) {
+    for (object, rights) in objects {
         if let Object::Process(target) = object {
-            if target.debug.lock().debugger == ending.pid {
+            if rights.contains(Rights(rights::DEBUG)) && lets_go(target, ending.pid) {
                 detach(target);
             }
         }
     }
+}
+
+/// Whether `pid`, letting go of a handle with DEBUG to `target`, lets
+/// go of the debugging: it is the debugger, or there is none yet.
+fn lets_go(target: &Process, pid: u64) -> bool {
+    let state = target.debug.lock();
+    state.attached && (state.debugger == pid || state.debugger == 0)
 }
 
 /// A breakpoint was reached at `address` in the current process. True

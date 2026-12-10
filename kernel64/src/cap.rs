@@ -163,13 +163,18 @@ impl<T> CapTable<T> {
 
     /// Takes every object out - for a process that is ending.
     pub fn take_all(&mut self) -> Vec<T> {
+        self.take_all_with_rights().into_iter().map(|(object, _)| object).collect()
+    }
+
+    /// The same, each with the rights its handle had.
+    pub fn take_all_with_rights(&mut self) -> Vec<(T, Rights)> {
         let objects = self
             .slots
             .iter_mut()
             .filter_map(|slot| {
-                let (object, _) = slot.entry.take()?;
+                let entry = slot.entry.take()?;
                 slot.generation = slot.generation.wrapping_add(1);
-                Some(object)
+                Some(entry)
             })
             .collect();
         self.free = (0..self.slots.len() as u32).rev().collect();
