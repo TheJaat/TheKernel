@@ -421,6 +421,11 @@ grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system'
 grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
 said '\[term\] window 1: zoom: DejaVu Sans Mono 20 pixels per em, cells 12x25' "Ctrl+= did not zoom the terminal to DejaVu Sans Mono (K272)"
 said '\[term\] window 1: zoom: the bitmap font, cells 12x20' "Ctrl+0 did not bring the bitmap font back (K272)"
+# term-13: each zoom kept for the next start, in the machine's settings
+# (settingsd writes /etc/settings.new, then renames it over the file).
+said '\[settings\] terminal.zoom=20' "Ctrl+= did not keep the zoom in the settings (term-13)"
+said '\[settings\] terminal.zoom=bitmap' "Ctrl+0 did not keep the bitmap font in the settings (term-13)"
+grep -aq '\[settings\] could not write' "$LOG" && fail "the settings service could not write its file (term-13)"
 said '\[term\] found "printf"' "Ctrl+Shift+F did not find printf in the terminal (K274)"
 said '\[term\] window 1: pane 1 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+T did not open a tab with a shell (K271)"
 said '\[shell\] line: "echo in tab two"' "the new tab's shell did not get its keys (K271)"
