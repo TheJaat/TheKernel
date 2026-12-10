@@ -13,6 +13,8 @@
 //!   cpu.vendor, cpu.brand    x86: CPUID's vendor and brand strings
 //!   cpu.family, cpu.model, cpu.stepping   x86: CPUID leaf 1, as Intel and AMD count them
 //!   cpu.threads_per_core     x86: CPUID's topology (1 if it says none)
+//!   cpu.max_mhz              x86: SMBIOS's processor (type 4), its fastest speed
+//!   cpu.socket_name          x86: SMBIOS's name for the processor's socket
 //!   cpu.midr, cpu.implementer, cpu.part, cpu.revision   AArch64: MIDR_EL1
 //!   cache                    "L1 data 32 KiB" - one line each
 //!   machine.maker, machine.product        SMBIOS's system (type 1)
