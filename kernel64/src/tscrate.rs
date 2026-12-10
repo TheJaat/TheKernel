@@ -54,12 +54,74 @@ impl Source {
 }
 
 /// One measuring window: how many PIT input clocks it lasted, and how
-/// far the TSC and the APIC timer counted meanwhile.
+/// far the TSC and the APIC timer counted meanwhile. And (tsc-3) how
+/// long its start and its end took by the TSC: the start from just
+/// before the gate was raised to just after the APIC timer was started,
+/// the end the time between the last look at the PIT's output that saw
+/// it low and the one that saw it high; and `usual`, the shortest time
+/// between two looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub pit_clocks: u64,
     pub tsc: u64,
     pub apic: u64,
+    pub start_gap: u64,
+    pub end_gap: u64,
+    pub usual: u64,
+    /// The longest time between two looks anywhere in the window.
+    pub longest: u64,
+}
+
+/// How many usual looks a start (a port write and the APIC timer's
+/// start: two or three exits under a hypervisor) may take, and an end
+/// (one look), before the window counts as one the vCPU was stopped in.
+pub const START_LOOKS: u64 = 8;
+pub const END_LOOKS: u64 = 4;
+/// How many usual looks any one gap inside the window may be. Measured
+/// under KVM with every host CPU busy (tsc-3): windows the vCPU was
+/// stopped in the middle of came out up to 36% long - KVM's PIT, as QEMU
+/// reads it for port 0x61, did not count on while the vCPU stood - so a
+/// stop anywhere spoils a window, not only at its ends. A quiet host's
+/// own interrupts cost a look or two; a stop by the host's scheduler is
+/// a millisecond or more.
+pub const ANY_LOOKS: u64 = 16;
+
+impl Window {
+    /// Whether nothing came between at the start or the end (tsc-3). A
+    /// vCPU the host stops in the middle of a window costs nothing - the
+    /// PIT and the TSC both go on in real time - but stopped at its
+    /// start or its end, the window is that much too long. And the host
+    /// stops a vCPU most often exactly there: at an exit, which every
+    /// port access is.
+    pub fn clean(&self) -> bool {
+        let usual = self.usual.max(1);
+        self.start_gap <= START_LOOKS * usual && self.end_gap <= END_LOOKS * usual && self.longest <= ANY_LOOKS * usual
+    }
+}
+
+/// The clean windows of `windows`, copied into `room`; all of them if
+/// none is clean (a machine whose every look is slow is still measured).
+pub fn keep_clean<'a>(windows: &[Window], room: &'a mut [Window]) -> &'a [Window] {
+    let mut n = 0;
+    for w in windows.iter().filter(|w| w.clean()) {
+        room[n] = *w;
+        n += 1;
+    }
+    if n == 0 {
+        n = windows.len();
+        room[..n].copy_from_slice(windows);
+    }
+    &room[..n]
+}
+
+/// How far apart the windows' rates are, in ppm of the fastest: TSC
+/// cycles per PIT clock, the slowest against the fastest. 0 for one.
+pub fn spread_ppm(windows: &[Window]) -> u64 {
+    let per = |w: &Window| u128::from(w.tsc) * 1_000_000_000 / u128::from(w.pit_clocks.max(1));
+    let (Some(low), Some(high)) = (windows.iter().map(per).min(), windows.iter().map(per).max()) else {
+        return 0;
+    };
+    ((high - low) * 1_000_000 / low.max(1)) as u64
 }
 
 /// The PIT clocks a window of mode 0 with this initial count lasts: its
@@ -165,7 +227,38 @@ mod tests {
         let count = (PIT_HZ * ms / 1000) as u16;
         let clocks = pit_clocks(count);
         let ns = clocks * 1_000_000_000 / PIT_HZ + (fixed_us + delay_us) * 1000;
-        Window { pit_clocks: clocks, tsc: ns * 2_918_400_000 / 1_000_000_000, apic: ns * 62_500_000 / 1_000_000_000 }
+        Window {
+            pit_clocks: clocks,
+            tsc: ns * 2_918_400_000 / 1_000_000_000,
+            apic: ns * 62_500_000 / 1_000_000_000,
+            start_gap: 6000,
+            end_gap: 3000,
+            usual: 3000,
+            longest: 4000,
+        }
+    }
+
+    #[test]
+    fn windows_stopped_at_an_end_are_set_aside() {
+        let good = window(25, 3, 0);
+        assert!(good.clean());
+        // Stopped for 1.7 ms after the gate rose: what made a boot under a
+        // CPU hog 8.6% off (tsc-3).
+        let stopped = Window { tsc: good.tsc + 1_700 * 2918, start_gap: 6000 + 1_700 * 2918, ..good };
+        assert!(!stopped.clean());
+        let late = Window { end_gap: 20 * 2918, ..good };
+        let stood = Window { longest: 1_000 * 2918, ..good };
+        assert!(!stood.clean());
+        assert!(!late.clean());
+        let mut room = [good; 4];
+        assert_eq!(keep_clean(&[stopped, good, late], &mut room), &[good]);
+        // None clean: all kept.
+        assert_eq!(keep_clean(&[stopped, late], &mut room).len(), 2);
+        // The spread: 1 us in 25 ms is 40 ppm.
+        let slower = Window { tsc: good.tsc + 2918, ..good };
+        let spread = spread_ppm(&[good, slower]);
+        assert!((39..=41).contains(&spread), "{spread}");
+        assert_eq!(spread_ppm(&[good]), 0);
     }
 
     #[test]

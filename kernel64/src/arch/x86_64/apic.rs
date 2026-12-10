@@ -204,14 +204,31 @@ use kernel64::tscrate::{self, Source, Window};
 unsafe fn window(microseconds: u64) -> Window {
     write(TIMER_DIVIDE, DIVIDE_BY_16);
     write(LVT_TIMER, MASKED); // count, but raise nothing
-    let count = pit::start(microseconds);
+    let (count, control) = pit::prepare(microseconds);
+    // The start: the count loaded, the gate raised and the APIC timer
+    // started, the TSC read on either side (tsc-3; `pit::prepare` says
+    // why both the load and the gate are inside).
     let tsc_start = super::tsc();
+    pit::begin(count, control);
     write(TIMER_INITIAL, u32::MAX);
-    pit::wait();
+    let started = super::tsc();
+    let (tsc_end, end_gap, usual, longest) = pit::wait_timed(super::tsc);
     let remaining = read(TIMER_CURRENT);
-    let tsc_end = super::tsc();
     write(TIMER_INITIAL, 0); // stop
-    Window { pit_clocks: tscrate::pit_clocks(count), tsc: tsc_end - tsc_start, apic: u64::from(u32::MAX - remaining) }
+    Window {
+        pit_clocks: tscrate::pit_clocks(count),
+        // Each end taken at the middle of the time it is known to lie
+        // in: the start somewhere between the two TSC reads around
+        // `begin`, the end between the last two looks (tsc-3). What is
+        // the same in every window cancels in `from_windows`'s
+        // difference; this halves what is not.
+        tsc: (tsc_end - end_gap / 2) - (tsc_start + (started - tsc_start) / 2),
+        apic: u64::from(u32::MAX - remaining),
+        start_gap: started - tsc_start,
+        end_gap,
+        usual,
+        longest,
+    }
 }
 
 /// Windows measured for `calibrate`: three short, three long, taken in
@@ -221,6 +238,21 @@ unsafe fn window(microseconds: u64) -> Window {
 pub const SHORT_US: u64 = 5_000;
 pub const LONG_US: u64 = 25_000;
 const EACH: usize = 3;
+/// The most windows of each length taken, clean or not (tsc-3).
+const TRIES: usize = 8;
+
+/// What the last calibration kept: windows taken of each length, clean
+/// ones kept of each (short << 32 | long), and their spread in ppm.
+static TRIED: AtomicU64 = AtomicU64::new(0);
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static SPREAD: AtomicU64 = AtomicU64::new(0);
+
+/// (windows taken of each length, clean short ones kept, clean long ones
+/// kept, the spread of the kept ones' rates in ppm): for the boot log.
+pub fn windows_kept() -> (u64, u64, u64, u64) {
+    let kept = KEPT.load(Ordering::Relaxed);
+    (TRIED.load(Ordering::Relaxed), kept >> 32, kept & 0xFFFF_FFFF, SPREAD.load(Ordering::Relaxed))
+}
 
 /// How fast the APIC timer and the TSC run, and where that was learnt:
 /// (timer ticks per second, TSC cycles per second, source, what the PIT
@@ -229,12 +261,27 @@ const EACH: usize = 3;
 /// # Safety
 /// Interrupts disabled; uses PIT channel 2.
 pub unsafe fn calibrate() -> (u64, u64, Source, Option<(u64, u64)>) {
-    let mut short = [Window { pit_clocks: 0, tsc: 0, apic: 0 }; EACH];
-    let mut long = short;
-    for n in 0..EACH {
-        short[n] = window(SHORT_US);
-        long[n] = window(LONG_US);
+    // Windows the vCPU was stopped in, at their start or end, are taken
+    // again (tsc-3; `tscrate::Window::clean`), up to TRIES in all of
+    // each length; if too few come clean, the best of what there is.
+    let empty = Window { pit_clocks: 0, tsc: 0, apic: 0, start_gap: 0, end_gap: 0, usual: 0, longest: 0 };
+    let (mut short, mut long) = ([empty; TRIES], [empty; TRIES]);
+    let (mut s, mut l, mut taken) = (0, 0, 0);
+    while (s < EACH || l < EACH) && taken < TRIES {
+        short[taken] = window(SHORT_US);
+        long[taken] = window(LONG_US);
+        s += usize::from(short[taken].clean());
+        l += usize::from(long[taken].clean());
+        taken += 1;
     }
+    let (short, long) = (&short[..taken], &long[..taken]);
+    let mut kept_short = [empty; TRIES];
+    let mut kept_long = [empty; TRIES];
+    let short = tscrate::keep_clean(short, &mut kept_short);
+    let long = tscrate::keep_clean(long, &mut kept_long);
+    TRIED.store(taken as u64, Ordering::Relaxed);
+    KEPT.store((short.len() as u64) << 32 | long.len() as u64, Ordering::Relaxed);
+    SPREAD.store(tscrate::spread_ppm(short).max(tscrate::spread_ppm(long)), Ordering::Relaxed);
     let measured = tscrate::from_windows(&short, &long);
     if let Some((bus, tsc)) = stated_frequencies() {
         return (bus, tsc, Source::Hypervisor, measured);

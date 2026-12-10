@@ -455,3 +455,9 @@ pub fn refine_tsc_rate() -> alloc::string::String {
 pub fn kvmclock_stable() -> bool {
     apic::kvmclock_stable()
 }
+
+/// The PIT windows the calibration took and kept, and their spread
+/// (tsc-3): (taken of each length, short kept, long kept, spread ppm).
+pub fn pit_windows() -> (u64, u64, u64, u64) {
+    apic::windows_kept()
+}

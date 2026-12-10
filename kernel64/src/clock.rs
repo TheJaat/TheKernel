@@ -114,11 +114,6 @@ pub fn refine_rate(hz: u64) -> bool {
     true
 }
 
-/// The counter's rate the clock counts at now.
-pub fn hz() -> u64 {
-    line().2
-}
-
 /// The time of day, in nanoseconds since 1 January 1970 UTC.
 /// The time of day is `nanoseconds` since 1970 from now on (K156):
 /// MONOTONIC goes on as it was; REALTIME jumps.
