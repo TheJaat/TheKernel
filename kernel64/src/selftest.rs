@@ -21,7 +21,7 @@ use crate::{interrupts, mm, threads};
 
 mod system;
 mod user;
-pub use system::{pressure, serial, smp, wakeups};
+pub use system::{console_cost, pressure, serial, smp, wakeups};
 pub use user::{files, ipc, kill, user};
 #[cfg(target_arch = "aarch64")]
 pub use user::disk;

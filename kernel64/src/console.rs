@@ -357,6 +357,14 @@ pub unsafe fn break_lock() {
     crate::lastwords::begin();
 }
 
+/// Writes `text` straight to the port, polled, holding the console's
+/// lock so that nothing else is written meanwhile: the path a panic's
+/// words take, timed by the console selftest (console-fast-1).
+pub fn write_polled(text: &str) {
+    let _log = QUEUE.lock();
+    crate::arch::console_write(text);
+}
+
 /// Like `print!`, for the kernel.
 #[allow(unused_macros)] // part of the console's interface; not every build uses it
 macro_rules! kprint {

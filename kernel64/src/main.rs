@@ -181,6 +181,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     selftest::wakeups();
     selftest::pressure();
     selftest::serial();
+    selftest::console_cost();
 
     // User mode: programs in their own address spaces, in ring 3.
     selftest::user();
@@ -467,6 +468,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             selftest::wakeups();
             selftest::pressure();
             selftest::serial();
+            selftest::console_cost();
 
             // Programs: in their own address spaces, at exception
             // level 0, asking for things with `svc`.
