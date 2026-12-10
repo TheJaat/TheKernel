@@ -95,7 +95,7 @@ HELD="$(keys 'echo ') !sendkey,a,1000 ret ~"
 # which qemu-boot.sh adds without one too.)
 HOTPLUG="!device_add,usb-kbd see:keys,from,0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
 boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
-    "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -drive if=none,id=stick2,format=raw,file=$DISK.stick2 -device usb-storage,bus=xhci.0,drive=stick2 -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0" &
+    "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -drive if=none,id=stick2,format=raw,file=$DISK.stick2 -device usb-storage,bus=xhci.0,drive=stick2 -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0 -chardev file,id=usbser,path=$LOG.usbserial -device usb-serial,bus=xhci.0,chardev=usbser" &
 boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick" &
 boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &
 boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
@@ -161,6 +161,14 @@ done
 [ "$(text "$LOG.pc" | grep -acE '^\[usb\] port [0-9]+: a stick \(46f4:0001, [a-zA-Z ]+\) - to usbstorage$')" = 2 ] || fail "$LOG.pc: usb did not hand both sticks to usbstorage"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the USB stick was not started"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready - another stick, not the disk$' "the second USB stick was not started"
+# A serial adapter (usbserial-1): QEMU's usb-serial, an FTDI FT232,
+# set up by usb and handed to usbserial, which writes the system log
+# out of it - into $LOG.usbserial, where QEMU puts what it sends.
+has "$LOG.pc" '^\[usb\] port [0-9]+: a serial adapter \(0403:6001, full speed\) - to usbserial$' "usb did not hand the serial adapter to usbserial"
+has "$LOG.pc" '^\[usbserial\] port [0-9]+: FTDI adapter \(0403:6001\) - the system log, 115200 8N1, output only$' "usbserial did not take the adapter"
+grep -aq "TheTaaJ's system log follows; nothing typed here is read" "$LOG.usbserial" || fail "$LOG.usbserial: the adapter did not send the log's first line"
+grep -aqE '\[usbserial\] port [0-9]+: FTDI adapter' "$LOG.usbserial" || fail "$LOG.usbserial: the log's lines did not come out of the adapter"
+text "$LOG.pc" | grep -aqE '\[usb\] usbserial asked for|\[init\] usbserial ended' && fail "$LOG.pc: usbserial was refused, or ended"
 has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 24576 sectors \(12 MiB\) ready$' "the USB stick behind the hub was not started"
 # Plugged in while running, typed on, pulled out.
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
