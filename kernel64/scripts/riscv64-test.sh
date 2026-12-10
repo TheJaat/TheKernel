@@ -9,7 +9,8 @@
 #
 # The port has come as far as threads on every hart: the kernel says how
 # far, and switches the machine off (SiFive's test device), which ends
-# QEMU. No programs yet - so no disk, no keys.
+# QEMU. Its first programs are built in (user mode's checks, and ctls
+# for the C library's thread-locals: K169's step 6); no disk, no keys.
 #
 # The boots:
 #   plain     the virt machine as QEMU makes it: OpenSBI below, a hart
@@ -47,6 +48,8 @@ EXPECT='Hello from TheTaaJ!
 [irq] PLIC:
 [selftest] interrupts: 5 taken with a known value in each of 26 registers, none changed
 [selftest] interrupts masked for 35 ms: no tick arrived
+[selftest] user: hello exited 42, spin, heapcheck, regs and ctls exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
+[selftest] aslr: one program loaded 8 times:
 [kernel] RISC-V: this is as far as the port has come
 [kernel] switching the machine off'
 

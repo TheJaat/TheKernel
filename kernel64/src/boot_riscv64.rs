@@ -4,8 +4,9 @@
 //!
 //! The same steps as AArch64's (main.rs), as far as the port has come:
 //! the tree, the console, traps, memory, the self-tests, interrupts and
-//! the timer, threads. Then it says where the port stops - programs are
-//! the port contract's next step - and switches the machine off.
+//! the timer, threads, and the first programs (built in: user mode's
+//! checks). Then it says where the port stops - a disk, init and a shell
+//! are next - and switches the machine off.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
 use kernel64::devicetree::{Machine, Tree};
@@ -129,6 +130,12 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             arch::smp::release();
             selftest::wakeups();
             selftest::pressure();
+
+            // The first programs (K169, user-riscv64-1): user mode's
+            // checks, the same as every CPU's (`programs::USER_CHECK`),
+            // and ctls, the C library's thread-locals.
+            kprintln!();
+            selftest::user();
         }
         None => kprintln!("[irq] the device tree describes no PLIC with a context for this hart, or no timer rate: no interrupts, no threads"),
     }
@@ -172,7 +179,7 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     }
 
     kprintln!();
-    kprintln!("[kernel] RISC-V: this is as far as the port has come - programs (user mode, system calls) are its next step");
+    kprintln!("[kernel] RISC-V: this is as far as the port has come - programs run, built in; a disk, init and a shell are its next steps");
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
 }

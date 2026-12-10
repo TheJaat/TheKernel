@@ -29,13 +29,27 @@ macro_rules! program {
     };
 }
 
-/// RISC-V 64 (K169): no programs yet - user mode is the port's next
-/// step, and `user/` is not built for it. Every program is empty here,
-/// which the loader refuses as it would a broken file.
+/// RISC-V 64 (K169): its first programs only - the user-mode checks
+/// (`USER_CHECK`), which the Makefile's `kernel-riscv64` builds before
+/// the kernel. Every other program is empty here, which the loader
+/// refuses as it would a broken file; they come with a disk.
 #[cfg(target_arch = "riscv64")]
 macro_rules! program {
+    ("hello") => { riscv_first!("hello") };
+    ("peek") => { riscv_first!("peek") };
+    ("cli") => { riscv_first!("cli") };
+    ("memro") => { riscv_first!("memro") };
+    ("spin") => { riscv_first!("spin") };
+    ("heapcheck") => { riscv_first!("heapcheck") };
+    ("regs") => { riscv_first!("regs") };
+    ($name:literal) => { &[] };
+}
+
+/// One of RISC-V's first programs, from `user/`'s build for it.
+#[cfg(target_arch = "riscv64")]
+macro_rules! riscv_first {
     ($name:literal) => {
-        &[]
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/riscv64gc-unknown-none-elf/release/", $name))
     };
 }
 
@@ -138,9 +152,14 @@ pub static EDU: &[u8] = program!("edu");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
 
-/// AArch64 only: it checks registers by name.
-#[cfg(target_arch = "aarch64")]
+/// AArch64 and RISC-V: it checks registers by name.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static REGS: &[u8] = program!("regs");
+/// RISC-V's first C program (K169): the C library's thread-locals,
+/// checked by its exit code (libc/programs/ctls.c). Built by the
+/// Makefile's `kernel-riscv64` into build/c-riscv64.
+#[cfg(target_arch = "riscv64")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv64/ctls"));
 /// AArch64 only, so far: the disk driver's test. (The PC's disk holds
 /// the system's files, and is tested by using them.)
 #[cfg(target_arch = "aarch64")]
@@ -179,10 +198,20 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("regs", REGS, 0),
 ];
 
+/// RISC-V's first programs (K169): AArch64's checks, and ctls.
 #[cfg(target_arch = "riscv64")]
-pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+    ("ctls", CTLS, 0),
+];
 
-/// None on RISC-V yet (see `program!`).
+/// None on RISC-V yet: a launcher needs init and a disk (see `program!`).
 #[cfg(target_arch = "riscv64")]
 static PROGRAMS: &[(&str, &[u8])] = &[];
 
