@@ -56,14 +56,48 @@ pub fn console_empty() -> bool {
     pl011::transmit_empty()
 }
 
-/// No transmit interrupt here (K22): the PL011's one line is the
-/// `serial` driver's, receiving. The tick writes while the transmit
-/// queue is empty instead - `console::transmit_by_interrupt` is never
-/// called, so these two are never used.
-pub fn console_transmit_interrupt(_on: bool) {}
+/// Whether the transmit interrupt may write (K22): the PL011's queue
+/// at or below its trigger, 4 bytes - `pl011::fill`'s room.
+pub fn console_room() -> bool {
+    pl011::transmit_room()
+}
 
-pub fn console_fill(_next: impl FnMut() -> Option<u8>) -> usize {
-    0
+/// The PL011's transmit interrupt (K22), once the kernel has taken the
+/// port's line (`take_console_line`): the transmit half of its mask.
+/// The receive half is the `serial` driver's, and kept as it is.
+pub fn console_transmit_interrupt(on: bool) {
+    pl011::transmit_interrupt(on);
+}
+
+/// From the transmit interrupt: the next bytes, as many as the queue
+/// surely has room for. Returns how many were taken.
+pub fn console_fill(next: impl FnMut() -> Option<u8>) -> usize {
+    pl011::fill(next)
+}
+
+/// The PL011's one interrupt line becomes the kernel's (K22): on at the
+/// GIC from now on, for good, so that its transmit half writes the log
+/// as COM1's does on the PC. Its receive half is still the `serial`
+/// driver's: the line init is handed (`controller.wired`) is told when
+/// bytes arrive, the port's receive half switched off meanwhile and on
+/// again when the driver waits - in place of switching the whole line
+/// off at the GIC. Kernel messages written directly (early boot, a
+/// panic's last words, the gdb stub) still poll the port, as before:
+/// they never wait for the interrupt.
+pub fn take_console_line(serial: Option<kernel64::devicetree::Serial>) {
+    let Some((line, edge)) = serial.and_then(|serial| serial.interrupt) else {
+        kprintln!("[serial] the device tree gives the port no interrupt: the tick writes programs' output (K22)");
+        return;
+    };
+    if !gic::has_shared(line) {
+        kprintln!("[serial] the port's interrupt {line} is not one the GIC has: the tick writes programs' output (K22)");
+        return;
+    }
+    pl011::take_line(line);
+    gic::enable_shared(line, edge);
+    gic::enable(line);
+    crate::console::transmit_by_interrupt();
+    kprintln!("[serial] the port's interrupt {line} is the kernel's: its transmit half writes programs' output (K22)");
 }
 
 /// Points the CPU at the kernel's exception vectors: from here on a
@@ -340,6 +374,8 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
         // even on a machine with one CPU: nobody sends them there.
         gic::enable(kernel64::gic::SOFTWARE_RESCHEDULE);
         gic::enable(kernel64::gic::SOFTWARE_STOP);
+        // The serial port's line, for the log's transmit interrupt (K22).
+        take_console_line(machine.serial);
         // Messages from PCI devices (K167), where the GIC has a v2m frame.
         if let Some(frame) = machine.msi_frame.filter(|_| info.version == 2) {
             match gic::init_v2m(frame) {
@@ -397,6 +433,13 @@ fn interrupt() {
             // message is one event, so it cannot keep interrupting as a
             // raised line would; one more while its driver is busy is
             // counted by the line, and seen when the driver waits.
+            DEVICE_INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else if pl011::line() == Some(id) {
+            // The serial port's (K22): the log's bytes, and the driver
+            // told of what arrived. The line stays on: the port's own
+            // mask, not the GIC, holds back what the driver has yet to
+            // read.
+            pl011::interrupt(|| crate::interrupts::source_fired(id));
             DEVICE_INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         } else if gic::has_shared(id) && {
             // A device's. Off first, then counted: its driver is a

@@ -50,6 +50,12 @@ pub fn console_empty() -> bool {
 }
 
 /// The transmit interrupt on or off.
+/// Whether the transmit interrupt may write (K22): the 16550's FIFO
+/// empty, all of `console_fill`'s room.
+pub fn console_room() -> bool {
+    console_empty()
+}
+
 pub fn console_transmit_interrupt(on: bool) {
     serial::transmit_interrupt(on);
 }

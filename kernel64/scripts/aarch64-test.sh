@@ -178,6 +178,11 @@ boot() {
         # them, never shorten them much), registers kept, masking kept.
         need "$log" "\[irq\] GIC version $gic: 288 interrupt lines, all off but the timer's"
         need "$log" "\[timer\] the CPU's own: counts at [0-9]+ Hz, interrupt 27, 100 ticks a second"
+        # K22: the PL011's line is the kernel's, and programs' output
+        # goes out by its transmit interrupt (the receive half is still
+        # the serial driver's: every typing check below needs it).
+        need "$log" "\[serial\] the port's interrupt 33 is the kernel's: its transmit half writes programs' output \(K22\)"
+        need "$log" "\[selftest\] serial: [0-9]+ bytes by [1-9][0-9]* transmit interrupts in [0-9]+ ticks"
         need "$log" "\[selftest\] timer: 10 interrupts in (9[0-9]|[12][0-9][0-9]) ms \(expected 100\)"
         need "$log" "\[selftest\] late interrupts: 35 ms without any, then [0-9]+ came; the tick count moved on by [3-9]"
         need "$log" "\[selftest\] context switch: there and back with a known value in each of 11 registers, none changed"
