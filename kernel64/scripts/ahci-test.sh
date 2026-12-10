@@ -108,15 +108,15 @@ for machine in pc q35; do
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the SATA disk"
-    has $machine info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
+    has $machine info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
     has $machine check '^disk check: all 10 checks passed$' "disk check failed through ahci (check 2: 8 reads in flight at once, by NCQ)"
     has $machine files '^Hello from the host$' "a file on the SATA disk could not be read"
     grep -aE '\[ahci\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 2: QEMU HARDDISK, 24576 sectors \(12 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
+logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 2: QEMU HARDDISK, 32768 sectors \(16 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
     "ahci did not find the disk on port 2, past the CD drive on port 0, or did not use NCQ"
-logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, 24576 sectors \(12 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
+logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, 32768 sectors \(16 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
     "ahci did not find the disk on the q35's own controller, port 3, past the boot CD on port 2, or did not use NCQ"
 
 has pc files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
