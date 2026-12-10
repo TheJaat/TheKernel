@@ -158,6 +158,10 @@ steps="$steps ctrl-r see:asked,in,a,dialog:,replace $(keys 'line') ctrl-j see:di
 steps="$steps ctrl-f $(keys 'line') ctrl-j see:found:,cursor,at,line,2,column,32"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
+# Opened at a place (edit-3): vi's +LINE:COLUMN, and a compiler's
+# NAME:LINE past the text's end - the last line.
+steps="$steps $(keys 'edit +2:3 utf8') ret see:opened,at,line,2 see:window,6,open ctrl-q see:[edit],quit"
+steps="$steps $(keys 'edit utf8:9') ret see:opened,at,line,3 see:window,7,open ctrl-q see:[edit],quit"
 # The applications (K121) and the pictures (K122): in pics/, a JPEG, a
 # PNG and a text, from the image crate's tests.
 "$TFSTOOL" mkdir "$DISK" pics > /dev/null || fail "cannot make pics on the disk"
@@ -237,7 +241,9 @@ said '\[fileman\] asked: Remove pic.jpg\?' "fileman did not ask before removing"
 said '\[fileman\] removed /pics/pic.jpg' "fileman did not remove pic.jpg"
 said '\[settings\] asked: Pointer speed 0' "settings did not ask for pointer speed 0"
 said '\[display\] a window asked for a setting: 15 0' "the display did not take the setting from the window"
-[ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 4 ] || fail "edit did not end cleanly four times"
+said '\[edit\] opened at line 2, column 3' "edit +2:3 did not open at line 2, column 3 (edit-3)"
+said '\[edit\] opened at line 3, column 1' "edit utf8:9 did not open at the last line (edit-3)"
+[ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 6 ] || fail "edit did not end cleanly six times"
 said '\[greet\] window [0-9]+ open, 360x180' "greet, the app guide's example, did not open its window (K275)"
 said '\[greet\] Hello, Ada!' "greet did not greet Ada (K275)"
 said '\[greet\] closed' "greet did not close on Escape (K275)"
