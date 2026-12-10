@@ -33,6 +33,30 @@ pub struct BootDisk {
 }
 
 impl BootDisk {
+    /// From its `abi::BOOT_DISK_SIZE` bytes - kind, length, the 16 bytes
+    /// - as the AArch64 loader puts them in `/chosen`'s `taaj,boot-disk`
+    /// (and the kernel hands them to init). None if they are not one: the
+    /// wrong size, a kind and length that disagree, or all zero.
+    pub fn from_bytes(bytes: &[u8]) -> Option<BootDisk> {
+        let &[kind, length, ref id @ ..] = bytes else { return None };
+        let id: [u8; 16] = id.try_into().ok()?;
+        Self::new(u32::from(kind), u32::from(length), id)
+    }
+
+    /// One read from the TaajBoot info or the device tree, checked the
+    /// same way: an MBR signature is 4 bytes, a GPT GUID 16; past them,
+    /// zero; not all zero.
+    fn new(kind: u32, length: u32, id: [u8; 16]) -> Option<BootDisk> {
+        let length = match kind {
+            BOOT_DISK_MBR if length == 4 => 4,
+            BOOT_DISK_GPT if length == 16 => 16,
+            _ => return None,
+        };
+        let used = id[..length] != [0; 16][..length];
+        let rest_zero = id[length..].iter().all(|&byte| byte == 0);
+        (used && rest_zero).then_some(BootDisk { kind: kind as u8, length: length as u8, id })
+    }
+
     /// As the kernel hands it to init: kind, length, the 16 bytes.
     pub fn to_bytes(&self) -> [u8; abi::BOOT_DISK_SIZE] {
         let mut bytes = [0u8; abi::BOOT_DISK_SIZE];
@@ -310,12 +334,7 @@ impl BootInfo {
         let kind: u32 = self.after(176 - 136)?;
         let length: u32 = self.after(180 - 136)?;
         let id: [u8; 16] = self.after(184 - 136)?;
-        let length = match kind {
-            BOOT_DISK_MBR if length == 4 => 4,
-            BOOT_DISK_GPT if length == 16 => 16,
-            _ => return None,
-        };
-        (id[..length] != [0; 16][..length]).then_some(BootDisk { kind: kind as u8, length: length as u8, id })
+        BootDisk::new(kind, length, id)
     }
 
     pub fn command_line(&self) -> Option<&'static str> {
@@ -331,6 +350,46 @@ unsafe fn c_string(address: u64) -> Option<&'static str> {
         return None;
     }
     CStr::from_ptr(reach::<core::ffi::c_char>(address)).to_str().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(kind: u8, length: u8, id: &[u8]) -> [u8; abi::BOOT_DISK_SIZE] {
+        let mut b = [0u8; abi::BOOT_DISK_SIZE];
+        b[0] = kind;
+        b[1] = length;
+        b[2..2 + id.len()].copy_from_slice(id);
+        b
+    }
+
+    #[test]
+    fn the_boot_disk_property_is_read_as_the_loader_writes_it() {
+        // An MBR signature: 4 bytes, little-endian as on the disk.
+        let mbr = BootDisk::from_bytes(&bytes(1, 4, &[0x78, 0x56, 0x34, 0x12])).expect("an MBR signature");
+        assert_eq!((mbr.kind, mbr.length, &mbr.id[..4]), (1, 4, &[0x78, 0x56, 0x34, 0x12][..]));
+        assert_eq!(alloc::format!("{mbr}"), "MBR signature 0x12345678");
+        // And back as the kernel hands it to init: the same bytes.
+        assert_eq!(mbr.to_bytes(), bytes(1, 4, &[0x78, 0x56, 0x34, 0x12]));
+        // A GPT GUID: 16 bytes.
+        let gpt = BootDisk::from_bytes(&bytes(2, 16, &[0xAB; 16])).expect("a GPT GUID");
+        assert_eq!(alloc::format!("{gpt}"), "GPT disk abababababababababababababababab");
+        // Not one: none known, zeroes, a kind and length that disagree,
+        // an unknown kind, bytes past an MBR signature, the wrong size.
+        assert_eq!(BootDisk::from_bytes(&[0; abi::BOOT_DISK_SIZE]), None);
+        assert_eq!(BootDisk::from_bytes(&bytes(1, 4, &[0; 4])), None);
+        assert_eq!(BootDisk::from_bytes(&bytes(1, 16, &[1; 16])), None);
+        assert_eq!(BootDisk::from_bytes(&bytes(2, 4, &[1; 4])), None);
+        assert_eq!(BootDisk::from_bytes(&bytes(3, 4, &[1; 4])), None);
+        assert_eq!(BootDisk::from_bytes(&bytes(1, 4, &[1, 2, 3, 4, 5])), None, "a byte past the signature");
+        assert_eq!(BootDisk::from_bytes(&bytes(1, 4, &[1; 4])[..17]), None);
+        let mut long = [1u8; 20];
+        long[0] = 1;
+        long[1] = 4;
+        assert_eq!(BootDisk::from_bytes(&long), None);
+        assert_eq!(BootDisk::from_bytes(&[]), None);
+    }
 }
 
 // ---- layout checks --------------------------------------------------

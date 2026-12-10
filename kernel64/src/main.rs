@@ -438,6 +438,17 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             None => kprintln!("[efi] /chosen's taaj,efi-runtime is not one ({} bytes): the crash record will not be written", bytes.len()),
         }
     }
+    // The disk booted from, as written on it (K78): the loader read it
+    // and put it in /chosen; init lends it to the USB stick driver.
+    let boot_disk = tree
+        .as_ref()
+        .and_then(|tree| tree.as_ref().ok())
+        .and_then(|tree| tree.find("/chosen"))
+        .and_then(|chosen| chosen.property("taaj,boot-disk"))
+        .and_then(kernel64::bootinfo::BootDisk::from_bytes);
+    if let Some(disk) = boot_disk {
+        kprintln!("  boot disk      {disk}");
+    }
     efi::init();
     efi::test_write();
 
@@ -591,7 +602,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 
     // The rest is programs: init, and what init starts. They need
     // threads, and a terminal to be of any use.
-    if threads_run && start_init(&machine, screen, handed) {
+    if threads_run && start_init(&machine, screen, handed, boot_disk) {
         idle()
     }
     kprintln!();
@@ -623,6 +634,7 @@ fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
     devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<device::Device>)>,
+    boot_disk: Option<kernel64::bootinfo::BootDisk>,
 ) -> bool {
     use ipc::Object;
     use kernel64::cap::Rights;
@@ -677,6 +689,14 @@ fn start_init(
         message.extend_from_slice(line.as_bytes());
         if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
+        }
+    }
+    // The disk booted from (K78), as the PC's kernel gives it.
+    if let Some(disk) = boot_disk {
+        let mut message = b"bootdisk".to_vec();
+        message.extend_from_slice(&disk.to_bytes());
+        if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
+            kprintln!("[kernel] the boot disk could not be handed to init: {error:?}");
         }
     }
     power::offer(&to_init, machine.firmware_call);
