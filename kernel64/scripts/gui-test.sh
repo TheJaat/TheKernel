@@ -417,7 +417,7 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:off,this,machine tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -475,7 +475,9 @@ if [ "$ARCH" = x86_64 ]; then
     # path from the site's root; Backspace: back.
     grep -aqF '[shell] line: "browse /www/index.html"' "$LOG" || fail "\"browse /www/index.html\" did not reach the shell as typed (its \"/\" and \".\")"
     said '\[browse\] /www/index.html: "TheTaaJ", [0-9]+ bytes, [0-9]+ nodes, [0-9]+ words, 2 links' "browse did not lay out the site's front page"
-    said '\[browse\] https://www.thejat.in is off this machine' "browse did not refuse the link off the machine"
+    # A link to the web (browse-3) is fetched now; this machine has no
+    # network card, so it fails, and the page stays.
+    said '\[browse\] cannot read https://www\.thejat\.in/: ' "browse did not try the link to the web, or did not say it could not fetch it"
     said '\[browse\] following /about/ to /www/about/index.html' "browse did not follow the site's link from its root"
     said '\[browse\] /www/about/index.html: "About this server - TheTaaJ"' "browse did not lay out the about page"
     said '\[browse\] back to /www/index.html' "Backspace did not go back"
