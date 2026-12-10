@@ -50,7 +50,7 @@
 #                  libc's own timing of each start: printed, for the
 #                  journal (K212). dchello's image is the one kept when
 #                  it was first linked: its library's package says its
-#                  hash (TAAJ:sha256, pkgfs-hash), and it has not changed
+#                  hash (taaj:sha256, pkgfs-hash), and it has not changed
 
 set -u
 ARCH=$1
