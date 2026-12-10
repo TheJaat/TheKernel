@@ -43,7 +43,9 @@ pub fn smp() {
         for id in spinners {
             threads::join(id);
         }
-        assert_eq!(seen.get(), everyone, "threads did not run on every CPU");
+        // The CPUs seen, as a mask: the night's count of CPUs that ran
+        // no spinner (K?-cpu2-idle) reads it from the message.
+        assert_eq!(seen.get(), everyone, "threads did not run on every CPU: seen {:#x} of {:#x}", seen.get().to_mask(), everyone.to_mask());
 
         // 2. Two threads hand a token back and forth. Each waits for its
         // turn - sometimes spinning a little first, so that it is still

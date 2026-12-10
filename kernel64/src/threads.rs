@@ -227,18 +227,39 @@ pub fn init() {
 /// to the serial line is slow, and this is time nobody else wants. An
 /// interrupt that makes a thread ready ends it at once, as above - the
 /// queue is emptied a few bytes at a time, with interrupts on between.
+///
+/// Before it halts it looks once more for a request to choose - one a
+/// CPU that went idle because another's queue was busy made itself
+/// (sched.rs, `choose`), or an offer whose interrupt it collected
+/// itself - with interrupts masked until the halt: `idle_round` says
+/// why (K?-cpu2-idle).
 fn idle_loop() {
     loop {
-        while crate::console::write_queued() {}
-        // A CPU that went idle because another's queue was busy asked
-        // itself to look again (sched.rs, `choose`): with no interrupt
-        // coming, it would otherwise wait for its next tick.
-        if policy().reschedule_pending(arch::cpu()) {
-            preempt_if_needed();
-            continue;
-        }
+        policy().idle_round(arch::cpu(), &mut IdleHere);
+    }
+}
+
+/// The idle loop's mechanism, on this CPU (`Scheduler::idle_round`).
+struct IdleHere;
+
+impl kernel64::sched::IdleCpu for IdleHere {
+    fn write_queued(&mut self) -> bool {
+        crate::console::write_queued()
+    }
+    fn disable_interrupts(&mut self) {
+        arch::disable_interrupts();
+    }
+    fn enable_interrupts(&mut self) {
+        arch::enable_interrupts();
+    }
+    fn stop_ticks(&mut self) {
         stop_ticks_while_idle();
-        arch::wait_for_interrupt();
+    }
+    fn halt(&mut self) {
+        arch::halt_masked();
+    }
+    fn preempt(&mut self) {
+        preempt_if_needed();
     }
 }
 
@@ -500,7 +521,9 @@ pub fn preempt_if_asked() {
 /// after anything that can put a thread in a queue. Several CPUs share
 /// the set the policy keeps, so this one may collect a bit another set,
 /// even its own: its own is left out - it is not halted, and chooses
-/// when it next looks (`ASKED`, the end of the interrupt).
+/// when it next looks (`ASKED`, the end of the interrupt, or the idle
+/// loop's last look before it halts, made with interrupts masked for
+/// exactly this: `Scheduler::idle_round`, K?-cpu2-idle).
 fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
     let cpus = policy.take_pokes().without(cpu);
     if !cpus.is_empty() {

@@ -106,7 +106,7 @@ use alloc::sync::Arc;
 #[cfg(test)]
 use alloc::vec::Vec;
 use core::hint;
-use core::sync::atomic::{fence, AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 use crate::smp::{AtomicCpuSet, CpuSet, MAX_CPUS};
 use crate::sync::{SpinLock, SpinLockGuard};
@@ -604,6 +604,28 @@ fn at_race(site: &'static str, act: impl FnOnce() + 'static) {
 /// passed over (see "Locks" above).
 const TRIES: usize = 64;
 
+/// What `Scheduler::idle_round` does on the CPU it runs on: the
+/// mechanism's half of the idle loop. The host tests stand in for it.
+pub trait IdleCpu {
+    /// Writes some of the debug log's queue; false once it is empty.
+    fn write_queued(&mut self) -> bool;
+    fn disable_interrupts(&mut self);
+    /// Lets interrupts in: one pending is taken at once.
+    fn enable_interrupts(&mut self);
+    /// Stops this CPU's ticks while it idles (K72). Interrupts masked.
+    fn stop_ticks(&mut self);
+    /// Sleeps until an interrupt is pending, interrupts masked - they
+    /// may be let in as it ends (x86's `sti; hlt`), or stay masked until
+    /// `enable_interrupts` (AArch64's `wfi`). Never sleeps with one
+    /// already pending.
+    fn halt(&mut self);
+    /// Chooses again if asked (`threads::preempt_if_needed`).
+    fn preempt(&mut self);
+    /// A point at which an interrupt is taken, if they are let in. Nothing
+    /// on a CPU, where that may be anywhere; the host tests interrupt here.
+    fn between(&mut self) {}
+}
+
 pub struct Scheduler {
     /// MAX_CPUS of them from the start, so that adding a CPU moves
     /// nothing another CPU may be reading; `count` of them in use.
@@ -1098,6 +1120,58 @@ impl Scheduler {
     /// Whether `cpu` should choose again; clears the request.
     pub fn take_reschedule(&self, cpu: usize) -> bool {
         self.cpus[cpu].reschedule.swap(false, SeqCst)
+    }
+
+    /// One turn of `cpu`'s idle loop (the mechanism's idle thread runs
+    /// it for ever): empty the debug log's queue, then look once more for
+    /// a request to choose, and halt only if there is none.
+    ///
+    /// The last look is made with interrupts masked, and the halt keeps
+    /// them masked until it ends, so no interrupt runs between the look
+    /// and the halt. One used to (K?-cpu2-idle): the look was made with
+    /// them on, and an interrupt after it could leave this CPU asked to
+    /// choose with nobody left to interrupt it again:
+    ///
+    /// 1. CPU 1 idles, its ticks stopped (K72), and looks: no request.
+    /// 2. CPU 0 offers it thread A (claims it: `reschedule` set) and
+    ///    interrupts it; before CPU 1 answers, CPU 0 takes A itself.
+    /// 3. CPU 1 takes the interrupt there, after its look. Its
+    ///    `schedule` finds nothing, idles again, and finds no request.
+    /// 4. CPU 0 offers thread B: CPU 1 idles and is unclaimed, so it is
+    ///    claimed again, and marked to be interrupted.
+    /// 5. CPU 1's `schedule` ends by collecting that mark - its own, so
+    ///    it sends nothing ("it is not halted") - and CPU 0 finds none.
+    /// 6. CPU 1 returns from the interrupt past its look, and halts.
+    ///
+    /// Asked to choose, never to be interrupted, its ticks stopped: and
+    /// claimed, so every later offer passes it over (`offer_from`). The
+    /// CPU idled while threads waited - until an interrupt of its own
+    /// came, if any. The host test `an_idle_cpu_never_halts_claimed`
+    /// runs those steps.
+    ///
+    /// The fix: the look is the last thing before the halt, with nothing
+    /// that can run in between. An interrupt that comes meanwhile stays
+    /// pending; the halt ends at once, the interrupt is let in, and the
+    /// next turn looks again.
+    pub fn idle_round(&self, cpu: usize, here: &mut impl IdleCpu) {
+        while here.write_queued() {
+            here.between();
+        }
+        here.between();
+        here.disable_interrupts();
+        // The mask is an instruction the compiler knows nothing of: the
+        // look must not be moved before it.
+        compiler_fence(SeqCst);
+        if self.reschedule_pending(cpu) {
+            here.enable_interrupts();
+            here.between();
+            here.preempt();
+            return;
+        }
+        here.stop_ticks();
+        here.halt();
+        here.enable_interrupts();
+        here.between();
     }
 
     /// The CPUs to interrupt because of what was done since the last
@@ -2477,6 +2551,158 @@ mod tests {
         assert!(!s.take_reschedule(1));
         s.tick_slice(1);
         assert!(s.take_reschedule(1));
+    }
+
+    // ---- The idle loop's last look (K?-cpu2-idle) ---------------------
+
+    /// CPU 1's mechanism under `idle_round`, with CPU 0's moves (steps 2
+    /// to 5 of `idle_round`'s comment) played at the `at`th point at
+    /// which CPU 1 lets interrupts in - or, if it halts first, while it
+    /// is halted, as the interrupt that wakes it.
+    struct IdleModel<'a> {
+        s: &'a Scheduler,
+        enabled: bool,
+        at: usize,
+        points: usize,
+        played: bool,
+        /// An interrupt sent to CPU 1 and not yet taken.
+        pending: bool,
+        /// Halted with nothing pending, and nothing more to come.
+        asleep: bool,
+    }
+
+    impl IdleModel<'_> {
+        /// Step 2: CPU 0 offers thread 2 to CPU 1 and interrupts it, then
+        /// takes thread 2 itself (its own thread 1 blocks).
+        fn play(&mut self) {
+            let s = self.s;
+            self.played = true;
+            s.add(2, 0);
+            assert!(s.take_pokes().contains(1), "CPU 1 claimed, and to be interrupted");
+            s.suspend_current(0, State::Blocked);
+            s.pick_next(0);
+            assert_eq!(s.current(0), 2, "CPU 0 took thread 2 back");
+            self.pending = true;
+        }
+
+        /// Steps 3 to 5: CPU 1 takes the interrupt - `preempt_if_needed`,
+        /// then `schedule` - and CPU 0 offers thread 3 between CPU 1's
+        /// choosing and its `tell_idle_cpus`.
+        fn take_interrupt(&mut self) {
+            let s = self.s;
+            self.pending = false;
+            if !s.take_reschedule(1) {
+                return;
+            }
+            assert_eq!(s.pick_next(1), None, "thread 2 is gone: CPU 1 idles on");
+            assert!(!s.take_reschedule(1), "`schedule` looks once more: nothing yet");
+            s.add(3, 0);
+            let collected = s.take_pokes();
+            assert!(collected.contains(1) && collected.without(1).is_empty(), "CPU 1 collects its own mark, and sends nothing");
+            assert!(s.take_pokes().is_empty(), "CPU 0 finds nothing to send");
+        }
+    }
+
+    impl IdleCpu for IdleModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn disable_interrupts(&mut self) {
+            self.enabled = false;
+        }
+        fn enable_interrupts(&mut self) {
+            self.enabled = true;
+            if self.pending {
+                self.take_interrupt();
+            }
+        }
+        fn stop_ticks(&mut self) {}
+        fn halt(&mut self) {
+            if !self.pending && !self.played {
+                self.play(); // what wakes it
+            }
+            if self.pending {
+                if self.enabled {
+                    self.take_interrupt();
+                }
+                return;
+            }
+            self.asleep = true;
+        }
+        fn preempt(&mut self) {
+            if self.s.take_reschedule(1) {
+                self.s.pick_next(1);
+            }
+        }
+        fn between(&mut self) {
+            if self.enabled && !self.played {
+                self.points += 1;
+                if self.points == self.at {
+                    self.play();
+                }
+            }
+            if self.enabled && self.pending {
+                self.take_interrupt();
+            }
+        }
+    }
+
+    /// The idle loop as it was: the look made with interrupts on, then
+    /// `stop_ticks_while_idle`, then `wait_for_interrupt` (AArch64's
+    /// `msr daifclr` and `wfi`: an interrupt between the two returns to
+    /// the `wfi`).
+    fn old_idle_round(s: &Scheduler, cpu: usize, here: &mut IdleModel) {
+        while here.write_queued() {
+            here.between();
+        }
+        here.between();
+        if s.reschedule_pending(cpu) {
+            here.between();
+            here.preempt();
+            return;
+        }
+        here.between();
+        here.disable_interrupts();
+        here.stop_ticks();
+        here.enable_interrupts();
+        here.between();
+        here.enable_interrupts();
+        here.between();
+        here.halt();
+    }
+
+    /// CPU 0 runs thread 1; CPU 1 idles, interrupts on (as they are in
+    /// its loop after its first interrupt). CPU 0's moves come at point
+    /// `at`. Whether CPU 1 ends up running thread 3, and whether it went
+    /// to sleep for ever still claimed.
+    fn idle_cpu_after_moves_at(at: usize, old: bool) -> (bool, bool) {
+        let s = two_cpus();
+        s.add(1, 0);
+        s.pick_next(0);
+        s.take_reschedule(0);
+        s.take_pokes();
+        let mut m = IdleModel { s: &s, enabled: true, at, points: 0, played: false, pending: false, asleep: false };
+        for _ in 0..8 {
+            if old {
+                old_idle_round(&s, 1, &mut m);
+            } else {
+                s.idle_round(1, &mut m);
+            }
+            if m.asleep || s.current(1) == 3 {
+                break;
+            }
+        }
+        (s.current(1) == 3, m.asleep && s.reschedule_pending(1))
+    }
+
+    #[test]
+    fn an_idle_cpu_never_halts_claimed() {
+        // The old order loses CPU 1 when the moves come after its look.
+        assert_eq!(idle_cpu_after_moves_at(2, true), (false, true), "the old idle loop: asleep, claimed, thread 3 waiting");
+        // `idle_round`: wherever they come, CPU 1 runs thread 3.
+        for at in 1..=8 {
+            assert_eq!(idle_cpu_after_moves_at(at, false), (true, false), "moves at point {at}");
+        }
     }
 
     #[test]

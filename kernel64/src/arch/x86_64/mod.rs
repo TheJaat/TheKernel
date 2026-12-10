@@ -148,6 +148,15 @@ pub fn wait_for_interrupt() {
     unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
 }
 
+/// The idle loop's halt (`Scheduler::idle_round`), called with
+/// interrupts masked: the same `sti; hlt`, so one already pending is
+/// taken in the halt, which then ends. Not `nomem`: whatever the idle
+/// loop read before it stays before it.
+pub fn halt_masked() {
+    // SAFETY: as for enable_interrupts.
+    unsafe { asm!("sti", "hlt", options(nostack)) };
+}
+
 /// The interrupt controller and the timer, as `arch::irq` has them
 /// (K165): the local APIC; the TSC and the local APIC's timer.
 /// A PC's devices see the CPUs' caches: nothing to do (K164).
