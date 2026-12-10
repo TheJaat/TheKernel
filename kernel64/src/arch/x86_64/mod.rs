@@ -393,3 +393,9 @@ pub mod fault_tests {
         overflow_stack(depth + 1) + frame[7]
     }
 }
+
+/// A line for a PCI pin wired to `gsi` (K14): the I/O APIC's input,
+/// shared with any other pin on it.
+pub fn wire_pci(gsi: u32, level: bool, active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    platform::wire_gsi(gsi, level, active_low)
+}

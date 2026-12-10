@@ -660,3 +660,10 @@ pub fn pl031_seconds(registers: kernel64::devicetree::Range) -> Option<u64> {
     let seconds = unsafe { (base as *const u32).read_volatile() };
     (seconds != 0).then_some(u64::from(seconds))
 }
+
+/// A line for a PCI pin wired to `gsi` (K14): not yet - AArch64's PCI
+/// devices interrupt by message (GICv3's ITS), and its boot reads the
+/// device tree, not ACPI's routing.
+pub fn wire_pci(_gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    None
+}

@@ -19,7 +19,7 @@ mod x86_64;
 pub use self::x86_64::{
     breakpoint, clock, clock_hz, cmos, hardware_random, hardware_random_name, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, cpu, disable_interrupts, frame_pointer, enable_interrupts, halt_forever, init_cpu,
     init_early_console, interrupt_controller, mmu, pci, platform, context, syscall, restore_interrupts, set_io_bitmap, smp, spec, split, stop_other_cpus,
-    energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, dma_sync,
+    energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, dma_sync, wire_pci,
 };
 
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
@@ -36,7 +36,7 @@ mod aarch64;
 
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::{
-    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree, wire_pci,
     disable_interrupts,
     enable_interrupts, frame_pointer, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pl031_seconds, pl031_set, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, pci, dma_sync,
