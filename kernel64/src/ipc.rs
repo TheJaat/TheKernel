@@ -1496,6 +1496,50 @@ pub fn idle_states(system: Handle, cpu: u64, table: u64, count: u64) -> Result<u
     }
 }
 
+/// PERF_STATES (K157, pss-2): the power service's table of speeds,
+/// checked against this CPU (kernel64::perf, host-tested) and published
+/// whole for the scheduler, or refused whole, said in the log either
+/// way. Where the CPU chooses its own speed (HWP), the table is not
+/// used: `limit`'s ratio becomes HWP's maximum on every CPU.
+pub fn perf_states(system: Handle, domain: u64, table: u64, count: u64, limit: u64) -> Result<u64, Error> {
+    require_system_power(system)?;
+    if domain != abi::perf::ALL_CPUS || count > abi::perf::ENTRIES_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use kernel64::perf;
+        let bytes = if count == 0 { Vec::new() } else { process::copy_from_user(table, count * abi::perf::ENTRY_BYTES as u64)? };
+        let features = crate::arch::energy::perf_features(crate::energies::hwp());
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let (entries, n) = perf::parse(&bytes).map_err(|why| {
+            kprintln!("[perf] a table refused: {why}");
+            Error::InvalidArgument
+        })?;
+        let entries = &entries[..n];
+        if let Err(why) = perf::check(entries, limit, &features) {
+            kprintln!("[perf] a table refused: {why}");
+            return Err(if why == perf::Refusal::NotThisCpu { Error::NotFound } else { Error::InvalidArgument });
+        }
+        if features.hwp {
+            // The CPU ignores IA32_PERF_CTL: only the limit is kept.
+            let ratio = entries.get(limit).map_or(0, |e| e.ratio() as u8);
+            crate::energies::set_hwp_max(ratio);
+            kprintln!("[perf] the CPU chooses its own speed (HWP): the table not used, its fastest allowed ({} MHz) made HWP's maximum", entries.get(limit).map_or(0, |e| e.mhz));
+            return Ok(abi::perf::HWP | u64::from(ratio));
+        }
+        perf::TABLE.publish(entries, limit);
+        perf::RESIDENCY.clear(crate::threads::now_ns());
+        kprintln!("[perf] every CPU: {}", perf::describe(entries, limit, &features));
+        Ok(n as u64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (table, count, limit);
+        Err(Error::UnknownCall)
+    }
+}
+
 /// HIBERNATE_RESTORE (K245's resume): replaces this boot's memory with
 /// the image in `memory` and goes on in it. Returns only if it refused.
 pub fn hibernate_restore(system: Handle, memory: Handle) -> Result<u64, Error> {

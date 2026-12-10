@@ -51,5 +51,6 @@ pub mod vtd;
 pub mod symbols;
 pub mod energy;
 pub mod idle;
+pub mod perf;
 pub mod hibernate;
 pub mod thermal;

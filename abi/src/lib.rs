@@ -530,6 +530,23 @@ pub mod call {
     /// `count` 0: halt only, as before any table. x86 only (UnknownCall
     /// elsewhere). 80 (79 is shlib-3's MEMORY_COMPOSE).
     pub const IDLE_STATES: u64 = 80;
+    /// PERF_STATES(system, domain, table, count, limit) (K157, pss-2):
+    /// the CPUs' speeds (P-states), on the system handle **with POWER**
+    /// (the power service's, from the firmware's `_PSS`). `table` is
+    /// `count` (at most abi::perf::ENTRIES_MAX) entries of
+    /// abi::perf::ENTRY_BYTES, fastest first; `limit` (the firmware's
+    /// `_PPC`) is the fastest entry allowed, an index into it; `domain`
+    /// is abi::perf::ALL_CPUS (per-domain tables are a later step).
+    /// The kernel checks every entry against the CPU (Intel's EIST, no
+    /// hypervisor, each ratio inside MSR_PLATFORM_INFO's range) and
+    /// takes the whole table or none: InvalidArgument for a table it
+    /// refuses, NotFound on a CPU it cannot change the speed of.
+    /// Returns the entries taken - or, where the CPU chooses its own
+    /// speed (HWP), abi::perf::HWP | the ratio: the table not used,
+    /// `limit`'s ratio made HWP's maximum. `count` 0: no table, the
+    /// speed left as the firmware set it (and HWP's maximum its own).
+    /// x86 only (UnknownCall elsewhere). 81.
+    pub const PERF_STATES: u64 = 81;
 }
 
 /// IDLE_STATES' table (K157, idle-states-1): an entry per state, 16
@@ -548,6 +565,24 @@ pub mod idle {
     /// The longest exit latency taken: 10 ms. A state slower than that
     /// is no idle state for an interactive system.
     pub const LATENCY_MAX_US: u32 = 10_000;
+}
+
+/// PERF_STATES' table (K157, pss-2): an entry per speed, 16 bytes,
+/// little-endian - the frequency in MHz (u32), the value written to
+/// IA32_PERF_CTL for it (u32; the ratio in bits 15:8), the worst
+/// transition latency in microseconds (u32), the power in milliwatts
+/// (u32, 0 if not known). Fastest first, frequencies strictly falling.
+/// No speed set through a port: the firmware's System I/O `_PCT` is the
+/// power service's to refuse, and there is no field for it.
+pub mod perf {
+    pub const ALL_CPUS: u64 = u64::MAX;
+    pub const ENTRIES_MAX: usize = 16;
+    pub const ENTRY_BYTES: usize = 16;
+    /// The longest transition latency taken: 10 ms.
+    pub const LATENCY_MAX_US: u32 = 10_000;
+    /// PERF_STATES' answer where the CPU chooses its own speed: this
+    /// bit, and the ratio made HWP's maximum in the low byte.
+    pub const HWP: u64 = 1 << 32;
 }
 
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there

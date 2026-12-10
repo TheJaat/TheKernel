@@ -36,6 +36,10 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 static PROFILE: AtomicU64 = AtomicU64::new(1);
 static SET: AtomicU64 = AtomicU64::new(0);
 static APPLIED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// HWP's maximum (pss-2): the ratio of the firmware's `_PPC` limit,
+/// handed over with PERF_STATES; 0 leaves the CPU's own. Applied with
+/// the preference, by each CPU at its tick.
+static HWP_MAX: AtomicU8 = AtomicU8::new(0);
 
 /// Which counters there are, found once on the boot CPU.
 pub fn init() {
@@ -82,7 +86,7 @@ pub fn on_tick(now: u64) {
         APPLIED[cpu].store(set, Ordering::Relaxed);
         if HWP.load(Ordering::Relaxed) != 0 {
             if let Some(profile) = Profile::from_number(PROFILE.load(Ordering::Relaxed)) {
-                arch::energy::set_epp(profile.epp());
+                arch::energy::set_hwp(profile.epp(), u32::from(HWP_MAX.load(Ordering::Relaxed)));
             }
         }
     }
@@ -104,6 +108,20 @@ pub fn on_tick(now: u64) {
         c.last = (energy::to_microjoules(p, shift), energy::to_microjoules(k, shift), at - c.read_at);
     }
     c.read_at = at;
+}
+
+/// Whether the CPU chooses its own speed (HWP): PERF_STATES' table is
+/// then not used.
+pub fn hwp() -> bool {
+    HWP.load(Ordering::Relaxed) != 0
+}
+
+/// HWP's maximum set to `ratio` (0: the CPU's own), with the profile's
+/// preference, by every CPU at its next tick (pss-2).
+pub fn set_hwp_max(ratio: u8) {
+    let _s = STATE.lock();
+    HWP_MAX.store(ratio, Ordering::Relaxed);
+    SET.fetch_add(1, Ordering::Release);
 }
 
 /// Sets the profile (abi::energy::PROFILE_*); each CPU applies it at
