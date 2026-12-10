@@ -1,0 +1,408 @@
+//! Exec that keeps the pid (J57): the parts that can be tested on the
+//! host. The kernel's `Process` (process.rs) embeds a `Link` and uses
+//! these; nothing here knows what a process holds.
+//!
+//! An exec builds a new record for the process ahead of time
+//! (PROCESS_PREPARE: everything allocated, so nothing can fail later),
+//! then swaps it in (PROCESS_EXEC). The pid and the account stay; the old
+//! record is cut down to a stub that only forwards to the new one, and is
+//! freed when its last handle closes. Whoever holds a handle to an old
+//! record - a parent waiting, a sender of signals, a debugger - reaches
+//! the process as it is now with `now`.
+//!
+//! What is here (Track A's review of the design, 2026-12-11):
+//! - **One state word** (`Life`) for exec, exit and kill: Running, then
+//!   Execing or Ending, then Replaced or Ended - each step one
+//!   compare-and-swap, so an exit or a kill racing an exec cannot end the
+//!   process while exec moves its pid: the loser backs off.
+//! - **The forward** (`Link`): each stub points at the record that
+//!   replaced it, and every stub still alive is moved on to the newest at
+//!   each exec - so `now` is one hop (two if it races an exec), and its
+//!   loop's bound of `HOPS_MAX` is never what stops it. A stub in the
+//!   middle that nobody holds is freed: a thousand execs with a handle to
+//!   the first leave two records, not a thousand (the test below).
+//! - **No lost signal** (`send`, `replace`): a sender sets its bit, then
+//!   reads the forward again and, if there is one, delivers to `now`;
+//!   exec carries the bits over, sets the forward, then carries them over
+//!   once more. Whichever comes first, every bit reaches the new record.
+//! - **No exit code from an exec** (`end_seen`): a waiter on an old record
+//!   sees an end only when the record `now` finds has ended.
+
+use crate::sync::SpinLock;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// A process's state for exec, exit and kill (J57).
+pub const RUNNING: u32 = 0;
+/// An exec has begun: an exit or a kill must wait for it to end, then
+/// act on the record `now` finds.
+pub const EXECING: u32 = 1;
+/// Ending (an exit, a kill, a crash): an exec must back off.
+pub const ENDING: u32 = 2;
+/// Exec'd: this record is a stub forwarding to the new one.
+pub const REPLACED: u32 = 3;
+/// Ended: its exit code is final.
+pub const ENDED: u32 = 4;
+
+/// The longest forward `now` follows. Each stub alive is moved on to
+/// the newest record at every exec, so the chain is one hop, two while an
+/// exec races the walk; past this something is wrong, and `now` says so
+/// rather than walking on.
+pub const HOPS_MAX: usize = 64;
+
+/// The state word (J57): every change one compare-and-swap.
+#[derive(Debug)]
+pub struct Life(AtomicU32);
+
+/// What `Life::begin_end` found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Begin {
+    /// This caller ends the process: it, and only it.
+    Won,
+    /// An exec is moving the process: wait for it, then end the record
+    /// `now` finds (the exec may itself back off and leave this one).
+    Execing,
+    /// Already ending or ended, or replaced: nothing for this caller to
+    /// do here (for a replaced record, the new one is `now`'s).
+    No(u32),
+}
+
+impl Life {
+    pub const fn new() -> Life {
+        Life(AtomicU32::new(RUNNING))
+    }
+
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Running to Execing: the exec goes on. Anything else - an end
+    /// begun, or another exec - and it backs off with what it found.
+    pub fn begin_exec(&self) -> Result<(), u32> {
+        self.0.compare_exchange(RUNNING, EXECING, Ordering::AcqRel, Ordering::Acquire).map(|_| ())
+    }
+
+    /// An exec that backs off before its point of no return: Running
+    /// again. (After that point it cannot fail: `replaced`.)
+    pub fn exec_backed_off(&self) {
+        let was = self.0.compare_exchange(EXECING, RUNNING, Ordering::AcqRel, Ordering::Acquire);
+        debug_assert_eq!(was, Ok(EXECING), "backing off an exec that was not begun");
+    }
+
+    /// The exec done: this record is a stub.
+    pub fn replaced(&self) {
+        let was = self.0.compare_exchange(EXECING, REPLACED, Ordering::AcqRel, Ordering::Acquire);
+        debug_assert_eq!(was, Ok(EXECING), "an exec finished that was not begun");
+    }
+
+    /// Running to Ending, for an exit, a kill or a crash.
+    pub fn begin_end(&self) -> Begin {
+        match self.0.compare_exchange(RUNNING, ENDING, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Begin::Won,
+            Err(EXECING) => Begin::Execing,
+            Err(state) => Begin::No(state),
+        }
+    }
+
+    /// The end done: the exit code is final (published before this).
+    pub fn ended(&self) {
+        let was = self.0.compare_exchange(ENDING, ENDED, Ordering::AcqRel, Ordering::Acquire);
+        debug_assert_eq!(was, Ok(ENDING), "an end finished that was not begun");
+    }
+}
+
+impl Default for Life {
+    fn default() -> Life {
+        Life::new()
+    }
+}
+
+/// A record's place in its process's line of execs (J57).
+pub struct Link<T> {
+    pub life: Life,
+    /// The record that replaced this one: set once, by `replace`, and
+    /// moved on to each newer one after.
+    next: SpinLock<Option<Arc<T>>>,
+    /// The stubs forwarding to this record, so that the next exec moves
+    /// them on: weak - a stub nobody holds is freed, and dropped from
+    /// here at that exec.
+    before: SpinLock<Vec<Weak<T>>>,
+}
+
+impl<T> Link<T> {
+    pub const fn new() -> Link<T> {
+        Link { life: Life::new(), next: SpinLock::new(None), before: SpinLock::new(Vec::new()) }
+    }
+
+    /// The record that replaced this one, if any.
+    pub fn next(&self) -> Option<Arc<T>> {
+        self.next.lock().clone()
+    }
+
+    /// How many stubs forward here (for tests and the process list).
+    pub fn stubs(&self) -> usize {
+        self.before.lock().iter().filter(|w| w.strong_count() > 0).count()
+    }
+}
+
+impl<T> Default for Link<T> {
+    fn default() -> Link<T> {
+        Link::new()
+    }
+}
+
+/// What has a `Link`: the kernel's `Process`, and the tests' records.
+pub trait Record: Sized {
+    fn link(&self) -> &Link<Self>;
+}
+
+/// The record a process is now (J57): `record` if it was never replaced,
+/// or the newest that replaced it. None only if the forward is longer
+/// than HOPS_MAX - never, unless something is broken.
+pub fn now<T: Record>(record: &Arc<T>) -> Option<Arc<T>> {
+    let mut at = record.clone();
+    for _ in 0..=HOPS_MAX {
+        let Some(next) = at.link().next() else { return Some(at) };
+        at = next;
+    }
+    None
+}
+
+/// The swap (J57): `new` takes `old`'s place. `old` must be Execing
+/// (`Life::begin_exec`), and everything that can fail done: from here
+/// nothing can.
+///
+/// `carry(old, new)` moves what must not be lost - pending signals, a
+/// kill asked for - and is called twice: before the forward is set, and
+/// once more after, for what a sender set on `old` in between (a sender
+/// that comes later reads the forward and goes to `new` itself: `send`).
+/// It must be safe to call twice: moving bits is.
+///
+/// Every stub that forwarded to `old` is moved on to `new`, so a handle
+/// to any record of the process is one hop from it.
+pub fn replace<T: Record>(old: &Arc<T>, new: &Arc<T>, mut carry: impl FnMut(&T, &T)) {
+    debug_assert_eq!(old.link().life.get(), EXECING);
+    carry(old, new);
+    *old.link().next.lock() = Some(new.clone());
+    carry(old, new);
+    // The stubs before: moved on, and with `old`, kept by `new` (weakly).
+    let before = core::mem::take(&mut *old.link().before.lock());
+    let mut kept: Vec<Weak<T>> = Vec::with_capacity(before.len() + 1);
+    for stub in before {
+        if let Some(stub) = stub.upgrade() {
+            *stub.link().next.lock() = Some(new.clone());
+            kept.push(Arc::downgrade(&stub));
+        }
+    }
+    kept.push(Arc::downgrade(old));
+    new.link().before.lock().extend(kept);
+    old.link().life.replaced();
+}
+
+/// A signal's bit sent to `target` (J57): set, then the forward read
+/// again - if `target` was replaced meanwhile, the bit is set on the
+/// record it is now, too. `pending` is the record's word of bits.
+/// Returns the record the bit was last set on.
+pub fn send<T: Record>(target: &Arc<T>, bit: u64, pending: impl Fn(&T) -> &AtomicU64) -> Arc<T> {
+    let mut at = target.clone();
+    for _ in 0..=HOPS_MAX {
+        // AcqRel: pairs with the exec's carry, an RMW of the same word -
+        // if the carry came first, its forward is seen below.
+        pending(&at).fetch_or(bit, Ordering::AcqRel);
+        match at.link().next() {
+            None => return at,
+            Some(next) => at = next,
+        }
+    }
+    at
+}
+
+/// Moves `old`'s pending bits to `new` (a `carry` for `replace`).
+pub fn carry_bits(from: &AtomicU64, to: &AtomicU64) {
+    let bits = from.swap(0, Ordering::AcqRel);
+    if bits != 0 {
+        to.fetch_or(bits, Ordering::AcqRel);
+    }
+}
+
+/// Whether a waiter on `record` has seen the process end (J57): only if
+/// the record `now` finds has ended - a replaced record's end is an
+/// exec's, never the process's. A waiter woken for less waits again.
+pub fn end_seen<T: Record>(record: &Arc<T>) -> Option<Arc<T>> {
+    now(record).filter(|now| now.link().life.get() == ENDED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicUsize;
+    extern crate std;
+    use std::thread;
+    use std::vec::Vec;
+
+    struct Rec {
+        link: Link<Rec>,
+        pending: AtomicU64,
+        /// The records of its test alive (tests run at once: each its own).
+        live: Arc<AtomicUsize>,
+        /// Ballast, as a stub's own memory would be.
+        #[allow(dead_code)]
+        ballast: [u8; 256],
+    }
+
+    impl Rec {
+        fn new() -> Arc<Rec> {
+            Rec::counted(Arc::new(AtomicUsize::new(0)))
+        }
+
+        fn counted(live: Arc<AtomicUsize>) -> Arc<Rec> {
+            live.fetch_add(1, Ordering::SeqCst);
+            Arc::new(Rec { link: Link::new(), pending: AtomicU64::new(0), live, ballast: [0; 256] })
+        }
+
+        fn live(&self) -> usize {
+            self.live.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Rec {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Record for Rec {
+        fn link(&self) -> &Link<Rec> {
+            &self.link
+        }
+    }
+
+    fn exec(old: &Arc<Rec>) -> Arc<Rec> {
+        let new = Rec::counted(old.live.clone());
+        old.link.life.begin_exec().expect("running");
+        replace(old, &new, |o, n| carry_bits(&o.pending, &n.pending));
+        new
+    }
+
+    #[test]
+    fn exec_exit_and_kill_take_turns_by_one_word() {
+        let life = Life::new();
+        assert_eq!(life.begin_exec(), Ok(()));
+        // An exit or a kill while an exec moves the process: it waits.
+        assert_eq!(life.begin_end(), Begin::Execing);
+        assert_eq!(life.begin_exec(), Err(EXECING));
+        life.exec_backed_off();
+        assert_eq!(life.begin_end(), Begin::Won);
+        // Ending: an exec backs off, and so does a second end.
+        assert_eq!(life.begin_exec(), Err(ENDING));
+        assert_eq!(life.begin_end(), Begin::No(ENDING));
+        life.ended();
+        assert_eq!(life.begin_end(), Begin::No(ENDED));
+        let life = Life::new();
+        life.begin_exec().unwrap();
+        life.replaced();
+        assert_eq!(life.begin_end(), Begin::No(REPLACED));
+        assert_eq!(life.begin_exec(), Err(REPLACED));
+    }
+
+    #[test]
+    fn exec_and_end_race_and_exactly_one_wins() {
+        for _ in 0..2000 {
+            let life = Arc::new(Life::new());
+            let (a, b) = (life.clone(), life.clone());
+            let exec = thread::spawn(move || a.begin_exec().is_ok());
+            let end = thread::spawn(move || b.begin_end() == Begin::Won);
+            let (exec, end) = (exec.join().unwrap(), end.join().unwrap());
+            assert!(exec != end, "exec {exec}, end {end}");
+        }
+    }
+
+    #[test]
+    fn a_thousand_execs_leave_two_records_and_one_hop() {
+        let first = Rec::new();
+        let mut current = exec(&first);
+        for _ in 1..1000 {
+            current = exec(&current);
+        }
+        // The first, held (a parent's handle), and the newest: the 998
+        // between were freed as each was replaced.
+        assert_eq!(current.live(), 2);
+        assert!(Arc::ptr_eq(&now(&first).unwrap(), &current));
+        assert!(Arc::ptr_eq(&first.link.next().unwrap(), &current), "one hop");
+        assert_eq!(current.link.stubs(), 1);
+        // Handles kept to every hundredth: each one hop from the newest.
+        let mut held = Vec::new();
+        for n in 0..1000 {
+            if n % 100 == 0 {
+                held.push(current.clone());
+            }
+            current = exec(&current);
+        }
+        assert_eq!(current.live(), 2 + held.len());
+        for stub in held.iter().chain([&first]) {
+            assert!(Arc::ptr_eq(&stub.link.next().unwrap(), &current));
+        }
+        drop(held);
+        drop(first);
+        assert_eq!(current.live(), 1);
+        assert_eq!(current.link.stubs(), 0);
+    }
+
+    #[test]
+    fn no_signal_is_lost_while_a_process_execs() {
+        for round in 0..300 {
+            let first = Rec::new();
+            let target = first.clone();
+            let senders: Vec<_> = (0..4u64)
+                .map(|t| {
+                    let target = target.clone();
+                    thread::spawn(move || {
+                        for k in 0..16u64 {
+                            send(&target, 1 << (t * 16 + k), |r: &Rec| &r.pending);
+                            if (k + round) % 3 == 0 {
+                                thread::yield_now();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut current = first.clone();
+            for _ in 0..8 {
+                current = exec(&current);
+                thread::yield_now();
+            }
+            for s in senders {
+                s.join().unwrap();
+            }
+            // Every bit reached the process as it is now. (A stub may keep
+            // a copy of a bit a sender set after the last carry: a stub
+            // runs nothing, and its bits are never delivered.)
+            assert_eq!(current.pending.load(Ordering::SeqCst), u64::MAX, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_waiter_never_takes_an_exec_for_an_end() {
+        let first = Rec::new();
+        let current = exec(&first);
+        // The old record is replaced, not ended: no end seen.
+        assert_eq!(first.link.life.get(), REPLACED);
+        assert!(end_seen(&first).is_none());
+        assert_eq!(current.link.life.begin_end(), Begin::Won);
+        assert!(end_seen(&first).is_none(), "still ending");
+        current.link.life.ended();
+        assert!(Arc::ptr_eq(&end_seen(&first).unwrap(), &current));
+    }
+
+    #[test]
+    fn now_stops_at_its_bound() {
+        // Built by hand, as no exec would: a chain longer than HOPS_MAX.
+        let records: Vec<Arc<Rec>> = (0..HOPS_MAX + 3).map(|_| Rec::new()).collect();
+        for pair in records.windows(2) {
+            *pair[0].link.next.lock() = Some(pair[1].clone());
+        }
+        assert!(now(&records[0]).is_none());
+        assert!(Arc::ptr_eq(&now(&records[3]).unwrap(), records.last().unwrap()));
+    }
+}

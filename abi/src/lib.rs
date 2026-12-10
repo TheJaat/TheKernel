@@ -472,6 +472,22 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// process_prepare(launcher, image, request) - J57, exec that keeps
+    /// the pid: builds the caller's next self from `image` (a program
+    /// file's memory object, as PROCESS_SPAWN_IMAGE takes) and init's
+    /// Run `request` - a new record with the caller's pid and account,
+    /// and everything it needs allocated (main thread, stack, handle
+    /// table, startup handles), so that PROCESS_EXEC cannot fail. Returns
+    /// a handle to the prepared process, which only the process that
+    /// asked can use. Taken (mailbox 147); the kernel answers it from
+    /// j57-2 - until then, NotSupported.
+    pub const PROCESS_PREPARE: u64 = 85;
+    /// process_exec(prepared, blocked) - J57: the caller becomes the
+    /// prepared process: same pid, its other threads ended, its handles
+    /// closed but those the request passes on; `blocked`, the signal
+    /// mask, kept. Does not return on success. Taken (mailbox 147); from
+    /// j57-2. (82-84 are Track A's, shlib-8.)
+    pub const PROCESS_EXEC: u64 = 86;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
