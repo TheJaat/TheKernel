@@ -435,7 +435,10 @@ if [ "$ARCH" = x86_64 ]; then
     said '\[ime\] devanagari in window [0-9]+: Ctrl\+Space to turn it on' "ime devanagari did not start"
     [ "$(grep -ac '\[display\] window [0-9]* is the input method' "$LOG")" -ge 2 ] || fail "ime devanagari did not become the display's input method after pinyin's ended"
     grep -aqF '[ime] committed "नमस्ते "' "$LOG" || fail "the Devanagari input method did not make नमस्ते of \"namaste\""
-    grep -aqF '[shell] line: "echo नमस्ते' "$LOG" || fail "the shell did not get \"echo नमस्ते\" from the Devanagari input method"
+    # The shell logs its line with Rust's {:?}, which escapes the
+    # combining marks (virama U+094D, vowel sign E U+0947): the line it
+    # got is "echo नमस\u{94d}त\u{947} " in the log, not the plain word.
+    grep -aqF '[shell] line: "echo नमस\u{94d}त\u{947} "' "$LOG" || fail "the shell did not get \"echo नमस्ते\" from the Devanagari input method"
     # The software rasteriser (K230) in a window: gldemo's turning cube,
     # 120 frames - twelve triangles each; in perspective one to three
     # faces show, so how many are culled varies (gl-1's bug 3). Its speed
