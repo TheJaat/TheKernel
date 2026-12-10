@@ -1,7 +1,8 @@
 //! RISC-V's interrupt controller and timer, as `arch::irq` asks for them
-//! (K165, K169): the PLIC, and each hart's own timer.
+//! (K165, K169): the PLIC - or, where the machine has one instead, the
+//! AIA (aia.rs, rv-aia-1) - and each hart's own timer.
 
-use super::{plic, smp, timer};
+use super::{aia, plic, smp, timer};
 use crate::arch::irq::{CrossCpu, InterruptController, Timer};
 use crate::interrupts::{self, InterruptLine};
 
@@ -13,13 +14,20 @@ pub static TIMER: HartTimer = HartTimer;
 
 impl InterruptController for Plic {
     fn name(&self) -> &'static str {
-        "PLIC"
+        if aia::on() {
+            "AIA (APLIC and IMSIC)"
+        } else {
+            "PLIC"
+        }
     }
 
     /// A device line: off until its driver waits (`rearm`), as on the
     /// other CPUs. The PLIC takes edges and levels alike - its gateway
     /// turns either into one request - so `edge` changes nothing.
-    fn wired(&self, number: u32, _edge: bool) -> Option<&'static InterruptLine> {
+    fn wired(&self, number: u32, edge: bool) -> Option<&'static InterruptLine> {
+        if aia::on() {
+            return aia::wired(number, edge);
+        }
         if !plic::has(number) {
             return None;
         }
@@ -28,14 +36,22 @@ impl InterruptController for Plic {
         Some(line)
     }
 
-    /// No device messages (MSI) yet: on RISC-V they go through an IMSIC
-    /// (the AIA), which this kernel does not drive.
-    fn message(&self, _cpu: usize, _requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
-        None
+    /// Device messages (MSI) go to a hart's IMSIC file: only with the
+    /// AIA. A PLIC takes none.
+    fn message(&self, cpu: usize, _requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
+        if aia::on() {
+            aia::message(cpu)
+        } else {
+            None
+        }
     }
 
     fn rearm(&self, source: u32) {
-        plic::enable_line(source);
+        if aia::on() {
+            aia::rearm(source);
+        } else {
+            plic::enable_line(source);
+        }
     }
 
     fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {

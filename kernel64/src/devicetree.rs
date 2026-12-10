@@ -613,11 +613,14 @@ pub fn gic_interrupt(kind: u32, number: u32, flags: u32) -> Option<(u32, bool)> 
 
 /// A device node's interrupt, as `gic_interrupt` gives it: three cells
 /// under a GIC; one under a RISC-V PLIC, whose lines are counted from 1
-/// and, on the machines this kernel knows, raised as levels.
+/// and, on the machines this kernel knows, raised as levels; two under
+/// a RISC-V APLIC (rv-aia-1) - the source, from 1, and its kind as
+/// Linux numbers them (1 and 2 edges, 4 and 8 levels).
 fn node_interrupt(node: &Node<'_>) -> Option<(u32, bool)> {
     let mut numbers = node.numbers("interrupts");
     match (numbers.next(), numbers.next(), numbers.next()) {
         (Some(kind), Some(number), Some(flags)) => gic_interrupt(kind, number, flags),
+        (Some(line), Some(flags), None) if line != 0 => Some((line, flags & 0b11 != 0)),
         (Some(line), None, None) if line != 0 => Some((line, false)),
         _ => None,
     }
@@ -745,12 +748,52 @@ pub struct Riscv {
     /// memory a page is (a device's, not cached). Without it those bits
     /// must be zero, and the platform decides by address.
     pub svpbmt: bool,
+    /// The first CPU has Ssaia: the supervisor's CSRs for the AIA
+    /// (`siselect`, `sireg`, `stopei`), without which an IMSIC cannot be
+    /// driven (rv-aia-1).
+    pub ssaia: bool,
     /// SiFive's test device ("sifive,test0"), QEMU `virt`'s way to switch
     /// the machine off or reset it when the firmware's is not used.
     pub test_device: Option<Range>,
     /// The Goldfish real-time clock ("google,goldfish-rtc"): nanoseconds
     /// since 1970 in two 32-bit registers.
     pub rtc: Option<Range>,
+    /// The AIA (rv-aia-1), where the machine has one instead of a PLIC:
+    /// the supervisor-level IMSIC, and the APLIC that sends to it.
+    pub imsic: Option<Imsic>,
+    pub aplic: Option<Aplic>,
+}
+
+/// A RISC-V IMSIC at supervisor level (`riscv,imsics` whose
+/// `interrupts-extended` raise cause 9): a file per hart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Imsic {
+    pub files: crate::riscv64::aia::Files,
+    /// How many identities each file has (`riscv,num-ids`), from 1.
+    pub ids: u32,
+    /// Each CPU's file, by the CPU's place in `Machine::cpus`: the index
+    /// of its pair in `interrupts-extended`. `NO_FILE` where none.
+    pub per_cpu: [u16; Machine::CPUS_MAX],
+    /// Its phandle, which the APLIC and PCI's `msi-parent` name.
+    pub phandle: u32,
+}
+
+impl Imsic {
+    pub const NO_FILE: u16 = u16::MAX;
+
+    /// The file of the CPU at `index` in `Machine::cpus`.
+    pub fn file(&self, index: usize) -> Option<u32> {
+        self.per_cpu.get(index).filter(|&&file| file != Imsic::NO_FILE).map(|&file| u32::from(file))
+    }
+}
+
+/// A RISC-V APLIC that delivers to the supervisor IMSIC (its
+/// `msi-parent`): the domain the kernel owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aplic {
+    pub registers: Range,
+    /// `riscv,num-sources`: sources 1 to this.
+    pub sources: u32,
 }
 
 /// A RISC-V platform-level interrupt controller: one register block
@@ -802,6 +845,10 @@ impl<'a> Machine<'a> {
         let mut cpu_intcs = [(0u32, 0usize); Machine::CPUS_MAX];
         let mut cpu_intc_count = 0;
         let mut plic_node = None;
+        let mut imsic_nodes: [Option<Node<'a>>; 4] = [None, None, None, None];
+        let mut imsic_count = 0;
+        let mut aplic_nodes: [Option<Node<'a>>; 4] = [None, None, None, None];
+        let mut aplic_count = 0;
 
         for node in tree.nodes() {
             machine.nodes += 1;
@@ -900,6 +947,7 @@ impl<'a> Machine<'a> {
                 };
                 machine.riscv.sstc = has("sstc");
                 machine.riscv.svpbmt = has("svpbmt");
+                machine.riscv.ssaia = has("ssaia");
             }
             if node.name == "cpus" || node.name.starts_with("cpus@") {
                 if let Some(hz) = node.number("timebase-frequency") {
@@ -908,6 +956,21 @@ impl<'a> Machine<'a> {
             }
             if (node.is_compatible("riscv,plic0") || node.is_compatible("sifive,plic-1.0.0")) && node.direct && plic_node.is_none() {
                 plic_node = Some(node);
+            }
+            // The AIA (rv-aia-1): IMSICs and APLICs, at both privilege
+            // levels; which are the supervisor's is decided after the
+            // pass, when every CPU's controller is known.
+            if node.is_compatible("riscv,imsics") && node.direct {
+                if let Some(slot) = imsic_nodes.get_mut(imsic_count) {
+                    *slot = Some(node);
+                    imsic_count += 1;
+                }
+            }
+            if node.is_compatible("riscv,aplic") && node.direct {
+                if let Some(slot) = aplic_nodes.get_mut(aplic_count) {
+                    *slot = Some(node);
+                    aplic_count += 1;
+                }
             }
             if node.is_compatible("sifive,test0") && node.direct && machine.riscv.test_device.is_none() {
                 machine.riscv.test_device = node.reg().next().filter(|range| range.size > 0);
@@ -966,6 +1029,46 @@ impl<'a> Machine<'a> {
                 }
                 machine.riscv.plic = Some(plic);
             }
+        }
+
+        // The supervisor's IMSIC: the one whose files raise cause 9 (a
+        // supervisor external interrupt), each file a CPU's by its
+        // controller's phandle. Then the APLIC that sends to it.
+        for node in imsic_nodes.iter().flatten() {
+            let (Some(registers), Some(ids), Some(phandle)) = (node.reg().next(), node.number("riscv,num-ids"), node.number("phandle")) else {
+                continue;
+            };
+            let mut per_cpu = [Imsic::NO_FILE; Machine::CPUS_MAX];
+            let mut cells = node.numbers("interrupts-extended");
+            let (mut index, mut supervisor) = (0u16, false);
+            while let (Some(intc), Some(cause)) = (cells.next(), cells.next()) {
+                const SUPERVISOR_EXTERNAL: u32 = 9;
+                supervisor |= cause == SUPERVISOR_EXTERNAL;
+                let cpu = cpu_intcs[..cpu_intc_count].iter().find(|(handle, _)| *handle == intc).map(|&(_, place)| place);
+                if let (SUPERVISOR_EXTERNAL, Some(slot)) = (cause, cpu.and_then(|cpu| per_cpu.get_mut(cpu))) {
+                    *slot = index;
+                }
+                index = index.saturating_add(1);
+            }
+            if !supervisor {
+                continue; // the machine level's: the firmware's
+            }
+            let files = crate::riscv64::aia::Files {
+                base: registers.start,
+                guest_bits: node.number("riscv,guest-index-bits").unwrap_or(0),
+                hart_bits: node.number("riscv,hart-index-bits").unwrap_or(crate::riscv64::aia::Files::default_hart_bits(u32::from(index))),
+                group_bits: node.number("riscv,group-index-bits").unwrap_or(0),
+                group_shift: node.number("riscv,group-index-shift").unwrap_or(24),
+            };
+            let ids = ids.min(crate::riscv64::aia::imsic::IDS_MAX);
+            machine.riscv.imsic = Some(Imsic { files, ids, per_cpu, phandle });
+            break;
+        }
+        if let Some(imsic) = machine.riscv.imsic {
+            machine.riscv.aplic = aplic_nodes.iter().flatten().find(|node| node.number("msi-parent") == Some(imsic.phandle)).and_then(|node| {
+                let sources = node.number("riscv,num-sources")?.min(crate::riscv64::aia::aplic::SOURCES_MAX);
+                Some(Aplic { registers: node.reg().next()?, sources })
+            });
         }
 
         machine.serial = Machine::find_serial(tree);
@@ -1993,5 +2096,90 @@ mod tests {
                 ns16550: true,
             })
         );
+    }
+
+    /// The same machine with `aia=aplic-imsic` (rv-aia-1): no PLIC; an
+    /// IMSIC and an APLIC for each privilege level, the machine level's
+    /// first, as QEMU lists them; the serial port's interrupt in two
+    /// cells (source, kind). Only the supervisor's are the kernel's.
+    #[test]
+    fn a_risc_v_machine_with_the_aia() {
+        let blob = Builder::new()
+            .begin("")
+            .begin("cpus")
+            .cells("#address-cells", &[1])
+            .cells("#size-cells", &[0])
+            .cells("timebase-frequency", &[10_000_000])
+            .begin("cpu@0")
+            .text("device_type", &["cpu"])
+            .text("compatible", &["riscv"])
+            .text("riscv,isa-extensions", &["i", "m", "a", "ssaia", "zicsr"])
+            .cells("reg", &[0])
+            .begin("interrupt-controller")
+            .text("compatible", &["riscv,cpu-intc"])
+            .cells("phandle", &[2])
+            .end()
+            .end()
+            .begin("cpu@1")
+            .text("device_type", &["cpu"])
+            .text("compatible", &["riscv"])
+            .cells("reg", &[1])
+            .begin("interrupt-controller")
+            .text("compatible", &["riscv,cpu-intc"])
+            .cells("phandle", &[1])
+            .end()
+            .end()
+            .end()
+            .begin("soc")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .text("ranges", &[])
+            .begin("serial@10000000")
+            .text("compatible", &["ns16550a"])
+            .cells("reg", &[0, 0x1000_0000, 0, 0x100])
+            .cells("interrupts", &[10, 4])
+            .end()
+            .begin("imsics@24000000")
+            .text("compatible", &["qemu,imsics", "riscv,imsics"])
+            .cells("reg", &[0, 0x2400_0000, 0, 0x2000])
+            .cells("riscv,num-ids", &[255])
+            .cells("interrupts-extended", &[1, 11, 2, 11])
+            .cells("phandle", &[8])
+            .end()
+            .begin("imsics@28000000")
+            .text("compatible", &["qemu,imsics", "riscv,imsics"])
+            .cells("reg", &[0, 0x2800_0000, 0, 0x2000])
+            .cells("riscv,num-ids", &[255])
+            .cells("interrupts-extended", &[1, 9, 2, 9])
+            .cells("phandle", &[9])
+            .end()
+            .begin("aplic@c000000")
+            .text("compatible", &["riscv,aplic"])
+            .cells("reg", &[0, 0xc00_0000, 0, 0x8000])
+            .cells("riscv,num-sources", &[96])
+            .cells("msi-parent", &[8])
+            .end()
+            .begin("aplic@d000000")
+            .text("compatible", &["riscv,aplic"])
+            .cells("reg", &[0, 0xd00_0000, 0, 0x8000])
+            .cells("riscv,num-sources", &[96])
+            .cells("msi-parent", &[9])
+            .end()
+            .end()
+            .end()
+            .blob();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(machine.riscv.plic, None);
+        assert!(machine.riscv.ssaia);
+        let imsic = machine.riscv.imsic.unwrap();
+        assert_eq!((imsic.files.base, imsic.ids, imsic.phandle), (0x2800_0000, 255, 9));
+        // CPU 0's controller is phandle 2, listed second: file 1;
+        // CPU 1's (phandle 1) file 0.
+        assert_eq!((imsic.file(0), imsic.file(1), imsic.file(2)), (Some(1), Some(0), None));
+        assert_eq!(imsic.files.address(1), 0x2800_1000);
+        let aplic = machine.riscv.aplic.unwrap();
+        assert_eq!((aplic.registers.start, aplic.sources), (0xd00_0000, 96));
+        // Two cells: source 10, a level (4).
+        assert_eq!(machine.serial.unwrap().interrupt, Some((10, false)));
     }
 }

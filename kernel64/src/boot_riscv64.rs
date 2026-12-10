@@ -117,7 +117,7 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     // SAFETY: once, on the only hart running, interrupts still masked.
     let threads_run = match unsafe { arch::init_interrupts(&machine) } {
         Some(found) => {
-            kprintln!("[irq] PLIC: {} device lines, all off", found.lines);
+            kprintln!("[irq] {}: {} device lines, all off", arch::interrupt_controller().name(), found.lines);
             kprintln!(
                 "[timer] the hart's own: counts at {} Hz, {} ticks a second, compared {}",
                 found.timer_hz,

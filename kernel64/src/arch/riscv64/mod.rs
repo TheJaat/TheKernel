@@ -25,6 +25,7 @@ pub mod mmu;
 /// lines, or messages) are not wired yet.
 #[path = "../aarch64/pci.rs"]
 pub mod pci;
+mod aia;
 mod plic;
 mod sbi;
 pub mod smp;
@@ -269,7 +270,7 @@ pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {
     unsafe { asm!("fence rw, rw", options(nostack, preserves_flags)) };
 }
 
-/// Sets up the PLIC and the timer the tree describes; also the test
+/// Sets up the PLIC (or the AIA, rv-aia-1) and the timer the tree describes; also the test
 /// device, for switching off. Interrupts stay masked. None if the tree
 /// gives no PLIC with a context for the boot hart, or no timer rate.
 /// The boot hart's context is found by its place in the tree's list
@@ -281,11 +282,20 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
     if let Some(device) = machine.riscv.test_device {
         TEST_DEVICE.set(crate::mm::map_mmio(device.start, device.size.max(PAGE)));
     }
-    let plic = machine.riscv.plic.as_ref()?;
     let hz = machine.riscv.timebase_hz?;
     // SAFETY: the caller's promises are these functions' conditions.
     unsafe {
-        let lines = plic::init(plic, smp::boot_place(machine))?;
+        // The AIA where the tree has its supervisor's IMSIC and APLIC,
+        // and the CPU the CSRs to drive it (Ssaia; rv-aia-1); else the
+        // PLIC. A machine with neither has no device interrupts.
+        let lines = match (&machine.riscv.imsic, &machine.riscv.aplic, machine.riscv.ssaia) {
+            (Some(imsic), Some(aplic), true) => aia::init(imsic, aplic, smp::boot_place(machine))?,
+            (Some(_), Some(_), false) if machine.riscv.plic.is_none() => {
+                kprintln!("[irq] the tree has an AIA, but the CPU does not say Ssaia: its CSRs cannot be used - no device interrupts");
+                return None;
+            }
+            _ => plic::init(machine.riscv.plic.as_ref()?, smp::boot_place(machine))?,
+        };
         asm!("csrs sie, {}", in(reg) interrupt_bit::EXTERNAL | interrupt_bit::SOFTWARE, options(nomem, nostack));
         timer::init(hz, machine.riscv.sstc);
         Some(Interrupts { lines, timer_hz: hz, sstc: machine.riscv.sstc })
@@ -318,6 +328,9 @@ fn interrupt(code: u64) {
                 halt_forever();
             }
             crate::interrupts::poked();
+        }
+        cause::EXTERNAL if aia::on() => {
+            DEVICE_INTERRUPTS.fetch_add(aia::claim_all(), Ordering::Relaxed);
         }
         cause::EXTERNAL => {
             while let Some(line) = plic::claim_next() {

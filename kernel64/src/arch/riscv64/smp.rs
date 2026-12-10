@@ -39,7 +39,7 @@ use kernel64::riscv64::harts::{self, Handshake};
 use kernel64::smp::{CpuSet, MAX_CPUS};
 use kernel64::sync::SpinLock;
 
-use super::{mmu, plic, sbi, timer, traps};
+use super::{aia, mmu, plic, sbi, timer, traps};
 use crate::mm;
 
 /// The hart the firmware started the kernel on (a0 at `_start`).
@@ -145,9 +145,18 @@ pub unsafe fn start(machine: &Machine) {
         kprintln!("[smp] {} more hart(s) listed, but the firmware lacks {}: staying with 1 hart", plan.start.len(), missing.join(", "));
         return;
     }
-    let Some(plic) = machine.riscv.plic.as_ref() else {
-        return; // `init_interrupts` refused first; never reached
+    // Each hart's way in for device interrupts: its PLIC context, or
+    // its IMSIC file where the AIA is used (rv-aia-1).
+    let interrupt_place = |place: usize| -> Option<u32> {
+        if aia::on() {
+            machine.riscv.imsic.as_ref()?.file(place)
+        } else {
+            machine.riscv.plic.as_ref()?.context(place)
+        }
     };
+    if !aia::on() && machine.riscv.plic.is_none() {
+        return; // `init_interrupts` refused first; never reached
+    }
 
     // Where a started hart begins: a physical address in the image,
     // which the boot tables map where it is.
@@ -174,8 +183,8 @@ pub unsafe fn start(machine: &Machine) {
                 continue;
             }
         }
-        let Some(context) = plic.context(place) else {
-            kprintln!("[smp] hart {hart} has no supervisor context in the PLIC: not started");
+        let Some(context) = interrupt_place(place) else {
+            kprintln!("[smp] hart {hart} has no supervisor context in the PLIC, nor an IMSIC file: not started");
             continue;
         };
         // Two stacks: its own, and one for when that runs out - each
@@ -337,7 +346,11 @@ extern "C" fn secondary_main(index: u64) -> ! {
         core::arch::asm!("csrc sstatus, {}", in(reg) kernel64::riscv64::sstatus::SUM, options(nomem, nostack));
         // FP off, as on the boot hart (`init_cpu`).
         super::context::set_fs(kernel64::riscv64::fp::fs::OFF);
-        plic::init_here(cpu, CONTEXT_FOR[cpu].load(Ordering::Relaxed) as u32);
+        if aia::on() {
+            aia::init_here(cpu, CONTEXT_FOR[cpu].load(Ordering::Relaxed) as u32);
+        } else {
+            plic::init_here(cpu, CONTEXT_FOR[cpu].load(Ordering::Relaxed) as u32);
+        }
         // Pokes, and the PLIC (no line is let in on this context yet);
         // the timer's own bit is set by `timer::start_here`.
         core::arch::asm!(
