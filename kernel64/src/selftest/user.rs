@@ -190,6 +190,35 @@ pub fn files() {
 /// and not yet run at all. Each must end with STOPPED, promptly; and
 /// then nothing may be left: no frame, no channel (the waiting one made
 /// a channel of its own, which must close with it).
+/// The debugger's use of the CPU (K262): `stepcheck`, given a launcher,
+/// starts `stepee` stopped and single-steps it - over a system call, a
+/// page fault, into a signal's handler - stops it at a watchpoint and a
+/// hardware breakpoint, refuses bad slots, and detaches mid-step; its
+/// exit code is a bit for each check that failed (stepcheck.rs). A
+/// failure is said, as FAILED, and the boot goes on: the boot tests
+/// look for the line.
+pub fn debugger() {
+    use crate::{ipc, process, programs};
+    use kernel64::cap::Rights;
+
+    let launcher = (ipc::Object::Launcher, Rights(abi::rights::TRANSFER));
+    let (checker, thread) = match process::spawn("stepcheck", programs::STEPCHECK, alloc::vec![launcher]) {
+        Ok(started) => started,
+        Err(e) => {
+            kprintln!("[selftest] debugger: FAILED - stepcheck not started: {e:?}");
+            return;
+        }
+    };
+    threads::join(thread);
+    match checker.exit_code() {
+        Some(0) => kprintln!(
+            "[selftest] debugger: entry stop, thread ids, single steps (over a system call, a page fault, into a signal's handler), \
+             a watchpoint, a hardware breakpoint, bad slots refused, detached mid-step"
+        ),
+        code => kprintln!("[selftest] debugger: FAILED - stepcheck's checks {code:?} (bits: stepcheck.rs)"),
+    }
+}
+
 pub fn kill() {
     use crate::{ipc, process, programs};
     const TRIES: usize = 10;

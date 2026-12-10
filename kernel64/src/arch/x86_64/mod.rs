@@ -4,6 +4,7 @@ mod apic;
 mod controller;
 pub mod cmos;
 pub mod context;
+pub mod debugregs;
 mod entry;
 mod gdt;
 mod idt;

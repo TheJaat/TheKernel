@@ -432,8 +432,10 @@ impl Process {
     /// to read the exit code).
     fn close_all_handles(&self) {
         let objects = self.handles.lock().take_all_with_rights();
-        // What it was debugging goes on without it (debug.rs).
+        // What it was debugging goes on without it (debug.rs); and its
+        // own debugging, steps and hardware slots, ends with it.
         crate::debug::ended(self, &objects);
+        crate::debug::ending(self);
         drop(objects); // outside the lock: closing channels wakes threads
     }
 }
@@ -1550,12 +1552,12 @@ pub fn start(loaded: &Loaded, handles: Vec<(Object, Rights)>, argument: u64) -> 
     let thread = threads::spawn_in(Some(Arc::clone(process)), "user", move || {
         // Started stopped (abi::SPAWN_STOPPED): it waits here for its
         // debugger, who may move where it starts.
-        let (entry, stack, count, argument) = crate::debug::entry(entry, stack, count, argument);
+        let (entry, stack, count, argument, step) = crate::debug::entry(entry, stack, count, argument);
         // SAFETY: this thread runs in `process`'s address space (the
         // switch loaded its CR3 and kernel stack), which maps both -
         // or, moved by a debugger, the program faults in user mode, and
         // is killed for it, as for any fault.
-        unsafe { syscall::enter_user(entry, stack, count, argument) }
+        unsafe { syscall::enter_user(entry, stack, count, argument, step) }
     });
     list.push(thread);
     thread
@@ -1586,7 +1588,7 @@ pub fn create_thread(entry: u64, stack: u64, argument: u64, pointer: u64) -> Res
         // loaded it). Whether `entry` and `stack` are mapped is the
         // program's business: if not, the new thread faults in user
         // mode, and the process is killed for it, as for any fault.
-        unsafe { syscall::enter_user(entry, stack, argument, 0) }
+        unsafe { syscall::enter_user(entry, stack, argument, 0, false) }
     })
     .ok_or(Error::OutOfMemory)?;
     list.push(thread);

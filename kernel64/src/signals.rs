@@ -40,6 +40,17 @@ pub trait UserFrame {
     fn enter(&mut self, entry: u64, stack: u64, signal: u64, context: u64);
     /// The program's stack pointer.
     fn stack(&self) -> u64;
+    /// Where the program goes on from.
+    fn pc(&self) -> u64 {
+        self.context().pc
+    }
+    /// The CPU's single-step for the way back (the debugger's STEP,
+    /// debug.rs): x86's trap flag, AArch64's PSTATE.SS.
+    fn set_step(&mut self, on: bool);
+    /// Goes back past a hardware breakpoint at the pc without taking it
+    /// again: x86's resume flag. Nothing on AArch64 (debug.rs steps
+    /// over it with the slots off).
+    fn set_resume(&mut self) {}
 }
 
 /// On the way back to user mode: delivers a caught signal, if one is
@@ -100,4 +111,7 @@ pub fn on_return(frame: &mut impl UserFrame) {
     crate::threads::throttle_if_spent();
     process::stop_if_killed();
     deliver_pending(frame);
+    // A debugger's step put back, or ended at a signal's handler; the
+    // CPU's debug registers this thread's (K262).
+    crate::debug::after_return(frame);
 }

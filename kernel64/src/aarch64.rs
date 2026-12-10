@@ -211,6 +211,11 @@ pub enum Cause {
 impl Syndrome {
     pub const BREAKPOINT: u8 = 0x3C;
     pub const SYSTEM_CALL: u8 = 0x15;
+    /// The debug events of a lower level (a program's, K262): a hardware
+    /// breakpoint, a software step done, a watchpoint.
+    pub const HARDWARE_BREAKPOINT_LOWER: u8 = 0x30;
+    pub const SOFTWARE_STEP_LOWER: u8 = 0x32;
+    pub const WATCHPOINT_LOWER: u8 = 0x34;
 
     /// The exception class: bits 26 to 31.
     pub const fn class(self) -> u8 {

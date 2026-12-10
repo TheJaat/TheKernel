@@ -19,7 +19,7 @@
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
-use super::gdt::{TablePointer, DOUBLE_FAULT_IST, KERNEL_CODE};
+use super::gdt::{TablePointer, DEBUG_IST, DOUBLE_FAULT_IST, KERNEL_CODE};
 
 /// Everything saved on an exception, in memory order (lowest address,
 /// last pushed, first). `#[repr(C)]` makes the field order the layout,
@@ -138,10 +138,19 @@ global_asm!(
     // of the thread's own kernel stack, where they would have been
     // without separate tables, and on from there.
     "    cmp qword ptr gs:[{split}], 0",
-    "    je 2f",
+    "    jne 3f",
+    // Without them: only a #DB (vector 1, its own stack: DEBUG_IST)
+    // moves - from user mode it may stop the thread for a debugger,
+    // which a stack every #DB on this CPU shares cannot outlive.
+    "    cmp qword ptr [rsp], 1",
+    "    jne 2f",
+    "    mov gs:[{scratch}], rdi",
+    "    jmp 4f",
+    "3:",
     "    mov gs:[{scratch}], rdi",
     "    mov rdi, gs:[{kernel_cr3}]",
     "    mov cr3, rdi",
+    "4:",
     "    mov rdi, gs:[{kernel_rsp}]",
     "    sub rdi, 56",
     "    pop qword ptr [rdi]",
@@ -306,7 +315,15 @@ pub unsafe fn init() {
         // first by definition, the second because nothing holds it back,
         // not even the instant after `syscall` when RSP is still the
         // program's. They share one: each is the end of this CPU.
-        let ist = if vector == 8 || vector == 2 { DOUBLE_FAULT_IST } else { 0 };
+        // #DB has one too (K262): a debug exception held back by
+        // `mov ss` arrives just after a `syscall`, with RSP the
+        // program's. (Not with the gdb stub, whose kernel steps run
+        // gdb's whole conversation in the handler: on the thread's stack.)
+        let ist = match vector {
+            8 | 2 => DOUBLE_FAULT_IST,
+            1 if !cfg!(feature = "gdb-stub") => DEBUG_IST,
+            _ => 0,
+        };
         (*idt).0[vector] = gate((*stubs)[vector], ist);
     }
     // A program may take the breakpoint (`int3`) itself - a debugger's
@@ -415,9 +432,32 @@ impl crate::signals::UserFrame for InterruptFrame {
     fn stack(&self) -> u64 {
         self.rsp
     }
+
+    fn pc(&self) -> u64 {
+        self.rip
+    }
+
+    fn set_step(&mut self, on: bool) {
+        if on {
+            self.rflags |= TRAP_FLAG;
+        } else {
+            self.rflags &= !TRAP_FLAG;
+        }
+    }
+
+    fn set_resume(&mut self) {
+        self.rflags |= RESUME_FLAG;
+    }
 }
 
+/// RFLAGS' trap flag (a debug exception after each instruction) and
+/// resume flag (the next instruction's breakpoint not taken).
+const TRAP_FLAG: u64 = 1 << 8;
+const RESUME_FLAG: u64 = 1 << 16;
+
 const NMI: u64 = 2;
+/// The debug exception (#DB): a step, or a hardware slot's match.
+const DEBUG: u64 = 1;
 const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: u64 = 8;
 const PAGE_FAULT: u64 = 14;
@@ -490,6 +530,36 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
     #[cfg(feature = "gdb-stub")]
     if (frame.vector == BREAKPOINT || frame.vector == 1) && frame.cs & 3 == 0 && super::gdb::attached() {
         super::gdb::enter(frame);
+        return;
+    }
+
+    if frame.vector == DEBUG {
+        // The debugger's single-step and hardware slots (K262, debug.rs).
+        let status = super::debugregs::take_dr6();
+        if frame.cs & 3 == 3 {
+            if status & kernel64::hwdebug::DR6_STEP != 0 {
+                crate::debug::stepped(frame);
+            }
+            let slots = kernel64::hwdebug::dr6_slots(status);
+            if slots != 0 {
+                crate::debug::hardware(frame, crate::debug::Hit::Slots(slots));
+            }
+            crate::signals::on_return(frame);
+            return;
+        }
+        // In the kernel: a program's watchpoint, its address touched by
+        // the kernel copying for it (x86's slots match at every
+        // privilege level; only the program's addresses are ever in
+        // them, and the kernel never runs a program's code, so only a
+        // watchpoint can match here). Not the program's doing:
+        // swallowed, and counted.
+        // A trap flag never reaches the kernel (FMASK clears it at
+        // `syscall`, an interrupt gate at every other way in): if one
+        // did, it goes, with nothing else done.
+        if kernel64::hwdebug::dr6_slots(status) != 0 {
+            crate::debug::kernel_hit();
+        }
+        frame.rflags &= !TRAP_FLAG;
         return;
     }
 

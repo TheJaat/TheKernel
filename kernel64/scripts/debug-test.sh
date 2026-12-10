@@ -65,10 +65,10 @@ has "^debug: thread $T: pc $B  " "at the breakpoint, its pc was not just after t
     || fail "after the breakpoint, forever did not go on (a second stop), or its thread's id changed from $T"
 has "^debug: 1 threads: $T$" "threads did not list the one thread, $T"
 has '^debug: detached, it goes on undebugged$' "detach did not let go"
-has '^\[debug\] [0-9]+ "forever" detached: 1 stopped threads let go$' "the kernel did not detach forever, letting its stopped thread go"
+has '^\[debug\] [0-9]+ "forever" detached: 1 stopped threads let go; [0-9]+ touches of watched memory by the kernel not reported \(since the last detach, any process\)$' "the kernel did not detach forever, letting its stopped thread go"
 has '^\[process\] [0-9]+ "forever" stopped: killed by request$' "quit did not end forever"
 has '^forever: spin for 500 ticks$' "debug did not start forever for 500"
-[ "$(text | grep -ac '^\[debug\] [0-9]* "forever" detached: 1 stopped threads let go$')" -eq 2 ] \
+[ "$(text | grep -acE '^\[debug\] [0-9]* "forever" detached: 1 stopped threads let go; [0-9]+ touches of watched memory by the kernel not reported \(since the last detach, any process\)$')" -eq 2 ] \
     || fail "debug ended, and the kernel did not detach the second forever"
 has '^\[process\] [0-9]+ "forever" exited with code 0$' "the second forever, detached, did not run to its end (exit code 0)"
 text | grep -aEq '"forever" killed: |KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^debug: [A-Za-z]+$' && fail "something failed"

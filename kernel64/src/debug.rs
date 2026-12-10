@@ -20,6 +20,29 @@
 //! lets go of it - closes its last handle with DEBUG to it, or ends -
 //! the process is detached (`detach`): nothing stays stopped, and a
 //! breakpoint is passed over again as if no debugger had come.
+//!
+//! The CPU's own debugging (K262, debug-kernel-2):
+//! - Single-step (`op::STEP`): one thread goes on for one instruction
+//!   with x86's trap flag or AArch64's PSTATE.SS set on its way back
+//!   (`after_return`), and stops at the debug exception that follows
+//!   (`stepped`). The flag is never in what the program or the debugger
+//!   sees: taken off at every way in (`checkpoint`), put back at the way
+//!   out. A system call is one instruction: the step ends at its return
+//!   (`after_syscall`). A page fault, an interrupt or anything else that
+//!   brings the thread back to the same pc is not the step's end: the
+//!   flag goes back on and the instruction runs again. A signal handler
+//!   entered on the way back ends the step at its first instruction.
+//! - Hardware breakpoints and watchpoints (`op::HW_SET`): a process's
+//!   slots, in the CPU's registers only while one of its threads runs on
+//!   it - loaded at the switch to it, cleared at the switch to any other
+//!   (`switching`) - and matching in user mode only. A hit stops the
+//!   thread (`hardware`). On x86-64 the kernel's own touching of a
+//!   watched address (copying for a system call) also raises the
+//!   exception: swallowed, and counted (`kernel_hit`), told at detach.
+//!   Going on past a breakpoint: x86's resume flag; on AArch64 the
+//!   thread steps over it with its slots off.
+//! - Detaching clears all of it: every step, every slot; the registers
+//!   of every CPU are cleared at its next switch or way back.
 
 use crate::ipc::Object;
 use crate::process::{self, Process};
@@ -31,7 +54,10 @@ use abi::{rights, Error};
 use kernel64::cap::Handle;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use kernel64::cap::Rights;
+use kernel64::hwdebug::{self, Kind, Slots};
+use kernel64::smp::MAX_CPUS;
 
 /// A process's debugging, in its `Process`.
 #[derive(Default)]
@@ -43,12 +69,43 @@ pub struct State {
     stop: bool,
     /// The threads stopped now.
     stopped: Vec<Stopped>,
-    /// Why the next thread to stop does: a breakpoint's, else ASKED.
-    pending: Option<(u64, u64)>,
+    /// Why threads are to stop, if not as asked: (thread, reason,
+    /// address) - thread 0 for whichever stops first (ENTRY's).
+    pending: Vec<(u64, u64, u64)>,
     /// The debugger's pid: whoever last used the call - 0 for none yet,
     /// as for a program started stopped, until its holder uses it.
     debugger: u64,
+    /// The threads single-stepping now.
+    steps: Vec<Step>,
+    /// The hardware breakpoints and watchpoints.
+    slots: Slots,
+    /// Changed with `slots`: what a CPU's registers were loaded from.
+    generation: u64,
 }
+
+#[derive(Clone, Copy)]
+struct Step {
+    thread: u64,
+    /// The pc it went on from: the step has ended once it is elsewhere.
+    from: u64,
+    /// Stopped and told when done (STEP); not for AArch64's own step
+    /// over a hardware breakpoint after CONTINUE.
+    report: bool,
+    /// Its slots off meanwhile: AArch64 going on past a breakpoint or
+    /// watchpoint, which would otherwise match again at once.
+    disarm: bool,
+    /// The CPU said the instruction is done (its debug exception).
+    trapped: bool,
+}
+
+/// Steps under way, everywhere; processes with a slot set; and what each
+/// CPU's debug registers hold (`key`, 0 for nothing). With all three 0,
+/// the way back and the switch do nothing here.
+static STEPPING: AtomicUsize = AtomicUsize::new(0);
+static ARMED: AtomicUsize = AtomicUsize::new(0);
+static LOADED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// LOADED's value that matches no key: reload at the next chance.
+const UNKNOWN: u64 = u64::MAX;
 
 struct Stopped {
     /// The thread's id.
@@ -59,6 +116,8 @@ struct Stopped {
     address: u64,
     /// Told to the debugger by WAIT.
     reported: bool,
+    /// Let go on its own (STEP), the others staying stopped.
+    release: bool,
 }
 
 /// Every stopping and every letting go: what stopped threads and a
@@ -70,11 +129,244 @@ static CHANGED: WaitQueue = WaitQueue::new();
 /// debugger - and back, as the debugger left them.
 pub fn checkpoint(frame: &mut impl UserFrame) {
     let Some(process) = process::current() else { return };
+    let me = crate::threads::current();
+    if STEPPING.load(Ordering::Acquire) != 0 {
+        let mut state = process.debug.lock();
+        if let Some(at) = state.steps.iter().position(|s| s.thread == me) {
+            // Never in what anyone sees; back on at the way out.
+            frame.set_step(false);
+            let step = state.steps[at];
+            if !step.trapped && frame.pc() == step.from {
+                // Not done (a fault, an interrupt): it goes on, alone.
+                return;
+            }
+            state.steps.remove(at);
+            STEPPING.fetch_sub(1, Ordering::AcqRel);
+            if step.report {
+                state.stop = true;
+                state.pending.push((me, reason::STEP, frame.pc()));
+            }
+        }
+    }
     if !process.debug.lock().stop {
         return;
     }
-    if let Some(changed) = stop_here(&process, frame.context()) {
+    let (changed, why) = stop_here(&process, frame.context());
+    if let Some(changed) = changed {
         frame.restore(&changed);
+    }
+    if why & 0xff == reason::HARDWARE {
+        // Past the breakpoint it stopped at, not into it again (x86's
+        // resume flag; on AArch64 its step over it, set by CONTINUE or
+        // STEP).
+        frame.set_resume();
+    }
+}
+
+/// At the very end of the way back to the program (after a signal's
+/// delivery): a step under way gets its flag back - or, if a signal's
+/// handler is where it goes now, ends there, before the handler's first
+/// instruction. Then this CPU's debug registers are made this thread's.
+pub fn after_return(frame: &mut impl UserFrame) {
+    let cpu = crate::arch::cpu();
+    if STEPPING.load(Ordering::Acquire) == 0 && ARMED.load(Ordering::Acquire) == 0 && LOADED[cpu].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(process) = process::current() else { return };
+    let me = crate::threads::current();
+    loop {
+        if STEPPING.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let mut state = process.debug.lock();
+        let Some(at) = state.steps.iter().position(|s| s.thread == me) else { break };
+        let step = state.steps[at];
+        if frame.pc() == step.from {
+            frame.set_step(true);
+            break;
+        }
+        // Moved without running an instruction: a signal's handler.
+        state.steps.remove(at);
+        STEPPING.fetch_sub(1, Ordering::AcqRel);
+        if !step.report {
+            break;
+        }
+        state.stop = true;
+        state.pending.push((me, reason::STEP, frame.pc()));
+        drop(state);
+        let (changed, _) = stop_here(&process, frame.context());
+        if let Some(changed) = changed {
+            frame.restore(&changed);
+        }
+        // And round again: it may have been told to step once more.
+    }
+    load(crate::arch::cpu(), Some(&process), me);
+}
+
+/// The end of a system call: a thread stepping over its `syscall` or
+/// `svc` stops here, the step done - once, just after it.
+pub fn after_syscall(frame: &mut impl UserFrame) {
+    if STEPPING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(process) = process::current() else { return };
+    let me = crate::threads::current();
+    if !process.debug.lock().steps.iter().any(|s| s.thread == me) {
+        return;
+    }
+    drop(process);
+    checkpoint(frame);
+    after_return(frame);
+}
+
+/// Whether the current thread is to step from `pc` on its way back - for
+/// x86's system call return, which sets the trap flag itself.
+pub fn steps_from(pc: u64) -> bool {
+    if STEPPING.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some(process) = process::current() else { return false };
+    let me = crate::threads::current();
+    let found = process.debug.lock().steps.iter().any(|s| s.thread == me && s.from == pc);
+    found
+}
+
+/// The debug exception that ends a step (x86's DR6.BS, AArch64's
+/// software-step exception), from a program. One nobody asked for - a
+/// program setting its own trap flag, or a step left over by a detach -
+/// is dropped, with the flag.
+pub fn stepped(frame: &mut impl UserFrame) {
+    let me = crate::threads::current();
+    let ours = process::current().is_some_and(|process| {
+        let mut state = process.debug.lock();
+        state.steps.iter_mut().find(|s| s.thread == me).map(|step| step.trapped = true).is_some()
+    });
+    if !ours {
+        frame.set_step(false);
+        // AArch64's MDSCR_EL1.SS may be left on: reloaded on the way back.
+        LOADED[crate::arch::cpu()].store(UNKNOWN, Ordering::Relaxed);
+    }
+}
+
+/// What a hardware slot reported.
+pub enum Hit {
+    /// x86-64: DR6's B0-B3, the slots that matched.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    Slots(u8),
+    /// AArch64: a breakpoint, at this pc.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    Breakpoint(u64),
+    /// AArch64: a watchpoint, for this address (FAR_EL1).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    Watchpoint(u64),
+}
+
+/// A program's thread hit a hardware breakpoint or watchpoint: it stops
+/// on its way back, reason HARDWARE with the slot. A hit of a slot no
+/// longer set (detached, cleared) is dropped: the way back reloads the
+/// registers without it.
+pub fn hardware(frame: &impl UserFrame, hit: Hit) {
+    let Some(process) = process::current() else { return };
+    let me = crate::threads::current();
+    let mut state = process.debug.lock();
+    if !state.attached {
+        LOADED[crate::arch::cpu()].store(UNKNOWN, Ordering::Relaxed);
+        return;
+    }
+    let found = match hit {
+        Hit::Slots(mask) => (0..4).find(|&n| mask & 1 << n != 0 && state.slots[n].is_some()).map(|n| {
+            let slot = state.slots[n].expect("checked");
+            (n, if slot.kind == Kind::Execute { frame.pc() } else { slot.address })
+        }),
+        Hit::Breakpoint(pc) => (0..hwdebug::WATCH_BASE).find(|&n| state.slots[n].is_some_and(|s| s.address == pc)).map(|n| (n, pc)),
+        Hit::Watchpoint(address) => (hwdebug::WATCH_BASE..hwdebug::SLOTS)
+            .find(|&n| state.slots[n].is_some_and(|s| address >= s.address & !7 && address < s.address + s.length))
+            .map(|n| (n, address)),
+    };
+    let Some((slot, address)) = found else {
+        LOADED[crate::arch::cpu()].store(UNKNOWN, Ordering::Relaxed);
+        return;
+    };
+    let number = (slot - if slot >= hwdebug::WATCH_BASE && cfg!(target_arch = "aarch64") { hwdebug::WATCH_BASE } else { 0 }) as u64;
+    state.stop = true;
+    state.pending.push((me, reason::HARDWARE | number << 8, address));
+}
+
+/// x86-64: a debug exception in the kernel - a watched address touched
+/// by the kernel itself, copying for the program: not the program's
+/// doing, so not a stop - but counted, so that a watchpoint that missed
+/// writes the kernel made is seen to have (told at every detach). One
+/// count for the machine, not the process: this may run where GS is
+/// still the program's (a #DB held back by `mov ss` past a `syscall`),
+/// so it touches nothing but this.
+pub fn kernel_hit() {
+    KERNEL_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+static KERNEL_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// The switch to `thread` of `process` (None: a kernel thread), on this
+/// CPU: its debug registers made the arriving thread's - its process's
+/// slots, its step - or cleared. Nothing when no process has any and
+/// the registers hold nothing.
+pub fn switching(process: Option<&Arc<Process>>, thread: u64) {
+    let cpu = crate::arch::cpu();
+    if ARMED.load(Ordering::Acquire) == 0 && STEPPING.load(Ordering::Acquire) == 0 && LOADED[cpu].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    load(cpu, process, thread);
+}
+
+/// This CPU's debug registers, for `thread` of `process` - written only
+/// if what they hold is not that already.
+fn load(cpu: usize, process: Option<&Arc<Process>>, thread: u64) {
+    let (key, slots, step) = match process {
+        Some(process) => wanted(process, thread),
+        None => (0, None, false),
+    };
+    if LOADED[cpu].load(Ordering::Relaxed) == key {
+        return;
+    }
+    regs::apply(slots.as_ref(), step);
+    LOADED[cpu].store(key, Ordering::Relaxed);
+}
+
+/// What `thread` of `process` wants in the registers, and a key naming
+/// it (0: nothing): the process, its slots' generation, whether it
+/// steps, whether its slots are off meanwhile.
+fn wanted(process: &Process, thread: u64) -> (u64, Option<Slots>, bool) {
+    let state = process.debug.lock();
+    if !state.attached {
+        return (0, None, false);
+    }
+    let any = state.slots.iter().any(Option::is_some);
+    let step = state.steps.iter().find(|s| s.thread == thread);
+    // x86's step is the trap flag, in the thread's own flags.
+    let stepping = step.is_some() && cfg!(target_arch = "aarch64");
+    let disarm = step.is_some_and(|s| s.disarm);
+    if !any && !stepping {
+        return (0, None, false);
+    }
+    let key = 1 << 62 | process.pid << 24 | (state.generation & 0x3f_ffff) << 2 | u64::from(stepping) << 1 | u64::from(disarm);
+    (key, (any && !disarm).then_some(state.slots), stepping)
+}
+
+/// The CPU's debug registers, where the kernel has them.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod regs {
+    pub use crate::arch::debugregs::{apply, slot_counts, CPU};
+    pub const STEPS: bool = true;
+}
+
+/// None elsewhere (RISC-V, so far): STEP, HW_SET and HW_SLOTS answer
+/// UnknownCall.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod regs {
+    pub const CPU: kernel64::hwdebug::Cpu = kernel64::hwdebug::Cpu::X86_64;
+    pub const STEPS: bool = false;
+    pub fn apply(_slots: Option<&kernel64::hwdebug::Slots>, _step: bool) {}
+    pub fn slot_counts() -> (usize, usize) {
+        (0, 0)
     }
 }
 
@@ -83,10 +375,12 @@ pub fn checkpoint(frame: &mut impl UserFrame) {
 /// registers it is about to start with. Returns what it starts with -
 /// changed, if the debugger changed the pc, the stack pointer or the
 /// first two argument registers (the rest are not the start's to give).
-pub fn entry(entry: u64, stack: u64, first: u64, second: u64) -> (u64, u64, u64, u64) {
-    let Some(process) = process::current() else { return (entry, stack, first, second) };
+/// The last: whether it starts single-stepping (the debugger's STEP at
+/// the entry), this CPU's registers then set for it.
+pub fn entry(entry: u64, stack: u64, first: u64, second: u64) -> (u64, u64, u64, u64, bool) {
+    let Some(process) = process::current() else { return (entry, stack, first, second, false) };
     if !process.debug.lock().stop {
-        return (entry, stack, first, second);
+        return (entry, stack, first, second, false);
     }
     let mut context = Context::zeroed();
     context.pc = entry;
@@ -94,19 +388,24 @@ pub fn entry(entry: u64, stack: u64, first: u64, second: u64) -> (u64, u64, u64,
     context.registers[FIRST] = first;
     context.registers[SECOND] = second;
     context.flags = ENTRY_FLAGS;
-    let changed = stop_here(&process, context);
+    let (changed, _) = stop_here(&process, context);
+    let me = crate::threads::current();
+    let step = process.debug.lock().steps.iter().any(|s| s.thread == me);
+    if step {
+        load(crate::arch::cpu(), Some(&process), me);
+    }
     // Killed while it waited (the debugger's `kill`): it ends here,
     // before its first instruction, as the return path would end it.
     drop(process);
     process::stop_if_killed();
-    match changed {
+    let (entry, stack, first, second) = match changed {
         // Only user addresses: never a start in the kernel's half.
         Some(changed) if changed.pc < abi::USER_END && changed.sp < abi::USER_END => {
             (changed.pc, changed.sp, changed.registers[FIRST], changed.registers[SECOND])
         }
-        Some(_) => (entry, stack, first, second),
-        None => (entry, stack, first, second),
-    }
+        _ => (entry, stack, first, second),
+    };
+    (entry, stack, first, second, step)
 }
 
 /// Where a `Context` keeps the first two argument registers, and the
@@ -126,25 +425,32 @@ const SECOND: usize = 1;
 const ENTRY_FLAGS: u64 = 0;
 
 /// Stops the current thread, its registers `context`, until it is let
-/// go - or detached, or killed: then the return path ends it. Returns
-/// its registers if the debugger changed them.
-fn stop_here(process: &Process, context: Context) -> Option<Context> {
+/// go - all together (CONTINUE), or alone (STEP) - or detached, or
+/// killed: then the return path ends it. Returns its registers if the
+/// debugger changed them, and why it stopped.
+fn stop_here(process: &Process, context: Context) -> (Option<Context>, u64) {
     let number = crate::threads::current();
-    {
+    let why = {
         let mut state = process.debug.lock();
         if !state.stop {
-            return None;
+            return (None, 0);
         }
-        let (reason, address) = state.pending.take().unwrap_or((reason::ASKED, context.pc));
-        state.stopped.push(Stopped { number, context, changed: false, reason, address, reported: false });
-    }
+        let pending = state.pending.iter().position(|p| p.0 == number).or_else(|| state.pending.iter().position(|p| p.0 == 0));
+        let (_, reason, address) = pending.map_or((0, reason::ASKED, context.pc), |at| state.pending.remove(at));
+        state.stopped.push(Stopped { number, context, changed: false, reason, address, reported: false, release: false });
+        reason
+    };
     CHANGED.wake_all();
     // (Cut short by a signal, it goes on: its next return stops it again.)
-    let _ = CHANGED.wait_while(|| process.debug.lock().stop && !process.kill_requested());
+    let held = || {
+        let state = process.debug.lock();
+        state.stop && !state.stopped.iter().any(|s| s.number == number && s.release)
+    };
+    let _ = CHANGED.wait_while(|| held() && !process.kill_requested());
     let mut state = process.debug.lock();
-    let at = state.stopped.iter().position(|s| s.number == number)?;
+    let Some(at) = state.stopped.iter().position(|s| s.number == number) else { return (None, why) };
     let stopped = state.stopped.remove(at);
-    stopped.changed.then_some(stopped.context)
+    (stopped.changed.then_some(stopped.context), why)
 }
 
 /// `process` is to be started stopped (abi::SPAWN_STOPPED), for whoever
@@ -157,7 +463,7 @@ pub fn stop_at_entry(process: &Process, entry: u64) {
     // Until then, whoever lets go of a handle with DEBUG to it frees it.
     state.debugger = 0;
     state.stop = true;
-    state.pending = Some((reason::ENTRY, entry));
+    state.pending.push((0, reason::ENTRY, entry));
 }
 
 /// The debugger has let go of `target`: nothing it asked for stays. Its
@@ -165,20 +471,49 @@ pub fn stop_at_entry(process: &Process, entry: u64) {
 /// stop no more, and a breakpoint left in the code is passed over, as
 /// in a process never debugged.
 pub fn detach(target: &Process) {
+    let Some(stopped) = clear(target) else { return };
+    let missed = KERNEL_HITS.swap(0, Ordering::Relaxed);
+    // Said, so that a test (debug-test) and a person can see it happen.
+    kprintln!(
+        "[debug] {} {:?} detached: {stopped} stopped threads let go; {missed} touches of watched memory by the kernel not reported (since the last detach, any process)",
+        target.pid,
+        target.name
+    );
+}
+
+/// Every trace of debugging gone from `target`: not attached, no stop,
+/// no step (the trap flag and PSTATE.SS are put back by nobody, and one
+/// still on a running thread is dropped at its exception: `stepped`),
+/// no slot (each CPU's registers cleared at its next switch or way back:
+/// their key no longer matches). Its stopped threads let go. None if it
+/// was not attached; else how many were stopped.
+fn clear(target: &Process) -> Option<usize> {
     let stopped = {
         let mut state = target.debug.lock();
         if !state.attached {
-            return;
+            return None;
         }
         state.attached = false;
         state.stop = false;
-        state.pending = None;
+        state.pending.clear();
         state.debugger = 0;
+        STEPPING.fetch_sub(state.steps.len(), Ordering::AcqRel);
+        state.steps.clear();
+        if state.slots.iter().any(Option::is_some) {
+            ARMED.fetch_sub(1, Ordering::AcqRel);
+        }
+        state.slots = [None; hwdebug::SLOTS];
+        state.generation += 1;
         state.stopped.len()
     };
     CHANGED.wake_all();
-    // Said, so that a test (debug-test) and a person can see it happen.
-    kprintln!("[debug] {} {:?} detached: {stopped} stopped threads let go", target.pid, target.name);
+    Some(stopped)
+}
+
+/// `process` is ending: whatever debugging it had is gone with it,
+/// quietly (its steps and slots no longer counted).
+pub fn ending(process: &Process) {
+    let _ = clear(process);
 }
 
 /// `closer` closed a handle to `target` that had DEBUG: if it is the
@@ -226,7 +561,7 @@ pub fn breakpoint(address: u64) -> bool {
         return false;
     }
     state.stop = true;
-    state.pending = Some((reason::BREAKPOINT, address));
+    state.pending.push((crate::threads::current(), reason::BREAKPOINT, address));
     true
 }
 
@@ -254,9 +589,96 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
             Ok(0)
         }
         op::CONTINUE => {
-            target.debug.lock().stop = false;
+            let mut state = target.debug.lock();
+            state.stop = false;
+            // AArch64: a thread at a hardware breakpoint or watchpoint
+            // steps past it with its slots off, first (no resume flag).
+            if cfg!(target_arch = "aarch64") {
+                let past: Vec<Step> = state
+                    .stopped
+                    .iter()
+                    .filter(|s| s.reason & 0xff == reason::HARDWARE && !state.steps.iter().any(|t| t.thread == s.number))
+                    .map(|s| Step { thread: s.number, from: s.context.pc, report: false, disarm: true, trapped: false })
+                    .collect();
+                STEPPING.fetch_add(past.len(), Ordering::AcqRel);
+                state.steps.extend(past);
+            }
+            drop(state);
             CHANGED.wake_all();
             Ok(0)
+        }
+        op::STEP => {
+            if !regs::STEPS {
+                return Err(Error::UnknownCall);
+            }
+            // x86-64: never from a `mov ss` (hwdebug::moves_ss says why).
+            if cfg!(target_arch = "x86_64") {
+                let pc = target.debug.lock().stopped.iter().find(|s| s.number == a).map(|s| s.context.pc);
+                let mut code = [0u8; 16];
+                if let Some(pc) = pc {
+                    let read = (0..code.len()).take_while(|&n| target.debug_memory(pc + n as u64, &mut code[n..n + 1], false).is_ok()).count();
+                    if hwdebug::moves_ss(&code[..read]) {
+                        return Err(Error::InvalidArgument);
+                    }
+                }
+            }
+            let mut state = target.debug.lock();
+            if state.steps.iter().any(|s| s.thread == a) {
+                return Err(Error::InvalidArgument);
+            }
+            let stopped = state.stopped.iter_mut().find(|s| s.number == a && !s.release).ok_or(Error::InvalidArgument)?;
+            stopped.release = true;
+            let step = Step {
+                thread: a,
+                from: stopped.context.pc,
+                report: true,
+                disarm: cfg!(target_arch = "aarch64") && stopped.reason & 0xff == reason::HARDWARE,
+                trapped: false,
+            };
+            state.steps.push(step);
+            STEPPING.fetch_add(1, Ordering::AcqRel);
+            drop(state);
+            CHANGED.wake_all();
+            Ok(0)
+        }
+        op::HW_SET => {
+            let (breakpoints, watchpoints) = regs::slot_counts();
+            if breakpoints + watchpoints == 0 {
+                return Err(Error::UnknownCall);
+            }
+            let index = hwdebug::index(regs::CPU, a, breakpoints, watchpoints).ok_or(Error::InvalidArgument)?;
+            let slot = if b == 0 { None } else { Some(hwdebug::check(regs::CPU, index, b, c, abi::USER_END)?) };
+            // x86-64 with separate tables (K94): no read watchpoints. A
+            // read by `mov ss` would hold its #DB back past a `syscall`,
+            // into the kernel before its own tables are loaded - where
+            // the handler is not even mapped.
+            #[cfg(target_arch = "x86_64")]
+            if slot.is_some_and(|s| s.kind == Kind::ReadWrite) && crate::arch::split::on() {
+                return Err(Error::InvalidArgument);
+            }
+            let mut state = target.debug.lock();
+            let had = state.slots.iter().any(Option::is_some);
+            state.slots[index] = slot;
+            let has = state.slots.iter().any(Option::is_some);
+            if had != has {
+                if has {
+                    ARMED.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    ARMED.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            // Its threads load the change at their next switch or way
+            // back: a running one within a tick.
+            state.generation += 1;
+            Ok(0)
+        }
+        op::HW_SLOTS => {
+            let (breakpoints, watchpoints) = regs::slot_counts();
+            if breakpoints + watchpoints == 0 {
+                return Err(Error::UnknownCall);
+            }
+            let kept = |n: usize| n.min(hwdebug::WATCH_BASE) as u64;
+            Ok(kept(breakpoints) | kept(watchpoints) << 32)
         }
         op::WAIT => {
             // Polled a tick at a time: a debugger waits for a person.

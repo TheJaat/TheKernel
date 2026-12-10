@@ -936,7 +936,7 @@ fn schedule_as(yielding: bool) {
     match decision {
         // SAFETY: as above; it stays, so it is still this CPU's.
         None => unsafe { (*leaving).leaving.store(false, Ordering::Release) },
-        Some((Switch { .. }, from, to)) => {
+        Some((Switch { to: arriving, .. }, from, to)) => {
             debug_assert_eq!(from, leaving as usize);
             // A program may change its own thread pointer on AArch64
             // (TPIDR_EL0 is writable at EL0): what it holds now is the
@@ -977,6 +977,9 @@ fn schedule_as(yielding: bool) {
             if let Some(top) = next.stack_top {
                 syscall::set_kernel_stack(top);
             }
+            // The debug registers: the arriving thread's process's
+            // breakpoints and watchpoints, its step - or none (K262).
+            crate::debug::switching(next.process.as_ref(), arriving);
             // SeqCst: a CPU removing a mapping from these tables reads
             // this after its removal (tlb.rs); either it sees this CPU
             // here, or this CPU's walk of the tables sees the removal.
