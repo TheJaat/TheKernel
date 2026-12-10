@@ -3399,7 +3399,9 @@ pub mod audio {
     pub const STOP: u8 = 5;
     /// Recording (K48), payload as START's: from the card's input - a
     /// microphone or a line in - from now on. What was recorded and not
-    /// taken before is dropped.
+    /// taken before is dropped. A sixth byte, as START's, asks for 24
+    /// or 32 bits (sound-7), each sample in four bytes at their top -
+    /// UNSUPPORTED if the card's input does not take it (ask for 16).
     pub const RECORD: u8 = 6;
     /// Reply payload: what has been recorded since the last TAKE, as
     /// much as a message holds - nothing, if nothing new has come. A

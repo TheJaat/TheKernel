@@ -96,7 +96,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # of it; the second beep then started after the first had ended, played
 # alone, and nothing was mixed ("88200 52920 44096 529200 52920 88200",
 # trace-read's night test, 2026-12-06, twice).
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~"
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -160,6 +160,12 @@ grep -aE '\[audio\] playing: ' "$LOG.text" | grep -avq '48000 Hz, 2 channel' && 
 logged '^beep: 20 to 20000 Hz, for 1 to 10000 ms$' "beep took 5 Hz"
 logged '^play: welcome: not a WAV file$' "play did not refuse a text file"
 logged '\[audio\] recording: 22050 Hz, 1 channel\(s\)' "the driver did not start recording"
+# sound-7: 24 bits asked for. QEMU's micro codec's ADC says 16 only
+# (SUPPORTED_PCM), so the driver refuses 24 and record falls back to 16,
+# says so, and records as before. (A card whose ADC takes 24 would give
+# "..., 24-bit, 19845 bytes": three bytes a sample.)
+logged '^record: the card records 16 bits at most - recording 16$' "record did not fall back to 16 bits on a 16-bit card"
+logged '^record: deep\.wav: 300 ms at 22050 Hz, 1 channel\(s\), 13230 bytes, 0 lost$' "record did not record 300 ms after falling back to 16 bits"
 # 500 ms at 22.05 kHz mono, 16 bits: 22050 bytes, none lost.
 logged '^record: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), 22050 bytes, 0 lost$' "record did not record 500 ms"
 logged '^\[audio\] recorded [0-9]+ bytes, 0 lost$' "the driver lost some of the recording"
