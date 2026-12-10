@@ -168,11 +168,11 @@ done
 # Both started; neither is the system's disk (that is the virtio one),
 # so both are disks of their own (usb-disk-1): named usb.disk and
 # usb.disk.2 - in the log only until the registry can add a name.
-[ "$(text "$LOG.pc" | grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$')" = 2 ] || fail "$LOG.pc: usbstorage did not start both sticks"
+[ "$(text "$LOG.pc" | grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$')" = 2 ] || fail "$LOG.pc: usbstorage did not start both sticks"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: usb\.disk( - not published: .*| and usb\.disk\.look)$' "the first stick was not named usb.disk"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: usb\.disk\.2( - not published: .*| and usb\.disk\.2\.look)$' "the second stick was not named usb.disk.2"
 text "$LOG.pc" | grep -aq "^\[usbstorage\] .*the system's disk" && fail "$LOG.pc: a stick was taken for the system's disk beside a virtio one"
-has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 24576 sectors \(12 MiB\) ready$' "the USB stick behind the hub was not started"
+has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 32768 sectors \(16 MiB\) ready$' "the USB stick behind the hub was not started"
 # Plugged in while running, typed on, pulled out.
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
 has "$LOG.hot" '^\[usb\] port [0-9]+: unplugged$' "the keyboard was not seen to go"
@@ -208,13 +208,13 @@ grep -aq '^== end ==$' "$S" || fail "$S: the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$S" && fail "$S: the kernel stopped"
 grep -aEq '\[(blk|ahci|nvme)\]' "$S" && fail "$S: another disk driver ran"
 grep -aE '^\[usbstorage\] the disk: |^\[usb\] .*refused' "$S" && fail "$S: the stick reported an error"
-has "$S" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 24576 sectors \(12 MiB\) ready$' "the stick was not started"
+has "$S" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$' "the stick was not started"
 # The only stick, and init has no other disk: it is the system's (by
 # being the only one - usb::disks::choose), and not named as another.
 has "$S" "^\\[usbstorage\\] port [0-9]+: the system's disk\$" "the sole stick was not taken for the system's disk"
 grep -aq '^\[usbstorage\] port [0-9]+: usb\.disk' "$S" && fail "$S: the system's stick was also named usb.disk"
 has "$S" '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the stick"
-step_has info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
+step_has info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
 step_has check '^disk check: all 10 checks passed$' "disk check failed through usbstorage"
 step_has files '^Hello from the host$' "a file on the stick could not be read"
 step_has files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"

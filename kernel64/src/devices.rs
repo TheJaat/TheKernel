@@ -58,6 +58,10 @@ const BAR_MAX: u64 = 256 << 20;
 /// see - so it is done once, before any driver runs).
 static BARS: kernel64::sync::SpinLock<Vec<(Address, [Option<Bar>; 6])>> = kernel64::sync::SpinLock::new(Vec::new());
 
+/// Every function handed out, as found, with its device - for
+/// `machine_info`'s list of them and their drivers (K227).
+static OFFERED: kernel64::sync::SpinLock<Vec<(PciDeviceInfo, Arc<Device>)>> = kernel64::sync::SpinLock::new(Vec::new());
+
 /// Scans the bus and hands every function to init.
 pub fn offer(to_init: &Object) {
     let mut config = Config;
@@ -88,13 +92,37 @@ pub fn offer(to_init: &Object) {
         if !crate::iommu::attach(d.address) {
             kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
         }
-        let handle = Object::Device(Arc::new(Device::new(Bus::Pci(d.address), bus::coherent())));
+        let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
+        OFFERED.lock().push((info, Arc::clone(&device)));
+        let handle = Object::Device(device);
         match ipc::kernel_send(to_init, &message, alloc::vec![(handle, Rights::ALL)]) {
             Ok(()) => handed += 1,
             Err(error) => kprintln!("[pci] {}: could not hand it to init: {error:?}", d.address),
         }
     }
     kprintln!("[pci] {handed} of {} functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory", devices.len());
+}
+
+/// A `pci=` line of `machine_info` for each function handed out
+/// (`abi::machine`): its address, numbers, class, and its driver if that
+/// program still runs ("- 0" if none).
+pub fn describe(text: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let running: Vec<u64> = crate::process::all().iter().filter(|p| p.exit_code().is_none()).map(|p| p.pid).collect();
+    for (info, device) in OFFERED.lock().iter() {
+        let driver = device.driver().filter(|(pid, _)| running.contains(pid));
+        let (name, pid) = match &driver {
+            Some((pid, name)) => (name.as_str(), *pid),
+            None => ("-", 0),
+        };
+        // A name is one word in the line: a space would end it early.
+        let name = name.replace(' ', "_");
+        let _ = writeln!(
+            text,
+            "pci={:02x}:{:02x}.{} {:04x}:{:04x} {:02x}.{:02x}.{:02x} {name} {pid}",
+            info.bus, info.device, info.function, info.vendor_id, info.device_id, info.class, info.subclass, info.interface
+        );
+    }
 }
 
 /// Every BAR of an ordinary device (header type 0); a bridge's are the

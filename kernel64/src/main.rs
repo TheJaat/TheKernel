@@ -45,7 +45,10 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
+mod lastboot;
+mod efi;
 mod logtap;
+mod machine;
 mod tracing;
 mod debug;
 mod futex;
@@ -107,6 +110,14 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     };
     // Where the image really is (K135): before the memory manager maps it.
     arch::mmu::set_image_place(info.kernel_physical, info.kernel_virtual);
+    // The last boot's crash (K224), and the firmware's runtime services
+    // for the next: kept before the loader's memory may be reused.
+    if let Some((address, size)) = info.crash_record() {
+        // SAFETY: the loader wrote `size` bytes there, in its own block,
+        // still identity-mapped and not yet reused.
+        lastboot::keep(unsafe { core::slice::from_raw_parts(address as *const u8, size.min(kernel64::crashvar::MAX + 1)) });
+    }
+    efi::take(info);
 
     report(info);
 
@@ -114,6 +125,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // re-read through the direct map; the old reference is gone.
     kprintln!();
     let info = start_memory(info, boot_info_address);
+    // The firmware's runtime services, in tables of their own (K224).
+    efi::init();
+    efi::test_write();
 
     // The screen, mapped now for the one time the kernel will draw on
     // it: to say why it stopped. Later may be too late to map anything.
@@ -148,6 +162,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
             version & 0xF
         ),
     }
+    // What the machine is (K227): the loader, and the firmware's own
+    // description of it, for `machine_info`.
+    machine::set_loader(&alloc::format!("{} ({})", info.loader_name(), info.boot_method_name()));
+    machine::set_firmware(info.smbios());
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -172,27 +190,33 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     threads::init();
     // Still on one CPU: these checks are about taking turns, and turns
     // are only taken where there is one CPU to share.
-    selftest::threads();
+    if selftest::full() {
+        selftest::threads();
+    }
 
     // Now all of them. Everything after this runs on whichever CPU is
     // free.
     arch::smp::release();
-    selftest::smp();
-    selftest::wakeups();
-    selftest::pressure();
-    selftest::serial();
+    if selftest::full() {
+        selftest::smp();
+        selftest::wakeups();
+        selftest::pressure();
+        selftest::serial();
 
-    // User mode: programs in their own address spaces, in ring 3.
-    selftest::user();
+        // User mode: programs in their own address spaces, in ring 3.
+        selftest::user();
 
-    // IPC: processes talking through channels, by capability.
-    selftest::ipc();
+        // IPC: processes talking through channels, by capability.
+        selftest::ipc();
 
-    // Files: the file service, tested by a client in ring 3.
-    selftest::files();
+        // Files: the file service, tested by a client in ring 3.
+        selftest::files();
 
-    // Kill: ending a program from outside, whatever it is doing.
-    selftest::kill();
+        // Kill: ending a program from outside, whatever it is doing.
+        selftest::kill();
+    } else {
+        selftest::say_skipped();
+    }
 
     start_init(info);
 
@@ -396,6 +420,26 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         assert!(kept, "the device tree is in memory the frame allocator will hand out");
     }
     kprintln!("[tree] read again through the direct map: the same {} nodes, in memory kept out of the allocator", machine.nodes);
+    // For `machine_info` (K227): the tree's own name for the machine.
+    // Here, not where the tree is first read: that is before the heap,
+    // and keeping the name takes memory from it.
+    machine::set_tree(machine.model, None);
+    // The last boot's crash (K224): the loader took it from the
+    // firmware's variable and put it in /chosen.
+    if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,crash-record")) {
+        lastboot::keep(bytes);
+    }
+    // The firmware's runtime services, for the next crash record (K224):
+    // the loader said where in /chosen; their tables made now, after
+    // `mm::init`, as on a PC.
+    if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,efi-runtime")) {
+        match kernel64::efiruntime::parse(bytes) {
+            Some((table, regions)) => efi::keep(table, regions),
+            None => kprintln!("[efi] /chosen's taaj,efi-runtime is not one ({} bytes): the crash record will not be written", bytes.len()),
+        }
+    }
+    efi::init();
+    efi::test_write();
 
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
@@ -458,28 +502,34 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             threads::init();
             // Still on one CPU: these checks are about taking turns,
             // and turns are only taken where there is one CPU to share.
-            selftest::threads();
+            if selftest::full() {
+                selftest::threads();
+            }
 
             // Now all of them. Everything after this runs on
             // whichever CPU is free.
             arch::smp::release();
-            selftest::smp();
-            selftest::wakeups();
-            selftest::pressure();
-            selftest::serial();
+            if selftest::full() {
+                selftest::smp();
+                selftest::wakeups();
+                selftest::pressure();
+                selftest::serial();
 
-            // Programs: in their own address spaces, at exception
-            // level 0, asking for things with `svc`.
-            selftest::user();
-            selftest::ipc();
-            selftest::files();
-            selftest::kill();
+                // Programs: in their own address spaces, at exception
+                // level 0, asking for things with `svc`.
+                selftest::user();
+                selftest::ipc();
+                selftest::files();
+                selftest::kill();
 
-            // A device, driven by a program: the first disk. The
-            // others - and this one again - go to init, every one the
-            // same way (K75): it picks their drivers.
-            kprintln!();
-            selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
+                // A device, driven by a program: the first disk. The
+                // others - and this one again - go to init, every one
+                // the same way (K75): it picks their drivers.
+                kprintln!();
+                selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
+            } else {
+                selftest::say_skipped();
+            }
             // And a screen, if the machine was given one.
             screen = match &tree {
                 Some(Ok(tree)) => ramfb(tree),
@@ -946,17 +996,25 @@ fn report_platform(p: &arch::platform::Report) {
     }
 }
 
-/// The end of booting: the boot thread's work is done, so it exits and
-/// leaves the CPU to the threads it started - and to the idle thread.
 /// The kernel's own options on its command line; the rest is init's.
-/// Read before the first program is loaded.
+/// Read before the first self-test and the first program.
 fn options(line: &str) {
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
     }
+    if line.split_ascii_whitespace().any(|word| word == "crashrec=write") {
+        efi::ask_test_write();
+        kprintln!("  crashrec=write: a test crash record is written with SetVariable once memory is up (K224)");
+    }
+    if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
+        selftest::set_quick();
+        kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
+    }
 }
 
+/// The end of booting: the boot thread's work is done, so it exits and
+/// leaves the CPU to the threads it started - and to the idle thread.
 fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
@@ -1072,6 +1130,19 @@ fn run_fault_test() {
         }
         panic!("a deliberate panic, for the crash record (fault-panic)");
     }
+    #[cfg(all(target_arch = "x86_64", feature = "fault-ud"))]
+    {
+        // A CPU exception the kernel cannot survive (K224): its last
+        // words reach the firmware's variable from halt_forever, as a
+        // panic's do; the next boot finds them and goes on.
+        if logtap::found_last_boot() {
+            kprintln!("[test] the boot before this one left its last words: going on as usual");
+            return;
+        }
+        kprintln!("[test] an invalid opcode in the kernel...");
+        arch::fault_tests::invalid_opcode();
+        kprintln!("[test] FAILED: the fault did not happen");
+    }
     if cfg!(feature = "fault-double") {
         kprintln!("[test] forcing a double fault...");
         test::double_fault();
@@ -1181,6 +1252,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     kprintln!();
     kprintln!("*** KERNEL PANIC: {info}");
     backtrace::report(None, None, arch::frame_pointer());
+    // The last words, also into the firmware's variable (K224): kept
+    // through a power cut, for the next boot's loader to hand over.
+    logtap::to_firmware();
     // With gdb attached (K198): stopped for it, here, to look around.
     #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
     if arch::gdb::attached() {

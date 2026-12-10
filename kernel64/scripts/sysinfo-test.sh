@@ -1,0 +1,82 @@
+#!/bin/sh
+# sysinfo-test.sh - `sysinfo` and `lsdev` (TheTaaJ K227): what the
+# system is and runs on, and the PCI devices with their drivers, from
+# the kernel's machine_info.
+#
+#   usage: sysinfo-test.sh ARCH ISO DISK LOG [OVMF]
+#
+# ARCH: x86_64 (ISO the PC's image; by UEFI if OVMF is given, else by
+# BIOS) or aarch64 (ISO the kernel's Image; the disk on virtio-mmio).
+#
+# Types `sysinfo`, then `lsdev`. Checks every line sysinfo shows, the
+# machine and firmware as QEMU's SMBIOS describes them on a PC (SeaBIOS
+# by BIOS, EDK II by UEFI: the table found by the kernel in the BIOS
+# area, or passed by the UEFI loader) and as the device tree does on
+# AArch64; and that lsdev lists the disk's controller with its driver.
+
+set -u
+ARCH=$1
+ISO=$2
+DISK=$3
+LOG=$4
+OVMF=${5:-}
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+text() { tr -d '\r' < "$LOG"; }
+has() { text | grep -aEq "$1" || fail "$2"; }
+keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+how=$ARCH
+[ -n "$OVMF" ] && how="$ARCH by UEFI"
+echo "Booting $how for sysinfo and lsdev (log: $LOG)..."
+STEPS="$(keys 'sysinfo') ret ~ $(keys 'lsdev') ret ~"
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$STEPS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+elif [ -n "$OVMF" ]; then
+    DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="-bios $OVMF" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+else
+    DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+fi
+
+text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^sysinfo: |^lsdev: ' && fail "something failed"
+has "^TheTaaJ 0\.6 \($ARCH\), built [0-9]{4}-[0-9]{2}-[0-9]{2}$" "sysinfo did not say the release, the CPU's architecture and the day it was built"
+has '^  commits +TheTaaJ [0-9a-f]{7,}, TheKernel [0-9a-f]{7,}$' "sysinfo did not say the commits it was built from"
+has '^  cores +2 CPUs running: [12] cores?, [12] threads? each$' "sysinfo did not count the two CPUs"
+has '^Memory +[0-9]+ MiB, [0-9]+ MiB used, [0-9]+ MiB free$' "sysinfo did not show the memory"
+has '^Uptime +([0-9]+ min )?[0-9]+ s$' "sysinfo did not show the uptime"
+has '^  running +[0-9]+ processes, [0-9]+ threads$' "sysinfo did not count the processes"
+has '^ADDRESS  ID         WHAT +DRIVER$' "lsdev did not show its columns"
+has '^[0-9]+ PCI functions, [0-9]+ with a driver running$' "lsdev did not count the functions"
+case "$ARCH:$OVMF" in
+aarch64:*)
+    has '^  booted by +not said$' "sysinfo said a loader the kernel was not told of"
+    has '^Machine +linux,dummy-virt$' "sysinfo did not give the device tree's model"
+    has '^CPU +Arm Cortex-A72 \(MIDR 0x410fd08[0-9a-f]\)$' "sysinfo did not name the CPU from MIDR_EL1"
+    ;;
+x86_64:)
+    has '^  booted by +TheTaaJBoot \(BIOS\)$' "sysinfo did not say the loader"
+    has '^Machine +QEMU .*PC' "sysinfo did not give SMBIOS's maker and product"
+    has '^  firmware +SeaBIOS, ' "sysinfo did not give the BIOS's vendor (SMBIOS, found in the BIOS area)"
+    has '^\[machine\] SMBIOS [23]\.[0-9]+: QEMU .*PC' "the kernel did not log the SMBIOS table"
+    ;;
+x86_64:*)
+    has '^  booted by +TheTaaJBoot \(UEFI\)$' "sysinfo did not say the loader"
+    has '^Machine +QEMU .*PC' "sysinfo did not give SMBIOS's maker and product"
+    has '^  firmware +.*EDK II' "sysinfo did not give the firmware's vendor (SMBIOS, from the UEFI loader)"
+    ;;
+esac
+if [ "$ARCH" = x86_64 ]; then
+    has '^CPU +.+ \(family [0-9]+, model [0-9]+, stepping [0-9]+\)$' "sysinfo did not describe the CPU from CPUID"
+    has '^  caches +L1 ' "sysinfo did not list the caches"
+    # The test disk is virtio's, driven by blk.
+    has '^ +disk controller at 00:[0-9a-f]{2}\.0, driven by blk$' "sysinfo did not list the disk's controller and its driver"
+    has '^00:[0-9a-f]{2}\.0  1af4:1001  virtio \(Red Hat\) disk controller +blk \([0-9]+\)$' "lsdev did not list the virtio disk with blk driving it"
+    has '^00:00\.0  8086:1237  Intel host bridge +-$' "lsdev did not list the host bridge, with no driver"
+fi
+echo "sysinfo and lsdev ($how): the release, the build, the machine, its firmware, the CPU; the devices and their drivers"
