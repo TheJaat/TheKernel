@@ -263,6 +263,13 @@ go 600 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,rele
 # comes in the application's form, ESC O A.
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[5n"; stty raw 1') ret ~"
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1h"; stty raw 1') ret next:reading,1,keys up ~ $(python3 -I "$HERE/key-names.py" 'printf "\033[?1l"') ret ~"
+# term-8: any-motion reports (1003). The terminal asks the desktop for
+# every move of the pointer (desktop-11's Window::motion); a move with
+# no button held over the pane is the program's - the shell's raw read
+# gets it in xterm's first form, ESC [ M and 32 + 3 + 32 = 'C' (0x43),
+# then the column and the row. Reset, the terminal gives the moves back.
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1003h"; stty raw 1') ret next:every,move,of,the,pointer,asked,for next:reading,1,keys"
+go 680 520; steps="$steps $MOVES next:raw:,1b,5b,4d,43 $(python3 -I "$HERE/key-names.py" 'printf "\033[?1003l"') ret next:every,move,of,the,pointer,no,longer,asked,for"
 # The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
@@ -455,6 +462,9 @@ grep -ac 'pane 1 has the keys (Left)' "$LOG" | grep -qx 1 || fail "Ctrl+Shift+Le
 said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
 said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
 said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
+said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
+said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
+said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
