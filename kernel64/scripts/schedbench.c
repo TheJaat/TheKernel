@@ -18,6 +18,9 @@
  *   yield     two threads taking turns with sched_yield: the cost of a
  *             switch between two threads of one process (on one CPU each
  *             yield is a switch; on more, a yield may find nobody waiting)
+ *   gone      nanosleep of no time: a wait whose deadline is already
+ *             gone when the kernel sees it - median and 99th centile of
+ *             GONE, in ns (K254: answered at once, with no timer set)
  *   handoff   two threads passing a turn back and forth through a mutex
  *             and a condition: a wake-up through the kernel's futexes, and
  *             the woken thread's way back to a CPU - one way, in ns
@@ -86,6 +89,26 @@ static long long cpu_ns(void)
     struct timespec t;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
     return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* ---- gone: a wait whose deadline has passed ---------------------------- */
+
+#define GONE 2000
+
+static int by_value(const void *a, const void *b);
+
+static void bench_gone(void)
+{
+    static long long took[GONE];
+    struct timespec none = { 0, 0 };
+    for (int n = 0; n < GONE; n++) {
+        long long from = now_ns();
+        nanosleep(&none, NULL);
+        took[n] = now_ns() - from;
+    }
+    qsort(took, GONE, sizeof took[0], by_value);
+    printf("schedbench: gone %lld ns median, 99%% %lld ns (nanosleep of no time, %d times)\n",
+           took[GONE / 2], took[GONE * 99 / 100], GONE);
 }
 
 /* ---- yield: two threads taking turns ---------------------------------- */
@@ -713,6 +736,7 @@ int main(int argc, char **argv)
         long long cpu0 = cpu_ns(), start = now_ns();
         printf("schedbench: on %s CPUs\n", argv[2]);
         bench_yield();
+        bench_gone();
         bench_handoff();
         bench_create();
         bench_spawn();

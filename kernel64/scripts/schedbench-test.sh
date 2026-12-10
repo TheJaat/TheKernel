@@ -84,6 +84,7 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     {
         echo "cpus=$cpus"
         echo "yield_ns=$(v 'yield [0-9]+')"
+        echo "gone_ns=$(v 'gone [0-9]+ ns median, 99% [0-9]+' 1)/$(v 'gone [0-9]+ ns median, 99% [0-9]+' 3)"
         echo "handoff_ns=$(v 'handoff [0-9]+')"
         echo "create_us=$(v 'create [0-9]+')"
         echo "spawn_us=$(v 'spawn [0-9]+')"
@@ -112,7 +113,8 @@ for line in open(sys.argv[1]):
         runs.append(run); run = {}
     run[key] = value
 runs.append(run)
-rows = [("CPUs", "cpus", ""), ("yield (a switch)", "yield_ns", " ns"), ("hand-off, one way", "handoff_ns", " ns"),
+rows = [("CPUs", "cpus", ""), ("yield (a switch)", "yield_ns", " ns"),
+        ("a sleep already over: median/99%", "gone_ns", " ns"), ("hand-off, one way", "handoff_ns", " ns"),
         ("thread made and joined", "create_us", " us"), ("program started and waited for", "spawn_us", " us"),
         ("... find/read/init and kernel/to waitpid - piped: to main/exit to waitpid", "spawn_steps_us", " us"),
         ("wake-to-run: median/99%/worst", "wake_us", " us"), ("arithmetic, 1 thread", "scale1_ms", " ms"),

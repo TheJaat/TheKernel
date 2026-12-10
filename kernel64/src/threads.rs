@@ -819,6 +819,14 @@ pub fn sleep(ticks: u64) -> bool {
 /// `sleep` does: cut short by a kill or a caught signal. Returns whether
 /// the time came (K24, journal entry 128).
 pub fn sleep_until_ns(until: u64) -> bool {
+    // A time already gone (K254, with portwait-1): done at once, with no
+    // timer set for it - two exits from a KVM guest and an interrupt.
+    // The waiting path would have taken a THREAD_INTERRUPT waiting
+    // (`interrupted`) and still said the time came: so is it here.
+    if now_ns() >= until {
+        let _ = interrupted();
+        return true;
+    }
     let were_enabled = arch::disable_interrupts();
     announce(State::Sleeping(until));
     if interrupted() {
@@ -866,7 +874,7 @@ fn being_killed() -> bool {
 /// caught signal waiting (process.rs). The call gives up with
 /// Interrupted, and on the way back to user mode the process ends, or
 /// the signal is delivered.
-fn interrupted() -> bool {
+pub(crate) fn interrupted() -> bool {
     being_killed() || crate::process::signal_waiting() || interrupt_asked()
 }
 
@@ -1400,7 +1408,24 @@ pub fn wait_any_until(queues: &[&WaitQueue], deadline: Option<u64>, condition: i
 
 /// `wait_any_until`, the deadline in nanoseconds of the clock (`now_ns`)
 /// rather than a tick (K24, journal entry 128).
+///
+/// It first asks whether it need wait at all (K254, with TheJat-WSL's
+/// portwait-1; `kernel64::waits`, tested on the host): what is waited for
+/// already there, or the deadline gone, it answers at once what the
+/// waiting path below would have - not joining the queues, not marked
+/// asleep, and no timer set for a time already past (under KVM some
+/// 17 us: two exits and an interrupt). The answers keep the waiting
+/// path's order: ready first; then, with the deadline gone, interrupted
+/// before timed out. With time left, an interruption is the waiting
+/// path's to find, as before.
 pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condition: impl FnMut() -> bool) -> Waited {
+    use kernel64::waits::{before_waiting, Before};
+    match before_waiting(condition(), deadline, deadline.map_or(0, |_| now_ns()), interrupted) {
+        Before::Ready => return Waited::Done,
+        Before::Interrupted => return Waited::Interrupted,
+        Before::TimedOut => return Waited::TimedOut,
+        Before::Wait => {}
+    }
     loop {
         // Interrupts off from here to the switch: this thread must not
         // be taken off its CPU by the timer while it is marked as

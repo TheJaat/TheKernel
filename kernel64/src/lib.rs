@@ -48,4 +48,5 @@ pub mod sched;
 pub mod smp;
 pub mod sync;
 pub mod vtd;
+pub mod waits;
 pub mod symbols;
