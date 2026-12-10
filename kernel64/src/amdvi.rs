@@ -44,6 +44,11 @@ pub struct Unit {
     /// The device IDs it was given, as inclusive ranges ("select all"
     /// is 0..=0xFFFF).
     pub ranges: Vec<(u16, u16)>,
+    /// The I/O APICs whose messages pass through it (IVHD special
+    /// entries, 0x48, variety 1): (I/O APIC id, the device ID its
+    /// messages carry). Interrupt remapping looks an I/O APIC's entries
+    /// up by that ID, so one not named here cannot be given any.
+    pub io_apics: Vec<(u8, u16)>,
 }
 
 /// The IVRS table.
@@ -93,6 +98,7 @@ impl Ivrs {
                             segment: u16_at(block, 16),
                             id: u16_at(block, 4),
                             ranges: device_ranges(&block[header..]),
+                            io_apics: io_apics(&block[header..]),
                         });
                     }
                 }
@@ -159,6 +165,32 @@ fn device_ranges(mut bytes: &[u8]) -> Vec<(u16, u16)> {
     ranges
 }
 
+/// An IVHD's special entries (0x48, 8 bytes: type, reserved, DTE
+/// setting, handle, source device ID, variety) for I/O APICs (variety
+/// 1): (the I/O APIC's id - the handle - and the device ID it sends as).
+fn io_apics(mut bytes: &[u8]) -> Vec<(u8, u16)> {
+    let mut found = Vec::new();
+    while !bytes.is_empty() {
+        let kind = bytes[0];
+        let length = match kind {
+            0xF0 if bytes.len() >= 22 => 22 + usize::from(bytes[21]),
+            0x00..=0x3F => 4,
+            0x40..=0x7F => 8,
+            0x80..=0xBF => 16,
+            0xC0..=0xEF => 32,
+            _ => break,
+        };
+        if length > bytes.len() {
+            break;
+        }
+        if kind == 0x48 && bytes[7] == 1 {
+            found.push((bytes[4], u16_at(bytes, 5)));
+        }
+        bytes = &bytes[length..];
+    }
+    found
+}
+
 /// The registers (offsets into a unit's 16 KiB), and their bits.
 pub mod reg {
     pub const DEVICE_TABLE: usize = 0x0000;
@@ -212,6 +244,37 @@ pub const fn device_entry(tables: u64, levels: u32, domain: u16) -> [u64; 4] {
     [first, domain as u64, 0, 0]
 }
 
+/// Interrupt remapping (K27): each device ID's interrupts go through a
+/// table of its own, named in its device table entry. 2^8 entries of 4
+/// bytes (the 32-bit format: no guest APIC, xAPIC destinations): one
+/// 1 KiB block, 128-byte aligned. An MSI's data bits 10:0 are the index
+/// into its sender's table; an I/O APIC's redirection entry gives it in
+/// the vector field, so an I/O APIC's indices are its vectors (its
+/// EOIs then still match the vector it is told).
+pub const INTERRUPT_ENTRIES_LOG2: u32 = 8;
+pub const INTERRUPT_TABLE_BYTES: u64 = 4 << INTERRUPT_ENTRIES_LOG2;
+
+/// A device table entry's third word for remapped interrupts: IV (the
+/// fields valid), the table's size and address, IntCtl 10b (fixed and
+/// arbitrated interrupts remapped). INIT, ExtINT, NMI, LINT0 and LINT1
+/// passes stay clear: a device sending those is refused.
+pub const fn interrupt_word(table: u64) -> u64 {
+    1 | (INTERRUPT_ENTRIES_LOG2 as u64) << 1 | (table & 0x000F_FFFF_FFFF_FFC0) | 2 << 60
+}
+
+/// An interrupt remapping table entry (32-bit format): RemapEn, fixed,
+/// physical destination `apic` (bits 15:8), `vector` (bits 23:16).
+pub const fn interrupt_entry(apic: u8, vector: u8) -> u32 {
+    1 | (apic as u32) << 8 | (vector as u32) << 16
+}
+
+/// A device's MSI naming entry `index` of its table: the usual address
+/// (the unit reads its destination from the entry) and the index as the
+/// data's bits 10:0.
+pub const fn remapped_message(index: u16) -> (u64, u32) {
+    (0xFEE0_0000, (index & 0x7FF) as u32)
+}
+
 /// The entry of a device that may reach nothing: valid, translation
 /// valid, mode 0, neither read nor write.
 pub const BLOCKED: [u64; 4] = [1 | 1 << 1, 0, 0, 0];
@@ -234,6 +297,11 @@ pub mod command {
     /// all-ones address; PDE = 1, the tables' entries too).
     pub const fn pages(domain: u16) -> [u64; 2] {
         [(domain as u64) << 32 | 3 << 60, 0x7FFF_FFFF_FFFF_F000 | 1 << 1 | 1]
+    }
+    /// INVALIDATE_INTERRUPT_TABLE: forget what was read of device
+    /// `id`'s interrupt remapping table.
+    pub const fn interrupt_table(id: u16) -> [u64; 2] {
+        [id as u64 | 5 << 60, 0]
     }
     /// INVALIDATE_IOMMU_ALL: forget everything (if `invalidates_all`).
     pub const ALL: [u64; 2] = [8 << 60, 0];
@@ -266,7 +334,19 @@ impl Event {
         }
     }
 
+    /// An IO_PAGE_FAULT that was an interrupt: refused by interrupt
+    /// remapping - no entry there, or not remapped. Its I flag says so,
+    /// but QEMU sets I on every page fault (`amdvi_page_fault`), DMA or
+    /// not - so the address must be an interrupt's too (0xFEEx_xxxx,
+    /// which the unit never translates as DMA).
+    pub const fn interrupt(&self) -> bool {
+        self.code == 0x2 && self.flags & (1 << 3) != 0 && self.address >> 20 == 0xFEE
+    }
+
     pub fn why(&self) -> &'static str {
+        if self.interrupt() {
+            return "an interrupt with no entry in its table, or of a kind not passed";
+        }
         match self.code {
             0x1 => "its device table entry is not valid",
             0x2 => "nothing mapped there, or not allowed",
@@ -403,5 +483,44 @@ mod tests {
         assert_eq!(event.write(), None, "not present: not known");
         let denied = Event::from_words(0x0020 | (2u64 << 12 | 1 << 4 | 1 << 5) << 48, 0x100_0200);
         assert_eq!(denied.write(), Some(true));
+    }
+
+    #[test]
+    fn an_io_apic_named_in_a_special_entry() {
+        // QEMU's with intremap: I/O APIC 0 sending as 00:14.0 (0xA0).
+        let mut block = alloc::vec![0u8; 24];
+        block[0] = 0x10;
+        block[8..16].copy_from_slice(&0xFED8_0000u64.to_le_bytes());
+        block.extend_from_slice(&[1, 0, 0, 0]);
+        block.extend_from_slice(&[0x48, 0, 0, 0xD7, 0, 0xA0, 0, 1]);
+        block.extend_from_slice(&[0x48, 0, 0, 0, 7, 0xA8, 0, 2]); // an HPET: not an I/O APIC
+        let length = block.len() as u16;
+        block[2..4].copy_from_slice(&length.to_le_bytes());
+        let mut body = alloc::vec![0u8; 12];
+        body.extend_from_slice(&block);
+        let ivrs = Ivrs::parse(&table(&body)).unwrap();
+        assert_eq!(ivrs.units[0].io_apics, alloc::vec![(0, 0xA0)]);
+        assert_eq!(ivrs.units[0].ranges, alloc::vec![(0, 0xFFFF)], "the special entries are not ranges");
+    }
+
+    #[test]
+    fn interrupt_remapping_encodings() {
+        let word = interrupt_word(0x12_3480);
+        assert_eq!(word & 1, 1, "IV");
+        assert_eq!(word >> 1 & 0xF, 8, "256 entries");
+        assert_eq!(word & 0x000F_FFFF_FFFF_FFC0, 0x12_3480, "the table, 64-byte field");
+        assert_eq!(word >> 60 & 3, 2, "IntCtl: remapped");
+        assert_eq!(word >> 56 & 0xF, 0, "INIT, ExtINT, NMI, LINT0 not passed");
+        assert_eq!(word >> 63, 0, "LINT1 not passed");
+        assert_eq!(INTERRUPT_TABLE_BYTES, 1024);
+        assert_eq!(interrupt_entry(3, 0x41), 1 | 3 << 8 | 0x41 << 16);
+        assert_eq!(remapped_message(0x41), (0xFEE0_0000, 0x41));
+        assert_eq!(remapped_message(0xFFFF).1, 0x7FF, "11 bits");
+        assert_eq!(command::interrupt_table(0x00A0), [0xA0 | 5 << 60, 0]);
+        // An interrupt refused: IO_PAGE_FAULT with I set.
+        let refused = Event::from_words(0x0010 | 2 << 60 | 1 << 51, 0xFEE0_0000);
+        assert!(refused.interrupt());
+        assert!(refused.why().starts_with("an interrupt"));
+        assert!(!Event::from_words(0x0010 | 2 << 60, 0x1000).interrupt());
     }
 }
