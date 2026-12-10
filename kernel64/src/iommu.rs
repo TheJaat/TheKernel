@@ -49,7 +49,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel64::acpi::Acpi;
 use kernel64::memory::addr::{phys_to_virt, PhysAddr};
 use kernel64::pci::Address;
-use kernel64::vtd::{self, reg, Access, Dmar, Fault, Window};
+use kernel64::vtd::{self, reg, Access, Dmar, Fault, Source, Window};
 
 use crate::irqlock::IrqLock;
 use crate::mm;
@@ -89,6 +89,9 @@ struct Unit {
     /// entries given out, by index.
     interrupt_table: u64,
     interrupt_entries: Vec<[u64; 2]>,
+    /// Each PCI function's interrupt source, by requester id: its own,
+    /// or the alias a bridge to conventional PCI gives it.
+    sources: Vec<(u16, Source)>,
 }
 
 static UNIT: IrqLock<Option<Unit>> = IrqLock::new(None);
@@ -322,6 +325,7 @@ pub fn init(rsdp: u64) -> Found {
         queue: None,
         interrupt_table: 0,
         interrupt_entries: Vec::new(),
+        sources: Vec::new(),
     };
     // Off, if the firmware left it on, before the tables change.
     if read32(base, reg::STATUS) & reg::TRANSLATION != 0 {
@@ -487,15 +491,22 @@ pub fn remapping() -> bool {
 }
 
 /// The requester id I/O APIC `id`'s messages carry, as the DMAR says.
-pub fn io_apic_source(id: u8) -> Option<u16> {
-    UNIT.lock().as_ref()?.io_apics.iter().find(|&&(i, _)| i == id).map(|&(_, source)| source)
+pub fn io_apic_source(id: u8) -> Option<Source> {
+    UNIT.lock().as_ref()?.io_apics.iter().find(|&&(i, _)| i == id).map(|&(_, source)| Source::Exact(source))
+}
+
+/// Where the function with requester id `requester` sends its messages
+/// from, as the walk at boot found (`pci::interrupt_source`). None for
+/// a function the walk did not see.
+pub fn device_source(requester: u16) -> Option<Source> {
+    UNIT.lock().as_ref()?.sources.iter().find(|&&(r, _)| r == requester).map(|&(_, source)| source)
 }
 
 /// Readies interrupt remapping, still off: checks the unit can do it
 /// and every I/O APIC (`io_apics`, their ids) is named, then switches
 /// queued invalidation on and gives the unit its (empty) table. Why
 /// not, if not - and then nothing has changed.
-pub fn prepare_remapping(io_apics: &[u8]) -> Result<(), &'static str> {
+pub fn prepare_remapping(io_apics: &[u8], sources: Vec<(u16, Source)>) -> Result<(), &'static str> {
     let mut held = UNIT.lock();
     let unit = held.as_mut().ok_or("no IOMMU in use")?;
     if INTREMAP_OFF.load(Ordering::Relaxed) {
@@ -511,6 +522,7 @@ pub fn prepare_remapping(io_apics: &[u8]) -> Result<(), &'static str> {
         kprintln!("[iommu] the DMAR does not name I/O APIC {id}: its interrupts could not be given entries");
         return Err("the DMAR does not name every I/O APIC");
     }
+    unit.sources = sources;
     let (Some(queue), Some(status), Some(table)) = (table_page(), table_page(), table_page()) else {
         return Err("no memory for its tables");
     };
@@ -538,7 +550,7 @@ pub fn prepare_remapping(io_apics: &[u8]) -> Result<(), &'static str> {
 /// `source` to `vector` on the CPU whose APIC id is `apic`: its index -
 /// the same one again for the same interrupt (a driver started again).
 /// None before `prepare_remapping`, or with the table full.
-pub fn interrupt_entry(source: u16, apic: u8, vector: u8, level: bool) -> Option<u16> {
+pub fn interrupt_entry(source: Source, apic: u8, vector: u8, level: bool) -> Option<u16> {
     let mut held = UNIT.lock();
     let unit = held.as_mut()?;
     if unit.interrupt_table == 0 {

@@ -371,7 +371,29 @@ pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
 pub fn remap_interrupts() -> Result<usize, &'static str> {
     let io_apics = IO_APICS.lock();
     let ids: Vec<u8> = io_apics.iter().map(|io| io.id).collect();
-    crate::iommu::prepare_remapping(&ids)?;
+    // Every PCI function's source: its own requester id, or the alias a
+    // bridge to conventional PCI on its way up gives its messages. One
+    // the walk cannot decide, and remapping stays off for the whole
+    // machine: with a wrong source its interrupts would be refused, and
+    // the device would silently stop working.
+    let mut config = super::pci::Config;
+    let devices = super::pci::scan(&mut config);
+    let mut sources = Vec::new();
+    for device in &devices {
+        match kernel64::pci::interrupt_source(&mut config, &devices, device.address, 0) {
+            Ok(source) => {
+                if source != kernel64::vtd::Source::Exact(device.address.requester()) {
+                    kprintln!("[iommu] {}: behind a bridge to conventional PCI - its interrupts from {source:?}", device.address);
+                }
+                sources.push((device.address.requester(), source));
+            }
+            Err(why) => {
+                kprintln!("[iommu] {}: where its messages come from is not known - {why}", device.address);
+                return Err("a device's interrupt source could not be worked out");
+            }
+        }
+    }
+    crate::iommu::prepare_remapping(&ids, sources)?;
     let mut planned = Vec::new();
     for io in io_apics.iter() {
         let source = crate::iommu::io_apic_source(io.id).ok_or("the DMAR does not name an I/O APIC")?;

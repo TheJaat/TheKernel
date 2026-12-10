@@ -26,6 +26,7 @@
 use alloc::vec::Vec;
 
 use crate::acpi::{AcpiError, Table};
+pub use crate::pci::Source;
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
@@ -334,12 +335,17 @@ pub const fn interrupt_table(address: u64) -> u64 {
 /// An interrupt remapping table entry (128 bits): present, remapped
 /// (not posted), fixed delivery to the CPU whose local APIC id is
 /// `apic` (physical, xAPIC: DST bits 15:8), `vector`, edge or `level`
-/// triggered - and only for requester `source`: SVT 01, SQ 00, all 16
-/// bits of the requester id compared. A message from another device
-/// naming this entry is refused (fault 0x26).
-pub const fn interrupt_entry(apic: u8, vector: u8, level: bool, source: u16) -> [u64; 2] {
+/// triggered - and only from `source`: one requester id (SVT 01, SQ 00:
+/// all 16 bits compared), or a function behind a bridge to conventional
+/// PCI, whose messages carry an alias - any requester on its buses (SVT
+/// 10: SID's bits 15:8 the first bus, 7:0 the last). A message from
+/// another device naming this entry is refused (fault 0x26).
+pub const fn interrupt_entry(apic: u8, vector: u8, level: bool, source: Source) -> [u64; 2] {
     let low = 1 | (level as u64) << 4 | (vector as u64) << 16 | (apic as u64) << 40;
-    let high = source as u64 | 1 << 18;
+    let high = match source {
+        Source::Exact(requester) => requester as u64 | 1 << 18,
+        Source::Buses { first, last } => (first as u64) << 8 | last as u64 | 2 << 18,
+    };
     [low, high]
 }
 
@@ -591,7 +597,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_entry_names_its_cpu_vector_and_one_source() {
-        let [low, high] = interrupt_entry(3, 0x41, false, 0x0018);
+        let [low, high] = interrupt_entry(3, 0x41, false, Source::Exact(0x0018));
         assert_eq!(low & 1, 1, "present");
         assert_eq!(low & 1 << 15, 0, "remapped, not posted");
         assert_eq!((low >> 2) & 1, 0, "physical destination");
@@ -602,8 +608,12 @@ mod tests {
         assert_eq!(high & 0xFFFF, 0x0018, "the requester");
         assert_eq!((high >> 16) & 3, 0, "SQ: all 16 bits compared");
         assert_eq!((high >> 18) & 3, 1, "SVT: verify the requester");
-        let [level, _] = interrupt_entry(0, 0x31, true, 0xFF00);
+        let [level, _] = interrupt_entry(0, 0x31, true, Source::Exact(0xFF00));
         assert_eq!((level >> 4) & 1, 1, "level");
+        // Behind a bridge to conventional PCI: buses 2 to 3, SVT 10.
+        let [_, buses] = interrupt_entry(0, 0x31, false, Source::Buses { first: 2, last: 3 });
+        assert_eq!(buses & 0xFFFF, 0x0203, "SID: first bus, last bus");
+        assert_eq!((buses >> 18) & 3, 2, "SVT: verify the bus");
         assert_eq!(interrupt_table(0x1234_5000), 0x1234_5000 | 7, "256 entries: S = 7");
     }
 
