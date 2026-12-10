@@ -13,6 +13,10 @@
 # programs loaded from the card; then the files written are read off the
 # image by the host.
 #
+# Then the same disk as an eMMC (devices-sd-2: QEMU's `emmc` on the same
+# controller): started the MMC way (CMD1, the EXT_CSD), its user area
+# only, its size checked, four lines; `disk check` and a file read.
+#
 #   usage: sdhci-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk of 4096 blocks (make-test-disk).
@@ -88,4 +92,23 @@ grep -aE '\[sdhci\] (read|write|flush)' "$LOG.text" && fail "the card reported a
 "$TFSTOOL" get "$DISK" copy > "$LOG.copy" 2>&1 && cmp -s "$LOG.copy" "$DISK.long" \
     || fail "\"copy\" on the card is not byte for byte \"long\""
 
-echo "sdhci drove the system's disk on an SD card (standard capacity, SD 2.0, four lines, ADMA2): its size from the CSD, disk check, files read and written, a program loaded; the host read back what was written"
+# The eMMC: the same image, started the MMC way.
+emmc_typed="$(step info 'disk')"
+emmc_typed="$emmc_typed $(step check 'disk check')"
+emmc_typed="$emmc_typed $(step files 'cat welcome')"
+emmc_typed="$emmc_typed $(keys 'echo == end ==') ret ~"
+echo "Booting x86_64 with the disk on an eMMC behind QEMU's SD host controller (log: $LOG.emmc)..."
+EMMC="-device sdhci-pci -drive file=$DISK,format=raw,if=none,id=mmc0 -device emmc,drive=mmc0"
+KEYS="$emmc_typed" QEMU_ARGS="$EMMC" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.emmc" 90
+tr -d '\r' < "$LOG.emmc" > "$LOG.text"
+grep -aq '^== end ==$' "$LOG.text" || fail "the eMMC boot's steps did not all run ($LOG.emmc)"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped on the eMMC boot"
+logged '^\[sdhci\] SD host controller 2\.00 at 00:0[0-9a-f]\.0: card [^ ]+ \(maker 0x[0-9a-f]{2}\), eMMC \(EXT_CSD revision [0-9]+\), user area, 32768 sectors \(16 MiB\), [0-9]+ kHz, 4 lines, ADMA2$' \
+    "sdhci did not start the eMMC: the MMC way, its user area, 32768 sectors, four lines, ADMA2"
+logged '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the eMMC"
+has info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the eMMC's size is wrong"
+has check '^disk check: all [0-9]+ checks passed$' "disk check failed on the eMMC"
+has files '^Hello from the host$' "a file on the eMMC could not be read"
+grep -aE '\[sdhci\] (read|write|flush)' "$LOG.text" && fail "the eMMC reported an error"
+
+echo "sdhci drove the system's disk on an SD card (standard capacity, SD 2.0, four lines, ADMA2): its size from the CSD, disk check, files read and written, a program loaded; the host read back what was written; and on an eMMC (the MMC start, its user area): disk check and a file read"
