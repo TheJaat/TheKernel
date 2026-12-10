@@ -102,10 +102,13 @@ pub struct Process {
     user_root: u64,
     tables: IrqLock<Option<PageTables>>,
     exit_code: AtomicI64,
-    /// Set by the first thread to end the process (`end_current`): it,
-    /// and only it, does the ending. Separate from `exit_code`, which is
-    /// published last, once the ending is done (see there).
-    ending: AtomicBool,
+    /// Its place in the process's line of execs (J57, kernel64::exec):
+    /// the one state word for exec, exit and kill (`link.life`: the first
+    /// thread to end the process wins Running to Ending, and it, and only
+    /// it, does the ending), and the forward to the record that replaced
+    /// it, if one did. The exit code is published before the state goes
+    /// to Ended (see `end_current`).
+    link: kernel64::exec::Link<Process>,
     /// The CPU time its threads have used, in nanoseconds: added to by
     /// threads.rs when one of them leaves a CPU and at every tick
     /// (clock::PROCESS_CPU, journal entry 114).
@@ -189,6 +192,12 @@ pub struct Process {
     /// Its count in its parent's account (K103), given back when it
     /// ends; None for what the kernel started.
     pub started_by: IrqLock<Option<account::Charge>>,
+}
+
+impl kernel64::exec::Record for Process {
+    fn link(&self) -> &kernel64::exec::Link<Process> {
+        &self.link
+    }
 }
 
 #[derive(Debug)]
@@ -414,10 +423,31 @@ impl Process {
         self.cpu_ns.fetch_add(nanoseconds, Ordering::Relaxed);
     }
 
-    /// The exit code, once the process has ended.
-    pub fn exit_code(&self) -> Option<i64> {
-        let code = self.exit_code.load(Ordering::Acquire);
+    /// The exit code, once the process has ended (J57): the end of the
+    /// record it is now, never that of a record an exec replaced - a
+    /// parent waiting on its child sees the end of the program the child
+    /// exec'd last.
+    pub fn exit_code(self: &Arc<Process>) -> Option<i64> {
+        let ended = kernel64::exec::end_seen(self)?;
+        let code = ended.exit_code.load(Ordering::Acquire);
         (code != RUNNING).then_some(code)
+    }
+
+    /// The record this process is now (J57): itself, or the newest record
+    /// an exec put in its place. Never more than two hops (exec moves
+    /// every stub on); a chain longer than `exec::HOPS_MAX` means a bug,
+    /// and is said - and this record kept.
+    pub fn now(self: &Arc<Process>) -> Arc<Process> {
+        kernel64::exec::now(self).unwrap_or_else(|| {
+            kprintln!("[process] {}: the line of execs is longer than {}: a bug", self.pid, kernel64::exec::HOPS_MAX);
+            self.clone()
+        })
+    }
+
+    /// Whether this record was replaced by an exec (J57): a stub, which
+    /// the process list skips.
+    pub fn replaced(&self) -> bool {
+        self.link.life.get() == kernel64::exec::REPLACED
     }
 
     /// Whether someone has asked for this process to end.
@@ -1223,7 +1253,9 @@ static ALL: IrqLock<Vec<alloc::sync::Weak<Process>>> = IrqLock::new(Vec::new());
 pub fn all() -> Vec<Arc<Process>> {
     let mut all = ALL.lock();
     all.retain(|p| p.strong_count() > 0);
-    all.iter().filter_map(|p| p.upgrade()).collect()
+    // A record an exec replaced (J57) is a stub: the process is listed
+    // once, as the record it is now, with the same pid.
+    all.iter().filter_map(|p| p.upgrade()).filter(|p| !p.replaced()).collect()
 }
 
 /// Wakes everyone in `process_wait` whenever any process ends.
@@ -1429,7 +1461,7 @@ fn load_from(
         user_root,
         tables: IrqLock::new(Some(tables)),
         exit_code: AtomicI64::new(RUNNING),
-        ending: AtomicBool::new(false),
+        link: kernel64::exec::Link::new(),
         cpu_ns: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
         sched_affinity: AtomicU64::new(u64::MAX),
@@ -1627,7 +1659,16 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
         process.threads.lock().retain(|&thread| thread != me);
         // An interrupt asked for it and never taken goes with it (J59).
         process.take_interrupt(me);
-        if process.ending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        // One word decides (J57): an exit, a kill and an exec each try to
+        // move it on from Running, and one wins. An end that meets an
+        // exec moving the process becomes a kill of it, which the exec
+        // carries to the record that replaces this one (or, if the exec
+        // backs off, ends this one); this thread ends itself either way.
+        let begin = process.link.life.begin_end();
+        if begin == kernel64::exec::Begin::Execing {
+            kill_with(&process, code);
+        }
+        if begin == kernel64::exec::Begin::Won {
             kprintln!("[process] {} {:?} {how}", process.pid, process.name);
             if process.pid == ESSENTIAL.load(Ordering::Acquire) {
                 stop_the_system(&process.name, how);
@@ -1656,6 +1697,7 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
             // Only now is the end seen: the code, then the wake-up (a
             // waker changes what the condition reads first).
             process.exit_code.store(code, Ordering::Release);
+            process.link.life.ended();
             EXITS.wake_all();
         }
     }
@@ -1763,6 +1805,9 @@ pub fn kill(target: &Arc<Process>) {
 /// `kill`, ending the process with `code` - unless a kill is already
 /// on its way, whose code stays.
 fn kill_with(target: &Arc<Process>, code: i64) {
+    // The process as it is now (J57): a handle may name a record an exec
+    // replaced.
+    let target = &target.now();
     if target.exit_code().is_some() {
         return; // already ended
     }
@@ -1826,6 +1871,8 @@ pub fn signal_on_stack(signal: u64) -> bool {
 /// PROCESS_NOTIFY's work: `signal` to `watcher` when `target` ends - at
 /// once, if it has.
 pub fn notify_on_end(target: &Arc<Process>, watcher: &Arc<Process>, signal: u64) {
+    // The record it is now (J57): an exec moves the list on (j57-4).
+    let target = &target.now();
     {
         // Under the lock: end_current takes the list (leaving None) under
         // it too, so either it finds this entry, or this finds the list
@@ -1853,6 +1900,7 @@ pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
 /// Sends `signal` to `target` (see above for what that does).
 pub fn send_signal(target: &Arc<Process>, signal: u64) {
     use abi::signal::{bit, exit_code, IGNORED_BY_DEFAULT, SIGKILL};
+    let target = &target.now();
     if target.exit_code().is_some() {
         return;
     }
@@ -1864,7 +1912,10 @@ pub fn send_signal(target: &Arc<Process>, signal: u64) {
         // Pending first, then the wake-up: a thread woken looks for it
         // (threads.rs, rule 2), and one that was not waiting finds it
         // on its way back to user mode.
-        target.signals_pending.fetch_or(bit, Ordering::AcqRel);
+        // Set, then the forward read again (J57, `exec::send`): an exec
+        // that replaced the target meanwhile gets the bit too. The threads
+        // woken are those of the record it reached.
+        let target = &kernel64::exec::send(target, bit, |p: &Process| &p.signals_pending);
         for &thread in target.threads.lock().iter() {
             threads::wake(thread);
         }
