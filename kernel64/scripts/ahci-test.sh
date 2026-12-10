@@ -22,6 +22,9 @@
 #
 #   usage: ahci-test.sh IMAGE DISK LOG
 #
+# ahci-ports-3 (K9): the PC's controller has a second, empty disk on port
+# 4, which the same ahci serves and init offers to the installer.
+#
 # DISK is a test disk (make-test-disk: welcome, long, docs/readme and
 # the programs); OVMF, in the environment, the UEFI firmware.
 
@@ -53,8 +56,13 @@ step() { # step NAME COMMAND...
 
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 cp "$DISK" "$DISK.pc" && cp "$DISK" "$DISK.q35" || fail "cannot copy the disk"
+# The second disk (ahci-ports-3): empty, 48 MiB.
+rm -f "$DISK.second" && truncate -s 48M "$DISK.second" || fail "cannot make the second disk"
 
 pc="$(step info 'disk')"
+# ahci-ports-3 (K9): a second disk on the same controller, port 4 -
+# served by the same ahci, offered to the installer as "install.disk".
+pc="$pc $(step list 'install --list')"
 pc="$pc $(step check 'disk check')"
 pc="$pc $(step files 'cat welcome' 'wc long' 'cat docs/readme')"
 pc="$pc $(step write 'write saved kept' 'cp long copy' 'wc copy')"
@@ -73,6 +81,7 @@ q35="$q35 $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 twice with the disk on an AHCI controller: a PC with one added, and a q35's own (logs: $LOG.pc, $LOG.q35)..."
 SATA_PC="-device ahci,id=sata -drive if=none,id=cd,media=cdrom -device ide-cd,drive=cd,bus=sata.0"
 SATA_PC="$SATA_PC -drive file=$DISK.pc,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.2"
+SATA_PC="$SATA_PC -drive file=$DISK.second,format=raw,if=none,id=d1 -device ide-hd,drive=d1,bus=sata.4"
 SATA_Q35="-machine q35 -bios $OVMF -drive file=$DISK.q35,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=ide.3"
 KEYS="$pc" QEMU_ARGS="$SATA_PC" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.pc" 60 &
 PC_BOOT=$!
@@ -116,6 +125,13 @@ done
 
 logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 2: QEMU HARDDISK, 24576 sectors \(12 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
     "ahci did not find the disk on port 2, past the CD drive on port 0, or did not use NCQ"
+# ahci-ports-3 (K9): both disks, one driver; the second offered to the
+# installer. On the q35, the extras are offered too and closed: no disk.
+logged pc '^\[init\] "install\.disk" offered to ahci, for a further disk on its controller$' "init did not offer install.disk to ahci"
+logged pc '^\[ahci\] the controller.s disks: ports \[2, 4\]; 3 more channels from init$' "ahci did not find both disks, on ports 2 and 4"
+logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 4: QEMU HARDDISK, 98304 sectors \(48 MiB\)' "ahci did not start the second disk"
+has pc list '^install: disk 1: 48 MiB$' "install --list did not show the second SATA disk"
+logged q35 '^\[ahci\] the controller.s disks: ports \[3\]; 3 more channels from init$' "the q35's ahci did not take the offer, or found another disk"
 logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, 24576 sectors \(12 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
     "ahci did not find the disk on the q35's own controller, port 3, past the boot CD on port 2, or did not use NCQ"
 
