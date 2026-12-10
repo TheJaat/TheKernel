@@ -23,7 +23,11 @@
 #   boot 3: 4 CPUs (suspend-2): `suspend` again; the 3 others parked and
 #           started again (the kernel says so), `uptime` on 4 CPUs and
 #           gone on, threadcheck's threads on every CPU pass, a file is
-#           written and read, and the network answers.
+#           written and read, and the network answers. A program that
+#           holds the suspend and answers too late (`powerwatch 2 hold
+#           5000`, suspend-3) delays it by power's 2 s, no more.
+# Boot 1 also runs `powerwatch 3 hold 100` (suspend-3, K158): waited
+# for, it answers, and is told the wake.
 # TCG or KVM alike; every wait is bounded (qemu-boot.sh's steps).
 set -u
 ISO=$1
@@ -46,7 +50,7 @@ python3 -I "$TOOL" "$LOG.power.aml" --device-power 1 || fail "the device power S
 S3="-global PIIX4_PM.disable_s3=0 -global ICH9-LPC.disable_s3=0"
 
 echo "Booting, suspending from the shell (log: $LOG.1)..."
-STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'echo before-sleep > before.txt') ret ~"
+STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'echo before-sleep > before.txt') ret ~ $(keys 'powerwatch 3 hold 100 &') ret ~"
 STEPS="$STEPS $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'cat before.txt') ret ~ $(keys 'echo after-the-wake > after.txt') ret ~ $(keys 'cat after.txt') ret ~"
 STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
@@ -67,6 +71,13 @@ has "$LOG.1" 'suspend: slept [0-9]+ s, and back$' "the shell's suspend got no an
 has "$LOG.1" '^before-sleep$' "the file written before the sleep was not read after it"
 has "$LOG.1" '^after-the-wake$' "a file could not be written and read after the wake"
 has "$LOG.1" 'bytes from 10\.0\.2\.2: seq=' "the network did not answer after the wake"
+# suspend-3 (K158): `powerwatch 3 hold 100`, started before, asked to be
+# waited for: told the lid, then that a suspend was coming; it answered
+# after 100 ms, and power waited for it; then told it was back.
+has "$LOG.1" '^\[power\] suspend: 1 of 1 holders ready$' "power did not wait for the program that held"
+has "$LOG.1" 'powerwatch: suspending to RAM \(suspending 0\)$' "powerwatch was not told of the suspend"
+has "$LOG.1" 'powerwatch: ready after 100 ms$' "powerwatch did not answer"
+has "$LOG.1" 'powerwatch: suspend: slept [0-9]+ s, and back \(woke 1\)$' "powerwatch was not told of the wake"
 # The clock: the second uptime at least 3 s (the time asleep) past the first.
 text "$LOG.1" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.1.uptimes"
 [ "$(wc -l < "$LOG.1.uptimes")" -ge 2 ] || fail "uptime did not answer before and after"
@@ -83,13 +94,16 @@ has "$LOG.2" '^\[acpi\] suspend: awake after [0-9]+ s' "the lid's close did not 
 has "$LOG.2" '^up [0-9]+\.[0-9]+ s' "the shell did not answer after the wake"
 
 echo "Booting with 4 CPUs, suspending from the shell (log: $LOG.3)..."
-STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
+STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'powerwatch 2 hold 5000 &') ret ~ $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'threadcheck') ret ~~ $(keys 'echo after-the-wake > after4.txt') ret ~ $(keys 'cat after4.txt') ret ~"
 STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=4 KEYS="$STEPS" QEMU_ARGS="$S3 -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
 has "$LOG.3" '^\[acpi\] suspend: awake after [0-9]+ s' "4 CPUs: the machine did not come back"
 has "$LOG.3" '^\[acpi\] suspend: 3 of 3 other CPUs parked and started again$' "4 CPUs: the other CPUs were not all parked and started again"
+# suspend-3: a holder that answers too late (5 s, past power's 2 s)
+# delays the suspend, and does not stop it.
+has "$LOG.3" '^\[power\] suspend: 0 of 1 holders ready; not answered in 2000 ms, suspending anyway: powerwatch$' "4 CPUs: a stuck holder was not given up on after 2 s"
 has "$LOG.3" 'suspend: slept [0-9]+ s, and back$' "4 CPUs: the shell's suspend got no answer"
 has "$LOG.3" '^up [0-9]+\.[0-9]+ s \([0-9]+ ticks\), on 4 CPUs' "4 CPUs: uptime did not answer after the wake, on 4 CPUs"
 has "$LOG.3" '^threadcheck: .*all passed' "4 CPUs: threads on every CPU did not work after the wake"
