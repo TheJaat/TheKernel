@@ -3711,6 +3711,12 @@ pub mod net {
     pub const HOSTS: u8 = 16;
     pub const HOSTS_NAME_MAX: usize = 255;
     pub const HOSTS_ADDRESSES_MAX: usize = 16;
+    /// `[HOSTS_NAME, address (16)]` (dns6-1): the name `/etc/hosts`
+    /// gives the address (an IPv4 one as ::ffff:a.b.c.d) - the first name
+    /// on the first line with it - as the service reads the file. Answer:
+    /// `[OK, name...]`; no name if no line has it. A reverse lookup asks
+    /// this first, then a name server (PTR).
+    pub const HOSTS_NAME: u8 = 17;
     /// An address's state, in INFO6's answer.
     pub const ADDRESS_TENTATIVE: u8 = 0;
     pub const ADDRESS_PREFERRED: u8 = 1;
