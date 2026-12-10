@@ -180,8 +180,9 @@ pub struct Process {
     /// Its writable pages that are still the sealed file's (K87): copied
     /// the first time they are written. Fixed when it is loaded.
     cow: Vec<core::ops::Range<u64>>,
-    /// Its .bss, as the stack: no frames at the start, filled when first
-    /// touched (`fill`; spawn-4). Fixed when it is loaded.
+    /// Its .bss: no frames at the start, filled when first touched
+    /// (`fill`; spawn-4), as the stack - but charged, all of it, when it
+    /// was loaded, so a touch never meets the limit. Fixed then.
     zero_fill: Vec<core::ops::Range<u64>>,
     /// Its private mappings of memory objects (K201) now: while none,
     /// a kernel write into the process need not look for them.
@@ -311,11 +312,18 @@ impl Process {
     /// Gives the page at `at` - of the stack or .bss, never touched - a
     /// zeroed frame of its own, writable: for the debugger's write.
     fn zeroed_page(&self, tables: &mut PageTables, at: u64) -> Result<(), Error> {
-        if !self.account.charge(1) {
+        // .bss was charged at load; a stack page is charged now.
+        let prepaid = self.zero_fill.iter().any(|range| range.contains(&at));
+        if !prepaid && !self.account.charge(1) {
             return Err(Error::OutOfMemory);
         }
+        let uncharge = || {
+            if !prepaid {
+                self.account.uncharge(1);
+            }
+        };
         let Some(frame) = mm::program_frame() else {
-            self.account.uncharge(1);
+            uncharge();
             return Err(Error::OutOfMemory);
         };
         // SAFETY: a fresh frame, through the direct map.
@@ -323,7 +331,7 @@ impl Process {
         let flags = Flags::USER | Flags::OWNED | Flags::WRITABLE | mm::no_execute();
         if tables.map(VirtAddr::new(at & !(PAGE_SIZE - 1)), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
             mm::with_frames(|frames| frames.free(frame));
-            self.account.uncharge(1);
+            uncharge();
             return Err(Error::OutOfMemory);
         }
         mmu::commit_mappings();
@@ -1102,7 +1110,8 @@ fn unmap_range(tables: &mut PageTables, range: core::ops::Range<u64>) -> Vec<Phy
 /// (K92: the zero page, written): every CPU must forget the old one,
 /// once the caller has let the locks go (tlb.rs).
 fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Fault {
-    let access = if process.stack.contains(&address) || process.zero_fill.iter().any(|range| range.contains(&address)) {
+    let prepaid = process.zero_fill.iter().any(|range| range.contains(&address));
+    let access = if prepaid || process.stack.contains(&address) {
         Access::ReadWrite
     } else {
         match mappings.find(address) {
@@ -1127,7 +1136,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         // A write where the page is mapped read-only though the memory
         // is writable: the zero page, or a debugger's copy of it.
         if write && writable && !translation.flags.contains(Flags::WRITABLE) {
-            return written_at_last(process, tables, page, translation.physical, flags, shoot);
+            return written_at_last(process, tables, page, translation.physical, flags, prepaid, shoot);
         }
         return Fault::Filled;
     }
@@ -1145,7 +1154,8 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     if fill_big(process, mappings, tables, address, access, flags) {
         return Fault::Filled;
     }
-    if !process.account.charge(1) {
+    // .bss was charged when the program was loaded (spawn-4).
+    if !prepaid && !process.account.charge(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     // A program's page: never one of the kernel's reserve (K85); from
@@ -1162,7 +1172,9 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         Some(())
     });
     if mapped.is_none() {
-        process.account.uncharge(1);
+        if !prepaid {
+            process.account.uncharge(1);
+        }
         return Fault::NoMemory;
     }
     mmu::commit_mappings();
@@ -1173,7 +1185,8 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
 /// shared zero page gets a zeroed frame of its own in its place, charged;
 /// a frame the program already owns (a debugger's copy of the zero page)
 /// is only made writable.
-fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, shoot: &mut bool) -> Fault {
+/// `prepaid`: the page is .bss, charged when the program was loaded.
+fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, prepaid: bool, shoot: &mut bool) -> Fault {
     let page_address = VirtAddr::new(page);
     if physical.align_down(PAGE_SIZE) != mm::zero_frame() {
         tables.unmap(page_address);
@@ -1183,11 +1196,13 @@ fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physic
         mmu::commit_mappings();
         return Fault::Filled;
     }
-    if !process.account.charge(1) {
+    if !prepaid && !process.account.charge(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     let Some(frame) = mm::program_frame() else {
-        process.account.uncharge(1);
+        if !prepaid {
+            process.account.uncharge(1);
+        }
         return Fault::NoMemory;
     };
     // SAFETY: a fresh frame, through the direct map. Zeroed, as the page
@@ -1416,6 +1431,12 @@ fn load_from(
             })
         };
 
+        // .bss is charged now, all of it, though filled only when touched
+        // (spawn-4): a program over its limit is refused here, at load -
+        // never ended later by a touch of its own .bss.
+        if !image.charge_later(&account) {
+            return Err(LoadError::OverLimit);
+        }
         for segment in &image.segments {
             let mut flags = Flags::NONE;
             if segment.writable {
@@ -1428,11 +1449,12 @@ fn load_from(
             for page in (first..segment.virtual_range.end).step_by(PAGE_SIZE as usize) {
                 let fixes = image.relocations_in(page);
                 match image.page(segment, page) {
-                    // .bss (spawn-4): nothing now. The first touch fills
-                    // it, as a stack page (`fill`): the shared zero page
-                    // to read, a zeroed frame of its own, charged, when
-                    // written. Most of a program's .bss is never
-                    // touched, and a start zeroed every page of it.
+                    // .bss (spawn-4): charged above, filled later. The
+                    // first touch fills it, as a stack page (`fill`): the
+                    // shared zero page to read, a zeroed frame of its own
+                    // when written - not charged again. Most of a
+                    // program's .bss is never touched, and a start zeroed
+                    // every page of it.
                     elf::Page::Zero => match zero_fill.last_mut() {
                         Some(last) if last.end == page => last.end += PAGE_SIZE,
                         _ => zero_fill.push(page..page + PAGE_SIZE),

@@ -201,6 +201,30 @@ impl Image {
     }
 }
 
+impl Image {
+    /// How many of its pages are left for the first touch (`Page::Zero`).
+    pub fn later_pages(&self) -> u64 {
+        let mut count = 0;
+        for segment in &self.segments {
+            let first = segment.virtual_range.start & !(PAGE - 1);
+            for page in (first..segment.virtual_range.end).step_by(PAGE as usize) {
+                if self.page(segment, page) == Page::Zero {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Charges `account` now for the pages left for the first touch
+    /// (spawn-4): a program over its limit is refused at load, as when
+    /// every page was filled then, never ended by a touch of its .bss.
+    /// False, and nothing charged, if they do not fit.
+    pub fn charge_later(&self, account: &crate::account::Account) -> bool {
+        account.charge(self.later_pages())
+    }
+}
+
 /// How one page of a program is filled (`Image::page`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -936,6 +960,25 @@ mod tests {
                 copied + zeroed
             );
         }
+    }
+
+    #[test]
+    fn bss_over_the_limit_is_refused_at_load() {
+        use crate::account::Account;
+        // Code, then data: half a page of file and seven pages of .bss.
+        let code = Segment { virtual_range: 0x10000..0x11000, file_range: 0x1000..0x2000, writable: false, executable: true };
+        let data = Segment { virtual_range: 0x20000..0x28000, file_range: 0x2000..0x2800, writable: true, executable: false };
+        let image = Image { segments: vec![code, data], ..one(Segment { virtual_range: 0..0, file_range: 0..0, writable: false, executable: false }, Vec::new()) };
+        assert_eq!(image.later_pages(), 7);
+        // Room for the two pages filled at load and the seven left: taken.
+        let enough = Account::new(9);
+        assert!(enough.charge(2) && image.charge_later(&enough));
+        assert_eq!(enough.used(), 9);
+        // One page short: refused, and nothing charged for the .bss.
+        let short = Account::new(8);
+        assert!(short.charge(2));
+        assert!(!image.charge_later(&short));
+        assert_eq!(short.used(), 2);
     }
 }
 
