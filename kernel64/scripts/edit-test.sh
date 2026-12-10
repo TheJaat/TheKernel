@@ -152,6 +152,10 @@ steps="$steps 2 ctrl-j see:answered:,2 f10 next:menu,bar,opened esc"
 # Replace (edit-1), from line 2: "line" with "LINE" - asked in three
 # dialogs, the match replaced, then nothing more to replace.
 steps="$steps ctrl-r see:asked,in,a,dialog:,replace $(keys 'line') ctrl-j see:dialog:,replace,with shift-l shift-i shift-n shift-e ctrl-j see:replace,this,one ctrl-j see:nothing,more,to,replace"
+# Smart case (edit-2): "line", all lower case, finds the LINE just put
+# in - round from the cursor after it to its start: line 2, column 32
+# (the first line's 20 letters, "second ", LINE's 4).
+steps="$steps ctrl-f $(keys 'line') ctrl-j see:found:,cursor,at,line,2,column,32"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
 # The applications (K121) and the pictures (K122): in pics/, a JPEG, a
@@ -219,6 +223,7 @@ said '\[edit\] wrapped: ' "Ctrl+W did not wrap the long lines"
 said '\[edit\] asked in a dialog: replace this one' "Ctrl+R did not select a match and ask (edit-1)"
 said '\[edit\] replace: This' "the replace dialog's Replace was not taken (edit-1)"
 said '\[edit\] nothing more to replace: ' "the replacing did not end after the one match (edit-1)"
+said '\[edit\] found: cursor at line 2, column 32' "find in lower case did not find LINE (edit-2's smart case)"
 said '\[edit\] cut 10 bytes' "Ctrl+Shift+X did not cut line 3's 10 bytes"
 said '\[edit\] saved utf8: 65 bytes, 3 lines' "the UTF-8 file was not saved as edited"
 said '\[display\] cut: window 5' "the display did not ask window 5 for a cut"
