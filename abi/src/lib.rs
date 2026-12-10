@@ -2347,11 +2347,68 @@ pub struct PowerInfo {
     /// however many: a message carries at most MESSAGE_HANDLES_MAX
     /// (8), and a laptop has 5 to 15 SSDTs. At most `SSDTS_MAX`.
     pub ssdts: u8,
+    /// The embedded controller's data and command ports (ec-1): two
+    /// one-port handles after the reset port when `ec_data` is not 0.
+    /// From the ECDT, or the PC's 0x62/0x66 when a table names a
+    /// PNP0C09 device (`power` checks them against its `_CRS`).
+    pub ec_data: u16,
+    pub ec_command: u16,
 }
 
 impl PowerInfo {
-    pub const SIZE: usize = 33;
+    pub const SIZE: usize = 37;
     pub const SSDTS_MAX: usize = 64;
+
+    /// The I/O ports the handles carry, as `(first, end)` ranges (end
+    /// not included), in order, and how many: PM1a control; PM1b
+    /// control, the SMI command port, if there are; reset; the EC's
+    /// data and command ports (ec-1) if there are; with the SCI, the
+    /// event blocks. Ranges that touch or overlap are one range, one
+    /// handle: a message carries at most MESSAGE_HANDLES_MAX (8), and
+    /// a laptop's PM1a event and control blocks are side by side
+    /// (0x1800 and 0x1804 on Intel's, 0x600 and 0x604 on QEMU's) - with
+    /// them merged, its DSDT, SSDTs, ports, EC and SCI fit in 8.
+    pub fn port_ranges(&self) -> ([(u32, u32); 8], usize) {
+        let mut all = [(0u32, 0u32); 8];
+        let mut n = 0;
+        let mut add = |port: u16, length: u8| {
+            if n < all.len() {
+                all[n] = (u32::from(port), u32::from(port) + u32::from(length.max(1)));
+                n += 1;
+            }
+        };
+        add(self.pm1a_control, self.pm1_control_length);
+        if self.pm1b_control != 0 {
+            add(self.pm1b_control, self.pm1_control_length);
+        }
+        if self.smi_command != 0 {
+            add(self.smi_command, 1);
+        }
+        add(self.reset_port, 1);
+        if self.ec_data != 0 {
+            add(self.ec_data, 1);
+            add(self.ec_command, 1);
+        }
+        if self.sci != 0 {
+            add(self.pm1a_event, self.pm1_event_length);
+            if self.pm1b_event != 0 {
+                add(self.pm1b_event, self.pm1_event_length);
+            }
+        }
+        let ranges = &mut all[..n];
+        ranges.sort_unstable();
+        let mut merged = [(0u32, 0u32); 8];
+        let mut m = 0;
+        for &(first, end) in ranges.iter() {
+            if m > 0 && first <= merged[m - 1].1 {
+                merged[m - 1].1 = merged[m - 1].1.max(end);
+            } else {
+                merged[m] = (first, end);
+                m += 1;
+            }
+        }
+        (merged, m)
+    }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
@@ -2371,6 +2428,8 @@ impl PowerInfo {
         b[29] = self.pm1_event_length;
         b[30..32].copy_from_slice(&self.sci.to_le_bytes());
         b[32] = self.ssdts;
+        b[33..35].copy_from_slice(&self.ec_data.to_le_bytes());
+        b[35..37].copy_from_slice(&self.ec_command.to_le_bytes());
         b
     }
 
@@ -2396,19 +2455,18 @@ impl PowerInfo {
             pm1_event_length: b[29],
             sci: u16_at(30),
             ssdts: b[32],
+            ec_data: u16_at(33),
+            ec_command: u16_at(35),
         })
     }
 
     /// How many handles come with it.
     pub fn handles(&self) -> usize {
         match self.kind {
-            // The DSDT, PM1a control, reset; the SSDTs' one object,
-            // PM1b control and the SMI command port if there are; with
-            // the SCI, the event ports and its line.
-            power::ACPI => {
-                let events = if self.sci != 0 { 2 + usize::from(self.pm1b_event != 0) } else { 0 };
-                3 + usize::from(self.ssdts != 0) + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0) + events
-            }
+            // The DSDT; the SSDTs' one object if there are; the port
+            // ranges (`port_ranges`: merged where they touch); with the
+            // SCI, its line, last.
+            power::ACPI => 1 + usize::from(self.ssdts != 0) + self.port_ranges().1 + usize::from(self.sci != 0),
             _ => 1,
         }
     }
@@ -4417,12 +4475,21 @@ mod tests {
             pm1_event_length: 4,
             sci: 9,
             ssdts: 3,
+            ec_data: 0x62,
+            ec_command: 0x66,
         };
         assert_eq!(PowerInfo::from_bytes(&info.to_bytes()), Some(info));
-        assert_eq!(info.handles(), 7, "DSDT, the SSDTs' one object, PM1a, SMI, reset, PM1a events, the SCI");
-        assert_eq!(PowerInfo { ssdts: 40, ..info }.handles(), 7, "one object however many SSDTs");
+        // QEMU's: PM1a events 0x600-0x603 and control 0x604-0x605 touch,
+        // one range; the EC's two ports apart.
+        let (ranges, n) = info.port_ranges();
+        assert_eq!(&ranges[..n], &[(0x62, 0x63), (0x66, 0x67), (0xB2, 0xB3), (0x600, 0x606), (0xCF9, 0xCFA)]);
+        assert_eq!(info.handles(), 8, "DSDT, SSDTs, 5 port ranges, the SCI: a laptop's, in a message's 8");
+        assert!(info.handles() <= crate::MESSAGE_HANDLES_MAX as usize);
+        assert_eq!(PowerInfo { ec_data: 0, ec_command: 0, ..info }.handles(), 6);
+        let info = PowerInfo { ec_data: 0, ec_command: 0, ..info };
+        assert_eq!(PowerInfo { ssdts: 40, ..info }.handles(), 6, "one object however many SSDTs");
         let info = PowerInfo { ssdts: 0, ..info };
-        assert_eq!(info.handles(), 6, "DSDT, PM1a, SMI, reset, PM1a events, the SCI");
+        assert_eq!(info.handles(), 5, "DSDT, SMI, PM1a events and control, reset, the SCI");
         let info = PowerInfo { sci: 0, ..info };
         assert_eq!(info.handles(), 4, "DSDT, PM1a, SMI, reset");
         assert_eq!(PowerInfo { pm1b_control: 0x704, smi_command: 0, ..info }.handles(), 4);

@@ -16,7 +16,14 @@
 #   boot 3: no zone; a battery at 30000 of 45000 mWh, discharging at
 #           10000 mW, and its adapter unplugged: `power` reads both and
 #           tells the kernel the source is the battery, so `profile auto`
-#           is the saver; `profile balanced` leaves auto.
+#           is the saver; `profile balanced` leaves auto;
+#   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
+#           an EmbeddedControl region the zone's _TMP reads) - and none
+#           on QEMU's board: the kernel hands the ports, `power` finds
+#           nothing answers there (0xFF), says so, does not hang, and
+#           the zone is unreadable; the shell still answers. (An EC
+#           that answers is host-tested: devices' acpi_ec, a simulated
+#           one.)
 set -u
 ISO=$1
 DISK=$2
@@ -25,7 +32,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -36,6 +43,7 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 python3 -I "$TOOL" "$LOG.warm.aml" --tmp 70 --crt 100 --psv 60 --ac0 40 || fail "the warm SSDT could not be made"
 python3 -I "$TOOL" "$LOG.empty.aml" || fail "the empty SSDT could not be made"
 python3 -I "$TOOL" "$LOG.hot.aml" --tmp 105 --crt 100 --psv 60 --ac0 40 || fail "the critical SSDT could not be made"
+python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the EC SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
@@ -64,7 +72,15 @@ has "$LOG.3" '^\[power\] the power source: the battery - told to the kernel$' "t
 has "$LOG.3" '^profile: saver \(auto: on battery\)' "profile auto was not the saver on battery"
 has "$LOG.3" '^profile: balanced - ' "profile balanced did not leave auto"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3"; do
+echo "Booting with an EC declared and none there (log: $LOG.4)..."
+STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.ec.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 180 > /dev/null 2> "$LOG.4.err"
+has "$LOG.4" '^\[acpi\] power: .*, EC 0x62/0x66 \(a PNP0C09 device: the PC.s ports\)' "the kernel did not hand the EC's ports"
+has "$LOG.4" '^\[power\] EC \\_SB_\.EC0_ at 0x62/0x66: nothing answers \(status 0xff\) - its regions are not read$' "power did not find the EC missing"
+has "$LOG.4" '^\[power\] thermal: \\_TZ_\.TZ00: its temperature cannot be read \(_TMP\)$' "the zone's EC-read temperature was not refused cleanly"
+has "$LOG.4" '^profile: ' "the shell did not answer after power's EC was found missing"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for"

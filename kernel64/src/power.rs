@@ -73,6 +73,8 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         pm1_event_length: fadt.pm1_event_length,
         sci: 0, // below, once its line is routed
         ssdts: 0, // below
+        ec_data: 0, // below
+        ec_command: 0,
     };
     // The SCI and the event registers (K15): the power button. Only
     // with an event block in I/O space and a line for the SCI.
@@ -85,7 +87,6 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     // whoever it is passed on to (init copies it for `power`: DUPLICATE
     // and TRANSFER, which copies keep no more of than this).
     let table = MemoryObject::device(dsdt.address, dsdt.bytes.len() as u64, Flags::NONE);
-    let ports = |port: u16, width: u8| Object::IoPorts(u32::from(port)..u32::from(port) + u32::from(width));
     let read = Rights(abi::rights::READ | abi::rights::DUPLICATE | abi::rights::TRANSFER);
     let mut handles = alloc::vec![(Object::Memory(Arc::new(table)), read)];
     // The SSDTs (thermal-1): the rest of the firmware's AML - thermal
@@ -128,19 +129,26 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         handles.push((Object::Memory(Arc::new(copy)), read));
     }
     let info = PowerInfo { ssdts: count, ..info };
-    handles.push((ports(info.pm1a_control, info.pm1_control_length), Rights::ALL));
-    if info.pm1b_control != 0 {
-        handles.push((ports(info.pm1b_control, info.pm1_control_length), Rights::ALL));
-    }
-    if info.smi_command != 0 {
-        handles.push((ports(info.smi_command, 1), Rights::ALL));
-    }
-    handles.push((ports(info.reset_port, 1), Rights::ALL));
-    if let Some(line) = sci {
-        handles.push((ports(info.pm1a_event, info.pm1_event_length), Rights::ALL));
-        if info.pm1b_event != 0 {
-            handles.push((ports(info.pm1b_event, info.pm1_event_length), Rights::ALL));
+    // The embedded controller (ec-1): its two ports, so that `power`
+    // can read the regions AML reads it through (most laptops' `_TMP`
+    // and `_BST`). If there is room after the SSDTs.
+    let (ec_data, ec_command, ec_from) = embedded_controller(&memory, rsdp, &dsdt.bytes, ssdts);
+    let with_ec = PowerInfo { ec_data, ec_command, ..info };
+    let info = match ec_from {
+        Some(_) if with_ec.handles() <= abi::MESSAGE_HANDLES_MAX as usize => with_ec,
+        Some(_) => {
+            kprintln!("[acpi] power: no handle left for the embedded controller's ports - its regions are not read");
+            info
         }
+        None => info,
+    };
+    // The ports: ranges that touch are one handle (`port_ranges`), so
+    // that a laptop's fit in a message.
+    let (ranges, n) = info.port_ranges();
+    for &(first, end) in &ranges[..n] {
+        handles.push((Object::IoPorts(first..end), Rights::ALL));
+    }
+    if let Some(line) = sci {
         handles.push((Object::Interrupt(line), Rights::ALL));
     }
     debug_assert_eq!(handles.len(), info.handles());
@@ -149,7 +157,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     message.extend_from_slice(&info.to_bytes());
     match ipc::kernel_send(to_init, &message, handles) {
         Ok(()) => kprintln!(
-            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}, {} SSDTs{} - handed to init",
+            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}, {} SSDTs{}{} - handed to init",
             info.pm1a_control,
             if info.pm1b_control != 0 { alloc::format!(", PM1b control {:#x}", info.pm1b_control) } else { alloc::string::String::new() },
             info.reset_port,
@@ -158,10 +166,41 @@ pub fn offer(to_init: &Object, rsdp: u64) {
             info.dsdt_length,
             info.dsdt,
             info.ssdts,
+            match (info.ec_data, ec_from) {
+                (0, _) | (_, None) => alloc::string::String::new(),
+                (_, Some(from)) => alloc::format!(", EC {:#x}/{:#x} ({from})", info.ec_data, info.ec_command),
+            },
             if info.sci != 0 { alloc::format!(", SCI on IRQ {}, PM1a events {:#x}", info.sci, info.pm1a_event) } else { alloc::string::String::new() },
         ),
         Err(error) => kprintln!("[acpi] power: could not hand it to init: {error:?}"),
     }
+}
+
+/// The embedded controller's data and command ports, and where they
+/// came from: the ECDT's (its registers in I/O space), or - when a
+/// table names a PNP0C09 device, as a laptop's DSDT does, and there is
+/// no ECDT - the PC's 0x62 and 0x66, which `power` checks against the
+/// device's `_CRS` before it uses them (the kernel runs no AML).
+/// `(0, 0, None)` if there is no EC.
+#[cfg(target_arch = "x86_64")]
+fn embedded_controller(memory: &crate::mm::DirectMap, rsdp: u64, dsdt: &[u8], ssdts: &[kernel64::acpi::Table]) -> (u16, u16, Option<&'static str>) {
+    use kernel64::acpi::Acpi;
+    if let Ok(ecdt) = Acpi::new(memory, rsdp).and_then(|acpi| acpi.find(memory, b"ECDT")) {
+        // EC_CONTROL and EC_DATA: generic addresses at 36 and 48; space
+        // 1 is I/O, the port at 4.
+        let gas = |at: usize| ecdt.bytes.get(at..at + 12).filter(|g| g[0] == 1).map(|g| u16::from_le_bytes([g[4], g[5]]));
+        if let (Some(command), Some(data)) = (gas(36), gas(48)) {
+            return (data, command, Some("the ECDT"));
+        }
+    }
+    // `Name (_HID, EisaId ("PNP0C09"))`: a DWord, the id compressed;
+    // or the id as a string.
+    const EISA: [u8; 5] = [0x0C, 0x41, 0xD0, 0x0C, 0x09];
+    let names_one = |t: &[u8]| t.windows(EISA.len()).any(|w| w == EISA) || t.windows(7).any(|w| w == b"PNP0C09");
+    if names_one(dsdt) || ssdts.iter().any(|t| names_one(&t.bytes)) {
+        return (0x62, 0x66, Some("a PNP0C09 device: the PC's ports"));
+    }
+    (0, 0, None)
 }
 
 /// The instruction the firmware is called with: 0 none yet, 1 hvc,
