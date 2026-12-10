@@ -251,6 +251,11 @@ steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
 # of their bytes goes to the terminal's screen; the terminal logs each.)
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000h"') ret ~ $(keys 'stty raw 2') ret see:reading,2,keys"
 go 600 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,release $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000l"') ret ~"
+# term-6: a report asked for (CSI 5 n) is answered as if typed - the
+# shell's raw read takes its four bytes, one piece; and after CSI ? 1 h the Up key
+# comes in the application's form, ESC O A.
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[5n"; stty raw 1') ret ~"
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1h"; stty raw 1') ret next:reading,1,keys up ~ $(python3 -I "$HERE/key-names.py" 'printf "\033[?1l"') ret ~"
 # The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
@@ -437,6 +442,9 @@ said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's f
 # stty raw 2 ends only when it has read both: after the release's report.
 awk '/a mouse report for the program: release/ { r = 1 } r && /ran "stty raw 2"/ { found = 1 } END { exit !found }' "$LOG" || fail "stty raw 2 did not end with the click's two reports (K273)"
 said '\[display\] notification: bye from the trap' "a terminal's shell ended without running its EXIT trap (shell-6)"
+said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
+said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
+said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
