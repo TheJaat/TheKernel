@@ -1121,6 +1121,19 @@ fn run_fault_test() {
         }
         panic!("a deliberate panic, for the crash record (fault-panic)");
     }
+    #[cfg(all(target_arch = "x86_64", feature = "fault-ud"))]
+    {
+        // A CPU exception the kernel cannot survive (K224): its last
+        // words reach the firmware's variable from halt_forever, as a
+        // panic's do; the next boot finds them and goes on.
+        if logtap::found_last_boot() {
+            kprintln!("[test] the boot before this one left its last words: going on as usual");
+            return;
+        }
+        kprintln!("[test] an invalid opcode in the kernel...");
+        arch::fault_tests::invalid_opcode();
+        kprintln!("[test] FAILED: the fault did not happen");
+    }
     if cfg!(feature = "fault-double") {
         kprintln!("[test] forcing a double fault...");
         test::double_fault();
