@@ -71,11 +71,11 @@ const AVX512: u64 = (1 << 5) | (1 << 6) | (1 << 7);
 
 /// Whether switches use xsave64 (CR4.OSXSAVE is on), and XCR0: set on
 /// the boot CPU, copied to each CPU started later (`enable_fpu_here`).
-static XSAVE: AtomicBool = AtomicBool::new(false);
+pub(super) static XSAVE: AtomicBool = AtomicBool::new(false);
 static XCR0: AtomicU64 = AtomicU64::new(X87 | SSE);
 /// The block's size, a multiple of 64: CPUID's for XCR0's parts, or
 /// fxsave64's 512. Read by switch_context.
-static AREA: AtomicU64 = AtomicU64::new(LEGACY_AREA);
+pub(super) static AREA: AtomicU64 = AtomicU64::new(LEGACY_AREA);
 
 const CR0_MP: u64 = 1 << 1;
 const CR0_EM: u64 = 1 << 2;

@@ -1428,6 +1428,406 @@ pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error>
     Ok(abi::energy::WORDS as u64)
 }
 
+/// The system handle with DEBUG: HIBERNATE_SNAPSHOT and _RESTORE read
+/// and replace all of memory, keys included - not a right the handle
+/// every `uses system` program gets has (init keeps it for
+/// "system.debug").
+fn require_system_debug(system: Handle) -> Result<(), Error> {
+    match me()?.handles.lock().get(system, Rights(abi::rights::DEBUG))? {
+        Object::System => Ok(()),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// HIBERNATE_SNAPSHOT (K245): every used frame from 1 MiB up copied,
+/// with interrupts off on the only CPU running, into a new memory
+/// object (kernel64::hibernate's layout), handed to the caller - or, when a later boot
+/// restores it, abi::hibernate::RESUMED (power-4). Not
+/// charged to it: it is the system's, asked on the system handle (with DEBUG), and
+/// given back when its handle is closed.
+pub fn hibernate_snapshot(system: Handle) -> Result<u64, Error> {
+    require_system_debug(system)?;
+    #[cfg(target_arch = "x86_64")]
+    return hibernate::snapshot();
+    #[cfg(not(target_arch = "x86_64"))]
+    Err(Error::UnknownCall)
+}
+
+/// HIBERNATE_RESTORE (K245's resume): replaces this boot's memory with
+/// the image in `memory` and goes on in it. Returns only if it refused.
+pub fn hibernate_restore(system: Handle, memory: Handle) -> Result<u64, Error> {
+    require_system_debug(system)?;
+    #[cfg(target_arch = "x86_64")]
+    return hibernate::restore(memory);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = memory;
+        Err(Error::UnknownCall)
+    }
+}
+
+/// Hibernation's two system calls, x86 only (the only snapshots).
+#[cfg(target_arch = "x86_64")]
+mod hibernate {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    use kernel64::hibernate::{self as layout, Resume, FIRST_FRAME, HEADER_WORDS};
+    use kernel64::memory::addr::{phys_to_virt, physical_offset, PhysAddr, PAGE_SIZE};
+    use kernel64::memory::frame::FrameAllocator;
+
+    use super::{me, Error, Handle, MemoryObject, Object, Rights};
+    use crate::arch;
+
+    /// What `copy` returns when more became used than the slack allowed.
+    const NO_ROOM: u64 = u64::MAX;
+
+    /// What the copy inside `arch::hibernate::save` works from: it is
+    /// called through the assembly, so with one pointer.
+    struct Copy<'a> {
+        frames: &'a FrameAllocator,
+        own: &'a [u64],
+        pages: &'a [PhysAddr],
+        total: u64,
+        count_most: u64,
+        index: u64,
+    }
+
+    /// The copy: every used frame from FIRST_FRAME up but the
+    /// snapshot's own, into the snapshot's pages; their numbers into
+    /// its index. Its count, or NO_ROOM.
+    extern "C" fn copy(argument: *mut u8) -> u64 {
+        // SAFETY: `snapshot`'s `Copy`, alive across `save`.
+        let c = unsafe { &*argument.cast::<Copy>() };
+        let page = |n: u64| phys_to_virt(c.pages[n as usize]).as_mut_ptr::<u8>();
+        let mut count = 0u64;
+        for n in FIRST_FRAME..c.total {
+            let at = PhysAddr::new(n * PAGE_SIZE);
+            if c.frames.is_free(at) || c.own[n as usize / 64] & (1 << (n % 64)) != 0 {
+                continue;
+            }
+            if count >= c.count_most || c.index + count >= c.pages.len() as u64 {
+                return NO_ROOM;
+            }
+            // SAFETY: a used frame of RAM, through the direct map, read
+            // only; the destination is the snapshot's own frame, which
+            // nothing else can see yet.
+            unsafe {
+                core::ptr::copy_nonoverlapping(phys_to_virt(at).as_ptr::<u8>(), page(c.index + count), PAGE_SIZE as usize);
+                let word = (HEADER_WORDS as u64 + count) * 8;
+                page(word / PAGE_SIZE).add((word % PAGE_SIZE) as usize).cast::<u64>().write_unaligned(n);
+            }
+            count += 1;
+        }
+        count
+    }
+
+    pub fn snapshot() -> Result<u64, Error> {
+        if crate::threads::cpus() != 1 {
+            return Err(Error::AccessDenied);
+        }
+        let process = me()?;
+        if process.handles.lock().room() == 0 {
+            return Err(Error::TooManyHandles);
+        }
+        let (total, free) = crate::mm::with_frames(|f| (f.total_frames() as u64, f.free_frames() as u64));
+        let pages = layout::pages_for(total - free, PAGE_SIZE, 1024);
+        let object = MemoryObject::new(pages).ok_or(Error::OutOfMemory)?;
+        // The snapshot's own frames, by number: not copied.
+        let mut own = alloc::vec![0u64; (total as usize).div_ceil(64)];
+        for frame in object.frames() {
+            let n = frame.as_u64() / PAGE_SIZE;
+            if let Some(word) = own.get_mut(n as usize / 64) {
+                *word |= 1 << (n % 64);
+            }
+        }
+        let count_most = pages - layout::index_pages(pages, PAGE_SIZE);
+        let index = layout::index_pages(count_most, PAGE_SIZE);
+        let (entry, _) = arch::hibernate::resume_entry();
+        let text = arch::hibernate::text();
+        let text_hash = layout::fnv(text);
+        let clock_ns = crate::clock::monotonic();
+        // The copy: nothing else runs on this, the only CPU, while it
+        // is made - not the timer, not a device's interrupt. Inside the
+        // frames' lock (`is_free` is read throughout), so the image has
+        // it held - and when it is resumed, `save` returns RESUMED
+        // inside it, and leaving this closure lets it go as now.
+        let were_enabled = arch::disable_interrupts();
+        let copied = crate::mm::with_frames(|f| {
+            let mut work = Copy { frames: f, own: &own, pages: object.frames(), total, count_most, index };
+            // SAFETY: interrupts off, one CPU (checked above); `copy`
+            // switches nothing and returns.
+            unsafe { arch::hibernate::save(copy, (&raw mut work).cast()) }
+        });
+        if copied == arch::hibernate::RESUMED {
+            // A later boot restored this image, and the kernel goes on
+            // from here: its clock from where it stopped (the counter
+            // under it is the new boot's), interrupts as they were.
+            crate::clock::resume_at(clock_ns);
+            arch::restore_interrupts(were_enabled);
+            kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
+            drop(object);
+            return Ok(abi::hibernate::RESUMED);
+        }
+        arch::restore_interrupts(were_enabled);
+        if copied == NO_ROOM {
+            return Err(Error::OutOfMemory);
+        }
+        let count = copied;
+        let resume = Resume {
+            entry,
+            entry_physical: arch::mmu::kernel_physical(entry),
+            cr3: arch::hibernate::saved_cr3(),
+            text_hash,
+            text_bytes: text.len() as u64,
+            clock_ns,
+        };
+        // The header: the index as laid out (room for `count_most`
+        // numbers), which may be more than `count` needs.
+        let words = layout::header(total, count, index, PAGE_SIZE, &resume);
+        let first = phys_to_virt(object.frames()[0]).as_mut_ptr::<u64>();
+        for (i, w) in words.iter().enumerate() {
+            // SAFETY: the object's first page, its own.
+            unsafe { first.add(i).write(*w) };
+        }
+        let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), Rights::ALL);
+        handle
+    }
+
+    /// The restore's frames: taken from the allocator, none of them one
+    /// an image page goes to.
+    struct Safe {
+        frames: Vec<PhysAddr>,
+        used: usize,
+    }
+
+    impl Safe {
+        fn take(&mut self) -> Option<PhysAddr> {
+            let frame = *self.frames.get(self.used)?;
+            self.used += 1;
+            Some(frame)
+        }
+
+        /// A page taken and zeroed.
+        fn zeroed(&mut self) -> Option<PhysAddr> {
+            let frame = self.take()?;
+            // SAFETY: a frame just allocated for this, through the
+            // direct map.
+            unsafe { core::ptr::write_bytes(phys_to_virt(frame).as_mut_ptr::<u8>(), 0, PAGE_SIZE as usize) };
+            Some(frame)
+        }
+    }
+
+    const PRESENT_WRITABLE: u64 = 0b11;
+    const LARGE: u64 = 1 << 7;
+    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    const LARGE_PAGE: u64 = 2 << 20;
+
+    /// `table`'s entry `index`: the next table down, made if missing;
+    /// None if it is a large page (two mappings that collide).
+    fn down(table: PhysAddr, index: u64, safe: &mut Safe) -> Option<PhysAddr> {
+        let entry = phys_to_virt(table).as_mut_ptr::<u64>();
+        // SAFETY: a table of the restore's own, one of its 512 entries.
+        unsafe {
+            let e = entry.add(index as usize).read();
+            if e & 1 == 0 {
+                let next = safe.zeroed()?;
+                entry.add(index as usize).write(next.as_u64() | PRESENT_WRITABLE);
+                Some(next)
+            } else if e & LARGE != 0 {
+                None
+            } else {
+                Some(PhysAddr::new(e & ADDRESS))
+            }
+        }
+    }
+
+    /// Maps `virt` to `phys` in the tree at `root`: a 2 MiB page if
+    /// `large`, else 4 KiB; executable (no NX bit), supervisor only.
+    /// None if it collides with a mapping already there.
+    fn map(root: PhysAddr, virt: u64, phys: u64, large: bool, safe: &mut Safe) -> Option<()> {
+        let at = |shift: u32| (virt >> shift) & 511;
+        let pdpt = down(root, at(39), safe)?;
+        let pd = down(pdpt, at(30), safe)?;
+        let (table, index, entry) = if large {
+            (pd, at(21), phys | PRESENT_WRITABLE | LARGE)
+        } else {
+            (down(pd, at(21), safe)?, at(12), phys | PRESENT_WRITABLE)
+        };
+        let slot = phys_to_virt(table).as_mut_ptr::<u64>();
+        // SAFETY: as in `down`.
+        unsafe {
+            if slot.add(index as usize).read() & 1 != 0 {
+                return None;
+            }
+            slot.add(index as usize).write(entry);
+        }
+        Some(())
+    }
+
+    /// The image's word `w` (header, then index), from its pages.
+    fn word(pages: &[PhysAddr], w: u64) -> u64 {
+        let at = w * 8;
+        // SAFETY: inside the object's pages (the caller checks the page
+        // exists through `get`), through the direct map.
+        pages.get((at / PAGE_SIZE) as usize).map_or(0, |p| unsafe {
+            phys_to_virt(*p).as_ptr::<u8>().add((at % PAGE_SIZE) as usize).cast::<u64>().read_unaligned()
+        })
+    }
+
+    pub fn restore(memory: Handle) -> Result<u64, Error> {
+        if crate::threads::cpus() != 1 {
+            return Err(Error::AccessDenied);
+        }
+        let object = match me()?.handles.lock().get(memory, Rights(abi::rights::READ))? {
+            Object::Memory(object) => Arc::clone(object),
+            _ => return Err(Error::WrongType),
+        };
+        let pages = object.frames();
+        let words: Vec<u64> = (0..HEADER_WORDS as u64).map(|w| word(pages, w)).collect();
+        let header = layout::read_header(&words, pages.len() as u64).ok_or(Error::InvalidArgument)?;
+        let total = crate::mm::with_frames(|f| f.total_frames() as u64);
+        let (entry, entry_code) = arch::hibernate::resume_entry();
+        let text = arch::hibernate::text();
+        // Only an image of this kernel, on a machine with this memory.
+        let same_kernel = header.resume.entry == entry && header.resume.text_bytes == text.len() as u64 && header.resume.text_hash == layout::fnv(text);
+        if header.page != PAGE_SIZE || header.frames != total || !same_kernel {
+            kprintln!("[hibernate] not restored: the image is of another kernel, or of a machine with other memory");
+            return Err(Error::InvalidArgument);
+        }
+        let count = header.count;
+        let numbers: Vec<u64> = (0..count).map(|k| word(pages, HEADER_WORDS as u64 + k)).collect();
+        if !layout::index_valid(&numbers, total) {
+            return Err(Error::InvalidArgument);
+        }
+        // The code jumped to, as the image has it: this kernel's own.
+        let at = header.resume.entry_physical;
+        let k = numbers.binary_search(&(at / PAGE_SIZE)).map_err(|_| Error::InvalidArgument)?;
+        let offset = (at % PAGE_SIZE) as usize;
+        let n = entry_code.len().min(PAGE_SIZE as usize - offset);
+        // SAFETY: inside the image's page k, through the direct map.
+        let there = unsafe { core::slice::from_raw_parts(phys_to_virt(pages[(header.index + k as u64) as usize]).as_ptr::<u8>().add(offset), n) };
+        if there != &entry_code[..n] {
+            return Err(Error::InvalidArgument);
+        }
+
+        // Frames to work in that no image page goes to: the copies of
+        // the pages (the object's own frames may be among those
+        // destinations), the list, the trampoline, its tables.
+        let mut taken = alloc::vec![0u64; (total as usize).div_ceil(64)];
+        for &n in &numbers {
+            taken[n as usize / 64] |= 1 << (n % 64);
+        }
+        let list_pages = layout::list_pages(count, PAGE_SIZE);
+        let gigabytes = (total * PAGE_SIZE).div_ceil(1 << 30);
+        let tables = 1 + 2 + gigabytes + 3 + 2;
+        let needed = (count + list_pages + 1 + tables) as usize;
+        // Both reserved before the frames' lock is taken: the heap may
+        // need frames itself.
+        let mut safe = Safe { frames: Vec::with_capacity(needed), used: 0 };
+        let mut passed: Vec<PhysAddr> = Vec::with_capacity(count as usize + 1);
+        crate::mm::with_frames(|f| {
+            while safe.frames.len() < needed && passed.len() < passed.capacity() {
+                let Some(frame) = f.allocate() else { break };
+                let n = frame.as_u64() / PAGE_SIZE;
+                if taken.get(n as usize / 64).is_some_and(|w| w & (1 << (n % 64)) != 0) {
+                    passed.push(frame);
+                } else {
+                    safe.frames.push(frame);
+                }
+            }
+        });
+        let give_back = |safe: &Safe, passed: &[PhysAddr]| {
+            crate::mm::with_frames(|f| safe.frames.iter().chain(passed).for_each(|&frame| f.free(frame)));
+        };
+        let built = build(&header, pages, &numbers, &mut safe, entry, entry_code.len() as u64);
+        let Some((list, trampoline, root)) = built else {
+            give_back(&safe, &passed);
+            return Err(Error::OutOfMemory);
+        };
+
+        // No device may write memory from here: the image's drivers
+        // will find their devices stopped, not writing into memory
+        // that is now someone else's (power-4's journal: restarting
+        // them is the next step).
+        let mut config = arch::pci::Config;
+        for device in kernel64::pci::scan(&mut config) {
+            if device.header_type & 0x7f == 0 {
+                crate::devices::bus_master(device.address, false);
+            }
+        }
+        kprintln!("[hibernate] restoring {count} pages: this boot ends here");
+        arch::disable_interrupts();
+        // SAFETY: `enter` switches to the restore's tables (which map
+        // its own page as now) and jumps to the trampoline's code,
+        // copied into a frame of its own and mapped executable there;
+        // everything it touches is in frames no image page goes to. It
+        // does not return.
+        unsafe {
+            let enter: extern "C" fn(u64, u64, u64, u64, u64, u64) -> ! = core::mem::transmute(arch::hibernate::enter());
+            enter(phys_to_virt(list).as_u64(), physical_offset(), header.resume.cr3, entry, root.as_u64(), phys_to_virt(trampoline).as_u64())
+        }
+    }
+
+    /// The pages copied into safe frames, the list of where each goes,
+    /// the trampoline's code and its tables: (the list's first page,
+    /// the trampoline's, the tables' root). None if out of frames, or
+    /// the mappings collide.
+    fn build(header: &layout::Header, pages: &[PhysAddr], numbers: &[u64], safe: &mut Safe, entry: u64, entry_bytes: u64) -> Option<(PhysAddr, PhysAddr, PhysAddr)> {
+        let mut pairs = Vec::with_capacity(numbers.len());
+        for (k, &n) in numbers.iter().enumerate() {
+            let to = safe.take()?;
+            let from = pages[header.index as usize + k];
+            // SAFETY: two distinct frames, through the direct map.
+            unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(from).as_ptr::<u8>(), phys_to_virt(to).as_mut_ptr::<u8>(), PAGE_SIZE as usize) };
+            pairs.push((n * PAGE_SIZE, to.as_u64()));
+        }
+        let per = layout::pairs_per_list_page(PAGE_SIZE) as usize;
+        let list: Vec<PhysAddr> = (0..layout::list_pages(numbers.len() as u64, PAGE_SIZE)).map(|_| safe.zeroed()).collect::<Option<_>>()?;
+        for (p, &page) in list.iter().enumerate() {
+            let chunk = pairs.get(p * per..pairs.len().min((p + 1) * per)).unwrap_or(&[]);
+            let next = list.get(p + 1).map_or(0, |n| n.as_u64());
+            let w = phys_to_virt(page).as_mut_ptr::<u64>();
+            // SAFETY: a list page of the restore's own, 2 + 2 * per
+            // words at most (per = PAGE / 16 - 1).
+            unsafe {
+                w.write(chunk.len() as u64);
+                w.add(1).write(next);
+                for (i, &(to, from)) in chunk.iter().enumerate() {
+                    w.add(2 + 2 * i).write(to);
+                    w.add(3 + 2 * i).write(from);
+                }
+            }
+        }
+        let code = arch::hibernate::trampoline();
+        let trampoline = safe.zeroed()?;
+        // SAFETY: the trampoline's few dozen bytes into its own page.
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), phys_to_virt(trampoline).as_mut_ptr::<u8>(), code.len()) };
+        // The tables: this boot's direct map (where the trampoline, the
+        // list and the copies are reached) and the image kernel's
+        // `hibernate_resume` at its own address.
+        let root = safe.zeroed()?;
+        let end = (header.frames * PAGE_SIZE).div_ceil(LARGE_PAGE) * LARGE_PAGE;
+        let mut at = 0;
+        while at < end {
+            map(root, physical_offset() + at, at, true, safe)?;
+            at += LARGE_PAGE;
+        }
+        // The stub that switches to these tables: this kernel's own page.
+        let enter = arch::hibernate::enter();
+        map(root, enter, arch::mmu::kernel_physical(enter), false, safe)?;
+        let first = entry & !(PAGE_SIZE - 1);
+        let last = (entry + entry_bytes - 1) & !(PAGE_SIZE - 1);
+        let physical = header.resume.entry_physical & !(PAGE_SIZE - 1);
+        let mut page = first;
+        while page <= last {
+            map(root, page, physical + (page - first), false, safe)?;
+            page += PAGE_SIZE;
+        }
+        Some((list[0], trampoline, root))
+    }
+}
+
 /// THERMAL_INFO (K243): the temperatures `thermals` keeps.
 pub fn thermal_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
     require_system(system)?;
