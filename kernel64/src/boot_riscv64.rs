@@ -206,7 +206,13 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     // checks' boots (riscv64-test) end here, switching the machine off,
     // so that QEMU ends by itself.
     let noinit = machine.command_line.get().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
-    if threads_run && !noinit && crate::start_init(&machine, None, handed) {
+    // A screen, if QEMU was given one (`-device ramfb`), as on AArch64
+    // (rv-screen-1); the checks' boots have none.
+    let screen = match &tree {
+        Some(Ok(tree)) if threads_run && !noinit => crate::ramfb(tree),
+        _ => None,
+    };
+    if threads_run && !noinit && crate::start_init(&machine, screen, handed) {
         crate::idle()
     }
     kprintln!();

@@ -195,6 +195,45 @@ init_boot() {
 }
 init_boot
 
+# A screen and input (rv-screen-1): QEMU's ramfb, set up through fw_cfg
+# as on AArch64, a virtio keyboard and tablet for hid; init then starts
+# the display, and the terminal is a window on it. And the power handle,
+# the SBI's kind, for the power service. No keys typed: the lines say
+# each part came up.
+screen_boot() {
+    log=$OUT/screen.log
+    qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -smp 2 -kernel "$IMAGE" \
+        -device ramfb -device virtio-keyboard-device -device virtio-tablet-device < /dev/null > "$log" 2>&1 &
+    qemu=$!
+    waited=0
+    until grep -aq '"terminal" opened' "$log" 2>/dev/null || [ $waited -ge 300 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "[screen] ramfb: 1024x768, 32 bits a pixel" \
+        "framebuffer: 1024x768, handed to init" \
+        "[sbi] power: off and reset - handed to init" \
+        "[power] SBI: off and reset; ready" \
+        "[hid] virtio keyboard at " \
+        "[hid] virtio tablet at " \
+        '"terminal" opened'; do
+        grep -qF "$want" "$log.text" || { echo "riscv64-test: screen: missing: $want - see $log"; failed=1; return; }
+    done
+    for bad in "panicked" " in the kernel at " "unexpected interrupt" "has not answered for"; do
+        if grep -qF "$bad" "$log.text"; then
+            echo "riscv64-test: screen: \"$bad\" - see $log"
+            failed=1
+            return
+        fi
+    done
+    echo "riscv64-test: screen passed"
+}
+screen_boot
+
 # A fault kernel: built with the feature, booted until its report is
 # complete (the backtrace's last line, or the overflow's one), then
 # QEMU is stopped - the kernel has halted, as it does after any fault.

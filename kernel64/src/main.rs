@@ -578,8 +578,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 /// False - and nothing started - if the device tree describes no
 /// serial port with an interrupt.
 /// The same on RISC-V (K169, rv-devices-2), whose `virt` has a 16550
-/// where AArch64's has a PL011 (`serial` drives either) and no screen
-/// yet.
+/// where AArch64's has a PL011 (`serial` drives either); its screen is
+/// ramfb too (rv-screen-1), and its power the SBI's.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
@@ -643,6 +643,8 @@ pub(crate) fn start_init(
     }
     #[cfg(target_arch = "aarch64")]
     power::offer(&to_init, machine.firmware_call);
+    #[cfg(target_arch = "riscv64")]
+    power::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
@@ -664,15 +666,16 @@ pub(crate) fn start_init(
 
 /// The screen's size. The PC's loader picks the same, so that both
 /// machines show the same console.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SCREEN: (u32, u32) = (1024, 768);
 
 /// A screen, if QEMU was asked for one (`-device ramfb`): memory for
 /// its pixels, and QEMU told where it is (kernel64::fwcfg says how).
 /// None, and a line saying why, if there is no fw_cfg device, no
-/// "etc/ramfb" in it, or no memory.
-#[cfg(target_arch = "aarch64")]
-fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
+/// "etc/ramfb" in it, or no memory. AArch64's and RISC-V's `virt` both
+/// have the fw_cfg device (`qemu,fw-cfg-mmio`) and take `-device ramfb`.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
     use core::sync::atomic::{fence, Ordering};
     use kernel64::fwcfg;
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};

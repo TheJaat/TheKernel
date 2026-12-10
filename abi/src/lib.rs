@@ -2285,6 +2285,10 @@ pub mod power {
     /// PowerInfo::kind: PSCI firmware calls. One handle: the power
     /// handle (call::POWER).
     pub const PSCI: u8 = 2;
+    /// PowerInfo::kind: RISC-V's - the machine's switch or the SBI's
+    /// SRST call, made by the kernel. One handle: the power handle
+    /// (call::POWER), as PSCI's.
+    pub const SBI: u8 = 3;
 }
 
 /// How this machine is switched off and reset, as the kernel found it
