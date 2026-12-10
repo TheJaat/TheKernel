@@ -439,6 +439,9 @@ said '\[term\] found "printf"' "Ctrl+Shift+F did not find printf in the terminal
 said '\[term\] window 1: pane 1 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+T did not open a tab with a shell (K271)"
 said '\[shell\] line: "echo in tab two"' "the new tab's shell did not get its keys (K271)"
 said '\[shell\] started in /bin' "the pane split from a shell in /bin did not start there (shell-16)"
+# term-18: the tab's shell told its terminal it is in /bin, and the
+# terminal kept it as pane 1's directory.
+said '\[settings\] terminal\.directory\.1=/bin' "the terminal did not keep pane 1's directory, /bin (term-18)"
 said '\[term\] window 1: tab 1 of 2' "Ctrl+Page Up did not go to the first tab (K271)"
 said '\[term\] window 1: pane 2 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+D did not split the tab (K271)"
 said '\[term\] window 1: asked for a pane below this one' "Ctrl+Shift+E did not ask for a pane below (term-4)"
@@ -720,8 +723,11 @@ if [ "$ARCH" = x86_64 ]; then
     "$TFSTOOL" get "$DISK" etc/settings > "$SETTINGS" 2> /dev/null || fail "/etc/settings cannot be read off the disk (term-15)"
     grep -aq '^terminal\.layout=0:5000$' "$SETTINGS" || fail "the terminal's last layout, one pane, is not on the disk (term-15): $(grep -a '^terminal' "$SETTINGS")"
     "$TFSTOOL" ls "$DISK" etc | grep -q 'settings\.new' && fail "settingsd left /etc/settings.new behind (term-13)"
-    grep -av '^terminal\.layout=' "$SETTINGS" > "$SETTINGS.new"
+    grep -av '^terminal\.layout=\|^terminal\.directory\.' "$SETTINGS" > "$SETTINGS.new"
     echo 'terminal.layout=1:5000,4250015002' >> "$SETTINGS.new"
+    # term-18: panes 1 and 2 were in /bin and /etc - and a pane 3 kept
+    # from a layout with more panes, which this one does not read.
+    printf 'terminal.directory.1=/bin\nterminal.directory.2=/etc\nterminal.directory.3=/nowhere\n' >> "$SETTINGS.new"
     "$TFSTOOL" rm "$DISK" etc/settings > /dev/null && "$TFSTOOL" put "$DISK" etc/settings "$SETTINGS.new" > /dev/null || fail "/etc/settings cannot be written (term-15)"
     # term-17: a file whose text sets a title (OSC 2, with a bidi
     # override to be taken out) and the clipboard (OSC 52, "hello") -
@@ -734,7 +740,11 @@ if [ "$ARCH" = x86_64 ]; then
     DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$LAYOUT" 60
     LOG=$LAYOUT
-    said '\[term\] the layout kept in the settings has 3 panes in 2 tabs: a new shell asked for each' "the terminal did not read the kept layout (term-15)"
+    said '\[term\] the layout kept in the settings has 3 panes in 2 tabs: a new shell asked for each, 2 in the directory kept' "the terminal did not read the kept layout, with its panes' directories (term-15, term-18)"
+    # term-18: each new shell started where its pane's was.
+    said '\[shell\] started in /bin' "pane 1's shell did not start in its kept directory, /bin (term-18)"
+    said '\[shell\] started in /etc' "pane 2's shell did not start in its kept directory, /etc (term-18)"
+    grep -aq 'directory asked for a new pane is not one' "$LOG" && fail "a kept directory was refused (term-18)"
     said '\[term\] window 1: the kept layout put back: 3 panes in 2 tabs' "the terminal did not put the kept layout back (term-15)"
     said '\[shell\] line: "echo restored"' "the keys did not reach a shell in the restored layout (term-15)"
     grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"

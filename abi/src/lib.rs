@@ -1117,7 +1117,60 @@ pub mod stream {
     /// for a new tab or pane, and send its screen's receiving end and
     /// its keys' sending end back on this shell's screen, in a
     /// `display::PANE`. Not typed, as LAUNCH.
+    /// PANE may carry a directory after it (term-18): the one the new
+    /// shell starts in - a kept layout's pane where its shell was. As
+    /// `pane_asked` takes it.
     pub const PANE: &[u8] = b"\0pane\0";
+
+    /// The longest directory PANE and display::DIRECTORY carry (term-18).
+    pub const DIRECTORY_MAX: usize = 240;
+
+    /// A directory as PANE and display::DIRECTORY carry it (term-18):
+    /// absolute, at most DIRECTORY_MAX bytes, UTF-8 with no control
+    /// character. None if not.
+    pub fn directory_of(bytes: &[u8]) -> Option<&str> {
+        let text = core::str::from_utf8(bytes).ok()?;
+        let ok = text.starts_with('/') && text.len() <= DIRECTORY_MAX && !text.chars().any(char::is_control);
+        ok.then_some(text)
+    }
+
+    /// A PANE message read (term-18): None if it is not one; Some(None)
+    /// for one with no directory, or with one `directory_of` refuses -
+    /// the shell starts the new one where it is itself, as before.
+    pub fn pane_asked(message: &[u8]) -> Option<Option<&str>> {
+        let directory = message.strip_prefix(PANE)?;
+        Some(if directory.is_empty() { None } else { directory_of(directory) })
+    }
+
+    #[cfg(test)]
+    mod directory_tests {
+        use super::*;
+
+        #[test]
+        fn a_pane_carries_a_directory_only_if_it_is_a_clean_absolute_path() {
+            assert_eq!(pane_asked(b"\0pane\0"), Some(None));
+            assert_eq!(pane_asked(b"\0pane\0/home/a b"), Some(Some("/home/a b")));
+            assert_eq!(pane_asked(b"\0pane\0relative"), Some(None));
+            assert_eq!(pane_asked(b"\0pane\0/x\ny"), Some(None));
+            assert_eq!(pane_asked(b"\0pane\0/x\x1b[2J"), Some(None));
+            assert_eq!(pane_asked(b"\0pane\0/x\xc2\x85"), Some(None), "a C1 control");
+            assert_eq!(pane_asked(b"\0pane\0/\xff"), Some(None), "not UTF-8");
+            assert_eq!(pane_asked(b"\0open\0/x"), None);
+            let long = [b'a'; DIRECTORY_MAX];
+            let mut path = alloc_free_path(&long);
+            assert_eq!(directory_of(&path[..DIRECTORY_MAX]).map(str::len), Some(DIRECTORY_MAX));
+            path[DIRECTORY_MAX] = b'a';
+            assert_eq!(directory_of(&path[..DIRECTORY_MAX + 1]), None);
+            assert_eq!(directory_of("/σοφία".as_bytes()), Some("/σοφία"));
+        }
+
+        fn alloc_free_path(rest: &[u8]) -> [u8; DIRECTORY_MAX + 1] {
+            let mut path = [0u8; DIRECTORY_MAX + 1];
+            path[0] = b'/';
+            path[1..DIRECTORY_MAX].copy_from_slice(&rest[..DIRECTORY_MAX - 1]);
+            path
+        }
+    }
 
     /// The path an OPEN message names; None if it is not one.
     pub fn opened(message: &[u8]) -> Option<&str> {
@@ -1785,6 +1838,15 @@ pub mod display {
     /// 1024x768. Ctrl+Alt+P switches between one and two. 23: 22 is
     /// `PANE`, Track B's term-3, which took it first (the mailbox).
     pub const MONITORS: u8 = 23;
+
+    /// To a terminal, from its shell (term-18): the shell's directory,
+    /// as `stream::directory_of` takes it - told at a prompt when it
+    /// changed, so the terminal can keep each pane's for the next start.
+    /// What follows is the path; nothing else - or nothing at all: the
+    /// shell's is not one that can be told (too long, a control
+    /// character), and the terminal forgets the one it had. 25: 24 is Track F's
+    /// REDUCE_MOTION (desktop-18), claimed first (the mailbox).
+    pub const DIRECTORY: u8 = 25;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
