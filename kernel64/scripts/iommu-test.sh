@@ -80,6 +80,9 @@ logged '^\[nvme\] NVMe 1\.4 controller at .* in 4 queue\(s\), MSI-X interrupts$'
 part check | grep -aEq '^disk check: all 10 checks passed$' || fail "disk check failed through the IOMMU"
 part files | grep -aEq '^long: 300 lines, 1200 words, 4692 bytes$' || fail "a file could not be read through the IOMMU"
 part files | grep -aEq '^copy: 300 lines, 1200 words, 4692 bytes$' || fail "a file written through the IOMMU did not read back"
+# K80: NVMe's reads go straight into the client's memory, mapped for
+# the controller through the IOMMU - disk check's READ_MANYs above.
+logged '^\[nvme\] clients. memory mapped for the controller \(IOMMU\): reads land in it with no copy$' "NVMe did not read into its clients' memory (K80)"
 logged '\[edu\] its own DMA memory: a pattern to the device and back$' "edu's own DMA memory did not work through the IOMMU"
 logged '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's page was not mapped for the device (K80)"
 logged '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
