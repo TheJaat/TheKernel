@@ -1142,6 +1142,20 @@ pub mod stream {
         Some(if directory.is_empty() { None } else { directory_of(directory) })
     }
 
+    /// On a shell's keys, from its terminal (term-20): the directory a
+    /// kept layout's first pane was in. That pane's shell was started
+    /// before the terminal read its settings, so it is told after: it
+    /// goes there if it has run no line yet, and otherwise stays where
+    /// it is. Not typed, as LAUNCH; the directory as `directory_of`
+    /// takes it.
+    pub const START_IN: &[u8] = b"\0start-in\0";
+
+    /// A START_IN message's directory: None if the message is not one,
+    /// or its directory is not one `directory_of` takes.
+    pub fn start_in(message: &[u8]) -> Option<&str> {
+        directory_of(message.strip_prefix(START_IN)?)
+    }
+
     #[cfg(test)]
     mod directory_tests {
         use super::*;
@@ -1152,6 +1166,11 @@ pub mod stream {
             assert_eq!(pane_asked(b"\0pane\0/home/a b"), Some(Some("/home/a b")));
             assert_eq!(pane_asked(b"\0pane\0relative"), Some(None));
             assert_eq!(pane_asked(b"\0pane\0/x\ny"), Some(None));
+            // term-20: the first pane's directory, told after its start.
+            assert_eq!(start_in(b"\0start-in\0/etc"), Some("/etc"));
+            assert_eq!(start_in(b"\0start-in\0etc"), None);
+            assert_eq!(start_in(b"\0start-in\0"), None);
+            assert_eq!(start_in(b"\0pane\0/etc"), None);
             assert_eq!(pane_asked(b"\0pane\0/x\x1b[2J"), Some(None));
             assert_eq!(pane_asked(b"\0pane\0/x\xc2\x85"), Some(None), "a C1 control");
             assert_eq!(pane_asked(b"\0pane\0/\xff"), Some(None), "not UTF-8");

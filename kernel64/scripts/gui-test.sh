@@ -727,7 +727,9 @@ if [ "$ARCH" = x86_64 ]; then
     echo 'terminal.layout=1:5000,4250015002' >> "$SETTINGS.new"
     # term-18: panes 1 and 2 were in /bin and /etc - and a pane 3 kept
     # from a layout with more panes, which this one does not read.
-    printf 'terminal.directory.1=/bin\nterminal.directory.2=/etc\nterminal.directory.3=/nowhere\n' >> "$SETTINGS.new"
+    # term-20: and pane 0 in /docs, which its shell - started before the
+    # terminal reads the settings - is told after.
+    printf 'terminal.directory.0=/docs\nterminal.directory.1=/bin\nterminal.directory.2=/etc\nterminal.directory.3=/nowhere\n' >> "$SETTINGS.new"
     "$TFSTOOL" rm "$DISK" etc/settings > /dev/null && "$TFSTOOL" put "$DISK" etc/settings "$SETTINGS.new" > /dev/null || fail "/etc/settings cannot be written (term-15)"
     # term-17: a file whose text sets a title (OSC 2, with a bidi
     # override to be taken out) and the clipboard (OSC 52, "hello") -
@@ -745,6 +747,10 @@ if [ "$ARCH" = x86_64 ]; then
     said '\[shell\] started in /bin' "pane 1's shell did not start in its kept directory, /bin (term-18)"
     said '\[shell\] started in /etc' "pane 2's shell did not start in its kept directory, /etc (term-18)"
     grep -aq 'directory asked for a new pane is not one' "$LOG" && fail "a kept directory was refused (term-18)"
+    # term-20: the first pane's shell moved to its kept directory before
+    # its first line.
+    said '\[term\] the first pane.s shell told its kept directory' "the terminal did not tell the first pane's shell its kept directory (term-20)"
+    said '\[shell\] started in /docs, the terminal.s kept directory' "the first pane's shell did not go to its kept directory, /docs (term-20)"
     said '\[term\] window 1: the kept layout put back: 3 panes in 2 tabs' "the terminal did not put the kept layout back (term-15)"
     said '\[shell\] line: "echo restored"' "the keys did not reach a shell in the restored layout (term-15)"
     grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"
