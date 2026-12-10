@@ -548,6 +548,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     }
     kprintln!();
     kprintln!("[kernel] no programs can run on this machine - halting");
+    console::drain();
     arch::halt_forever()
 }
 
@@ -1195,6 +1196,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "fault-panic"))]
     {
         kprintln!("[test] resetting, for the next boot to find the crash record");
+        console::drain();
         // SAFETY: the PC's reset control register (0xCF9, "full reset");
         // nothing runs after it.
         unsafe { core::arch::asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x06u8, options(nomem, nostack)) };
