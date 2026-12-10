@@ -361,6 +361,31 @@ static void children_checks(void)
     check(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "a bad pointer not caught: SIGSEGV ends it");
 
     check(kill(getpid() + 1000, SIGTERM) == -1 && errno == EPERM, "kill of a process not its own: EPERM");
+
+    /* Its standard error into a pipe (K261: cargo reads rustc's warnings
+     * so): what it writes to stderr comes out of the pipe, not on the
+     * screen. */
+    int errors[2];
+    pipe(errors);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, errors[1], 2);
+    char *argv[] = {"basics", "child-stderr", NULL};
+    pid_t writer = -1;
+    int error = posix_spawnp(&writer, "basics", &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(errors[1]);
+    char got[64] = {0};
+    size_t have = 0;
+    ssize_t n;
+    while (have < sizeof got - 1 && (n = read(errors[0], got + have, sizeof got - 1 - have)) > 0)
+        have += (size_t)n;
+    close(errors[0]);
+    status = 0;
+    if (error == 0)
+        waitpid(writer, &status, 0);
+    check(error == 0 && strcmp(got, "basics: to stderr\n") == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a child's stderr into a pipe: what it wrote there is read from the pipe");
 }
 
 static void on_term(int signal)
@@ -378,6 +403,10 @@ static void on_abort(int signal)
 
 static int child(const char *what)
 {
+    if (strcmp(what, "child-stderr") == 0) {
+        fprintf(stderr, "basics: to stderr\n");
+        return 0;
+    }
     if (strcmp(what, "child-catch") == 0)
         signal(SIGTERM, on_term);
     if (strcmp(what, "child-abort") == 0) {

@@ -103,7 +103,7 @@ replace-with = "release"
 [source.release]
 directory = "$VENDOR_FROM"
 EOF
-(cd "$WORK/hello" && CARGO_HOME="$WORK/home" rustup run 1.100.0 cargo vendor --offline --quiet vendor > /dev/null) \
+(cd "$WORK/hello" && CARGO_HOME="$WORK/home" rustup run 1.100.0 cargo vendor --offline --respect-source-config --quiet vendor > /dev/null) \
     || fail "cargo vendor on the host did not vendor itoa"
 ls -d "$WORK/hello/vendor"/itoa* > /dev/null 2>&1 || fail "no itoa in vendor/"
 cat > "$WORK/hello/.cargo/config.toml" <<'EOF'
@@ -114,8 +114,12 @@ replace-with = "vendored-sources"
 directory = "vendor"
 
 # What a Rust program is linked with on TheTaaJ: its C library and the
-# system's linker script (as tools/build-cargo.sh links cargo).
+# system's linker script (as tools/build-cargo.sh links cargo). The linker
+# by its path: rustc would look rust-lld up in a PATH of its own making,
+# and std starts a program found so only by forking, which TheTaaJ
+# cannot.
 [target.x86_64-unknown-taaj]
+linker = "/lib/rustlib/x86_64-unknown-taaj/bin/rust-lld"
 rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]
 EOF
 
