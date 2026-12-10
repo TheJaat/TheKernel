@@ -234,7 +234,13 @@ steps="$steps ctrl-shift-e next:pane,below,this,one next:pane,3,opened $(keys 'e
 # Then `exit` in pane 1 (the keys went back to it), whose shell started
 # panes 2 and 3: it closes like any other (term-5), pane 2 taking its
 # number; Ctrl+Shift+W closes that, the tab's last.
-steps="$steps $(keys 'exit') ret see:pane,1's,shell,has,ended ctrl-shift-w see:pane,1,closed"
+# stop-1: before Ctrl+Shift+W, that pane's shell traps HUP and runs
+# forever in the foreground. Closing the pane is a hang-up: forever (the
+# foreground job) gets SIGHUP and ends, then the shell runs its HUP trap
+# (notify logs it) and ends.
+steps="$steps $(keys 'exit') ret see:pane,1's,shell,has,ended"
+steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify hup in the pane' HUP") ret ~ $(keys 'forever') ret next:started,forever"
+steps="$steps ctrl-shift-w see:pane,1,closed see:hup,in,the,pane"
 # The light theme (K231, term-4): the terminal's own colours dark on pale,
 # drawn again in them; and dark again.
 steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on !screendump,$LOG.light.ppm"
@@ -408,6 +414,9 @@ sys.exit(0 if ok else 1)
 said "\\[term\\] window 1: pane 3's shell has ended - its pane closes" "the lower pane's shell's exit did not close it (term-4)"
 said "\\[term\\] window 1: pane 1's shell has ended - its pane closes" "exit in the pane whose shell opened the others did not close it (term-5)"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's last pane (K271)"
+said '\[shell\] the terminal is gone: SIGHUP to the foreground job \(1 programs\)' "closing a pane did not send SIGHUP to its foreground job (stop-1)"
+said '\[shell\] a hang-up: HUP.s trap ran' "closing a pane did not run its shell's HUP trap (stop-1)"
+said '\[display\] notification: hup in the pane' "the HUP trap's command did not run (stop-1)"
 said '\[term\] window 1: light theme on' "display theme light did not reach the terminal (term-4)"
 said '\[term\] window 1: light theme off' "display theme dark did not reach the terminal (term-4)"
 light_cells() {

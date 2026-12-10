@@ -74,7 +74,10 @@ if [ "$MODE" = x86 ]; then
         DISK=${5:-} KEYS="$3" QEMU_ARGS="$4" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$ISO" "$LOG.$1" "$2" 2> "$LOG.$1.err" > /dev/null
     }
     Q35="-machine q35 -bios $OVMF"
-    boot pc-off 60 "$(keys 'write saved before-off') ret ~ $(keys 'poweroff') ret" "" "$DISK.off" &
+    # stop-1: init stops the shell with SIGTERM first; its trap saves a
+    # file and ends it, before SIGKILL would.
+    TERM_TRAP=$(python3 -I "$HERE/key-names.py" "trap 'write termsaved on-term; exit' TERM")
+    boot pc-off 60 "$(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'poweroff') ret" "" "$DISK.off" &
     # "/": wait for the second boot's keyboard driver - the boot script
     # would otherwise end QEMU before the machine has started again.
     boot pc-reboot 60 "$(keys 'reboot') ret /" "-action reboot=reset" &
@@ -130,6 +133,9 @@ if [ "$MODE" = x86 ]; then
         grep -q "terminating on signal" "$LOG.$machine.err" && fail "$LOG.$machine: QEMU was still running - the machine did not switch off"
     done
     [ "$("$TFSTOOL" get "$DISK.off" saved 2>&1)" = "before-off" ] || fail "pc-off: the file written before poweroff is not on the disk"
+    # stop-1: the shell's TERM trap ran in init's grace, and its file is there.
+    has "$LOG.pc-off" '^\[init\] shell ended on SIGTERM, in [0-9]+ ms$' "pc-off: the shell did not end on init's SIGTERM (stop-1)"
+    [ "$("$TFSTOOL" get "$DISK.off" termsaved 2>&1)" = "on-term" ] || fail "pc-off: the file the shell's TERM trap wrote is not on the disk (stop-1)"
     # J83: `poweroff` keeps the lines typed - the shell's history file,
     # written before init is asked - with the line before it.
     "$TFSTOOL" get "$DISK.off" .sh_history 2>/dev/null | grep -qx 'write saved before-off' \
