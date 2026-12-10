@@ -115,9 +115,10 @@ said "^#1  0x[0-9a-f]+ in main \(\) at .*debugee\.c:$MAIN_LINE" "$LOG.gdb" "bt d
 said '^\[Inferior 1 \(.*\) exited with code 07\]' "$LOG.gdb" "the program did not finish with its exit code (7) under gdb"
 # The program's own output, each of its three ways, from each of the
 # three runs: the shell's, debug's and debugserver's. A program started
-# through taaj::start (debug, debugserver) once printed nothing: its
-# output was the screen, but it was not told so, and wrote a stream the
-# display does not take (TheTaaJ start-stdout-1).
+# through taaj::start (debug, debugserver) once printed nothing here: its
+# output was the screen, but it was not told so, and what it printed
+# went to the screen without its copy to the kernel's log, which is
+# this log (TheTaaJ start-stdout-1).
 for what in 'debugee: 36' 'debugee: written' 'debugee: to stderr'; do
     count=$(grep -ac "^$what" "$LOG")
     [ "$count" -ge 3 ] || fail "\"$what\" was printed $count times, not 3: once from the shell, once under debug, once under debugserver"
