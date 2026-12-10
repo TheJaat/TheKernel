@@ -198,7 +198,7 @@ pub fn saved_state() -> (&'static str, &'static str, u64) {
 
 global_asm!(
     ".global switch_context",
-    "switch_context:", // (save: *mut u64 = rdi, load: u64 = rsi)
+    "switch_context:", // (save: *mut u64 = rdi, load: u64 = rsi, skip: u64 = rdx)
     "    push rbp",
     "    push rbx",
     "    push r12",
@@ -214,6 +214,13 @@ global_asm!(
     "    sub rsp, 64",
     "    and rsp, -64",
     "    mov [rsp + rcx], rax",
+    // `skip` kept in r8 (the caller's to lose): xsave64 takes edx. A
+    // kernel thread's vector registers are not saved (SKIP_SAVE): it
+    // never runs code that uses them, so the CPU holds the last program
+    // thread's, saved when it left. The block keeps its place either way.
+    "    mov r8, rdx",
+    "    test r8b, 1",
+    "    jnz 2f",
     "    cmp byte ptr [rip + {xsave}], 0",
     "    je 1f",
     // The whole 64-byte header zeroed first: this block is stack, with
@@ -245,6 +252,9 @@ global_asm!(
     "1:  fxsave64 [rsp]",
     "2:  mov [rdi], rsp",
     "    mov rsp, rsi",
+    // Nor loaded for a kernel thread arriving (SKIP_LOAD).
+    "    test r8b, 2",
+    "    jnz 4f",
     "    cmp byte ptr [rip + {xsave}], 0",
     "    je 3f",
     "    mov eax, -1",
@@ -277,20 +287,23 @@ global_asm!(
 );
 
 extern "C" {
-    fn switch_context(save: *mut u64, load: u64);
+    fn switch_context(save: *mut u64, load: u64, skip: u64);
     static thread_trampoline: u8;
 }
 
 /// Saves the current thread's stack pointer to `*save` and resumes the
 /// thread whose stack pointer is `load`. Returns when something switches
-/// back to this thread.
+/// back to this thread. `skip` (`crate::arch::SKIP_SAVE`,
+/// `crate::arch::SKIP_LOAD`) leaves out the vector registers of a
+/// leaving or an arriving kernel thread.
 ///
 /// # Safety
 /// Interrupts disabled; `save` valid for writing; `load` a stack pointer
 /// saved by this function or made by `initial_stack`, for a thread that
-/// is not running.
-pub unsafe fn switch(save: *mut u64, load: u64) {
-    switch_context(save, load);
+/// is not running. SKIP_SAVE only for a thread that never runs in user
+/// mode, SKIP_LOAD only for one arriving that never does.
+pub unsafe fn switch(save: *mut u64, load: u64, skip: u64) {
+    switch_context(save, load, skip);
 }
 
 /// Prepares a fresh stack ending at `top` so that switching to it starts

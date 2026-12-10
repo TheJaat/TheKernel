@@ -63,7 +63,7 @@ global_asm!(
     .arch_extension fp
     .arch_extension simd
     .global switch_context
-switch_context:                     // (save: *mut u64 = x0, load: u64 = x1)
+switch_context:                     // (save: *mut u64 = x0, load: u64 = x1, skip: u64 = x2)
     sub     sp, sp, #{frame}
     stp     x19, x20, [sp]
     stp     x21, x22, [sp, #16]
@@ -71,6 +71,10 @@ switch_context:                     // (save: *mut u64 = x0, load: u64 = x1)
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
+    // A kernel thread's FP registers are not saved (SKIP_SAVE): it never
+    // runs code that uses them, so they hold the last program thread's,
+    // which were saved when it left. The frame keeps its size either way.
+    tbnz    x2, #0, 5f
     stp     q0, q1, [sp, #96]
     stp     q2, q3, [sp, #128]
     stp     q4, q5, [sp, #160]
@@ -91,7 +95,7 @@ switch_context:                     // (save: *mut u64 = x0, load: u64 = x1)
     mrs     x10, fpsr
     str     x9, [sp, #608]          // beyond the reach of stp for x registers
     str     x10, [sp, #616]
-    mov     x9, sp
+5:  mov     x9, sp
     str     x9, [x0]
     mov     sp, x1
     ldp     x19, x20, [sp]
@@ -100,6 +104,9 @@ switch_context:                     // (save: *mut u64 = x0, load: u64 = x1)
     ldp     x25, x26, [sp, #48]
     ldp     x27, x28, [sp, #64]
     ldp     x29, x30, [sp, #80]
+    // Nor loaded for a kernel thread (SKIP_LOAD): what the CPU holds
+    // stays until a program thread's are loaded over all of them.
+    tbnz    x2, #1, 6f
     ldp     q0, q1, [sp, #96]
     ldp     q2, q3, [sp, #128]
     ldp     q4, q5, [sp, #160]
@@ -120,7 +127,7 @@ switch_context:                     // (save: *mut u64 = x0, load: u64 = x1)
     ldr     x10, [sp, #616]
     msr     fpcr, x9
     msr     fpsr, x10
-    add     sp, sp, #{frame}
+6:  add     sp, sp, #{frame}
     ret
 
     // Where a new thread's first `ret` lands. No frame pointer and no
@@ -175,6 +182,7 @@ switch_round_trip:
     .endr
     add     x0, sp, #96
     mov     x1, x9
+    mov     x2, xzr                 // FP registers saved and loaded
     bl      switch_context          // comes back when the other switches here
     mov     x0, #0
     .irp    n, 19,20,21,22,23,24,25,26,27,28,29
@@ -194,6 +202,7 @@ switch_round_trip:
     .irp    n, 19,20,21,22,23,24,25,26,27,28,29
     mov     x\n, #(0xB00 + \n)
     .endr
+    mov     x2, xzr
     bl      switch_context
     brk     #2                      // nothing ever switches back here
 "#,
@@ -202,7 +211,7 @@ switch_round_trip:
 );
 
 extern "C" {
-    fn switch_context(save: *mut u64, load: u64);
+    fn switch_context(save: *mut u64, load: u64, skip: u64);
     fn switch_round_trip(other_stack_top: u64) -> u64;
     static thread_trampoline: u8;
 }
@@ -222,15 +231,18 @@ pub unsafe fn round_trip(other_stack_top: u64) -> u64 {
 
 /// Saves the current thread's stack pointer to `*save` and resumes the
 /// thread whose stack pointer is `load`. Returns when something
-/// switches back to this thread.
+/// switches back to this thread. `skip` (`crate::arch::SKIP_SAVE`,
+/// `crate::arch::SKIP_LOAD`) leaves out the FP registers of a leaving or an
+/// arriving kernel thread.
 ///
 /// # Safety
 /// Interrupts disabled; `save` valid for writing; `load` a stack
 /// pointer saved by this function or made by `initial_stack`, for a
-/// thread that is not running.
-pub unsafe fn switch(save: *mut u64, load: u64) {
+/// thread that is not running. SKIP_SAVE only for a thread that never
+/// runs at EL0, SKIP_LOAD only for one arriving that never does.
+pub unsafe fn switch(save: *mut u64, load: u64, skip: u64) {
     // SAFETY: the caller's promises are the function's conditions.
-    unsafe { switch_context(save, load) };
+    unsafe { switch_context(save, load, skip) };
 }
 
 /// Prepares a fresh stack ending at `top` so that switching to it

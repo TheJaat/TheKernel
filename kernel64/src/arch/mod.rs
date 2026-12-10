@@ -8,6 +8,15 @@
 //! per CPU outside it, and a checklist for a new CPU: TheTaaJ's
 //! `docs/port-contract.md` (K160).
 
+/// `context::switch`'s `skip`: the leaving thread's vector registers are
+/// not saved, or the arriving thread's not loaded - for a kernel thread,
+/// which never runs code that uses them (the kernel's targets have no
+/// FP or SIMD instructions, outside `context`). Its frame keeps the
+/// same layout; only the save or the load is left out, and the CPU
+/// keeps the last program thread's registers, saved when it left.
+pub const SKIP_SAVE: u64 = 1;
+pub const SKIP_LOAD: u64 = 2;
+
 // The interrupt controller and the timer, behind one interface (K165):
 // each CPU's `interrupt_controller()` and `timer()` give them.
 pub mod irq;

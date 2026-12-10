@@ -969,6 +969,15 @@ fn schedule_as(yielding: bool) {
                 unsafe { context::load_thread_pointer(next.pointer) };
             }
             let load = next.rsp;
+            // A kernel thread (no process) never runs code that uses the
+            // vector registers, so its are neither saved nor loaded: the
+            // CPU keeps the last program thread's, saved when it left
+            // (arch::SKIP_SAVE). Most often the idle thread: a CPU that
+            // idles between two program threads saves and loads one set,
+            // not two (K254).
+            // SAFETY: as above: the leaving thread is still this CPU's.
+            let skip = if unsafe { (*leaving).process.is_none() } { arch::SKIP_SAVE } else { 0 }
+                | if next.process.is_none() { arch::SKIP_LOAD } else { 0 };
             let root = next.process.as_ref().map_or_else(mm::kernel_root, |p| p.root());
             // The next thread's world: its kernel stack for entries from
             // user mode, and its address space. Both are safe to change
@@ -1018,7 +1027,7 @@ fn schedule_as(yielding: bool) {
             // SAFETY: interrupts are off; `save` is the leaving thread's,
             // which no other CPU loads until `switched` clears its flag;
             // `load` was saved before its flag was cleared (Acquire above).
-            unsafe { context::switch(save, load) };
+            unsafe { context::switch(save, load, skip) };
             // Running again - possibly much later, possibly on another
             // CPU, which has just switched here from some thread.
             switched();
