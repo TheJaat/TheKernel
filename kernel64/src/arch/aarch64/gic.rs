@@ -47,6 +47,80 @@ static TARGET: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
 /// whichever CPU happens to run the code that sets one up.
 static BOOT_MPIDR: AtomicU64 = AtomicU64::new(0);
 
+/// K79: where each shared interrupt goes - its home CPU (a device's
+/// MSI-X entry n on CPU n, round the CPUs), and which CPUs take
+/// interrupts now (`kernel64::gic::homes`, host-tested). A line whose
+/// home is not online goes to the boot CPU, and back home when it is.
+static HOMES: kernel64::gic::homes::Homes = kernel64::gic::homes::Homes::new();
+
+/// The controller's own bit for CPU `cpu` (version 2), or the boot
+/// CPU's if it has none yet.
+fn target_bit(cpu: usize) -> u8 {
+    match TARGET[cpu].load(Ordering::Relaxed) {
+        0 => TARGET[0].load(Ordering::Relaxed),
+        target => target,
+    }
+}
+
+/// Points shared interrupt `id` where `HOMES` says it goes now: version
+/// 2's TARGETS byte (the CPU's bit), version 3's route (the CPU's
+/// affinity). A CPU the controller has no bit or name for: the boot
+/// CPU.
+fn route(id: u32) {
+    let dist = DISTRIBUTOR.load(Ordering::Relaxed);
+    let cpu = HOMES.now_at(id);
+    if VERSION.load(Ordering::Relaxed) == 2 {
+        // SAFETY: the distributor, mapped by `init`; the interrupt's own
+        // TARGETS byte (a shared one: below the lines there are).
+        unsafe { dist.add(gic::byte(distributor::TARGETS, id)).write_volatile(target_bit(cpu)) };
+    } else {
+        let mpidr = if cpu == 0 { None } else { super::smp::mpidr_of(cpu) };
+        let route = gic::route(mpidr.unwrap_or(BOOT_MPIDR.load(Ordering::Relaxed)));
+        let at = distributor::ROUTE + 8 * id as usize;
+        // SAFETY: as above; the interrupt's own route register.
+        unsafe {
+            write(dist, at, route as u32);
+            write(dist, at + 4, (route >> 32) as u32);
+        }
+    }
+}
+
+/// K79: shared interrupt `id`'s home is CPU `cpu` from now on; routed
+/// where it goes now - that CPU if online, else the boot CPU, which is
+/// returned.
+pub fn place(id: u32, cpu: usize) -> usize {
+    if !has_shared(id) {
+        return 0;
+    }
+    let at = HOMES.place(id, cpu);
+    route(id);
+    at
+}
+
+/// CPU `cpu` takes interrupts (started, or back after being offline):
+/// the lines whose home it is go there.
+pub fn cpu_back(cpu: usize) {
+    HOMES.back(cpu, LINES.load(Ordering::Relaxed), &mut route);
+}
+
+/// Before CPU `cpu` stops taking interrupts (it goes offline): the
+/// lines whose home it is go to the boot CPU. For whoever takes CPUs
+/// offline on AArch64 - nothing does yet.
+pub fn cpu_leaving(cpu: usize) {
+    HOMES.leaving(cpu, LINES.load(Ordering::Relaxed), &mut route);
+}
+
+/// Before the machine suspends: every line to the boot CPU. After it
+/// resumes (its CPUs started again): home. For AArch64's suspend, when
+/// there is one (x86's is suspend-1..3's; this machine has none yet).
+pub fn before_suspend() {
+    HOMES.before_suspend(LINES.load(Ordering::Relaxed), &mut route);
+}
+
+pub fn after_resume() {
+    HOMES.after_resume(LINES.load(Ordering::Relaxed), &mut route);
+}
+
 /// The GICv2m frame (K167): a device's message - a write of a shared
 /// interrupt's number to its SETSPI register - raises that interrupt.
 /// Its physical address (what devices write to), the first of its
@@ -192,6 +266,7 @@ pub unsafe fn init(controller: InterruptController) -> Info {
     BOOT_MPIDR.store(mpidr(), Ordering::Relaxed);
     VERSION.store(version, Ordering::Relaxed);
     LINES.store(lines, Ordering::Relaxed);
+    cpu_back(0);
     Info { version, lines }
 }
 
@@ -314,6 +389,7 @@ pub unsafe fn init_here(cpu: usize) {
             write(interface, cpu_interface::CONTROL, cpu_interface::ENABLE);
             TARGET[cpu].store(own_target(dist), Ordering::Relaxed);
         }
+        cpu_back(cpu);
     } else {
         // SAFETY: `init_v3` ran on the boot CPU.
         unsafe {
@@ -321,6 +397,7 @@ pub unsafe fn init_here(cpu: usize) {
             PER_CPU[cpu].store(mine, Ordering::Relaxed);
             wake_v3(mine);
         }
+        cpu_back(cpu);
     }
 }
 
@@ -363,8 +440,9 @@ pub fn enable(id: u32) {
     unsafe {
         base.add(gic::byte(distributor::PRIORITY, id)).write_volatile(gic::PRIORITY);
         if version == 2 && gic::kind(id) == Kind::Shared {
-            // To the boot CPU, whoever is asking.
-            base.add(gic::byte(distributor::TARGETS, id)).write_volatile(TARGET[0].load(Ordering::Relaxed));
+            // To its home CPU if online, else the boot CPU (K79) -
+            // whoever is asking.
+            base.add(gic::byte(distributor::TARGETS, id)).write_volatile(target_bit(HOMES.now_at(id)));
         }
         if version == 3 {
             let (group, bit) = gic::bit(distributor::GROUP, id);
@@ -391,13 +469,10 @@ pub fn enable_shared(id: u32, edge: bool) {
     unsafe {
         let now = read(dist, config);
         write(dist, config, if edge { now | edge_bit } else { now & !edge_bit });
-        if version == 3 {
-            // To the boot CPU, whoever is asking.
-            let route = gic::route(BOOT_MPIDR.load(Ordering::Relaxed));
-            let at = distributor::ROUTE + 8 * id as usize;
-            write(dist, at, route as u32);
-            write(dist, at + 4, (route >> 32) as u32);
-        }
+    }
+    if version == 3 {
+        // To its home CPU if online, else the boot CPU (K79).
+        route(id);
     }
     enable(id);
 }

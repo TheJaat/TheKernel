@@ -24,6 +24,15 @@ use crate::acpi::Processor;
 /// K102, which held it at 64. Now `CpuSet` is as wide as this says.
 pub const MAX_CPUS: usize = 256;
 
+/// Which CPU a device's interrupt entry `entry` is raised on (K79), of
+/// `cpus` started (numbered 0 up): entry n on CPU n, round the CPUs
+/// there are - so a device's queues, one per entry, are taken on
+/// different CPUs. The one rule for both CPUs' controllers (the PC's
+/// local APICs, AArch64's GIC); none started yet, the boot CPU.
+pub fn entry_cpu(entry: usize, cpus: usize) -> usize {
+    entry % cpus.max(1)
+}
+
 /// How many 64-bit words a set of MAX_CPUS CPUs takes.
 const WORDS: usize = MAX_CPUS.div_ceil(64);
 
@@ -327,6 +336,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn entry_n_is_raised_on_cpu_n_round_the_cpus() {
+        // K79: the PC's rule, and AArch64's: four entries on four CPUs,
+        // one each; on two, round them; none started, the boot CPU.
+        assert_eq!((0..4).map(|n| entry_cpu(n, 4)).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!((0..4).map(|n| entry_cpu(n, 2)).collect::<Vec<_>>(), [0, 1, 0, 1]);
+        assert_eq!(entry_cpu(7, 1), 0);
+        assert_eq!(entry_cpu(7, 0), 0);
+    }
 
     fn listed(ids: &[(u8, bool)]) -> Vec<Processor> {
         ids.iter().map(|&(apic_id, enabled)| Processor { apic_id: u32::from(apic_id), enabled }).collect()

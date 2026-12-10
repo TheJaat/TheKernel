@@ -33,6 +33,17 @@ use crate::mm;
 
 /// Each CPU's `MPIDR_EL1`, by the kernel's number for it.
 static MPIDRS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// CPU `cpu`'s `MPIDR_EL1`, if the kernel started it (K79: where a
+/// GICv3 sends a shared interrupt).
+pub fn mpidr_of(cpu: usize) -> Option<u64> {
+    (cpu < started()).then(|| MPIDRS[cpu].load(Ordering::Relaxed))
+}
+
+/// How many CPUs the kernel started, the boot CPU among them.
+pub fn started() -> usize {
+    OTHERS.load(Ordering::Acquire) + 1
+}
+
 /// How many CPUs besides the boot CPU woke.
 static OTHERS: AtomicUsize = AtomicUsize::new(0);
 /// Set by `release`: the scheduler is ready for them.
