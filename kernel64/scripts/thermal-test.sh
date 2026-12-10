@@ -1,14 +1,19 @@
 #!/bin/sh
-# thermal-test.sh ISO DISK LOG TOOL - ACPI thermal zones (K243, thermal-1).
+# thermal-test.sh ISO DISK LOG TOOL - ACPI thermal zones (K243, thermal-1),
+# and the battery and AC adapter (K17/K246, battery-1).
 #
-# QEMU has no thermal zones, so each boot is given one in an SSDT the
-# test makes (TOOL: TheTaaJ's tools/fake-ssdt.py; `-acpitable`), with
+# QEMU has no thermal zones and no battery, so each boot is given them
+# in an SSDT the test makes (TOOL: TheTaaJ's tools/fake-ssdt.py; `-acpitable`), with
 # the temperatures it chooses:
 #   boot 1: 70 °C - over the fan's trip (40) and passive cooling's (60),
 #           under critical (100): the fan switched on through its power
 #           resource, the CPU held at the saver profile (`profile` says);
 #   boot 2: 105 °C - over critical: `power` asks init to switch off, and
-#           the machine stops cleanly (init's shutdown, then ACPI S5).
+#           the machine stops cleanly (init's shutdown, then ACPI S5);
+#   boot 3: no zone; a battery at 30000 of 45000 mWh, discharging at
+#           10000 mW, and its adapter unplugged: `power` reads both and
+#           tells the kernel the source is the battery, so `profile auto`
+#           is the saver; `profile balanced` leaves auto.
 set -u
 ISO=$1
 DISK=$2
@@ -17,7 +22,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -27,12 +32,13 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 python3 -I "$TOOL" "$LOG.warm.aml" --tmp 70 --crt 100 --psv 60 --ac0 40 || fail "the warm SSDT could not be made"
 python3 -I "$TOOL" "$LOG.hot.aml" --tmp 105 --crt 100 --psv 60 --ac0 40 || fail "the critical SSDT could not be made"
+python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.warm.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 180 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^\[acpi\] power: .*, 1 SSDTs' "the kernel did not hand the SSDT to power"
-has "$LOG.1" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 1 thermal zones$' "power did not find the thermal zone"
+has "$LOG.1" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 1 thermal zones, 0 batteries, 0 AC adapters$' "power did not find the thermal zone"
 has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C, critical 100\.0 °C, passive 60\.0 °C, active 0 40\.0 °C \(\\_SB_\.FAN0\)$' "the zone was not read"
 has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - fan \\_SB_\.FAN0 on \(\\_SB_\.PFAN\._ON_\)$' "the fan was not switched on through its power resource"
 has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - passive cooling on: the CPU held at the saver profile$' "passive cooling did not start"
@@ -43,7 +49,17 @@ DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.hot.aml" "$HERE/qemu-boot.sh" "$ISO" 
 has "$LOG.2" '^\[power\] thermal: \\_TZ_\.TZ00 at 105\.0 °C, at or over its critical 100\.0 °C - switching off, through init$' "power did not act on the critical trip"
 has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off cleanly"
 
-for l in "$LOG.1" "$LOG.2"; do
+echo "Booting on a fake battery (log: $LOG.3)..."
+STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
+has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
+has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
+has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"
+has "$LOG.3" '^\[power\] the power source: the battery - told to the kernel$' "the kernel was not told the source"
+has "$LOG.3" '^profile: saver \(auto: on battery\)' "profile auto was not the saver on battery"
+has "$LOG.3" '^profile: balanced - ' "profile balanced did not leave auto"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver"
