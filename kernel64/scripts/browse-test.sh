@@ -81,7 +81,11 @@ rm -rf "$WWW"
 mkdir -p "$WWW"
 printf '<!doctype html><title>Secure - TheTaaJ</title><p>Over TLS 1.3.\n' > "$WWW/index.html"
 tls_port=$(free_port)
-(cd "$WWW" && exec openssl s_server -quiet -WWW -tls1_3 -accept "$tls_port" -cert "$CERTS/leaf.pem" -key "$CERTS/leaf.key.pem" -cert_chain "$CERTS/intermediate.pem" < /dev/null > "$LOG.tls" 2>&1) &
+# Its log by an absolute name: it runs in the page's directory (-WWW
+# serves files from there), and LOG may be relative (the first run's
+# s_server never started: its log could not be opened from there).
+TLS_LOG=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").tls
+(cd "$WWW" && exec openssl s_server -quiet -WWW -tls1_3 -accept "$tls_port" -cert "$CERTS/leaf.pem" -key "$CERTS/leaf.key.pem" -cert_chain "$CERTS/intermediate.pem" < /dev/null > "$TLS_LOG" 2>&1) &
 tlsd=$!
 
 front="http://10.0.2.2:$port/"
