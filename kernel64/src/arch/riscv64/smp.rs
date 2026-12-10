@@ -330,6 +330,11 @@ extern "C" fn secondary_main(index: u64) -> ! {
     unsafe {
         // From here a fault on this hart is a message, as on the first.
         traps::init();
+        // SUM off, as `init_cpu` makes it on the boot hart: the
+        // firmware need not have left it so (its reset value is not
+        // the specification's to give), and with it on, a kernel
+        // pointer bug could read or write a program's pages unnoticed.
+        core::arch::asm!("csrc sstatus, {}", in(reg) kernel64::riscv64::sstatus::SUM, options(nomem, nostack));
         plic::init_here(cpu, CONTEXT_FOR[cpu].load(Ordering::Relaxed) as u32);
         // Pokes, and the PLIC (no line is let in on this context yet);
         // the timer's own bit is set by `timer::start_here`.

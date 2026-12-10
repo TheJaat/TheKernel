@@ -571,6 +571,19 @@ pub fn set_pointer(value: u64) {
     arch::restore_interrupts(were_enabled);
 }
 
+/// The running thread's thread pointer, as its record has it: for a
+/// CPU whose thread pointer is an ordinary register (RISC-V's `tp`),
+/// which the kernel puts in a program's first frame rather than load
+/// at every switch (arch/riscv64/mod.rs, `enter_user`).
+#[cfg(target_arch = "riscv64")]
+pub fn pointer() -> u64 {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: the running thread's own field; only this CPU touches it.
+    let value = unsafe { (*here()).pointer };
+    arch::restore_interrupts(were_enabled);
+    value
+}
+
 /// SIGNAL_STACK: the running thread's signal stack, `size` bytes from
 /// `base` (size 0: none).
 pub fn set_signal_stack(base: u64, size: u64) -> Result<u64, abi::Error> {

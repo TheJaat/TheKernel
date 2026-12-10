@@ -9,11 +9,27 @@
 //! work, below: all 31 onto the stack, then Rust, then all back and
 //! `sret`.
 //!
-//! Only traps from the kernel itself so far: the port has not reached
-//! programs (the port contract's step 6). A trap from user mode would
-//! arrive on the program's stack; `sscratch`, kept 0 for now, is where
-//! the kernel stack's address will wait while a program runs - the
-//! usual RISC-V way, swapped in by the entry's first instruction.
+//! # From a program, and back
+//!
+//! A trap from user mode arrives with the program's stack pointer and
+//! thread pointer, neither of which the kernel may use. `sscratch` says
+//! which mode was running: 0 while the kernel runs, the hart's block
+//! (`HartBlock`) while a program does. The entry's first instruction
+//! swaps it with sp:
+//!
+//! ```text
+//!                      before the swap        after it
+//!   from the kernel    sp = K, sscratch = 0   sp = 0, sscratch = K  -> swapped back: sp = K, sscratch = 0
+//!   from a program     sp = U, sscratch = B   sp = B, sscratch = U  -> U saved, sp = B's kernel stack, sscratch = 0
+//! ```
+//!
+//! On the way out, to the kernel sscratch stays 0; to a program it is
+//! set to this hart's block - after interrupts are off and before the
+//! program's registers are loaded - and every register comes from the
+//! frame, so nothing of the kernel's goes with it. The invariant, "sscratch is
+//! not 0 exactly while a program runs", holds at every instruction
+//! where a trap can be taken (journal `arch-riscv64-4` has the proof,
+//! case by case).
 //!
 //! # A stack that has run out
 //!
@@ -29,7 +45,7 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel64::memory::addr::PAGE_SIZE;
-use kernel64::riscv64::{cause, instruction_length};
+use kernel64::riscv64::{cause, instruction_length, sstatus};
 
 use kernel64::smp::MAX_CPUS;
 
@@ -64,6 +80,14 @@ global_asm!(
     .balign 4
     .global trap_entry
 trap_entry:
+    // Whose trap: sscratch is 0 while the kernel runs, and this hart's
+    // block (`HART_BLOCKS`) while a program does. One swap tells which,
+    // and from a program gives a register to work with at once.
+    csrrw   sp, sscratch, sp
+    bnez    sp, .Lfrom_program
+    // The kernel's: its stack pointer back, sscratch 0 again.
+    csrrw   sp, sscratch, zero
+
     // Room to work: t0 waits in sscratch while the stack is checked.
     csrw    sscratch, t0
     li      t0, {overflow_mask}
@@ -82,6 +106,36 @@ trap_entry:
     .endr
     addi    t0, sp, {frame}
     sd      t0, 16(sp)
+    j       .Lsaved
+
+.Lfrom_program:
+    // sp is this hart's block; sscratch holds the program's sp. The
+    // frame goes at the top of the thread's kernel stack, which the
+    // block names (`syscall::set_kernel_stack`): a program's trap
+    // always finds that stack empty.
+    sd      t0, {block_scratch}(sp)
+    mv      t0, sp
+    ld      sp, {block_stack}(t0)
+    addi    sp, sp, -{frame}
+    sd      zero, 0(sp)
+    sd      x1, 8(sp)
+    sd      x3, 24(sp)
+    sd      x4, 32(sp)              // the program's tp: its thread's own
+    .irp    n, 6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    sd      x\n, \n * 8(sp)
+    .endr
+    ld      t1, {block_scratch}(t0)
+    sd      t1, 40(sp)              // t0
+    csrr    t1, sscratch
+    sd      t1, 16(sp)              // sp
+    // The kernel's own registers: tp the CPU's number; sscratch 0, as
+    // long as the kernel runs; gp unused by the kernel, s0 0 so that a
+    // backtrace stops here, not in the program.
+    ld      tp, {block_cpu}(t0)
+    csrw    sscratch, zero
+    li      s0, 0
+
+.Lsaved:
     csrr    t0, sepc
     sd      t0, 256(sp)
     csrr    t0, sstatus
@@ -94,13 +148,43 @@ trap_entry:
     mv      a0, sp
     call    {trap}
 
-    // The thread may come back here on another CPU, much later (a
-    // switch inside `trap`): sepc and sstatus are this thread's, from
-    // its frame. tp is the CPU's, not the thread's, and stays.
+    // Back where the frame says: SPP, the mode the trap came from (or,
+    // for `enter_user_frame`, the mode to start in). The thread may
+    // come back here on another hart, much later (a switch inside
+    // `trap`): sepc and sstatus are the thread's, from its frame; tp is
+    // the hart's, and stays.
+.Lreturn:
+    ld      t0, 264(sp)
+    andi    t1, t0, {spp}
+    bnez    t1, .Lto_kernel
+
+    // To a program. sstatus first: it turns interrupts off (the saved
+    // SIE is 0, as every trap leaves it), so nothing can arrive while
+    // sscratch already says "a program runs" and the kernel still does.
+    csrw    sstatus, t0
     ld      t0, 256(sp)
     csrw    sepc, t0
-    ld      t0, 264(sp)
+    // This hart's block, for the program's next trap - this hart's,
+    // which need not be the one the trap came in on.
+    lla     t0, {blocks}
+    slli    t1, tp, {block_shift}
+    add     t0, t0, t1
+    csrw    sscratch, t0
+    // Every register the program's own, from the frame: none of the
+    // kernel's values goes with it (tp and gp included).
+    ld      x1, 8(sp)
+    ld      x3, 24(sp)
+    ld      x4, 32(sp)
+    .irp    n, 5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ld      x\n, \n * 8(sp)
+    .endr
+    ld      sp, 16(sp)
+    sret
+
+.Lto_kernel:
     csrw    sstatus, t0
+    ld      t0, 256(sp)
+    csrw    sepc, t0
     ld      x1, 8(sp)
     ld      x3, 24(sp)
     .irp    n, 5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
@@ -109,7 +193,41 @@ trap_entry:
     addi    sp, sp, {frame}
     sret
 
+    // void enter_user_frame(u64 top, u64 entry, u64 stack, u64 first, u64 second, u64 pointer)
+    //
+    // Starts a program: makes up, at the very top of this thread's
+    // kernel stack, the frame a program would have left there had it
+    // trapped at its first instruction, and "returns" to it, as
+    // AArch64's does. Every register zero but a0 and a1 (the two
+    // arguments), sp, and tp (the thread's pointer, from its record); sepc the entry; sstatus this hart's with SPP 0
+    // (user mode), SPIE 1 (interrupts on there), SIE 0 until then, SUM
+    // 0 (the kernel never reaches a program's pages through its own
+    // addresses: process.rs copies through the direct map), FS off (no
+    // floating point yet). Whatever was on this stack is abandoned.
+    .global enter_user_frame
+enter_user_frame:
+    csrci   sstatus, 2
+    addi    sp, a0, -{frame}
+    mv      t0, sp
+1:  sd      zero, 0(t0)
+    addi    t0, t0, 8
+    bltu    t0, a0, 1b
+    sd      a3, 80(sp)              // a0
+    sd      a4, 88(sp)              // a1
+    sd      a2, 16(sp)              // sp
+    sd      a5, 32(sp)              // tp
+    sd      a1, 256(sp)             // sepc
+    csrr    t0, sstatus
+    li      t1, {clear_for_user}
+    not     t1, t1
+    and     t0, t0, t1
+    ori     t0, t0, {spie}
+    sd      t0, 264(sp)
+    j       .Lreturn
+
 .Loverflow:
+    // sscratch holds t0's value: back to 0, as the kernel keeps it.
+    csrw    sscratch, zero
     // The stack has run out: say so from a stack that has not - this
     // hart's own (`OVERFLOW_TOPS[tp]`), so that two harts running out
     // at once do not write their reports over each other; the image's
@@ -226,7 +344,47 @@ interrupt_round_trip:
     ran_out = sym stack_ran_out,
     tops = sym OVERFLOW_TOPS,
     max_cpus = const MAX_CPUS,
+    blocks = sym HART_BLOCKS,
+    block_shift = const HART_BLOCK_SHIFT,
+    block_stack = const core::mem::offset_of!(HartBlock, kernel_stack),
+    block_cpu = const core::mem::offset_of!(HartBlock, cpu),
+    block_scratch = const core::mem::offset_of!(HartBlock, scratch),
+    spp = const sstatus::SPP,
+    spie = const sstatus::SPIE,
+    clear_for_user = const sstatus::SPP | sstatus::SUM | sstatus::SIE | sstatus::FS,
 );
+
+/// What a hart's trap entry needs when a program was running: the
+/// kernel stack of the thread (the program's own stack cannot be
+/// trusted, or even be there), the hart's number for `tp` (which held
+/// the program's thread pointer), and a word to keep t0 in while it
+/// works. `sscratch` points at it while a program runs (see the entry).
+#[repr(C)]
+pub struct HartBlock {
+    kernel_stack: AtomicU64,
+    cpu: AtomicU64,
+    scratch: AtomicU64,
+    unused: AtomicU64,
+}
+
+const HART_BLOCK_SHIFT: u32 = 5;
+const _: () = assert!(core::mem::size_of::<HartBlock>() == 1 << HART_BLOCK_SHIFT);
+
+/// Each hart's block, by the kernel's number for it.
+pub static HART_BLOCKS: [HartBlock; MAX_CPUS] = [const {
+    HartBlock { kernel_stack: AtomicU64::new(0), cpu: AtomicU64::new(0), scratch: AtomicU64::new(0), unused: AtomicU64::new(0) }
+}; MAX_CPUS];
+
+/// The top of the kernel stack a program's trap on this hart lands on:
+/// the thread about to run's (threads.rs, at every switch).
+pub fn set_kernel_stack(top: u64) {
+    HART_BLOCKS[super::cpu()].kernel_stack.store(top, Ordering::Relaxed);
+}
+
+/// The top this hart's block names, for `enter_user`.
+pub fn kernel_stack() -> u64 {
+    HART_BLOCKS[super::cpu()].kernel_stack.load(Ordering::Relaxed)
+}
 
 /// Each hart's stack for a stack that has run out, by the kernel's
 /// number for it: the top, or 0 for the image's one (`overflow_stack_top`,
@@ -237,6 +395,7 @@ extern "C" {
     static trap_entry: u8;
     fn exception_round_trip(out: *mut [u64; 27]);
     fn interrupt_round_trip(ticks: *const u64, wait: u64, out: *mut [u64; 26]);
+    pub fn enter_user_frame(top: u64, entry: u64, stack: u64, first: u64, second: u64, pointer: u64) -> !;
 }
 
 /// Points the CPU at the entry.
@@ -244,6 +403,7 @@ extern "C" {
 /// # Safety
 /// Once per CPU, before interrupts are let in.
 pub unsafe fn init() {
+    HART_BLOCKS[super::cpu()].cpu.store(super::cpu() as u64, Ordering::Relaxed);
     // SAFETY: the entry is 4-byte aligned (direct mode: the low two bits
     // of stvec are the mode, 0).
     unsafe { asm!("csrw stvec, {}", in(reg) &raw const trap_entry as u64, options(nomem, nostack)) };
@@ -273,11 +433,28 @@ pub fn interrupted_round_trip(ticks: &AtomicU64, wait: u64) -> u64 {
     out.iter().enumerate().filter(|&(n, &value)| value != 0xA00 + n as u64 + 6).count() as u64
 }
 
+impl Frame {
+    /// Whether the trap came from a program (sstatus.SPP clear).
+    fn from_program(&self) -> bool {
+        self.sstatus & sstatus::SPP == 0
+    }
+}
+
 /// Every trap, after the entry saved the registers.
 extern "C" fn trap(frame: &mut Frame) {
     if frame.scause & cause::INTERRUPT != 0 {
+        // The profiler's sample (K140), as on AArch64.
+        crate::tracing::point(abi::trace::kind::SAMPLE, frame.sepc);
         super::interrupt(frame.scause & !cause::INTERRUPT);
+        // About to return to a program, perhaps long after: if it was
+        // asked to end meanwhile, this is where it does.
+        if frame.from_program() {
+            crate::signals::on_return(frame);
+        }
         return;
+    }
+    if frame.from_program() {
+        return from_program(frame);
     }
     match frame.scause {
         cause::BREAKPOINT => {
@@ -288,6 +465,108 @@ extern "C" fn trap(frame: &mut Frame) {
             frame.sepc += instruction_length(low);
         }
         _ => fatal(frame),
+    }
+}
+
+/// A program's exception: a system call, a page to fill, or a rule
+/// broken - which ends the program (or runs its handler), never the
+/// kernel. AArch64's `exception` (vectors.rs), case by case.
+fn from_program(frame: &mut Frame) {
+    // `ecall`: the number in a7, the arguments in a0 to a5, the answer
+    // in a0 - the RISC-V convention. sepc is the `ecall` itself (always
+    // four bytes long): the program goes on after it.
+    if frame.scause == cause::USER_CALL {
+        frame.sepc += 4;
+        if frame.x[17] == abi::call::SIGNAL_RETURN {
+            let context = frame.x[10];
+            crate::signals::return_from(frame, context);
+            crate::signals::on_return(frame);
+            return;
+        }
+        let args = [frame.x[10], frame.x[11], frame.x[12], frame.x[13], frame.x[14], frame.x[15]];
+        let number = frame.x[17];
+        frame.x[10] = crate::syscall::dispatch(number, args);
+        // THREAD_POINTER: on RISC-V the thread pointer is the program's
+        // own `tp`, restored from this frame on the way back - so the
+        // frame is where it is set (context.rs). The call has checked
+        // the value; it answers 0 when it took it.
+        if number == abi::call::THREAD_POINTER && frame.x[10] == 0 {
+            frame.x[4] = args[0];
+        }
+        crate::signals::deliver_pending(frame);
+        return;
+    }
+    // A program's breakpoint, under a debugger (K142).
+    if frame.scause == cause::BREAKPOINT && crate::debug::breakpoint(frame.sepc) {
+        crate::signals::on_return(frame);
+        return;
+    }
+    // A read or write that found no page, or a write to a page still
+    // shared with its file: filled (or copied), and run again. RISC-V
+    // says only "page fault", not which kind: `fault_in` decides.
+    // Not for fetching instructions, as on AArch64.
+    if matches!(frame.scause, cause::LOAD_PAGE_FAULT | cause::STORE_PAGE_FAULT) {
+        match crate::process::fault_in(frame.stval, frame.scause == cause::STORE_PAGE_FAULT) {
+            crate::process::Fault::Filled => {
+                crate::signals::on_return(frame);
+                return;
+            }
+            crate::process::Fault::NotOurs => {}
+            fault => {
+                kprintln!("[process] {} at {:#x}, for {:#x}", cause::name(frame.scause), frame.sepc, frame.stval);
+                crate::process::out_of_memory(fault);
+            }
+        }
+    }
+    // Anything else: the program broke a rule. If it catches the signal
+    // that means, its handler runs; if not, it ends.
+    let signal = kernel64::riscv64::cause::signal(frame.scause);
+    if let Some(entry) = crate::process::fault_signal(signal) {
+        crate::signals::deliver(frame, signal, entry);
+        return;
+    }
+    let name = cause::name(frame.scause);
+    kprintln!("[process] {name} at {:#x} in user mode, address {:#x}", frame.sepc, frame.stval);
+    let what = alloc::format!("{name} at {:#x}, address {:#x}", frame.sepc, frame.stval);
+    let mut registers = [("", 0u64); 34];
+    registers[0] = ("pc", frame.sepc);
+    registers[1] = ("sp", frame.x[2]);
+    registers[2] = ("sstatus", frame.sstatus);
+    for n in 1..32 {
+        registers[2 + n] = (NAMES[n], frame.x[n]);
+    }
+    crate::process::report_current(&what, &registers, frame.x[2]);
+    crate::process::kill_current(name);
+}
+
+/// A program's registers as a signal's context, and back: x1 to x31 in
+/// `registers` (x2 also as `sp`), sepc as `pc`. RISC-V has no flags a
+/// program may set, so `flags` is 0 and nothing of sstatus is taken
+/// back - a handler cannot make its program return in supervisor mode.
+impl crate::signals::UserFrame for Frame {
+    fn context(&self) -> abi::signal::Context {
+        let mut context = abi::signal::Context::zeroed();
+        context.registers.copy_from_slice(&self.x[1..]);
+        context.sp = self.x[2];
+        context.pc = self.sepc;
+        context
+    }
+
+    fn restore(&mut self, context: &abi::signal::Context) {
+        self.x[1..].copy_from_slice(&context.registers);
+        self.x[2] = context.sp;
+        self.sepc = context.pc;
+    }
+
+    fn enter(&mut self, entry: u64, stack: u64, signal: u64, context: u64) {
+        self.sepc = entry;
+        self.x[2] = stack;
+        self.x[10] = signal;
+        self.x[11] = context;
+    }
+
+    fn stack(&self) -> u64 {
+        self.x[2]
     }
 }
 
@@ -312,12 +591,14 @@ fn fatal(frame: &Frame) -> ! {
     crate::arch::halt_forever()
 }
 
+/// The registers' ABI names, x0 to x31.
+const NAMES: [&str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
+    "s10", "s11", "t3", "t4", "t5", "t6",
+];
+
 /// The registers, four to a line, by their ABI names.
 fn dump(frame: &Frame) {
-    const NAMES: [&str; 32] = [
-        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
-        "s9", "s10", "s11", "t3", "t4", "t5", "t6",
-    ];
     for row in (0..32).step_by(4) {
         kprintln!(
             "    {:>4} {:#018x}  {:>4} {:#018x}  {:>4} {:#018x}  {:>4} {:#018x}",

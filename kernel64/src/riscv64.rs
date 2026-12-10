@@ -152,6 +152,21 @@ pub mod cause {
         }
     }
 
+    /// The signal a program's exception means (POSIX's choices, as
+    /// Linux makes them on RISC-V): a bad instruction SIGILL, a
+    /// breakpoint SIGTRAP, a misaligned access SIGBUS, an access or
+    /// page fault SIGSEGV; anything else SIGILL.
+    pub fn signal(scause: u64) -> u64 {
+        use abi::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
+        match scause {
+            ILLEGAL_INSTRUCTION => SIGILL,
+            BREAKPOINT => SIGTRAP,
+            INSTRUCTION_MISALIGNED | LOAD_MISALIGNED | STORE_MISALIGNED => SIGBUS,
+            INSTRUCTION_ACCESS | LOAD_ACCESS | STORE_ACCESS | INSTRUCTION_PAGE_FAULT | LOAD_PAGE_FAULT | STORE_PAGE_FAULT => SIGSEGV,
+            _ => SIGILL,
+        }
+    }
+
     /// Whether a cause is a page fault, and if so whether a write.
     pub fn page_fault(scause: u64) -> Option<bool> {
         match scause {
@@ -279,6 +294,11 @@ mod tests {
         assert_eq!(cause::name(cause::INTERRUPT | cause::TIMER), "timer interrupt");
         assert_eq!(cause::page_fault(cause::STORE_PAGE_FAULT), Some(true));
         assert_eq!(cause::page_fault(cause::ILLEGAL_INSTRUCTION), None);
+        assert_eq!(cause::signal(cause::ILLEGAL_INSTRUCTION), abi::signal::SIGILL);
+        assert_eq!(cause::signal(cause::STORE_PAGE_FAULT), abi::signal::SIGSEGV);
+        assert_eq!(cause::signal(cause::LOAD_ACCESS), abi::signal::SIGSEGV);
+        assert_eq!(cause::signal(cause::LOAD_MISALIGNED), abi::signal::SIGBUS);
+        assert_eq!(cause::signal(cause::BREAKPOINT), abi::signal::SIGTRAP);
         assert_eq!(instruction_length(0x9002), 2); // c.ebreak
         assert_eq!(instruction_length(0x0073), 4); // ebreak's low half
     }

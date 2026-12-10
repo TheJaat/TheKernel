@@ -733,8 +733,10 @@ pub mod signal {
 
     /// The registers of the code a signal interrupted, as the kernel
     /// saves them on its stack. `registers` holds, on x86_64: rax, rbx,
-    /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30.
-    /// `flags` is RFLAGS or SPSR.
+    /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30;
+    /// on RISC-V: x1 to x31 (x2, the stack pointer, also in `sp`).
+    /// `flags` is RFLAGS or SPSR; 0 on RISC-V, which has none a program
+    /// may set.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Context {

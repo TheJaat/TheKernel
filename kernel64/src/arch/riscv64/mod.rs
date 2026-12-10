@@ -197,14 +197,32 @@ pub fn set_io_bitmap(_ports: &kernel64::ioports::PortBitmap) {}
 
 /// Programs: not yet (K169 has not reached the port contract's step 6).
 pub mod syscall {
+    /// How far below the top of its stack a program's stack pointer
+    /// starts: as AArch64's, nothing pushed, the gap only keeping the
+    /// stack pointer a multiple of 16 (the calling convention's rule).
     pub const ENTRY_STACK_GAP: u64 = 16;
 
-    pub fn set_kernel_stack(_top: u64) {}
+    /// Names the kernel stack a program's trap on this hart lands on:
+    /// the thread about to run's (traps.rs, `HartBlock`).
+    pub fn set_kernel_stack(top: u64) {
+        super::traps::set_kernel_stack(top);
+    }
 
+    /// Drops to user mode at `entry`, with stack pointer `stack` and
+    /// two arguments for `_start` in a0 and a1, and the thread's pointer
+    /// (THREAD_CREATE's, or 0) in tp. Every other register is zero, so
+    /// nothing of the kernel's leaks to the program.
+    ///
     /// # Safety
-    /// Never returns; refuses, since there is no user mode yet.
-    pub unsafe fn enter_user(_entry: u64, _stack: u64, _first: u64, _second: u64) -> ! {
-        panic!("programs do not run on RISC-V yet (K169 has not reached user mode)")
+    /// The current address space must map `entry` and the stack for
+    /// programs, and `set_kernel_stack` must have named this thread's
+    /// kernel stack.
+    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
+        let top = super::traps::kernel_stack();
+        assert!(top != 0, "a program started on a thread without a kernel stack of its own");
+        // SAFETY: the caller's promise; `top` is the top of the stack
+        // this very code runs on, which the thread never needs again.
+        unsafe { super::traps::enter_user_frame(top, entry, stack, first, second, crate::threads::pointer()) }
     }
 }
 

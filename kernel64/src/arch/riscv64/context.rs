@@ -143,13 +143,20 @@ pub unsafe fn initial_stack(top: u64) -> u64 {
     top - FRAME
 }
 
-/// A program's thread pointer is its `tp`; the kernel uses `tp` for the
-/// CPU's number (mod.rs, `cpu`). Programs do not run yet, so there is
-/// none to keep.
+/// A program's thread pointer is its `tp`, an ordinary register: it is
+/// saved and restored with the others in the program's trap frame, so
+/// a switch has nothing to keep. (The kernel's own `tp` is the CPU's
+/// number, mod.rs, `cpu`.)
 pub fn save_thread_pointer() -> Option<u64> {
     None
 }
 
+/// Nothing at a switch: the next thread's `tp` is in its trap frame
+/// already, and writing it there from the thread's record would undo
+/// any change the program made itself. A program's THREAD_POINTER call
+/// writes its frame instead (traps.rs), and a new thread's first frame
+/// has its record's value (`syscall::enter_user`).
+///
 /// # Safety
-/// None needed: nothing is done until programs run (see above).
+/// None needed: it does nothing.
 pub unsafe fn load_thread_pointer(_value: u64) {}
