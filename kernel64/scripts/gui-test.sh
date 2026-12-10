@@ -425,6 +425,9 @@ said '\[term\] window 1: zoom: the bitmap font, cells 12x20' "Ctrl+0 did not bri
 # (settingsd writes /etc/settings.new, then renames it over the file).
 said '\[settings\] terminal.zoom=20' "Ctrl+= did not keep the zoom in the settings (term-13)"
 said '\[settings\] terminal.zoom=bitmap' "Ctrl+0 did not keep the bitmap font in the settings (term-13)"
+# term-15: the panes' layout kept for the next start - after Ctrl+Shift+T,
+# two tabs (panes 0 and 1), the second shown.
+said '\[settings\] terminal.layout=1:5000,5001' "Ctrl+Shift+T's two tabs were not kept in the settings (term-15)"
 grep -aq '\[settings\] could not write' "$LOG" && fail "the settings service could not write its file (term-13)"
 said '\[term\] found "printf"' "Ctrl+Shift+F did not find printf in the terminal (K274)"
 said '\[term\] window 1: pane 1 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+T did not open a tab with a shell (K271)"
