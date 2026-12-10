@@ -397,6 +397,29 @@ echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "cou
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
 # where the new terminal's grip was let go (K40), and nowhere else.
+# The two desktop pixels below are the desktop's exact colour only if
+# no window's frame - nor its shadow (K231), which falls up to 8 pixels
+# right of and below its frame, never left or above - lies over them.
+# At the picture the only window is the terminal (1), dragged to
+# (519, 330): both points are left of it. So, first: every other window
+# closed before the picture, and window 1 last moved where those points
+# stay clear - otherwise the colour check would test the wrong thing.
+sed -n '1,/\[display\] asked to crash/p' "$LOG" | python3 -I -c '
+import re, sys
+log = sys.stdin.read()
+opened = set(re.findall(r"\[display\] window (\d+) \"[^\"]*\" opened", log))
+closed = set(re.findall(r"\[display\] window (\d+) closed", log))
+left = sorted(opened - closed - {"1"})
+moves = re.findall(r"\[display\] window 1 moved to \((-?\d+), (-?\d+)\)", log)
+if left:
+    sys.exit("windows open at the picture besides the terminal: " + ", ".join(left))
+if not moves:
+    sys.exit("the terminal was never moved")
+x, y = map(int, moves[-1])
+for (px, py) in ((320, 228), (100, 90)):
+    if not (px < x or py < y):
+        sys.exit("the terminal at (%d, %d), or its shadow, may cover (%d, %d)" % (x, y, px, py))
+' || fail "the desktop pixels checked are not clear of every window and its shadow"
 python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
