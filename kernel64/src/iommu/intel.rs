@@ -6,18 +6,38 @@
 //! function goes to the unit naming it, else to that one. Each unit has
 //! its own root table, its own domain numbers, its own fault records;
 //! the fault interrupts of all of them come to the one vector.
+//!
+//! Interrupt remapping (K27), when every unit that is used can do it
+//! and `intremap=off` is not on the command line: without it a device's
+//! MSI may name any vector on any CPU - a device can raise another's
+//! interrupts, or the kernel's own. With it every message names an
+//! entry in a unit's table, and the entry names the one requester that
+//! may use it (SVT): a device raises only the interrupts given to it.
+//! Each unit has its own table: an I/O APIC's entries go in the table
+//! of the unit whose scope names it (type 3), a device's in that of the
+//! unit that translates it (`claim`, the same rule as its DMA) - a
+//! message is remapped by the unit it passes through. If any source has
+//! no unit, or the walk up its bridges cannot say what its messages
+//! carry, remapping stays off on every unit, as before. Set up at boot
+//! by `platform::remap_interrupts` before any device has been given a
+//! message; compatibility-format interrupts are then blocked (CFI
+//! clear). Needs queued invalidation, which then also does each unit's
+//! context and IOTLB invalidations (the registers may no longer be used
+//! once it is on).
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel64::acpi::Acpi;
 use kernel64::iotables::Format;
 use kernel64::pci::Address;
-use kernel64::vtd::{self, reg, Dmar, Fault};
+use kernel64::memory::addr::{phys_to_virt, PhysAddr};
+use kernel64::vtd::{self, reg, Dmar, Fault, Source};
 
 use super::{table_page, words, Claim, Unit, PAGE};
+use crate::irqlock::IrqLock;
 use crate::mm;
 
 /// Units whose fault records the interrupt reads.
@@ -27,6 +47,54 @@ const MOST: usize = 8;
 /// which takes no lock (0: none).
 static REGISTERS: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 static CAPS: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
+
+/// `intremap=off` on the command line: interrupt remapping not used,
+/// for diagnosing (an interrupt that does not arrive with it on).
+static INTREMAP_OFF: AtomicBool = AtomicBool::new(false);
+/// Interrupt remapping is on, on every unit: messages and I/O APIC
+/// inputs name entries of the units' tables.
+static REMAPPING: AtomicBool = AtomicBool::new(false);
+
+/// What interrupt remapping needs of each unit, by its slot: kept here,
+/// not in `Intel` (which the shared code holds, under its own lock), so
+/// that a driver's message (`interrupt_entry`) does not wait on the DMA
+/// tables. Lock order: the shared state's, then this one - never the
+/// other way.
+static REMAP: IrqLock<Vec<Remap>> = IrqLock::new(Vec::new());
+
+struct Remap {
+    base: u64,
+    ecap: u64,
+    all: bool,
+    scope: Vec<(u8, u8, u8)>,
+    below: Vec<(u8, u8)>,
+    /// The I/O APICs its DMAR scope names: (id, requester id).
+    io_apics: Vec<(u8, u16)>,
+    /// Queued invalidation, once on: the queue's page, the next free
+    /// descriptor, and the word a wait descriptor writes.
+    queue: Option<(u64, u32, u64)>,
+    /// The interrupt remapping table (physical), once made, and the
+    /// entries given out, by index.
+    table: u64,
+    entries: Vec<[u64; 2]>,
+}
+
+/// Which unit translates (and remaps the messages of) function
+/// `address`: one whose scope names it, or the bus below a bridge it
+/// names; else the one for "all the rest".
+fn claim(all: bool, scope: &[(u8, u8, u8)], below: &[(u8, u8)], address: Address) -> Claim {
+    if scope.contains(&(address.bus, address.device, address.function)) || below.iter().any(|&(first, last)| (first..=last).contains(&address.bus)) {
+        Claim::Named
+    } else if all {
+        Claim::All
+    } else {
+        Claim::No
+    }
+}
+
+/// Each PCI function's interrupt source, by requester id, as the walk
+/// at boot found it (`pci::interrupt_source`).
+static SOURCES: IrqLock<Vec<(u16, Source)>> = IrqLock::new(Vec::new());
 
 fn read32(base: u64, register: usize) -> u32 {
     // SAFETY: a register of the unit, inside its mapped page.
@@ -76,6 +144,8 @@ struct Intel {
     /// inclusive).
     reserved: Vec<(u8, u8, u8, u64, u64)>,
     on: bool,
+    /// Its index in `REMAP` (and `REGISTERS`).
+    slot: usize,
 }
 
 impl Intel {
@@ -101,6 +171,13 @@ impl Intel {
             self.command(reg::WRITE_BUFFER, 0);
             until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0);
         }
+        if let Some(remap) = REMAP.lock().get_mut(self.slot).filter(|r| r.queue.is_some()) {
+            // Queued invalidation on: the registers may not be used.
+            if !remap.submit(&[vtd::queue::context_all(), vtd::queue::iotlb_all()]) {
+                kprintln!("[iommu] the unit at {:#x} did not confirm an invalidation", self.base);
+            }
+            return;
+        }
         write64(self.base, reg::CONTEXT_COMMAND, reg::CONTEXT_INVALIDATE_ALL);
         until(|| read64(self.base, reg::CONTEXT_COMMAND) & (1 << 63) == 0);
         let iotlb = reg::iotlb(self.ecap) + 8;
@@ -121,13 +198,7 @@ impl Unit for Intel {
         true
     }
     fn claims(&self, address: Address) -> Claim {
-        if self.scope.contains(&(address.bus, address.device, address.function)) || self.below.iter().any(|&(first, last)| (first..=last).contains(&address.bus)) {
-            Claim::Named
-        } else if self.all {
-            Claim::All
-        } else {
-            Claim::No
-        }
+        claim(self.all, &self.scope, &self.below, address)
     }
     fn domains(&self) -> u32 {
         reg::domains(self.cap)
@@ -227,7 +298,7 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
             kprintln!("[iommu] more than {MOST} units: the one at {:#x} and those after are not used", unit.registers);
             break;
         }
-        match start(unit.registers, all, (unit.scope.clone(), unit.below.clone()), &dmar, units.len()) {
+        match start(unit.registers, all, (unit.scope.clone(), unit.below.clone()), &dmar, units.len(), unit.io_apics.clone()) {
             Ok((intel, line)) => {
                 units.push(Box::new(intel));
                 lines.push(line);
@@ -242,7 +313,7 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
 }
 
 /// One unit set up: its root table taken, translation off.
-fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8, u8)>), dmar: &Dmar, slot: usize) -> Result<(Intel, String), &'static str> {
+fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8, u8)>), dmar: &Dmar, slot: usize, io_apics: Vec<(u8, u16)>) -> Result<(Intel, String), &'static str> {
     let base = mm::map_mmio(registers, PAGE);
     let (version, cap, ecap) = (read32(base, reg::VERSION), read64(base, reg::CAPABILITY), read64(base, reg::EXTENDED));
     let levels = if reg::walks(cap, 4) {
@@ -256,7 +327,8 @@ fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8,
     // Its RMRRs: those for the functions it claims. (With several units
     // a function's RMRR is kept by each; only the claiming unit maps.)
     let reserved = dmar.reserved.clone();
-    let unit = Intel { base, cap, ecap, levels, root, all, scope, below, reserved, on: false };
+    let remap = Remap { base, ecap, all, scope: scope.clone(), below: below.clone(), io_apics, queue: None, table: 0, entries: Vec::new() };
+    let unit = Intel { base, cap, ecap, levels, root, all, scope, below, reserved, on: false, slot };
     // Off, if the firmware left it on, before the tables change.
     if read32(base, reg::STATUS) & reg::TRANSLATION != 0 {
         let status = read32(base, reg::STATUS);
@@ -268,6 +340,11 @@ fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8,
         return Err("it did not take the root table");
     }
     unit.invalidate();
+    {
+        let mut held = REMAP.lock();
+        held.truncate(slot);
+        held.push(remap);
+    }
     REGISTERS[slot].store(base, Ordering::Relaxed);
     CAPS[slot].store(cap, Ordering::Relaxed);
     let line = alloc::format!(
@@ -299,6 +376,25 @@ fn faults_of(base: u64, cap: u64) {
             let at = first + 16 * index;
             let (low, high) = (read64(base, at), read64(base, at + 8));
             let Some(fault) = Fault::from_words(low, high) else { break };
+            if let Some(entry) = fault.interrupt {
+                // An interrupt refused (remapping on): who sent it, and
+                // which entry it asked for - none for an old-style one.
+                if fault.reason == 0x25 {
+                    kprintln!("[iommu] refused: {:02x}:{:02x}.{} an interrupt - {} (reason {:#04x})", fault.bus, fault.device, fault.function, fault.why(), fault.reason);
+                } else {
+                    kprintln!(
+                        "[iommu] refused: {:02x}:{:02x}.{} an interrupt through entry {entry} - {} (reason {:#04x})",
+                        fault.bus,
+                        fault.device,
+                        fault.function,
+                        fault.why(),
+                        fault.reason
+                    );
+                }
+                write32(base, at + 12, 1 << 31);
+                index = (index + 1) % count;
+                continue;
+            }
             kprintln!(
                 "[iommu] refused: {:02x}:{:02x}.{} {} {:#x} - {} (reason {:#04x})",
                 fault.bus,
@@ -319,4 +415,197 @@ fn faults_of(base: u64, cap: u64) {
     }
     // PFO cleared; PPF clears itself as the records do.
     write32(base, reg::FAULT_STATUS, reg::FAULT_OVERFLOW);
+}
+
+impl Remap {
+    /// Puts `descriptors` on the invalidation queue, then a wait, and
+    /// waits for the unit to have done them. False if it did not.
+    fn submit(&mut self, descriptors: &[[u64; 2]]) -> bool {
+        let Some((queue, mut tail, status)) = self.queue else { return false };
+        // SAFETY: the status word, a page of the unit's, written by the wait.
+        unsafe { (phys_to_virt(PhysAddr::new(status)).as_mut_ptr::<u32>()).write_volatile(0) };
+        for descriptor in descriptors.iter().chain(core::iter::once(&vtd::queue::wait(status, 1))) {
+            let slot = (vtd::queue::tail(tail) / 8) as usize;
+            // SAFETY: a descriptor of the queue (its page, 256 of them).
+            unsafe {
+                words(queue).add(slot).write_volatile(descriptor[0]);
+                words(queue).add(slot + 1).write_volatile(descriptor[1]);
+            }
+            tail = (tail + 1) % vtd::queue::ENTRIES;
+        }
+        self.queue = Some((queue, tail, status));
+        if !reg::coherent(self.ecap) {
+            // SAFETY: as in `Intel::invalidate`.
+            unsafe { core::arch::asm!("wbinvd", options(nostack)) };
+        }
+        write64(self.base, reg::QUEUE_TAIL, vtd::queue::tail(tail));
+        // SAFETY: as above.
+        until(|| unsafe { (phys_to_virt(PhysAddr::new(status)).as_ptr::<u32>()).read_volatile() } == 1)
+    }
+
+    fn command(&self, bit: u32, wanted: u32) -> bool {
+        let status = read32(self.base, reg::STATUS);
+        write32(self.base, reg::COMMAND, reg::command_from(status, bit));
+        until(|| read32(self.base, reg::STATUS) & wanted == wanted)
+    }
+}
+
+/// `intremap=off` was on the command line.
+pub fn intremap_off() {
+    INTREMAP_OFF.store(true, Ordering::Relaxed);
+}
+
+/// Interrupt remapping is on.
+pub fn remapping() -> bool {
+    REMAPPING.load(Ordering::Relaxed)
+}
+
+/// The requester id I/O APIC `id`'s messages carry, as the DMAR says.
+pub fn io_apic_source(id: u8) -> Option<Source> {
+    REMAP.lock().iter().flat_map(|r| r.io_apics.iter()).find(|&&(i, _)| i == id).map(|&(_, requester)| Source::Exact(requester))
+}
+
+/// Where the function with requester id `requester` sends its messages
+/// from, as the walk at boot found (`pci::interrupt_source`). None for
+/// a function the walk did not see.
+pub fn device_source(requester: u16) -> Option<Source> {
+    SOURCES.lock().iter().find(|&&(r, _)| r == requester).map(|&(_, source)| source)
+}
+
+/// The function a source's messages say they come from: a requester's
+/// own, or (behind a bridge to conventional PCI) the first bus's
+/// function 0 - the bus the bridge's alias names.
+fn source_address(source: Source) -> Address {
+    match source {
+        Source::Exact(requester) => Address { bus: (requester >> 8) as u8, device: (requester >> 3 & 0x1F) as u8, function: (requester & 7) as u8 },
+        Source::Buses { first, .. } => Address { bus: first, device: 0, function: 0 },
+    }
+}
+
+/// The unit whose table holds the entries for `source`: by I/O APIC id
+/// (`io_apic`) or, for a device, the unit that translates it.
+fn unit_of(remaps: &[Remap], io_apic: Option<u8>, source: Source) -> Option<usize> {
+    if let Some(id) = io_apic {
+        return remaps.iter().position(|r| r.io_apics.iter().any(|&(i, _)| i == id));
+    }
+    let address = source_address(source);
+    let best = (0..remaps.len()).max_by_key(|&n| claim(remaps[n].all, &remaps[n].scope, &remaps[n].below, address))?;
+    (claim(remaps[best].all, &remaps[best].scope, &remaps[best].below, address) != Claim::No).then_some(best)
+}
+
+/// Readies interrupt remapping, still off: checks every unit can do it,
+/// every I/O APIC (`io_apics`, their ids) is named by a unit and every
+/// device (`sources`) has one; then switches each unit's queued
+/// invalidation on and gives it its (empty) table. Why not, if not -
+/// and then remapping stays off on every unit (one whose queue was
+/// already started keeps it: the invalidations then go through it).
+pub fn prepare_remapping(io_apics: &[u8], sources: Vec<(u16, Source)>) -> Result<(), &'static str> {
+    if INTREMAP_OFF.load(Ordering::Relaxed) {
+        return Err("intremap=off on the command line");
+    }
+    let mut remaps = REMAP.lock();
+    if remaps.is_empty() {
+        return Err("no VT-d unit in use (AMD-Vi's is not used yet)");
+    }
+    if let Some(r) = remaps.iter().find(|r| !reg::remaps_interrupts(r.ecap)) {
+        kprintln!("[iommu] the unit at {:#x} cannot remap interrupts", r.base);
+        return Err("a unit cannot remap interrupts");
+    }
+    if let Some(r) = remaps.iter().find(|r| !reg::queued(r.ecap)) {
+        kprintln!("[iommu] the unit at {:#x} has no queued invalidation", r.base);
+        return Err("a unit has no queued invalidation");
+    }
+    if let Some(id) = io_apics.iter().find(|&&id| unit_of(&remaps, Some(id), Source::Exact(0)).is_none()) {
+        kprintln!("[iommu] no unit's DMAR scope names I/O APIC {id}: its interrupts could not be given entries");
+        return Err("the DMAR does not name every I/O APIC");
+    }
+    if let Some(&(requester, source)) = sources.iter().find(|&&(_, source)| unit_of(&remaps, None, source).is_none()) {
+        kprintln!("[iommu] {requester:#06x}: no unit translates it ({source:?}): its interrupts could not be given entries");
+        return Err("a device has no unit");
+    }
+    *SOURCES.lock() = sources;
+    for remap in remaps.iter_mut() {
+        let (Some(queue), Some(status), Some(table)) = (table_page(true), table_page(true), table_page(true)) else {
+            return Err("no memory for its tables");
+        };
+        // Queued invalidation on: the tail at 0, the queue's address (QS
+        // 0, one page), then QIE.
+        write64(remap.base, reg::QUEUE_TAIL, 0);
+        write64(remap.base, reg::QUEUE_ADDRESS, queue);
+        if !remap.command(reg::QUEUED, reg::QUEUED) {
+            return Err("a unit did not start its invalidation queue");
+        }
+        remap.queue = Some((queue, 0, status));
+        // The table, empty: no entry present yet.
+        write64(remap.base, reg::INTERRUPT_TABLE, vtd::interrupt_table(table));
+        if !remap.command(reg::INTERRUPT_POINTER, reg::INTERRUPT_POINTER) {
+            return Err("a unit did not take its interrupt table");
+        }
+        remap.table = table;
+        if !remap.submit(&[vtd::queue::interrupt_entries()]) {
+            return Err("a unit did not do its first invalidation");
+        }
+    }
+    Ok(())
+}
+
+/// An entry for interrupts from `source` to `vector` on the CPU whose
+/// APIC id is `apic`, in the table of the unit they pass through (that
+/// of I/O APIC `io_apic`, or the device's): its index - the same one
+/// again for the same interrupt (a driver started again). None before
+/// `prepare_remapping`, with no unit for it, or with its table full.
+pub fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vector: u8, level: bool) -> Option<u16> {
+    let mut remaps = REMAP.lock();
+    let unit = unit_of(&remaps, io_apic, source)?;
+    let remap = &mut remaps[unit];
+    if remap.table == 0 {
+        return None;
+    }
+    let entry = vtd::interrupt_entry(apic, vector, level, source);
+    if let Some(index) = remap.entries.iter().position(|&e| e == entry) {
+        return u16::try_from(index).ok();
+    }
+    let index = remap.entries.len();
+    if index >= 1 << vtd::INTERRUPT_ENTRIES_LOG2 {
+        return None;
+    }
+    // SAFETY: entry `index` of the table's page (16 bytes each, 256):
+    // the high half first, the low one - with the present bit - last.
+    unsafe {
+        words(remap.table).add(2 * index + 1).write_volatile(entry[1]);
+        words(remap.table).add(2 * index).write_volatile(entry[0]);
+    }
+    remap.entries.push(entry);
+    // A cached "not present" for it forgotten.
+    if !remap.submit(&[vtd::queue::interrupt_entries()]) {
+        kprintln!("[iommu] the unit at {:#x} did not confirm a new interrupt entry", remap.base);
+    }
+    u16::try_from(index).ok()
+}
+
+/// Interrupt remapping on (IRE) on every unit, compatibility-format
+/// interrupts left blocked (CFI clear). After `prepare_remapping`, and
+/// every source's entry given; the caller rewrites the sources at once.
+/// All or none: if a unit does not switch on, those that did are
+/// switched off again.
+pub fn start_remapping() -> bool {
+    let remaps = REMAP.lock();
+    if remaps.is_empty() || remaps.iter().any(|r| r.table == 0) {
+        return false;
+    }
+    for (n, remap) in remaps.iter().enumerate() {
+        let status = read32(remap.base, reg::STATUS);
+        write32(remap.base, reg::COMMAND, reg::command_from(status, reg::INTERRUPT_REMAPPING) & !reg::COMPATIBILITY);
+        if !until(|| read32(remap.base, reg::STATUS) & reg::INTERRUPT_REMAPPING != 0) {
+            kprintln!("[iommu] the unit at {:#x} did not switch interrupt remapping on", remap.base);
+            for earlier in &remaps[..n] {
+                let status = read32(earlier.base, reg::STATUS);
+                write32(earlier.base, reg::COMMAND, reg::command_from(status, 0) & !reg::INTERRUPT_REMAPPING);
+                until(|| read32(earlier.base, reg::STATUS) & reg::INTERRUPT_REMAPPING == 0);
+            }
+            return false;
+        }
+    }
+    REMAPPING.store(true, Ordering::Relaxed);
+    true
 }

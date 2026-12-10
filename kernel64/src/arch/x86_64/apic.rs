@@ -12,6 +12,7 @@
 //! heartbeat - and must be told "end of interrupt" (EOI) after each one
 //! before it delivers another of the same or lower priority.
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel64::acpi::{Polarity, Trigger};
@@ -264,8 +265,23 @@ pub fn stop_timer() {
 /// the register number to IOREGSEL, then read or write IOWIN.
 pub struct IoApic {
     base: u64,
+    /// Its id (the MADT's): how the DMAR names it, for interrupt
+    /// remapping (K27).
+    pub id: u8,
     pub gsi_base: u32,
     pub inputs: u32,
+}
+
+/// An input routed the old way (compatibility format), as read back:
+/// for interrupt remapping (K27) to give it an entry and rewrite it.
+#[derive(Clone, Copy)]
+pub struct Routed {
+    pub input: u32,
+    pub vector: u8,
+    pub active_low: bool,
+    pub level: bool,
+    pub masked: bool,
+    pub cpu: u8,
 }
 
 const IOREGSEL: u64 = 0x00;
@@ -276,8 +292,8 @@ const REDIRECTION_TABLE: u32 = 0x10;
 impl IoApic {
     /// # Safety
     /// `base` must be an uncached mapping of an I/O APIC's registers.
-    pub unsafe fn new(base: u64, gsi_base: u32) -> IoApic {
-        let mut io = IoApic { base, gsi_base, inputs: 0 };
+    pub unsafe fn new(base: u64, id: u8, gsi_base: u32) -> IoApic {
+        let mut io = IoApic { base, id, gsi_base, inputs: 0 };
         io.inputs = ((io.read(IOAPICVER) >> 16) & 0xFF) + 1;
         // Mask every input until a driver asks for one.
         for input in 0..io.inputs {
@@ -316,9 +332,27 @@ impl IoApic {
     }
 
     /// Sends global interrupt `gsi` to `vector` on the CPU whose local
-    /// APIC id is `cpu`, unmasked.
+    /// APIC id is `cpu`, unmasked. With interrupt remapping on (K27):
+    /// through an entry of the IOMMU's table, which names this I/O APIC
+    /// as its only source; if none can be had, the input stays masked
+    /// and the log says so.
     pub fn route(&self, gsi: u32, vector: u8, polarity: Polarity, trigger: Trigger, cpu: u8) {
         let input = gsi - self.gsi_base;
+        if crate::iommu::remapping() {
+            let routed = Routed {
+                input,
+                vector,
+                active_low: polarity == Polarity::ActiveLow,
+                level: trigger == Trigger::Level,
+                masked: false,
+                cpu,
+            };
+            match crate::iommu::io_apic_source(self.id).and_then(|source| crate::iommu::interrupt_entry(Some(self.id), source, cpu, vector, routed.level)) {
+                Some(index) => self.write_remapped(routed, index),
+                None => kprintln!("[iommu] I/O APIC {} input {input}: no interrupt entry - left off", self.id),
+            }
+            return;
+        }
         let mut low = u32::from(vector); // fixed delivery, physical destination
         if polarity == Polarity::ActiveLow {
             low |= 1 << 13;
@@ -330,5 +364,40 @@ impl IoApic {
         // the mask bit clear) is written.
         self.write(REDIRECTION_TABLE + 2 * input + 1, u32::from(cpu) << 24);
         self.write(REDIRECTION_TABLE + 2 * input, low);
+    }
+
+    /// Every input routed the old way: a vector set (inputs never
+    /// routed hold only the mask bit, `new`'s), not yet remappable.
+    pub fn routed(&self) -> Vec<Routed> {
+        (0..self.inputs)
+            .filter_map(|input| {
+                let low = self.read(REDIRECTION_TABLE + 2 * input);
+                let high = self.read(REDIRECTION_TABLE + 2 * input + 1);
+                (low & 0xFF != 0 && high & 1 << 16 == 0).then_some(Routed {
+                    input,
+                    vector: low as u8,
+                    active_low: low & 1 << 13 != 0,
+                    level: low & 1 << 15 != 0,
+                    masked: low & 1 << 16 != 0,
+                    cpu: (high >> 24) as u8,
+                })
+            })
+            .collect()
+    }
+
+    /// Input `input` off, whatever its format.
+    pub fn mask_input(&self, input: u32) {
+        let register = REDIRECTION_TABLE + 2 * input;
+        self.write(register, self.read(register) | 1 << 16);
+    }
+
+    /// `routed`'s input through interrupt entry `index` (the remappable
+    /// format), masked as `routed` says. High half first: it goes live
+    /// with the low half.
+    pub fn write_remapped(&self, routed: Routed, index: u16) {
+        let (low, high) = kernel64::vtd::remapped_redirection(index, routed.vector, routed.active_low, routed.level, routed.masked);
+        self.write(REDIRECTION_TABLE + 2 * routed.input, low | 1 << 16);
+        self.write(REDIRECTION_TABLE + 2 * routed.input + 1, high);
+        self.write(REDIRECTION_TABLE + 2 * routed.input, low);
     }
 }

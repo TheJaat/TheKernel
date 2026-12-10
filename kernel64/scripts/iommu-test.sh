@@ -62,15 +62,20 @@ IOMMU=${IOMMU:-intel}
 CONTROLLER=${DISK_ON:-nvme}
 echo "Booting x86_64 on a q35 with an IOMMU ($IOMMU), the disk on $CONTROLLER and QEMU's edu device (log: $LOG)..."
 # The IOMMU first: QEMU wants it made before the devices it translates.
-# intremap=off: interrupt remapping is not used (iommu.rs). edu's DMA
+# Interrupt remapping on (K27): every MSI - NVMe's MSI-X, one per queue
+# and CPU - goes through an entry of the unit's table. eim=off: xAPIC
+# ids, all the kernel uses. kernel-irqchip=split: QEMU's remapping under
+# KVM needs the I/O APIC emulated by QEMU (TCG ignores it). edu's DMA
 # reaches 32 bits of address (its default is 28).
 case $IOMMU in
     intel)
-        ARGS="-machine q35 -bios $OVMF -device intel-iommu,intremap=off"
+        ARGS="-machine q35,kernel-irqchip=split -bios $OVMF -device intel-iommu,intremap=on,eim=off"
         # QEMU 10's unit walks 4 levels (48-bit addresses), 8.2's 3 (39-bit).
+        REMAPS=yes
         FOUND='^\[iommu\] VT-d [0-9]+\.[0-9]+ at 0xfed90000: [34]-level tables, [0-9]+ domains$'
         ;;
     amd)
+        REMAPS=no
         # dma-remap=on: QEMU 10's AMD-Vi translates a device's DMA
         # only when asked (its default is off: every device's DMA passes
         # untranslated, the tables never read - bug 2 of iommu-2).
@@ -119,6 +124,9 @@ logged '^\[iommu\] translation on: each device reaches only the memory given to 
 logged "$STARTED" "$CONTROLLER did not start, through the IOMMU"
 # K80's rest: the driver gave the controller the clients' memory itself.
 logged '\[block\] clients. memory mapped for the device through the IOMMU \(K80\): no copies$' "$CONTROLLER copied the clients' memory instead of mapping it for the controller"
+if [ "$REMAPS" = yes ]; then
+    logged '^\[iommu\] interrupt remapping on: each device raises only its own interrupts \([1-9][0-9]* I/O APIC input\(s\) remapped\)$' "interrupt remapping was not switched on"
+fi
 part check | grep -aEq '^disk check: all 10 checks passed$' || fail "disk check failed through the IOMMU"
 part files | grep -aEq '^long: 300 lines, 1200 words, 4692 bytes$' || fail "a file could not be read through the IOMMU"
 part files | grep -aEq '^copy: 300 lines, 1200 words, 4692 bytes$' || fail "a file written through the IOMMU did not read back"

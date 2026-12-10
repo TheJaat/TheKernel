@@ -15,12 +15,18 @@
 //! a fault recorded. A function with no context entry can reach nothing.
 //!
 //! Message-signalled interrupts are not DMA: a write to 0xFEEx_xxxx is
-//! an interrupt, and without interrupt remapping (not used here) it
-//! passes as before.
+//! an interrupt. Without interrupt remapping it passes as before, and a
+//! device can raise any vector on any CPU. With it (the unit's IR, set
+//! up by iommu.rs when it has it), a message names only an entry in the
+//! unit's interrupt remapping table, and the entry says the vector, the
+//! CPU, and the one requester that may use it - so a device can raise
+//! its own interrupts and no others. The I/O APIC's inputs go through
+//! the same table.
 
 use alloc::vec::Vec;
 
 use crate::acpi::{AcpiError, Table};
+pub use crate::pci::Source;
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
@@ -50,6 +56,11 @@ pub struct Unit {
     pub below: Vec<(u8, u8)>,
     /// Its scope as the table says it, paths and all.
     pub paths: Vec<Path>,
+    /// The I/O APICs whose interrupts it remaps: (I/O APIC id, the
+    /// requester id their messages carry) - a scope of type 3. Interrupt
+    /// remapping checks each entry's requester, so an I/O APIC not
+    /// named here cannot be given entries.
+    pub io_apics: Vec<(u8, u16)>,
 }
 
 /// A device scope's path: from bus `bus`, (device, function) steps, each
@@ -88,6 +99,9 @@ pub struct Dmar {
     pub reserved: Vec<(u8, u8, u8, u64, u64)>,
     /// The RMRRs as the table says them: (path, start, end inclusive).
     pub reserved_paths: Vec<(Path, u64, u64)>,
+    /// The firmware says the platform supports interrupt remapping
+    /// (flags bit 0, INTR_REMAP).
+    pub remaps_interrupts: bool,
 }
 
 impl Dmar {
@@ -96,7 +110,7 @@ impl Dmar {
         if body.len() < 12 {
             return Err(AcpiError::BadLength(table.address));
         }
-        let mut dmar = Dmar { address_bits: body[0] + 1, units: Vec::new(), reserved: Vec::new(), reserved_paths: Vec::new() };
+        let mut dmar = Dmar { address_bits: body[0] + 1, units: Vec::new(), reserved: Vec::new(), reserved_paths: Vec::new(), remaps_interrupts: body[1] & 1 != 0 };
         // Width, flags, ten reserved bytes; then the structures: a type
         // (u16), a length (u16), the rest.
         let mut rest = &body[12..];
@@ -117,6 +131,7 @@ impl Dmar {
                         scope: paths.iter().filter_map(one_step).collect(),
                         below: Vec::new(),
                         paths,
+                        io_apics: io_apic_scopes(&entry[16..]),
                     })
                 }
                 // RMRR: segment (6), base (8), limit (16), scopes (24).
@@ -189,6 +204,25 @@ fn one_step(path: &Path) -> Option<(u8, u8, u8)> {
     }
 }
 
+/// The I/O APICs in a list of device scopes (type 3): the enumeration
+/// id is the I/O APIC's id; its requester id the scope's start bus and
+/// its one (device, function) step.
+fn io_apic_scopes(mut bytes: &[u8]) -> Vec<(u8, u16)> {
+    let mut found = Vec::new();
+    while bytes.len() >= 6 {
+        let length = usize::from(bytes[1]);
+        if length < 6 || length > bytes.len() {
+            break;
+        }
+        if bytes[0] == 3 && length >= 8 {
+            let source = u16::from(bytes[5]) << 8 | u16::from(bytes[6] & 0x1F) << 3 | u16::from(bytes[7] & 7);
+            found.push((bytes[4], source));
+        }
+        bytes = &bytes[length..];
+    }
+    found
+}
+
 /// A list of device scopes: type (1), length (1), reserved (2),
 /// enumeration id (1), start bus (1), then (device, function) pairs.
 fn scopes(mut bytes: &[u8]) -> Vec<Path> {
@@ -219,6 +253,13 @@ pub mod reg {
     pub const ROOT_TABLE: usize = 0x20;
     pub const CONTEXT_COMMAND: usize = 0x28;
     pub const FAULT_STATUS: usize = 0x34;
+    /// Queued invalidation (needed for interrupt remapping: the
+    /// interrupt entry cache can be invalidated only through the
+    /// queue): its head, tail and address; the remapping table's.
+    pub const QUEUE_HEAD: usize = 0x80;
+    pub const QUEUE_TAIL: usize = 0x88;
+    pub const QUEUE_ADDRESS: usize = 0x90;
+    pub const INTERRUPT_TABLE: usize = 0xB8;
     pub const FAULT_CONTROL: usize = 0x38;
 
     /// GCMD/GSTS bits: translation on; the root table's address taken;
@@ -226,6 +267,14 @@ pub mod reg {
     pub const TRANSLATION: u32 = 1 << 31;
     pub const ROOT_POINTER: u32 = 1 << 30;
     pub const WRITE_BUFFER: u32 = 1 << 27;
+    /// GCMD/GSTS: queued invalidation on; interrupt remapping on; the
+    /// remapping table's pointer taken (one-shot); compatibility-format
+    /// interrupts let through (never set here: with it clear, an old-
+    /// style message is blocked and reported).
+    pub const QUEUED: u32 = 1 << 26;
+    pub const INTERRUPT_REMAPPING: u32 = 1 << 25;
+    pub const INTERRUPT_POINTER: u32 = 1 << 24;
+    pub const COMPATIBILITY: u32 = 1 << 23;
     /// The status bits that are settings, to be written back with any
     /// command (the specification's own advice: GSTS & 0x96FF_FFFF):
     /// the one-shot ones - root pointer, write-buffer flush, and the
@@ -274,6 +323,13 @@ pub mod reg {
     pub const fn coherent(ecap: u64) -> bool {
         ecap & 1 != 0
     }
+    /// ECAP: queued invalidation (QI), interrupt remapping (IR).
+    pub const fn queued(ecap: u64) -> bool {
+        ecap & (1 << 1) != 0
+    }
+    pub const fn remaps_interrupts(ecap: u64) -> bool {
+        ecap & (1 << 3) != 0
+    }
 }
 
 /// A root-table entry: present, and the context table's address.
@@ -295,6 +351,78 @@ pub const fn table_entry(address: u64, write: bool) -> u64 {
 
 pub const ENTRY_ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 
+/// Interrupt remapping. The table: 2^(S+1) entries of 16 bytes; 256 here
+/// (one 4 KiB page; TheTaaJ's 48 device lines and a few I/O APIC inputs
+/// need far fewer).
+pub const INTERRUPT_ENTRIES_LOG2: u32 = 8;
+
+/// IRTA: the table's address and size (S), xAPIC destinations (EIME 0).
+pub const fn interrupt_table(address: u64) -> u64 {
+    (address & ENTRY_ADDRESS) | (INTERRUPT_ENTRIES_LOG2 - 1) as u64
+}
+
+/// An interrupt remapping table entry (128 bits): present, remapped
+/// (not posted), fixed delivery to the CPU whose local APIC id is
+/// `apic` (physical, xAPIC: DST bits 15:8), `vector`, edge or `level`
+/// triggered - and only from `source`: one requester id (SVT 01, SQ 00:
+/// all 16 bits compared), or a function behind a bridge to conventional
+/// PCI, whose messages carry an alias - any requester on its buses (SVT
+/// 10: SID's bits 15:8 the first bus, 7:0 the last). A message from
+/// another device naming this entry is refused (fault 0x26).
+pub const fn interrupt_entry(apic: u8, vector: u8, level: bool, source: Source) -> [u64; 2] {
+    let low = 1 | (level as u64) << 4 | (vector as u64) << 16 | (apic as u64) << 40;
+    let high = match source {
+        Source::Exact(requester) => requester as u64 | 1 << 18,
+        Source::Buses { first, last } => (first as u64) << 8 | last as u64 | 2 << 18,
+    };
+    [low, high]
+}
+
+/// A remappable MSI (address, data) naming entry `index`: the format
+/// bit (4), the index's bits 14:0 at 19:5 and bit 15 at 2; no subhandle
+/// (SHV 0), so the data is 0.
+pub const fn remapped_message(index: u16) -> (u64, u32) {
+    let index = index as u64;
+    (0xFEE0_0000 | (index & 0x7FFF) << 5 | 1 << 4 | (index >> 15) << 2, 0)
+}
+
+/// An I/O APIC redirection entry in the remappable format: (low, high)
+/// 32-bit halves. Format bit 48; the index's bits 14:0 at 63:49 and bit
+/// 15 at 11; the vector kept in 7:0 (the I/O APIC matches its EOI to a
+/// level-triggered input by it), polarity, trigger and mask as before.
+pub const fn remapped_redirection(index: u16, vector: u8, active_low: bool, level: bool, masked: bool) -> (u32, u32) {
+    let low = vector as u32 | (active_low as u32) << 13 | (level as u32) << 15 | (masked as u32) << 16 | ((index as u32) >> 15) << 11;
+    let high = 1 << 16 | ((index as u32) & 0x7FFF) << 17;
+    (low, high)
+}
+
+/// Queued invalidation's descriptors (128 bits each).
+pub mod queue {
+    /// Every context entry (global, G = 01).
+    pub const fn context_all() -> [u64; 2] {
+        [0x1 | 1 << 4, 0]
+    }
+    /// Every translation (global, G = 01), writes and reads drained.
+    pub const fn iotlb_all() -> [u64; 2] {
+        [0x2 | 1 << 4 | 1 << 6 | 1 << 7, 0]
+    }
+    /// Every cached interrupt entry (global: G 0).
+    pub const fn interrupt_entries() -> [u64; 2] {
+        [0x4, 0]
+    }
+    /// Done: write `data` to `status` (4-byte aligned) when every
+    /// descriptor before this one is (SW).
+    pub const fn wait(status: u64, data: u32) -> [u64; 2] {
+        [0x5 | 1 << 5 | (data as u64) << 32, status & !3]
+    }
+    /// The queue: one 4 KiB page, 256 descriptors (QS 0, 128-bit ones).
+    pub const ENTRIES: u32 = 256;
+    /// IQT: where the next descriptor goes, in bytes.
+    pub const fn tail(index: u32) -> u64 {
+        ((index % ENTRIES) as u64) << 4
+    }
+}
+
 /// The index into a level's table (level 1 = the last, 4 KiB pages).
 pub const fn index(address: u64, level: u32) -> usize {
     ((address >> (12 + 9 * (level - 1))) & 0x1FF) as usize
@@ -310,6 +438,10 @@ pub struct Fault {
     pub device: u8,
     pub function: u8,
     pub write: bool,
+    /// An interrupt-remapping fault (reasons 0x20 to 0x2F): the index of
+    /// the entry the message asked for (FI bits 63:48). None for a DMA
+    /// fault.
+    pub interrupt: Option<u16>,
 }
 
 impl Fault {
@@ -327,6 +459,7 @@ impl Fault {
             function: (source & 7) as u8,
             // T (bit 126): 0 is a write, 1 a read.
             write: (high >> 62) & 1 == 0,
+            interrupt: matches!((high >> 32) & 0xFF, 0x20..=0x2F).then_some((low >> 48) as u16),
         })
     }
 
@@ -340,6 +473,14 @@ impl Fault {
             0x05 => "not writable",
             0x06 => "not readable",
             0x07 => "a missing page table",
+            0x20 => "an interrupt entry past the table",
+            0x21 => "an interrupt entry not present",
+            0x22 => "a bad interrupt entry",
+            0x23 => "the interrupt table not reachable",
+            0x24 => "a bad remappable message",
+            0x25 => "a compatibility-format interrupt, blocked",
+            0x26 => "an interrupt entry for another source",
+            0x27 => "a bad posted-interrupt entry",
             _ => "a fault",
         }
     }
@@ -440,7 +581,8 @@ mod tests {
     fn qemus_table_has_one_unit_for_every_function() {
         let dmar = Dmar::parse(&table(&qemu())).unwrap();
         assert_eq!(dmar.address_bits, 48);
-        assert_eq!(dmar.units, alloc::vec![Unit { registers: 0xFED9_0000, segment: 0, all: true, scope: Vec::new(), below: Vec::new(), paths: Vec::new() }]);
+        assert_eq!(dmar.units, alloc::vec![Unit { registers: 0xFED9_0000, segment: 0, all: true, scope: Vec::new(), below: Vec::new(), paths: Vec::new(), io_apics: Vec::new() }]);
+        assert!(dmar.remaps_interrupts, "flags bit 0");
         assert_eq!(dmar.unit_for(0, 3, 0).unwrap().registers, 0xFED9_0000);
     }
 
@@ -544,6 +686,83 @@ mod tests {
     }
 
     #[test]
+    fn qemus_unit_with_interrupt_remapping_names_its_io_apic() {
+        // QEMU's with intremap=on: the unit's scope names I/O APIC 0 as
+        // requester ff:00.0 (its pseudo bus and devfn).
+        let mut body = alloc::vec![47u8, 1];
+        body.extend_from_slice(&[0; 10]);
+        let mut unit = alloc::vec![0u8, 0, 24, 0, 1, 0, 0, 0];
+        unit.extend_from_slice(&0xFED9_0000u64.to_le_bytes());
+        unit.extend_from_slice(&[3, 8, 0, 0, 0, 0xFF, 0, 0]);
+        body.extend_from_slice(&unit);
+        let dmar = Dmar::parse(&table(&body)).unwrap();
+        assert_eq!(dmar.units[0].io_apics, alloc::vec![(0, 0xFF00)]);
+        assert!(dmar.units[0].scope.is_empty(), "an I/O APIC is not a PCI function");
+        // Without the flag: the firmware does not offer it.
+        body[1] = 0;
+        assert!(!Dmar::parse(&table(&body)).unwrap().remaps_interrupts);
+    }
+
+    #[test]
+    fn an_interrupt_entry_names_its_cpu_vector_and_one_source() {
+        let [low, high] = interrupt_entry(3, 0x41, false, Source::Exact(0x0018));
+        assert_eq!(low & 1, 1, "present");
+        assert_eq!(low & 1 << 15, 0, "remapped, not posted");
+        assert_eq!((low >> 2) & 1, 0, "physical destination");
+        assert_eq!((low >> 4) & 1, 0, "edge");
+        assert_eq!((low >> 5) & 7, 0, "fixed delivery");
+        assert_eq!((low >> 16) & 0xFF, 0x41);
+        assert_eq!((low >> 40) & 0xFF, 3, "xAPIC id in DST 15:8");
+        assert_eq!(high & 0xFFFF, 0x0018, "the requester");
+        assert_eq!((high >> 16) & 3, 0, "SQ: all 16 bits compared");
+        assert_eq!((high >> 18) & 3, 1, "SVT: verify the requester");
+        let [level, _] = interrupt_entry(0, 0x31, true, Source::Exact(0xFF00));
+        assert_eq!((level >> 4) & 1, 1, "level");
+        // Behind a bridge to conventional PCI: buses 2 to 3, SVT 10.
+        let [_, buses] = interrupt_entry(0, 0x31, false, Source::Buses { first: 2, last: 3 });
+        assert_eq!(buses & 0xFFFF, 0x0203, "SID: first bus, last bus");
+        assert_eq!((buses >> 18) & 3, 2, "SVT: verify the bus");
+        assert_eq!(interrupt_table(0x1234_5000), 0x1234_5000 | 7, "256 entries: S = 7");
+    }
+
+    #[test]
+    fn remappable_messages_and_redirections_carry_the_index() {
+        assert_eq!(remapped_message(0), (0xFEE0_0010, 0));
+        assert_eq!(remapped_message(5), (0xFEE0_0000 | 5 << 5 | 1 << 4, 0));
+        assert_eq!(remapped_message(0x8001), (0xFEE0_0000 | 1 << 5 | 1 << 4 | 1 << 2, 0), "bit 15 at 2");
+        let (low, high) = remapped_redirection(9, 0x21, true, true, true);
+        assert_eq!(low & 0xFF, 0x21);
+        assert_eq!(low & (1 << 13 | 1 << 15 | 1 << 16), 1 << 13 | 1 << 15 | 1 << 16);
+        assert_eq!(high, 1 << 16 | 9 << 17, "format bit 48; index 14:0 at 63:49");
+        assert_eq!(remapped_redirection(0x8000, 0x21, false, false, false).0 & 1 << 11, 1 << 11, "index bit 15 at 11");
+    }
+
+    #[test]
+    fn queued_invalidation_descriptors() {
+        assert_eq!(queue::context_all(), [0x11, 0]);
+        assert_eq!(queue::iotlb_all(), [0xD2, 0]);
+        assert_eq!(queue::interrupt_entries(), [0x4, 0]);
+        assert_eq!(queue::wait(0x2000_0040, 7), [0x25 | 7 << 32, 0x2000_0040]);
+        assert_eq!(queue::tail(1), 0x10);
+        assert_eq!(queue::tail(256), 0, "the queue wraps");
+        assert!(reg::queued(1 << 1) && reg::remaps_interrupts(1 << 3));
+        assert!(!reg::remaps_interrupts(1 << 1));
+    }
+
+    #[test]
+    fn an_interrupt_remapping_fault_says_its_entry() {
+        // Reason 0x26 (another source's entry), index 4, from 00:03.0.
+        let fault = Fault::from_words(4 << 48, 1 << 63 | 0x26 << 32 | 0x0018).unwrap();
+        assert_eq!(fault.interrupt, Some(4));
+        assert_eq!((fault.bus, fault.device, fault.function), (0, 3, 0));
+        assert_eq!(fault.why(), "an interrupt entry for another source");
+        let blocked = Fault::from_words(0, 1 << 63 | 0x25 << 32 | 0x0018).unwrap();
+        assert_eq!(blocked.why(), "a compatibility-format interrupt, blocked");
+        // A DMA fault has none.
+        assert_eq!(Fault::from_words(0x1000, 1 << 63 | 0x05 << 32).unwrap().interrupt, None);
+    }
+
+    #[test]
     fn a_structure_longer_than_the_table_is_refused() {
         let mut body = qemu();
         body[14] = 200; // the unit's length
@@ -584,7 +803,7 @@ mod tests {
         // A write by 00:04.0 to a page mapped read-only (reason 5).
         let high = 1u64 << 63 | 0x05u64 << 32 | (4 << 3);
         let fault = Fault::from_words(0x10_0abc, high).unwrap();
-        assert_eq!(fault, Fault { address: 0x10_0000, reason: 5, bus: 0, device: 4, function: 0, write: true });
+        assert_eq!(fault, Fault { address: 0x10_0000, reason: 5, bus: 0, device: 4, function: 0, write: true, interrupt: None });
         assert_eq!(fault.why(), "not writable");
         let read = Fault::from_words(0, 1 << 63 | 1 << 62 | 0x0101).unwrap();
         assert!(!read.write);

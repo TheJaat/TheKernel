@@ -138,7 +138,18 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     report_platform(&platform);
     // The IOMMU (K27), its tables made, translation still off: devices
     // get their domains as they are handed out (`devices::offer`).
-    report_iommu(iommu::init(info.acpi_rsdp));
+    let found = iommu::init(info.acpi_rsdp);
+    let units = matches!(found, iommu::Found::Units(_));
+    report_iommu(found);
+    // Interrupt remapping (K27): before any device is given a message,
+    // and before interrupts are on (the I/O APICs' inputs are
+    // rewritten). Only VT-d's for now; an AMD-Vi unit says why not.
+    if units {
+        match arch::platform::remap_interrupts() {
+            Ok(inputs) => kprintln!("[iommu] interrupt remapping on: each device raises only its own interrupts ({inputs} I/O APIC input(s) remapped)"),
+            Err(why) => kprintln!("[iommu] interrupt remapping not used - {why}: a device's message may raise any interrupt"),
+        }
+    }
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -965,6 +976,12 @@ fn report_platform(p: &arch::platform::Report) {
 /// The kernel's own options on its command line; the rest is init's.
 /// Read before the first program is loaded.
 fn options(line: &str) {
+    // Interrupt remapping off (K27), to tell whether it is why an
+    // interrupt does not arrive.
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "intremap=off") {
+        iommu::intremap_off();
+    }
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");

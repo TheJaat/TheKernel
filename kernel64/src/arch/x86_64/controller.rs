@@ -28,10 +28,25 @@ impl InterruptController for LocalApic {
     /// CPU `cpu` (round the CPUs there are; MSI and MSI-X write the
     /// same). A device's several queues each on a CPU of its own (K79):
     /// their interrupts taken, and their waiters woken, in parallel.
-    fn message(&self, cpu: usize, _requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
+    /// With interrupt remapping on (K27), the message names an entry of
+    /// the IOMMU's table instead, made for this vector and CPU and for
+    /// `requester` alone: another device's message naming it is refused.
+    /// None if no entry can be had (the driver then has no interrupt).
+    fn message(&self, cpu: usize, requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
         let (n, line) = interrupts::allocate_device_line()?;
         let (vector, boot) = platform::device_vector(n);
         let apic = smp::apic_id_of(cpu).map_or(boot, |id| id as u8);
+        if crate::iommu::remapping() {
+            // Its own requester id, or the alias a bridge to
+            // conventional PCI gives it (found at boot).
+            let source = crate::iommu::device_source(requester).unwrap_or(kernel64::vtd::Source::Exact(requester));
+            let Some(index) = crate::iommu::interrupt_entry(None, source, apic, vector, false) else {
+                kprintln!("[iommu] {requester:#06x}: no interrupt entry left - its message not given");
+                return None;
+            };
+            let (address, data) = kernel64::vtd::remapped_message(index);
+            return Some((line, address, data));
+        }
         let (address, data) = kernel64::pci::msi_message(apic, vector);
         Some((line, address, data))
     }

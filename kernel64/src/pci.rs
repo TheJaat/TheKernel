@@ -636,6 +636,78 @@ pub fn msi_message(apic: u8, vector: u8) -> (u64, u32) {
     (0xFEE0_0000 | u64::from(apic) << 12, u32::from(vector))
 }
 
+/// Who a function's DMA and messages say they come from, as the IOMMU
+/// sees them (K27, interrupt remapping): its own requester id - or, if a
+/// bridge on its way up re-issues them, an alias. A conventional PCI
+/// bus does not carry requester ids at all: the bridge onto PCI Express
+/// makes up one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Exactly this requester id (VT-d's SVT 01, all 16 bits).
+    Exact(u16),
+    /// Any requester on buses `first..=last` (SVT 10): for a function
+    /// behind a bridge to conventional PCI or PCI-X, whose messages may
+    /// carry the bridge's id, the id it makes up (secondary bus, 00.0),
+    /// or - PCI-X - the function's own. The functions on one
+    /// conventional bus cannot be told apart by the IOMMU anyway.
+    Buses { first: u8, last: u8 },
+}
+
+/// PCI Express capability: its id, and the device/port types in it that
+/// are bridges.
+const CAPABILITY_EXPRESS: u8 = 0x10;
+const PORT_ROOT: u8 = 0x4;
+const PORT_UPSTREAM: u8 = 0x5;
+const PORT_DOWNSTREAM: u8 = 0x6;
+/// PCI Express to PCI or PCI-X: requests from below take the id
+/// (secondary bus, device 0, function 0).
+const PORT_TO_PCI: u8 = 0x7;
+/// PCI or PCI-X to PCI Express (a reverse bridge): requests from below
+/// take the bridge's own id.
+const PORT_FROM_PCI: u8 = 0x8;
+
+/// Where `target`'s messages come from, walking up through the bridges
+/// in `devices` (a scan's: every function, bridges included) to a root
+/// bus - bus `root` and those no bridge leads to that are a host
+/// bridge's own. As Linux's pci_for_each_dma_alias does, and VT-d's
+/// specification (section 5.1.1) describes. Err - and why - if the walk
+/// cannot decide: a bus no bridge leads to that is not the root, a
+/// bridge of a kind it does not know, or a loop.
+pub fn interrupt_source(config: &mut impl ConfigSpace, devices: &[Device], target: Address, root: u8) -> Result<Source, &'static str> {
+    let own = target.requester();
+    let mut alias: Option<u16> = None;
+    let mut at = target;
+    for _ in 0..256 {
+        if at.bus == root {
+            return Ok(match alias {
+                None => Source::Exact(own),
+                Some(alias) => {
+                    let (a, b) = ((alias >> 8) as u8, target.bus);
+                    Source::Buses { first: a.min(b), last: a.max(b) }
+                }
+            });
+        }
+        let bridge = devices
+            .iter()
+            .filter(|d| d.header_type == 1)
+            .find(|d| (config.read32(d.address, BRIDGE_BUSES) >> 8) as u8 == at.bus)
+            .ok_or("a bus no bridge leads to")?;
+        let express = capabilities(config, bridge.address).into_iter().find(|&(id, _)| id == CAPABILITY_EXPRESS);
+        match express.map(|(_, offset)| (config.read16(bridge.address, offset + 2) >> 4) as u8 & 0xF) {
+            // A PCI Express port: requests pass with their own id.
+            Some(PORT_ROOT | PORT_UPSTREAM | PORT_DOWNSTREAM) => {}
+            Some(PORT_TO_PCI) => alias = Some(u16::from(at.bus) << 8),
+            Some(PORT_FROM_PCI) => alias = Some(bridge.address.requester()),
+            Some(_) => return Err("a bridge of a kind not known"),
+            // No PCI Express capability: a conventional PCI-to-PCI
+            // bridge, which takes requests over as its own.
+            None => alias = Some(bridge.address.requester()),
+        }
+        at = bridge.address;
+    }
+    Err("a loop of bridges")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,5 +1080,85 @@ mod tests {
         bus.0.insert(at(0, 3, 0), f);
         set_bar(&mut bus, at(0, 3, 0), 0, 0x80_1000_4000, true);
         assert_eq!(bar(&mut bus, at(0, 3, 0), 0), Some(Bar::Memory { base: 0x80_1000_4000, size: 0x4000, prefetchable: false }));
+    }
+
+    /// A bridge numbered `primary` -> `secondary..=subordinate`, with a
+    /// PCI Express capability of port type `port` (None: conventional).
+    fn numbered_bridge(primary: u8, secondary: u8, subordinate: u8, port: Option<u8>) -> Function {
+        let mut f = bridge();
+        f.words[6] = u32::from(subordinate) << 16 | u32::from(secondary) << 8 | u32::from(primary);
+        if let Some(port) = port {
+            f.words[1] |= u32::from(STATUS_CAPABILITIES) << 16;
+            f.words[0x34 / 4] = 0x40;
+            f.words[0x40 / 4] = u32::from(port) << 20 | u32::from(CAPABILITY_EXPRESS);
+        }
+        f
+    }
+
+    fn walk(bus: &mut Bus, target: Address) -> Result<Source, &'static str> {
+        let devices = scan(bus);
+        interrupt_source(bus, &devices, target, 0)
+    }
+
+    #[test]
+    fn a_function_behind_express_ports_keeps_its_own_id() {
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 0, 0), function(0x8086, 0x29C0, 0x06_00_00, false));
+        bus.0.insert(at(0, 4, 0), function(0x1B36, 0x0010, 0x01_08_02, false));
+        // Root port -> switch upstream -> downstream -> NVMe on bus 3.
+        bus.0.insert(at(0, 1, 0), numbered_bridge(0, 1, 3, Some(PORT_ROOT)));
+        bus.0.insert(at(1, 0, 0), numbered_bridge(1, 2, 3, Some(PORT_UPSTREAM)));
+        bus.0.insert(at(2, 0, 0), numbered_bridge(2, 3, 3, Some(PORT_DOWNSTREAM)));
+        bus.0.insert(at(3, 0, 0), function(0x1B36, 0x0010, 0x01_08_02, false));
+        assert_eq!(walk(&mut bus, at(0, 4, 0)), Ok(Source::Exact(0x0020)), "on the root bus");
+        assert_eq!(walk(&mut bus, at(3, 0, 0)), Ok(Source::Exact(0x0300)));
+    }
+
+    #[test]
+    fn behind_a_bridge_to_pci_messages_carry_an_alias() {
+        let mut bus = Bus::default();
+        // Root port 00:1c.0 -> PCIe-to-PCI bridge 01:00.0 -> bus 2, an
+        // old card at 02:03.0.
+        bus.0.insert(at(0, 0x1C, 0), numbered_bridge(0, 1, 2, Some(PORT_ROOT)));
+        bus.0.insert(at(1, 0, 0), numbered_bridge(1, 2, 2, Some(PORT_TO_PCI)));
+        bus.0.insert(at(2, 3, 0), function(0x8086, 0x100E, 0x02_00_00, false));
+        // Alias 02:00.0: bus 2 alone.
+        assert_eq!(walk(&mut bus, at(2, 3, 0)), Ok(Source::Buses { first: 2, last: 2 }));
+        // A conventional PCI-to-PCI bridge under it, 02:04.0 -> bus 3:
+        // the outer bridge's alias (bus 2) wins - buses 2 to 3.
+        bus.0.get_mut(&at(1, 0, 0)).unwrap().words[6] = 3 << 16 | 2 << 8 | 1;
+        bus.0.get_mut(&at(0, 0x1C, 0)).unwrap().words[6] = 3 << 16 | 1 << 8;
+        bus.0.insert(at(2, 4, 0), numbered_bridge(2, 3, 3, None));
+        bus.0.insert(at(3, 0, 0), function(0x8086, 0x100E, 0x02_00_00, false));
+        assert_eq!(walk(&mut bus, at(3, 0, 0)), Ok(Source::Buses { first: 2, last: 3 }));
+    }
+
+    #[test]
+    fn a_conventional_bridge_and_a_reverse_one_lend_their_own_id() {
+        let mut bus = Bus::default();
+        // A conventional bridge on the root bus, 00:1e.0 -> bus 5.
+        bus.0.insert(at(0, 0x1E, 0), numbered_bridge(0, 5, 5, None));
+        bus.0.insert(at(5, 1, 0), function(0x8086, 0x100E, 0x02_00_00, false));
+        assert_eq!(walk(&mut bus, at(5, 1, 0)), Ok(Source::Buses { first: 0, last: 5 }), "alias 00:1e.0");
+        // A reverse bridge (PCI to PCI Express), 00:1f.0 -> bus 6.
+        bus.0.insert(at(0, 0x1F, 0), numbered_bridge(0, 6, 6, Some(PORT_FROM_PCI)));
+        bus.0.insert(at(6, 0, 0), function(0x8086, 0x10D3, 0x02_00_00, false));
+        assert_eq!(walk(&mut bus, at(6, 0, 0)), Ok(Source::Buses { first: 0, last: 6 }));
+    }
+
+    #[test]
+    fn a_walk_that_cannot_decide_says_why() {
+        let mut bus = Bus::default();
+        // Bus 7 with no bridge to it (another host bridge's root bus).
+        bus.0.insert(at(7, 0, 0), function(0x8086, 0x100E, 0x02_00_00, false));
+        assert_eq!(walk(&mut bus, at(7, 0, 0)), Err("a bus no bridge leads to"));
+        // A bridge whose port type is not a bridge's (an endpoint's, 0).
+        bus.0.insert(at(0, 2, 0), numbered_bridge(0, 7, 7, Some(0)));
+        assert_eq!(walk(&mut bus, at(7, 0, 0)), Err("a bridge of a kind not known"));
+        // A bridge that says it leads to its own bus: a loop.
+        let mut bus = Bus::default();
+        bus.0.insert(at(4, 0, 0), numbered_bridge(4, 4, 4, Some(PORT_DOWNSTREAM)));
+        bus.0.insert(at(4, 1, 0), function(0x8086, 0x100E, 0x02_00_00, false));
+        assert_eq!(walk(&mut bus, at(4, 1, 0)), Err("a loop of bridges"));
     }
 }

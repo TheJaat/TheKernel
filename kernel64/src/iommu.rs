@@ -31,7 +31,10 @@
 //! This file is what the three kinds share: the domains, their windows,
 //! and the walk of their page tables (kernel64::iotables, one walk for
 //! three encodings). Each kind's registers, commands and tables are its
-//! own module, behind `Unit`. Interrupt remapping is not used.
+//! own module, behind `Unit`.
+//!
+//! Interrupt remapping: VT-d's, per unit (iommu/intel.rs); AMD-Vi's and
+//! the SMMU's (an ARM machine's ITS isolates by itself) are not used.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -51,6 +54,8 @@ mod amd;
 mod arm;
 #[cfg(target_arch = "x86_64")]
 mod intel;
+#[cfg(target_arch = "x86_64")]
+pub use intel::{device_source, interrupt_entry, intremap_off, io_apic_source, prepare_remapping, remapping, start_remapping};
 
 /// Where programs' memory goes in a device's addresses (K80): from
 /// 16 MiB - above anything an ISA-era limit reaches - up to 4 GiB, so
