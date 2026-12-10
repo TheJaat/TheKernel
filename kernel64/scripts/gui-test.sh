@@ -229,10 +229,10 @@ steps="$steps ctrl-shift-t see:pane,1,opened see:[shell],a,new,pane $(keys 'echo
 # right half split top and bottom; `exit` there closes it.
 steps="$steps ctrl-pgup see:tab,1,of,2 ctrl-pgdn see:tab,2,of,2 ctrl-shift-d see:pane,2,opened"
 steps="$steps ctrl-shift-e see:pane,below,this,one see:pane,3,opened $(keys 'exit') ret see:pane,3's,shell,has,ended"
-# Then Ctrl+Shift+W closes pane 1 (the keys went back to it). Not `exit`
-# there: pane 1's shell started panes 2 and 3, and its exit does not
-# close its pane (term-4's journal, bug 4: open).
-steps="$steps ctrl-shift-w see:pane,1,closed"
+# Then `exit` in pane 1 (the keys went back to it), whose shell started
+# panes 2 and 3: it closes like any other (term-5), pane 2 taking its
+# number; Ctrl+Shift+W closes that, the tab's last.
+steps="$steps $(keys 'exit') ret see:pane,1's,shell,has,ended ctrl-shift-w see:pane,1,closed"
 # The light theme (K231, term-4): the terminal's own colours dark on pale,
 # drawn again in them; and dark again.
 steps="$steps $(keys 'display theme light') ret see:window,1:,light,theme,on !screendump,$LOG.light.ppm"
@@ -400,7 +400,8 @@ print("panes 2 and 3 (term-4):", two, three)
 sys.exit(0 if ok else 1)
 ' "$LOG" || fail "Ctrl+Shift+E did not split pane 2 top and bottom (term-4)"
 said "\\[term\\] window 1: pane 3's shell has ended - its pane closes" "the lower pane's shell's exit did not close it (term-4)"
-said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's first pane (K271)"
+said "\\[term\\] window 1: pane 1's shell has ended - its pane closes" "exit in the pane whose shell opened the others did not close it (term-5)"
+said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's last pane (K271)"
 said '\[term\] window 1: light theme on' "display theme light did not reach the terminal (term-4)"
 said '\[term\] window 1: light theme off' "display theme dark did not reach the terminal (term-4)"
 light_cells() {
