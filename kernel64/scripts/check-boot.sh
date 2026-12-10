@@ -73,8 +73,27 @@ if [ "$ARCH" = pc ]; then
     # leaves room for a boot whose every window the host delayed (the
     # clock then uses the stated rate, so only this check would notice).
     rate=$(grep -a "\[irq\] APIC timer at" "$LOG" | head -1)
-    printf '%s' "$rate" | grep -qE "TSC [0-9]+ Hz: (stated by the hypervisor|stated by the CPU|measured against the PIT)" \
+    printf '%s' "$rate" | grep -qE "TSC [0-9]+ Hz: (stated by the hypervisor|stated by KVM|stated by the CPU|measured against the PIT)" \
         || fail "the TSC's rate does not say where it came from"
+    # tsc-2: a rate only the PIT measured is refined against the CMOS
+    # clock: two second edges 4 s apart, starting after the selftests.
+    # Required where the boot lasts minutes (CHECK_REFINE=1, boot64-test's
+    # main boot); smp64-test's short boots - 20 CPUs under TCG - end
+    # before it. Wherever it says it refined: sure to 20 ppm (the
+    # kernel's own bound), and within 1000 ppm of the PIT's rate, the
+    # bound tsc-1 holds a stated rate to - for the same reason: the PIT's
+    # windows are that good even on a loaded host, and a CMOS clock
+    # further off is not keeping time.
+    refined=$(grep -a "\[clock\] the TSC's rate refined" "$LOG" | head -1)
+    if [ -n "$refined" ]; then
+        sure=$(printf '%s' "$refined" | sed -n 's/.*to within \([0-9]*\) ppm.*/\1/p')
+        [ -n "$sure" ] && [ "$sure" -le 20 ] || fail "the refined TSC rate is not sure to 20 ppm: $refined"
+        off=$(printf '%s' "$refined" | sed -n "s/.*the PIT's was \([-+][0-9]*\) ppm.*/\1/p")
+        [ -n "$off" ] && [ "${off#[-+]}" -le 1000 ] || fail "the refined TSC rate is over 1000 ppm from the PIT's: $refined"
+    elif [ "${CHECK_REFINE:-0}" = 1 ] && printf '%s' "$rate" | grep -q "measured against the PIT"; then
+        grep -qa "\[clock\] the TSC's rate not refined" "$LOG" \
+            || fail "the TSC's rate, measured against the PIT, was never refined against the CMOS clock (tsc-2)"
+    fi
     ppm=$(printf '%s' "$rate" | sed -n 's/.*(\([-+][0-9]*\) ppm).*/\1/p')
     if [ -n "$ppm" ]; then
         [ "${ppm#[-+]}" -le 1000 ] || fail "the PIT measured the TSC $ppm ppm from the rate stated"

@@ -194,6 +194,25 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Kill: ending a program from outside, whatever it is doing.
     selftest::kill();
 
+    // The TSC's rate, when only the PIT measured it: refined against the
+    // CMOS clock over its next few seconds (tsc-2), by a thread of its
+    // own that sleeps between the two edges it times. Started after the
+    // selftests: its stack, freed when it ends, would otherwise show in
+    // their counts of free frames (`selftest::files` and `kill` failed
+    // so under TCG). And it stays, asleep, once done - as "alarms" does
+    // (alarms.rs): ending during the boot test's programs, it made the
+    // last `ps` count a thread fewer than the first, which the test
+    // takes for a leak (TCG again). A 64 KiB stack, and only on machines
+    // where nothing states the rate.
+    if platform.source == kernel64::tscrate::Source::Pit {
+        threads::spawn("tsc rate", || {
+            kprintln!("{}", arch::platform::refine_tsc_rate());
+            loop {
+                threads::sleep(interrupts::HZ * 3600);
+            }
+        });
+    }
+
     start_init(info);
 
     // Only in a build with one of the `fault-*` features: proves each
@@ -930,6 +949,12 @@ fn report_platform(p: &arch::platform::Report) {
             kernel64::tscrate::ppm(tsc, p.tsc_hz)
         ),
         None => String::from(p.source.describe()),
+    };
+    // kvmclock's scale is everybody's only when KVM says the TSC is
+    // stable on every vCPU (tsc-2): said, so a log shows which it was.
+    let source = match p.source {
+        kernel64::tscrate::Source::KvmClock if !arch::platform::kvmclock_stable() => source + " (KVM did not mark the TSC stable)",
+        _ => source,
     };
     kprintln!(
         "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
