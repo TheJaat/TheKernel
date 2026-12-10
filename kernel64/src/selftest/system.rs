@@ -262,3 +262,40 @@ pub fn serial() {
     kprintln!("[selftest] serial: {written} bytes by {taken} transmit interrupts in {waited} ticks; {asked} lost ones asked again");
     assert!(written >= line.len() as u64, "the transmit interrupt wrote {written} of {} bytes", line.len());
 }
+
+/// What a kernel line costs its caller (console-fast-1): the time
+/// `kprintln!` takes to return, for a line on its own, and for one
+/// behind a queue of programs' output. Measured, not checked: the
+/// numbers go in the log for the journal and `boot-timeline` to
+/// compare. Under KVM every access to the 16550 is a VM exit, so this
+/// is what showed the serial port's cost.
+pub fn console_cost() {
+    const LINES: u64 = 8;
+    let hz = arch::clock_hz().max(1) as u128;
+    let micros = |ticks: u64| (ticks as u128 * 1_000_000 / hz) as u64;
+    // The caller's own time, interrupts off: an interrupt landing here
+    // (the port's own, writing earlier lines) is not the line's cost.
+    let were_enabled = arch::disable_interrupts();
+    let start = arch::clock();
+    for line in 1..=LINES {
+        kprintln!("[selftest] console: line {line} of {LINES}, written to time a kernel line");
+    }
+    let alone = micros(arch::clock() - start) / LINES;
+    arch::restore_interrupts(were_enabled);
+    // Then one behind 2 KiB of programs' output.
+    let filler = [b'.'; 63];
+    for _ in 0..32 {
+        crate::console::write_later(0, &filler);
+        crate::console::write_later(0, b"\n");
+    }
+    let were_enabled = arch::disable_interrupts();
+    let start = arch::clock();
+    kprintln!("[selftest] console: a line behind 2 KiB of programs' output");
+    let behind = micros(arch::clock() - start);
+    arch::restore_interrupts(were_enabled);
+    // And the polled path every last word takes, straight to the port.
+    let start = arch::clock();
+    crate::console::write_polled("[selftest] console: a line of 72 bytes, written polled as a panic writes\n");
+    let polled = micros(arch::clock() - start);
+    kprintln!("[selftest] console: a kernel line took {alone} us on its own (of {LINES}), {behind} us behind 2 KiB queued; {polled} us polled");
+}
