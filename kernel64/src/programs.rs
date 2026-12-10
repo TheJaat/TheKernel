@@ -106,6 +106,8 @@ pub static AHCI: &[u8] = program!("ahci");
 pub static NVME: &[u8] = program!("nvme");
 /// The Intel Ethernet card's driver.
 pub static E1000: &[u8] = program!("e1000");
+/// Realtek's RTL8111/8168 Ethernet card's driver (K6).
+pub static RTL8168: &[u8] = program!("rtl8168");
 /// The USB bus driver (an xHCI controller and its hubs), and its class
 /// drivers: keyboards and mice, sticks (K78).
 pub static USB: &[u8] = program!("usb");
@@ -190,6 +192,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("ahci", AHCI),
     ("nvme", NVME),
     ("e1000", E1000),
+    ("rtl8168", RTL8168),
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
@@ -234,6 +237,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("ahci", AHCI),
     ("nvme", NVME),
     ("e1000", E1000),
+    ("rtl8168", RTL8168),
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
