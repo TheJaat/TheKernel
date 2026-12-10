@@ -956,6 +956,11 @@ fn report_platform(p: &arch::platform::Report) {
         kernel64::tscrate::Source::KvmClock if !arch::platform::kvmclock_stable() => source + " (KVM did not mark the TSC stable)",
         _ => source,
     };
+    // tsc-3: how many PIT windows were taken, how many came clean (the
+    // vCPU not stopped at their start or end), and how far apart the
+    // kept ones were.
+    let (taken, short, long, spread) = arch::platform::pit_windows();
+    let source = alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm");
     kprintln!(
         "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
         p.timer_hz,
