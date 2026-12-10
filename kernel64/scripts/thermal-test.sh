@@ -36,7 +36,8 @@
 #           apart: about a minute) and closed after. `lid` shows the
 #           default - suspend, which this machine (no \_S3) cannot, so nothing
 #           - `lid off` sets switching off, and the close then switches
-#           the machine off through init.
+#           the machine off through init. `powerwatch 2 &` (K159),
+#           started first, is told the lid open, then closed.
 set -u
 ISO=$1
 DISK=$2
@@ -77,7 +78,7 @@ has "$LOG.2" '^\[power\] thermal: \\_TZ_\.TZ00 at 105\.0 °C, at or over its cri
 has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off cleanly"
 
 echo "Booting on a fake battery (log: $LOG.3)..."
-STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~"
+STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
@@ -88,6 +89,11 @@ has "$LOG.3" '^profile: balanced - ' "profile balanced did not leave auto"
 # battery-2: the shell's `battery`, power's Batteries through init:
 # 30000 of 45000 mWh is 66%, at 10000 mW three hours left.
 has "$LOG.3" '^battery: 66%, discharging at 10000 mW, 3:00 left; on battery$' "the shell's battery did not show the battery"
+# K159: a program watching the power events is told the state first -
+# the source and the charge. (Anywhere in a line: the echo of what is
+# typed can come first.)
+has "$LOG.3" 'powerwatch: power: on battery \(source 2\)$' "powerwatch was not told the source"
+has "$LOG.3" 'powerwatch: battery: 66% \(battery 66\)$' "powerwatch was not told the charge"
 
 echo "Booting with an EC declared and none there (log: $LOG.4)..."
 STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~"
@@ -109,13 +115,17 @@ has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 contro
 text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
 
 echo "Booting with a lid that closes (log: $LOG.6)..."
-STEPS="see~~:LID0:,open ~ $(keys 'lid') ret ~ $(keys 'lid off') ret ~"
+STEPS="see~~:LID0:,open ~ $(keys 'powerwatch 2 &') ret ~ $(keys 'lid') ret ~ $(keys 'lid off') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.6" 180 > /dev/null 2> "$LOG.6.err"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - this machine cannot suspend \(no \\_S3, or no FACS\): nothing is done$' "the lid was not read, or its default not suspend-else-nothing"
 has "$LOG.6" '^lid: on close: suspend - ' "the shell's lid did not show the default"
 has "$LOG.6" '^lid: on close: off - the machine is switched off, through init$' "lid off was not set"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: closed; on close: off' "the close was not seen"
 has "$LOG.6" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the close did not switch the machine off"
+# K159: powerwatch, in the background, told the lid open, then its close
+# - before init began switching off (power tells its watchers first).
+has "$LOG.6" 'powerwatch: lid \\_SB_\.LID0: open \(lid 1\)$' "powerwatch was not told the lid was open"
+has "$LOG.6" 'powerwatch: lid \\_SB_\.LID0: closed; on close: off - the machine is switched off, through init \(lid 0\)$' "powerwatch was not told the lid closed"
 
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
