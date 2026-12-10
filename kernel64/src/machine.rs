@@ -84,6 +84,8 @@ pub fn set_firmware(entry: Option<u64>) {
     for (key, value) in [
         ("machine.maker", &found.maker),
         ("machine.product", &found.product),
+        ("board.vendor", &found.board_vendor),
+        ("board.name", &found.board_name),
         ("firmware.vendor", &found.firmware_vendor),
         ("firmware.version", &found.firmware_version),
         ("firmware.date", &found.firmware_date),

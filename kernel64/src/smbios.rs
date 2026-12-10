@@ -28,6 +28,11 @@ pub struct Machine {
     /// Type 1: the system's maker and product.
     pub maker: String,
     pub product: String,
+    /// Type 2, the first baseboard: its maker and name - what Linux
+    /// calls `board_vendor` and `board_name`, by which its drivers know
+    /// a machine whose firmware needs working around.
+    pub board_vendor: String,
+    pub board_name: String,
     /// Type 4, the first processor: its name as the firmware gives it,
     /// its top speed in MHz, and its cores and threads (0: not said).
     pub processor: String,
@@ -97,6 +102,11 @@ pub fn find_in(area: &[u8]) -> Option<Table> {
     found
 }
 
+/// The longest string kept, in bytes: a firmware's names are a few
+/// dozen; one that runs on (its zero missing, or a table of garbage)
+/// is cut here rather than copied whole into every reader's text.
+pub const STRING_MAX: usize = 64;
+
 /// The `n`th string (from 1) after a structure's formatted part.
 fn string(strings: &[u8], n: u8) -> String {
     if n == 0 {
@@ -105,14 +115,22 @@ fn string(strings: &[u8], n: u8) -> String {
     let text = strings.split(|b| *b == 0).nth(usize::from(n) - 1).unwrap_or(&[]);
     // Printable ASCII only: a firmware's strings are not trusted to be
     // anything else, and the result is shown on a terminal.
-    text.iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '?' }).collect::<String>().trim().into()
+    text.iter().take(STRING_MAX).map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '?' }).collect::<String>().trim().into()
 }
 
 /// What `table` (the structures' bytes) says.
+///
+/// The table is the firmware's, read in the kernel, so nothing in it is
+/// believed: a structure whose length runs past the table, or is below
+/// the 4-byte header, ends the reading; strings without their zeros end
+/// at the table's end; every step moves on by at least the 4-byte
+/// header and the 2 zeros, so the loop ends within `table.len() / 6 + 1`
+/// steps whatever the bytes (no pointers in SMBIOS, so no cycles).
+/// Host-tested with cut, overlong, unterminated and garbage tables.
 pub fn parse(table: &[u8], major: u8, minor: u8) -> Machine {
     let mut machine = Machine { version: alloc::format!("{major}.{minor}"), ..Machine::default() };
     let mut at = 0;
-    let (mut seen_firmware, mut seen_system, mut seen_processor) = (false, false, false);
+    let (mut seen_firmware, mut seen_system, mut seen_board, mut seen_processor) = (false, false, false, false);
     while at + 4 <= table.len() {
         let kind = table[at];
         let length = usize::from(table[at + 1]);
@@ -140,6 +158,11 @@ pub fn parse(table: &[u8], major: u8, minor: u8) -> Machine {
                 seen_system = true;
                 machine.maker = string(strings, byte(4));
                 machine.product = string(strings, byte(5));
+            }
+            2 if !seen_board => {
+                seen_board = true;
+                machine.board_vendor = string(strings, byte(4));
+                machine.board_name = string(strings, byte(5));
             }
             4 if !seen_processor => {
                 seen_processor = true;
@@ -190,6 +213,8 @@ mod tests {
         table.extend(structure(0, &[1, 2, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0], &["EDK II", "1.0", "02/06/2015"]));
         // Type 1: maker 1, product 2.
         table.extend(structure(1, &[1, 2, 0, 0], &["QEMU", "Standard PC (Q35 + ICH9, 2009)"]));
+        // Type 2: maker 1, product 2, version 3, serial 4.
+        table.extend(structure(2, &[1, 2, 3, 4], &["Board Maker Inc.", "B-42", "1.0", "123"]));
         // Type 4: the formatted part to 0x26 (0x23 cores, 0x25 threads).
         let mut processor = alloc::vec![0u8; 0x2A - 4];
         processor[0x10 - 4] = 1;
@@ -210,6 +235,8 @@ mod tests {
         assert_eq!(m.firmware_date, "02/06/2015");
         assert_eq!(m.maker, "QEMU");
         assert_eq!(m.product, "Standard PC (Q35 + ICH9, 2009)");
+        assert_eq!(m.board_vendor, "Board Maker Inc.");
+        assert_eq!(m.board_name, "B-42");
         assert_eq!(m.processor, "pc-q35 CPU");
         assert_eq!((m.max_mhz, m.cores, m.threads), (2000, 2, 4));
     }
@@ -223,6 +250,113 @@ mod tests {
         let m = parse(&table[..40], 2, 8);
         assert_eq!(m.firmware_vendor, "EDK II");
         assert_eq!(m.maker, "");
+    }
+
+    /// A small fixed generator, so a failure is the same every run.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    #[test]
+    fn a_structure_longer_than_the_table() {
+        // Its length byte runs past the end: nothing read past it.
+        let mut table = structure(2, &[1, 2, 0, 0], &["Maker", "Name"]);
+        table[1] = 0xFF;
+        assert_eq!(parse(&table, 3, 0).board_vendor, "");
+        // Shorter than the header itself: reading stops, as for 127.
+        let mut table = structure(1, &[1, 2, 0, 0], &["Maker", "Name"]);
+        table.extend(structure(2, &[1, 2, 0, 0], &["Board", "B"]));
+        let second = table.len() - structure(2, &[1, 2, 0, 0], &["Board", "B"]).len();
+        table[second + 1] = 0;
+        let m = parse(&table, 3, 0);
+        assert_eq!((m.maker.as_str(), m.board_vendor.as_str()), ("Maker", ""));
+    }
+
+    #[test]
+    fn unterminated_and_overlong_strings() {
+        // The table ends inside the strings: the last one ends there.
+        let mut table = alloc::vec![2, 8, 0, 0, 1, 2, 0, 0];
+        table.extend_from_slice(b"Maker\0Name-without-its-zero");
+        let m = parse(&table, 3, 0);
+        assert_eq!(m.board_vendor, "Maker");
+        assert_eq!(m.board_name, "Name-without-its-zer"); // the last byte is taken for a zero
+        // A string of 60,000 bytes is kept to STRING_MAX.
+        let long = "x".repeat(60_000);
+        let table = structure(2, &[1, 0, 0, 0], &[&long]);
+        assert_eq!(parse(&table, 3, 0).board_vendor.len(), STRING_MAX);
+    }
+
+    #[test]
+    fn many_structures_and_no_end() {
+        // A table filled to its limit with structures of the smallest
+        // size and no type 127: read to the end, the first one kept.
+        let mut table = structure(2, &[1, 2, 0, 0], &["First", "Board"]);
+        while table.len() < TABLE_MAX as usize {
+            table.extend(structure(2, &[1, 2, 0, 0], &["Later", "Board"]));
+        }
+        table.truncate(TABLE_MAX as usize);
+        assert_eq!(parse(&table, 3, 0).board_vendor, "First");
+        // All zeros, all 0xFF: nothing, quickly.
+        assert_eq!(parse(&[0; 4096], 3, 0).maker, "");
+        assert_eq!(parse(&[0xFF; 4096], 3, 0).maker, "");
+    }
+
+    #[test]
+    fn fuzzed_tables_and_entry_points() {
+        // Damaged copies of a good table - bytes changed, lengths
+        // changed, cut anywhere - and tables of nothing but noise:
+        // each parsed without a panic (an index out of bounds is one),
+        // and every string within its limit. A loop that did not end
+        // would hang the test.
+        let good = sample();
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        for round in 0..20_000 {
+            let mut table = if round % 4 == 0 {
+                (0..random.below(512)).map(|_| random.next() as u8).collect::<Vec<u8>>()
+            } else {
+                good.clone()
+            };
+            for _ in 0..random.below(8) {
+                let at = random.below(table.len());
+                if let Some(byte) = table.get_mut(at) {
+                    *byte = random.next() as u8;
+                }
+            }
+            // A structure's length byte, on purpose: the first one's.
+            if round % 3 == 0 && table.len() > 1 {
+                table[1] = random.next() as u8;
+            }
+            table.truncate(random.below(table.len() + 1));
+            let m = parse(&table, 3, 0);
+            for field in [&m.firmware_vendor, &m.maker, &m.product, &m.board_vendor, &m.board_name, &m.processor] {
+                assert!(field.len() <= STRING_MAX);
+            }
+        }
+        // Entry points: noise, and good ones damaged, never believed
+        // past their bytes; the area search over noise.
+        for _ in 0..20_000 {
+            let bytes: Vec<u8> = (0..random.below(40)).map(|_| random.next() as u8).collect();
+            let _ = entry_point(&bytes);
+            let mut three = alloc::vec![0u8; 24];
+            three[..5].copy_from_slice(b"_SM3_");
+            three[6] = random.next() as u8;
+            let _ = entry_point(&three[..random.below(25)]);
+            if let Some(table) = entry_point(&three) {
+                assert!(table.length <= TABLE_MAX);
+            }
+        }
+        let area: Vec<u8> = (0..64 * 1024).map(|_| random.next() as u8).collect();
+        let _ = find_in(&area);
     }
 
     #[test]

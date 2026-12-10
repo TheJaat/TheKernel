@@ -33,15 +33,19 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 how=$ARCH
 [ -n "$OVMF" ] && how="$ARCH by UEFI"
+# A baseboard (SMBIOS type 2) of known names, so the board's two keys
+# (board.vendor, board.name) are checked whatever QEMU puts there by
+# itself; no spaces, since QEMU_ARGS is split on them.
+BOARD="-smbios type=2,manufacturer=TaajTestBoards,product=TB-1"
 echo "Booting $how for sysinfo and lsdev (log: $LOG)..."
 STEPS="$(keys 'sysinfo') ret ~ $(keys 'lsdev') ret ~"
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$STEPS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 elif [ -n "$OVMF" ]; then
-    DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="-bios $OVMF" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+    DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="-bios $OVMF $BOARD" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 else
-    DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+    DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="$BOARD" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 fi
 
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^sysinfo: |^lsdev: ' && fail "something failed"
@@ -63,12 +67,14 @@ x86_64:)
     has '^  booted by +TheTaaJBoot \(BIOS\)$' "sysinfo did not say the loader"
     has '^Machine +QEMU .*PC' "sysinfo did not give SMBIOS's maker and product"
     has '^  firmware +SeaBIOS, ' "sysinfo did not give the BIOS's vendor (SMBIOS, found in the BIOS area)"
+    has '^  board +TaajTestBoards TB-1$' "sysinfo did not give the baseboard's maker and name (SMBIOS type 2)"
     has '^\[machine\] SMBIOS [23]\.[0-9]+: QEMU .*PC' "the kernel did not log the SMBIOS table"
     ;;
 x86_64:*)
     has '^  booted by +TheTaaJBoot \(UEFI\)$' "sysinfo did not say the loader"
     has '^Machine +QEMU .*PC' "sysinfo did not give SMBIOS's maker and product"
     has '^  firmware +.*EDK II' "sysinfo did not give the firmware's vendor (SMBIOS, from the UEFI loader)"
+    has '^  board +TaajTestBoards TB-1$' "sysinfo did not give the baseboard's maker and name (SMBIOS type 2)"
     ;;
 esac
 if [ "$ARCH" = x86_64 ]; then

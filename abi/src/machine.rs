@@ -16,6 +16,9 @@
 //!   cpu.midr, cpu.implementer, cpu.part, cpu.revision   AArch64: MIDR_EL1
 //!   cache                    "L1 data 32 KiB" - one line each
 //!   machine.maker, machine.product        SMBIOS's system (type 1)
+//!   board.vendor, board.name              SMBIOS's baseboard (type 2):
+//!                            Linux's board_vendor and board_name, the
+//!                            names drivers key machine quirks by
 //!   machine.model, machine.compatible     the device tree's root
 //!   firmware.vendor, firmware.version, firmware.date   SMBIOS's type 0
 //!   smbios                   the table's version, "3.0"
