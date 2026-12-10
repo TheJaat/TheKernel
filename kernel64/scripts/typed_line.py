@@ -35,6 +35,9 @@ NAMED = {
     # A word back and forward in the line editor: Ctrl with the arrows,
     # and Alt+B and F, as the drivers send them (ESC [ 1 ; 5, Alt as ESC).
     "ctrl-left": b"\x1b[1;5D", "ctrl-right": b"\x1b[1;5C", "alt-b": b"\x1bb", "alt-f": b"\x1bf",
+    # A word deleted (lineedit-words): Ctrl with Backspace and Delete, as
+    # input's terminal_bytes sends them.
+    "ctrl-backspace": b"\x1b\x08", "ctrl-delete": b"\x1b[3;5~",
     "f11": b"\x1b[23~", "f12": b"\x1b[24~",
 }
 # The rest of a US keyboard's punctuation, as key-names.py names it, so
