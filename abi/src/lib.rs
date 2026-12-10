@@ -583,6 +583,66 @@ pub mod sched {
     pub fn priority(level: u64) -> i64 {
         level.min((LOWEST - HIGHEST) as u64) as i64 + HIGHEST
     }
+
+    /// POSIX's real-time priorities (SCHED_FIFO and SCHED_RR, K253):
+    /// 1 the least important, 99 the most, as on Linux, so a program
+    /// that asks for a Linux number gets the nearest real-time priority
+    /// here rather than EINVAL.
+    pub const REALTIME_MIN: i64 = 1;
+    pub const REALTIME_MAX: i64 = 99;
+    /// The real-time class: priorities -20 to -1 (the kernel's sched.rs).
+    pub const REALTIME_LEAST: i64 = -1;
+
+    /// A POSIX real-time priority as the kernel's: 1 is -1, 99 is -20,
+    /// evenly between. None outside 1..=99.
+    pub fn realtime(posix: i64) -> Option<i64> {
+        if !(REALTIME_MIN..=REALTIME_MAX).contains(&posix) {
+            return None;
+        }
+        let steps = REALTIME_LEAST - HIGHEST; // 19
+        Some(REALTIME_LEAST - (posix - REALTIME_MIN) * steps / (REALTIME_MAX - REALTIME_MIN))
+    }
+
+    /// The kernel's real-time priority as POSIX's: the least POSIX
+    /// number that `realtime` takes to it, so the two agree both ways
+    /// for the kernel's twenty. None for a priority outside the class.
+    pub fn posix(priority: i64) -> Option<i64> {
+        if !(HIGHEST..=REALTIME_LEAST).contains(&priority) {
+            return None;
+        }
+        let steps = REALTIME_LEAST - HIGHEST;
+        let range = REALTIME_MAX - REALTIME_MIN;
+        Some(REALTIME_MIN + ((REALTIME_LEAST - priority) * range + steps - 1) / steps)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn posix_realtime_priorities_map_onto_the_class() {
+            assert_eq!(realtime(REALTIME_MIN), Some(REALTIME_LEAST), "1 is the least real-time priority");
+            assert_eq!(realtime(REALTIME_MAX), Some(HIGHEST), "99 the most");
+            assert_eq!(realtime(0), None);
+            assert_eq!(realtime(100), None);
+            for posix in REALTIME_MIN..REALTIME_MAX {
+                let (this, next) = (realtime(posix).unwrap(), realtime(posix + 1).unwrap());
+                assert!((HIGHEST..=REALTIME_LEAST).contains(&this), "{posix} stays in the class");
+                assert!(next <= this, "a bigger POSIX number is never less important");
+            }
+        }
+
+        #[test]
+        fn each_kernel_priority_reads_back_as_a_number_that_sets_it() {
+            for priority in HIGHEST..=REALTIME_LEAST {
+                let posix = posix(priority).unwrap();
+                assert_eq!(realtime(posix), Some(priority), "{priority} read back as {posix}");
+                assert!(posix == REALTIME_MIN || realtime(posix - 1) != Some(priority), "the least such number");
+            }
+            assert_eq!(posix(0), None, "the fair class is not real-time");
+            assert_eq!(posix(LOWEST), None);
+        }
+    }
 }
 
 /// MEMORY_PROTECT's `access`.
