@@ -59,9 +59,12 @@ run="$run $(step files 'cat welcome' 'wc long' 'cp long copy' 'wc copy')"
 run="$run $(keys 'echo == end ==') ret ~"
 
 # The IOMMU first: QEMU wants it made before the devices it translates.
-# intremap=off: interrupt remapping is not used (iommu.rs). edu's DMA
+# Interrupt remapping on (K27): every MSI - NVMe's MSI-X, one per queue
+# and CPU - goes through an entry of the unit's table. eim=off: xAPIC
+# ids, all the kernel uses. kernel-irqchip=split: QEMU's remapping under
+# KVM needs the I/O APIC emulated by QEMU (TCG ignores it). edu's DMA
 # reaches 32 bits of address (its default is 28).
-ARGS="-machine q35 -bios $OVMF -device intel-iommu,intremap=off"
+ARGS="-machine q35,kernel-irqchip=split -bios $OVMF -device intel-iommu,intremap=on,eim=off"
 DISK_ON=${DISK_ON:-nvme}
 echo "Booting x86_64 on a q35 with an IOMMU, the disk on $DISK_ON and QEMU's edu device (log: $LOG)..."
 case $DISK_ON in
@@ -90,6 +93,7 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$TEXT" && fail "t
 # QEMU 10's unit walks 4 levels (48-bit addresses), 8.2's 3 (39-bit).
 logged '^\[iommu\] VT-d [0-9]+\.[0-9]+ at 0xfed90000: [34]-level tables, [0-9]+ domains$' "the kernel did not find the VT-d unit"
 logged '^\[iommu\] translation on: each device reaches only the memory given to it$' "translation was not switched on"
+logged '^\[iommu\] interrupt remapping on: each device raises only its own interrupts \([1-9][0-9]* I/O APIC input\(s\) remapped\)$' "interrupt remapping was not switched on"
 if [ "$DISK_ON" = blk ]; then
     logged '^\[blk\] the device.s DMA goes through the IOMMU \(ACCESS_PLATFORM\): clients. memory may be mapped for it$' "blk did not agree ACCESS_PLATFORM with an iommu_platform=on device"
 fi

@@ -122,7 +122,7 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         let mut io_apics = IO_APICS.lock();
         for io in &madt.io_apics {
             let base = mm::map_mmio(io.address, 4096);
-            let apic = apic::IoApic::new(base, io.gsi_base);
+            let apic = apic::IoApic::new(base, io.id, io.gsi_base);
             report.io_apics.push((io.id, io.address, io.gsi_base, apic.inputs));
             io_apics.push(apic);
         }
@@ -358,6 +358,42 @@ pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
     io.route(route.gsi, vector, route.polarity, route.trigger, cpu);
     io.set_masked(route.gsi, true);
     Some(line)
+}
+
+/// Interrupt remapping (K27), at boot: every input routed so far given
+/// an entry in the IOMMU's table, then - inputs masked meanwhile - the
+/// unit's remapping switched on and the inputs rewritten to name their
+/// entries, masked or not as they were. Before any device has been
+/// given a message (devices.rs comes later): from then on `message`
+/// asks the IOMMU for an entry too. Everything stays as it was, and
+/// the reason is returned, if any part cannot be done before the switch.
+/// How many inputs were remapped.
+pub fn remap_interrupts() -> Result<usize, &'static str> {
+    let io_apics = IO_APICS.lock();
+    let ids: Vec<u8> = io_apics.iter().map(|io| io.id).collect();
+    crate::iommu::prepare_remapping(&ids)?;
+    let mut planned = Vec::new();
+    for io in io_apics.iter() {
+        let source = crate::iommu::io_apic_source(io.id).ok_or("the DMAR does not name an I/O APIC")?;
+        for routed in io.routed() {
+            let index = crate::iommu::interrupt_entry(source, routed.cpu, routed.vector, routed.level).ok_or("its interrupt table is full")?;
+            planned.push((io, routed, index));
+        }
+    }
+    for (io, routed, _) in &planned {
+        io.mask_input(routed.input);
+    }
+    if !crate::iommu::start_remapping() {
+        // Still the old format: back as they were.
+        for (io, routed, _) in &planned {
+            io.set_masked(io.gsi_base + routed.input, routed.masked);
+        }
+        return Err("it did not switch remapping on");
+    }
+    for (io, routed, index) in &planned {
+        io.write_remapped(*routed, *index);
+    }
+    Ok(planned.len())
 }
 
 /// Switches I/O APIC input `gsi` off or on.

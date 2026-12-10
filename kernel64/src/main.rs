@@ -146,11 +146,18 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     match iommu::init(info.acpi_rsdp) {
         iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
         iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
-        iommu::Found::Unit { registers, version, levels, domains } => kprintln!(
-            "[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains",
-            version >> 4 & 0xF,
-            version & 0xF
-        ),
+        iommu::Found::Unit { registers, version, levels, domains } => {
+            kprintln!("[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains", version >> 4 & 0xF, version & 0xF);
+            // Interrupt remapping: before any device is given a message,
+            // and before interrupts are on (the I/O APIC's inputs are
+            // rewritten).
+            match arch::platform::remap_interrupts() {
+                Ok(inputs) => kprintln!(
+                    "[iommu] interrupt remapping on: each device raises only its own interrupts ({inputs} I/O APIC input(s) remapped)"
+                ),
+                Err(why) => kprintln!("[iommu] interrupt remapping not used - {why}: a device's message may raise any interrupt"),
+            }
+        }
     }
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
@@ -972,6 +979,12 @@ fn report_platform(p: &arch::platform::Report) {
 /// The kernel's own options on its command line; the rest is init's.
 /// Read before the first program is loaded.
 fn options(line: &str) {
+    // Interrupt remapping off (K27), to tell whether it is why an
+    // interrupt does not arrive.
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "intremap=off") {
+        iommu::intremap_off();
+    }
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
