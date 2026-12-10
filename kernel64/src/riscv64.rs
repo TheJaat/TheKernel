@@ -188,6 +188,7 @@ pub const fn instruction_length(low: u16) -> u64 {
     }
 }
 
+pub mod fp;
 pub mod harts;
 
 /// The SBI - the firmware's interface, called with `ecall`: an

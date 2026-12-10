@@ -103,6 +103,9 @@ pub fn init_cpu() {
         traps::init();
         asm!("csrc sstatus, {}", in(reg) sstatus::SUM, options(nomem, nostack));
     }
+    // FP registers off until a thread's first FP instruction (context.rs):
+    // the firmware may have left them on, with its own values.
+    context::set_fs(kernel64::riscv64::fp::fs::OFF);
     kprintln!("[memory] SUM off: the kernel touches user memory only through its copies");
 }
 
@@ -224,6 +227,21 @@ pub mod syscall {
         // this very code runs on, which the thread never needs again.
         unsafe { super::traps::enter_user_frame(top, entry, stack, first, second, crate::threads::pointer()) }
     }
+}
+
+/// The idle loop's halt (`Scheduler::idle_round`, K?-cpu2-idle): called
+/// with interrupts masked, and returning with them still masked. `wfi`
+/// ends when an interrupt is pending and enabled in `sie`, whatever
+/// sstatus.SIE says - the global mask does not stop the wake-up - so one
+/// that came after the loop's last look ends it at once, and is taken
+/// when the loop lets interrupts in. (With SIE set between a last look
+/// and `wfi`, such an interrupt would be taken there, and `wfi` would
+/// then sleep until the next one - which, with the ticks stopped while
+/// idle (K72), may never come.) Not `nomem`: whatever the idle loop
+/// read before it stays before it.
+pub fn halt_masked() {
+    // SAFETY: wfi changes no register and writes no memory.
+    unsafe { asm!("wfi", options(nostack, preserves_flags)) };
 }
 
 /// Lets interrupts in and sleeps until one is pending.

@@ -89,6 +89,10 @@ struct Thread {
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
+    /// Its floating-point registers while it is not running, on a CPU
+    /// that keeps them here rather than in the switch frame (RISC-V:
+    /// arch/riscv64/context.rs; empty on the others).
+    fp: context::FpArea,
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
     /// Serving a call (K199): it took a call's request and has not yet
@@ -113,7 +117,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -959,6 +963,9 @@ fn schedule_as(yielding: bool) {
                 // SAFETY: as above: not yet saved, so still this CPU's.
                 unsafe { (*leaving).pointer = value };
             }
+            // Its FP registers, where the CPU keeps them in the record.
+            // SAFETY: as above: not yet saved, so still this CPU's.
+            context::fp_leave(unsafe { &mut (*leaving).fp });
             // SAFETY: as above; only an address is taken here, written
             // by the switch before `switched` clears the flag.
             let save = unsafe { &raw mut (*leaving).rsp };
@@ -976,6 +983,8 @@ fn schedule_as(yielding: bool) {
             // SAFETY: its last CPU is done with it (Acquire above), and
             // no other CPU touches it while it is this CPU's to run.
             let next = unsafe { &*next };
+            // Its FP registers back (or none readable), kernel threads too.
+            context::fp_enter(&next.fp);
             if next.process.is_some() {
                 // SAFETY: as in `set_pointer`. Kernel threads leave it
                 // as it is: it is only read in user mode.

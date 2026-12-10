@@ -155,6 +155,16 @@ trap_entry:
     // the hart's, and stays.
 .Lreturn:
     ld      t0, 264(sp)
+    // FS as the hart has it now, not as the frame does: the thread's FP
+    // registers may have been saved, restored or turned on since the
+    // trap (a switch, its first FP instruction), and FS must say what
+    // the hart's registers are, not what they were (context.rs).
+    li      t1, {fs_mask}
+    csrr    t2, sstatus
+    and     t2, t2, t1
+    not     t1, t1
+    and     t0, t0, t1
+    or      t0, t0, t2
     andi    t1, t0, {spp}
     bnez    t1, .Lto_kernel
 
@@ -202,8 +212,9 @@ trap_entry:
     // arguments), sp, and tp (the thread's pointer, from its record); sepc the entry; sstatus this hart's with SPP 0
     // (user mode), SPIE 1 (interrupts on there), SIE 0 until then, SUM
     // 0 (the kernel never reaches a program's pages through its own
-    // addresses: process.rs copies through the direct map), FS off (no
-    // floating point yet). Whatever was on this stack is abandoned.
+    // addresses: process.rs copies through the direct map). FS is the
+    // hart's, as on every return (above): for a new thread, Off until
+    // its first FP instruction. Whatever was on this stack is abandoned.
     .global enter_user_frame
 enter_user_frame:
     csrci   sstatus, 2
@@ -350,6 +361,7 @@ interrupt_round_trip:
     block_cpu = const core::mem::offset_of!(HartBlock, cpu),
     block_scratch = const core::mem::offset_of!(HartBlock, scratch),
     spp = const sstatus::SPP,
+    fs_mask = const sstatus::FS,
     spie = const sstatus::SPIE,
     clear_for_user = const sstatus::SPP | sstatus::SUM | sstatus::SIE | sstatus::FS,
 );
@@ -494,6 +506,13 @@ fn from_program(frame: &mut Frame) {
             frame.x[4] = args[0];
         }
         crate::signals::deliver_pending(frame);
+        return;
+    }
+    // Its first floating-point instruction, with FS Off: the FP
+    // registers cleared and turned on, and the instruction run again
+    // (context.rs). With FS on, it is really illegal: a signal below.
+    if frame.scause == cause::ILLEGAL_INSTRUCTION && super::context::fp_first_use() {
+        crate::signals::on_return(frame);
         return;
     }
     // A program's breakpoint, under a debugger (K142).

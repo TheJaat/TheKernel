@@ -335,6 +335,8 @@ extern "C" fn secondary_main(index: u64) -> ! {
         // the specification's to give), and with it on, a kernel
         // pointer bug could read or write a program's pages unnoticed.
         core::arch::asm!("csrc sstatus, {}", in(reg) kernel64::riscv64::sstatus::SUM, options(nomem, nostack));
+        // FP off, as on the boot hart (`init_cpu`).
+        super::context::set_fs(kernel64::riscv64::fp::fs::OFF);
         plic::init_here(cpu, CONTEXT_FOR[cpu].load(Ordering::Relaxed) as u32);
         // Pokes, and the PLIC (no line is let in on this context yet);
         // the timer's own bit is set by `timer::start_here`.
