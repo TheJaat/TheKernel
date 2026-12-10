@@ -245,6 +245,10 @@ steps="$steps ctrl-shift-e next:pane,below,this,one next:pane,3,opened $(keys 'e
 # term-9: Ctrl+Shift+Right gives the keys to pane 2 beside it, Left
 # back to pane 1; Left again, at the window's edge, keeps them there.
 steps="$steps ctrl-shift-right next:pane,2,has,the,keys,(Right) ctrl-shift-left next:pane,1,has,the,keys,(Left) ctrl-shift-left"
+# term-11: Alt+Shift+Right moves the line between panes 1 and 2 (split
+# 0) right, Left back where it was; Up finds no line across pane 1 and
+# does nothing. (Not Ctrl+Alt+Shift: the display's.)
+steps="$steps alt-shift-right next:split,0,moved,to alt-shift-left next:split,0,moved,to alt-shift-up"
 steps="$steps $(keys 'exit') ret see:pane,1's,shell,has,ended"
 steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify hup in the pane' HUP") ret ~ $(keys 'forever') ret next:started,forever"
 steps="$steps ctrl-shift-w see:pane,1,closed see:hup,in,the,pane"
@@ -459,6 +463,12 @@ said '\[display\] notification: bye from the trap' "a terminal's shell ended wit
 said '\[term\] found "printf": line [0-9]+ of [0-9]+, column [0-9]+, [1-9][0-9]* in sight' "the search's matches in sight were not counted for highlighting (term-10)"
 said '\[term\] window [0-9]*: pane 2 has the keys (Right)' "Ctrl+Shift+Right did not give pane 2 the keys (term-9)"
 grep -ac 'pane 1 has the keys (Left)' "$LOG" | grep -qx 1 || fail "Ctrl+Shift+Left gave pane 1 the keys other than once: at the window's edge the keys stay (term-9)"
+said '\[term\] window [0-9]*: split 0 moved to' "Alt+Shift+Right did not move the line between the panes (term-11)"
+[ "$(grep -ac '\[term\] window [0-9]*: split 0 moved to' "$LOG")" -eq 2 ] || fail "Alt+Shift+Right and Left did not each move the line once (term-11)"
+first=$(grep -a '\[term\] window [0-9]*: split 0 moved to' "$LOG" | head -1 | sed 's/.* of \([0-9]*\) pixels.*/\1/')
+back=$(grep -a '\[term\] window [0-9]*: split 0 moved to' "$LOG" | tail -1 | sed 's/.*moved to \([0-9]*\) of.*/\1/')
+# Back at 50%: the even split's size, rounded as `split_at` rounds.
+[ -n "$first" ] && [ "$back" = "$(( (first + 1) / 2 ))" ] || fail "Alt+Shift+Left did not put the line back in the middle ($back of $first pixels) (term-11)"
 said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
 said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
 said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
