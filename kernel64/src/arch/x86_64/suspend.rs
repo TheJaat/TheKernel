@@ -27,7 +27,7 @@
 
 use alloc::vec::Vec;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::pci::{Address, ConfigSpace};
 
@@ -134,14 +134,185 @@ fn restore_pci(config: &mut super::pci::Config, saved: &[Header]) {
     }
 }
 
+// ---- The other CPUs (suspend-2) ---------------------------------------
+//
+// Before the sleep each other CPU is sent PARK_VECTOR. In the handler
+// (`park_here`, interrupts off - so it holds no IrqLock) it saves its
+// state as hibernation saves the boot CPU's, into a context of its own
+// (`hibernate::save_into`, with PAT, which S3 resets), says so, and
+// halts with interrupts off: a known place, from which INIT moves it.
+// After the wake the boot CPU starts each again by INIT-SIPI through the
+// same trampoline it started through at boot, with `s3_ap_wake` as the
+// entry and its context as the argument: its CR0/CR4/XCR0 (the boot
+// CPU's - every CPU has the same), then `context_resume` - and
+// `save_into` returns RESUMED in `park_here`, which takes the boot
+// CPU's TSC (a handshake: the counters were reset), turns its APIC and
+// timer on, and returns from the interrupt. The thread it interrupted
+// goes on; the scheduler's per-CPU state was never touched.
+
+const MAX_CPUS: usize = kernel64::smp::MAX_CPUS;
+#[allow(clippy::declare_interior_mutable_const)]
+static mut CONTEXTS: [super::hibernate::Context; MAX_CPUS] = [const { super::hibernate::Context::new() }; MAX_CPUS];
+/// CPU `cpu`'s context (`cpu` < MAX_CPUS).
+fn context_of(cpu: usize) -> *mut super::hibernate::Context {
+    (&raw mut CONTEXTS).cast::<super::hibernate::Context>().wrapping_add(cpu.min(MAX_CPUS - 1))
+}
+
+/// How many CPUs have stopped; how many are back.
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+/// Which have stopped, by number: those, and only those, are started
+/// again (INIT to a CPU still running would reset it mid-thread).
+static PARKED_SET: AtomicU64 = AtomicU64::new(0);
+static BACK: AtomicUsize = AtomicUsize::new(0);
+/// The TSC handshake: a CPU back from S3 asks (ASKED = its number + 1),
+/// the boot CPU answers with its counter (TSC_NOW, then ANSWERED).
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+static TSC_NOW: AtomicU64 = AtomicU64::new(0);
+static ANSWERED: AtomicUsize = AtomicUsize::new(0);
+/// How long each step may take before it is given up: 1 s.
+const PARK_WAIT_US: u64 = 1_000_000;
+
+global_asm!(
+    ".global s3_ap_wake",
+    "s3_ap_wake:", // rdi: this CPU's context (the trampoline's argument)
+    "    mov rsi, rdi",
+    "    mov rdi, [rsi + 8]", // its CR3
+    "    mov rax, [rip + S3_CR0]",
+    "    mov cr0, rax",
+    "    mov rax, [rip + S3_CR4]",
+    "    mov cr4, rax",
+    "    cmp byte ptr [rip + S3_XSAVE], 0",
+    "    je 1f",
+    "    xor ecx, ecx",
+    "    mov eax, [rip + S3_XCR0]",
+    "    mov edx, [rip + S3_XCR0 + 4]",
+    "    xsetbv",
+    "1:  jmp context_resume",
+);
+
+extern "C" {
+    static s3_ap_wake: u8;
+}
+
+/// The "copy" a parked CPU's `save_into` calls: its caches written
+/// back, its stop said, and halted for good - until INIT.
+extern "C" fn stop_here(_: *mut u8) -> u64 {
+    // SAFETY: wbinvd, cli, hlt: this CPU's own.
+    unsafe { core::arch::asm!("wbinvd", options(nostack)) };
+    PARKED_SET.fetch_or(1 << super::cpu(), Ordering::AcqRel);
+    PARKED.fetch_add(1, Ordering::AcqRel);
+    loop {
+        // SAFETY: as above; nothing but INIT moves it from here.
+        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+
+/// PARK_VECTOR's handler (platform.rs), on each CPU but the boot one.
+pub fn park_here() {
+    let cpu = super::cpu();
+    // SAFETY: interrupts off (an interrupt handler); this CPU's context
+    // is its own; `stop_here` does not return.
+    let result = unsafe { super::hibernate::save_into(context_of(cpu), &[PAT], stop_here, core::ptr::null_mut()) };
+    if result != super::hibernate::RESUMED {
+        return;
+    }
+    // Back: the boot CPU's counter, as near as can be.
+    ASKED.store(cpu + 1, Ordering::Release);
+    let mut waited = 0;
+    while ANSWERED.load(Ordering::Acquire) != cpu + 1 && waited < PARK_WAIT_US {
+        super::delay_us(1);
+        waited += 1;
+    }
+    if ANSWERED.load(Ordering::Acquire) == cpu + 1 {
+        // SAFETY: this CPU's TSC, set to the boot CPU's.
+        unsafe { super::mmu::write_msr(TSC, TSC_NOW.load(Ordering::Acquire)) };
+    }
+    super::platform::rearm_this_cpu();
+    BACK.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Waits (PARK_WAIT_US at most) until `counter` reaches `want`.
+fn wait_until(counter: &AtomicUsize, want: usize) -> bool {
+    let mut waited = 0;
+    while counter.load(Ordering::Acquire) < want && waited < PARK_WAIT_US {
+        super::delay_us(50);
+        waited += 50;
+    }
+    counter.load(Ordering::Acquire) >= want
+}
+
+/// Starts parked CPU `cpu` again by INIT-SIPI (as `smp::start` does at
+/// boot), answers its TSC handshake, and waits until it is back. On
+/// the boot CPU, interrupts off.
+fn unpark(cpu: usize, stack: u64) -> bool {
+    let Some(apic_id) = super::smp::apic_id_of(cpu) else { return false };
+    let Some(page) = super::smp::wake_trampoline(&raw const s3_ap_wake as u64, context_of(cpu) as u64, stack) else { return false };
+    let Some(startup) = kernel64::smp::startup_message(page) else { return false };
+    let back = BACK.load(Ordering::Acquire);
+    super::apic::send(apic_id, kernel64::smp::init_message());
+    super::delay_us(10_000);
+    for _ in 0..2 {
+        super::apic::send(apic_id, startup);
+        super::delay_us(200);
+    }
+    let mut waited = 0;
+    while ASKED.load(Ordering::Acquire) != cpu + 1 && waited < PARK_WAIT_US {
+        super::delay_us(1);
+        waited += 1;
+    }
+    if ASKED.load(Ordering::Acquire) == cpu + 1 {
+        TSC_NOW.store(super::tsc(), Ordering::Release);
+        ANSWERED.store(cpu + 1, Ordering::Release);
+    }
+    wait_until(&BACK, back + 1)
+}
+
+/// The other CPUs stopped (PARK_VECTOR), the IOAPICs' entries all sent
+/// to this one first. Err if one does not stop within PARK_WAIT_US - it
+/// may be waiting, its interrupts off, for this one, whose interrupts
+/// are off too: then those that did stop are started again, and the
+/// machine stays up.
+fn park_others(others: usize, stack: u64, routes: &[Vec<(u32, u32)>]) -> Result<(), &'static str> {
+    PARKED.store(0, Ordering::Release);
+    PARKED_SET.store(0, Ordering::Release);
+    super::platform::route_all_to(super::apic::local_id());
+    let message = kernel64::smp::interrupt_message(super::platform::PARK_VECTOR);
+    for cpu in 1..=others {
+        if let Some(id) = super::smp::apic_id_of(cpu) {
+            super::apic::send(id, message);
+        }
+    }
+    if wait_until(&PARKED, others) {
+        return Ok(());
+    }
+    unpark_others(stack);
+    super::platform::restore_routes(routes);
+    Err("the other CPUs did not all stop (those that did were started again)")
+}
+
+/// Every parked CPU started again.
+fn unpark_others(stack: u64) {
+    let set = PARKED_SET.swap(0, Ordering::AcqRel);
+    for cpu in (1..MAX_CPUS.min(64)).filter(|&c| set & (1 << c) != 0) {
+        if !unpark(cpu, stack) {
+            kprintln!("[acpi] suspend: CPU {cpu} did not come back");
+        }
+    }
+}
+
 /// Puts the machine in S3 with PM1 control's sleep types `types` (a,
 /// b), and returns once it is back: the seconds slept. Err if it did
 /// not sleep (and then nothing was lost).
 ///
 /// # Safety
-/// One CPU running; called from a thread with interrupts on (they are
-/// turned off here, and back on before it returns).
+/// On the boot CPU (the one the firmware wakes), from a thread with
+/// interrupts on (they are turned off here, and back on before it
+/// returns). The other CPUs are parked and started again here.
 pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<u64, &'static str> {
+    if super::cpu() != 0 {
+        return Err("not on the boot CPU");
+    }
+    let others = crate::threads::cpus() - 1;
     let control = |port: u16, typ: u8| {
         // SAFETY: PM1 control, the kernel's to read.
         kernel64::acpi::sleep_control(unsafe { super::port::inw(port) }, typ)
@@ -188,12 +359,21 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     let pat = unsafe { read_msr(PAT) };
     let before_seconds = super::cmos::seconds();
     let were_enabled = super::disable_interrupts();
+    if others > 0 {
+        if let Err(why) = park_others(others, stack, &routes) {
+            kernel64::acpi::set_waking_vector(facs_bytes(), 0);
+            super::restore_interrupts(were_enabled);
+            return Err(why);
+        }
+    }
     let before_tsc = super::tsc();
     // SAFETY: interrupts off, one CPU (the caller's word); `enter`
     // switches nothing and returns only if the sleep did not happen.
     let result = unsafe { super::hibernate::save(enter, (&raw mut plan).cast()) };
     if result != super::hibernate::RESUMED {
         kernel64::acpi::set_waking_vector(facs_bytes(), 0);
+        unpark_others(stack);
+        super::platform::restore_routes(&routes);
         super::restore_interrupts(were_enabled);
         return Err("the machine did not go to sleep (PM1 control was written, and it ran on)");
     }
@@ -208,10 +388,19 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     unsafe {
         super::mmu::write_msr(TSC, before_tsc + slept * super::platform::tsc_hz());
         super::mmu::write_msr(PAT, pat);
-        super::platform::rearm_after_sleep(&routes);
+        super::platform::rearm_after_sleep();
     }
+    // The other CPUs, one after another, each taking this one's TSC;
+    // then the interrupts sent where they went before.
+    let back_before = BACK.load(Ordering::Acquire);
+    unpark_others(stack);
+    let back = BACK.load(Ordering::Acquire) - back_before;
+    super::platform::restore_routes(&routes);
     restore_pci(&mut config, &headers);
     kernel64::acpi::set_waking_vector(facs_bytes(), 0);
     super::restore_interrupts(were_enabled);
+    if others > 0 {
+        kprintln!("[acpi] suspend: {back} of {others} other CPUs parked and started again");
+    }
     Ok(slept)
 }

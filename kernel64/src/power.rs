@@ -283,9 +283,6 @@ pub fn suspend(handle: kernel64::cap::Handle, types: u64, out: u64) -> Result<u6
     #[cfg(target_arch = "x86_64")]
     {
         use core::sync::atomic::Ordering;
-        if crate::threads::cpus() != 1 {
-            return Err(abi::Error::AccessDenied);
-        }
         let facs = SLEEP_FACS.load(Ordering::Relaxed);
         let pm1a = SLEEP_PM1A.load(Ordering::Relaxed);
         if facs == 0 || pm1a == 0 {
@@ -293,9 +290,23 @@ pub fn suspend(handle: kernel64::cap::Handle, types: u64, out: u64) -> Result<u6
         }
         let types = (types as u8, (types >> 8) as u8);
         kprintln!("[acpi] suspend: to S3 (SLP_TYP {}/{}), the waking vector in the FACS at {facs:#x}", types.0, types.1);
-        // SAFETY: one CPU (checked above); called from this thread with
-        // interrupts on.
-        match unsafe { crate::arch::suspend::sleep(types, pm1a, SLEEP_PM1B.load(Ordering::Relaxed), facs) } {
+        // The firmware wakes the boot CPU, and the state it goes on
+        // from must be that CPU's own (suspend-2): this thread moves
+        // to CPU 0 for the call, and back to its CPUs after.
+        let me = crate::threads::current();
+        let affinity = crate::threads::scheduling(me).map_or(kernel64::sched::ANY_CPU, |(_, a)| a);
+        crate::threads::set_affinity(me, 1);
+        for _ in 0..100 {
+            if crate::arch::cpu() == 0 {
+                break;
+            }
+            crate::threads::yield_now();
+        }
+        // SAFETY: called from this thread with interrupts on; `sleep`
+        // checks it is on the boot CPU.
+        let result = unsafe { crate::arch::suspend::sleep(types, pm1a, SLEEP_PM1B.load(Ordering::Relaxed), facs) };
+        crate::threads::set_affinity(me, affinity);
+        match result {
             Ok(slept) => {
                 kprintln!("[acpi] suspend: awake after {slept} s; interrupts, timer and PCI put back");
                 crate::process::copy_to_user(out, &slept.to_le_bytes())?;
