@@ -928,11 +928,27 @@ unsafe fn lpis_on(redistributor: *mut u8, properties: u64) -> Result<(), ItsRefu
 /// LPIs: its redistributor's tables, and its collection mapped to it.
 /// Its events (none yet, unless it is back) go there by `cpu_back`.
 fn its_cpu_up(cpu: usize) {
+    use kernel64::gic::its::COLLECTIONS;
+    /// Whether a CPU past the collections kept has been said - once, so
+    /// a machine of many CPUs says it and does not repeat it for each.
+    static PAST_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if ITS.lock().is_none() {
+        return;
+    }
+    if cpu >= COLLECTIONS {
+        // Not quietly: on a machine of more CPUs every event homed past
+        // them lands on the boot CPU, which the log must show. (Said
+        // outside the lock, which keeps interrupts off.)
+        if !PAST_SAID.swap(true, Ordering::Relaxed) {
+            kprintln!("[irq] ITS: CPU {cpu} and those after it have no collection (only {COLLECTIONS} are kept): messages homed on them go to the boot CPU");
+        }
+        return;
+    }
     let mine = PER_CPU[cpu].load(Ordering::Relaxed);
     let answer = {
         let mut its = ITS.lock();
         let Some(its) = its.as_mut() else { return };
-        if cpu < kernel64::gic::its::COLLECTIONS && its.mapped & 1 << cpu != 0 {
+        if its.mapped & 1 << cpu != 0 {
             return;
         }
         // SAFETY: this CPU's redistributor, found and mapped by `init_here`.
