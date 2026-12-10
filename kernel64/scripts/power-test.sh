@@ -77,7 +77,9 @@ if [ "$MODE" = x86 ]; then
     # stop-1: init stops the shell with SIGTERM first; its trap saves a
     # file and ends it, before SIGKILL would.
     TERM_TRAP=$(python3 -I "$HERE/key-names.py" "trap 'write termsaved on-term; exit' TERM")
-    boot pc-off 60 "$(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'poweroff') ret" "" "$DISK.off" &
+    # stop-2: a background job, which the shell asks to end with SIGTERM
+    # when its trap exits - before init would kill it.
+    boot pc-off 60 "$(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'forever sleep &') ret ~ $(keys 'poweroff') ret" "" "$DISK.off" &
     # "/": wait for the second boot's keyboard driver - the boot script
     # would otherwise end QEMU before the machine has started again.
     boot pc-reboot 60 "$(keys 'reboot') ret /" "-action reboot=reset" &
@@ -136,6 +138,14 @@ if [ "$MODE" = x86 ]; then
     # stop-1: the shell's TERM trap ran in init's grace, and its file is there.
     has "$LOG.pc-off" '^\[init\] shell ended on SIGTERM, in [0-9]+ ms$' "pc-off: the shell did not end on init's SIGTERM (stop-1)"
     [ "$("$TFSTOOL" get "$DISK.off" termsaved 2>&1)" = "on-term" ] || fail "pc-off: the file the shell's TERM trap wrote is not on the disk (stop-1)"
+    # stop-2: the trap's exit ended the first terminal's shell too, and
+    # its background job was asked to end with SIGTERM - and did.
+    has "$LOG.pc-off" '^\[shell\] the session ends: SIGTERM to 1 programs it started, 0 still running after [0-9]+ ms and killed' "pc-off: the shell did not pass SIGTERM on to its background job (stop-2)"
+    has "$LOG.pc-off" '^\[process\] [0-9]+ .forever. ended by signal 15 \(SIGTERM\)' "pc-off: the background job did not end on SIGTERM (stop-2)"
+    # stop-2: with no trap, the shell idle at its prompt catches SIGTERM
+    # all the same, and ends its session itself.
+    has "$LOG.pc-button" '^\[shell\] SIGTERM: the session ends$' "pc-button: the shell did not end its session on SIGTERM (stop-2)"
+    has "$LOG.pc-button" '^\[init\] shell ended on SIGTERM, in [0-9]+ ms$' "pc-button: the shell did not end on init's SIGTERM (stop-2)"
     # J83: `poweroff` keeps the lines typed - the shell's history file,
     # written before init is asked - with the line before it.
     "$TFSTOOL" get "$DISK.off" .sh_history 2>/dev/null | grep -qx 'write saved before-off' \
