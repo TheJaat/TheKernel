@@ -29,8 +29,8 @@ macro_rules! program {
     };
 }
 
-/// RISC-V 64 (K169): its first programs only - the user-mode checks
-/// (`USER_CHECK`), which the Makefile's `kernel-riscv64` builds before
+/// RISC-V 64 (K169): its first programs only - the boot's checks of
+/// programs (`USER_CHECK`, IPC, files, kill, the disk), which the Makefile's `kernel-riscv64` builds before
 /// the kernel. Every other program is empty here, which the loader
 /// refuses as it would a broken file; they come with a disk.
 #[cfg(target_arch = "riscv64")]
@@ -42,6 +42,14 @@ macro_rules! program {
     ("spin") => { riscv_first!("spin") };
     ("heapcheck") => { riscv_first!("heapcheck") };
     ("regs") => { riscv_first!("regs") };
+    // The boot's IPC, files, kill and disk checks (rv-devices-1).
+    ("echod") => { riscv_first!("echod") };
+    ("echoc") => { riscv_first!("echoc") };
+    ("fs") => { riscv_first!("fs") };
+    ("fscheck") => { riscv_first!("fscheck") };
+    ("forever") => { riscv_first!("forever") };
+    ("blk") => { riscv_first!("blk") };
+    ("blkcheck") => { riscv_first!("blkcheck") };
     ($name:literal) => { &[] };
 }
 
@@ -161,9 +169,9 @@ pub static REGS: &[u8] = program!("regs");
 /// Makefile's `kernel-riscv64` into build/c-riscv64.
 #[cfg(target_arch = "riscv64")]
 pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv64/ctls"));
-/// AArch64 only, so far: the disk driver's test. (The PC's disk holds
-/// the system's files, and is tested by using them.)
-#[cfg(target_arch = "aarch64")]
+/// AArch64 and RISC-V, so far: the disk driver's test. (The PC's disk
+/// holds the system's files, and is tested by using them.)
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static BLKCHECK: &[u8] = program!("blkcheck");
 /// AArch64 only: the serial port's driver - keyboard and screen in one.
 #[cfg(target_arch = "aarch64")]

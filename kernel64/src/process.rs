@@ -287,6 +287,14 @@ impl Process {
             // SAFETY: cache maintenance only.
             unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
         }
+        // On RISC-V (K169) every hart's instruction fetches must be told,
+        // with `fence.i` here and the SBI's on the others: a debugger's
+        // breakpoint was otherwise not seen by a hart that had already
+        // fetched the bytes it replaced.
+        #[cfg(target_arch = "riscv64")]
+        if write {
+            mmu::code_written(core::ptr::null(), bytes.len());
+        }
         Ok(())
     }
 

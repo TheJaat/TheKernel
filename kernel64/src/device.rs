@@ -38,7 +38,7 @@ pub enum Bus {
     Pci(kernel64::pci::Address),
     /// A place in memory the device tree describes: its registers, and
     /// the interrupt the tree names for it, if any.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     Mmio { start: u64, size: u64, interrupt: Option<u32>, edge: bool },
 }
 
@@ -134,7 +134,7 @@ fn switch_bus_master(device: &Device, on: bool) {
         Bus::Pci(address) => crate::devices::bus_master(address, on),
         // A virtio place in memory has no such switch: its DMA is the
         // driver's queues, which the next driver resets.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => {}
     }
 }
@@ -191,7 +191,7 @@ impl Device {
     fn dma_pieces(&self, pages: u64) -> Result<(MemoryObject, Vec<(u64, u64)>), Error> {
         let address = match self.bus {
             Bus::Pci(address) => address,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => return Err(Error::NotFound),
         };
         if crate::devices::config_read(address, 0x0B, 1) != Ok(3) {
@@ -448,7 +448,7 @@ fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
     match device.bus {
         Bus::Pci(address) => crate::devices::config_read(address, argument & 0xFFFF, argument >> 16),
         // A place in memory has no configuration space: its registers are all.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => Err(Error::InvalidArgument),
     }
 }
@@ -456,7 +456,7 @@ fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
 fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
     match device.bus {
         Bus::Pci(_) => crate::devices::bar(device, n),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::bar(device, n),
     }
 }
@@ -464,7 +464,7 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
 fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static InterruptLine, Error> {
     match device.bus {
         Bus::Pci(_) => crate::devices::interrupt(device, kind, index),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
     }
 }

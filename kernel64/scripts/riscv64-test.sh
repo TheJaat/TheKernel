@@ -22,6 +22,11 @@
 #   smp4      four: OpenSBI's boot hart need not be hart 0 (its lottery),
 #             so the boot hart's PLIC context is found by its place in
 #             the tree
+#   disk      two harts and a virtio disk: blk drives it from user mode,
+#             through its PLIC line, and blkcheck checks it, twice
+#
+# Every boot also runs the programs' checks - user mode, IPC, files,
+# kill - and the disk check where there is a disk.
 #   fault-page, fault-null, fault-stack, fault-rodata, fault-nx
 #             kernels built to fault on purpose (as fault64-test's and
 #             aarch64-test's): each fault must be caught by the trap
@@ -50,6 +55,10 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] user: hello exited 42, spin, heapcheck, regs and ctls exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
 [selftest] aslr: one program loaded 8 times:
+[selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
+[selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
+[selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked
+[selftest] disk: 
 [kernel] RISC-V: this is as far as the port has come
 [kernel] switching the machine off'
 
@@ -87,6 +96,24 @@ CHECK
         return
     fi
     extra=""
+    # The disk check: only the disk boot has one (rv-devices-1).
+    if [ "$name" = disk ]; then
+        for want in "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
+            "[selftest] disk: blk and blkcheck, twice on one device - every check passed;"; do
+            grep -qF "$want" "$log.text" || { echo "riscv64-test: $name: missing: $want"; failed=1; return; }
+        done
+        grep -q "^\[virtio\] interrupt [0-9]* set up for the device at 0x[0-9a-f]*'s driver, off until it waits" "$log.text" \
+            || { echo "riscv64-test: $name: blk's interrupt was not set up through the PLIC"; failed=1; return; }
+        if ! "$HERE/scripts/disk-pattern.py" check "$OUT/disk.img" 6143 written > /dev/null 2>&1; then
+            echo "riscv64-test: $name: the disk image is not what the test should have left"
+            failed=1
+            return
+        fi
+    elif ! grep -qF "[selftest] disk: no block device a driver exists for - not run" "$log.text" || grep -q "^\[blk\]" "$log.text"; then
+        echo "riscv64-test: $name: a disk check where there is no disk"
+        failed=1
+        return
+    fi
     case $name in
     sbi-timer) grep -q "compared by the firmware (SBI)" "$log.text" || { echo "riscv64-test: $name: the timer was not set through the firmware"; failed=1; return; } ;;
     plain) grep -q "compared by the hart itself (Sstc)" "$log.text" || { echo "riscv64-test: $name: the timer was not Sstc's"; failed=1; return; } ;;
@@ -110,6 +137,11 @@ boot plain
 boot sbi-timer -cpu rv64,sstc=false
 boot smp2 -smp 2
 boot smp4 -smp 4
+# A virtio disk (rv-devices-1): found in the tree's places, driven by
+# blk through its PLIC line, checked by blkcheck - twice - on an image
+# of a known pattern, which must then be as the test leaves it.
+"$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
+boot disk -smp 2 -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
 
 # A fault kernel: built with the feature, booted until its report is
 # complete (the backtrace's last line, or the overflow's one), then

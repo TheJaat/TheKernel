@@ -4,9 +4,10 @@
 //!
 //! The same steps as AArch64's (main.rs), as far as the port has come:
 //! the tree, the console, traps, memory, the self-tests, interrupts and
-//! the timer, threads, and the first programs (built in: user mode's
-//! checks). Then it says where the port stops - a disk, init and a shell
-//! are next - and switches the machine off.
+//! the timer, threads, the virtio devices, and the first programs (built
+//! in: user mode's checks, IPC, files, kill, a disk driver). Then it
+//! says where the port stops - init and a shell are next - and switches
+//! the machine off.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
 use kernel64::devicetree::{Machine, Tree};
@@ -97,6 +98,16 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     selftest::run();
     arch::mmu::selftest();
 
+    // Devices: what is in the virtio places the tree describes (K169,
+    // rv-devices-1), as on AArch64 - `virt` has eight, on PLIC lines 1
+    // to 8. Each is made ready for a driver as on the other CPUs
+    // (mmio_devices): its interrupt only when its driver asks, through
+    // the device's handle, set up then and off until the driver waits;
+    // the PLIC claimed and completed by the kernel, and a line no driver
+    // holds left masked (controller.rs, `interrupt`).
+    kprintln!();
+    let devices = crate::mmio_devices::find(&machine);
+    let handed = crate::mmio_devices::hand_out(&devices);
     if let Some(host) = &machine.pci {
         kprintln!();
         arch::pci::init(host);
@@ -136,6 +147,13 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             // and ctls, the C library's thread-locals.
             kprintln!();
             selftest::user();
+            // IPC, files and kill, as every CPU's boot runs them; then
+            // the first disk, driven by a program (rv-devices-1).
+            selftest::ipc();
+            selftest::files();
+            selftest::kill();
+            kprintln!();
+            selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
         }
         None => kprintln!("[irq] the device tree describes no PLIC with a context for this hart, or no timer rate: no interrupts, no threads"),
     }
@@ -179,7 +197,7 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     }
 
     kprintln!();
-    kprintln!("[kernel] RISC-V: this is as far as the port has come - programs run, built in; a disk, init and a shell are its next steps");
+    kprintln!("[kernel] RISC-V: this is as far as the port has come - programs run, built in, and drive a disk; init and a shell are its next steps");
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
 }

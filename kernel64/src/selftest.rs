@@ -24,7 +24,7 @@ mod system;
 mod user;
 pub use system::{pressure, serial, smp, wakeups};
 pub use user::{files, ipc, kill, user};
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub use user::disk;
 
 pub fn run() {
