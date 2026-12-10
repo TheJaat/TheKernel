@@ -1190,17 +1190,24 @@ pub fn memory_compose(pieces: u64, count: u64) -> Result<u64, Error> {
     let process = me()?;
     let mut list = Vec::new();
     list.try_reserve_exact(count as usize).map_err(|_| Error::OutOfMemory)?;
+    let mut held = Vec::new();
+    held.try_reserve_exact(count as usize).map_err(|_| Error::OutOfMemory)?;
     {
         let handles = process.handles.lock();
         for piece in bytes.as_chunks::<24>().0 {
             let word = |at: usize| u64::from_le_bytes(piece[at..at + 8].try_into().unwrap_or([0; 8]));
+            // READ on every source: the caller composes only what it
+            // could map and read itself.
             let object = match handles.get(word(0), Rights(rights::READ))? {
                 Object::Memory(object) => Arc::clone(object),
                 _ => return Err(Error::WrongType),
             };
+            held.push(handles.rights(word(0))?);
             list.push((object, word(8), word(16)));
         }
     }
+    // No right a source handle lacked, and never WRITE (Rights::composed).
+    let rights = Rights::composed(held).ok_or(Error::AccessDenied)?;
     if process.handles.lock().room() == 0 {
         return Err(Error::TooManyHandles);
     }
@@ -1209,7 +1216,7 @@ pub fn memory_compose(pieces: u64, count: u64) -> Result<u64, Error> {
     // object it made (process::load_limited).
     object.limited_by(Arc::clone(&process.account));
     object.made_at(process.sched_priority());
-    let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), Rights(rights::ALL & !rights::WRITE));
+    let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), rights);
     handle
 }
 

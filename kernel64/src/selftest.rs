@@ -52,6 +52,7 @@ fn composed() {
     assert!(MemoryObject::composed(&[(Arc::clone(&a), 0, 0)]).is_err(), "an empty piece was taken");
     let whole = MemoryObject::composed(&[(Arc::clone(&a), 1, 1), (Arc::clone(&b), 0, 2)]).expect("composed");
     assert!(whole.sealed(), "a composed object is not sealed");
+    assert!(!whole.writable_mapped(), "a composed object could be mapped writable");
     assert_eq!(whole.frames(), &[a.frames()[1], b.frames()[0], b.frames()[1]], "a composed object's frames are not its pieces'");
     // The pieces gone, their frames stay: the composed object holds them.
     let kept = a.frames()[1];

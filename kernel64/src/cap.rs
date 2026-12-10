@@ -41,6 +41,24 @@ impl Rights {
     pub fn contains(self, other: Rights) -> bool {
         self.0 & other.0 == other.0
     }
+
+    /// The rights of a memory object composed of others (MEMORY_COMPOSE,
+    /// spawn-5), whose handles carry `sources`: only what every source
+    /// handle carries - a handle without DUPLICATE or TRANSFER gives a
+    /// composed object that cannot be duplicated or passed on either -
+    /// and never WRITE: the composed object is sealed. None if a source
+    /// lacks READ, which composing needs (nothing is read through a
+    /// handle without it).
+    pub fn composed(sources: impl IntoIterator<Item = Rights>) -> Option<Rights> {
+        let mut rights = Rights::ALL;
+        for source in sources {
+            if !source.contains(Rights(abi::rights::READ)) {
+                return None;
+            }
+            rights = Rights(rights.0 & source.0);
+        }
+        Some(Rights(rights.0 & !abi::rights::WRITE))
+    }
 }
 
 struct Slot<T> {
@@ -188,6 +206,21 @@ impl<T: Clone> CapTable<T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_composed_object_has_no_right_a_source_lacks_and_never_write() {
+        use abi::rights::*;
+        let all = Rights(ALL);
+        // Every right but WRITE, from handles with all of them.
+        assert_eq!(Rights::composed([all, all]), Some(Rights(ALL & !WRITE)));
+        // One source without TRANSFER: the result cannot be passed on.
+        let kept = Rights(READ | DUPLICATE);
+        assert_eq!(Rights::composed([all, kept]), Some(Rights(READ | DUPLICATE)));
+        // READ is all a start needs; a source with only it gives only it.
+        assert_eq!(Rights::composed([Rights(READ | WRITE), Rights(READ)]), Some(Rights(READ)));
+        // A source without READ: refused.
+        assert_eq!(Rights::composed([all, Rights(WRITE | DUPLICATE | TRANSFER)]), None);
+    }
+
     use super::*;
     use abi::rights::*;
 

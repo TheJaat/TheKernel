@@ -456,7 +456,8 @@ pub mod call {
     /// order. Their frames, shared, not copied: every piece's object must
     /// be sealed (J58) and plain memory, and the new one is sealed too.
     /// Each handle needs READ. At most 1024 pieces. Returns a handle
-    /// with every right but WRITE. Nothing is charged: the frames are
+    /// with only the rights every piece's handle has, and never WRITE
+    /// (no handle can make a sealed object writable again). Nothing is charged: the frames are
     /// counted to whoever made the pieces, for as long as any holder of
     /// them lives. How imaged's images share libc.so's pages.
     pub const MEMORY_COMPOSE: u64 = 79;
