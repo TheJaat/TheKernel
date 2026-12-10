@@ -523,7 +523,12 @@ struct Cpu {
     /// it is also a promise: a queued thread has been offered to this
     /// CPU, so the next one is offered to somebody else. Anyone may set
     /// it; only the CPU clears it.
-    reschedule: AtomicBool,
+    ///
+    /// On a cache line of its own (idle-loop-1): an idle CPU in `mwait`
+    /// watches this line (`IdleCpu::arm`), and wakes when it is written.
+    /// The fields beside it change at every offer, from every CPU - on
+    /// the same line, each would wake it for nothing.
+    reschedule: OwnLine<AtomicBool>,
     /// The thread a sync wake-up put in this CPU's queue (K192), until
     /// its waker has either waited - this CPU then runs it - or left
     /// its system call still running: it is then offered to the other
@@ -558,7 +563,7 @@ impl Cpu {
             priority: AtomicI8::new(IDLE_PRIORITY),
             idling: AtomicBool::new(false),
             idle: AtomicU64::new(u64::MAX),
-            reschedule: AtomicBool::new(false),
+            reschedule: OwnLine(AtomicBool::new(false)),
             sync_woken: SpinLock::new(None),
             floor_queued: AtomicU64::new(u64::MAX),
             floor_running: AtomicU64::new(u64::MAX),
@@ -623,6 +628,12 @@ pub trait IdleCpu {
     fn enable_interrupts(&mut self);
     /// Stops this CPU's ticks while it idles (K72). Interrupts masked.
     fn stop_ticks(&mut self);
+    /// Arms what will wake this CPU when `watch` (its `reschedule`) is
+    /// written, if its halt can be woken by that (x86's `monitor`, for
+    /// `mwait`; idle-loop-1, K157). Called with interrupts masked, before
+    /// the last look: a write after the look and before the arming would
+    /// otherwise not end the sleep. Nothing, by default.
+    fn arm(&mut self, _watch: &AtomicBool) {}
     /// Sleeps until an interrupt is pending, interrupts masked - they
     /// may be let in as it ends (x86's `sti; hlt`), or stay masked until
     /// `enable_interrupts` (AArch64's `wfi`). Never sleeps with one
@@ -633,6 +644,18 @@ pub trait IdleCpu {
     /// A point at which an interrupt is taken, if they are let in. Nothing
     /// on a CPU, where that may be anywhere; the host tests interrupt here.
     fn between(&mut self) {}
+}
+
+/// A value on a cache line of its own (64 bytes, both CPUs' line size):
+/// nothing else is written beside it.
+#[repr(align(64))]
+struct OwnLine<T>(T);
+
+impl<T> core::ops::Deref for OwnLine<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
 pub struct Scheduler {
@@ -1239,6 +1262,12 @@ impl Scheduler {
         // CPUs themselves keep it: an interrupt is taken between
         // instructions, in program order, so one that comes before the
         // mask is handled before the look - the look sees what it did.
+        compiler_fence(SeqCst);
+        // Armed before the look (idle-loop-1): a request written after
+        // it ends the sleep, one before it is seen by the look. (The
+        // interrupt that comes with a request ends it anyway: the halt
+        // ends on a pending interrupt. The order is right without it.)
+        here.arm(&self.cpus[cpu].reschedule);
         compiler_fence(SeqCst);
         if self.reschedule_pending(cpu) {
             here.enable_interrupts();
@@ -2926,6 +2955,63 @@ mod tests {
         for at in 1..=8 {
             assert_eq!(idle_cpu_after_moves_at(at, false), (true, false), "moves at point {at}");
         }
+    }
+
+    /// idle-loop-1: a CPU whose halt is woken by a write to its
+    /// `reschedule` (x86's mwait) arms it before the last look, with
+    /// interrupts masked. A request made just after the arming - another
+    /// CPU's, which in `mwait` only the monitor would see - is found by
+    /// the look, and the CPU does not halt. Were it armed after the look,
+    /// the CPU would sleep through it.
+    struct ArmModel<'a> {
+        s: &'a Scheduler,
+        enabled: bool,
+        armed: bool,
+        halted: bool,
+        preempted: bool,
+    }
+
+    impl IdleCpu for ArmModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn disable_interrupts(&mut self) {
+            self.enabled = false;
+        }
+        fn enable_interrupts(&mut self) {
+            self.enabled = true;
+        }
+        fn stop_ticks(&mut self) {}
+        fn arm(&mut self, watch: &AtomicBool) {
+            assert!(!self.enabled, "armed with interrupts masked");
+            assert!(core::ptr::eq(watch, &*self.s.cpus[1].reschedule), "armed on this CPU's own word");
+            self.armed = true;
+            // Another CPU asks CPU 1 to choose, just now.
+            self.s.cpus[1].reschedule.store(true, SeqCst);
+        }
+        fn halt(&mut self) {
+            assert!(self.armed, "armed before the halt");
+            self.halted = true;
+        }
+        fn preempt(&mut self) {
+            self.preempted = true;
+        }
+    }
+
+    #[test]
+    fn a_request_just_after_the_arming_is_seen() {
+        let s = one_busy_one_idle();
+        let mut m = ArmModel { s: &s, enabled: true, armed: false, halted: false, preempted: false };
+        s.idle_round(1, &mut m);
+        assert!(m.armed && !m.halted && m.preempted, "seen by the look: CPU 1 chose again, and never halted");
+    }
+
+    #[test]
+    fn reschedule_has_a_cache_line_of_its_own() {
+        let s = one_busy_one_idle();
+        let word = &*s.cpus[1].reschedule as *const AtomicBool as usize;
+        assert_eq!(word % 64, 0);
+        assert_eq!(core::mem::size_of::<OwnLine<AtomicBool>>(), 64, "nothing after it on its line");
     }
 
     #[test]

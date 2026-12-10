@@ -235,12 +235,22 @@ pub fn init() {
 /// why (K?-cpu2-idle).
 fn idle_loop() {
     loop {
-        policy().idle_round(arch::cpu(), &mut IdleHere);
+        policy().idle_round(arch::cpu(), &mut IdleHere::default());
     }
 }
 
-/// The idle loop's mechanism, on this CPU (`Scheduler::idle_round`).
-struct IdleHere;
+/// The idle loop's mechanism, on this CPU (`Scheduler::idle_round`). On
+/// x86 with an idle-state table from the power service (K157,
+/// `kernel64::idle`), it sleeps in the deepest state that pays for itself
+/// before the CPU's timer is due (idle-loop-1); otherwise, and always on
+/// AArch64, it halts as before (`sti; hlt`, `wfi`).
+#[derive(Default)]
+struct IdleHere {
+    /// The table, read in this round's `arm`: None if there is none, if
+    /// a writer was at it (`try_read`), or not on x86.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    table: Option<([kernel64::idle::Entry; abi::idle::ENTRIES_MAX], usize)>,
+}
 
 impl kernel64::sched::IdleCpu for IdleHere {
     fn write_queued(&mut self) -> bool {
@@ -255,12 +265,66 @@ impl kernel64::sched::IdleCpu for IdleHere {
     fn stop_ticks(&mut self) {
         stop_ticks_while_idle();
     }
+    /// Reads the table once, never waiting for a writer: with
+    /// interrupts masked, a spin on a writer preempted half way could
+    /// last until it ran again (`Published::try_read`). If it has an
+    /// mwait state, watches `reschedule`.
+    #[cfg(target_arch = "x86_64")]
+    fn arm(&mut self, watch: &AtomicBool) {
+        self.table = kernel64::idle::TABLE.try_read().filter(|&(_, count)| count > 0);
+        if let Some((entries, count)) = &self.table {
+            if entries[..*count].iter().any(|e| e.kind == abi::idle::KIND_MWAIT) {
+                arch::monitor(watch.as_ptr().cast_const().cast());
+            }
+        }
+    }
     fn halt(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some((entries, count)) = &self.table {
+            let entries = &entries[..*count];
+            let chosen = kernel64::idle::choose(entries, arch::time_to_timer_us(), kernel64::idle::IDLE_LATENCY_MAX_US);
+            if let Some(n) = chosen {
+                let cpu = arch::cpu();
+                IDLE_ENTERED[cpu][n].fetch_add(1, Ordering::Relaxed);
+                if entries[n].kind == abi::idle::KIND_MWAIT {
+                    // Timed with interrupts still masked: the sleep
+                    // alone, not the interrupt that ends it.
+                    let start = arch::tsc();
+                    arch::mwait_masked(entries[n].hint);
+                    IDLE_TSC[cpu][n].fetch_add(arch::tsc().wrapping_sub(start), Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
         arch::halt_masked();
     }
     fn preempt(&mut self) {
         preempt_if_needed();
     }
+}
+
+/// Per CPU, per entry of the idle-state table: how often it was chosen,
+/// and the TSC's steps spent in it (mwait states only: a halt's sleep
+/// ends inside its interrupt). For the power service and `top`, through
+/// ENERGY_INFO, in a later step (idle-loop-1).
+#[cfg(target_arch = "x86_64")]
+static IDLE_ENTERED: [[AtomicU64; abi::idle::ENTRIES_MAX]; MAX_CPUS] = [const { [const { AtomicU64::new(0) }; abi::idle::ENTRIES_MAX] }; MAX_CPUS];
+#[cfg(target_arch = "x86_64")]
+static IDLE_TSC: [[AtomicU64; abi::idle::ENTRIES_MAX]; MAX_CPUS] = [const { [const { AtomicU64::new(0) }; abi::idle::ENTRIES_MAX] }; MAX_CPUS];
+
+/// How often `cpu` chose each idle state, and the TSC's steps it spent
+/// in each (idle-loop-1); zeros on AArch64, or with no table.
+#[allow(dead_code)]
+pub fn idle_states_on(cpu: usize) -> ([u64; abi::idle::ENTRIES_MAX], [u64; abi::idle::ENTRIES_MAX]) {
+    #[cfg(target_arch = "x86_64")]
+    if cpu < MAX_CPUS {
+        return (
+            core::array::from_fn(|n| IDLE_ENTERED[cpu][n].load(Ordering::Relaxed)),
+            core::array::from_fn(|n| IDLE_TSC[cpu][n].load(Ordering::Relaxed)),
+        );
+    }
+    let _ = cpu;
+    ([0; abi::idle::ENTRIES_MAX], [0; abi::idle::ENTRIES_MAX])
 }
 
 /// K72: a CPU with nothing to run stops its 10 ms ticks, and sleeps

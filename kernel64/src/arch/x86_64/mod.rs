@@ -161,6 +161,34 @@ pub fn halt_masked() {
     unsafe { asm!("sti", "hlt", options(nostack)) };
 }
 
+/// Watches the cache line of `address` (`monitor`): a write to it ends
+/// the next `mwait_masked` (idle-loop-1, K157). The idle loop arms it on
+/// its `reschedule` word before its last look. Only on a CPU with
+/// MONITOR/MWAIT - the idle-state table has an mwait entry only then
+/// (`kernel64::idle::check`).
+pub fn monitor(address: *const u8) {
+    // SAFETY: monitor only reads `address`'s line's state; the idle loop
+    // passes a word of its own scheduler record, mapped for ever.
+    unsafe { asm!("monitor", in("rax") address, in("ecx") 0, in("edx") 0, options(nostack, preserves_flags)) };
+}
+
+/// Sleeps in the C-state `hint` asks for (`mwait`), interrupts masked,
+/// until the watched line is written or an interrupt is pending: ECX's
+/// bit 0 makes a masked interrupt end it. Interrupts stay masked - the
+/// idle loop lets them in after (`IdleCpu::halt`'s AArch64-like case).
+/// Not `nomem`: what the loop read before it stays before it.
+pub fn mwait_masked(hint: u32) {
+    // SAFETY: as `monitor`; with interrupts masked and ECX bit 0, an
+    // interrupt ends the wait and is taken when they are let in.
+    unsafe { asm!("mwait", in("eax") hint, in("ecx") 1, options(nostack, preserves_flags)) };
+}
+
+/// How long until this CPU's timer interrupts, in microseconds
+/// (`platform::time_to_timer_us`).
+pub fn time_to_timer_us() -> u64 {
+    platform::time_to_timer_us()
+}
+
 /// The interrupt controller and the timer, as `arch::irq` has them
 /// (K165): the local APIC; the TSC and the local APIC's timer.
 /// A PC's devices see the CPUs' caches: nothing to do (K164).
