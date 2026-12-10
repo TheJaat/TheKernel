@@ -740,7 +740,11 @@ if [ "$ARCH" = x86_64 ]; then
     # another machine's directory, which is not kept.
     printf '\033]7;file:///docs\007\033]7;file://elsewhere/x\007seven\n' > "$LOG.osc7"
     "$TFSTOOL" put "$DISK" osc7 "$LOG.osc7" > /dev/null || fail "cannot put osc7 on the disk (term-23)"
-    OSC_KEYS="$(keys 'cat osc7') ret see:said,its,directory $(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
+    # term-24: a link (OSC 8). Its address is never logged; `cat osc7`
+    # after it waits on a log line, so the link has been read by then.
+    printf 'see \033]8;;file:///docs/hidden-address\033\\linktext\033]8;;\033\\ after\n' > "$LOG.osc8"
+    "$TFSTOOL" put "$DISK" osc8 "$LOG.osc8" > /dev/null || fail "cannot put osc8 on the disk (term-24)"
+    OSC_KEYS="$(keys 'cat osc8') ret $(keys 'cat osc7') ret see:said,its,directory $(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
     LAYOUT="$LOG.layout"
     echo "Booting again: the terminal opens the panes it kept (log: $LAYOUT)..."
     DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \
@@ -760,6 +764,7 @@ if [ "$ARCH" = x86_64 ]; then
     grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"
     said '\[term\] window 1: pane [0-9]+.s program said its directory \(5 bytes\)' "the terminal did not record the directory OSC 7 said, /docs (term-23)"
     grep -aq 'program said a directory that is not one' "$LOG" && fail "another machine's OSC 7 directory reached the terminal's check (term-23)"
+    grep -aq 'hidden-address' "$LOG" && fail "a link's address (OSC 8) was logged or shown as text (term-24)"
     said '\[term\] window 1: pane [0-9]+.s title: "osc title"' "the terminal did not take OSC 2's title, cleaned of its bidi override (term-17)"
     said '\[term\] window 1: pane [0-9]+.s program asked to set the clipboard \(5 bytes\): refused' "OSC 52 was not refused while terminal.clipboard-write was not allow (term-17)"
     said '\[term\] window 1: pane [0-9]+.s program set the clipboard: 5 bytes' "OSC 52 did not set the clipboard once allowed (term-17)"
