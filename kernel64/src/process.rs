@@ -41,7 +41,7 @@ use kernel64::paging::{Flags, PageSize, PageTables};
 use kernel64::sched::ThreadId;
 
 use crate::arch::{mmu, syscall};
-use crate::irqlock::IrqLock;
+use crate::irqlock::{IrqLock, IrqLockGuard};
 use crate::ipc::Object;
 use crate::memory_object::MemoryObject;
 use crate::{mm, threads};
@@ -616,11 +616,16 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     // a range all touched - 1.5 GiB is 393,216 pages - took seconds
     // under emulation in one hold. Marked, its addresses are not given
     // to a new mapping until the walk is done.
-    let (range, mapping) = {
+    let (range, mapping) = loop {
         let mut mappings = process.mappings.lock();
         match mappings.find_mut(start) {
+            // An `mprotect` or `MADV_DONTNEED` of it under way: after it.
+            Some((_, Mapping::Reserved(protections))) if protections.is_walked() => {
+                drop(mappings);
+                crate::threads::yield_now();
+            }
             Some((range, value)) if range.start == start && !matches!(value, Mapping::Leaving) => {
-                (range.clone(), core::mem::replace(value, Mapping::Leaving))
+                break (range.clone(), core::mem::replace(value, Mapping::Leaving));
             }
             _ => return Err(Error::InvalidArgument),
         }
@@ -711,32 +716,36 @@ fn reserved_range(mappings: &Regions<Mapping>, start: u64, length: u64) -> Resul
 pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error> {
     let access = Access::from_abi(access).ok_or(Error::InvalidArgument)?;
     let process = current().ok_or(Error::InvalidArgument)?;
-    let mut mappings = process.mappings.lock();
-    let range = reserved_range(&mappings, start, length)?;
-    // Every big page in the range in pages of 4 KiB first (K91), before
-    // anything changes: the loop below changes pages one by one.
-    {
-        let mut tables = process.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
-        split_big(tables, &range, true)?;
-    }
-    if let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) {
-        protections.set(range.clone(), access);
-    }
+    let range = {
+        let mut mappings = begin_walk(&process, start, length)?;
+        // Every big page in the range in pages of 4 KiB first (K91), before
+        // anything changes: the walk below changes pages one by one.
+        let split = {
+            let mut tables = process.tables.lock();
+            match tables.as_mut() {
+                Some(tables) => split_big(tables, &(start..start + length), true),
+                None => Err(Error::InvalidArgument),
+            }
+        };
+        let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) else { unreachable!("checked by begin_walk") };
+        if let Err(error) = split {
+            protections.end_walk();
+            return Err(error);
+        }
+        protections.set(start..start + length, access);
+        start..start + length
+    };
+    // The pages already touched get the new flags - a chunk at a time,
+    // the locks let go between (K?-long-unmap); a fault in the range
+    // waits meanwhile. Only the pages that are there (`next_page`), and
+    // without the frame allocator's lock: no frame is taken here
+    // (K?-oom-stall). Both were held for the whole walk - every page of
+    // a 64 GiB `mmap(PROT_NONE)`, seconds under emulation with
+    // interrupts off.
+    let flags = reserved_flags(access);
     let mut changed = false;
-    {
-        let mut tables = process.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
-        let flags = reserved_flags(access);
-        // Only the pages that are there (`next_page`), and without the
-        // frame allocator's lock: no frame is taken here (K?-oom-stall).
-        // It was held for the whole walk - every page of a 64 GiB
-        // `mmap(PROT_NONE)`, seconds under emulation with interrupts off
-        // and every other CPU wanting a frame waiting.
-        let mut page = range.start;
-        while let Some(at) = next_page(tables, page, range.end) {
-            page = at + PAGE_SIZE;
-            let Some(frame) = tables.unmap(VirtAddr::new(at)) else { continue };
+    in_chunks(&process, range.clone(), |tables, at| {
+        if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
             mmu::flush(at);
             // The zero page (K92) stays read-only and not owned,
             // whatever the access: a write still gets its own frame.
@@ -744,41 +753,78 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
             // The tables for this page are there (it was mapped), so
             // mapping it again takes no frame and cannot fail.
             let _ = tables.map(VirtAddr::new(at), frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
+            mmu::commit_mappings();
             changed = true;
         }
-        if changed {
-            mmu::commit_mappings();
-        }
-    }
-    drop(mappings);
+        at + PAGE_SIZE
+    });
     if changed {
         crate::tlb::shootdown(&process, range);
     }
+    end_walk(&process, start);
     Ok(0)
 }
 
 /// MEMORY_DISCARD: gives back the frames of the pages
 /// `start..start+length` of a reservation, which stays: each page is
 /// zeroed again when next touched. As `unmap_memory`, the pages leave
-/// the tables and every CPU forgets them before the frames are freed.
+/// the tables and every CPU forgets them before the frames are freed -
+/// a chunk at a time, a fault in the range waiting meanwhile.
 pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
-    let mappings = process.mappings.lock();
-    let range = reserved_range(&mappings, start, length)?;
-    let taken = {
-        let mut tables = process.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
+    let range = {
+        let mut mappings = begin_walk(&process, start, length)?;
         // A big page only partly given back is split first (K91).
-        split_big(tables, &range, false)?;
-        unmap_range(tables, range.clone())
+        let split = {
+            let mut tables = process.tables.lock();
+            match tables.as_mut() {
+                Some(tables) => split_big(tables, &(start..start + length), false),
+                None => Err(Error::InvalidArgument),
+            }
+        };
+        if let Err(error) = split {
+            if let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) {
+                protections.end_walk();
+            }
+            return Err(error);
+        }
+        start..start + length
     };
-    drop(mappings);
+    let mut taken = Vec::new();
+    in_chunks(&process, range.clone(), |tables, at| unmap_at(tables, at, range.end, &mut taken));
     if !taken.is_empty() {
         crate::tlb::shootdown(&process, range);
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.account.uncharge(taken.len() as u64);
     }
+    end_walk(&process, start);
     Ok(0)
+}
+
+/// Checks `start..start+length` (`reserved_range`) and marks it as being
+/// walked in its reservation's record (K?-long-unmap), waiting first for
+/// any walk already under way there. Returns with the mappings' lock
+/// held, for the caller's first changes; the walk itself is done
+/// without it (`in_chunks`), and ended with `end_walk`.
+fn begin_walk(process: &Process, start: u64, length: u64) -> Result<IrqLockGuard<'_, Regions<Mapping>>, Error> {
+    loop {
+        let mut mappings = process.mappings.lock();
+        let range = reserved_range(&mappings, start, length)?;
+        let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) else { unreachable!("reserved_range said so") };
+        if protections.begin_walk(range) {
+            return Ok(mappings);
+        }
+        drop(mappings);
+        crate::threads::yield_now();
+    }
+}
+
+/// The walk `begin_walk` marked at `start` is over.
+fn end_walk(process: &Process, start: u64) {
+    // Still there: an unmapping waits for the walk to end.
+    if let Some((_, Mapping::Reserved(protections))) = process.mappings.lock().find_mut(start) {
+        protections.end_walk();
+    }
 }
 
 /// MEMORY_LIMIT: lowers the current process's limit to `bytes`, if
@@ -1131,6 +1177,11 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         Access::ReadWrite
     } else {
         match mappings.find(address) {
+            // Its pages are being changed, a chunk at a time with the
+            // locks let go between (K?-long-unmap): run the instruction
+            // again - by then this page is settled, or will be at a
+            // later try. Not NotOurs: the memory is still the program's.
+            Some((_, Mapping::Reserved(protections))) if protections.walked(address) => return Fault::Filled,
             Some((_, Mapping::Reserved(protections))) => protections.at(address),
             _ => return Fault::NotOurs,
         }
