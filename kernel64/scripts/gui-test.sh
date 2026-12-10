@@ -192,7 +192,14 @@ steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') re
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
 steps="$steps alt-tab see:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
-steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
+# The menu's search (K233, desktop-12): letters narrow the programs,
+# Backspace widens them again, Down chooses the next; nothing is started
+# here, so the windows' numbers below stay as they are (the row-to-
+# program mapping itself is gone through by the click above, nothing
+# typed). Each line looked for is one not seen before: a `see` takes any
+# earlier line.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:settings,-,chosen,terminal"
+steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:settings,-,chosen,counter esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -354,6 +361,9 @@ said '\[display\] the system.s screen: unlocked' "the passphrase did not unlock 
 grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
 grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
 said '\[display\] high contrast on' "display contrast on did nothing"
+said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
+said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
+said '\[display\] menu search "": terminal, counter, calc, fileman, settings - chosen counter' "Down did not choose the next program in the menu (K233)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 # The pictures: the clock in the band (navy digits on amber), the
