@@ -10,7 +10,7 @@
 //! and changed as a `signal::Context`.
 //!
 //! A breakpoint is an instruction the debugger writes into the
-//! program's code (`BREAKPOINT_X86_64`, `BREAKPOINT_AARCH64`) with
+//! program's code (`BREAKPOINT_X86_64`, `BREAKPOINT_AARCH64`, `BREAKPOINT_RISCV64`) with
 //! `WRITE`: a process's code is its own copy, so no other process is
 //! touched. The thread that reaches one stops, and the whole process
 //! with it; `WAIT` says where. To go on past it, the debugger puts the
@@ -54,6 +54,13 @@ pub mod reason {
 pub const BREAKPOINT_X86_64: [u8; 1] = [0xcc];
 /// `brk #0`.
 pub const BREAKPOINT_AARCH64: [u8; 4] = 0xd420_0000u32.to_le_bytes();
+/// RISC-V's (K169): `c.ebreak`, two bytes - every RISC-V TheTaaJ runs
+/// on has the C extension (programs are built for rv64gc), and two
+/// bytes never cover more than the instruction they replace, where the
+/// four of `ebreak` would cover half of the next one after a compressed
+/// instruction. The kernel reports the `ebreak`'s own address, as on
+/// AArch64.
+pub const BREAKPOINT_RISCV64: [u8; 2] = 0x9002u16.to_le_bytes();
 
 /// What `op::WAIT` writes: why a thread stopped, and where.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +93,7 @@ mod tests {
         let stop = Stop { reason: reason::BREAKPOINT, address: 0x401234, pid: 48 };
         assert_eq!(Stop::from_words(stop.to_words()), stop);
         assert_eq!(BREAKPOINT_AARCH64, [0x00, 0x00, 0x20, 0xd4]);
+        assert_eq!(BREAKPOINT_RISCV64, [0x02, 0x90]);
         assert_ne!(super::super::rights::ALL & super::super::rights::DEBUG, 0);
     }
 }

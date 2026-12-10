@@ -10,7 +10,8 @@
 //! - **A new thread starts clean:** spawned after another thread filled
 //!   the registers, it finds the reset state - every vector register 0,
 //!   MXCSR 0x1F80 and the x87 control word 0x037F on the PC, FPCR and
-//!   FPSR 0 on AArch64 - not what the other left.
+//!   FPSR 0 on AArch64 - not what the other left. On RISC-V (K169) it
+//!   finds them off (sstatus.FS), and zeroed when turned on.
 //! - **Two threads keep their own across preemption:** both pinned to
 //!   CPU 0, never yielding, each with its own values in every register
 //!   and a different rounding mode. The timer takes the CPU from one and
@@ -43,11 +44,18 @@ struct State {
 const VECTORS: usize = 16;
 #[cfg(target_arch = "aarch64")]
 const VECTORS: usize = 32;
+/// RISC-V (K169): f0-f31, 64 bits each - the second word of each stays 0.
+#[cfg(target_arch = "riscv64")]
+const VECTORS: usize = 32;
 
 /// What a thread starts with: the reset state.
 #[cfg(target_arch = "x86_64")]
 const RESET: [u64; 2] = [0x1F80, 0x037F];
 #[cfg(target_arch = "aarch64")]
+const RESET: [u64; 2] = [0, 0];
+/// RISC-V: fcsr 0 (round to nearest, no flag), as the kernel sets it
+/// when a thread first uses the registers.
+#[cfg(target_arch = "riscv64")]
 const RESET: [u64; 2] = [0, 0];
 
 /// Thread `seed`'s values: each register different, and different from
@@ -64,6 +72,14 @@ fn values(seed: u64) -> State {
     let control = [0x1F80 | (seed << 13), 0x037F | (seed << 10)];
     #[cfg(target_arch = "aarch64")]
     let control = [seed << 22, seed];
+    // RISC-V: fcsr - the rounding mode in bits 5-7 (1 toward zero, 2
+    // down) and a flag of its own in bits 0-4; one register only.
+    #[cfg(target_arch = "riscv64")]
+    let control = [(seed << 5) | seed, 0];
+    #[cfg(target_arch = "riscv64")]
+    for r in v.iter_mut() {
+        r[1] = 0;
+    }
     State { v, control }
 }
 
@@ -175,12 +191,105 @@ selftest_fpu_store:
 "#
 );
 
+// RISC-V (K169): the kernel is built without F and D (riscv64imac), so
+// these are assembled with D allowed here only, as arch/riscv64/context.rs
+// does for the switch's own save.
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .option push
+    .option arch, +d
+    .global selftest_fpu_load
+selftest_fpu_load:
+    fld f0, 0(a0)
+    fld f1, 16(a0)
+    fld f2, 32(a0)
+    fld f3, 48(a0)
+    fld f4, 64(a0)
+    fld f5, 80(a0)
+    fld f6, 96(a0)
+    fld f7, 112(a0)
+    fld f8, 128(a0)
+    fld f9, 144(a0)
+    fld f10, 160(a0)
+    fld f11, 176(a0)
+    fld f12, 192(a0)
+    fld f13, 208(a0)
+    fld f14, 224(a0)
+    fld f15, 240(a0)
+    fld f16, 256(a0)
+    fld f17, 272(a0)
+    fld f18, 288(a0)
+    fld f19, 304(a0)
+    fld f20, 320(a0)
+    fld f21, 336(a0)
+    fld f22, 352(a0)
+    fld f23, 368(a0)
+    fld f24, 384(a0)
+    fld f25, 400(a0)
+    fld f26, 416(a0)
+    fld f27, 432(a0)
+    fld f28, 448(a0)
+    fld f29, 464(a0)
+    fld f30, 480(a0)
+    fld f31, 496(a0)
+    ld t0, 512(a0)
+    fscsr t0
+    ret
+
+    .global selftest_fpu_store
+selftest_fpu_store:
+    fsd f0, 0(a0)
+    fsd f1, 16(a0)
+    fsd f2, 32(a0)
+    fsd f3, 48(a0)
+    fsd f4, 64(a0)
+    fsd f5, 80(a0)
+    fsd f6, 96(a0)
+    fsd f7, 112(a0)
+    fsd f8, 128(a0)
+    fsd f9, 144(a0)
+    fsd f10, 160(a0)
+    fsd f11, 176(a0)
+    fsd f12, 192(a0)
+    fsd f13, 208(a0)
+    fsd f14, 224(a0)
+    fsd f15, 240(a0)
+    fsd f16, 256(a0)
+    fsd f17, 272(a0)
+    fsd f18, 288(a0)
+    fsd f19, 304(a0)
+    fsd f20, 320(a0)
+    fsd f21, 336(a0)
+    fsd f22, 352(a0)
+    fsd f23, 368(a0)
+    fsd f24, 384(a0)
+    fsd f25, 400(a0)
+    fsd f26, 416(a0)
+    fsd f27, 432(a0)
+    fsd f28, 448(a0)
+    fsd f29, 464(a0)
+    fsd f30, 480(a0)
+    fsd f31, 496(a0)
+    frcsr t0
+    sd t0, 512(a0)
+    ret
+    .option pop
+"#
+);
+
 extern "C" {
     fn selftest_fpu_load(state: *const State);
     fn selftest_fpu_store(state: *mut State);
 }
 
 fn load(state: &State) {
+    // RISC-V: a thread's registers are off (sstatus.FS) until it first
+    // uses them, and the kernel's own code has no trap that turns them
+    // on as a program's has: on, zeroed, here (a no-op once on).
+    #[cfg(target_arch = "riscv64")]
+    arch::context::fp_first_use();
     // SAFETY: reads the State it is given, and writes only the FP and
     // vector registers, which the kernel never uses.
     unsafe { selftest_fpu_load(state) }
@@ -188,6 +297,9 @@ fn load(state: &State) {
 
 fn store() -> State {
     let mut state = State { v: [[0; 2]; 32], control: [0; 2] };
+    // RISC-V: as in `load`.
+    #[cfg(target_arch = "riscv64")]
+    arch::context::fp_first_use();
     // SAFETY: writes only into `state`.
     unsafe { selftest_fpu_store(&mut state) };
     state
@@ -207,6 +319,10 @@ pub fn fpu() {
         threads::spawn("fpu", move || {
             // Its registers before it set any: the reset state, though
             // the first thread had filled them when this one was made.
+            // On RISC-V, first: off (FS), so that nothing it runs could
+            // read the hart's registers as the last thread left them.
+            #[cfg(target_arch = "riscv64")]
+            assert!(arch::context::fp_first_use(), "a new thread's FP registers are not off (thread {me})");
             let start = store();
             assert_eq!(start, reset, "a new thread's FP registers are not the reset state (thread {me})");
             threads::set_affinity(threads::current(), 1);
