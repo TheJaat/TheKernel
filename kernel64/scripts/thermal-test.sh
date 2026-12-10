@@ -38,6 +38,13 @@
 #           - `lid off` sets switching off, and the close then switches
 #           the machine off through init. `powerwatch 2 &` (K159),
 #           started first, is told the lid open, then closed.
+#           lid-setting-1: power reads settingsd's `power.lid` at its
+#           start (not set: the default) and watches it - `setting set
+#           power.lid nothing` is taken at once, `power.lid sleep` (no
+#           action) is said and ignored; `lid off` then overrides it;
+#   boot 7: the same disk again (lid-setting-1): `power.lid` was left
+#           at "nothing" in /etc/settings by boot 6, so power starts with
+#           it - the setting lasts, where `lid off` did not.
 set -u
 ISO=$1
 DISK=$2
@@ -115,11 +122,15 @@ has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 contro
 text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
 
 echo "Booting with a lid that closes (log: $LOG.6)..."
-STEPS="see~~:LID0:,open ~ $(keys 'powerwatch 2 &') ret ~ $(keys 'lid') ret ~ $(keys 'lid off') ret ~"
+STEPS="see~~:LID0:,open ~ $(keys 'powerwatch 2 &') ret ~ $(keys 'lid') ret ~ $(keys 'setting set power.lid nothing') ret see:power.lid,-,on,close:,nothing ~ $(keys 'setting set power.lid sleep') ret see:is,no,action ~ $(keys 'lid off') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.6" 180 > /dev/null 2> "$LOG.6.err"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - this machine cannot suspend \(no \\_S3, or no FACS\): nothing is done$' "the lid was not read, or its default not suspend-else-nothing"
 has "$LOG.6" '^lid: on close: suspend - ' "the shell's lid did not show the default"
 has "$LOG.6" '^lid: on close: off - the machine is switched off, through init$' "lid off was not set"
+# lid-setting-1: power.lid read at the start (not set), then watched.
+has "$LOG.6" '^\[power\] lid: power\.lid - on close: suspend - this machine cannot suspend' "power did not read power.lid at its start, or not set did not mean the default"
+has "$LOG.6" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$' "a change of power.lid was not taken"
+has "$LOG.6" '^\[power\] lid: "power\.lid=sleep" is no action \(nothing, suspend, hibernate or off\): kept at nothing$' "power.lid=sleep was not refused, or not kept at nothing"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: closed; on close: off' "the close was not seen"
 has "$LOG.6" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the close did not switch the machine off"
 # K159: powerwatch, in the background, told the lid open, then its close
@@ -127,7 +138,12 @@ has "$LOG.6" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 contro
 has "$LOG.6" 'powerwatch: lid \\_SB_\.LID0: open \(lid 1\)$' "powerwatch was not told the lid was open"
 has "$LOG.6" 'powerwatch: lid \\_SB_\.LID0: closed; on close: off - the machine is switched off, through init \(lid 0\)$' "powerwatch was not told the lid closed"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6"; do
+echo "Booting again with the same disk: power.lid lasts (log: $LOG.7)..."
+STEPS="see~~:power.lid,-,on,close: ~ $(keys 'poweroff') ret"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.7" 180 > /dev/null 2> "$LOG.7.err"
+has "$LOG.7" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$' "power.lid, set in boot 6, did not last into this start"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted"
