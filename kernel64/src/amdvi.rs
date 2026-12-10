@@ -268,6 +268,16 @@ pub const fn interrupt_entry(apic: u8, vector: u8) -> u32 {
     1 | (apic as u32) << 8 | (vector as u32) << 16
 }
 
+/// The device ID a source's interrupts carry, whose table they go
+/// through: its own, or (behind a bridge to conventional PCI) the
+/// alias - the bridge's secondary bus, 00.0.
+pub const fn source_id(source: crate::pci::Source) -> u16 {
+    match source {
+        crate::pci::Source::Exact(requester) => requester,
+        crate::pci::Source::Buses { first, .. } => (first as u16) << 8,
+    }
+}
+
 /// A device's MSI naming entry `index` of its table: the usual address
 /// (the unit reads its destination from the entry) and the index as the
 /// data's bits 10:0.
@@ -517,6 +527,10 @@ mod tests {
         assert_eq!(remapped_message(0x41), (0xFEE0_0000, 0x41));
         assert_eq!(remapped_message(0xFFFF).1, 0x7FF, "11 bits");
         assert_eq!(command::interrupt_table(0x00A0), [0xA0 | 5 << 60, 0]);
+        assert_eq!(source_id(crate::pci::Source::Exact(0x0310)), 0x0310);
+        assert_eq!(source_id(crate::pci::Source::Buses { first: 5, last: 6 }), 0x0500, "the alias: secondary bus, 00.0");
+        // An index is the vector, so the message is the ordinary one.
+        assert_eq!(remapped_message(0x41).1, crate::pci::msi_message(2, 0x41).1);
         // An interrupt refused: IO_PAGE_FAULT with I set.
         let refused = Event::from_words(0x0010 | 2 << 60 | 1 << 51, 0xFEE0_0000);
         assert!(refused.interrupt());

@@ -457,6 +457,17 @@ pub fn intremap_off() {
     INTREMAP_OFF.store(true, Ordering::Relaxed);
 }
 
+/// `intremap=off` is on the command line (AMD-Vi's remapping asks too).
+pub(super) fn intremap_is_off() -> bool {
+    INTREMAP_OFF.load(Ordering::Relaxed)
+}
+
+/// Each PCI function's interrupt source, kept for `device_source`
+/// (AMD-Vi's remapping uses the walk's results too).
+pub(super) fn set_sources(sources: Vec<(u16, Source)>) {
+    *SOURCES.lock() = sources;
+}
+
 /// Interrupt remapping is on.
 pub fn remapping() -> bool {
     REMAPPING.load(Ordering::Relaxed)

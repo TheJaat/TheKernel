@@ -44,7 +44,7 @@ impl InterruptController for LocalApic {
                 kprintln!("[iommu] {requester:#06x}: no interrupt entry left - its message not given");
                 return None;
             };
-            let (address, data) = kernel64::vtd::remapped_message(index);
+            let (address, data) = crate::iommu::remapped_message(index, apic, vector);
             return Some((line, address, data));
         }
         let (address, data) = kernel64::pci::msi_message(apic, vector);

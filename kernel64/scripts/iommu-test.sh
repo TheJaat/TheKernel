@@ -75,11 +75,13 @@ case $IOMMU in
         FOUND='^\[iommu\] VT-d [0-9]+\.[0-9]+ at 0xfed90000: [34]-level tables, [0-9]+ domains$'
         ;;
     amd)
-        REMAPS=no
+        # intremap=on (amdvi-ir-1): each device ID's interrupts through
+        # a table of its own; kernel-irqchip=split as for VT-d.
+        REMAPS=yes
         # dma-remap=on: QEMU 10's AMD-Vi translates a device's DMA
         # only when asked (its default is off: every device's DMA passes
         # untranslated, the tables never read - bug 2 of iommu-2).
-        ARGS="-machine q35 -bios $OVMF -device amd-iommu,dma-remap=on"
+        ARGS="-machine q35,kernel-irqchip=split -bios $OVMF -device amd-iommu,dma-remap=on,intremap=on"
         FOUND='^\[iommu\] AMD-Vi at 0xfed80000: 4-level tables, 65536 domains, device [0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'
         ;;
     *) fail "IOMMU is intel or amd, not $IOMMU" ;;

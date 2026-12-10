@@ -396,11 +396,27 @@ pub fn remap_interrupts() -> Result<usize, &'static str> {
     crate::iommu::prepare_remapping(&ids, sources)?;
     let mut planned = Vec::new();
     for io in io_apics.iter() {
-        let source = crate::iommu::io_apic_source(io.id).ok_or("the DMAR does not name an I/O APIC")?;
+        let Some(source) = crate::iommu::io_apic_source(io.id) else {
+            crate::iommu::abandon_remapping();
+            return Err("the firmware does not name an I/O APIC");
+        };
         for routed in io.routed() {
-            let index = crate::iommu::interrupt_entry(Some(io.id), source, routed.cpu, routed.vector, routed.level).ok_or("its interrupt table is full")?;
+            let Some(index) = crate::iommu::interrupt_entry(Some(io.id), source, routed.cpu, routed.vector, routed.level) else {
+                crate::iommu::abandon_remapping();
+                return Err("an I/O APIC input could not be given an entry");
+            };
             planned.push((io, routed, index));
         }
+    }
+    if !crate::iommu::rewrites_io_apics() {
+        // AMD-Vi: the inputs stay as they are (their vectors are their
+        // entries' indices); nothing to mask or rewrite.
+        return if crate::iommu::start_remapping() {
+            Ok(planned.len())
+        } else {
+            crate::iommu::abandon_remapping();
+            Err("it did not switch remapping on")
+        };
     }
     for (io, routed, _) in &planned {
         io.mask_input(routed.input);

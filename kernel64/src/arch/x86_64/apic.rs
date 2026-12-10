@@ -348,10 +348,12 @@ impl IoApic {
                 cpu,
             };
             match crate::iommu::io_apic_source(self.id).and_then(|source| crate::iommu::interrupt_entry(Some(self.id), source, cpu, vector, routed.level)) {
-                Some(index) => self.write_remapped(routed, index),
-                None => kprintln!("[iommu] I/O APIC {} input {input}: no interrupt entry - left off", self.id),
+                // AMD-Vi: the entry's index is the vector, and the
+                // redirection entry stays as it was - written below.
+                Some(_) if !crate::iommu::rewrites_io_apics() => {}
+                Some(index) => return self.write_remapped(routed, index),
+                None => return kprintln!("[iommu] I/O APIC {} input {input}: no interrupt entry - left off", self.id),
             }
-            return;
         }
         let mut low = u32::from(vector); // fixed delivery, physical destination
         if polarity == Polarity::ActiveLow {

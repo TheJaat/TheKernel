@@ -632,7 +632,7 @@ pub mod remap {
     impl Refusal {
         pub const fn why(self) -> &'static str {
             match self {
-                Refusal::NoUnit => "no VT-d unit in use (AMD-Vi's is not used yet)",
+                Refusal::NoUnit => "no VT-d unit in use",
                 Refusal::CannotRemap(_) => "a unit cannot remap interrupts",
                 Refusal::NoQueue(_) => "a unit has no queued invalidation",
                 Refusal::IoApicUnnamed(_) => "the DMAR does not name every I/O APIC",
