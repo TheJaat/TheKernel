@@ -91,6 +91,12 @@ pub fn volume_id(length: u32, id: [u8; 16]) -> Option<[u8; 16]> {
     (length == 16 && id != [0; 16]).then_some(id)
 }
 
+/// AArch64's `/chosen` `taaj,boot-volume` (usb-volid-1): exactly 16
+/// bytes, not all zero.
+pub fn volume_from_property(bytes: &[u8]) -> Option<[u8; 16]> {
+    volume_id(bytes.len() as u32, bytes.try_into().ok()?)
+}
+
 /// The volume id as `TaajFS volume 8-4-4-4-12`, as tfstool dump says it.
 pub struct VolumeId(pub [u8; 16]);
 

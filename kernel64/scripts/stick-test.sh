@@ -110,9 +110,9 @@ for machine in bios uefi; do
     sig=$(od -An -tx4 -j440 -N4 "$STICK.$machine" | tr -d ' ')
     logged $machine "^  boot disk +MBR signature 0x$sig\$" "the loader did not pass the stick's MBR signature (0x$sig)"
     logged $machine "^\\[usbstorage\\] the boot disk: MBR signature 0x$sig\$" "usbstorage was not lent the boot disk's identity"
-    # By its TaajFS volume id when the loader read one (BIOS, since
-    # usb-volid-1: the UEFI loader's half is to come), else by the disk.
-    if [ -n "$VOLUME" ] && [ $machine = bios ]; then
+    # By its TaajFS volume id when the stick has one (usb-volid-1: both
+    # loaders read it), else by the disk.
+    if [ -n "$VOLUME" ]; then
         logged $machine "^  boot volume +TaajFS volume $VOLUME\$" "the loader did not pass the stick's TaajFS volume id ($VOLUME)"
         logged $machine "^\\[usbstorage\\] the system's volume: TaajFS volume $VOLUME\$" "usbstorage was not lent the volume id"
         logged $machine "^\\[usbstorage\\] port [0-9]+: the system's disk \\(it bears the system's TaajFS volume id\\)\$" "usbstorage did not choose the stick by its volume id"

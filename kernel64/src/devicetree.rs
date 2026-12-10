@@ -1240,6 +1240,7 @@ mod tests {
             .text("bootargs", &["recovery"])
             .bytes("taaj,efi-runtime", &[0; 8])
             .bytes("taaj,boot-disk", &value)
+            .bytes("taaj,boot-volume", &[0x5A; 16])
             .text("after", &["it"])
             .end()
             .end()
@@ -1251,6 +1252,11 @@ mod tests {
         let disk = crate::bootinfo::BootDisk::from_bytes(bytes).expect("a boot disk");
         assert_eq!(alloc::format!("{disk}"), "MBR signature 0x12345678");
         assert_eq!(chosen.text("after"), Some("it"), "the padding read past");
+        // Its volume id (usb-volid-1), a property of its own: 16 bytes.
+        let volume = chosen.property("taaj,boot-volume").expect("the volume's property");
+        assert_eq!(crate::bootinfo::volume_from_property(volume), Some([0x5A; 16]));
+        assert_eq!(crate::bootinfo::volume_from_property(&[0x5A; 15]), None, "not 16 bytes");
+        assert_eq!(crate::bootinfo::volume_from_property(&[0; 16]), None, "zeroes");
         // No property (an older loader, a CD): none.
         let none = Builder::new().begin("").begin("chosen").end().end().blob();
         let tree = Tree::new(&none).unwrap();

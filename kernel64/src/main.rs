@@ -456,8 +456,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         .and_then(|tree| tree.as_ref().ok())
         .and_then(|tree| tree.find("/chosen"))
         .and_then(|chosen| chosen.property("taaj,boot-volume"))
-        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-        .and_then(|id| kernel64::bootinfo::volume_id(16, id));
+        .and_then(kernel64::bootinfo::volume_from_property);
     if let Some(id) = boot_volume {
         kprintln!("  boot volume    {}", kernel64::bootinfo::VolumeId(id));
     }
