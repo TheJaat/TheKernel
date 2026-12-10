@@ -110,6 +110,10 @@ text "$LOG.3" | grep -aq 'has no POWER right' && fail "power's system handle had
 # (a method) read and said - nothing handed to the kernel yet.
 has "$LOG.3" '^\[power\] P-states of \\_SB_\.CPX0: 2400 MHz 35000 mW, 1800 MHz 20000 mW, 800 MHz 6000 mW \(10 us\); control the CPU.s MSRs; _PPC 1: up to 1800 MHz$' "the processor's _PSS was not read"
 has "$LOG.3" '^\[power\] P-states: [0-9]+ of [0-9]+ processors have no _PSS$' "QEMU's processors (no _PSS) were not counted"
+# pss-2: the table handed to the kernel, which refuses it in QEMU (no
+# EIST; a hypervisor) - checked, and said by both.
+has "$LOG.3" '^\[perf\] a table refused: this CPU.s speed is not set through IA32_PERF_CTL here' "the kernel did not check the P-state table against the CPU"
+has "$LOG.3" '^\[power\] P-states: not handed over - the kernel cannot set this CPU.s speed' "power did not hand the P-states to the kernel, or did not say the answer"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
 has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"
