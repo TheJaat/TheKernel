@@ -1743,8 +1743,9 @@ pub mod display {
     /// virtio GPU's outputs, side by side - those the host has enabled
     /// at their own size, the others (a monitor it reports as not
     /// connected, as Linux's `xrandr --output ... --auto` does) at
-    /// 1024x768. Ctrl+Alt+P switches between one and two.
-    pub const MONITORS: u8 = 22;
+    /// 1024x768. Ctrl+Alt+P switches between one and two. 23: 22 is
+    /// `PANE`, Track B's term-3, which took it first (the mailbox).
+    pub const MONITORS: u8 = 23;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
