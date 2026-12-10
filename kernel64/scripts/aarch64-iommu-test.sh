@@ -79,6 +79,12 @@ for machine in v2m its; do
     grep -aEq '\[init\] nvme ended|has not answered for' "$TEXT" && fail "$machine: the disk's driver ended or stopped answering"
     logged '^\[iommu\] SMMUv3 at 0x9050000: stage-1 tables, 4 KiB pages, [0-9]+-bit stream IDs$' "the kernel did not find the SMMUv3 in the device tree"
     logged '^\[iommu\] translation on: each device reaches only the memory given to it$' "translation was not switched on"
+    # GICv2m cannot tell devices' messages apart; the kernel says so.
+    if [ $machine = v2m ]; then
+        logged '^\[iommu\] MSIs through GICv2m: a device can raise any of the frame.s interrupts' "the kernel did not say v2m's interrupts are not isolated"
+    else
+        grep -aq '^\[iommu\] MSIs through GICv2m' "$TEXT" && fail "$machine: the v2m line on a machine with an ITS"
+    fi
     grep -aq '^\[iommu\] the SMMU reports an error of its own' "$TEXT" && fail "$machine: the SMMU reported a global error"
     logged '^\[nvme\] NVMe 1\.4 controller at .*MSI-X interrupts$' "nvme did not start with MSI-X, through the SMMU (its doorbell mapping)"
     part check | grep -aEq '^disk check: all [0-9]+ checks passed$' || fail "$machine: disk check failed through the SMMU"

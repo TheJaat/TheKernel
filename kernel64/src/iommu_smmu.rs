@@ -261,6 +261,12 @@ pub fn init(machine: &Machine) -> Found {
     let mut doorbells = Vec::new();
     if let Some(frame) = machine.msi_frame {
         doorbells.push(frame.start & !(GRANULE - 1));
+        // The v2m frame takes any SPI number from any writer: mapped for
+        // every device, it lets a device raise any of the frame's
+        // interrupts, not only its own - another driver's included. The
+        // ITS does not: it looks the writer's DeviceID up, and an event
+        // the device was not given goes nowhere.
+        kprintln!("[iommu] MSIs through GICv2m: a device can raise any of the frame's interrupts, not only its own (an ITS would tell devices apart)");
     }
     if let Some(its) = machine.its {
         // GITS_TRANSLATER, in the ITS's second 64 KiB page.
