@@ -112,6 +112,8 @@ pub static USB: &[u8] = program!("usb");
 pub static USBHID: &[u8] = program!("usbhid");
 pub static USBSTORAGE: &[u8] = program!("usbstorage");
 pub static USBSERIAL: &[u8] = program!("usbserial");
+/// USB network adapters' driver (usbnet-1): CDC-ECM, served as a card.
+pub static USBNET: &[u8] = program!("usbnet");
 /// A virtio GPU's driver (K123): the screen, where the firmware made
 /// none.
 pub static GPU: &[u8] = program!("gpu");
@@ -195,6 +197,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
     ("usbserial", USBSERIAL),
+    ("usbnet", USBNET),
     ("gpu", GPU),
     ("audio", AUDIO),
     ("mixer", MIXER),
@@ -240,6 +243,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
     ("usbserial", USBSERIAL),
+    ("usbnet", USBNET),
     ("gpu", GPU),
     ("audio", AUDIO),
     ("mixer", MIXER),
