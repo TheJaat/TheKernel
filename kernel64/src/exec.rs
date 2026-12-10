@@ -309,6 +309,29 @@ pub fn end_seen<T: Record>(record: &Arc<T>) -> Option<Arc<T>> {
     now(record).filter(|now| now.link().life.get() == ENDED)
 }
 
+/// What a handle given as an exec's ticket holds (J57), as PREPARE's
+/// init half sees it.
+pub enum Held<P> {
+    /// A ticket: minted only by a process for itself (no-argument
+    /// PROCESS_PREPARE).
+    Ticket(P),
+    /// A handle to a process - a parent's to its child, say: never a
+    /// ticket (Track A's review of j57-3: with one, a parent could make
+    /// init prepare again and again in its child's name, each time
+    /// charging the child's account and holding the memory).
+    Process(P),
+    Other,
+}
+
+/// The process an exec is prepared for: only from a ticket. A process
+/// handle, or anything else, is the wrong type.
+pub fn ticket<P>(held: Held<P>) -> Result<P, abi::Error> {
+    match held {
+        Held::Ticket(process) => Ok(process),
+        Held::Process(_) | Held::Other => Err(abi::Error::WrongType),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +612,13 @@ mod tests {
         assert!(end_seen(&first).is_none(), "still ending");
         current.link.life.ended();
         assert!(Arc::ptr_eq(&end_seen(&first).unwrap(), &current));
+    }
+
+    #[test]
+    fn only_a_ticket_names_the_process_to_prepare_for() {
+        assert_eq!(ticket(Held::Ticket(7)), Ok(7));
+        assert_eq!(ticket(Held::Process(7)), Err(abi::Error::WrongType), "a process handle is no ticket");
+        assert_eq!(ticket::<u32>(Held::Other), Err(abi::Error::WrongType));
     }
 
     #[test]

@@ -86,6 +86,13 @@ pub enum Object {
     /// A scheduling context (K97): a priority and a budget, which a
     /// thread may take on (SCHED_CONTEXT_BIND).
     SchedContext(Arc<kernel64::policy::SchedContext>),
+    /// An exec's ticket (J57): a process's handle to itself, made only by
+    /// itself (no-argument PROCESS_PREPARE), which it sends to init with
+    /// its exec request; init's PREPARE takes nothing else. It can wait
+    /// for, kill or debug nothing. It keeps the whole record alive while
+    /// it is held.
+    #[allow(dead_code)]
+    ExecTicket(Arc<process::Process>),
     /// A process's next self, ready for PROCESS_EXEC (J57). Held, until
     /// the exec takes it; dropped, the exec is given up.
     #[allow(dead_code)]
@@ -734,13 +741,23 @@ pub fn spawn_image(launcher: Handle, image: Handle, request: u64) -> Result<u64,
 pub fn prepare(launcher: Handle, image: Handle, request: u64) -> Result<u64, Error> {
     let process = me()?;
     if launcher == 0 && image == 0 && request == 0 {
-        let ticket = Object::Process(Arc::clone(&process));
-        return process.handles.lock().insert(ticket, Rights(rights::TRANSFER));
+        // Its own record, kept alive while the ticket is held (by init,
+        // until it prepares): that is all a ticket holds.
+        let ticket = Object::ExecTicket(Arc::clone(&process));
+        return process.handles.lock().insert(ticket, Rights(rights::TRANSFER | rights::DUPLICATE));
     }
     let words = handles_from_user(request, abi::EXEC_REQUEST_WORDS as u64)?;
-    let requester = match process.handles.lock().get(words[abi::SPAWN_REQUEST_WORDS], Rights(0))? {
-        Object::Process(requester) => Arc::clone(requester),
-        _ => return Err(Error::WrongType),
+    // Only a ticket (Track A's review): a process handle - a parent's to
+    // its child - would let anyone who holds one make init prepare in
+    // that process's name, charging its account.
+    let requester = {
+        let table = process.handles.lock();
+        let held = match table.get(words[abi::SPAWN_REQUEST_WORDS], Rights(0))? {
+            Object::ExecTicket(requester) => kernel64::exec::Held::Ticket(Arc::clone(requester)),
+            Object::Process(requester) => kernel64::exec::Held::Process(Arc::clone(requester)),
+            _ => kernel64::exec::Held::Other,
+        };
+        kernel64::exec::ticket(held)?
     };
     // Running, and not already being moved: an exec that ends it, or an
     // end, has its own way.
