@@ -267,6 +267,9 @@ go 600 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,rele
 # comes in the application's form, ESC O A.
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[5n"; stty raw 1') ret ~"
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1h"; stty raw 1') ret next:reading,1,keys up ~ $(python3 -I "$HERE/key-names.py" 'printf "\033[?1l"') ret ~"
+# term-12: with the keypad in the application's form (ESC =), the
+# keypad's Enter comes as ESC O M; ESC > puts the keypad back.
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033="; stty raw 1') ret next:reading,1,keys kp_enter ~ $(python3 -I "$HERE/key-names.py" 'printf "\033>"') ret ~"
 # term-8: any-motion reports (1003). The terminal asks the desktop for
 # every move of the pointer (desktop-11's Window::motion); a move with
 # no button held over the pane is the program's - the shell's raw read
@@ -472,6 +475,7 @@ back=$(grep -a '\[term\] window [0-9]*: split 0 moved to' "$LOG" | tail -1 | sed
 said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
 said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
 said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
+said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC = (term-12)"
 said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
 said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
