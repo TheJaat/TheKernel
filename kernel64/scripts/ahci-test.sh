@@ -114,6 +114,10 @@ for machine in pc q35; do
     logged $machine '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), 1028 KiB DMA at 0x[0-9a-f]+, MSI$' \
         "ahci was not given the controller's registers and an MSI interrupt"
     logged $machine '^\[init\] started: .* ahci ' "init did not start ahci"
+    # QEMU's AHCI has no partial or slumber state (CAP.PSC and SSC
+    # clear): link power management is not used, and said so.
+    logged $machine '^\[ahci\] port [0-9]+: link power management: the controller has no partial or slumber state$' \
+        "ahci did not say why link power management is off on QEMU's controller"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the SATA disk"
