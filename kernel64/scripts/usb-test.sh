@@ -167,10 +167,13 @@ done
 [ "$(text "$LOG.pc" | grep -acE '^\[usb\] port [0-9]+: a stick \(46f4:0001, [a-zA-Z ]+\) - to usbstorage$')" = 2 ] || fail "$LOG.pc: usb did not hand both sticks to usbstorage"
 # Both started; neither is the system's disk (that is the virtio one),
 # so both are disks of their own (usb-disk-1): named usb.disk and
-# usb.disk.2 - in the log only until the registry can add a name.
+# usb.disk.2, init registering both names of each (part 6).
 [ "$(text "$LOG.pc" | grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$')" = 2 ] || fail "$LOG.pc: usbstorage did not start both sticks"
-has "$LOG.pc" '^\[usbstorage\] port [0-9]+: usb\.disk( - not published: .*| and usb\.disk\.look)$' "the first stick was not named usb.disk"
-has "$LOG.pc" '^\[usbstorage\] port [0-9]+: usb\.disk\.2( - not published: .*| and usb\.disk\.2\.look)$' "the second stick was not named usb.disk.2"
+has "$LOG.pc" '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "the first stick was not served as usb.disk"
+has "$LOG.pc" '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk\.2\.look$' "the second stick was not served as usb.disk.2"
+has "$LOG.pc" '^\[init\] usb\.disk and usb\.disk\.look: usbstorage.s$' "init did not register the first stick's names"
+has "$LOG.pc" '^\[init\] usb\.disk\.2 and usb\.disk\.2\.look: usbstorage.s$' "init did not register the second stick's names"
+text "$LOG.pc" | grep -aq '^\[init\] usbstorage asked for a name it may not have' && fail "$LOG.pc: init refused a stick's name"
 text "$LOG.pc" | grep -aq "^\[usbstorage\] .*the system's disk" && fail "$LOG.pc: a stick was taken for the system's disk beside a virtio one"
 has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 32768 sectors \(16 MiB\) ready$' "the USB stick behind the hub was not started"
 # Plugged in while running, typed on, pulled out.
@@ -180,8 +183,10 @@ has "$LOG.hot" '^ps2 again$' "the PS/2 keyboard did not type after the USB one w
 # A stick plugged in, pulled out and another plugged in (usb-disk-1):
 # named usb.disk, withdrawn, named usb.disk again (the lowest free).
 L="$LOG.hotstick"
-[ "$(text "$L" | grep -acE '^\[usbstorage\] port [0-9]+: usb\.disk( - not published: .*| and usb\.disk\.look)$')" = 2 ] || fail "$L: the stick was not named usb.disk, then again once put back"
+[ "$(text "$L" | grep -acE '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$')" = 2 ] || fail "$L: the stick was not served as usb.disk, then again once put back"
 has "$L" '^\[usbstorage\] port [0-9]+: pulled out - usb\.disk withdrawn$' "$L: the stick pulled out did not give its name back"
+has "$L" '^\[registry\] usb\.disk withdrawn$' "$L: the registry was not told usb.disk went"
+has "$L" '^\[registry\] usb\.disk\.look withdrawn$' "$L: the registry was not told usb.disk.look went"
 has "$L" '^stick back$' "$L: the shell did not answer after the stick came back"
 text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usbstorage ended|\[init\] fs ended' && fail "$L: something stopped when the stick was pulled out"
 # Plugged in behind a hub while running, typed on, pulled out (K2).
