@@ -740,7 +740,7 @@ if [ "$ARCH" = x86_64 ]; then
     # another machine's directory, which is not kept.
     printf '\033]7;file:///docs\007\033]7;file://elsewhere/x\007seven\n' > "$LOG.osc7"
     "$TFSTOOL" put "$DISK" osc7 "$LOG.osc7" > /dev/null || fail "cannot put osc7 on the disk (term-23)"
-    OSC_KEYS="$(keys 'cat osc7') ret see:seven $(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
+    OSC_KEYS="$(keys 'cat osc7') ret see:said,its,directory $(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
     LAYOUT="$LOG.layout"
     echo "Booting again: the terminal opens the panes it kept (log: $LAYOUT)..."
     DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \
