@@ -10,7 +10,10 @@
 #
 # Typed at the machine's shell:
 #
+#   debug debugee, then quit     started by debug (taaj::start): its
+#                                three lines on the screen
 #   debugserver --from 10.0.2.2 1234 debugee
+#   debugee                      itself, from the shell: the same lines
 #
 # 10.0.2.2 is the host, as QEMU's user network shows it: the only one
 # debugserver lets in. When debugserver says it waits, gdb on the host:
@@ -86,7 +89,10 @@ python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.e
 ' helper "$LOG" "$LOG.gdbscript" "$LOG.gdb" &
 helper=$!
 
-KEYS="$(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:exited,with,code ~ $(keys 'echo debugger checked') ret ~"
+# debug's run first, so that the first "to stderr" is its program's.
+KEYS="$(keys 'debug debugee') ret see:debugee:,to,stderr $(keys 'quit') ret ~ \
+$(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
+$(keys 'debugee') ret ~ $(keys 'echo debugger checked') ret ~"
 echo "Booting x86_64 for debugserver, gdb on the host (log: $LOG)..."
 DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1234 -device virtio-net-pci,netdev=n0" \
     "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
@@ -107,11 +113,15 @@ said '^\$2 = 36$' "$LOG.gdb" "print result did not say 36"
 said "^#0  square \(n=6\) at .*debugee\.c:$NEXT_LINE" "$LOG.gdb" "bt did not show square first"
 said "^#1  0x[0-9a-f]+ in main \(\) at .*debugee\.c:$MAIN_LINE" "$LOG.gdb" "bt did not show main, which called square"
 said '^\[Inferior 1 \(.*\) exited with code 07\]' "$LOG.gdb" "the program did not finish with its exit code (7) under gdb"
-# (The program's own "debugee: 36" is not checked: on its first run it
-# did not reach the console - a C program started through taaj::start,
-# as debug and debugserver start programs. Its answer is checked through
-# gdb instead, and its exit code; the output is a request in TheTaaJ's
-# debug-server-1 entry.)
+# The program's own output, each of its three ways, from each of the
+# three runs: the shell's, debug's and debugserver's. A program started
+# through taaj::start (debug, debugserver) once printed nothing: its
+# output was the screen, but it was not told so, and wrote a stream the
+# display does not take (TheTaaJ start-stdout-1).
+for what in 'debugee: 36' 'debugee: written' 'debugee: to stderr'; do
+    count=$(grep -ac "^$what" "$LOG")
+    [ "$count" -ge 3 ] || fail "\"$what\" was printed $count times, not 3: once from the shell, once under debug, once under debugserver"
+done
 said '^debugserver: debugee exited with code 7' "$LOG" "debugserver did not see the program end"
 said '^debugger checked' "$LOG" "the shell did not go on after debugserver"
 exit 0
