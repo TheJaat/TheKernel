@@ -15,3 +15,6 @@ pub fn read(_source: Source) -> (u64, u64, u64) {
 }
 
 pub fn set_hwp(_epp: u8, _max: u32) {}
+
+/// Never asked for: no table is taken on AArch64 (CPPC is not read).
+pub fn set_perf_ctl(_control: u32) {}

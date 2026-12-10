@@ -41,6 +41,12 @@ static APPLIED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// the preference, by each CPU at its tick.
 static HWP_MAX: AtomicU8 = AtomicU8::new(0);
 
+/// The profile in force (abi::energy::PROFILE_*): the CPU speed's
+/// policy is chosen from it (K157, perf::governor).
+pub fn profile() -> u64 {
+    PROFILE.load(Ordering::Relaxed)
+}
+
 /// Which counters there are, found once on the boot CPU.
 pub fn init() {
     let cpuid = arch::energy::cpuid();

@@ -740,6 +740,11 @@ pub mod sched {
     pub const HIGHEST: i64 = -20;
     pub const LOWEST: i64 = 19;
     pub const DEFAULT: i64 = 0;
+    /// The priority of the services on the way from a key to the screen
+    /// (init's `priority interactive`). The kernel keeps it only to know
+    /// such a thread when it chooses one: the CPU's speed is raised at
+    /// once for it (K157's P-states, `perf::governor`).
+    pub const INTERACTIVE: i64 = -5;
 
     /// A priority as it travels in the calls.
     pub fn level(priority: i64) -> u64 {
