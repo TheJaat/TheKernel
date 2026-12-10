@@ -239,6 +239,13 @@ steps="$steps !screendump,$LOG.end.ppm"
 steps="$steps $(keys 'counter') spc shift-7 ret see:[counter],window alt-tab see:focus:,window,1"
 steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
 steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
+# The menu's search starts what it found (K233, desktop-12): Ctrl+
+# Escape, "calc", Enter - the chosen row's program, through the window
+# manager's Choose and the display's row-to-program lookup. Last, after
+# every check that counts windows by number: it opens one more. calc is
+# started nowhere before in this boot, so its lines here are new ones (a
+# `see` takes any earlier line; there is no wait for only the next).
+steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret see:menu:,start,calc see:[calc],window"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -364,6 +371,8 @@ said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
 said '\[display\] menu search "": terminal, counter, calc, fileman, settings - chosen counter' "Down did not choose the next program in the menu (K233)"
+said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
+said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 # The pictures: the clock in the band (navy digits on amber), the
