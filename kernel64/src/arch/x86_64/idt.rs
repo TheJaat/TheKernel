@@ -216,6 +216,117 @@ global_asm!(
     "3:",
     "    iretq",
     "",
+    // The debug exception's own way in (#DB, vector 1; K262): paranoid,
+    // as Linux's is, against CVE-2018-8897. From a program it is any
+    // exception's. In ring 0 it may have come before the kernel's entry
+    // did anything - held back by a program's `mov ss`/`pop ss` until
+    // just after the `syscall`, `int3` or `int N` that followed - with
+    // the program's GS and tables still loaded. So the saved CS is not
+    // trusted: the CPU's real state is read (the GS MSRs, CR3, and the
+    // CPU's block, which the program's tables map), and
+    // hwdebug::debug_entry decides. It runs on its own stack (DEBUG_IST,
+    // mapped in a program's tables), so RSP does not matter either.
+    // Everything here and what it calls is on these pages.
+    ".global debug_entry",
+    "debug_entry:",
+    "    push 0",
+    "    push 1",
+    "    test byte ptr [rsp + 24], 3",
+    "    jnz isr_common",
+    // The registers the call may change.
+    "    push rax",
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push rdi",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    mov ecx, 0xC0000101", // GS_BASE
+    "    rdmsr",
+    "    shl rdx, 32",
+    "    or rax, rdx",
+    "    mov rdi, rax",
+    "    mov ecx, 0xC0000102", // KERNEL_GS_BASE
+    "    rdmsr",
+    "    shl rdx, 32",
+    "    or rax, rdx",
+    "    mov rsi, rax",
+    // The CPU's block: whichever of the two is in the kernel's half.
+    "    mov r9, rdi",
+    "    test r9, r9",
+    "    js 1f",
+    "    mov r9, rsi",
+    "1:",
+    "    xor r10d, r10d",
+    "    xor r11d, r11d",
+    "    test r9, r9",
+    "    jns 2f",
+    "    mov r10, [r9 + {split}]",
+    "    mov r11, [r9 + {kernel_cr3}]",
+    "2:",
+    "    mov rdx, cr3",
+    "    mov rcx, r10",
+    "    mov r8, r11",
+    // 5 words from the CPU, 2 from the stub, 9 here: RSP is 16-byte
+    // aligned for the call (an IST stack starts aligned).
+    "    call {decide}",
+    "    test rax, rax",
+    "    jnz 3f",
+    // The kernel's GS and tables: the usual path.
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    jmp isr_common",
+    // Held back: the kernel's GS and tables for as long as this takes,
+    // the exception counted and dropped, and back - by `iretq` to the
+    // kernel's entry it interrupted, which then does its usual work.
+    "3:",
+    "    mov r8, rax",
+    "    test r8, {swap_gs}",
+    "    jz 4f",
+    "    swapgs",
+    "4:",
+    "    xor r9d, r9d",
+    "    test r8, {load_tables}",
+    "    jz 5f",
+    "    mov r9, cr3",
+    "    mov rax, gs:[{kernel_cr3}]",
+    "    mov cr3, rax",
+    "5:",
+    "    lock inc qword ptr [rip + {held_back}]",
+    "    mov eax, 0xffff0ff0", // DR6 as it rests
+    "    mov dr6, rax",
+    // The trap flag off in the saved flags (rflags: 9 words, then the
+    // vector, error, RIP and CS above).
+    "    and qword ptr [rsp + 104], -257",
+    "    test r9, r9",
+    "    jz 6f",
+    "    mov cr3, r9",
+    "6:",
+    "    test r8, {swap_gs}",
+    "    jz 7f",
+    "    swapgs",
+    "7:",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    add rsp, 16",
+    "    iretq",
+    "",
     // The stubs' addresses, for building the IDT. Global, because Rust
     // refers to it by name from code that may be compiled in a different
     // codegen unit (object file) than this assembly.
@@ -228,6 +339,10 @@ global_asm!(
     ".endr",
     ".section .text",
     handler = sym exception_handler,
+    decide = sym kernel64::hwdebug::debug_entry,
+    held_back = sym HELD_BACK,
+    swap_gs = const kernel64::hwdebug::entry::SWAP_GS,
+    load_tables = const kernel64::hwdebug::entry::LOAD_TABLES,
     split = const super::percpu::SPLIT,
     scratch = const super::percpu::SCRATCH,
     kernel_cr3 = const super::percpu::KERNEL_CR3,
@@ -237,6 +352,18 @@ global_asm!(
 extern "C" {
     static isr_stub_table: [u64; 32];
     static irq_stubs: u8;
+    static debug_entry: u8;
+}
+
+/// Debug exceptions that came in ring 0 before the kernel's entry had
+/// done its work (a program's `mov ss` before `syscall`, `int3` or
+/// `int N`; hwdebug::debug_entry), dropped there.
+static HELD_BACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many debug exceptions were held back into the kernel's entry and
+/// dropped there, since the machine started.
+pub fn held_back() -> u64 {
+    HELD_BACK.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 const IRQ_STUB_SIZE: u64 = 16;
@@ -315,16 +442,18 @@ pub unsafe fn init() {
         // first by definition, the second because nothing holds it back,
         // not even the instant after `syscall` when RSP is still the
         // program's. They share one: each is the end of this CPU.
-        // #DB has one too (K262): a debug exception held back by
-        // `mov ss` arrives just after a `syscall`, with RSP the
-        // program's. (Not with the gdb stub, whose kernel steps run
-        // gdb's whole conversation in the handler: on the thread's stack.)
+        // #DB has one too (K262), and a way in of its own: a debug
+        // exception held back by `mov ss` arrives just after a
+        // `syscall`, with RSP the program's (`debug_entry`, above). (The
+        // gdb stub's conversation runs on it too: it never leaves the
+        // CPU, and sets no watchpoints that could come again inside it.)
         let ist = match vector {
             8 | 2 => DOUBLE_FAULT_IST,
-            1 if !cfg!(feature = "gdb-stub") => DEBUG_IST,
+            1 => DEBUG_IST,
             _ => 0,
         };
-        (*idt).0[vector] = gate((*stubs)[vector], ist);
+        let stub = if vector == 1 { &raw const debug_entry as u64 } else { (*stubs)[vector] };
+        (*idt).0[vector] = gate(stub, ist);
     }
     // A program may take the breakpoint (`int3`) itself - a debugger's
     // breakpoint is one in its code (K142): its gate allows ring 3 (DPL

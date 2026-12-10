@@ -105,6 +105,11 @@ struct TssBlock {
 /// 32 KiB: 16 for the double fault and the NMI, 16 below them for #DB
 /// (DEBUG_IST). Each other CPU's is a kernel stack (mm.rs, 60 KiB).
 const DOUBLE_FAULT_STACK_SIZE: usize = 32 * 1024;
+// Room for both parts, here and on the other CPUs (smp.rs: a kernel
+// stack). split.rs maps the whole stack in a program's tables - #DB's
+// part with it, which `debug_entry` needs before the kernel's are loaded.
+const _: () = assert!(2 * DEBUG_STACK_BELOW as usize <= DOUBLE_FAULT_STACK_SIZE);
+const _: () = assert!(2 * DEBUG_STACK_BELOW <= crate::mm::STACK_BYTES);
 
 /// Pages of its own (K94): a program's tables map it, for a double fault
 /// or an NMI that arrives in user mode.

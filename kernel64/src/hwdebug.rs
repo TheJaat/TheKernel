@@ -142,19 +142,62 @@ pub fn dr6_slots(dr6: u64) -> u8 {
 
 pub const DR6_STEP: u64 = 1 << 14;
 
-/// x86-64: whether `code` starts with `mov ss, ...` (8E /2, after any
-/// prefixes). A debug exception after it is held back until after the
-/// next instruction - which, if that is a `syscall`, means in the
-/// kernel, at its first instruction, with the program's stack and GS.
-/// The debugger's STEP refuses to start one there.
-pub fn moves_ss(code: &[u8]) -> bool {
-    let mut bytes = code.iter().copied().skip_while(|b| matches!(b, 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65));
-    let mut opcode = bytes.next();
-    if opcode.is_some_and(|b| (0x40..=0x4f).contains(&b)) {
-        opcode = bytes.next(); // REX
+/// x86-64: what the debug exception's entry (`debug_entry`, idt.rs) does
+/// with a #DB that arrived in ring 0 - decided by the state the CPU is
+/// really in, not by the saved CS alone (CVE-2018-8897).
+///
+/// The hole: a debug exception raised by `mov ss` or `pop ss` - the
+/// trap flag a program set with `popf`, or a watchpoint on the word it
+/// loads - is held back by the CPU until after the next instruction. If
+/// that is `syscall`, or an `int3` or `int N`, the exception arrives at
+/// the kernel's first instruction, in ring 0, before that has swapped
+/// GS or loaded the kernel's tables (K94). A handler that trusts the
+/// saved CS then runs the kernel with the program's GS.
+///
+/// The answer is a few bits:
+/// - 0: the kernel's own GS and tables - the usual path (isr_common);
+/// - `HELD_BACK`: the exception came before the kernel's entry did its
+///   work. `debug_entry` swaps GS (`SWAP_GS`) and loads the kernel's
+///   tables (`LOAD_TABLES`) if they are the program's, counts it,
+///   clears DR6 and the trap flag, puts both back and returns - the
+///   entry it interrupted then runs as if nothing had come.
+///
+/// `gs_base` and `kernel_gs_base` are the two GS MSRs; the CPU's block
+/// is in the kernel's half, a program's GS never is (FSGSBASE is off,
+/// and nothing lets a program set it). Neither in the kernel's half: no
+/// CPU block yet, early in a CPU's start, where no program has run.
+/// `cr3` as read; `split` and `kernel_cr3` from the CPU's block.
+///
+/// On the pages a program's tables map (`.text.user_entry`), because
+/// `debug_entry` calls it before it knows which tables are loaded; it
+/// touches nothing but its arguments.
+#[cfg_attr(all(target_arch = "x86_64", target_os = "none"), link_section = ".text.user_entry")]
+#[inline(never)]
+pub extern "C" fn debug_entry(gs_base: u64, kernel_gs_base: u64, cr3: u64, split: u64, kernel_cr3: u64) -> u64 {
+    const KERNEL_HALF: u64 = 1 << 63;
+    // CR3 as read never has bit 63 (keep the TLB); the stored value may.
+    const ROOT_AND_TAG: u64 = !(1 << 63);
+    let swap = if gs_base & KERNEL_HALF != 0 {
+        false
+    } else if kernel_gs_base & KERNEL_HALF != 0 {
+        true
+    } else {
+        return 0;
+    };
+    let tables = split != 0 && cr3 & ROOT_AND_TAG != kernel_cr3 & ROOT_AND_TAG;
+    if !swap && !tables {
+        return 0;
     }
-    opcode == Some(0x8e) && bytes.next().is_some_and(|modrm| (modrm >> 3) & 7 == 2)
+    entry::HELD_BACK | if swap { entry::SWAP_GS } else { 0 } | if tables { entry::LOAD_TABLES } else { 0 }
 }
+
+/// `debug_entry`'s bits.
+pub mod entry {
+    pub const HELD_BACK: u64 = 1;
+    pub const SWAP_GS: u64 = 2;
+    pub const LOAD_TABLES: u64 = 4;
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -240,16 +283,28 @@ mod tests {
     }
 
     #[test]
-    fn mov_ss_is_seen_through_its_prefixes_and_nothing_else_is() {
-        assert!(moves_ss(&[0x8e, 0xd0])); // mov ss, eax
-        assert!(moves_ss(&[0x66, 0x8e, 0x13])); // mov ss, [rbx]
-        assert!(moves_ss(&[0x41, 0x8e, 0xd0])); // mov ss, r8d
-        assert!(moves_ss(&[0x64, 0x8e, 0x10]));
-        assert!(!moves_ss(&[0x8e, 0xd8])); // mov ds, eax
-        assert!(!moves_ss(&[0x8e, 0xe0])); // mov fs, eax
-        assert!(!moves_ss(&[0x0f, 0x05])); // syscall
-        assert!(!moves_ss(&[0x8e]));
-        assert!(!moves_ss(&[]));
+    fn a_debug_exception_before_the_kernels_entry_is_seen_by_the_cpus_state() {
+        use super::entry::*;
+        let block = 0xffff_8000_0123_4000; // a CPU's block: the kernel's half
+        let user_gs = 0; // a program's GS (it cannot set one)
+        let kernel_cr3 = 0x1000 | 5 | 1 << 63; // root, tag, keep the TLB
+        let user_cr3 = 0x2000 | 5 | 1 << 11;
+        // Kernel GS, kernel tables: the usual path - with or without
+        // separate tables, and whether CR3 says "keep" or not.
+        assert_eq!(debug_entry(block, user_gs, 0x1000 | 5, 1, kernel_cr3), 0);
+        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, 0), 0);
+        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, kernel_cr3), 0);
+        // `syscall` after `mov ss`: the program's GS, its tables.
+        assert_eq!(debug_entry(user_gs, block, user_cr3, 1, kernel_cr3), HELD_BACK | SWAP_GS | LOAD_TABLES);
+        // Without separate tables: only GS is the program's.
+        assert_eq!(debug_entry(user_gs, block, 0x3000, 0, 0x3000), HELD_BACK | SWAP_GS);
+        // A program GS that looks like a pointer into its own half.
+        assert_eq!(debug_entry(0x7fff_ffff_f000, block, 0x3000, 0, 0x3000), HELD_BACK | SWAP_GS);
+        // The kernel's GS, the program's tables (between the entry's
+        // `swapgs` and its CR3 load, or the way out's).
+        assert_eq!(debug_entry(block, user_gs, user_cr3, 1, kernel_cr3), HELD_BACK | LOAD_TABLES);
+        // No CPU block yet: nothing of a program's can be there.
+        assert_eq!(debug_entry(0, 0, 0x1000, 0, 0), 0);
     }
 
     #[test]

@@ -201,6 +201,28 @@ pub fn debugger() {
     use crate::{ipc, process, programs};
     use kernel64::cap::Rights;
 
+    // First the hole any program could use, debugger or not
+    // (CVE-2018-8897): `mov ss` with the trap flag, before a `syscall`
+    // and an `int3`. It must end with 0, the machine still up.
+    #[cfg(target_arch = "x86_64")]
+    let before = crate::arch::idt::held_back();
+    match process::spawn("heldback", programs::HELDBACK, alloc::vec![]) {
+        Ok((program, thread)) => {
+            threads::join(thread);
+            match program.exit_code() {
+                Some(0) => {
+                    #[cfg(target_arch = "x86_64")]
+                    kprintln!(
+                        "[selftest] held back: mov ss with the trap flag before syscall and int3 - survived; {} debug exceptions dropped in the kernel's entry (CVE-2018-8897)",
+                        crate::arch::idt::held_back() - before
+                    );
+                }
+                code => kprintln!("[selftest] held back: FAILED - heldback ended with {code:?}"),
+            }
+        }
+        Err(e) => kprintln!("[selftest] held back: FAILED - heldback not started: {e:?}"),
+    }
+
     let launcher = (ipc::Object::Launcher, Rights(abi::rights::TRANSFER));
     let (checker, thread) = match process::spawn("stepcheck", programs::STEPCHECK, alloc::vec![launcher]) {
         Ok(started) => started,
@@ -213,7 +235,7 @@ pub fn debugger() {
     match checker.exit_code() {
         Some(0) => kprintln!(
             "[selftest] debugger: entry stop, thread ids, single steps (over a system call, a page fault, into a signal's handler), \
-             a watchpoint, a hardware breakpoint, bad slots refused, detached mid-step"
+             a watchpoint, a hardware breakpoint, a read watch on mov ss's word, bad slots refused, detached mid-step"
         ),
         code => kprintln!("[selftest] debugger: FAILED - stepcheck's checks {code:?} (bits: stepcheck.rs)"),
     }

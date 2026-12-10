@@ -7,7 +7,7 @@ pub mod context;
 pub mod debugregs;
 mod entry;
 mod gdt;
-mod idt;
+pub mod idt;
 pub mod percpu;
 pub mod mmu;
 pub mod pci;

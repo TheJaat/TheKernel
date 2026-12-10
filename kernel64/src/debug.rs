@@ -611,17 +611,6 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
             if !regs::STEPS {
                 return Err(Error::UnknownCall);
             }
-            // x86-64: never from a `mov ss` (hwdebug::moves_ss says why).
-            if cfg!(target_arch = "x86_64") {
-                let pc = target.debug.lock().stopped.iter().find(|s| s.number == a).map(|s| s.context.pc);
-                let mut code = [0u8; 16];
-                if let Some(pc) = pc {
-                    let read = (0..code.len()).take_while(|&n| target.debug_memory(pc + n as u64, &mut code[n..n + 1], false).is_ok()).count();
-                    if hwdebug::moves_ss(&code[..read]) {
-                        return Err(Error::InvalidArgument);
-                    }
-                }
-            }
             let mut state = target.debug.lock();
             if state.steps.iter().any(|s| s.thread == a) {
                 return Err(Error::InvalidArgument);
@@ -648,14 +637,10 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
             }
             let index = hwdebug::index(regs::CPU, a, breakpoints, watchpoints).ok_or(Error::InvalidArgument)?;
             let slot = if b == 0 { None } else { Some(hwdebug::check(regs::CPU, index, b, c, abi::USER_END)?) };
-            // x86-64 with separate tables (K94): no read watchpoints. A
-            // read by `mov ss` would hold its #DB back past a `syscall`,
-            // into the kernel before its own tables are loaded - where
-            // the handler is not even mapped.
-            #[cfg(target_arch = "x86_64")]
-            if slot.is_some_and(|s| s.kind == Kind::ReadWrite) && crate::arch::split::on() {
-                return Err(Error::InvalidArgument);
-            }
+            // (x86-64: a read watch on what `mov ss` loads, or a step
+            // from it, holds the #DB back past a following `syscall`
+            // into the kernel's entry: idt.rs's `debug_entry` drops it
+            // there - hwdebug::debug_entry says how.)
             let mut state = target.debug.lock();
             let had = state.slots.iter().any(Option::is_some);
             state.slots[index] = slot;

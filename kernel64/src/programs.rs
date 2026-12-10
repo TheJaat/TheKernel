@@ -47,6 +47,9 @@ pub static HEAPCHECK: &[u8] = program!("heapcheck");
 /// which it starts by the launcher - so `stepee` is in `PROGRAMS`.
 pub static STEPCHECK: &[u8] = program!("stepcheck");
 pub static STEPEE: &[u8] = program!("stepee");
+/// CVE-2018-8897's check (K262): `mov ss` with the trap flag, before a
+/// `syscall` and an `int3`.
+pub static HELDBACK: &[u8] = program!("heldback");
 pub static FOREVER: &[u8] = program!("forever");
 /// The disk driver: the same program for a disk on a PCI bus and one
 /// at a place in memory.
