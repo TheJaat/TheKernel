@@ -29,11 +29,17 @@
 //! they would leak into the next thread run. So every switch also saves
 //! them, below the six on the old stack, and loads the new thread's:
 //!
+//!   with XSAVEC (sched-15) `xsavec64` writes XCR0's parts in the
+//!                         compacted form, and nothing for a part still
+//!                         in its initial state (most threads' AVX and
+//!                         AVX-512 registers) - `kernel64::xstate` says
+//!                         why it and not XSAVEOPT
 //!   with XSAVE (sched-6)  `xsave64` writes every part XCR0 turns on - a
 //!                         block whose size CPUID gives, 64-byte aligned
-//!                         - and `xrstor64` loads it
 //!   without it            `fxsave64`'s 512 bytes: x87 and SSE only, all
 //!                         a CPU without XSAVE has
+//!
+//! `xrstor64` loads either XSAVE form (XCOMP_BV's bit 63 says which).
 //!
 //! The block's size is the CPU's, so it is found at boot, and the block
 //! is placed at the next 64 bytes down: the stack pointer from before
@@ -42,7 +48,7 @@
 //! nothing in the FPU, every exception masked, the vector registers 0.
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// Offsets in the block, and the reset values: the x87 control word
 /// (every exception masked, 64-bit precision, round to nearest) and
@@ -55,23 +61,27 @@ const MXCSR_DEFAULT: u32 = 0x1F80;
 /// XSAVE's header, after the 512: XSTATE_BV, which parts the block holds
 /// (the others are loaded as at reset); everything else in it 0.
 const XSTATE_BV: usize = 512;
+/// ... and XCOMP_BV: 0 for the standard form; bit 63 and XCR0's parts
+/// for the compacted one (sched-15).
+const XCOMP_BV: usize = 520;
 /// fxsave64's block.
 const LEGACY_AREA: u64 = 512;
 
 /// XCR0's parts (Intel SDM vol. 1, 13.1): x87 and SSE, which every
 /// x86_64 CPU has; AVX's upper halves of the YMM registers; AVX-512's
 /// mask registers, upper halves of ZMM0-15, and ZMM16-31 - the three
-/// together or none. Not AMX's tiles (8 KiB a thread) nor the parts
-/// that are the kernel's to manage (MPX, PKRU, the supervisor states):
-/// nothing here uses them.
-const X87: u64 = 1 << 0;
-const SSE: u64 = 1 << 1;
-const AVX: u64 = 1 << 2;
-const AVX512: u64 = (1 << 5) | (1 << 6) | (1 << 7);
+/// together or none (`kernel64::xstate::parts`). Not AMX's tiles (8 KiB
+/// a thread) nor the parts that are the kernel's to manage (MPX, PKRU,
+/// the supervisor states): nothing here uses them.
+use kernel64::xstate::{How, AVX, AVX512, SSE, X87};
 
-/// Whether switches use xsave64 (CR4.OSXSAVE is on), and XCR0: set on
-/// the boot CPU, copied to each CPU started later (`enable_fpu_here`).
-static XSAVE: AtomicBool = AtomicBool::new(false);
+/// How switches save (CR4.OSXSAVE is on for the two XSAVE forms): 0
+/// fxsave64, 1 xsave64, 2 xsavec64 - a byte, for switch_context's `cmp`.
+/// And XCR0: set on the boot CPU, copied to each CPU started later
+/// (`enable_fpu_here`).
+static XSAVE: AtomicU8 = AtomicU8::new(0);
+const SAVE_XSAVE: u8 = 1;
+const SAVE_XSAVEC: u8 = 2;
 static XCR0: AtomicU64 = AtomicU64::new(X87 | SSE);
 /// The block's size, a multiple of 64: CPUID's for XCR0's parts, or
 /// fxsave64's 512. Read by switch_context.
@@ -84,9 +94,8 @@ const CR0_NE: u64 = 1 << 5;
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
 const CR4_OSXSAVE: u64 = 1 << 18;
-/// CPUID leaf 1, ECX: the CPU has XSAVE; it has AVX.
+/// CPUID leaf 1, ECX: the CPU has XSAVE.
 const CPUID_XSAVE: u32 = 1 << 26;
-const CPUID_AVX: u32 = 1 << 28;
 
 /// Lets programs use the FPU, SSE and - where the CPU has them - AVX
 /// and AVX-512: CR0.EM off (the instructions run instead of faulting),
@@ -121,24 +130,26 @@ pub unsafe fn enable_fpu() {
     if !xsave {
         return;
     }
-    // The parts this CPU can save (leaf 13's EDX:EAX), of the ones wanted.
+    // The parts this CPU can save (leaf 13's EDX:EAX), of the ones
+    // wanted; and whether it has XSAVEC (sub-leaf 1).
     let leaf13 = core::arch::x86_64::__cpuid_count(13, 0);
-    let can = u64::from(leaf13.eax) | (u64::from(leaf13.edx) << 32);
-    let mut xcr0 = X87 | SSE;
-    if leaf1.ecx & CPUID_AVX != 0 && can & AVX != 0 {
-        xcr0 |= AVX;
-        if can & AVX512 == AVX512 {
-            xcr0 |= AVX512;
-        }
-    }
+    let cpuid = kernel64::xstate::Cpuid {
+        leaf1_ecx: leaf1.ecx,
+        can: u64::from(leaf13.eax) | (u64::from(leaf13.edx) << 32),
+        leaf13_1_eax: core::arch::x86_64::__cpuid_count(13, 1).eax,
+    };
+    let xcr0 = kernel64::xstate::parts(&cpuid);
     // SAFETY: CR4.OSXSAVE is on (above), and XCR0 holds only parts the
     // CPU says it can save, x87 among them - what XSETBV requires.
     unsafe { set_xcr0(xcr0) };
-    // Leaf 13's EBX: the block's size for the parts XCR0 has now.
-    let size = u64::from(core::arch::x86_64::__cpuid_count(13, 0).ebx).max(LEGACY_AREA);
-    AREA.store(size.next_multiple_of(64), Ordering::Relaxed);
+    // The block's size for the parts XCR0 has now: leaf 13's EBX for
+    // the standard form, sub-leaf 1's EBX for the compacted (IA32_XSS
+    // is 0: no supervisor parts).
+    let how = kernel64::xstate::how(&cpuid);
+    let size = kernel64::xstate::area(how, core::arch::x86_64::__cpuid_count(13, 0).ebx, core::arch::x86_64::__cpuid_count(13, 1).ebx);
+    AREA.store(size, Ordering::Relaxed);
     XCR0.store(xcr0, Ordering::Relaxed);
-    XSAVE.store(true, Ordering::Release);
+    XSAVE.store(if how == How::Xsavec { SAVE_XSAVEC } else { SAVE_XSAVE }, Ordering::Release);
 }
 
 /// A CPU started after the boot CPU (its CR0 and CR4 already copied):
@@ -148,7 +159,7 @@ pub unsafe fn enable_fpu() {
 /// # Safety
 /// On the CPU being started, with CR4 copied from the boot CPU.
 pub unsafe fn enable_fpu_here() {
-    if XSAVE.load(Ordering::Acquire) {
+    if XSAVE.load(Ordering::Acquire) != 0 {
         // SAFETY: CR4.OSXSAVE was copied from the boot CPU, where this
         // XCR0 was accepted; the CPUs of one machine have the same parts.
         unsafe { set_xcr0(XCR0.load(Ordering::Relaxed)) };
@@ -166,8 +177,8 @@ unsafe fn set_xcr0(value: u64) {
     }
 }
 
-/// What the switches save, for the log: "XSAVE x87 SSE AVX (832 bytes)",
-/// or "FXSAVE x87 SSE (512 bytes)".
+/// What the switches save, for the log: "XSAVEC x87 SSE AVX (832
+/// bytes)", "XSAVE ...", or "FXSAVE x87 SSE (512 bytes)".
 pub fn saved_state() -> (&'static str, &'static str, u64) {
     let xcr0 = XCR0.load(Ordering::Relaxed);
     let parts = if xcr0 & AVX512 != 0 {
@@ -177,7 +188,11 @@ pub fn saved_state() -> (&'static str, &'static str, u64) {
     } else {
         "x87 SSE"
     };
-    let how = if XSAVE.load(Ordering::Relaxed) { "XSAVE" } else { "FXSAVE" };
+    let how = match XSAVE.load(Ordering::Relaxed) {
+        SAVE_XSAVEC => "XSAVEC",
+        SAVE_XSAVE => "XSAVE",
+        _ => "FXSAVE",
+    };
     (how, parts, AREA.load(Ordering::Relaxed))
 }
 
@@ -205,8 +220,11 @@ global_asm!(
     // whatever an earlier call left in it, and xsave64 does not clear
     // it - it writes XSTATE_BV's bits only for the parts it saves,
     // keeping the others (SDM vol. 1, 13.7), and leaves XCOMP_BV and
-    // the reserved bytes alone. xrstor64 faults (#GP) on a bit in
-    // XSTATE_BV that XCR0 lacks, or on anything but 0 after it.
+    // the reserved bytes alone; xsavec64 writes XSTATE_BV and XCOMP_BV
+    // but not the reserved bytes either (a host test of
+    // kernel64::xstate died of the #GP without this). xrstor64 faults
+    // (#GP) on a bit in XSTATE_BV that XCR0 lacks, or on anything but 0
+    // in the reserved bytes.
     "    xor eax, eax",
     "    mov [rsp + 512], rax",
     "    mov [rsp + 520], rax",
@@ -218,7 +236,11 @@ global_asm!(
     "    mov [rsp + 568], rax",
     "    mov eax, -1", // every part XCR0 has
     "    mov edx, -1",
+    "    cmp byte ptr [rip + {xsave}], 2",
+    "    je 5f",
     "    xsave64 [rsp]",
+    "    jmp 2f",
+    "5:  xsavec64 [rsp]",
     "    jmp 2f",
     "1:  fxsave64 [rsp]",
     "2:  mov [rdi], rsp",
@@ -299,10 +321,18 @@ pub unsafe fn initial_stack(top: u64) -> u64 {
         core::ptr::write_bytes(block as *mut u8, 0, area as usize);
         (block as *mut u8).add(FCW).cast::<u16>().write(FCW_DEFAULT);
         (block as *mut u8).add(MXCSR).cast::<u32>().write(MXCSR_DEFAULT);
-        if XSAVE.load(Ordering::Relaxed) {
+        let how = match XSAVE.load(Ordering::Relaxed) {
+            SAVE_XSAVEC => How::Xsavec,
+            SAVE_XSAVE => How::Xsave,
+            _ => How::Fxsave,
+        };
+        if how != How::Fxsave {
             // x87 and SSE as written above (registers 0, the control
-            // words at reset); every other part as at reset.
-            (block as *mut u8).add(XSTATE_BV).cast::<u64>().write(X87 | SSE);
+            // words at reset); every other part as at reset; in the
+            // compacted form, XCOMP_BV as xsavec64 writes it.
+            let (xstate_bv, xcomp_bv) = kernel64::xstate::initial_header(how, XCR0.load(Ordering::Relaxed));
+            (block as *mut u8).add(XSTATE_BV).cast::<u64>().write(xstate_bv);
+            (block as *mut u8).add(XCOMP_BV).cast::<u64>().write(xcomp_bv);
         }
         ((block + area) as *mut u64).write(pushed);
     }

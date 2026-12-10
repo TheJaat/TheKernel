@@ -1,0 +1,259 @@
+//! How a thread switch saves the floating-point and vector registers
+//! (K254, sched-15): which instruction, which parts, how big a block -
+//! decided from CPUID, here, so that it is tested on the host; the
+//! switch itself is `arch::x86_64::context`'s.
+//!
+//! - **FXSAVE** (no XSAVE): x87 and SSE, 512 bytes.
+//! - **XSAVE** (sched-6): every part XCR0 has, in the standard layout -
+//!   each part at its fixed place, written whether or not it was used.
+//! - **XSAVEC** (here, where CPUID 0xD,1:EAX bit 1 says so): the same
+//!   parts in the compacted layout, and with the init optimization - a
+//!   part still in its initial state (XINUSE clear: AVX's upper halves
+//!   after a `vzeroupper`, AVX-512's registers in a thread that never
+//!   used them, which is most threads) is not written at all, only
+//!   marked so in XSTATE_BV; XRSTOR loads it as at reset. Fewer bytes
+//!   stored at every switch, the same state after.
+//!
+//! Not XSAVEOPT: its other optimization (the modified one) skips a part
+//! that was not changed since the last XRSTOR *from the same address*,
+//! trusting the block there still to hold it. Here the block is on the
+//! thread's kernel stack, reused between a switch in and the next switch
+//! out - a skipped part would be saved as whatever the stack last held.
+//! XSAVEC uses only the init optimization, which needs no such trust.
+//! (XSAVES would be the same with the supervisor parts; nothing here
+//! uses them.)
+
+/// XCR0's parts (Intel SDM vol. 1, 13.1), as `context` has them.
+pub const X87: u64 = 1 << 0;
+pub const SSE: u64 = 1 << 1;
+pub const AVX: u64 = 1 << 2;
+pub const AVX512: u64 = (1 << 5) | (1 << 6) | (1 << 7);
+
+/// fxsave64's block.
+pub const LEGACY_AREA: u64 = 512;
+/// The legacy area and the 64-byte header: the least an XSAVE block is.
+pub const HEADER_END: u64 = 576;
+/// XCOMP_BV's bit 63: the block is in the compacted form (XRSTOR reads
+/// it so).
+pub const COMPACTED: u64 = 1 << 63;
+
+/// CPUID leaf 1, ECX: XSAVE; AVX.
+const CPUID_XSAVE: u32 = 1 << 26;
+const CPUID_AVX: u32 = 1 << 28;
+/// CPUID leaf 0xD, sub-leaf 1, EAX: XSAVEC.
+const CPUID_XSAVEC: u32 = 1 << 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    Fxsave,
+    Xsave,
+    Xsavec,
+}
+
+/// What CPUID says, as `plan` reads it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cpuid {
+    pub leaf1_ecx: u32,
+    /// Leaf 0xD, sub-leaf 0: EAX and EDX (the parts XCR0 may have).
+    pub can: u64,
+    /// Leaf 0xD, sub-leaf 1: EAX (XSAVEOPT, XSAVEC, ...).
+    pub leaf13_1_eax: u32,
+}
+
+/// The parts XCR0 is to have: x87 and SSE, AVX where the CPU has it,
+/// AVX-512 where it has all three of its parts too.
+pub fn parts(cpuid: &Cpuid) -> u64 {
+    let mut xcr0 = X87 | SSE;
+    if cpuid.leaf1_ecx & CPUID_AVX != 0 && cpuid.can & AVX != 0 {
+        xcr0 |= AVX;
+        if cpuid.can & AVX512 == AVX512 {
+            xcr0 |= AVX512;
+        }
+    }
+    xcr0
+}
+
+/// Which instruction saves: XSAVEC where the CPU has it, else XSAVE,
+/// else (no XSAVE at all) FXSAVE.
+pub fn how(cpuid: &Cpuid) -> How {
+    if cpuid.leaf1_ecx & CPUID_XSAVE == 0 {
+        How::Fxsave
+    } else if cpuid.leaf13_1_eax & CPUID_XSAVEC != 0 {
+        How::Xsavec
+    } else {
+        How::Xsave
+    }
+}
+
+/// The block's size for `how`, a multiple of 64: for XSAVE, CPUID 0xD,0
+/// EBX once XCR0 is set (the standard layout's size); for XSAVEC, CPUID
+/// 0xD,1 EBX (the compacted size of XCR0's parts - with IA32_XSS 0, as
+/// here). Never below what the form itself needs.
+pub fn area(how: How, standard: u32, compacted: u32) -> u64 {
+    let size = match how {
+        How::Fxsave => LEGACY_AREA,
+        How::Xsave => u64::from(standard).max(HEADER_END),
+        How::Xsavec => u64::from(compacted).max(HEADER_END),
+    };
+    size.next_multiple_of(64)
+}
+
+/// A new thread's header words (XSTATE_BV, XCOMP_BV): x87 and SSE as
+/// written in the legacy area (the reset values), every other part as
+/// at reset; in the compacted form, XCOMP_BV names the form and XCR0's
+/// parts, as XSAVEC would have written it.
+pub fn initial_header(how: How, xcr0: u64) -> (u64, u64) {
+    match how {
+        How::Fxsave => (0, 0),
+        How::Xsave => (X87 | SSE, 0),
+        How::Xsavec => (X87 | SSE, COMPACTED | xcr0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SKYLAKE_CLIENT: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX, leaf13_1_eax: 0b1111 };
+    const SERVER_512: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX | AVX512, leaf13_1_eax: 0b0111 };
+
+    #[test]
+    fn the_cpu_decides_the_instruction_and_the_parts() {
+        assert_eq!(how(&Cpuid::default()), How::Fxsave, "no XSAVE");
+        assert_eq!(how(&SKYLAKE_CLIENT), How::Xsavec);
+        let old = Cpuid { leaf13_1_eax: 0b0001, ..SKYLAKE_CLIENT }; // XSAVEOPT only
+        assert_eq!(how(&old), How::Xsave, "XSAVEOPT alone is not used");
+        assert_eq!(parts(&SKYLAKE_CLIENT), X87 | SSE | AVX);
+        assert_eq!(parts(&SERVER_512), X87 | SSE | AVX | AVX512);
+        let half_512 = Cpuid { can: X87 | SSE | AVX | (1 << 5), ..SERVER_512 };
+        assert_eq!(parts(&half_512), X87 | SSE | AVX, "AVX-512 all three or none");
+        let no_avx = Cpuid { leaf1_ecx: CPUID_XSAVE, ..SERVER_512 };
+        assert_eq!(parts(&no_avx), X87 | SSE);
+    }
+
+    #[test]
+    fn block_sizes_and_new_threads_headers() {
+        assert_eq!(area(How::Fxsave, 0, 0), 512);
+        assert_eq!(area(How::Xsave, 832, 0), 832);
+        assert_eq!(area(How::Xsavec, 2696, 2440), 2496, "AVX-512's compacted, rounded to 64");
+        assert_eq!(area(How::Xsave, 0, 0), 576, "never below the header's end");
+        assert_eq!(initial_header(How::Xsave, X87 | SSE | AVX), (X87 | SSE, 0));
+        assert_eq!(initial_header(How::Xsavec, X87 | SSE | AVX), (X87 | SSE, COMPACTED | X87 | SSE | AVX));
+    }
+
+    /// The host's own XSAVEC and XRSTOR (both run in user mode), on a
+    /// block made as `context`'s switch makes it: values in XMM and YMM
+    /// registers survive the round trip; a thread whose upper halves are
+    /// in their initial state has no AVX part written at all; and the
+    /// bytes saved, both ways. Skipped where the host lacks them.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn xsavec_round_trip_on_the_host() {
+        if !(std::arch::is_x86_feature_detected!("xsavec") && std::arch::is_x86_feature_detected!("avx")) {
+            eprintln!("no XSAVEC or AVX on this host: skipped");
+            return;
+        }
+        #[repr(C, align(64))]
+        struct Block([u8; 4096]);
+        let size = core::arch::x86_64::__cpuid_count(13, 1).ebx as usize;
+        assert!(size <= 4096);
+        // In this process XCR0 is the host OS's: save its parts.
+        let xcr0 = unsafe { core::arch::x86_64::_xgetbv(0) };
+        // Stale bytes, as on a stack - but for the header, which the
+        // switch zeroes first: XRSTOR faults on anything but 0 in its
+        // reserved bytes, and XSAVEC does not write them (found here:
+        // without the zeroing, this test died of a #GP).
+        let mut block = Block([0xAA; 4096]);
+        block.0[512..576].fill(0);
+        let mut after = [0u64; 4];
+        let mut low = 0u64;
+        // SAFETY: XSAVEC and XRSTOR on a 64-byte aligned block of 4 KiB,
+        // more than CPUID's compacted size; the registers named are
+        // declared clobbered.
+        unsafe {
+            core::arch::asm!(
+                // ymm1 = 1, 2, 3, 4 (its upper half in use).
+                "vmovdqu ymm1, [{values}]",
+                "mov eax, -1",
+                "mov edx, -1",
+                "xsavec64 [{block}]",
+                // Clobbered, then loaded back from the block.
+                "vpxor ymm1, ymm1, ymm1",
+                "mov eax, -1",
+                "mov edx, -1",
+                "xrstor64 [{block}]",
+                "vmovdqu [{after}], ymm1",
+                values = in(reg) [1u64, 2, 3, 4].as_ptr(),
+                block = in(reg) block.0.as_mut_ptr(),
+                after = in(reg) after.as_mut_ptr(),
+                out("eax") _, out("edx") _, out("ymm1") _,
+            );
+        }
+        assert_eq!(after, [1, 2, 3, 4], "ymm1 whole after the round trip");
+        let word = |b: &Block, at: usize| u64::from_le_bytes(b.0[at..at + 8].try_into().unwrap());
+        assert_eq!(word(&block, 520) & COMPACTED, COMPACTED, "XCOMP_BV names the compacted form");
+        assert_ne!(word(&block, 512) & AVX, 0, "AVX in use: its part written");
+        // After vzeroupper the upper halves are initial: not written.
+        let mut quiet = Block([0xAA; 4096]);
+        quiet.0[512..576].fill(0);
+        // SAFETY: as above.
+        unsafe {
+            core::arch::asm!(
+                "vzeroupper",
+                "mov eax, -1",
+                "mov edx, -1",
+                "xsavec64 [{block}]",
+                "movq {low}, xmm1",
+                block = in(reg) quiet.0.as_mut_ptr(),
+                low = out(reg) low,
+                out("eax") _, out("edx") _,
+            );
+        }
+        let _ = low;
+        assert_eq!(word(&quiet, 512) & AVX, 0, "initial: marked so in XSTATE_BV");
+        // The compacted AVX part sits right after the header (x87 and
+        // SSE are in the legacy area): it was left as it was, 0xAA.
+        if xcr0 & AVX != 0 {
+            assert!(quiet.0[576..576 + 256].iter().all(|&b| b == 0xAA), "nothing written for the initial AVX part");
+        }
+        eprintln!("XSAVEC: compacted size {size} bytes for XCR0 {xcr0:#x}");
+    }
+
+    /// The switch's two saves timed on the host, a thread with its upper
+    /// halves initial (most threads): `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[cfg(target_arch = "x86_64")]
+    fn xsave_against_xsavec_on_the_host() {
+        if !std::arch::is_x86_feature_detected!("xsavec") {
+            return;
+        }
+        #[repr(C, align(64))]
+        struct Block([u8; 4096]);
+        let mut block = Block([0; 4096]);
+        let rounds = 1_000_000u64;
+        // Alternating, ten trials each, the fastest kept: the host is
+        // busy with other work, and the least disturbed trial is the
+        // instruction's own cost.
+        let mut best = [f64::MAX; 2];
+        for trial in 0..20 {
+            let compacted = trial % 2 == 1;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                // SAFETY: a 64-byte aligned 4 KiB block; the header
+                // zeroed first for both, as the switch does.
+                unsafe {
+                    core::ptr::write_bytes(block.0.as_mut_ptr().add(512), 0, 64);
+                    if compacted {
+                        core::arch::asm!("vzeroupper", "mov eax, -1", "mov edx, -1", "xsavec64 [{b}]", "xrstor64 [{b}]", b = in(reg) block.0.as_mut_ptr(), out("eax") _, out("edx") _);
+                    } else {
+                        core::arch::asm!("vzeroupper", "mov eax, -1", "mov edx, -1", "xsave64 [{b}]", "xrstor64 [{b}]", b = in(reg) block.0.as_mut_ptr(), out("eax") _, out("edx") _);
+                    }
+                }
+            }
+            let ns = start.elapsed().as_nanos() as f64 / rounds as f64;
+            best[usize::from(compacted)] = best[usize::from(compacted)].min(ns);
+        }
+        eprintln!("xsave64 + xrstor64: {:.1} ns a round; xsavec64 + xrstor64: {:.1} ns (fastest of 10 trials each)", best[0], best[1]);
+    }
+}
