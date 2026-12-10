@@ -45,11 +45,12 @@ macro_rules! program {
     ($name:literal) => { &[] };
 }
 
-/// One of RISC-V's first programs, from `user/`'s build for it.
+/// One of RISC-V's first programs, from `user/`'s build for it (in a
+/// target directory of its own: the Makefile's RV64_CARGO says why).
 #[cfg(target_arch = "riscv64")]
 macro_rules! riscv_first {
     ($name:literal) => {
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/riscv64gc-unknown-none-elf/release/", $name))
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/riscv64-cc/riscv64gc-unknown-none-elf/release/", $name))
     };
 }
 
