@@ -81,6 +81,12 @@ pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
 /// on a PC, the POWER call (PSCI) on AArch64 (src/power.rs).
 pub static POWER: &[u8] = program!("power");
+/// Hibernation (K245), built in for one reason: init starts it with the
+/// keyring's hibernation channel (`hibernate image --keyring`), and a
+/// program handed that may come only from the system's read-only image,
+/// never from a file a user could change. x86-64 only, as its snapshot.
+#[cfg(target_arch = "x86_64")]
+pub static HIBERNATE: &[u8] = program!("hibernate");
 /// The system log service (K136): the kernel's log ring, kept in a file.
 pub static LOGD: &[u8] = program!("logd");
 
@@ -201,6 +207,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("net", NET),
     ("registry", REGISTRY),
     ("power", POWER),
+    ("hibernate", HIBERNATE),
     ("logd", LOGD),
     ("kernels", KERNELS),
     ("echod", ECHOD),
