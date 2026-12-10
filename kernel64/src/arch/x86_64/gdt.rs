@@ -45,6 +45,15 @@ pub const TSS: u16 = 0x28;
 
 /// IST slot used by the double-fault handler (1-based, as the IDT wants).
 pub const DOUBLE_FAULT_IST: u8 = 1;
+/// IST slot of the debug exception (#DB, K262): the lower part of the
+/// same stack (`DEBUG_STACK_BELOW` under its top), so that the double
+/// fault and the NMI keep the upper part as before. A #DB from user mode
+/// moves to the thread's own stack at once (idt.rs); one in the kernel
+/// - a program's watched address touched by the kernel, or one held
+/// back by `mov ss` until after a `syscall` - is handled here, on a
+/// stack that is the kernel's whatever RSP was.
+pub const DEBUG_IST: u8 = 2;
+pub const DEBUG_STACK_BELOW: u64 = 16 * 1024;
 
 // Descriptor bits. In 64-bit mode the only ones that matter for code and
 // data are: present, privilege level, code/data, and L (64-bit code).
@@ -93,7 +102,14 @@ struct TssBlock {
     terminator: u8,
 }
 
-const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
+/// 32 KiB: 16 for the double fault and the NMI, 16 below them for #DB
+/// (DEBUG_IST). Each other CPU's is a kernel stack (mm.rs, 60 KiB).
+const DOUBLE_FAULT_STACK_SIZE: usize = 32 * 1024;
+// Room for both parts, here and on the other CPUs (smp.rs: a kernel
+// stack). split.rs maps the whole stack in a program's tables - #DB's
+// part with it, which `debug_entry` needs before the kernel's are loaded.
+const _: () = assert!(2 * DEBUG_STACK_BELOW as usize <= DOUBLE_FAULT_STACK_SIZE);
+const _: () = assert!(2 * DEBUG_STACK_BELOW <= crate::mm::STACK_BYTES);
 
 /// Pages of its own (K94): a program's tables map it, for a double fault
 /// or an NMI that arrives in user mode.
@@ -215,6 +231,7 @@ pub unsafe fn init() {
 pub unsafe fn load(tables: *mut CpuTables, double_fault_stack: u64) {
     let tss = &raw mut (*tables).tss;
     (*tss).tss.interrupt_stacks[(DOUBLE_FAULT_IST - 1) as usize] = double_fault_stack;
+    (*tss).tss.interrupt_stacks[(DEBUG_IST - 1) as usize] = double_fault_stack - DEBUG_STACK_BELOW;
 
     let gdt = &raw mut (*tables).gdt;
     let (low, high) = tss_descriptor(tss as u64);

@@ -24,9 +24,11 @@ pub mod op {
     pub const STOP: u64 = 1;
     /// Let every stopped thread go on (with its registers as last set).
     pub const CONTINUE: u64 = 2;
-    /// Wait up to `a` ticks for a stopped thread: returns its number
-    /// (0 to 255), and writes `Stop` (3 words) at `b`. `TimedOut` if
-    /// none stopped by then.
+    /// Wait up to `a` ticks for a stopped thread: returns its id, and
+    /// writes `Stop` (3 words) at `b`. `TimedOut` if none stopped by
+    /// then. The id is the thread's own (THREAD_CREATE's answer, the
+    /// kernel's thread id): the same at every stop of that thread, for
+    /// as long as it lives, and never given to another thread.
     pub const WAIT: u64 = 3;
     /// Read `c` bytes of the process's memory at address `a` into the
     /// caller's at `b`. Only memory the process has (pages it touched).
@@ -34,12 +36,58 @@ pub mod op {
     /// Write `c` bytes from the caller's memory at `b` into the
     /// process's at `a` - its code too: how a breakpoint is set.
     pub const WRITE: u64 = 5;
-    /// The registers of stopped thread `a` (a `WAIT` number), as a
+    /// The registers of stopped thread `a` (its id, as `WAIT` said), as a
     /// `signal::Context`, at `b` (`signal::CONTEXT_SIZE` bytes).
     pub const GET_REGISTERS: u64 = 6;
     /// Sets stopped thread `a`'s registers from the `signal::Context`
     /// at `b`: they are what it goes back to.
     pub const SET_REGISTERS: u64 = 7;
+    /// The process's threads (debug-server-1's request): up to `c` of
+    /// their ids written at `b`, as u64s; returns how many it has (which
+    /// may be more than `c`). Stopped or running, each id the one `WAIT`
+    /// gives for it.
+    pub const THREADS: u64 = 8;
+    /// Lets stopped thread `a` go on for one instruction, by the CPU's
+    /// own single-stepping (x86's trap flag, AArch64's MDSCR_EL1.SS);
+    /// it stops again after it (`reason::STEP`), and the process's
+    /// other threads stay stopped meanwhile. A system call counts as
+    /// one instruction: the stop comes after it returns. A signal
+    /// delivered meanwhile: the stop comes at its handler's first
+    /// instruction. `UnknownCall` where the CPU has no single-step the
+    /// kernel uses (RISC-V, so far).
+    pub const STEP: u64 = 9;
+    /// Hardware breakpoint or watchpoint slot `a`: at address `b` (0
+    /// clears the slot), of kind and length `c` (`hw`). For every thread
+    /// of the process. `InvalidArgument` for an address that is not the
+    /// program's, not aligned to the length, or a kind and length the
+    /// CPU cannot watch; `UnknownCall` where there are none (RISC-V, so far).
+    pub const HW_SET: u64 = 10;
+    /// How many slots: breakpoints (execute) in the low 32 bits,
+    /// watchpoints in the high 32. On x86-64 both are DR0-DR3, shared:
+    /// slot `a` of HW_SET is the same register whatever its kind.
+    /// On AArch64 they are separate: HW_SET's breakpoint slots are 0 to
+    /// n-1, its watchpoint slots `hw::WATCH_SLOTS` + 0 to m-1.
+    pub const HW_SLOTS: u64 = 11;
+}
+
+/// HW_SET's kind and length (`c`): the kind in bits 0-1, the length in
+/// bytes in bits 8-15.
+pub mod hw {
+    /// An instruction fetched there (length 1 on x86-64, 4 on AArch64 -
+    /// or 0, meaning the CPU's).
+    pub const EXECUTE: u64 = 0;
+    /// A write there.
+    pub const WRITE: u64 = 1;
+    /// A read or a write there.
+    pub const READ_WRITE: u64 = 3;
+    /// Where the length is.
+    pub const LENGTH_SHIFT: u64 = 8;
+    /// On AArch64, HW_SET's first watchpoint slot.
+    pub const WATCH_SLOTS: u64 = 16;
+
+    pub const fn kind_and_length(kind: u64, length: u64) -> u64 {
+        kind | length << LENGTH_SHIFT
+    }
 }
 
 /// Why a thread stopped.
@@ -48,6 +96,21 @@ pub mod reason {
     pub const ASKED: u64 = 1;
     /// It reached a breakpoint: `Stop::address` is the breakpoint's.
     pub const BREAKPOINT: u64 = 2;
+    /// It went one instruction on (`op::STEP`): `Stop::address` is its
+    /// pc now.
+    pub const STEP: u64 = 3;
+    /// It was started stopped (`SPAWN_STOPPED`): the process's first
+    /// thread, before its first instruction; `Stop::address` is the
+    /// program's entry. Its registers are those it starts with; of a
+    /// change to them, only the pc, the stack pointer and the first two
+    /// argument registers count (what a program's start is given).
+    pub const ENTRY: u64 = 4;
+    /// A hardware breakpoint or watchpoint (`op::HW_SET`): the slot in
+    /// bits 8-15 (`reason & 0xff == HARDWARE`). `Stop::address`: the
+    /// breakpoint's, or the watched address the program touched. A
+    /// watchpoint stops the thread after the access on x86-64, before
+    /// it on AArch64 (the instruction runs when the thread goes on).
+    pub const HARDWARE: u64 = 5;
 }
 
 /// `int3`.

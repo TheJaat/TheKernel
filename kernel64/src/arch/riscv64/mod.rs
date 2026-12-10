@@ -214,13 +214,16 @@ pub mod syscall {
     /// Drops to user mode at `entry`, with stack pointer `stack` and
     /// two arguments for `_start` in a0 and a1, and the thread's pointer
     /// (THREAD_CREATE's, or 0) in tp. Every other register is zero, so
-    /// nothing of the kernel's leaks to the program.
+    /// nothing of the kernel's leaks to the program. `step`, for a
+    /// debugger single-stepping from the entry, is never asked for here:
+    /// STEP answers UnknownCall on RISC-V (debug.rs).
     ///
     /// # Safety
     /// The current address space must map `entry` and the stack for
     /// programs, and `set_kernel_stack` must have named this thread's
     /// kernel stack.
-    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
+    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
+        debug_assert!(!step, "RISC-V cannot single-step a program");
         let top = super::traps::kernel_stack();
         assert!(top != 0, "a program started on a thread without a kernel stack of its own");
         // SAFETY: the caller's promise; `top` is the top of the stack

@@ -587,6 +587,11 @@ impl crate::signals::UserFrame for Frame {
     fn stack(&self) -> u64 {
         self.x[2]
     }
+
+    // No single-step a supervisor can give a program (RISC-V's debug
+    // module is the machine's, not the kernel's): the debugger's STEP
+    // answers UnknownCall here (debug.rs), so nothing asks for one.
+    fn set_step(&mut self, _on: bool) {}
 }
 
 /// A fault in the kernel: what, where, the registers, how it got there;

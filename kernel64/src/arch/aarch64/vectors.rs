@@ -212,7 +212,7 @@ exception_return:
     add     sp, sp, #272
     eret
 
-    // void enter_user_frame(u64 top, u64 entry, u64 stack, u64 first, u64 second)
+    // void enter_user_frame(u64 top, u64 entry, u64 stack, u64 first, u64 second, u64 state)
     //
     // Starts a program: makes up, at the very top of this thread's
     // kernel stack, the frame a program would have left there had it
@@ -235,6 +235,7 @@ enter_user_frame:
     stp     x3, x4, [sp]            // x0 and x1
     str     x1, [sp, #248]          // elr
     str     x2, [sp, #264]          // sp
+    str     x5, [sp, #256]          // spsr: 0, or SS for a debugger's step
     b       exception_return
 
     // u64 exception_round_trip(void)
@@ -334,7 +335,7 @@ extern "C" {
     static exception_vectors: u8;
 
     /// See the assembly: the first entry into a program.
-    pub fn enter_user_frame(top: u64, entry: u64, stack: u64, first: u64, second: u64) -> !;
+    pub fn enter_user_frame(top: u64, entry: u64, stack: u64, first: u64, second: u64, state: u64) -> !;
 
     /// See the assembly: how many registers changed while interrupts
     /// came and went.
@@ -401,6 +402,10 @@ fn fault_signal(syndrome: Syndrome) -> Option<u64> {
 /// it may be interrupted by.
 const SPSR_FLAGS: u64 = 0xF000_0000;
 
+/// PSTATE.SS, as saved in SPSR_EL1: with MDSCR_EL1.SS, one instruction
+/// runs after the `eret`, then a software-step exception.
+pub const STEP_STATE: u64 = 1 << 21;
+
 impl crate::signals::UserFrame for Frame {
     fn context(&self) -> abi::signal::Context {
         let mut context = abi::signal::Context::zeroed();
@@ -429,6 +434,18 @@ impl crate::signals::UserFrame for Frame {
 
     fn stack(&self) -> u64 {
         self.sp
+    }
+
+    fn pc(&self) -> u64 {
+        self.elr
+    }
+
+    fn set_step(&mut self, on: bool) {
+        if on {
+            self.spsr |= STEP_STATE;
+        } else {
+            self.spsr &= !STEP_STATE;
+        }
     }
 }
 
@@ -489,6 +506,30 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
         return;
     }
 
+    // The debugger's single-step and hardware slots (K262, debug.rs):
+    // from a program only - the slots match at EL0 and MDSCR_EL1.KDE is
+    // clear, so the kernel never takes one.
+    if vector == FROM_PROGRAM {
+        match syndrome.class() {
+            Syndrome::SOFTWARE_STEP_LOWER => {
+                crate::debug::stepped(frame);
+                crate::signals::on_return(frame);
+                return;
+            }
+            Syndrome::HARDWARE_BREAKPOINT_LOWER => {
+                crate::debug::hardware(frame, crate::debug::Hit::Breakpoint(frame.elr));
+                crate::signals::on_return(frame);
+                return;
+            }
+            Syndrome::WATCHPOINT_LOWER => {
+                crate::debug::hardware(frame, crate::debug::Hit::Watchpoint(fault_address()));
+                crate::signals::on_return(frame);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     if vector == FROM_PROGRAM {
         // `svc`: the program asks for something. The number is in x8
         // and the arguments in x0 to x5; the answer goes back in x0.
@@ -506,6 +547,8 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
             let args = [frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5]];
             frame.x[0] = crate::syscall::dispatch(frame.x[8], args);
             crate::signals::deliver_pending(frame);
+            // A debugger's step over this `svc`: it stops here (K262).
+            crate::debug::after_syscall(frame);
             return;
         }
         // A read or write that found no page: reserved memory not yet

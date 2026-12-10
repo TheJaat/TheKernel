@@ -231,6 +231,7 @@ boot() {
         need "$log" "\[selftest\] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left"
         need "$log" "\[selftest\] files: fs and fscheck, twice - every check passed, 0 channels and no frames left"
         need "$log" "\[selftest\] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked"
+        need "$log" "\[selftest\] debugger: entry stop, thread ids, single steps"
         # A disk, if the machine has one: DISK_TEST says what is to
         # happen to the image DISK_IMAGE (6143 sectors of a pattern).
         case "${DISK_TEST:-none}" in

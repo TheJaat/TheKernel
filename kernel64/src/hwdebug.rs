@@ -1,0 +1,315 @@
+//! Hardware breakpoints and watchpoints (the debugger's `op::HW_SET`,
+//! TheTaaJ K262): what a request may be, and the register values that
+//! say it - x86-64's DR0-DR3 and DR7, AArch64's DBGBVR/DBGBCR and
+//! DBGWVR/DBGWCR. Kept apart from the CPUs, so that every rule is
+//! tested on the host; the kernel's `debug.rs` keeps the slots and the
+//! arch code writes the registers.
+//!
+//! Every slot matches only in user mode: DR7's local enables, and on
+//! AArch64 the privilege bits set to EL0 only. On x86-64 a watchpoint
+//! still fires when the kernel itself touches the address (copying to
+//! or from the program): the kernel swallows those, and counts them.
+
+use abi::debug::hw;
+use abi::Error;
+
+/// Slots kept per process: x86-64's four, or AArch64's first four
+/// breakpoints and first four watchpoints (most CPUs have six and
+/// four; four of each is what a debugger asks for).
+pub const SLOTS: usize = 8;
+/// Where AArch64's watchpoint slots start in `Slots`.
+pub const WATCH_BASE: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Execute,
+    Write,
+    ReadWrite,
+}
+
+/// One slot's request, checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    pub address: u64,
+    pub kind: Kind,
+    /// Bytes watched: 1, 2, 4 or 8 (execute: 1 on x86-64, 4 on AArch64).
+    pub length: u64,
+}
+
+pub type Slots = [Option<Slot>; SLOTS];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cpu {
+    X86_64,
+    Aarch64,
+}
+
+/// HW_SET's slot `a`, as an index into `Slots`, if the CPU has it:
+/// `breakpoints` and `watchpoints` are how many it has of each.
+pub fn index(cpu: Cpu, slot: u64, breakpoints: usize, watchpoints: usize) -> Option<usize> {
+    match cpu {
+        Cpu::X86_64 => (slot < 4).then_some(slot as usize),
+        Cpu::Aarch64 => {
+            let watch = hw::WATCH_SLOTS;
+            if slot < watch {
+                (slot < breakpoints.min(WATCH_BASE) as u64).then_some(slot as usize)
+            } else {
+                (slot - watch < watchpoints.min(SLOTS - WATCH_BASE) as u64).then(|| WATCH_BASE + (slot - watch) as usize)
+            }
+        }
+    }
+}
+
+/// Checks HW_SET's request for slot `index` (from `index`): `address`
+/// below `user_end`, aligned to its length; a kind and length this CPU
+/// can watch; the kind one the slot is for (AArch64). Address 0 is not
+/// checked here: it clears the slot.
+pub fn check(cpu: Cpu, index: usize, address: u64, kind_and_length: u64, user_end: u64) -> Result<Slot, Error> {
+    if kind_and_length >> 16 != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let kind = match kind_and_length & 0xff {
+        hw::EXECUTE => Kind::Execute,
+        hw::WRITE => Kind::Write,
+        hw::READ_WRITE => Kind::ReadWrite,
+        _ => return Err(Error::InvalidArgument),
+    };
+    let asked = kind_and_length >> hw::LENGTH_SHIFT;
+    let length = match (cpu, kind) {
+        // An instruction: x86's length must be 1 (DR7's LEN 00); an
+        // AArch64 instruction is 4 bytes. 0 asks for the CPU's.
+        (Cpu::X86_64, Kind::Execute) if asked == 0 || asked == 1 => 1,
+        (Cpu::Aarch64, Kind::Execute) if asked == 0 || asked == 4 => 4,
+        (_, Kind::Execute) => return Err(Error::InvalidArgument),
+        (_, _) if matches!(asked, 1 | 2 | 4 | 8) => asked,
+        _ => return Err(Error::InvalidArgument),
+    };
+    if cpu == Cpu::Aarch64 && (kind == Kind::Execute) != (index < WATCH_BASE) {
+        return Err(Error::InvalidArgument);
+    }
+    if address == 0 || !address.is_multiple_of(length) || address.checked_add(length).is_none_or(|end| end > user_end) {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(Slot { address, kind, length })
+}
+
+/// DR7 for x86-64's four slots (`slots[0..4]`): each set slot's local
+/// enable, its R/W (00 execute, 01 write, 11 read or write) and its LEN
+/// (00 one byte, 01 two, 11 four, 10 eight). GD stays off: a program's
+/// slots must never stop the kernel touching the registers.
+pub fn dr7(slots: &Slots) -> u64 {
+    let mut value = 0;
+    for (n, slot) in slots[..4].iter().enumerate() {
+        let Some(slot) = slot else { continue };
+        let rw = match slot.kind {
+            Kind::Execute => 0b00,
+            Kind::Write => 0b01,
+            Kind::ReadWrite => 0b11,
+        };
+        let len = match slot.length {
+            1 => 0b00,
+            2 => 0b01,
+            8 => 0b10,
+            _ => 0b11,
+        };
+        value |= 1 << (2 * n) | (rw | len << 2) << (16 + 4 * n);
+    }
+    value
+}
+
+/// AArch64's breakpoint control (DBGBCR): enabled, EL0 only (PMC 10),
+/// all four bytes of an A64 instruction (BAS 1111), unlinked address
+/// match.
+pub const fn bcr() -> u64 {
+    1 | 0b10 << 1 | 0b1111 << 5
+}
+
+/// AArch64's watchpoint value and control (DBGWVR, DBGWCR) for `slot`:
+/// the doubleword it is in, its bytes in it (BAS), EL0 only (PAC 10),
+/// loads and stores or stores only (LSC 11, 10).
+pub fn watch(slot: &Slot) -> (u64, u64) {
+    let base = slot.address & !7;
+    let bytes = ((1u64 << slot.length) - 1) << (slot.address & 7);
+    let lsc = if slot.kind == Kind::Write { 0b10 } else { 0b11 };
+    (base, 1 | 0b10 << 1 | lsc << 3 | (bytes & 0xff) << 5)
+}
+
+/// x86-64's DR6: which slots matched (B0-B3), and whether a single step
+/// ended (BS).
+pub fn dr6_slots(dr6: u64) -> u8 {
+    (dr6 & 0xf) as u8
+}
+
+pub const DR6_STEP: u64 = 1 << 14;
+
+/// x86-64: what the debug exception's entry (`debug_entry`, idt.rs) does
+/// with a #DB that arrived in ring 0 - decided by the state the CPU is
+/// really in, not by the saved CS alone (CVE-2018-8897).
+///
+/// The hole: a debug exception raised by `mov ss` or `pop ss` - the
+/// trap flag a program set with `popf`, or a watchpoint on the word it
+/// loads - is held back by the CPU until after the next instruction. If
+/// that is `syscall`, or an `int3` or `int N`, the exception arrives at
+/// the kernel's first instruction, in ring 0, before that has swapped
+/// GS or loaded the kernel's tables (K94). A handler that trusts the
+/// saved CS then runs the kernel with the program's GS.
+///
+/// The answer is a few bits:
+/// - 0: the kernel's own GS and tables - the usual path (isr_common);
+/// - `HELD_BACK`: the exception came before the kernel's entry did its
+///   work. `debug_entry` swaps GS (`SWAP_GS`) and loads the kernel's
+///   tables (`LOAD_TABLES`) if they are the program's, counts it,
+///   clears DR6 and the trap flag, puts both back and returns - the
+///   entry it interrupted then runs as if nothing had come.
+///
+/// `gs_base` and `kernel_gs_base` are the two GS MSRs; the CPU's block
+/// is in the kernel's half, a program's GS never is (FSGSBASE is off,
+/// and nothing lets a program set it). Neither in the kernel's half: no
+/// CPU block yet, early in a CPU's start, where no program has run.
+/// `cr3` as read; `split` and `kernel_cr3` from the CPU's block.
+///
+/// On the pages a program's tables map (`.text.user_entry`), because
+/// `debug_entry` calls it before it knows which tables are loaded; it
+/// touches nothing but its arguments.
+#[cfg_attr(all(target_arch = "x86_64", target_os = "none"), link_section = ".text.user_entry")]
+#[inline(never)]
+pub extern "C" fn debug_entry(gs_base: u64, kernel_gs_base: u64, cr3: u64, split: u64, kernel_cr3: u64) -> u64 {
+    const KERNEL_HALF: u64 = 1 << 63;
+    // CR3 as read never has bit 63 (keep the TLB); the stored value may.
+    const ROOT_AND_TAG: u64 = !(1 << 63);
+    let swap = if gs_base & KERNEL_HALF != 0 {
+        false
+    } else if kernel_gs_base & KERNEL_HALF != 0 {
+        true
+    } else {
+        return 0;
+    };
+    let tables = split != 0 && cr3 & ROOT_AND_TAG != kernel_cr3 & ROOT_AND_TAG;
+    if !swap && !tables {
+        return 0;
+    }
+    entry::HELD_BACK | if swap { entry::SWAP_GS } else { 0 } | if tables { entry::LOAD_TABLES } else { 0 }
+}
+
+/// `debug_entry`'s bits.
+pub mod entry {
+    pub const HELD_BACK: u64 = 1;
+    pub const SWAP_GS: u64 = 2;
+    pub const LOAD_TABLES: u64 = 4;
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const END: u64 = 0x8000_0000_0000;
+
+    fn kl(kind: u64, length: u64) -> u64 {
+        hw::kind_and_length(kind, length)
+    }
+
+    #[test]
+    fn an_x86_breakpoint_is_one_byte_anywhere_in_the_program() {
+        assert_eq!(check(Cpu::X86_64, 0, 0x401233, kl(hw::EXECUTE, 1), END), Ok(Slot { address: 0x401233, kind: Kind::Execute, length: 1 }));
+        assert_eq!(check(Cpu::X86_64, 0, 0x401233, kl(hw::EXECUTE, 0), END).map(|s| s.length), Ok(1));
+        assert_eq!(check(Cpu::X86_64, 0, 0x401234, kl(hw::EXECUTE, 4), END), Err(Error::InvalidArgument));
+    }
+
+    #[test]
+    fn a_watchpoint_must_be_aligned_to_its_length_and_the_programs() {
+        assert!(check(Cpu::X86_64, 1, 0x5008, kl(hw::WRITE, 8), END).is_ok());
+        assert_eq!(check(Cpu::X86_64, 1, 0x5004, kl(hw::WRITE, 8), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::X86_64, 1, 0x5001, kl(hw::READ_WRITE, 2), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::X86_64, 1, 0x5000, kl(hw::WRITE, 3), END), Err(Error::InvalidArgument));
+        // The kernel's half, and the last bytes below it, are not the
+        // program's to watch.
+        assert_eq!(check(Cpu::X86_64, 1, END, kl(hw::WRITE, 1), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::X86_64, 1, 0xffff_8000_0000_0000, kl(hw::WRITE, 8), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::X86_64, 1, u64::MAX - 7, kl(hw::WRITE, 8), END), Err(Error::InvalidArgument));
+        assert!(check(Cpu::X86_64, 1, END - 8, kl(hw::WRITE, 8), END).is_ok());
+    }
+
+    #[test]
+    fn kinds_lengths_and_spare_bits_not_known_are_refused() {
+        assert_eq!(check(Cpu::X86_64, 0, 0x5000, kl(2, 4), END), Err(Error::InvalidArgument)); // I/O, x86's 10
+        assert_eq!(check(Cpu::X86_64, 0, 0x5000, kl(hw::WRITE, 16), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::X86_64, 0, 0x5000, kl(hw::WRITE, 4) | 1 << 20, END), Err(Error::InvalidArgument));
+    }
+
+    #[test]
+    fn aarch64_breakpoints_and_watchpoints_have_slots_of_their_own() {
+        assert_eq!(index(Cpu::Aarch64, 0, 6, 4), Some(0));
+        assert_eq!(index(Cpu::Aarch64, 3, 6, 4), Some(3));
+        assert_eq!(index(Cpu::Aarch64, 4, 6, 4), None); // kept: four
+        assert_eq!(index(Cpu::Aarch64, hw::WATCH_SLOTS, 6, 4), Some(WATCH_BASE));
+        assert_eq!(index(Cpu::Aarch64, hw::WATCH_SLOTS + 1, 6, 2), Some(WATCH_BASE + 1));
+        assert_eq!(index(Cpu::Aarch64, hw::WATCH_SLOTS + 2, 6, 2), None); // the CPU has two
+        assert_eq!(index(Cpu::X86_64, 3, 0, 0), Some(3));
+        assert_eq!(index(Cpu::X86_64, 4, 0, 0), None);
+        // A breakpoint in a watchpoint's slot, or the other way, no.
+        assert_eq!(check(Cpu::Aarch64, WATCH_BASE, 0x5000, kl(hw::EXECUTE, 4), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::Aarch64, 0, 0x5000, kl(hw::WRITE, 4), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::Aarch64, 0, 0x5002, kl(hw::EXECUTE, 4), END), Err(Error::InvalidArgument));
+        assert_eq!(check(Cpu::Aarch64, 0, 0x5004, kl(hw::EXECUTE, 0), END).map(|s| s.length), Ok(4));
+    }
+
+    #[test]
+    fn dr7_has_each_slots_enable_kind_and_length_and_never_gd() {
+        let mut slots: Slots = [None; SLOTS];
+        assert_eq!(dr7(&slots), 0);
+        slots[0] = Some(Slot { address: 0x1000, kind: Kind::Execute, length: 1 });
+        slots[2] = Some(Slot { address: 0x2000, kind: Kind::Write, length: 8 });
+        slots[3] = Some(Slot { address: 0x3000, kind: Kind::ReadWrite, length: 4 });
+        let value = dr7(&slots);
+        assert_eq!(value & 0xff, 0b0101_0001); // L0, L2, L3
+        assert_eq!((value >> 16) & 0xf, 0b0000); // execute, 1 byte
+        assert_eq!((value >> 24) & 0xf, 0b1001); // write, 8 bytes
+        assert_eq!((value >> 28) & 0xf, 0b1111); // read or write, 4 bytes
+        assert_eq!(value & 1 << 13, 0); // GD
+    }
+
+    #[test]
+    fn aarch64_watchpoints_cover_their_bytes_of_the_doubleword() {
+        let (base, control) = watch(&Slot { address: 0x5006, kind: Kind::Write, length: 2 });
+        assert_eq!(base, 0x5000);
+        assert_eq!((control >> 5) & 0xff, 0b1100_0000);
+        assert_eq!((control >> 3) & 3, 0b10); // stores
+        assert_eq!((control >> 1) & 3, 0b10); // EL0 only
+        assert_eq!(control & 1, 1);
+        let (base, control) = watch(&Slot { address: 0x5008, kind: Kind::ReadWrite, length: 8 });
+        assert_eq!((base, (control >> 5) & 0xff, (control >> 3) & 3), (0x5008, 0xff, 0b11));
+        assert_eq!(bcr(), 0x1e5);
+    }
+
+    #[test]
+    fn a_debug_exception_before_the_kernels_entry_is_seen_by_the_cpus_state() {
+        use super::entry::*;
+        let block = 0xffff_8000_0123_4000; // a CPU's block: the kernel's half
+        let user_gs = 0; // a program's GS (it cannot set one)
+        let kernel_cr3 = 0x1000 | 5 | 1 << 63; // root, tag, keep the TLB
+        let user_cr3 = 0x2000 | 5 | 1 << 11;
+        // Kernel GS, kernel tables: the usual path - with or without
+        // separate tables, and whether CR3 says "keep" or not.
+        assert_eq!(debug_entry(block, user_gs, 0x1000 | 5, 1, kernel_cr3), 0);
+        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, 0), 0);
+        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, kernel_cr3), 0);
+        // `syscall` after `mov ss`: the program's GS, its tables.
+        assert_eq!(debug_entry(user_gs, block, user_cr3, 1, kernel_cr3), HELD_BACK | SWAP_GS | LOAD_TABLES);
+        // Without separate tables: only GS is the program's.
+        assert_eq!(debug_entry(user_gs, block, 0x3000, 0, 0x3000), HELD_BACK | SWAP_GS);
+        // A program GS that looks like a pointer into its own half.
+        assert_eq!(debug_entry(0x7fff_ffff_f000, block, 0x3000, 0, 0x3000), HELD_BACK | SWAP_GS);
+        // The kernel's GS, the program's tables (between the entry's
+        // `swapgs` and its CR3 load, or the way out's).
+        assert_eq!(debug_entry(block, user_gs, user_cr3, 1, kernel_cr3), HELD_BACK | LOAD_TABLES);
+        // No CPU block yet: nothing of a program's can be there.
+        assert_eq!(debug_entry(0, 0, 0x1000, 0, 0), 0);
+    }
+
+    #[test]
+    fn dr6_says_which_slot_and_whether_a_step() {
+        assert_eq!(dr6_slots(0xffff_4ff4), 0b0100);
+        assert_ne!(0xffff_4ff0u64 & DR6_STEP, 0);
+    }
+}
