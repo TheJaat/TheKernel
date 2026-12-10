@@ -1706,10 +1706,17 @@ pub mod display {
     ///   MODE_SIGNALS    Ctrl+C is not a key: the line is dropped, and
     ///                   Ctrl+C sent alone, which the shell turns into
     ///                   SIGINT for the job in the foreground - ISIG
+    ///   MODE_PASTE      a paste comes between ESC [ 200 ~ and ESC [ 201 ~
+    ///                   (term-16), so the reader knows it from typing -
+    ///                   xterm's DECSET 2004, asked without writing it to
+    ///                   the screen (a serial console would show it).
+    ///                   Not part of MODE_DEFAULT; outside the canonical
+    ///                   mode only; ignored where there is no paste.
     pub const MODE: u8 = 12;
     pub const MODE_CANONICAL: u8 = 1;
     pub const MODE_ECHO: u8 = 2;
     pub const MODE_SIGNALS: u8 = 4;
+    pub const MODE_PASTE: u8 = 8;
     /// A terminal's mode when it starts: all three, as a Unix terminal's.
     pub const MODE_DEFAULT: u8 = MODE_CANONICAL | MODE_ECHO | MODE_SIGNALS;
 

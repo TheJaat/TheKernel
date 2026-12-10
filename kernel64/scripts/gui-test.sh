@@ -345,6 +345,9 @@ said '\[counter\] copied "clicks: 2"' "counter did not copy what it shows when a
 said '\[display\] copied 9 bytes from window 2 "counter"' "the display did not keep counter's copy (K120)"
 said '\[display\] pasted 9 bytes into window 1' "the display did not paste into the terminal (K41)"
 said '\[shell\] line: "echo clicks: 2"' "counter's text, pasted, did not reach the shell as if typed (K41)"
+# term-16: pasted at the shell's prompt, bracketed - the shell's line
+# editor asked for it by the mode (MODE_PASTE), and it reached the line.
+said '\[term\] window 1: the paste bracketed' "a paste at the prompt was not bracketed: the shell's MODE_PASTE did not reach term (term-16)"
 said '\[term\] copied 7 bytes' "the terminal did not copy its selection (K120)"
 said '\[shell\] line: "echo Welcome"' "the terminal's selection, pasted, was not \"Welcome\" (K120)"
 grep -aq '\[shell\] line: ".*[+a]echo back' "$LOG" && fail "keys typed into counter reached the shell"
