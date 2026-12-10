@@ -38,6 +38,17 @@
 #                  (x86_64) or a TLS descriptor (AArch64), in two threads;
 #                  and libtls.so's constructor and destructor run in the
 #                  image's order (shlib-4)
+#   dlopentest, liblate.so, liblatedep.so, liblatetls.so
+#                  a library loaded later (shlib-8): dlopen of liblate.so,
+#                  which dlopentest was not linked with - imaged links it
+#                  and liblatedep.so against the running process's images,
+#                  the kernel maps it; liblatetls.so (thread-locals) and a
+#                  library nobody has are refused
+#
+# and MAPLATE, in the environment (a Rust program): PROCESS_MAP_IMAGE
+# refuses every image imaged did not mark - its own start image, a
+# sealed copy it made, an unsealed one - and a mark without the linker
+# handle (shlib-8).
 #
 # TheTaaJ runs:
 #
@@ -54,6 +65,10 @@
 #                  the same answers from libc.a's and libc.so's
 #   with programs sh -c dyntls
 #                  "dyntls: thread-locals right"
+#   with programs sh -c dlopentest
+#                  "dlopentest: loaded later right"
+#   with programs maplate
+#                  "maplate: every try refused"
 #   TAAJ_SPAWN_TIMES=1 chello, dchello, twice
 #                  libc's own timing of each start: printed, for the
 #                  journal (K212). dchello's image is the one kept when
@@ -71,9 +86,10 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 SH=${SH:?the sh program, built for $ARCH}
 IMAGEDASK=${IMAGEDASK:?the imagedask program, built for $ARCH}
+MAPLATE=${MAPLATE:?the maplate program, built for $ARCH}
 PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
 C_DIR=${C_DIR:?the C build directory, with libc.so and dynamic/ (tools/build-libc-so.sh)}
-for file in libc.so dynamic/chello dynamic/clib clib; do
+for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
 case $ARCH in
@@ -148,7 +164,9 @@ PY
         "$PKGTOOL" key trusted > /dev/null &&
         "$PKGTOOL" pack dynlib.pkg --key trusted.seed --name dynlib --version 1.0.0 --summary "imaged-test's library" \
             --dir lib --file lib/libdyn.so=libdyn.so --file "lib/libc.so=$C_DIR/libc.so" \
-            --file "lib/libtls.so=$C_DIR/dynamic/libtls.so" &&
+            --file "lib/libtls.so=$C_DIR/dynamic/libtls.so" \
+            --file "lib/liblate.so=$C_DIR/dynamic/liblate.so" --file "lib/liblatedep.so=$C_DIR/dynamic/liblatedep.so" \
+            --file "lib/liblatetls.so=$C_DIR/dynamic/liblatetls.so" &&
         printf 'dynlib 1.0.0\n' > active
 ) > "$WORK/make.log" 2>&1 || fail "cannot build dynlink/'s program and library (see $WORK/make.log)"
 
@@ -169,6 +187,8 @@ put dchello "$C_DIR/dynamic/chello"
 put clib "$C_DIR/clib"
 put dclib "$C_DIR/dynamic/clib"
 put dyntls "$C_DIR/dynamic/dyntls"
+put dlopentest "$C_DIR/dynamic/dlopentest"
+put maplate "$MAPLATE"
 # What clib's file checks read: `welcome`, 20 bytes, and a `docs/`.
 printf 'Hello from the host\n' > "$WORK/welcome"
 put welcome "$WORK/welcome"
@@ -185,6 +205,8 @@ steps="$steps $(keys 'echo == spawned ==') ret ~ $(keys "with programs sh -c 'ch
 steps="$steps $(keys 'echo == clib ==') ret ~ $(keys 'with programs sh -c clib') ret ~~"
 steps="$steps $(keys 'echo == dclib ==') ret ~ $(keys 'with programs sh -c dclib') ret ~~"
 steps="$steps $(keys 'echo == dyntls ==') ret ~ $(keys 'with programs sh -c dyntls') ret ~~"
+steps="$steps $(keys 'echo == dlopen ==') ret ~ $(keys 'with programs sh -c dlopentest') ret ~~"
+steps="$steps $(keys 'echo == maplate ==') ret ~ $(keys 'with programs maplate') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
 steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
@@ -216,7 +238,7 @@ GOT=$(part asked | sed -n 's/^imagedask: chello-interp: an image of \([0-9]*\) b
 [ -n "$GOT" ] && [ "$GOT" -ge "$SIZE" ] && [ "$GOT" -lt $((SIZE + 65536)) ] ||
     fail "imaged did not prepare a sealed image of chello-interp of $SIZE bytes, rounded up to a page (got: ${GOT:-none})"
 has asked '^imagedask: dynmissing: refused: its library libmissing.so is not in /system/lib' "imaged did not refuse dynmissing, and say why"
-has asked '^imagedask: imaged speaks version 1$' "imaged did not say its version"
+has asked '^imagedask: imaged speaks version 2$' "imaged did not say its version (2 since shlib-8)"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
 [ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"
@@ -244,6 +266,15 @@ has dyntls '^dyntls: thread-locals right' "dyntls's thread-locals were wrong: $(
 # shlib-4: libtls.so's constructor ran before dyntls's (dyntls checks it,
 # above), and its destructor after main returned.
 has dyntls 'libtls: its destructor ran' "libtls.so's destructor did not run (shlib-4)"
+# shlib-8: a library loaded later, linked by imaged against the running
+# process's images, mapped by the kernel; what is refused, refused.
+has dlopen '\[imaged\] linked liblate.so for a running process, against its 1 images, with \[liblatedep.so\]' "imaged did not link liblate.so (with liblatedep.so) for dlopentest"
+has dlopen '\[imaged\] refused loading liblatetls.so later: .*thread-locals in a library loaded later' "imaged did not refuse liblatetls.so's thread-locals"
+has dlopen '^dlopentest: loaded later right' "dlopentest failed: $(part dlopen | grep -a '^dlopentest: FAILED' | head -3)"
+has dlopen 'liblate: its destructor ran' "liblate.so's destructor did not run at exit"
+[ "$(part dlopen | grep -ac 'linked liblate.so for a running process')" -eq 1 ] || fail "liblate.so was linked more than once"
+has maplate '^maplate: a sealed copy it made itself: refused \(AccessDenied\)' "PROCESS_MAP_IMAGE did not refuse a sealed image the process made itself"
+has maplate '^maplate: every try refused' "maplate: $(part maplate | grep -a 'MAPPED\|FAILED' | head -3)"
 # spawn-5: both images composed of libc.so's own pages - the same
 # frames, from imaged's one sealed copy of it - and a few of their own.
 has spawned "\[imaged\] linked /dchello with libc.so ahead of time: .*, [1-9][0-9]* of [0-9]+ pages the libraries' own, [0-9]+ its own" "dchello's image does not share libc.so's pages (spawn-5)"
@@ -259,7 +290,7 @@ part timed | grep -aq '\[imaged\] linked /dchello' && fail "imaged linked dchell
 # The timings are for the journal: printed, not judged.
 part timed | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/imaged-test: /'
 part spawned | grep -aq '\[imaged\] prepared /chello$' && fail "posix_spawn asked imaged about a static program"
-grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello)" killed' "$WORK/log" && fail "a program was killed"
+grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 
 echo "imaged on TheTaaJ ($ARCH): not dynamic, a sealed image, and refused, asked directly; through posix_spawn a static program started as always, one naming an interpreter it does not need from its image, programs linked ahead of time with their libraries from /system/lib - libc.so's giving libc.a's answers - and one needing a library nobody has refused"
