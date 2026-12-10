@@ -32,7 +32,36 @@ pub fn run() {
     paging();
     protections();
     heap();
+    composed();
     kprintln!("[selftest] memory: all passed");
+}
+
+/// A composed object (spawn-5) is its pieces' own frames, sealed; only
+/// sealed pieces are taken; and the frames stay until the last holder
+/// of them - the pieces or the composed object - goes.
+fn composed() {
+    use crate::memory_object::MemoryObject;
+    let a = Arc::new(MemoryObject::new(2).expect("two pages"));
+    let b = Arc::new(MemoryObject::new(3).expect("three pages"));
+    // Unsealed: refused.
+    assert!(MemoryObject::composed(&[(Arc::clone(&a), 0, 1)]).is_err(), "an unsealed piece was taken");
+    a.seal().expect("a sealed");
+    b.seal().expect("b sealed");
+    // Past the end, or empty: refused.
+    assert!(MemoryObject::composed(&[(Arc::clone(&a), 1, 2)]).is_err(), "a piece past its object's end was taken");
+    assert!(MemoryObject::composed(&[(Arc::clone(&a), 0, 0)]).is_err(), "an empty piece was taken");
+    let whole = MemoryObject::composed(&[(Arc::clone(&a), 1, 1), (Arc::clone(&b), 0, 2)]).expect("composed");
+    assert!(whole.sealed(), "a composed object is not sealed");
+    assert_eq!(whole.frames(), &[a.frames()[1], b.frames()[0], b.frames()[1]], "a composed object's frames are not its pieces'");
+    // The pieces gone, their frames stay: the composed object holds them.
+    let kept = a.frames()[1];
+    drop((a, b));
+    assert!(!mm::with_frames(|frames| frames.is_free(kept)), "a composed object's frame was freed under it");
+    drop(whole);
+    // (Free frames are not counted before and after: the kernel's heap
+    // may take one for the lists meanwhile.)
+    assert!(mm::with_frames(|frames| frames.is_free(kept)), "a composed object's frame was not freed with its last holder");
+    kprintln!("[selftest] composed memory: its pieces' frames, sealed; only sealed pieces; freed with the last holder");
 }
 
 fn frames() {

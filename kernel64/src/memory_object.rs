@@ -16,6 +16,14 @@
 //! Most objects own their frames. A device object instead names fixed
 //! physical memory - the framebuffer - and frees nothing.
 //!
+//! A composed object (spawn-5) is made of pages of other objects, all
+//! sealed: their frames, not copies, and it holds the objects it took
+//! them from, so the frames stay while it does. It is sealed itself, so
+//! no page of it is ever written. That is how a program's image shares
+//! libc.so's pages with every other program's: imaged composes each
+//! image of the program's own pages and those of one sealed copy of the
+//! library.
+//!
 //! A paged object (K88) has no frames to begin with: each page is asked
 //! of a program, its pager, the first time it is touched, and may be
 //! dropped again when memory runs low (K89) - after the pager has been
@@ -211,6 +219,10 @@ pub struct MemoryObject {
     sealable: bool,
     /// A paged object's pages (K88); None for every other.
     paged: Option<Box<Paged>>,
+    /// A composed object's (spawn-5): the objects its frames are, held so
+    /// that they are not freed while it lives. Its frames are theirs:
+    /// it frees none, and is charged none.
+    parts: Vec<Arc<MemoryObject>>,
 }
 
 /// Frames in a big page: 512, a 2 MiB page (fewer bigger ones with
@@ -232,6 +244,7 @@ impl MemoryObject {
             writers: AtomicU64::new(0),
             sealable: true,
             paged: None,
+            parts: Vec::new(),
         };
         // The list's room first, refused rather than a panic if the heap
         // has none (K85); then a program's frames, outside the kernel's
@@ -287,6 +300,7 @@ impl MemoryObject {
             writers: AtomicU64::new(0),
             sealable: false,
             paged: None,
+            parts: Vec::new(),
         };
         Some((object, start.as_u64()))
     }
@@ -296,7 +310,7 @@ impl MemoryObject {
         let first = physical & !(PAGE_SIZE - 1);
         let end = (physical + bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let frames = (first..end).step_by(PAGE_SIZE as usize).map(PhysAddr::new).collect();
-        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None }
+        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None, parts: Vec::new() }
     }
 
     /// A paged object of `pages` pages, none there yet (K88): asked of
@@ -325,7 +339,66 @@ impl MemoryObject {
             writers: AtomicU64::new(0),
             sealable: false,
             paged: Some(Box::new(paged)),
+            parts: Vec::new(),
         })
+    }
+
+    /// The most pieces one composed object may be made of: imaged's
+    /// images are a few dozen.
+    pub const PIECES_MAX: usize = 1024;
+
+    /// A composed object (spawn-5): for each piece, `pages` pages of
+    /// `object` from page `first`, in order - their frames, shared, not
+    /// copied. Every piece's object must be sealed plain memory, not
+    /// paged: then none of the frames can ever change, nor go while this
+    /// holds the objects. It is sealed itself. InvalidArgument for a
+    /// piece that is not, or out of range; OutOfMemory if its list of
+    /// frames finds no room.
+    pub fn composed(pieces: &[(Arc<MemoryObject>, u64, u64)]) -> Result<MemoryObject, abi::Error> {
+        if pieces.is_empty() || pieces.len() > Self::PIECES_MAX {
+            return Err(abi::Error::InvalidArgument);
+        }
+        let mut total = 0u64;
+        for (object, first, pages) in pieces {
+            let sealed_memory = object.sealed() && object.owned && object.paged.is_none() && object.cache == Flags::NONE;
+            let inside = first.checked_add(*pages).is_some_and(|end| end <= object.frames.len() as u64);
+            if !sealed_memory || !inside || *pages == 0 {
+                return Err(abi::Error::InvalidArgument);
+            }
+            total = total.checked_add(*pages).ok_or(abi::Error::InvalidArgument)?;
+        }
+        if total > abi::MEMORY_MAX / PAGE_SIZE {
+            return Err(abi::Error::InvalidArgument);
+        }
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(total as usize).map_err(|_| abi::Error::OutOfMemory)?;
+        let mut parts: Vec<Arc<MemoryObject>> = Vec::new();
+        for (object, first, pages) in pieces {
+            frames.extend_from_slice(&object.frames[*first as usize..(*first + *pages) as usize]);
+            if !parts.iter().any(|part| Arc::ptr_eq(part, object)) {
+                parts.try_reserve(1).map_err(|_| abi::Error::OutOfMemory)?;
+                parts.push(Arc::clone(object));
+            }
+        }
+        Ok(MemoryObject {
+            frames,
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(SEALED),
+            sealable: true,
+            paged: None,
+            parts,
+        })
+    }
+
+    /// The account of whoever made it, for the limit of a program
+    /// started from it (process::load_limited) - nothing charged to it.
+    /// A composed object only.
+    pub fn limited_by(&mut self, account: Arc<Account>) {
+        debug_assert!(!self.parts.is_empty());
+        self.account = Some(account);
     }
 
     /// Its pages and pager, if it is a paged object (K88).
@@ -447,6 +520,12 @@ impl kernel64::elf::Source for MemoryObject {
 
 impl Drop for MemoryObject {
     fn drop(&mut self) {
+        // A composed object's frames are its parts', and nothing was
+        // charged for them here: the parts give them back, when the last
+        // of their holders - this among them - goes (spawn-5).
+        if !self.parts.is_empty() {
+            return;
+        }
         // A paged object's pages that are there (K88): charged one by
         // one as they came.
         if let Some(paged) = &self.paged {

@@ -450,6 +450,16 @@ pub mod call {
     /// `page` in the caller's memory, and whoever waits for it runs on.
     /// Nothing if it is there already. Needs WRITE.
     pub const MEMORY_SUPPLY: u64 = 66;
+    /// memory_compose(pieces, count) - a new memory object made of pages
+    /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -
+    /// a memory object's handle, its first page, how many pages - in
+    /// order. Their frames, shared, not copied: every piece's object must
+    /// be sealed (J58) and plain memory, and the new one is sealed too.
+    /// Each handle needs READ. At most 1024 pieces. Returns a handle
+    /// with every right but WRITE. Nothing is charged: the frames are
+    /// counted to whoever made the pieces, for as long as any holder of
+    /// them lives. How imaged's images share libc.so's pages.
+    pub const MEMORY_COMPOSE: u64 = 79;
     /// thread_interrupt(thread) - a thread of this process (its kernel
     /// number, THREAD_ID's) stops its wait: a futex wait, a sleep, a
     /// wait on handles end with Interrupted. A thread waiting for
