@@ -68,26 +68,97 @@ fn crash_area() -> Option<&'static mut [u8]> {
 /// The last boot's record, if it left one: into the ring, as the log's
 /// first lines, and said on the serial line. Then this boot's place is
 /// empty, ready.
+///
+/// Two places may hold it. This memory (K188) survives a reset, not a
+/// power cut; the firmware's variable (K224, `lastboot`, written by
+/// `to_firmware`) survives both, but keeps only 1024 bytes. A warm reset
+/// keeps both, of the same stop: then the memory's, the longer, is the
+/// one logged.
 fn last_boot() {
+    let firmware = crate::lastboot::record();
+    let mut same = false;
     let physical = CRASH_PHYSICAL.load(Ordering::Relaxed);
-    if physical == 0 {
+    if physical != 0 {
+        CRASH_AREA.store(phys_to_virt(PhysAddr::new(physical)).as_mut_ptr::<u8>() as usize, Ordering::Relaxed);
+    }
+    if let Some(area) = crash_area() {
+        if let Some((time, text)) = crashrecord::read(area) {
+            FOUND.store(true, Ordering::Relaxed);
+            if let Some(ring) = RING.lock().as_ref() {
+                ring.put(kind::CRASH, 0, time, b"", text);
+            }
+            kprintln!(
+                "[kernel] the boot before this one stopped: \"{}\" - its last words ({} bytes) are in the system log (log -s crash)",
+                first_line(text),
+                text.len()
+            );
+            same = firmware.is_some_and(|record| crashrecord::same_stop(time, text, record.generation, record.text));
+        }
+        crashrecord::clear(area);
+    }
+    let Some(record) = firmware else { return };
+    if same {
+        kprintln!("[kernel] the firmware kept the same last words: logged once, from memory");
         return;
     }
-    CRASH_AREA.store(phys_to_virt(PhysAddr::new(physical)).as_mut_ptr::<u8>() as usize, Ordering::Relaxed);
-    let Some(area) = crash_area() else { return };
-    if let Some((time, text)) = crashrecord::read(area) {
-        FOUND.store(true, Ordering::Relaxed);
-        if let Some(ring) = RING.lock().as_ref() {
-            ring.put(kind::CRASH, 0, time, b"", text);
-        }
-        let first = text.split(|&b| b == b'\n').find(|line| !line.is_empty()).unwrap_or(b"");
-        kprintln!(
-            "[kernel] the boot before this one stopped: \"{}\" - its last words ({} bytes) are in the system log (log -s crash)",
-            core::str::from_utf8(first).unwrap_or("?").trim(),
-            text.len()
-        );
+    FOUND.store(true, Ordering::Relaxed);
+    if let Some(ring) = RING.lock().as_ref() {
+        ring.put(kind::CRASH, 0, crashrecord::time_of(record.generation), b"", record.text);
     }
-    crashrecord::clear(area);
+    kprintln!(
+        "[kernel] the boot before this one stopped: \"{}\" - its last words, kept by the firmware ({} bytes), are in the system log (log -s crash)",
+        first_line(record.text),
+        record.text.len()
+    );
+}
+
+/// The first line of `text` that says something, for the serial line.
+fn first_line(text: &[u8]) -> &str {
+    let line = text.split(|&b| b == b'\n').find(|line| !line.is_empty()).unwrap_or(b"");
+    core::str::from_utf8(line).unwrap_or("?").trim()
+}
+
+/// The kernel is stopping (the panic handler, after its last words):
+/// those words, also into the firmware's variable `TaajCrash` (K224),
+/// which keeps them through a power cut - the memory's record does not.
+/// The next boot's loader hands them over (`lastboot`).
+///
+/// Once: a second stop, or a fault inside the firmware's call, finds it
+/// done. The other CPUs are stopped already (the panic handler's first
+/// step), and the call never waits (`efi::set_variable`): if another
+/// call is running, it is not made, and one line says so.
+///
+/// The generation is the time the kernel began to stop, as the memory's
+/// record has it: no number survives from one boot to the next to count
+/// boots, and the time tells the next boot the two records are of one
+/// stop.
+#[cfg(target_arch = "x86_64")]
+pub fn to_firmware() {
+    use kernel64::crashvar;
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::AcqRel) || !crate::efi::available() {
+        return;
+    }
+    let mut body = [0u8; crashvar::MAX];
+    let size = {
+        // The area is only read here, and nothing writes it until the
+        // lines below: this CPU is the only one running, and it prints
+        // nothing in between.
+        let record = crash_area().and_then(|area| crashrecord::read(area));
+        record.map(|(time, text)| {
+            let mut text_out = [0u8; crashvar::TEXT_MAX];
+            let length = crashrecord::for_firmware(text, &mut text_out);
+            crashvar::make(&mut body, &text_out[..length], time)
+        })
+    };
+    let Some(size) = size else {
+        kprintln!("[crash] no record of these last words in memory: the firmware's variable TaajCrash was not written");
+        return;
+    };
+    match crate::efi::set_variable(&crashvar::NAME, &crashvar::GUID, crashvar::ATTRIBUTES, &body[..size]) {
+        Ok(()) => kprintln!("[crash] these last words ({size} bytes) are in the firmware's variable TaajCrash, for the next boot"),
+        Err(error) => kprintln!("[crash] the firmware's variable TaajCrash was not written: {error:x?}"),
+    }
 }
 
 /// What the kernel says while it stops (console.rs calls this instead

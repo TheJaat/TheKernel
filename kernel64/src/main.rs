@@ -1230,6 +1230,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     kprintln!();
     kprintln!("*** KERNEL PANIC: {info}");
     backtrace::report(None, None, arch::frame_pointer());
+    // The last words, also into the firmware's variable (K224): kept
+    // through a power cut, for the next boot's loader to hand over.
+    #[cfg(target_arch = "x86_64")]
+    logtap::to_firmware();
     // With gdb attached (K198): stopped for it, here, to look around.
     #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
     if arch::gdb::attached() {
