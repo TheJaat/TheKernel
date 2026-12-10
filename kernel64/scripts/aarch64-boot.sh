@@ -105,8 +105,11 @@ elif [ -n "$KEYS" ]; then
     rm -f "$FIFO"
     mkfifo "$FIFO"
     exec 9<> "$FIFO"
+    # A monitor, only to look at the CPUs if a typed line does not run.
+    MONITOR="$LOG.monitor"
+    rm -f "$MONITOR" "$LOG.cpus" "$LOG.stall"
     qemu-system-aarch64 -M "virt$MACHINE" -cpu "${CPU:-cortex-a72}" -m "${MEMORY:-512M}" \
-        -display none -no-reboot -serial stdio -monitor none "$@" ${QEMU_ARGS:-} < "$FIFO" > "$LOG" 2> "$LOG.qemu" &
+        -display none -no-reboot -serial stdio -monitor "unix:$MONITOR,server,nowait" "$@" ${QEMU_ARGS:-} < "$FIFO" > "$LOG" 2> "$LOG.qemu" &
 else
     qemu-system-aarch64 -M "virt$MACHINE" -cpu "${CPU:-cortex-a72}" -m "${MEMORY:-512M}" \
         -display none -no-reboot -serial "file:$LOG" "$@" ${QEMU_ARGS:-} 2> "$LOG.qemu" &
@@ -157,7 +160,26 @@ elif [ -n "$KEYS" ] && grep -aq "\[kernel\] idle" "$LOG"; then
         ticks=$((ticks + 1))
     done
     if [ $ticks -lt 300 ]; then
-        "$(dirname "$0")/serial-type.py" "$LOG" "$FIFO" $KEYS
+        if ! "$(dirname "$0")/serial-type.py" "$LOG" "$FIFO" $KEYS; then
+            # K?-cat-stall: where each CPU is, as qemu-boot.sh keeps it -
+            # twice, a second apart ($LOG.cpus), then every register and
+            # the interrupt controller ($LOG.stall; a few KiB of text). The
+            # test has failed already; this changes nothing of its result.
+            for n in 1 2; do
+                echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|PC=|SP_EL[01]=|PSTATE=)' >> "$LOG.cpus"
+                echo "--" >> "$LOG.cpus"
+                sleep 1
+            done
+            {
+                echo "== info registers -a"
+                echo "info registers -a" | nc -U -N "$MONITOR"
+                echo "== info pic"
+                echo "info pic" | nc -U -N "$MONITOR"
+                echo "== info irq"
+                echo "info irq" | nc -U -N "$MONITOR"
+            } > "$LOG.stall" 2>&1
+            echo "aarch64-boot: each CPU's registers in $LOG.cpus, more in $LOG.stall" >&2
+        fi
     else
         echo "aarch64-boot: the serial driver never said it was ready - nothing typed" >&2
     fi
@@ -165,7 +187,7 @@ fi
 
 kill $qemu 2>/dev/null
 wait $qemu 2>/dev/null
-[ -z "$SCREEN" ] && [ -n "$KEYS" ] && { exec 9<&-; rm -f "$FIFO"; }
+[ -z "$SCREEN" ] && [ -n "$KEYS" ] && { exec 9<&-; rm -f "$FIFO" "$MONITOR"; }
 rm -f "$QMP"
 # QEMU's own remarks: only "terminating on signal 15" is expected.
 grep -v "terminating on signal" "$LOG.qemu" >&2
