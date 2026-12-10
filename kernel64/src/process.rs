@@ -500,6 +500,11 @@ impl Process {
         self.kill_requested() || self.exec_stopping.load(Ordering::Acquire)
     }
 
+    /// Whether a debugger may act on it (J57): running, no exec begun.
+    pub fn debuggable(&self) -> bool {
+        kernel64::exec::debuggable(self.link.life.get(), self.exec_stopping.load(Ordering::Acquire))
+    }
+
     /// A thread made in it (threads.rs).
     pub fn thread_made(&self) {
         self.alive.fetch_add(1, Ordering::AcqRel);

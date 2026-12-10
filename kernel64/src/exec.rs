@@ -335,6 +335,22 @@ pub fn decide(bit: u64, caught: u64, ignored: u64, ignored_by_default: u64) -> D
     }
 }
 
+/// Whether a debugger may act on a record (J57, Track A's review of
+/// j57-4): only on one Running and not being stopped by an exec. Once an
+/// exec has begun, the debugger was let go, and a STOP set again would
+/// park the old program's threads where the exec waits for them.
+pub fn debuggable(state: u32, exec_stopping: bool) -> bool {
+    state == RUNNING && !exec_stopping
+}
+
+/// Whether a thread stopped by a debugger stays stopped: while the stop
+/// is asked for and its process is not to stop - a kill, or an exec
+/// stopping its threads (Track A: the exec joins them, and nothing cuts
+/// the exec's wait short, so one parked here would hold it for ever).
+pub fn stays_stopped(stop: bool, must_stop: bool) -> bool {
+    stop && !must_stop
+}
+
 /// What a handle given as an exec's ticket holds (J57), as PREPARE's
 /// init half sees it.
 pub enum Held<P> {
@@ -650,6 +666,21 @@ mod tests {
         assert_eq!(decide(chld, 0, 0, by_default), Decision::Nothing);
         // Ignored stays ignored across the exec.
         assert_eq!(decide(term, 0, term, by_default), Decision::Nothing);
+    }
+
+    #[test]
+    fn a_debugger_cannot_hold_an_exec() {
+        // Not acted on once an exec has begun or is stopping threads.
+        assert!(debuggable(RUNNING, false));
+        assert!(!debuggable(RUNNING, true), "exec stopping its threads");
+        for state in [PREPARED, EXECING, ENDING, REPLACED, ENDED] {
+            assert!(!debuggable(state, false), "state {state}");
+        }
+        // A stop set anyway (the debugger's call raced the exec) does not
+        // keep a thread from leaving: the exec's stopping lets it go.
+        assert!(stays_stopped(true, false));
+        assert!(!stays_stopped(true, true), "let go for the exec, or a kill");
+        assert!(!stays_stopped(false, false));
     }
 
     #[test]

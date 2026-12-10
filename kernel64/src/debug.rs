@@ -75,7 +75,10 @@ pub fn checkpoint(frame: &mut impl UserFrame) {
     let Some(process) = process::current() else { return };
     let number = {
         let mut state = process.debug.lock();
-        if !state.stop {
+        // Not stopped while its process is to stop - a kill, or an exec
+        // stopping its threads (J57): the return path then ends this
+        // thread, which the exec waits for (Track A's review of j57-4).
+        if !kernel64::exec::stays_stopped(state.stop, process.must_stop()) {
             return;
         }
         let number = state.next;
@@ -86,9 +89,10 @@ pub fn checkpoint(frame: &mut impl UserFrame) {
         number
     };
     CHANGED.wake_all();
-    // Until let go - or killed: then the return path ends it.
-    // (Cut short by a signal, it goes on: its next return stops it again.)
-    let _ = CHANGED.wait_while(|| process.debug.lock().stop && !process.kill_requested());
+    // Until let go - or killed, or an exec stops its threads: then the
+    // return path ends it. (Cut short by a signal, it goes on: its next
+    // return stops it again.)
+    let _ = CHANGED.wait_while(|| kernel64::exec::stays_stopped(process.debug.lock().stop, process.must_stop()));
     let mut state = process.debug.lock();
     if let Some(at) = state.stopped.iter().position(|s| s.number == number) {
         let stopped = state.stopped.remove(at);
@@ -126,7 +130,19 @@ const BYTES_MAX: u64 = 4096;
 /// `process_debug(handle, op, a, b, c)`.
 pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u64, Error> {
     let target = target(handle)?;
-    target.debug.lock().attached = true;
+    {
+        // Refused once the process execs (J57, Track A's review): the
+        // exec let the debugger go, and a STOP now would park the old
+        // program's threads where the exec waits for them. Checked under
+        // the debug lock, which `detach_all` takes after the exec began:
+        // a call that saw it running is undone by the detach, and a STOP
+        // after that is let go by `checkpoint`'s rule.
+        let mut state = target.debug.lock();
+        if !target.debuggable() {
+            return Err(Error::Interrupted);
+        }
+        state.attached = true;
+    }
     match operation {
         op::STOP => {
             target.debug.lock().stop = true;
