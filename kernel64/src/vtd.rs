@@ -553,6 +553,130 @@ impl Window {
     }
 }
 
+/// Interrupt remapping across several units (K27): which unit's table
+/// an interrupt's entry goes in, and whether remapping may be used at
+/// all. Kept here, apart from the registers, so the host tests can
+/// give it several units - QEMU has only one.
+pub mod remap {
+    use super::{reg, Source};
+
+    /// How a unit claims a function: not at all, as "all the rest"
+    /// (INCLUDE_PCI_ALL), or by name (its scope, or a bus below a bridge
+    /// its scope names). The highest claim wins, as for DMA.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Claim {
+        No,
+        All,
+        Named,
+    }
+
+    pub fn claim(all: bool, scope: &[(u8, u8, u8)], below: &[(u8, u8)], (bus, device, function): (u8, u8, u8)) -> Claim {
+        if scope.contains(&(bus, device, function)) || below.iter().any(|&(first, last)| (first..=last).contains(&bus)) {
+            Claim::Named
+        } else if all {
+            Claim::All
+        } else {
+            Claim::No
+        }
+    }
+
+    /// What remapping needs to know of one unit.
+    #[derive(Clone, Copy)]
+    pub struct Unit<'a> {
+        pub ecap: u64,
+        pub all: bool,
+        pub scope: &'a [(u8, u8, u8)],
+        pub below: &'a [(u8, u8)],
+        /// The I/O APICs its scope names: (id, requester id).
+        pub io_apics: &'a [(u8, u16)],
+    }
+
+    /// The function a source's messages say they come from: a requester's
+    /// own, or (behind a bridge to conventional PCI) the alias's - the
+    /// first bus, 00.0.
+    pub const fn function_of(source: Source) -> (u8, u8, u8) {
+        match source {
+            Source::Exact(requester) => ((requester >> 8) as u8, (requester >> 3 & 0x1F) as u8, (requester & 7) as u8),
+            Source::Buses { first, .. } => (first, 0, 0),
+        }
+    }
+
+    /// The unit an I/O APIC's interrupts pass through: the one whose
+    /// scope names it.
+    pub fn unit_of_io_apic(units: &[Unit], id: u8) -> Option<usize> {
+        units.iter().position(|u| u.io_apics.iter().any(|&(i, _)| i == id))
+    }
+
+    /// The unit a device's messages pass through: the one that
+    /// translates the function they say they come from.
+    pub fn unit_of_device(units: &[Unit], source: Source) -> Option<usize> {
+        let at = function_of(source);
+        let best = (0..units.len()).max_by_key(|&n| claim(units[n].all, units[n].scope, units[n].below, at))?;
+        (claim(units[best].all, units[best].scope, units[best].below, at) != Claim::No).then_some(best)
+    }
+
+    /// Why remapping is not used: then it is off on every unit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Refusal {
+        NoUnit,
+        /// Unit n has no ECAP.IR.
+        CannotRemap(usize),
+        /// Unit n has no queued invalidation (ECAP.QI).
+        NoQueue(usize),
+        /// No unit's scope names this I/O APIC.
+        IoApicUnnamed(u8),
+        /// No unit translates this function (its requester id).
+        DeviceWithoutUnit(u16, Source),
+    }
+
+    impl Refusal {
+        pub const fn why(self) -> &'static str {
+            match self {
+                Refusal::NoUnit => "no VT-d unit in use (AMD-Vi's is not used yet)",
+                Refusal::CannotRemap(_) => "a unit cannot remap interrupts",
+                Refusal::NoQueue(_) => "a unit has no queued invalidation",
+                Refusal::IoApicUnnamed(_) => "the DMAR does not name every I/O APIC",
+                Refusal::DeviceWithoutUnit(..) => "a device has no unit",
+            }
+        }
+    }
+
+    /// May remapping be used on these units, for these I/O APICs (ids)
+    /// and devices (requester id, source)? All or none: one unit that
+    /// cannot, or one source with no unit, and it is off everywhere.
+    pub fn check(units: &[Unit], io_apics: &[u8], sources: &[(u16, Source)]) -> Result<(), Refusal> {
+        if units.is_empty() {
+            return Err(Refusal::NoUnit);
+        }
+        if let Some(n) = units.iter().position(|u| !reg::remaps_interrupts(u.ecap)) {
+            return Err(Refusal::CannotRemap(n));
+        }
+        if let Some(n) = units.iter().position(|u| !reg::queued(u.ecap)) {
+            return Err(Refusal::NoQueue(n));
+        }
+        if let Some(&id) = io_apics.iter().find(|&&id| unit_of_io_apic(units, id).is_none()) {
+            return Err(Refusal::IoApicUnnamed(id));
+        }
+        if let Some(&(requester, source)) = sources.iter().find(|&&(_, source)| unit_of_device(units, source).is_none()) {
+            return Err(Refusal::DeviceWithoutUnit(requester, source));
+        }
+        Ok(())
+    }
+
+    /// Switches `count` units on, in order (`on(n)`: true if it did);
+    /// if one does not, those before it are switched off again
+    /// (`off(n)`), so remapping is on everywhere or nowhere.
+    pub fn switch_all(count: usize, mut on: impl FnMut(usize) -> bool, mut off: impl FnMut(usize)) -> bool {
+        for n in 0..count {
+            if !on(n) {
+                (0..n).for_each(&mut off);
+                return false;
+            }
+        }
+        count > 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,5 +958,46 @@ mod tests {
         assert_eq!(window.take(0x20, u64::MAX), Some(0x1B_0000), "32 pages: only past the hole");
         window.remove(0, u64::MAX);
         assert_eq!(window.free_bytes(), 0);
+    }
+
+    #[test]
+    fn several_units_each_get_their_own_sources() {
+        use super::remap::{check, switch_all, unit_of_device, unit_of_io_apic, Refusal, Unit};
+        let both = 1 << 1 | 1 << 3; // QI and IR
+        // Unit 0 names the NVMe at 03:00.0 and the bridge's buses 5-6;
+        // unit 1 takes all the rest and names I/O APIC 0 (ff:00.0); unit
+        // 2 names I/O APIC 1 only.
+        let units = [
+            Unit { ecap: both, all: false, scope: &[(3, 0, 0)], below: &[(5, 6)], io_apics: &[] },
+            Unit { ecap: both, all: true, scope: &[], below: &[], io_apics: &[(0, 0xFF00)] },
+            Unit { ecap: both, all: false, scope: &[], below: &[], io_apics: &[(1, 0xFE00)] },
+        ];
+        assert_eq!(unit_of_device(&units, Source::Exact(0x0300)), Some(0), "named");
+        assert_eq!(unit_of_device(&units, Source::Exact(0x0010)), Some(1), "all the rest");
+        assert_eq!(unit_of_device(&units, Source::Buses { first: 5, last: 6 }), Some(0), "an alias below a named bridge");
+        assert_eq!(unit_of_device(&units, Source::Exact(0x0608)), Some(0), "a bus below a named bridge");
+        assert_eq!(unit_of_io_apic(&units, 0), Some(1));
+        assert_eq!(unit_of_io_apic(&units, 1), Some(2));
+        let sources = [(0x0300, Source::Exact(0x0300)), (0x0010, Source::Exact(0x0010)), (0x0600, Source::Buses { first: 5, last: 6 })];
+        assert_eq!(check(&units, &[0, 1], &sources), Ok(()));
+        // One unit without IR: off on all of them.
+        let mut lacking = units;
+        lacking[2].ecap = 1 << 1;
+        assert_eq!(check(&lacking, &[0, 1], &sources), Err(Refusal::CannotRemap(2)));
+        lacking[2].ecap = 1 << 3;
+        assert_eq!(check(&lacking, &[0, 1], &sources), Err(Refusal::NoQueue(2)));
+        // An I/O APIC no unit names; a device no unit translates.
+        assert_eq!(check(&units, &[0, 1, 2], &sources), Err(Refusal::IoApicUnnamed(2)));
+        let no_all = [Unit { ecap: both, all: false, scope: &[(3, 0, 0)], below: &[], io_apics: &[(0, 0xFF00)] }];
+        assert_eq!(check(&no_all, &[0], &sources), Err(Refusal::DeviceWithoutUnit(0x0010, Source::Exact(0x0010))));
+        assert_eq!(check(&[], &[0], &[]), Err(Refusal::NoUnit));
+        // The switch: all on, or - unit 2 refusing - units 0 and 1 off again.
+        let mut state = [false; 3];
+        assert!(switch_all(3, |n| { state[n] = true; true }, |_| unreachable!()));
+        assert_eq!(state, [true; 3]);
+        let state = core::cell::RefCell::new([false; 3]);
+        assert!(!switch_all(3, |n| { if n == 2 { return false; } state.borrow_mut()[n] = true; true }, |n| state.borrow_mut()[n] = false));
+        assert_eq!(*state.borrow(), [false; 3], "the ones switched on, off again");
+        assert!(!switch_all(0, |_| true, |_| {}), "no unit: not on");
     }
 }

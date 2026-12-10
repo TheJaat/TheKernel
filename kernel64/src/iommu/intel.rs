@@ -80,16 +80,18 @@ struct Remap {
 }
 
 /// Which unit translates (and remaps the messages of) function
-/// `address`: one whose scope names it, or the bus below a bridge it
-/// names; else the one for "all the rest".
+/// `address`: vtd::remap's rule, host-tested.
 fn claim(all: bool, scope: &[(u8, u8, u8)], below: &[(u8, u8)], address: Address) -> Claim {
-    if scope.contains(&(address.bus, address.device, address.function)) || below.iter().any(|&(first, last)| (first..=last).contains(&address.bus)) {
-        Claim::Named
-    } else if all {
-        Claim::All
-    } else {
-        Claim::No
+    match vtd::remap::claim(all, scope, below, (address.bus, address.device, address.function)) {
+        vtd::remap::Claim::Named => Claim::Named,
+        vtd::remap::Claim::All => Claim::All,
+        vtd::remap::Claim::No => Claim::No,
     }
+}
+
+/// The units as vtd::remap sees them.
+fn views(remaps: &[Remap]) -> Vec<vtd::remap::Unit<'_>> {
+    remaps.iter().map(|r| vtd::remap::Unit { ecap: r.ecap, all: r.all, scope: &r.scope, below: &r.below, io_apics: &r.io_apics }).collect()
 }
 
 /// Each PCI function's interrupt source, by requester id, as the walk
@@ -472,25 +474,14 @@ pub fn device_source(requester: u16) -> Option<Source> {
     SOURCES.lock().iter().find(|&&(r, _)| r == requester).map(|&(_, source)| source)
 }
 
-/// The function a source's messages say they come from: a requester's
-/// own, or (behind a bridge to conventional PCI) the first bus's
-/// function 0 - the bus the bridge's alias names.
-fn source_address(source: Source) -> Address {
-    match source {
-        Source::Exact(requester) => Address { bus: (requester >> 8) as u8, device: (requester >> 3 & 0x1F) as u8, function: (requester & 7) as u8 },
-        Source::Buses { first, .. } => Address { bus: first, device: 0, function: 0 },
-    }
-}
-
 /// The unit whose table holds the entries for `source`: by I/O APIC id
 /// (`io_apic`) or, for a device, the unit that translates it.
 fn unit_of(remaps: &[Remap], io_apic: Option<u8>, source: Source) -> Option<usize> {
-    if let Some(id) = io_apic {
-        return remaps.iter().position(|r| r.io_apics.iter().any(|&(i, _)| i == id));
+    let units = views(remaps);
+    match io_apic {
+        Some(id) => vtd::remap::unit_of_io_apic(&units, id),
+        None => vtd::remap::unit_of_device(&units, source),
     }
-    let address = source_address(source);
-    let best = (0..remaps.len()).max_by_key(|&n| claim(remaps[n].all, &remaps[n].scope, &remaps[n].below, address))?;
-    (claim(remaps[best].all, &remaps[best].scope, &remaps[best].below, address) != Claim::No).then_some(best)
 }
 
 /// Readies interrupt remapping, still off: checks every unit can do it,
@@ -504,24 +495,16 @@ pub fn prepare_remapping(io_apics: &[u8], sources: Vec<(u16, Source)>) -> Result
         return Err("intremap=off on the command line");
     }
     let mut remaps = REMAP.lock();
-    if remaps.is_empty() {
-        return Err("no VT-d unit in use (AMD-Vi's is not used yet)");
-    }
-    if let Some(r) = remaps.iter().find(|r| !reg::remaps_interrupts(r.ecap)) {
-        kprintln!("[iommu] the unit at {:#x} cannot remap interrupts", r.base);
-        return Err("a unit cannot remap interrupts");
-    }
-    if let Some(r) = remaps.iter().find(|r| !reg::queued(r.ecap)) {
-        kprintln!("[iommu] the unit at {:#x} has no queued invalidation", r.base);
-        return Err("a unit has no queued invalidation");
-    }
-    if let Some(id) = io_apics.iter().find(|&&id| unit_of(&remaps, Some(id), Source::Exact(0)).is_none()) {
-        kprintln!("[iommu] no unit's DMAR scope names I/O APIC {id}: its interrupts could not be given entries");
-        return Err("the DMAR does not name every I/O APIC");
-    }
-    if let Some(&(requester, source)) = sources.iter().find(|&&(_, source)| unit_of(&remaps, None, source).is_none()) {
-        kprintln!("[iommu] {requester:#06x}: no unit translates it ({source:?}): its interrupts could not be given entries");
-        return Err("a device has no unit");
+    if let Err(refusal) = vtd::remap::check(&views(&remaps), io_apics, &sources) {
+        use vtd::remap::Refusal;
+        match refusal {
+            Refusal::CannotRemap(n) => kprintln!("[iommu] the unit at {:#x} cannot remap interrupts", remaps[n].base),
+            Refusal::NoQueue(n) => kprintln!("[iommu] the unit at {:#x} has no queued invalidation", remaps[n].base),
+            Refusal::IoApicUnnamed(id) => kprintln!("[iommu] no unit's DMAR scope names I/O APIC {id}: its interrupts could not be given entries"),
+            Refusal::DeviceWithoutUnit(requester, source) => kprintln!("[iommu] {requester:#06x}: no unit translates it ({source:?}): its interrupts could not be given entries"),
+            Refusal::NoUnit => {}
+        }
+        return Err(refusal.why());
     }
     *SOURCES.lock() = sources;
     for remap in remaps.iter_mut() {
@@ -593,18 +576,27 @@ pub fn start_remapping() -> bool {
     if remaps.is_empty() || remaps.iter().any(|r| r.table == 0) {
         return false;
     }
-    for (n, remap) in remaps.iter().enumerate() {
-        let status = read32(remap.base, reg::STATUS);
-        write32(remap.base, reg::COMMAND, reg::command_from(status, reg::INTERRUPT_REMAPPING) & !reg::COMPATIBILITY);
-        if !until(|| read32(remap.base, reg::STATUS) & reg::INTERRUPT_REMAPPING != 0) {
-            kprintln!("[iommu] the unit at {:#x} did not switch interrupt remapping on", remap.base);
-            for earlier in &remaps[..n] {
-                let status = read32(earlier.base, reg::STATUS);
-                write32(earlier.base, reg::COMMAND, reg::command_from(status, 0) & !reg::INTERRUPT_REMAPPING);
-                until(|| read32(earlier.base, reg::STATUS) & reg::INTERRUPT_REMAPPING == 0);
+    let on = vtd::remap::switch_all(
+        remaps.len(),
+        |n| {
+            let base = remaps[n].base;
+            let status = read32(base, reg::STATUS);
+            write32(base, reg::COMMAND, reg::command_from(status, reg::INTERRUPT_REMAPPING) & !reg::COMPATIBILITY);
+            let on = until(|| read32(base, reg::STATUS) & reg::INTERRUPT_REMAPPING != 0);
+            if !on {
+                kprintln!("[iommu] the unit at {base:#x} did not switch interrupt remapping on");
             }
-            return false;
-        }
+            on
+        },
+        |n| {
+            let base = remaps[n].base;
+            let status = read32(base, reg::STATUS);
+            write32(base, reg::COMMAND, reg::command_from(status, 0) & !reg::INTERRUPT_REMAPPING);
+            until(|| read32(base, reg::STATUS) & reg::INTERRUPT_REMAPPING == 0);
+        },
+    );
+    if !on {
+        return false;
     }
     REMAPPING.store(true, Ordering::Relaxed);
     true
