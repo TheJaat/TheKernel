@@ -63,6 +63,30 @@ chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"LIST" + struct.pack("<I
 open(sys.argv[1], "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
 PY
 "$TFSTOOL" put "$DISK" tone.wav "$LOG.tone.wav" > /dev/null || fail "cannot put the WAV file on the disk"
+# The same tone in two of the other encodings play reads (K48's rest,
+# the wav crate): mu-law (each sample the code whose G.711 value is
+# nearest 8192) and 64-bit float (0.25), in extensible "fmt " chunks -
+# heard below as loud as the 16-bit file.
+python3 -I - "$LOG.tone-mu.wav" "$LOG.tone-float.wav" <<'PY' || fail "cannot make the mu-law and float WAV files"
+import struct, sys
+rate, frames = 22050, 22050 // 4
+def mulaw(code):
+    u = ~code & 0xFF
+    m = (((u & 0x0F) << 3) + 0x84) << ((u & 0x70) >> 4)
+    return 0x84 - m if u & 0x80 else m - 0x84
+up = min(range(256), key=lambda c: abs(mulaw(c) - 8192))
+down = min(range(256), key=lambda c: abs(mulaw(c) + 8192))
+def wav(path, tag, bits, samples):
+    guid = struct.pack("<H", tag) + bytes([0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71])
+    fmt = struct.pack("<HHIIHHHHI", 0xFFFE, 1, rate, rate * bits // 8, bits // 8, bits, 22, bits, 4) + guid
+    chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(samples)) + samples
+    open(path, "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
+high = [(n // 15) % 2 == 0 for n in range(frames)]
+wav(sys.argv[1], 7, 8, bytes(up if h else down for h in high))
+wav(sys.argv[2], 3, 64, b"".join(struct.pack("<d", 0.25 if h else -0.25) for h in high))
+PY
+"$TFSTOOL" put "$DISK" tone-mu.wav "$LOG.tone-mu.wav" > /dev/null || fail "cannot put the mu-law WAV file on the disk"
+"$TFSTOOL" put "$DISK" tone-float.wav "$LOG.tone-float.wav" > /dev/null || fail "cannot put the float WAV file on the disk"
 "$TFSTOOL" put "$DISK" tone.flac "$ROOT/flac/testdata/tone24.flac" > /dev/null || fail "cannot put the FLAC file on the disk"
 rm -f "$LOG.wav" "$LOG.tones"
 # "~~": a line that takes a while (the tone, then its draining).
@@ -72,7 +96,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # of it; the second beep then started after the first had ended, played
 # alone, and nothing was mixed ("88200 52920 44096 529200 52920 88200",
 # trace-read's night test, 2026-12-06, twice).
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'echo == end ==') ret ~"
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -103,23 +127,27 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # - as long as the 3 s one (576000) - and the 500 ms recording played
 # back (96000), the FLAC file (57600), then the WAV file twice more at
 # other volumes (K237: 47996 each - a muted stream is still played,
-# silent). More would be silence the mixer put in.
+# silent), and the same tone as mu-law and as 64-bit float (47996 each:
+# both the 16-bit file's 5512 frames at 22.05 kHz). More would be
+# silence the mixer put in.
 # Anywhere in a line, not only at its start: the driver's line can come
 # while the test is still typing, after the echo of what it typed
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996"
+[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996 47996 47996"
 # K239: how far ahead of the card each sound was as it was fed. Before
 # K239 it was 66 to 83 ms on average; now the lead is 20 ms, longer only
 # after underruns (10 ms each, 100 ms at most - a loaded machine under
-# TCG may need them). All eight said; none past 100 ms; one at 30 or less.
+# TCG may need them). All ten said; none past 100 ms; one at 30 or less.
 leads=$(grep -aoE 'ahead of the card [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun' "$LOG.text")
-[ "$(printf '%s\n' "$leads" | grep -c .)" = 8 ] || fail "the driver did not say how far ahead of the card each sound was"
+[ "$(printf '%s\n' "$leads" | grep -c .)" = 10 ] || fail "the driver did not say how far ahead of the card each sound was"
 printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1; if ($9 <= 30) quick = 1 } END { exit !(quick && !bad) }' \
     || fail "the sound was too far ahead of the card: $(printf '%s\n' "$leads" | awk '{ printf "%s ", $9 }')ms on average"
 AHEAD=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $9; sep = "/" }')
 logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
+logged '^play: tone-mu\.wav: 250 ms at 22050 Hz, 1 channel\(s\), mu-law, played$' "play did not play the mu-law WAV file"
+logged '^play: tone-float\.wav: 250 ms at 22050 Hz, 1 channel\(s\), 64-bit float, played$' "play did not play the float WAV file"
 logged '^\[mixer\] 48000 Hz stereo, 24-bit, up to 15 streams at once$' "the audio service did not start"
 # The 24-bit FLAC file went to the mixer as 24 bits (K242).
 logged '^\[mixer\] stream [0-9]+: 44100 Hz, 2 channel\(s\), 24-bit$' "the FLAC file was not played at 24 bits"
@@ -161,7 +189,7 @@ PY
 # recording's rate).
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
 python3 -I "$HERE/wav-tones.py" "$LOG.wav" > "$LOG.tones" 2>&1 || fail "the recording could not be read"
-python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the tones, or the quieter one at 70% (see $LOG.tones)"
+python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, or the mu-law and float ones (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
@@ -181,9 +209,14 @@ near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # A sixth: the WAV file again at volume 70 - as long, the same pitch,
 # and 0.49 of the first time's peak (within 5 points: QEMU's resampling
 # rounds). The muted seventh is silence: no tone.
-fifth = len(tones) == 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and abs(peaks[4] - peaks[2]) <= peaks[2] * 15 // 100
+fifth = len(tones) >= 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and abs(peaks[4] - peaks[2]) <= peaks[2] * 15 // 100
 sixth = fifth and near(tones[5][0], 250) and near(tones[5][1], 735) and abs(peaks[5] / peaks[2] - 0.49) <= 0.05
-sys.exit(0 if sixth and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
+# The seventh and eighth: the tone as mu-law and as 64-bit float (K48's
+# rest), as long, the same pitch, and as loud as the 16-bit file -
+# within 15%, for the same Gibbs reason as the FLAC file's.
+same = lambda i: near(tones[i][0], 250) and near(tones[i][1], 735) and abs(peaks[i] - peaks[2]) <= peaks[2] * 15 // 100
+eighth = len(tones) == 8 and same(6) and same(7)
+sys.exit(0 if sixth and eighth and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
 PY
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
 echo "audio-test: every sound heard; ahead of the card on average (ms): $AHEAD"
