@@ -39,10 +39,41 @@ pub struct Unit {
     /// Every function on the segment not named by another unit's scope
     /// (INCLUDE_PCI_ALL) - the usual case, and QEMU's.
     pub all: bool,
-    /// The functions it was given by name, as (bus, device, function):
-    /// the scope's first hop only (a device behind a bridge is named by
-    /// a path; only the first step is read).
+    /// The functions it was given by name, as (bus, device, function).
+    /// A device behind a bridge is named by a path from its start bus;
+    /// until `Dmar::resolve` has followed the bridges, only one-step
+    /// paths are here.
     pub scope: Vec<(u8, u8, u8)>,
+    /// Buses it takes whole (first, last): those below a bridge its
+    /// scope names as a bridge - every function on them DMAs through it.
+    /// Filled by `Dmar::resolve`.
+    pub below: Vec<(u8, u8)>,
+    /// Its scope as the table says it, paths and all.
+    pub paths: Vec<Path>,
+}
+
+/// A device scope's path: from bus `bus`, (device, function) steps, each
+/// but the last a bridge to the next bus. `bridge`: the scope names the
+/// bridge and everything below it, not one endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Path {
+    pub bridge: bool,
+    pub bus: u8,
+    pub hops: Vec<(u8, u8)>,
+}
+
+impl Path {
+    /// The function it names, with `buses(bus, device, function)`
+    /// giving a bridge's secondary and subordinate bus numbers (config
+    /// space 0x19, 0x1A) - None if that function is not a bridge.
+    pub fn resolve(&self, buses: &mut impl FnMut(u8, u8, u8) -> Option<(u8, u8)>) -> Option<(u8, u8, u8)> {
+        let (last, before) = self.hops.split_last()?;
+        let mut bus = self.bus;
+        for &(device, function) in before {
+            bus = buses(bus, device, function)?.0;
+        }
+        Some((bus, last.0, last.1))
+    }
 }
 
 /// The DMAR table.
@@ -55,6 +86,8 @@ pub struct Dmar {
     /// legacy emulation, say), as (bus, device, function, start, end
     /// inclusive): to be mapped for those functions, one to one.
     pub reserved: Vec<(u8, u8, u8, u64, u64)>,
+    /// The RMRRs as the table says them: (path, start, end inclusive).
+    pub reserved_paths: Vec<(Path, u64, u64)>,
 }
 
 impl Dmar {
@@ -63,7 +96,7 @@ impl Dmar {
         if body.len() < 12 {
             return Err(AcpiError::BadLength(table.address));
         }
-        let mut dmar = Dmar { address_bits: body[0] + 1, units: Vec::new(), reserved: Vec::new() };
+        let mut dmar = Dmar { address_bits: body[0] + 1, units: Vec::new(), reserved: Vec::new(), reserved_paths: Vec::new() };
         // Width, flags, ten reserved bytes; then the structures: a type
         // (u16), a length (u16), the rest.
         let mut rest = &body[12..];
@@ -75,17 +108,25 @@ impl Dmar {
             let entry = &rest[..length];
             match (kind, length) {
                 // DRHD: flags (4), size (5), segment (6), registers (8).
-                (0, 16..) => dmar.units.push(Unit {
-                    registers: u64_at(entry, 8),
-                    segment: u16_at(entry, 6),
-                    all: entry[4] & 1 != 0,
-                    scope: scopes(&entry[16..]).collect(),
-                }),
+                (0, 16..) => {
+                    let paths = scopes(&entry[16..]);
+                    dmar.units.push(Unit {
+                        registers: u64_at(entry, 8),
+                        segment: u16_at(entry, 6),
+                        all: entry[4] & 1 != 0,
+                        scope: paths.iter().filter_map(one_step).collect(),
+                        below: Vec::new(),
+                        paths,
+                    })
+                }
                 // RMRR: segment (6), base (8), limit (16), scopes (24).
                 (1, 24..) => {
                     let (base, limit) = (u64_at(entry, 8), u64_at(entry, 16));
-                    for (bus, device, function) in scopes(&entry[24..]) {
-                        dmar.reserved.push((bus, device, function, base, limit));
+                    for path in scopes(&entry[24..]) {
+                        if let Some((bus, device, function)) = one_step(&path) {
+                            dmar.reserved.push((bus, device, function, base, limit));
+                        }
+                        dmar.reserved_paths.push((path, base, limit));
                     }
                 }
                 _ => {} // ATSR, RHSA, ANDD, SATC: not needed
@@ -96,17 +137,61 @@ impl Dmar {
     }
 
     /// The unit that translates function (bus, device, function) on
-    /// segment 0: one that names it, else the one that takes all.
+    /// segment 0: one that names it (or the bus below a bridge it names),
+    /// else the one that takes all.
     pub fn unit_for(&self, bus: u8, device: u8, function: u8) -> Option<&Unit> {
-        let named = self.units.iter().find(|u| u.segment == 0 && u.scope.contains(&(bus, device, function)));
+        let named = self.units.iter().find(|u| u.segment == 0 && u.names(bus, device, function));
         named.or_else(|| self.units.iter().find(|u| u.segment == 0 && u.all))
+    }
+
+    /// Follows every scope's path through its bridges (`buses`, as
+    /// `Path::resolve` takes it): the units' scopes and the RMRRs then
+    /// name the functions themselves, a device behind a root port too,
+    /// and a bridge named as one gives its unit the buses below it.
+    /// Without this, a path of more than one step is left out rather
+    /// than read as its first step - which is the root port, a different
+    /// function: its unit would claim the wrong device, an RMRR would be
+    /// mapped for the wrong one.
+    pub fn resolve(&mut self, mut buses: impl FnMut(u8, u8, u8) -> Option<(u8, u8)>) {
+        for unit in &mut self.units {
+            unit.scope.clear();
+            unit.below.clear();
+            for path in &unit.paths {
+                let Some(at) = path.resolve(&mut buses) else { continue };
+                unit.scope.push(at);
+                if path.bridge {
+                    if let Some(range) = buses(at.0, at.1, at.2) {
+                        unit.below.push(range);
+                    }
+                }
+            }
+        }
+        self.reserved = self
+            .reserved_paths
+            .iter()
+            .filter_map(|(path, start, end)| path.resolve(&mut buses).map(|(b, d, f)| (b, d, f, *start, *end)))
+            .collect();
+    }
+}
+
+impl Unit {
+    /// Whether its scope names the function, or the bus it is on.
+    pub fn names(&self, bus: u8, device: u8, function: u8) -> bool {
+        self.scope.contains(&(bus, device, function)) || self.below.iter().any(|&(first, last)| (first..=last).contains(&bus))
+    }
+}
+
+/// A one-step path's function, as it can be read without the bridges.
+fn one_step(path: &Path) -> Option<(u8, u8, u8)> {
+    match path.hops[..] {
+        [(device, function)] => Some((path.bus, device, function)),
+        _ => None,
     }
 }
 
 /// A list of device scopes: type (1), length (1), reserved (2),
 /// enumeration id (1), start bus (1), then (device, function) pairs.
-/// Each as its first hop: (start bus, device, function).
-fn scopes(mut bytes: &[u8]) -> impl Iterator<Item = (u8, u8, u8)> {
+fn scopes(mut bytes: &[u8]) -> Vec<Path> {
     let mut found = Vec::new();
     while bytes.len() >= 6 {
         let length = usize::from(bytes[1]);
@@ -116,11 +201,12 @@ fn scopes(mut bytes: &[u8]) -> impl Iterator<Item = (u8, u8, u8)> {
         // 1: an endpoint, 2: a bridge and all below it (its own id is
         // the one DMA from behind a PCI bridge carries).
         if matches!(bytes[0], 1 | 2) && length >= 8 {
-            found.push((bytes[5], bytes[6], bytes[7]));
+            let hops = bytes[6..length].chunks_exact(2).map(|pair| (pair[0], pair[1])).collect();
+            found.push(Path { bridge: bytes[0] == 2, bus: bytes[5], hops });
         }
         bytes = &bytes[length..];
     }
-    found.into_iter()
+    found
 }
 
 /// The registers (offsets into a unit's 4 KiB), and their bits.
@@ -354,7 +440,7 @@ mod tests {
     fn qemus_table_has_one_unit_for_every_function() {
         let dmar = Dmar::parse(&table(&qemu())).unwrap();
         assert_eq!(dmar.address_bits, 48);
-        assert_eq!(dmar.units, alloc::vec![Unit { registers: 0xFED9_0000, segment: 0, all: true, scope: Vec::new() }]);
+        assert_eq!(dmar.units, alloc::vec![Unit { registers: 0xFED9_0000, segment: 0, all: true, scope: Vec::new(), below: Vec::new(), paths: Vec::new() }]);
         assert_eq!(dmar.unit_for(0, 3, 0).unwrap().registers, 0xFED9_0000);
     }
 
@@ -376,6 +462,85 @@ mod tests {
         assert_eq!(dmar.unit_for(0, 2, 0).unwrap().registers, 0xFED9_1000);
         assert_eq!(dmar.unit_for(0, 3, 0).unwrap().registers, 0xFED9_0000);
         assert_eq!(dmar.reserved, alloc::vec![(0, 0x14, 0, 0x7000_0000, 0x7000_FFFF)]);
+    }
+
+    /// A laptop's DMAR, as Intel's of the Skylake to Raptor Lake years
+    /// lay it out: a unit for the graphics alone (00:02.0, no
+    /// INCLUDE_PCI_ALL) and one for the rest; RMRRs for the USB
+    /// controller's legacy emulation (00:14.0) and the graphics' stolen
+    /// memory (00:02.0, 64 MiB); and, as on machines with a Thunderbolt
+    /// controller, an RMRR for a device behind a root port (00:1C.0 ->
+    /// bus 2, 00.0), and a unit naming a bridge (00:1D.0) as a bridge.
+    fn laptop() -> Vec<u8> {
+        let mut body = alloc::vec![38u8, 1];
+        body.extend_from_slice(&[0; 10]);
+        let scope = |kind: u8, bus: u8, hops: &[(u8, u8)]| {
+            let mut s = alloc::vec![kind, (6 + 2 * hops.len()) as u8, 0, 0, 0, bus];
+            for &(d, f) in hops {
+                s.extend_from_slice(&[d, f]);
+            }
+            s
+        };
+        let structure = |kind: u16, head: &[u8], scopes: &[Vec<u8>]| {
+            let mut e = kind.to_le_bytes().to_vec();
+            e.extend_from_slice(&[0, 0]);
+            e.extend_from_slice(head);
+            for s in scopes {
+                e.extend_from_slice(s);
+            }
+            let length = (e.len() as u16).to_le_bytes();
+            e[2] = length[0];
+            e[3] = length[1];
+            e
+        };
+        // DRHD: flags, size, segment (4 bytes), registers (8).
+        let drhd = |flags: u8, registers: u64, scopes: &[Vec<u8>]| {
+            let mut head = alloc::vec![flags, 0, 0, 0];
+            head.extend_from_slice(&registers.to_le_bytes());
+            structure(0, &head, scopes)
+        };
+        let rmrr = |base: u64, limit: u64, scopes: &[Vec<u8>]| {
+            let mut head = alloc::vec![0u8; 4];
+            head.extend_from_slice(&base.to_le_bytes());
+            head.extend_from_slice(&limit.to_le_bytes());
+            structure(1, &head, scopes)
+        };
+        body.extend_from_slice(&drhd(0, 0xFED9_0000, &[scope(1, 0, &[(2, 0)])]));
+        body.extend_from_slice(&drhd(0, 0xFED9_2000, &[scope(2, 0, &[(0x1D, 0)])]));
+        body.extend_from_slice(&drhd(1, 0xFED9_1000, &[scope(3, 0, &[(0x1E, 7)])]));
+        body.extend_from_slice(&rmrr(0x7C00_0000, 0x7C01_FFFF, &[scope(1, 0, &[(0x14, 0)])]));
+        body.extend_from_slice(&rmrr(0x7800_0000, 0x7BFF_FFFF, &[scope(1, 0, &[(2, 0)])]));
+        body.extend_from_slice(&rmrr(0x7E00_0000, 0x7E00_0FFF, &[scope(1, 0, &[(0x1C, 0), (0, 0)])]));
+        body
+    }
+
+    #[test]
+    fn a_laptops_units_and_rmrrs_through_bridges() {
+        let mut dmar = Dmar::parse(&table(&laptop())).unwrap();
+        assert_eq!(dmar.address_bits, 39);
+        // Before the bridges are followed: the two-step RMRR is left
+        // out, never read as its first step (the root port).
+        assert_eq!(dmar.reserved, alloc::vec![(0, 0x14, 0, 0x7C00_0000, 0x7C01_FFFF), (0, 2, 0, 0x7800_0000, 0x7BFF_FFFF)]);
+        assert!(!dmar.reserved.iter().any(|r| (r.0, r.1, r.2) == (0, 0x1C, 0)));
+        // Root port 00:1C.0 leads to bus 2; 00:1D.0 to buses 3-5.
+        dmar.resolve(|bus, device, function| match (bus, device, function) {
+            (0, 0x1C, 0) => Some((2, 2)),
+            (0, 0x1D, 0) => Some((3, 5)),
+            _ => None,
+        });
+        assert_eq!(dmar.reserved[2], (2, 0, 0, 0x7E00_0000, 0x7E00_0FFF));
+        // The graphics to its own unit, with its stolen memory reserved.
+        assert_eq!(dmar.unit_for(0, 2, 0).unwrap().registers, 0xFED9_0000);
+        assert!(dmar.reserved.contains(&(0, 2, 0, 0x7800_0000, 0x7BFF_FFFF)));
+        // Everything below 00:1D.0 to the unit that names the bridge.
+        assert_eq!(dmar.unit_for(4, 0, 0).unwrap().registers, 0xFED9_2000);
+        assert_eq!(dmar.unit_for(0, 0x1D, 0).unwrap().registers, 0xFED9_2000);
+        // The rest, the device behind 00:1C.0 too, to the catch-all unit.
+        assert_eq!(dmar.unit_for(2, 0, 0).unwrap().registers, 0xFED9_1000);
+        assert_eq!(dmar.unit_for(0, 0x14, 0).unwrap().registers, 0xFED9_1000);
+        // A path through something that is not a bridge goes nowhere.
+        let lost = Path { bridge: false, bus: 0, hops: alloc::vec![(0x1F, 0), (0, 0)] };
+        assert_eq!(lost.resolve(&mut |_, _, _| None), None);
     }
 
     #[test]

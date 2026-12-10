@@ -43,7 +43,6 @@ mod clock;
 mod device;
 mod devices;
 mod interrupts;
-#[cfg(target_arch = "x86_64")]
 mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
@@ -144,15 +143,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     report_platform(&platform);
     // The IOMMU (K27), its tables made, translation still off: devices
     // get their domains as they are handed out (`devices::offer`).
-    match iommu::init(info.acpi_rsdp) {
-        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
-        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
-        iommu::Found::Unit { registers, version, levels, domains } => kprintln!(
-            "[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains",
-            version >> 4 & 0xF,
-            version & 0xF
-        ),
-    }
+    report_iommu(iommu::init(info.acpi_rsdp));
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -286,6 +277,19 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
 
     // SAFETY: the boot info is below 1 MiB, now reached via the direct map.
     unsafe { BootInfo::from_physical(info_address) }.expect("boot info vanished")
+}
+
+/// What the IOMMU's search found, said (K27, K221).
+fn report_iommu(found: iommu::Found) {
+    match found {
+        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
+        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
+        iommu::Found::Units(lines) => {
+            for line in lines {
+                kprintln!("[iommu] {line}");
+            }
+        }
+    }
 }
 
 /// The first Rust code to run on AArch64, called by `_start`
@@ -424,6 +428,24 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     // to init as a PC's do.
     if let Some(host) = &machine.pci {
         arch::pci::init(host);
+        // The SMMU (K221), its tables made, translation still off:
+        // devices get their domains as they are handed out. Their
+        // messages are writes to the interrupt controller's doorbell -
+        // through the SMMU on ARM - so that page is every device's.
+        let doorbells = machine.msi_frame.iter().map(|frame| frame.start & !0xFFF).chain(machine.its.iter().map(|its| its.start + 0x1_0000)).collect();
+        let found = iommu::init_tree(machine.smmu.map(|smmu| smmu.start), host.iommu_map(), doorbells);
+        let translating = matches!(found, iommu::Found::Units(_));
+        report_iommu(found);
+        // The SMMU confines a device's DMA, but not which interrupt its
+        // message raises: the v2m frame takes any SPI number from any
+        // writer, and its page is mapped for every device - so a device
+        // can raise any of the frame's interrupts, another driver's
+        // included. The ITS looks the writer's DeviceID up: an event
+        // the device was not given goes nowhere. Said once, so the log
+        // shows how far the isolation goes.
+        if translating && machine.msi_frame.is_some() && machine.its.is_none() {
+            kprintln!("[iommu] MSIs through GICv2m: a device can raise any of the frame's interrupts, not only its own (an ITS would tell devices apart)");
+        }
     }
 
     // Interrupts: the controller the tree describes, and the CPU's
@@ -631,6 +653,10 @@ pub(crate) fn start_init(
     kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
     if machine.pci.is_some() {
         devices::offer(&to_init);
+        // Every function has its domain: translation on (K221).
+        if iommu::enable() {
+            kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+        }
     }
     // The command line (K133's menu on AArch64), as the PC's kernel
     // gives it: init reads "recovery" from it.
@@ -1040,7 +1066,7 @@ fn start_init(info: &BootInfo) {
     // Every function has its domain: translation on (K27). From here a
     // device reaches its own DMA memory, as init asks for it, and what
     // its driver maps for it (K80) - nothing else.
-    if iommu::enable(arch::platform::boot_apic_id(), arch::platform::IOMMU_VECTOR) {
+    if iommu::enable() {
         kprintln!("[iommu] translation on: each device reaches only the memory given to it");
     }
     power::offer(&to_init, info.acpi_rsdp);

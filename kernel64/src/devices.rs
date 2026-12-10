@@ -83,8 +83,7 @@ pub fn offer(to_init: &Object) {
         let mut message = b"pci".to_vec();
         message.extend_from_slice(&info.to_bytes());
         // Its own domain in the IOMMU, empty until memory is given to it
-        // (K27); nothing to do without one.
-        #[cfg(target_arch = "x86_64")]
+        // (K27, K221); nothing to do without one.
         if !crate::iommu::attach(d.address) {
             kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
         }

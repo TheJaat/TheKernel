@@ -1,0 +1,289 @@
+//! The page tables an IOMMU walks (K27, K221): one shape, three
+//! encodings. Intel's VT-d (second-level tables), AMD-Vi and ARM's
+//! SMMUv3 (stage 1, the CPU's own VMSAv8-64 format) all translate a
+//! device's address through four levels of 512 eight-byte entries, 4 KiB
+//! pages, the same nine bits of address to each level. Only what an
+//! entry holds differs - the bits that say "present", "writable", "a
+//! table below" - and that is `Format`.
+//!
+//! So the walk is written once, here, and tested on the host against a
+//! memory of its own (`Memory`); the kernel's `iommu` module gives it
+//! the real one, frames through the direct map. Every unit kind maps,
+//! unmaps and checks a mapping the same way, which is the point: a
+//! fix to the walk is a fix for all three.
+//!
+//! Levels are counted as VT-d does: 1 is the last (a page), 4 the top
+//! (bits 47:39). ARM counts the other way (its level 0 is the top);
+//! only `Format::Arm`'s entries need to know, and they don't: a page and
+//! a table differ there only by the level they are found at.
+
+/// The bits of an entry that are the next table's or the page's address
+/// (bits 51:12), in all three encodings.
+pub const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// The unit's page: 4 KiB in all three, whatever the CPU's own is.
+pub const PAGE: u64 = 1 << 12;
+
+/// How a kind of unit encodes its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Intel VT-d's second-level tables: bit 0 read, bit 1 write, the
+    /// same for a table and a page.
+    Vtd,
+    /// AMD-Vi: bit 0 present, bits 11:9 the level of what the entry
+    /// points to (0: a page), bit 61 read, bit 62 write.
+    Amd,
+    /// ARM's stage 1 (SMMUv3 context descriptors point to these): bits
+    /// 1:0 = 0b11 for a table above the last level and for a page at
+    /// it; a page's access flag, shareability, "not global" (its
+    /// translations tagged by the device's ASID), unprivileged access,
+    /// and bit 7 for read-only.
+    Arm,
+}
+
+/// AMD-Vi's read and write permission bits (IR, IW), in entries and in
+/// the device table entry.
+pub const AMD_READ: u64 = 1 << 61;
+pub const AMD_WRITE: u64 = 1 << 62;
+
+impl Format {
+    /// An entry at `level` (2 to 4) pointing to the table `next`, one
+    /// level down. Tables are always readable and writable: the page's
+    /// own entry decides.
+    pub const fn table(self, next: u64, level: u32) -> u64 {
+        match self {
+            Format::Vtd => next | 3,
+            Format::Amd => next | 1 | ((level as u64 - 1) << 9) | AMD_READ | AMD_WRITE,
+            Format::Arm => next | 3,
+        }
+    }
+
+    /// The last level's entry for page `physical`.
+    pub const fn page(self, physical: u64, write: bool) -> u64 {
+        match self {
+            Format::Vtd => physical | 1 | if write { 2 } else { 0 },
+            // Next level 0: this is the page.
+            Format::Amd => physical | 1 | AMD_READ | if write { AMD_WRITE } else { 0 },
+            Format::Arm => {
+                // Attribute index 0 (MAIR's normal, write-back memory),
+                // AP[1] "unprivileged too" (a device's access is not a
+                // privileged one), AP[2] read-only, inner shareable, the
+                // access flag set (no fault on first use), not global.
+                physical | 3 | 1 << 6 | if write { 0 } else { 1 << 7 } | 3 << 8 | 1 << 10 | 1 << 11
+            }
+        }
+    }
+
+    pub const fn present(self, entry: u64) -> bool {
+        match self {
+            Format::Vtd => entry & 3 != 0,
+            Format::Amd | Format::Arm => entry & 1 != 0,
+        }
+    }
+
+    /// Whether a page's entry lets the device write.
+    pub const fn writable(self, entry: u64) -> bool {
+        match self {
+            Format::Vtd => entry & 2 != 0,
+            Format::Amd => entry & AMD_WRITE != 0,
+            Format::Arm => entry & (1 << 7) == 0,
+        }
+    }
+}
+
+/// The index into a level's table (level 1 = the last, 4 KiB pages).
+pub const fn index(address: u64, level: u32) -> usize {
+    ((address >> (12 + 9 * (level - 1))) & 0x1FF) as usize
+}
+
+/// The memory the tables are in, as the walk needs it: an entry read
+/// and written by the table's physical address and its index, and a
+/// new table, zeroed.
+pub trait Memory {
+    fn read(&self, table: u64, index: usize) -> u64;
+    fn write(&mut self, table: u64, index: usize, value: u64);
+    /// A zeroed page for a table, or None if memory ran out.
+    fn page(&mut self) -> Option<u64>;
+}
+
+/// One device's tables: `top` is the top table, `levels` deep (3: 39
+/// bits of address, 4: 48).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tables {
+    pub format: Format,
+    pub top: u64,
+    pub levels: u32,
+}
+
+impl Tables {
+    /// The first address beyond what the tables can hold.
+    pub const fn reach(&self) -> u64 {
+        1 << (12 + 9 * self.levels)
+    }
+
+    /// Maps `pages` pages at `at` to `physical` on. False if a table
+    /// could not be made - the pages before it stay mapped, for the
+    /// caller to `unmap`.
+    pub fn map(&self, memory: &mut impl Memory, at: u64, physical: u64, pages: u64, write: bool) -> bool {
+        for n in 0..pages {
+            let (address, frame) = (at + n * PAGE, physical + n * PAGE);
+            let Some(table) = self.last_table(memory, address, true) else { return false };
+            memory.write(table, index(address, 1), self.format.page(frame, write));
+        }
+        true
+    }
+
+    /// Takes `pages` pages at `at` out. (The tables left empty stay,
+    /// for the next mapping there.)
+    pub fn unmap(&self, memory: &mut impl Memory, at: u64, pages: u64) {
+        for n in 0..pages {
+            let address = at + n * PAGE;
+            if let Some(table) = self.last_table(memory, address, false) {
+                memory.write(table, index(address, 1), 0);
+            }
+        }
+    }
+
+    /// Where `address` goes, and whether the device may write there:
+    /// None if nothing is mapped. (What the unit itself does, for the
+    /// tests, and for a fault's report.)
+    pub fn translate(&self, memory: &impl Memory, address: u64) -> Option<(u64, bool)> {
+        let mut table = self.top;
+        for level in (2..=self.levels).rev() {
+            let entry = memory.read(table, index(address, level));
+            if !self.format.present(entry) {
+                return None;
+            }
+            table = entry & ADDRESS;
+        }
+        let entry = memory.read(table, index(address, 1));
+        self.format.present(entry).then(|| ((entry & ADDRESS) | (address & 0xFFF), self.format.writable(entry)))
+    }
+
+    /// The last-level table `address` is in; made on the way if `make`.
+    fn last_table(&self, memory: &mut impl Memory, address: u64, make: bool) -> Option<u64> {
+        let mut table = self.top;
+        for level in (2..=self.levels).rev() {
+            let at = index(address, level);
+            let entry = memory.read(table, at);
+            table = if self.format.present(entry) {
+                entry & ADDRESS
+            } else if make {
+                let next = memory.page()?;
+                memory.write(table, at, self.format.table(next, level));
+                next
+            } else {
+                return None;
+            };
+        }
+        Some(table)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+
+    /// Pages by address, from 0x10_0000 up; at most `left` more.
+    struct Pages {
+        pages: BTreeMap<u64, Vec<u64>>,
+        next: u64,
+        left: usize,
+    }
+
+    impl Pages {
+        fn new(left: usize) -> Pages {
+            let mut pages = Pages { pages: BTreeMap::new(), next: 0x10_0000, left: left + 1 };
+            pages.page(); // the top table
+            pages
+        }
+    }
+
+    impl Memory for Pages {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            self.pages[&table][index]
+        }
+        fn write(&mut self, table: u64, index: usize, value: u64) {
+            self.pages.get_mut(&table).expect("a table of ours")[index] = value;
+        }
+        fn page(&mut self) -> Option<u64> {
+            self.left = self.left.checked_sub(1)?;
+            let at = self.next;
+            self.next += PAGE;
+            self.pages.insert(at, alloc::vec![0; 512]);
+            Some(at)
+        }
+    }
+
+    const ALL: [Format; 3] = [Format::Vtd, Format::Amd, Format::Arm];
+
+    #[test]
+    fn a_mapping_translates_in_every_format_and_goes_when_unmapped() {
+        for format in ALL {
+            let mut memory = Pages::new(16);
+            let tables = Tables { format, top: 0x10_0000, levels: 4 };
+            assert!(tables.map(&mut memory, 0x100_0000, 0x7654_3000, 3, true));
+            assert!(tables.map(&mut memory, 0x200_0000, 0x1234_5000, 1, false));
+            assert_eq!(tables.translate(&memory, 0x100_0123), Some((0x7654_3123, true)), "{format:?}");
+            assert_eq!(tables.translate(&memory, 0x100_2FFF), Some((0x7654_5FFF, true)), "{format:?}");
+            assert_eq!(tables.translate(&memory, 0x200_0008), Some((0x1234_5008, false)), "{format:?}");
+            assert_eq!(tables.translate(&memory, 0x100_3000), None, "{format:?}");
+            tables.unmap(&mut memory, 0x100_1000, 1);
+            assert_eq!(tables.translate(&memory, 0x100_1000), None, "{format:?}");
+            assert_eq!(tables.translate(&memory, 0x100_0000), Some((0x7654_3000, true)), "{format:?}");
+            // Unmapping where nothing ever was is nothing.
+            tables.unmap(&mut memory, 0x7F00_0000_0000, 2);
+        }
+    }
+
+    #[test]
+    fn tables_are_made_once_and_shared() {
+        let mut memory = Pages::new(16);
+        let tables = Tables { format: Format::Vtd, top: 0x10_0000, levels: 4 };
+        assert!(tables.map(&mut memory, 0x100_0000, 0x5000, 512, true));
+        // Top, one each of levels 3 and 2, one last table: 512 pages
+        // from 16 MiB fill exactly one.
+        assert_eq!(memory.pages.len(), 4);
+        assert!(tables.map(&mut memory, 0x120_0000, 0x5000, 1, true));
+        assert_eq!(memory.pages.len(), 5);
+    }
+
+    #[test]
+    fn out_of_memory_is_said() {
+        let mut memory = Pages::new(2);
+        let tables = Tables { format: Format::Amd, top: 0x10_0000, levels: 4 };
+        assert!(!tables.map(&mut memory, 0x100_0000, 0x5000, 1, true));
+    }
+
+    #[test]
+    fn three_levels_reach_39_bits() {
+        let mut memory = Pages::new(8);
+        let tables = Tables { format: Format::Vtd, top: 0x10_0000, levels: 3 };
+        assert_eq!(tables.reach(), 1 << 39);
+        assert!(tables.map(&mut memory, 0x7F_FFFF_F000, 0x9000, 1, true));
+        assert_eq!(tables.translate(&memory, 0x7F_FFFF_F010), Some((0x9010, true)));
+    }
+
+    #[test]
+    fn entries_are_each_hardwares() {
+        // VT-d: as `vtd::table_entry` always made them.
+        assert_eq!(Format::Vtd.table(0x7000, 3), 0x7003);
+        assert_eq!(Format::Vtd.page(0x7000, true), 0x7003);
+        assert_eq!(Format::Vtd.page(0x7000, false), 0x7001);
+        // AMD-Vi: a level-4 entry points to a level-3 table; a page's
+        // next level is 0.
+        assert_eq!(Format::Amd.table(0x7000, 4), 0x7000 | 1 | 3 << 9 | AMD_READ | AMD_WRITE);
+        assert_eq!(Format::Amd.table(0x7000, 2), 0x7000 | 1 | 1 << 9 | AMD_READ | AMD_WRITE);
+        assert_eq!(Format::Amd.page(0x7000, false), 0x7000 | 1 | AMD_READ);
+        // ARM: a table descriptor is 0b11 and nothing else; a page has
+        // AF, SH = inner, nG, AP = unprivileged read/write (01) or
+        // read-only (11).
+        assert_eq!(Format::Arm.table(0x7000, 4), 0x7003);
+        assert_eq!(Format::Arm.page(0x7000, true), 0x7000 | 0xF43);
+        assert_eq!(Format::Arm.page(0x7000, false), 0x7000 | 0xFC3);
+        assert!(!Format::Arm.writable(Format::Arm.page(0x7000, false)));
+        assert!(Format::Amd.writable(Format::Amd.page(0x7000, true)));
+    }
+}
