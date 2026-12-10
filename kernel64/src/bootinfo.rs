@@ -67,6 +67,46 @@ impl BootDisk {
     }
 }
 
+/// The boot record the kernel hands init ("bootdisk", `abi::BOOT_RECORD_SIZE`
+/// bytes): the disk's identity (all zero: not known), then the TaajFS
+/// volume id's length (16, or 0) and the id (usb-volid-1). None when
+/// neither is known: nothing is sent.
+pub fn boot_record(disk: Option<BootDisk>, volume: Option<[u8; 16]>) -> Option<[u8; abi::BOOT_RECORD_SIZE]> {
+    if disk.is_none() && volume.is_none() {
+        return None;
+    }
+    let mut record = [0u8; abi::BOOT_RECORD_SIZE];
+    if let Some(disk) = disk {
+        record[..abi::BOOT_DISK_SIZE].copy_from_slice(&disk.to_bytes());
+    }
+    if let Some(id) = volume {
+        record[abi::BOOT_VOLUME_AT] = abi::BOOT_VOLUME_SIZE as u8;
+        record[abi::BOOT_VOLUME_AT + 1..].copy_from_slice(&id);
+    }
+    Some(record)
+}
+
+/// A volume id as the loader gives it: 16 bytes, not all zero.
+pub fn volume_id(length: u32, id: [u8; 16]) -> Option<[u8; 16]> {
+    (length == 16 && id != [0; 16]).then_some(id)
+}
+
+/// The volume id as `TaajFS volume 8-4-4-4-12`, as tfstool dump says it.
+pub struct VolumeId(pub [u8; 16]);
+
+impl fmt::Display for VolumeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TaajFS volume ")?;
+        for (n, byte) in self.0.iter().enumerate() {
+            if matches!(n, 4 | 6 | 8 | 10) {
+                f.write_str("-")?;
+            }
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for BootDisk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if u32::from(self.kind) == BOOT_DISK_MBR { "MBR signature " } else { "GPT disk " })?;
@@ -337,6 +377,15 @@ impl BootInfo {
         BootDisk::new(kind, length, id)
     }
 
+    /// The boot disk's TaajFS volume id (usb-volid-1): 16 bytes at 204,
+    /// their length at 200. None from an older loader (`size` 200 or
+    /// less: the fields are not there), or none found.
+    pub fn boot_volume(&self) -> Option<[u8; 16]> {
+        let length: u32 = self.after(200 - 136)?;
+        let id: [u8; 16] = self.after(204 - 136)?;
+        volume_id(length, id)
+    }
+
     pub fn command_line(&self) -> Option<&'static str> {
         // SAFETY: as above.
         unsafe { c_string(self.command_line) }.filter(|line| !line.is_empty())
@@ -389,6 +438,58 @@ mod tests {
         long[1] = 4;
         assert_eq!(BootDisk::from_bytes(&long), None);
         assert_eq!(BootDisk::from_bytes(&[]), None);
+    }
+
+    /// A TaajBoot info of `size` bytes (the loader's `Size`), with a
+    /// volume id at 200/204 whether or not `size` covers it.
+    fn info(size: u32) -> alloc::boxed::Box<[u64; 28]> {
+        let mut words = alloc::boxed::Box::new([0u64; 28]);
+        words[0] = MAGIC;
+        words[1] = u64::from(VERSION) | u64::from(size) << 32;
+        let bytes: &mut [u8; 224] = unsafe { &mut *(words.as_mut_ptr().cast()) };
+        bytes[200..204].copy_from_slice(&16u32.to_le_bytes());
+        for (n, byte) in bytes[204..220].iter_mut().enumerate() {
+            *byte = 0x40 + n as u8;
+        }
+        words
+    }
+
+    #[test]
+    fn the_volume_id_is_read_only_when_the_loader_wrote_it() {
+        // A loader of now: 224 bytes, the id read.
+        let new = info(224);
+        // SAFETY: 224 bytes, aligned, as a loader writes them.
+        let boot = unsafe { &*(new.as_ptr().cast::<BootInfo>()) };
+        assert_eq!(boot.boot_volume(), Some(core::array::from_fn(|n| 0x40 + n as u8)));
+        // A loader of before (usb-disk-2's 200 bytes, or older): the
+        // bytes past its Size are not read, whatever is in them.
+        for size in [200, 176, 136, 219] {
+            let old = info(size);
+            // SAFETY: as above.
+            let boot = unsafe { &*(old.as_ptr().cast::<BootInfo>()) };
+            assert_eq!(boot.boot_volume(), None, "Size {size}");
+        }
+        // Zeroes, or a length other than 16: none.
+        assert_eq!(volume_id(16, [0; 16]), None);
+        assert_eq!(volume_id(4, [1; 16]), None);
+        assert_eq!(alloc::format!("{}", VolumeId(core::array::from_fn(|n| n as u8))), "TaajFS volume 00010203-0405-0607-0809-0a0b0c0d0e0f");
+    }
+
+    #[test]
+    fn the_boot_record_carries_the_disk_then_the_volume() {
+        let disk = BootDisk::from_bytes(&bytes(1, 4, &[0x78, 0x56, 0x34, 0x12])).unwrap();
+        let id = [0xA5; 16];
+        let both = boot_record(Some(disk), Some(id)).unwrap();
+        assert_eq!(&both[..abi::BOOT_DISK_SIZE], &disk.to_bytes());
+        assert_eq!(both[abi::BOOT_VOLUME_AT], 16);
+        assert_eq!(&both[abi::BOOT_VOLUME_AT + 1..], &id);
+        // The first 18 bytes are what an init of before reads.
+        assert_eq!(BootDisk::from_bytes(&both[..abi::BOOT_DISK_SIZE]), Some(disk));
+        let only_disk = boot_record(Some(disk), None).unwrap();
+        assert_eq!(only_disk[abi::BOOT_VOLUME_AT..], [0; 17]);
+        let only_volume = boot_record(None, Some(id)).unwrap();
+        assert_eq!(only_volume[..abi::BOOT_DISK_SIZE], [0; abi::BOOT_DISK_SIZE]);
+        assert_eq!(boot_record(None, None), None);
     }
 }
 

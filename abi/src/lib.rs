@@ -1463,6 +1463,13 @@ pub const COMMAND_LINE_MAX: usize = 127;
 pub const BOOT_DISK_SIZE: usize = 18;
 pub const BOOT_DISK_MBR: u8 = 1;
 pub const BOOT_DISK_GPT: u8 = 2;
+/// After those 18 bytes (usb-volid-1): the boot disk's TaajFS volume id
+/// - a length byte (16; 0, or a record that stops before it: none) and
+/// the 16 bytes. A kernel of before sends 18 bytes, an init of before
+/// keeps 18: either way the id is simply not there.
+pub const BOOT_VOLUME_AT: usize = BOOT_DISK_SIZE;
+pub const BOOT_VOLUME_SIZE: usize = 16;
+pub const BOOT_RECORD_SIZE: usize = BOOT_VOLUME_AT + 1 + BOOT_VOLUME_SIZE;
 /// Most startup handles a process may be given, and most processes one
 /// process_wait may watch.
 pub const SPAWN_HANDLES_MAX: u64 = 8;
