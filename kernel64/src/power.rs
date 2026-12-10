@@ -41,7 +41,6 @@ const RESET_CONTROL: (u16, u8) = (0xCF9, 0x06);
 pub fn offer(to_init: &Object, rsdp: u64) {
     use alloc::sync::Arc;
     use kernel64::acpi::{read_table, Acpi, Fadt};
-    use kernel64::paging::Flags;
 
     use crate::memory_object::MemoryObject;
 
@@ -75,6 +74,11 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         ssdts: 0, // below
         ec_data: 0, // below
         ec_command: 0,
+        gpe0_block: 0, // below
+        gpe0_length: 0,
+        gpe1_block: 0,
+        gpe1_length: 0,
+        gpe1_base: 0,
     };
     // The SCI and the event registers (K15): the power button. Only
     // with an event block in I/O space and a line for the SCI.
@@ -82,65 +86,74 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         .then(|| crate::arch::platform::wire_isa(fadt.sci as u8))
         .flatten();
     let info = PowerInfo { sci: if sci.is_some() { fadt.sci } else { 0 }, ..info };
-    // The DSDT: firmware memory, ordinary RAM, read only - the handle
-    // carries READ and not WRITE, so it can be mapped only so, by
-    // whoever it is passed on to (init copies it for `power`: DUPLICATE
-    // and TRANSFER, which copies keep no more of than this).
-    let table = MemoryObject::device(dsdt.address, dsdt.bytes.len() as u64, Flags::NONE);
+    // The firmware's AML, read only, in one object (gpe-1): the DSDT
+    // from its first byte, then the SSDTs (thermal-1) - thermal zones,
+    // batteries, most of a laptop's devices - one after another. Copied,
+    // so `power` needs no addresses, and one handle however many tables:
+    // a message carries at most MESSAGE_HANDLES_MAX, and a handle each
+    // overflowed it on any laptop (5 to 15 SSDTs). The handle carries
+    // READ and not WRITE (init's copy for `power` keeps no more).
     let read = Rights(abi::rights::READ | abi::rights::DUPLICATE | abi::rights::TRANSFER);
-    let mut handles = alloc::vec![(Object::Memory(Arc::new(table)), read)];
-    // The SSDTs (thermal-1): the rest of the firmware's AML - thermal
-    // zones, batteries, most of a laptop's devices. All copied into one
-    // object, one table after another from its first byte, so `power`
-    // needs no addresses and they cost one handle however many there
-    // are: a message carries at most MESSAGE_HANDLES_MAX, and a handle
-    // each overflowed it on any laptop (5 to 15 SSDTs). Read only.
     let ssdts: alloc::vec::Vec<_> = Acpi::new(&memory, rsdp).map(|acpi| acpi.find_all(&memory, b"SSDT")).unwrap_or_default();
     let ssdts = &ssdts[..ssdts.len().min(PowerInfo::SSDTS_MAX)];
-    let total: usize = ssdts.iter().map(|t| t.bytes.len()).sum();
+    let total: usize = dsdt.bytes.len() + ssdts.iter().map(|t| t.bytes.len()).sum::<usize>();
     let page = kernel64::memory::addr::PAGE_SIZE as usize;
-    let mut count = 0u8;
-    // Room for it: without the SSDTs the handles are at most the limit
-    // (PM1b, SMI, the SCI and both event blocks: 8); a machine with all
-    // of them gets its sleep and button, and no thermal zones.
-    let room = PowerInfo { ssdts: 1, ..info }.handles() <= abi::MESSAGE_HANDLES_MAX as usize;
-    if !ssdts.is_empty() && !room {
-        kprintln!("[acpi] power: no handle left for the SSDTs - their thermal zones and batteries are not read");
-    } else if let Some(copy) = (!ssdts.is_empty()).then(|| MemoryObject::new(total.div_ceil(page) as u64)).flatten() {
-        let frames = copy.frames();
-        let mut at = 0usize;
-        for table in ssdts {
-            for chunk in table.bytes.chunks(page) {
-                // A chunk may cross into the next frame: copied in up
-                // to two parts, each inside one frame.
-                let mut done = 0;
-                while done < chunk.len() {
-                    let (frame, offset) = (frames[(at + done) / page], (at + done) % page);
-                    let n = (page - offset).min(chunk.len() - done);
-                    // SAFETY: the object's own new frame, through the
-                    // direct map; `offset + n` is at most a page.
-                    unsafe { core::ptr::copy_nonoverlapping(chunk[done..].as_ptr(), kernel64::memory::addr::phys_to_virt(frame).as_mut_ptr::<u8>().add(offset), n) };
-                    done += n;
-                }
-                at += chunk.len();
-            }
-            count += 1;
+    let Some(copy) = MemoryObject::new(total.div_ceil(page) as u64) else {
+        return kprintln!("[acpi] power: no memory for a copy of the AML ({total} bytes) - no power control");
+    };
+    let frames = copy.frames();
+    let mut at = 0usize;
+    for table in core::iter::once(&dsdt).chain(ssdts) {
+        let mut done = 0;
+        while done < table.bytes.len() {
+            // Up to the end of the frame `at + done` is in.
+            let (frame, offset) = (frames[(at + done) / page], (at + done) % page);
+            let n = (page - offset).min(table.bytes.len() - done);
+            // SAFETY: the object's own new frame, through the direct
+            // map; `offset + n` is at most a page.
+            unsafe { core::ptr::copy_nonoverlapping(table.bytes[done..].as_ptr(), kernel64::memory::addr::phys_to_virt(frame).as_mut_ptr::<u8>().add(offset), n) };
+            done += n;
         }
-        handles.push((Object::Memory(Arc::new(copy)), read));
+        at += table.bytes.len();
     }
-    let info = PowerInfo { ssdts: count, ..info };
-    // The embedded controller (ec-1): its two ports, so that `power`
-    // can read the regions AML reads it through (most laptops' `_TMP`
-    // and `_BST`). If there is room after the SSDTs.
+    let mut handles = alloc::vec![(Object::Memory(Arc::new(copy)), read)];
+    let info = PowerInfo { ssdts: ssdts.len() as u8, ..info };
+    // What is not needed to switch off, each if it still fits in a
+    // message (with the ports merged where they touch: `port_ranges`),
+    // in this order: the embedded controller's two ports (ec-1: the
+    // regions most laptops' `_TMP` and `_BST` read), then the GPE
+    // blocks (gpe-1: the EC's and the firmware's events, by the SCI;
+    // without them, polled). A typical laptop has room for all (8).
+    let fits = |i: &PowerInfo| i.handles() <= abi::MESSAGE_HANDLES_MAX as usize;
     let (ec_data, ec_command, ec_from) = embedded_controller(&memory, rsdp, &dsdt.bytes, ssdts);
-    let with_ec = PowerInfo { ec_data, ec_command, ..info };
     let info = match ec_from {
-        Some(_) if with_ec.handles() <= abi::MESSAGE_HANDLES_MAX as usize => with_ec,
+        Some(_) if fits(&PowerInfo { ec_data, ec_command, ..info }) => PowerInfo { ec_data, ec_command, ..info },
         Some(_) => {
             kprintln!("[acpi] power: no handle left for the embedded controller's ports - its regions are not read");
             info
         }
         None => info,
+    };
+    let gpe = |block: u16, length: u8| block != 0 && length != 0 && info.sci != 0;
+    let info = match gpe(fadt.gpe0_block, fadt.gpe0_length) {
+        true if fits(&PowerInfo { gpe0_block: fadt.gpe0_block, gpe0_length: fadt.gpe0_length, ..info }) => {
+            PowerInfo { gpe0_block: fadt.gpe0_block, gpe0_length: fadt.gpe0_length, ..info }
+        }
+        true => {
+            kprintln!("[acpi] power: no handle left for GPE0 - its events are polled");
+            info
+        }
+        false => info,
+    };
+    let info = match gpe(fadt.gpe1_block, fadt.gpe1_length) {
+        true if fits(&PowerInfo { gpe1_block: fadt.gpe1_block, gpe1_length: fadt.gpe1_length, gpe1_base: fadt.gpe1_base, ..info }) => {
+            PowerInfo { gpe1_block: fadt.gpe1_block, gpe1_length: fadt.gpe1_length, gpe1_base: fadt.gpe1_base, ..info }
+        }
+        true => {
+            kprintln!("[acpi] power: no handle left for GPE1 - its events are not seen");
+            info
+        }
+        false => info,
     };
     // The ports: ranges that touch are one handle (`port_ranges`), so
     // that a laptop's fit in a message.
@@ -157,7 +170,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     message.extend_from_slice(&info.to_bytes());
     match ipc::kernel_send(to_init, &message, handles) {
         Ok(()) => kprintln!(
-            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}, {} SSDTs{}{} - handed to init",
+            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}, {} SSDTs{}{}{} - handed to init",
             info.pm1a_control,
             if info.pm1b_control != 0 { alloc::format!(", PM1b control {:#x}", info.pm1b_control) } else { alloc::string::String::new() },
             info.reset_port,
@@ -171,6 +184,11 @@ pub fn offer(to_init: &Object, rsdp: u64) {
                 (_, Some(from)) => alloc::format!(", EC {:#x}/{:#x} ({from})", info.ec_data, info.ec_command),
             },
             if info.sci != 0 { alloc::format!(", SCI on IRQ {}, PM1a events {:#x}", info.sci, info.pm1a_event) } else { alloc::string::String::new() },
+            match (info.gpe0_block, info.gpe1_block) {
+                (0, 0) => alloc::string::String::new(),
+                (g0, 0) => alloc::format!(", GPE0 {g0:#x} ({} bytes)", info.gpe0_length),
+                (g0, g1) => alloc::format!(", GPE0 {g0:#x} ({} bytes), GPE1 {g1:#x} ({} bytes, from {})", info.gpe0_length, info.gpe1_length, info.gpe1_base),
+            },
         ),
         Err(error) => kprintln!("[acpi] power: could not hand it to init: {error:?}"),
     }

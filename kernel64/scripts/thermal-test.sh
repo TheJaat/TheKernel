@@ -24,6 +24,13 @@
 #           the zone is unreadable; the shell still answers. (An EC
 #           that answers is host-tested: devices' acpi_ec, a simulated
 #           one.)
+#   boot 5: a GPE by the SCI (gpe-1). QEMU's q35 raises GPE 2 when a CPU
+#           is plugged in (its DSDT's \_GPE._E02, CPU hotplug): booted
+#           with room for more CPUs, one is added through the monitor,
+#           and `power` must run _E02 by the SCI - its body reads QEMU's
+#           CPU hotplug ports, which `power` does not have, so it fails,
+#           and says so: the dispatch is what is tested. Then the power
+#           button, on the same shared SCI, still switches off.
 set -u
 ISO=$1
 DISK=$2
@@ -32,7 +39,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -80,7 +87,18 @@ has "$LOG.4" '^\[power\] EC \\_SB_\.EC0_ at 0x62/0x66: nothing answers \(status 
 has "$LOG.4" '^\[power\] thermal: \\_TZ_\.TZ00: its temperature cannot be read \(_TMP\)$' "the zone's EC-read temperature was not refused cleanly"
 has "$LOG.4" '^profile: ' "the shell did not answer after power's EC was found missing"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
+echo "Booting for a GPE by the SCI: a CPU plugged in (log: $LOG.5)..."
+CPU_TYPE="${TAAJ_CPU:-qemu64}-x86_64-cpu"
+STEPS="see~~:GPE: ~ !device_add,$CPU_TYPE+socket-id=3+core-id=0+thread-id=0 see~~:_E02 ~ !system_powerdown"
+SLOTS=2 SMP="2,maxcpus=4" DISK=$DISK KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.5" 180 > /dev/null 2> "$LOG.5.err"
+has "$LOG.5" '^\[acpi\] power: .*, GPE0 0x[0-9a-f]+ \([0-9]+ bytes\)' "the kernel did not hand GPE0"
+has "$LOG.5" '^\[power\] GPE: [0-9]+ enabled, by the SCI: .*0x02 \\_GPE\._E02 \(edge\)' "power did not enable _E02's GPE"
+has "$LOG.5" '^\[power\] GPE 0x02: \\_GPE\._E02 (run|failed .*), by the SCI$' "the CPU's GPE did not come by the SCI"
+has "$LOG.5" '^\[power\] the power button was pressed - telling init$' "the button was not seen on the shared SCI"
+has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off"
+text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI"

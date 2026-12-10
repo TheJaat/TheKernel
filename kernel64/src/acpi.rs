@@ -355,6 +355,14 @@ pub struct Fadt {
     pub pm1a_event: u16,
     pub pm1b_event: u16,
     pub pm1_event_length: u8,
+    /// The general-purpose event blocks (gpe-1): their ports (0: none,
+    /// or not in I/O space) and lengths in bytes - status in the first
+    /// half, enable in the second; GPE1's first event number.
+    pub gpe0_block: u16,
+    pub gpe0_length: u8,
+    pub gpe1_block: u16,
+    pub gpe1_length: u8,
+    pub gpe1_base: u8,
 }
 
 /// FADT flags: the reset register is there and works.
@@ -434,6 +442,14 @@ impl Fadt {
             pm1a_event: event(148, 56),
             pm1b_event: event(160, 60),
             pm1_event_length: match b[88] { 0 => 4, n => n },
+            // X_GPE0_BLK and X_GPE1_BLK at 220 and 232, else GPE0_BLK
+            // and GPE1_BLK at 80 and 84; lengths at 92 and 93, GPE1's
+            // base at 94.
+            gpe0_block: event(220, 80),
+            gpe0_length: b[92],
+            gpe1_block: event(232, 84),
+            gpe1_length: b[93],
+            gpe1_base: b[94],
         })
     }
 }
@@ -621,6 +637,8 @@ mod tests {
         b[46..48].copy_from_slice(&9u16.to_le_bytes()); // the SCI
         b[56..60].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a events
         b[88] = 4;
+        b[80..84].copy_from_slice(&0x620u32.to_le_bytes()); // GPE0 (q35's)
+        b[92] = 16;
         Table { address: 0x1000, bytes: b }
     }
 
@@ -646,7 +664,23 @@ mod tests {
             pm1a_event: 0x600,
             pm1b_event: 0,
             pm1_event_length: 4,
+            gpe0_block: 0x620,
+            gpe0_length: 16,
+            gpe1_block: 0,
+            gpe1_length: 0,
+            gpe1_base: 0,
         });
+    }
+
+    #[test]
+    fn the_wide_gpe_block_wins() {
+        let mut t = fadt(244);
+        put_gas(&mut t, 220, GAS_IO, 0x1880); // X_GPE0_BLK, a PCH's
+        t.bytes[92] = 32;
+        let f = Fadt::parse(&t).unwrap();
+        assert_eq!((f.gpe0_block, f.gpe0_length, f.gpe1_block), (0x1880, 32, 0));
+        put_gas(&mut t, 220, 0, 0xFED0_0000); // in memory: not taken
+        assert_eq!(Fadt::parse(&t).unwrap().gpe0_block, 0);
     }
 
     #[test]
