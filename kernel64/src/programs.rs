@@ -5,14 +5,16 @@
 //! loader treats them exactly as it would a file from disk.
 //!
 //! The `user/` crate is compiled once for each CPU, into a directory
-//! named after the target; each kernel embeds its own. A few programs
+//! named after the target - since hardfloat-1 the programs' hard-float
+//! targets, not the kernel's own soft-float ones - and each kernel embeds
+//! its own. A few programs
 //! exist for one CPU only - those that drive a PC's devices through
 //! I/O ports, or test something only one CPU has.
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! program {
     ($name:literal) => {
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/x86_64-unknown-none/release/", $name))
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/x86_64-unknown-none-hardfloat/release/", $name))
     };
 }
 
@@ -21,7 +23,7 @@ macro_rules! program {
     ($name:literal) => {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../user/target/aarch64-unknown-none-softfloat/release/",
+            "/../../user/target/aarch64-unknown-none/release/",
             $name
         ))
     };

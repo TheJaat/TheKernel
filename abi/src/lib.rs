@@ -1441,8 +1441,12 @@ pub const CHANNEL_QUEUE_MAX: usize = 32;
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
 pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
-/// process_wait may watch.
-pub const SPAWN_HANDLES_MAX: u64 = 8;
+/// process_wait may watch. Was 8, which the display reached (its screen,
+/// messages, pings, keys, windows, the terminal's link, the window
+/// manager's two channels) before it could be given a crash record and
+/// a hold for its windows (K204). Raising it takes nothing from a
+/// program built for 8: it passes at most that.
+pub const SPAWN_HANDLES_MAX: u64 = 16;
 /// Most handles one object_wait may watch. More than a process can be
 /// started with: init watches every service, and an answer from each;
 /// and a file service watches every file its clients have open (J60).
@@ -1722,6 +1726,38 @@ pub mod display {
     /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
     pub const READER: u8 = 18;
 
+    /// Nothing follows. A test (K204): the display ends at once, as a
+    /// crash would end it, and init starts it again - to show that the
+    /// programs' windows are kept in its hold and come back where they
+    /// were, their programs never knowing. Sent by the shell (`display
+    /// crash`), along the terminal's link.
+    pub const CRASH: u8 = 19;
+
+    /// One byte follows, 0 or 1 (K231): the dark theme or the light one
+    /// - the frames, the panel, the menu and the desktop, and every
+    /// window's program told (`gui::protocol::Event::Light`). High
+    /// contrast, when on, wins over both. 20 is power-1's BLANK.
+    pub const THEME: u8 = 21;
+
+    /// One byte follows, 1 to 4 (K232): the desktop on that many of a
+    /// virtio GPU's outputs, side by side - those the host has enabled
+    /// at their own size, the others (a monitor it reports as not
+    /// connected, as Linux's `xrandr --output ... --auto` does) at
+    /// 1024x768. Ctrl+Alt+P switches between one and two. 23: 22 is
+    /// `PANE`, Track B's term-3, which took it first (the mailbox).
+    pub const MONITORS: u8 = 23;
+
+    /// One byte follows, 1 or 0 (K231): reduce motion - the windows'
+    /// animations (opening, minimising, restoring) off, or on again.
+    /// High contrast turns them off too, whatever this says. For people
+    /// whom movement on the screen makes unwell, and for slow machines.
+    /// From a window's setting (`search`'s "reduce motion on").
+    pub const REDUCE_MOTION: u8 = 24;
+
+    /// From a touchscreen's driver (K232): the fingers on the screen now,
+    /// `Touch`. (25 is taken on another branch.)
+    pub const TOUCH: u8 = 26;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
@@ -1758,6 +1794,97 @@ pub mod display {
 
     /// The range of an absolute position on each axis.
     pub const ABSOLUTE_MAX: i32 = 0x7FFF;
+
+    /// A finger on a touchscreen: the driver's number for it, the same
+    /// from when it touches until it lifts (a virtio slot, a HID contact
+    /// id - only told apart, never counted on to be small or in order),
+    /// and where it is, 0..=ABSOLUTE_MAX across the screen as an
+    /// absolute pointer's position is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub struct Contact {
+        pub id: u8,
+        pub x: u16,
+        pub y: u16,
+    }
+
+    /// TOUCH (K232): every finger touching the screen now, as one frame -
+    /// a finger that was in the last frame and is not in this one has
+    /// lifted; no finger at all is the last frame of a touch. One form
+    /// for every touchscreen's driver (virtio's multitouch, USB HID's
+    /// digitizers), sent when anything changed; what the fingers mean
+    /// (a tap, a drag, two-finger scrolling, a long press) is the
+    /// display's, decided in one place (`gui::gesture`), so the drivers
+    /// only say where fingers are.
+    ///
+    /// A touchscreen's driver sends these and no POINTER messages: the
+    /// display moves the pointer itself, from the gestures.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub struct Touch {
+        pub contacts: [Contact; TOUCH_MAX],
+        pub count: u8,
+    }
+
+    /// The most fingers a frame carries: Windows asks touchscreens for
+    /// five; QEMU's multitouch device has ten slots. Fingers past these
+    /// are left out by the driver.
+    pub const TOUCH_MAX: usize = 10;
+
+    impl Touch {
+        /// TOUCH, then five bytes a finger: its number, x and y (u16 LE).
+        pub const SIZE_MAX: usize = 1 + TOUCH_MAX * 5;
+
+        /// The fingers, in the order the driver gave them.
+        pub fn contacts(&self) -> &[Contact] {
+            &self.contacts[..usize::from(self.count).min(TOUCH_MAX)]
+        }
+
+        /// Adds a finger; false if the frame is full (it is left out).
+        /// A position past ABSOLUTE_MAX is put on the edge.
+        pub fn push(&mut self, id: u8, x: i32, y: i32) -> bool {
+            let n = usize::from(self.count);
+            if n >= TOUCH_MAX {
+                return false;
+            }
+            let at = |v: i32| v.clamp(0, ABSOLUTE_MAX) as u16;
+            self.contacts[n] = Contact { id, x: at(x), y: at(y) };
+            self.count += 1;
+            true
+        }
+
+        /// The message and its length.
+        pub fn to_message(&self) -> ([u8; Touch::SIZE_MAX], usize) {
+            let mut message = [0u8; Touch::SIZE_MAX];
+            message[0] = TOUCH;
+            let mut n = 1;
+            for contact in self.contacts() {
+                message[n] = contact.id;
+                message[n + 1..n + 3].copy_from_slice(&contact.x.to_le_bytes());
+                message[n + 3..n + 5].copy_from_slice(&contact.y.to_le_bytes());
+                n += 5;
+            }
+            (message, n)
+        }
+
+        /// None unless `message` is a whole TOUCH message: whole fingers,
+        /// at most TOUCH_MAX, each inside the range, no number twice (a
+        /// driver's mistake the gestures could not make sense of).
+        pub fn from_message(message: &[u8]) -> Option<Touch> {
+            let (&kind, rest) = message.split_first()?;
+            if kind != TOUCH || rest.len() % 5 != 0 || rest.len() / 5 > TOUCH_MAX {
+                return None;
+            }
+            let mut touch = Touch::default();
+            for finger in rest.chunks_exact(5) {
+                let x = u16::from_le_bytes([finger[1], finger[2]]);
+                let y = u16::from_le_bytes([finger[3], finger[4]]);
+                if i32::from(x) > ABSOLUTE_MAX || i32::from(y) > ABSOLUTE_MAX || touch.contacts().iter().any(|c| c.id == finger[0]) {
+                    return None;
+                }
+                touch.push(finger[0], i32::from(x), i32::from(y));
+            }
+            Some(touch)
+        }
+    }
 
     impl Pointer {
         /// The whole message: POINTER, then whether absolute (0 or 1),
@@ -2135,6 +2262,18 @@ pub mod device {
     /// mapped: NotFound without one - a driver then copies through the
     /// device's DMA memory, as before.
     pub const DMA_MAP: u64 = 7;
+    /// `argument` pages for a display controller's screens (K232): one
+    /// memory object made of runs of contiguous pages, each at most
+    /// DMA_PAGES_MAX - the CPU maps it as one, as one framebuffer; the
+    /// GPU takes it as a list of pieces (virtio-gpu's
+    /// RESOURCE_ATTACH_BACKING has one entry a run). At `out`, room for
+    /// `1 + 2 * PIECES_MAX` u64s: how many runs, then each run's physical
+    /// address and pages. Only a display controller (PCI class 3): a
+    /// screen is the one buffer a device needs that is bigger than
+    /// DMA_PAGES_MAX - one 1024x768 screen is 3 MiB - and at most
+    /// SCREENS_PAGES_MAX in all, besides its DMA. Kept by whoever asks,
+    /// as DMA is. NotFound for any other device.
+    pub const DMA_PIECES: u64 = 8;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -2143,6 +2282,12 @@ pub mod device {
 
     /// Most DMA pages for one device: 2 MiB.
     pub const DMA_PAGES_MAX: u64 = 512;
+    /// The most runs DMA_PIECES makes: room for runs shorter than
+    /// DMA_PAGES_MAX when memory has no long one free.
+    pub const PIECES_MAX: usize = 64;
+    /// The most DMA_PIECES pages for one display controller: 32 MiB -
+    /// two 2560x1600 screens, or a 2560x1440 one beside a 1024x768.
+    pub const SCREENS_PAGES_MAX: u64 = 16 * DMA_PAGES_MAX;
 
     /// INTERRUPT's argument: the kind, and which of its entries (K79;
     /// only MSI-X has more than entry 0).
@@ -4195,6 +4340,43 @@ mod tests {
         assert!(!Run::decode(&out[..n]).unwrap().has_descriptors());
     }
 
+
+    #[test]
+    fn a_touch_message_goes_there_and_back() {
+        use crate::display::{self, Touch, ABSOLUTE_MAX, TOUCH_MAX};
+        // No finger: the end of a touch, the kind byte alone.
+        let (message, n) = Touch::default().to_message();
+        assert_eq!(&message[..n], &[display::TOUCH]);
+        assert_eq!(Touch::from_message(&message[..n]), Some(Touch::default()));
+        let mut two = Touch::default();
+        assert!(two.push(7, 0, ABSOLUTE_MAX));
+        assert!(two.push(200, -5, ABSOLUTE_MAX + 9), "clamped to the edges");
+        assert_eq!(two.contacts()[1], display::Contact { id: 200, x: 0, y: ABSOLUTE_MAX as u16 });
+        let (message, n) = two.to_message();
+        assert_eq!(n, 11);
+        assert_eq!(&message[..6], &[display::TOUCH, 7, 0, 0, 0xFF, 0x7F]);
+        assert_eq!(Touch::from_message(&message[..n]), Some(two));
+        // Full: the eleventh finger is left out.
+        let mut full = Touch::default();
+        for id in 0..TOUCH_MAX as u8 {
+            assert!(full.push(id, 1, 2));
+        }
+        assert!(!full.push(99, 1, 2));
+        let (message, n) = full.to_message();
+        assert_eq!(n, Touch::SIZE_MAX);
+        assert_eq!(Touch::from_message(&message[..n]), Some(full));
+        // Refused: a broken finger, too many, out of range, a number twice,
+        // another kind.
+        assert_eq!(Touch::from_message(&message[..n - 1]), None);
+        let mut eleven = [0u8; Touch::SIZE_MAX + 5];
+        eleven[..n].copy_from_slice(&message[..n]);
+        eleven[n] = 50;
+        assert_eq!(Touch::from_message(&eleven), None);
+        assert_eq!(Touch::from_message(&[display::TOUCH, 1, 0x00, 0x80, 0, 0]), None);
+        assert_eq!(Touch::from_message(&[display::TOUCH, 1, 0, 0, 0, 0, 1, 5, 0, 5, 0]), None);
+        assert_eq!(Touch::from_message(&[display::POINTER, 1, 0, 0, 0, 0]), None);
+        assert_eq!(Touch::from_message(&[]), None);
+    }
 
     #[test]
     fn a_pointer_message_goes_there_and_back() {

@@ -92,9 +92,13 @@ said() {
     grep -aEq "$1" "$LOG" || fail "$2"
 }
 
-# keys WORDS: letters and spaces as key names.
+# keys TEXT: the QEMU key names that type it (key-names.py, as every
+# other boot test has it). Not each character as a name of its own: to
+# qemu-boot.sh a "/" is "wait for a new keyboard driver" and a "." no
+# key at all - so "/" and "." typed in this test never arrived (the
+# finding browse-1 left open; desktop-7's bug 1).
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g'
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 
 # The pointer's moves, as tokens for this machine's key list: `go X Y`
@@ -188,7 +192,14 @@ steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') re
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
 steps="$steps alt-tab see:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
-steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
+# The menu's search (K233, desktop-12): letters narrow the programs,
+# Backspace widens them again, Down chooses the next; nothing is started
+# here, so the windows' numbers below stay as they are (the row-to-
+# program mapping itself is gone through by the click above, nothing
+# typed). Each line looked for is one not seen before: a `see` takes any
+# earlier line.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:settings,-,chosen,terminal"
+steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:settings,-,chosen,counter esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -215,6 +226,38 @@ steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display 
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
 go 707 511; steps="$steps $MOVES"
+# The picture the windows are checked in, before the display crashes
+# below (its arrow starts again in the middle, the terminal where it
+# goes).
+steps="$steps !screendump,$LOG.end.ppm"
+# A display that crashes (K204): a counter's window is kept in the
+# display's hold and comes back with the display init starts again, its
+# program never knowing - asked to paint again, and given keys (Alt+Tab
+# to it, then +).
+# The new counter takes the focus: Alt+Tab back to the terminal before
+# typing (else "display crash" goes to counter - seen in the first run).
+steps="$steps $(keys 'counter') spc shift-7 ret see:[counter],window alt-tab see:focus:,window,1"
+steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
+steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
+# The menu's search starts what it found (K233, desktop-12): Ctrl+
+# Escape, "calc", Enter - the chosen row's program, through the window
+# manager's Choose and the display's row-to-program lookup. Last, after
+# every check that counts windows by number: it opens one more. calc is
+# started nowhere before in this boot, so its lines here are new ones (a
+# `see` takes any earlier line; there is no wait for only the next).
+steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret see:menu:,start,calc see:[calc],window"
+# A wallpaper (K231, desktop-13), after that - it changes every desktop
+# pixel the checks above count on. x86_64 only: the picture is the web
+# site's (put-site), which only that disk has. Alt+Tab goes to the next
+# window by number, round from calc (the highest) to the terminal (1).
+# view's `w` gives the display its picture, `W` takes it away. Each wait
+# is for a line only this step makes (view is not run before it). Two
+# pictures of each state: the frame may follow its log line.
+if [ "$ARCH" = x86_64 ]; then
+    steps="$steps alt-tab $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
+    steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
+    steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
+fi
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -337,6 +380,11 @@ said '\[display\] the system.s screen: unlocked' "the passphrase did not unlock 
 grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
 grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
 said '\[display\] high contrast on' "display contrast on did nothing"
+said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
+said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
+said '\[display\] menu search "": terminal, counter, calc, fileman, settings - chosen counter' "Down did not choose the next program in the menu (K233)"
+said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
+said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 # The pictures: the clock in the band (navy digits on amber), the
@@ -365,15 +413,204 @@ for why in filter(None, said):
     print("zoom: torn, and another picture whole: " + why)
 ' "$LOG.zoom.ppm" "$LOG.zoom-b.ppm" "$LOG.zoom-c.ppm" || fail "zoom 2 did not show every desktop pixel as a 2x2 square in any of three pictures (K127)"
 
+# K204: the display crashed on purpose; counter's window came back.
+said '\[display\] asked to crash: ending, for init to start it again' "display crash did not end the display (K204)"
+said '\[init\] display ended with code 1 - restarting it' "init did not start the display again (K204)"
+said '\[display\] window [0-9]+ "counter" kept across the restart: 240x110 at \(-?[0-9]+, [0-9]+\)' "counter's window did not come back with the new display (K204)"
+said '\[term\] the display was replaced' "the terminal did not open its window on the new display"
+AFTER=$(sed -n '/kept across the restart/,$p' "$LOG")
+echo "$AFTER" | grep -aq '\[counter\] high contrast off' || fail "counter was not asked to paint again after the restart (K204)"
+echo "$AFTER" | grep -aq '\[counter\] key +' || fail "counter's kept window did not get the + typed after the restart (K204)"
+echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "counter ended with the display: its window was not kept (K204)"
+
 [ -s "$LOG.ppm" ] || fail "no picture of the screen"
+[ -s "$LOG.end.ppm" ] || fail "no picture of the screen before the display crashed"
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
 # where the new terminal's grip was let go (K40), and nowhere else.
-python3 -I "$HERE/check-pixels.py" "$LOG.ppm" \
+# The two desktop pixels below are the desktop's exact colour only if
+# no window's frame - nor its shadow (K231), which falls up to 8 pixels
+# right of and below its frame, never left or above - lies over them.
+# At the picture the only window is the terminal (1), dragged to
+# (519, 330): both points are left of it. So, first: every other window
+# closed before the picture, and window 1 last moved where those points
+# stay clear - otherwise the colour check would test the wrong thing.
+sed -n '1,/\[display\] asked to crash/p' "$LOG" | python3 -I -c '
+import re, sys
+log = sys.stdin.read()
+opened = set(re.findall(r"\[display\] window (\d+) \"[^\"]*\" opened", log))
+closed = set(re.findall(r"\[display\] window (\d+) closed", log))
+left = sorted(opened - closed - {"1"})
+moves = re.findall(r"\[display\] window 1 moved to \((-?\d+), (-?\d+)\)", log)
+if left:
+    sys.exit("windows open at the picture besides the terminal: " + ", ".join(left))
+if not moves:
+    sys.exit("the terminal was never moved")
+x, y = map(int, moves[-1])
+for (px, py) in ((320, 228), (100, 90)):
+    if not (px < x or py < y):
+        sys.exit("the terminal at (%d, %d), or its shadow, may cover (%d, %d)" % (x, y, px, py))
+' || fail "the desktop pixels checked are not clear of every window and its shadow"
+python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
     "100,90=101C37:the desktop where the terminal was" \
     "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
-python3 -I "$HERE/check-pointer.py" "$LOG.ppm" 707 511 || fail "the arrow is not where the pointer is"
+python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
+
+# The wallpaper (K231): given by view's w, the desk below the band
+# (768 / 12 = 64 rows) changed in most of its pixels not under a window;
+# taken away by W, the desk as it was. The best of each state's two
+# pictures counts. A window drawn late changes at most a window's worth
+# (view's is 200x120), far below the bounds.
+if [ "$ARCH" = x86_64 ]; then
+    said '\[display\] wallpaper 64x32, from window [0-9]+' "view's w did not give the display a wallpaper (K231)"
+    said '\[display\] wallpaper: none, from window [0-9]+' "view's W did not take the wallpaper away (K231)"
+    python3 -I -c '
+import sys
+def load(name):
+    data = open(name, "rb").read()
+    parts = data.split(b"\n", 3)
+    width, height = map(int, parts[1].split())
+    return width, height, parts[3]
+def differ(a, b):
+    (w, h, p), (_, _, q) = a, b
+    start = 64 * w * 3
+    return sum(1 for i in range(start, w * h * 3, 3) if p[i:i + 3] != q[i:i + 3])
+base = [load(n) for n in sys.argv[1:3]]
+wall = [load(n) for n in sys.argv[3:5]]
+none = [load(n) for n in sys.argv[5:7]]
+changed = max(differ(b, w) for b in base for w in wall)
+back = min(differ(b, n) for b in base for n in none)
+print("wallpaper: %d desk pixels changed by it, %d left changed after it was taken away" % (changed, back))
+if changed < 100000:
+    sys.exit("the wallpaper changed only %d desk pixels" % changed)
+if back > 30000:
+    sys.exit("%d desk pixels still not as before after the wallpaper was taken away" % back)
+' "$LOG.wall-0.ppm" "$LOG.wall-0b.ppm" "$LOG.wall-1.ppm" "$LOG.wall-1b.ppm" "$LOG.wall-2.ppm" "$LOG.wall-2b.ppm" || fail "the wallpaper was not drawn, or not taken away (K231)"
+fi
+
+# The input method (K234), the software rasteriser's demo (K230) and the
+# reader of local pages (K235), on x86_64 (the state machine is the same
+# on both, and tested on the host): `ime pinyin &` gives the display its
+# window, put away; "echo " typed as ever; Ctrl+Space turns it on, and
+# "nihao" is composed in its window - not sent to the terminal - until
+# space chooses 你好, which is typed into the terminal; Ctrl+Space turns
+# it off, and Enter goes to the shell as ever: it runs "echo 你好". On a
+# fresh boot, so that it stands alone (the disk has no Chinese font -
+# the window draws boxes, the text is right all the same).
+if [ "$ARCH" = x86_64 ]; then
+    IME="$LOG.ime"
+    echo "Booting again to type Chinese through the input method (log: $IME)..."
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'gldemo scene 60') ret see~~:[gldemo],scene:,60,frames $(keys 'gldemo text 20') ret see~~:[gldemo],text: $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न ~" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
+    LOG=$IME
+    said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
+    said '\[display\] input method on, typing into window 1' "Ctrl+Space did not turn the input method on for the terminal"
+    grep -aqF '[ime] committed "你好"' "$LOG" || fail "the input method did not make 你好 of \"nihao\""
+    grep -aqF '[display] the input method typed "你好" into window 1' "$LOG" || fail "你好 was not typed into the terminal"
+    said '\[display\] input method off' "Ctrl+Space did not turn the input method off"
+    grep -aqF '[shell] line: "echo 你好"' "$LOG" || fail "the shell did not get \"echo 你好\" (the letters went through, or the characters did not)"
+    # The second input method (ime-2): pinyin's ended (kill 1, its job),
+    # `ime devanagari &` the display's input method in its place; "echo "
+    # typed, Ctrl+Space, "namaste" turned into Devanagari as typed, space
+    # commits नमस्ते and a space into the terminal; Ctrl+Space off, and
+    # Enter runs it. (Its words shape as HarfBuzz shapes them: ttf's
+    # tests/ime_words.rs, on the host.)
+    said '\[ime\] devanagari in window [0-9]+: Ctrl\+Space to turn it on' "ime devanagari did not start"
+    [ "$(grep -ac '\[display\] window [0-9]* is the input method' "$LOG")" -ge 2 ] || fail "ime devanagari did not become the display's input method after pinyin's ended"
+    grep -aqF '[ime] committed "नमस्ते "' "$LOG" || fail "the Devanagari input method did not make नमस्ते of \"namaste\""
+    # The shell logs its line with Rust's {:?}, which escapes the
+    # combining marks (virama U+094D, vowel sign E U+0947): the line it
+    # got is "echo नमस\u{94d}त\u{947} " in the log, not the plain word.
+    grep -aqF '[shell] line: "echo नमस\u{94d}त\u{947} "' "$LOG" || fail "the shell did not get \"echo नमस्ते\" from the Devanagari input method"
+    # The software rasteriser (K230) in a window: gldemo's turning cube,
+    # 120 frames - twelve triangles each; in perspective one to three
+    # faces show, so how many are culled varies (gl-1's bug 3). Its speed
+    # is printed, not checked (KVM and TCG differ tenfold).
+    said '\[gldemo\] window [0-9]+ open, 320x240' "gldemo did not open its window"
+    said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, [0-9]+ culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
+    grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
+    # gl-2's second demo: the scene through GL ES 2's API with a program
+    # of its own - 52 triangles a frame, the grate's holes discarded
+    # (`see` matches any line before, so it waits on the scene's own).
+    said '\[gldemo\] window [0-9]+ open, 320x240: a lit scene through GL ES 2.s API' "gldemo scene did not open its window"
+    said '\[gldemo\] scene: 60 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 3120 triangles, [0-9]+ culled, [1-9][0-9]* pixels written, [1-9][0-9]* discarded' "gldemo scene did not draw its 60 frames"
+    grep -ao '\[gldemo\] scene: [0-9]* frames.*' "$LOG" | sed 's/^/  /'
+    # hardfloat-1: TrueType glyphs' cost, printed (soft float against hard
+    # in hardfloat-1's journal entry), not checked against a number.
+    said '\[gldemo\] text: [1-9][0-9]* glyphs at 9-14 px, 20 rounds: [0-9]+ ns a glyph \([1-9][0-9]* pixels\)' "gldemo text did not time its glyphs"
+    grep -ao '\[gldemo\] text: .*' "$LOG" | sed 's/^/  /'
+    # Two everyday applications on the toolkit (K236): the calendar's
+    # February 2026 (28 days from a Sunday) in the toolkit's Grid (1.1,
+    # desktop-9); Page Down to March, Right twice and Enter: the 2nd
+    # chosen; Left off the 1st: February again, its 28th selected, and
+    # Enter chooses it. The clock's
+    # two-second timer done (its window asks for attention), then T to
+    # its stopwatch, started and stopped with Space (Space alone works
+    # the timer shown - desktop-7's bug 3); Escape closes each.
+    said '\[calendar\] window [0-9]+ open, 340x300' "calendar did not open its window"
+    said '\[calendar\] February 2026: 28 days, starts on Sunday' "calendar did not lay out February 2026"
+    said '\[calendar\] March 2026: 31 days, starts on Sunday' "Page Down did not take the calendar to March"
+    said '\[calendar\] 2026-03-02 chosen, a Monday' "Right, Right and Enter in the calendar's grid did not choose 2 March"
+    [ "$(grep -ac '\[calendar\] February 2026: 28 days' "$LOG")" -ge 2 ] || fail "Left off the 1st did not take the calendar's grid back to February"
+    said '\[calendar\] 2026-02-28 chosen, a Saturday' "Left off the month did not select February's last day"
+    said '\[calendar\] closed' "Escape did not close the calendar"
+    # 300x230 since toolkit 1.1: the large time (Label::draw_large) needs
+    # 30 more pixels than the label it replaced.
+    said '\[clock\] window [0-9]+ open, 300x230' "clock did not open its window"
+    said '\[clock\] the timer of 2 s is done' "the clock's two-second timer was not done"
+    said '\[display\] notification: clock: the timer is done' "the clock's timer did not notify (App::notify, toolkit 1.1)"
+    said '\[clock\] stopwatch started at 0:00.0' "Space did not start the clock's stopwatch"
+    said '\[clock\] stopwatch stopped at [0-9]+:[0-9]{2}\.[0-9]' "Space did not stop the clock's stopwatch"
+    said '\[clock\] closed' "Escape did not close the clock"
+    # The reader of local pages (K235's first step): the site's front
+    # page laid out; Tab to its first link (https: not followed - no
+    # HTTP yet, K228), Tab to the second and Enter: the about page, its
+    # path from the site's root; Backspace: back.
+    grep -aqF '[shell] line: "browse /www/index.html"' "$LOG" || fail "\"browse /www/index.html\" did not reach the shell as typed (its \"/\" and \".\")"
+    said '\[browse\] /www/index.html: "TheTaaJ", [0-9]+ bytes, [0-9]+ nodes, [0-9]+ words, 2 links' "browse did not lay out the site's front page"
+    # A link to the web (browse-3) is fetched now; this machine has no
+    # network card, so it fails, and the page stays.
+    said '\[browse\] cannot read https://www\.thejat\.in/: ' "browse did not try the link to the web, or did not say it could not fetch it"
+    said '\[browse\] following /about/ to /www/about/index.html' "browse did not follow the site's link from its root"
+    said '\[browse\] /www/about/index.html: "About this server - TheTaaJ"' "browse did not lay out the about page"
+    said '\[browse\] back to /www/index.html' "Backspace did not go back"
+    said '\[browse\] forward to /www/about/index.html' "Right did not go forward again (browse-2)"
+    # The look page (browse-2): its linked sheet and its own, a PNG and a
+    # JPEG; on the screen, the banner's background, the PNG's two colours
+    # and the narrow box's background, counted on a screendump of it.
+    said '\[browse\] picture /www/look/tile.png: 64x32' "browse did not decode the look page's PNG"
+    # Width by height, as browse logs it: photo.jpg is 37 wide, 29 high.
+    said '\[browse\] picture /www/look/photo.jpg: 37x29' "browse did not decode the look page's JPEG"
+    said '\[browse\] /www/look/index.html: 1 style sheet\(s\) linked, [0-9]+ CSS rules in all, 2 picture\(s\)' "browse did not read the look page's style sheets and pictures"
+    said '\[browse\] /www/look/index.html: "A page with a look - TheTaaJ"' "browse did not lay out the look page"
+    [ -s "$IME.look.ppm" ] || fail "no picture of the look page"
+    python3 -I - "$IME.look.ppm" <<'PY' || fail "the look page's colours are not on the screen (CSS backgrounds, the PNG)"
+import sys
+data = open(sys.argv[1], "rb").read()
+# P6, width, height, 255, then the pixels.
+fields, at = [], 0
+while len(fields) < 4:
+    while data[at:at + 1].isspace():
+        at += 1
+    end = at
+    while not data[end:end + 1].isspace():
+        end += 1
+    fields.append(data[at:end])
+    at = end
+pixels = data[at + 1:]
+count = {}
+for i in range(0, len(pixels) - 2, 3):
+    rgb = pixels[i:i + 3]
+    count[rgb] = count.get(rgb, 0) + 1
+want = {"the banner's background": (bytes.fromhex("1e5a3c"), 5000), "the PNG's red": (bytes.fromhex("e03030"), 1000), "the PNG's blue": (bytes.fromhex("3060e0"), 1000), "the narrow box's background": (bytes.fromhex("303848"), 3000)}
+bad = [f"{name}: {count.get(rgb, 0)} pixels, not {least}" for name, (rgb, least) in want.items() if count.get(rgb, 0) < least]
+for line in bad:
+    print("  " + line)
+sys.exit(1 if bad else 0)
+PY
+    grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
+fi
 exit 0
