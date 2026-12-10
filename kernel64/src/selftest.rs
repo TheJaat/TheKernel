@@ -311,8 +311,17 @@ pub fn timer() {
     }
     let came = interrupts::timer_interrupts() - interrupts_before;
     let moved = interrupts::ticks() - before;
+    // The time that really passed, by the counter: at least the 35 ms,
+    // more if the host stopped this machine meanwhile - then the count
+    // must have moved on by more, and by no more than the periods that
+    // passed (plus one: the start may have been just before a tick). A
+    // count running ahead of the counter is a bug; a large one that
+    // keeps to it is only a busy host.
+    let elapsed = (arch::clock() - start) * 1000 / hz;
+    let most = elapsed * interrupts::HZ / 1000 + 1;
     assert!(moved >= 3, "after 35 ms without interrupts the tick count moved on by {moved}, not the 3 ticks that passed");
-    kprintln!("[selftest] late interrupts: 35 ms without any, then {came} came; the tick count moved on by {moved} (at least 3)");
+    assert!(moved <= most, "the tick count moved on by {moved} in {elapsed} ms: more than the {most} periods that passed");
+    kprintln!("[selftest] late interrupts: 35 ms without any, then {came} came; the tick count moved on by {moved} (at least 3) in {elapsed} ms");
 }
 
 /// Threads: they take turns, a thread that never yields is still

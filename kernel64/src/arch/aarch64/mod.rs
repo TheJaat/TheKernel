@@ -475,10 +475,18 @@ pub fn selftest_interrupts() {
     }
     let came = taken.load(Ordering::Relaxed) - interrupts_before;
     let after = ticks() - before;
+    // The time that really passed, by the counter: more than 35 ms if
+    // the host stopped this machine meanwhile, and then more ticks -
+    // but never more than the periods that passed, plus one for where
+    // the start fell. Above that the count runs ahead of the time: a bug,
+    // not a busy host.
+    let elapsed = timer::milliseconds_since(start);
+    let most = elapsed * crate::interrupts::HZ / 1000 + 1;
     assert!(during == 0, "{during} timer interrupts arrived while interrupts were masked");
     assert!(came >= 1, "no timer interrupt came within a million spins of unmasking");
     assert!(after >= 3, "after 35 ms masked only {after} ticks were counted, not the 3 that passed");
-    kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once");
+    assert!(after <= most, "{after} ticks were counted in {elapsed} ms: more than the {most} periods that passed");
+    kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once, {elapsed} ms after masking");
 
     let unexpected = UNEXPECTED.load(Ordering::Relaxed);
     assert!(unexpected == 0, "{unexpected} interrupts arrived that nothing asked for");
