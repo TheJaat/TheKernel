@@ -141,6 +141,25 @@ global_asm!(
     "    mov rdx, [r8 + 18]",
     "    and byte ptr [rdx + rax + 5], 0xFD",
     "    ltr ax",
+    // The kernel's code and data selectors, loaded again from the GDT
+    // just put back. After a hibernation's restore they are already
+    // the kernel's, but after an S3 wake (suspend-1, -2) this runs
+    // straight from the wake trampoline, whose GDT is not the kernel's:
+    // CS is its 64-bit code, 0x18 - in the kernel's GDT, user data
+    // (DPL 3). The CPU keeps the cached descriptor and runs on, until
+    // the first interrupt taken in the kernel pushes CS 0x18 and its
+    // iretq loads it: a general protection fault with error code 0x18
+    // (TheJat-WSL's mailbox 27, suspend64-test). A far return reloads
+    // CS; SS, DS and ES are moved. FS and GS are left: their bases are
+    // the MSRs written below, which a selector load would zero.
+    "    push {kernel_code}",
+    "    lea rax, [rip + 7f]",
+    "    push rax",
+    "    retfq",
+    "7:  mov eax, {kernel_data}",
+    "    mov ss, eax",
+    "    mov ds, eax",
+    "    mov es, eax",
     "    mov r9, [r8 + 56]",
     "    lea r10, [r8 + 64]",
     "3:  test r9, r9",
@@ -219,6 +238,8 @@ global_asm!(
     "hibernate_trampoline_end:",
     area = sym super::context::AREA,
     xsave = sym super::context::XSAVE,
+    kernel_code = const super::gdt::KERNEL_CODE as u64,
+    kernel_data = const super::gdt::KERNEL_DATA as u64,
     resumed = const RESUMED,
 );
 

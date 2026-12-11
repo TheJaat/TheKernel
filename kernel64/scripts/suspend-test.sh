@@ -66,7 +66,9 @@ has "$LOG.1" '^\[power\] suspend: 2 of 2 wake GPEs enabled$' "the wake GPEs were
 has "$LOG.1" '^\[power\] suspend: after the wake, 2 device power methods run$' "the devices were not brought back to D0"
 has "$LOG.1" '^\[acpi\] suspend: awake after [0-9]+ s' "the machine did not come back through the waking vector"
 has "$LOG.1" '^\[power\] suspend: ACPI mode, the button, [0-9]+ GPEs and the EC put back$' "power did not put its registers back"
-has "$LOG.1" '^\[init\] woke from S3: restarted after the resume:.* disk' "init did not restart the disk's driver"
+# The disk's driver, by its program's name (disk.service: `program
+# $disk` - blk for QEMU's virtio disk), never the word "disk" itself.
+has "$LOG.1" '^\[init\] woke from S3: restarted after the resume:.* (blk|ahci|nvme|disk)( |$)' "init did not restart the disk's driver"
 has "$LOG.1" 'suspend: slept [0-9]+ s, and back$' "the shell's suspend got no answer"
 has "$LOG.1" '^before-sleep$' "the file written before the sleep was not read after it"
 has "$LOG.1" '^after-the-wake$' "a file could not be written and read after the wake"
@@ -74,7 +76,10 @@ has "$LOG.1" 'bytes from 10\.0\.2\.2: seq=' "the network did not answer after th
 # suspend-3 (K158): `powerwatch 3 hold 100`, started before, asked to be
 # waited for: told the lid, then that a suspend was coming; it answered
 # after 100 ms, and power waited for it; then told it was back.
-has "$LOG.1" '^\[power\] suspend: 1 of 1 holders ready$' "power did not wait for the program that held"
+# Counts, not "1 of 1": other services may hold too (the file service,
+# TheJat-WSL's fs-suspend-1: "2 of 2") - every holder ready, whichever.
+text "$LOG.1" | grep -aE '^\[power\] suspend: [0-9]+ of [0-9]+ holders ready$' | awk '$3 == $5 && $3 > 0 { ok = 1 } END { exit !ok }' \
+    || fail "power did not wait for the program that held"
 has "$LOG.1" 'powerwatch: suspending to RAM \(suspending 0\)$' "powerwatch was not told of the suspend"
 has "$LOG.1" 'powerwatch: ready after 100 ms$' "powerwatch did not answer"
 has "$LOG.1" 'powerwatch: suspend: slept [0-9]+ s, and back \(woke 1\)$' "powerwatch was not told of the wake"
@@ -103,7 +108,9 @@ has "$LOG.3" '^\[acpi\] suspend: awake after [0-9]+ s' "4 CPUs: the machine did 
 has "$LOG.3" '^\[acpi\] suspend: 3 of 3 other CPUs parked and started again$' "4 CPUs: the other CPUs were not all parked and started again"
 # suspend-3: a holder that answers too late (5 s, past power's 2 s)
 # delays the suspend, and does not stop it.
-has "$LOG.3" '^\[power\] suspend: 0 of 1 holders ready; not answered in 2000 ms, suspending anyway: powerwatch$' "4 CPUs: a stuck holder was not given up on after 2 s"
+# Any count of holders (fs-suspend-1 adds the file service, "1 of 2"),
+# but powerwatch among those not answering.
+has "$LOG.3" '^\[power\] suspend: [0-9]+ of [1-9][0-9]* holders ready; not answered in 2000 ms, suspending anyway: (.*, )?powerwatch(, .*)?$' "4 CPUs: a stuck holder was not given up on after 2 s"
 has "$LOG.3" 'suspend: slept [0-9]+ s, and back$' "4 CPUs: the shell's suspend got no answer"
 has "$LOG.3" '^up [0-9]+\.[0-9]+ s \([0-9]+ ticks\), on 4 CPUs' "4 CPUs: uptime did not answer after the wake, on 4 CPUs"
 has "$LOG.3" '^threadcheck: .*all passed' "4 CPUs: threads on every CPU did not work after the wake"
