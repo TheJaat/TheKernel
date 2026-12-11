@@ -2715,8 +2715,15 @@ pub mod block {
     ///     answered or received before them is done and on the medium.
     /// More than the depth may be sent: the rest wait in the channel.
     pub const INFO: u8 = 1;
-    /// INFO's answer, after the status byte: sectors, read-only, depth.
-    pub const INFO_SIZE: usize = 8 + 1 + 1;
+    /// INFO's answer, after the status byte: sectors, read-only, depth;
+    /// and since the protocol's version 3 (J117), whether the disk takes
+    /// DISCARD (1 or 0), its granularity in sectors (at least 1), and
+    /// the most sectors one DISCARD names (u32 LE each). A client that
+    /// reads only the first fields still works; one that wants the
+    /// discard fields checks the answer's length.
+    pub const INFO_SIZE: usize = 8 + 1 + 1 + 1 + 4 + 4;
+    /// The answer's length before version 3: no discard fields.
+    pub const INFO_SIZE_V2: usize = 8 + 1 + 1;
     /// Payload: the sector. One sector, carried in the messages: the
     /// reply holds it (READ), or the request does (WRITE).
     pub const READ: u8 = 2;
@@ -2768,6 +2775,37 @@ pub mod block {
     /// cache written). Answered when done; a request after it may wake
     /// the disk again. Only on the channel that may write; init sends it.
     pub const SHUT_DOWN: u8 = 10;
+    /// Payload: the first sector (u64 LE) and how many (u32 LE, 1 to
+    /// INFO's discard maximum) - as READ_MANY's, without the memory
+    /// object (J117: TRIM). The sectors are no longer needed: the disk
+    /// may throw them away (an SSD erases them ahead of time, and keeps
+    /// its speed). Answered OK when taken - reads of them may then
+    /// return anything, old data or zeros - or UNSUPPORTED by a disk
+    /// whose INFO says it takes none. It never waits for the medium: a
+    /// discard is a hint, and FLUSH says nothing about it. Ordered like
+    /// a write: a client does not discard sectors with a write to them
+    /// in flight, nor write them before the discard is answered. Only
+    /// on the channel that may write.
+    pub const DISCARD: u8 = 11;
+    pub const DISCARD_REQUEST_SIZE: usize = 1 + 8 + 4;
+
+    /// A DISCARD request.
+    pub fn discard_request(first: u64, count: u32) -> [u8; DISCARD_REQUEST_SIZE] {
+        let mut request = [0u8; DISCARD_REQUEST_SIZE];
+        request[0] = DISCARD;
+        request[1..9].copy_from_slice(&first.to_le_bytes());
+        request[9..].copy_from_slice(&count.to_le_bytes());
+        request
+    }
+
+    /// The first sector and the count a DISCARD request names.
+    pub fn discard_range(request: &[u8]) -> Option<(u64, u32)> {
+        let request: &[u8; DISCARD_REQUEST_SIZE] = request.try_into().ok()?;
+        if request[0] != DISCARD {
+            return None;
+        }
+        Some((u64::from_le_bytes(request[1..9].try_into().ok()?), u32::from_le_bytes(request[9..].try_into().ok()?)))
+    }
 
     /// A CRASH_AT request.
     pub fn crash_at_request(sector: u64) -> [u8; REQUEST_SIZE] {
@@ -2814,6 +2852,9 @@ pub mod block {
     /// Nothing in the drive: a driver for removable disks (USB sticks)
     /// with none plugged in.
     pub const NO_MEDIUM: u8 = 5;
+    /// The disk does not do what was asked: DISCARD, where INFO says it
+    /// takes none (J117).
+    pub const UNSUPPORTED: u8 = 6;
 
     pub const REQUEST_SIZE: usize = 1 + 8;
 
