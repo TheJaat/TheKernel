@@ -280,7 +280,7 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
 }
 
 /// What the IOMMU's search found, said (K27, K221).
-fn report_iommu(found: iommu::Found) {
+pub(crate) fn report_iommu(found: iommu::Found) {
     match found {
         iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
         iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),

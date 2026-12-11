@@ -111,6 +111,23 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     if let Some(host) = &machine.pci {
         kprintln!();
         arch::pci::init(host);
+        // The IOMMU (rv-iommu-1), its tables made, DMA still passed
+        // through: devices get their domains as they are handed out
+        // (`start_init`, devices::offer), and translation goes on after.
+        // Its MSI page tables take the IMSIC's supervisor files where
+        // the AIA will be used (as `arch::init_interrupts` chooses).
+        let riscv = &machine.riscv;
+        let files = match (&riscv.imsic, &riscv.aplic, riscv.ssaia) {
+            (Some(imsic), Some(_), true) => Some(kernel64::riscviommu::Files::of(&imsic.files)),
+            _ => None,
+        };
+        let found = crate::iommu::init_tree(riscv.iommu.map(|iommu| iommu.start), host.iommu_map(), files);
+        let translating = matches!(found, crate::iommu::Found::Units(_));
+        crate::report_iommu(found);
+        // As GICv2m's line on AArch64: how far the isolation goes.
+        if translating && files.is_some() {
+            kprintln!("[iommu] MSIs through the IMSIC: a device reaches only its own harts' files, but there any identity (the file does not tell writers apart)");
+        }
     }
 
     kprintln!();

@@ -775,6 +775,10 @@ pub struct Riscv {
     /// the supervisor-level IMSIC, and the APLIC that sends to it.
     pub imsic: Option<Imsic>,
     pub aplic: Option<Aplic>,
+    /// RISC-V's IOMMU on the system bus ("riscv,iommu", rv-iommu-1):
+    /// QEMU's `virt,iommu-sys=on` puts one before its PCI bus, which
+    /// names it in its `iommu-map`.
+    pub iommu: Option<Range>,
 }
 
 /// A RISC-V IMSIC at supervisor level (`riscv,imsics` whose
@@ -936,6 +940,10 @@ impl<'a> Machine<'a> {
 
             if node.is_compatible("arm,smmu-v3") && machine.smmu.is_none() {
                 machine.smmu = node.reg().next().filter(|range| range.size > 0);
+            }
+
+            if node.is_compatible("riscv,iommu") && machine.riscv.iommu.is_none() {
+                machine.riscv.iommu = node.reg().next().filter(|range| range.size > 0);
             }
 
             if node.is_compatible("arm,gic-v3-its") && machine.its.is_none() {
@@ -1152,7 +1160,8 @@ impl<'a> Machine<'a> {
             }
         }
         // iommu-map: the same four cells (an SMMUv3's #iommu-cells is 1,
-        // its stream ID); one SMMU here, so its cell is not looked at.
+        // its stream ID; RISC-V's IOMMU's too, its device ID); one IOMMU
+        // here, so its cell is not looked at.
         let mut cells = node.numbers("iommu-map");
         while let (Some(first), Some(_smmu), Some(stream), Some(count)) = (cells.next(), cells.next(), cells.next(), cells.next()) {
             if let Some(slot) = host.iommu_map.get_mut(host.iommu_map_count) {
@@ -1885,6 +1894,23 @@ mod tests {
     const VIRT_BIG: &[u8] = include_bytes!("testdata/qemu-virt-4cpu-gicv3-el2.dtb");
     /// QEMU 10.2's `virt,iommu=smmuv3` (dumpdtb), K221.
     const VIRT_SMMU: &[u8] = include_bytes!("testdata/qemu-virt-smmuv3.dtb");
+
+    /// QEMU 10.2's RISC-V `virt,aia=aplic-imsic,iommu-sys=on` with four
+    /// harts (dumpdtb), rv-iommu-1.
+    const VIRT_RISCV_IOMMU: &[u8] = include_bytes!("testdata/qemu-virt-riscv-iommu.dtb");
+
+    #[test]
+    fn qemus_risc_v_iommu_and_its_iommu_map_are_found() {
+        let machine = Machine::read(&Tree::new(VIRT_RISCV_IOMMU).unwrap());
+        assert_eq!(machine.riscv.iommu, Some(Range { start: 0x301_0000, size: 0x1000 }));
+        // An entry of no IDs first, as QEMU writes it, then all of them.
+        let pci = machine.pci.expect("a PCIe host bridge");
+        assert_eq!(pci.iommu_map(), [(0, 0, 0), (0, 0, 0xFFFF)]);
+        let imsic = machine.riscv.imsic.expect("the supervisor IMSIC");
+        assert_eq!(imsic.files.base, 0x2800_0000);
+        assert_eq!(crate::riscviommu::Files::of(&imsic.files), crate::riscviommu::Files { pattern: 0x2_8000, mask: 0b11 });
+        assert_eq!(Machine::read(&Tree::new(VIRT_SMMU).unwrap()).riscv.iommu, None);
+    }
 
     #[test]
     fn qemus_smmu_and_its_iommu_map_are_found() {

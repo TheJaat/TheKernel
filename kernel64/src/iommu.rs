@@ -1,6 +1,7 @@
 //! The IOMMU (K27, K221): each PCI function's DMA confined to the
 //! memory the kernel gave it - on a PC with Intel's VT-d (one unit or
-//! several) or AMD-Vi, and on an ARM machine with an SMMUv3.
+//! several) or AMD-Vi, on an ARM machine with an SMMUv3, and on a
+//! RISC-V machine with its IOMMU (rv-iommu-1).
 //!
 //! Without one, a device can write any byte of memory, and its driver -
 //! a program in ring 3, which the kernel otherwise confines - can make
@@ -24,14 +25,18 @@
 //!     device's message (MSI) is an ordinary write, and goes through
 //!     the SMMU like any other. (On the PC a write to 0xFEEx_xxxx is an
 //!     interrupt, which the units pass untranslated.)
+//!   - on RISC-V, the IMSIC files its own messages were given on
+//!     (`allow_message`), through the IOMMU's MSI page table: a message
+//!     to another hart's file is refused like any other write.
 //!
 //! Everything else the device writes or reads is refused, and the
 //! refusal said on the log ("[iommu] refused: ...").
 //!
-//! This file is what the three kinds share: the domains, their windows,
+//! This file is what the four kinds share: the domains, their windows,
 //! and the walk of their page tables (kernel64::iotables, one walk for
-//! three encodings). Each kind's registers, commands and tables are its
-//! own module, behind `Unit`. Interrupt remapping is not used.
+//! four encodings). Each kind's registers, commands and tables are its
+//! own module, behind `Unit`. Interrupt remapping is not used on the
+//! PC; on RISC-V the MSI page table is only "this file or none".
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -51,6 +56,8 @@ mod amd;
 mod arm;
 #[cfg(target_arch = "x86_64")]
 mod intel;
+#[cfg(target_arch = "riscv64")]
+mod riscv;
 
 /// Where programs' memory goes in a device's addresses (K80): from
 /// 16 MiB - above anything an ISA-era limit reaches - up to 4 GiB, so
@@ -92,6 +99,19 @@ pub(crate) trait Unit: Send {
     fn flush(&mut self, address: Address, domain: u16);
     /// Translation on.
     fn enable(&mut self) -> bool;
+    /// Pages of the top table, aligned to their size: RISC-V's second
+    /// stage has four (16 KiB).
+    fn top_pages(&self) -> u64 {
+        1
+    }
+    /// Lets function `address` (domain `domain`) send messages to the
+    /// interrupt controller's page at `at`. True where messages need
+    /// nothing of the unit (the PC's, untranslated; ARM's doorbells,
+    /// mapped for everyone); false if it could not.
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))] // (asked only on RISC-V)
+    fn allow_message(&mut self, _address: Address, _domain: u16, _at: u64) -> bool {
+        true
+    }
 }
 
 /// One function's domain.
@@ -226,6 +246,17 @@ pub fn init_tree(smmu: Option<u64>, map: &[(u32, u32, u32)], doorbells: Vec<u64>
     settle(found, doorbells)
 }
 
+/// A RISC-V machine's IOMMU, where the device tree says (`iommu`), its
+/// device IDs the PCI host's `iommu-map` (`map`); `files`: the IMSIC's
+/// supervisor files, whose messages its MSI page tables take (None: no
+/// IMSIC in use, and a device's message is an ordinary write - which
+/// reaches nothing).
+#[cfg(target_arch = "riscv64")]
+pub fn init_tree(iommu: Option<u64>, map: &[(u32, u32, u32)], files: Option<kernel64::riscviommu::Files>) -> Found {
+    let found = iommu.map(|registers| riscv::find(registers, map, files));
+    settle(found, Vec::new())
+}
+
 type Units = (Vec<Box<dyn Unit>>, Vec<String>);
 
 fn settle(found: Option<Result<Units, &'static str>>, everyone: Vec<u64>) -> Found {
@@ -259,7 +290,7 @@ pub fn attach(address: Address) -> bool {
         return false;
     }
     let coherent = state.units[unit].coherent();
-    let Some(top) = table_page(coherent) else { return false };
+    let Some(top) = table_pages(state.units[unit].top_pages(), coherent) else { return false };
     let tables = Tables { format: state.units[unit].format(), top, levels: state.units[unit].levels() };
     let mut domain = Domain { address, unit, id: id as u16, tables, window: Window::new(WINDOW.0, WINDOW.1) };
     let mut frames = Frames { coherent };
@@ -275,6 +306,19 @@ pub fn attach(address: Address) -> bool {
     state.given[unit] = id;
     state.domains.push(domain);
     true
+}
+
+/// Function `address`'s messages to the interrupt controller's page
+/// `at` (its MSI address): let through where its unit needs telling
+/// (RISC-V's MSI page table). True if nothing translates it; false if
+/// they could not be let through - and then the message is not given.
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))] // (asked only on RISC-V)
+pub fn allow_message(address: Address, at: u64) -> bool {
+    let mut held = STATE.lock();
+    let Some(state) = held.as_mut() else { return true };
+    let Some(domain) = state.domain(address) else { return true };
+    let (unit, id) = (domain.unit, domain.id);
+    state.units[unit].allow_message(address, id, at & !(PAGE - 1))
 }
 
 /// Function `address`'s own DMA memory (`Device::dma`): mapped one to
@@ -352,7 +396,8 @@ pub fn faults() {
     intel::faults();
 }
 
-/// From CPU 0's tick: what AMD-Vi's and the SMMU's event queues hold,
+/// From CPU 0's tick: what AMD-Vi's and the SMMU's event queues hold
+/// (and RISC-V's IOMMU's fault queue),
 /// said. They are read rather than waited for with an interrupt - the
 /// SMMU's may be wired or a message, board by board, and AMD-Vi's is a
 /// message from the unit's own PCI function - and a tick is soon
@@ -363,6 +408,8 @@ pub fn poll() {
     amd::poll();
     #[cfg(target_arch = "aarch64")]
     arm::poll();
+    #[cfg(target_arch = "riscv64")]
+    riscv::poll();
 }
 
 /// A refusal, said the same way by every kind (iommu-test.sh reads it):

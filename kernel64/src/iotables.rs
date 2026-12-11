@@ -1,6 +1,7 @@
-//! The page tables an IOMMU walks (K27, K221): one shape, three
-//! encodings. Intel's VT-d (second-level tables), AMD-Vi and ARM's
-//! SMMUv3 (stage 1, the CPU's own VMSAv8-64 format) all translate a
+//! The page tables an IOMMU walks (K27, K221): one shape, four
+//! encodings. Intel's VT-d (second-level tables), AMD-Vi, ARM's
+//! SMMUv3 (stage 1, the CPU's own VMSAv8-64 format) and RISC-V's IOMMU
+//! (second stage, the CPU's own Sv39/Sv48: rv-iommu-1) all translate a
 //! device's address through four levels of 512 eight-byte entries, 4 KiB
 //! pages, the same nine bits of address to each level. Only what an
 //! entry holds differs - the bits that say "present", "writable", "a
@@ -18,10 +19,11 @@
 //! a table differ there only by the level they are found at.
 
 /// The bits of an entry that are the next table's or the page's address
-/// (bits 51:12), in all three encodings.
+/// (bits 51:12), in VT-d's, AMD-Vi's and ARM's encodings (RISC-V's holds a page
+/// number instead: `Format::address`).
 pub const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 
-/// The unit's page: 4 KiB in all three, whatever the CPU's own is.
+/// The unit's page: 4 KiB in all four, whatever the CPU's own is.
 pub const PAGE: u64 = 1 << 12;
 
 /// How a kind of unit encodes its entries.
@@ -39,12 +41,36 @@ pub enum Format {
     /// translations tagged by the device's ASID), unprivileged access,
     /// and bit 7 for read-only.
     Arm,
+    /// RISC-V's IOMMU, second stage (Sv39x4, Sv48x4: `iohgatp`), the
+    /// CPU's own Sv39/Sv48 entries: bit 0 valid, the next table or
+    /// page as its page number from bit 10 (not its address, as the
+    /// other three), a table with read, write and execute all clear; a
+    /// page readable, writable if asked, U set (every access of the
+    /// second stage counts as a user's), and its accessed and dirty
+    /// bits already set - nothing for the IOMMU to update, or to fault
+    /// on (GADE off).
+    Riscv,
 }
 
 /// AMD-Vi's read and write permission bits (IR, IW), in entries and in
 /// the device table entry.
 pub const AMD_READ: u64 = 1 << 61;
 pub const AMD_WRITE: u64 = 1 << 62;
+
+/// RISC-V's entry bits (the privileged spec's Sv39/Sv48 PTE).
+const RISCV_VALID: u64 = 1 << 0;
+const RISCV_READ: u64 = 1 << 1;
+const RISCV_WRITE: u64 = 1 << 2;
+const RISCV_USER: u64 = 1 << 4;
+const RISCV_ACCESSED: u64 = 1 << 6;
+const RISCV_DIRTY: u64 = 1 << 7;
+/// Its page number: 44 bits, from bit 10.
+const RISCV_NUMBER: u64 = (1 << 44) - 1;
+
+/// Physical `address`'s page number where a RISC-V entry holds it.
+const fn riscv_number(address: u64) -> u64 {
+    ((address >> 12) & RISCV_NUMBER) << 10
+}
 
 impl Format {
     /// An entry at `level` (2 to 4) pointing to the table `next`, one
@@ -55,6 +81,7 @@ impl Format {
             Format::Vtd => next | 3,
             Format::Amd => next | 1 | ((level as u64 - 1) << 9) | AMD_READ | AMD_WRITE,
             Format::Arm => next | 3,
+            Format::Riscv => riscv_number(next) | RISCV_VALID,
         }
     }
 
@@ -71,13 +98,24 @@ impl Format {
                 // access flag set (no fault on first use), not global.
                 physical | 3 | 1 << 6 | if write { 0 } else { 1 << 7 } | 3 << 8 | 1 << 10 | 1 << 11
             }
+            Format::Riscv => {
+                riscv_number(physical) | RISCV_VALID | RISCV_READ | RISCV_USER | RISCV_ACCESSED | if write { RISCV_WRITE | RISCV_DIRTY } else { 0 }
+            }
+        }
+    }
+
+    /// The next table's or the page's address in `entry`.
+    pub const fn address(self, entry: u64) -> u64 {
+        match self {
+            Format::Vtd | Format::Amd | Format::Arm => entry & ADDRESS,
+            Format::Riscv => ((entry >> 10) & RISCV_NUMBER) << 12,
         }
     }
 
     pub const fn present(self, entry: u64) -> bool {
         match self {
             Format::Vtd => entry & 3 != 0,
-            Format::Amd | Format::Arm => entry & 1 != 0,
+            Format::Amd | Format::Arm | Format::Riscv => entry & 1 != 0,
         }
     }
 
@@ -87,6 +125,7 @@ impl Format {
             Format::Vtd => entry & 2 != 0,
             Format::Amd => entry & AMD_WRITE != 0,
             Format::Arm => entry & (1 << 7) == 0,
+            Format::Riscv => entry & RISCV_WRITE != 0,
         }
     }
 }
@@ -154,10 +193,10 @@ impl Tables {
             if !self.format.present(entry) {
                 return None;
             }
-            table = entry & ADDRESS;
+            table = self.format.address(entry);
         }
         let entry = memory.read(table, index(address, 1));
-        self.format.present(entry).then(|| ((entry & ADDRESS) | (address & 0xFFF), self.format.writable(entry)))
+        self.format.present(entry).then(|| (self.format.address(entry) | (address & 0xFFF), self.format.writable(entry)))
     }
 
     /// The last-level table `address` is in; made on the way if `make`.
@@ -167,7 +206,7 @@ impl Tables {
             let at = index(address, level);
             let entry = memory.read(table, at);
             table = if self.format.present(entry) {
-                entry & ADDRESS
+                self.format.address(entry)
             } else if make {
                 let next = memory.page()?;
                 memory.write(table, at, self.format.table(next, level));
@@ -217,7 +256,7 @@ mod tests {
         }
     }
 
-    const ALL: [Format; 3] = [Format::Vtd, Format::Amd, Format::Arm];
+    const ALL: [Format; 4] = [Format::Vtd, Format::Amd, Format::Arm, Format::Riscv];
 
     #[test]
     fn a_mapping_translates_in_every_format_and_goes_when_unmapped() {
@@ -285,5 +324,15 @@ mod tests {
         assert_eq!(Format::Arm.page(0x7000, false), 0x7000 | 0xFC3);
         assert!(!Format::Arm.writable(Format::Arm.page(0x7000, false)));
         assert!(Format::Amd.writable(Format::Amd.page(0x7000, true)));
+        // RISC-V: the page number from bit 10; a table only valid (R, W,
+        // X clear say "a table"); a page V, R, U, A - and W, D if
+        // writable.
+        assert_eq!(Format::Riscv.table(0x8765_4000, 4), 0x8765_4 << 10 | 1);
+        assert_eq!(Format::Riscv.page(0x8765_4000, true), 0x8765_4 << 10 | 0xD7);
+        assert_eq!(Format::Riscv.page(0x8765_4000, false), 0x8765_4 << 10 | 0x53);
+        assert_eq!(Format::Riscv.address(Format::Riscv.page(0x8765_4000, false)), 0x8765_4000);
+        assert!(!Format::Riscv.writable(Format::Riscv.page(0x7000, false)));
+        // The top of 44 bits of page number, and nothing of the flags.
+        assert_eq!(Format::Riscv.address(u64::MAX), 0xFF_FFFF_FFFF_F000);
     }
 }

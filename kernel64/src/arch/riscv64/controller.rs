@@ -37,13 +37,20 @@ impl InterruptController for Plic {
     }
 
     /// Device messages (MSI) go to a hart's IMSIC file: only with the
-    /// AIA. A PLIC takes none.
-    fn message(&self, cpu: usize, _requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
-        if aia::on() {
-            aia::message(cpu)
-        } else {
-            None
+    /// AIA. A PLIC takes none. Behind an IOMMU (rv-iommu-1) the file is
+    /// let through for the device first - its MSI page table's entry -
+    /// and a file that cannot be is not given: no message rather than
+    /// one the IOMMU would refuse.
+    fn message(&self, cpu: usize, requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
+        if !aia::on() {
+            return None;
         }
+        let function = kernel64::pci::Address::from_requester(requester);
+        if !crate::iommu::allow_message(function, aia::file_address(cpu)) {
+            kprintln!("[iommu] {function}: its messages to hart {cpu}'s file could not be let through - none given");
+            return None;
+        }
+        aia::message(cpu)
     }
 
     fn rearm(&self, source: u32) {

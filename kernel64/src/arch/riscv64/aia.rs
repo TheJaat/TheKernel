@@ -204,6 +204,12 @@ pub fn wired(source: u32, edge: bool) -> Option<&'static InterruptLine> {
     Some(line)
 }
 
+/// The address of `cpu`'s file: where a device's message to it is
+/// written (for the IOMMU's MSI page table, before `message`).
+pub fn file_address(cpu: usize) -> u64 {
+    files().address(file_of(cpu))
+}
+
 /// A line for a device's message, on `cpu`'s file: the line, and the
 /// address and data (the identity) the device writes.
 pub fn message(cpu: usize) -> Option<(&'static InterruptLine, u64, u32)> {
