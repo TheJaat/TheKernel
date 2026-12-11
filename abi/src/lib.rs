@@ -516,7 +516,8 @@ pub mod call {
     /// STOPPED, CONTINUED), then the exit code, the stopping signal, or
     /// 0. Each stop and each continue is told once, to one waiter. A
     /// process stopped and continued before anyone looked tells only
-    /// that it continued. Number 91 (claimed in the mailbox).
+    /// that it continued. With `wait_events::NOHANG`, nothing to tell
+    /// returns TimedOut at once. Number 91 (claimed in the mailbox).
     pub const PROCESS_WAIT_EVENTS: u64 = 91;
 }
 
@@ -1573,6 +1574,14 @@ pub mod wait_events {
     pub const STOPPED: u64 = 1 << 0;
     pub const CONTINUED: u64 = 1 << 1;
     pub const OPTIONS: u64 = STOPPED | CONTINUED;
+    /// Option: never wait (POSIX's WNOHANG, for a shell's SIGCHLD
+    /// handler): with nothing to tell - no end, no news asked for - the
+    /// call returns TimedOut at once, as OBJECT_WAIT_UNTIL with a
+    /// deadline already past. 4: the value TheJat-WSL's libc asked for
+    /// (mailbox 32).
+    pub const NOHANG: u64 = 1 << 2;
+    /// Every option the call takes.
+    pub const ALL: u64 = OPTIONS | NOHANG;
     /// The events, the first word written.
     pub const ENDED: u64 = 0;
     pub const STOPPED_EVENT: u64 = 1;
@@ -4385,6 +4394,9 @@ mod tests {
         assert_eq!(crate::SPAWN_SYSTEM & (crate::SPAWN_STOPPED | crate::SPAWN_HANDLES_MAX), 0);
         assert_eq!(STOPPED & CONTINUED, 0);
         assert_eq!(OPTIONS, STOPPED | CONTINUED);
+        assert_eq!(NOHANG, 4);
+        assert_eq!(NOHANG & OPTIONS, 0);
+        assert_eq!(ALL, STOPPED | CONTINUED | NOHANG);
         let events = [ENDED, STOPPED_EVENT, CONTINUED_EVENT];
         assert!(events.iter().enumerate().all(|(n, e)| !events[n + 1..].contains(e)));
         assert_eq!(OUT_WORDS, 2);

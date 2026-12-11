@@ -132,6 +132,45 @@ pub fn defaults(system: bool) -> (u64, u64) {
     }
 }
 
+/// What process_wait_events does after one look at the processes it
+/// watches (`look`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// Tell this: the index, and the words to write.
+    Event(usize, [u64; abi::wait_events::OUT_WORDS]),
+    /// Nothing to tell, and NOHANG asked not to wait: TimedOut, now.
+    Nothing,
+    /// Nothing to tell yet: wait, and look again.
+    Wait,
+}
+
+/// One look by process_wait_events at `count` processes: the first that
+/// has ended (`ended(n)`, its exit code), else the first with news it
+/// asked for (`take(n)`, taking it - once), else `Nothing` with NOHANG,
+/// `Wait` without. Pure, for the host tests; the kernel's call passes
+/// its processes' own.
+pub fn look(
+    count: usize,
+    options: u64,
+    mut ended: impl FnMut(usize) -> Option<i64>,
+    mut take: impl FnMut(usize, u64) -> Option<Event>,
+) -> Told {
+    use abi::wait_events::{Event as Words, NOHANG, OPTIONS};
+    if let Some((n, code)) = (0..count).find_map(|n| ended(n).map(|code| (n, code))) {
+        return Told::Event(n, Words::Ended(code).to_words());
+    }
+    if options & OPTIONS != 0 {
+        if let Some((n, event)) = (0..count).find_map(|n| take(n, options & OPTIONS).map(|event| (n, event))) {
+            return Told::Event(n, words(event));
+        }
+    }
+    if options & NOHANG != 0 {
+        Told::Nothing
+    } else {
+        Told::Wait
+    }
+}
+
 /// The words process_wait_events writes for an event.
 pub fn words(event: Event) -> [u64; abi::wait_events::OUT_WORDS] {
     use abi::wait_events::Event as Told;
@@ -169,6 +208,46 @@ mod tests {
         assert!(!job.resume(), "running: nothing to continue");
         assert_eq!(job.take(OPTIONS), Some(Event::Continued));
         assert_eq!(job.take(OPTIONS), None);
+    }
+
+    /// NOHANG (TheJat-WSL's WNOHANG): a look that finds nothing answers
+    /// at once; a stop is told once; then nothing again.
+    #[test]
+    fn nohang_answers_at_once_and_tells_a_stop_once() {
+        use abi::wait_events::NOHANG;
+        let jobs = [Job::new(), Job::new()];
+        let running = |_| None;
+        let look_now = |options| look(jobs.len(), options, running, |n, options| jobs[n].take(options));
+        // Nothing pending: at once, nothing - and without NOHANG, a wait.
+        assert_eq!(look_now(ASK_STOPPED | NOHANG), Told::Nothing);
+        assert_eq!(look_now(OPTIONS | NOHANG), Told::Nothing);
+        assert_eq!(look_now(NOHANG), Told::Nothing, "ends only, none ended");
+        assert_eq!(look_now(ASK_STOPPED), Told::Wait);
+        // A stop pending on the second: told once, with its index.
+        jobs[1].stop(SIGTSTP);
+        assert_eq!(look_now(CONTINUED | NOHANG), Told::Nothing, "a stop not asked for");
+        assert_eq!(look_now(ASK_STOPPED | NOHANG), Told::Event(1, words(Event::Stopped(SIGTSTP))));
+        // Then nothing: told once.
+        assert_eq!(look_now(OPTIONS | NOHANG), Told::Nothing);
+        assert!(jobs[1].stopped(), "still stopped: only the news was taken");
+        // A continue, asked for: told once too.
+        jobs[1].resume();
+        assert_eq!(look_now(OPTIONS | NOHANG), Told::Event(1, words(Event::Continued)));
+        assert_eq!(look_now(OPTIONS | NOHANG), Told::Nothing);
+    }
+
+    #[test]
+    fn an_end_is_told_before_news_and_with_or_without_nohang() {
+        use abi::wait_events::{Event as Words, NOHANG};
+        let jobs = [Job::new(), Job::new()];
+        jobs[0].stop(SIGSTOP);
+        let ended = |n| (n == 1).then_some(-3);
+        let take = |n: usize, options| jobs[n].take(options);
+        let end = Told::Event(1, Words::Ended(-3).to_words());
+        assert_eq!(look(2, OPTIONS | NOHANG, ended, take), end);
+        assert_eq!(look(2, 0, ended, take), end, "process_wait's own answer");
+        // The stop is still there to be told: an end takes no news.
+        assert_eq!(look(2, ASK_STOPPED | NOHANG, |_| None, take), Told::Event(0, words(Event::Stopped(SIGSTOP))));
     }
 
     #[test]

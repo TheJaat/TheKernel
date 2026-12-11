@@ -1187,32 +1187,37 @@ pub fn notify(handle: Handle, signal: u64) -> Result<u64, Error> {
 /// (abi::wait_events), each once. Writes the event and its value at
 /// `out`.
 pub fn wait_events(handles: u64, count: u64, out: u64, options: u64) -> Result<u64, Error> {
-    use abi::wait_events::{OPTIONS, OUT_WORDS};
-    if count == 0 || count > abi::SPAWN_HANDLES_MAX || options & !OPTIONS != 0 {
+    use abi::wait_events::{ALL, OPTIONS, OUT_WORDS};
+    use kernel64::job::Told;
+    if count == 0 || count > abi::SPAWN_HANDLES_MAX || options & !ALL != 0 {
         return Err(Error::InvalidArgument);
     }
     let handles = handles_from_user(handles, count)?;
     process::check_writable(out, 8 * OUT_WORDS as u64)?;
     let process = me()?;
     let watched = watched_processes(&process, &handles)?;
+    let asked = options & OPTIONS;
     loop {
-        let quiet = || watched.iter().all(|p| p.exit_code().is_none() && !p.has_job_news(options));
-        if !process::EXITS.wait_while(quiet) {
-            return Err(Error::Interrupted);
-        }
-        // An end first, as `wait`; else the first news still there (a
-        // waiter beside this one may have taken it: then wait again).
-        let found = watched.iter().enumerate().find_map(|(n, p)| match p.exit_code() {
-            Some(code) => Some((n, abi::wait_events::Event::Ended(code).to_words())),
-            None => p.take_job_news(options).map(|event| (n, kernel64::job::words(event))),
-        });
-        if let Some((index, words)) = found {
-            let mut bytes = [0u8; 8 * OUT_WORDS];
-            for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-                slot.copy_from_slice(&word.to_le_bytes());
+        // An end first, as `wait`; else the first news still there; else
+        // TimedOut at once with NOHANG (a shell's SIGCHLD handler), or a
+        // wait - and a look again (a waiter beside this one may have
+        // taken the news that woke it).
+        match kernel64::job::look(watched.len(), options, |n| watched[n].exit_code(), |n, asked| watched[n].take_job_news(asked)) {
+            Told::Event(index, words) => {
+                let mut bytes = [0u8; 8 * OUT_WORDS];
+                for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+                    slot.copy_from_slice(&word.to_le_bytes());
+                }
+                process::copy_to_user(out, &bytes)?;
+                return Ok(index as u64);
             }
-            process::copy_to_user(out, &bytes)?;
-            return Ok(index as u64);
+            Told::Nothing => return Err(Error::TimedOut),
+            Told::Wait => {
+                let quiet = || watched.iter().all(|p| p.exit_code().is_none() && !p.has_job_news(asked));
+                if !process::EXITS.wait_while(quiet) {
+                    return Err(Error::Interrupted);
+                }
+            }
         }
     }
 }
