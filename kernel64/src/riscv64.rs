@@ -192,6 +192,7 @@ pub mod aia;
 pub mod asid;
 pub mod fp;
 pub mod harts;
+pub mod spurious;
 
 /// The SBI - the firmware's interface, called with `ecall`: an
 /// extension number in a7, a function in a6.

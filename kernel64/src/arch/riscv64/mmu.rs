@@ -284,6 +284,32 @@ pub fn code_written(_start: *const u8, _length: usize) {
     super::smp::fence_i_others();
 }
 
+/// A page added to a program's tables where there was none
+/// (rv-fill-fence-1): only this hart is fenced, for that page - the
+/// table write ordered before its own next walk. Another hart that
+/// remembered the page as missing takes one spurious fault and fences
+/// itself (traps.rs, `riscv64::spurious`). Removing, narrowing or
+/// replacing a mapping keeps the remote fence (`spurious::remote_fence`).
+pub fn user_page_added(page: u64) {
+    debug_assert!(!kernel64::riscv64::spurious::remote_fence(kernel64::riscv64::spurious::Change::Added));
+    flush(page);
+}
+
+/// A spurious fault (rv-fill-fence-1): this hart forgets what it holds
+/// of the running program - all of its ASID's entries, the walk's cached
+/// tables included (a fence for one address need not drop those), the
+/// kernel's global ones kept. With tags off the program runs under ASID
+/// 0, which is what is dropped.
+pub fn forget_own_tag() {
+    let value: u64;
+    // SAFETY: reading a register, then only discarding remembered
+    // translations.
+    unsafe {
+        asm!("csrr {}, satp", out(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("sfence.vma zero, {}", in(reg) (value >> satp::ASID_SHIFT) & 0xFFFF, options(nostack, preserves_flags));
+    }
+}
+
 /// Mappings were added. The manual lets a hart remember that an
 /// address had no mapping, so every hart must be told - the others by
 /// the SBI's remote fence. (Costly - a trap to the firmware and an

@@ -45,11 +45,20 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel64::memory::addr::PAGE_SIZE;
-use kernel64::riscv64::{cause, instruction_length, sstatus};
+use kernel64::riscv64::{cause, instruction_length, spurious, sstatus};
 
 use kernel64::smp::MAX_CPUS;
 
 use crate::mm::STACK_SLOT;
+
+/// Per hart, the page fault last taken as spurious (rv-fill-fence-1):
+/// the instruction's address and the page; NONE once any other page
+/// fault came. The hart's own, read and written with its interrupts off.
+static LAST_PC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NONE) }; MAX_CPUS];
+static LAST_PAGE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NONE) }; MAX_CPUS];
+const NONE: u64 = u64::MAX;
+/// Spurious faults taken, for the boot's report.
+pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
 /// As AArch64's: the guard and the page above it, a power of two.
 pub const OVERFLOW_MARGIN: u64 = {
@@ -520,11 +529,47 @@ fn from_program(frame: &mut Frame) {
         crate::signals::on_return(frame);
         return;
     }
+    // A fault on a page that is mapped, with the rights the access
+    // needs (rv-fill-fence-1): another hart added it and fenced only
+    // itself, and this one remembered it missing. Forgotten here, and
+    // the instruction run again - once: the same fault straight back is
+    // real (`riscv64::spurious`, host-tested).
+    let mut real = false;
+    if let Some(access) = spurious::Access::from_cause(frame.scause) {
+        use kernel64::paging::Flags;
+        let cpu = super::cpu();
+        let page = frame.stval & !(PAGE_SIZE - 1);
+        // Taken by every page fault: `last` is the one just before.
+        let last = match (LAST_PC[cpu].swap(NONE, Ordering::Relaxed), LAST_PAGE[cpu].swap(NONE, Ordering::Relaxed)) {
+            (NONE, _) | (_, NONE) => None,
+            (pc, page) => Some(spurious::Seen { pc, page }),
+        };
+        let mapped = crate::process::user_leaf(frame.stval).map(|flags| spurious::Mapped {
+            user: flags.contains(Flags::USER),
+            writable: flags.contains(Flags::WRITABLE),
+            executable: !flags.contains(Flags::NO_EXECUTE),
+        });
+        match spurious::judge(access, mapped, frame.sepc, page, last) {
+            spurious::Verdict::Spurious => {
+                LAST_PC[cpu].store(frame.sepc, Ordering::Relaxed);
+                LAST_PAGE[cpu].store(page, Ordering::Relaxed);
+                super::mmu::forget_own_tag();
+                SPURIOUS.fetch_add(1, Ordering::Relaxed);
+                crate::signals::on_return(frame);
+                return;
+            }
+            spurious::Verdict::Recurred => {
+                kprintln!("[process] {} at {:#x} again after this hart's fence, for {:#x}: taken as real", cause::name(frame.scause), frame.sepc, frame.stval);
+                real = true;
+            }
+            spurious::Verdict::Ordinary => {}
+        }
+    }
     // A read or write that found no page, or a write to a page still
     // shared with its file: filled (or copied), and run again. RISC-V
     // says only "page fault", not which kind: `fault_in` decides.
     // Not for fetching instructions, as on AArch64.
-    if matches!(frame.scause, cause::LOAD_PAGE_FAULT | cause::STORE_PAGE_FAULT) {
+    if !real && matches!(frame.scause, cause::LOAD_PAGE_FAULT | cause::STORE_PAGE_FAULT) {
         match crate::process::fault_in(frame.stval, frame.scause == cause::STORE_PAGE_FAULT) {
             crate::process::Fault::Filled => {
                 crate::signals::on_return(frame);

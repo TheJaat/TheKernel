@@ -937,7 +937,10 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             });
             match mapped {
                 Some(true) => {
-                    mmu::commit_mappings();
+                    // A page where there was none: on RISC-V only this
+                    // hart is fenced; another that remembered it missing
+                    // takes one spurious fault (rv-fill-fence-1).
+                    mmu::user_page_added(page);
                     return Some(Fault::Filled);
                 }
                 Some(false) => return Some(Fault::NoMemory),
@@ -1111,7 +1114,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         if tables.map(VirtAddr::new(page), mm::zero_frame(), PageSize::Size4K, zero, &mut mm::LockedFrames).is_err() {
             return Fault::NoMemory; // no frame left for a page table
         }
-        mmu::commit_mappings();
+        mmu::user_page_added(page);
         return Fault::Filled;
     }
     if fill_big(process, mappings, tables, address, access, flags) {
@@ -1137,7 +1140,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         process.account.uncharge(1);
         return Fault::NoMemory;
     }
-    mmu::commit_mappings();
+    mmu::user_page_added(page);
     Fault::Filled
 }
 
@@ -1624,6 +1627,16 @@ pub fn exit_thread(clear: u64) -> ! {
         end_current(0, format_args!("exited with code 0, as its last thread ended"));
     }
     threads::exit()
+}
+
+/// The flags of the leaf that maps `address` in the running process's
+/// tables now, if one does: for a fault on a page that is mapped
+/// (RISC-V's spurious faults, rv-fill-fence-1).
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+pub fn user_leaf(address: u64) -> Option<Flags> {
+    let process = current()?;
+    let tables = process.tables.lock();
+    tables.as_ref()?.translate(VirtAddr::new(address)).map(|translation| translation.flags)
 }
 
 /// The process the running thread belongs to.
