@@ -197,6 +197,9 @@ boot() {
             need "$log" "\[smp\] counting together: $used CPUs reached $((used * 100000)) of $((used * 100000)) with a lock"
             need "$log" "\[smp\] $used CPUs run threads: each has its own timer and idle thread, and all take from one queue"
             need "$log" "\[selftest\] smp: threads ran on all $used CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked"
+            # K256: the last CPU offline and back; its interrupts go to the
+            # boot CPU meanwhile (gic::cpu_leaving) and home after.
+            need "$log" "\[selftest\] CPU $((used - 1)) taken offline and back \(K256\)"
             # The line ends with the rounds that had a CPU idling, the ones
             # the test judges (test-day-fixes-2): the old ending failed every
             # AArch64 boot with more than one CPU in its night test, 2026-12-07.

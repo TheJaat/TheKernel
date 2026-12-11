@@ -739,6 +739,41 @@ pub fn set_affinity(id: ThreadId, affinity: u64) -> bool {
     with(|policy, cpu| policy.set_affinity(id, affinity, cpu))
 }
 
+/// The CPUs online now (K256): those threads may be given.
+pub fn online_cpus() -> kernel64::smp::CpuSet {
+    policy().online()
+}
+
+/// Takes `cpu` offline (K256): its threads go to the others, it runs
+/// only its idle thread from then on, and its interrupts go elsewhere
+/// (`arch::cpu_leaving`). Returns once it idles - or refuses, as
+/// `Scheduler::offline` says (CPU 0, a thread that may run nowhere
+/// else). Waits, so a thread's, not an interrupt handler's.
+pub fn cpu_offline(cpu: usize) -> Result<(), kernel64::sched::Offline> {
+    with(|policy, me| policy.offline(cpu, me))?;
+    // Called on that very CPU: this thread leaves it now.
+    if arch::cpu() == cpu {
+        preempt_if_needed();
+    }
+    // Asked and interrupted (`with`): it idles at its next choice.
+    let start = crate::interrupts::ticks();
+    while !policy().idling(cpu) && crate::interrupts::ticks() < start + 100 {
+        sleep(1);
+    }
+    arch::cpu_leaving(cpu);
+    Ok(())
+}
+
+/// Brings `cpu` back (K256): its interrupts home again, and threads
+/// offered to it. False if it was not offline (or is CPU 0).
+pub fn cpu_online(cpu: usize) -> bool {
+    if !policy().is_offline(cpu) {
+        return false;
+    }
+    arch::cpu_back(cpu);
+    with(|policy, _| policy.bring_online(cpu))
+}
+
 /// Thread `id`'s priority and CPUs; None for an idle thread or none.
 pub fn scheduling(id: ThreadId) -> Option<(i64, u64)> {
     with(|policy, _| Some((policy.priority(id)? as i64, policy.affinity(id)?)))
