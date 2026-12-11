@@ -64,7 +64,9 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.*)"
+    # The seed in every failure (k82-kill-2): set d's crash point is
+    # random, and KILL_SEED runs the same one again.
+    echo "FAIL: $1 (logs: $LOG.*; seed ${SEED:-not chosen yet}, KILL_SEED=${SEED:-} to run set d the same)"
     exit 1
 }
 
