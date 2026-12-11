@@ -19,7 +19,7 @@
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
-use super::gdt::{TablePointer, DOUBLE_FAULT_IST, KERNEL_CODE};
+use super::gdt::{TablePointer, DEBUG_IST, DOUBLE_FAULT_IST, KERNEL_CODE};
 
 /// Everything saved on an exception, in memory order (lowest address,
 /// last pushed, first). `#[repr(C)]` makes the field order the layout,
@@ -138,10 +138,19 @@ global_asm!(
     // of the thread's own kernel stack, where they would have been
     // without separate tables, and on from there.
     "    cmp qword ptr gs:[{split}], 0",
-    "    je 2f",
+    "    jne 3f",
+    // Without them: only a #DB (vector 1, its own stack: DEBUG_IST)
+    // moves - from user mode it may stop the thread for a debugger,
+    // which a stack every #DB on this CPU shares cannot outlive.
+    "    cmp qword ptr [rsp], 1",
+    "    jne 2f",
+    "    mov gs:[{scratch}], rdi",
+    "    jmp 4f",
+    "3:",
     "    mov gs:[{scratch}], rdi",
     "    mov rdi, gs:[{kernel_cr3}]",
     "    mov cr3, rdi",
+    "4:",
     "    mov rdi, gs:[{kernel_rsp}]",
     "    sub rdi, 56",
     "    pop qword ptr [rdi]",
@@ -207,6 +216,117 @@ global_asm!(
     "3:",
     "    iretq",
     "",
+    // The debug exception's own way in (#DB, vector 1; K262): paranoid,
+    // as Linux's is, against CVE-2018-8897. From a program it is any
+    // exception's. In ring 0 it may have come before the kernel's entry
+    // did anything - held back by a program's `mov ss`/`pop ss` until
+    // just after the `syscall`, `int3` or `int N` that followed - with
+    // the program's GS and tables still loaded. So the saved CS is not
+    // trusted: the CPU's real state is read (the GS MSRs, CR3, and the
+    // CPU's block, which the program's tables map), and
+    // hwdebug::debug_entry decides. It runs on its own stack (DEBUG_IST,
+    // mapped in a program's tables), so RSP does not matter either.
+    // Everything here and what it calls is on these pages.
+    ".global debug_entry",
+    "debug_entry:",
+    "    push 0",
+    "    push 1",
+    "    test byte ptr [rsp + 24], 3",
+    "    jnz isr_common",
+    // The registers the call may change.
+    "    push rax",
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push rdi",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    mov ecx, 0xC0000101", // GS_BASE
+    "    rdmsr",
+    "    shl rdx, 32",
+    "    or rax, rdx",
+    "    mov rdi, rax",
+    "    mov ecx, 0xC0000102", // KERNEL_GS_BASE
+    "    rdmsr",
+    "    shl rdx, 32",
+    "    or rax, rdx",
+    "    mov rsi, rax",
+    // The CPU's block: whichever of the two is in the kernel's half.
+    "    mov r9, rdi",
+    "    test r9, r9",
+    "    js 1f",
+    "    mov r9, rsi",
+    "1:",
+    "    xor r10d, r10d",
+    "    xor r11d, r11d",
+    "    test r9, r9",
+    "    jns 2f",
+    "    mov r10, [r9 + {split}]",
+    "    mov r11, [r9 + {kernel_cr3}]",
+    "2:",
+    "    mov rdx, cr3",
+    "    mov rcx, r10",
+    "    mov r8, r11",
+    // 5 words from the CPU, 2 from the stub, 9 here: RSP is 16-byte
+    // aligned for the call (an IST stack starts aligned).
+    "    call {decide}",
+    "    test rax, rax",
+    "    jnz 3f",
+    // The kernel's GS and tables: the usual path.
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    jmp isr_common",
+    // Held back: the kernel's GS and tables for as long as this takes,
+    // the exception counted and dropped, and back - by `iretq` to the
+    // kernel's entry it interrupted, which then does its usual work.
+    "3:",
+    "    mov r8, rax",
+    "    test r8, {swap_gs}",
+    "    jz 4f",
+    "    swapgs",
+    "4:",
+    "    xor r9d, r9d",
+    "    test r8, {load_tables}",
+    "    jz 5f",
+    "    mov r9, cr3",
+    "    mov rax, gs:[{kernel_cr3}]",
+    "    mov cr3, rax",
+    "5:",
+    "    lock inc qword ptr [rip + {held_back}]",
+    "    mov eax, 0xffff0ff0", // DR6 as it rests
+    "    mov dr6, rax",
+    // The trap flag off in the saved flags (rflags: 9 words, then the
+    // vector, error, RIP and CS above).
+    "    and qword ptr [rsp + 104], -257",
+    "    test r9, r9",
+    "    jz 6f",
+    "    mov cr3, r9",
+    "6:",
+    "    test r8, {swap_gs}",
+    "    jz 7f",
+    "    swapgs",
+    "7:",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    add rsp, 16",
+    "    iretq",
+    "",
     // The stubs' addresses, for building the IDT. Global, because Rust
     // refers to it by name from code that may be compiled in a different
     // codegen unit (object file) than this assembly.
@@ -219,6 +339,10 @@ global_asm!(
     ".endr",
     ".section .text",
     handler = sym exception_handler,
+    decide = sym kernel64::hwdebug::debug_entry,
+    held_back = sym HELD_BACK,
+    swap_gs = const kernel64::hwdebug::entry::SWAP_GS,
+    load_tables = const kernel64::hwdebug::entry::LOAD_TABLES,
     split = const super::percpu::SPLIT,
     scratch = const super::percpu::SCRATCH,
     kernel_cr3 = const super::percpu::KERNEL_CR3,
@@ -228,6 +352,18 @@ global_asm!(
 extern "C" {
     static isr_stub_table: [u64; 32];
     static irq_stubs: u8;
+    static debug_entry: u8;
+}
+
+/// Debug exceptions that came in ring 0 before the kernel's entry had
+/// done its work (a program's `mov ss` before `syscall`, `int3` or
+/// `int N`; hwdebug::debug_entry), dropped there.
+static HELD_BACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many debug exceptions were held back into the kernel's entry and
+/// dropped there, since the machine started.
+pub fn held_back() -> u64 {
+    HELD_BACK.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 const IRQ_STUB_SIZE: u64 = 16;
@@ -306,8 +442,18 @@ pub unsafe fn init() {
         // first by definition, the second because nothing holds it back,
         // not even the instant after `syscall` when RSP is still the
         // program's. They share one: each is the end of this CPU.
-        let ist = if vector == 8 || vector == 2 { DOUBLE_FAULT_IST } else { 0 };
-        (*idt).0[vector] = gate((*stubs)[vector], ist);
+        // #DB has one too (K262), and a way in of its own: a debug
+        // exception held back by `mov ss` arrives just after a
+        // `syscall`, with RSP the program's (`debug_entry`, above). (The
+        // gdb stub's conversation runs on it too: it never leaves the
+        // CPU, and sets no watchpoints that could come again inside it.)
+        let ist = match vector {
+            8 | 2 => DOUBLE_FAULT_IST,
+            1 => DEBUG_IST,
+            _ => 0,
+        };
+        let stub = if vector == 1 { &raw const debug_entry as u64 } else { (*stubs)[vector] };
+        (*idt).0[vector] = gate(stub, ist);
     }
     // A program may take the breakpoint (`int3`) itself - a debugger's
     // breakpoint is one in its code (K142): its gate allows ring 3 (DPL
@@ -415,9 +561,32 @@ impl crate::signals::UserFrame for InterruptFrame {
     fn stack(&self) -> u64 {
         self.rsp
     }
+
+    fn pc(&self) -> u64 {
+        self.rip
+    }
+
+    fn set_step(&mut self, on: bool) {
+        if on {
+            self.rflags |= TRAP_FLAG;
+        } else {
+            self.rflags &= !TRAP_FLAG;
+        }
+    }
+
+    fn set_resume(&mut self) {
+        self.rflags |= RESUME_FLAG;
+    }
 }
 
+/// RFLAGS' trap flag (a debug exception after each instruction) and
+/// resume flag (the next instruction's breakpoint not taken).
+const TRAP_FLAG: u64 = 1 << 8;
+const RESUME_FLAG: u64 = 1 << 16;
+
 const NMI: u64 = 2;
+/// The debug exception (#DB): a step, or a hardware slot's match.
+const DEBUG: u64 = 1;
 const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: u64 = 8;
 const PAGE_FAULT: u64 = 14;
@@ -490,6 +659,36 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
     #[cfg(feature = "gdb-stub")]
     if (frame.vector == BREAKPOINT || frame.vector == 1) && frame.cs & 3 == 0 && super::gdb::attached() {
         super::gdb::enter(frame);
+        return;
+    }
+
+    if frame.vector == DEBUG {
+        // The debugger's single-step and hardware slots (K262, debug.rs).
+        let status = super::debugregs::take_dr6();
+        if frame.cs & 3 == 3 {
+            if status & kernel64::hwdebug::DR6_STEP != 0 {
+                crate::debug::stepped(frame);
+            }
+            let slots = kernel64::hwdebug::dr6_slots(status);
+            if slots != 0 {
+                crate::debug::hardware(frame, crate::debug::Hit::Slots(slots));
+            }
+            crate::signals::on_return(frame);
+            return;
+        }
+        // In the kernel: a program's watchpoint, its address touched by
+        // the kernel copying for it (x86's slots match at every
+        // privilege level; only the program's addresses are ever in
+        // them, and the kernel never runs a program's code, so only a
+        // watchpoint can match here). Not the program's doing:
+        // swallowed, and counted.
+        // A trap flag never reaches the kernel (FMASK clears it at
+        // `syscall`, an interrupt gate at every other way in): if one
+        // did, it goes, with nothing else done.
+        if kernel64::hwdebug::dr6_slots(status) != 0 {
+            crate::debug::kernel_hit();
+        }
+        frame.rflags &= !TRAP_FLAG;
         return;
     }
 
