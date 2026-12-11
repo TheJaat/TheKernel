@@ -523,6 +523,9 @@ pub struct Machine<'a> {
     /// it turns a device's message into an LPI, as the v2m frame does
     /// for GICv2. QEMU's `virt` with `gic-version=3` has one.
     pub its: Option<Range>,
+    /// ARM's IOMMU, an SMMUv3 ("arm,smmu-v3", K221), if there is one:
+    /// QEMU's `virt` with `iommu=smmuv3` puts one before its PCI bus.
+    pub smmu: Option<Range>,
     pub nodes: usize,
     pub deepest: usize,
     /// The command line (`/chosen`, `bootargs`): what the loader's menu
@@ -643,6 +646,11 @@ pub struct PciHost {
     /// two are the same (the binding's default, and QEMU's map).
     pub msi_map: [(u32, u32, u32); PciHost::MSI_MAP_MAX],
     pub msi_map_count: usize,
+    /// `iommu-map`: the stream ID the SMMU is told a device's DMA comes
+    /// from, by requester ID - the same shape as `msi_map` (K221). With
+    /// none, but an IOMMU, the two are the same.
+    pub iommu_map: [(u32, u32, u32); PciHost::MSI_MAP_MAX],
+    pub iommu_map_count: usize,
 }
 
 impl PciHost {
@@ -671,6 +679,11 @@ impl PciHost {
     /// The msi-map entries kept.
     pub fn msi_map(&self) -> &[(u32, u32, u32)] {
         &self.msi_map[..self.msi_map_count.min(PciHost::MSI_MAP_MAX)]
+    }
+
+    /// The iommu-map entries kept.
+    pub fn iommu_map(&self) -> &[(u32, u32, u32)] {
+        &self.iommu_map[..self.iommu_map_count.min(PciHost::MSI_MAP_MAX)]
     }
 }
 
@@ -802,6 +815,10 @@ impl<'a> Machine<'a> {
                 machine.msi_frame = node.reg().next().filter(|range| range.size > 0);
             }
 
+            if node.is_compatible("arm,smmu-v3") && machine.smmu.is_none() {
+                machine.smmu = node.reg().next().filter(|range| range.size > 0);
+            }
+
             if node.is_compatible("arm,gic-v3-its") && machine.its.is_none() {
                 machine.its = node.reg().next().filter(|range| range.size > 0);
             }
@@ -900,6 +917,15 @@ impl<'a> Machine<'a> {
             if let Some(slot) = host.msi_map.get_mut(host.msi_map_count) {
                 *slot = (first, device, count);
                 host.msi_map_count += 1;
+            }
+        }
+        // iommu-map: the same four cells (an SMMUv3's #iommu-cells is 1,
+        // its stream ID); one SMMU here, so its cell is not looked at.
+        let mut cells = node.numbers("iommu-map");
+        while let (Some(first), Some(_smmu), Some(stream), Some(count)) = (cells.next(), cells.next(), cells.next(), cells.next()) {
+            if let Some(slot) = host.iommu_map.get_mut(host.iommu_map_count) {
+                *slot = (first, stream, count);
+                host.iommu_map_count += 1;
             }
         }
         Some(host)
@@ -1625,6 +1651,20 @@ mod tests {
     /// The same machine with four CPUs, 2 GiB, a version 3 interrupt
     /// controller, and exception level 2.
     const VIRT_BIG: &[u8] = include_bytes!("testdata/qemu-virt-4cpu-gicv3-el2.dtb");
+    /// QEMU 10.2's `virt,iommu=smmuv3` (dumpdtb), K221.
+    const VIRT_SMMU: &[u8] = include_bytes!("testdata/qemu-virt-smmuv3.dtb");
+
+    #[test]
+    fn qemus_smmu_and_its_iommu_map_are_found() {
+        let machine = Machine::read(&Tree::new(VIRT_SMMU).unwrap());
+        assert_eq!(machine.smmu, Some(Range { start: 0x905_0000, size: 0x2_0000 }));
+        let pci = machine.pci.expect("a PCIe host bridge");
+        assert_eq!(pci.iommu_map(), [(0, 0, 0x1_0000)]);
+        // Without an SMMU, no map.
+        let plain = Machine::read(&Tree::new(VIRT_BIG).unwrap());
+        assert_eq!(plain.smmu, None);
+        assert_eq!(plain.pci.unwrap().iommu_map(), []);
+    }
 
     #[test]
     fn qemus_machine_is_read() {

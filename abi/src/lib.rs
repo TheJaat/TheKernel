@@ -2257,9 +2257,13 @@ pub mod device {
     /// "dma-coherent" - or 0, when its driver must call `dma_sync`
     /// around each transfer. Nothing at `out`.
     pub const COHERENT: u64 = 6;
-    /// Memory of the driver's own - the memory object `argument`, held
-    /// with WRITE, plain memory (not a pager's, not sealed, not a
-    /// device's) - for the device to read and write (K80): a handle
+    /// Memory of the driver's own - the memory object `argument`, plain
+    /// memory (not a pager's, not a device's) - for the device to read
+    /// and write if the handle holds WRITE (and the object is not
+    /// sealed), or only to read if it holds just READ (K221: data a
+    /// client lent read-only, for a disk to write out; then bit 0 of the
+    /// address given back is set - the address itself is page-aligned)
+    /// (K80): a handle
     /// to the mapping, and the address the device knows it by, at
     /// `out`. In: the u64 at `out` is how many bits of address the
     /// device can make (32 for a 32-bit device; 0 for 64), and the

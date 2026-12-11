@@ -55,6 +55,9 @@ pub fn timer_tick() {
         crate::threads::on_tick();
         // Memory turning low wakes who waits for it (K86).
         crate::pressure::check();
+        // What an IOMMU refused, said (K221: AMD-Vi's and the SMMU's
+        // event queues are read, not interrupted for).
+        crate::iommu::poll();
         // Programs' output waits in a queue for an idle moment; on a
         // busy machine this is the only moment there is.
         crate::console::write_on_tick();

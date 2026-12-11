@@ -39,6 +39,12 @@ impl Address {
     pub fn requester(&self) -> u16 {
         u16::from(self.bus) << 8 | u16::from(self.device & 0x1F) << 3 | u16::from(self.function & 7)
     }
+
+    /// The function a requester ID names (what an IOMMU's fault record
+    /// says).
+    pub const fn from_requester(id: u16) -> Address {
+        Address { bus: (id >> 8) as u8, device: ((id >> 3) & 0x1F) as u8, function: (id & 7) as u8 }
+    }
 }
 
 impl core::fmt::Display for Address {
@@ -817,6 +823,8 @@ mod tests {
         assert_eq!(Address { bus: 3, device: 0, function: 0 }.requester(), 0x0300);
         assert_eq!(Address { bus: 0, device: 2, function: 1 }.requester(), 0x0011);
         assert_eq!(Address { bus: 0xFF, device: 31, function: 7 }.requester(), 0xFFFF);
+        assert_eq!(Address::from_requester(0x0011), Address { bus: 0, device: 2, function: 1 });
+        assert_eq!(Address::from_requester(0xFFFF), Address { bus: 0xFF, device: 31, function: 7 });
     }
 
     #[test]
