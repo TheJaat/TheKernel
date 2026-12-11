@@ -2210,6 +2210,14 @@ pub mod display {
     /// `Touch`. (25 is term-18's DIRECTORY.)
     pub const TOUCH: u8 = 26;
 
+    /// From the file chooser (K279), and only on the channel the display
+    /// made for one choice - never on this one, where anyone who may
+    /// send could claim to be the chooser: the user's choice -
+    /// `gui::chooser::Chosen` (a status, the name), with the file picked
+    /// as one handle, open to read or to write. The display passes it to
+    /// the window that asked.
+    pub const CHOSEN: u8 = 27;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
