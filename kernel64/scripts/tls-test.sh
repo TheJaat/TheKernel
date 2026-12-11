@@ -22,6 +22,14 @@
 #                       the same with a P-384 leaf
 #   tlsget 10.0.2.2 RSA taaj.test ec-root.der
 #                       refused: the RSA chain is not under that root
+#
+# And the machine as the server (TheTaaJ tls-3), first:
+#
+#   tlsserve 8443 1 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der
+#                       TLS 1.3 with an ECDSA P-256 key, its CertificateVerify
+#                       ecdsa_secp256r1_sha256; the host's `openssl s_client`,
+#                       through a port QEMU forwards, checks the chain up to
+#                       ec-root.pem and the name, and gets the page
 
 set -u
 ARCH=$1
@@ -47,8 +55,8 @@ said() {
 CERTS="$HERE/../../../tls/tests/certs"
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
-for root in rsa-root.der ec-root.der; do
-    "$TFSTOOL" put "$DISK" "$root" "$CERTS/$root" > /dev/null || fail "cannot put $root on the disk"
+for file in rsa-root.der ec-root.der ec-leaf.pk8.der ec-leaf.der ec-intermediate.der; do
+    "$TFSTOOL" put "$DISK" "$file" "$CERTS/$file" > /dev/null || fail "cannot put $file on the disk"
 done
 
 free_port() {
@@ -80,11 +88,27 @@ server ec384- ec-intermediate "$ec384_port"
 # (s_server says ACCEPT when it listens; it is quick, and the machine
 # takes far longer to boot than it to start.)
 
-KEYS="$(keys "tlsget 10.0.2.2 $rsa_port taaj.test rsa-root.der") ret ~~ \
+# The host's s_client to the machine's tlsserve, once it listens - started
+# as the servers are (descriptors above 2 closed, stopped by the trap).
+https_port=$(free_port)
+python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.execvp(sys.argv[1], sys.argv[1:])' sh -c '
+    log=$1 certs=$2 port=$3
+    ticks=0
+    until grep -aq "tlsserve: listening on port 8443" "$log" 2>/dev/null || [ $ticks -ge 3000 ]; do
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    printf "GET / HTTP/1.0\r\n\r\n" | timeout 60 openssl s_client -tls1_3 -connect "127.0.0.1:$port" -CAfile "$certs/ec-root.pem" \
+        -servername taaj.test -verify_hostname taaj.test -verify_return_error -ign_eof > "$log.sclient" 2>&1
+' helper "$LOG" "$CERTS" "$https_port" &
+servers="$servers $!"
+
+KEYS="$(keys 'tlsserve 8443 1 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der') ret see~~:tlsserve:,1,connections,served ~ \
+$(keys "tlsget 10.0.2.2 $rsa_port taaj.test rsa-root.der") ret ~~ \
 $(keys "tlsget 10.0.2.2 $ec_port taaj.test ec-root.der") ret ~~ \
 $(keys "tlsget 10.0.2.2 $ec384_port taaj.test ec-root.der") ret ~~ \
 $(keys "tlsget 10.0.2.2 $rsa_port taaj.test ec-root.der") ret ~~ $(keys 'echo tls checked') ret ~"
-NETDEV="user,id=n0"
+NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$https_port-:8443"
 
 echo "Booting $ARCH on QEMU's own network, for TLS (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -101,4 +125,14 @@ checked=$(grep -ac '^tlsget: TLS 1\.3 with taaj\.test, [A-Za-z0-9]*; its certifi
 [ "$(grep -ac '^tlsget: [0-9]* bytes, and the server closed it in order' "$LOG")" -eq 3 ] || fail "tlsget's connections did not end in order"
 said '^tlsget: refused: a certificate signed by no one trusted' "the RSA chain was taken under the ECDSA root"
 said '^tls checked' "the shell did not go on after tlsget"
+# The machine as the server: s_client checked its ECDSA chain and its
+# CertificateVerify, and got the page.
+sclient() {
+    grep -aEq "$1" "$LOG.sclient" 2>/dev/null || { echo "--- s_client said:"; cat "$LOG.sclient" 2>/dev/null; fail "$2"; }
+}
+said '^tlsserve: served a page over TLS 1\.3' "tlsserve did not serve the page"
+said '^tlsserve: 1 connections served' "tlsserve did not end after its one connection"
+sclient 'Verify return code: 0 \(ok\)' "s_client did not verify tlsserve's ECDSA chain up to ec-root.pem"
+sclient 'Peer signature type: (ecdsa_secp256r1_sha256|ECDSA)' "tlsserve's CertificateVerify was not ECDSA"
+sclient 'hello over TLS from TheTaaJ' "s_client did not get tlsserve's page"
 exit 0
