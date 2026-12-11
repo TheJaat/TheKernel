@@ -62,6 +62,9 @@ pub static TERM: &[u8] = program!("term");
 /// The window manager (K?-window-manager): what the pointer does to the
 /// windows, decided in a program of its own; the display draws it.
 pub static WM: &[u8] = program!("wm");
+/// The file chooser (K279): a service of its own, so that a program is
+/// given only the file the user picked in its window, never the files.
+pub static CHOOSER: &[u8] = program!("chooser");
 
 /// The system's own programs: the first process, and what it starts.
 pub static INIT: &[u8] = program!("init");
@@ -177,6 +180,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("display", DISPLAY),
     ("term", TERM),
     ("wm", WM),
+    ("chooser", CHOOSER),
     // keeper starts it, and starts it again (K147).
     ("init", INIT),
     ("settingsd", SETTINGSD),
@@ -219,6 +223,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("display", DISPLAY),
     ("term", TERM),
     ("wm", WM),
+    ("chooser", CHOOSER),
     ("hid", HID),
     ("shell", SHELL),
     // keeper starts it, and starts it again (K147).
