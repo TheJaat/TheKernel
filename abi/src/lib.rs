@@ -2226,8 +2226,9 @@ pub mod device {
     /// was given an interrupt of any kind. Then `INTERRUPT`'s WIRED is
     /// that line, shared with any other device the board wires to it.
     /// InvalidArgument for a device not on PCI, or a GSI no interrupt
-    /// controller has.
-    pub const ROUTE: u64 = 8;
+    /// controller has. 10: 8 is `DMA_PIECES` (desktop-6, claimed first)
+    /// and 9 `POWER` (devpower-1) - docs/merge-plans/devices.md, N.
+    pub const ROUTE: u64 = 10;
     /// K14: where this PCI function's pin `argument` (1-4, INTA#-INTD#)
     /// arrives on a root bus - through every PCI-to-PCI bridge above it,
     /// each rotating it by the slot below (the bridge specification's
@@ -2235,7 +2236,8 @@ pub mod device {
     /// which describes root buses only. The answer: `at_root(bus, slot,
     /// pin, bridges)`; for a function on a root bus, its own. InvalidArgument
     /// for a pin out of range, a device not on PCI, or bridges that loop.
-    pub const PIN_AT_ROOT: u64 = 9;
+    /// 11, after ROUTE (devices.md, N).
+    pub const PIN_AT_ROOT: u64 = 11;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
