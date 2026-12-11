@@ -266,6 +266,9 @@ said '^zhello: zlib 1\.3\.2, 2000 bytes in [0-9]+ and back, crc32 [0-9a-f]{8}; h
 grep -a "zhello: FAILED" "$LOG" && fail "zhello, compiled by tcc on TheTaaJ, failed"
 said '^library: [0-9]+ checks, all passed' "clib, compiled by tcc on TheTaaJ, did not pass its checks"
 grep -a "clib: FAILED" "$LOG" && fail "clib, compiled by tcc on TheTaaJ, failed checks"
+# Its job-control checks (K45) start clib children: run `with programs`,
+# they must not be skipped.
+grep -a "clib: job control not checked" "$LOG" && fail "clib could not start its job-control children"
 said '^bad\.c:3: error: .nothing. undeclared' "tcc did not say what is wrong in bad.c, and where"
 said '^tcc exited with code 1' "tcc did not fail on bad.c"
 said '^first line' "source broken did not run its first command"
