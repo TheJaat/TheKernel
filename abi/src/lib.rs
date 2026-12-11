@@ -1319,6 +1319,100 @@ pub mod stream {
         ok.then(|| core::str::from_utf8(name).ok()).flatten()
     }
 
+    /// On a shell's keys, from its terminal (K274): open a file, as a
+    /// Ctrl+click on a path asked - OPEN, then the path: absolute, at
+    /// most OPEN_PATH_MAX bytes, of the characters a path the terminal
+    /// recognises is made of (no blank, no quote, no control). The
+    /// shell chooses the program by what the path is. Not typed, as
+    /// LAUNCH.
+    pub const OPEN: &[u8] = b"\0open\0";
+    pub const OPEN_PATH_MAX: usize = 200;
+
+    /// On a shell's keys, from its terminal (K271): start another shell
+    /// for a new tab or pane, and send its screen's receiving end and
+    /// its keys' sending end back on this shell's screen, in a
+    /// `display::PANE`. Not typed, as LAUNCH.
+    /// PANE may carry a directory after it (term-18): the one the new
+    /// shell starts in - a kept layout's pane where its shell was. As
+    /// `pane_asked` takes it.
+    pub const PANE: &[u8] = b"\0pane\0";
+
+    /// The longest directory PANE and display::DIRECTORY carry (term-18).
+    pub const DIRECTORY_MAX: usize = 240;
+
+    /// A directory as PANE and display::DIRECTORY carry it (term-18):
+    /// absolute, at most DIRECTORY_MAX bytes, UTF-8 with no control
+    /// character. None if not.
+    pub fn directory_of(bytes: &[u8]) -> Option<&str> {
+        let text = core::str::from_utf8(bytes).ok()?;
+        let ok = text.starts_with('/') && text.len() <= DIRECTORY_MAX && !text.chars().any(char::is_control);
+        ok.then_some(text)
+    }
+
+    /// A PANE message read (term-18): None if it is not one; Some(None)
+    /// for one with no directory, or with one `directory_of` refuses -
+    /// the shell starts the new one where it is itself, as before.
+    pub fn pane_asked(message: &[u8]) -> Option<Option<&str>> {
+        let directory = message.strip_prefix(PANE)?;
+        Some(if directory.is_empty() { None } else { directory_of(directory) })
+    }
+
+    /// On a shell's keys, from its terminal (term-20): the directory a
+    /// kept layout's first pane was in. That pane's shell was started
+    /// before the terminal read its settings, so it is told after: it
+    /// goes there if it has run no line yet, and otherwise stays where
+    /// it is. Not typed, as LAUNCH; the directory as `directory_of`
+    /// takes it.
+    pub const START_IN: &[u8] = b"\0start-in\0";
+
+    /// A START_IN message's directory: None if the message is not one,
+    /// or its directory is not one `directory_of` takes.
+    pub fn start_in(message: &[u8]) -> Option<&str> {
+        directory_of(message.strip_prefix(START_IN)?)
+    }
+
+    #[cfg(test)]
+    mod directory_tests {
+        use super::*;
+
+        #[test]
+        fn a_pane_carries_a_directory_only_if_it_is_a_clean_absolute_path() {
+            assert_eq!(pane_asked(b"\0pane\0"), Some(None));
+            assert_eq!(pane_asked(b"\0pane\0/home/a b"), Some(Some("/home/a b")));
+            assert_eq!(pane_asked(b"\0pane\0relative"), Some(None));
+            assert_eq!(pane_asked(b"\0pane\0/x\ny"), Some(None));
+            // term-20: the first pane's directory, told after its start.
+            assert_eq!(start_in(b"\0start-in\0/etc"), Some("/etc"));
+            assert_eq!(start_in(b"\0start-in\0etc"), None);
+            assert_eq!(start_in(b"\0start-in\0"), None);
+            assert_eq!(start_in(b"\0pane\0/etc"), None);
+            assert_eq!(pane_asked(b"\0pane\0/x\x1b[2J"), Some(None));
+            assert_eq!(pane_asked(b"\0pane\0/x\xc2\x85"), Some(None), "a C1 control");
+            assert_eq!(pane_asked(b"\0pane\0/\xff"), Some(None), "not UTF-8");
+            assert_eq!(pane_asked(b"\0open\0/x"), None);
+            let long = [b'a'; DIRECTORY_MAX];
+            let mut path = alloc_free_path(&long);
+            assert_eq!(directory_of(&path[..DIRECTORY_MAX]).map(str::len), Some(DIRECTORY_MAX));
+            path[DIRECTORY_MAX] = b'a';
+            assert_eq!(directory_of(&path[..DIRECTORY_MAX + 1]), None);
+            assert_eq!(directory_of("/σοφία".as_bytes()), Some("/σοφία"));
+        }
+
+        fn alloc_free_path(rest: &[u8]) -> [u8; DIRECTORY_MAX + 1] {
+            let mut path = [0u8; DIRECTORY_MAX + 1];
+            path[0] = b'/';
+            path[1..DIRECTORY_MAX].copy_from_slice(&rest[..DIRECTORY_MAX - 1]);
+            path
+        }
+    }
+
+    /// The path an OPEN message names; None if it is not one.
+    pub fn opened(message: &[u8]) -> Option<&str> {
+        let path = message.strip_prefix(OPEN)?;
+        let ok = path.len() > 1 && path.len() <= OPEN_PATH_MAX && path[0] == b'/' && path.iter().all(|&b| b.is_ascii_graphic() && b != b'\'' && b != b'"' && b != b'\\');
+        ok.then(|| core::str::from_utf8(path).ok()).flatten()
+    }
+
     /// On a shell's keys, from its terminal in a raw mode (J85): LITERAL,
     /// then one key - Ctrl+C or Ctrl+D - that is a key for the program
     /// reading, not what it would be alone: SIGINT (the shell sends it
@@ -1922,11 +2016,15 @@ pub mod display {
     pub const STALL: u8 = 3;
     /// The size of the memory init keeps for the terminal's text, so
     /// that it outlives any one terminal process (`term`, K115; the
-    /// display's own text before it): 256 KiB - since K43 each of the
+    /// display's own text before it): 2 MiB - since K43 each of the
     /// grid's 320 x 120 cells is a whole character, four bytes (150 KiB),
     /// and since K117 its table of marks is kept beside them, 4096
-    /// entries of 16 bytes (64 KiB).
-    pub const KEPT_SIZE: u64 = 256 * 1024;
+    /// entries of 16 bytes (64 KiB). Since K269 each cell has its look
+    /// (colours, style: 150 KiB more) and the main screen is kept aside
+    /// while a full-screen program has the alternate one (300 KiB); and
+    /// since K270 the lines scrolled off the top are kept too, 768 KiB of
+    /// history - about 1.4 MiB in all, rounded up.
+    pub const KEPT_SIZE: u64 = 2 * 1024 * 1024;
     /// Followed by a `Pointer`: what a mouse or a tablet did. Sent by
     /// the drivers of pointing devices (kbd for the PC's PS/2 mouse,
     /// hid for virtio ones), on a send-only copy of this channel.
@@ -2012,10 +2110,17 @@ pub mod display {
     ///   MODE_SIGNALS    Ctrl+C is not a key: the line is dropped, and
     ///                   Ctrl+C sent alone, which the shell turns into
     ///                   SIGINT for the job in the foreground - ISIG
+    ///   MODE_PASTE      a paste comes between ESC [ 200 ~ and ESC [ 201 ~
+    ///                   (term-16), so the reader knows it from typing -
+    ///                   xterm's DECSET 2004, asked without writing it to
+    ///                   the screen (a serial console would show it).
+    ///                   Not part of MODE_DEFAULT; outside the canonical
+    ///                   mode only; ignored where there is no paste.
     pub const MODE: u8 = 12;
     pub const MODE_CANONICAL: u8 = 1;
     pub const MODE_ECHO: u8 = 2;
     pub const MODE_SIGNALS: u8 = 4;
+    pub const MODE_PASTE: u8 = 8;
     /// A terminal's mode when it starts: all three, as a Unix terminal's.
     pub const MODE_DEFAULT: u8 = MODE_CANONICAL | MODE_ECHO | MODE_SIGNALS;
 
@@ -2071,6 +2176,12 @@ pub mod display {
     /// contrast, when on, wins over both. 20 is power-1's BLANK.
     pub const THEME: u8 = 21;
 
+    /// To a terminal, from one of its shells (K271): a new pane's shell,
+    /// asked for by `stream::PANE` - two handles, the channel its screen
+    /// comes on (the receiving end) and the one its keys go to (the
+    /// sending end). Nothing else follows.
+    pub const PANE: u8 = 22;
+
     /// One byte follows, 1 to 4 (K232): the desktop on that many of a
     /// virtio GPU's outputs, side by side - those the host has enabled
     /// at their own size, the others (a monitor it reports as not
@@ -2078,6 +2189,15 @@ pub mod display {
     /// 1024x768. Ctrl+Alt+P switches between one and two. 23: 22 is
     /// `PANE`, Track B's term-3, which took it first (the mailbox).
     pub const MONITORS: u8 = 23;
+
+    /// To a terminal, from its shell (term-18): the shell's directory,
+    /// as `stream::directory_of` takes it - told at a prompt when it
+    /// changed, so the terminal can keep each pane's for the next start.
+    /// What follows is the path; nothing else - or nothing at all: the
+    /// shell's is not one that can be told (too long, a control
+    /// character), and the terminal forgets the one it had. 25: 24 is Track F's
+    /// REDUCE_MOTION (desktop-18), claimed first (the mailbox).
+    pub const DIRECTORY: u8 = 25;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -5076,6 +5196,20 @@ mod tests {
         assert_eq!(super::stream::launched(b"\0launch\0a/b"), None);
         let long = [super::stream::LAUNCH, &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
         assert_eq!(super::stream::launched(&long), None);
+    }
+
+    #[test]
+    fn an_open_names_a_path_and_nothing_else() {
+        assert_eq!(super::stream::opened(b"\0open\0/bin/ls"), Some("/bin/ls"));
+        assert_eq!(super::stream::opened(b"\0open\0/a/(b)-c.png"), Some("/a/(b)-c.png"));
+        assert_eq!(super::stream::opened(b"/bin/ls\n"), None, "a typed line");
+        assert_eq!(super::stream::opened(b"\0open\0/"), None, "the root alone");
+        assert_eq!(super::stream::opened(b"\0open\0bin/ls"), None, "not absolute");
+        assert_eq!(super::stream::opened(b"\0open\0/a b"), None, "a blank");
+        assert_eq!(super::stream::opened(b"\0open\0/a'b"), None, "a quote");
+        assert_eq!(super::stream::opened(b"\0open\0/a\nrm"), None);
+        let long = [super::stream::OPEN, b"/", &[b'a'; super::stream::OPEN_PATH_MAX][..]].concat();
+        assert_eq!(super::stream::opened(&long), None);
     }
 
     #[test]

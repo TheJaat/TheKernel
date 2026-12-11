@@ -129,7 +129,7 @@ steps="$steps $(keys 'edit note') ret see:window,4,open"
 # 72 pixels in.
 go 183 273; steps="$steps $MOVES $(click) $(keys 'big ') ctrl-s see:note:,26,bytes z"
 # Its close box: 14x14 at (1005, 219).
-go 1012 226; steps="$steps $MOVES $(click) see:asked,again $(click) see:window,4,closed"
+go 1012 226; steps="$steps $MOVES $(click) next:asked,again $(click) see:window,4,closed"
 # J49 and K43, in window 5 (above). The file is put on the disk here.
 FIRST='Grüße Ж ש 中 and more'
 printf '%s\nsecond line\nthird line' "$FIRST" > "$LOG.utf8"
@@ -140,7 +140,7 @@ steps="$steps down see:nothing,selected home ctrl-shift-v see:[edit],pasted"
 steps="$steps ctrl-z see:[edit],undone ctrl-y see:[edit],redone"
 steps="$steps ctrl-f $(keys 'third') ctrl-j see:[edit],found"
 steps="$steps ctrl-l 1 ctrl-j see:went,to,a,line ctrl-w see:[edit],wrapped"
-steps="$steps ctrl-l 3 ctrl-j shift-end see:to,line,3 ctrl-shift-x see:[edit],cut"
+steps="$steps ctrl-l 3 ctrl-j shift-end next:to,line,3 ctrl-shift-x see:[edit],cut"
 # The menu bar (K118): F10, Right twice to Search, its third entry -
 # Go to line, asked in a dialog (K121) - and line 2.
 # Each picture after edit says it has drawn what it shows: the log line
@@ -148,9 +148,22 @@ steps="$steps ctrl-l 3 ctrl-j shift-end see:to,line,3 ctrl-shift-x see:[edit],cu
 # dialog is window 5's fourth: find, two go-tos, this one.
 steps="$steps f10 see:menu,bar,opened right right down down see:drawn:,the,Search,menu,with,Go,to,line,selected !screendump,$LOG.menu.ppm"
 steps="$steps ctrl-j see:menu:,Search,Go,to,line see:drawn:,dialog,4 !screendump,$LOG.dialog.ppm"
-steps="$steps 2 ctrl-j see:answered:,2 f10 esc see:menu,bar,opened"
+steps="$steps 2 ctrl-j see:answered:,2 f10 next:menu,bar,opened esc"
+# Replace (edit-1), from line 2: "line" with "LINE" - asked in three
+# dialogs, the match replaced, then nothing more to replace.
+steps="$steps ctrl-r see:asked,in,a,dialog:,replace $(keys 'line') ctrl-j see:dialog:,replace,with shift-l shift-i shift-n shift-e ctrl-j see:replace,this,one ctrl-j see:nothing,more,to,replace"
+# Smart case (edit-2): "line", all lower case, finds the LINE just put
+# in - round from the cursor after it to its start: line 2, column 32
+# (the first line's 20 letters, "second ", LINE's 4).
+steps="$steps ctrl-f $(keys 'line') ctrl-j see:found:,cursor,at,line,2,column,32"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
+# Opened at a place (edit-3): vi's +LINE:COLUMN, and a compiler's
+# NAME:LINE past the text's end - the last line.
+steps="$steps $(keys 'edit +2:3 utf8') ret see:opened,at,line,2 see:window,6,open ctrl-q see:[edit],quit"
+# edit-4: everything selected, Tab a stop in, Shift+Tab back out - then
+# quit without saving (asked twice: it was changed).
+steps="$steps $(keys 'edit utf8:9') ret see:opened,at,line,3 see:window,7,open ctrl-a tab see:[edit],indented shift-tab see:[edit],outdented ctrl-q see:unsaved,changes ctrl-q see:[edit],quit"
 # The applications (K121) and the pictures (K122): in pics/, a JPEG, a
 # PNG and a text, from the image crate's tests.
 "$TFSTOOL" mkdir "$DISK" pics > /dev/null || fail "cannot make pics on the disk"
@@ -213,6 +226,10 @@ said '\[edit\] menu: Search Go to line' "the menu bar's Search, Go to line was n
 said '\[edit\] the dialog answered: 2' "the go-to dialog did not take 2 (K121)"
 said '\[edit\] went to a line: cursor at line 2, column 1' "the menu's Go to line did not go to line 2 (K118)"
 said '\[edit\] wrapped: ' "Ctrl+W did not wrap the long lines"
+said '\[edit\] asked in a dialog: replace this one' "Ctrl+R did not select a match and ask (edit-1)"
+said '\[edit\] replace: This' "the replace dialog's Replace was not taken (edit-1)"
+said '\[edit\] nothing more to replace: ' "the replacing did not end after the one match (edit-1)"
+said '\[edit\] found: cursor at line 2, column 32' "find in lower case did not find LINE (edit-2's smart case)"
 said '\[edit\] cut 10 bytes' "Ctrl+Shift+X did not cut line 3's 10 bytes"
 said '\[edit\] saved utf8: 65 bytes, 3 lines' "the UTF-8 file was not saved as edited"
 said '\[display\] cut: window 5' "the display did not ask window 5 for a cut"
@@ -226,7 +243,11 @@ said '\[fileman\] asked: Remove pic.jpg\?' "fileman did not ask before removing"
 said '\[fileman\] removed /pics/pic.jpg' "fileman did not remove pic.jpg"
 said '\[settings\] asked: Pointer speed 0' "settings did not ask for pointer speed 0"
 said '\[display\] a window asked for a setting: 15 0' "the display did not take the setting from the window"
-[ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 4 ] || fail "edit did not end cleanly four times"
+said '\[edit\] opened at line 2, column 3' "edit +2:3 did not open at line 2, column 3 (edit-3)"
+said '\[edit\] opened at line 3, column 1' "edit utf8:9 did not open at the last line (edit-3)"
+said '\[edit\] indented: ' "Tab over the lines selected did not indent them (edit-4)"
+said '\[edit\] outdented: ' "Shift+Tab did not take the indentation back out (edit-4)"
+[ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 6 ] || fail "edit did not end cleanly six times"
 said '\[greet\] window [0-9]+ open, 360x180' "greet, the app guide's example, did not open its window (K275)"
 said '\[greet\] Hello, Ada!' "greet did not greet Ada (K275)"
 said '\[greet\] closed' "greet did not close on Escape (K275)"
@@ -240,9 +261,10 @@ cmp -s "$LOG.note" "$LOG.note.got" || fail "note on the disk is not what was typ
 seq 300 | sed -e 's/.*/line & of 300/' -e '45s/^/XYZ /' > "$LOG.long"
 "$TFSTOOL" get "$DISK" long > "$LOG.long.got" || fail "long cannot be read off the disk"
 cmp -s "$LOG.long" "$LOG.long.got" || fail "long on the disk is not the file with XYZ on line 45 (see $LOG.long.got)"
-printf '%s\n%ssecond line\n' "$FIRST" "$FIRST" > "$LOG.utf8.want"
+# "line" replaced with "LINE" (edit-1).
+printf '%s\n%ssecond LINE\n' "$FIRST" "$FIRST" > "$LOG.utf8.want"
 "$TFSTOOL" get "$DISK" utf8 > "$LOG.utf8.got" || fail "utf8 cannot be read off the disk"
-cmp -s "$LOG.utf8.want" "$LOG.utf8.got" || fail "utf8 on the disk is not the first line, it pasted before the second, and an empty third (see $LOG.utf8.got)"
+cmp -s "$LOG.utf8.want" "$LOG.utf8.got" || fail "utf8 on the disk is not the first line, it pasted before the second (its line replaced with LINE), and an empty third (see $LOG.utf8.got)"
 "$TFSTOOL" ls "$DISK" pics > "$LOG.pics" || fail "pics cannot be listed off the disk"
 grep -q 'pic.jpg' "$LOG.pics" && fail "fileman's removed pic.jpg is still on the disk"
 grep -q 'pic.png' "$LOG.pics" || fail "pic.png, not removed, is gone from the disk"

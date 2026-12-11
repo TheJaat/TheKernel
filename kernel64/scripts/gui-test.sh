@@ -139,7 +139,7 @@ steps="$(keys 'counter') spc shift-7 ret see:[counter],window"
 [ "$ARCH" = aarch64 ] && steps="$steps @use,Tablet"
 go 265 247; steps="$steps $MOVES $(click) see:clicks:,1 shift-equal a see:key,a"
 # Shift alone and Control alone (K42): no byte, but the window is told.
-steps="$steps shift see:key,code,42,up ctrl see:key,code,29,up"
+steps="$steps shift next:key,code,42,up ctrl see:key,code,29,up"
 # A held key (K116): QEMU holds b down for 1.2 s and repeats nothing
 # itself; the display repeats it, the same on every keyboard.
 steps="$steps !sendkey,b,1200 see:key,code,48,up"
@@ -149,9 +149,9 @@ steps="$steps !sendkey,b,1200 see:key,code,48,up"
 # sign), on AArch64 the tablet's (`wheel-up`, a button QEMU turns into
 # REL_WHEEL).
 if [ "$ARCH" = aarch64 ]; then
-    steps="$steps @btn,wheel-up see:wheel"
+    steps="$steps @btn,wheel-up next:wheel"
 else
-    steps="$steps !mouse_move,0,0,1 see:wheel"
+    steps="$steps !mouse_move,0,0,1 next:wheel"
 fi
 # Copy (K120): Ctrl+Shift+C while counter has the focus - it copies
 # what it shows; the display keeps it.
@@ -181,18 +181,20 @@ go 585 32; steps="$steps $MOVES $(click) see:window,2,restored"
 go 412 162; steps="$steps $MOVES $(click) see:window,2,resized,to,1022x696"
 go 994 60; steps="$steps $MOVES $(click) see:window,2,resized,to,240x110"
 go 435 277; steps="$steps $MOVES $(press)"
-go 495 317; steps="$steps $MOVES $(release) see:window,2,resized"
+go 495 317; steps="$steps $MOVES $(release) next:window,2,resized"
 go 490 162; steps="$steps $MOVES $(click) see:window,2,closed"
 steps="$steps $(keys 'echo done') ret ~"
 steps="$steps $(keys 'terminal') ret see:another,terminal $(keys 'echo two') ret ~"
 go 1007 611; steps="$steps $MOVES $(press)"
 go 707 511; steps="$steps $MOVES $(release) see:now,39x15 $(keys 'stty size') ret ~"
-steps="$steps $(keys 'exit') ret see:its,shell,has,ended $(keys 'echo three') ret ~"
+# Its shell's EXIT trap (J120) runs as it ends (shell-6): notify logs it.
+steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify bye from the trap' EXIT") ret ~"
+steps="$steps $(keys 'exit') ret see:bye,from,the,trap see:its,shell,has,ended $(keys 'echo three') ret ~"
 # The panel, the keys, notifications, the lock (K119, K125-K127).
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
-go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter see:[counter],window"
-steps="$steps alt-tab see:focus:,window,1 alt-tab alt-f4 see:closed,by,its,close,box"
-steps="$steps ctrl-esc see:menu,opened esc see:menu,closed"
+go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter next:[counter],window"
+steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,close,box"
+steps="$steps ctrl-esc next:menu,opened esc next:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -201,20 +203,83 @@ steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(551 
 steps="$steps alt-f7 left left kp_enter $(keys 'echo k') ret ~ alt-f7 down esc $(keys 'echo k') ret ~"
 steps="$steps alt-f8 right down kp_enter $(keys 'echo k') ret ~ alt-f8 left up kp_enter $(keys 'echo k') ret ~"
 steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
-steps="$steps $(keys 'counter attention 2') spc shift-7 ret see:[counter],window"
+steps="$steps $(keys 'counter attention 2') spc shift-7 ret next:[counter],window"
 go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
 steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
 # The windows' programs are told too (K127): the picture waits for the
 # counter and the terminal to have drawn in it.
-steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on see:window,1:,high,contrast,on !screendump,$LOG.contrast.ppm"
+# The terminal's colours (K269): three cells on xterm's red (SGR 41,
+# 205,0,0) - drawn red in the picture after high contrast is off again,
+# and not at all while it is on (entry 240: its own colours win).
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[41m   \033[0m\n"') ret ~"
+steps="$steps $(keys 'display contrast on') ret see:[counter],high,contrast,on next:window,1:,high,contrast,on !screendump,$LOG.contrast.ppm"
 # Three pictures of the magnified screen, a moment apart: in zoom the
 # display copies the whole screen again at every change, and on the
 # emulated AArch64 a picture can catch that copy half done (the
 # zoom-tear journal entry). A torn copy is gone by the next picture; a
 # wrong zoom is in all three.
 steps="$steps $(keys 'display zoom 2') ret see:[display],zoom,2 !screendump,$LOG.zoom.ppm !screendump,$LOG.zoom-b.ppm !screendump,$LOG.zoom-c.ppm"
-steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:[counter],high,contrast,off see:window,1:,high,contrast,off !screendump,$LOG.contrast-off.ppm"
+steps="$steps $(keys 'display zoom 1') ret see:[display],zoom,1 $(keys 'display contrast off') ret see:[counter],high,contrast,off next:window,1:,high,contrast,off !screendump,$LOG.contrast-off.ppm"
+# The terminal's zoom and search (K272, K274), with the terminal's
+# focus: Ctrl+= to DejaVu Sans Mono at 20 pixels per em, Ctrl+0 back to
+# the bitmap font; Ctrl+Shift+F, "printf" (typed above) found in the
+# output, Escape.
+steps="$steps ctrl-equal see:zoom:,DejaVu,Sans,Mono,20 !screendump,$LOG.term-zoom.ppm ctrl-0 see:zoom:,the,bitmap,font"
+steps="$steps ctrl-shift-f see:window,1:,find $(keys 'printf') see:found,\"printf\" esc"
+# Tabs and panes (K271): Ctrl+Shift+T a tab with a shell of its own,
+# typed to; Ctrl+Page Up and Down between the tabs; Ctrl+Shift+D a pane
+# beside it, whose shell's exit closes it; Ctrl+Shift+W the tab's last.
+steps="$steps ctrl-shift-t see:pane,1,opened next:[shell],a,new,pane $(keys 'echo in tab two') ret see:\"echo,in,tab,two\""
+# shell-16: tab two's shell moves to /bin; the pane split from it below
+# (Ctrl+Shift+D) gets a shell that starts there too.
+steps="$steps $(keys 'cd /bin') ret see:[shell],line:,\"cd,/bin\""
+# Since term-4 split again: Ctrl+Shift+E puts pane 3 below pane 2, the
+# right half split top and bottom; `exit` there closes it.
+steps="$steps ctrl-pgup next:tab,1,of,2 ctrl-pgdn next:tab,2,of,2 ctrl-shift-d next:pane,2,opened"
+steps="$steps ctrl-shift-e next:pane,below,this,one next:pane,3,opened $(keys 'exit') ret see:pane,3's,shell,has,ended"
+# Then `exit` in pane 1 (the keys went back to it), whose shell started
+# panes 2 and 3: it closes like any other (term-5), pane 2 taking its
+# number; Ctrl+Shift+W closes that, the tab's last.
+# stop-1: before Ctrl+Shift+W, that pane's shell traps HUP and runs
+# forever in the foreground. Closing the pane is a hang-up: forever (the
+# foreground job) gets SIGHUP and ends, then the shell runs its HUP trap
+# (notify logs it) and ends.
+# term-9: Ctrl+Shift+Right gives the keys to pane 2 beside it, Left
+# back to pane 1; Left again, at the window's edge, keeps them there.
+steps="$steps ctrl-shift-right next:pane,2,has,the,keys,(Right) ctrl-shift-left next:pane,1,has,the,keys,(Left) ctrl-shift-left"
+# term-11: Alt+Shift+Right moves the line between panes 1 and 2 (split
+# 0) right, Left back where it was; Up finds no line across pane 1 and
+# does nothing. (Not Ctrl+Alt+Shift: the display's.)
+steps="$steps alt-shift-right next:split,0,moved,to alt-shift-left next:split,0,moved,to alt-shift-up"
+steps="$steps $(keys 'exit') ret see:pane,1's,shell,has,ended"
+steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify hup in the pane' HUP") ret ~ $(keys 'forever') ret next:started,forever"
+steps="$steps ctrl-shift-w see:pane,1,closed see:hup,in,the,pane"
+# The light theme (K231, term-4): the terminal's own colours dark on pale,
+# drawn again in them; and dark again.
+steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on !screendump,$LOG.light.ppm"
+steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
+# xterm's mouse reports (K273): with 1000 set, a click in the terminal
+# is the program's - here the shell's own raw read (`stty raw 2`), which
+# ends when it has the press's and the release's reports. (What it says
+# of their bytes goes to the terminal's screen; the terminal logs each.)
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000h"') ret ~ $(keys 'stty raw 2') ret see:reading,2,keys"
+go 600 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,release $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000l"') ret ~"
+# term-6: a report asked for (CSI 5 n) is answered as if typed - the
+# shell's raw read takes its four bytes, one piece; and after CSI ? 1 h the Up key
+# comes in the application's form, ESC O A.
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[5n"; stty raw 1') ret ~"
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1h"; stty raw 1') ret next:reading,1,keys up ~ $(python3 -I "$HERE/key-names.py" 'printf "\033[?1l"') ret ~"
+# term-12: with the keypad in the application's form (ESC =), the
+# keypad's Enter comes as ESC O M; ESC > puts the keypad back.
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033="; stty raw 1') ret next:reading,1,keys kp_enter ~ $(python3 -I "$HERE/key-names.py" 'printf "\033>"') ret ~"
+# term-8: any-motion reports (1003). The terminal asks the desktop for
+# every move of the pointer (desktop-11's Window::motion); a move with
+# no button held over the pane is the program's - the shell's raw read
+# gets it in xterm's first form, ESC [ M and 32 + 3 + 32 = 'C' (0x43),
+# then the column and the row. Reset, the terminal gives the moves back.
+steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1003h"; stty raw 1') ret next:every,move,of,the,pointer,asked,for next:reading,1,keys"
+go 680 520; steps="$steps $MOVES next:raw:,1b,5b,4d,43 $(python3 -I "$HERE/key-names.py" 'printf "\033[?1003l"') ret next:every,move,of,the,pointer,no,longer,asked,for"
 # The counter that asked for attention: Alt+Tab to it, Alt+F4 - and the
 # pointer back where the picture at the end looks for it.
 steps="$steps alt-tab see:attention,answered alt-f4 see:window,5,closed"
@@ -229,9 +294,9 @@ steps="$steps !screendump,$LOG.end.ppm"
 # to it, then +).
 # The new counter takes the focus: Alt+Tab back to the terminal before
 # typing (else "display crash" goes to counter - seen in the first run).
-steps="$steps $(keys 'counter') spc shift-7 ret see:[counter],window alt-tab see:focus:,window,1"
+steps="$steps $(keys 'counter') spc shift-7 ret next:[counter],has,the,focus alt-tab next:focus:,window,1"
 steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
-steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
+steps="$steps alt-tab next:focus:,window,6 shift-equal next:[counter],key,+"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -269,8 +334,12 @@ B_UPS=$(grep -ac '\[counter\] key code 48 up' "$LOG")
 [ "$B_DOWNS" -eq "$B_KEYS" ] || fail "b came $B_KEYS times but counter was told it went down $B_DOWNS times (K116)"
 [ "$B_UPS" -eq 1 ] || fail "counter was told b came up $B_UPS times, not once (K116)"
 # The Enter that started counter went down in the terminal: counter is
-# not told it came up (K116; seen in entry 151's first log).
-grep -aq '\[counter\] key code 28 up' "$LOG" && fail "counter was told Enter came up, but its down went to the terminal (K116)"
+# not told it came up (K116; seen in entry 151's first log). Counted, not
+# just looked for: a counter may be typed to - an Enter down and up, both
+# its own - and that is not this fault (focus-check-1).
+ENTER_DOWNS=$(grep -ac '\[counter\] key code 28 down' "$LOG")
+ENTER_UPS=$(grep -ac '\[counter\] key code 28 up' "$LOG")
+[ "$ENTER_UPS" -le "$ENTER_DOWNS" ] || fail "counter was told Enter came up $ENTER_UPS times but went down $ENTER_DOWNS: a down went to the terminal (K116)"
 said '\[counter\] wheel 1 at \(64, 74\)' "counter was not told the wheel turned up once, under the pointer at (265, 247) (K46)"
 said '\[display\] focus: window 1 "terminal"' "the click on the terminal did not give it the focus"
 said '\[counter\] lost the focus' "counter was not told it lost the focus"
@@ -279,6 +348,9 @@ said '\[counter\] copied "clicks: 2"' "counter did not copy what it shows when a
 said '\[display\] copied 9 bytes from window 2 "counter"' "the display did not keep counter's copy (K120)"
 said '\[display\] pasted 9 bytes into window 1' "the display did not paste into the terminal (K41)"
 said '\[shell\] line: "echo clicks: 2"' "counter's text, pasted, did not reach the shell as if typed (K41)"
+# term-16: pasted at the shell's prompt, bracketed - the shell's line
+# editor asked for it by the mode (MODE_PASTE), and it reached the line.
+said '\[term\] window 1: the paste bracketed' "a paste at the prompt was not bracketed: the shell's MODE_PASTE did not reach term (term-16)"
 said '\[term\] copied 7 bytes' "the terminal did not copy its selection (K120)"
 said '\[shell\] line: "echo Welcome"' "the terminal's selection, pasted, was not \"Welcome\" (K120)"
 grep -aq '\[shell\] line: ".*[+a]echo back' "$LOG" && fail "keys typed into counter reached the shell"
@@ -313,7 +385,7 @@ FIRST=$(grep -aoE '\[shell\] line: "echo done" \(process [0-9]+\)' "$LOG" | grep
 SECOND=$(grep -aoE '\[shell\] line: "echo two" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tr -d ')')
 [ -n "$SECOND" ] || fail "\"echo two\", typed into the new terminal, was not run"
 [ "$SECOND" != "$FIRST" ] || fail "\"echo two\" was run by the first terminal's shell (process $FIRST), not the new one's"
-said "\\[term\\] window $EXTRA: now 39x15" "the new terminal did not take 39x15 cells for its new size (K40)"
+said "\\[term\\] window $EXTRA: now 39x15, its text wrapped again" "the new terminal did not take 39x15 cells for its new size, its text wrapped again (K40, term-19)"
 said "\\[display\\] window $EXTRA resized to 480x312" "the new terminal's window did not take its new size (K40)"
 said "\\[term\\] window $EXTRA: told its size, 39x15" "stty size in the new terminal did not say 39x15 (K40)"
 said '\[shell\] exit: this terminal.s shell ends' "\"exit\" did not end the new terminal's shell"
@@ -353,6 +425,78 @@ said '\[display\] the system.s screen: not the passphrase: still locked' "a wron
 said '\[display\] the system.s screen: unlocked' "the passphrase did not unlock the screen"
 grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
 grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
+said '\[term\] window 1: zoom: DejaVu Sans Mono 20 pixels per em, cells 12x25' "Ctrl+= did not zoom the terminal to DejaVu Sans Mono (K272)"
+said '\[term\] window 1: zoom: the bitmap font, cells 12x20' "Ctrl+0 did not bring the bitmap font back (K272)"
+# term-13: each zoom kept for the next start, in the machine's settings
+# (settingsd writes /etc/settings.new, then renames it over the file).
+said '\[settings\] terminal.zoom=20' "Ctrl+= did not keep the zoom in the settings (term-13)"
+said '\[settings\] terminal.zoom=bitmap' "Ctrl+0 did not keep the bitmap font in the settings (term-13)"
+# term-15: the panes' layout kept for the next start - after Ctrl+Shift+T,
+# two tabs (panes 0 and 1), the second shown.
+said '\[settings\] terminal.layout=1:5000,5001' "Ctrl+Shift+T's two tabs were not kept in the settings (term-15)"
+grep -aq '\[settings\] could not write' "$LOG" && fail "the settings service could not write its file (term-13)"
+said '\[term\] found "printf"' "Ctrl+Shift+F did not find printf in the terminal (K274)"
+said '\[term\] window 1: pane 1 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+T did not open a tab with a shell (K271)"
+said '\[shell\] line: "echo in tab two"' "the new tab's shell did not get its keys (K271)"
+said '\[shell\] started in /bin' "the pane split from a shell in /bin did not start there (shell-16)"
+# term-18: the tab's shell told its terminal it is in /bin, and the
+# terminal kept it as pane 1's directory.
+said '\[settings\] terminal\.directory\.1=/bin' "the terminal did not keep pane 1's directory, /bin (term-18)"
+said '\[term\] window 1: tab 1 of 2' "Ctrl+Page Up did not go to the first tab (K271)"
+said '\[term\] window 1: pane 2 opened, [0-9]+x[0-9]+, in tab 2 of 2' "Ctrl+Shift+D did not split the tab (K271)"
+said '\[term\] window 1: asked for a pane below this one' "Ctrl+Shift+E did not ask for a pane below (term-4)"
+# Pane 3 below pane 2: as wide, about half as tall.
+python3 -I -c '
+import re, sys
+log = open(sys.argv[1], "rb").read().decode("latin-1")
+size = {int(p): (int(c), int(r)) for p, c, r in re.findall(r"\[term\] window 1: pane (\d) opened, (\d+)x(\d+), in tab 2", log)}
+two, three = size.get(2), size.get(3)
+ok = two and three and three[0] == two[0] and 2 * three[1] <= two[1] + 1
+print("panes 2 and 3 (term-4):", two, three)
+sys.exit(0 if ok else 1)
+' "$LOG" || fail "Ctrl+Shift+E did not split pane 2 top and bottom (term-4)"
+said "\\[term\\] window 1: pane 3's shell has ended - its pane closes" "the lower pane's shell's exit did not close it (term-4)"
+said "\\[term\\] window 1: pane 1's shell has ended - its pane closes" "exit in the pane whose shell opened the others did not close it (term-5)"
+said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's last pane (K271)"
+said '\[shell\] the terminal is gone: SIGHUP to the foreground job \(1 programs\)' "closing a pane did not send SIGHUP to its foreground job (stop-1)"
+said '\[shell\] a hang-up: HUP.s trap ran' "closing a pane did not run its shell's HUP trap (stop-1)"
+said '\[display\] notification: hup in the pane' "the HUP trap's command did not run (stop-1)"
+said '\[term\] window 1: light theme on' "display theme light did not reach the terminal (term-4)"
+said '\[term\] window 1: light theme off' "display theme dark did not reach the terminal (term-4)"
+light_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(sum(1 for i in range(0, len(pixels) - 2, 3) if pixels[i:i + 3] == b"\xf4\xf6\xfa"))
+' "$1"
+}
+pale=$(light_cells "$LOG.light.ppm"); before=$(light_cells "$LOG.contrast-off.ppm")
+echo "the terminal's light theme (term-4): $pale pale pixels, $before before"
+[ "$pale" -ge 100000 ] || fail "the light theme did not draw the terminal pale (term-4): $pale pixels"
+[ "$before" -lt 1000 ] || fail "the dark theme's picture has the light theme's background (term-4): $before pixels"
+said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
+said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
+said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
+# stty raw 2 ends only when it has read both: after the release's report.
+awk '/a mouse report for the program: release/ { r = 1 } r && /ran "stty raw 2"/ { found = 1 } END { exit !found }' "$LOG" || fail "stty raw 2 did not end with the click's two reports (K273)"
+said '\[display\] notification: bye from the trap' "a terminal's shell ended without running its EXIT trap (shell-6)"
+said '\[term\] found "printf": line [0-9]+ of [0-9]+, column [0-9]+, [1-9][0-9]* in sight' "the search's matches in sight were not counted for highlighting (term-10)"
+said '\[term\] window [0-9]*: pane 2 has the keys (Right)' "Ctrl+Shift+Right did not give pane 2 the keys (term-9)"
+grep -ac 'pane 1 has the keys (Left)' "$LOG" | grep -qx 1 || fail "Ctrl+Shift+Left gave pane 1 the keys other than once: at the window's edge the keys stay (term-9)"
+said '\[term\] window [0-9]*: split 0 moved to' "Alt+Shift+Right did not move the line between the panes (term-11)"
+[ "$(grep -ac '\[term\] window [0-9]*: split 0 moved to' "$LOG")" -eq 2 ] || fail "Alt+Shift+Right and Left did not each move the line once (term-11)"
+first=$(grep -a '\[term\] window [0-9]*: split 0 moved to' "$LOG" | head -1 | sed 's/.* of \([0-9]*\) pixels.*/\1/')
+back=$(grep -a '\[term\] window [0-9]*: split 0 moved to' "$LOG" | tail -1 | sed 's/.*moved to \([0-9]*\) of.*/\1/')
+# Back at 50%: the even split's size, rounded as `split_at` rounds.
+[ -n "$first" ] && [ "$back" = "$(( (first + 1) / 2 ))" ] || fail "Alt+Shift+Left did not put the line back in the middle ($back of $first pixels) (term-11)"
+said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
+said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
+said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
+said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC = (term-12)"
+said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
+said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
+said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
@@ -382,6 +526,18 @@ for why in filter(None, said):
     print("zoom: torn, and another picture whole: " + why)
 ' "$LOG.zoom.ppm" "$LOG.zoom-b.ppm" "$LOG.zoom-c.ppm" || fail "zoom 2 did not show every desktop pixel as a 2x2 square in any of three pictures (K127)"
 
+red_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(sum(1 for i in range(0, len(pixels) - 2, 3) if pixels[i:i + 3] == b"\xcd\x00\x00"))
+' "$1"
+}
+red=$(red_cells "$LOG.contrast-off.ppm"); dark=$(red_cells "$LOG.contrast.ppm")
+echo "the terminal's red cells (K269): $red pixels in colour, $dark in high contrast"
+[ "$red" -ge 100 ] || fail "printf's red cells are not drawn red (K269): $red pixels"
+[ "$dark" -eq 0 ] || fail "high contrast shows a program's colours (K269): $dark red pixels"
 # K204: the display crashed on purpose; counter's window came back.
 said '\[display\] asked to crash: ending, for init to start it again' "display crash did not end the display (K204)"
 said '\[init\] display ended with code 1 - restarting it' "init did not start the display again (K204)"
@@ -397,6 +553,29 @@ echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "cou
 # The terminal's title bar, amber (it has the focus), where it was
 # dragged; the desktop's gradient where counter was; the arrow on
 # where the new terminal's grip was let go (K40), and nowhere else.
+# The two desktop pixels below are the desktop's exact colour only if
+# no window's frame - nor its shadow (K231), which falls up to 8 pixels
+# right of and below its frame, never left or above - lies over them.
+# At the picture the only window is the terminal (1), dragged to
+# (519, 330): both points are left of it. So, first: every other window
+# closed before the picture, and window 1 last moved where those points
+# stay clear - otherwise the colour check would test the wrong thing.
+sed -n '1,/\[display\] asked to crash/p' "$LOG" | python3 -I -c '
+import re, sys
+log = sys.stdin.read()
+opened = set(re.findall(r"\[display\] window (\d+) \"[^\"]*\" opened", log))
+closed = set(re.findall(r"\[display\] window (\d+) closed", log))
+left = sorted(opened - closed - {"1"})
+moves = re.findall(r"\[display\] window 1 moved to \((-?\d+), (-?\d+)\)", log)
+if left:
+    sys.exit("windows open at the picture besides the terminal: " + ", ".join(left))
+if not moves:
+    sys.exit("the terminal was never moved")
+x, y = map(int, moves[-1])
+for (px, py) in ((320, 228), (100, 90)):
+    if not (px < x or py < y):
+        sys.exit("the terminal at (%d, %d), or its shadow, may cover (%d, %d)" % (x, y, px, py))
+' || fail "the desktop pixels checked are not clear of every window and its shadow"
 python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "900,335=E8A838:the terminal's title bar, dragged" \
     "320,228=102442:the desktop where counter was" \
@@ -526,5 +705,69 @@ for line in bad:
 sys.exit(1 if bad else 0)
 PY
     grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
+fi
+
+# term-15: the panes' layout put back at a start on purpose - a third
+# boot on the same disk (x86_64, as the second; Track C's lid-setting-1
+# boots thermal-test again the same way). The first boot's terminal
+# wrote its layout to /etc/settings as it changed, and ended with one
+# pane (Ctrl+Shift+W closed the last other one): its own last value,
+# whole on the disk - settingsd's write-then-rename leaving no
+# settings.new. The value is then made two tabs, the second split
+# (panes 1 and 2 side by side), and shown - as a terminal that was split
+# would have left it - and the terminal must open three panes, a new
+# shell in each, and put the shapes back.
+if [ "$ARCH" = x86_64 ]; then
+    TFSTOOL=${TFSTOOL:-tools/tfstool-rs/target/release/tfstool}
+    SETTINGS="$LOG.settings"
+    "$TFSTOOL" get "$DISK" etc/settings > "$SETTINGS" 2> /dev/null || fail "/etc/settings cannot be read off the disk (term-15)"
+    grep -aq '^terminal\.layout=0:5000$' "$SETTINGS" || fail "the terminal's last layout, one pane, is not on the disk (term-15): $(grep -a '^terminal' "$SETTINGS")"
+    "$TFSTOOL" ls "$DISK" etc | grep -q 'settings\.new' && fail "settingsd left /etc/settings.new behind (term-13)"
+    grep -av '^terminal\.layout=\|^terminal\.directory\.' "$SETTINGS" > "$SETTINGS.new"
+    echo 'terminal.layout=1:5000,4250015002' >> "$SETTINGS.new"
+    # term-18: panes 1 and 2 were in /bin and /etc - and a pane 3 kept
+    # from a layout with more panes, which this one does not read.
+    # term-20: and pane 0 in /docs, which its shell - started before the
+    # terminal reads the settings - is told after.
+    printf 'terminal.directory.0=/docs\nterminal.directory.1=/bin\nterminal.directory.2=/etc\nterminal.directory.3=/nowhere\n' >> "$SETTINGS.new"
+    "$TFSTOOL" rm "$DISK" etc/settings > /dev/null && "$TFSTOOL" put "$DISK" etc/settings "$SETTINGS.new" > /dev/null || fail "/etc/settings cannot be written (term-15)"
+    # term-17: a file whose text sets a title (OSC 2, with a bidi
+    # override to be taken out) and the clipboard (OSC 52, "hello") -
+    # cat before and after `terminal.clipboard-write=allow`.
+    printf '\033]2;osc\342\200\256 title\007\033]52;c;aGVsbG8=\007done\n' > "$LOG.osc"
+    "$TFSTOOL" put "$DISK" osc "$LOG.osc" > /dev/null || fail "cannot put osc on the disk (term-17)"
+    # term-23: a program saying where it is (OSC 7), and one saying
+    # another machine's directory, which is not kept.
+    printf '\033]7;file:///docs\007\033]7;file://elsewhere/x\007seven\n' > "$LOG.osc7"
+    "$TFSTOOL" put "$DISK" osc7 "$LOG.osc7" > /dev/null || fail "cannot put osc7 on the disk (term-23)"
+    # term-24: a link (OSC 8). Its address is never logged; `cat osc7`
+    # after it waits on a log line, so the link has been read by then.
+    printf 'see \033]8;;file:///docs/hidden-address\033\\linktext\033]8;;\033\\ after\n' > "$LOG.osc8"
+    "$TFSTOOL" put "$DISK" osc8 "$LOG.osc8" > /dev/null || fail "cannot put osc8 on the disk (term-24)"
+    OSC_KEYS="$(keys 'cat osc8') ret $(keys 'cat osc7') ret see:said,its,directory $(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
+    LAYOUT="$LOG.layout"
+    echo "Booting again: the terminal opens the panes it kept (log: $LAYOUT)..."
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$LAYOUT" 60
+    LOG=$LAYOUT
+    said '\[term\] the layout kept in the settings has 3 panes in 2 tabs: a new shell asked for each, 2 in the directory kept' "the terminal did not read the kept layout, with its panes' directories (term-15, term-18)"
+    # term-18: each new shell started where its pane's was.
+    said '\[shell\] started in /bin' "pane 1's shell did not start in its kept directory, /bin (term-18)"
+    said '\[shell\] started in /etc' "pane 2's shell did not start in its kept directory, /etc (term-18)"
+    grep -aq 'directory asked for a new pane is not one' "$LOG" && fail "a kept directory was refused (term-18)"
+    # term-20: the first pane's shell moved to its kept directory before
+    # its first line.
+    said '\[term\] the first pane.s shell told its kept directory' "the terminal did not tell the first pane's shell its kept directory (term-20)"
+    said '\[shell\] started in /docs, the terminal.s kept directory' "the first pane's shell did not go to its kept directory, /docs (term-20)"
+    said '\[term\] window 1: the kept layout put back: 3 panes in 2 tabs' "the terminal did not put the kept layout back (term-15)"
+    said '\[shell\] line: "echo restored"' "the keys did not reach a shell in the restored layout (term-15)"
+    grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"
+    said '\[term\] window 1: pane [0-9]+.s program said its directory \(5 bytes\)' "the terminal did not record the directory OSC 7 said, /docs (term-23)"
+    grep -aq 'program said a directory that is not one' "$LOG" && fail "another machine's OSC 7 directory reached the terminal's check (term-23)"
+    grep -aq 'hidden-address' "$LOG" && fail "a link's address (OSC 8) was logged or shown as text (term-24)"
+    said '\[term\] window 1: pane [0-9]+.s title: "osc title"' "the terminal did not take OSC 2's title, cleaned of its bidi override (term-17)"
+    said '\[term\] window 1: pane [0-9]+.s program asked to set the clipboard \(5 bytes\): refused' "OSC 52 was not refused while terminal.clipboard-write was not allow (term-17)"
+    said '\[term\] window 1: pane [0-9]+.s program set the clipboard: 5 bytes' "OSC 52 did not set the clipboard once allowed (term-17)"
+    "$TFSTOOL" get "$DISK" etc/settings | grep -aq '^terminal\.layout=1:5000,4250015002$' || fail "the restored layout was not kept as it was (term-15)"
 fi
 exit 0

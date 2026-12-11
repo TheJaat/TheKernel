@@ -41,7 +41,7 @@ keys() {
 rm -f "$LOG.wav" "$LOG.voice"
 # "~~" for `say`: it returns once it has been heard. After `display
 # reader on`, the first utterance said whole (see~~): the reader's.
-typed="$(keys 'say hello from the taaj, one two three') ret ~~ $(keys 'say') ret ~ $(keys 'display reader on') ret see~~:[speaker],said: $(keys 'display reader off') ret ~ see:[display],screen,reader,off $(keys 'echo == end ==') ret ~"
+typed="$(keys 'say hello from the taaj, one two three') ret ~~ $(keys 'say') ret ~ $(keys 'setting set speech.volume 1000') ret ~ $(keys 'setting set speech.pitch fast') ret ~ $(keys 'display reader on') ret see~~:[speaker],said: $(keys 'display reader off') ret ~ see:[display],screen,reader,off $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
@@ -59,6 +59,12 @@ logged '\[display\] screen reader on$' "the display did not turn the screen read
 logged '\[display\] screen reader told to [1-9][0-9]* windows$' "the display did not tell its windows"
 logged '\[term\] window [0-9]+: screen reader on$' "the terminal was not told"
 logged '\[speaker\] said: [0-9]+ ms$' "the screen reader said nothing whole"
+# voice-1: the voice's settings, set before the reader's voice starts,
+# read by it as it starts - a volume past its range clamped (louder, so
+# the recording's measure still holds), a pitch that is no number left
+# at the default (the measured pitch is still a man's).
+logged '\[speaker\] speech\.volume="1000" is past its range: 100$' "the screen reader's voice did not clamp speech.volume (voice-1)"
+logged '\[speaker\] speech\.pitch="fast" is not a whole number: left as it was$' "the screen reader's voice did not refuse speech.pitch=fast (voice-1)"
 logged '\[display\] screen reader off$' "the display did not turn the screen reader off"
 grep -aE '\[(display|term)\] the screen reader has no voice|\[speaker\] (no sound card|the sound card failed)' "$LOG.text" \
     && fail "the screen reader's voice did not reach the card"
