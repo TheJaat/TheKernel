@@ -279,3 +279,15 @@ pub fn save_thread_pointer() -> Option<u64> {
 pub unsafe fn load_thread_pointer(value: u64) {
     asm!("msr tpidr_el0, {}", in(reg) value, options(nomem, nostack, preserves_flags));
 }
+
+/// What a thread's record keeps of its FP registers: nothing on this
+/// CPU, whose switch saves them itself (v0-v31, FPCR and FPSR in the switch frame). RISC-V keeps them in
+/// the record instead (arch/riscv64/context.rs).
+#[derive(Default)]
+pub struct FpArea;
+
+/// Nothing to do here: see `FpArea`.
+pub fn fp_leave(_area: &mut FpArea) {}
+
+/// Nothing to do here: see `FpArea`.
+pub fn fp_enter(_area: &FpArea) {}

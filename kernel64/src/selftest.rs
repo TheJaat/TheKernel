@@ -19,12 +19,46 @@ use crate::arch::{self, mmu};
 use crate::irqlock::IrqLock;
 use crate::{interrupts, mm, threads};
 
+// LoongArch (K170) runs no thread with FP registers yet - the kernel is
+// soft-float and the FPU stays off until programs (context.rs there) -
+// so there is nothing for this check to keep.
+#[cfg(not(target_arch = "loongarch64"))]
+mod fpu;
 mod system;
 mod user;
 pub use system::{pressure, serial, smp, wakeups};
-pub use user::{files, ipc, kill, user};
-#[cfg(target_arch = "aarch64")]
+pub use user::{debugger, files, ipc, kill, user};
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub use user::disk;
+
+/// `selftest=quick` on the kernel's command line (K259): a boot for use,
+/// not for testing. The memory checks (`run`) and the timer's still run
+/// - they are quick, and a machine whose memory or tick is wrong should
+/// stop before anything else starts - but the checks that start threads,
+/// programs and services of their own (threads, CPUs, wake-ups, memory
+/// pressure, the serial interrupt, programs, IPC, files, kill, the first
+/// disk) are left out: they check the kernel's wiring, which the tests
+/// do on every change, not this machine. Off unless asked for: no test's
+/// boot has the option, so every `[selftest]` line a check looks for is
+/// still printed.
+static QUICK: AtomicBool = AtomicBool::new(false);
+
+/// Called for the command line's `selftest=quick`.
+pub fn set_quick() {
+    QUICK.store(true, Ordering::Relaxed);
+}
+
+/// Whether this boot runs every self-test (the default) or only the
+/// quick ones.
+pub fn full() -> bool {
+    !QUICK.load(Ordering::Relaxed)
+}
+
+/// What a quick boot says instead of the checks it leaves out - not a
+/// `[selftest]` line, so nothing counting those mistakes it for one.
+pub fn say_skipped() {
+    kprintln!("[kernel] self-tests: the quick ones only (selftest=quick) - threads, CPUs, programs, IPC, files and kill not checked this boot");
+}
 
 pub fn run() {
     frames();
@@ -433,4 +467,8 @@ pub fn threads() {
     assert_eq!(mm::stack_slots_used(), slots, "thread churn leaked stack slots");
     assert_eq!(threads::count(), 2, "only boot and idle should remain");
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
+
+    // 5. The FP and vector registers, each thread's own (hardfloat-1).
+    #[cfg(not(target_arch = "loongarch64"))]
+    fpu::fpu();
 }

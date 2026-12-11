@@ -30,3 +30,25 @@ rustflags = [
     # A frame record (x29) in every function, as on x86_64.
     "-C", "force-frame-pointers=yes",
 ]
+
+# RISC-V 64 (K169): `cargo build --target riscv64imac-unknown-none-elf`.
+# "imac", not "gc": no floating-point registers in the kernel, for the
+# reason given for x86's SSE and AArch64's "softfloat" above. The default
+# code model, "medium" (medany), finds everything relative to where the
+# code runs, within 2 GiB - which works at any address, the top 2 GiB
+# included.
+[target.riscv64imac-unknown-none-elf]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+]
+
+# LoongArch64 (K170): `cargo build --target loongarch64-unknown-none-softfloat`.
+# "softfloat": no floating-point registers in the kernel, as on the
+# others. The default code model ("normal": pcalau12i and an offset)
+# reaches 2 GiB either side of the code, which works in the top 2 GiB.
+[target.loongarch64-unknown-none-softfloat]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+]

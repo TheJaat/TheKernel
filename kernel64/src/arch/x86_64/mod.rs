@@ -4,9 +4,10 @@ mod apic;
 mod controller;
 pub mod cmos;
 pub mod context;
+pub mod debugregs;
 mod entry;
 mod gdt;
-mod idt;
+pub mod idt;
 pub mod percpu;
 pub mod mmu;
 pub mod pci;
@@ -255,6 +256,16 @@ pub fn breakpoint() {
 
 /// Set once, by the CPU that is stopping the system.
 static STOPPING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Which CPU that is: its initial APIC id, from CPUID (`hardware_id`).
+static STOPPER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// This CPU's initial APIC id, from CPUID - not from GS, which a CPU
+/// stopped where it stood may have a program's in, and not from the
+/// local APIC, which may not be mapped yet.
+fn hardware_id() -> u32 {
+    // CPUID leaf 1 is on every x86_64 CPU and touches no memory.
+    core::arch::x86_64::__cpuid(1).ebx >> 24
+}
 
 /// Stops every other CPU, where it stands, for good. For the CPU that
 /// is about to report why the kernel cannot go on: the others must not
@@ -270,6 +281,7 @@ pub fn stop_other_cpus() {
     if STOPPING.swap(true, Ordering::AcqRel) {
         halt_forever();
     }
+    STOPPER.store(hardware_id(), Ordering::Release);
     smp::nmi_others();
     // Long enough for them to get there. Not `delay_us`: it needs the
     // clock's speed, and this may be called before that is measured.
@@ -285,7 +297,21 @@ pub fn stopping() -> bool {
 
 /// Stops this CPU for good. `hlt` waits for an interrupt; with
 /// interrupts disabled only an NMI can wake it, hence the loop.
+///
+/// On the CPU that is stopping the system (`stop_other_cpus`: a panic,
+/// a CPU exception the kernel cannot survive, init's end), its last
+/// words go into the firmware's variable first (K224,
+/// `logtap::to_firmware`), for the next boot: one place, so that no way
+/// of stopping misses it - under OVMF the record in memory (K188) does
+/// not survive even a warm reset. Every other CPU here was stopped by
+/// it and only halts. Safe as things stand then: interrupts are off,
+/// the others halted, and the write waits for nothing (`efi`); written
+/// once, whoever asks again (the panic's own earlier call).
 pub fn halt_forever() -> ! {
+    use core::sync::atomic::Ordering;
+    if stopping() && STOPPER.load(Ordering::Acquire) == hardware_id() {
+        crate::logtap::to_firmware();
+    }
     loop {
         // SAFETY: cli and hlt touch no memory; this CPU simply stops.
         unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
@@ -308,6 +334,14 @@ pub mod fault_tests {
     /// The CPU cannot push the exception frame, so delivering *that*
     /// page fault fails too - a double fault, which only works because
     /// its handler runs on its own IST stack.
+    /// `ud2`: an invalid opcode, a CPU exception (#UD, 6) the kernel
+    /// does not recover from.
+    #[cfg(feature = "fault-ud")]
+    pub fn invalid_opcode() {
+        // SAFETY: none - this is meant to fault.
+        unsafe { core::arch::asm!("ud2", options(nomem, nostack)) }
+    }
+
     pub fn double_fault() -> ! {
         // SAFETY: none - this is meant to fault, and never returns.
         unsafe { core::arch::asm!("mov rsp, 0x4000000000", "int3", options(noreturn)) }

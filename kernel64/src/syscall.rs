@@ -76,8 +76,11 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2]),
             call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
             call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
+            call::MACHINE_INFO => ipc::machine_info(args[0], args[1], args[2]),
             call::PROCESS_LIST => ipc::process_list(args[0], args[1], args[2]),
             call::PROCESS_SPAWN_IMAGE => ipc::spawn_image(args[0], args[1], args[2]),
+            call::PROCESS_PREPARE => ipc::prepare(args[0], args[1], args[2]),
+            call::PROCESS_EXEC => ipc::exec(args[0], args[1], args[2]),
             call::PROCESS_KILL => ipc::kill(args[0]),
             call::PROCESS_DEBUG => crate::debug::call(args[0], args[1], args[2], args[3], args[4]),
             call::MEMORY_SIZE => ipc::memory_size(args[0]),
@@ -219,6 +222,7 @@ fn allocates(number: u64) -> bool {
             | call::HANDLE_DUPLICATE
             | call::PROCESS_SPAWN
             | call::PROCESS_SPAWN_IMAGE
+            | call::PROCESS_PREPARE
             | call::THREAD_CREATE
             | call::MEMORY_CREATE
             | call::MEMORY_MAP

@@ -37,7 +37,7 @@
 //! Either the shootdown sees the CPU, and interrupts it, or the CPU sees
 //! the new generation, and forgets.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use kernel64::smp::MAX_CPUS;
 
@@ -51,8 +51,9 @@ pub struct Space {
     /// Never the same for two spaces, so a record names one space even
     /// after its tag passed to another.
     id: u64,
-    /// 0: none (the pool was empty); forgotten at every switch.
-    tag: u16,
+    /// 0: none (the pool was empty, or given back by `release`);
+    /// forgotten at every switch.
+    tag: AtomicU16,
     /// Moved by every shootdown of its tables on x86 (above).
     generation: AtomicU64,
 }
@@ -88,7 +89,28 @@ impl Space {
                 (n * 64 + bit + 1) as u16
             })
         };
-        Space { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), tag, generation: AtomicU64::new(0) }
+        Space { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), tag: AtomicU16::new(tag), generation: AtomicU64::new(0) }
+    }
+
+    /// Gives its tag back now, not when the space goes (J57): for the
+    /// record an exec replaced, once none of its threads is on any CPU -
+    /// a stub may live long (a parent's handle), and tags are few. A
+    /// space without a tag is still correct, only forgotten at every
+    /// switch.
+    pub fn release(&self) {
+        let tag = self.tag.swap(0, Ordering::AcqRel);
+        if tag != 0 {
+            free_tag(tag);
+        }
+    }
+
+    /// Its tag: 0 for none.
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+    pub fn tag(&self) -> u16 {
+        // An atomic since J57 (j57-4): an exec's stub gives its tag back
+        // early (`release`), and reads 0 from then on - a stub runs no
+        // thread, so a shootdown under ASID 0 for it is enough.
+        self.tag.load(Ordering::Acquire)
     }
 
     /// A shootdown of its tables (x86): the CPUs not running them now
@@ -106,30 +128,32 @@ impl Default for Space {
 
 impl Drop for Space {
     fn drop(&mut self) {
-        if self.tag == 0 {
-            return;
-        }
-        // On AArch64 every CPU forgets the tag's entries now; on x86 each
-        // CPU does when its record says another space had the tag.
-        crate::arch::mmu::forget_tag(self.tag);
-        let n = usize::from(self.tag) - 1;
-        FREE.lock()[n / 64] |= 1 << (n % 64);
+        self.release();
     }
+}
+
+/// A tag given back: forgotten (on AArch64 by every CPU now; on x86 by
+/// each CPU when its record says another space had the tag), and free.
+fn free_tag(tag: u16) {
+    crate::arch::mmu::forget_tag(tag);
+    let n = usize::from(tag) - 1;
+    FREE.lock()[n / 64] |= 1 << (n % 64);
 }
 
 /// This CPU is about to run `space` (its tables already marked as this
 /// CPU's in threads.rs): its tag, and whether the CPU must first forget
 /// what it holds under it.
 pub fn enter(cpu: usize, space: &Space) -> (u16, bool) {
-    if space.tag == 0 {
+    let tag = space.tag.load(Ordering::Acquire);
+    if tag == 0 {
         return (0, true);
     }
     let now = (space.id, space.generation.load(Ordering::SeqCst));
     let mut records = RECORDS[cpu].lock();
-    let record = &mut records[usize::from(space.tag)];
+    let record = &mut records[usize::from(tag)];
     let forget = *record != now;
     *record = now;
-    (space.tag, forget)
+    (tag, forget)
 }
 
 /// Counts for the boot's report: switches that kept the TLB, and those

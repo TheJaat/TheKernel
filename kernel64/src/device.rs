@@ -38,7 +38,7 @@ pub enum Bus {
     Pci(kernel64::pci::Address),
     /// A place in memory the device tree describes: its registers, and
     /// the interrupt the tree names for it, if any.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     Mmio { start: u64, size: u64, interrupt: Option<u32>, edge: bool },
 }
 
@@ -51,6 +51,12 @@ pub struct Device {
     interrupts: SpinLock<Vec<(u64, u16, &'static InterruptLine)>>,
     /// DMA pages given for it so far, at most op::DMA_PAGES_MAX.
     dma_pages: AtomicU64,
+    /// A display controller's screens' pages alive now (K232,
+    /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
+    /// gives its pages back when it is freed (`ScreensGrant`), so a
+    /// restarted driver - or one that lays its screens out again - has
+    /// the whole budget, not what earlier ones left.
+    screen_pages: Arc<AtomicU64>,
     /// Whether its decoding is on (PCI).
     decoding: AtomicBool,
     /// Whether its DMA sees the CPUs' caches (K164): if not, its driver
@@ -59,6 +65,36 @@ pub struct Device {
     /// The bus-master object its driver holds, if one is alive (K77):
     /// bus mastering is on exactly while one is.
     master: SpinLock<Weak<BusMaster>>,
+    /// The program that last asked for one of its BARs or its interrupt
+    /// - its driver (K227, for `machine_info`'s list): its id and name.
+    /// Only noted, never used to decide anything.
+    driver: SpinLock<Option<(u64, alloc::string::String)>>,
+}
+
+/// A display controller's screens' hold on its device (K232): the
+/// pages counted in its budget, and the runs mapped for it in the
+/// IOMMU. Kept by the screens' memory object, and given back when the
+/// object is freed - the last handle closed, its maps gone - so that a
+/// driver restarted any number of times has its whole budget.
+struct ScreensGrant {
+    budget: Arc<AtomicU64>,
+    pages: u64,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    address: kernel64::pci::Address,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    runs: Vec<(u64, u64)>,
+}
+
+impl Drop for ScreensGrant {
+    fn drop(&mut self) {
+        // The device's view first (it reaches the frames no more once
+        // this returns), then the budget.
+        #[cfg(target_arch = "x86_64")]
+        for &(physical, run) in &self.runs {
+            crate::iommu::unmap(self.address, physical, run);
+        }
+        self.budget.fetch_sub(self.pages, Ordering::AcqRel);
+    }
 }
 
 /// While one of these is alive - a driver's handle to it, or a copy -
@@ -85,16 +121,22 @@ impl Drop for BusMaster {
 }
 
 /// The device's bus-master object: the one alive, or a new one, with
-/// bus mastering switched on.
-fn bus_master(device: &Arc<Device>) -> Arc<BusMaster> {
+/// bus mastering switched on - once the IOMMU that will translate it is
+/// ready (devices::may_master: waited for, where the kernel keeps an
+/// IOMMU that is itself a PCI function).
+#[allow(irrefutable_let_patterns)] // a PC's devices are all on PCI
+fn bus_master(device: &Arc<Device>) -> Result<Arc<BusMaster>, Error> {
+    if let Bus::Pci(address) = device.bus {
+        crate::devices::may_master(address)?;
+    }
     let mut held = device.master.lock();
     if let Some(alive) = held.upgrade() {
-        return alive;
+        return Ok(alive);
     }
     let made = Arc::new(BusMaster { device: Arc::clone(device) });
     *held = Arc::downgrade(&made);
     switch_bus_master(device, true);
-    made
+    Ok(made)
 }
 
 fn switch_bus_master(device: &Device, on: bool) {
@@ -102,7 +144,7 @@ fn switch_bus_master(device: &Device, on: bool) {
         Bus::Pci(address) => crate::devices::bus_master(address, on),
         // A virtio place in memory has no such switch: its DMA is the
         // driver's queues, which the next driver resets.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => {}
     }
 }
@@ -114,9 +156,17 @@ impl Device {
             coherent,
             interrupts: SpinLock::new(Vec::new()),
             dma_pages: AtomicU64::new(0),
+            screen_pages: Arc::new(AtomicU64::new(0)),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
+            driver: SpinLock::new(None),
         }
+    }
+
+    /// Its driver, if one has asked for its BARs or interrupt: the
+    /// process's id and name, whether or not it still runs.
+    pub fn driver(&self) -> Option<(u64, alloc::string::String)> {
+        self.driver.lock().clone()
     }
 
     /// The kind of interrupt it was given, if any.
@@ -151,6 +201,68 @@ impl Device {
         Ok(line)
     }
 
+    /// A display controller's screens (K232, DMA_PIECES): `pages` in
+    /// runs of at most DMA_PAGES_MAX, each mapped for it as `dma` maps
+    /// its one. Only a display controller (PCI class 3): no other device
+    /// needs a buffer bigger than DMA_PAGES_MAX.
+    fn dma_pieces(&self, pages: u64) -> Result<(MemoryObject, Vec<(u64, u64)>), Error> {
+        let address = match self.bus {
+            Bus::Pci(address) => address,
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            Bus::Mmio { .. } => return Err(Error::NotFound),
+        };
+        if crate::devices::config_read(address, 0x0B, 1) != Ok(3) {
+            return Err(Error::NotFound);
+        }
+        if pages == 0 || pages > op::SCREENS_PAGES_MAX {
+            return Err(Error::InvalidArgument);
+        }
+        let before = self.screen_pages.fetch_add(pages, Ordering::AcqRel);
+        if before + pages > op::SCREENS_PAGES_MAX {
+            self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
+            return Err(Error::InvalidArgument);
+        }
+        let (mut memory, runs) = MemoryObject::pieces(pages, op::DMA_PAGES_MAX, op::PIECES_MAX).ok_or_else(|| {
+            self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
+            Error::OutOfMemory
+        })?;
+        if !self.coherent {
+            // (Every frame of it, whatever the run.)
+            uncached_for_device(&mut memory, runs[0].0, pages);
+        }
+        #[cfg(target_arch = "x86_64")]
+        for &(physical, run) in &runs {
+            if !crate::iommu::map_own(address, physical, run) {
+                kprintln!("[iommu] {address}: its screens' memory could not be mapped for it");
+            }
+        }
+        let mut held = Vec::new();
+        held.try_reserve_exact(runs.len()).map_err(|_| Error::OutOfMemory)?;
+        held.extend_from_slice(&runs);
+        memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held }));
+        Ok((memory, runs))
+    }
+
+    /// Asks for a quarter of the screens' budget nine times, freeing
+    /// each before the next: with the budget given back (ScreensGrant)
+    /// every ask succeeds and nothing is counted after; without it the
+    /// fifth fails. Run once per display controller, before its driver
+    /// has anything. How many asks succeeded, or what went wrong.
+    pub fn screens_selftest(&self) -> Result<u32, &'static str> {
+        const TIMES: u32 = 9;
+        for _ in 0..TIMES {
+            let (memory, runs) = self.dma_pieces(op::SCREENS_PAGES_MAX / 4).map_err(|_| "an ask was refused: the budget was not given back")?;
+            if runs.iter().map(|r| r.1).sum::<u64>() != op::SCREENS_PAGES_MAX / 4 {
+                return Err("its runs do not add up to what was asked");
+            }
+            drop(memory);
+        }
+        match self.screen_pages.load(Ordering::Acquire) {
+            0 => Ok(TIMES),
+            _ => Err("pages still counted after every object was freed"),
+        }
+    }
+
     /// Contiguous memory for it to DMA to, and where it is - mapped for
     /// it, one to one, in the IOMMU if there is one (K27).
     fn dma(&self, pages: u64) -> Result<(MemoryObject, u64), Error> {
@@ -169,10 +281,14 @@ impl Device {
         if !self.coherent {
             uncached_for_device(&mut memory, physical, pages);
         }
-        // (On the PC every device is a PCI function.)
-        #[cfg(target_arch = "x86_64")]
-        {
-            let Bus::Pci(address) = self.bus;
+        // A PCI function's, in its IOMMU domain if it has one (K27,
+        // K221). (A device the tree describes is behind no IOMMU here.)
+        let function = match self.bus {
+            Bus::Pci(address) => Some(address),
+            #[allow(unreachable_patterns)] // the PC has no other kind
+            _ => None,
+        };
+        if let Some(address) = function {
             if !crate::iommu::map_own(address, physical, pages) {
                 kprintln!("[iommu] {address}: its DMA memory could not be mapped for it");
             }
@@ -223,28 +339,31 @@ pub static DMA_UNCACHED: AtomicU64 = AtomicU64::new(0);
 
 /// Memory of a program's mapped for its device (K80): the device reaches
 /// it, at `at`, while this is alive - a driver's handle, or a copy. The
-/// object is held, so its frames stay its own and stay put; and counted
-/// as a writable mapping, so it cannot be sealed meanwhile. Dropped, the
-/// mapping goes, and the device's cached translations with it.
+/// object is held, so its frames stay its own and stay put; and, if the
+/// device may write it, counted as a writable mapping, so it cannot be
+/// sealed meanwhile. Dropped, the mapping goes, and the device's cached
+/// translations with it.
 pub struct DmaMapping {
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     address: kernel64::pci::Address,
     memory: Arc<MemoryObject>,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     at: u64,
+    write: bool,
 }
 
 impl Drop for DmaMapping {
     fn drop(&mut self) {
-        #[cfg(target_arch = "x86_64")]
         crate::iommu::unmap(self.address, self.at, self.memory.frames().len() as u64);
-        self.memory.writable_unmapped();
+        if self.write {
+            self.memory.writable_unmapped();
+        }
     }
 }
 
 /// abi::device::DMA_MAP: memory object `handle` mapped for `device`,
-/// below 2^`bits` in its addresses.
-fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64) -> Result<DmaMapping, Error> {
+/// below 2^`bits` in its addresses; for the device to write too if
+/// `write` (the handle held WRITE), else only to read (K221: a client's
+/// memory lent read-only, a disk write's data).
+fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64, write: bool) -> Result<DmaMapping, Error> {
     let limit = match bits {
         0 | 64 => u64::MAX,
         // A device that cannot reach a page's worth of addresses is none.
@@ -261,20 +380,16 @@ fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64) -> Result<DmaM
         #[allow(unreachable_patterns)] // the PC has no other kind
         _ => return Err(Error::NotFound),
     };
-    if !memory.writable_mapped() {
+    if write && !memory.writable_mapped() {
         return Err(Error::AccessDenied); // sealed
     }
-    #[cfg(target_arch = "x86_64")]
-    let at = crate::iommu::map(address, memory.frames(), limit);
-    #[cfg(not(target_arch = "x86_64"))]
-    let at: Option<u64> = {
-        let _ = limit;
-        None
-    };
+    let at = crate::iommu::map(address, memory.frames(), limit, write);
     match at {
-        Some(at) => Ok(DmaMapping { address, memory, at }),
+        Some(at) => Ok(DmaMapping { address, memory, at, write }),
         None => {
-            memory.writable_unmapped();
+            if write {
+                memory.writable_unmapped();
+            }
             // No IOMMU (or no room in the device's addresses).
             Err(Error::NotFound)
         }
@@ -291,10 +406,15 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         Object::Device(device) => Arc::clone(device),
         _ => return Err(Error::WrongType),
     };
-    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP) {
+    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES) {
         return Err(Error::TooManyHandles);
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
+    // Its driver is who asks for its registers or its interrupt: init,
+    // which hands it out and keeps its DMA memory, asks for neither.
+    if matches!(which, op::BAR | op::INTERRUPT) {
+        *device.driver.lock() = Some((process.pid, process.name.clone()));
+    }
     match which {
         op::CONFIG_READ => config_read(&device, argument),
         op::BAR => {
@@ -317,16 +437,34 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             crate::process::copy_to_user(out, &physical.to_le_bytes())?;
             insert(Object::Memory(Arc::new(memory)))
         }
-        op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device))),
+        op::DMA_PIECES => {
+            // How many runs, then each run's address and pages.
+            let room = 8 * (1 + 2 * op::PIECES_MAX) as u64;
+            crate::process::check_writable(out, room)?;
+            let (memory, runs) = device.dma_pieces(argument)?;
+            let mut words: Vec<u8> = Vec::new();
+            words.try_reserve_exact(room as usize).map_err(|_| Error::OutOfMemory)?;
+            words.extend_from_slice(&(runs.len() as u64).to_le_bytes());
+            for (physical, pages) in runs {
+                words.extend_from_slice(&physical.to_le_bytes());
+                words.extend_from_slice(&pages.to_le_bytes());
+            }
+            crate::process::copy_to_user(out, &words)?;
+            insert(Object::Memory(Arc::new(memory)))
+        }
+        op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device)?)),
         op::DMA_MAP => {
             let bits = crate::process::copy_from_user(out, 8)?;
             let bits = u64::from_le_bytes(bits[..8].try_into().map_err(|_| Error::BadAddress)?);
-            let memory = match process.handles.lock().get(argument, Rights(abi::rights::WRITE))? {
+            let write = process.handles.lock().rights(argument)?.contains(Rights(abi::rights::WRITE));
+            let memory = match process.handles.lock().get(argument, Rights(abi::rights::READ))? {
                 Object::Memory(memory) => Arc::clone(memory),
                 _ => return Err(Error::WrongType),
             };
-            let mapping = dma_map(&device, memory, bits)?;
-            crate::process::copy_to_user(out, &mapping.at.to_le_bytes())?;
+            let mapping = dma_map(&device, memory, bits, write)?;
+            // Bit 0 of the (page-aligned) address: the device may only
+            // read - the driver must not hand it memory to fill.
+            crate::process::copy_to_user(out, &(mapping.at | u64::from(!write)).to_le_bytes())?;
             insert(Object::DmaMapping(Arc::new(mapping)))
         }
         op::COHERENT => Ok(u64::from(device.coherent)),
@@ -338,7 +476,7 @@ fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
     match device.bus {
         Bus::Pci(address) => crate::devices::config_read(address, argument & 0xFFFF, argument >> 16),
         // A place in memory has no configuration space: its registers are all.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => Err(Error::InvalidArgument),
     }
 }
@@ -346,7 +484,7 @@ fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
 fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
     match device.bus {
         Bus::Pci(_) => crate::devices::bar(device, n),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::bar(device, n),
     }
 }
@@ -354,7 +492,7 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
 fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static InterruptLine, Error> {
     match device.bus {
         Bus::Pci(_) => crate::devices::interrupt(device, kind, index),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
     }
 }

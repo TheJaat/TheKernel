@@ -376,3 +376,15 @@ pub unsafe fn load_thread_pointer(value: u64) {
     let value = if value < abi::USER_END { value } else { 0 };
     super::mmu::write_msr(FS_BASE, value);
 }
+
+/// What a thread's record keeps of its FP registers: nothing on this
+/// CPU, whose switch saves them itself (FXSAVE/XSAVE in the switch frame). RISC-V keeps them in
+/// the record instead (arch/riscv64/context.rs).
+#[derive(Default)]
+pub struct FpArea;
+
+/// Nothing to do here: see `FpArea`.
+pub fn fp_leave(_area: &mut FpArea) {}
+
+/// Nothing to do here: see `FpArea`.
+pub fn fp_enter(_area: &FpArea) {}

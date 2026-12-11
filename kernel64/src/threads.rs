@@ -89,11 +89,19 @@ struct Thread {
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
+    /// Its floating-point registers while it is not running, on a CPU
+    /// that keeps them here rather than in the switch frame (RISC-V:
+    /// arch/riscv64/context.rs; empty on the others).
+    fp: context::FpArea,
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
     /// ROBUST_LIST_SET (K211): its list of the robust mutexes it holds,
     /// walked when it ends (futex::release_robust); 0 for none.
     robust_list: u64,
+    /// The thread doing its process's exec (J57): its waits are not cut
+    /// short, by the exec's stopping of the others or by a kill (which
+    /// the exec carries to the new program).
+    execing: bool,
     /// Serving a call (K199): it took a call's request and has not yet
     /// waited with none left (`serve_at`, `served`). Its next send is
     /// then most likely the answer its caller waits for, and its next
@@ -116,7 +124,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -543,6 +551,11 @@ pub fn try_spawn_in(
         .as_ref()
         .map_or((kernel64::sched::DEFAULT, kernel64::smp::CpuSet::ALL), |p| (p.sched_priority() as i8, p.sched_affinity_set()));
     let process_group = process.as_ref().map(|p| p.sched_group());
+    // Counted until it is reaped, off every CPU (J57: what an exec's old
+    // record waits for before its tables and tag go).
+    if let Some(process) = &process {
+        process.thread_made();
+    }
     let thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
     let handle = thread.handle();
     let id = {
@@ -572,6 +585,19 @@ pub fn set_pointer(value: u64) {
     // neither FS nor TPIDR_EL0.
     unsafe { context::load_thread_pointer(value) };
     arch::restore_interrupts(were_enabled);
+}
+
+/// The running thread's thread pointer, as its record has it: for a
+/// CPU whose thread pointer is an ordinary register (RISC-V's `tp`),
+/// which the kernel puts in a program's first frame rather than load
+/// at every switch (arch/riscv64/mod.rs, `enter_user`).
+#[cfg(target_arch = "riscv64")]
+pub fn pointer() -> u64 {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: the running thread's own field; only this CPU touches it.
+    let value = unsafe { (*here()).pointer };
+    arch::restore_interrupts(were_enabled);
+    value
 }
 
 /// SIGNAL_STACK: the running thread's signal stack, `size` bytes from
@@ -626,6 +652,23 @@ pub fn set_refuses_signals(refuse: u64) -> Result<u64, abi::Error> {
 }
 
 /// Whether the running thread takes its process's signals.
+/// Marks the running thread as its process's exec (J57).
+pub fn set_execing() {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).execing = true };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// Whether the running thread is doing its process's exec (J57).
+pub fn execing() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let execing = unsafe { (*here()).execing };
+    arch::restore_interrupts(were_enabled);
+    execing
+}
+
 pub fn takes_signals() -> bool {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: as in `set_pointer`.
@@ -908,7 +951,10 @@ pub fn join(id: ThreadId) {
 fn being_killed() -> bool {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: as in `charge`.
-    let killed = unsafe { (*here()).process.as_ref() }.is_some_and(|p| p.kill_requested());
+    // Or, while its process execs, any thread but the exec's own is to
+    // stop (J57) - and the exec's own is not cut short, even by a kill,
+    // which the exec carries to the new program.
+    let killed = unsafe { !(*here()).execing && (*here()).process.as_ref().is_some_and(|p| p.must_stop()) };
     arch::restore_interrupts(were_enabled);
     killed
 }
@@ -919,7 +965,10 @@ fn being_killed() -> bool {
 /// Interrupted, and on the way back to user mode the process ends, or
 /// the signal is delivered.
 fn interrupted() -> bool {
-    being_killed() || crate::process::signal_waiting() || interrupt_asked()
+    // The thread doing an exec (J57) waits for its process's other
+    // threads to go, and nothing cuts that short: a kill or a signal is
+    // carried to the new program, and decided there.
+    !execing() && (being_killed() || crate::process::signal_waiting() || interrupt_asked())
 }
 
 /// Whether the running thread was asked to stop its wait (J59,
@@ -988,7 +1037,7 @@ fn schedule_as(yielding: bool) {
     match decision {
         // SAFETY: as above; it stays, so it is still this CPU's.
         None => unsafe { (*leaving).leaving.store(false, Ordering::Release) },
-        Some((Switch { .. }, from, to)) => {
+        Some((Switch { to: arriving, .. }, from, to)) => {
             debug_assert_eq!(from, leaving as usize);
             // A program may change its own thread pointer on AArch64
             // (TPIDR_EL0 is writable at EL0): what it holds now is the
@@ -998,6 +1047,9 @@ fn schedule_as(yielding: bool) {
                 // SAFETY: as above: not yet saved, so still this CPU's.
                 unsafe { (*leaving).pointer = value };
             }
+            // Its FP registers, where the CPU keeps them in the record.
+            // SAFETY: as above: not yet saved, so still this CPU's.
+            context::fp_leave(unsafe { &mut (*leaving).fp });
             // SAFETY: as above; only an address is taken here, written
             // by the switch before `switched` clears the flag.
             let save = unsafe { &raw mut (*leaving).rsp };
@@ -1015,6 +1067,8 @@ fn schedule_as(yielding: bool) {
             // SAFETY: its last CPU is done with it (Acquire above), and
             // no other CPU touches it while it is this CPU's to run.
             let next = unsafe { &*next };
+            // Its FP registers back (or none readable), kernel threads too.
+            context::fp_enter(&next.fp);
             if next.process.is_some() {
                 // SAFETY: as in `set_pointer`. Kernel threads leave it
                 // as it is: it is only read in user mode.
@@ -1038,6 +1092,9 @@ fn schedule_as(yielding: bool) {
             if let Some(top) = next.stack_top {
                 syscall::set_kernel_stack(top);
             }
+            // The debug registers: the arriving thread's process's
+            // breakpoints and watchpoints, its step - or none (K262).
+            crate::debug::switching(next.process.as_ref(), arriving);
             // SeqCst: a CPU removing a mapping from these tables reads
             // this after its removal (tlb.rs); either it sees this CPU
             // here, or this CPU's walk of the tables sees the removal.
@@ -1136,8 +1193,13 @@ fn reap() {
         return;
     }
     let count = dead.len();
-    for (id, thread) in dead {
+    for (id, mut thread) in dead {
+        let process = thread.process.take();
         drop(thread); // outside the lock: freeing stacks takes other locks
+        // Off every CPU, its stack gone: its process told (J57).
+        if let Some(process) = process {
+            crate::process::thread_reaped(process);
+        }
         let forgotten = policy.remove(id);
         debug_assert!(forgotten, "thread {id} reaped twice");
     }

@@ -27,6 +27,19 @@
 # the caches whatever the tree says: this shows the drivers work on
 # uncached memory, not that a stale cache would have broken them.)
 #
+# SMMU=1 (K221): the same four behind QEMU virt's SMMUv3 (`iommu=smmuv3`):
+# each controller's DMA and its messages translated through the SMMU,
+# each device in a domain of its own; the queued disk drivers (ahci,
+# nvme, blk) giving their controllers the clients' memory itself (K80);
+# and no refusal but one: QEMU's edu device, on the AHCI machine, whose
+# driver (`user/src/bin/edu.rs`, among AArch64's programs since
+# `iommu-4`) checks its own DMA memory and a page mapped for it, then
+# writes there after the mapping closed - the SMMU refuses that write
+# and the kernel says so, from the event queue (at CPU 0's next tick).
+# With GICv2's v2m frame the kernel also says that a device's messages
+# are not isolated (any of the frame's interrupts); with an ITS it does
+# not.
+#
 # GIC=3 (K207): the same three on a GICv3 machine, which has no v2m
 # frame but an ITS: each driver's messages become LPIs, and the ITS
 # tells the devices apart by their requester IDs - each behind its own
@@ -86,6 +99,15 @@ if [ "${NONCOHERENT:-0}" = 1 ]; then
     HOW=", on a bridge whose devices do not see the caches (their DMA memory uncached)"
 fi
 
+SMMU_MACHINE=
+EDU=
+if [ "${SMMU:-0}" = 1 ]; then
+    SMMU_MACHINE=,iommu=smmuv3
+    # edu's DMA reaches 32 bits of address (its default is 28).
+    EDU="-device edu,dma_mask=0xffffffff"
+    HOW="$HOW, behind an SMMUv3 (each device's DMA translated)"
+fi
+
 typed="$(step info 'disk')"
 typed="$typed $(step check 'disk check')"
 typed="$typed $(step files 'cat welcome' 'wc long')"
@@ -96,9 +118,9 @@ typed="$typed $(keys 'echo == end ==') ret ~"
 echo "Booting AArch64 four times with the disk on PCI: AHCI, NVMe, a USB stick on xHCI and a legacy virtio disk$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)..."
 boot() { # boot NAME QEMU_ARGS
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
-    KEYS="$typed" MACHINE="$GIC_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+    KEYS="$typed" MACHINE="$GIC_MACHINE$SMMU_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
-boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0" &
+boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0 $EDU" &
 AHCI=$!
 boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down" &
 NVME=$!
@@ -159,12 +181,46 @@ for machine in ahci nvme usb legacy; do
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the disk"
-    has $machine info '^disk: 24576 sectors of 512 bytes \(12288 KiB\)$' "the disk's size is wrong"
+    has $machine info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the disk's size is wrong"
     has $machine check '^disk check: all [0-9]+ checks passed$' "disk check failed"
     has $machine files '^Hello from the host$' "a file on the disk could not be read"
     has $machine files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
     has $machine files '\[init\] started wc for the shell, from a file' "wc was not loaded from the disk"
     has $machine write '^kept$' "a file written could not be read back"
+    if [ -n "$SMMU_MACHINE" ]; then
+        logged $machine '^\[iommu\] SMMUv3 at 0x9050000: 4-level tables, [0-9]+ domains, 15-bit stream IDs$' "the kernel did not find the SMMU"
+        logged $machine '^\[iommu\] translation on: each device reaches only the memory given to it$' "the SMMU's translation was not switched on"
+        # ahci and nvme mapped the clients' memory; the USB stick's
+        # driver copies (it is not a block_service queue), and so does
+        # blk for a legacy virtio disk, which ignores the IOMMU.
+        [ $machine = usb ] || [ $machine = legacy ] || logged $machine '\[block\] clients. memory mapped for the device through the IOMMU \(K80\): no copies$' \
+            "$driver copied the clients' memory instead of mapping it for its controller"
+        # GICv2m cannot tell devices' messages apart; the kernel says so.
+        if [ "${GIC:-2}" = 3 ]; then
+            tr -d '\r' < "$LOG.$machine" | grep -aq '^\[iommu\] MSIs through GICv2m' && fail "$machine: the v2m line on a machine with an ITS"
+        else
+            logged $machine '^\[iommu\] MSIs through GICv2m: a device can raise any of the frame.s interrupts' "the kernel did not say v2m's messages are not isolated"
+        fi
+        refusals=$(tr -d '\r' < "$LOG.$machine" | grep -ac '\[iommu\] refused')
+        if [ $machine = ahci ]; then
+            # edu, beside the AHCI controller: what it may reach, and
+            # its one write after the mapping closed refused, at the page
+            # the mapping had - nobody else's DMA.
+            logged $machine '\[edu\] its own DMA memory: a pattern to the device and back$' "edu's own DMA memory did not work through the SMMU"
+            logged $machine '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's page was not mapped for the device (K80)"
+            logged $machine '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
+            logged $machine '\[edu\] after the mapping closed, the device.s write did not land$' "the device wrote a page no longer mapped for it"
+            logged $machine '\[edu\] all passed$' "edu's checks did not all pass"
+            tr -d '\r' < "$LOG.$machine" | grep -aq '\[edu\] FAILED' && fail "$machine: edu failed"
+            edu=$(tr -d '\r' < "$LOG.$machine" | sed -n 's/^\[pci\] \([0-9a-f:.]*\) 1234:11e8 .*/\1/p' | head -1)
+            [ -n "$edu" ] || fail "$machine: the edu device was not found on the bus"
+            at=$(tr -d '\r' < "$LOG.$machine" | sed -n 's/.*\[edu\] a page of its own mapped for the device at \(0x[0-9a-f]*\)$/\1/p' | head -1)
+            logged $machine "\\[iommu\\] refused: $edu writing $at - " "the SMMU did not say it refused edu's write to $at"
+            [ "$refusals" = 1 ] || fail "$machine: DMA other than edu's last write was refused ($refusals refusals)"
+        else
+            [ "$refusals" = 0 ] || fail "$machine: the SMMU refused a device's DMA ($refusals refusals)"
+        fi
+    fi
     [ "$("$TFSTOOL" get "$DISK.$machine" saved 2>&1)" = "kept" ] || fail "$machine: \"saved\" on the disk does not hold \"kept\""
 done
 
@@ -172,7 +228,7 @@ done
 # a message.
 logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI' \
     "ahci was not given the controller's registers and a message interrupt"
-logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, 24576 sectors \(12 MiB\), .*MSI' \
+logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, 32768 sectors \(16 MiB\), .*MSI' \
     "ahci did not find the disk on port 0"
 logged nvme '^\[nvme\] 03:00\.0 [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "nvme was not given the controller's registers and an MSI-X interrupt"
@@ -183,6 +239,6 @@ logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X wa
 # the first page is the PC's legacy ports), and driven through them.
 logged legacy '^\[blk\] 01:00\.0 1af4:1001: ports 0x1000\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "the legacy virtio disk was not given its ports in the bridge's I/O window"
-logged legacy '^\[blk\] virtio disk at 01:00\.0: 24576 sectors \(12288 KiB\).*MSI-X interrupts$' "blk did not drive the legacy virtio disk through its ports"
+logged legacy '^\[blk\] virtio disk at 01:00\.0: 32768 sectors \(16384 KiB\).*MSI-X interrupts$' "blk did not drive the legacy virtio disk through its ports"
 
 echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch, a legacy virtio disk's ports in a root port's I/O window), interrupts as messages; ahci, nvme, usb (xHCI, a stick) and blk (legacy virtio, through ports) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"

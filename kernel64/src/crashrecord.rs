@@ -110,6 +110,72 @@ pub fn append(area: &mut [u8], text: &[u8]) {
     area[8..12].copy_from_slice(&((length + text.len()) as u32).to_le_bytes());
 }
 
+/// The record's text, shortened to fit `out` - the firmware's variable
+/// (K224), which keeps 1024 bytes where this area keeps 64 KiB.
+///
+/// The end of the text alone is not enough: after a long backtrace it
+/// would not hold its beginning, which says what stopped the kernel (a
+/// panic's "panicked at" line, and its message on the next). So a text
+/// too long keeps its beginning - at most a quarter of `out`, ended at
+/// a line's end where one is - then a line `[...]`, then as much of its
+/// end as fits, from the start of a line where one starts near enough.
+/// Returns the length written.
+pub fn for_firmware(text: &[u8], out: &mut [u8]) -> usize {
+    if text.len() <= out.len() {
+        out[..text.len()].copy_from_slice(text);
+        return text.len();
+    }
+    const CUT: &[u8] = b"[...]\n";
+    if out.len() < 4 * CUT.len() {
+        // Too small for a first line and an end: the end only.
+        out.copy_from_slice(&text[text.len() - out.len()..]);
+        return out.len();
+    }
+    // The beginning, from the first line that says something: a quarter
+    // of the room, less its new line, back to the last line's end in it.
+    let start = text.iter().position(|&b| b != b'\n').unwrap_or(0);
+    let most = &text[start..(start + out.len() / 4 - 1).min(text.len())];
+    let first = match most.iter().rposition(|&b| b == b'\n') {
+        Some(newline) if newline > 0 => &most[..newline],
+        _ => most,
+    };
+    let mut at = 0;
+    for piece in [first, b"\n", CUT] {
+        out[at..at + piece.len()].copy_from_slice(piece);
+        at += piece.len();
+    }
+    // The end: what is left of `out`, begun at a line's start if one
+    // begins in its first eighth.
+    let room = out.len() - at;
+    let mut end = &text[text.len() - room..];
+    if let Some(newline) = end[..room / 8].iter().position(|&b| b == b'\n') {
+        end = &end[newline + 1..];
+    }
+    out[at..at + end.len()].copy_from_slice(end);
+    at + end.len()
+}
+
+/// Whether a record the firmware kept (K224) - its `generation` and
+/// `firmware_text` - is of the stop this area's record (begun at `time`,
+/// saying `text`) is of. The kernel gives the firmware's the stop's time
+/// as its generation (logtap::to_firmware), and its text ends as this
+/// one's does; the text decides when there was no time (0: the clock had
+/// not started).
+pub fn same_stop(time: u64, text: &[u8], generation: u64, firmware_text: &[u8]) -> bool {
+    let tail = &firmware_text[firmware_text.len().saturating_sub(64)..];
+    (time != 0 && time == generation) || (!tail.is_empty() && text.ends_with(tail))
+}
+
+/// 2020-01-01, in nanoseconds since 1970: a generation from before is
+/// not a time (the clock had not started, or a test's number).
+const SINCE: u64 = 1_577_836_800 * 1_000_000_000;
+
+/// A firmware record's generation as the log's time for it: itself if it
+/// is a time, else 0 (unknown).
+pub fn time_of(generation: u64) -> u64 {
+    if generation >= SINCE { generation } else { 0 }
+}
+
 /// Where the area goes: the top `AREA` bytes of usable memory, below
 /// `below` and clear of every range in `avoid` (what firmware keeps for
 /// itself, the ramdisk, the boot info, the kernel), page aligned - in
@@ -221,5 +287,77 @@ mod tests {
         // What lies elsewhere is no reason to move.
         let avoid = [0..MIB];
         assert_eq!(place(regions.iter().cloned(), &avoid, u64::MAX), Some(MIB + AREA..MIB + 2 * AREA));
+    }
+
+    #[test]
+    fn a_short_text_goes_to_the_firmware_whole() {
+        let mut out = [0u8; 1024];
+        let text = b"\n*** KERNEL PANIC: here\nbacktrace\n";
+        let size = for_firmware(text, &mut out);
+        assert_eq!(&out[..size], text);
+        assert_eq!(for_firmware(b"", &mut out), 0);
+    }
+
+    #[test]
+    fn a_long_text_keeps_its_first_line_and_its_end() {
+        let mut text = b"\n\n*** KERNEL PANIC: panicked at here:\nwhy\n".to_vec();
+        for n in 0..400 {
+            text.extend_from_slice(format!("  frame {n:4} at 0x{n:016x}\n").as_bytes());
+        }
+        text.extend_from_slice(b"the last line\n");
+        let mut out = [0u8; 1024];
+        let size = for_firmware(&text, &mut out);
+        assert!(size <= 1024 && size > 900, "{size}");
+        let kept = &out[..size];
+        // The beginning: the panic's two lines, then the first frames,
+        // up to a quarter, at a line's end.
+        assert!(kept.starts_with(b"*** KERNEL PANIC: panicked at here:\nwhy\n  frame    0 at "));
+        let cut = kept.windows(6).position(|w| w == b"[...]\n").expect("a [...] line");
+        assert!(cut <= 256 && kept[cut - 1] == b'\n', "{cut}");
+        assert!(kept.ends_with(b"the last line\n"));
+        // The end begins at a line's start.
+        let after = &kept[cut + 6..];
+        assert!(after.starts_with(b"  frame "), "{:?}", core::str::from_utf8(&after[..20]));
+        assert!(text.ends_with(after));
+    }
+
+    #[test]
+    fn a_first_line_too_long_is_cut_to_a_quarter() {
+        let mut text = vec![b'x'; 5000];
+        text.push(b'\n');
+        text.extend_from_slice(&[b'y'; 3000]);
+        let mut out = [0u8; 1024];
+        let size = for_firmware(&text, &mut out);
+        assert_eq!(size, 1024);
+        assert_eq!(&out[..255], &[b'x'; 255][..]);
+        assert_eq!(&out[255..262], b"\n[...]\n");
+        assert!(out[262..].iter().all(|&b| b == b'y'));
+    }
+
+    #[test]
+    fn a_tiny_room_keeps_the_end() {
+        let text = b"first line\nsecond line\nthird line\n";
+        let mut out = [0u8; 12];
+        assert_eq!(for_firmware(text, &mut out), 12);
+        assert_eq!(&out[..], &text[text.len() - 12..]);
+    }
+
+    #[test]
+    fn the_same_stop_is_told_by_its_time_or_its_end() {
+        let text = b"*** KERNEL PANIC: here\nbacktrace\nthe last line\n";
+        assert!(same_stop(5, text, 5, b"[...]\nthe last line\n"));
+        assert!(same_stop(0, text, 0, b"backtrace\nthe last line\n"));
+        assert!(same_stop(9, text, 5, b"the last line\n"));
+        assert!(!same_stop(9, text, 5, b"another stop\n"));
+        assert!(!same_stop(0, text, 0, b""));
+        assert!(!same_stop(0, b"", 0, b"x"));
+    }
+
+    #[test]
+    fn a_generation_is_a_time_only_after_2020() {
+        assert_eq!(time_of(42), 0);
+        assert_eq!(time_of(SINCE - 1), 0);
+        assert_eq!(time_of(SINCE), SINCE);
+        assert_eq!(time_of(1_765_000_000_000_000_000), 1_765_000_000_000_000_000);
     }
 }

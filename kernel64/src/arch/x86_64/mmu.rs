@@ -214,6 +214,12 @@ pub unsafe fn install_kernel_tables(root: u64, no_execute: bool) {
 /// page table has a say in.
 pub fn map_early_devices(_tables: &mut kernel64::paging::PageTables, _frames: &mut kernel64::memory::frame::FrameAllocator) {}
 
+/// A page added to a program's tables where there was none: nothing to
+/// do - x86 never remembers a missing translation.
+pub fn user_page_added(_page: u64) {
+    commit_mappings();
+}
+
 /// Called after mappings are added, before they are used. Nothing to
 /// do on x86: a CPU that finds no mapping looks in the tables again
 /// before it faults, so a new one is seen at once.

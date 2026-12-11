@@ -6,6 +6,7 @@
 
 pub mod context;
 mod controller;
+pub mod debugregs;
 mod entry;
 mod gic;
 pub mod mmu;
@@ -74,6 +75,8 @@ pub fn init_cpu() {
     unsafe {
         vectors::init();
         context::enable_fpu();
+        // The debugger's registers unlocked, and off (K262).
+        debugregs::init_this_cpu();
         // PAN (K84): the kernel touches programs' memory only through
         // its copies.
         if mmu::enable_pan() {
@@ -253,17 +256,20 @@ pub mod syscall {
     /// Drops to level 0 at `entry`, with stack pointer `stack` and two
     /// arguments for `_start` in x0 and x1. Every other register is
     /// zero, so nothing of the kernel's leaks to the program.
+    /// `step`: with PSTATE.SS, for a debugger that single-steps a
+    /// program from its entry (debug::entry, which set MDSCR_EL1.SS).
     ///
     /// # Safety
     /// The current address space must map `entry` and the stack for
     /// programs, and `set_kernel_stack` must have named this thread's
     /// kernel stack.
-    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
+    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
         let top = KERNEL_STACK[super::cpu()].load(Ordering::Relaxed);
         assert!(top != 0, "a program started on a thread without a kernel stack of its own");
+        let state = if step { super::vectors::STEP_STATE } else { 0 };
         // SAFETY: the caller's promise; `top` is the top of the stack
         // this very code runs on, which the thread never needs again.
-        unsafe { super::vectors::enter_user_frame(top, entry, stack, first, second) }
+        unsafe { super::vectors::enter_user_frame(top, entry, stack, first, second, state) }
     }
 }
 
@@ -484,19 +490,55 @@ pub fn selftest_interrupts() {
     assert!(unexpected == 0, "{unexpected} interrupts arrived that nothing asked for");
 }
 
+/// Set once, by the CPU that is stopping the system.
+static STOPPING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Which CPU that is: its MPIDR_EL1 (the hardware's name for it, read
+/// from the CPU itself - not the kernel's number, which a CPU stopped
+/// where it stood may not be able to give).
+static STOPPER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Stops every other CPU, for a kernel that is about to halt: each is
 /// sent an interrupt whose handler halts it. Not waited for - a CPU
 /// with interrupts off will not answer, and the one that is stopping
-/// cannot do anything about that.
+/// cannot do anything about that - but given a moment to get there.
+///
+/// If another CPU is already stopping the system, this one halts
+/// instead: one report, not two through each other, and one call into
+/// the firmware (as on x86_64).
 pub fn stop_other_cpus() {
+    use core::sync::atomic::Ordering;
     disable_interrupts();
+    if STOPPING.swap(true, Ordering::AcqRel) {
+        halt_forever();
+    }
+    STOPPER.store(smp::own_mpidr(), Ordering::Release);
     smp::stop_others();
+    // Long enough for them to get there: the firmware's SetVariable,
+    // which `halt_forever` may call next, must run alone. Not a timed
+    // delay: this may be called before the timer is set up.
+    for _ in 0..200_000 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Whether some CPU is stopping the system.
+pub fn stopping() -> bool {
+    STOPPING.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Stops this CPU for good. `wfi` ("wait for interrupt") sleeps until
 /// one is pending - even a masked one wakes it, hence the loop.
+///
+/// On the CPU that is stopping the system, its last words go into the
+/// firmware's variable first (K224, `logtap::to_firmware`), as on
+/// x86_64: one place, so that no way of stopping misses it. Written
+/// once, whoever asks again.
 pub fn halt_forever() -> ! {
+    use core::sync::atomic::Ordering;
     disable_interrupts();
+    if stopping() && STOPPER.load(Ordering::Acquire) == smp::own_mpidr() {
+        crate::logtap::to_firmware();
+    }
     loop {
         // SAFETY: wfi touches no memory; this CPU simply stops.
         unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };

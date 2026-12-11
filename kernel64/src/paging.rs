@@ -6,7 +6,8 @@
 //! and a `Format` that says how to write an entry and how to read one
 //! back, and the tree's shape (K162): how many levels (`levels`) and
 //! how many bits of the address each takes (`index_bits`). x86_64 with
-//! LA57 has five; RISC-V's Sv39, Sv48 and Sv57 three, four and five.
+//! LA57 has five; RISC-V's Sv39, Sv48 and Sv57 three, four and five;
+//! LoongArch64's four (K170), walked by the kernel's own TLB refill.
 //! Callers ask for what they want in the kernel's own terms (`Flags`:
 //! writable, user, no-execute...) and never see a CPU's bits, nor walk
 //! a table themselves: everything else in the kernel goes through
@@ -185,6 +186,17 @@ mod a64 {
     pub const ADDRESS_MASK: u64 = 0x0000_FFFF_FFFF_F000 & !(super::PAGE_SIZE - 1);
 }
 
+/// Whether RISC-V entries may say what kind of memory a page is (the
+/// Svpbmt extension, K169). On unless the kernel finds its CPU lacks it
+/// (`set_riscv_memory_kinds`).
+static RV_MEMORY_KINDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Says whether this RISC-V CPU has Svpbmt. Once, before the kernel's
+/// own tables are made.
+pub fn set_riscv_memory_kinds(on: bool) {
+    RV_MEMORY_KINDS.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The bits of a RISC-V entry (the privileged manual's names, Sv39,
 /// Sv48 and Sv57 alike).
 mod rv {
@@ -214,6 +226,42 @@ mod rv {
     pub const KIND_MASK: u64 = 3 << 61;
 }
 
+/// The bits of a LoongArch64 entry (K170). A leaf is what the TLB
+/// takes (TLBELO0/1, the manual's names in brackets), so the TLB refill
+/// (arch/loongarch64/entry.rs) copies it with the kernel's own bits
+/// (7 to 11, which the TLB does not use) cleared. The tree's other
+/// entries are the kernel's own design, since its refill walks them, not
+/// the CPU's `lddir`: a table entry is the next table's address with
+/// VALID set; a 2 MiB page above the last level has BIG set.
+mod la {
+    /// The entry is in use [V].
+    pub const VALID: u64 = 1 << 0;
+    /// Writes allowed [D, "dirty"]: a write to a page without it raises
+    /// "page modified", which the kernel treats as a write to a
+    /// read-only page.
+    pub const WRITABLE: u64 = 1 << 1;
+    /// Who may use it [PLV]: 3, programs too (with RPLV clear, the kernel
+    /// as well); 0, the kernel only.
+    pub const USER: u64 = 3 << 2;
+    /// What kind of memory [MAT]: 0 strongly-ordered uncached (a
+    /// device), 1 coherent cached, 2 weakly-ordered uncached.
+    pub const KIND_DEVICE: u64 = 0 << 4;
+    pub const KIND_CACHED: u64 = 1 << 4;
+    pub const KIND_UNCACHED: u64 = 2 << 4;
+    pub const KIND_MASK: u64 = 3 << 4;
+    /// In every address space [G] (the place of a 4 KiB entry's G).
+    pub const GLOBAL: u64 = 1 << 6;
+    /// The kernel's own: a 2 MiB page above the last level. (The CPU's
+    /// `lddir` would call this bit HUGE; the refill here reads it.)
+    pub const BIG: u64 = 1 << 7;
+    /// Ignored by the TLB (cleared by the refill): see `Flags::OWNED`.
+    pub const OWNED: u64 = 1 << 8;
+    /// The physical address: bits 12-47 (QEMU's PALEN is 48).
+    pub const ADDRESS_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+    /// Not executable [NX].
+    pub const NO_EXECUTE: u64 = 1 << 62;
+}
+
 /// Whether `Format::native()` is five levels (K205).
 static FIVE_LEVELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -231,12 +279,24 @@ pub enum Format {
     Sv39,
     Sv48,
     Sv57,
+    /// LoongArch64 (K170): four levels of 512, with a second root
+    /// register (PGDH) for the kernel's half, as AArch64's TTBR1.
+    LoongArch,
 }
 
 impl Format {
     /// The format of the CPU this is compiled for. (The host tests are
     /// compiled for a PC and ask for the others by name.)
-    pub const NATIVE: Format = if cfg!(target_arch = "aarch64") { Format::AArch64 } else { Format::X86_64 };
+    pub const NATIVE: Format = if cfg!(target_arch = "aarch64") {
+        Format::AArch64
+    } else if cfg!(target_arch = "riscv64") {
+        // Sv48 (K169): the same 48-bit halves as x86's four levels.
+        Format::Sv48
+    } else if cfg!(target_arch = "loongarch64") {
+        Format::LoongArch
+    } else {
+        Format::X86_64
+    };
 
     /// The format every new tree is made in: `NATIVE`, or x86_64's five
     /// levels once `use_five_levels` was called (K205) - the loader
@@ -271,7 +331,7 @@ impl Format {
     pub const fn va_bits(self) -> u32 {
         match self {
             Format::Sv39 => 39,
-            Format::X86_64 | Format::AArch64 | Format::Sv48 => 48,
+            Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch => 48,
             Format::X86_64La57 | Format::Sv57 => 57,
         }
     }
@@ -314,9 +374,10 @@ impl Format {
     }
 
     /// Whether every address space has the kernel's half in its own
-    /// root. Not on AArch64: a second root register holds the kernel's.
+    /// root. Not on AArch64 nor LoongArch: a second root register holds
+    /// the kernel's (TTBR1, PGDH).
     fn shares_kernel_root(self) -> bool {
-        self != Format::AArch64
+        !matches!(self, Format::AArch64 | Format::LoongArch)
     }
 
     fn is_x86(self) -> bool {
@@ -335,6 +396,7 @@ impl Format {
             Format::X86_64 | Format::X86_64La57 => entry & Flags::HUGE.bits() == 0,
             Format::AArch64 => entry & a64::TABLE_OR_PAGE != 0,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => entry & (rv::READ | rv::WRITE | rv::EXECUTE) == 0,
+            Format::LoongArch => entry & la::BIG == 0,
         }
     }
 
@@ -345,6 +407,7 @@ impl Format {
             Format::X86_64 | Format::X86_64La57 => entry & ADDRESS_MASK,
             Format::AArch64 => entry & a64::ADDRESS_MASK,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => ((entry >> rv::PPN_SHIFT) & rv::PPN_MASK) << 12,
+            Format::LoongArch => entry & la::ADDRESS_MASK,
         }
     }
 
@@ -367,6 +430,8 @@ impl Format {
             // Nor a RISC-V one: R, W, X clear say "a table", and U must
             // be clear above the leaf.
             Format::Sv39 | Format::Sv48 | Format::Sv57 => (frame.as_u64() >> 12) << rv::PPN_SHIFT | rv::VALID,
+            // The kernel's refill reads it: the address, and VALID.
+            Format::LoongArch => frame.as_u64() | la::VALID,
         }
     }
 
@@ -448,12 +513,46 @@ impl Format {
                 if flags.contains(Flags::OWNED) {
                     entry |= rv::OWNED;
                 }
-                entry |= if flags.contains(Flags::NO_CACHE) {
+                entry |= if !RV_MEMORY_KINDS.load(core::sync::atomic::Ordering::Relaxed) {
+                    // No Svpbmt: the bits are reserved, and a CPU faults
+                    // on an entry with them set. The machine then says
+                    // by address what is a device (its PMAs).
+                    0
+                } else if flags.contains(Flags::NO_CACHE) {
                     rv::KIND_DEVICE
                 } else if flags.contains(Flags::WRITE_THROUGH) {
                     rv::KIND_UNCACHED
                 } else {
                     0
+                };
+                entry
+            }
+            Format::LoongArch => {
+                let mut entry = phys.as_u64() | la::VALID;
+                if size == PageSize::Size2M {
+                    entry |= la::BIG;
+                }
+                if flags.contains(Flags::WRITABLE) {
+                    entry |= la::WRITABLE;
+                }
+                if flags.contains(Flags::USER) {
+                    entry |= la::USER;
+                }
+                if flags.contains(Flags::GLOBAL) {
+                    entry |= la::GLOBAL;
+                }
+                if flags.contains(Flags::NO_EXECUTE) {
+                    entry |= la::NO_EXECUTE;
+                }
+                if flags.contains(Flags::OWNED) {
+                    entry |= la::OWNED;
+                }
+                entry |= if flags.contains(Flags::NO_CACHE) {
+                    la::KIND_DEVICE
+                } else if flags.contains(Flags::WRITE_THROUGH) {
+                    la::KIND_UNCACHED
+                } else {
+                    la::KIND_CACHED
                 };
                 entry
             }
@@ -511,6 +610,26 @@ impl Format {
                 match entry & rv::KIND_MASK {
                     rv::KIND_DEVICE => flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH,
                     rv::KIND_UNCACHED => flags |= Flags::WRITE_THROUGH,
+                    _ => {}
+                }
+                flags
+            }
+            Format::LoongArch => {
+                let mut flags = Flags::PRESENT;
+                for (bit, flag) in [(la::WRITABLE, Flags::WRITABLE), (la::GLOBAL, Flags::GLOBAL), (la::NO_EXECUTE, Flags::NO_EXECUTE), (la::OWNED, Flags::OWNED)] {
+                    if entry & bit != 0 {
+                        flags |= flag;
+                    }
+                }
+                if entry & la::USER == la::USER {
+                    flags |= Flags::USER;
+                }
+                if big {
+                    flags |= Flags::HUGE;
+                }
+                match entry & la::KIND_MASK {
+                    la::KIND_DEVICE => flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH,
+                    la::KIND_UNCACHED => flags |= Flags::WRITE_THROUGH,
                     _ => {}
                 }
                 flags
@@ -1466,7 +1585,7 @@ mod tests {
 
     // ---- K162: trees of other shapes ---------------------------------
 
-    const SHAPES: [Format; 6] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57];
+    const SHAPES: [Format; 7] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch];
 
     /// An address every shape can hold: under 2^38, so below Sv39's top.
     const LOW: u64 = 0x12_3456_7000;
@@ -1572,9 +1691,55 @@ mod tests {
 
     #[test]
     fn big_pages_split_and_go_in_every_shape() {
-        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57] {
+        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch] {
             let (memory, tables) = setup_in(64, format);
             big_pages_split_and_go(memory, tables);
+        }
+    }
+
+    #[test]
+    fn loongarch_entries_are_what_its_tlb_takes() {
+        let (mut memory, mut tables) = setup_in(32, Format::LoongArch);
+        let at = |n: u64| VirtAddr::new(0x40_0000 + n * PAGE_SIZE);
+        let mut bits = |n: u64, flags: Flags| {
+            tables.map(at(n), PhysAddr::new(0x8020_3000), PageSize::Size4K, flags, &mut memory).unwrap();
+            leaf_bits(&tables, at(n))
+        };
+        // Kernel code: V, MAT 1 (cached), G; PLV 0; D clear (read-only).
+        assert_eq!(bits(0, Flags::GLOBAL), 0x8020_3000 | 0x51);
+        // A program's data: V, D, PLV 3, MAT 1, owned (bit 8), NX.
+        assert_eq!(bits(1, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED), 1 << 62 | 0x8020_3000 | 0x11F);
+        // A device: MAT 0, strongly-ordered uncached.
+        assert_eq!(bits(2, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH), 1 << 62 | 0x8020_3000 | 0x03);
+        // Write-through alone: MAT 2.
+        assert_eq!(bits(3, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH), 1 << 62 | 0x8020_3000 | 0x23);
+        // A table entry: the next table's address, and V.
+        let root = tables.table(tables.root);
+        assert_eq!(root[0] & 0xFFF, la::VALID);
+        // A 2 MiB page: BIG, the refill's mark.
+        tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, VirtAddr::new(0x80_0000)), 1 << 62 | 0x4000_0000 | 0x93);
+    }
+
+    #[test]
+    fn loongarch_flags_read_back_as_they_were_asked_for() {
+        let (mut memory, mut tables) = setup_in(64, Format::LoongArch);
+        let sets = [
+            Flags::NONE,
+            Flags::WRITABLE,
+            Flags::NO_EXECUTE,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::GLOBAL,
+            Flags::USER,
+            Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH,
+        ];
+        for (n, &asked) in sets.iter().enumerate() {
+            let virt = VirtAddr::new(0x1000_0000 + n as u64 * PAGE_SIZE);
+            tables.map(virt, PhysAddr::new(0x9000), PageSize::Size4K, asked, &mut memory).unwrap();
+            let read = tables.translate(virt).unwrap();
+            assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
+            assert_eq!(read.physical, PhysAddr::new(0x9000));
         }
     }
 

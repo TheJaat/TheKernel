@@ -47,6 +47,12 @@ pub mod debug;
 /// The kernel's symbol table: its format and lookup, shared by the
 /// kernel's backtraces and the profiler (TheTaaJ K140).
 pub mod symbols;
+/// What the machine is: `machine_info`'s text, its keys, and how to read
+/// it (TheTaaJ K227).
+pub mod machine;
+/// The exec that keeps the pid, as libc does it (TheTaaJ J57): the order
+/// of its steps, which keeps the caller whole if any fails.
+pub mod exec;
 
 pub mod call {
     /// exit(code) - ends the process. Never returns.
@@ -518,6 +524,49 @@ pub mod call {
     /// CPUs in the set is refused (InvalidArgument), never cut short. SCHED_SET's and SCHED_GET's AFFINITY,
     /// a u64 of CPUs 0-63, means the same as ever.
     pub const SCHED_AFFINITY: u64 = 88;
+    /// machine_info(system, out, capacity) -> length - what the machine
+    /// is (K227): its CPU, its firmware's description of it (SMBIOS on a
+    /// PC, the device tree on AArch64), the loader, and every PCI
+    /// function with the program driving it - as `key=value` lines of
+    /// text (`machine`: the keys, and how to read them). Writes the
+    /// text at `out` if it fits in `capacity` bytes, and returns its
+    /// length either way: a length over `capacity` means nothing was
+    /// written - ask again with that much room. `system`: a handle to
+    /// the system, any rights (this only looks). A new call, not a
+    /// longer SystemInfo: a program built for SYSTEM_INFO's 11 words
+    /// gets 11 words, whatever kernel it runs on.
+    pub const MACHINE_INFO: u64 = 74;
+    /// process_prepare(launcher, image, request) - J57, exec that keeps
+    /// the pid. Two uses:
+    /// - All three 0: the caller's ticket, a handle (TRANSFER, DUPLICATE)
+    ///   that names it to init. Only this makes one.
+    /// - init's: builds the asker's next self from `image` (a program
+    ///   file's memory object, as PROCESS_SPAWN_IMAGE takes; 0 for a
+    ///   built-in) and `request`, EXEC_REQUEST_WORDS u64s - a spawn's,
+    ///   then the ticket. A new record with the asker's pid and account,
+    ///   everything it needs allocated (main thread, stack, handle table,
+    ///   the startup handles, which leave the caller), so that
+    ///   PROCESS_EXEC cannot fail. Returns a handle to the prepared
+    ///   process (TRANSFER), which only the asker can exec. WrongType if
+    ///   the ticket is not one (a process handle is not).
+    pub const PROCESS_PREPARE: u64 = 85;
+    /// process_exec(prepared, blocked, kept) - J57: the caller becomes the
+    /// prepared process: same pid, its other threads ended, all its
+    /// handles closed at once (close-on-exec is this: what the new
+    /// program gets was handed down as copies), `blocked`, the signal
+    /// mask, given to the new program (startup::EXEC) and held by the
+    /// kernel from the swap: those signals, pending or sent, stay pending
+    /// until the program says where its signals go; others pending are
+    /// decided by their default (an end, or dropped). A signal is never
+    /// delivered to an entry of 0: with none, its default. `kept`: the
+    /// signals the program's library itself kept pending (blocked when
+    /// they came), carried over and decided as the kernel's own. Does not return
+    /// on success. The handle is taken whatever happens once it is a
+    /// Prepared: AccessDenied (not the caller's) or Interrupted (the
+    /// process ending, or another exec first) give the prepared record
+    /// up. WrongType for any other handle, which stays. (82-84 are Track
+    /// A's, shlib-8.)
+    pub const PROCESS_EXEC: u64 = 86;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -825,8 +874,10 @@ pub mod signal {
 
     /// The registers of the code a signal interrupted, as the kernel
     /// saves them on its stack. `registers` holds, on x86_64: rax, rbx,
-    /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30.
-    /// `flags` is RFLAGS or SPSR.
+    /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30;
+    /// on RISC-V: x1 to x31 (x2, the stack pointer, also in `sp`).
+    /// `flags` is RFLAGS or SPSR; 0 on RISC-V, which has none a program
+    /// may set.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Context {
@@ -943,6 +994,9 @@ pub const THREADS_MAX: usize = 64;
 
 /// The u64s process_spawn_image's request holds.
 pub const SPAWN_REQUEST_WORDS: usize = 5;
+/// PROCESS_PREPARE's request (J57): SPAWN_REQUEST_WORDS, then the handle
+/// of the process to prepare for (its ticket).
+pub const EXEC_REQUEST_WORDS: usize = SPAWN_REQUEST_WORDS + 1;
 /// The largest program file process_spawn_image accepts: 512 MiB. The
 /// file is read where it lies, in the memory object (copied first only
 /// if someone else could change it), so the limit is a guard against a
@@ -1036,6 +1090,22 @@ pub mod startup {
     /// whose grants are plain handles (no flags) finds them where they
     /// always were, and the group after them.
     pub const GROUP: u64 = 1 << 10;
+    /// The program was started by an exec (J57, PROCESS_EXEC): it took
+    /// the place of the program before, with the same pid. Two words of
+    /// that program's are at the top of its stack, `EXEC_WORDS` bytes
+    /// below the page boundary above the stack pointer it starts with
+    /// (which is that address minus the entry gap: 8 on x86-64, 16 on
+    /// AArch64): the signal mask it had (PROCESS_EXEC's `blocked`), then
+    /// the signals it ignored, which the kernel keeps ignored. The kernel
+    /// itself holds the masked signals pending from the swap (POSIX:
+    /// blocked signals stay pending across an exec) until the program's
+    /// first SIGNAL_SETUP with an entry; the words are for the program's
+    /// library to know its state. A high bit, clear of the others'
+    /// (claimed in the mailbox, entry 154).
+    pub const EXEC: u64 = 1 << 20;
+    /// The bytes the kernel keeps at the top of an exec'd program's stack
+    /// for those two words and two spare: 32, a multiple of 16.
+    pub const EXEC_WORDS: u64 = 32;
 
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
@@ -1402,6 +1472,19 @@ pub mod init {
     // `kind` bit but `flags`' startup::GROUP: see `Run`. Every bit of
     // `kind` is spoken for - the two kinds, and 0x04 to 0x80 - and 0x08
     // is the debugger's (start it stopped, K262).
+    /// Added to `kind` (J57): not a new program but the asker's next
+    /// self, prepared for its exec (PROCESS_PREPARE) and sent back for
+    /// PROCESS_EXEC. One more handle, last before the reply's: the
+    /// asker's ticket (its own, from PROCESS_PREPARE with no arguments).
+    /// The kinds, BUILT_IN and IMAGE, keep the bits below 0x04.
+    pub const EXEC: u8 = 0x04;
+    /// Added to `kind`: start it stopped before its first instruction
+    /// (SPAWN_STOPPED), for the asker to debug - the process handle init
+    /// sends back carries DEBUG, so the asker is the one who can let it
+    /// go (debug::op::CONTINUE, or by closing the handle). For TheJat-
+    /// WSL's debugserver (K262). Never with EXEC: an exec is not started
+    /// stopped.
+    pub const STOPPED: u8 = 0x08;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -1444,10 +1527,20 @@ pub mod init {
     }
 
     impl<'a> Run<'a> {
-        /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
+        /// The kind without REPLY, ENVIRONMENT, DESCRIPTORS, LOG, EXEC and STOPPED:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC | STOPPED)
+        }
+
+        /// Whether it is to start stopped, for the asker to debug (STOPPED).
+        pub fn stopped(&self) -> bool {
+            self.kind & STOPPED != 0
+        }
+
+        /// Whether it is an exec's preparing, with a ticket (EXEC).
+        pub fn is_exec(&self) -> bool {
+            self.kind & EXEC != 0
         }
 
         /// Whether a group of processes comes with it (startup::GROUP in
@@ -1520,7 +1613,9 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            // Every flag `what` takes off (EXEC too, j57-6: without it an
+            // exec's request was no request at all, and init refused it).
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC | STOPPED), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
@@ -1570,8 +1665,18 @@ pub const CHANNEL_QUEUE_MAX: usize = 32;
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
 pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
-/// process_wait may watch.
-pub const SPAWN_HANDLES_MAX: u64 = 8;
+/// process_wait may watch. Was 8, which the display reached (its screen,
+/// messages, pings, keys, windows, the terminal's link, the window
+/// manager's two channels) before it could be given a crash record and
+/// a hold for its windows (K204). Raising it takes nothing from a
+/// program built for 8: it passes at most that.
+pub const SPAWN_HANDLES_MAX: u64 = 16;
+/// In process_spawn's handle count (and process_spawn_image's): start
+/// the program stopped, for its starter to debug (debug::reason::ENTRY)
+/// - its first thread waits before its first instruction until the
+/// starter's handle lets it go (debug::op::CONTINUE). A kernel without
+/// it refuses the count, as above SPAWN_HANDLES_MAX.
+pub const SPAWN_STOPPED: u64 = 1 << 63;
 /// Most handles one object_wait may watch. More than a process can be
 /// started with: init watches every service, and an answer from each;
 /// and a file service watches every file its clients have open (J60).
@@ -1850,6 +1955,27 @@ pub mod display {
     /// the focus, the menus, the system's screen and the windows' new
     /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
     pub const READER: u8 = 18;
+
+    /// Nothing follows. A test (K204): the display ends at once, as a
+    /// crash would end it, and init starts it again - to show that the
+    /// programs' windows are kept in its hold and come back where they
+    /// were, their programs never knowing. Sent by the shell (`display
+    /// crash`), along the terminal's link.
+    pub const CRASH: u8 = 19;
+
+    /// One byte follows, 0 or 1 (K231): the dark theme or the light one
+    /// - the frames, the panel, the menu and the desktop, and every
+    /// window's program told (`gui::protocol::Event::Light`). High
+    /// contrast, when on, wins over both. 20 is power-1's BLANK.
+    pub const THEME: u8 = 21;
+
+    /// One byte follows, 1 to 4 (K232): the desktop on that many of a
+    /// virtio GPU's outputs, side by side - those the host has enabled
+    /// at their own size, the others (a monitor it reports as not
+    /// connected, as Linux's `xrandr --output ... --auto` does) at
+    /// 1024x768. Ctrl+Alt+P switches between one and two. 23: 22 is
+    /// `PANE`, Track B's term-3, which took it first (the mailbox).
+    pub const MONITORS: u8 = 23;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -2249,9 +2375,13 @@ pub mod device {
     /// "dma-coherent" - or 0, when its driver must call `dma_sync`
     /// around each transfer. Nothing at `out`.
     pub const COHERENT: u64 = 6;
-    /// Memory of the driver's own - the memory object `argument`, held
-    /// with WRITE, plain memory (not a pager's, not sealed, not a
-    /// device's) - for the device to read and write (K80): a handle
+    /// Memory of the driver's own - the memory object `argument`, plain
+    /// memory (not a pager's, not a device's) - for the device to read
+    /// and write if the handle holds WRITE (and the object is not
+    /// sealed), or only to read if it holds just READ (K221: data a
+    /// client lent read-only, for a disk to write out; then bit 0 of the
+    /// address given back is set - the address itself is page-aligned)
+    /// (K80): a handle
     /// to the mapping, and the address the device knows it by, at
     /// `out`. In: the u64 at `out` is how many bits of address the
     /// device can make (32 for a 32-bit device; 0 for 64), and the
@@ -2264,6 +2394,18 @@ pub mod device {
     /// mapped: NotFound without one - a driver then copies through the
     /// device's DMA memory, as before.
     pub const DMA_MAP: u64 = 7;
+    /// `argument` pages for a display controller's screens (K232): one
+    /// memory object made of runs of contiguous pages, each at most
+    /// DMA_PAGES_MAX - the CPU maps it as one, as one framebuffer; the
+    /// GPU takes it as a list of pieces (virtio-gpu's
+    /// RESOURCE_ATTACH_BACKING has one entry a run). At `out`, room for
+    /// `1 + 2 * PIECES_MAX` u64s: how many runs, then each run's physical
+    /// address and pages. Only a display controller (PCI class 3): a
+    /// screen is the one buffer a device needs that is bigger than
+    /// DMA_PAGES_MAX - one 1024x768 screen is 3 MiB - and at most
+    /// SCREENS_PAGES_MAX in all, besides its DMA. Kept by whoever asks,
+    /// as DMA is. NotFound for any other device.
+    pub const DMA_PIECES: u64 = 8;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -2272,6 +2414,12 @@ pub mod device {
 
     /// Most DMA pages for one device: 2 MiB.
     pub const DMA_PAGES_MAX: u64 = 512;
+    /// The most runs DMA_PIECES makes: room for runs shorter than
+    /// DMA_PAGES_MAX when memory has no long one free.
+    pub const PIECES_MAX: usize = 64;
+    /// The most DMA_PIECES pages for one display controller: 32 MiB -
+    /// two 2560x1600 screens, or a 2560x1440 one beside a 1024x768.
+    pub const SCREENS_PAGES_MAX: u64 = 16 * DMA_PAGES_MAX;
 
     /// INTERRUPT's argument: the kind, and which of its entries (K79;
     /// only MSI-X has more than entry 0).
@@ -2352,6 +2500,10 @@ pub mod power {
     /// PowerInfo::kind: PSCI firmware calls. One handle: the power
     /// handle (call::POWER).
     pub const PSCI: u8 = 2;
+    /// PowerInfo::kind: RISC-V's - the machine's switch or the SBI's
+    /// SRST call, made by the kernel. One handle: the power handle
+    /// (call::POWER), as PSCI's.
+    pub const SBI: u8 = 3;
 }
 
 /// How this machine is switched off and reset, as the kernel found it
@@ -4366,6 +4518,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_run_is_still_what_it_starts_and_says_so() {
+        use super::init::*;
+        // STOPPED is a bit no other kind uses, and changes nothing else.
+        for other in [BUILT_IN, IMAGE, REPLY, ENVIRONMENT, DESCRIPTORS, LOG] {
+            assert_eq!(STOPPED & other, 0);
+        }
+        let run = Run { kind: IMAGE | REPLY | STOPPED, flags: 0, name: "debugee", directory: "", file: "/debugee", arguments: b"" };
+        let mut out = [0u8; 64];
+        let n = run.encode(&mut out).unwrap();
+        let back = Run::decode(&out[..n]).unwrap();
+        assert_eq!(back.what(), IMAGE);
+        assert!(back.stopped() && back.replies_apart() && !back.may_log());
+        let built_in = Run { kind: BUILT_IN | STOPPED, file: "", ..run };
+        let n = built_in.encode(&mut out).unwrap();
+        assert_eq!(Run::decode(&out[..n]).unwrap().what(), BUILT_IN);
+        let plain = Run { kind: IMAGE, ..run };
+        let n = plain.encode(&mut out).unwrap();
+        assert!(!Run::decode(&out[..n]).unwrap().stopped());
+        // STOPPED alone is no kind.
+        let none = Run { kind: STOPPED, ..run };
+        let n = none.encode(&mut out).unwrap();
+        assert!(Run::decode(&out[..n]).is_none());
+        // And the kernel's bit is one no handle count reaches.
+        assert!(crate::SPAWN_STOPPED > crate::SPAWN_HANDLES_MAX);
+        assert_eq!(crate::SPAWN_STOPPED & crate::SPAWN_HANDLES_MAX, 0);
+    }
+
+    #[test]
     fn a_run_with_descriptors_is_still_an_image() {
         use super::init::*;
         let run = Run { kind: IMAGE | REPLY | DESCRIPTORS, flags: 0, name: "cat", directory: "", file: "/cat", arguments: b"" };
@@ -4379,6 +4559,52 @@ mod tests {
         assert!(!Run::decode(&out[..n]).unwrap().has_descriptors());
     }
 
+    /// An exec's request (J57) is a run request with EXEC added: what
+    /// libc's spawn sends for an exec (BUILT_IN or IMAGE, REPLY,
+    /// DESCRIPTORS, ENVIRONMENT as for a spawn) must decode, as what it
+    /// is, its ticket's flag kept. j57-6: decode did not take EXEC off,
+    /// so every exec's request came back None - found by the test night's
+    /// trial merge (Track A's GROUP, Track D's STOPPED: each decode takes
+    /// its own off).
+    #[test]
+    fn an_exec_request_decodes_as_what_it_is() {
+        use super::init::*;
+        for what in [BUILT_IN, IMAGE] {
+            for extra in [0, REPLY, DESCRIPTORS, REPLY | DESCRIPTORS | LOG] {
+                let run = Run { kind: what | EXEC | extra, flags: 0, name: "sh", directory: "/", file: "/bin/sh", arguments: b"" };
+                let mut out = [0u8; 64];
+                let n = run.encode(&mut out).unwrap();
+                let back = Run::decode(&out[..n]).expect("an exec's request decodes");
+                assert_eq!(back.what(), what);
+                assert!(back.is_exec());
+                assert_eq!(back.has_descriptors(), extra & DESCRIPTORS != 0);
+            }
+        }
+        // A kind that is neither, with EXEC, is still refused.
+        let bad = Run { kind: EXEC | 3, flags: 0, name: "sh", directory: "", file: "", arguments: b"" };
+        let mut out = [0u8; 64];
+        let n = bad.encode(&mut out).unwrap();
+        assert!(Run::decode(&out[..n]).is_none());
+    }
+
+
+    /// EXEC (J57, 0x04) and STOPPED (Track D's, 0x08) side by side
+    /// (debug-kernel-2-j57): each decodes, `what` takes both off, and
+    /// each reads only its own bit.
+    #[test]
+    fn exec_and_stopped_are_two_flags_each_read_alone() {
+        use super::init::*;
+        assert_eq!(EXEC & STOPPED, 0);
+        for (extra, exec, stopped) in [(0, false, false), (EXEC, true, false), (STOPPED, false, true), (EXEC | STOPPED, true, true)] {
+            let run = Run { kind: IMAGE | REPLY | extra, flags: 0, name: "sh", directory: "/", file: "/bin/sh", arguments: b"" };
+            let mut out = [0u8; 64];
+            let n = run.encode(&mut out).unwrap();
+            let back = Run::decode(&out[..n]).expect("decodes");
+            assert_eq!(back.what(), IMAGE);
+            assert_eq!(back.is_exec(), exec);
+            assert_eq!(back.stopped(), stopped);
+        }
+    }
 
     #[test]
     fn a_pointer_message_goes_there_and_back() {

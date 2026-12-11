@@ -38,22 +38,36 @@ pub use abi::symbols::{Table, BLOCK_SIZE, MAGIC};
 /// Records only go up: a caller's frame is above its callee's, so a link
 /// that does not climb ends the walk too - a loop cannot.
 pub fn walk(frame: u64, max: usize, read: impl Fn(u64) -> u64, may_follow: impl Fn(u64, u64) -> bool, mut each: impl FnMut(u64)) {
-    if frame % 8 != 0 || !may_follow(frame, frame) {
+    let Some(first) = frame.checked_sub(RECORD_BELOW) else {
+        return;
+    };
+    if first % 8 != 0 || !may_follow(first, first) {
         return;
     }
-    let mut at = frame;
+    let mut at = first;
     for _ in 0..max {
         let (caller, returns_to) = (read(at), read(at + 8));
         if returns_to == 0 {
             return;
         }
         each(returns_to);
-        if caller <= at || caller % 8 != 0 || !may_follow(at, caller) {
+        let Some(next) = caller.checked_sub(RECORD_BELOW) else {
+            return;
+        };
+        if next <= at || next % 8 != 0 || !may_follow(at, next) {
             return;
         }
-        at = caller;
+        at = next;
     }
 }
+
+/// How far below the frame pointer its record is. On x86_64 and AArch64
+/// the frame pointer points at the record. On RISC-V (K169) it points
+/// just above it - at the caller's stack pointer, the "canonical frame
+/// address" - with the return address in the word below and the
+/// caller's frame pointer below that: the same two words, in the same
+/// order, sixteen bytes down. LoongArch's (K170) is RISC-V's.
+const RECORD_BELOW: u64 = if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) { 16 } else { 0 };
 
 #[cfg(test)]
 mod tests {

@@ -26,7 +26,7 @@ mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::{
-    breakpoint, clock, clock_hz, cmos, hardware_random, hardware_random_name, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, cpu, disable_interrupts, frame_pointer, enable_interrupts, halt_forever, init_cpu,
+    breakpoint, clock, clock_hz, cmos, debugregs, idt, hardware_random, hardware_random_name, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, cpu, disable_interrupts, frame_pointer, enable_interrupts, halt_forever, init_cpu,
     init_early_console, interrupt_controller, mmu, pci, platform, context, syscall, restore_interrupts, set_io_bitmap, smp, spec, split, stop_other_cpus,
     timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, dma_sync,
 };
@@ -45,7 +45,7 @@ mod aarch64;
 
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::{
-    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, debugregs, hardware_random, hardware_random_name, device_interrupts, device_tree,
     disable_interrupts,
     enable_interrupts, frame_pointer, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pl031_seconds, pl031_set, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, pci, dma_sync,
@@ -53,3 +53,39 @@ pub use self::aarch64::{
 
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]
 pub use self::aarch64::fault_tests;
+
+#[cfg(target_arch = "riscv64")]
+mod riscv64;
+
+// RISC-V 64 (K169): as far as the port has come - every hart, user mode
+// in the kernel (no programs built for it yet).
+#[cfg(target_arch = "riscv64")]
+pub use self::riscv64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, goldfish_seconds, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
+};
+
+// The idle loop's halt (K?-cpu2-idle, `sched-13`): a line of its own,
+// as for the other two CPUs.
+#[cfg(target_arch = "riscv64")]
+pub use self::riscv64::halt_masked;
+
+#[cfg(all(target_arch = "riscv64", feature = "fault-tests"))]
+pub use self::riscv64::fault_tests;
+
+#[cfg(target_arch = "loongarch64")]
+mod loongarch64;
+
+// LoongArch64 (K170): its first step - one CPU, the timer, threads; no
+// programs or device interrupts yet. The same list as RISC-V's, but the
+// Goldfish clock (none on LoongArch's `virt`).
+#[cfg(target_arch = "loongarch64")]
+pub use self::loongarch64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    device_tree_address, QEMU_DEVICE_TREE, disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
+};
+
+#[cfg(all(target_arch = "loongarch64", feature = "fault-tests"))]
+pub use self::loongarch64::fault_tests;

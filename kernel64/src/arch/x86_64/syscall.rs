@@ -240,6 +240,8 @@ extern "C" {
 /// alignment check. Nothing that changes privilege (IOPL) or traps.
 const USER_FLAGS: u64 = 0x8D5 | 0x400 | 0x40000; // CF PF AF ZF SF OF, DF, AC
 const INTERRUPTS_ON: u64 = 0x200;
+/// RFLAGS.TF: a debug exception after each instruction.
+const TRAP_FLAG: u64 = 1 << 8;
 
 /// Which way `syscall_entry` returns: what `syscall_handler` returns.
 #[repr(u32)]
@@ -260,6 +262,8 @@ extern "C" fn syscall_handler(frame: &mut SyscallFrame) -> u32 {
         let args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
         frame.rax = crate::syscall::dispatch(frame.rax, args);
         crate::signals::deliver_pending(frame);
+        // A debugger's step over this `syscall`: it stops here (K262).
+        crate::debug::after_syscall(frame);
         Exit::Sysret
     };
 
@@ -269,6 +273,14 @@ extern "C" fn syscall_handler(frame: &mut SyscallFrame) -> u32 {
         crate::process::kill_current("returned to a kernel or non-canonical address");
     }
     frame.rflags = (frame.rflags & USER_FLAGS) | INTERRUPTS_ON;
+    // A debugger's step from where this goes back to (a thread stopped
+    // here, then stepped - K262): the trap flag on, and back by `iretq`,
+    // which traps after the first instruction there. (`sysretq` would
+    // trap only after the second.)
+    if crate::debug::steps_from(frame.rip) {
+        frame.rflags |= TRAP_FLAG;
+        return Exit::Iret as u32;
+    }
     exit as u32
 }
 
@@ -282,11 +294,19 @@ impl crate::signals::UserFrame for SyscallFrame {
     fn context(&self) -> abi::signal::Context {
         let mut context = abi::signal::Context::zeroed();
         let f = self;
-        let registers = [f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15];
+        // RFLAGS as `syscall` saved them (R11, and `rflags` from it) hold
+        // the trap flag when the `syscall` was a debugger's step (K262):
+        // the CPU sets R11 from RFLAGS before FMASK clears TF. The way
+        // back never returns it (USER_FLAGS; a step's own is put on
+        // there, `syscall_handler`), and a debugger never sees it - so
+        // neither does the context: a stop at a system call's end, or a
+        // signal's saved context, holds the flags the program will have.
+        let flags = f.rflags & !TRAP_FLAG;
+        let registers = [f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10, f.r11 & !TRAP_FLAG, f.r12, f.r13, f.r14, f.r15];
         context.registers[..15].copy_from_slice(&registers);
         context.sp = f.rsp;
         context.pc = f.rip;
-        context.flags = f.rflags;
+        context.flags = flags;
         context
     }
 
@@ -309,6 +329,15 @@ impl crate::signals::UserFrame for SyscallFrame {
     fn stack(&self) -> u64 {
         self.rsp
     }
+
+    fn pc(&self) -> u64 {
+        self.rip
+    }
+
+    // A system call's way back: the flags are cut to USER_FLAGS on the
+    // way out, and a step from where it returns to is put on there
+    // (`syscall_handler`, debug::steps_from).
+    fn set_step(&mut self, _on: bool) {}
 }
 
 /// How far below the top of its stack a program's stack pointer
@@ -348,11 +377,14 @@ pub fn set_kernel_stack(top: u64) {
 /// Drops to ring 3 at `entry`, with stack pointer `stack` and two
 /// arguments for `_start` in RDI and RSI. Every other general register
 /// is zeroed first, so nothing of the kernel's leaks to the program.
+/// `step`: with the trap flag, for a debugger that single-steps a
+/// program from its entry (debug::entry).
 ///
 /// # Safety
 /// The current address space must map `entry` and the stack for user
 /// mode, and `set_kernel_stack` must name this thread's kernel stack.
-pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
+pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
+    let rflags = INTERRUPTS_ON | 0x2 | if step { 1 << 8 } else { 0 }; // bit 1 always reads as 1
     asm!(
         // Interrupts off until the `iretq` turns them on: after the
         // `swapgs` this is ring 0 with the program's GS, and an
@@ -380,7 +412,7 @@ pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
         "jmp return_to_user",
         ss = const USER_DATA as u64,
         cs = const USER_CODE as u64,
-        rflags = const INTERRUPTS_ON | 0x2, // bit 1 always reads as 1
+        rflags = in(reg) rflags,
         rsp = in(reg) stack,
         rip = in(reg) entry,
         in("rdi") first,
