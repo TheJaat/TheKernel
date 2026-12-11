@@ -159,7 +159,7 @@ pub fn config_read(address: Address, offset: u64, width: u64) -> Result<u64, Err
 /// abi::device::BAR.
 pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
     let address = pci_address(device).ok_or(Error::InvalidArgument)?;
-    let found = BARS.lock().iter().find(|(at, _)| *at == address).map(|(_, bars)| bars.get(n as usize).copied().flatten());
+    let found = BARS.lock().iter().find(|(at, _)| *at == address).map(|(_, bars)| kernel64::nospec::get(bars, n as usize).copied().flatten());
     let Some(Some(found)) = found else {
         return Err(Error::InvalidArgument);
     };

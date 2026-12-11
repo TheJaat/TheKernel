@@ -36,6 +36,7 @@ pub mod ioports;
 pub mod logmerge;
 pub mod logring;
 pub mod memory;
+pub mod nospec;
 pub mod paging;
 pub mod pci;
 pub mod policy;
