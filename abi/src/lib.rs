@@ -590,6 +590,13 @@ pub mod wait {
     pub const READY: u64 = 0;
     /// A channel that a send would not find full.
     pub const WRITABLE: u64 = 1;
+    /// A process (K45, job control): its end, as READY, or a stop or a
+    /// continue not yet told - which `process_wait_events` with
+    /// `wait_events::OPTIONS` then tells. Reading it takes nothing: the
+    /// stop stays to be told, so a wait for READY and JOB on one
+    /// process sees the same. For a shell waiting for its jobs, its
+    /// keys and its channels at once (k45-shell-1).
+    pub const JOB: u64 = 2;
     /// No deadline.
     pub const FOREVER: u64 = u64::MAX;
 }

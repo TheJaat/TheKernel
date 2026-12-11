@@ -1415,6 +1415,11 @@ enum Waitable {
     /// Room to send from this end (K64).
     Writable(Arc<ChannelEnd>),
     Process(Arc<process::Process>),
+    /// A process's end, or a stop or continue not yet told (K45,
+    /// abi::wait::JOB): the shell waits for its jobs, its keys and its
+    /// channels in one wait, and must see a job stop there too. Only
+    /// looked at: process_wait_events takes the news.
+    Job(Arc<process::Process>),
     Interrupt(&'static InterruptLine),
     Pressure,
     /// A key waiting to be handed out (K?-port).
@@ -1429,6 +1434,7 @@ impl Waitable {
             // Ready if a send would not wait: room, or a closed peer.
             Waitable::Writable(end) => !matches!(end.shared.state.lock().can_send(end.end), Err(Error::QueueFull)),
             Waitable::Process(p) => p.exit_code().is_some(),
+            Waitable::Job(p) => p.exit_code().is_some() || p.has_job_news(abi::wait_events::OPTIONS),
             Waitable::Interrupt(line) => line.is_pending(),
             Waitable::Pressure => crate::pressure::ready(),
             Waitable::Port(port) => port.has_pending(),
@@ -1439,7 +1445,8 @@ impl Waitable {
         match self {
             Waitable::Channel(end) => &end.shared.readable[end.end],
             Waitable::Writable(end) => &end.shared.writable[end.end],
-            Waitable::Process(_) => &process::EXITS,
+            // A stop wakes EXITS too (stop_job), as an end does.
+            Waitable::Process(_) | Waitable::Job(_) => &process::EXITS,
             Waitable::Interrupt(line) => line.waiters(),
             Waitable::Pressure => &crate::pressure::WAITERS,
             Waitable::Port(port) => &port.waiters,
@@ -1501,6 +1508,7 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
                     Ok(Waitable::Writable(Arc::clone(end)))
                 }
                 (Object::Process(p), abi::wait::READY) => Ok(Waitable::Process(Arc::clone(p))),
+                (Object::Process(p), abi::wait::JOB) => Ok(Waitable::Job(Arc::clone(p))),
                 (Object::Interrupt(line), abi::wait::READY) => {
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Interrupt(line))
@@ -1510,7 +1518,7 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Port(Arc::clone(port)))
                 }
-                (_, abi::wait::READY | abi::wait::WRITABLE) => Err(Error::WrongType),
+                (_, abi::wait::READY | abi::wait::WRITABLE | abi::wait::JOB) => Err(Error::WrongType),
                 _ => Err(Error::InvalidArgument),
             })
             .collect::<Result<_, _>>()?
