@@ -160,6 +160,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // kernel's left on the stack to lose.
     process::stop_if_killed();
     arch::disable_interrupts();
+    crate::tracing::point(abi::trace::kind::SYSCALL_END, number);
     abi::encode(result)
 }
 

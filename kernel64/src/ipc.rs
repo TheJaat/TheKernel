@@ -379,6 +379,17 @@ fn me() -> Result<Arc<process::Process>, Error> {
     process::current().ok_or(Error::InvalidHandle)
 }
 
+/// `N` u64s from user memory, kept on the stack: a call's request is read
+/// with one allocation, not two (K251).
+fn words_from_user<const N: usize>(pointer: u64) -> Result<[u64; N], Error> {
+    let bytes = process::copy_from_user(pointer, N as u64 * 8)?;
+    let mut words = [0u64; N];
+    for (word, b) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*b);
+    }
+    Ok(words)
+}
+
 fn handles_from_user(pointer: u64, count: u64) -> Result<Vec<Handle>, Error> {
     let bytes = process::copy_from_user(pointer, count * 8)?;
     Ok(bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect())
@@ -408,12 +419,19 @@ pub fn create(out: u64) -> Result<u64, Error> {
 }
 
 pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) -> Result<u64, Error> {
-    send_lending(handle, data, length, handles, count, None)
+    send_lending(handle, data, length, handles, count, None, None)
 }
+
+/// A channel end looked up once for a whole call (K251): the caller's
+/// process, and the end its handle names, its rights checked.
+type Known<'a> = Option<(&'a Arc<process::Process>, &'a Arc<ChannelEnd>)>;
 
 /// `send`, the message carrying `priority` to lend whoever takes it
 /// (K65): a call's request carries its caller's.
-fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64, priority: Option<i8>) -> Result<u64, Error> {
+///
+/// `known`: the end, looked up already by `call` - the one copy is then
+/// made with no second look at the handle table.
+fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64, priority: Option<i8>, known: Known) -> Result<u64, Error> {
     if length > abi::MESSAGE_MAX || count > abi::MESSAGE_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -427,7 +445,16 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     // its buffer - no queue, nothing allocated. Anything else, or if the
     // copy cannot be made, is queued as before.
     if count == 0 {
-        if let Some(sent) = send_direct(handle, data, length, priority, client.clone(), answering) {
+        // Borrowed when known: no reference counted up and down again.
+        let looked_up;
+        let end = match known {
+            Some((_, end)) => Some(end),
+            None => {
+                looked_up = me().ok().and_then(|me| me.handles.lock().get(handle, Rights(rights::SEND)).ok()?.channel().ok().cloned());
+                looked_up.as_ref()
+            }
+        };
+        if let Some(sent) = end.and_then(|end| send_direct(end, data, length, priority, client.clone(), answering)) {
             return sent;
         }
     }
@@ -466,8 +493,10 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     drop(state);
     drop(nesting);
     drop(table);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::QUEUED);
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(peer(end.end), priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
     Ok(0)
 }
 
@@ -476,14 +505,13 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
 /// A call's request lends its `priority` here too (K65): to the receiver,
 /// as its wake-up comes, and again as it takes the copy.
 fn send_direct(
-    handle: Handle,
+    end: &Arc<ChannelEnd>,
     data: u64,
     length: u64,
     priority: Option<i8>,
     client: Option<Arc<kernel64::policy::SchedContext>>,
     answering: bool,
 ) -> Option<Result<u64, Error>> {
-    let end = Arc::clone(me().ok()?.handles.lock().get(handle, Rights(rights::SEND)).ok()?.channel().ok()?);
     let to = peer(end.end);
     // The receiver, claimed: nobody else copies into it meanwhile.
     let (receiver, buffer) = {
@@ -496,6 +524,9 @@ fn send_direct(
         (Arc::clone(&waiting.process), waiting.buffer)
     };
     let copied = process::copy_between(&receiver, buffer, data, length);
+    if copied.is_ok() {
+        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::COPIED);
+    }
     {
         let mut state = end.shared.state.lock();
         if let Some(waiting) = state.waiting[to].as_mut() {
@@ -510,6 +541,7 @@ fn send_direct(
     copied.ok()?;
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(to, priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
     Some(Ok(0))
 }
 
@@ -519,8 +551,14 @@ pub fn receive(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_
 
 /// call::CHANNEL_CALL (K61): a send, then a receive at the same end.
 pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
-    let words = handles_from_user(request, abi::CALL_REQUEST_WORDS as u64)?;
-    me()?.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?;
+    let words = words_from_user::<{ abi::CALL_REQUEST_WORDS }>(request)?;
+    // Looked up once, for the send and the receive both (K251): its
+    // rights checked for both here. (A handle closed meanwhile by
+    // another thread does not stop the call - as it does not stop a
+    // receive already waiting on it.)
+    let process = me()?;
+    let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::LOOKED_UP);
     // The request carries the caller's priority (K65, K98's first step):
     // the server works at it until it takes its next message. Only a
     // call's: its caller waits for the answer, so the server is working
@@ -528,20 +566,21 @@ pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     // program that then computes for an hour - and lends nothing. Read
     // here, before any lock is taken: the scheduler has locks of its own.
     let priority = crate::threads::running_priority();
-    send_lending(handle, words[0], words[1], words[2], words[3], priority)?;
+    send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)))?;
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The answer is not a new request: whatever this thread was lent for
     // the one it is serving (a server calling another) it keeps.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false)
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)))
 }
 
 /// A receive that gives up with TimedOut at tick `deadline`, if any.
 fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
-    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true)
+    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None)
 }
 
 /// The receive; `serving`: the message taken is the next one this thread
 /// serves (K65) - false for a call's answer.
+/// `known`: the end, looked up already by `call` (K251).
 fn receive_serving(
     handle: Handle,
     buffer: u64,
@@ -550,9 +589,18 @@ fn receive_serving(
     handle_capacity: u64,
     deadline: Option<u64>,
     serving: bool,
+    known: Known,
 ) -> Result<u64, Error> {
-    let process = me()?;
-    let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::RECEIVE))?.channel()?);
+    let looked_up;
+    let (process, end) = match known {
+        Some(known) => known,
+        None => {
+            let process = me()?;
+            let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::RECEIVE))?.channel()?);
+            looked_up = (process, end);
+            (&looked_up.0, &looked_up.1)
+        }
+    };
     loop {
         // Nothing here yet: say where a message may go (K62), so that a
         // sender can copy it straight into the buffer - if nobody else
@@ -582,6 +630,7 @@ fn receive_serving(
             crate::threads::served();
         }
         let queue = &end.shared.readable[end.end];
+        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
         let waited = match deadline {
             None => {
                 if queue.wait_while(empty) {
