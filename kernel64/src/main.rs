@@ -45,6 +45,8 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
+mod lastboot;
+mod efi;
 mod logtap;
 mod machine;
 mod tracing;
@@ -108,6 +110,14 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     };
     // Where the image really is (K135): before the memory manager maps it.
     arch::mmu::set_image_place(info.kernel_physical, info.kernel_virtual);
+    // The last boot's crash (K224), and the firmware's runtime services
+    // for the next: kept before the loader's memory may be reused.
+    if let Some((address, size)) = info.crash_record() {
+        // SAFETY: the loader wrote `size` bytes there, in its own block,
+        // still identity-mapped and not yet reused.
+        lastboot::keep(unsafe { core::slice::from_raw_parts(address as *const u8, size.min(kernel64::crashvar::MAX + 1)) });
+    }
+    efi::take(info);
 
     report(info);
 
@@ -115,6 +125,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // re-read through the direct map; the old reference is gone.
     kprintln!();
     let info = start_memory(info, boot_info_address);
+    // The firmware's runtime services, in tables of their own (K224).
+    efi::init();
+    efi::test_write();
 
     // The screen, mapped now for the one time the kernel will draw on
     // it: to say why it stopped. Later may be too late to map anything.
@@ -411,6 +424,22 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     // Here, not where the tree is first read: that is before the heap,
     // and keeping the name takes memory from it.
     machine::set_tree(machine.model, None);
+    // The last boot's crash (K224): the loader took it from the
+    // firmware's variable and put it in /chosen.
+    if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,crash-record")) {
+        lastboot::keep(bytes);
+    }
+    // The firmware's runtime services, for the next crash record (K224):
+    // the loader said where in /chosen; their tables made now, after
+    // `mm::init`, as on a PC.
+    if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,efi-runtime")) {
+        match kernel64::efiruntime::parse(bytes) {
+            Some((table, regions)) => efi::keep(table, regions),
+            None => kprintln!("[efi] /chosen's taaj,efi-runtime is not one ({} bytes): the crash record will not be written", bytes.len()),
+        }
+    }
+    efi::init();
+    efi::test_write();
 
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
@@ -974,6 +1003,10 @@ fn options(line: &str) {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
     }
+    if line.split_ascii_whitespace().any(|word| word == "crashrec=write") {
+        efi::ask_test_write();
+        kprintln!("  crashrec=write: a test crash record is written with SetVariable once memory is up (K224)");
+    }
     if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
         selftest::set_quick();
         kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
@@ -1097,6 +1130,19 @@ fn run_fault_test() {
         }
         panic!("a deliberate panic, for the crash record (fault-panic)");
     }
+    #[cfg(all(target_arch = "x86_64", feature = "fault-ud"))]
+    {
+        // A CPU exception the kernel cannot survive (K224): its last
+        // words reach the firmware's variable from halt_forever, as a
+        // panic's do; the next boot finds them and goes on.
+        if logtap::found_last_boot() {
+            kprintln!("[test] the boot before this one left its last words: going on as usual");
+            return;
+        }
+        kprintln!("[test] an invalid opcode in the kernel...");
+        arch::fault_tests::invalid_opcode();
+        kprintln!("[test] FAILED: the fault did not happen");
+    }
     if cfg!(feature = "fault-double") {
         kprintln!("[test] forcing a double fault...");
         test::double_fault();
@@ -1206,6 +1252,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     kprintln!();
     kprintln!("*** KERNEL PANIC: {info}");
     backtrace::report(None, None, arch::frame_pointer());
+    // The last words, also into the firmware's variable (K224): kept
+    // through a power cut, for the next boot's loader to hand over.
+    logtap::to_firmware();
     // With gdb attached (K198): stopped for it, here, to look around.
     #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
     if arch::gdb::attached() {
