@@ -4,7 +4,9 @@
 # gdb-remote plugin, QEMU's user network forwarding a host port to the
 # machine's 1234. debugserver-test.sh is the same with gdb.
 #
-#   usage: lldb-test.sh IMAGE DISK LOG DEBUGEE
+#   usage: lldb-test.sh ARCH IMAGE DISK LOG DEBUGEE
+#
+# ARCH: x86_64 or aarch64.
 #
 # DEBUGEE: debugee.c built -O0 -g, not stripped - on the disk as
 # bin/debugee, and given to lldb here for its symbols and lines.
@@ -32,10 +34,11 @@
 # and the packets it sent and got are LOG.packets.
 
 set -u
-IMAGE=$1
-DISK=$2
-LOG=$3
-DEBUGEE=$4
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+DEBUGEE=$5
 HERE=$(dirname "$0")
 LLDB=${LLDB:-lldb}
 
@@ -59,6 +62,9 @@ MAIN_LINE=$(line "main's first")
 SQUARE_LINE=$(line "square's first")
 NEXT_LINE=$(line "square's second")
 ENTRY=$(readelf -h "$DEBUGEE" | awk '/Entry point address/ {print $4}')
+# The program counter, as lldb names it (qRegisterInfo).
+PC=rip
+[ "$ARCH" = aarch64 ] && PC=pc
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 cat > "$LOG.lldbscript" <<LLDB
@@ -102,9 +108,15 @@ helper=$!
 
 KEYS="$(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
 $(keys 'echo debugger checked') ret ~"
-echo "Booting x86_64 for debugserver, lldb on the host (log: $LOG)..."
-DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1234 -device virtio-net-pci,netdev=n0" \
-    "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
+NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1234"
+echo "Booting $ARCH for debugserver, lldb on the host (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $NETDEV -device virtio-net-device,netdev=n0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 60
+else
+    DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device virtio-net-pci,netdev=n0" \
+        "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
+fi
 wait $helper 2>/dev/null
 helper=""
 
@@ -113,17 +125,20 @@ said() {
 }
 said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $ENTRY; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped at its entry"
 said "^debugserver: gdb connected" "$LOG" "lldb did not connect through the forwarded port"
-said "rip = 0x0*${ENTRY#0x} " "$LOG.lldb" "lldb did not find the program at its entry ($ENTRY)"
+said "$PC = 0x0*${ENTRY#0x} " "$LOG.lldb" "lldb did not find the program at its entry ($ENTRY)"
 said "^Breakpoint 1: where = debugee\`square .* at debugee\.c:$SQUARE_LINE" "$LOG.lldb" "lldb did not put a breakpoint at square's first line ($SQUARE_LINE)"
 said "stop reason = breakpoint 1\.1" "$LOG.lldb" "the program did not stop at the breakpoint"
 said "frame #0: 0x[0-9a-f]+ debugee\`square\(n=6\) at debugee\.c:$SQUARE_LINE" "$LOG.lldb" "bt did not show square (n=6) first"
 said "frame #1: 0x[0-9a-f]+ debugee\`main at debugee\.c:$MAIN_LINE" "$LOG.lldb" "bt did not show main, which called square"
-# The stack ends at _start, whose return address libc marks undefined
-# (lldb-1): before, lldb went on to whatever the kernel left above the
-# first frame (frames at 0xc and beyond).
+# The stack ends at _start, which ends the frame chain (lldb-1): before,
+# lldb went on to whatever the kernel left above the first frame
+# (frames at 0xc and beyond). On AArch64 libc is built without frame
+# pointers, so __taaj_c_start keeps no frame record of its own: lldb
+# takes _start's record of zeros as its and ends there, without showing
+# _start - but at no address that is no function's.
 said "frame #2: 0x[0-9a-f]+ debugee\`__taaj_c_start" "$LOG.lldb" "bt did not show libc's start under main"
-said "frame #3: 0x[0-9a-f]+ debugee\`_start" "$LOG.lldb" "bt did not end at _start"
-! grep -aq "frame #4:" "$LOG.lldb" || { cat "$LOG.lldb"; fail "bt went on past _start"; }
+[ "$ARCH" = aarch64 ] || said "frame #3: 0x[0-9a-f]+ debugee\`_start" "$LOG.lldb" "bt did not end at _start"
+! grep -aEq "frame #4:|frame #[0-9]+: 0x[0-9a-f]+ *$" "$LOG.lldb" || { cat "$LOG.lldb"; fail "bt went on past _start, to an address that is no function's"; }
 said '^\[0x0+-0x0+1000\) ---' "$LOG.lldb" "memory region 0 did not say the first page is not mapped (qMemoryRegionInfo)"
 said '^\(int\) n = 6$' "$LOG.lldb" "frame variable n did not say 6"
 said "debugee\`square\(n=6\) at debugee\.c:$NEXT_LINE" "$LOG.lldb" "next did not go on to square's second line ($NEXT_LINE)"
