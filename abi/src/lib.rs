@@ -1456,7 +1456,9 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            // Every flag `what` takes off (EXEC too, j57-6: without it an
+            // exec's request was no request at all, and init refused it).
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
@@ -4258,6 +4260,34 @@ mod tests {
         let plain = Run { kind: IMAGE, ..run };
         let n = plain.encode(&mut out).unwrap();
         assert!(!Run::decode(&out[..n]).unwrap().has_descriptors());
+    }
+
+    /// An exec's request (J57) is a run request with EXEC added: what
+    /// libc's spawn sends for an exec (BUILT_IN or IMAGE, REPLY,
+    /// DESCRIPTORS, ENVIRONMENT as for a spawn) must decode, as what it
+    /// is, its ticket's flag kept. j57-6: decode did not take EXEC off,
+    /// so every exec's request came back None - found by the test night's
+    /// trial merge (Track A's GROUP, Track D's STOPPED: each decode takes
+    /// its own off).
+    #[test]
+    fn an_exec_request_decodes_as_what_it_is() {
+        use super::init::*;
+        for what in [BUILT_IN, IMAGE] {
+            for extra in [0, REPLY, DESCRIPTORS, REPLY | DESCRIPTORS | LOG] {
+                let run = Run { kind: what | EXEC | extra, flags: 0, name: "sh", directory: "/", file: "/bin/sh", arguments: b"" };
+                let mut out = [0u8; 64];
+                let n = run.encode(&mut out).unwrap();
+                let back = Run::decode(&out[..n]).expect("an exec's request decodes");
+                assert_eq!(back.what(), what);
+                assert!(back.is_exec());
+                assert_eq!(back.has_descriptors(), extra & DESCRIPTORS != 0);
+            }
+        }
+        // A kind that is neither, with EXEC, is still refused.
+        let bad = Run { kind: EXEC | 3, flags: 0, name: "sh", directory: "", file: "", arguments: b"" };
+        let mut out = [0u8; 64];
+        let n = bad.encode(&mut out).unwrap();
+        assert!(Run::decode(&out[..n]).is_none());
     }
 
 
