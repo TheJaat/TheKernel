@@ -93,6 +93,14 @@ pub fn offer(to_init: &Object) {
             kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
+        // A display controller's screens' budget comes back when their
+        // memory is freed (K232): checked here, before its driver asks.
+        if d.class == 3 {
+            match device.screens_selftest() {
+                Ok(times) => kprintln!("[selftest] {}: its screens' memory, a quarter of the budget {times} times, each given back when freed", d.address),
+                Err(why) => kprintln!("[selftest] {}: FAILED: its screens' memory: {why}", d.address),
+            }
+        }
         OFFERED.lock().push((info, Arc::clone(&device)));
         let handle = Object::Device(device);
         match ipc::kernel_send(to_init, &message, alloc::vec![(handle, Rights::ALL)]) {

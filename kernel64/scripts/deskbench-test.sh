@@ -14,6 +14,13 @@
 #   a ... t              twenty letters at the prompt
 #   kill 1 .. kill 4     the busy programs ended
 #
+# And a third boot (LOG.gpu), the screen a virtio GPU's alone (gpu-2,
+# K229's first step): `display bench` again, the GPU's driver reporting
+# after each part what the flushes cost - batches, rectangles, the
+# pixels copied to the host (and what joining each batch into one
+# rectangle would have copied), the time a batch took - and a third
+# part, two small changes at opposite corners each frame.
+#
 # The display prints each measurement as one line; this test checks
 # that each was printed - not how fast: a busy host and an emulated CPU
 # are slower, and a benchmark that fails on a slow machine is a flaky
@@ -65,4 +72,19 @@ for cpus in 1 4; do
     echo "  $cpus CPU(s):"
     grep -aoE '\[display\] (one composition|dragging|key to screen: 20).*' "$log" | sed 's/^\[display\] /    /'
 done
+
+log="$LOG.gpu"
+cp "$DISK" "$log.disk" || fail "cannot copy the disk" "$log"
+echo "Booting x86_64 with a virtio GPU for a screen, for the desktop benchmark (log: $log)..."
+DISK="$log.disk" SMP=1 KEYS="$(keys 'display bench') ret see:part,3: ~" \
+    QEMU_ARGS="-vga none -device virtio-gpu-pci" "$HERE/qemu-boot.sh" "$IMAGE" "$log" 120
+grep -aEq '\[display\] two corners changed each frame: 100 frames in [0-9]+ us' "$log" \
+    || fail "the GPU's screen: the display did not time the two corners" "$log"
+for part in 1 2 3; do
+    grep -aEq "\\[gpu\\] bench part $part: [0-9]+ batches, [0-9]+ rectangles, [0-9]+ pixels copied" "$log" \
+        || fail "the GPU's screen: its driver did not report part $part of the bench" "$log"
+done
+grep -a 'a flush failed' "$log" && fail "the GPU's screen: a flush failed" "$log"
+echo "  a virtio GPU's screen, 1 CPU:"
+grep -aoE '\[(display|gpu)\] (one composition|dragging|two corners|bench part).*' "$log" | sed 's/^/    /'
 exit 0

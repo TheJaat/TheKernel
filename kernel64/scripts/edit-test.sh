@@ -53,6 +53,8 @@
 #                              /pics/pics (fixed 2026-12-04)
 #   settings                   Ctrl+J on its first button: pointer speed 0,
 #                              done by the display; Alt+F4
+#   greet                      (K275) the app guide's example: Ada
+#                              Ctrl+J: "Hello, Ada!"; Escape
 #   echo done                  the shell has the keys again
 #
 # Ctrl+J and not Enter for a new line in the editor: they are the same
@@ -164,6 +166,8 @@ steps="$steps $(keys 'display contrast off') ret see:high,contrast,off"
 steps="$steps $(keys 'view pics') slash $(keys 'pic') dot $(keys 'jpg') spc shift-7 ret see:[view],pics/pic.jpg: shift-equal see:own,size alt-f4 see:[view],closed"
 steps="$steps $(keys 'cd pics') ret ~ $(keys 'fileman') spc shift-7 ret see:[fileman],window down down see:preview,of,pic.jpg !screendump,$LOG.fileman.ppm delete see:asked:,Remove ctrl-j see:removed alt-f4 see:[fileman],closed $(keys 'cd') ret ~"
 steps="$steps $(keys 'settings') spc shift-7 ret see:[settings],window ctrl-j see:asked:,Pointer alt-f4 see:[settings],closed"
+# The app guide's example (K275), built from docs/app-guide.md.
+steps="$steps $(keys 'greet') spc shift-7 ret see:[greet],window shift-a d a ctrl-j see:Ada! esc see:[greet],closed"
 steps="$steps $(keys 'echo done') ret ~"
 
 # (Four minutes: the editor's steps, then the applications', K121.)
@@ -223,6 +227,9 @@ said '\[fileman\] removed /pics/pic.jpg' "fileman did not remove pic.jpg"
 said '\[settings\] asked: Pointer speed 0' "settings did not ask for pointer speed 0"
 said '\[display\] a window asked for a setting: 15 0' "the display did not take the setting from the window"
 [ "$(grep -ac '\[process\] [0-9]* "edit" exited with code 0' "$LOG")" -eq 4 ] || fail "edit did not end cleanly four times"
+said '\[greet\] window [0-9]+ open, 360x180' "greet, the app guide's example, did not open its window (K275)"
+said '\[greet\] Hello, Ada!' "greet did not greet Ada (K275)"
+said '\[greet\] closed' "greet did not close on Escape (K275)"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 

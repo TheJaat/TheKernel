@@ -19,6 +19,7 @@ use crate::arch::{self, mmu};
 use crate::irqlock::IrqLock;
 use crate::{interrupts, mm, threads};
 
+mod fpu;
 mod system;
 mod user;
 pub use system::{pressure, serial, smp, wakeups};
@@ -462,4 +463,7 @@ pub fn threads() {
     assert_eq!(mm::stack_slots_used(), slots, "thread churn leaked stack slots");
     assert_eq!(threads::count(), 2, "only boot and idle should remain");
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
+
+    // 5. The FP and vector registers, each thread's own (hardfloat-1).
+    fpu::fpu();
 }
