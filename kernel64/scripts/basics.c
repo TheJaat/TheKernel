@@ -379,10 +379,11 @@ static void children_checks(void)
     check(kill(getpid() + 1000, SIGTERM) == -1 && errno == EPERM, "kill of a process not its own: EPERM");
 
     /* Each child in a group of processes beside this program (K100,
-     * posix_spawn's abi::init::GROUP, spawn-group-1): the request with
-     * the group is taken (the kernel makes the child in it, or refuses),
-     * and the group's handle goes with it - none is left here, however
-     * many are started. (Which group a process is in, the kernel shows
+     * posix_spawn's abi::startup::GROUP, in the request's two-byte flags
+     * since sched-20; spawn-group-1): the request with the group is
+     * taken (the kernel makes the child in it, or refuses), and the
+     * group's handle goes with it - none is left here, however many are
+     * started. (Which group a process is in, the kernel shows
      * nowhere a program can read.) */
     handles_now(); /* once first: anything libc keeps from reading /proc */
     long handles_before = handles_now();
