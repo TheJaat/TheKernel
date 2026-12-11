@@ -14,12 +14,24 @@ use crate::{arch, interrupts, ipc, process, threads};
 const MAX_SLEEP: u64 = 10 * 60 * interrupts::HZ;
 
 /// Runs system call `number`; returns the value for RAX.
+/// Above every call number (`abi::call`): the dispatcher's bound (K278).
+/// `tools/nospec-check.py` fails the build's check if a call reaches it.
+pub const CALLS_LIMIT: u64 = 128;
+
 pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // The entry stub runs with interrupts off. A system call may take a
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
     arch::enable_interrupts();
     crate::tracing::point(abi::trace::kind::SYSCALL, number);
+    // The call number picks an entry of a jump table below (the match),
+    // after a bounds check the CPU may guess past (K278, Spectre v1): a
+    // number far out of range would then be followed through memory
+    // beyond the table. Below CALLS_LIMIT it is masked with no branch
+    // (`nospec`), so even a wrong guess stays in range; above it, it is
+    // made CALLS_LIMIT - a constant no program chooses - which the match
+    // answers UnknownCall, as it did the number itself.
+    let number = if number < CALLS_LIMIT { kernel64::nospec::index_u64(number, CALLS_LIMIT) } else { CALLS_LIMIT };
     // A call that allocates in the kernel is refused here, before it has
     // taken anything, when the kernel's reserve is half gone (K85): one
     // let through finds what it needs in the other half, so no request

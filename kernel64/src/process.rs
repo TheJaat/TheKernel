@@ -915,7 +915,10 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             }
             let mut tables = process.tables.lock();
             let tables = tables.as_mut()?;
-            let mapped = paged.with_pages(|pages| match pages.get(n as usize) {
+            // The page's number comes from the faulting address, which
+            // the program chose: masked (K278), so a wrong guess of the
+            // bound does not follow an entry past the end.
+            let mapped = paged.with_pages(|pages| match kernel64::nospec::get(pages, n as usize) {
                 Some(crate::memory_object::Page::Present(frame)) => {
                     if tables.translate(VirtAddr::new(page)).is_none() {
                         let done = mm::with_frames(|frames| tables.map(VirtAddr::new(page), *frame, PageSize::Size4K, flags, frames));
