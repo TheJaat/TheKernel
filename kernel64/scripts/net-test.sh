@@ -14,7 +14,7 @@
 #
 # NIC is the card QEMU gives the machine: virtio-net-pci (x86_64's
 # default, driven by `nic`), or an Intel one - e1000 (82540EM, polled)
-# or e1000e (82574L, MSI) - driven by `e1000`. On aarch64 the default
+# or e1000e (82574L, MSI-X, K79) - driven by `e1000`. On aarch64 the default
 # is a virtio-mmio card; any other is on its PCI Express bus (K167).
 #
 # NONCOHERENT=1 (aarch64, K206): the tree's PCI bridge is not
