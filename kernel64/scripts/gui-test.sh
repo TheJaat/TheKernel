@@ -194,7 +194,14 @@ steps="$steps $(keys 'exit') ret see:bye,from,the,trap see:its,shell,has,ended $
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter next:[counter],window"
 steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,close,box"
-steps="$steps ctrl-esc next:menu,opened esc next:menu,closed"
+# The menu's search (K233, desktop-12): letters narrow the programs,
+# Backspace widens them again, Down chooses the next; nothing is started
+# here, so the windows' numbers below stay as they are (the row-to-
+# program mapping itself is gone through by the click above, nothing
+# typed). Each line looked for is one not seen before: a `see` takes any
+# earlier line.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:settings,-,chosen,terminal"
+steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:settings,-,chosen,counter esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -295,8 +302,40 @@ steps="$steps !screendump,$LOG.end.ppm"
 # The new counter takes the focus: Alt+Tab back to the terminal before
 # typing (else "display crash" goes to counter - seen in the first run).
 steps="$steps $(keys 'counter') spc shift-7 ret next:[counter],has,the,focus alt-tab next:focus:,window,1"
+# The display's own state survives it too (desktop-19): high contrast
+# turned on just before the crash comes back on with the new display,
+# which tells counter so and asks it to draw again (Event::Redraw); off
+# again at once after (`~`: once the shell has run it), so that what
+# follows is drawn as before.
+steps="$steps $(keys 'display contrast on') ret ~"
 steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
+# The focus put on the terminal on purpose before typing, not left to
+# luck: counter's window is kept as 6, so the terminal's new one is 7
+# (a new display numbers on past the windows it took back). Alt+Tab
+# goes by number, round: to 6, then 7 - its focus line is new, no
+# window 7 had the focus before. Checked after the boot, by order.
+steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7,\"terminal\""
+steps="$steps $(keys 'display contrast off') ret ~"
 steps="$steps alt-tab next:focus:,window,6 shift-equal next:[counter],key,+"
+# The menu's search starts what it found (K233, desktop-12): Ctrl+
+# Escape, "calc", Enter - the chosen row's program, through the window
+# manager's Choose and the display's row-to-program lookup. Last, after
+# every check that counts windows by number: it opens one more. calc is
+# started nowhere before in this boot, so its lines here are new ones (a
+# `see` takes any earlier line; there is no wait for only the next).
+steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret see:menu:,start,calc see:[calc],window"
+# A wallpaper (K231, desktop-13), after that - it changes every desktop
+# pixel the checks above count on. x86_64 only: the picture is the web
+# site's (put-site), which only that disk has. Alt+Tab goes to the next
+# window by number, round from calc (the highest) to the terminal (1).
+# view's `w` gives the display its picture, `W` takes it away. Each wait
+# is for a line only this step makes (view is not run before it). Two
+# pictures of each state: the frame may follow its log line.
+if [ "$ARCH" = x86_64 ]; then
+    steps="$steps alt-tab $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
+    steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
+    steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
+fi
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -501,6 +540,11 @@ said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal
 said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
 said '\[display\] high contrast on' "display contrast on did nothing"
+said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
+said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
+said '\[display\] menu search "": terminal, counter, calc, fileman, settings - chosen counter' "Down did not choose the next program in the menu (K233)"
+said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
+said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 # The pictures: the clock in the band (navy digits on amber), the
@@ -546,8 +590,28 @@ said '\[display\] asked to crash: ending, for init to start it again' "display c
 said '\[init\] display ended with code 1 - restarting it' "init did not start the display again (K204)"
 said '\[display\] window [0-9]+ "counter" kept across the restart: 240x110 at \(-?[0-9]+, [0-9]+\)' "counter's window did not come back with the new display (K204)"
 said '\[term\] the display was replaced' "the terminal did not open its window on the new display"
+# The display's state kept (desktop-19): high contrast on, as it was at
+# the crash, and the pointer's acceleration as set at the start (0 on
+# x86_64; AArch64's tablet keeps the default, 1).
+[ "$ARCH" = aarch64 ] && accel=1 || accel=0
+said "\\[display\\] session kept across the restart: contrast 1, light 0, reader 0, zoom 1, acceleration $accel, desktop 1" "the display's own state (high contrast, acceleration) did not survive its restart (desktop-19)"
 AFTER=$(sed -n '/kept across the restart/,$p' "$LOG")
-echo "$AFTER" | grep -aq '\[counter\] high contrast off' || fail "counter was not asked to paint again after the restart (K204)"
+# The line typed after the restart went to the terminal: its window is
+# 7, and it had the focus before counter heard high contrast go off.
+echo "$AFTER" | grep -aqE '\[term\] the display was replaced: [0-9]+ lines shown again in window 7([^0-9]|$)' || fail "the terminal's window after the restart is not 7, as the test's Alt+Tabs expect (desktop-19)"
+echo "$AFTER" | python3 -I -c '
+import sys
+lines = sys.stdin.read().splitlines()
+focus = next((n for n, line in enumerate(lines) if "[display] focus: window 7 \"terminal\"" in line), None)
+off = next((n for n, line in enumerate(lines) if "[counter] high contrast off" in line), None)
+if focus is None:
+    sys.exit("never")
+if off is not None and off < focus:
+    sys.exit("late")
+' || fail "the terminal did not get the focus after the restart before \"display contrast off\" was typed (desktop-19): the line went elsewhere"
+echo "$AFTER" | grep -aq '\[counter\] high contrast on' || fail "counter was not told the new display's high contrast (desktop-19)"
+echo "$AFTER" | grep -aq '\[counter\] asked to draw again' || fail "counter was not asked to draw again after the restart (K204, desktop-19's Event::Redraw)"
+echo "$AFTER" | grep -aq '\[counter\] high contrast off' || fail "counter did not hear high contrast turned off after the restart (desktop-19)"
 echo "$AFTER" | grep -aq '\[counter\] key +' || fail "counter's kept window did not get the + typed after the restart (K204)"
 echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "counter ended with the display: its window was not kept (K204)"
 
@@ -586,6 +650,38 @@ python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
     "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
     "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
 python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
+
+# The wallpaper (K231): given by view's w, the desk below the band
+# (768 / 12 = 64 rows) changed in most of its pixels not under a window;
+# taken away by W, the desk as it was. The best of each state's two
+# pictures counts. A window drawn late changes at most a window's worth
+# (view's is 200x120), far below the bounds.
+if [ "$ARCH" = x86_64 ]; then
+    said '\[display\] wallpaper 64x32, from window [0-9]+' "view's w did not give the display a wallpaper (K231)"
+    said '\[display\] wallpaper: none, from window [0-9]+' "view's W did not take the wallpaper away (K231)"
+    python3 -I -c '
+import sys
+def load(name):
+    data = open(name, "rb").read()
+    parts = data.split(b"\n", 3)
+    width, height = map(int, parts[1].split())
+    return width, height, parts[3]
+def differ(a, b):
+    (w, h, p), (_, _, q) = a, b
+    start = 64 * w * 3
+    return sum(1 for i in range(start, w * h * 3, 3) if p[i:i + 3] != q[i:i + 3])
+base = [load(n) for n in sys.argv[1:3]]
+wall = [load(n) for n in sys.argv[3:5]]
+none = [load(n) for n in sys.argv[5:7]]
+changed = max(differ(b, w) for b in base for w in wall)
+back = min(differ(b, n) for b in base for n in none)
+print("wallpaper: %d desk pixels changed by it, %d left changed after it was taken away" % (changed, back))
+if changed < 100000:
+    sys.exit("the wallpaper changed only %d desk pixels" % changed)
+if back > 30000:
+    sys.exit("%d desk pixels still not as before after the wallpaper was taken away" % back)
+' "$LOG.wall-0.ppm" "$LOG.wall-0b.ppm" "$LOG.wall-1.ppm" "$LOG.wall-1b.ppm" "$LOG.wall-2.ppm" "$LOG.wall-2b.ppm" || fail "the wallpaper was not drawn, or not taken away (K231)"
+fi
 
 # The input method (K234), the software rasteriser's demo (K230) and the
 # reader of local pages (K235), on x86_64 (the state machine is the same
