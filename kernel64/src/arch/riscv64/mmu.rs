@@ -168,24 +168,35 @@ pub fn probe_asids() -> u32 {
     bits
 }
 
-/// The boot hart's line for the log: tags used, or the full flush.
+/// Whether the firmware has RFENCE (the SBI's "RFNC" extension):
+/// probed once, by the boot hart, before any program runs.
+static REMOTE_FENCE: AtomicBool = AtomicBool::new(false);
+
+/// The boot hart: probes the firmware for RFENCE, and logs whether
+/// switches use tags (`asid::decide`), and if not, why.
 pub fn say_asids(bits: u32) {
-    if kernel64::riscv64::asid::usable(bits) {
-        kprintln!("[memory] ASIDs: {bits} bits - a switch between programs keeps what the hart remembers of each");
-    } else {
-        kprintln!(
-            "[memory] ASIDs: {bits} bits, fewer than the {} the kernel's 255 tags need - every switch forgets everything",
-            kernel64::riscv64::asid::BITS_NEEDED
-        );
+    use kernel64::riscv64::asid::{decide, Decision, BITS_NEEDED};
+    let remote_fence = super::sbi::has(super::sbi::RFENCE);
+    REMOTE_FENCE.store(remote_fence, Ordering::SeqCst);
+    match decide(bits, remote_fence) {
+        Decision::Tags => kprintln!("[memory] ASIDs: {bits} bits - a switch between programs keeps what the hart remembers of each"),
+        Decision::TooFewBits => {
+            kprintln!("[memory] ASIDs: {bits} bits, fewer than the {BITS_NEEDED} the kernel's 255 tags need - every switch forgets everything")
+        }
+        Decision::NoRemoteFence => kprintln!(
+            "[memory] ASIDs: {bits} bits, but the firmware has no RFENCE to make other harts forget under one - every switch forgets everything"
+        ),
     }
 }
 
 /// Whether switches use ASIDs (K71's tags): every hart started has the
-/// 8 bits the pool of 255 needs. A hart started later with fewer turns
-/// them off - before any program runs, as harts start first.
+/// 8 bits the pool of 255 needs, and the firmware can make other harts
+/// forget pages under one (`asid::decide`). A hart started later with
+/// fewer bits turns them off - before any program runs, as harts start
+/// first.
 pub fn tags_on() -> bool {
     let bits = ASID_BITS.load(Ordering::Relaxed);
-    bits != u32::MAX && kernel64::riscv64::asid::usable(bits)
+    bits != u32::MAX && kernel64::riscv64::asid::decide(bits, REMOTE_FENCE.load(Ordering::Relaxed)) == kernel64::riscv64::asid::Decision::Tags
 }
 
 /// Switches to a process's tree at physical `root`, tagged `tag` (its

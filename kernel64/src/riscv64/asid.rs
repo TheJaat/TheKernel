@@ -52,9 +52,36 @@ pub const fn bits(read_back: u64) -> u32 {
 /// The fewest bits that hold the kernel's 255 tags (1 to 255).
 pub const BITS_NEEDED: u32 = 8;
 
-/// Whether tags are used, with `bits` ASID bits.
+/// Whether `bits` ASID bits hold the kernel's tags.
 pub const fn usable(bits: u32) -> bool {
     bits >= BITS_NEEDED
+}
+
+/// Whether switches use tags, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Tags: a switch keeps what the hart remembers of each program.
+    Tags,
+    /// Fewer than BITS_NEEDED bits: every switch forgets everything.
+    TooFewBits,
+    /// The firmware has no RFENCE extension (the SBI's "RFNC"), so no
+    /// hart can make another forget pages under one ASID - and a hart
+    /// that keeps a program's entries after switching away must be
+    /// reachable when they are taken out. Every switch forgets
+    /// everything instead, as before ASIDs (rv-asid-1).
+    NoRemoteFence,
+}
+
+/// The decision, from the fewest ASID bits any hart has and whether
+/// the firmware has RFENCE (its base extension's probe).
+pub const fn decide(bits: u32, remote_fence: bool) -> Decision {
+    if !usable(bits) {
+        Decision::TooFewBits
+    } else if !remote_fence {
+        Decision::NoRemoteFence
+    } else {
+        Decision::Tags
+    }
 }
 
 /// What a shootdown needs from the kernel, one call per step; the
@@ -190,6 +217,15 @@ mod tests {
 
     fn fake(running: &[usize], off: &[usize]) -> Fake {
         Fake { running: set(running), started: CpuSet::first(8), off: set(off), ..Fake::default() }
+    }
+
+    #[test]
+    fn tags_only_with_enough_bits_and_the_firmwares_remote_fence() {
+        assert_eq!(decide(16, true), Decision::Tags, "QEMU with OpenSBI");
+        assert_eq!(decide(8, true), Decision::Tags);
+        assert_eq!(decide(16, false), Decision::NoRemoteFence, "no RFENCE: the full flush at every switch");
+        assert_eq!(decide(0, true), Decision::TooFewBits);
+        assert_eq!(decide(7, false), Decision::TooFewBits, "too few bits says so first");
     }
 
     #[test]
