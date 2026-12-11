@@ -123,8 +123,15 @@ options() {
     esac
 }
 
-DRIVERS="blk ahci nvme usb"
-echo "Booting four PCs - virtio, SATA, NVMe and USB disks - and killing each disk driver mid-write, $NSETS times (logs: $LOG.*)..."
+# KILL_PARTS: which PCs to boot - by default all six; tools/kill-hunt.sh
+# asks for the disks' alone, seed after seed (k82-hunt-1).
+PARTS=" ${KILL_PARTS:-net both blk ahci nvme usb} "
+part() { case $PARTS in *" $1 "*) return 0 ;; esac; return 1; }
+DRIVERS=
+for driver in blk ahci nvme usb; do
+    part $driver && DRIVERS="$DRIVERS $driver"
+done
+echo "Booting the disk PCs ($DRIVERS ) - and killing each disk driver mid-write, $NSETS times (logs: $LOG.*)..."
 for driver in $DRIVERS; do
     cp "$DISK" "$DISK.$driver" || fail "cannot copy the disk"
     # The options first: in "DISK=... QEMU_ARGS=$(options)" the shell
@@ -159,11 +166,13 @@ downloads() {
 }
 
 # The network card's PC: a port of this host passed to its port 80.
+if part net; then
 port=$(free_port)
 net_steps="$(keys 'niccheck crash 200') ret ~ $(keys 'httpd 80 /www 2') ret ~~ $(keys 'echo == end ==') ret ~"
 DISK="$NETDISK" KEYS="$net_steps" QEMU_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-:80 -device virtio-net-pci,netdev=n0" SMP=1 \
     "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.net" 150 > "$LOG.net.out" 2>&1 &
 downloads "$LOG.net" "$port" $! &
+fi
 
 # The sixth PC: two drivers at once (k82-kill-2). httpd in the
 # background, so that its download and killcheck's writes run together;
@@ -171,6 +180,7 @@ downloads "$LOG.net" "$port" $! &
 # killcheck's, with auditd and logd stopped - and the card's at its
 # 200th frame, in the first download. `wait`: httpd ends after the
 # second download.
+if part both; then
 cp "$NETDISK" "$NETDISK.both" || fail "cannot copy the network disk"
 both_port=$(free_port)
 both_steps="$(keys 'service stop auditd') ret ~ $(keys 'service stop logd') ret ~ $(keys 'niccheck crash 200') ret ~ $(keys 'disk crash 17') ret ~"
@@ -179,9 +189,11 @@ both_steps="$both_steps $(keys 'with files killcheck check e 12') ret ~~ $(keys 
 DISK="$NETDISK.both" KEYS="$both_steps" QEMU_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$both_port-:80 -device virtio-net-pci,netdev=n0" SMP=2 SLOTS=3 \
     "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.both" 180 > "$LOG.both.out" 2>&1 &
 downloads "$LOG.both" "$both_port" $! &
+fi
 wait
 
 # The network card: killed mid-send, restarted, and both downloads whole.
+if part net; then
 L="$LOG.net"
 tr -d '\r' < "$L" > "$L.clean"
 grep -aq '^== end ==$' "$L.clean" || fail "net: the steps did not all run"
@@ -194,6 +206,7 @@ for n in 1 2; do
     cmp -s "$L.got$n" "$BIG" || fail "net: download $n is not BIG byte for byte (curl said: $(cat "$L.curl$n"))"
 done
 echo "net: nic killed mid-send and restarted while a download was under way; it and the next arrived whole ($(wc -c < "$BIG" | tr -d ' ') bytes each)"
+fi
 
 # acked_on_disk NAME LOG IMAGE: every write killcheck said was acked is
 # on the image, as written - after a healthy volume.
@@ -207,6 +220,7 @@ acked_on_disk() {
 }
 
 # Two drivers at once: both killed, both restarted, nothing lost.
+if part both; then
 L="$LOG.both"
 tr -d '\r' < "$L" > "$L.clean"
 grep -aq '^== end ==$' "$L.clean" || fail "both: the steps did not all run"
@@ -224,6 +238,7 @@ done
 acked_on_disk both "$L" "$NETDISK.both"
 [ "$(echo "$acked" | wc -w)" -ge 12 ] || fail "both: fewer than 12 writes acked"
 echo "both: blk killed mid-write and nic mid-send in the same run, both restarted; $(echo "$acked" | wc -w) writes acked and on the disk, both downloads whole"
+fi
 
 for driver in $DRIVERS; do
     L="$LOG.$driver"
@@ -279,4 +294,4 @@ for driver in $DRIVERS; do
     echo "$driver: killed mid-write $NSETS times (set d at write $RANDOM_N) and restarted; $(echo "$acked" | wc -w) writes acked, $retried tried again; all on the disk as written"
 done
 rm -f "$LOG".*.file "$NETDISK.both"
-echo "kill-test: every disk driver and the network card's recovered from being killed mid-I/O, alone and two at once, and nothing acknowledged was lost"
+echo "kill-test: every disk driver and the network card's recovered from being killed mid-I/O, alone and two at once, and nothing acknowledged was lost (PCs:$PARTS)"
