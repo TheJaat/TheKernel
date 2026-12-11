@@ -19,6 +19,12 @@
 # the rotated pin, and a GSI of the q35's (16-23); each driver says it
 # runs on its pin; and both work through it - the machine boots from
 # the disk and has an address from DHCP over the card.
+#
+# Then a second boot (blk-pin-1): the system disk a modern-only
+# virtio-blk (disable-legacy, vectors=0) in slot 3 behind the bridge:
+# INTA# as INTD# (+3). Its interrupt status byte is a structure of its
+# own, found through its capability; blk must read it there to let the
+# pin down, or the machine would hang on its first interrupt.
 set -u
 ISO=$1
 DISK=$2
@@ -50,4 +56,21 @@ has "^\[blk\] .*its pin's interrupts \(wired\)" "blk did not take its pin"
 has '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "no address from DHCP over the card's wired pin"
 grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$LOG.clean" && fail "the kernel failed"
 grep -aE '^\[init\] (card|blk|disk)[a-z0-9.]* .*giving up' "$LOG.clean" && fail "init gave the card's or the disk's driver up"
-echo "prt-test: the card and the disk behind a PCI bridge got their pins' lines through the swizzle (INTB#, INTC# of 00:08), and both work on them"
+MODERN="$LOG.modern"
+echo "Booting a q35 with a modern-only virtio disk without MSI-X behind a PCI bridge (log: $MODERN)..."
+DISK="$DISK" DISK_DEVICE="virtio-blk-pci,disable-legacy=on,disable-modern=off,vectors=0,bus=br,addr=0x3" \
+    KEYS="see:[shell],ready" SMP=2 SLOTS=2 \
+    QEMU_ARGS="-machine q35 -bios $OVMF -device pcie-pci-bridge,id=br,bus=pcie.0,addr=0x8" \
+    "$HERE/qemu-boot.sh" "$ISO" "$MODERN" 120 > "$MODERN.out" 2>&1
+tr -d '\r' < "$MODERN" > "$MODERN.clean"
+LOG=$MODERN
+has() { grep -aEq "$1" "$MODERN.clean" || fail "$2"; }
+has "^\[init\] [a-z0-9.]+: ([0-9a-f]{2}):03\.0 has no MSI: INTA# arrives at GSI $GSI, through 1 bridge as INTD# of 00:08$" \
+    "the modern disk's INTA# was not followed through the bridge (slot 3: INTD# of 00:08) to a q35 GSI"
+has '^\[blk\] virtio disk at [0-9a-f]{2}:03\.0, the modern interface: .*its pin.s interrupts \(wired\)' \
+    "blk did not take the modern disk's pin (look for '[blk] not on its pin:' - why its ISR could not be read)"
+has '^\[shell\] ready' "the shell did not start from the modern disk on its pin"
+grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$MODERN.clean" && fail "the kernel failed"
+grep -aE '^\[init\] (blk|disk)[a-z0-9.]* .*giving up' "$MODERN.clean" && fail "init gave the modern disk's driver up"
+
+echo "prt-test: the card and the disk behind a PCI bridge got their pins' lines through the swizzle (INTB#, INTC# of 00:08), and both work on them; a modern disk too, its pin let down through its ISR structure (INTD#)"
