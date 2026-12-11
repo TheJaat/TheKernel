@@ -192,6 +192,13 @@ pub fn code_written(_start: *const u8, _length: usize) {
     unsafe { asm!("ibar 0", options(nostack, preserves_flags)) };
 }
 
+/// A page added to a program's tables where there was none
+/// (rv-fill-fence-1's hook): as any mapping - LoongArch's refill caches
+/// a missing entry as an invalid pair, and step 1 has one CPU.
+pub fn user_page_added(_page: u64) {
+    commit_mappings();
+}
+
 /// Mappings were added: the TLB may hold their addresses as invalid
 /// pairs (the refill fills one for a missing entry), so it forgets.
 pub fn commit_mappings() {

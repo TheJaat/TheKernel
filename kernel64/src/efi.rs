@@ -197,6 +197,18 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
 
 /// SetVariable, on AArch64: `efi_set_variable_through` below.
 ///
+/// RISC-V and LoongArch: no runtime services are reached yet. `init`
+/// is never given a table there, so `ROOT` stays 0 and `set_variable`
+/// answers Unavailable before this: EFI_UNSUPPORTED, should it be.
+///
+/// # Safety
+/// None needed: it does nothing.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+unsafe fn call(_root: u64, _table: u64, _name: *const u16, _vendor: &[u8; 16], _attributes: u32, _size: usize, _data: *const u8) -> u64 {
+    const UNSUPPORTED: u64 = 1 << 63 | 3;
+    UNSUPPORTED
+}
+
 /// # Safety
 /// Interrupts off; `root` the services' tables (`init`).
 #[cfg(target_arch = "aarch64")]
