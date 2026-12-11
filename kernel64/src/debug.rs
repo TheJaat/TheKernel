@@ -148,7 +148,11 @@ pub fn checkpoint(frame: &mut impl UserFrame) {
             }
         }
     }
-    if !process.debug.lock().stop {
+    // Not stopped while its process is to stop - a kill, or an exec
+    // stopping its threads (J57): the return path then ends this thread,
+    // which the exec waits for (Track A's review of j57-4). `stop_here`
+    // checks again, under the lock.
+    if !kernel64::exec::stays_stopped(process.debug.lock().stop, process.must_stop()) {
         return;
     }
     let (changed, why) = stop_here(&process, frame.context());
@@ -432,7 +436,8 @@ fn stop_here(process: &Process, context: Context) -> (Option<Context>, u64) {
     let number = crate::threads::current();
     let why = {
         let mut state = process.debug.lock();
-        if !state.stop {
+        // j57-4's rule: never stopped while its process must stop.
+        if !kernel64::exec::stays_stopped(state.stop, process.must_stop()) {
             return (None, 0);
         }
         let pending = state.pending.iter().position(|p| p.0 == number).or_else(|| state.pending.iter().position(|p| p.0 == 0));
@@ -441,12 +446,15 @@ fn stop_here(process: &Process, context: Context) -> (Option<Context>, u64) {
         reason
     };
     CHANGED.wake_all();
-    // (Cut short by a signal, it goes on: its next return stops it again.)
+    // Until let go - all, or this one alone (STEP) - or killed, or an
+    // exec stops its threads (j57-4's rule): then the return path ends it,
+    // and the exec, which waits for it, goes on. (Cut short by a signal,
+    // it goes on: its next return stops it again.)
     let held = || {
         let state = process.debug.lock();
-        state.stop && !state.stopped.iter().any(|s| s.number == number && s.release)
+        kernel64::exec::stays_stopped(state.stop, process.must_stop()) && !state.stopped.iter().any(|s| s.number == number && s.release)
     };
-    let _ = CHANGED.wait_while(|| held() && !process.kill_requested());
+    let _ = CHANGED.wait_while(held);
     let mut state = process.debug.lock();
     let Some(at) = state.stopped.iter().position(|s| s.number == number) else { return (None, why) };
     let stopped = state.stopped.remove(at);
@@ -470,8 +478,8 @@ pub fn stop_at_entry(process: &Process, entry: u64) {
 /// stopped threads go on (with the registers it gave them), threads
 /// stop no more, and a breakpoint left in the code is passed over, as
 /// in a process never debugged.
-pub fn detach(target: &Process) {
-    let Some(stopped) = clear(target) else { return };
+pub fn detach(target: &Process) -> bool {
+    let Some(stopped) = clear(target) else { return false };
     let missed = KERNEL_HITS.swap(0, Ordering::Relaxed);
     // Said, so that a test (debug-test) and a person can see it happen.
     kprintln!(
@@ -479,6 +487,7 @@ pub fn detach(target: &Process) {
         target.pid,
         target.name
     );
+    true
 }
 
 /// Every trace of debugging gone from `target`: not attached, no stop,
@@ -580,6 +589,16 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
     let target = target(handle)?;
     {
         let mut state = target.debug.lock();
+        // Refused once the process execs (J57, Track A's review of
+        // j57-4) - every operation, STEP and the slots too: the exec let
+        // the debugger go, and a STOP or a step now would park the old
+        // program's threads where the exec waits for them. Checked under
+        // the debug lock, which `detach` takes after the exec began: a
+        // call that saw it running is undone by the detach, and a stop
+        // after that is let go by `stop_here`'s rule.
+        if !target.debuggable() {
+            return Err(Error::Interrupted);
+        }
         state.attached = true;
         state.debugger = process::current().map_or(0, |me| me.pid);
     }

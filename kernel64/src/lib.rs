@@ -28,6 +28,7 @@ pub mod cap;
 pub mod channel;
 pub mod devicetree;
 pub mod elf;
+pub mod exec;
 pub mod fwcfg;
 pub mod gdbstub;
 pub mod gic;

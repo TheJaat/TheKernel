@@ -91,6 +91,10 @@ struct Thread {
     signal_stack: (u64, u64),
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
+    /// The thread doing its process's exec (J57): its waits are not cut
+    /// short, by the exec's stopping of the others or by a kill (which
+    /// the exec carries to the new program).
+    execing: bool,
     /// Serving a call (K199): it took a call's request and has not yet
     /// waited with none left (`serve_at`, `served`). Its next send is
     /// then most likely the answer its caller waits for, and its next
@@ -113,7 +117,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, execing: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -540,6 +544,11 @@ pub fn try_spawn_in(
         .as_ref()
         .map_or((kernel64::sched::DEFAULT, kernel64::sched::ANY_CPU), |p| (p.sched_priority() as i8, p.sched_affinity()));
     let process_group = process.as_ref().map(|p| p.sched_group());
+    // Counted until it is reaped, off every CPU (J57: what an exec's old
+    // record waits for before its tables and tag go).
+    if let Some(process) = &process {
+        process.thread_made();
+    }
     let thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
     let handle = thread.handle();
     let id = {
@@ -604,6 +613,23 @@ pub fn set_refuses_signals(refuse: u64) -> Result<u64, abi::Error> {
 }
 
 /// Whether the running thread takes its process's signals.
+/// Marks the running thread as its process's exec (J57).
+pub fn set_execing() {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).execing = true };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// Whether the running thread is doing its process's exec (J57).
+pub fn execing() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let execing = unsafe { (*here()).execing };
+    arch::restore_interrupts(were_enabled);
+    execing
+}
+
 pub fn takes_signals() -> bool {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: as in `set_pointer`.
@@ -856,7 +882,10 @@ pub fn join(id: ThreadId) {
 fn being_killed() -> bool {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: as in `charge`.
-    let killed = unsafe { (*here()).process.as_ref() }.is_some_and(|p| p.kill_requested());
+    // Or, while its process execs, any thread but the exec's own is to
+    // stop (J57) - and the exec's own is not cut short, even by a kill,
+    // which the exec carries to the new program.
+    let killed = unsafe { !(*here()).execing && (*here()).process.as_ref().is_some_and(|p| p.must_stop()) };
     arch::restore_interrupts(were_enabled);
     killed
 }
@@ -867,7 +896,10 @@ fn being_killed() -> bool {
 /// Interrupted, and on the way back to user mode the process ends, or
 /// the signal is delivered.
 fn interrupted() -> bool {
-    being_killed() || crate::process::signal_waiting() || interrupt_asked()
+    // The thread doing an exec (J57) waits for its process's other
+    // threads to go, and nothing cuts that short: a kill or a signal is
+    // carried to the new program, and decided there.
+    !execing() && (being_killed() || crate::process::signal_waiting() || interrupt_asked())
 }
 
 /// Whether the running thread was asked to stop its wait (J59,
@@ -1078,8 +1110,13 @@ fn reap() {
         return;
     }
     let count = dead.len();
-    for (id, thread) in dead {
+    for (id, mut thread) in dead {
+        let process = thread.process.take();
         drop(thread); // outside the lock: freeing stacks takes other locks
+        // Off every CPU, its stack gone: its process told (J57).
+        if let Some(process) = process {
+            crate::process::thread_reaped(process);
+        }
         let forgotten = policy.remove(id);
         debug_assert!(forgotten, "thread {id} reaped twice");
     }

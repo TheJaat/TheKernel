@@ -47,6 +47,9 @@ pub mod debug;
 /// The kernel's symbol table: its format and lookup, shared by the
 /// kernel's backtraces and the profiler (TheTaaJ K140).
 pub mod symbols;
+/// The exec that keeps the pid, as libc does it (TheTaaJ J57): the order
+/// of its steps, which keeps the caller whole if any fails.
+pub mod exec;
 
 pub mod call {
     /// exit(code) - ends the process. Never returns.
@@ -472,6 +475,37 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// process_prepare(launcher, image, request) - J57, exec that keeps
+    /// the pid. Two uses:
+    /// - All three 0: the caller's ticket, a handle (TRANSFER, DUPLICATE)
+    ///   that names it to init. Only this makes one.
+    /// - init's: builds the asker's next self from `image` (a program
+    ///   file's memory object, as PROCESS_SPAWN_IMAGE takes; 0 for a
+    ///   built-in) and `request`, EXEC_REQUEST_WORDS u64s - a spawn's,
+    ///   then the ticket. A new record with the asker's pid and account,
+    ///   everything it needs allocated (main thread, stack, handle table,
+    ///   the startup handles, which leave the caller), so that
+    ///   PROCESS_EXEC cannot fail. Returns a handle to the prepared
+    ///   process (TRANSFER), which only the asker can exec. WrongType if
+    ///   the ticket is not one (a process handle is not).
+    pub const PROCESS_PREPARE: u64 = 85;
+    /// process_exec(prepared, blocked, kept) - J57: the caller becomes the
+    /// prepared process: same pid, its other threads ended, all its
+    /// handles closed at once (close-on-exec is this: what the new
+    /// program gets was handed down as copies), `blocked`, the signal
+    /// mask, given to the new program (startup::EXEC) and held by the
+    /// kernel from the swap: those signals, pending or sent, stay pending
+    /// until the program says where its signals go; others pending are
+    /// decided by their default (an end, or dropped). A signal is never
+    /// delivered to an entry of 0: with none, its default. `kept`: the
+    /// signals the program's library itself kept pending (blocked when
+    /// they came), carried over and decided as the kernel's own. Does not return
+    /// on success. The handle is taken whatever happens once it is a
+    /// Prepared: AccessDenied (not the caller's) or Interrupted (the
+    /// process ending, or another exec first) give the prepared record
+    /// up. WrongType for any other handle, which stays. (82-84 are Track
+    /// A's, shlib-8.)
+    pub const PROCESS_EXEC: u64 = 86;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -851,6 +885,9 @@ pub const THREADS_MAX: usize = 64;
 
 /// The u64s process_spawn_image's request holds.
 pub const SPAWN_REQUEST_WORDS: usize = 5;
+/// PROCESS_PREPARE's request (J57): SPAWN_REQUEST_WORDS, then the handle
+/// of the process to prepare for (its ticket).
+pub const EXEC_REQUEST_WORDS: usize = SPAWN_REQUEST_WORDS + 1;
 /// The largest program file process_spawn_image accepts: 512 MiB. The
 /// file is read where it lies, in the memory object (copied first only
 /// if someone else could change it), so the limit is a guard against a
@@ -934,6 +971,22 @@ pub mod startup {
     /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
     /// here. The kernel's first process may; every other only so.
     pub const LOG: u64 = 1 << 9;
+    /// The program was started by an exec (J57, PROCESS_EXEC): it took
+    /// the place of the program before, with the same pid. Two words of
+    /// that program's are at the top of its stack, `EXEC_WORDS` bytes
+    /// below the page boundary above the stack pointer it starts with
+    /// (which is that address minus the entry gap: 8 on x86-64, 16 on
+    /// AArch64): the signal mask it had (PROCESS_EXEC's `blocked`), then
+    /// the signals it ignored, which the kernel keeps ignored. The kernel
+    /// itself holds the masked signals pending from the swap (POSIX:
+    /// blocked signals stay pending across an exec) until the program's
+    /// first SIGNAL_SETUP with an entry; the words are for the program's
+    /// library to know its state. A high bit, clear of the others'
+    /// (claimed in the mailbox, entry 154).
+    pub const EXEC: u64 = 1 << 20;
+    /// The bytes the kernel keeps at the top of an exec'd program's stack
+    /// for those two words and two spare: 32, a multiple of 16.
+    pub const EXEC_WORDS: u64 = 32;
 
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
@@ -1296,11 +1349,18 @@ pub mod init {
     /// Added to `kind`: the program may write the kernel's log (K111,
     /// startup::LOG) - init passes on what it may.
     pub const LOG: u8 = 0x10;
+    /// Added to `kind` (J57): not a new program but the asker's next
+    /// self, prepared for its exec (PROCESS_PREPARE) and sent back for
+    /// PROCESS_EXEC. One more handle, last before the reply's: the
+    /// asker's ticket (its own, from PROCESS_PREPARE with no arguments).
+    /// The kinds, BUILT_IN and IMAGE, keep the bits below 0x04.
+    pub const EXEC: u8 = 0x04;
     /// Added to `kind`: start it stopped before its first instruction
     /// (SPAWN_STOPPED), for the asker to debug - the process handle init
     /// sends back carries DEBUG, so the asker is the one who can let it
     /// go (debug::op::CONTINUE, or by closing the handle). For TheJat-
-    /// WSL's debugserver (K262).
+    /// WSL's debugserver (K262). Never with EXEC: an exec is not started
+    /// stopped.
     pub const STOPPED: u8 = 0x08;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
@@ -1329,15 +1389,20 @@ pub mod init {
     }
 
     impl<'a> Run<'a> {
-        /// The kind without REPLY, ENVIRONMENT, DESCRIPTORS, LOG and STOPPED:
+        /// The kind without REPLY, ENVIRONMENT, DESCRIPTORS, LOG, EXEC and STOPPED:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | STOPPED)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC | STOPPED)
         }
 
         /// Whether it is to start stopped, for the asker to debug (STOPPED).
         pub fn stopped(&self) -> bool {
             self.kind & STOPPED != 0
+        }
+
+        /// Whether it is an exec's preparing, with a ticket (EXEC).
+        pub fn is_exec(&self) -> bool {
+            self.kind & EXEC != 0
         }
 
         /// Whether the program is to write the kernel's log too (LOG).
@@ -1402,7 +1467,9 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | STOPPED), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            // Every flag `what` takes off (EXEC too, j57-6: without it an
+            // exec's request was no request at all, and init refused it).
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC | STOPPED), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
@@ -4240,6 +4307,52 @@ mod tests {
         assert!(!Run::decode(&out[..n]).unwrap().has_descriptors());
     }
 
+    /// An exec's request (J57) is a run request with EXEC added: what
+    /// libc's spawn sends for an exec (BUILT_IN or IMAGE, REPLY,
+    /// DESCRIPTORS, ENVIRONMENT as for a spawn) must decode, as what it
+    /// is, its ticket's flag kept. j57-6: decode did not take EXEC off,
+    /// so every exec's request came back None - found by the test night's
+    /// trial merge (Track A's GROUP, Track D's STOPPED: each decode takes
+    /// its own off).
+    #[test]
+    fn an_exec_request_decodes_as_what_it_is() {
+        use super::init::*;
+        for what in [BUILT_IN, IMAGE] {
+            for extra in [0, REPLY, DESCRIPTORS, REPLY | DESCRIPTORS | LOG] {
+                let run = Run { kind: what | EXEC | extra, flags: 0, name: "sh", directory: "/", file: "/bin/sh", arguments: b"" };
+                let mut out = [0u8; 64];
+                let n = run.encode(&mut out).unwrap();
+                let back = Run::decode(&out[..n]).expect("an exec's request decodes");
+                assert_eq!(back.what(), what);
+                assert!(back.is_exec());
+                assert_eq!(back.has_descriptors(), extra & DESCRIPTORS != 0);
+            }
+        }
+        // A kind that is neither, with EXEC, is still refused.
+        let bad = Run { kind: EXEC | 3, flags: 0, name: "sh", directory: "", file: "", arguments: b"" };
+        let mut out = [0u8; 64];
+        let n = bad.encode(&mut out).unwrap();
+        assert!(Run::decode(&out[..n]).is_none());
+    }
+
+
+    /// EXEC (J57, 0x04) and STOPPED (Track D's, 0x08) side by side
+    /// (debug-kernel-2-j57): each decodes, `what` takes both off, and
+    /// each reads only its own bit.
+    #[test]
+    fn exec_and_stopped_are_two_flags_each_read_alone() {
+        use super::init::*;
+        assert_eq!(EXEC & STOPPED, 0);
+        for (extra, exec, stopped) in [(0, false, false), (EXEC, true, false), (STOPPED, false, true), (EXEC | STOPPED, true, true)] {
+            let run = Run { kind: IMAGE | REPLY | extra, flags: 0, name: "sh", directory: "/", file: "/bin/sh", arguments: b"" };
+            let mut out = [0u8; 64];
+            let n = run.encode(&mut out).unwrap();
+            let back = Run::decode(&out[..n]).expect("decodes");
+            assert_eq!(back.what(), IMAGE);
+            assert_eq!(back.is_exec(), exec);
+            assert_eq!(back.stopped(), stopped);
+        }
+    }
 
     #[test]
     fn a_pointer_message_goes_there_and_back() {
