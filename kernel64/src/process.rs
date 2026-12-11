@@ -102,10 +102,13 @@ pub struct Process {
     user_root: u64,
     tables: IrqLock<Option<PageTables>>,
     exit_code: AtomicI64,
-    /// Set by the first thread to end the process (`end_current`): it,
-    /// and only it, does the ending. Separate from `exit_code`, which is
-    /// published last, once the ending is done (see there).
-    ending: AtomicBool,
+    /// Its place in the process's line of execs (J57, kernel64::exec):
+    /// the one state word for exec, exit and kill (`link.life`: the first
+    /// thread to end the process wins Running to Ending, and it, and only
+    /// it, does the ending), and the forward to the record that replaced
+    /// it, if one did. The exit code is published before the state goes
+    /// to Ended (see `end_current`).
+    link: kernel64::exec::Link<Process>,
     /// The CPU time its threads have used, in nanoseconds: added to by
     /// threads.rs when one of them leaves a CPU and at every tick
     /// (clock::PROCESS_CPU, journal entry 114).
@@ -136,6 +139,11 @@ pub struct Process {
     signals_pending: AtomicU64,
     signals_caught: AtomicU64,
     signals_ignored: AtomicU64,
+    /// Signals kept pending, not delivered (J57): for a program an exec
+    /// started, the old program's mask, from the swap until the program
+    /// says where its signals go (signal_setup with an entry) - POSIX's
+    /// blocked signals staying pending across an exec. 0 otherwise.
+    signals_held: AtomicU64,
     signal_entry: AtomicU64,
     /// The caught signals delivered on a thread's signal stack, if it
     /// has one (SA_ONSTACK).
@@ -186,9 +194,48 @@ pub struct Process {
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
+    /// The pages of its own it has counted against `account` and not
+    /// given back (J57): its file's, its stack's, reserved memory's as
+    /// touched - not memory objects', which give theirs back themselves.
+    /// Given back when its tables go (`Drop`): an exec's records share
+    /// one account, and the old record's pages must not stay counted
+    /// once they are freed - nor a prepared record's that never ran.
+    own_pages: AtomicU64,
+    /// Its threads not yet reaped - off every CPU, their stacks freed
+    /// (J57): when an exec's old record has none, its tables and tag go.
+    alive: AtomicUsize,
+    /// An exec is stopping its other threads (J57): each leaves quietly
+    /// at its next return towards the program, its waits cut short.
+    exec_stopping: AtomicBool,
+    /// The CPU time handed to the record that replaced it (J57): what it
+    /// used after is handed on when it is torn down.
+    cpu_handed: AtomicU64,
     /// Its count in its parent's account (K103), given back when it
     /// ends; None for what the kernel started.
     pub started_by: IrqLock<Option<account::Charge>>,
+}
+
+impl Process {
+    /// Counts `pages` of its own against its account, if they fit.
+    fn charge_own(&self, pages: u64) -> bool {
+        let fits = self.account.charge(pages);
+        if fits {
+            self.own_pages.fetch_add(pages, Ordering::AcqRel);
+        }
+        fits
+    }
+
+    /// Gives back `pages` of its own counted earlier.
+    fn uncharge_own(&self, pages: u64) {
+        self.own_pages.fetch_sub(pages, Ordering::AcqRel);
+        self.account.uncharge(pages);
+    }
+}
+
+impl kernel64::exec::Record for Process {
+    fn link(&self) -> &kernel64::exec::Link<Process> {
+        &self.link
+    }
 }
 
 #[derive(Debug)]
@@ -294,7 +341,7 @@ impl Process {
     /// the page `shared` is in, with the same access: for the debugger's
     /// write (J29). Returns the new frame. The caller tells the CPUs.
     fn own_copy(&self, tables: &mut PageTables, at: u64, shared: PhysAddr, flags: Flags) -> Result<PhysAddr, Error> {
-        if !self.account.charge(1) {
+        if !self.charge_own(1) {
             return Err(Error::OutOfMemory);
         }
         let page = VirtAddr::new(at & !(PAGE_SIZE - 1));
@@ -317,7 +364,7 @@ impl Process {
         match copied {
             Some(frame) => Ok(frame),
             None => {
-                self.account.uncharge(1);
+                self.uncharge_own(1);
                 Err(Error::OutOfMemory)
             }
         }
@@ -414,15 +461,58 @@ impl Process {
         self.cpu_ns.fetch_add(nanoseconds, Ordering::Relaxed);
     }
 
-    /// The exit code, once the process has ended.
-    pub fn exit_code(&self) -> Option<i64> {
-        let code = self.exit_code.load(Ordering::Acquire);
+    /// The exit code, once the process has ended (J57): the end of the
+    /// record it is now, never that of a record an exec replaced - a
+    /// parent waiting on its child sees the end of the program the child
+    /// exec'd last.
+    pub fn exit_code(self: &Arc<Process>) -> Option<i64> {
+        let ended = kernel64::exec::end_seen(self)?;
+        let code = ended.exit_code.load(Ordering::Acquire);
         (code != RUNNING).then_some(code)
+    }
+
+    /// The record this process is now (J57): itself, or the newest record
+    /// an exec put in its place. Never more than two hops (exec moves
+    /// every stub on); a chain longer than `exec::HOPS_MAX` means a bug,
+    /// and is said - and this record kept.
+    pub fn now(self: &Arc<Process>) -> Arc<Process> {
+        kernel64::exec::now(self).unwrap_or_else(|| {
+            kprintln!("[process] {}: the line of execs is longer than {}: a bug", self.pid, kernel64::exec::HOPS_MAX);
+            self.clone()
+        })
+    }
+
+    /// Whether this record is its process, running (J57): not prepared,
+    /// replaced, ending or ended.
+    pub fn running(&self) -> bool {
+        self.link.life.get() == kernel64::exec::RUNNING
+    }
+
+    /// Whether this record was replaced by an exec (J57): a stub, which
+    /// the process list skips.
+    pub fn replaced(&self) -> bool {
+        self.link.life.get() == kernel64::exec::REPLACED
     }
 
     /// Whether someone has asked for this process to end.
     pub fn kill_requested(&self) -> bool {
         self.kill_requested.load(Ordering::Acquire)
+    }
+
+    /// Whether a thread of it (but the exec's own: threads.rs) is to stop:
+    /// a kill, or an exec stopping the others (J57).
+    pub fn must_stop(&self) -> bool {
+        self.kill_requested() || self.exec_stopping.load(Ordering::Acquire)
+    }
+
+    /// Whether a debugger may act on it (J57): running, no exec begun.
+    pub fn debuggable(&self) -> bool {
+        kernel64::exec::debuggable(self.link.life.get(), self.exec_stopping.load(Ordering::Acquire))
+    }
+
+    /// A thread made in it (threads.rs).
+    pub fn thread_made(&self) {
+        self.alive.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -431,7 +521,11 @@ impl Process {
     /// Process goes, which may be much later (a parent still holding it
     /// to read the exit code).
     fn close_all_handles(&self) {
-        let objects = self.handles.lock().take_all();
+        let objects = self.handles.lock().take_all_with_rights();
+        // What it was debugging goes on without it (debug.rs); and its
+        // own debugging, steps and hardware slots, ends with it.
+        crate::debug::ended(self, &objects);
+        crate::debug::ending(self);
         drop(objects); // outside the lock: closing channels wakes threads
     }
 }
@@ -444,6 +538,11 @@ impl Drop for Process {
         // with the rest of the fields.
         if let Some(tables) = self.tables.lock().take() {
             mm::with_frames(|frames| tables.destroy(frames));
+            // Its own pages are freed: no longer counted (J57). For a
+            // process with an account of its own this changes nothing
+            // anyone reads; for a record an exec replaced, or one
+            // prepared and never run, the account goes on.
+            self.account.uncharge(self.own_pages.swap(0, Ordering::AcqRel));
         }
     }
 }
@@ -634,7 +733,7 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     crate::tlb::shootdown(&process, range);
     if !taken.is_empty() {
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
-        process.account.uncharge(taken.len() as u64);
+        process.uncharge_own(taken.len() as u64);
     }
     drop(mapping); // an object's last reference, maybe: frees its frames
     Ok(0)
@@ -753,7 +852,7 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     if !taken.is_empty() {
         crate::tlb::shootdown(&process, range);
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
-        process.account.uncharge(taken.len() as u64);
+        process.uncharge_own(taken.len() as u64);
     }
     Ok(0)
 }
@@ -989,14 +1088,14 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     if window < range.start || window + BIG > range.end || protections.uniform(window..window + BIG) != Some(access) {
         return false;
     }
-    if !tables.window_is_empty(VirtAddr::new(window)) || !process.account.charge(BIG / PAGE_SIZE) {
+    if !tables.window_is_empty(VirtAddr::new(window)) || !process.charge_own(BIG / PAGE_SIZE) {
         return false;
     }
     let block = mm::with_frames(|frames| {
         if frames.program_can_take(BIG_PAGE_FRAMES) { frames.allocate_block(BIG_PAGE_ORDER) } else { None }
     });
     let Some(block) = block else {
-        process.account.uncharge(BIG / PAGE_SIZE);
+        process.uncharge_own(BIG / PAGE_SIZE);
         return false;
     };
     // SAFETY: a fresh block, through the direct map. Zeroed, as every
@@ -1004,7 +1103,7 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     unsafe { phys_to_virt(block).as_mut_ptr::<u8>().write_bytes(0, BIG as usize) };
     if tables.map(VirtAddr::new(window), block, PageSize::Size2M, flags, &mut mm::LockedFrames).is_err() {
         mm::with_frames(|frames| frames.free_block(block, BIG_PAGE_ORDER));
-        process.account.uncharge(BIG / PAGE_SIZE);
+        process.uncharge_own(BIG / PAGE_SIZE);
         return false;
     }
     mmu::commit_mappings();
@@ -1105,7 +1204,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     if fill_big(process, mappings, tables, address, access, flags) {
         return Fault::Filled;
     }
-    if !process.account.charge(1) {
+    if !process.charge_own(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     // A program's page: never one of the kernel's reserve (K85); from
@@ -1122,7 +1221,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         Some(())
     });
     if mapped.is_none() {
-        process.account.uncharge(1);
+        process.uncharge_own(1);
         return Fault::NoMemory;
     }
     mmu::commit_mappings();
@@ -1143,11 +1242,11 @@ fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physic
         mmu::commit_mappings();
         return Fault::Filled;
     }
-    if !process.account.charge(1) {
+    if !process.charge_own(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     let Some(frame) = mm::program_frame() else {
-        process.account.uncharge(1);
+        process.uncharge_own(1);
         return Fault::NoMemory;
     };
     // SAFETY: a fresh frame, through the direct map. Zeroed, as the page
@@ -1223,7 +1322,16 @@ static ALL: IrqLock<Vec<alloc::sync::Weak<Process>>> = IrqLock::new(Vec::new());
 pub fn all() -> Vec<Arc<Process>> {
     let mut all = ALL.lock();
     all.retain(|p| p.strong_count() > 0);
-    all.iter().filter_map(|p| p.upgrade()).collect()
+    // A record an exec replaced (J57) is a stub: the process is listed
+    // once, as the record it is now, with the same pid.
+    // A record prepared for an exec and not yet run (J57) is not the
+    // process either.
+    let live: Vec<Arc<Process>> = all.iter().filter_map(|p| p.upgrade()).filter(|p| !p.replaced() && p.link.life.get() != kernel64::exec::PREPARED).collect();
+    drop(all);
+    // In the moment of a swap both records of a pid are Running and
+    // Execing: the new one is listed (Track A's item 4: never a pid twice).
+    let shown_twice = |p: &Arc<Process>| p.link.life.get() == kernel64::exec::EXECING && live.iter().any(|q| q.pid == p.pid && !Arc::ptr_eq(p, q));
+    live.iter().filter(|p| !shown_twice(p)).cloned().collect()
 }
 
 /// Wakes everyone in `process_wait` whenever any process ends.
@@ -1254,7 +1362,24 @@ pub fn load(name: &str, file: &(impl elf::Source + ?Sized)) -> Result<Loaded, Lo
 /// into an object of its own, and cannot make one counted against
 /// anyone else.
 pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Option<u64>) -> Result<Loaded, LoadError> {
-    load_from(name, file, limit, None)
+    load_from(name, file, limit, None, None)
+}
+
+/// Who a program is loaded as (J57): a process of its own (None), or
+/// the next self of `Some(requester)` - its pid and its account, so that
+/// old and new are counted together until the exec (peak memory is
+/// both) and the pid and account never change.
+pub type LoadAs<'a> = Option<&'a Arc<Process>>;
+
+/// `load_limited` for an exec (J57): the requester's next self.
+pub fn load_limited_as(name: &str, file: &(impl elf::Source + ?Sized), limit: Option<u64>, requester: &Arc<Process>) -> Result<Loaded, LoadError> {
+    load_from(name, file, limit, None, Some(requester))
+}
+
+/// `load_sealed` for an exec (J57).
+pub fn load_sealed_as(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>, requester: &Arc<Process>) -> Result<Loaded, LoadError> {
+    debug_assert!(object.sealed());
+    load_from(name, &**object, limit, Some(object), Some(requester))
 }
 
 /// `load_limited` from a sealed memory object (J29): its read-only pages
@@ -1263,7 +1388,7 @@ pub fn load_limited(name: &str, file: &(impl elf::Source + ?Sized), limit: Optio
 /// can exist (J58). The rest is copied, as from any file.
 pub fn load_sealed(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>) -> Result<Loaded, LoadError> {
     debug_assert!(object.sealed());
-    load_from(name, &**object, limit, Some(object))
+    load_from(name, &**object, limit, Some(object), None)
 }
 
 /// The frame of `object` that holds file offset `offset`, if a page of
@@ -1280,6 +1405,7 @@ fn load_from(
     file: &(impl elf::Source + ?Sized),
     limit: Option<u64>,
     shared: Option<&Arc<MemoryObject>>,
+    load_as: LoadAs,
 ) -> Result<Loaded, LoadError> {
     // Below the mapping area, and off its first page's neighbour.
     let mut image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
@@ -1293,7 +1419,13 @@ fn load_from(
     if let Some(limit) = limit {
         pages = pages.min(limit);
     }
-    let account = Arc::new(Account::new(pages));
+    // An exec's (J57): the requester's own account, its limit as it is
+    // - the smaller one (the file's maker's, or the machine's) is put on
+    // it at the exec (`Prepared::limit`), since a limit only goes down.
+    let account = match load_as {
+        Some(requester) => Arc::clone(&requester.account),
+        None => Arc::new(Account::new(pages)),
+    };
 
     // SAFETY: frames are reached through the direct map.
     let mut tables = mm::with_memory(|kernel, frames| unsafe {
@@ -1308,6 +1440,7 @@ fn load_from(
     };
 
     let mut pages_shared = 0u64;
+    let mut own = 0u64;
     let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
     let loaded = mm::with_frames(|frames| -> Result<(), LoadError> {
         // A page at `virt`: zeroed, then `bytes` of the file from
@@ -1339,11 +1472,14 @@ fn load_from(
                     .map(VirtAddr::new(virt), frame, PageSize::Size4K, flags.without(Flags::WRITABLE) | Flags::USER, frames)
                     .map_err(|_| LoadError::OutOfMemory);
             }
-            // Counted before it is taken. (If loading fails, the account
-            // goes with the half-made process: nothing to give back.)
+            // Counted before it is taken, and remembered (J57): the
+            // record's own pages, given back when its tables go - and
+            // here if loading fails, since the account may be a running
+            // process's (an exec's).
             if !account.charge(1) {
                 return Err(LoadError::OverLimit);
             }
+            own += 1;
             let frame = frames.allocate_for_program().ok_or(LoadError::OutOfMemory)?;
             let page = phys_to_virt(frame).as_mut_ptr::<u8>();
             // SAFETY: a fresh frame, reached through the direct map, and
@@ -1411,6 +1547,7 @@ fn load_from(
     });
     if let Err(error) = loaded {
         mm::with_frames(|frames| tables.destroy(frames));
+        account.uncharge(own);
         return Err(error);
     }
 
@@ -1422,14 +1559,17 @@ fn load_from(
     // fixed address stays there.
     let (stack_top, mappings) = randomized_layout();
     let process = Arc::new(Process {
-        pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
+        // An exec's next self keeps the pid (J57).
+        pid: load_as.map_or_else(|| NEXT_PID.fetch_add(1, Ordering::Relaxed), |requester| requester.pid),
         name: String::from(name),
         root: tables.root().as_u64(),
         space: crate::spaces::Space::new(),
         user_root,
         tables: IrqLock::new(Some(tables)),
         exit_code: AtomicI64::new(RUNNING),
-        ending: AtomicBool::new(false),
+        // A record prepared for an exec (J57) is Prepared until the swap:
+        // not listed, nothing begins on it.
+        link: if load_as.is_some() { kernel64::exec::Link::prepared() } else { kernel64::exec::Link::new() },
         cpu_ns: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
         sched_affinity: AtomicU64::new(u64::MAX),
@@ -1445,6 +1585,7 @@ fn load_from(
         signals_pending: AtomicU64::new(0),
         signals_caught: AtomicU64::new(0),
         signals_ignored: AtomicU64::new(0),
+        signals_held: AtomicU64::new(0),
         signal_entry: AtomicU64::new(0),
         signals_on_stack: AtomicU64::new(0),
         notify: IrqLock::new(Some(Vec::new())),
@@ -1458,6 +1599,10 @@ fn load_from(
         mappings: IrqLock::new(mappings),
         stack: stack_top - image.stack..stack_top,
         account,
+        own_pages: AtomicU64::new(own),
+        alive: AtomicUsize::new(0),
+        exec_stopping: AtomicBool::new(false),
+        cpu_handed: AtomicU64::new(0),
         started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
         image: shared.filter(|_| pages_shared > 0).cloned(),
@@ -1546,9 +1691,14 @@ pub fn start(loaded: &Loaded, handles: Vec<(Object, Rights)>, argument: u64) -> 
     // and take itself for the last.
     let mut list = process.threads.lock();
     let thread = threads::spawn_in(Some(Arc::clone(process)), "user", move || {
+        // Started stopped (abi::SPAWN_STOPPED): it waits here for its
+        // debugger, who may move where it starts.
+        let (entry, stack, count, argument, step) = crate::debug::entry(entry, stack, count, argument);
         // SAFETY: this thread runs in `process`'s address space (the
-        // switch loaded its CR3 and kernel stack), which maps both.
-        unsafe { syscall::enter_user(entry, stack, count, argument) }
+        // switch loaded its CR3 and kernel stack), which maps both -
+        // or, moved by a debugger, the program faults in user mode, and
+        // is killed for it, as for any fault.
+        unsafe { syscall::enter_user(entry, stack, count, argument, step) }
     });
     list.push(thread);
     thread
@@ -1567,8 +1717,8 @@ pub fn create_thread(entry: u64, stack: u64, argument: u64, pointer: u64) -> Res
     }
     let process = current().ok_or(Error::InvalidArgument)?;
     let mut list = process.threads.lock();
-    if process.kill_requested() {
-        return Err(Error::Interrupted); // ending: no new threads
+    if process.must_stop() {
+        return Err(Error::Interrupted); // ending, or exec'ing: no new threads
     }
     if list.len() >= abi::THREADS_MAX {
         return Err(Error::OutOfMemory);
@@ -1579,7 +1729,7 @@ pub fn create_thread(entry: u64, stack: u64, argument: u64, pointer: u64) -> Res
         // loaded it). Whether `entry` and `stack` are mapped is the
         // program's business: if not, the new thread faults in user
         // mode, and the process is killed for it, as for any fault.
-        unsafe { syscall::enter_user(entry, stack, argument, 0) }
+        unsafe { syscall::enter_user(entry, stack, argument, 0, false) }
     })
     .ok_or(Error::OutOfMemory)?;
     list.push(thread);
@@ -1609,6 +1759,347 @@ pub fn exit_thread(clear: u64) -> ! {
     threads::exit()
 }
 
+// ---- exec (J57) -------------------------------------------------------
+
+/// A process's next self, prepared by PROCESS_PREPARE and waiting for
+/// PROCESS_EXEC (J57): everything the exec needs, allocated now, so that
+/// the exec, past its point of no return, cannot fail - the record, its
+/// tables and pages, its handle table and startup handles, its place in
+/// the process list, and its main thread, made and parked at a gate.
+/// Only the process it was prepared for may exec it (`is_for`): tied to
+/// that process's record itself, not to its pid. Dropped without an
+/// exec - its handle closed, or its process gone - the thread leaves at
+/// the gate, and the record goes with it, its pages given back.
+pub struct Prepared {
+    requester: Weak<Process>,
+    process: Arc<Process>,
+    thread: ThreadId,
+    gate: Arc<Gate>,
+    /// The memory limit after the exec (condition 3, "the one rule"): the
+    /// smaller of the program file maker's and the requester's at the
+    /// time - which holds any limit put on it from outside - in pages.
+    pub limit: u64,
+}
+
+/// Where a prepared main thread waits (J57).
+pub struct Gate {
+    state: core::sync::atomic::AtomicU8,
+    queue: threads::WaitQueue,
+    /// The old program's signal mask and ignored signals, set by the
+    /// exec before it opens the gate, for the new program's stack.
+    blocked: AtomicU64,
+    ignored: AtomicU64,
+}
+
+const GATE_SHUT: u8 = 0;
+const GATE_OPEN: u8 = 1;
+const GATE_ABANDONED: u8 = 2;
+
+impl Gate {
+    fn new() -> Gate {
+        Gate {
+            state: core::sync::atomic::AtomicU8::new(GATE_SHUT),
+            queue: threads::WaitQueue::new(),
+            blocked: AtomicU64::new(0),
+            ignored: AtomicU64::new(0),
+        }
+    }
+
+    /// Opens it (exec) or abandons it (no exec), once: the first says.
+    fn leave(&self, how: u8) -> bool {
+        let first = self.state.compare_exchange(GATE_SHUT, how, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        self.queue.wake_all();
+        first
+    }
+
+    /// Waits until it is opened (true) or abandoned (false). A wait cut
+    /// short waits again: nothing can be sent to a thread of a process
+    /// that is not running yet.
+    fn pass(&self) -> bool {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                GATE_SHUT => {
+                    let _ = self.queue.wait_while(|| self.state.load(Ordering::Acquire) == GATE_SHUT);
+                }
+                state => return state == GATE_OPEN,
+            }
+        }
+    }
+}
+
+impl Prepared {
+    /// Whether `process` is the one this was prepared for: the same
+    /// record, alive.
+    pub fn is_for(&self, process: &Arc<Process>) -> bool {
+        core::ptr::eq(self.requester.as_ptr(), Arc::as_ptr(process))
+    }
+
+    /// The record that takes the process's place.
+    pub fn process(&self) -> &Arc<Process> {
+        &self.process
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        // Not exec'd: its thread leaves at the gate. (After an exec the
+        // gate is open, and this does nothing.)
+        if self.gate.leave(GATE_ABANDONED) {
+            kprintln!("[process] {} {:?}: a prepared exec was given up", self.process.pid, self.process.name);
+        }
+    }
+}
+
+/// PROCESS_PREPARE's kernel half (J57): `loaded` (`load_limited_as`,
+/// `load_sealed_as`) made ready to take `requester`'s place - its startup
+/// handles in its table, and its main thread made and parked at a gate.
+/// Nothing runs until the exec opens the gate.
+pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, Rights)>, argument: u64, limit: u64) -> Prepared {
+    let process = loaded.process;
+    debug_assert_eq!(process.link.life.get(), kernel64::exec::PREPARED);
+    let count = handles.len() as u64;
+    {
+        let mut table = process.handles.lock();
+        for (n, (object, rights)) in handles.into_iter().enumerate() {
+            let handle = table.insert(object, rights).expect("a fresh table has room");
+            debug_assert_eq!(handle, n as u64 + 1, "startup handles are 1..=n");
+        }
+    }
+    let entry = loaded.entry;
+    // The old program's two words (abi::startup::EXEC) at the top of the
+    // stack, the stack pointer below them as for any program.
+    let words = process.stack.end - abi::startup::EXEC_WORDS;
+    let stack = words - syscall::ENTRY_STACK_GAP;
+    let argument = argument | abi::startup::EXEC;
+    let gate = Arc::new(Gate::new());
+    let parked = Arc::clone(&gate);
+    // The thread is the new record's for its whole life (Track A's
+    // sched-16 reads a thread's process at every switch): the exec starts
+    // it, it never moves the caller's.
+    let mut list = process.threads.lock();
+    let thread = threads::spawn_in(Some(Arc::clone(&process)), "user", move || {
+        if parked.pass() {
+            // A kill the exec carried over (Track A's review): taken
+            // before the program's first instruction.
+            stop_if_killed();
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&parked.blocked.load(Ordering::Acquire).to_le_bytes());
+            bytes[8..].copy_from_slice(&parked.ignored.load(Ordering::Acquire).to_le_bytes());
+            drop(parked);
+            // Into its own stack (this thread runs in the new address
+            // space); a page refused - the limit - ends it, as a program
+            // that cannot get its first stack page.
+            if copy_to_user(words, &bytes).is_err() {
+                kill_current("no memory for its stack, after an exec");
+            }
+            // SAFETY: as in `start`: this thread runs in its process's
+            // address space, which maps both. Not stepping: an exec's new
+            // self starts with no debugger (the old one's was let go,
+            // `detach_for_exec`), so never stopped or stepped at its entry.
+            unsafe { syscall::enter_user(entry, stack, count, argument, false) }
+        }
+        // Given up: out of its record's list, and gone - not an end of
+        // a process, which this never was.
+        drop(parked);
+        if let Some(process) = current() {
+            let me = threads::current();
+            process.threads.lock().retain(|&thread| thread != me);
+        }
+        threads::exit()
+    });
+    list.push(thread);
+    drop(list);
+    Prepared { requester: Arc::downgrade(requester), process, thread, gate, limit }
+}
+
+/// PROCESS_EXEC's kernel half (J57): the calling thread's process
+/// becomes `prepared`'s record, keeping its pid. Returns only if the
+/// exec cannot begin (the process ending, or exec'ing already): the
+/// Prepared is then dropped - given up.
+///
+/// In order:
+/// 1. The process as it is now must be the one the Prepared was made
+///    for (Track A: its `now()`, compared by pointer), and the state
+///    word Running: Execing by one compare-and-swap - an end begun
+///    first wins, and this backs off.
+/// 2. Its debugger detached ("replaced by exec"), its other threads
+///    stopped and waited for until each is reaped, off every CPU.
+/// 3. The point of no return. The old record's handles closed; what
+///    carries over handed to the new one (CPU time, priority, affinity,
+///    ceiling, the count in its starter's account, the log right, the
+///    ignored signals); the account's limit lowered to the smaller one
+///    (condition 3).
+/// 4. The new record Running, then the swap (`exec::replace`). Its carry
+///    moves a kill (flag and code) and the pending signals - decided
+///    again by the new program's handlers, which are none: each does its
+///    default (Track A) - and, on the first carry, the list of whom to
+///    tell of the end, under its lock, before the forward is set.
+/// 5. The gate opened, with the mask and the ignored signals for the new
+///    program's stack; this thread leaves, quietly. When it is reaped,
+///    the old record's tables and tag go (`thread_reaped`).
+pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
+    let Some(old) = current() else { return Error::InvalidArgument };
+    // 1.
+    if !prepared.is_for(&old.now()) || !Arc::ptr_eq(&old.now(), &old) {
+        return Error::AccessDenied;
+    }
+    if old.link.life.begin_exec().is_err() {
+        // Ending, or another exec: this one is given up (Track A: the
+        // check at prepare may have gone stale).
+        return Error::Interrupted;
+    }
+    let new = Arc::clone(prepared.process());
+    // 2.
+    detach_for_exec(&old);
+    threads::set_execing();
+    old.exec_stopping.store(true, Ordering::Release);
+    let me = threads::current();
+    let others: Vec<ThreadId> = old.threads.lock().iter().copied().filter(|&t| t != me).collect();
+    for &thread in &others {
+        threads::wake(thread);
+    }
+    for thread in others {
+        threads::join(thread);
+    }
+    // 3. Nothing fails from here on.
+    old.close_all_handles();
+    let cpu = old.cpu_ns();
+    old.cpu_handed.store(cpu, Ordering::Release);
+    new.cpu_ns.store(cpu, Ordering::Relaxed);
+    // The process's, and its new main thread's, made at prepare with
+    // the new record's own (threads take theirs when made).
+    new.set_sched_ceiling(old.sched_ceiling());
+    new.set_sched_priority(old.sched_priority());
+    new.set_sched_affinity(old.sched_affinity());
+    threads::set_priority(prepared.thread, old.sched_priority());
+    threads::set_affinity(prepared.thread, old.sched_affinity());
+    *new.started_by.lock() = old.started_by.lock().take();
+    // Never more than the old program had (the log right, K-may-log).
+    new.may_log.store(new.may_log() && old.may_log(), Ordering::Relaxed);
+    let ignored = old.signals_ignored.load(Ordering::Acquire);
+    new.signals_ignored.store(ignored, Ordering::Release);
+    // The old mask, held by the kernel from the swap (the coordinator's
+    // rule 1: no window before the new program's library starts): those
+    // signals stay pending - the carried ones and any sent meanwhile -
+    // until the program says where its signals go. Never SIGKILL.
+    let never = abi::signal::bit(abi::signal::SIGKILL) | 1;
+    new.signals_held.store(blocked & !never, Ordering::Release);
+    old.account.lower_limit(prepared.limit);
+    // 4.
+    new.link.life.run();
+    let mut list_moved = false;
+    kernel64::exec::replace(&old, &new, |old, new| {
+        let list_moved_now = !list_moved;
+        if !list_moved {
+            // Under the old list's lock, before the forward: a watcher
+            // finding it gone waits for the forward (`exec::register`).
+            let moved = old.notify.lock().take().unwrap_or_default();
+            if let Some(list) = new.notify.lock().as_mut() {
+                list.extend(moved);
+            }
+            list_moved = true;
+        }
+        if old.kill_requested() {
+            if !new.kill_requested() {
+                new.kill_code.store(old.kill_code.load(Ordering::Acquire), Ordering::Release);
+            }
+            new.kill_requested.store(true, Ordering::Release);
+        }
+        let mut pending = old.signals_pending.swap(0, Ordering::AcqRel);
+        if list_moved_now {
+            // The signals the program's library kept pending itself
+            // (blocked when they came): POSIX keeps them across the exec,
+            // decided here like the kernel's own.
+            pending |= kept & !(abi::signal::bit(abi::signal::SIGKILL) | 1);
+        }
+        while pending != 0 {
+            let signal = u64::from(pending.trailing_zeros());
+            pending &= pending - 1;
+            decide_signal(new, signal);
+        }
+    });
+    crate::logtap::started(new.pid, &new.name);
+    kprintln!("[process] {} {:?}: replaced by an exec of {:?}", old.pid, old.name, new.name);
+    // 5.
+    prepared.gate.blocked.store(blocked, Ordering::Release);
+    prepared.gate.ignored.store(ignored, Ordering::Release);
+    prepared.gate.leave(GATE_OPEN);
+    drop(prepared);
+    old.threads.lock().retain(|&thread| thread != me);
+    drop(new);
+    drop(old);
+    threads::exit()
+}
+
+/// The debugger of a process that exec's lets go (Track A, item 8: the
+/// user's decision stands - detached, told "replaced by exec"). Its
+/// stopped threads go on, to be stopped by the exec; its steps and
+/// hardware slots go too (Track D's `debug::detach`, which took the
+/// place of j57-4's `detach_all` at the merge, debug-kernel-2-j57).
+fn detach_for_exec(process: &Process) {
+    if crate::debug::detach(process) {
+        kprintln!("[debug] {} {:?} detached: replaced by exec", process.pid, process.name);
+    }
+}
+
+/// A thread of `process` reaped (threads.rs): off every CPU, its stack
+/// freed. The last of a record an exec replaced tears the record down to
+/// a stub (J57, Track A's items 4 and 7): its tables and its pages, its
+/// tag, its mappings - what is left is the forward and the few words a
+/// waiter reads. The CPU time it used after the hand-over goes to the
+/// process as it is now.
+pub fn thread_reaped(process: Arc<Process>) {
+    let left = process.alive.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left != 0 || !process.replaced() {
+        return;
+    }
+    let late = process.cpu_ns().saturating_sub(process.cpu_handed.load(Ordering::Acquire));
+    if late > 0 {
+        process.now().add_cpu(late);
+    }
+    if let Some(tables) = process.tables.lock().take() {
+        mm::with_frames(|frames| tables.destroy(frames));
+        process.account.uncharge(process.own_pages.swap(0, Ordering::AcqRel));
+    }
+    process.space.release();
+    let mappings = core::mem::replace(&mut *process.mappings.lock(), Regions::new(MAPPING_AREA));
+    drop(mappings); // outside the lock: dropping objects takes theirs
+    drop(process.ports.lock().take());
+}
+
+/// A signal decided by `target`'s own handlers (one record, no forward
+/// followed): pending if caught, an end if it ends a program by default,
+/// nothing if ignored.
+fn decide_signal(target: &Process, signal: u64) {
+    use abi::signal::{bit, exit_code, IGNORED_BY_DEFAULT};
+    let bit = bit(signal);
+    if target.link.life.get() == kernel64::exec::ENDED {
+        return;
+    }
+    let caught = target.signals_caught.load(Ordering::Acquire);
+    let ignored = target.signals_ignored.load(Ordering::Acquire);
+    let held = target.signals_held.load(Ordering::Acquire);
+    match kernel64::exec::decide(bit, caught, ignored, held, IGNORED_BY_DEFAULT) {
+        kernel64::exec::Decision::Pending => {
+            // Pending first, then the wake-up: a thread woken looks for
+            // it (threads.rs, rule 2), and one that was not waiting finds
+            // it on its way back to user mode.
+            target.signals_pending.fetch_or(bit, Ordering::AcqRel);
+            for &thread in target.threads.lock().iter() {
+                threads::wake(thread);
+            }
+        }
+        kernel64::exec::Decision::End => {
+            // As `kill_with` does for one record: the first code stays.
+            if !target.kill_requested() {
+                target.kill_code.store(exit_code(signal), Ordering::Release);
+            }
+            stop_other_threads(target);
+        }
+        kernel64::exec::Decision::Nothing => {}
+    }
+}
+
 /// The process the running thread belongs to.
 pub fn current() -> Option<Arc<Process>> {
     threads::current_process()
@@ -1627,7 +2118,16 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
         process.threads.lock().retain(|&thread| thread != me);
         // An interrupt asked for it and never taken goes with it (J59).
         process.take_interrupt(me);
-        if process.ending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        // One word decides (J57): an exit, a kill and an exec each try to
+        // move it on from Running, and one wins. An end that meets an
+        // exec moving the process becomes a kill of it, which the exec
+        // carries to the record that replaces this one (or, if the exec
+        // backs off, ends this one); this thread ends itself either way.
+        let begin = process.link.life.begin_end();
+        if begin == kernel64::exec::Begin::Execing {
+            kill_with(&process, code);
+        }
+        if begin == kernel64::exec::Begin::Won {
             kprintln!("[process] {} {:?} {how}", process.pid, process.name);
             if process.pid == ESSENTIAL.load(Ordering::Acquire) {
                 stop_the_system(&process.name, how);
@@ -1656,6 +2156,7 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
             // Only now is the end seen: the code, then the wake-up (a
             // waker changes what the condition reads first).
             process.exit_code.store(code, Ordering::Release);
+            process.link.life.ended();
             EXITS.wake_all();
         }
     }
@@ -1763,20 +2264,38 @@ pub fn kill(target: &Arc<Process>) {
 /// `kill`, ending the process with `code` - unless a kill is already
 /// on its way, whose code stays.
 fn kill_with(target: &Arc<Process>, code: i64) {
-    if target.exit_code().is_some() {
-        return; // already ended
-    }
-    if !target.kill_requested() {
-        target.kill_code.store(code, Ordering::Release);
-    }
-    // The flag first (in `stop_other_threads`): a thread woken before
-    // it was set would only go back to waiting.
-    stop_other_threads(target);
+    // Delivered (J57, Track A's review): set on the record, then the
+    // forward read again, and set again on the record an exec put in its
+    // place meanwhile - an exec carries the kill over (`replace`'s carry),
+    // but one set on the old record after the carry would be lost.
+    kernel64::exec::deliver(target, |at| {
+        if at.link.life.get() == kernel64::exec::ENDED {
+            return; // already ended
+        }
+        if !at.kill_requested() {
+            at.kill_code.store(code, Ordering::Release);
+        }
+        // The flag first (in `stop_other_threads`): a thread woken before
+        // it was set would only go back to waiting.
+        stop_other_threads(at);
+    });
 }
 
 /// Ends the current process if a kill was asked for. Called only where
 /// the thread is about to return to user mode.
 pub fn stop_if_killed() {
+    // An exec stopping the other threads (J57): this one leaves, quietly
+    // - no end of the process, whose exec goes on. Out of its record's
+    // list first, which the exec waits on; the reference dropped before
+    // the thread ends, as below.
+    let leaving = current().filter(|process| process.exec_stopping.load(Ordering::Acquire) && !threads::execing()).map(|process| {
+        let me = threads::current();
+        process.threads.lock().retain(|&thread| thread != me);
+        process.take_interrupt(me);
+    });
+    if leaving.is_some() {
+        threads::exit();
+    }
     // The code only - not the process: end_current never returns, so a
     // reference held across it would never be dropped, and the process
     // never freed.
@@ -1814,6 +2333,13 @@ pub fn signal_setup(entry: u64, caught: u64, ignored: u64, on_stack: u64) -> Res
     process.signals_ignored.store(ignored & !never, Ordering::Release);
     process.signals_caught.store(if entry == 0 { 0 } else { caught & !never }, Ordering::Release);
     process.signals_on_stack.store(on_stack & !never, Ordering::Release);
+    // Where signals go is said: the kernel's hold of an exec's mask ends
+    // (J57). The program's library keeps the mask from here - what it
+    // blocks it catches, and keeps until unblocked - so what was held
+    // is delivered to it now.
+    if entry != 0 {
+        process.signals_held.store(0, Ordering::Release);
+    }
     Ok(0)
 }
 
@@ -1826,16 +2352,23 @@ pub fn signal_on_stack(signal: u64) -> bool {
 /// PROCESS_NOTIFY's work: `signal` to `watcher` when `target` ends - at
 /// once, if it has.
 pub fn notify_on_end(target: &Arc<Process>, watcher: &Arc<Process>, signal: u64) {
-    {
-        // Under the lock: end_current takes the list (leaving None) under
-        // it too, so either it finds this entry, or this finds the list
-        // gone and tells the watcher itself.
-        if let Some(list) = target.notify.lock().as_mut() {
-            list.push((Arc::downgrade(watcher), signal));
-            return;
+    // Under the record's lock: end_current takes the list (leaving None)
+    // under it too, so either it finds this entry, or this finds the list
+    // gone. Gone, it may also have been moved by an exec (J57, Track A's
+    // review): then the entry goes on the record the process is now
+    // (`exec::register`), and only a process that has ended tells the
+    // watcher at once.
+    let entry = (Arc::downgrade(watcher), signal);
+    let put = kernel64::exec::register(target, entry, |at: &Process, entry| match at.notify.lock().as_mut() {
+        Some(list) => {
+            list.push(entry);
+            Ok(())
         }
+        None => Err(entry),
+    });
+    if put.is_err() {
+        send_signal(watcher, signal);
     }
-    send_signal(watcher, signal);
 }
 
 /// PROGRAM_HEADERS: as many of the program headers as fit in `length`
@@ -1852,25 +2385,14 @@ pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
 
 /// Sends `signal` to `target` (see above for what that does).
 pub fn send_signal(target: &Arc<Process>, signal: u64) {
-    use abi::signal::{bit, exit_code, IGNORED_BY_DEFAULT, SIGKILL};
-    if target.exit_code().is_some() {
-        return;
-    }
+    use abi::signal::{exit_code, SIGKILL};
     if signal == SIGKILL {
         return kill_with(target, exit_code(SIGKILL));
     }
-    let bit = bit(signal);
-    if target.signals_caught.load(Ordering::Acquire) & bit != 0 {
-        // Pending first, then the wake-up: a thread woken looks for it
-        // (threads.rs, rule 2), and one that was not waiting finds it
-        // on its way back to user mode.
-        target.signals_pending.fetch_or(bit, Ordering::AcqRel);
-        for &thread in target.threads.lock().iter() {
-            threads::wake(thread);
-        }
-    } else if (target.signals_ignored.load(Ordering::Acquire) | IGNORED_BY_DEFAULT) & bit == 0 {
-        kill_with(target, exit_code(signal));
-    }
+    // Decided by each record it reaches (J57, Track A's review): an exec
+    // that replaced the target meanwhile has the new program's handlers,
+    // and the signal is decided again there.
+    kernel64::exec::deliver(target, |at| decide_signal(at, signal));
 }
 
 /// Whether the current process has a caught signal waiting: a wait it
@@ -1879,7 +2401,11 @@ pub fn signal_waiting() -> bool {
     // A thread that refuses signals (SIGNALS_REFUSE) waits on: ended
     // early, it would find nothing to take, wait again and end again, a
     // loop for as long as the signal waits for another thread.
-    crate::threads::takes_signals() && current().is_some_and(|process| process.signals_pending.load(Ordering::Acquire) != 0)
+    // Held signals (J57) do not count: nothing would take them.
+    crate::threads::takes_signals()
+        && current().is_some_and(|process| {
+            kernel64::exec::deliverable(process.signals_pending.load(Ordering::Acquire), process.signals_held.load(Ordering::Acquire)) != 0
+        })
 }
 
 /// Takes the lowest-numbered signal waiting for the current process, if
@@ -1893,15 +2419,31 @@ pub fn take_signal() -> Option<(u64, u64)> {
     }
     let process = current()?;
     let mut pending = process.signals_pending.load(Ordering::Acquire);
-    while pending != 0 {
-        let signal = u64::from(pending.trailing_zeros());
+    loop {
+        let held = process.signals_held.load(Ordering::Acquire);
+        let entry = process.signal_entry.load(Ordering::Acquire);
+        let taken = kernel64::exec::take(pending, held, entry, abi::signal::IGNORED_BY_DEFAULT)?;
+        let signal = match taken {
+            kernel64::exec::Take::Deliver(signal) | kernel64::exec::Take::Default(signal, _) => signal,
+        };
         let bit = abi::signal::bit(signal);
         match process.signals_pending.compare_exchange(pending, pending & !bit, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some((signal, process.signal_entry.load(Ordering::Acquire))),
+            Ok(_) => match taken {
+                kernel64::exec::Take::Deliver(_) => return Some((signal, entry)),
+                // Never a jump to an entry of 0 (J57, the coordinator's
+                // rule 3): with no handler entry, the signal's default,
+                // now - the end (on this way back), or nothing.
+                kernel64::exec::Take::Default(_, kernel64::exec::Decision::End) => {
+                    kill_with(&process, abi::signal::exit_code(signal));
+                    drop(process);
+                    stop_if_killed();
+                    return None;
+                }
+                kernel64::exec::Take::Default(..) => pending &= !bit,
+            },
             Err(now) => pending = now,
         }
     }
-    None
 }
 
 /// Where a fault's signal (SIGSEGV, SIGILL, ...) goes, if the current

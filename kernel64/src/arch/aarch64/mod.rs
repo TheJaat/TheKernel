@@ -6,6 +6,7 @@
 
 pub mod context;
 mod controller;
+pub mod debugregs;
 mod entry;
 mod gic;
 pub mod mmu;
@@ -74,6 +75,8 @@ pub fn init_cpu() {
     unsafe {
         vectors::init();
         context::enable_fpu();
+        // The debugger's registers unlocked, and off (K262).
+        debugregs::init_this_cpu();
         // PAN (K84): the kernel touches programs' memory only through
         // its copies.
         if mmu::enable_pan() {
@@ -253,17 +256,20 @@ pub mod syscall {
     /// Drops to level 0 at `entry`, with stack pointer `stack` and two
     /// arguments for `_start` in x0 and x1. Every other register is
     /// zero, so nothing of the kernel's leaks to the program.
+    /// `step`: with PSTATE.SS, for a debugger that single-steps a
+    /// program from its entry (debug::entry, which set MDSCR_EL1.SS).
     ///
     /// # Safety
     /// The current address space must map `entry` and the stack for
     /// programs, and `set_kernel_stack` must have named this thread's
     /// kernel stack.
-    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64) -> ! {
+    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
         let top = KERNEL_STACK[super::cpu()].load(Ordering::Relaxed);
         assert!(top != 0, "a program started on a thread without a kernel stack of its own");
+        let state = if step { super::vectors::STEP_STATE } else { 0 };
         // SAFETY: the caller's promise; `top` is the top of the stack
         // this very code runs on, which the thread never needs again.
-        unsafe { super::vectors::enter_user_frame(top, entry, stack, first, second) }
+        unsafe { super::vectors::enter_user_frame(top, entry, stack, first, second, state) }
     }
 }
 

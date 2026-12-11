@@ -214,6 +214,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
 
         // Kill: ending a program from outside, whatever it is doing.
         selftest::kill();
+
+        // The debugger's single-step and hardware slots (K262): inside
+        // the full self-tests, as it starts programs.
+        selftest::debugger();
     } else {
         selftest::say_skipped();
     }
@@ -521,6 +525,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
                 selftest::ipc();
                 selftest::files();
                 selftest::kill();
+                // The debugger's single-step and hardware slots (K262).
+                selftest::debugger();
 
                 // A device, driven by a program: the first disk. The
                 // others - and this one again - go to init, every one

@@ -155,15 +155,26 @@ impl<T> CapTable<T> {
         Ok(handles.iter().map(|&h| self.remove(h).expect("checked")).collect())
     }
 
+    /// Whether any handle's object and rights pass `test` - the debugger's
+    /// "do I still hold one with DEBUG" (debug.rs's detaching).
+    pub fn any(&self, test: impl Fn(&T, Rights) -> bool) -> bool {
+        self.slots.iter().filter_map(|slot| slot.entry.as_ref()).any(|(object, rights)| test(object, *rights))
+    }
+
     /// Takes every object out - for a process that is ending.
     pub fn take_all(&mut self) -> Vec<T> {
+        self.take_all_with_rights().into_iter().map(|(object, _)| object).collect()
+    }
+
+    /// The same, each with the rights its handle had.
+    pub fn take_all_with_rights(&mut self) -> Vec<(T, Rights)> {
         let objects = self
             .slots
             .iter_mut()
             .filter_map(|slot| {
-                let (object, _) = slot.entry.take()?;
+                let entry = slot.entry.take()?;
                 slot.generation = slot.generation.wrapping_add(1);
-                Some(object)
+                Some(entry)
             })
             .collect();
         self.free = (0..self.slots.len() as u32).rev().collect();
@@ -284,6 +295,20 @@ mod tests {
         assert_eq!(moved, vec![("b", Rights::ALL), ("a", Rights::ALL)]);
         assert_eq!(t.len(), 1);
         assert_eq!(t.get(a, Rights(0)), Err(Error::InvalidHandle));
+    }
+
+    #[test]
+    fn any_sees_only_the_handles_still_held_and_their_rights() {
+        let mut t = table();
+        let a = t.insert("a", Rights(DEBUG)).unwrap();
+        let b = t.insert("b", Rights(SEND)).unwrap();
+        assert!(t.any(|o, r| *o == "a" && r.contains(Rights(DEBUG))));
+        assert!(!t.any(|o, r| *o == "b" && r.contains(Rights(DEBUG))));
+        t.remove(a).unwrap();
+        assert!(!t.any(|o, _| *o == "a"));
+        assert!(t.any(|o, _| *o == "b"));
+        t.remove(b).unwrap();
+        assert!(!t.any(|_, _| true));
     }
 
     #[test]

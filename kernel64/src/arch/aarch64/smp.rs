@@ -356,6 +356,8 @@ extern "C" fn secondary_main(index: u64) -> ! {
     unsafe {
         // From here a fault on this CPU is a message, as on the first.
         vectors::init();
+        // The debugger's registers unlocked, and off (K262).
+        super::debugregs::init_this_cpu();
         // PAN, as on the boot CPU (K84).
         let _ = super::mmu::enable_pan();
         mmu::low_half_off();
