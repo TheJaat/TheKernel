@@ -172,6 +172,7 @@ put ld.lld "$LLVM_BIN/lld"
 directory lib/clang
 directory lib/clang/23
 tree "$LLVM_BIN/../lib/clang/23/include" lib/clang/23/include
+directory include/c++ # tfstool makes one level at a time
 tree "$CXX_DIR/include/c++/v1" include/c++/v1
 for f in "$CXX_DIR"/include/*.h; do put "include/$(basename "$f")" "$f"; done
 put lib/libc++.a "$CXX_DIR/libc++.a"
