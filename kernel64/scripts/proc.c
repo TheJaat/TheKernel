@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -97,6 +98,7 @@ static void the_machine(void)
     check(stat("/proc", &status) == 0 && S_ISDIR(status.st_mode), "/proc is a directory");
     check(listed("/", "proc"), "the root's listing shows it");
     check(listed("/proc", "uptime") && listed("/proc", "meminfo") && listed("/proc", "cpuinfo") && listed("/proc", "stat"), "/proc lists uptime, meminfo, cpuinfo and stat");
+    check(listed("/proc", "version"), "and version (K227)");
 
     double up = -1, busy = -1;
     check(slurp("/proc/uptime", text, sizeof text) > 0 && sscanf(text, "%lf %lf", &up, &busy) == 2 && up > 0 && busy >= 0 && busy <= 4 * up, "/proc/uptime: seconds up, and busy");
@@ -106,6 +108,48 @@ static void the_machine(void)
     long total = 0, freed = 0;
     check(slurp("/proc/meminfo", text, sizeof text) > 0 && sscanf(text, "MemTotal: %ld kB\nMemFree: %ld kB", &total, &freed) == 2 && total > 0 && freed > 0 && freed < total, "/proc/meminfo: MemTotal and MemFree");
     check(slurp("/proc/cpuinfo", text, sizeof text) > 0 && has_line(text, "processor\t: 0"), "/proc/cpuinfo: processor 0");
+    /* What the CPU is (K227), from the kernel's machine_info: on x86
+     * CPUID's maker, name and family; on ARM MIDR_EL1's numbers, as
+     * Linux shows them. Each check is made on both CPUs, so both make
+     * as many as handles-test.sh counts. (The first CPU's lines fit in
+     * text; the rest may not.) */
+#ifdef __x86_64__
+    int pc = 1;
+#else
+    int pc = 0;
+#endif
+    check(strstr(text, "\nmodel name\t: ") != NULL, "/proc/cpuinfo: the model's name");
+    check(pc ? strstr(text, "\nvendor_id\t: ") != NULL && strstr(text, "\ncpu family\t: ") != NULL
+             : strstr(text, "\nCPU implementer\t: 0x") != NULL && strstr(text, "\nCPU part\t: 0x") != NULL,
+          "/proc/cpuinfo: the maker and family (x86), or MIDR's implementer and part (ARM)");
+    check(pc ? strstr(text, "\nsiblings\t: ") != NULL && strstr(text, "\ncpu cores\t: ") != NULL : strstr(text, "vendor_id") == NULL,
+          "/proc/cpuinfo: CPUs and cores (x86), and nothing of x86's on ARM");
+    /* The devices (K227): every line "ADDRESS<tab>VENDOR:DEVICE<tab>..."
+     * with five columns; a PC has its host bridge at 00:00.0. */
+    check(listed("/proc", "devices"), "/proc lists devices");
+    int lines = 0, columns_right = 1;
+    if (slurp("/proc/devices", text, sizeof text) >= 0)
+        for (char *line = text; *line != 0; lines++) {
+            char *end = strchr(line, '\n');
+            int tabs = 0;
+            for (char *c = line; c < (end ? end : line + strlen(line)); c++)
+                tabs += *c == '\t';
+            if (tabs != 4 || line[2] != ':' || line[5] != '.')
+                columns_right = 0;
+            if (end == NULL)
+                break;
+            line = end + 1;
+        }
+    check(columns_right && (!pc || (lines > 0 && strncmp(text, "00:00.0\t", 8) == 0)), "/proc/devices: five columns a line; a PC's host bridge first");
+    /* What is running (K227): "TheTaaJ 0.6 (TheTaaJ COMMIT, TheKernel
+     * COMMIT, built DATE) MACHINE". */
+    struct utsname names;
+    char want[96];
+    check(uname(&names) == 0, "uname");
+    snprintf(want, sizeof want, "TheTaaJ %s (TheTaaJ ", names.release);
+    check(slurp("/proc/version", text, sizeof text) > 0 && strncmp(text, want, strlen(want)) == 0, "/proc/version: the release uname says");
+    snprintf(want, sizeof want, ") %s\n", names.machine);
+    check(strstr(text, ", TheKernel ") != NULL && strstr(text, ", built ") != NULL && strstr(text, want) != NULL, "/proc/version: both commits, the date, the machine");
     long processes = 0;
     check(slurp("/proc/stat", text, sizeof text) > 0 && sscanf(text, "Processes:\t%ld", &processes) == 1 && processes >= 2, "/proc/stat: at least init and this program");
     FILE *file = fopen("/proc/uptime", "r");
