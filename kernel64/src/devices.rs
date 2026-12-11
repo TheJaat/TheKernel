@@ -156,6 +156,15 @@ pub fn config_read(address: Address, offset: u64, width: u64) -> Result<u64, Err
     Ok((u64::from(word) >> shift) & mask)
 }
 
+/// abi::device::PIN_AT_ROOT (K14): the function's pin `pin` (1-4)
+/// followed up through the bridges above it to a root bus.
+pub fn pin_at_root(device: &Device, pin: u64) -> Result<u64, Error> {
+    let address = pci_address(device).ok_or(Error::InvalidArgument)?;
+    let pin = u8::try_from(pin).map_err(|_| Error::InvalidArgument)?;
+    let (bus, slot, pin, bridges) = kernel64::pci::pin_at_root(&mut Config, address, pin).ok_or(Error::InvalidArgument)?;
+    Ok(abi::device::at_root(bus, slot, pin, bridges))
+}
+
 /// abi::device::BAR.
 pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
     let address = pci_address(device).ok_or(Error::InvalidArgument)?;
