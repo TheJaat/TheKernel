@@ -14,6 +14,15 @@
 //! went back to sleep. Now a wake takes only its bucket's lock and wakes
 //! only the waiters it chose, each through its own queue.
 //!
+//! Shared futexes (K211): a word in a memory object several programs
+//! map - or one program maps twice - is met by the object and the
+//! offset in it, not by a process and an address. Its waiters are kept
+//! in the same buckets, under a key whose "space" is the object (its
+//! address in the kernel's memory, which no process number reaches)
+//! where a private futex's is the process's number; each such waiter
+//! holds a reference to the object, so that neither it nor its frames
+//! go while it waits, and the key cannot be taken by another object.
+//!
 //! FUTEX_REQUEUE moves waiters from one address to another without
 //! waking them: a condition variable's broadcast wakes one, and moves
 //! the rest to the mutex, where each unlock wakes the next.
@@ -34,14 +43,19 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use abi::Error;
 
 use crate::irqlock::IrqLock;
+use crate::memory_object::MemoryObject;
 use crate::process;
 use crate::threads::{self, WaitQueue, Waited};
 
 struct Waiter {
-    pid: u64,
-    /// Where it waits now: a requeue changes it, under both buckets'
-    /// locks.
+    /// The process's number, or a shared word's object (`Key`).
+    space: u64,
+    /// Where it waits now - an address, or an offset in the object: a
+    /// requeue changes it, under both buckets' locks.
     address: AtomicU64,
+    /// A shared word's object, held while it waits (K211).
+    #[allow(dead_code)]
+    object: Option<Arc<MemoryObject>>,
     /// Set by the wake that chose this waiter: it is no longer in a
     /// bucket, and should return 0.
     woken: AtomicBool,
@@ -54,6 +68,31 @@ const BUCKETS: usize = 64;
 /// Everyone waiting, in the order they began to, in the bucket their
 /// process and address pick.
 static BUCKET: [IrqLock<VecDeque<Arc<Waiter>>>; BUCKETS] = [const { IrqLock::new(VecDeque::new()) }; BUCKETS];
+
+/// Where waiters meet (K211): a process's own address, or a shared
+/// word's object and offset.
+struct Key {
+    space: u64,
+    at: u64,
+    object: Option<Arc<MemoryObject>>,
+}
+
+/// The current process's own `address`.
+fn private_key(address: u64) -> Result<Key, Error> {
+    let pid = process::current().ok_or(Error::InvalidArgument)?.pid;
+    Ok(Key { space: pid, at: address, object: None })
+}
+
+/// `address`'s object and offset if it is in one mapped shared, else
+/// the process's own address, as Linux's shared futexes fall back.
+fn shared_key(address: u64) -> Result<Key, Error> {
+    match process::shared_word(address)? {
+        // The object's address in the kernel's half: above any process
+        // number, so the two kinds of key never meet.
+        Some((object, offset)) => Ok(Key { space: Arc::as_ptr(&object) as u64, at: offset, object: Some(object) }),
+        None => private_key(address),
+    }
+}
 
 fn bucket(pid: u64, address: u64) -> usize {
     // Futex words are at least 4 bytes apart; neighbouring words of one
@@ -72,16 +111,31 @@ pub enum Deadline {
 /// FUTEX_WAIT and FUTEX_WAIT_NS: sleeps while the u32 at `address`
 /// holds `expected`.
 pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Error> {
+    wait_at(private_key(address)?, address, expected, deadline)
+}
+
+/// FUTEX_WAIT_SHARED (K211): `wait` met by `shared_key`.
+pub fn wait_shared(address: u64, expected: u64, deadline: u64) -> Result<u64, Error> {
+    if !address.is_multiple_of(4) {
+        return Err(Error::InvalidArgument);
+    }
+    wait_at(shared_key(address)?, address, expected, Deadline::Nanoseconds(deadline))
+}
+
+/// Sleeps on `key` while the u32 at `address`, this process's, holds
+/// `expected`.
+fn wait_at(key: Key, address: u64, expected: u64, deadline: Deadline) -> Result<u64, Error> {
     let expected = u32::try_from(expected).map_err(|_| Error::InvalidArgument)?;
-    let pid = process::current().ok_or(Error::InvalidArgument)?.pid;
+    let pid = key.space;
     let waiter = Arc::new(Waiter {
-        pid,
-        address: AtomicU64::new(address),
+        space: key.space,
+        address: AtomicU64::new(key.at),
+        object: key.object,
         woken: AtomicBool::new(false),
         queue: WaitQueue::new(),
     });
     {
-        let mut waiters = BUCKET[bucket(pid, address)].lock();
+        let mut waiters = BUCKET[bucket(pid, key.at)].lock();
         if process::read_user_word(address)? != expected {
             return Err(Error::Changed);
         }
@@ -124,12 +178,21 @@ pub fn wake_here(address: u64, count: u64) -> Result<u64, Error> {
     Ok(wake(pid, address, count))
 }
 
+/// FUTEX_WAKE_SHARED (K211): `wake` met by `shared_key`.
+pub fn wake_shared(address: u64, count: u64) -> Result<u64, Error> {
+    if !address.is_multiple_of(4) {
+        return Err(Error::InvalidArgument);
+    }
+    let key = shared_key(address)?;
+    Ok(wake(key.space, key.at, count))
+}
+
 /// Takes up to `count` of process `pid`'s waiters at `address` out of
 /// `waiters` (their bucket), in order, marked woken.
 fn choose(waiters: &mut VecDeque<Arc<Waiter>>, pid: u64, address: u64, count: u64) -> Vec<Arc<Waiter>> {
     let mut chosen = Vec::new();
     waiters.retain(|w| {
-        let this = (chosen.len() as u64) < count && w.pid == pid && w.address.load(Ordering::Relaxed) == address;
+        let this = (chosen.len() as u64) < count && w.space == pid && w.address.load(Ordering::Relaxed) == address;
         if this {
             w.woken.store(true, Ordering::Release);
             chosen.push(Arc::clone(w));
@@ -175,7 +238,7 @@ pub fn requeue_here(address: u64, wake: u64, more: u64, to: u64, expected: u64) 
     let woken = choose(from, pid, address, wake);
     let mut moved = Vec::new();
     from.retain(|w| {
-        let this = (moved.len() as u64) < more && w.pid == pid && w.address.load(Ordering::Relaxed) == address;
+        let this = (moved.len() as u64) < more && w.space == pid && w.address.load(Ordering::Relaxed) == address;
         if this {
             moved.push(Arc::clone(w));
         }

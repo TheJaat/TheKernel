@@ -100,6 +100,7 @@ has speed '^threads: the same work: 1 thread' "the speed run did not finish"
 has rust '^threadcheck: 4 threads, 20000 additions and as many blocks, all passed$' "threadcheck did not pass"
 has rust "^threadcheck: a server is lent its client.s priority, all passed\$" "threadcheck: a server was not lent its client's priority (K65)"
 has rust '"threadcheck" exited with code 0' "threadcheck did not exit with code 0"
+has rust '^threadcheck: a futex word met through two mappings of one object, all passed \(K211\)$' "threadcheck: a shared futex was not met through two mappings (K211)"
 has rust '^threadcheck: classes and budgets, all passed$' "threadcheck: the classes or budgets did not work (K97, K99)"
 has rust "^threadcheck: a server.s time is charged to its client.s budget, all passed\$" "threadcheck: a server's time was not charged to its client (K98)"
 # K100: the two programs' counts over the tenths of a second both ran

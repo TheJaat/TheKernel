@@ -337,6 +337,20 @@ pub mod call {
     /// tick: exact to the one-shot timer, as SLEEP_UNTIL is (K191).
     /// 0 means no deadline.
     pub const FUTEX_WAIT_NS: u64 = 51;
+    /// futex_wait_shared(address, expected, deadline) - futex_wait_ns
+    /// for a word several programs map (K211): where the u32 at
+    /// `address` is in a memory object mapped shared (not copy-on-write),
+    /// waiters meet by the object and the offset in it, so a thread of
+    /// another program - or of this one through another mapping of the
+    /// object - wakes it with futex_wake_shared. Anywhere else the
+    /// address is this process's own, as futex_wait_ns's. `deadline` in
+    /// nanoseconds of the monotonic clock, 0 for none.
+    pub const FUTEX_WAIT_SHARED: u64 = 70;
+    /// futex_wake_shared(address, count) - futex_wake for a word met as
+    /// futex_wait_shared meets it: wakes up to `count` threads waiting
+    /// there with futex_wait_shared, in the order they began to; how
+    /// many. Threads waiting with futex_wait are not among them.
+    pub const FUTEX_WAKE_SHARED: u64 = 71;
     /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
     /// memory is running low: free frames under twice what the kernel
     /// keeps for itself, before the calls that allocate are refused. A
