@@ -2206,6 +2206,10 @@ pub mod display {
     /// REDUCE_MOTION (desktop-18), claimed first (the mailbox).
     pub const DIRECTORY: u8 = 25;
 
+    /// From a touchscreen's driver (K232): the fingers on the screen now,
+    /// `Touch`. (25 is term-18's DIRECTORY.)
+    pub const TOUCH: u8 = 26;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
@@ -2242,6 +2246,97 @@ pub mod display {
 
     /// The range of an absolute position on each axis.
     pub const ABSOLUTE_MAX: i32 = 0x7FFF;
+
+    /// A finger on a touchscreen: the driver's number for it, the same
+    /// from when it touches until it lifts (a virtio slot, a HID contact
+    /// id - only told apart, never counted on to be small or in order),
+    /// and where it is, 0..=ABSOLUTE_MAX across the screen as an
+    /// absolute pointer's position is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub struct Contact {
+        pub id: u8,
+        pub x: u16,
+        pub y: u16,
+    }
+
+    /// TOUCH (K232): every finger touching the screen now, as one frame -
+    /// a finger that was in the last frame and is not in this one has
+    /// lifted; no finger at all is the last frame of a touch. One form
+    /// for every touchscreen's driver (virtio's multitouch, USB HID's
+    /// digitizers), sent when anything changed; what the fingers mean
+    /// (a tap, a drag, two-finger scrolling, a long press) is the
+    /// display's, decided in one place (`gui::gesture`), so the drivers
+    /// only say where fingers are.
+    ///
+    /// A touchscreen's driver sends these and no POINTER messages: the
+    /// display moves the pointer itself, from the gestures.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub struct Touch {
+        pub contacts: [Contact; TOUCH_MAX],
+        pub count: u8,
+    }
+
+    /// The most fingers a frame carries: Windows asks touchscreens for
+    /// five; QEMU's multitouch device has ten slots. Fingers past these
+    /// are left out by the driver.
+    pub const TOUCH_MAX: usize = 10;
+
+    impl Touch {
+        /// TOUCH, then five bytes a finger: its number, x and y (u16 LE).
+        pub const SIZE_MAX: usize = 1 + TOUCH_MAX * 5;
+
+        /// The fingers, in the order the driver gave them.
+        pub fn contacts(&self) -> &[Contact] {
+            &self.contacts[..usize::from(self.count).min(TOUCH_MAX)]
+        }
+
+        /// Adds a finger; false if the frame is full (it is left out).
+        /// A position past ABSOLUTE_MAX is put on the edge.
+        pub fn push(&mut self, id: u8, x: i32, y: i32) -> bool {
+            let n = usize::from(self.count);
+            if n >= TOUCH_MAX {
+                return false;
+            }
+            let at = |v: i32| v.clamp(0, ABSOLUTE_MAX) as u16;
+            self.contacts[n] = Contact { id, x: at(x), y: at(y) };
+            self.count += 1;
+            true
+        }
+
+        /// The message and its length.
+        pub fn to_message(&self) -> ([u8; Touch::SIZE_MAX], usize) {
+            let mut message = [0u8; Touch::SIZE_MAX];
+            message[0] = TOUCH;
+            let mut n = 1;
+            for contact in self.contacts() {
+                message[n] = contact.id;
+                message[n + 1..n + 3].copy_from_slice(&contact.x.to_le_bytes());
+                message[n + 3..n + 5].copy_from_slice(&contact.y.to_le_bytes());
+                n += 5;
+            }
+            (message, n)
+        }
+
+        /// None unless `message` is a whole TOUCH message: whole fingers,
+        /// at most TOUCH_MAX, each inside the range, no number twice (a
+        /// driver's mistake the gestures could not make sense of).
+        pub fn from_message(message: &[u8]) -> Option<Touch> {
+            let (&kind, rest) = message.split_first()?;
+            if kind != TOUCH || rest.len() % 5 != 0 || rest.len() / 5 > TOUCH_MAX {
+                return None;
+            }
+            let mut touch = Touch::default();
+            for finger in rest.chunks_exact(5) {
+                let x = u16::from_le_bytes([finger[1], finger[2]]);
+                let y = u16::from_le_bytes([finger[3], finger[4]]);
+                if i32::from(x) > ABSOLUTE_MAX || i32::from(y) > ABSOLUTE_MAX || touch.contacts().iter().any(|c| c.id == finger[0]) {
+                    return None;
+                }
+                touch.push(finger[0], i32::from(x), i32::from(y));
+            }
+            Some(touch)
+        }
+    }
 
     impl Pointer {
         /// The whole message: POINTER, then whether absolute (0 or 1),
@@ -4968,6 +5063,43 @@ mod tests {
             assert_eq!(back.is_exec(), exec);
             assert_eq!(back.stopped(), stopped);
         }
+    }
+
+    #[test]
+    fn a_touch_message_goes_there_and_back() {
+        use crate::display::{self, Touch, ABSOLUTE_MAX, TOUCH_MAX};
+        // No finger: the end of a touch, the kind byte alone.
+        let (message, n) = Touch::default().to_message();
+        assert_eq!(&message[..n], &[display::TOUCH]);
+        assert_eq!(Touch::from_message(&message[..n]), Some(Touch::default()));
+        let mut two = Touch::default();
+        assert!(two.push(7, 0, ABSOLUTE_MAX));
+        assert!(two.push(200, -5, ABSOLUTE_MAX + 9), "clamped to the edges");
+        assert_eq!(two.contacts()[1], display::Contact { id: 200, x: 0, y: ABSOLUTE_MAX as u16 });
+        let (message, n) = two.to_message();
+        assert_eq!(n, 11);
+        assert_eq!(&message[..6], &[display::TOUCH, 7, 0, 0, 0xFF, 0x7F]);
+        assert_eq!(Touch::from_message(&message[..n]), Some(two));
+        // Full: the eleventh finger is left out.
+        let mut full = Touch::default();
+        for id in 0..TOUCH_MAX as u8 {
+            assert!(full.push(id, 1, 2));
+        }
+        assert!(!full.push(99, 1, 2));
+        let (message, n) = full.to_message();
+        assert_eq!(n, Touch::SIZE_MAX);
+        assert_eq!(Touch::from_message(&message[..n]), Some(full));
+        // Refused: a broken finger, too many, out of range, a number twice,
+        // another kind.
+        assert_eq!(Touch::from_message(&message[..n - 1]), None);
+        let mut eleven = [0u8; Touch::SIZE_MAX + 5];
+        eleven[..n].copy_from_slice(&message[..n]);
+        eleven[n] = 50;
+        assert_eq!(Touch::from_message(&eleven), None);
+        assert_eq!(Touch::from_message(&[display::TOUCH, 1, 0x00, 0x80, 0, 0]), None);
+        assert_eq!(Touch::from_message(&[display::TOUCH, 1, 0, 0, 0, 0, 1, 5, 0, 5, 0]), None);
+        assert_eq!(Touch::from_message(&[display::POINTER, 1, 0, 0, 0, 0]), None);
+        assert_eq!(Touch::from_message(&[]), None);
     }
 
     #[test]
