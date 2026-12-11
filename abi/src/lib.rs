@@ -2337,9 +2337,10 @@ pub mod device {
     /// command register and MSI as before - the driver sets up the rest
     /// of it, as after its own reset. A device left asleep is woken when
     /// a driver next asks for a BAR. NotFound without PCI power
-    /// management; InvalidArgument for a state it does not have. 8:
-    /// claimed with devpower-1.
-    pub const POWER: u64 = 8;
+    /// management; InvalidArgument for a state it does not have. 9:
+    /// claimed as 8 with devpower-1, but 8 is desktop-6's DMA_PIECES,
+    /// claimed first (docs/merge-plans/devices.md, N).
+    pub const POWER: u64 = 9;
     pub const D0: u64 = 0;
     pub const D3HOT: u64 = 3;
 
