@@ -122,7 +122,7 @@ helper=""
 said() {
     grep -aEq "$1" "$2" || { echo "--- gdb said:"; cat "$LOG.gdb" 2>/dev/null; fail "$3"; }
 }
-said "^debugserver: debugee \(pid [0-9]+\) stopped at 0x[0-9a-f]+; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped"
+said "^debugserver: debugee \(pid [0-9]+\) stopped (at its entry|at) 0x[0-9a-f]+; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped"
 said "^debugserver: gdb connected" "$LOG" "gdb did not connect through the forwarded port"
 said "^Breakpoint 1, main \(\) at .*debugee\.c:$MAIN_LINE" "$LOG.gdb" "gdb did not stop at main's first line ($MAIN_LINE)"
 said "^square \(n=6\) at .*debugee\.c:$SQUARE_LINE" "$LOG.gdb" "step did not go into square, at its first line ($SQUARE_LINE), with n = 6"
@@ -140,7 +140,8 @@ said "^worker \(unused=.*\) at .*debugee\.c:$STORE_LINE|^worker \(unused=.*\) at
 threads=$(grep -acE '^\*? +[0-9]+ +Thread ' "$LOG.gdb")
 [ "$threads" -eq 2 ] || { cat "$LOG.gdb"; fail "info threads listed $threads threads, not 2 (main and worker)"; }
 said "^Hardware assisted breakpoint 3 at 0x[0-9a-f]+: file .*debugee\.c, line $TWICE_LINE" "$LOG.gdb" "hbreak was not a hardware breakpoint"
-said "^Breakpoint 3, twice \(n=36\) at .*debugee\.c:$TWICE_LINE" "$LOG.gdb" "the hardware breakpoint did not stop at twice"
+# (With two threads known, gdb says which: "Thread 1 hit Breakpoint 3".)
+said "^(Thread [0-9]+ hit )?Breakpoint 3, twice \(n=36\) at .*debugee\.c:$TWICE_LINE" "$LOG.gdb" "the hardware breakpoint did not stop at twice"
 said "^debugserver: stepping by the CPU \(op::STEP\)" "$LOG" "stepi did not step by the CPU"
 said '^\[Inferior 1 \(.*\) exited with code 07\]' "$LOG.gdb" "the program did not finish with its exit code (7) under gdb"
 # The program's own output, each of its three ways, from each of the
