@@ -1,10 +1,12 @@
 #!/bin/sh
 # cmake-test.sh - CMake on TheTaaJ (K263): cmake configures a C project
 # there with tcc as its compiler and Ninja as its generator, ninja builds
-# it, and the program runs. CMake starts the compiler and ninja itself -
-# to find out what the compiler is and that it works - through libuv's
-# posix_spawn (ports/cmake/cmake-taaj.patch). Its scripts (-P) and -E
-# commands are checked too.
+# it - a static library (tcc -ar, Platform/TheTaaJ.cmake) and a program
+# linked with it - and the program runs; ctest runs its two tests, and
+# cpack packs it. CMake starts the compiler and ninja itself - to find
+# out what the compiler is and that it works - through libuv's
+# posix_spawn (ports/cmake/cmake-taaj.patch). Its scripts (-P), -E
+# commands, --version and --help are checked too.
 #
 #   usage: cmake-test.sh ARCH IMAGE DISK LOG TCC_DIR LIBC_A CMAKE SOURCE
 #
@@ -13,21 +15,31 @@
 # and SH, in the environment, ninja and sh for ARCH. TheTaaJ runs, in
 # /proj:
 #
+#   with files cmake --version  cmake version 4.2.3
+#   with files cmake --help     its usage, and Ninja among the generators
 #   with files cmake -P check.cmake
 #                               arithmetic, strings, lists, a file written
 #                               and read back, a regular expression; its
-#                               version (this cmake, the bootstrap's kind,
-#                               has no --version: CMake's documentation
-#                               code is not in it)
+#                               version; a file(DOWNLOAD) from https
+#                               refused, and said so (curl is built
+#                               without TLS)
 #   with files cmake -E ...     make_directory, copy, sha256sum (the
 #                               host's sum), echo
 #   with programs cmake -G Ninja -S . -B out ...
 #                               the compiler found to be TinyCC and to
 #                               work; "Build files have been written"
-#   with programs ninja -C out  the two files compiled and linked
+#   with programs ninja -C out  the two files compiled, util.c's archived
+#                               (libutil.a) and prog linked with it
 #   out/prog                    "prog: 42"
 #   with programs ninja -C out  ninja: no work to do.
 #   append util.c, ninja        util.c alone compiled again, and the link
+#   with programs ctest --test-dir out
+#                               two tests, "runs" passed and "fails"
+#                               (prog fail: exit code 1) failed, and said
+#   with programs cpack -G TGZ --config out/CPackConfig.cmake -B pkg
+#                               pkg/proj-1.0.tar.gz, which the host's tar
+#                               lists: bin/prog, lib/libutil.a,
+#                               include/util.h
 
 set -u
 ARCH=$1
@@ -58,12 +70,22 @@ WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cat > "$WORK/CMakeLists.txt" <<'EOF'
-# A program of two files and a header, built with tcc by ninja.
+# A static library and a program linked with it, built with tcc by
+# ninja; two tests for ctest, and a package for cpack.
 cmake_minimum_required(VERSION 3.20)
-project(proj C)
-add_executable(prog main.c util.c)
+project(proj VERSION 1.0 LANGUAGES C)
+add_library(util STATIC util.c)
+add_executable(prog main.c)
+target_link_libraries(prog PRIVATE util)
+enable_testing()
+add_test(NAME runs COMMAND prog)
+add_test(NAME fails COMMAND prog fail)
+install(TARGETS prog util RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
+install(FILES util.h DESTINATION include)
+set(CPACK_PACKAGE_FILE_NAME proj-1.0)
+include(CPack)
 EOF
-printf '#include <stdio.h>\n#include "util.h"\n\nint main(void)\n{\n    printf("prog: %%d\\n", twice(21));\n    return 0;\n}\n' > "$WORK/main.c"
+printf '#include <stdio.h>\n#include "util.h"\n\nint main(int argc, char **argv)\n{\n    (void)argv;\n    if (argc > 1) {\n        printf("prog: asked to fail\\n");\n        return 1;\n    }\n    printf("prog: %%d\\n", twice(21));\n    return 0;\n}\n' > "$WORK/main.c"
 printf '#include "util.h"\n\nint twice(int x)\n{\n    return 2 * x;\n}\n' > "$WORK/util.c"
 printf 'int twice(int x);\n' > "$WORK/util.h"
 cat > "$WORK/check.cmake" <<'EOF'
@@ -80,6 +102,12 @@ list(LENGTH lines count)
 message("script: ${product} ${upper} ${swapped} ${joined} ${count}")
 message("script: on ${CMAKE_HOST_SYSTEM_NAME}, CMAKE_ROOT ${CMAKE_ROOT}")
 message("script: CMake ${CMAKE_VERSION}")
+# curl is built without TLS: a download from https is refused, with a
+# status saying why - not a crash, not a hang.
+file(DOWNLOAD "https://example.invalid/none" "${CMAKE_CURRENT_LIST_DIR}/none" STATUS status)
+list(GET status 0 code)
+list(GET status 1 why)
+message("script: download from https: ${code}, ${why}")
 EOF
 
 put() {
@@ -87,7 +115,7 @@ put() {
 }
 
 rm -f "$DISK"
-"$TFSTOOL" mkfs "$DISK" 16384 > /dev/null && truncate -s 64M "$DISK" || fail "cannot make the disk"
+"$TFSTOOL" mkfs "$DISK" 32768 > /dev/null && truncate -s 128M "$DISK" || fail "cannot make the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-cmake.sh" "$DISK" "$CMAKE" "$SOURCE" || fail "cannot put cmake on the disk"
 put bin/ninja "$NINJA"
@@ -104,6 +132,7 @@ step() { # step NAME COMMAND...
     echo "$out"
 }
 steps="$(keys 'cd proj') ret ~"
+steps="$steps $(step version 'with files cmake --version' 'with files cmake --help')"
 steps="$steps $(step script 'with files cmake -P /proj/check.cmake')"
 steps="$steps $(step e 'with files cmake -E make_directory made' 'with files cmake -E copy util.h made/copy.h' 'with files cmake -E sha256sum made/copy.h' 'with files cmake -E echo e: echoed')"
 steps="$steps $(step configure 'with programs cmake -G Ninja -S . -B out -DCMAKE_C_COMPILER=/bin/tcc -DCMAKE_MAKE_PROGRAM=/bin/ninja')"
@@ -112,6 +141,8 @@ steps="$steps $(step again 'with programs ninja -C out')"
 if [ -n "$APPEND" ]; then
     steps="$steps $(step source 'with files append util.c "int unused;"' 'with programs ninja -C out')"
 fi
+steps="$steps $(step ctest 'with programs ctest --test-dir out' 'echo ctest: ended')"
+steps="$steps $(step cpack 'with programs cpack -G TGZ --config out/CPackConfig.cmake -B pkg')"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to configure and build a project with cmake, ninja and tcc, there (log: $LOG)..."
@@ -135,7 +166,11 @@ count() { # count NAME PATTERN: how many lines match
 }
 
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
+has version '^cmake version 4\.2\.3$' "cmake --version did not say 4.2.3"
+has version '^  cmake \[options\] <path-to-source>$' "cmake --help did not give its usage"
+has version '^  Ninja +=' "cmake --help did not list the Ninja generator"
 has script '^script: CMake 4\.2\.3$' "cmake -P did not say it is CMake 4.2.3"
+has script '^script: download from https: 1, "?Unsupported protocol"?$' "file(DOWNLOAD) from https was not refused as an unsupported protocol"
 has script '^script: 42 TAAJ 4:cmake a,b,c 2$' "cmake -P did not compute what the script asks"
 has script '^script: on TheTaaJ, CMAKE_ROOT /share/cmake-4\.2$' "cmake -P: not TheTaaJ, or CMake's files not where they were put"
 sum=$(sha256sum "$WORK/util.h" | cut -d' ' -f1)
@@ -145,6 +180,7 @@ has configure 'The C compiler identification is TinyCC' "cmake did not find the 
 has configure 'Check for working C compiler: /bin/tcc - skipped|Detecting C compiler ABI info - done' "cmake did not check the compiler with a build of its own"
 has configure '^-- Configuring done' "cmake did not finish configuring"
 has configure '^-- Build files have been written to: /proj/out$' "cmake did not write the build"
+has build 'Linking C static library libutil\.a$' "ninja did not archive libutil.a (tcc -ar)"
 has build 'Linking C executable prog$' "ninja did not link prog"
 [ "$(count build '^\[[0-9]+/[0-9]+\] Building C object')" = 2 ] || fail "ninja did not compile both files: $(count build '^\[[0-9]+/[0-9]+\] Building C object')"
 has build '^prog: 42$' "the program cmake and ninja built did not run"
@@ -154,12 +190,25 @@ if [ -n "$APPEND" ]; then
         || fail "after util.c changed, ninja did not compile util.c alone"
     has source 'Linking C executable prog$' "after util.c changed, ninja did not link again"
 fi
-grep -aE '"(cmake|ninja|tcc|sh)" killed' "$WORK/log" && fail "cmake, ninja, tcc or sh was killed"
+has ctest 'Test +#1: runs \.+ +Passed' "ctest did not pass the test that runs"
+has ctest 'Test +#2: fails \.+\*\*\*Failed' "ctest did not fail the test that fails"
+has ctest '^50% tests passed, 1 tests failed out of 2$' "ctest did not count one passed and one failed"
+has ctest '^[[:space:]]+2 - fails \(Failed\)$' "ctest did not name the failed test"
+has cpack 'CPack: - package: /proj/pkg/proj-1\.0\.tar\.gz generated\.$' "cpack did not make pkg/proj-1.0.tar.gz"
+grep -aE '"(cmake|ctest|cpack|ninja|tcc|sh)" killed' "$WORK/log" && fail "cmake, ctest, cpack, ninja, tcc or sh was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 
 "$TFSTOOL" get "$DISK" proj/out/build.ninja > "$WORK/build.ninja" || fail "cmake wrote no build.ninja"
 grep -q '^# This file contains all the build statements describing the' "$WORK/build.ninja" || fail "proj/out/build.ninja is not CMake's"
 "$TFSTOOL" get "$DISK" proj/out/CMakeCache.txt > "$WORK/CMakeCache.txt" || fail "cmake wrote no CMakeCache.txt"
 grep -Eq '^CMAKE_C_COMPILER:[A-Z]+=/bin/tcc$' "$WORK/CMakeCache.txt" || fail "the cache does not name tcc"
+grep -Eq '^CMAKE_AR:FILEPATH=/bin/tcc$' "$WORK/CMakeCache.txt" || fail "the cache does not name tcc as the archiver"
+"$TFSTOOL" get "$DISK" proj/pkg/proj-1.0.tar.gz > "$WORK/proj-1.0.tar.gz" || fail "cpack's package is not on the disk"
+tar -tzf "$WORK/proj-1.0.tar.gz" > "$WORK/listed" || fail "the host's tar cannot read cpack's package"
+for name in proj-1.0/bin/prog proj-1.0/lib/libutil.a proj-1.0/include/util.h; do
+    grep -qx "$name" "$WORK/listed" || fail "cpack's package has no $name (it has: $(tr '\n' ' ' < "$WORK/listed"))"
+done
+mkdir -p "$WORK/unpacked" && tar -xzf "$WORK/proj-1.0.tar.gz" -C "$WORK/unpacked" || fail "the host's tar cannot unpack cpack's package"
+cmp -s "$WORK/unpacked/proj-1.0/include/util.h" "$WORK/util.h" || fail "util.h in cpack's package is not the one put on the disk"
 
-echo "cmake on TheTaaJ ($ARCH) configured a project with tcc (TinyCC), ninja built it and it ran; cmake -P and -E too"
+echo "cmake on TheTaaJ ($ARCH) configured a project with tcc (TinyCC) - a static library (tcc -ar) and a program linked with it - ninja built it and it ran; ctest ran its two tests (one failed, as it should), cpack packed it (the host's tar read it); cmake --version, --help, -P (an https download refused) and -E too"
