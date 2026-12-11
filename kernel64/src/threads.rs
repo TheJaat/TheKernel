@@ -91,6 +91,9 @@ struct Thread {
     signal_stack: (u64, u64),
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
+    /// ROBUST_LIST_SET (K211): its list of the robust mutexes it holds,
+    /// walked when it ends (futex::release_robust); 0 for none.
+    robust_list: u64,
     /// Serving a call (K199): it took a call's request and has not yet
     /// waited with none left (`serve_at`, `served`). Its next send is
     /// then most likely the answer its caller waits for, and its next
@@ -113,7 +116,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -587,6 +590,25 @@ pub fn set_signal_stack(base: u64, size: u64) -> Result<u64, abi::Error> {
     unsafe { (*here()).signal_stack = if size == 0 { (0, 0) } else { (base, size) } };
     arch::restore_interrupts(were_enabled);
     Ok(0)
+}
+
+/// ROBUST_LIST_SET (K211): the running thread's robust list's head (0:
+/// none). The caller has checked it.
+pub fn set_robust_list(head: u64) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).robust_list = head };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// The running thread's robust list's head, taken: 0 from then on, so
+/// that it is walked once, however the thread ends.
+pub fn take_robust_list() -> u64 {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let head = unsafe { core::mem::take(&mut (*here()).robust_list) };
+    arch::restore_interrupts(were_enabled);
+    head
 }
 
 /// The running thread's signal stack: (base, size), size 0 for none.

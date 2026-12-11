@@ -351,6 +351,17 @@ pub mod call {
     /// there with futex_wait_shared, in the order they began to; how
     /// many. Threads waiting with futex_wait are not among them.
     pub const FUTEX_WAKE_SHARED: u64 = 71;
+    /// robust_list_set(head, length) - where the calling thread's list
+    /// of the robust mutexes it holds is (K211, Linux's set_robust_list):
+    /// `head` a robust::HEAD_BYTES-byte head in its memory, 8-byte
+    /// aligned, laid out as `robust` says; `length` must be HEAD_BYTES.
+    /// 0 for `head`: none.
+    /// When the thread ends - exit, kill, fault - or its program is
+    /// replaced by an exec, the kernel walks the list while the memory is
+    /// still there: each word the thread owns is marked
+    /// robust::OWNER_DIED, and one waiter woken (futex_wake_shared's
+    /// meeting). Nothing in the list is trusted: see `robust`.
+    pub const ROBUST_LIST_SET: u64 = 89;
     /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
     /// memory is running low: free frames under twice what the kernel
     /// keeps for itself, before the calls that allocate are refused. A
@@ -587,6 +598,45 @@ pub mod wait {
 /// from HIGHEST (-20, the most important) to LOWEST (19), DEFAULT 0, as
 /// `nice` counts; in the calls they travel as levels, 0 to 39 (`level`,
 /// `priority`), so that no value looks like an error.
+/// Robust mutexes between programs (K211): call::ROBUST_LIST_SET's
+/// list - Linux's, but with each entry naming its mutex's word rather
+/// than lying inside the mutex, so that `pthread_mutex_t` keeps its size.
+///
+/// The head, HEAD_BYTES at the address the call is given, two u64s:
+/// - the first entry's address, or the head's own for an empty list;
+/// - "pending": the word of a lock being taken or let go at this moment,
+///   not yet on the list or not yet off it (Linux's list_op_pending; 0
+///   for none).
+///
+/// Each entry, 8-byte aligned, two u64s: the next entry's address (the
+/// last one's is the head's), and its mutex's u32 word's (4-byte
+/// aligned).
+///
+/// A word: the owner (`owner_of` its thread's number, the kernel's
+/// SCHED_GET THREAD_ID) in OWNER's bits, WAITING if someone may sleep on
+/// it, and OWNER_DIED once its owner ended holding it. The kernel marks
+/// a word only if its owner is the thread that ended - (word & WAITING)
+/// | OWNER_DIED, nobody owning it - and wakes one waiter if WAITING was
+/// set. It walks at most LIMIT entries and stops at an entry met twice
+/// and at the first one it cannot read.
+pub mod robust {
+    pub const HEAD_BYTES: u64 = 16;
+    /// The most entries the kernel walks (Linux's ROBUST_LIST_LIMIT).
+    pub const LIMIT: usize = 2048;
+    pub const OWNER: u32 = (1 << 28) - 1;
+    pub const WAITING: u32 = 1 << 31;
+    pub const OWNER_DIED: u32 = 1 << 30;
+
+    /// The owner a word holds for thread `thread`: its number, which
+    /// fits OWNER's bits unless 2^28 threads were made since the start -
+    /// then its low bits (never 0, which is "nobody"), as a number is
+    /// reused on Linux. The kernel and the C library both use this.
+    pub const fn owner_of(thread: u64) -> u32 {
+        let owner = (thread & OWNER as u64) as u32;
+        if owner == 0 { OWNER } else { owner }
+    }
+}
+
 pub mod sched {
     /// Targets.
     pub const THREAD: u64 = 0;

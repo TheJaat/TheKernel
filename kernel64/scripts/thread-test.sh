@@ -101,6 +101,9 @@ has rust '^threadcheck: 4 threads, 20000 additions and as many blocks, all passe
 has rust "^threadcheck: a server is lent its client.s priority, all passed\$" "threadcheck: a server was not lent its client's priority (K65)"
 has rust '"threadcheck" exited with code 0' "threadcheck did not exit with code 0"
 has rust '^threadcheck: a futex word met through two mappings of one object, all passed \(K211\)$' "threadcheck: a shared futex was not met through two mappings (K211)"
+has rust '^threadcheck: robust lists walked as their threads ended - owned words marked, a waiter woken, another.s word kept, a loop and a bad pointer survived \(K211\)$' "threadcheck: a robust list was not walked as its thread ended (K211)"
+has rust "robust list ended Loop \\(1 marked\\)" "the kernel did not say a looping robust list ended at its loop (K211)"
+has rust "robust list ended BadPointer \\(1 marked\\)" "the kernel did not say a robust list ended at a bad pointer (K211)"
 has rust '^threadcheck: classes and budgets, all passed$' "threadcheck: the classes or budgets did not work (K97, K99)"
 has rust "^threadcheck: a server.s time is charged to its client.s budget, all passed\$" "threadcheck: a server's time was not charged to its client (K98)"
 # K100: the two programs' counts over the tenths of a second both ran
