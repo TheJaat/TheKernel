@@ -157,6 +157,20 @@ pub mod call {
     /// only if the firmware refused. On a PC the same is done in user
     /// space, through ACPI's I/O ports - there is no such handle there.
     pub const POWER: u64 = 25;
+    /// CPU_STATE(system, op, cpu) (K256, sched-26): a CPU's state, or a
+    /// CPU taken offline or brought back. `op` is abi::cpu_state::GET -
+    /// any system handle; the answer is one of abi::cpu_state's states,
+    /// InvalidArgument past the last CPU (so a program counts them) - or
+    /// OFF / ON, only on the system handle **with rights::POWER**
+    /// (AccessDenied without it). OFF answers the state the CPU went to
+    /// (OFF_STATE: switched off by the firmware; IDLING: offline but
+    /// on). Refused, with nothing changed: InvalidArgument for a CPU
+    /// that is not there, CPU 0 (it keeps the time), the last CPU
+    /// online, or one a thread may run on alone (the kernel's log says
+    /// which); Changed for a CPU part way through going or coming, or
+    /// already where it was asked to go. OFF and ON wait until the CPU
+    /// is there. 90.
+    pub const CPU_STATE: u64 = 90;
     /// thread_create(entry, stack, argument, pointer) - a second (third,
     /// ...) thread in this process, sharing its memory and handles. It
     /// starts at `entry` with its stack pointer at `stack` (16-byte
@@ -472,6 +486,22 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+}
+
+/// CPU_STATE's operations and answers (K256, sched-26).
+pub mod cpu_state {
+    pub const GET: u64 = 0;
+    pub const OFF: u64 = 1;
+    pub const ON: u64 = 2;
+    /// The states GET answers (the kernel's `hotplug::State`).
+    pub const ONLINE: u64 = 0;
+    pub const LEAVING: u64 = 1;
+    pub const POWERING_OFF: u64 = 2;
+    /// Switched off by the firmware (PSCI CPU_OFF).
+    pub const OFF_STATE: u64 = 3;
+    /// Offline, but on: idling, ticks stopped.
+    pub const IDLING: u64 = 4;
+    pub const COMING: u64 = 5;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -1419,6 +1449,14 @@ pub mod rights {
     /// started it holds this, as KILL; a copy made without it cannot.
     pub const DEBUG: u32 = 1 << 7;
     pub const ALL: u32 = SEND | RECEIVE | DUPLICATE | TRANSFER | READ | WRITE | KILL | DEBUG;
+    /// The machine's power hardware, on the system handle: what idle
+    /// states the CPUs may enter (`call::IDLE_STATES`, K157). **Not in
+    /// ALL**: a copy made "with every right" does not get it - only
+    /// init's own copy for "system.power", which only the power service
+    /// is granted.
+    pub const POWER: u32 = 1 << 8;
+    /// Every right there is: what a duplicate may ask for.
+    pub const KNOWN: u32 = ALL | POWER;
 }
 
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).

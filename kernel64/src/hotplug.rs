@@ -162,6 +162,52 @@ impl Cpus {
     }
 }
 
+/// Why a program's request to take a CPU offline or bring it back is
+/// refused before anything is tried (K256, `call::CPU_STATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// No CPU of that number runs here.
+    NoSuchCpu,
+    /// CPU 0: it keeps the time.
+    KeepsTime,
+    /// The only CPU online: there would be none.
+    LastOnline,
+    /// It is part way through going offline or coming back.
+    MidChange(State),
+    /// Already where it was asked to go: online, or offline.
+    Already,
+}
+
+impl Cpus {
+    /// May `cpu`, of `count` CPUs, `online` of them now, be taken
+    /// offline? A pinned thread is the scheduler's refusal, after this.
+    pub fn check_offline(&self, cpu: u64, count: usize, online: &CpuSet) -> Result<usize, Refused> {
+        let cpu = usize::try_from(cpu).ok().filter(|&cpu| cpu < count.min(MAX_CPUS)).ok_or(Refused::NoSuchCpu)?;
+        if cpu == 0 {
+            return Err(Refused::KeepsTime);
+        }
+        match self.state(cpu) {
+            State::Online => {}
+            State::Off | State::Idling => return Err(Refused::Already),
+            other => return Err(Refused::MidChange(other)),
+        }
+        if online.without(cpu).is_empty() {
+            return Err(Refused::LastOnline);
+        }
+        Ok(cpu)
+    }
+
+    /// May `cpu`, of `count`, be brought back?
+    pub fn check_online(&self, cpu: u64, count: usize) -> Result<usize, Refused> {
+        let cpu = usize::try_from(cpu).ok().filter(|&cpu| cpu < count.min(MAX_CPUS)).ok_or(Refused::NoSuchCpu)?;
+        match self.state(cpu) {
+            State::Off | State::Idling => Ok(cpu),
+            State::Online => Err(Refused::Already),
+            other => Err(Refused::MidChange(other)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +265,38 @@ mod tests {
         cpus.end_online(5, false);
         assert_eq!(cpus.state(5), State::Off);
         assert!(cpus.off().contains(5));
+    }
+
+    #[test]
+    fn a_programs_request_is_checked_before_anything_is_tried() {
+        let cpus = Cpus::new();
+        let four = CpuSet::first(4);
+        assert_eq!(cpus.check_offline(2, 4, &four), Ok(2));
+        // Out of range: past the CPUs there are, past MAX_CPUS, past usize.
+        assert_eq!(cpus.check_offline(4, 4, &four), Err(Refused::NoSuchCpu));
+        assert_eq!(cpus.check_offline(MAX_CPUS as u64, MAX_CPUS + 8, &four), Err(Refused::NoSuchCpu));
+        assert_eq!(cpus.check_offline(u64::MAX, 4, &four), Err(Refused::NoSuchCpu));
+        assert_eq!(cpus.check_online(9, 4), Err(Refused::NoSuchCpu));
+        // CPU 0.
+        assert_eq!(cpus.check_offline(0, 4, &four), Err(Refused::KeepsTime));
+        // The last CPU online (were CPU 0 ever not, as a machine whose
+        // other CPUs are all gone sees it from CPU 1's side).
+        assert_eq!(cpus.check_offline(1, 2, &CpuSet::one(1)), Err(Refused::LastOnline));
+        // Mid-change, both ways, and already there.
+        cpus.begin_offline(2).unwrap();
+        assert_eq!(cpus.check_offline(2, 4, &four), Err(Refused::MidChange(State::Leaving)));
+        assert_eq!(cpus.check_online(2, 4), Err(Refused::MidChange(State::Leaving)));
+        cpus.ask_power_off(2).unwrap();
+        assert_eq!(cpus.check_offline(2, 4, &four), Err(Refused::MidChange(State::PoweringOff)));
+        cpus.going_off(2).unwrap();
+        assert_eq!(cpus.check_offline(2, 4, &four.without(2)), Err(Refused::Already));
+        assert_eq!(cpus.check_online(2, 4), Ok(2));
+        cpus.begin_online(2).unwrap();
+        assert_eq!(cpus.check_online(2, 4), Err(Refused::MidChange(State::Coming)));
+        assert_eq!(cpus.check_offline(2, 4, &four), Err(Refused::MidChange(State::Coming)));
+        cpus.end_online(2, true);
+        assert_eq!(cpus.check_online(2, 4), Err(Refused::Already));
+        assert_eq!(cpus.check_online(0, 4), Err(Refused::Already));
     }
 
     #[test]

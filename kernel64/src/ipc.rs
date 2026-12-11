@@ -670,7 +670,7 @@ pub fn close(handle: Handle) -> Result<u64, Error> {
 }
 
 pub fn duplicate(handle: Handle, rights: u64) -> Result<u64, Error> {
-    let rights = u32::try_from(rights).ok().filter(|r| r & !abi::rights::ALL == 0).ok_or(Error::InvalidArgument)?;
+    let rights = u32::try_from(rights).ok().filter(|r| r & !abi::rights::KNOWN == 0).ok_or(Error::InvalidArgument)?;
     me()?.handles.lock().duplicate(handle, Rights(rights))
 }
 
@@ -1384,6 +1384,58 @@ pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
         rtc.map_or(alloc::string::String::from("nothing"), |seconds| alloc::format!("{} UTC", kernel64::rtc::Date::from_unix_seconds(seconds)))
     );
     Ok(0)
+}
+
+/// CPU_STATE (K256, sched-26): a CPU's state for anyone with a system
+/// handle; taking it offline or bringing it back only with POWER on it,
+/// which rights::ALL leaves out (so no copy made "with every right" has
+/// it). Every request is checked whole first (`hotplug::Cpus::check_*`,
+/// host-tested), and refused with nothing changed.
+pub fn cpu_state(system: Handle, op: u64, cpu: u64) -> Result<u64, Error> {
+    use abi::cpu_state::{GET, OFF, ON};
+    use kernel64::hotplug::Refused;
+    let refused = |why: Refused| {
+        kprintln!("[smp] CPU {cpu}: refused for {} ({why:?})", crate::process::current().map_or(0, |p| p.pid));
+        match why {
+            Refused::MidChange(_) | Refused::Already => Error::Changed,
+            Refused::NoSuchCpu | Refused::KeepsTime | Refused::LastOnline => Error::InvalidArgument,
+        }
+    };
+    match op {
+        GET => {
+            require_system(system)?;
+            let cpu = usize::try_from(cpu).ok().filter(|&cpu| cpu < crate::threads::cpus()).ok_or(Error::InvalidArgument)?;
+            Ok(crate::threads::cpu_state(cpu) as u64)
+        }
+        OFF => {
+            require_system_with_power(system)?;
+            let cpu = crate::threads::check_offline(cpu).map_err(refused)?;
+            match crate::threads::cpu_offline(cpu) {
+                Ok(state) => Ok(state as u64),
+                Err(why) => {
+                    kprintln!("[smp] CPU {cpu}: not taken offline ({why:?})");
+                    Err(if why == kernel64::sched::Offline::Busy { Error::Changed } else { Error::InvalidArgument })
+                }
+            }
+        }
+        ON => {
+            require_system_with_power(system)?;
+            let cpu = crate::threads::check_online(cpu).map_err(refused)?;
+            if crate::threads::cpu_online(cpu) { Ok(abi::cpu_state::ONLINE) } else { Err(Error::Changed) }
+        }
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
+/// The system handle with rights::POWER (K256). The same check as
+/// idle-states-1's `require_system_power` (K157), written apart so the
+/// two branches merge without a conflict: whichever merges second may
+/// fold this into that one.
+fn require_system_with_power(handle: Handle) -> Result<(), Error> {
+    match me()?.handles.lock().get(handle, Rights(abi::rights::POWER))? {
+        Object::System => Ok(()),
+        _ => Err(Error::WrongType),
+    }
 }
 
 fn require_system(handle: Handle) -> Result<(), Error> {
