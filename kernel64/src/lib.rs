@@ -51,4 +51,5 @@ pub mod smp;
 pub mod sync;
 pub mod vtd;
 pub mod xstate;
+pub mod waits;
 pub mod symbols;

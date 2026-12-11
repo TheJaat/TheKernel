@@ -106,7 +106,14 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
             call::ALARM => crate::alarms::set(args[0], args[1], args[2]),
             call::SLEEP_UNTIL => {
-                if threads::sleep_until_ns(args[0]) {
+                // A time gone: done at once, with no timer set for it
+                // (portwait-1). The waiting path would have taken a
+                // THREAD_INTERRUPT waiting and still said the time came;
+                // so is it taken here.
+                if threads::now_ns() >= args[0] {
+                    let _ = ipc::interrupted_now();
+                    Ok(0)
+                } else if threads::sleep_until_ns(args[0]) {
                     Ok(0)
                 } else {
                     Err(Error::Interrupted)
