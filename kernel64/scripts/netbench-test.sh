@@ -74,6 +74,10 @@ said "^netbench: TCP in, $MIB MiB: [0-9]+ MB/s" "netbench did not measure TCP in
 said '^netbench: connections, 200 made and ended: [0-9]+ a second' "netbench did not measure connections"
 said '^netbench: ping, 50 of 56 bytes: median [0-9]+ us, worst [0-9]+ us' "netbench did not measure the ping"
 said "^netbench: TCP through loopback, $MIB MiB: [0-9]+ MB/s" "netbench did not measure loopback"
+# K210: a stream's bytes through shared rings, both ends of loopback's
+# and the one to the host.
+said "^netbench: TCP out, $MIB MiB: [0-9]+ MB/s \\(rings\\)" "TCP out did not go through the stream's rings"
+said "^netbench: TCP through loopback, $MIB MiB: [0-9]+ MB/s \\(rings, rings\\)" "loopback did not go through the stream's rings"
 said '^netbench: done' "netbench did not finish"
 said '\[process\] [0-9]+ "netbench" exited with code 0' "netbench did not exit with 0"
 grep -a 'broke' "$LOG" && fail "a connection broke"

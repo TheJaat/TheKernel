@@ -4042,6 +4042,46 @@ pub mod net {
     /// The most bytes in one STREAM_DATA message.
     pub const STREAM_DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
 
+    // A stream's rings (K210): the bytes both ways through memory the
+    // service and the program map, instead of messages - the `ring`
+    // crate's records, with only a doorbell on the channel when the
+    // other side has said it waits.
+    //
+    // The service makes the memory, and sends it before anything else
+    // on the channel - before the answer to TCP_CONNECT, before handing
+    // an accepted connection's channel to its listener. Until the
+    // program answers, nothing arrives for it; afterwards, if it took
+    // the rings, every byte both ways and the end of each way go through
+    // them, and the channel carries only the doorbells, STREAM_FAILED,
+    // and its closing.
+
+    /// `[STREAM_RINGS]` with one handle, to a program, first on the
+    /// channel: memory of STREAM_RING_MEMORY bytes, zeroed. `[STREAM_
+    /// RINGS, taken]` from the program, its first message: 1, it mapped
+    /// them and uses them; 0, messages (STREAM_DATA, STREAM_END) instead.
+    pub const STREAM_RINGS: u8 = 4;
+    /// `[STREAM_READY]`, both ways: records in the ring the receiver
+    /// reads, sent only when it said it sleeps.
+    pub const STREAM_READY: u8 = 5;
+    /// `[STREAM_ROOM]`, both ways: room in the ring the receiver writes,
+    /// sent only when it said it waits for some.
+    pub const STREAM_ROOM: u8 = 6;
+    /// Each ring's data, a power of two.
+    pub const STREAM_RING_CAPACITY: usize = 128 * 1024;
+    /// A ring's positions and flags, before its data (`ring::HEADER`).
+    pub const STREAM_RING_HEADER: usize = 192;
+    /// Where the ring of what arrived is: the service writes it.
+    pub const STREAM_RING_IN: usize = 0;
+    /// Where the ring of what is to be sent is: the program writes it.
+    pub const STREAM_RING_OUT: usize = STREAM_RING_IN + STREAM_RING_HEADER + STREAM_RING_CAPACITY;
+    pub const STREAM_RING_MEMORY: usize = STREAM_RING_OUT + STREAM_RING_HEADER + STREAM_RING_CAPACITY;
+    /// A record's tag: the next bytes of the stream, at most
+    /// STREAM_RECORD_MAX of them.
+    pub const STREAM_RECORD_DATA: u32 = 0;
+    /// A record's tag, with no bytes: no more will come this way.
+    pub const STREAM_RECORD_END: u32 = 1;
+    pub const STREAM_RECORD_MAX: usize = 32 * 1024;
+
     /// How long a program should be prepared to wait for the answer to
     /// TCP_CONNECT, in ticks: the SYN is sent five times over 31
     /// seconds before the service gives up.
@@ -4430,6 +4470,11 @@ pub mod net {
             // A stream's message is a whole message: one byte of kind,
             // the rest data.
             assert_eq!(STREAM_DATA_MAX, crate::MESSAGE_MAX as usize - 1);
+            // A stream's rings: each ring 64-aligned, the longest record
+            // well inside half a ring.
+            assert!(STREAM_RING_CAPACITY.is_power_of_two());
+            assert_eq!(STREAM_RING_OUT % 64, 0);
+            assert!(STREAM_RECORD_MAX + 8 <= STREAM_RING_CAPACITY / 2);
             // Every status has words of its own.
             let words: [&str; 10] = core::array::from_fn(|status| describe(status as u8));
             for (n, text) in words.iter().enumerate() {
