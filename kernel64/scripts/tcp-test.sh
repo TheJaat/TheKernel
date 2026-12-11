@@ -33,6 +33,9 @@
 #                                   and localhost and an address, which
 #                                   are not looked up
 #   append /etc/hosts 127.0.0.1 ... a name only /etc/hosts gives
+#   cnet addrs, name, host, hostaddr IPv6's records, aliases, TC and TCP,
+#                                   reverse lookups, gethostbyname
+#                                   (dns6-1) - see dns-host.py
 #   cnet loop NAME                  (hosts-1): no such name before the
 #                                   line is written, 127.0.0.1 after,
 #                                   and a connection to this machine by
@@ -84,6 +87,9 @@ said() {
 }
 
 rm -f "$LOG.ports" "$LOG.host" "$LOG"
+# The helpers, stopped however this script ends (dns6-1).
+peer= names= times= tlsd=
+trap 'kill -TERM $peer $names $times $tlsd 2>/dev/null' EXIT
 "$HERE/tcp-host.py" "$LOG.ports" "$LOG.host" "$LOG" &
 peer=$!
 ticks=0
@@ -132,6 +138,10 @@ $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test
 $(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
 $(keys "cnet resolve hostsonly.test $dns") ret ~ $(python3 -I "$HERE/key-names.py" 'append /etc/hosts 127.0.0.1 hostsonly.test') ret ~ \
 $(keys "cnet resolve hostsonly.test $dns") ret ~ $(keys 'cnet loop hostsonly.test') ret ~ $(keys 'cnet loop localhost') ret ~ \
+$(keys "cnet addrs taaj.test 6 $dns") ret ~ $(keys "cnet addrs taaj.test any $dns") ret ~ $(keys "cnet addrs chain.taaj.test 4 $dns") ret ~ \
+$(keys "cnet addrs six.taaj.test 4 $dns") ret ~ $(keys "cnet addrs big.taaj.test 4 $dns") ret ~ \
+$(keys "cnet name 10.0.2.99 $dns") ret ~ $(keys "cnet name fd00::99 $dns") ret ~ $(keys "cnet name 127.0.0.1 $dns") ret ~ $(keys "cnet name 10.0.2.96 $dns") ret ~ \
+$(keys "cnet host taaj.test $dns") ret ~ $(keys "cnet hostaddr 10.0.2.99 $dns") ret ~ \
 $(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
 $(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys "tlsget 10.0.2.2 $tls_port taaj.test root.der") ret ~~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
@@ -192,6 +202,23 @@ said '^cnet: hostsonly\.test: no such name' "hostsonly.test was known before /et
 said '^cnet: hostsonly\.test is 127\.0\.0\.1, port 80' "getaddrinfo did not read /etc/hosts again once it changed (hosts-1)"
 said '^cnet: loop hostsonly\.test: 127\.0\.0\.1, 15 bytes across' "no connection by a name /etc/hosts gives (hosts-1)"
 said '^cnet: loop localhost: 127\.0\.0\.1, 15 bytes across' "no connection to localhost by name (hosts-1)"
+# IPv6 names and reverse lookups (dns6-1): AAAA asked for AF_INET6, both
+# for AF_UNSPEC (IPv6's first only if the machine has an IPv6 route), a
+# chain of two aliases, a name with no IPv4 address, an answer too big
+# for UDP fetched again over TCP; PTR in in-addr.arpa and ip6.arpa,
+# /etc/hosts's name for 127.0.0.1, no name; gethostbyname and -byaddr.
+said '^cnet: addrs taaj\.test 6: fd00::99\s*$' "getaddrinfo did not ask for taaj.test's AAAA (dns6-1)"
+said '^cnet: addrs taaj\.test any: (fd00::99 10\.0\.2\.99 10\.0\.2\.98|10\.0\.2\.99 10\.0\.2\.98 fd00::99)\s*$' "getaddrinfo did not give both families for AF_UNSPEC (dns6-1)"
+said '^cnet: addrs chain\.taaj\.test 4: 10\.0\.2\.99 10\.0\.2\.98\s*$' "getaddrinfo did not follow two aliases (dns6-1)"
+said '^cnet: addrs six\.taaj\.test 4: the name has no address' "a name with only an IPv6 address was given an IPv4 one (dns6-1)"
+said '^cnet: addrs big\.taaj\.test 4: 10\.0\.3\.1 10\.0\.3\.2 .* 10\.0\.3\.40\s*$' "an answer cut short was not asked for again over TCP (dns6-1)"
+said '^cnet: name 10\.0\.2\.99: taaj\.test\s*$' "getnameinfo did not find 10.0.2.99's name (PTR, dns6-1)"
+said '^cnet: name fd00::99: taaj\.test\s*$' "getnameinfo did not find fd00::99's name (ip6.arpa, dns6-1)"
+said '^cnet: name 127\.0\.0\.1: localhost\s*$' "getnameinfo did not take /etc/hosts's name (dns6-1)"
+said '^cnet: name 10\.0\.2\.96: no such name' "getnameinfo found a name for an address with none (dns6-1)"
+said '^cnet: host taaj\.test: taaj\.test, 10\.0\.2\.99 10\.0\.2\.98\s*$' "gethostbyname did not find taaj.test (dns6-1)"
+said '^cnet: host 10\.0\.2\.99: taaj\.test, 10\.0\.2\.99\s*$' "gethostbyaddr did not find 10.0.2.99's name (dns6-1)"
+grep -a '^cnet: addrs taaj\.test any:' "$LOG"
 said '^cnet: 10\.0\.2\.2 is 10\.0\.2\.2, port 80' "getaddrinfo did not take an address as itself"
 # (No "^": tcpecho runs in the background, and what it says can land
 # in the middle of a line being typed.)
