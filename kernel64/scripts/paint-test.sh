@@ -11,6 +11,14 @@
 # white; and no pic.png.saving left beside it (saved by writing beside
 # it, then renaming over it in one step).
 #
+# Then a save through a symbolic link (chooser-1, fileserver::save): the
+# host puts art/old.png (a 64x48 white PNG written here) on the disk with
+# a string attribute `tag` = `red`; in TheTaaJ, `ln -s art/old.png
+# lnk.png` and `paint lnk.png`, Ctrl+S, Escape. Afterwards lnk.png must
+# still be the link, art/old.png the saved 64x48 PNG with its attribute
+# kept, and no .saving file beside either. (The mode is kept too; with
+# no chmod in TheTaaJ that is checked by fileserver's host tests.)
+#
 # The strokes are dragged from (450, 380) to (580, 380), and from (450,
 # 420) to (580, 420), on a 1024x768 screen: inside a 640x400 canvas
 # wherever the display puts its window on the screen, so the test does
@@ -61,6 +69,20 @@ go() {
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 "$TFSTOOL" rm "$DISK" pic.png > /dev/null 2>&1
 rm -f "$LOG.png"
+# The file the link will name: a 64x48 white PNG, with an attribute.
+python3 -I - "$LOG.old.png" <<'PY' || fail "could not write the test PNG"
+import struct, sys, zlib
+def chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+w, h = 64, 48
+raw = b"".join(b"\0" + b"\xff" * (w * 3) for _ in range(h))
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+open(sys.argv[1], "wb").write(png)
+PY
+"$TFSTOOL" rm "$DISK" lnk.png > /dev/null 2>&1
+"$TFSTOOL" mkdir "$DISK" art > /dev/null 2>&1
+"$TFSTOOL" put "$DISK" art/old.png "$LOG.old.png" > /dev/null || fail "could not put art/old.png"
+"$TFSTOOL" setattr "$DISK" art/old.png tag red > /dev/null || fail "could not give art/old.png its attribute"
 
 steps="$(keys 'display accel 0') ret ~ $(keys 'paint pic.png &') ret see:640x400,(new)"
 # The first stroke, black (the first colour): pressed, dragged, let go.
@@ -73,6 +95,8 @@ go 580 420; steps="$steps $MOVES !mouse_button,0"
 steps="$steps ctrl-z see:[paint],undone ctrl-s see:[paint],saved,pic.png esc see:[paint],closed:,1,strokes"
 # Read again: what it saved, opened.
 steps="$steps $(keys 'paint pic.png &') ret see:640x400,(opened) esc see:[paint],closed:,0,strokes"
+# Through a link: the target saved, the link and the attribute kept.
+steps="$steps $(keys 'ln -s art/old.png lnk.png') ret ~ $(keys 'paint lnk.png') ret see:lnk.png:,64x48,(opened) ctrl-s esc ~"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 to paint and save a picture (log: $LOG)..."
@@ -135,4 +159,19 @@ def longest(row):
     return best
 assert max(longest(row) for row in pixels) >= 120, "no black run of 120"
 PY
-echo "paint: the stroke saved, the undone one not; read back"
+logged '\[paint\] lnk\.png: 64x48 \(opened\)' "paint did not open the picture through the link"
+logged '\[paint\] saved lnk\.png: [0-9]+ bytes' "paint did not save through the link"
+"$TFSTOOL" ls "$DISK" > "$LOG.ls" 2>&1
+grep -Eq '^  lnk\.png +link -> art/old\.png$' "$LOG.ls" || fail "lnk.png is no longer the link to art/old.png (see $LOG.ls)"
+"$TFSTOOL" ls "$DISK" art > "$LOG.ls" 2>&1
+grep -q 'saving' "$LOG.ls" && fail "a .saving file was left in art/ (see $LOG.ls)"
+"$TFSTOOL" get "$DISK" lnk.png.saving > /dev/null 2>&1 && fail "lnk.png.saving was left on the disk"
+"$TFSTOOL" attrs "$DISK" art/old.png 2>&1 | grep -Eq '^tag .* red$' || fail "art/old.png lost its attribute when saved"
+"$TFSTOOL" get "$DISK" art/old.png > "$LOG.old.png" 2>/dev/null || fail "art/old.png is not on the disk"
+python3 -I - "$LOG.old.png" <<'PY' || fail "art/old.png is not the 64x48 picture paint saved"
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+assert b[:8] == b"\x89PNG\r\n\x1a\n" and b[12:16] == b"IHDR", "not a PNG"
+assert struct.unpack(">II", b[16:24]) == (64, 48)
+PY
+echo "paint: the stroke saved, the undone one not; read back; a save through a link kept the link and the attribute"
