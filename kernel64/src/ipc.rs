@@ -947,6 +947,52 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
     Ok(0)
 }
 
+/// call::SCHED_AFFINITY (K258): a thread's or a process's CPUs as a
+/// program's buffer of bits, past the first 64. The buffer is read once,
+/// through the usual copy, and only as much of it as the kernel has CPUs
+/// for (abi::sched::AFFINITY_BYTES): a longer one's other bits name CPUs
+/// there cannot be, ignored as those not there now are.
+pub fn sched_affinity_call(target: u64, id: u64, op: u64, buffer: u64, length: u64) -> Result<u64, Error> {
+    use abi::sched;
+    use kernel64::smp::{affinity_from_program, CpuSet, SET_BYTES};
+    const _: () = assert!(SET_BYTES as u64 == sched::AFFINITY_BYTES);
+    // A length, not an index: nothing is looked up by it (K278).
+    let used = length.min(sched::AFFINITY_BYTES) as usize;
+    let cpus = crate::threads::cpus();
+    match op {
+        sched::AFFINITY_SET => {
+            let bytes = process::copy_from_user(buffer, used as u64)?;
+            let affinity = affinity_from_program(&bytes, cpus)?;
+            match target {
+                sched::THREAD => {
+                    crate::threads::set_affinity_set(sched_thread(id)?, affinity);
+                }
+                sched::PROCESS => {
+                    let process = sched_process(id, true)?;
+                    process.set_sched_affinity_set(affinity);
+                    for thread in process.thread_ids() {
+                        crate::threads::set_affinity_set(thread, affinity);
+                    }
+                }
+                _ => return Err(Error::InvalidArgument),
+            }
+        }
+        sched::AFFINITY_GET => {
+            let affinity: CpuSet = match target {
+                sched::THREAD => crate::threads::affinity_set(sched_thread(id)?).ok_or(Error::NotFound)?,
+                sched::PROCESS => sched_process(id, false)?.sched_affinity_set(),
+                _ => return Err(Error::InvalidArgument),
+            };
+            // "Any CPU" is kept as every bit; a program sees real ones.
+            let mut bytes = alloc::vec![0u8; used];
+            affinity.among_first(cpus).to_bytes(&mut bytes);
+            process::copy_to_user(buffer, &bytes)?;
+        }
+        _ => return Err(Error::InvalidArgument),
+    }
+    Ok(used as u64)
+}
+
 /// The longest period a scheduling context may have: ten seconds. (A
 /// longer one would let a thread run its whole budget and then stop for
 /// as long - nothing a period is for.)

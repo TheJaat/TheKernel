@@ -472,6 +472,17 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// SCHED_AFFINITY(target, id, op, buffer, length) -> bytes (K258): a
+    /// thread's or a process's CPUs (`target` and `id` as SCHED_SET's),
+    /// as a buffer of bits - bit n of byte i is CPU 8i + n - so that CPUs
+    /// past the first 64 can be named. `op` is sched::AFFINITY_GET or
+    /// AFFINITY_SET. Only the first sched::AFFINITY_BYTES of `length` are
+    /// used (the kernel's CPUs, at most); the count used is returned.
+    /// Setting, bits for CPUs that are not there are ignored, and a set
+    /// with none that is is refused (InvalidArgument); getting, the bits
+    /// for CPUs not there are 0. SCHED_SET's and SCHED_GET's AFFINITY,
+    /// a u64 of CPUs 0-63, means the same as ever.
+    pub const SCHED_AFFINITY: u64 = 88;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -569,6 +580,13 @@ pub mod sched {
     pub const CEILING: u64 = 2;
     /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
     pub const THREAD_ID: u64 = 3;
+
+    /// call::SCHED_AFFINITY's `op` (K258).
+    pub const AFFINITY_GET: u64 = 0;
+    pub const AFFINITY_SET: u64 = 1;
+    /// The most bytes call::SCHED_AFFINITY reads or writes: one bit for
+    /// each CPU the kernel can have (256).
+    pub const AFFINITY_BYTES: u64 = 32;
 
     pub const HIGHEST: i64 = -20;
     pub const LOWEST: i64 = 19;

@@ -769,8 +769,14 @@ impl Scheduler {
 
     /// `add_with_handle`, the thread one of `group` (K100): a process's.
     pub fn add_in_group(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: u64, handle: usize, group: Option<Arc<Group>>) {
+        self.add_on(id, cpu, priority, CpuSet::from_mask(affinity), handle, group);
+    }
+
+    /// `add_in_group` with its CPUs as a set, which may name CPUs past
+    /// the first 64 (K258): a process's own, for its new threads.
+    pub fn add_on(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: CpuSet, handle: usize, group: Option<Arc<Group>>) {
         let priority = priority.clamp(HIGHEST, LOWEST);
-        let rec = Rec::new(id, priority, CpuSet::from_mask(affinity), cpu, handle, group);
+        let rec = Rec::new(id, priority, affinity, cpu, handle, group);
         // A new thread starts where the fair threads are now: neither
         // owed time nor owing it.
         rec.vruntime.store(self.reference(), SeqCst);
@@ -866,9 +872,14 @@ impl Scheduler {
         self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().priority)
     }
 
-    /// The CPUs `id` may run on.
+    /// The CPUs `id` may run on, as the 64-bit mask (`CpuSet::to_mask`).
     pub fn affinity(&self, id: ThreadId) -> Option<u64> {
-        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().affinity.to_mask())
+        self.affinity_set(id).map(|set| set.to_mask())
+    }
+
+    /// The CPUs `id` may run on, all of them (K258).
+    pub fn affinity_set(&self, id: ThreadId) -> Option<CpuSet> {
+        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().affinity)
     }
 
     /// Gives `id` a new priority. A queued thread is queued again, as
@@ -923,7 +934,13 @@ impl Scheduler {
     /// on a CPU no longer allowed leaves it at once. The caller checks
     /// that `affinity` names a CPU there is. False as for set_priority.
     pub fn set_affinity(&self, id: ThreadId, affinity: u64, cpu: usize) -> bool {
-        self.change(id, cpu, |settings| settings.affinity = CpuSet::from_mask(affinity))
+        self.set_affinity_set(id, CpuSet::from_mask(affinity), cpu)
+    }
+
+    /// `set_affinity` with a set, which may name CPUs past the first 64
+    /// (K258). The caller checks that it names a CPU there is.
+    pub fn set_affinity_set(&self, id: ThreadId, affinity: CpuSet, cpu: usize) -> bool {
+        self.change(id, cpu, |settings| settings.affinity = affinity)
     }
 
     /// Changes `id`'s settings, then puts right where it is: a queued
@@ -3315,6 +3332,37 @@ mod tests {
         s.pick_next(0);
         let had = run_ticks(&s, 300);
         assert_eq!((had.get(&1), had.get(&2)), (None, Some(&300)), "a fair thread ran beside a real-time one");
+    }
+
+    /// K258: a thread kept to a CPU past the first 64 runs there, and
+    /// the 64-bit mask still reads its CPUs 0-63 the same.
+    #[test]
+    fn a_thread_kept_to_a_cpu_past_64_runs_only_there() {
+        let idle_of = |cpu: usize| if cpu == 0 { IDLE } else { 1000 + cpu as u64 };
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..70 {
+            assert_eq!(s.add_cpu(idle_of(cpu)), cpu);
+        }
+        let mut set = CpuSet::one(65);
+        s.add_on(1, 0, 0, set, 0, None);
+        assert_eq!(s.affinity_set(1), Some(set));
+        assert_eq!(s.affinity(1), Some(0), "none of CPUs 0-63 in the old mask");
+        // Only CPU 65 takes it.
+        let runs = |cpu: usize| {
+            s.pick_next(cpu);
+            s.current(cpu)
+        };
+        assert_eq!(runs(0), IDLE, "CPU 0 ran a thread kept to CPU 65");
+        assert_eq!(runs(64), idle_of(64));
+        assert_eq!(runs(65), 1);
+        // Moved to CPUs 3 and 66: it leaves 65 at its next choice.
+        set = CpuSet::one(3);
+        set.insert(66);
+        assert!(s.set_affinity_set(1, set, 65));
+        assert_eq!(s.affinity(1), Some(1 << 3), "CPU 3 in the old mask, 66 not");
+        assert_eq!(runs(65), idle_of(65));
+        let took = [runs(3), runs(66)];
+        assert!(took.contains(&1), "neither CPU 3 nor 66 took it: {took:?}");
     }
 
     /// K100: a group's threads share one share - one CPU, a group of 3

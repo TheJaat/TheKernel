@@ -538,7 +538,7 @@ pub fn try_spawn_in(
     // A program's new thread gets its process's priority and CPUs.
     let (priority, affinity) = process
         .as_ref()
-        .map_or((kernel64::sched::DEFAULT, kernel64::sched::ANY_CPU), |p| (p.sched_priority() as i8, p.sched_affinity()));
+        .map_or((kernel64::sched::DEFAULT, kernel64::smp::CpuSet::ALL), |p| (p.sched_priority() as i8, p.sched_affinity_set()));
     let process_group = process.as_ref().map(|p| p.sched_group());
     let thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
     let handle = thread.handle();
@@ -554,7 +554,7 @@ pub fn try_spawn_in(
     // One of its process's group (K100): the process gets one fair
     // share, however many threads it has.
     let group = process_group;
-    with(|policy, cpu| policy.add_in_group(id, cpu, priority, affinity, handle, group));
+    with(|policy, cpu| policy.add_on(id, cpu, priority, affinity, handle, group));
     Some(id)
 }
 
@@ -737,6 +737,17 @@ pub fn served() {
 /// allowed leaves it.
 pub fn set_affinity(id: ThreadId, affinity: u64) -> bool {
     with(|policy, cpu| policy.set_affinity(id, affinity, cpu))
+}
+
+/// `set_affinity` with a set, which may name CPUs past 64 (K258).
+pub fn set_affinity_set(id: ThreadId, affinity: kernel64::smp::CpuSet) -> bool {
+    with(|policy, cpu| policy.set_affinity_set(id, affinity, cpu))
+}
+
+/// Thread `id`'s CPUs, all of them (K258); None for an idle thread or
+/// none.
+pub fn affinity_set(id: ThreadId) -> Option<kernel64::smp::CpuSet> {
+    with(|policy, _| policy.affinity_set(id))
 }
 
 /// Thread `id`'s priority and CPUs; None for an idle thread or none.
