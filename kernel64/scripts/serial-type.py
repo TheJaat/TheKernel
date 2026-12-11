@@ -149,9 +149,15 @@ def main():
                 line.write(key_bytes(key))
                 time.sleep(0.02)
         # Wait until the last line typed has run.
-        has_run(10)
+        ran = has_run(10)
         # Keep the line open a moment: closing it is an end of input.
         time.sleep(0.3)
+    # Said, and an exit status of its own (K?-cat-stall): aarch64-boot.sh
+    # then keeps each CPU's registers before QEMU is killed. The test's
+    # checks still judge the log as before.
+    if not ran:
+        print("serial-type: the last line typed did not run", file=sys.stderr)
+        sys.exit(3)
 
 
 main()
