@@ -1606,6 +1606,9 @@ pub fn create_thread(entry: u64, stack: u64, argument: u64, pointer: u64) -> Res
 /// and the process with it if it was the last.
 pub fn exit_thread(clear: u64) -> ! {
     let Some(process) = current() else { threads::exit() };
+    // Its robust mutexes first (K211), as Linux does: the memory is
+    // there, and a lock it holds is no less held for `clear`.
+    crate::futex::release_robust();
     if clear != 0 && write_user_word(clear, 0).is_ok() {
         crate::futex::wake(process.pid, clear, u64::MAX);
     }
@@ -1638,6 +1641,10 @@ pub fn current() -> Option<Arc<Process>> {
 /// `stop_if_killed`), only end themselves.
 fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
     if let Some(process) = current() {
+        // Its robust mutexes (K211) - killed, faulted or exited, every
+        // thread ends here or in exit_thread, in its own address space,
+        // which is torn down only when its last thread is gone.
+        crate::futex::release_robust();
         let me = threads::current();
         process.threads.lock().retain(|&thread| thread != me);
         // An interrupt asked for it and never taken goes with it (J59).
@@ -2186,6 +2193,22 @@ fn with_user_word<R>(pointer: u64, write: bool, work: impl FnOnce(&core::sync::a
         pieces.first().map(|&(physical, _)| work(unsafe { &*phys_to_virt(PhysAddr::new(physical)).as_ptr() }))
     })?
     .ok_or(Error::BadAddress)
+}
+
+/// Changes the u32 at `pointer` atomically by `change` (None: left as
+/// it is), retried if another thread changed it meanwhile; the value it
+/// had. A robust mutex's word, marked as its owner ends (K211).
+pub fn update_user_word(pointer: u64, change: &mut dyn FnMut(u32) -> Option<u32>) -> Result<u32, Error> {
+    with_user_word(pointer, true, |word| {
+        let mut value = word.load(Ordering::SeqCst);
+        loop {
+            let Some(new) = change(value) else { return value };
+            match word.compare_exchange(value, new, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return value,
+                Err(now) => value = now,
+            }
+        }
+    })
 }
 
 /// Reads the u32 at `pointer` atomically (see `with_user_word`).

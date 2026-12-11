@@ -43,6 +43,7 @@ pub mod psci;
 pub mod protections;
 pub mod queue;
 pub mod regions;
+pub mod robust;
 pub mod rtc;
 pub mod sched;
 pub mod smp;

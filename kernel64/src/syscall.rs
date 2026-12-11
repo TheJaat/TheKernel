@@ -83,6 +83,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::FUTEX_WAKE => crate::futex::wake_here(args[0], args[1]),
             call::FUTEX_WAIT_SHARED => crate::futex::wait_shared(args[0], args[1], args[2]),
             call::FUTEX_WAKE_SHARED => crate::futex::wake_shared(args[0], args[1]),
+            call::ROBUST_LIST_SET => crate::futex::robust_list_set(args[0], args[1]),
             call::FUTEX_REQUEUE => crate::futex::requeue_here(args[0], args[1], args[2], args[3], args[4]),
             call::MEMORY_RESERVE => process::reserve_memory(args[0], args[1]),
             call::MEMORY_LIMIT => process::memory_limit(args[0]),

@@ -259,3 +259,58 @@ pub fn requeue_here(address: u64, wake: u64, more: u64, to: u64, expected: u64) 
     }
     Ok(count)
 }
+
+/// call::ROBUST_LIST_SET (K211): where the running thread's robust list
+/// is, or none (`head` 0). Its head must be abi::robust::HEAD_BYTES of
+/// the program's memory, 8-byte aligned; it is read only when the
+/// thread ends, as anything else in the list.
+pub fn robust_list_set(head: u64, length: u64) -> Result<u64, Error> {
+    if length != abi::robust::HEAD_BYTES || !head.is_multiple_of(8) {
+        return Err(Error::InvalidArgument);
+    }
+    if head.checked_add(length).is_none_or(|end| end > abi::USER_END) {
+        return Err(Error::BadAddress);
+    }
+    threads::set_robust_list(head);
+    Ok(0)
+}
+
+/// The running thread's memory, for `kernel64::robust`'s walk: the
+/// program's own, through the user copies - never trusted.
+struct ProgramMemory;
+
+impl kernel64::robust::Memory for ProgramMemory {
+    fn read(&mut self, at: u64) -> Option<u64> {
+        if !at.is_multiple_of(8) {
+            return None;
+        }
+        let bytes = process::copy_from_user(at, 8).ok()?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    fn update(&mut self, at: u64, change: &mut dyn FnMut(u32) -> Option<u32>) -> Option<u32> {
+        process::update_user_word(at, change).ok()
+    }
+
+    fn wake_one(&mut self, at: u64) {
+        // Met as the C library's shared mutexes wait: the object and
+        // offset if shared, else this process's own address.
+        let _ = wake_shared(at, 1);
+    }
+}
+
+/// The running thread is ending (exit, kill, fault - process.rs) or its
+/// program is being replaced (exec): its robust mutexes still held are
+/// marked "owner died" and a waiter of each woken (`kernel64::robust`).
+/// Once: the list is taken. Its address space must still be there.
+pub fn release_robust() {
+    let head = threads::take_robust_list();
+    if head == 0 {
+        return;
+    }
+    let walked = kernel64::robust::release(&mut ProgramMemory, head, threads::current());
+    if walked.ended != kernel64::robust::Ended::Done {
+        let pid = process::current().map_or(0, |p| p.pid);
+        kprintln!("[futex] {pid}: thread {}'s robust list ended {:?} ({} marked)", threads::current(), walked.ended, walked.marked);
+    }
+}
