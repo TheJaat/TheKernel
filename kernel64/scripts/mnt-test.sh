@@ -29,6 +29,10 @@
 #   mkdir /mnt/made                      a directory made
 #   cp /mnt/hello.txt /mnt/made/copy.txt a file copied into it
 #   rm /mnt/dir/note.txt                 a file removed
+#   cat /mnt/ppp...                      a name of 100 bytes (J118)
+#   cp /mnt/ppp... /mnt/made             one made
+#   mv /mnt/made/ppp... /mnt/made/qqq... renamed (100 q's)
+#   rm /mnt/kkk...                       one removed
 #   ls /mnt/made
 #
 # Then here: mtype finds what was written, mdir what was removed gone,
@@ -50,9 +54,21 @@ keys() {
     echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g' -e 's/\./dot/g' -e 's/\//slash/g'
 }
 
+# Names past 64 bytes (J118): 100 p's to read and copy, 100 k's to remove,
+# 100 q's to rename the copy to - typed whole (the shell's wildcards do
+# not reach into a mount; 255 letters would outlast the boot: 255 is the
+# host tests' and longnames64-test's).
+Q100=$(printf 'q%.0s' $(seq 100))
+P100=$(printf 'p%.0s' $(seq 100))
+K100=$(printf 'k%.0s' $(seq 100))
+names() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
 KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cat /mnt/alongername.text') ret ~ \
 $(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'mkdir /mnt/made') ret ~ $(keys 'cp /mnt/hello.txt /mnt/made/copy.txt') ret ~ \
-$(keys 'rm /mnt/dir/note.txt') ret ~ $(keys 'ls /mnt/made') ret ~ $(keys 'df') ret ~ $(keys 'df /mnt /tmp') ret ~"
+$(keys 'rm /mnt/dir/note.txt') ret ~ $(names "cat /mnt/$P100") ret ~ $(names "cp /mnt/$P100 /mnt/made") ret ~ \
+$(names "mv /mnt/made/$P100 /mnt/made/$Q100") ret ~ $(names "rm /mnt/$K100") ret ~ $(keys 'ls /mnt/made') ret ~ $(keys 'df') ret ~ $(keys 'df /mnt /tmp') ret ~"
 
 # A FAT volume's files, made here: at OFFSET bytes into FILE.
 fill() {
@@ -62,7 +78,11 @@ fill() {
     MTOOLS_SKIP_CHECK=1 mmd -i "$1@@$2" ::/dir || return 1
     MTOOLS_SKIP_CHECK=1 mcopy -i "$1@@$2" "$LOG.hello" ::/hello.txt || return 1
     MTOOLS_SKIP_CHECK=1 mcopy -i "$1@@$2" "$LOG.long" ::/alongername.text || return 1
-    MTOOLS_SKIP_CHECK=1 mcopy -i "$1@@$2" "$LOG.note" ::/dir/note.txt
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$1@@$2" "$LOG.note" ::/dir/note.txt || return 1
+    printf 'kept for the host\n' > "$LOG.kept"
+    printf 'for the shell to remove\n' > "$LOG.gone"
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$1@@$2" "$LOG.kept" "::/$P100" || return 1
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$1@@$2" "$LOG.gone" "::/$K100"
 }
 
 # boot WHAT DEVICE FILE OFFSET KIND START: one boot with FILE as the
@@ -73,10 +93,10 @@ boot() {
     echo "Booting $ARCH with $what on a second disk (log: $log)..."
     if [ "$ARCH" = aarch64 ]; then
         KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
-            "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 90
+            "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 200
     else
         DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-drive file=$file,format=raw,if=none,id=m0 -device $device,drive=m0" \
-            "$HERE/qemu-boot.sh" "$IMAGE" "$log" 60
+            "$HERE/qemu-boot.sh" "$IMAGE" "$log" 150
     fi
     said() {
         grep -aEq "$1" "$log" || fail "$what: $2"
@@ -96,6 +116,10 @@ boot() {
     MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" ::/made.txt 2>/dev/null | grep -q '^written by taaj$' || fail "$what: made.txt is not on the disk as written"
     MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" ::/made/copy.txt 2>/dev/null | grep -q '^hello from the host$' || fail "$what: the copy is not on the disk"
     MTOOLS_SKIP_CHECK=1 mdir -i "$file@@$offset" ::/dir 2>/dev/null | grep -qi 'note' && fail "$what: dir/note.txt was not removed"
+    said '^kept for the host' "cat did not read the file of a 100-byte name"
+    MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" "::/made/$Q100" 2>/dev/null | grep -q '^kept for the host$' || fail "$what: the long name copied and renamed (100 q's) is not on the disk as written"
+    MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" "::/$P100" 2>/dev/null | grep -q '^kept for the host$' || fail "$what: the 100-byte name is not on the disk any more"
+    MTOOLS_SKIP_CHECK=1 mdir -i "$file@@$offset" -b ::/ 2>/dev/null | grep -q "$K100" && fail "$what: the 100-byte name was not removed"
     dd if="$file" of="$file.volume" bs=512 skip=$((offset / 512)) 2>/dev/null
     fsck.fat -n "$file.volume" > "$log.fsck" 2>&1 || { cat "$log.fsck"; fail "$what: fsck.fat found the volume damaged"; }
     rm -f "$file.volume"
@@ -119,5 +143,5 @@ dd if="$LOG.part.img" of="$LOG.parted.img" bs=512 seek=2048 conv=notrunc 2>/dev/
 rm -f "$LOG.part.img"
 boot parted "$PARTED_DEVICE" "$LOG.parted.img" $((2048 * 512)) Fat16 2048
 
-rm -f "$LOG.hello" "$LOG.long" "$LOG.note"
+rm -f "$LOG.hello" "$LOG.long" "$LOG.note" "$LOG.kept" "$LOG.gone"
 exit 0
