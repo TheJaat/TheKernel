@@ -117,7 +117,9 @@ for arch in x86_64 aarch64; do
     # The disk, as the boot left it: asked again, by the host.
     image=$DISK.$arch
     "$TFSTOOL" fsck "$image" > "$log.fsck" 2>&1 || fail "$arch: the disk does not check clean (see $log.fsck)"
-    grep -q "version 14 - live" "$log.fsck" || fail "$arch: index make size did not make the disk version 14 (see $log.fsck)"
+    # (14 or later: the file service raises a disk to 19 at mount, for
+    # its small files - inline-1.)
+    grep -Eq "version (1[4-9]|[2-9][0-9]) - live" "$log.fsck" || fail "$arch: index make size did not make the disk version 14 or later (see $log.fsck)"
     alice=$("$TFSTOOL" query "$image" "" 'from == "alice"' 2>&1)
     [ "$alice" = "docs/alpha
 docs/archive/charlie
