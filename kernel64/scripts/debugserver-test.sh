@@ -18,10 +18,16 @@
 # 10.0.2.2 is the host, as QEMU's user network shows it: the only one
 # debugserver lets in. When debugserver says it waits, gdb on the host:
 #
-#   target remote, break main, continue   stopped at main's first line
+#   target remote, info registers rip     stopped at the program's entry
+#                                         (debug-server-2: started stopped)
+#   break main, continue                  stopped at main's first line
 #   step                                  into square, n = 6
 #   next, print result                    36
 #   bt                                    square, called from main
+#   watch counter, continue               a hardware watchpoint: the second
+#                                         thread's store; info threads: two
+#   hbreak twice, continue                a hardware breakpoint
+#   stepi                                 by the CPU (op::STEP)
 #   continue                              debugee exits with code 7
 #
 # The gdb session runs here in the background; its output is LOG.gdb.
@@ -52,6 +58,10 @@ line() { # the line of debugee.c whose comment says TEXT
 MAIN_LINE=$(line "main's first")
 SQUARE_LINE=$(line "square's first")
 NEXT_LINE=$(line "square's second")
+STORE_LINE=$(line "worker's store")
+TWICE_LINE=$(line "twice's")
+# The program's entry, as its ELF says: where gdb must find it first.
+ENTRY=$(readelf -h "$DEBUGEE" | awk '/Entry point address/ {print $4}')
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 cat > "$LOG.gdbscript" <<GDB
@@ -60,6 +70,7 @@ set confirm off
 set width 0
 file $DEBUGEE
 target remote 127.0.0.1:$port
+info registers rip
 break main
 continue
 info line *\$pc
@@ -69,6 +80,14 @@ next
 info line *\$pc
 print result
 bt
+watch counter
+continue
+info threads
+delete 2
+hbreak twice
+continue
+stepi
+info registers rip
 continue
 GDB
 
@@ -112,6 +131,17 @@ said "^Line $NEXT_LINE of \".*debugee\.c\"" "$LOG.gdb" "next did not go on to sq
 said '^\$2 = 36$' "$LOG.gdb" "print result did not say 36"
 said "^#0  square \(n=6\) at .*debugee\.c:$NEXT_LINE" "$LOG.gdb" "bt did not show square first"
 said "^#1  0x[0-9a-f]+ in main \(\) at .*debugee\.c:$MAIN_LINE" "$LOG.gdb" "bt did not show main, which called square"
+# debug-server-2: the entry, threads, hardware slots, the CPU's step.
+said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $ENTRY" "$LOG" "debugserver did not start the program stopped at its entry ($ENTRY)"
+said "^rip +$ENTRY " "$LOG.gdb" "gdb did not find the program at its entry ($ENTRY)"
+said "^Hardware watchpoint 2: counter" "$LOG.gdb" "watch counter was not a hardware watchpoint"
+said "^New value = 7" "$LOG.gdb" "the watchpoint did not stop the second thread's store"
+said "^worker \(unused=.*\) at .*debugee\.c:$STORE_LINE|^worker \(unused=.*\) at .*debugee\.c:$((STORE_LINE + 1))" "$LOG.gdb" "the watchpoint's stop was not in worker, at its store"
+threads=$(grep -acE '^\*? +[0-9]+ +Thread ' "$LOG.gdb")
+[ "$threads" -eq 2 ] || { cat "$LOG.gdb"; fail "info threads listed $threads threads, not 2 (main and worker)"; }
+said "^Hardware assisted breakpoint 3 at 0x[0-9a-f]+: file .*debugee\.c, line $TWICE_LINE" "$LOG.gdb" "hbreak was not a hardware breakpoint"
+said "^Breakpoint 3, twice \(n=36\) at .*debugee\.c:$TWICE_LINE" "$LOG.gdb" "the hardware breakpoint did not stop at twice"
+said "^debugserver: stepping by the CPU \(op::STEP\)" "$LOG" "stepi did not step by the CPU"
 said '^\[Inferior 1 \(.*\) exited with code 07\]' "$LOG.gdb" "the program did not finish with its exit code (7) under gdb"
 # The program's own output, each of its three ways, from each of the
 # three runs: the shell's, debug's and debugserver's. A program started
