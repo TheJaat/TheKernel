@@ -236,8 +236,21 @@ steps="$steps !screendump,$LOG.end.ppm"
 # to it, then +).
 # The new counter takes the focus: Alt+Tab back to the terminal before
 # typing (else "display crash" goes to counter - seen in the first run).
+# The display's own state survives it too (desktop-19): high contrast
+# turned on just before the crash comes back on with the new display,
+# which tells counter so and asks it to draw again (Event::Redraw); off
+# again at once after (`~`: once the shell has run it), so that what
+# follows is drawn as before.
 steps="$steps $(keys 'counter') spc shift-7 ret see:[counter],window alt-tab see:focus:,window,1"
+steps="$steps $(keys 'display contrast on') ret ~"
 steps="$steps $(keys 'display crash') ret see:kept,across,the,restart see:display,was,replaced"
+# The focus put on the terminal on purpose before typing, not left to
+# luck: counter's window is kept as 6, so the terminal's new one is 7
+# (a new display numbers on past the windows it took back). Alt+Tab
+# goes by number, round: to 6, then 7 - its focus line is new, no
+# window 7 had the focus before. Checked after the boot, by order.
+steps="$steps alt-tab see:focus:,window,6 alt-tab see:focus:,window,7,\"terminal\""
+steps="$steps $(keys 'display contrast off') ret ~"
 steps="$steps alt-tab see:focus:,window,6 shift-equal see:[counter],key,+"
 # The menu's search starts what it found (K233, desktop-12): Ctrl+
 # Escape, "calc", Enter - the chosen row's program, through the window
@@ -418,8 +431,28 @@ said '\[display\] asked to crash: ending, for init to start it again' "display c
 said '\[init\] display ended with code 1 - restarting it' "init did not start the display again (K204)"
 said '\[display\] window [0-9]+ "counter" kept across the restart: 240x110 at \(-?[0-9]+, [0-9]+\)' "counter's window did not come back with the new display (K204)"
 said '\[term\] the display was replaced' "the terminal did not open its window on the new display"
+# The display's state kept (desktop-19): high contrast on, as it was at
+# the crash, and the pointer's acceleration as set at the start (0 on
+# x86_64; AArch64's tablet keeps the default, 1).
+[ "$ARCH" = aarch64 ] && accel=1 || accel=0
+said "\\[display\\] session kept across the restart: contrast 1, light 0, reader 0, zoom 1, acceleration $accel, desktop 1" "the display's own state (high contrast, acceleration) did not survive its restart (desktop-19)"
 AFTER=$(sed -n '/kept across the restart/,$p' "$LOG")
-echo "$AFTER" | grep -aq '\[counter\] high contrast off' || fail "counter was not asked to paint again after the restart (K204)"
+# The line typed after the restart went to the terminal: its window is
+# 7, and it had the focus before counter heard high contrast go off.
+echo "$AFTER" | grep -aqE '\[term\] the display was replaced: [0-9]+ lines shown again in window 7([^0-9]|$)' || fail "the terminal's window after the restart is not 7, as the test's Alt+Tabs expect (desktop-19)"
+echo "$AFTER" | python3 -I -c '
+import sys
+lines = sys.stdin.read().splitlines()
+focus = next((n for n, line in enumerate(lines) if "[display] focus: window 7 \"terminal\"" in line), None)
+off = next((n for n, line in enumerate(lines) if "[counter] high contrast off" in line), None)
+if focus is None:
+    sys.exit("never")
+if off is not None and off < focus:
+    sys.exit("late")
+' || fail "the terminal did not get the focus after the restart before \"display contrast off\" was typed (desktop-19): the line went elsewhere"
+echo "$AFTER" | grep -aq '\[counter\] high contrast on' || fail "counter was not told the new display's high contrast (desktop-19)"
+echo "$AFTER" | grep -aq '\[counter\] asked to draw again' || fail "counter was not asked to draw again after the restart (K204, desktop-19's Event::Redraw)"
+echo "$AFTER" | grep -aq '\[counter\] high contrast off' || fail "counter did not hear high contrast turned off after the restart (desktop-19)"
 echo "$AFTER" | grep -aq '\[counter\] key +' || fail "counter's kept window did not get the + typed after the restart (K204)"
 echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "counter ended with the display: its window was not kept (K204)"
 
