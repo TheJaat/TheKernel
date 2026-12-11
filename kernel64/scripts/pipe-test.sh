@@ -163,7 +163,8 @@ steps="$steps $(keys 'echo == checks ==') ret ~ $(keys 'with programs pipes') re
 steps="$steps $(keys 'echo == typed ==') ret ~ $(keys "with programs sh -c 'echo a && echo b; false || echo c'") ret ~"
 steps="$steps $(keys 'echo == script ==') ret ~ $(keys "with programs sh script.sh one 'two words'") ret ~~"
 steps="$steps $(keys 'echo == posix ==') ret ~ $(keys "with programs sh posix.sh -v -o out file") ret ~~"
-steps="$steps $(keys 'echo == missing ==') ret ~ $(keys "with programs sh -c 'a &'") ret ~"
+# & runs a job in the background (J84): sh waits for it by its $!.
+steps="$steps $(keys 'echo == background ==') ret ~ $(keys "with programs sh -c 'echo bg & wait \$!; echo waited \$?'") ret ~"
 steps="$steps $(keys 'echo == make ==') ret ~ $(keys 'with programs make') ret ~~"
 steps="$steps $(keys 'echo == again ==') ret ~ $(keys 'with programs make') ret ~"
 steps="$steps $(keys 'echo == refused ==') ret ~ $(keys 'with files make refused') ret ~"
@@ -212,8 +213,11 @@ for line in 'said: alias' 'local: inner' 'after: outer' 'sh: r: is read only' 'r
     has posix "^$line\$" "posix.sh did not say: $line"
 done
 has posix '"sh" exited with code 4' "posix.sh's exit 4 was not its status after the EXIT trap"
-has missing '^sh: running a command in the background, &, is not in this shell yet$' "sh did not refuse &"
-has missing '"sh" exited with code 2' "sh did not exit with code 2 for &"
+# Since J84 sh runs & (it used to refuse it, exiting with 2): the job's
+# line, then wait's status for it.
+has background '^bg$' "sh did not run the job given &"
+has background '^waited 0$' "sh's wait \$! did not give the job's status, 0"
+has background '"sh" exited with code 0' "sh did not exit with code 0 after a job and its wait"
 has make '"make" exited with code 0' "make did not exit with code 0"
 [ "$(part make | grep -ac '\[init\] started pipes')" -eq 5 ] || fail "make did not start exactly the five commands of its recipes"
 has again '^make: nothing to be done for all$' "a second make did something"
