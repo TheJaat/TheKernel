@@ -45,6 +45,7 @@ pub mod protections;
 pub mod queue;
 pub mod regions;
 pub mod riscv64;
+pub mod loongarch64;
 pub mod rtc;
 pub mod sched;
 pub mod smp;

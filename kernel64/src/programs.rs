@@ -43,6 +43,16 @@ macro_rules! program {
     };
 }
 
+/// LoongArch64 (K170): no program is built for it yet (the port
+/// contract's step 6), so each is empty - not an ELF file, which the
+/// loader refuses - and nothing is started (boot_loongarch64.rs).
+#[cfg(target_arch = "loongarch64")]
+macro_rules! program {
+    ($name:literal) => {
+        &[]
+    };
+}
+
 pub static HELLO: &[u8] = program!("hello");
 pub static PEEK: &[u8] = program!("peek");
 pub static CLI: &[u8] = program!("cli");
@@ -149,7 +159,7 @@ pub static EDU: &[u8] = program!("edu");
 pub use pc::*;
 
 /// AArch64 and RISC-V: it checks registers by name.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub static REGS: &[u8] = program!("regs");
 /// RISC-V's first C program (K169): the C library's thread-locals,
 /// checked by its exit code (libc/programs/ctls.c). Built by the
@@ -158,16 +168,16 @@ pub static REGS: &[u8] = program!("regs");
 pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv64/ctls"));
 /// AArch64 and RISC-V, so far: the disk driver's test. (The PC's disk
 /// holds the system's files, and is tested by using them.)
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub static BLKCHECK: &[u8] = program!("blkcheck");
 /// AArch64 and RISC-V: the serial port's driver - keyboard and screen in
 /// one (a PL011 or a 16550).
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub static SERIAL: &[u8] = program!("serial");
 /// AArch64 and RISC-V, so far: the virtio keyboards' and pointers' driver.
 /// (The PC's QEMU offers them only through the modern PCI interface,
 /// which no driver here speaks; its PS/2 mouse is kbd's.)
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub static HID: &[u8] = program!("hid");
 
 /// The programs the user-mode self-test runs, and how each must end:
@@ -194,6 +204,10 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("heapcheck", HEAPCHECK, 0),
     ("regs", REGS, 0),
 ];
+
+/// LoongArch64 (K170): none yet.
+#[cfg(target_arch = "loongarch64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.
 #[cfg(target_arch = "riscv64")]
@@ -255,7 +269,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
 /// On AArch64 and RISC-V (K169) the serial port's driver is keyboard
 /// and screen in one -
 /// unless the machine has a screen, and virtio devices to type with.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(not(target_arch = "x86_64"))]
 static PROGRAMS: &[(&str, &[u8])] = &[
     ("serial", SERIAL),
     ("display", DISPLAY),

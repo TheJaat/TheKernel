@@ -227,12 +227,14 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// they have). Every running hart, not only those running the tables:
 /// without address-space tags each forgets everything at a switch
 /// anyway, so the ones not running them lose nothing they would keep.
-#[cfg(target_arch = "riscv64")]
+/// LoongArch (K170) the same: `invtlb` is this CPU's alone, and its
+/// `forget_everywhere` says how far it reaches.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
 }

@@ -19,6 +19,10 @@ use crate::arch::{self, mmu};
 use crate::irqlock::IrqLock;
 use crate::{interrupts, mm, threads};
 
+// LoongArch (K170) runs no thread with FP registers yet - the kernel is
+// soft-float and the FPU stays off until programs (context.rs there) -
+// so there is nothing for this check to keep.
+#[cfg(not(target_arch = "loongarch64"))]
 mod fpu;
 mod system;
 mod user;
@@ -436,5 +440,6 @@ pub fn threads() {
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
 
     // 5. The FP and vector registers, each thread's own (hardfloat-1).
+    #[cfg(not(target_arch = "loongarch64"))]
     fpu::fpu();
 }
