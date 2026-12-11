@@ -334,6 +334,14 @@ impl Process {
             // SAFETY: cache maintenance only.
             unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
         }
+        // On RISC-V (K169) every hart's instruction fetches must be told,
+        // with `fence.i` here and the SBI's on the others: a debugger's
+        // breakpoint was otherwise not seen by a hart that had already
+        // fetched the bytes it replaced.
+        #[cfg(target_arch = "riscv64")]
+        if write {
+            mmu::code_written(core::ptr::null(), bytes.len());
+        }
         Ok(())
     }
 
@@ -1024,7 +1032,10 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             });
             match mapped {
                 Some(true) => {
-                    mmu::commit_mappings();
+                    // A page where there was none: on RISC-V only this
+                    // hart is fenced; another that remembered it missing
+                    // takes one spurious fault (rv-fill-fence-1).
+                    mmu::user_page_added(page);
                     return Some(Fault::Filled);
                 }
                 Some(false) => return Some(Fault::NoMemory),
@@ -1198,7 +1209,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         if tables.map(VirtAddr::new(page), mm::zero_frame(), PageSize::Size4K, zero, &mut mm::LockedFrames).is_err() {
             return Fault::NoMemory; // no frame left for a page table
         }
-        mmu::commit_mappings();
+        mmu::user_page_added(page);
         return Fault::Filled;
     }
     if fill_big(process, mappings, tables, address, access, flags) {
@@ -1224,7 +1235,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         process.uncharge_own(1);
         return Fault::NoMemory;
     }
-    mmu::commit_mappings();
+    mmu::user_page_added(page);
     Fault::Filled
 }
 
@@ -2098,6 +2109,16 @@ fn decide_signal(target: &Process, signal: u64) {
         }
         kernel64::exec::Decision::Nothing => {}
     }
+}
+
+/// The flags of the leaf that maps `address` in the running process's
+/// tables now, if one does: for a fault on a page that is mapped
+/// (RISC-V's spurious faults, rv-fill-fence-1).
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+pub fn user_leaf(address: u64) -> Option<Flags> {
+    let process = current()?;
+    let tables = process.tables.lock();
+    tables.as_ref()?.translate(VirtAddr::new(address)).map(|translation| translation.flags)
 }
 
 /// The process the running thread belongs to.

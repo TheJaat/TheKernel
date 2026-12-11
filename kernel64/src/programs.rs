@@ -29,6 +29,20 @@ macro_rules! program {
     };
 }
 
+/// RISC-V 64 (K169): every program, as on AArch64 (rv-devices-2) - from
+/// the RISC-V build's own target directory (the Makefile's RV64_CARGO
+/// says why), built by `kernel-riscv64` before the kernel.
+#[cfg(target_arch = "riscv64")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/riscv64-cc/riscv64gc-unknown-none-elf/release/",
+            $name
+        ))
+    };
+}
+
 pub static HELLO: &[u8] = program!("hello");
 pub static PEEK: &[u8] = program!("peek");
 pub static CLI: &[u8] = program!("cli");
@@ -129,26 +143,31 @@ pub static AUDIO: &[u8] = program!("audio");
 /// driver.
 pub static MIXER: &[u8] = program!("mixer");
 /// The test device's driver (K27, K80): QEMU's edu, its DMA checked
-/// through the IOMMU. The PC's only: VT-d is the PC's.
-#[cfg(target_arch = "x86_64")]
+/// through the IOMMU - VT-d or AMD-Vi on the PC, the SMMUv3 on AArch64.
 pub static EDU: &[u8] = program!("edu");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
 
-/// AArch64 only: it checks registers by name.
-#[cfg(target_arch = "aarch64")]
+/// AArch64 and RISC-V: it checks registers by name.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static REGS: &[u8] = program!("regs");
-/// AArch64 only, so far: the disk driver's test. (The PC's disk holds
-/// the system's files, and is tested by using them.)
-#[cfg(target_arch = "aarch64")]
+/// RISC-V's first C program (K169): the C library's thread-locals,
+/// checked by its exit code (libc/programs/ctls.c). Built by the
+/// Makefile's `kernel-riscv64` into build/c-riscv64.
+#[cfg(target_arch = "riscv64")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv64/ctls"));
+/// AArch64 and RISC-V, so far: the disk driver's test. (The PC's disk
+/// holds the system's files, and is tested by using them.)
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static BLKCHECK: &[u8] = program!("blkcheck");
-/// AArch64 only: the serial port's driver - keyboard and screen in one.
-#[cfg(target_arch = "aarch64")]
+/// AArch64 and RISC-V: the serial port's driver - keyboard and screen in
+/// one (a PL011 or a 16550).
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static SERIAL: &[u8] = program!("serial");
-/// AArch64 only, so far: the virtio keyboards' and pointers' driver.
+/// AArch64 and RISC-V, so far: the virtio keyboards' and pointers' driver.
 /// (The PC's QEMU offers them only through the modern PCI interface,
 /// which no driver here speaks; its PS/2 mouse is kbd's.)
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub static HID: &[u8] = program!("hid");
 
 /// The programs the user-mode self-test runs, and how each must end:
@@ -175,6 +194,20 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("heapcheck", HEAPCHECK, 0),
     ("regs", REGS, 0),
 ];
+
+/// RISC-V's first programs (K169): AArch64's checks, and ctls.
+#[cfg(target_arch = "riscv64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+    ("ctls", CTLS, 0),
+];
+
 
 /// The programs a launcher can start, by name.
 #[cfg(target_arch = "x86_64")]
@@ -219,9 +252,10 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("stepee", STEPEE),
 ];
 
-/// On AArch64 the serial port's driver is keyboard and screen in one -
+/// On AArch64 and RISC-V (K169) the serial port's driver is keyboard
+/// and screen in one -
 /// unless the machine has a screen, and virtio devices to type with.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 static PROGRAMS: &[(&str, &[u8])] = &[
     ("serial", SERIAL),
     ("display", DISPLAY),
@@ -250,6 +284,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("gpu", GPU),
     ("audio", AUDIO),
     ("mixer", MIXER),
+    ("edu", EDU),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),

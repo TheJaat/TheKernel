@@ -104,6 +104,12 @@ impl Space {
         }
     }
 
+    /// Its tag: 0 for none.
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+    pub fn tag(&self) -> u16 {
+        self.tag
+    }
+
     /// A shootdown of its tables (x86): the CPUs not running them now
     /// forget them when they next do.
     pub fn moved_on(&self) {

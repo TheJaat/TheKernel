@@ -217,22 +217,37 @@ const DYNAMIC_MAX: u64 = 64 << 10;
 /// static PIE needs.
 #[cfg(target_arch = "aarch64")]
 const R_RELATIVE: u32 = 1027;
-#[cfg(not(target_arch = "aarch64"))]
+/// RISC-V's (K169): R_RISCV_RELATIVE.
+#[cfg(target_arch = "riscv64")]
+const R_RELATIVE: u32 = 3;
+#[cfg(target_arch = "x86_64")]
 const R_RELATIVE: u32 = 8;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
-/// The "machine" numbers of the two CPUs the kernel runs on: which
+/// The "machine" numbers of the CPUs the kernel runs on: which
 /// instructions the file holds.
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
+pub const EM_RISCV: u16 = 243;
+/// RISC-V's e_flags say the float ABI the file was built for (bits 1-2)
+/// and whether it is RV64E, with 16 registers (bit 3). TheTaaJ's
+/// programs are lp64d (hardfloat-1, K169): doubles passed in the FP
+/// registers. A soft-float or single-float program would read its
+/// arguments where none were put, and an RV64E one assumes a register
+/// file the others do not: both refused, as a program for another CPU.
+const EF_RISCV_FLOAT_ABI: u32 = 0x6;
+const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 0x4;
+const EF_RISCV_RVE: u32 = 0x8;
 
 /// The machine this kernel was built for. A program for the other one
 /// is a perfectly good ELF file whose first instruction would be
 /// nonsense here, so the loader refuses it by this number.
 #[cfg(target_arch = "aarch64")]
 pub const NATIVE_MACHINE: u16 = EM_AARCH64;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "riscv64")]
+pub const NATIVE_MACHINE: u16 = EM_RISCV;
+#[cfg(target_arch = "x86_64")]
 pub const NATIVE_MACHINE: u16 = EM_X86_64;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -275,6 +290,10 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
         _ => return Err(ElfError::NotExecutable),
     };
     if u16_at(&file, 18) != machine {
+        return Err(ElfError::WrongMachine);
+    }
+    let flags = u32_at(&file, 48);
+    if machine == EM_RISCV && (flags & EF_RISCV_FLOAT_ABI != EF_RISCV_FLOAT_ABI_DOUBLE || flags & EF_RISCV_RVE != 0) {
         return Err(ElfError::WrongMachine);
     }
     let entry = u64_at(&file, 24);
@@ -649,9 +668,16 @@ mod tests {
             (EM_X86_64, EM_AARCH64, false),
             (EM_AARCH64, EM_X86_64, false),
             (3, EM_X86_64, false), // a 32-bit PC
+            (EM_RISCV, EM_RISCV, true),
+            (EM_RISCV, EM_AARCH64, false),
+            (EM_X86_64, EM_RISCV, false),
         ] {
             let mut f = typical();
             f[18..20].copy_from_slice(&written.to_le_bytes());
+            // RISC-V's: built for lp64d, with compressed instructions.
+            if written == EM_RISCV {
+                f[48..52].copy_from_slice(&0x5u32.to_le_bytes());
+            }
             let result = parse_for(&*f, END, asked);
             if good {
                 assert!(result.is_ok(), "{written} for {asked}");
@@ -660,6 +686,27 @@ mod tests {
             }
         }
         assert_eq!(EM_AARCH64, 0xB7);
+    }
+
+    #[test]
+    fn a_risc_v_program_must_pass_doubles_in_the_fp_registers() {
+        // e_flags: RVC (1), the float ABI (bits 1-2: 0 soft, 2 single,
+        // 4 double, 6 quad), RVE (8).
+        for (flags, good) in [(0x5, true), (0x4, true), (0x1, false), (0x0, false), (0x3, false), (0x7, false), (0xD, false)] {
+            let mut f = typical();
+            f[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+            f[48..52].copy_from_slice(&(flags as u32).to_le_bytes());
+            let result = parse_for(&*f, END, EM_RISCV);
+            if good {
+                assert!(result.is_ok(), "{flags:#x}");
+            } else {
+                assert_eq!(result, Err(ElfError::WrongMachine), "{flags:#x}");
+            }
+        }
+        // The other CPUs' files say nothing there that is checked.
+        let mut f = typical();
+        f[48..52].copy_from_slice(&0xFFu32.to_le_bytes());
+        assert!(parse_for(&*f, END, NATIVE_MACHINE).is_ok() || NATIVE_MACHINE == EM_RISCV);
     }
 
     /// A position-independent program (K25), linked at 0: code, then

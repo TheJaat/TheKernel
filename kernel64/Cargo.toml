@@ -21,7 +21,8 @@ abi = { path = "../abi" }
 heap = { path = "../../heap" }
 # What the AArch64 kernel does not use yet (see the note at the top of
 # main.rs): these move up beside `abi` as the port reaches them.
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+# On RISC-V too (K169, rv-devices-1): `virt` has the same places.
+[target.'cfg(any(target_arch = "aarch64", target_arch = "riscv64"))'.dependencies]
 # virtio-mmio's identifying registers: whether one of the places the
 # device tree describes holds a device at all (mmio_devices.rs) - the
 # bus's own protocol, as PCI's scan is. Which kinds of device there are

@@ -311,7 +311,7 @@ pub fn kill() {
 /// restarting a crashed driver will be. Then nothing may be left; and
 /// the device must have interrupted, or the driver was not waiting for
 /// it but asking over and over.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device::Device>)>) {
     use crate::memory_object::MemoryObject;
     use crate::{arch, ipc, process, programs};

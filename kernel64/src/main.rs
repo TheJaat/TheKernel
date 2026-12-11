@@ -27,6 +27,9 @@
 // AArch64 that leaves parts of the shared modules unused for now, which
 // is not a mistake to warn about.
 #![cfg_attr(target_arch = "aarch64", allow(dead_code))]
+// RISC-V 64 (K169) has come less far still: no programs yet, so more of
+// the shared modules go unused there.
+#![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -40,7 +43,6 @@ mod clock;
 mod device;
 mod devices;
 mod interrupts;
-#[cfg(target_arch = "x86_64")]
 mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
@@ -60,8 +62,10 @@ mod pressure;
 mod reclaim;
 mod process;
 mod signals;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 mod mmio_devices;
+#[cfg(target_arch = "riscv64")]
+mod boot_riscv64;
 mod programs;
 mod random;
 mod selftest;
@@ -153,15 +157,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     report_platform(&platform);
     // The IOMMU (K27), its tables made, translation still off: devices
     // get their domains as they are handed out (`devices::offer`).
-    match iommu::init(info.acpi_rsdp) {
-        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
-        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
-        iommu::Found::Unit { registers, version, levels, domains } => kprintln!(
-            "[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains",
-            version >> 4 & 0xF,
-            version & 0xF
-        ),
-    }
+    report_iommu(iommu::init(info.acpi_rsdp));
     // What the machine is (K227): the loader, and the firmware's own
     // description of it, for `machine_info`.
     machine::set_loader(&alloc::format!("{} ({})", info.loader_name(), info.boot_method_name()));
@@ -306,6 +302,19 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
 
     // SAFETY: the boot info is below 1 MiB, now reached via the direct map.
     unsafe { BootInfo::from_physical(info_address) }.expect("boot info vanished")
+}
+
+/// What the IOMMU's search found, said (K27, K221).
+pub(crate) fn report_iommu(found: iommu::Found) {
+    match found {
+        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
+        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
+        iommu::Found::Units(lines) => {
+            for line in lines {
+                kprintln!("[iommu] {line}");
+            }
+        }
+    }
 }
 
 /// The first Rust code to run on AArch64, called by `_start`
@@ -464,6 +473,24 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     // to init as a PC's do.
     if let Some(host) = &machine.pci {
         arch::pci::init(host);
+        // The SMMU (K221), its tables made, translation still off:
+        // devices get their domains as they are handed out. Their
+        // messages are writes to the interrupt controller's doorbell -
+        // through the SMMU on ARM - so that page is every device's.
+        let doorbells = machine.msi_frame.iter().map(|frame| frame.start & !0xFFF).chain(machine.its.iter().map(|its| its.start + 0x1_0000)).collect();
+        let found = iommu::init_tree(machine.smmu.map(|smmu| smmu.start), host.iommu_map(), doorbells);
+        let translating = matches!(found, iommu::Found::Units(_));
+        report_iommu(found);
+        // The SMMU confines a device's DMA, but not which interrupt its
+        // message raises: the v2m frame takes any SPI number from any
+        // writer, and its page is mapped for every device - so a device
+        // can raise any of the frame's interrupts, another driver's
+        // included. The ITS looks the writer's DeviceID up: an event
+        // the device was not given goes nowhere. Said once, so the log
+        // shows how far the isolation goes.
+        if translating && machine.msi_frame.is_some() && machine.its.is_none() {
+            kprintln!("[iommu] MSIs through GICv2m: a device can raise any of the frame's interrupts, not only its own (an ITS would tell devices apart)");
+        }
     }
 
     // Interrupts: the controller the tree describes, and the CPU's
@@ -624,8 +651,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 ///
 /// False - and nothing started - if the device tree describes no
 /// serial port with an interrupt.
-#[cfg(target_arch = "aarch64")]
-fn start_init(
+/// The same on RISC-V (K169, rv-devices-2), whose `virt` has a 16550
+/// where AArch64's has a PL011 (`serial` drives either); its screen is
+/// ramfb too (rv-screen-1), and its power the SBI's.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
     devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<device::Device>)>,
@@ -675,6 +705,10 @@ fn start_init(
     kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
     if machine.pci.is_some() {
         devices::offer(&to_init);
+        // Every function has its domain: translation on (K221).
+        if iommu::enable() {
+            kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+        }
     }
     // The command line (K133's menu on AArch64), as the PC's kernel
     // gives it: init reads "recovery" from it.
@@ -685,7 +719,10 @@ fn start_init(
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
     }
+    #[cfg(target_arch = "aarch64")]
     power::offer(&to_init, machine.firmware_call);
+    #[cfg(target_arch = "riscv64")]
+    power::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
@@ -707,15 +744,16 @@ fn start_init(
 
 /// The screen's size. The PC's loader picks the same, so that both
 /// machines show the same console.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SCREEN: (u32, u32) = (1024, 768);
 
 /// A screen, if QEMU was asked for one (`-device ramfb`): memory for
 /// its pixels, and QEMU told where it is (kernel64::fwcfg says how).
 /// None, and a line saying why, if there is no fw_cfg device, no
-/// "etc/ramfb" in it, or no memory.
-#[cfg(target_arch = "aarch64")]
-fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
+/// "etc/ramfb" in it, or no memory. AArch64's and RISC-V's `virt` both
+/// have the fw_cfg device (`qemu,fw-cfg-mmio`) and take `-device ramfb`.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
     use core::sync::atomic::{fence, Ordering};
     use kernel64::fwcfg;
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};
@@ -1021,7 +1059,7 @@ fn options(line: &str) {
 
 /// The end of booting: the boot thread's work is done, so it exits and
 /// leaves the CPU to the threads it started - and to the idle thread.
-fn idle() -> ! {
+pub(crate) fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
     kprintln!("[kernel] idle - the services take it from here");
@@ -1088,7 +1126,7 @@ fn start_init(info: &BootInfo) {
     // Every function has its domain: translation on (K27). From here a
     // device reaches its own DMA memory, as init asks for it, and what
     // its driver maps for it (K80) - nothing else.
-    if iommu::enable(arch::platform::boot_apic_id(), arch::platform::IOMMU_VECTOR) {
+    if iommu::enable() {
         kprintln!("[iommu] translation on: each device reaches only the memory given to it");
     }
     power::offer(&to_init, info.acpi_rsdp);
