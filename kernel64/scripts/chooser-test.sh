@@ -18,9 +18,15 @@
 #      "partial" and ends without saying it is done, as a crashed program
 #      would - the chooser removes picture.png.saving, and picture.png is
 #      the picture saved in step 2.
+#   6. `edit` with no FILE (chooser-edit-1, K279's rest: no files of its
+#      own): "hello chooser" typed, Ctrl+S - the chooser suggests
+#      untitled.txt; Enter saves it. " again" typed, Ctrl+O warns of the
+#      unsaved change, Ctrl+O again asks the chooser; "untitled.txt",
+#      Enter opens it - the saved text, without " again". Ctrl+Q.
 #
 # Then the disk is read here: picture.png a PNG of 641x400 (its magic
-# and IHDR), no picture.png.saving.
+# and IHDR), no picture.png.saving; untitled.txt is "hello chooser", no
+# untitled.txt.saving.
 #
 # Each step waits on a line seen once only (qemu-boot.sh's see: looks in
 # the whole log): the sizes tell the three paints apart, the chooser
@@ -74,6 +80,7 @@ stroke() { # stroke Y: dragged from x 450 to 580
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 "$TFSTOOL" rm "$DISK" picture.png > /dev/null 2>&1
+"$TFSTOOL" rm "$DISK" untitled.txt > /dev/null 2>&1
 rm -f "$LOG.png"
 
 # 1. A new picture, saved through the chooser.
@@ -96,6 +103,10 @@ steps="$steps esc see:[paint],closed:,0,strokes"
 steps="$steps $(keys 'choosecheck twice &') ret see:[chooser],choice,5,for,window esc see:[choosecheck],first:"
 # 5. A save given up by a program that ends.
 steps="$steps $(keys 'choosecheck abandon picture.png &') ret see:[chooser],choice,6,for,window ret y see:[chooser],choice,6:,/picture.png,not,saved"
+# 6. edit with no file: saved, and opened again, through the chooser.
+steps="$steps $(keys 'edit &') ret see:[edit],window $(keys 'hello chooser') ctrl-s see:[chooser],choice,7,for,window ret see:[chooser],choice,7:,/untitled.txt,saved"
+steps="$steps $(keys ' again') ctrl-o see:[edit],unsaved,changes:,ctrl+o ctrl-o see:[chooser],choice,8,for,window $(keys 'untitled.txt') ret see:[edit],opened,untitled.txt"
+steps="$steps ctrl-q see:[edit],quit"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 to save and open files through the chooser (log: $LOG)..."
@@ -131,6 +142,16 @@ logged '\[choosecheck\] given a file, wrote to it \(true\)' "choosecheck was not
 logged '\[display\] window [0-9]+: its file choice given up' "the display did not give up the ended program's save"
 logged '\[chooser\] choice 6: /picture\.png not saved: /picture\.png\.saving removed' "the chooser did not remove the given-up save"
 
+logged '\[edit\] a new text, no file: files through the chooser only' "edit with no FILE did not start without files (chooser-edit-1)"
+logged '\[chooser\] choice 7 for window [0-9]+: save "Save the text"' "edit's Ctrl+S did not ask the chooser to save"
+logged '\[chooser\] choice 7: /untitled\.txt saved' "edit's save was not put in place"
+logged '\[edit\] saved untitled\.txt through the chooser: 13 bytes, 1 lines' "edit did not write the file the chooser gave"
+logged '\[chooser\] choice 8 for window [0-9]+: open "Open a text"' "edit's second Ctrl+O did not ask the chooser to open"
+logged '\[edit\] opened untitled\.txt through the chooser: 1 lines, 13 bytes' "edit did not open its saved text through the chooser"
+
+"$TFSTOOL" get "$DISK" untitled.txt > "$LOG.txt" 2>/dev/null || fail "untitled.txt is not on the disk"
+[ "$(cat "$LOG.txt")" = "hello chooser" ] || fail "untitled.txt is not the text edit saved (see $LOG.txt)"
+"$TFSTOOL" get "$DISK" untitled.txt.saving > /dev/null 2>&1 && fail "untitled.txt.saving was left on the disk"
 "$TFSTOOL" get "$DISK" picture.png > "$LOG.png" 2>/dev/null || fail "picture.png is not on the disk"
 "$TFSTOOL" get "$DISK" picture.png.saving > /dev/null 2>&1 && fail "picture.png.saving was left on the disk"
 python3 -I - "$LOG.png" <<'PY' || fail "picture.png is not the saved picture (see $LOG.png)"
@@ -142,4 +163,4 @@ assert kind == b"IHDR", kind
 w, h = struct.unpack(">II", b[16:24])
 assert (w, h) == (641, 400), (w, h)
 PY
-echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed"
+echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it"
