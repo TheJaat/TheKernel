@@ -26,6 +26,14 @@ pub const VERSION: u64 = 0x8400_0000;
 /// parts that are a name), x2 is the physical address it begins to run
 /// at, x3 a number it finds in x0 when it does.
 pub const CPU_ON: u64 = 0xC400_0003;
+/// CPU_OFF: switch off the CPU that calls it (K256). Returns only if
+/// the firmware refuses (DENIED, or NOT_SUPPORTED from one that lacks
+/// it); then the CPU is as it was.
+pub const CPU_OFF: u64 = 0x8400_0002;
+/// AFFINITY_INFO, the 64-bit form: x1 names a CPU, x2 the level (0, the
+/// CPU itself). Whether it is on, off, or being switched on - how
+/// another CPU learns that one which called CPU_OFF has gone.
+pub const AFFINITY_INFO: u64 = 0xC400_0004;
 /// SYSTEM_OFF: switch the whole machine off. Does not return.
 pub const SYSTEM_OFF: u64 = 0x8400_0008;
 /// SYSTEM_RESET: reset the whole machine. Does not return.
@@ -61,6 +69,61 @@ pub fn cpu_on_result(answer: u64) -> Result<(), Refusal> {
         -5 => Err(Refusal::OnPending),
         -6 => Err(Refusal::InternalFailure),
         other => Err(Refusal::Other(other)),
+    }
+}
+
+/// What CPU_OFF answered, if it came back at all: why it refused. Any
+/// answer is a refusal - one that succeeds does not return - so even a
+/// 0 (which no firmware should give) is kept as `Other(0)`.
+pub fn cpu_off_refusal(answer: u64) -> Refusal {
+    match cpu_on_result(answer) {
+        Ok(()) => Refusal::Other(0),
+        Err(why) => why,
+    }
+}
+
+/// A CPU, as AFFINITY_INFO sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Power {
+    On,
+    Off,
+    /// CPU_ON was asked, and it has not started yet.
+    OnPending,
+}
+
+/// What AFFINITY_INFO answered: 0 on, 1 off, 2 on pending, or an error
+/// (low 32 bits, as every answer).
+pub fn affinity_info(answer: u64) -> Result<Power, Refusal> {
+    match answer as u32 {
+        0 => Ok(Power::On),
+        1 => Ok(Power::Off),
+        2 => Ok(Power::OnPending),
+        _ => Err(cpu_off_refusal(answer)),
+    }
+}
+
+/// What to do after asking CPU_ON again for a CPU this kernel switched
+/// off (K256).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnAgain {
+    /// It starts: wait for it to arrive, as at boot.
+    Starting,
+    /// ON_PENDING - an earlier CPU_ON of it is under way: wait for it
+    /// to arrive just the same.
+    Pending,
+    /// ALREADY_ON - its CPU_OFF has not finished: wait until
+    /// AFFINITY_INFO says it is off, and ask again.
+    NotOffYet,
+    /// Anything else: it cannot be started; it stays off.
+    Refused(Refusal),
+}
+
+pub fn on_again(answer: u64) -> OnAgain {
+    match cpu_on_result(answer) {
+        Ok(()) => OnAgain::Starting,
+        Err(Refusal::OnPending) => OnAgain::Pending,
+        Err(Refusal::AlreadyOn) => OnAgain::NotOffYet,
+        Err(why) => OnAgain::Refused(why),
     }
 }
 
@@ -134,6 +197,24 @@ mod tests {
         assert_eq!(cpu_on_result(-9i64 as u64), Err(Refusal::Other(-9)));
         // Rubbish in the upper half does not turn a success into a failure.
         assert_eq!(cpu_on_result(0xDEAD_BEEF_0000_0000), Ok(()));
+    }
+
+    #[test]
+    fn answers_of_cpu_off_affinity_info_and_on_again() {
+        assert_eq!(cpu_off_refusal(-3i64 as u64), Refusal::Denied);
+        assert_eq!(cpu_off_refusal(0xFFFF_FFFF), Refusal::NotSupported);
+        assert_eq!(cpu_off_refusal(0), Refusal::Other(0));
+        assert_eq!(affinity_info(0), Ok(Power::On));
+        assert_eq!(affinity_info(1), Ok(Power::Off));
+        assert_eq!(affinity_info(0xDEAD_0000_0000_0002), Ok(Power::OnPending));
+        assert_eq!(affinity_info(-2i64 as u64), Err(Refusal::InvalidParameters));
+        assert_eq!(affinity_info(-1i64 as u64), Err(Refusal::NotSupported));
+        assert_eq!(affinity_info(3), Err(Refusal::Other(3)));
+        assert_eq!(on_again(0), OnAgain::Starting);
+        assert_eq!(on_again(-5i64 as u64), OnAgain::Pending);
+        assert_eq!(on_again(0xFFFF_FFFC), OnAgain::NotOffYet);
+        assert_eq!(on_again(-3i64 as u64), OnAgain::Refused(Refusal::Denied));
+        assert_eq!(on_again(-2i64 as u64), OnAgain::Refused(Refusal::InvalidParameters));
     }
 
     #[test]

@@ -117,6 +117,15 @@ impl CpuSet {
         CpuSet(words)
     }
 
+    /// The set without any CPU of `other`.
+    pub fn difference(&self, other: &CpuSet) -> CpuSet {
+        let mut words = self.0;
+        for (word, theirs) in words.iter_mut().zip(other.0) {
+            *word &= !theirs;
+        }
+        CpuSet(words)
+    }
+
     pub fn len(&self) -> usize {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }

@@ -20,7 +20,7 @@
 
 use alloc::string::String;
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::devicetree::{FirmwareCall, Machine};
 use kernel64::gic::{SOFTWARE_RESCHEDULE, SOFTWARE_STOP};
@@ -42,6 +42,32 @@ pub fn mpidr_of(cpu: usize) -> Option<u64> {
 /// How many CPUs the kernel started, the boot CPU among them.
 pub fn started() -> usize {
     OTHERS.load(Ordering::Acquire) + 1
+}
+
+/// Each started CPU's stack top: where it begins again when it is
+/// switched on after a CPU_OFF (K256) - its idle thread's stack, which
+/// nothing else uses while it is off.
+static STACK_TOPS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Set once a CPU has been through its first start: a start after it is
+/// a CPU coming back (K256), which counts nothing and waits for no one.
+static UP_BEFORE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Set by a CPU started again once it is set up and about to idle.
+static BACK: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// What `start` found, kept for starting a CPU again: the instruction
+/// to ask the firmware with (0 none, 1 hvc, 2 smc), where a started CPU
+/// begins, and what it reads there (physical addresses).
+static CALL: AtomicU8 = AtomicU8::new(0);
+static ENTRY: AtomicU64 = AtomicU64::new(0);
+static PREPARED: AtomicU64 = AtomicU64::new(0);
+/// One CPU started at a time: `START` and `STATE` are for one.
+static STARTING_ONE: SpinLock<()> = SpinLock::new(());
+
+fn firmware_call() -> Option<FirmwareCall> {
+    match CALL.load(Ordering::Relaxed) {
+        1 => Some(FirmwareCall::Hvc),
+        2 => Some(FirmwareCall::Smc),
+        _ => None,
+    }
 }
 
 /// How many CPUs besides the boot CPU woke.
@@ -209,6 +235,9 @@ pub unsafe fn start(machine: &Machine) {
         mmu::early_reach().contains(&entry) && mmu::early_reach().contains(&prepared),
         "the kernel image runs over the end of the one GiB a starting CPU can see"
     );
+    CALL.store(if call == FirmwareCall::Hvc { 1 } else { 2 }, Ordering::Relaxed);
+    ENTRY.store(entry, Ordering::Relaxed);
+    PREPARED.store(prepared, Ordering::Relaxed);
     let (tables, translation, control, memory_kinds, features, counter_access): (u64, u64, u64, u64, u64, u64);
     // SAFETY: reading six registers of this CPU; nothing changes.
     unsafe {
@@ -241,9 +270,11 @@ pub unsafe fn start(machine: &Machine) {
         };
         START.stack_top.store(stack.top(), Ordering::Relaxed);
         START.index.store(awake as u64, Ordering::Relaxed);
+        STACK_TOPS[awake].store(stack.top(), Ordering::Relaxed);
         MPIDRS[awake].store(name, Ordering::Relaxed);
         // Release: the new CPU, reading this, also reads everything above.
         STATE.store(STARTING, Ordering::Release);
+        clean_start();
 
         // SAFETY: CPU_ON with the name of a CPU the tree lists, the
         // address of code written to be started at, and the address
@@ -372,7 +403,8 @@ extern "C" fn secondary_main(index: u64) -> ! {
         mmu::low_half_off();
         gic::init_here(index as usize);
     }
-    kprintln!("[smp] CPU {} awake: named {:#x}, stack below {:#x}", super::cpu(), psci::name(own_mpidr()), START.stack_top.load(Ordering::Relaxed));
+    let again = if UP_BEFORE[index as usize].load(Ordering::Acquire) { " again (K256)" } else { "" };
+    kprintln!("[smp] CPU {} awake{again}: named {:#x}, stack below {:#x}", super::cpu(), psci::name(own_mpidr()), START.stack_top.load(Ordering::Relaxed));
     // Release: the boot CPU, seeing this, also sees everything above.
     if STATE.compare_exchange(ARRIVED, AWAKE, Ordering::AcqRel, Ordering::Acquire).is_err() {
         // The boot CPU gave up waiting while this one set itself up,
@@ -380,6 +412,12 @@ extern "C" fn secondary_main(index: u64) -> ! {
         kprintln!("[smp] ...too late: the boot CPU had stopped waiting. Halted.");
         super::halt_forever();
     }
+
+    let index = index as usize;
+    if UP_BEFORE[index].load(Ordering::Acquire) {
+        come_back(index);
+    }
+    UP_BEFORE[index].store(true, Ordering::Release);
 
     count();
     while !RELEASED.load(Ordering::Acquire) {
@@ -394,6 +432,114 @@ extern "C" fn secondary_main(index: u64) -> ! {
     IDLING.fetch_add(1, Ordering::Release);
     // Interrupts are still off; the idle loop turns them on as it
     // waits, and the first timer tick may already bring a thread.
+    crate::threads::run_idle()
+}
+
+// ---- switched off and on again (K256) --------------------------------------
+
+/// Cleans `START` out of this CPU's cache to where a CPU with its MMU
+/// off reads it (the point of coherency): such a CPU does not look in
+/// the caches. Emulators have none to clean; a real machine may.
+fn clean_start() {
+    let start = &raw const START as u64;
+    let end = start + core::mem::size_of::<Start>() as u64;
+    // The smallest cache line there is: cleaning a line twice is harmless.
+    let mut line = start & !63;
+    while line < end {
+        // SAFETY: cleans (writes back) a line of the kernel's own data; changes nothing.
+        unsafe { asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags)) };
+        line += 64;
+    }
+    // SAFETY: a barrier.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+/// Whether CPUs can be switched off here: a firmware to ask.
+pub fn can_power_off() -> bool {
+    firmware_call().is_some()
+}
+
+/// PSCI's CPU_OFF for the CPU that calls it, interrupts masked, its
+/// timer and its side of the controller off. Returns only if the
+/// firmware refused: why.
+pub fn power_off() -> psci::Refusal {
+    let Some(call) = firmware_call() else { return psci::Refusal::NotSupported };
+    // SAFETY: CPU_OFF takes no arguments; this CPU runs nothing anyone
+    // needs (the caller's promise), and starts again, if ever, at
+    // `secondary_start` with its stack from the top.
+    psci::cpu_off_refusal(unsafe { firmware(call, psci::CPU_OFF, 0, 0, 0) })
+}
+
+/// Waits, up to a second, for the firmware to say that CPU `cpu` is off
+/// (AFFINITY_INFO): its CPU_OFF has finished. What it said last.
+pub fn wait_until_off(cpu: usize) -> Result<psci::Power, psci::Refusal> {
+    let Some(call) = firmware_call() else { return Err(psci::Refusal::NotSupported) };
+    let name = MPIDRS[cpu].load(Ordering::Relaxed);
+    let mut waited = 0;
+    loop {
+        // SAFETY: AFFINITY_INFO asks; it changes nothing.
+        let power = psci::affinity_info(unsafe { firmware(call, psci::AFFINITY_INFO, name, 0, 0) });
+        if power != Ok(psci::Power::On) || waited >= 1_000_000 {
+            return power;
+        }
+        delay_us(100);
+        waited += 100;
+    }
+}
+
+/// Switches CPU `cpu`, which switched itself off, on again: CPU_ON with
+/// its stack and number, then the whole start of a CPU again (its side
+/// of the controller, its timer, its software interrupts). Returns once
+/// it is about to idle, or why it is not.
+pub fn power_on(cpu: usize) -> Result<(), psci::Refusal> {
+    let call = firmware_call().ok_or(psci::Refusal::NotSupported)?;
+    let _one = STARTING_ONE.lock();
+    let name = MPIDRS[cpu].load(Ordering::Relaxed);
+    START.stack_top.store(STACK_TOPS[cpu].load(Ordering::Relaxed), Ordering::Relaxed);
+    START.index.store(cpu as u64, Ordering::Relaxed);
+    BACK[cpu].store(false, Ordering::Relaxed);
+    STATE.store(STARTING, Ordering::Release);
+    clean_start();
+    let (entry, prepared) = (ENTRY.load(Ordering::Relaxed), PREPARED.load(Ordering::Relaxed));
+    let mut tries = 0;
+    loop {
+        // SAFETY: as at `start`: a CPU the kernel started once, the
+        // same code, what it reads made ready above.
+        match psci::on_again(unsafe { firmware(call, psci::CPU_ON, name, entry, prepared) }) {
+            psci::OnAgain::Starting | psci::OnAgain::Pending => break,
+            // Its CPU_OFF is still under way: once it is off, again.
+            psci::OnAgain::NotOffYet if tries < 3 => {
+                tries += 1;
+                let _ = wait_until_off(cpu);
+            }
+            psci::OnAgain::NotOffYet => return Err(psci::Refusal::AlreadyOn),
+            psci::OnAgain::Refused(why) => return Err(why),
+        }
+    }
+    if !(wait_for(STARTING) && wait_for(ARRIVED)) {
+        // Late, it halts where it is (`secondary_main`): not started.
+        return Err(psci::Refusal::InternalFailure);
+    }
+    let mut waited = 0;
+    while !BACK[cpu].load(Ordering::Acquire) && waited < START_TIMEOUT_US {
+        delay_us(50);
+        waited += 50;
+    }
+    if BACK[cpu].load(Ordering::Acquire) { Ok(()) } else { Err(psci::Refusal::InternalFailure) }
+}
+
+/// A CPU switched on again, set up by `secondary_main` as at its first
+/// start: it counts nothing and waits for no one, but sets up its timer
+/// and the software interrupts again (switched off, it lost them), and
+/// is its idle thread again, from the top of the same stack.
+fn come_back(cpu: usize) -> ! {
+    super::spec::cpu_started_again(cpu);
+    // SAFETY: as at the first start: interrupts off, the controller's
+    // part for this CPU set up again by `init_here`.
+    unsafe { timer::start_here() };
+    gic::enable(SOFTWARE_RESCHEDULE);
+    gic::enable(SOFTWARE_STOP);
+    BACK[cpu].store(true, Ordering::Release);
     crate::threads::run_idle()
 }
 

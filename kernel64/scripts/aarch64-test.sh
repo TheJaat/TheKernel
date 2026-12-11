@@ -199,7 +199,10 @@ boot() {
             need "$log" "\[selftest\] smp: threads ran on all $used CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked"
             # K256: the last CPU offline and back; its interrupts go to the
             # boot CPU meanwhile (gic::cpu_leaving) and home after.
-            need "$log" "\[selftest\] CPU $((used - 1)) taken offline and back \(K256\)"
+            # Switched off by PSCI's CPU_OFF and started again (QEMU's
+            # firmware has both), not merely idling.
+            need "$log" "\[selftest\] CPU $((used - 1)) taken offline and back \(K256\): switched off by the firmware \(PSCI CPU_OFF\) and started again"
+            need "$log" "\[smp\] CPU $((used - 1)) awake again \(K256\)"
             # The line ends with the rounds that had a CPU idling, the ones
             # the test judges (test-day-fixes-2): the old ending failed every
             # AArch64 boot with more than one CPU in its night test, 2026-12-07.

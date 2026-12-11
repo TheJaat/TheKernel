@@ -229,6 +229,12 @@ pub fn init() {
 /// queue is emptied a few bytes at a time, with interrupts on between.
 fn idle_loop() {
     loop {
+        // Taken offline and asked to switch itself off (K256): its
+        // queue is empty and its interrupts went elsewhere already.
+        if HOTPLUG.off_wanted(arch::cpu()) {
+            power_off_here();
+            continue;
+        }
         while crate::console::write_queued() {}
         // A CPU that went idle because another's queue was busy asked
         // itself to look again (sched.rs, `choose`): with no interrupt
@@ -240,6 +246,46 @@ fn idle_loop() {
         stop_ticks_while_idle();
         arch::wait_for_interrupt();
     }
+}
+
+/// Where each CPU is in going offline and coming back (K256).
+static HOTPLUG: kernel64::hotplug::Cpus = kernel64::hotplug::Cpus::new();
+
+/// The CPUs to interrupt and wait for, of `candidates`: not this one,
+/// and none switched off (K256) - one that is off would never answer.
+/// For the TLB shootdowns (tlb.rs).
+pub fn to_ask(candidates: kernel64::smp::CpuSet, me: usize) -> kernel64::smp::CpuSet {
+    HOTPLUG.to_ask(candidates, me)
+}
+
+/// This CPU, offline and drained, switches itself off (K256): masked,
+/// its timer and its side of the interrupt controller off, said to be
+/// off (from then on nobody waits for it), then the firmware's CPU_OFF.
+/// That does not return; a CPU switched on again begins at its start
+/// (`arch::power_on`), on this stack from the top. If the firmware
+/// refuses, all is put back and the CPU idles offline, as on the PC.
+fn power_off_here() {
+    let cpu = arch::cpu();
+    let were_enabled = arch::disable_interrupts();
+    // Asked to choose since (brought back meanwhile is refused by the
+    // states, but a thread offered in a race is not left behind):
+    // nothing may be queued here, or running but its idle thread.
+    let policy = policy();
+    if !policy.is_offline(cpu) || !policy.is_idle(policy.current(cpu)) {
+        // Not to be looked at again and again: it idles offline.
+        HOTPLUG.refused(cpu);
+        arch::restore_interrupts(were_enabled);
+        return;
+    }
+    arch::cpu_quiet();
+    if HOTPLUG.going_off(cpu).is_ok() {
+        ACTIVE_ROOT[cpu].store(mm::kernel_root(), Ordering::SeqCst);
+        let why = arch::power_off();
+        HOTPLUG.refused(cpu);
+        arch::cpu_unquiet();
+        kprintln!("[smp] CPU {cpu}: the firmware would not switch it off ({why:?}): it idles offline (K256)");
+    }
+    arch::restore_interrupts(were_enabled);
 }
 
 /// K72: a CPU with nothing to run stops its 10 ms ticks, and sleeps
@@ -502,7 +548,8 @@ pub fn preempt_if_asked() {
 /// even its own: its own is left out - it is not halted, and chooses
 /// when it next looks (`ASKED`, the end of the interrupt).
 fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
-    let cpus = policy.take_pokes().without(cpu);
+    // A CPU switched off is not interrupted (K256): it would not hear.
+    let cpus = policy.take_pokes().without(cpu).difference(&HOTPLUG.off());
     if !cpus.is_empty() {
         arch::interrupt_controller().send(cpus, arch::irq::CrossCpu::Reschedule);
     }
@@ -745,12 +792,23 @@ pub fn online_cpus() -> kernel64::smp::CpuSet {
 }
 
 /// Takes `cpu` offline (K256): its threads go to the others, it runs
-/// only its idle thread from then on, and its interrupts go elsewhere
-/// (`arch::cpu_leaving`). Returns once it idles - or refuses, as
-/// `Scheduler::offline` says (CPU 0, a thread that may run nowhere
-/// else). Waits, so a thread's, not an interrupt handler's.
-pub fn cpu_offline(cpu: usize) -> Result<(), kernel64::sched::Offline> {
-    with(|policy, me| policy.offline(cpu, me))?;
+/// only its idle thread from then on, its interrupts go elsewhere
+/// (`arch::cpu_leaving`), and then, where the firmware can, it switches
+/// itself off (PSCI's CPU_OFF on AArch64); else it idles. Returns once
+/// it is off or idling: which (`State::Off` or `State::Idling`) - or
+/// refuses, as `Scheduler::offline` says, or `Busy` while another
+/// taking offline or bringing back of it is under way. Waits, so a
+/// thread's, not an interrupt handler's.
+pub fn cpu_offline(cpu: usize) -> Result<kernel64::hotplug::State, kernel64::sched::Offline> {
+    use kernel64::hotplug::State;
+    if cpu == 0 {
+        return Err(kernel64::sched::Offline::KeepsTime);
+    }
+    HOTPLUG.begin_offline(cpu).map_err(|_| kernel64::sched::Offline::Busy)?;
+    if let Err(why) = with(|policy, me| policy.offline(cpu, me)) {
+        HOTPLUG.abort_offline(cpu);
+        return Err(why);
+    }
     // Called on that very CPU: this thread leaves it now.
     if arch::cpu() == cpu {
         preempt_if_needed();
@@ -761,17 +819,53 @@ pub fn cpu_offline(cpu: usize) -> Result<(), kernel64::sched::Offline> {
         sleep(1);
     }
     arch::cpu_leaving(cpu);
-    Ok(())
+    if !arch::can_power_off() {
+        let _ = HOTPLUG.keep_idling(cpu);
+        return Ok(State::Idling);
+    }
+    let _ = HOTPLUG.ask_power_off(cpu);
+    // Woken from its idle wait to look (`idle_loop`).
+    arch::interrupt_controller().send(kernel64::smp::CpuSet::one(cpu), arch::irq::CrossCpu::Reschedule);
+    let start = crate::interrupts::ticks();
+    while HOTPLUG.state(cpu) == State::PoweringOff && crate::interrupts::ticks() < start + 200 {
+        sleep(1);
+    }
+    match HOTPLUG.state(cpu) {
+        State::Off => match arch::wait_until_off(cpu) {
+            Ok(kernel64::psci::Power::Off) => {}
+            other => kprintln!("[smp] CPU {cpu} called CPU_OFF, but the firmware says {other:?} of it (K256)"),
+        },
+        State::PoweringOff => {
+            // It never looked: idling offline, as it was.
+            HOTPLUG.refused(cpu);
+            kprintln!("[smp] CPU {cpu} did not switch itself off within 200 ticks: it idles offline (K256)");
+        }
+        _ => {}
+    }
+    Ok(HOTPLUG.state(cpu))
 }
 
-/// Brings `cpu` back (K256): its interrupts home again, and threads
-/// offered to it. False if it was not offline (or is CPU 0).
+/// Brings `cpu` back (K256): switched on again if it was off (the whole
+/// start of a CPU again, `arch::power_on`), its interrupts home, and
+/// threads offered to it. False if it was not offline (or is CPU 0), or
+/// could not be started again - then it stays off, and says why.
 pub fn cpu_online(cpu: usize) -> bool {
-    if !policy().is_offline(cpu) {
-        return false;
+    use kernel64::hotplug::State;
+    let Ok(was) = HOTPLUG.begin_online(cpu) else { return false };
+    if was == State::Off {
+        // Its side of the controller is set up again as it starts, and
+        // its lines come home there (`gic::init_here` calls `cpu_back`).
+        if let Err(why) = arch::power_on(cpu) {
+            kprintln!("[smp] CPU {cpu} could not be switched on again: {why:?} (K256)");
+            HOTPLUG.end_online(cpu, false);
+            return false;
+        }
+    } else {
+        arch::cpu_back(cpu);
     }
-    arch::cpu_back(cpu);
-    with(|policy, _| policy.bring_online(cpu))
+    let back = with(|policy, _| policy.bring_online(cpu));
+    HOTPLUG.end_online(cpu, true);
+    back
 }
 
 /// Thread `id`'s priority and CPUs; None for an idle thread or none.

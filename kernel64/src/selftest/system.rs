@@ -133,7 +133,14 @@ fn offline_and_back(cpus: usize) {
     };
     let spinners: Vec<_> = (0..cpus).map(|_| spin(&seen)).collect();
     threads::sleep(5);
-    threads::cpu_offline(last).expect("the last CPU taken offline");
+    let gone = threads::cpu_offline(last).expect("the last CPU taken offline");
+    // Where the firmware can (PSCI on AArch64), switched off; else idling.
+    let how = match gone {
+        kernel64::hotplug::State::Off => "switched off by the firmware (PSCI CPU_OFF) and started again",
+        kernel64::hotplug::State::Idling => "idling offline (not switched off here)",
+        other => panic!("CPU {last} offline, but {other:?}"),
+    };
+    assert_eq!(threads::cpu_offline(last), Err(Offline::Busy), "taken offline twice");
     assert!(!threads::online_cpus().contains(last), "an offline CPU is said online");
     // From now on: who runs where. The offline CPU's own thread left it.
     let after = Arc::new(kernel64::smp::AtomicCpuSet::new());
@@ -151,7 +158,7 @@ fn offline_and_back(cpus: usize) {
         threads::join(id);
     }
     assert!(after.get().contains(last), "CPU {last} ran nothing after it came back");
-    kprintln!("[selftest] CPU {last} taken offline and back (K256): none of {} spinning threads ran on it for 50 ticks, and it ran one again after; CPU 0 and a pinned thread refused", 2 * cpus);
+    kprintln!("[selftest] CPU {last} taken offline and back (K256): {how}; none of {} spinning threads ran on it for 50 ticks, and it ran one again after; CPU 0 and a pinned thread refused", 2 * cpus);
 }
 
 /// K72: a CPU with nothing to run stops its ticks. Over 50 ticks of a

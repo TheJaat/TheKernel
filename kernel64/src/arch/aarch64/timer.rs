@@ -155,6 +155,21 @@ pub fn stop_ticks() {
     set_compare(NO_TICK);
 }
 
+/// This CPU's timer off altogether (K256), before CPU_OFF: no tick and
+/// no sleeper's time. `start_here` (a CPU started again) or `on_here`
+/// (the firmware refused) switches it on.
+pub fn off_here() {
+    stop_ticks();
+    // SAFETY: this CPU's own timer control: enable bit clear.
+    unsafe { asm!("msr cntv_ctl_el0, xzr", "isb", options(nomem, nostack, preserves_flags)) };
+}
+
+pub fn on_here() {
+    // SAFETY: as `start_here`: enabled, its interrupt not masked; the
+    // compare value is NO_TICK until the idle loop arms it.
+    unsafe { asm!("mov {t}, #1", "msr cntv_ctl_el0, {t}", "isb", t = out(reg) _, options(nomem, nostack, preserves_flags)) };
+}
+
 /// Starts them again, the next a tick from now, unless the timer is set
 /// sooner for a sleeper.
 pub fn resume_ticks() {
