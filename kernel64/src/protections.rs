@@ -55,11 +55,44 @@ pub struct Protections {
     /// Sorted, not overlapping, not touching another of the same
     /// access, and never `usual`.
     changed: Vec<(Range<u64>, Access)>,
+    /// The part of the reservation whose pages the kernel is changing
+    /// right now - `mprotect` or `MADV_DONTNEED`, a chunk at a time with
+    /// its locks let go between (K?-long-unmap) - if any. One at a time:
+    /// another change of the same reservation, or its unmapping, waits.
+    /// A fault in it waits too, and is tried again: the memory is still
+    /// the program's, only not settled yet.
+    walking: Option<Range<u64>>,
 }
 
 impl Protections {
     pub fn new(usual: Access) -> Protections {
-        Protections { usual, changed: Vec::new() }
+        Protections { usual, changed: Vec::new(), walking: None }
+    }
+
+    /// Marks `range` as being walked. False, and nothing marked, if a
+    /// walk is already on: the caller waits for it to end.
+    pub fn begin_walk(&mut self, range: Range<u64>) -> bool {
+        if self.walking.is_some() {
+            return false;
+        }
+        self.walking = Some(range);
+        true
+    }
+
+    /// The walk is over: its pages are settled.
+    pub fn end_walk(&mut self) {
+        self.walking = None;
+    }
+
+    /// Whether a walk is on anywhere in the reservation.
+    pub fn is_walked(&self) -> bool {
+        self.walking.is_some()
+    }
+
+    /// Whether the page `address` is in the part being walked: a fault
+    /// there waits.
+    pub fn walked(&self, address: u64) -> bool {
+        self.walking.as_ref().is_some_and(|range| range.contains(&address))
     }
 
     /// The access of the page `address` is in.
@@ -220,5 +253,26 @@ mod tests {
         assert_eq!(p.uniform(0x4000..0x6000), None, "half and half");
         assert_eq!(p.uniform(0x0..0x10000), None, "the changed piece inside");
         assert_eq!(p.uniform(0x7000..0x9000), Some(Access::ReadWrite));
+    }
+
+    /// K?-long-unmap: one walk at a time; only its own pages are marked,
+    /// the rest of the reservation faults in as usual; marked again only
+    /// once ended.
+    #[test]
+    fn a_walk_marks_only_its_part_and_one_at_a_time() {
+        let mut p = Protections::new(Access::ReadWrite);
+        assert!(!p.is_walked());
+        assert!(p.begin_walk(10 * P..20 * P));
+        assert!(p.is_walked());
+        assert!(p.walked(10 * P) && p.walked(19 * P + 5));
+        assert!(!p.walked(9 * P) && !p.walked(20 * P), "only the part walked");
+        assert!(!p.begin_walk(30 * P..40 * P), "a second walk waits");
+        assert!(!p.walked(30 * P), "and marked nothing");
+        p.end_walk();
+        assert!(!p.is_walked() && !p.walked(10 * P));
+        assert!(p.begin_walk(30 * P..40 * P));
+        // Changing access meanwhile leaves the mark alone.
+        p.set(30 * P..32 * P, Access::None);
+        assert!(p.walked(31 * P));
     }
 }

@@ -1036,6 +1036,44 @@ impl PageTables {
         Some(PhysAddr::new(format.address(entry) & !(BIG - 1)))
     }
 
+    /// The first page at or after `virt`, and before `end`, that may have
+    /// something mapped: where a walk of `virt..end` needs to look next.
+    /// Absent entries are skipped whole at every level - an empty 512 GiB
+    /// in one step - so a walk costs what is mapped, not how wide the
+    /// range is. Every page it skips is surely unmapped; the page it
+    /// returns is in a present 4 KiB table, or in a big page.
+    ///
+    /// Why: walking a range page by page, `unmap` on each, cost one walk
+    /// per 4 KiB even where nothing was ever mapped - 16M of them for a
+    /// 64 GiB reservation made inaccessible (`mmap(PROT_NONE)`), seconds
+    /// under emulation, inside locks that keep interrupts off.
+    pub fn next_present(&self, virt: VirtAddr, end: VirtAddr) -> Option<VirtAddr> {
+        let top = self.format.levels();
+        let mut at = virt.as_u64() & !(PAGE_SIZE - 1);
+        'look: while at < end.as_u64() {
+            let mut table = self.table(self.root);
+            for level in (1..=top).rev() {
+                let entry = table[self.index(VirtAddr::new(at), level)];
+                if !self.format.is_present(entry) {
+                    // Nothing below this entry: on to the next one.
+                    let span = self.format.covers(level);
+                    match (at & !(span - 1)).checked_add(span) {
+                        Some(next) => at = next,
+                        None => return None,
+                    }
+                    continue 'look;
+                }
+                // A page (4 KiB, or a big one), or the table of the
+                // level below.
+                if level == 1 || !self.format.is_table(entry) {
+                    return Some(VirtAddr::new(at));
+                }
+                table = self.table(PhysAddr::new(self.format.address(entry)));
+            }
+        }
+        None
+    }
+
     /// Walks the tables the way the CPU would.
     pub fn translate(&self, virt: VirtAddr) -> Option<Translation> {
         let top = self.format.levels();
@@ -1749,5 +1787,101 @@ mod tests {
         // An entry with R set in the root: not a walk the CPU would make.
         tables.table(tables.root)[1] = rv::VALID | rv::READ;
         assert_eq!(tables.translate(VirtAddr::new(1 << 30)), None);
+    }
+    /// Every mapped page of `range`, found page by page: the old walk.
+    fn mapped_page_by_page(tables: &PageTables, range: core::ops::Range<u64>) -> Vec<u64> {
+        range.step_by(PAGE_SIZE as usize).filter(|&page| tables.translate(VirtAddr::new(page)).is_some()).collect()
+    }
+
+    /// The same, found with `next_present`; and how many times it was asked.
+    fn mapped_skipping(tables: &PageTables, range: core::ops::Range<u64>) -> (Vec<u64>, u64) {
+        let (mut found, mut asked) = (Vec::new(), 0);
+        let mut page = range.start;
+        while let Some(at) = tables.next_present(VirtAddr::new(page), VirtAddr::new(range.end)) {
+            asked += 1;
+            if tables.translate(at).is_some() {
+                found.push(at.as_u64());
+            }
+            page = at.as_u64() + PAGE_SIZE;
+        }
+        (found, asked + 1)
+    }
+
+    /// Pages here and there - one alone, a stretch of 600 across a 2 MiB
+    /// line, a big page, one each side of a 512 GiB line, the range's
+    /// first and last - in a range that crosses that line.
+    fn sparse_and_dense(memory: &mut FakeMemory, tables: &mut PageTables) -> core::ops::Range<u64> {
+        let line = 512u64 << 30; // a root entry's span with 4 KiB pages
+        let range = line - (512 << 20)..line + (512 << 20);
+        let mut pages = vec![range.start, range.end - PAGE_SIZE, line - PAGE_SIZE, line, line - (300 << 20) + 0x5000];
+        pages.extend((0..600).map(|n| line + (64 << 20) - 300 * PAGE_SIZE + n * PAGE_SIZE));
+        for (n, &page) in pages.iter().enumerate() {
+            tables.map(VirtAddr::new(page), PhysAddr::new((n as u64 + 1) * PAGE_SIZE), PageSize::Size4K, RW, memory).unwrap();
+        }
+        tables.map(VirtAddr::new(line + (256 << 20)), PhysAddr::new(1 << 30), PageSize::Size2M, RW, memory).unwrap();
+        range
+    }
+
+    fn skipping_finds_what_page_by_page_finds(mut memory: FakeMemory, mut tables: PageTables) {
+        let range = sparse_and_dense(&mut memory, &mut tables);
+        let old = mapped_page_by_page(&tables, range.clone());
+        let (new, asked) = mapped_skipping(&tables, range.clone());
+        assert_eq!(old.len(), 605 + BIG as usize / PAGE_SIZE as usize);
+        assert_eq!(new, old);
+        // Page by page asks once a page: 262144 here. Skipping asks once
+        // per page in a present table - at most 512 per table - and once
+        // per absent stretch.
+        assert!(asked < 8 * 512 + 100, "asked {asked} times");
+        // An empty range: one look, whatever its width.
+        let empty = 64u64 << 30..128u64 << 30;
+        assert_eq!(mapped_skipping(&tables, empty), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn skipping_finds_what_page_by_page_finds_x86() {
+        let (memory, tables) = setup(64);
+        skipping_finds_what_page_by_page_finds(memory, tables);
+    }
+
+    #[test]
+    fn skipping_finds_what_page_by_page_finds_in_every_shape() {
+        for format in [Format::AArch64, Format::X86_64La57, Format::Sv48, Format::Sv57] {
+            let (memory, tables) = setup_in(64, format);
+            skipping_finds_what_page_by_page_finds(memory, tables);
+        }
+    }
+
+    #[test]
+    fn skipping_stops_at_the_top_of_the_address_space() {
+        let (mut memory, mut tables) = setup(16);
+        let last = u64::MAX & !(PAGE_SIZE - 1);
+        tables.map(VirtAddr::new(last), PhysAddr::new(PAGE_SIZE), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(tables.next_present(VirtAddr::new(0xFFFF_8000_0000_0000), VirtAddr::new(last)), None);
+        assert_eq!(tables.next_present(VirtAddr::new(last - (1 << 40)), VirtAddr::new(u64::MAX)), Some(VirtAddr::new(last)));
+    }
+
+    /// K?-oom-stall's measurement, on the host: the old walk over an
+    /// empty 64 GiB reservation (`mmap(PROT_NONE)` of RESERVE_MAX) against
+    /// the new one. `cargo test --release -- --ignored --nocapture
+    /// walk_cost`.
+    #[test]
+    #[ignore]
+    fn walk_cost_of_an_empty_64_gib() {
+        let (mut memory, mut tables) = setup(16);
+        // One page mapped below, as a program has: the tables exist.
+        tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(PAGE_SIZE), PageSize::Size4K, RW, &mut memory).unwrap();
+        let range = 64u64 << 30..128u64 << 30;
+        let started = std::time::Instant::now();
+        let mut walks = 0u64;
+        for page in range.clone().step_by(PAGE_SIZE as usize) {
+            assert_eq!(tables.unmap(VirtAddr::new(page)), None);
+            walks += 1;
+        }
+        let old = started.elapsed();
+        let started = std::time::Instant::now();
+        let (found, asked) = mapped_skipping(&tables, range);
+        let new = started.elapsed();
+        assert!(found.is_empty());
+        std::println!("page by page: {walks} walks in {old:?}; skipping: {asked} in {new:?}");
     }
 }

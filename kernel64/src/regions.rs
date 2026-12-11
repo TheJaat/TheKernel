@@ -231,4 +231,30 @@ mod tests {
         assert_eq!(next, small + 2 * PAGE, "the gap below is still used");
         assert_eq!(r.allocate_aligned(PAGE, 3 * PAGE, 4), None, "not a power of two");
     }
+    /// K?-long-unmap: a region being unmapped keeps its place - its value
+    /// changed to "leaving" in place, not removed - so while its pages
+    /// are still being taken out (the locks given up between chunks), no
+    /// new region is given any of its addresses; once removed, they are.
+    #[test]
+    fn a_leaving_region_is_not_given_out_until_removed() {
+        #[derive(Debug, PartialEq)]
+        enum M { Used, Leaving }
+        let mut r = Regions::new(AREA);
+        // Two regions filling the area but for guards: no room left.
+        let half = (AREA.end - AREA.start) / 2 - PAGE;
+        let a = r.allocate(half, M::Used).unwrap();
+        let b = r.allocate(half, M::Used).unwrap();
+        assert!(r.allocate(PAGE, M::Used).is_none());
+        // `a` starts leaving: still recorded, so still not free.
+        *r.find_mut(a).unwrap().1 = M::Leaving;
+        assert_eq!(r.find(a + PAGE).map(|(_, v)| v), Some(&M::Leaving));
+        for size in [PAGE, 4 * PAGE, half] {
+            assert!(r.allocate(size, M::Used).is_none(), "{size:#x} given out of a leaving region");
+        }
+        // Its walk done, it is removed: its addresses are free again.
+        assert_eq!(r.remove(a).map(|(range, v)| (range.start, v)), Some((a, M::Leaving)));
+        let c = r.allocate(4 * PAGE, M::Used).unwrap();
+        assert!((a..a + half).contains(&c), "reused once gone");
+        assert_eq!(r.find(b).map(|(_, v)| v), Some(&M::Used));
+    }
 }
