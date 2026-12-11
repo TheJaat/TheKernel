@@ -145,10 +145,13 @@ pub unsafe fn set_control(control: Control) {
 
 /// How far the kernel's addresses are from where its bytes really are:
 /// `virtual - physical`, for anything in the image. The kernel is linked
-/// to run at KERNEL_WINDOW + 1 MiB; the BIOS loader puts it at physical
-/// 1 MiB, so this is KERNEL_WINDOW. The UEFI loader may put it anywhere
-/// in the first gigabyte, a whole number of 2 MiB pages up (K135), and
-/// maps the window there: the boot info says where (`set_image_place`).
+/// to run at KERNEL_WINDOW + 1 MiB, and is put at physical 1 MiB if that
+/// is free, so this is KERNEL_WINDOW. Either loader may put it higher in
+/// the first gigabyte, a whole number of 2 MiB pages up (K135): the UEFI
+/// loader where the firmware gives it pages (or at random, `place=random`),
+/// the BIOS loader where the memory map says the linked place is not all
+/// usable. Each maps the window there; the boot info says where
+/// (`set_image_place`).
 static IMAGE_DELTA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(crate::mm::KERNEL_WINDOW);
 
 /// The 2 MiB pages the loaders map the window with: a moved image is
