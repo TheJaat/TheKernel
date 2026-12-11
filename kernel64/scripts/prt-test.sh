@@ -25,12 +25,22 @@
 # INTA# as INTD# (+3). Its interrupt status byte is a structure of its
 # own, found through its capability; blk must read it there to let the
 # pin down, or the machine would hang on its first interrupt.
+# In the same machine (gpu-pin-2) the only screen is a virtio GPU without
+# MSI-X in slot 4 (INTA# as INTA#, +4: a whole turn) - "-vga none", so
+# OVMF's GOP is blit-only, the loader finds no framebuffer and init
+# starts the GPU's driver, before power: polled at first. init tells the
+# kernel the GPU's route once power answers, and the driver takes its
+# pin then; a line typed is drawn and flushed on it.
 set -u
 ISO=$1
 DISK=$2
 LOG=$3
 OVMF=${OVMF:?the UEFI firmware}
 HERE=$(cd "$(dirname "$0")" && pwd)
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -57,10 +67,10 @@ has '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "no address from DHCP ove
 grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$LOG.clean" && fail "the kernel failed"
 grep -aE '^\[init\] (card|blk|disk)[a-z0-9.]* .*giving up' "$LOG.clean" && fail "init gave the card's or the disk's driver up"
 MODERN="$LOG.modern"
-echo "Booting a q35 with a modern-only virtio disk without MSI-X behind a PCI bridge (log: $MODERN)..."
+echo "Booting a q35 with a modern-only virtio disk and a virtio GPU, both without MSI-X, behind a PCI bridge (log: $MODERN)..."
 DISK="$DISK" DISK_DEVICE="virtio-blk-pci,disable-legacy=on,disable-modern=off,vectors=0,bus=br,addr=0x3" \
-    KEYS="see:[shell],ready" SMP=2 SLOTS=2 \
-    QEMU_ARGS="-machine q35 -bios $OVMF -device pcie-pci-bridge,id=br,bus=pcie.0,addr=0x8" \
+    KEYS="see~~:[gpu],on,its,pin,now $(keys 'echo pin') ret ~ see:[gpu],a,flush,on,its,pin,shown" SMP=2 SLOTS=2 \
+    QEMU_ARGS="-machine q35 -bios $OVMF -vga none -device pcie-pci-bridge,id=br,bus=pcie.0,addr=0x8 -device virtio-gpu-pci,vectors=0,bus=br,addr=0x4" \
     "$HERE/qemu-boot.sh" "$ISO" "$MODERN" 120 > "$MODERN.out" 2>&1
 tr -d '\r' < "$MODERN" > "$MODERN.clean"
 LOG=$MODERN
@@ -70,7 +80,14 @@ has "^\[init\] [a-z0-9.]+: ([0-9a-f]{2}):03\.0 has no MSI: INTA# arrives at GSI 
 has '^\[blk\] virtio disk at [0-9a-f]{2}:03\.0, the modern interface: .*its pin.s interrupts \(wired\)' \
     "blk did not take the modern disk's pin (look for '[blk] not on its pin:' - why its ISR could not be read)"
 has '^\[shell\] ready' "the shell did not start from the modern disk on its pin"
+# The GPU (gpu-pin-2): started polled, routed later, then on its pin.
+has '^\[gpu\] virtio GPU at [0-9a-f]{2}:04\.0: .*, polled$' "the GPU's driver did not start polled (before power routed its pin)"
+has "^\[init\] gpu: ([0-9a-f]{2}):04\.0 has no MSI: INTA# arrives at GSI $GSI, through 1 bridge as INTA# of 00:08$" \
+    "init did not route the GPU's pin (slot 4: INTA# of 00:08) once power answered"
+has '^\[gpu\] on its pin now' "the GPU's driver did not take its pin once routed (look for 'its pin was not routed within')"
+has '^\[gpu\] a flush on its pin shown' "no flush was shown on the GPU's pin"
+has '^\[shell\] ran "echo pin"' "the shell did not run a line typed on the GPU's screen"
 grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$MODERN.clean" && fail "the kernel failed"
 grep -aE '^\[init\] (blk|disk)[a-z0-9.]* .*giving up' "$MODERN.clean" && fail "init gave the modern disk's driver up"
 
-echo "prt-test: the card and the disk behind a PCI bridge got their pins' lines through the swizzle (INTB#, INTC# of 00:08), and both work on them; a modern disk too, its pin let down through its ISR structure (INTD#)"
+echo "prt-test: the card and the disk behind a PCI bridge got their pins' lines through the swizzle (INTB#, INTC# of 00:08), and both work on them; a modern disk too, its pin let down through its ISR structure (INTD#), and the GPU moved to its pin once routed (INTA#)"
