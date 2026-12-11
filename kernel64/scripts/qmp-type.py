@@ -27,6 +27,16 @@ device, so keys go in as QEMU's own key events (the monitor's
   @at,X,Y
        put the tablet's pointer on pixel (X, Y) of a 1024x768 screen:
        the position in 0..32767 that the display turns into that pixel
+  @touch,SLOT,ID,X,Y[/SLOT,ID,X,Y...]
+       fingers down on pixels (X, Y) of the 1024x768 screen, each in
+       its slot with its tracking id - all in one frame (touch-2: the
+       multitouch device's `mtt` events, Linux's protocol B)
+  @move,SLOT,ID,X,Y[/...]
+       fingers already down, moved to (X, Y) - in one frame
+  @lift,SLOT,ID[/SLOT,ID...]
+       fingers lifted, in one frame
+  @wait,MS
+       wait MS milliseconds (a finger held down)
   see:TEXT
        wait (ten seconds at most) until TEXT is in the log, its commas
        standing for spaces
@@ -174,6 +184,26 @@ def pointer(qmp, token):
             {"type": "abs", "data": {"axis": "x", "value": x}},
             {"type": "abs", "data": {"axis": "y", "value": y}},
         ])
+    elif what in ("touch", "move", "lift"):
+        # One input-send-event: QEMU ends it with one SYN_REPORT, so the
+        # fingers in it are one frame. A finger's begin or update gives
+        # its slot and tracking id; its "data" events, its place (QEMU
+        # wants an axis and a value in every event, used or not).
+        kind = {"touch": "begin", "move": "update", "lift": "end"}[what]
+        events = []
+        for finger in ",".join(values).split("/"):
+            numbers = [int(n) for n in finger.split(",")]
+            if len(numbers) != (2 if what == "lift" else 4):
+                sys.exit(f"qmp-type: '{token}' is not a touch token")
+            slot, ident = numbers[0], numbers[1]
+            mtt = lambda kind, axis, value: {"type": "mtt", "data": {"type": kind, "slot": slot, "tracking-id": ident, "axis": axis, "value": value}}
+            events.append(mtt(kind, "x", 0))
+            if what != "lift":
+                events.append(mtt("data", "x", absolute(numbers[2], SCREEN[0])))
+                events.append(mtt("data", "y", absolute(numbers[3], SCREEN[1])))
+        qmp.events(events)
+    elif what == "wait" and len(values) == 1:
+        time.sleep(int(values[0]) / 1000)
     else:
         sys.exit(f"qmp-type: '{token}' is not a pointer token")
 
