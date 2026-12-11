@@ -222,6 +222,9 @@ const R_RELATIVE: u32 = 1027;
 const R_RELATIVE: u32 = 3;
 #[cfg(target_arch = "x86_64")]
 const R_RELATIVE: u32 = 8;
+/// LoongArch's (K170): R_LARCH_RELATIVE.
+#[cfg(target_arch = "loongarch64")]
+const R_RELATIVE: u32 = 3;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -230,6 +233,7 @@ const PF_W: u32 = 2;
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
 pub const EM_RISCV: u16 = 243;
+pub const EM_LOONGARCH: u16 = 258;
 /// RISC-V's e_flags say the float ABI the file was built for (bits 1-2)
 /// and whether it is RV64E, with 16 registers (bit 3). TheTaaJ's
 /// programs are lp64d (hardfloat-1, K169): doubles passed in the FP
@@ -249,6 +253,8 @@ pub const NATIVE_MACHINE: u16 = EM_AARCH64;
 pub const NATIVE_MACHINE: u16 = EM_RISCV;
 #[cfg(target_arch = "x86_64")]
 pub const NATIVE_MACHINE: u16 = EM_X86_64;
+#[cfg(target_arch = "loongarch64")]
+pub const NATIVE_MACHINE: u16 = EM_LOONGARCH;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 

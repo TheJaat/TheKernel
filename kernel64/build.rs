@@ -11,13 +11,14 @@ fn main() {
     let script = match arch.as_str() {
         "aarch64" => "linker-aarch64.ld",
         "riscv64" => "linker-riscv64.ld",
+        "loongarch64" => "linker-loongarch64.ld",
         _ => "linker.ld",
     };
     println!("cargo:rustc-link-arg-bins=-T{dir}/{script}");
     println!("cargo:rerun-if-changed={script}");
     // The page size the image's parts are aligned to (linker-aarch64.ld):
     // memory/addr.rs's PAGE_SIZE, which the features choose (K205).
-    if arch == "riscv64" {
+    if arch == "riscv64" || arch == "loongarch64" {
         println!("cargo:rustc-link-arg-bins=--defsym=KERNEL_PAGE=0x1000");
     }
     if arch == "aarch64" {

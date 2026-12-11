@@ -225,8 +225,9 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// RISC-V (K169): `sfence.vma` reaches only its own hart, so the others
 /// are fenced through the firmware (the SBI's RFENCE, which returns once
 /// they have). Every running hart: the kernel's pages are in every
-/// address space.
-#[cfg(target_arch = "riscv64")]
+/// address space. LoongArch (K170) the same: `invtlb` is this CPU's
+/// alone, and its `forget_everywhere` says how far it reaches.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
@@ -280,4 +281,11 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
     let tag = process.space().tag();
     kernel64::riscv64::asid::shootdown(mmu::tags_on(), tag, me, &mut Kernel { process, pages });
     crate::arch::restore_interrupts(were_enabled);
+}
+
+/// LoongArch (K170): no address-space tags yet - every running CPU
+/// forgets the pages (its `forget_everywhere`).
+#[cfg(target_arch = "loongarch64")]
+pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    crate::arch::mmu::forget_everywhere(pages.start, pages.end);
 }

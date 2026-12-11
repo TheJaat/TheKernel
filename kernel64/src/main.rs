@@ -30,6 +30,8 @@
 // RISC-V 64 (K169) has come less far still: no programs yet, so more of
 // the shared modules go unused there.
 #![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
+// LoongArch64 (K170) is at its first step: one CPU, no programs.
+#![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -66,6 +68,8 @@ mod signals;
 mod mmio_devices;
 #[cfg(target_arch = "riscv64")]
 mod boot_riscv64;
+#[cfg(target_arch = "loongarch64")]
+mod boot_loongarch64;
 mod programs;
 mod random;
 mod selftest;
