@@ -117,8 +117,10 @@ pub struct Process {
     sched_affinity: AtomicU64,
     sched_ceiling: AtomicI64,
     /// Its threads' share of the fair class (K100): the process gets one
-    /// share, however many threads it has.
-    sched_group: Arc<kernel64::sched::Group>,
+    /// share, however many threads it has. Set once more, before its
+    /// first thread (`set_sched_group`): a group of processes it was
+    /// started in (sched-18).
+    sched_group: IrqLock<Arc<kernel64::sched::Group>>,
     /// Whether it may write the kernel's log (K111, call::DEBUG_WRITE):
     /// the kernel's first process may; another only if its starter may
     /// and passed it on (abi::startup::LOG).
@@ -370,7 +372,7 @@ impl Process {
 
     /// Its fair share's group (K100).
     pub fn sched_group(&self) -> Arc<kernel64::sched::Group> {
-        Arc::clone(&self.sched_group)
+        Arc::clone(&self.sched_group.lock())
     }
 
     pub fn sched_ceiling(&self) -> i64 {
@@ -1437,7 +1439,7 @@ fn load_from(
         // it may give any priority. Every other starts at the default,
         // and only whoever started it can change that (SCHED_SET).
         sched_ceiling: AtomicI64::new(if current().is_none() { abi::sched::HIGHEST } else { abi::sched::DEFAULT }),
-        sched_group: kernel64::sched::Group::new(),
+        sched_group: IrqLock::new(kernel64::sched::Group::new()),
         may_log: AtomicBool::new(false),
         abi_version: AtomicU64::new(1),
         kill_requested: AtomicBool::new(false),
@@ -1513,6 +1515,20 @@ fn randomized_layout() -> (u64, Regions<Mapping>) {
     }
     mappings.set_base(MAPPING_AREA.start + (b % quarter) * PAGE_SIZE);
     (stack_top, mappings)
+}
+
+impl Loaded {
+    /// The group its threads share (K100, sched-18): set before it
+    /// starts - its threads take their group when each is made, and a
+    /// group's place among groups is fixed when it is made. A process
+    /// started by a process goes in the group it was handed, or beside
+    /// its starter; one the kernel starts stays at the top.
+    pub fn set_sched_group(&self, group: Arc<kernel64::sched::Group>) {
+        // The two locks one after the other, never one inside the other:
+        // create_thread takes the group's inside the threads' list's.
+        assert!(self.process.threads.lock().is_empty(), "a process's group set after its first thread");
+        *self.process.sched_group.lock() = group;
+    }
 }
 
 /// Starts a loaded program on a new thread, with `handles` as its startup
