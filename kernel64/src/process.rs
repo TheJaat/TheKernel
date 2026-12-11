@@ -114,7 +114,9 @@ pub struct Process {
     /// the CPUs they may run on, and its ceiling - the most important
     /// priority it may give itself, its threads or a process it started.
     sched_priority: AtomicI64,
-    sched_affinity: AtomicU64,
+    /// The CPUs its new threads may run on: a set, which may name CPUs
+    /// past the first 64 (K258).
+    sched_affinity: IrqLock<kernel64::smp::CpuSet>,
     sched_ceiling: AtomicI64,
     /// Its threads' share of the fair class (K100): the process gets one
     /// share, however many threads it has. Set once more, before its
@@ -343,13 +345,23 @@ impl Process {
         self.sched_priority.store(priority, Ordering::Relaxed);
     }
 
-    /// The CPUs its new threads may run on.
+    /// The CPUs its new threads may run on, as the 64-bit mask
+    /// (SCHED_SET's): all ones for every CPU, else CPUs 0-63.
     pub fn sched_affinity(&self) -> u64 {
-        self.sched_affinity.load(Ordering::Relaxed)
+        self.sched_affinity.lock().to_mask()
     }
 
     pub fn set_sched_affinity(&self, affinity: u64) {
-        self.sched_affinity.store(affinity, Ordering::Relaxed);
+        *self.sched_affinity.lock() = kernel64::smp::CpuSet::from_mask(affinity);
+    }
+
+    /// The CPUs its new threads may run on, all of them (K258).
+    pub fn sched_affinity_set(&self) -> kernel64::smp::CpuSet {
+        *self.sched_affinity.lock()
+    }
+
+    pub fn set_sched_affinity_set(&self, affinity: kernel64::smp::CpuSet) {
+        *self.sched_affinity.lock() = affinity;
     }
 
     /// The most important priority it may give (abi::sched::CEILING).
@@ -1437,7 +1449,7 @@ fn load_from(
         ending: AtomicBool::new(false),
         cpu_ns: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
-        sched_affinity: AtomicU64::new(u64::MAX),
+        sched_affinity: IrqLock::new(kernel64::smp::CpuSet::ALL),
         // The first program, the one the kernel loads itself, is init:
         // it may give any priority. Every other starts at the default,
         // and only whoever started it can change that (SCHED_SET).
