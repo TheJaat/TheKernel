@@ -49,7 +49,11 @@ else
 fi
 
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^sysinfo: |^lsdev: ' && fail "something failed"
-has "^TheTaaJ 0\.6 \($ARCH\), built [0-9]{4}-[0-9]{2}-[0-9]{2}$" "sysinfo did not say the release, the CPU's architecture and the day it was built"
+# The day is TheTaaJ's commit's (the Makefile's TAAJ_BUILD_DATE, exported
+# to this script too): the same source, the same image.
+day=${TAAJ_BUILD_DATE:-}
+[ -n "$day" ] || day="[0-9]{4}-[0-9]{2}-[0-9]{2}"
+has "^TheTaaJ 0\.6 \($ARCH\), built $day$" "sysinfo did not say the release, the CPU's architecture and the day of its commit"
 has '^  commits +TheTaaJ [0-9a-f]{7,}, TheKernel [0-9a-f]{7,}$' "sysinfo did not say the commits it was built from"
 has '^  cores +2 CPUs running: [12] cores?, [12] threads? each$' "sysinfo did not count the two CPUs"
 has '^Memory +[0-9]+ MiB, [0-9]+ MiB used, [0-9]+ MiB free$' "sysinfo did not show the memory"
