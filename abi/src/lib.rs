@@ -235,8 +235,9 @@ pub mod call {
     /// delivered on the thread's signal stack (SIGNAL_STACK), if it has
     /// one and is not on it already - POSIX's SA_ONSTACK. A signal in neither does what it does by default:
     /// ends the process, with the exit code signal::exit_code(n), or
-    /// nothing for those in signal::IGNORED_BY_DEFAULT. SIGKILL is never
-    /// caught or ignored.
+    /// nothing for those in signal::IGNORED_BY_DEFAULT, or stops it for
+    /// those in signal::STOPPED_BY_DEFAULT (K45). SIGKILL and SIGSTOP
+    /// are never caught or ignored.
     pub const SIGNAL_SETUP: u64 = 35;
     /// signal_send(process, signal) - sends `signal` (1 to 63) to the
     /// process a handle with the KILL right names, or to this one
@@ -567,6 +568,18 @@ pub mod call {
     /// up. WrongType for any other handle, which stays. (82-84 are Track
     /// A's, shlib-8.)
     pub const PROCESS_EXEC: u64 = 86;
+    /// process_wait_events(handles, count, out, options) -> index (K45):
+    /// process_wait, also told when a process is stopped by a signal
+    /// (job control: SIGSTOP, or SIGTSTP, SIGTTIN, SIGTTOU not caught)
+    /// or continued (SIGCONT) - as `options` asks
+    /// (`wait_events::STOPPED`, `CONTINUED`; 0 is process_wait). Writes
+    /// `wait_events::OUT_WORDS` u64s at `out`: the event (ENDED,
+    /// STOPPED, CONTINUED), then the exit code, the stopping signal, or
+    /// 0. Each stop and each continue is told once, to one waiter. A
+    /// process stopped and continued before anyone looked tells only
+    /// that it continued. With `wait_events::NOHANG`, nothing to tell
+    /// returns TimedOut at once. Number 91 (claimed in the mailbox).
+    pub const PROCESS_WAIT_EVENTS: u64 = 91;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
@@ -823,6 +836,11 @@ pub mod signal {
     pub const SIGCHLD: u64 = 17;
     pub const SIGCONT: u64 = 18;
     pub const SIGSTOP: u64 = 19;
+    /// The terminal's stop key (Ctrl+Z), and a background job's read
+    /// from or write to the terminal (K45).
+    pub const SIGTSTP: u64 = 20;
+    pub const SIGTTIN: u64 = 21;
+    pub const SIGTTOU: u64 = 22;
     pub const SIGURG: u64 = 23;
     pub const SIGWINCH: u64 = 28;
     /// The highest signal number: a mask is 64 bits, and bit 0 is none.
@@ -833,10 +851,19 @@ pub mod signal {
     }
 
     /// Signals that do nothing unless caught (POSIX's "ignore" default).
-    /// SIGSTOP and its kin would stop a process, which no process here
-    /// can be; they are ignored too.
-    pub const IGNORED_BY_DEFAULT: u64 =
-        bit(SIGCHLD) | bit(SIGCONT) | bit(SIGURG) | bit(SIGWINCH) | bit(SIGSTOP) | bit(20) | bit(21) | bit(22);
+    /// SIGCONT is here too: what it does - continue a stopped process -
+    /// it does whether caught, ignored or not (K45).
+    pub const IGNORED_BY_DEFAULT: u64 = bit(SIGCHLD) | bit(SIGCONT) | bit(SIGURG) | bit(SIGWINCH);
+
+    /// Signals whose default stops the process (K45, job control): its
+    /// threads held at their way back to the program until SIGCONT.
+    /// SIGSTOP is never caught or ignored, as SIGKILL; the other three
+    /// may be. A system process (SPAWN_SYSTEM) is never stopped.
+    pub const STOPPED_BY_DEFAULT: u64 = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
+
+    /// Never caught, ignored, held or blocked: SIGKILL and SIGSTOP (and
+    /// bit 0, which is no signal).
+    pub const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP) | 1;
 
     /// The exit codes of processes signals ended: SIGNALLED - n for
     /// signal n, below the kernel's other codes (KILLED, STOPPED). Not
@@ -965,6 +992,12 @@ pub mod signal {
             assert_eq!(name(SIGSEGV), "SIGSEGV");
             assert_ne!(IGNORED_BY_DEFAULT & bit(SIGCHLD), 0);
             assert_eq!(IGNORED_BY_DEFAULT & (bit(SIGINT) | bit(SIGKILL) | bit(SIGSEGV)), 0);
+            // K45: the stop signals stop, and nothing both stops and is
+            // ignored; their names are C's.
+            assert_eq!(IGNORED_BY_DEFAULT & STOPPED_BY_DEFAULT, 0);
+            assert_eq!(STOPPED_BY_DEFAULT & (bit(SIGKILL) | bit(SIGCONT)), 0);
+            assert_eq!([SIGTSTP, SIGTTIN, SIGTTOU].map(name), ["SIGTSTP", "SIGTTIN", "SIGTTOU"]);
+            assert_eq!(UNBLOCKABLE & STOPPED_BY_DEFAULT, bit(SIGSTOP));
         }
     }
 }
@@ -1677,6 +1710,65 @@ pub const SPAWN_HANDLES_MAX: u64 = 16;
 /// starter's handle lets it go (debug::op::CONTINUE). A kernel without
 /// it refuses the count, as above SPAWN_HANDLES_MAX.
 pub const SPAWN_STOPPED: u64 = 1 << 63;
+/// In process_spawn's handle count (and process_spawn_image's): a
+/// system process (K45) - never stopped by job control. SIGSTOP, and
+/// SIGTSTP, SIGTTIN, SIGTTOU not caught, do nothing to it, as if
+/// ignored. Only a system process may start one (AccessDenied
+/// otherwise): the kernel marks keeper (and so init, which keeper
+/// starts with it), and init marks every service it starts.
+pub const SPAWN_SYSTEM: u64 = 1 << 62;
+
+/// process_wait_events' options and what it writes (K45).
+pub mod wait_events {
+    /// Options: also told of a stop, of a continue.
+    pub const STOPPED: u64 = 1 << 0;
+    pub const CONTINUED: u64 = 1 << 1;
+    pub const OPTIONS: u64 = STOPPED | CONTINUED;
+    /// Option: never wait (POSIX's WNOHANG, for a shell's SIGCHLD
+    /// handler): with nothing to tell - no end, no news asked for - the
+    /// call returns TimedOut at once, as OBJECT_WAIT_UNTIL with a
+    /// deadline already past. 4: the value TheJat-WSL's libc asked for
+    /// (mailbox 32).
+    pub const NOHANG: u64 = 1 << 2;
+    /// Every option the call takes.
+    pub const ALL: u64 = OPTIONS | NOHANG;
+    /// The events, the first word written.
+    pub const ENDED: u64 = 0;
+    pub const STOPPED_EVENT: u64 = 1;
+    pub const CONTINUED_EVENT: u64 = 2;
+    /// Words written at `out`: the event, then its value.
+    pub const OUT_WORDS: usize = 2;
+
+    /// One event, as the words at `out` say it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        /// Ended, with this exit code.
+        Ended(i64),
+        /// Stopped by this signal.
+        Stopped(u64),
+        Continued,
+    }
+
+    impl Event {
+        pub fn to_words(self) -> [u64; OUT_WORDS] {
+            match self {
+                Event::Ended(code) => [ENDED, code as u64],
+                Event::Stopped(signal) => [STOPPED_EVENT, signal],
+                Event::Continued => [CONTINUED_EVENT, 0],
+            }
+        }
+
+        /// None for an event no kernel writes.
+        pub fn from_words(words: [u64; OUT_WORDS]) -> Option<Event> {
+            match words[0] {
+                ENDED => Some(Event::Ended(words[1] as i64)),
+                STOPPED_EVENT => Some(Event::Stopped(words[1])),
+                CONTINUED_EVENT => Some(Event::Continued),
+                _ => None,
+            }
+        }
+    }
+}
 /// Most handles one object_wait may watch. More than a process can be
 /// started with: init watches every service, and an answer from each;
 /// and a file service watches every file its clients have open (J60).
@@ -4543,6 +4635,28 @@ mod tests {
         // And the kernel's bit is one no handle count reaches.
         assert!(crate::SPAWN_STOPPED > crate::SPAWN_HANDLES_MAX);
         assert_eq!(crate::SPAWN_STOPPED & crate::SPAWN_HANDLES_MAX, 0);
+    }
+
+    /// K45: the system bit is past every handle count and apart from the
+    /// debugger's; the wait's options and events are distinct.
+    #[test]
+    fn job_controls_bits_are_their_own() {
+        use crate::wait_events::*;
+        assert!(crate::SPAWN_SYSTEM > crate::SPAWN_HANDLES_MAX);
+        assert_eq!(crate::SPAWN_SYSTEM & (crate::SPAWN_STOPPED | crate::SPAWN_HANDLES_MAX), 0);
+        assert_eq!(STOPPED & CONTINUED, 0);
+        assert_eq!(OPTIONS, STOPPED | CONTINUED);
+        assert_eq!(NOHANG, 4);
+        assert_eq!(NOHANG & OPTIONS, 0);
+        assert_eq!(ALL, STOPPED | CONTINUED | NOHANG);
+        let events = [ENDED, STOPPED_EVENT, CONTINUED_EVENT];
+        assert!(events.iter().enumerate().all(|(n, e)| !events[n + 1..].contains(e)));
+        assert_eq!(OUT_WORDS, 2);
+        // Through the words and back: a negative exit code too.
+        for event in [Event::Ended(-1119), Event::Ended(0), Event::Stopped(crate::signal::SIGTSTP), Event::Continued] {
+            assert_eq!(Event::from_words(event.to_words()), Some(event));
+        }
+        assert_eq!(Event::from_words([7, 0]), None);
     }
 
     #[test]

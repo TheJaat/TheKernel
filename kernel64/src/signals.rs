@@ -105,12 +105,23 @@ pub fn return_from(frame: &mut impl UserFrame, pointer: u64) {
 pub fn on_return(frame: &mut impl UserFrame) {
     // Stopped by a debugger (K142): here, until let go.
     crate::debug::checkpoint(frame);
+    // Stopped by job control (K45): here, until SIGCONT or a kill. Held
+    // there, a debugger may have stopped it meanwhile: its checkpoint
+    // again.
+    while process::job_checkpoint() {
+        crate::debug::checkpoint(frame);
+    }
     // Its scheduling context's budget spent (K97): it waits here for
     // the next period - every way back passes, a program that never
     // makes a system call included (the timer's interrupt).
     crate::threads::throttle_if_spent();
     process::stop_if_killed();
     deliver_pending(frame);
+    // A stop signal's default taken just now (K45): held here, before
+    // the program runs another instruction; a kill meanwhile ends it.
+    if process::job_checkpoint() {
+        process::stop_if_killed();
+    }
     // A debugger's step put back, or ended at a signal's handler; the
     // CPU's debug registers this thread's (K262).
     crate::debug::after_return(frame);

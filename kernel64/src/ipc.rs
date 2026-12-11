@@ -841,7 +841,10 @@ fn spawn_from(
 ) -> Result<u64, Error> {
     // Started stopped, for its starter to debug (debug.rs, `entry`).
     let stopped = count & abi::SPAWN_STOPPED != 0;
-    let count = count & !abi::SPAWN_STOPPED;
+    // A system process (K45), never stopped by job control: only a
+    // system process may start one (checked below, once the caller is).
+    let system = count & abi::SPAWN_SYSTEM != 0;
+    let count = count & !(abi::SPAWN_STOPPED | abi::SPAWN_SYSTEM);
     if name_length > abi::PROGRAM_NAME_MAX || count > abi::SPAWN_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -854,6 +857,9 @@ fn spawn_from(
         .collect::<Result<_, _>>()
         .map_err(|_| Error::InvalidArgument)?;
     let process = me()?;
+    if system && !process.is_system() {
+        return Err(Error::AccessDenied);
+    }
 
     // 1. Every check, before anything changes.
     {
@@ -975,6 +981,9 @@ fn spawn_from(
     // (An exec's next self takes the requester's at the exec, j57-4.)
     *loaded.started_by.lock() = started;
     loaded.set_sched_group(group);
+    if system {
+        loaded.mark_system();
+    }
 
     // A child takes the priority of the one who asked for it - its
     // `nice` (K190, journal entry 130) - the way it takes its memory
@@ -1304,6 +1313,57 @@ pub fn notify(handle: Handle, signal: u64) -> Result<u64, Error> {
     };
     process::notify_on_end(&target, &me, signal);
     Ok(0)
+}
+
+/// PROCESS_WAIT_EVENTS (K45): `wait`, also told of a stop or a continue
+/// (abi::wait_events), each once. Writes the event and its value at
+/// `out`.
+pub fn wait_events(handles: u64, count: u64, out: u64, options: u64) -> Result<u64, Error> {
+    use abi::wait_events::{ALL, OPTIONS, OUT_WORDS};
+    use kernel64::job::Told;
+    if count == 0 || count > abi::SPAWN_HANDLES_MAX || options & !ALL != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let handles = handles_from_user(handles, count)?;
+    process::check_writable(out, 8 * OUT_WORDS as u64)?;
+    let process = me()?;
+    let watched = watched_processes(&process, &handles)?;
+    let asked = options & OPTIONS;
+    loop {
+        // An end first, as `wait`; else the first news still there; else
+        // TimedOut at once with NOHANG (a shell's SIGCHLD handler), or a
+        // wait - and a look again (a waiter beside this one may have
+        // taken the news that woke it).
+        match kernel64::job::look(watched.len(), options, |n| watched[n].exit_code(), |n, asked| watched[n].take_job_news(asked)) {
+            Told::Event(index, words) => {
+                let mut bytes = [0u8; 8 * OUT_WORDS];
+                for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+                    slot.copy_from_slice(&word.to_le_bytes());
+                }
+                process::copy_to_user(out, &bytes)?;
+                return Ok(index as u64);
+            }
+            Told::Nothing => return Err(Error::TimedOut),
+            Told::Wait => {
+                let quiet = || watched.iter().all(|p| p.exit_code().is_none() && !p.has_job_news(asked));
+                if !process::EXITS.wait_while(quiet) {
+                    return Err(Error::Interrupted);
+                }
+            }
+        }
+    }
+}
+
+/// The processes `handles` name, in `process`'s table.
+fn watched_processes(process: &process::Process, handles: &[Handle]) -> Result<Vec<Arc<process::Process>>, Error> {
+    let table = process.handles.lock();
+    handles
+        .iter()
+        .map(|&h| match table.get(h, Rights(0))? {
+            Object::Process(p) => Ok(Arc::clone(p)),
+            _ => Err(Error::WrongType),
+        })
+        .collect()
 }
 
 /// Waits for any of several processes to end.

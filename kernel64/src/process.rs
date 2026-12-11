@@ -155,6 +155,12 @@ pub struct Process {
     /// blocked signals staying pending across an exec. 0 otherwise.
     signals_held: AtomicU64,
     signal_entry: AtomicU64,
+    /// Job control (K45): stopped by a signal, and what its waiters have
+    /// not been told (kernel64::job).
+    job: kernel64::job::Job,
+    /// A system process (abi::SPAWN_SYSTEM): never stopped by job
+    /// control. Set at its start, never cleared; an exec keeps it.
+    system: AtomicBool,
     /// The caught signals delivered on a thread's signal stack, if it
     /// has one (SA_ONSTACK).
     signals_on_stack: AtomicU64,
@@ -531,6 +537,33 @@ impl Process {
     /// a kill, or an exec stopping the others (J57).
     pub fn must_stop(&self) -> bool {
         self.kill_requested() || self.exec_stopping.load(Ordering::Acquire)
+    }
+
+    /// Its signal defaults (K45): (ignored by default, stopping by
+    /// default) - a system process is never stopped (`kernel64::job`).
+    pub fn signal_defaults(&self) -> (u64, u64) {
+        kernel64::job::defaults(self.system.load(Ordering::Acquire))
+    }
+
+    /// Whether it is a system process (abi::SPAWN_SYSTEM, K45).
+    pub fn is_system(&self) -> bool {
+        self.system.load(Ordering::Acquire)
+    }
+
+    /// Makes it a system process (K45): at its start only.
+    pub fn mark_system(&self) {
+        self.system.store(true, Ordering::Release);
+    }
+
+    /// What a waiter with `options` (abi::wait_events) is to be told of
+    /// it, taken - once (K45). On the record it is now (an exec's).
+    pub fn take_job_news(self: &Arc<Process>, options: u64) -> Option<kernel64::job::Event> {
+        self.now().job.take(options)
+    }
+
+    /// Whether `take_job_news` would tell something.
+    pub fn has_job_news(self: &Arc<Process>, options: u64) -> bool {
+        options != 0 && self.now().job.has_news(options)
     }
 
     /// Whether a debugger may act on it (J57): running, no exec begun.
@@ -1441,6 +1474,18 @@ pub fn spawn(
     Ok((process.process, thread))
 }
 
+/// `spawn`, of a system process (K45): the kernel's first process,
+/// keeper. Marked before it starts: its first act is to start init with
+/// abi::SPAWN_SYSTEM, which only a system process may ask for - marked
+/// after the start (at set_essential), it could ask first and be
+/// refused, and the system would not start.
+pub fn spawn_system(name: &str, file: &[u8], handles: Vec<(Object, Rights)>) -> Result<(Arc<Process>, ThreadId), LoadError> {
+    let process = load(name, file)?;
+    process.process.mark_system();
+    let thread = start(&process, handles, 0);
+    Ok((process.process, thread))
+}
+
 /// A loaded program, not yet started.
 pub struct Loaded {
     process: Arc<Process>,
@@ -1754,6 +1799,8 @@ fn load_from(
         signals_ignored: AtomicU64::new(0),
         signals_held: AtomicU64::new(0),
         signal_entry: AtomicU64::new(0),
+        job: kernel64::job::Job::new(),
+        system: AtomicBool::new(false),
         signals_on_stack: AtomicU64::new(0),
         notify: IrqLock::new(Some(Vec::new())),
         headers: image.headers,
@@ -2170,8 +2217,11 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     // rule 1: no window before the new program's library starts): those
     // signals stay pending - the carried ones and any sent meanwhile -
     // until the program says where its signals go. Never SIGKILL.
-    let never = abi::signal::bit(abi::signal::SIGKILL) | 1;
-    new.signals_held.store(blocked & !never, Ordering::Release);
+    // Never SIGKILL or SIGSTOP (K45), which nothing blocks.
+    new.signals_held.store(blocked & !abi::signal::UNBLOCKABLE, Ordering::Release);
+    // Still a system process (K45): an exec does not make a service
+    // stoppable.
+    new.system.store(old.system.load(Ordering::Acquire), Ordering::Release);
     old.account.lower_limit(prepared.limit);
     // 4.
     new.link.life.run();
@@ -2198,7 +2248,7 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
             // The signals the program's library kept pending itself
             // (blocked when they came): POSIX keeps them across the exec,
             // decided here like the kernel's own.
-            pending |= kept & !(abi::signal::bit(abi::signal::SIGKILL) | 1);
+            pending |= kept & !abi::signal::UNBLOCKABLE;
         }
         while pending != 0 {
             let signal = u64::from(pending.trailing_zeros());
@@ -2259,15 +2309,25 @@ pub fn thread_reaped(process: Arc<Process>) {
 /// followed): pending if caught, an end if it ends a program by default,
 /// nothing if ignored.
 fn decide_signal(target: &Process, signal: u64) {
-    use abi::signal::{bit, exit_code, IGNORED_BY_DEFAULT};
+    use abi::signal::{bit, exit_code, SIGCONT, STOPPED_BY_DEFAULT};
     let bit = bit(signal);
     if target.link.life.get() == kernel64::exec::ENDED {
         return;
     }
+    // K45: SIGCONT continues a stopped process whatever its handlers say
+    // (caught or ignored, it still continues), and drops the stop
+    // signals waiting; a stop signal drops a SIGCONT waiting. POSIX.
+    if signal == SIGCONT {
+        target.signals_pending.fetch_and(!STOPPED_BY_DEFAULT, Ordering::AcqRel);
+        continue_job(target);
+    } else if STOPPED_BY_DEFAULT & bit != 0 {
+        target.signals_pending.fetch_and(!abi::signal::bit(SIGCONT), Ordering::AcqRel);
+    }
     let caught = target.signals_caught.load(Ordering::Acquire);
     let ignored = target.signals_ignored.load(Ordering::Acquire);
     let held = target.signals_held.load(Ordering::Acquire);
-    match kernel64::exec::decide(bit, caught, ignored, held, IGNORED_BY_DEFAULT) {
+    let (by_default, stopping) = target.signal_defaults();
+    match kernel64::exec::decide(bit, caught, ignored, held, by_default, stopping) {
         kernel64::exec::Decision::Pending => {
             // Pending first, then the wake-up: a thread woken looks for
             // it (threads.rs, rule 2), and one that was not waiting finds
@@ -2284,6 +2344,7 @@ fn decide_signal(target: &Process, signal: u64) {
             }
             stop_other_threads(target);
         }
+        kernel64::exec::Decision::Stop => stop_job(target, signal),
         kernel64::exec::Decision::Nothing => {}
     }
 }
@@ -2533,7 +2594,8 @@ pub fn signal_setup(entry: u64, caught: u64, ignored: u64, on_stack: u64) -> Res
         return Err(Error::InvalidArgument);
     }
     let process = current().ok_or(Error::InvalidArgument)?;
-    let never = abi::signal::bit(abi::signal::SIGKILL) | 1; // and bit 0, no signal
+    // SIGKILL and SIGSTOP (K45), and bit 0, no signal.
+    let never = abi::signal::UNBLOCKABLE;
     process.signal_entry.store(entry, Ordering::Release);
     process.signals_ignored.store(ignored & !never, Ordering::Release);
     process.signals_caught.store(if entry == 0 { 0 } else { caught & !never }, Ordering::Release);
@@ -2600,6 +2662,66 @@ pub fn send_signal(target: &Arc<Process>, signal: u64) {
     kernel64::exec::deliver(target, |at| decide_signal(at, signal));
 }
 
+// ---- job control (K45) ----------------------------------------------
+//
+// A stop signal not caught (SIGSTOP always) stops the process: each of
+// its threads is held on its way back to the program (`job_checkpoint`,
+// from signals::on_return, after the debugger's checkpoint) until
+// SIGCONT. A thread waiting inside the kernel stays in its wait and is
+// held when it comes back. While stopped, caught signals wait (they are
+// delivered once it continues), but a kill - SIGKILL, process_kill, or a
+// signal whose default ends a program - ends it at once: the hold is
+// j57-4's rule, `exec::stays_stopped`, never while the process must stop.
+
+/// Every continue, and every kill of a stopped process: what held
+/// threads wait on.
+static JOB: threads::WaitQueue = threads::WaitQueue::new();
+
+/// `target` stopped by `signal` (K45): its threads are held at their
+/// next way back - one computing in user mode at the next tick. Its
+/// waiters are told.
+fn stop_job(target: &Process, signal: u64) {
+    if target.job.stop(signal) {
+        kprintln!("[process] {} {:?}: stopped by {} (K45)", target.pid, target.name, abi::signal::name(signal));
+        EXITS.wake_all();
+    }
+}
+
+/// `target` continued (SIGCONT, K45): its held threads go on, and its
+/// waiters are told. Nothing if it was not stopped.
+fn continue_job(target: &Process) {
+    if target.job.resume() {
+        kprintln!("[process] {} {:?}: continued (K45)", target.pid, target.name);
+        JOB.wake_all();
+        EXITS.wake_all();
+    }
+}
+
+/// On the way back to the program, after the debugger's checkpoint: if
+/// the process is stopped by job control, this thread is held here until
+/// SIGCONT - or until the process must stop (a kill, an exec): then the
+/// way back ends it (`stop_if_killed`). True if it was held.
+///
+/// Nothing is held across the wait - no lock, no IrqLock, interrupts as
+/// they came: the condition reads two atomics, as the debugger's
+/// checkpoint reads its state only to decide (K45's condition 3). The
+/// reference to the process is an Arc, which the return path drops.
+pub fn job_checkpoint() -> bool {
+    let Some(process) = current() else { return false };
+    let held = || kernel64::exec::stays_stopped(process.job.stopped(), process.must_stop());
+    if !held() {
+        return false;
+    }
+    loop {
+        // Cut short only by a kill or THREAD_INTERRUPT: caught signals
+        // wait while stopped (`signal_waiting`). Either way, looked at
+        // again: a kill lets it go, an interrupt does not.
+        if JOB.wait_while(held) || process.must_stop() {
+            return true;
+        }
+    }
+}
+
 /// Whether the current process has a caught signal waiting: a wait it
 /// is in ends early (threads.rs), so that the signal is taken.
 pub fn signal_waiting() -> bool {
@@ -2609,7 +2731,10 @@ pub fn signal_waiting() -> bool {
     // Held signals (J57) do not count: nothing would take them.
     crate::threads::takes_signals()
         && current().is_some_and(|process| {
-            kernel64::exec::deliverable(process.signals_pending.load(Ordering::Acquire), process.signals_held.load(Ordering::Acquire)) != 0
+            // Stopped (K45): caught signals wait until it continues -
+            // nor would a held thread spin, cut short again and again.
+            !process.job.stopped()
+                && kernel64::exec::deliverable(process.signals_pending.load(Ordering::Acquire), process.signals_held.load(Ordering::Acquire)) != 0
         })
 }
 
@@ -2627,7 +2752,8 @@ pub fn take_signal() -> Option<(u64, u64)> {
     loop {
         let held = process.signals_held.load(Ordering::Acquire);
         let entry = process.signal_entry.load(Ordering::Acquire);
-        let taken = kernel64::exec::take(pending, held, entry, abi::signal::IGNORED_BY_DEFAULT)?;
+        let (by_default, stopping) = process.signal_defaults();
+        let taken = kernel64::exec::take(pending, held, entry, by_default, stopping)?;
         let signal = match taken {
             kernel64::exec::Take::Deliver(signal) | kernel64::exec::Take::Default(signal, _) => signal,
         };
@@ -2643,6 +2769,12 @@ pub fn take_signal() -> Option<(u64, u64)> {
                     drop(process);
                     stop_if_killed();
                     return None;
+                }
+                // Its default a stop (K45): stopped now; this thread is
+                // held at its next way back (`job_checkpoint`).
+                kernel64::exec::Take::Default(_, kernel64::exec::Decision::Stop) => {
+                    stop_job(&process, signal);
+                    pending &= !bit;
                 }
                 kernel64::exec::Take::Default(..) => pending &= !bit,
             },

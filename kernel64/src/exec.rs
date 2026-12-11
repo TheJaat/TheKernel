@@ -321,6 +321,9 @@ pub enum Decision {
     End,
     /// Ignored, by the program or by default.
     Nothing,
+    /// Its default stops the process (K45, job control): its threads
+    /// held at their way back to the program until SIGCONT.
+    Stop,
 }
 
 /// `bit`'s decision with these caught and ignored sets (and the signals
@@ -328,17 +331,27 @@ pub enum Decision {
 /// for a program an exec started, until it says where its signals go -
 /// the old program's mask (POSIX: blocked signals stay pending across an
 /// exec; the coordinator's decision). An ignored signal is dropped even
-/// if blocked, as POSIX says.
-pub fn decide(bit: u64, caught: u64, ignored: u64, held: u64, ignored_by_default: u64) -> Decision {
+/// if blocked, as POSIX says. `stopping`: the signals whose default stops
+/// the process (K45) - 0 for a system process, which is never stopped:
+/// for it they do nothing, as if ignored.
+pub fn decide(bit: u64, caught: u64, ignored: u64, held: u64, ignored_by_default: u64, stopping: u64) -> Decision {
     if ignored & bit != 0 {
         Decision::Nothing
     } else if (caught | held) & bit != 0 {
         Decision::Pending
+    } else if stopping & bit != 0 {
+        Decision::Stop
     } else if ignored_by_default & bit != 0 {
         Decision::Nothing
     } else {
         Decision::End
     }
+}
+
+/// The default of a signal no handler takes: `decide` with nothing
+/// caught, ignored or held.
+pub fn default_of(bit: u64, ignored_by_default: u64, stopping: u64) -> Decision {
+    decide(bit, 0, 0, 0, ignored_by_default, stopping)
 }
 
 /// The pending signals a thread may take now: all but those held.
@@ -359,7 +372,7 @@ pub enum Take {
 
 /// The lowest signal of `pending` not `held`, and what happens to it:
 /// delivered at `entry`, or - with no entry - its default at once.
-pub fn take(pending: u64, held: u64, entry: u64, ignored_by_default: u64) -> Option<Take> {
+pub fn take(pending: u64, held: u64, entry: u64, ignored_by_default: u64, stopping: u64) -> Option<Take> {
     let ready = deliverable(pending, held);
     if ready == 0 {
         return None;
@@ -368,8 +381,7 @@ pub fn take(pending: u64, held: u64, entry: u64, ignored_by_default: u64) -> Opt
     if entry != 0 {
         return Some(Take::Deliver(signal));
     }
-    let default = if ignored_by_default & (1 << signal) != 0 { Decision::Nothing } else { Decision::End };
-    Some(Take::Default(signal, default))
+    Some(Take::Default(signal, default_of(1 << signal, ignored_by_default, stopping)))
 }
 
 /// Whether a debugger may act on a record (J57, Track A's review of
@@ -698,11 +710,11 @@ mod tests {
         let (term, chld) = (1 << 15, 1 << 17);
         let by_default = chld;
         // The old program caught both; the new one catches nothing.
-        assert_eq!(decide(term, term | chld, 0, 0, by_default), Decision::Pending);
-        assert_eq!(decide(term, 0, 0, 0, by_default), Decision::End, "never pending without a handler");
-        assert_eq!(decide(chld, 0, 0, 0, by_default), Decision::Nothing);
+        assert_eq!(decide(term, term | chld, 0, 0, by_default, 0), Decision::Pending);
+        assert_eq!(decide(term, 0, 0, 0, by_default, 0), Decision::End, "never pending without a handler");
+        assert_eq!(decide(chld, 0, 0, 0, by_default, 0), Decision::Nothing);
         // Ignored stays ignored across the exec.
-        assert_eq!(decide(term, 0, term, 0, by_default), Decision::Nothing);
+        assert_eq!(decide(term, 0, term, 0, by_default, 0), Decision::Nothing);
     }
 
     /// One record's signal state, as the kernel keeps it, through an
@@ -735,10 +747,10 @@ mod tests {
         }
 
         fn send(&mut self, signal: u64) {
-            match decide(1 << signal, self.caught, self.ignored, self.held, BY_DEFAULT) {
+            match decide(1 << signal, self.caught, self.ignored, self.held, BY_DEFAULT, 0) {
                 Decision::Pending => self.pending |= 1 << signal,
                 Decision::End => self.ended = self.ended.or(Some(signal)),
-                Decision::Nothing => {}
+                Decision::Nothing | Decision::Stop => {}
             }
         }
 
@@ -754,7 +766,7 @@ mod tests {
 
         /// The way back to the program, until nothing is left to take.
         fn back_to_the_program(&mut self) {
-            while let Some(taken) = take(self.pending, self.held, self.entry, BY_DEFAULT) {
+            while let Some(taken) = take(self.pending, self.held, self.entry, BY_DEFAULT, 0) {
                 let signal = match taken {
                     Take::Deliver(signal) | Take::Default(signal, _) => signal,
                 };
@@ -802,10 +814,10 @@ mod tests {
     #[test]
     fn a_signal_is_never_delivered_to_an_entry_of_0() {
         // Pending and deliverable with no entry: its default, at once.
-        assert_eq!(take(1 << TERM, 0, 0, BY_DEFAULT), Some(Take::Default(TERM, Decision::End)));
-        assert_eq!(take(BY_DEFAULT, 0, 0, BY_DEFAULT), Some(Take::Default(17, Decision::Nothing)));
-        assert_eq!(take(1 << TERM, 1 << TERM, 0, BY_DEFAULT), None, "held: stays");
-        assert_eq!(take(1 << TERM, 0, 0x1000, BY_DEFAULT), Some(Take::Deliver(TERM)));
+        assert_eq!(take(1 << TERM, 0, 0, BY_DEFAULT, 0), Some(Take::Default(TERM, Decision::End)));
+        assert_eq!(take(BY_DEFAULT, 0, 0, BY_DEFAULT, 0), Some(Take::Default(17, Decision::Nothing)));
+        assert_eq!(take(1 << TERM, 1 << TERM, 0, BY_DEFAULT, 0), None, "held: stays");
+        assert_eq!(take(1 << TERM, 0, 0x1000, BY_DEFAULT, 0), Some(Take::Deliver(TERM)));
         // Held bits stay while the program has no entry: a held one
         // released with still no entry takes its default then.
         let mut new = Signals::after_exec(1 << TERM, 1 << TERM, 0);

@@ -741,7 +741,9 @@ pub(crate) fn start_init(
         (Object::System, Rights::ALL),
     ];
     alarms::start();
-    let (keeper, _) = process::spawn("keeper", programs::KEEPER, handles).expect("starting keeper");
+    // A system process (K45): never stopped by job control, and the
+    // one that may start init as one.
+    let (keeper, _) = process::spawn_system("keeper", programs::KEEPER, handles).expect("starting keeper");
     process::set_essential(&keeper);
     true
 }
@@ -1155,7 +1157,9 @@ fn start_init(info: &BootInfo) {
     let (first, _) = if cfg!(feature = "fault-init") {
         process::spawn("init", programs::HELLO, handles)
     } else {
-        process::spawn("keeper", programs::KEEPER, handles)
+        // A system process (K45): never stopped by job control, and
+        // the one that may start init as one.
+        process::spawn_system("keeper", programs::KEEPER, handles)
     }
     .expect("starting the first process");
     process::set_essential(&first);
