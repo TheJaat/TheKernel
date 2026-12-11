@@ -317,6 +317,22 @@ pub fn fence_others(start: u64, size: u64) {
     for_others(&CpuSet::ALL, |mask, base| sbi::remote_sfence_vma(mask, base, start, size));
 }
 
+/// `sfence.vma` for `size` bytes from `start` on the running harts in
+/// `cpus` other than this one - under `asid` (the SBI's
+/// `remote_sfence_vma_asid`), or every ASID; returns once they have
+/// (rv-asid-1).
+pub fn fence_on(cpus: CpuSet, start: u64, size: u64, asid: Option<u16>) {
+    match asid {
+        Some(asid) => for_others(&cpus, |mask, base| sbi::remote_sfence_vma_asid(mask, base, start, size, asid)),
+        None => for_others(&cpus, |mask, base| sbi::remote_sfence_vma(mask, base, start, size)),
+    }
+}
+
+/// The harts started, by the kernel's numbers (this one among them).
+pub fn started() -> CpuSet {
+    CpuSet::first(OTHERS.load(Ordering::Acquire) + 1)
+}
+
 /// `fence.i` on every other running hart; returns once they have.
 pub fn fence_i_others() {
     for_others(&CpuSet::ALL, sbi::remote_fence_i);
@@ -346,6 +362,19 @@ extern "C" fn secondary_main(index: u64) -> ! {
         core::arch::asm!("csrc sstatus, {}", in(reg) kernel64::riscv64::sstatus::SUM, options(nomem, nostack));
         // FP off, as on the boot hart (`init_cpu`).
         super::context::set_fs(kernel64::riscv64::fp::fs::OFF);
+    }
+    // Its ASID bits: fewer than the boot hart's lower the machine's
+    // count (rv-asid-1). Before it is released to run programs.
+    let had_tags = mmu::tags_on();
+    let bits = mmu::probe_asids();
+    if had_tags && !mmu::tags_on() {
+        kprintln!(
+            "[smp] hart {} has {bits} ASID bits, fewer than the boot hart's: every switch forgets everything",
+            HART_IDS[cpu].load(Ordering::Relaxed)
+        );
+    }
+    // SAFETY: as above - this hart's own setup, interrupts off.
+    unsafe {
         if aia::on() {
             aia::init_here(cpu, CONTEXT_FOR[cpu].load(Ordering::Relaxed) as u32);
         } else {

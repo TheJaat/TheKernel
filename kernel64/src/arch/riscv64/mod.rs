@@ -107,6 +107,8 @@ pub fn init_cpu() {
     // FP registers off until a thread's first FP instruction (context.rs):
     // the firmware may have left them on, with its own values.
     context::set_fs(kernel64::riscv64::fp::fs::OFF);
+    // How many ASID bits: before any program runs (rv-asid-1).
+    mmu::say_asids(mmu::probe_asids());
     kprintln!("[memory] SUM off: the kernel touches user memory only through its copies");
 }
 

@@ -85,6 +85,13 @@ pub fn remote_sfence_vma(mask: u64, base: u64, start: u64, size: u64) {
     let _ = call5(RFENCE, RFENCE_SFENCE_VMA, [mask, base, start, size, 0]);
 }
 
+/// `sfence.vma` for `size` bytes from `start` under one ASID on each
+/// hart named; returns once all have done it (rv-asid-1). Global
+/// entries - the kernel's - are kept.
+pub fn remote_sfence_vma_asid(mask: u64, base: u64, start: u64, size: u64, asid: u16) {
+    let _ = call5(RFENCE, RFENCE_SFENCE_VMA_ASID, [mask, base, start, size, u64::from(asid)]);
+}
+
 /// Switches the machine off, or resets it. Returns only if the firmware
 /// cannot.
 pub fn system_reset(reset: bool) -> i64 {

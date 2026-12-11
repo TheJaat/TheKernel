@@ -20,7 +20,7 @@
 
 use core::arch::asm;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
 use kernel64::memory::frame::FrameAllocator;
@@ -133,28 +133,134 @@ pub unsafe fn activate(root: u64) {
     unsafe { asm!("csrw satp, {}", "sfence.vma", in(reg) satp::sv48(root, 0), options(nostack)) };
 }
 
-/// No address-space tags (ASIDs) yet: every switch forgets everything.
-/// QEMU's harts have 16 bits of them; using them is for when programs
-/// run (K169's step 6).
-pub fn tags_on() -> bool {
-    false
+/// How many ASID bits every hart started so far has (rv-asid-1): the
+/// fewest any of them showed (`probe_asids`). u32::MAX until the boot
+/// hart looked.
+static ASID_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Finds how many ASID bits this hart has: all ones written to `satp`'s
+/// field, and what stuck read back (the privileged specification's way),
+/// then `satp` as it was and this hart's TLB emptied. Each hart, as it
+/// starts, before it runs any program; the machine's count is the
+/// fewest. Returns this hart's.
+pub fn probe_asids() -> u32 {
+    let read_back: u64;
+    // SAFETY: the kernel's pages are global (pte::GLOBAL), so they are
+    // used under any ASID; for the moment the field is all ones, only
+    // kernel code runs, and nothing it remembers under that tag is kept
+    // (the `sfence.vma` after).
+    unsafe {
+        asm!(
+            "csrr {old}, satp",
+            "or {t}, {old}, {ones}",
+            "csrw satp, {t}",
+            "csrr {t}, satp",
+            "csrw satp, {old}",
+            "sfence.vma",
+            old = out(reg) _,
+            t = out(reg) read_back,
+            ones = in(reg) 0xFFFFu64 << satp::ASID_SHIFT,
+            options(nostack, preserves_flags),
+        );
+    }
+    let bits = kernel64::riscv64::asid::bits(read_back);
+    ASID_BITS.fetch_min(bits, Ordering::SeqCst);
+    bits
 }
 
+/// The boot hart's line for the log: tags used, or the full flush.
+pub fn say_asids(bits: u32) {
+    if kernel64::riscv64::asid::usable(bits) {
+        kprintln!("[memory] ASIDs: {bits} bits - a switch between programs keeps what the hart remembers of each");
+    } else {
+        kprintln!(
+            "[memory] ASIDs: {bits} bits, fewer than the {} the kernel's 255 tags need - every switch forgets everything",
+            kernel64::riscv64::asid::BITS_NEEDED
+        );
+    }
+}
+
+/// Whether switches use ASIDs (K71's tags): every hart started has the
+/// 8 bits the pool of 255 needs. A hart started later with fewer turns
+/// them off - before any program runs, as harts start first.
+pub fn tags_on() -> bool {
+    let bits = ASID_BITS.load(Ordering::Relaxed);
+    bits != u32::MAX && kernel64::riscv64::asid::usable(bits)
+}
+
+/// Switches to a process's tree at physical `root`, tagged `tag` (its
+/// ASID). `forget`: this hart first drops what it holds under the tag -
+/// a hart may not have run this process with it, or the process moved
+/// on since (spaces.rs). Without tags, as before: everything forgotten.
+///
+/// The forgetting comes before the switch: this hart is not running the
+/// tag (the record said another space, or an older generation, had it
+/// last), so nothing refills it in between, and the first walk under
+/// the new `satp` finds an empty TLB for it.
+///
 /// # Safety
 /// The tree must be a process's. The caller must not be using a low
 /// address.
-pub unsafe fn activate_space(root: u64, _tag: u16, _forget: bool, _user_root: u64) {
-    // SAFETY: as `activate`.
-    unsafe { activate(root) };
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
+    if !tags_on() {
+        // SAFETY: as `activate`.
+        unsafe { activate(root) };
+        return;
+    }
+    // SAFETY: as `activate`; the kernel's half is global, the same under
+    // every tag. The `sfence.vma` with no address drops only the tag's
+    // own (non-global) entries.
+    unsafe {
+        if forget {
+            asm!("sfence.vma zero, {}", in(reg) u64::from(tag), options(nostack, preserves_flags));
+        }
+        asm!("csrw satp, {}", in(reg) satp::sv48(root, tag), options(nostack));
+    }
 }
 
 pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
     Ok(0)
 }
 
-pub fn forget_tag(_tag: u16) {
+/// A tag given back. Nothing here, as on x86: RISC-V has no broadcast
+/// flush, and each hart's record of who last ran the tag (spaces.rs)
+/// makes it forget the tag before it runs the next owner with it.
+pub fn forget_tag(_tag: u16) {}
+
+/// This hart forgets `start..end` - under `asid`, or under every ASID
+/// (None) - page by page if they are few, else all of the ASID.
+pub fn forget_here(start: u64, end: u64, asid: Option<u16>) {
+    let whole = end.saturating_sub(start) / PAGE_SIZE > PAGE_BY_PAGE;
     // SAFETY: only discards remembered translations.
-    unsafe { asm!("sfence.vma", options(nostack, preserves_flags)) };
+    unsafe {
+        match (asid, whole) {
+            (Some(asid), true) => asm!("sfence.vma zero, {}", in(reg) u64::from(asid), options(nostack, preserves_flags)),
+            (Some(asid), false) => {
+                let mut page = start & !(PAGE_SIZE - 1);
+                while page < end {
+                    asm!("sfence.vma {}, {}", in(reg) page, in(reg) u64::from(asid), options(nostack, preserves_flags));
+                    page += PAGE_SIZE;
+                }
+            }
+            (None, true) => asm!("sfence.vma", options(nostack, preserves_flags)),
+            (None, false) => {
+                let mut page = start & !(PAGE_SIZE - 1);
+                while page < end {
+                    flush(page);
+                    page += PAGE_SIZE;
+                }
+            }
+        }
+    }
+}
+
+/// The harts in `harts` forget `start..end` - under `asid`, or every
+/// ASID - through the firmware; returns once they all have. Past
+/// PAGE_BY_PAGE pages, everything of the ASID (or all).
+pub fn forget_on(harts: kernel64::smp::CpuSet, start: u64, end: u64, asid: Option<u16>) {
+    let size = end.saturating_sub(start);
+    let (start, size) = if size / PAGE_SIZE > PAGE_BY_PAGE { (0, EVERYTHING) } else { (start, size) };
+    super::smp::fence_on(harts, start, size, asid);
 }
 
 /// Instructions were written to memory: `fence.i` makes this hart's

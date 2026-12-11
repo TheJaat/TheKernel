@@ -189,6 +189,7 @@ pub const fn instruction_length(low: u16) -> u64 {
 }
 
 pub mod aia;
+pub mod asid;
 pub mod fp;
 pub mod harts;
 
@@ -212,6 +213,9 @@ pub mod sbi {
     pub const RFENCE: u64 = 0x5246_4E43;
     pub const RFENCE_FENCE_I: u64 = 0;
     pub const RFENCE_SFENCE_VMA: u64 = 1;
+    /// `sfence.vma` for a range under one ASID (rv-asid-1): the SBI
+    /// specification's `sbi_remote_sfence_vma_asid`, function 2.
+    pub const RFENCE_SFENCE_VMA_ASID: u64 = 2;
     /// Resetting or switching off the system ("SRST").
     pub const RESET: u64 = 0x5352_5354;
     /// The base extension: what the firmware has.

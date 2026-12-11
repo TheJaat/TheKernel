@@ -91,6 +91,12 @@ impl Space {
         Space { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), tag, generation: AtomicU64::new(0) }
     }
 
+    /// Its tag: 0 for none.
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+    pub fn tag(&self) -> u16 {
+        self.tag
+    }
+
     /// A shootdown of its tables (x86): the CPUs not running them now
     /// forget them when they next do.
     pub fn moved_on(&self) {

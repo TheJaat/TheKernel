@@ -100,6 +100,13 @@ CHECK
         return
     fi
     extra=""
+    # QEMU's harts keep all 16 ASID bits written to satp (its
+    # target/riscv/csr.c, write_satp: the value masked with SATP64_ASID,
+    # as read, not booted): the switch keeps each program's entries.
+    grep -qF "[memory] ASIDs: 16 bits - a switch between programs keeps" "$log.text" \
+        || { echo "riscv64-test: $name: the ASIDs were not found, or not used"; failed=1; return; }
+    grep -qE "^\[selftest\] spaces: every TLB tag given back; [1-9][0-9]* switches kept what the TLB held" "$log.text" \
+        || { echo "riscv64-test: $name: no switch kept what the TLB held, or a tag was not given back"; failed=1; return; }
     # The disk check: only the disk boot has one (rv-devices-1).
     if [ "$name" = disk ]; then
         for want in "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
