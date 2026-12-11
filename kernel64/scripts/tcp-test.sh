@@ -32,6 +32,11 @@
 #                                   addresses, an alias, no such name;
 #                                   and localhost and an address, which
 #                                   are not looked up
+#   append /etc/hosts 127.0.0.1 ... a name only /etc/hosts gives
+#   cnet loop NAME                  (hosts-1): no such name before the
+#                                   line is written, 127.0.0.1 after,
+#                                   and a connection to this machine by
+#                                   it, and by localhost
 #   netfilter drop 10.0.2.2 icmp    a rule of the packet filter (K56),
 #   netfilter                       listed;
 #   ping 10.0.2.2 1                 and the answer dropped by it
@@ -125,6 +130,8 @@ $(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret
 $(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
 $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
 $(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
+$(keys "cnet resolve hostsonly.test $dns") ret ~ $(python3 -I "$HERE/key-names.py" 'append /etc/hosts 127.0.0.1 hostsonly.test') ret ~ \
+$(keys "cnet resolve hostsonly.test $dns") ret ~ $(keys 'cnet loop hostsonly.test') ret ~ $(keys 'cnet loop localhost') ret ~ \
 $(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
 $(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys "tlsget 10.0.2.2 $tls_port taaj.test root.der") ret ~~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
@@ -178,6 +185,13 @@ said '^cnet: taaj\.test is 10\.0\.2\.98, port 80' "getaddrinfo did not find taaj
 said '^cnet: alias\.taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not follow an alias"
 said '^cnet: nowhere\.taaj\.test: no such name' "getaddrinfo did not say there is no such name"
 said '^cnet: localhost is 127\.0\.0\.1, port 80' "getaddrinfo did not know localhost"
+# /etc/hosts (hosts-1): a name the name server does not know, then
+# written in the file - read again because it changed - and a
+# connection made to this machine by it, and by localhost.
+said '^cnet: hostsonly\.test: no such name' "hostsonly.test was known before /etc/hosts named it (hosts-1)"
+said '^cnet: hostsonly\.test is 127\.0\.0\.1, port 80' "getaddrinfo did not read /etc/hosts again once it changed (hosts-1)"
+said '^cnet: loop hostsonly\.test: 127\.0\.0\.1, 15 bytes across' "no connection by a name /etc/hosts gives (hosts-1)"
+said '^cnet: loop localhost: 127\.0\.0\.1, 15 bytes across' "no connection to localhost by name (hosts-1)"
 said '^cnet: 10\.0\.2\.2 is 10\.0\.2\.2, port 80' "getaddrinfo did not take an address as itself"
 # (No "^": tcpecho runs in the background, and what it says can land
 # in the middle of a line being typed.)

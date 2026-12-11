@@ -4126,6 +4126,15 @@ pub mod net {
     /// Its sockets and listeners are taken back by the new one; its
     /// connections end, each program told the network went away.
     pub const RESTART: u8 = 15;
+    /// `[HOSTS, name...]` (hosts-1): the addresses `/etc/hosts` gives
+    /// the name (at most HOSTS_NAME_MAX bytes), as the service reads it -
+    /// for programs given the network and not the files. Answer: `[OK,
+    /// then each address: 16 bytes]`, an IPv4 one as ::ffff:a.b.c.d; none
+    /// if the file does not name it, or there is no file. `localhost`
+    /// with no line of its own is the program's to know.
+    pub const HOSTS: u8 = 16;
+    pub const HOSTS_NAME_MAX: usize = 255;
+    pub const HOSTS_ADDRESSES_MAX: usize = 16;
     /// An address's state, in INFO6's answer.
     pub const ADDRESS_TENTATIVE: u8 = 0;
     pub const ADDRESS_PREFERRED: u8 = 1;
