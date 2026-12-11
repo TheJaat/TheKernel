@@ -45,6 +45,9 @@
 #   boot 7: the same disk again (lid-setting-1): `power.lid` was left
 #           at "nothing" in /etc/settings by boot 6, so power starts with
 #           it - the setting lasts, where `lid off` did not.
+#           lid-setting-2: then settingsd is restarted (`service restart
+#           settingsd`); power sees it go, watches power.lid again once
+#           it is back, and takes `setting set power.lid suspend` after.
 set -u
 ISO=$1
 DISK=$2
@@ -139,11 +142,16 @@ has "$LOG.6" 'powerwatch: lid \\_SB_\.LID0: open \(lid 1\)$' "powerwatch was not
 has "$LOG.6" 'powerwatch: lid \\_SB_\.LID0: closed; on close: off - the machine is switched off, through init \(lid 0\)$' "powerwatch was not told the lid closed"
 
 echo "Booting again with the same disk: power.lid lasts (log: $LOG.7)..."
-STEPS="see~~:power.lid,-,on,close: ~ $(keys 'poweroff') ret"
+# lid-setting-2: settingsd restarted - power watches power.lid again
+# once it is back (every 2 s), and a change after that is taken.
+STEPS="see~~:power.lid,-,on,close: ~ $(keys 'service restart settingsd') ret see~~:watched,again ~ $(keys 'setting set power.lid suspend') ret see:power.lid,-,on,close:,suspend ~ $(keys 'poweroff') ret"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.7" 180 > /dev/null 2> "$LOG.7.err"
 has "$LOG.7" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$' "power.lid, set in boot 6, did not last into this start"
+has "$LOG.7" '^\[power\] lid: settingsd has gone - power\.lid is not watched until it is back$' "power did not see settingsd go"
+has "$LOG.7" '^\[power\] lid: settingsd is back - power\.lid watched again: on close: nothing - nothing is done$' "power did not watch power.lid again once settingsd was back (lid-setting-2)"
+has "$LOG.7" '^\[power\] lid: power\.lid - on close: suspend - ' "a change after settingsd's restart was not taken"
 
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched, watched again after settingsd's restart, and lasted"
