@@ -240,6 +240,8 @@ extern "C" {
 /// alignment check. Nothing that changes privilege (IOPL) or traps.
 const USER_FLAGS: u64 = 0x8D5 | 0x400 | 0x40000; // CF PF AF ZF SF OF, DF, AC
 const INTERRUPTS_ON: u64 = 0x200;
+/// RFLAGS.TF: a debug exception after each instruction.
+const TRAP_FLAG: u64 = 1 << 8;
 
 /// Which way `syscall_entry` returns: what `syscall_handler` returns.
 #[repr(u32)]
@@ -276,7 +278,7 @@ extern "C" fn syscall_handler(frame: &mut SyscallFrame) -> u32 {
     // which traps after the first instruction there. (`sysretq` would
     // trap only after the second.)
     if crate::debug::steps_from(frame.rip) {
-        frame.rflags |= 1 << 8;
+        frame.rflags |= TRAP_FLAG;
         return Exit::Iret as u32;
     }
     exit as u32
@@ -292,11 +294,19 @@ impl crate::signals::UserFrame for SyscallFrame {
     fn context(&self) -> abi::signal::Context {
         let mut context = abi::signal::Context::zeroed();
         let f = self;
-        let registers = [f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15];
+        // RFLAGS as `syscall` saved them (R11, and `rflags` from it) hold
+        // the trap flag when the `syscall` was a debugger's step (K262):
+        // the CPU sets R11 from RFLAGS before FMASK clears TF. The way
+        // back never returns it (USER_FLAGS; a step's own is put on
+        // there, `syscall_handler`), and a debugger never sees it - so
+        // neither does the context: a stop at a system call's end, or a
+        // signal's saved context, holds the flags the program will have.
+        let flags = f.rflags & !TRAP_FLAG;
+        let registers = [f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10, f.r11 & !TRAP_FLAG, f.r12, f.r13, f.r14, f.r15];
         context.registers[..15].copy_from_slice(&registers);
         context.sp = f.rsp;
         context.pc = f.rip;
-        context.flags = f.rflags;
+        context.flags = flags;
         context
     }
 

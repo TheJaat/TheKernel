@@ -109,8 +109,12 @@ grep -q "\[selftest\] ipc:" "$LOG"                || fail "IPC self-test"
 grep -q "\[selftest\] files:" "$LOG"              || fail "file service self-test"
 grep -q "\[selftest\] kill:" "$LOG"               || fail "kill self-test"
 grep -q "\[selftest\] debugger: entry stop" "$LOG" || fail "debugger self-test (single-step, hardware slots: K262)"
+# The mov ss hole is x86's (CVE-2018-8897): `heldback` is an x86
+# program, and the line is printed only there.
+if [ "$ARCH" = pc ]; then
 grep -q "\[selftest\] held back: mov ss with the trap flag before syscall and int3 - survived" "$LOG" \
     || fail "the mov ss check (CVE-2018-8897: a #DB held back into the kernel's entry)"
+fi
 grep -q "\[kernel\] idle" "$LOG"                  || fail "did not reach idle"
 grep -q "\[init\] started:.* shell $INPUT_DRIVER" "$LOG" || fail "init did not start the services"
 if grep -q "framebuffer: .*handed to init" "$LOG"; then
