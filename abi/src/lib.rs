@@ -2351,8 +2351,10 @@ pub mod power {
     /// level, active_low)` little-endian, as the firmware's `_PRT` says;
     /// or nothing (0 bytes) where it says nothing - no ACPI, no `_PRT`
     /// for that bus, no entry for the pin. Whoever holds the device's
-    /// handle then tells the kernel (`device::ROUTE`).
-    pub const ROUTE: u8 = 4;
+    /// handle then tells the kernel (`device::ROUTE`). 12: 4 to 11 are
+    /// the power stack's (HIBERNATE 4 ... READY 11), TheJat-WSL's yes
+    /// (docs/merge-plans/devices.md, N).
+    pub const ROUTE: u8 = 12;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
