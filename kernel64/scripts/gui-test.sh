@@ -536,7 +536,7 @@ fi
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'gldemo scene 60') ret see~~:[gldemo],scene:,60,frames $(keys 'gldemo text 20') ret see~~:[gldemo],text: $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'gldemo scene 60') ret see~~:[gldemo],scene:,60,frames $(keys 'gldemo text 20') ret see~~:[gldemo],text: $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न $(keys 'kill 1') ret $(keys 'kill 2') ret $(keys 'ime hangul kana') spc shift-7 ret see:hangul,in,window $(keys 'echo') spc ctrl-spc $(keys 'rk') f8 see:[ime],kana,now $(keys 'ka') spc see:[ime],committed,\"か\" ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,가か ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -558,6 +558,16 @@ if [ "$ARCH" = x86_64 ]; then
     # combining marks (virama U+094D, vowel sign E U+0947): the line it
     # got is "echo नमस\u{94d}त\u{947} " in the log, not the plain word.
     grep -aqF '[shell] line: "echo नमस\u{94d}त\u{947} "' "$LOG" || fail "the shell did not get \"echo नमस्ते\" from the Devanagari input method"
+    # Several methods in one ime (ime-5): devanagari's ended (kill 1 and
+    # kill 2: whichever its job is), `ime hangul kana &` the input method,
+    # Korean in use; "rk" composes 가, F8 commits it and turns to kana,
+    # "ka" and space commit か; Ctrl+Space off and Enter runs "echo 가か".
+    said '\[ime\] hangul in window [0-9]+: Ctrl\+Space to turn it on, F8 for kana' "ime hangul kana did not start with both methods"
+    [ "$(grep -ac '\[display\] window [0-9]* is the input method' "$LOG")" -ge 3 ] || fail "ime hangul kana did not become the display's input method after devanagari's ended"
+    grep -aqF '[ime] committed "가" before turning to kana' "$LOG" || fail "F8 did not commit the Hangul composed before turning to kana"
+    said '\[ime\] kana now' "F8 did not turn ime to kana"
+    grep -aqF '[ime] committed "か"' "$LOG" || fail "kana, after F8, did not commit か"
+    grep -aqF '[shell] line: "echo 가か"' "$LOG" || fail "the shell did not get \"echo 가か\" from the two methods, one after the other"
     # The software rasteriser (K230) in a window: gldemo's turning cube,
     # 120 frames - twelve triangles each; in perspective one to three
     # faces show, so how many are culled varies (gl-1's bug 3). Its speed
