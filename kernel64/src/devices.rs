@@ -58,7 +58,56 @@ const BAR_MAX: u64 = 256 << 20;
 /// see - so it is done once, before any driver runs).
 static BARS: kernel64::sync::SpinLock<Vec<(Address, [Option<Bar>; 6])>> = kernel64::sync::SpinLock::new(Vec::new());
 
-/// Scans the bus and hands every function to init.
+/// What may be handed out and when its bus mastering may go on, where
+/// the kernel keeps an IOMMU that is a PCI function (`keep_iommu`,
+/// rv-iommu-2; kernel64::pci::Gate has the rules and their tests).
+static GATE: kernel64::sync::SpinLock<pci::Gate> = kernel64::sync::SpinLock::new(pci::Gate::new());
+
+/// The IOMMU at `address` is the kernel's: never handed to init, its
+/// BARs placed now - before any driver runs, and so never again, since
+/// sizing switches decoding off for a moment - and its decoding and bus
+/// mastering switched on here, for its own reads of its tables and
+/// queues. Until the IOMMU is decided (iommu.rs), no other function's
+/// bus mastering goes on. Returns where its registers (BAR 0) are, if
+/// that BAR is a memory one of at least `size` bytes.
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))] // (an IOMMU kept is RISC-V's only, so far)
+pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
+    GATE.lock().keep_iommu(device.address);
+    let mut config = Config;
+    let bars = size_bars(&mut config, device);
+    BARS.lock().push((device.address, bars));
+    let registers = match bars[kernel64::riscviommu::PCI_REGISTERS_BAR] {
+        Some(Bar::Memory { base, size: found, .. }) if found >= size => base,
+        _ => return None,
+    };
+    let command = pci::command(&mut config, device.address);
+    pci::set_command(&mut config, device.address, command | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
+    Some(registers)
+}
+
+/// The IOMMU is set up and translating, or will not be used: drivers'
+/// bus mastering may go on (iommu.rs).
+pub fn iommu_decided() {
+    GATE.lock().decided();
+}
+
+/// Whether a driver may turn `address`'s bus mastering on: never for a
+/// function the kernel keeps; and, while the IOMMU it keeps is being
+/// set up, not yet - the driver waits (the boot's next steps are that
+/// setup, on the boot CPU), rather than reach memory untranslated.
+pub fn may_master(address: Address) -> Result<(), Error> {
+    loop {
+        match GATE.lock().may_master(address) {
+            Ok(()) => return Ok(()),
+            Err(pci::Refusal::Kept) => return Err(Error::AccessDenied),
+            Err(pci::Refusal::IommuNotReady) => {}
+        }
+        crate::threads::yield_now();
+    }
+}
+
+/// Scans the bus and hands every function to init - but one the kernel
+/// keeps (its IOMMU), which is not sized again either.
 pub fn offer(to_init: &Object) {
     let mut config = Config;
     let devices = bus::scan(&mut config);
@@ -68,6 +117,10 @@ pub fn offer(to_init: &Object) {
             "[pci] {} {:04x}:{:04x} class {:02x}.{:02x}.{:02x}",
             d.address, d.vendor, d.device, d.class, d.subclass, d.prog_if
         );
+        if !GATE.lock().may_hand_out(d.address) {
+            kprintln!("[pci] {}: the IOMMU - kept by the kernel, not handed to init", d.address);
+            continue;
+        }
         BARS.lock().push((d.address, size_bars(&mut config, d)));
         let info = PciDeviceInfo {
             bus: d.address.bus,

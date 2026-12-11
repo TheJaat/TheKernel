@@ -97,6 +97,9 @@ struct Riscv {
     /// Each attached function's MSI page table.
     tables: Vec<(Address, u64)>,
     map: Vec<(u32, u32, u32)>,
+    /// Its own requester ID, when it is a PCI function (rv-iommu-2):
+    /// never placed behind itself.
+    own: Option<u16>,
     on: bool,
 }
 
@@ -148,8 +151,9 @@ impl Unit for Riscv {
         COHERENT
     }
     fn claims(&self, address: Address) -> Claim {
-        // Every function behind the host bridge, the map permitting.
-        if riscviommu::device_id(&self.map, address.requester()).is_some() {
+        // Every function behind the host bridge, the map permitting -
+        // but itself, when it is one of them.
+        if riscviommu::translates(&self.map, self.own, address.requester()) {
             Claim::All
         } else {
             Claim::No
@@ -164,6 +168,9 @@ impl Unit for Riscv {
     }
 
     fn attach(&mut self, address: Address, domain: u16, top: u64) -> bool {
+        if !riscviommu::translates(&self.map, self.own, address.requester()) {
+            return false;
+        }
         let Some(id) = riscviommu::device_id(&self.map, address.requester()).filter(|&id| riscviommu::place(id).is_some()) else { return false };
         // Its MSI page table, every entry invalid: no message of its
         // reaches any file until one is given (`allow_message`).
@@ -219,8 +226,10 @@ impl Unit for Riscv {
 }
 
 /// The IOMMU at `registers`, set up: its queues on, DMA passed through
-/// untranslated until `enable`.
-pub(super) fn find(registers: u64, map: &[(u32, u32, u32)], files: Option<Files>) -> Result<super::Units, &'static str> {
+/// untranslated until `enable`. `own`: its requester ID, if it is a PCI
+/// function (its BAR placed, and its decoding and bus mastering on, by
+/// the kernel - devices::keep_iommu).
+pub(super) fn find(registers: u64, map: &[(u32, u32, u32)], files: Option<Files>, own: Option<Address>) -> Result<super::Units, &'static str> {
     let base = mm::map_mmio(registers, reg::SIZE);
     let capabilities = read64(base, reg::CAPABILITIES);
     if reg::version(capabilities) != reg::VERSION {
@@ -289,6 +298,7 @@ pub(super) fn find(registers: u64, map: &[(u32, u32, u32)], files: Option<Files>
         files,
         tables: Vec::new(),
         map: map.to_vec(),
+        own: own.map(|own| own.requester()),
         on: false,
     };
     // Anything it read before forgotten.
@@ -302,7 +312,11 @@ pub(super) fn find(registers: u64, map: &[(u32, u32, u32)], files: Option<Files>
         Some(files) => alloc::format!("messages through MSI page tables of {} files, each device to its own", files.entries()),
         None => alloc::string::String::from("no IMSIC: a device's message reaches nothing"),
     };
-    let line = alloc::format!("RISC-V IOMMU at {registers:#x}: {name} second stage, 65536 domains, {}-bit device IDs, {messages}", riscviommu::ID_BITS);
+    let place = match own {
+        Some(own) => alloc::format!("PCI function {own} (BAR 0 at {registers:#x}, kept by the kernel, not behind itself)"),
+        None => alloc::format!("{registers:#x}"),
+    };
+    let line = alloc::format!("RISC-V IOMMU at {place}: {name} second stage, 65536 domains, {}-bit device IDs, {messages}", riscviommu::ID_BITS);
     let units: Vec<Box<dyn Unit>> = alloc::vec![Box::new(riscv)];
     Ok((units, alloc::vec![line]))
 }

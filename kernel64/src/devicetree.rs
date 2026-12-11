@@ -779,6 +779,13 @@ pub struct Riscv {
     /// QEMU's `virt,iommu-sys=on` puts one before its PCI bus, which
     /// names it in its `iommu-map`.
     pub iommu: Option<Range>,
+    /// RISC-V's IOMMU as a PCI function ("riscv,pci-iommu", rv-iommu-2):
+    /// QEMU's `-device riscv-iommu-pci` names it with a child of the PCI
+    /// host, whose `reg` is the function's own address (bus, device and
+    /// function in bits 23-8 of its first cell, as every PCI node's) -
+    /// its requester ID. Its registers are its BAR 0, which the kernel
+    /// places itself; the host's `iommu-map` leaves its own ID out.
+    pub pci_iommu: Option<u16>,
 }
 
 /// A RISC-V IMSIC at supervisor level (`riscv,imsics` whose
@@ -944,6 +951,10 @@ impl<'a> Machine<'a> {
 
             if node.is_compatible("riscv,iommu") && machine.riscv.iommu.is_none() {
                 machine.riscv.iommu = node.reg().next().filter(|range| range.size > 0);
+            }
+
+            if node.is_compatible("riscv,pci-iommu") && machine.riscv.pci_iommu.is_none() {
+                machine.riscv.pci_iommu = node.numbers("reg").next().map(|high| (high >> 8) as u16);
             }
 
             if node.is_compatible("arm,gic-v3-its") && machine.its.is_none() {
@@ -1898,6 +1909,24 @@ mod tests {
     /// QEMU 10.2's RISC-V `virt,aia=aplic-imsic,iommu-sys=on` with four
     /// harts (dumpdtb), rv-iommu-1.
     const VIRT_RISCV_IOMMU: &[u8] = include_bytes!("testdata/qemu-virt-riscv-iommu.dtb");
+
+    /// The same machine with `-device riscv-iommu-pci` instead (dumpdtb),
+    /// rv-iommu-2.
+    const VIRT_RISCV_IOMMU_PCI: &[u8] = include_bytes!("testdata/qemu-virt-riscv-iommu-pci.dtb");
+
+    #[test]
+    fn qemus_risc_v_iommu_as_a_pci_function_is_found_and_left_out_of_its_own_map() {
+        let machine = Machine::read(&Tree::new(VIRT_RISCV_IOMMU_PCI).unwrap());
+        // 00:01.0, QEMU's first free slot.
+        assert_eq!(machine.riscv.pci_iommu, Some(0x08));
+        assert_eq!(machine.riscv.iommu, None);
+        // Every ID but its own, in two entries.
+        let pci = machine.pci.expect("a PCIe host bridge");
+        assert_eq!(pci.iommu_map(), [(0, 0, 8), (9, 9, 0xFFF7)]);
+        assert_eq!(crate::riscviommu::device_id(pci.iommu_map(), 0x08), None);
+        assert_eq!(crate::riscviommu::device_id(pci.iommu_map(), 0x10), Some(0x10));
+        assert_eq!(Machine::read(&Tree::new(VIRT_RISCV_IOMMU).unwrap()).riscv.pci_iommu, None);
+    }
 
     #[test]
     fn qemus_risc_v_iommu_and_its_iommu_map_are_found() {

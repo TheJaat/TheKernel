@@ -117,16 +117,22 @@ impl Drop for BusMaster {
 }
 
 /// The device's bus-master object: the one alive, or a new one, with
-/// bus mastering switched on.
-fn bus_master(device: &Arc<Device>) -> Arc<BusMaster> {
+/// bus mastering switched on - once the IOMMU that will translate it is
+/// ready (devices::may_master: waited for, where the kernel keeps an
+/// IOMMU that is itself a PCI function).
+#[allow(irrefutable_let_patterns)] // a PC's devices are all on PCI
+fn bus_master(device: &Arc<Device>) -> Result<Arc<BusMaster>, Error> {
+    if let Bus::Pci(address) = device.bus {
+        crate::devices::may_master(address)?;
+    }
     let mut held = device.master.lock();
     if let Some(alive) = held.upgrade() {
-        return alive;
+        return Ok(alive);
     }
     let made = Arc::new(BusMaster { device: Arc::clone(device) });
     *held = Arc::downgrade(&made);
     switch_bus_master(device, true);
-    made
+    Ok(made)
 }
 
 fn switch_bus_master(device: &Device, on: bool) {
@@ -430,7 +436,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             crate::process::copy_to_user(out, &words)?;
             insert(Object::Memory(Arc::new(memory)))
         }
-        op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device))),
+        op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device)?)),
         op::DMA_MAP => {
             let bits = crate::process::copy_from_user(out, 8)?;
             let bits = u64::from_le_bytes(bits[..8].try_into().map_err(|_| Error::BadAddress)?);

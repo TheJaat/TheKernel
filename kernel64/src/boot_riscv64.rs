@@ -121,7 +121,21 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             (Some(imsic), Some(_), true) => Some(kernel64::riscviommu::Files::of(&imsic.files)),
             _ => None,
         };
-        let found = crate::iommu::init_tree(riscv.iommu.map(|iommu| iommu.start), host.iommu_map(), files);
+        // On the system bus (the tree gives its registers), or a PCI
+        // function (rv-iommu-2: the tree names the function, the kernel
+        // keeps it and places its BAR) - or neither.
+        let found = match (riscv.iommu, riscv.pci_iommu) {
+            (Some(iommu), _) => crate::iommu::init_tree(Some(iommu.start), host.iommu_map(), files, None),
+            (None, Some(requester)) => match pci_iommu(requester) {
+                Ok((registers, own)) => crate::iommu::init_tree(Some(registers), host.iommu_map(), files, Some(own)),
+                Err(why) => {
+                    // Nothing to wait for: decided, unused.
+                    crate::devices::iommu_decided();
+                    crate::iommu::Found::Unused(why)
+                }
+            },
+            (None, None) => crate::iommu::init_tree(None, host.iommu_map(), files, None),
+        };
         let translating = matches!(found, crate::iommu::Found::Units(_));
         crate::report_iommu(found);
         // As GICv2m's line on AArch64: how far the isolation goes.
@@ -240,6 +254,27 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     }
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
+}
+
+/// The IOMMU the tree names as PCI function `requester` (rv-iommu-2):
+/// kept by the kernel - never handed to init - if it is one, its BAR 0
+/// placed and its decoding and bus mastering on; where its registers
+/// are, and which function it is. An error (and the IOMMU not used) if
+/// the function is not there, is not of the IOMMU's class, or has no
+/// room for its registers.
+fn pci_iommu(requester: u16) -> Result<(u64, kernel64::pci::Address), &'static str> {
+    let address = kernel64::pci::Address::from_requester(requester);
+    let functions = arch::pci::scan(&mut arch::pci::Config);
+    let device = functions.iter().find(|d| d.address == address).ok_or("the tree names a PCI function for it that is not on the bus")?;
+    if !kernel64::riscviommu::is_pci_iommu(device.class, device.subclass, device.prog_if) {
+        // Not an IOMMU: handed out as any other function.
+        return Err("the PCI function the tree names for it is not of the IOMMU's class (08.06.00)");
+    }
+    match crate::devices::keep_iommu(device, kernel64::riscviommu::reg::SIZE) {
+        Some(registers) => Ok((registers, address)),
+        // Kept all the same: an IOMMU is no driver's.
+        None => Err("its registers (BAR 0) could not be placed"),
+    }
 }
 
 fn report_machine(address: u64, tree: &Tree, machine: &Machine) {

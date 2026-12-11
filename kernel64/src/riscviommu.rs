@@ -385,6 +385,30 @@ pub fn requester(map: &[(u32, u32, u32)], id: u32) -> u16 {
     found.map_or(id, |&(requester, first, _)| requester + (id - first)) as u16
 }
 
+/// The IOMMU as a PCI function (rv-iommu-2): its class, as the
+/// specification gives it for the PCIe form (base class 08h "system
+/// peripheral", subclass 06h "IOMMU", programming interface 00h), and
+/// its registers in BAR 0 - the same registers as the
+/// system-bus form's. QEMU's `riscv-iommu-pci` is Red Hat's 1b36:0014
+/// (hw/riscv/riscv-iommu-pci.c). The class is what is checked: the
+/// tree names the function, and a function of another class there is
+/// not taken for an IOMMU.
+pub const PCI_CLASS: (u8, u8, u8) = (0x08, 0x06, 0x00);
+pub const PCI_REGISTERS_BAR: usize = 0;
+
+/// Whether a function of this class is a RISC-V IOMMU.
+pub const fn is_pci_iommu(class: u8, subclass: u8, prog_if: u8) -> bool {
+    class == PCI_CLASS.0 && subclass == PCI_CLASS.1 && prog_if == PCI_CLASS.2
+}
+
+/// Whether the IOMMU whose own requester ID is `own` would translate
+/// `requester`: never itself - its reads of its own tables and queues
+/// must not go through the tables it is reading - and otherwise as the
+/// host's map says.
+pub fn translates(map: &[(u32, u32, u32)], own: Option<u16>, requester: u16) -> bool {
+    own != Some(requester) && device_id(map, requester).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +632,23 @@ mod tests {
         assert_eq!(reach(&dc, &memory, 0x8100_2000, false), Err(GUEST_PAGE_FAULT_READ));
         // No context.
         assert_eq!(reach(&[0; 8], &memory, 0x8100_1000, false), Err(NO_CONTEXT));
+    }
+
+    #[test]
+    fn the_pci_form_is_known_by_its_class_and_never_translates_itself() {
+        assert!(is_pci_iommu(0x08, 0x06, 0x00));
+        // AMD-Vi's class is the same 08.06; QEMU's tree is what names a
+        // RISC-V one. Anything else is not one.
+        assert!(!is_pci_iommu(0x08, 0x06, 0x01));
+        assert!(!is_pci_iommu(0x01, 0x08, 0x02));
+        // QEMU's map leaves the IOMMU's own ID (00:01.0) out...
+        let map = [(0, 0, 8), (9, 9, 0xFFF7)];
+        assert!(!translates(&map, Some(8), 8));
+        assert!(translates(&map, Some(8), 0x10));
+        assert!(translates(&map, Some(8), 7));
+        // ...and with a map that does not, it is left out all the same.
+        assert!(!translates(&[], Some(8), 8));
+        assert!(translates(&[], Some(8), 0x10));
+        assert!(translates(&[], None, 8));
     }
 }

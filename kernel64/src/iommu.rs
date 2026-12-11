@@ -250,10 +250,11 @@ pub fn init_tree(smmu: Option<u64>, map: &[(u32, u32, u32)], doorbells: Vec<u64>
 /// device IDs the PCI host's `iommu-map` (`map`); `files`: the IMSIC's
 /// supervisor files, whose messages its MSI page tables take (None: no
 /// IMSIC in use, and a device's message is an ordinary write - which
-/// reaches nothing).
+/// reaches nothing). `own`: the IOMMU's own function, when it is a PCI
+/// one (rv-iommu-2) - `iommu` is then its BAR 0.
 #[cfg(target_arch = "riscv64")]
-pub fn init_tree(iommu: Option<u64>, map: &[(u32, u32, u32)], files: Option<kernel64::riscviommu::Files>) -> Found {
-    let found = iommu.map(|registers| riscv::find(registers, map, files));
+pub fn init_tree(iommu: Option<u64>, map: &[(u32, u32, u32)], files: Option<kernel64::riscviommu::Files>, own: Option<Address>) -> Found {
+    let found = iommu.map(|registers| riscv::find(registers, map, files, own));
     settle(found, Vec::new())
 }
 
@@ -261,8 +262,17 @@ type Units = (Vec<Box<dyn Unit>>, Vec<String>);
 
 fn settle(found: Option<Result<Units, &'static str>>, everyone: Vec<u64>) -> Found {
     match found {
-        None => Found::Nothing,
-        Some(Err(why)) => Found::Unused(why),
+        // Nothing to wait for: drivers' bus mastering may go on now
+        // (devices.rs's gate, which holds it back only where the IOMMU
+        // is a PCI function the kernel keeps - and then until `enable`).
+        None => {
+            crate::devices::iommu_decided();
+            Found::Nothing
+        }
+        Some(Err(why)) => {
+            crate::devices::iommu_decided();
+            Found::Unused(why)
+        }
         Some(Ok((units, lines))) => {
             *STATE.lock() = Some(State::new(units, everyone));
             Found::Units(lines)
@@ -387,6 +397,10 @@ pub fn enable() -> bool {
         all &= unit.enable();
     }
     state.on = all;
+    drop(held);
+    // Translating now (or, if a unit would not, never going to be):
+    // drivers' bus mastering may go on (devices.rs's gate).
+    crate::devices::iommu_decided();
     all
 }
 
