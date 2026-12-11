@@ -1315,12 +1315,10 @@ pub mod init {
     /// Added to `kind`: the program may write the kernel's log (K111,
     /// startup::LOG) - init passes on what it may.
     pub const LOG: u8 = 0x10;
-    /// Added to `kind`: one more handle, after the descriptors' and
-    /// before the reply's - a group of processes (K100, SchedGroup) to
-    /// start the program in, as startup::GROUP: the shell's job's. Without
-    /// it, init starts the program in a group of its own among the
-    /// sessions'.
-    pub const GROUP: u8 = 0x08;
+    // A group of processes to start the program in (K100) is not a
+    // `kind` bit but `flags`' startup::GROUP: see `Run`. Every bit of
+    // `kind` is spoken for - the two kinds, and 0x04 to 0x80 - and 0x08
+    // is the debugger's (start it stopped, K262).
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -1338,9 +1336,24 @@ pub mod init {
         Some(length)
     }
 
+    /// A start request, as sent to init:
+    ///
+    ///   [kind] [flags, 2 bytes, little-endian] [name length] [name]
+    ///   [directory length] [directory] [file length] [file] [arguments]
+    ///
+    /// `kind` is BUILT_IN or IMAGE, with the request's own bits above
+    /// them. `flags` are startup flags (`super::startup`): the startup
+    /// handles that come with it (bits 0 to 7, init checks them against
+    /// the handles), and startup::GROUP (bit 10): a group of processes
+    /// (K100, SchedGroup) to start the program in - one more handle,
+    /// after the descriptors' and before the reply's, the shell's job's.
+    /// Without GROUP, init starts the program in a group of its own
+    /// among the sessions'. Two bytes since GROUP moved here from
+    /// `kind`, which has no bit left for it: the startup flags' bits 8
+    /// to 15 are where any later request bit of this sort goes.
     pub struct Run<'a> {
         pub kind: u8,
-        pub flags: u8,
+        pub flags: u16,
         pub name: &'a str,
         pub directory: &'a str,
         pub file: &'a str,
@@ -1351,12 +1364,13 @@ pub mod init {
         /// The kind without REPLY, ENVIRONMENT and DESCRIPTORS:
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
-            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | GROUP)
+            self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG)
         }
 
-        /// Whether a group of processes comes with it (GROUP).
+        /// Whether a group of processes comes with it (startup::GROUP in
+        /// `flags`).
         pub fn has_group(&self) -> bool {
-            self.kind & GROUP != 0
+            u64::from(self.flags) & super::startup::GROUP != 0
         }
 
         /// Whether the program is to write the kernel's log too (LOG).
@@ -1388,12 +1402,13 @@ pub mod init {
         /// Lays the request out in `out`; its length, or None if it
         /// does not fit.
         pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-            let length = 2 + 3 + self.name.len() + self.directory.len() + self.file.len() + self.arguments.len();
+            let length = 3 + 3 + self.name.len() + self.directory.len() + self.file.len() + self.arguments.len();
             if length > out.len() {
                 return None;
             }
-            out[..2].copy_from_slice(&[self.kind, self.flags]);
-            let mut at = 2;
+            out[0] = self.kind;
+            out[1..3].copy_from_slice(&self.flags.to_le_bytes());
+            let mut at = 3;
             // Each string after a byte saying how long it is.
             for text in [self.name, self.directory, self.file] {
                 out[at] = u8::try_from(text.len()).ok()?;
@@ -1405,7 +1420,8 @@ pub mod init {
         }
 
         pub fn decode(message: &'a [u8]) -> Option<Run<'a>> {
-            let (&[kind, flags], mut rest) = message.split_first_chunk::<2>()?;
+            let (&[kind, low, high], mut rest) = message.split_first_chunk::<3>()?;
+            let flags = u16::from_le_bytes([low, high]);
             let mut text = || -> Option<&'a str> {
                 let (&length, after) = rest.split_first()?;
                 let (text, after) = after.split_at_checked(length as usize)?;
@@ -1421,7 +1437,7 @@ pub mod init {
                 let (said, rest) = arguments.split_first_chunk::<2>()?;
                 rest.split_at_checked(usize::from(u16::from_le_bytes(*said)))?;
             }
-            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | GROUP), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
+            matches!(kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG), BUILT_IN | IMAGE).then_some(Run { kind, flags, name, directory, file, arguments })
         }
     }
 }
@@ -4212,12 +4228,12 @@ mod tests {
     }
 
     /// K100: a run request may carry a group of processes - still an
-    /// image or a built-in program, its group a kind bit of its own; and
-    /// startup's GROUP moves no other startup handle.
+    /// image or a built-in program, its group startup::GROUP in `flags`;
+    /// and startup's GROUP moves no other startup handle.
     #[test]
     fn a_run_with_a_group_is_still_a_program() {
         use super::init::*;
-        let run = Run { kind: BUILT_IN | LOG | GROUP, flags: 0, name: "hello", directory: "", file: "", arguments: b"" };
+        let run = Run { kind: BUILT_IN | LOG, flags: super::startup::GROUP as u16, name: "hello", directory: "", file: "", arguments: b"" };
         let mut out = [0u8; 64];
         let n = run.encode(&mut out).unwrap();
         let back = Run::decode(&out[..n]).unwrap();
@@ -4227,6 +4243,43 @@ mod tests {
         let all = startup::HANDLES | startup::GROUP;
         assert_eq!(startup::index(all, startup::DESCRIPTORS), Some(6));
         assert_eq!(startup::index(all, startup::GROUP), None, "GROUP's handle is the last, not by index");
+    }
+
+    /// K100 with every other request bit: a group (startup::GROUP, in
+    /// `flags`) and each set of `kind`'s request bits decode to the same
+    /// request - the group seen only by `has_group`, the bits only by
+    /// theirs, the kind the same. And a group uses no bit of `kind`:
+    /// 0x04 and 0x08 are J57's EXEC and K262's STOPPED, on their own
+    /// branches. Merged with them, they go in `BITS` and their checks
+    /// below (docs/merge-plans/sched.md says how).
+    #[test]
+    fn a_group_and_every_request_bit_decode_together() {
+        use super::init::*;
+        use super::startup;
+        const BITS: [u8; 4] = [REPLY, ENVIRONMENT, DESCRIPTORS, LOG];
+        let mut message = [0u8; 64];
+        for what in [BUILT_IN, IMAGE] {
+            for set in 0..1u32 << BITS.len() {
+                let bits = (0..BITS.len()).filter(|n| set & 1 << n != 0).fold(0, |all, n| all | BITS[n]);
+                for group in [false, true] {
+                    for handles in [0, startup::STDOUT | startup::STDIN, startup::KEYBOARD - 1] {
+                        let flags = (handles | if group { startup::GROUP } else { 0 }) as u16;
+                        // An environment needs its arguments' length: none.
+                        let arguments: &[u8] = if bits & ENVIRONMENT != 0 { b"\0\0" } else { b"" };
+                        let run = Run { kind: what | bits, flags, name: "hello", directory: "", file: "", arguments };
+                        let n = run.encode(&mut message).unwrap();
+                        assert_eq!(message[0] & 0x0C, 0, "a group takes no bit of kind");
+                        let back = Run::decode(&message[..n]).unwrap_or_else(|| panic!("kind {:#x} flags {flags:#x}", what | bits));
+                        assert_eq!((back.kind, back.flags, back.what()), (what | bits, flags, what));
+                        assert_eq!(back.has_group(), group);
+                        assert_eq!(back.replies_apart(), bits & REPLY != 0);
+                        assert_eq!(back.has_descriptors(), bits & DESCRIPTORS != 0);
+                        assert_eq!(back.may_log(), bits & LOG != 0);
+                        assert_eq!(u64::from(back.flags) & startup::HANDLES, handles, "the handles' bits as sent");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4509,7 +4562,8 @@ mod tests {
         let run = Run { kind: IMAGE, flags: 5, name: "cat", directory: "", file: "/cat", arguments: b"notes welcome" };
         let mut message = [0u8; 64];
         let length = run.encode(&mut message).unwrap();
-        assert_eq!(length, 3 + 3 + 1 + 1 + 4 + 13);
+        // The header (3), the texts' lengths (3), "cat", "/cat", the rest.
+        assert_eq!(length, 3 + 3 + 3 + 4 + 13);
         let back = Run::decode(&message[..length]).unwrap();
         assert_eq!((back.kind, back.flags, back.name, back.arguments), (IMAGE, 5, "cat", &b"notes welcome"[..]));
         assert_eq!((back.directory, back.file), ("", "/cat"));
@@ -4555,7 +4609,7 @@ mod tests {
         let back = Run::decode(&message[..length]).unwrap();
         assert_eq!((back.what(), back.replies_apart()), (BUILT_IN, false));
         // REPLY alone is no kind.
-        assert!(Run::decode(b"\x80\x00\x03cat\x00\x00").is_none());
+        assert!(Run::decode(b"\x80\x00\x00\x03cat\x00\x00").is_none());
     }
 
     #[test]
@@ -4563,7 +4617,7 @@ mod tests {
         let run = Run { kind: IMAGE, flags: 5, name: "cat", directory: "docs/notes", file: "/cat", arguments: b"today" };
         let mut message = [0u8; 64];
         let length = run.encode(&mut message).unwrap();
-        assert_eq!(length, 3 + 3 + 1 + 10 + 1 + 4 + 5);
+        assert_eq!(length, 3 + 3 + 3 + 10 + 4 + 5);
         let back = Run::decode(&message[..length]).unwrap();
         assert_eq!((back.name, back.directory, back.file, back.arguments), ("cat", "docs/notes", "/cat", &b"today"[..]));
         // A directory and no arguments: the two are not confused.
@@ -4588,8 +4642,8 @@ mod tests {
     #[test]
     fn a_run_request_that_does_not_fit_is_refused() {
         let run = Run { kind: IMAGE, flags: 0, name: "cat", directory: "", file: "", arguments: b"notes" };
-        assert_eq!(run.encode(&mut [0u8; 12]), None);
-        assert_eq!(run.encode(&mut [0u8; 13]), Some(13));
+        assert_eq!(run.encode(&mut [0u8; 13]), None);
+        assert_eq!(run.encode(&mut [0u8; 14]), Some(14));
         let long = "n".repeat(256);
         let run = Run { kind: IMAGE, flags: 0, name: &long, directory: "", file: "", arguments: b"" };
         assert_eq!(run.encode(&mut [0u8; 512]), None);
@@ -4598,7 +4652,7 @@ mod tests {
         let run = Run { kind: IMAGE, flags: 0, name: "cat", directory: "d", file: "/d/cat", arguments: b"" };
         let length = run.encode(&mut message).unwrap();
         assert!(Run::decode(&message[..length - 1]).is_none());
-        assert!(Run::decode(&message[..2 + 4 + 2]).is_none());
+        assert!(Run::decode(&message[..3 + 4 + 2]).is_none());
     }
 
     #[test]
@@ -4608,20 +4662,21 @@ mod tests {
         for bad in [
             &b""[..],
             b"\x01\x00",                // cut short
-            b"\x01\x00\x00",            // no name
-            b"\x01\x00\x05cat",         // the name claims more than there is
-            b"\x01\x00\x03cat",         // no directory length (the request before directories)
-            b"\x01\x00\x03cat\x04doc",  // the directory claims more than there is
-            b"\x01\x00\x03cat\x02\xff\xfe", // a directory that is not text
-            b"\x01\x00\x03cat\x00",     // no file length (the request before files)
-            b"\x01\x00\x03cat\x00\x04/ca", // the file claims more than there is
-            b"\x01\x00\x03cat\x00\x02\xff\xfe", // a file that is not text
-            b"\x03\x00\x03cat",         // no such kind
-            b"\x01\x00\x02\xff\xfe",    // a name that is not text
+            b"\x01\x00\x00\x00",        // no name
+            b"\x01\x00\x03cat\x00\x00",  // the old two-byte header: "c" read as a name's length
+            b"\x01\x00\x00\x05cat",         // the name claims more than there is
+            b"\x01\x00\x00\x03cat",         // no directory length (the request before directories)
+            b"\x01\x00\x00\x03cat\x04doc",  // the directory claims more than there is
+            b"\x01\x00\x00\x03cat\x02\xff\xfe", // a directory that is not text
+            b"\x01\x00\x00\x03cat\x00",     // no file length (the request before files)
+            b"\x01\x00\x00\x03cat\x00\x04/ca", // the file claims more than there is
+            b"\x01\x00\x00\x03cat\x00\x02\xff\xfe", // a file that is not text
+            b"\x03\x00\x00\x03cat",         // no such kind
+            b"\x01\x00\x00\x02\xff\xfe",    // a name that is not text
             b"run hello",               // the old, text request
         ] {
             assert!(Run::decode(bad).is_none(), "{bad:?}");
         }
-        assert!(Run::decode(b"\x01\x00\x03cat\x00\x00").is_some());
+        assert!(Run::decode(b"\x01\x00\x00\x03cat\x00\x00").is_some());
     }
 }
