@@ -14,7 +14,9 @@
 #   tlsget 10.0.2.2 RSA taaj.test rsa-root.der
 #                       RSA: a 4096-bit root, 2048-bit intermediate and
 #                       leaf (PKCS #1 v1.5 signatures), the server's
-#                       CertificateVerify RSA-PSS
+#                       CertificateVerify RSA-PSS. This s_server takes
+#                       only X25519MLKEM768 (TheTaaJ mlkem-1): tlsget's
+#                       hybrid share, ML-KEM-768 and X25519.
 #   tlsget 10.0.2.2 EC taaj.test ec-root.der
 #                       ECDSA: a P-384 root and intermediate, a P-256
 #                       leaf; CertificateVerify ECDSA P-256. This
@@ -29,13 +31,15 @@
 #
 # And the machine as the server (TheTaaJ tls-3), first:
 #
-#   tlsserve 8443 1 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der
+#   tlsserve 8443 2 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der
 #                       TLS 1.3 with an ECDSA P-256 key, its CertificateVerify
 #                       ecdsa_secp256r1_sha256; the host's `openssl s_client`,
 #                       through a port QEMU forwards, checks the chain up to
 #                       ec-root.pem and the name, and gets the page. Its
 #                       key share is P-256's (-groups P-256, tls-4), which
-#                       tlsserve takes, and s_client names
+#                       tlsserve takes, and s_client names. A second
+#                       s_client sends only X25519MLKEM768's (mlkem-1):
+#                       tlsserve encapsulates to its ML-KEM key
 
 set -u
 ARCH=$1
@@ -88,7 +92,7 @@ server() {
 }
 rm -f "$LOG"
 rsa_port=$(free_port)
-server rsa- rsa-intermediate "$rsa_port"
+server rsa- rsa-intermediate "$rsa_port" -groups X25519MLKEM768
 ec_port=$(free_port)
 server ec- ec-intermediate "$ec_port" -groups P-256
 ec384_port=$(free_port)
@@ -106,12 +110,15 @@ python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.e
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    printf "GET / HTTP/1.0\r\n\r\n" | timeout 60 openssl s_client -tls1_3 -connect "127.0.0.1:$port" -CAfile "$certs/ec-root.pem" \
-        -servername taaj.test -verify_hostname taaj.test -verify_return_error -ign_eof -groups P-256 > "$log.sclient" 2>&1
+    for groups in P-256 X25519MLKEM768; do
+        printf "GET / HTTP/1.0\r\n\r\n" | timeout 60 openssl s_client -tls1_3 -connect "127.0.0.1:$port" -CAfile "$certs/ec-root.pem" \
+            -servername taaj.test -verify_hostname taaj.test -verify_return_error -ign_eof -groups $groups > "$log.sclient-$groups" 2>&1
+    done
+    mv "$log.sclient-P-256" "$log.sclient"
 ' helper "$LOG" "$CERTS" "$https_port" &
 servers="$servers $!"
 
-KEYS="$(keys 'tlsserve 8443 1 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der') ret see~~:tlsserve:,1,connections,served ~ \
+KEYS="$(keys 'tlsserve 8443 2 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der') ret see~~:tlsserve:,2,connections,served ~ \
 $(keys "tlsget 10.0.2.2 $rsa_port taaj.test rsa-root.der") ret ~~ \
 $(keys "tlsget 10.0.2.2 $ec_port taaj.test ec-root.der") ret ~~ \
 $(keys "tlsget 10.0.2.2 $ec384_port taaj.test ec-root.der") ret ~~ \
@@ -128,7 +135,7 @@ else
 fi
 
 checked=$(grep -ac '^tlsget: TLS 1\.3 with taaj\.test, [A-Za-z0-9]*; its certificate checked' "$LOG")
-[ "$checked" -eq 3 ] || fail "tlsget made $checked TLS connections with a checked chain, not 3 (RSA, ECDSA P-256 after a HelloRetryRequest for a P-256 share, ECDSA P-384; s_server: $LOG.*server)"
+[ "$checked" -eq 3 ] || fail "tlsget made $checked TLS connections with a checked chain, not 3 (RSA over X25519MLKEM768, ECDSA P-256 after a HelloRetryRequest for a P-256 share, ECDSA P-384; s_server: $LOG.*server)"
 [ "$(grep -ac '^HTTP/1\.0 200 ok' "$LOG")" -eq 3 ] || fail "tlsget did not get each s_server's page"
 [ "$(grep -ac '^tlsget: [0-9]* bytes, and the server closed it in order' "$LOG")" -eq 3 ] || fail "tlsget's connections did not end in order"
 said '^tlsget: refused: a certificate signed by no one trusted' "the RSA chain was taken under the ECDSA root"
@@ -139,9 +146,11 @@ sclient() {
     grep -aEq "$1" "$LOG.sclient" 2>/dev/null || { echo "--- s_client said:"; cat "$LOG.sclient" 2>/dev/null; fail "$2"; }
 }
 said '^tlsserve: served a page over TLS 1\.3' "tlsserve did not serve the page"
-said '^tlsserve: 1 connections served' "tlsserve did not end after its one connection"
+said '^tlsserve: 2 connections served' "tlsserve did not end after its two connections"
 sclient 'Verify return code: 0 \(ok\)' "s_client did not verify tlsserve's ECDSA chain up to ec-root.pem"
 sclient 'Peer signature type: (ecdsa_secp256r1_sha256|ECDSA)' "tlsserve's CertificateVerify was not ECDSA"
 sclient 'hello over TLS from TheTaaJ' "s_client did not get tlsserve's page"
 sclient '(group|Temp Key).*(secp256r1|prime256v1|P-256)' "tlsserve did not take s_client's P-256 key share"
+grep -aq 'Negotiated TLS1.3 group: X25519MLKEM768' "$LOG.sclient-X25519MLKEM768" 2>/dev/null || { cat "$LOG.sclient-X25519MLKEM768" 2>/dev/null; fail "tlsserve did not take s_client's X25519MLKEM768 key share"; }
+grep -aq 'hello over TLS from TheTaaJ' "$LOG.sclient-X25519MLKEM768" || fail "s_client did not get tlsserve's page over X25519MLKEM768"
 exit 0
