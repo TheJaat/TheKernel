@@ -25,6 +25,11 @@
 #                            case, a function, $((...)), exec 3<, read
 #                            <&3, a here-document, a group's output a
 #                            file, set -e
+#   with programs sh posix.sh -v -o out file
+#                            J120-J123: an EXIT trap, an alias, local,
+#                            readonly kept in a copy of the shell,
+#                            getopts, command -v, type, umask, ulimit,
+#                            set -o pipefail - and exit's status kept
 #   with programs sh -c 'a &'   refused: not in this shell yet
 #   with programs make       four recipes with <, >, |, 2>&1, ;, $(...)
 #                            and a for loop
@@ -118,6 +123,26 @@ set -e
 pipes exit 3
 echo "not reached"
 EOF
+cat > "$WORK/posix.sh" <<'EOF'
+# POSIX's builtins, and bash's local and pipefail (J120-J123).
+trap 'echo "trap: exit $?"' EXIT
+alias say='echo said:'
+say alias
+f() { local v=inner; echo "local: $v"; }
+v=outer; f; echo "after: $v"
+readonly r=1
+( r=2 ) || echo "readonly: kept"
+while getopts vo: opt; do echo "opt: $opt${OPTARG:+ $OPTARG}"; done
+shift $((OPTIND - 1)); echo "rest: $*"
+command -v pipes
+type cd
+umask 027; umask
+echo "files: $(ulimit -n)"
+set -o pipefail
+pipes exit 3 | pipes count
+echo "pipefail: $?"
+exit 4
+EOF
 python3 -I -c 'import sys; sys.stdout.write("".join(chr(97 + n % 26) for n in range(4999)) + "\n")' > "$WORK/in.txt"
 
 put() {
@@ -131,12 +156,13 @@ put make "$MAKE"
 put cat "$CAT"
 put sh "$SH"
 "$TFSTOOL" mkdir "$DISK" t > /dev/null || fail "cannot make t on the disk"
-for file in Makefile in.txt env.mk script.sh; do put "t/$file" "$WORK/$file"; done
+for file in Makefile in.txt env.mk script.sh posix.sh; do put "t/$file" "$WORK/$file"; done
 
 steps="$(keys 'cd t') ret ~"
 steps="$steps $(keys 'echo == checks ==') ret ~ $(keys 'with programs pipes') ret ~~ ~~ ~~"
 steps="$steps $(keys 'echo == typed ==') ret ~ $(keys "with programs sh -c 'echo a && echo b; false || echo c'") ret ~"
 steps="$steps $(keys 'echo == script ==') ret ~ $(keys "with programs sh script.sh one 'two words'") ret ~~"
+steps="$steps $(keys 'echo == posix ==') ret ~ $(keys "with programs sh posix.sh -v -o out file") ret ~~"
 steps="$steps $(keys 'echo == missing ==') ret ~ $(keys "with programs sh -c 'a &'") ret ~"
 steps="$steps $(keys 'echo == make ==') ret ~ $(keys 'with programs make') ret ~~"
 steps="$steps $(keys 'echo == again ==') ret ~ $(keys 'with programs make') ret ~"
@@ -181,6 +207,11 @@ for line in 'args: 2 \[one\] \[two words\] script\.sh' '/t/sub' 'counted: 5000 b
 done
 has script '"sh" exited with code 3' "set -e did not stop the script at pipes exit 3"
 part script | grep -aq 'not reached' && fail "the script went on after a failure, with set -e"
+for line in 'said: alias' 'local: inner' 'after: outer' 'sh: r: is read only' 'readonly: kept' 'opt: v' 'opt: o out' \
+    'rest: file' '/pipes' 'cd is a special shell builtin' '0027' 'files: 32' 'pipefail: 3' 'trap: exit 4'; do
+    has posix "^$line\$" "posix.sh did not say: $line"
+done
+has posix '"sh" exited with code 4' "posix.sh's exit 4 was not its status after the EXIT trap"
 has missing '^sh: running a command in the background, &, is not in this shell yet$' "sh did not refuse &"
 has missing '"sh" exited with code 2' "sh did not exit with code 2 for &"
 has make '"make" exited with code 0' "make did not exit with code 0"
@@ -212,4 +243,4 @@ INSIDE=a-directory-of-forty-bytes-in-its-name.d/a-file-name-of-fifty-bytes-made-
 "$TFSTOOL" dump "$DISK" > "$WORK/dump.txt" || fail "the disk does not dump clean"
 grep -qE '^format version ([5-9]|[1-9][0-9]):' "$WORK/dump.txt" || fail "the disk did not become version 5 or later"
 
-echo "pipes on TheTaaJ ($ARCH): $CHECKS checks of pipes, file actions, system, sh, popen and the environment passed; sh ran a list and a script with if, for, while read, case, a function, exec 3< and a here-document; make ran recipes with <, >, |, 2>&1, \$(...) and a loop; names of up to 64 bytes on the disk"
+echo "pipes on TheTaaJ ($ARCH): $CHECKS checks of pipes, file actions, system, sh, popen and the environment passed; sh ran a list and a script with if, for, while read, case, a function, exec 3< and a here-document, and trap, alias, local, readonly, getopts, command -v, type, umask, ulimit and pipefail; make ran recipes with <, >, |, 2>&1, \$(...) and a loop; names of up to 64 bytes on the disk"
