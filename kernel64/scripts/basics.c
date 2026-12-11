@@ -284,6 +284,22 @@ static int finish(pid_t child, int output)
     return status;
 }
 
+/* How many handles this program holds: /proc/self/status's Handles
+ * (the kernel's count); -1 if it cannot be read. */
+static long handles_now(void)
+{
+    FILE *status = fopen("/proc/self/status", "r");
+    if (!status)
+        return -1;
+    char line[128];
+    long handles = -1;
+    while (fgets(line, sizeof line, status))
+        if (strncmp(line, "Handles:", 8) == 0)
+            handles = atol(line + 8);
+    fclose(status);
+    return handles;
+}
+
 static void children_checks(void)
 {
     int output, status;
@@ -310,6 +326,43 @@ static void children_checks(void)
     check(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "a bad pointer not caught: SIGSEGV ends it");
 
     check(kill(getpid() + 1000, SIGTERM) == -1 && errno == EPERM, "kill of a process not its own: EPERM");
+
+    /* Each child in a group of processes beside this program (K100,
+     * posix_spawn's abi::init::GROUP, spawn-group-1): the request with
+     * the group is taken (the kernel makes the child in it, or refuses),
+     * and the group's handle goes with it - none is left here, however
+     * many are started. (Which group a process is in, the kernel shows
+     * nowhere a program can read.) */
+    handles_now(); /* once first: anything libc keeps from reading /proc */
+    long handles_before = handles_now();
+    int started = 0;
+    for (int n = 0; n < 40; n++) {
+        int quick;
+        pid_t one = start("child-quick", &quick);
+        if (one > 0) {
+            started++;
+            finish(one, quick);
+        }
+    }
+    check(started == 40, "posix_spawn with a group: 40 children started and ended");
+    long handles_after = handles_now();
+    check(handles_before > 0 && handles_after == handles_before, "and not one handle left behind (/proc/self/status: Handles)");
+    char *quick_argv[] = {"basics", "child-quick", NULL};
+    char *no_environment[] = {NULL};
+    pid_t with = -1;
+    int ends[2];
+    pipe(ends);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    int failed = posix_spawnp(&with, "basics", &actions, NULL, quick_argv, no_environment);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    char quick_said = 0;
+    check(failed == 0 && read(ends[0], &quick_said, 1) == 1 && quick_said == 'r', "and with no environment (the request's other form)");
+    close(ends[0]);
+    if (failed == 0)
+        waitpid(with, &status, 0);
 }
 
 static void on_term(int signal)
@@ -327,6 +380,10 @@ static void on_abort(int signal)
 
 static int child(const char *what)
 {
+    if (strcmp(what, "child-quick") == 0) {
+        write(1, "r", 1);
+        return 0;
+    }
     if (strcmp(what, "child-catch") == 0)
         signal(SIGTERM, on_term);
     if (strcmp(what, "child-abort") == 0) {
