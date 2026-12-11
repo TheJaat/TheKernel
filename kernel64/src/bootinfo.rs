@@ -201,6 +201,20 @@ impl BootInfo {
         unsafe { c_string(self.loader_name) }.unwrap_or("(unnamed)")
     }
 
+    /// SMBIOS's entry point (K227), if the loader passed one: a field
+    /// after the 136 bytes every loader writes, there only when `size`
+    /// says so - a kernel started by an older loader gets None, and
+    /// looks for the table itself.
+    pub fn smbios(&self) -> Option<u64> {
+        if (self.size as usize) < size_of::<BootInfo>() + size_of::<u64>() {
+            return None;
+        }
+        // SAFETY: `size` says the loader wrote these 8 bytes, right after
+        // the structure this reference covers, in the same block.
+        let address = unsafe { (self as *const BootInfo).cast::<u8>().add(size_of::<BootInfo>()).cast::<u64>().read_unaligned() };
+        (address != 0).then_some(address)
+    }
+
     pub fn command_line(&self) -> Option<&'static str> {
         // SAFETY: as above.
         unsafe { c_string(self.command_line) }.filter(|line| !line.is_empty())

@@ -47,6 +47,9 @@ pub mod debug;
 /// The kernel's symbol table: its format and lookup, shared by the
 /// kernel's backtraces and the profiler (TheTaaJ K140).
 pub mod symbols;
+/// What the machine is: `machine_info`'s text, its keys, and how to read
+/// it (TheTaaJ K227).
+pub mod machine;
 
 pub mod call {
     /// exit(code) - ends the process. Never returns.
@@ -472,6 +475,18 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// machine_info(system, out, capacity) -> length - what the machine
+    /// is (K227): its CPU, its firmware's description of it (SMBIOS on a
+    /// PC, the device tree on AArch64), the loader, and every PCI
+    /// function with the program driving it - as `key=value` lines of
+    /// text (`machine`: the keys, and how to read them). Writes the
+    /// text at `out` if it fits in `capacity` bytes, and returns its
+    /// length either way: a length over `capacity` means nothing was
+    /// written - ask again with that much room. `system`: a handle to
+    /// the system, any rights (this only looks). A new call, not a
+    /// longer SystemInfo: a program built for SYSTEM_INFO's 11 words
+    /// gets 11 words, whatever kernel it runs on.
+    pub const MACHINE_INFO: u64 = 74;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
