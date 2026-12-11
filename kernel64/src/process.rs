@@ -106,6 +106,9 @@ pub struct Process {
     /// and only it, does the ending. Separate from `exit_code`, which is
     /// published last, once the ending is done (see there).
     ending: AtomicBool,
+    /// Set once its end's watchers have all been sent their signals,
+    /// after the code (kernel64::ends, wake-lost-1).
+    told: kernel64::ends::Told,
     /// The CPU time its threads have used, in nanoseconds: added to by
     /// threads.rs when one of them leaves a CPU and at every tick
     /// (clock::PROCESS_CPU, journal entry 114).
@@ -414,10 +417,12 @@ impl Process {
         self.cpu_ns.fetch_add(nanoseconds, Ordering::Relaxed);
     }
 
-    /// The exit code, once the process has ended.
+    /// The exit code, once the process has ended - never one whose
+    /// watchers are not all signalled yet: it waits for the end's last
+    /// step (kernel64::ends, `end_current`; wake-lost-1).
     pub fn exit_code(&self) -> Option<i64> {
         let code = self.exit_code.load(Ordering::Acquire);
-        (code != RUNNING).then_some(code)
+        kernel64::ends::seen((code != RUNNING).then_some(code), &self.told)
     }
 
     /// Whether someone has asked for this process to end.
@@ -1430,6 +1435,7 @@ fn load_from(
         tables: IrqLock::new(Some(tables)),
         exit_code: AtomicI64::new(RUNNING),
         ending: AtomicBool::new(false),
+        told: kernel64::ends::Told::new(),
         cpu_ns: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
         sched_affinity: AtomicU64::new(u64::MAX),
@@ -1636,26 +1642,44 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
             process.close_all_handles();
             // No longer counted against whoever started it (K103).
             drop(process.started_by.lock().take());
-            // Whoever asked to be told (SIGCHLD to a parent): sent before
-            // the exit code is published. A parent waiting for this
-            // child (PROCESS_WAIT, object_wait) returns as soon as it
-            // sees the code - woken, or re-checking on another CPU at
-            // any moment - and must find its SIGCHLD already pending, so
-            // that the handler runs before its wait returns. Publishing
-            // the code first, as this once did, left a window between
-            // the two: under KVM a parent's waitid returned in it, its
-            // handler not yet run (journal entry 105). The list is taken
-            // out of the lock (sending can take the watcher's locks) and
-            // left None, so a watcher who comes now is told at once.
-            let notify = process.notify.lock().take().unwrap_or_default();
-            for (watcher, signal) in notify {
-                if let Some(watcher) = watcher.upgrade() {
-                    send_signal(&watcher, signal);
-                }
-            }
-            // Only now is the end seen: the code, then the wake-up (a
-            // waker changes what the condition reads first).
-            process.exit_code.store(code, Ordering::Release);
+            // The end is told in one order (kernel64::ends, wake-lost-1):
+            // the exit code published, then the watchers' signals sent
+            // (SIGCHLD to a parent), then the end marked told; whoever
+            // reads the code (`exit_code`) waits for the mark. So a
+            // parent's waitid never returns before its SIGCHLD is pending
+            // (journal entry 105, which sent the signals first for that),
+            // and a SIGCHLD handler's waitpid(WNOHANG) always finds the
+            // code (TheJat-WSL's mailbox 38: with the signals first, a
+            // handler on another CPU looked in between, got 0, and its
+            // child was never reaped). Interrupts are off for the three
+            // steps, and nothing in them waits: the readers spinning on
+            // the mark wait only for this CPU, running.
+            //
+            // The list is taken under its lock with the code published in
+            // the same hold: a watcher that finds it gone (`notify_on_end`)
+            // and signals itself at once then also finds the code. The
+            // watchers are dropped after: the last reference to one would
+            // free its tables, which is not for interrupts off.
+            let were_enabled = crate::arch::disable_interrupts();
+            let watchers = kernel64::ends::end(
+                || {
+                    let mut list = process.notify.lock();
+                    process.exit_code.store(code, Ordering::Release);
+                    let notify = list.take().unwrap_or_default();
+                    drop(list);
+                    notify.into_iter().filter_map(|(watcher, signal)| watcher.upgrade().map(|w| (w, signal))).collect::<Vec<(Arc<Process>, u64)>>()
+                },
+                |watchers| {
+                    for (watcher, signal) in watchers {
+                        send_signal(watcher, *signal);
+                    }
+                },
+                &process.told,
+            );
+            crate::arch::restore_interrupts(were_enabled);
+            drop(watchers);
+            // Then the wake-up: a waker changes what the condition reads
+            // first.
             EXITS.wake_all();
         }
     }
