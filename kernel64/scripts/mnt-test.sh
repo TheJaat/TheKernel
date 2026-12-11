@@ -52,7 +52,7 @@ keys() {
 
 KEYS="$(keys 'ls /mnt') ret ~ $(keys 'cat /mnt/hello.txt') ret ~ $(keys 'cat /mnt/alongername.text') ret ~ \
 $(keys 'write /mnt/made.txt written by taaj') ret ~ $(keys 'mkdir /mnt/made') ret ~ $(keys 'cp /mnt/hello.txt /mnt/made/copy.txt') ret ~ \
-$(keys 'rm /mnt/dir/note.txt') ret ~ $(keys 'ls /mnt/made') ret ~"
+$(keys 'rm /mnt/dir/note.txt') ret ~ $(keys 'ls /mnt/made') ret ~ $(keys 'df') ret ~ $(keys 'df /mnt /tmp') ret ~"
 
 # A FAT volume's files, made here: at OFFSET bytes into FILE.
 fill() {
@@ -87,13 +87,19 @@ boot() {
     said '^hello from the host' "cat did not read hello.txt"
     said '^a name longer than eight and three' "cat did not read the file with a long name"
     said ' copy\.txt.?$' "ls /mnt/made did not list the copy"
+    # df (K227): the volume's size as mnt found it, /'s too, and /tmp's
+    # files in memory, which cannot say.
+    total=$(grep -aoE "[0-9]+ of [0-9]+ KiB free, at /mnt" "$log" | head -1 | sed -E 's/.* of ([0-9]+) KiB.*/\1/')
+    said "^ +$total +[0-9]+ +[0-9]+ +[0-9]+% /mnt.?\$" "df did not say /mnt's size as mnt found it ($total KiB)"
+    said '^ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+% /.?$' "df did not say /'s size"
+    said '^ +- +- +- +- /tmp \(cannot say\).?$' "df /tmp did not say it cannot say"
     MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" ::/made.txt 2>/dev/null | grep -q '^written by taaj$' || fail "$what: made.txt is not on the disk as written"
     MTOOLS_SKIP_CHECK=1 mtype -i "$file@@$offset" ::/made/copy.txt 2>/dev/null | grep -q '^hello from the host$' || fail "$what: the copy is not on the disk"
     MTOOLS_SKIP_CHECK=1 mdir -i "$file@@$offset" ::/dir 2>/dev/null | grep -qi 'note' && fail "$what: dir/note.txt was not removed"
     dd if="$file" of="$file.volume" bs=512 skip=$((offset / 512)) 2>/dev/null
     fsck.fat -n "$file.volume" > "$log.fsck" 2>&1 || { cat "$log.fsck"; fail "$what: fsck.fat found the volume damaged"; }
     rm -f "$file.volume"
-    echo "mnt: $what: read, written, and clean by fsck.fat"
+    echo "mnt: $what: read, written, its size said by df, and clean by fsck.fat"
 }
 
 # 1: one FAT32 volume, the whole disk.
