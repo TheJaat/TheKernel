@@ -578,7 +578,8 @@ pub mod memory_map {
 }
 
 pub mod port {
-    /// `what`: forget the key.
+    /// `what`: forget the key. Shares its numbers with `wait`'s kinds
+    /// (READY 0, WRITABLE 1, JOB 3): a new kind must not be 2.
     pub const UNBIND: u64 = 2;
     /// Keys one port may have.
     pub const BINDINGS_MAX: usize = 4096;
@@ -595,8 +596,10 @@ pub mod wait {
     /// `wait_events::OPTIONS` then tells. Reading it takes nothing: the
     /// stop stays to be told, so a wait for READY and JOB on one
     /// process sees the same. For a shell waiting for its jobs, its
-    /// keys and its channels at once (k45-shell-1).
-    pub const JOB: u64 = 2;
+    /// keys and its channels at once (k45-shell-1). 3, not 2: port_bind
+    /// takes its `what` from these kinds, and 2 there is
+    /// `port::UNBIND`.
+    pub const JOB: u64 = 3;
     /// No deadline.
     pub const FOREVER: u64 = u64::MAX;
 }
@@ -4385,6 +4388,18 @@ mod tests {
 
     /// K45: the system bit is past every handle count and apart from the
     /// debugger's; the wait's options and events are distinct.
+    /// port_bind takes its `what` from `wait`'s kinds and `port::UNBIND`:
+    /// each must be its own (k45-shell-1 first gave JOB UNBIND's 2).
+    #[test]
+    fn wait_kinds_and_unbind_are_each_their_own() {
+        let kinds = [crate::wait::READY, crate::wait::WRITABLE, crate::wait::JOB, crate::port::UNBIND];
+        for (n, a) in kinds.iter().enumerate() {
+            for b in &kinds[n + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
     #[test]
     fn job_controls_bits_are_their_own() {
         use crate::wait_events::*;
