@@ -148,6 +148,20 @@ impl CpuSet {
     }
 }
 
+/// A thread's or process's CPUs into a program's buffer (K258): those
+/// there are (`cpus`), zeros in the rest. InvalidArgument, and nothing
+/// written, if one of them does not fit: a program would otherwise take
+/// the thread for kept to fewer CPUs than it is. A buffer covering every
+/// CPU in the set is enough, however short.
+pub fn affinity_to_program(set: &CpuSet, cpus: usize, out: &mut [u8]) -> Result<(), abi::Error> {
+    let set = set.among_first(cpus);
+    if set.iter().any(|cpu| cpu / 8 >= out.len()) {
+        return Err(abi::Error::InvalidArgument);
+    }
+    set.to_bytes(out);
+    Ok(())
+}
+
 /// The CPUs a program asks a thread or process to run on (K258): its
 /// buffer's set, with the CPUs that are not there (`cpus` there are)
 /// left out; refused if none is left - a thread kept to no CPU would
@@ -395,6 +409,31 @@ mod tests {
         long[SET_BYTES + 3] = 0xFF;
         long[0] = 1;
         assert_eq!(CpuSet::from_bytes(&long), CpuSet::one(0));
+    }
+
+    /// K258: a get never truncates: a CPU of the set past the buffer
+    /// is refused, one covering every CPU in it is enough.
+    #[test]
+    fn a_get_that_cannot_hold_every_cpu_is_refused() {
+        let mut set = CpuSet::one(1);
+        set.insert(70);
+        let mut short = [0xEEu8; 8];
+        assert_eq!(affinity_to_program(&set, 96, &mut short), Err(abi::Error::InvalidArgument), "CPU 70 does not fit 8 bytes");
+        assert_eq!(short, [0xEE; 8], "nothing written when refused");
+        // CPU 70 is byte 8: nine bytes hold it.
+        let mut nine = [0xEEu8; 9];
+        assert_eq!(affinity_to_program(&set, 96, &mut nine), Ok(()));
+        assert_eq!(nine, [0b10, 0, 0, 0, 0, 0, 0, 0, 1 << 6]);
+        // On a machine of 64 CPUs CPU 70 is not there: 8 bytes are enough.
+        assert_eq!(affinity_to_program(&set, 64, &mut short), Ok(()));
+        assert_eq!(short, [0b10, 0, 0, 0, 0, 0, 0, 0]);
+        // "Every CPU" on 96: 12 bytes, not fewer; a longer buffer's rest is 0.
+        assert_eq!(affinity_to_program(&CpuSet::ALL, 96, &mut [0u8; 11]), Err(abi::Error::InvalidArgument));
+        let mut long = [0xEEu8; 40];
+        assert_eq!(affinity_to_program(&CpuSet::ALL, 96, &mut long), Ok(()));
+        assert!(long[..12].iter().all(|&b| b == 0xFF) && long[12..].iter().all(|&b| b == 0));
+        // An empty buffer holds nothing.
+        assert_eq!(affinity_to_program(&CpuSet::one(0), 4, &mut []), Err(abi::Error::InvalidArgument));
     }
 
     /// K258: only the CPUs there are; none of them is refused.

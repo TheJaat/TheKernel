@@ -480,7 +480,8 @@ pub mod call {
     /// used (the kernel's CPUs, at most); the count used is returned.
     /// Setting, bits for CPUs that are not there are ignored, and a set
     /// with none that is is refused (InvalidArgument); getting, the bits
-    /// for CPUs not there are 0. SCHED_SET's and SCHED_GET's AFFINITY,
+    /// for CPUs not there are 0, and a buffer too short for one of the
+    /// CPUs in the set is refused (InvalidArgument), never cut short. SCHED_SET's and SCHED_GET's AFFINITY,
     /// a u64 of CPUs 0-63, means the same as ever.
     pub const SCHED_AFFINITY: u64 = 88;
 }

@@ -983,9 +983,10 @@ pub fn sched_affinity_call(target: u64, id: u64, op: u64, buffer: u64, length: u
                 sched::PROCESS => sched_process(id, false)?.sched_affinity_set(),
                 _ => return Err(Error::InvalidArgument),
             };
-            // "Any CPU" is kept as every bit; a program sees real ones.
+            // "Any CPU" is kept as every bit; a program sees real ones,
+            // all of them or none: a short buffer is refused, not cut.
             let mut bytes = alloc::vec![0u8; used];
-            affinity.among_first(cpus).to_bytes(&mut bytes);
+            kernel64::smp::affinity_to_program(&affinity, cpus, &mut bytes)?;
             process::copy_to_user(buffer, &bytes)?;
         }
         _ => return Err(Error::InvalidArgument),
