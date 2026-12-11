@@ -45,7 +45,7 @@ use abi::Error;
 use crate::irqlock::IrqLock;
 use crate::memory_object::MemoryObject;
 use crate::process;
-use crate::threads::{WaitQueue, Waited};
+use crate::threads::{self, WaitQueue, Waited};
 
 struct Waiter {
     /// The process's number, or a shared word's object (`Key`).
