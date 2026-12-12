@@ -1,6 +1,6 @@
 #!/bin/sh
 # crashwords-test.sh - a panic's last words, kept by the firmware (TheTaaJ
-# K224, the kernel's half; journal entry NNN): the panic handler writes
+# K224, the kernel's half; journal entry 391): the panic handler writes
 # them into the UEFI variable TaajCrash (logtap::to_firmware), and the
 # next boot's loader hands them over, the kernel logs them, and the
 # variable is gone.

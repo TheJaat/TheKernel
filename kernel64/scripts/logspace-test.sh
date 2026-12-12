@@ -1,6 +1,6 @@
 #!/bin/sh
 # logspace-test.sh - the system log never takes the last of the disk
-# (TheTaaJ logd-space-1, journal entry NNN; found by TheJat-WSL's soak,
+# (TheTaaJ logd-space-1, journal entry 453; found by TheJat-WSL's soak,
 # soak-1's Bugs 2).
 #
 #   usage: logspace-test.sh ISO DISK LOG

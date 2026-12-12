@@ -1,6 +1,6 @@
 #!/bin/sh
 # crashstop-test.sh - every way the kernel stops leaves its last words in
-# the firmware (TheTaaJ K224, crash-words-2, journal entry NNN): not only
+# the firmware (TheTaaJ K224, crash-words-2, journal entry 392): not only
 # a panic (crashwords-test.sh) but a CPU exception the kernel cannot
 # survive and init's end. All three stop in arch::halt_forever, on the CPU
 # that stopped the others, which writes the variable TaajCrash there.
