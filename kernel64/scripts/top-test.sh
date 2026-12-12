@@ -62,7 +62,7 @@ has '^usage: top \[-n TIMES\] \[-d SECONDS\]$' "top -x did not say how to use it
 has '^energy: no energy counters: (a virtual machine|not read on this architecture yet).*; profile balanced$' "energy did not say why there are no counters"
 has '^profile: balanced - the CPU.s own choice, the screen off after 10 minutes; no CPU speed control here' "profile did not show the profile"
 has '^profile: saver - the CPU kept slow, the screen off after 2 minutes; no CPU speed control here' "profile saver was not set"
-has '^profile: balanced \(auto: no battery is read yet - K17 - so balanced\)' "profile auto was not balanced"
+has '^profile: balanced \(auto: no AC adapter or battery found, so balanced\)' "profile auto was not balanced"
 has '^usage: profile \[saver\|balanced\|performance\|auto\]$' "profile turbo was not refused"
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^top: this program was not given' && fail "something failed"
 echo "top: the busy program first, near 100% and most of the power; memory, threads and handles for each; energy and the profiles"

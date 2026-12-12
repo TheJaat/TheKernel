@@ -102,11 +102,11 @@ if [ "$MODE" = x86 ]; then
 
     # The kernel's part: what it found, and handed on.
     for machine in pc-off pc-reboot pc-button; do
-        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0x6 \(the PC.s; the FADT names none\), DSDT [0-9]+ bytes at 0x[0-9a-f]+, SCI on IRQ 9, PM1a events 0x600 - handed to init$' \
+        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0x6 \(the PC.s; the FADT names none\), DSDT [0-9]+ bytes at 0x[0-9a-f]+, [0-9]+ SSDTs, SCI on IRQ 9, PM1a events 0x600 - handed to init$' \
             "the kernel did not hand on the PC's PM1a control, the DSDT and 0xCF9"
     done
     for machine in q35-off q35-reboot; do
-        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0xf, DSDT [0-9]+ bytes at 0x[0-9a-f]+, SCI on IRQ 9, PM1a events 0x600 - handed to init$' \
+        has "$LOG.$machine" '^\[acpi\] power: PM1a control 0x604, reset 0xcf9 <- 0xf, DSDT [0-9]+ bytes at 0x[0-9a-f]+, [0-9]+ SSDTs, SCI on IRQ 9, PM1a events 0x600 - handed to init$' \
             "the kernel did not hand on the q35's PM1a control, the DSDT and the FADT's own reset register"
     done
     for machine in pc-off pc-reboot pc-button q35-off q35-reboot; do

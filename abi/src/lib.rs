@@ -616,6 +616,17 @@ pub mod call {
     /// work. x86 only (UnknownCall elsewhere). 77: claimed in the
     /// mailbox with power-4.
     pub const HIBERNATE_RESTORE: u64 = 77;
+    /// SUSPEND(system, types) (K18, suspend-1): on the system handle,
+    /// suspends the machine to RAM - ACPI S3, with `types` the `\_S3`
+    /// package's two sleep types (PM1a's in bits 0-7, PM1b's in 8-15),
+    /// which the power service reads from the DSDT. Returns, after the
+    /// wake, abi::hibernate::RESUMED with the seconds slept in
+    /// `out` (u64), or an error and nothing done: AccessDenied with more
+    /// than one CPU (until the others can be parked: suspend-1's
+    /// journal), NotFound without a FACS, InvalidArgument if the
+    /// machine did not go to sleep (nothing lost). x86
+    /// only (UnknownCall elsewhere). 78: claimed with suspend-1.
+    pub const SUSPEND: u64 = 78;
 }
 
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there
@@ -624,7 +635,10 @@ pub mod call {
 /// milliwatts, the profile, and whether the CPU takes a speed
 /// preference (HWP: 1).
 pub mod energy {
-    pub const WORDS: usize = 8;
+    /// The words: source, why none, package and cores microjoules,
+    /// package and cores milliwatts, the profile in force, HWP, and
+    /// `FLAG_*` (thermal-1).
+    pub const WORDS: usize = 9;
     pub const SOURCE_NONE: u64 = 0;
     /// Intel's RAPL MSRs.
     pub const SOURCE_INTEL: u64 = 1;
@@ -639,6 +653,23 @@ pub mod energy {
     pub const PROFILE_PERFORMANCE: u64 = 2;
     /// ENERGY_INFO's `profile` that sets none.
     pub const KEEP: u64 = u64::MAX;
+    /// ENERGY_INFO's `profile` (thermal-1, battery-1, K246): follow the
+    /// power source - the saver on battery, balanced on mains or not
+    /// known. `profile auto`.
+    pub const PROFILE_AUTO: u64 = 3;
+    /// ENERGY_INFO's `profile` from the `power` service, not a profile:
+    /// the power source it reads from ACPI (the AC adapter's `_PSR`).
+    pub const SOURCE_MAINS: u64 = 0x10;
+    pub const SOURCE_BATTERY: u64 = 0x11;
+    /// ... and passive cooling (a thermal zone over `_PSV`): the saver
+    /// held, whatever is chosen, until `NORMAL`.
+    pub const THERMAL_SLOW: u64 = 0x20;
+    pub const THERMAL_NORMAL: u64 = 0x21;
+    /// The last word's bits.
+    pub const FLAG_AUTO: u64 = 1 << 0;
+    pub const FLAG_ON_BATTERY: u64 = 1 << 1;
+    pub const FLAG_SOURCE_KNOWN: u64 = 1 << 2;
+    pub const FLAG_SLOWED: u64 = 1 << 3;
 }
 
 /// THERMAL_INFO's answer (K243): words, temperatures in °C, 0 for "no
@@ -2926,6 +2957,15 @@ pub mod power {
     /// From power to init, unasked: the power button was pressed (K15).
     /// init switches the machine off, as for ASK_OFF.
     pub const BUTTON: u8 = 3;
+    /// power to init, unasked (lid-1, suspend-1): the lid asks for the
+    /// machine to be hibernated - init runs `hibernate image`.
+    pub const HIBERNATE: u8 = 4;
+    /// power to init, unasked (suspend-1): the machine is back from S3,
+    /// where every device lost its state - init restarts every driver
+    /// (and what uses them), as after a resume (power-5).
+    pub const WOKE: u8 = 5;
+    /// The shell's `suspend`, on init's power channel: passed to power.
+    pub const ASK_SUSPEND: &[u8] = b"suspend";
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
@@ -2977,10 +3017,90 @@ pub struct PowerInfo {
     pub pm1b_event: u16,
     pub pm1_event_length: u8,
     pub sci: u16,
+    /// How many SSDTs come (thermal-1). The first handle is one memory
+    /// object holding the firmware's AML: the DSDT (`dsdt_length` bytes)
+    /// from its first byte, then the SSDTs, one after another (each
+    /// table's length in its header) - one handle however many (gpe-1:
+    /// the DSDT joined them): a message carries at most
+    /// MESSAGE_HANDLES_MAX (8), and a laptop has 5 to 15 SSDTs. At most
+    /// `SSDTS_MAX`. `dsdt` is the DSDT's address, for the log.
+    pub ssdts: u8,
+    /// The embedded controller's data and command ports (ec-1): two
+    /// one-port handles after the reset port when `ec_data` is not 0.
+    /// From the ECDT, or the PC's 0x62/0x66 when a table names a
+    /// PNP0C09 device (`power` checks them against its `_CRS`).
+    pub ec_data: u16,
+    pub ec_command: u16,
+    /// The general-purpose event blocks (gpe-1), with the SCI: ports
+    /// (0: none), lengths in bytes (status, then enable, a half each),
+    /// GPE1's first event number. In `port_ranges`.
+    pub gpe0_block: u16,
+    pub gpe0_length: u8,
+    pub gpe1_block: u16,
+    pub gpe1_length: u8,
+    pub gpe1_base: u8,
 }
 
 impl PowerInfo {
-    pub const SIZE: usize = 32;
+    pub const SIZE: usize = 44;
+    pub const SSDTS_MAX: usize = 64;
+
+    /// The I/O ports the handles carry, as `(first, end)` ranges (end
+    /// not included), in order, and how many: PM1a control; PM1b
+    /// control, the SMI command port, if there are; reset; the EC's
+    /// data and command ports (ec-1) if there are; with the SCI, the
+    /// event blocks and the GPE blocks (gpe-1). Ranges that touch or overlap are one range, one
+    /// handle: a message carries at most MESSAGE_HANDLES_MAX (8), and
+    /// a laptop's PM1a event and control blocks are side by side
+    /// (0x1800 and 0x1804 on Intel's, 0x600 and 0x604 on QEMU's) - with
+    /// them merged, its DSDT, SSDTs, ports, EC and SCI fit in 8.
+    pub fn port_ranges(&self) -> ([(u32, u32); 10], usize) {
+        let mut all = [(0u32, 0u32); 10];
+        let mut n = 0;
+        let mut add = |port: u16, length: u8| {
+            if n < all.len() {
+                all[n] = (u32::from(port), u32::from(port) + u32::from(length.max(1)));
+                n += 1;
+            }
+        };
+        add(self.pm1a_control, self.pm1_control_length);
+        if self.pm1b_control != 0 {
+            add(self.pm1b_control, self.pm1_control_length);
+        }
+        if self.smi_command != 0 {
+            add(self.smi_command, 1);
+        }
+        add(self.reset_port, 1);
+        if self.ec_data != 0 {
+            add(self.ec_data, 1);
+            add(self.ec_command, 1);
+        }
+        if self.sci != 0 {
+            add(self.pm1a_event, self.pm1_event_length);
+            if self.pm1b_event != 0 {
+                add(self.pm1b_event, self.pm1_event_length);
+            }
+            if self.gpe0_block != 0 {
+                add(self.gpe0_block, self.gpe0_length);
+            }
+            if self.gpe1_block != 0 {
+                add(self.gpe1_block, self.gpe1_length);
+            }
+        }
+        let ranges = &mut all[..n];
+        ranges.sort_unstable();
+        let mut merged = [(0u32, 0u32); 10];
+        let mut m = 0;
+        for &(first, end) in ranges.iter() {
+            if m > 0 && first <= merged[m - 1].1 {
+                merged[m - 1].1 = merged[m - 1].1.max(end);
+            } else {
+                merged[m] = (first, end);
+                m += 1;
+            }
+        }
+        (merged, m)
+    }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
@@ -2999,6 +3119,14 @@ impl PowerInfo {
         b[27..29].copy_from_slice(&self.pm1b_event.to_le_bytes());
         b[29] = self.pm1_event_length;
         b[30..32].copy_from_slice(&self.sci.to_le_bytes());
+        b[32] = self.ssdts;
+        b[33..35].copy_from_slice(&self.ec_data.to_le_bytes());
+        b[35..37].copy_from_slice(&self.ec_command.to_le_bytes());
+        b[37..39].copy_from_slice(&self.gpe0_block.to_le_bytes());
+        b[39] = self.gpe0_length;
+        b[40..42].copy_from_slice(&self.gpe1_block.to_le_bytes());
+        b[42] = self.gpe1_length;
+        b[43] = self.gpe1_base;
         b
     }
 
@@ -3023,19 +3151,23 @@ impl PowerInfo {
             pm1b_event: u16_at(27),
             pm1_event_length: b[29],
             sci: u16_at(30),
+            ssdts: b[32],
+            ec_data: u16_at(33),
+            ec_command: u16_at(35),
+            gpe0_block: u16_at(37),
+            gpe0_length: b[39],
+            gpe1_block: u16_at(40),
+            gpe1_length: b[42],
+            gpe1_base: b[43],
         })
     }
 
     /// How many handles come with it.
     pub fn handles(&self) -> usize {
         match self.kind {
-            // The DSDT, PM1a control, reset; PM1b control and the SMI
-            // command port if there are; with the SCI, the event ports
-            // and its line.
-            power::ACPI => {
-                let events = if self.sci != 0 { 2 + usize::from(self.pm1b_event != 0) } else { 0 };
-                3 + usize::from(self.pm1b_control != 0) + usize::from(self.smi_command != 0) + events
-            }
+            // The tables' one object; the port ranges (`port_ranges`:
+            // merged where they touch); with the SCI, its line, last.
+            power::ACPI => 1 + self.port_ranges().1 + usize::from(self.sci != 0),
             _ => 1,
         }
     }
@@ -5344,9 +5476,37 @@ mod tests {
             pm1b_event: 0,
             pm1_event_length: 4,
             sci: 9,
+            ssdts: 3,
+            ec_data: 0x62,
+            ec_command: 0x66,
+            gpe0_block: 0,
+            gpe0_length: 0,
+            gpe1_block: 0x6A0,
+            gpe1_length: 4,
+            gpe1_base: 0x40,
         };
         assert_eq!(PowerInfo::from_bytes(&info.to_bytes()), Some(info));
-        assert_eq!(info.handles(), 6, "DSDT, PM1a, SMI, reset, PM1a events, the SCI");
+        let info = PowerInfo { gpe1_block: 0, gpe1_length: 0, gpe1_base: 0, ..info };
+        assert_eq!(PowerInfo::from_bytes(&info.to_bytes()), Some(info));
+        // QEMU's: PM1a events 0x600-0x603 and control 0x604-0x605 touch,
+        // one range; the EC's two ports apart; GPE0 at 0x620.
+        let info = PowerInfo { gpe0_block: 0x620, gpe0_length: 16, ..info };
+        let (ranges, n) = info.port_ranges();
+        assert_eq!(&ranges[..n], &[(0x62, 0x63), (0x66, 0x67), (0xB2, 0xB3), (0x600, 0x606), (0x620, 0x630), (0xCF9, 0xCFA)]);
+        assert_eq!(info.handles(), 8, "the tables, 6 port ranges, the SCI");
+        // A typical Intel laptop: PMBASE 0x1800 (PM1 events, control),
+        // a PCH's GPE0 at 0x1880 (32 bytes), SMI 0xB2, reset 0xCF9, the
+        // EC: the tables, PM1, GPE0, SMI, reset, EC data, EC command,
+        // the SCI - 8, a message's limit, with nothing to spare.
+        let laptop = PowerInfo { pm1a_event: 0x1800, pm1a_control: 0x1804, gpe0_block: 0x1880, gpe0_length: 32, ..info };
+        assert_eq!(laptop.port_ranges().1, 6);
+        assert_eq!(laptop.handles(), 8);
+        assert!(laptop.handles() <= crate::MESSAGE_HANDLES_MAX as usize);
+        assert_eq!(PowerInfo { ec_data: 0, ec_command: 0, ..laptop }.handles(), 6);
+        let info = PowerInfo { ec_data: 0, ec_command: 0, gpe0_block: 0, gpe0_length: 0, ..info };
+        assert_eq!(PowerInfo { ssdts: 40, ..info }.handles(), 5, "one object however many SSDTs");
+        let info = PowerInfo { ssdts: 0, ..info };
+        assert_eq!(info.handles(), 5, "the tables, SMI, PM1a events and control, reset, the SCI");
         let info = PowerInfo { sci: 0, ..info };
         assert_eq!(info.handles(), 4, "DSDT, PM1a, SMI, reset");
         assert_eq!(PowerInfo { pm1b_control: 0x704, smi_command: 0, ..info }.handles(), 4);

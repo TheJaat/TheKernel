@@ -204,6 +204,28 @@ fn set_timer_at(at: u64) {
 /// Starts the timer of the CPU this runs on: its first tick a tick from
 /// now. On the boot CPU from `init`, on every other once it is ready to
 /// be interrupted.
+/// What S3 loses of the interrupt controllers (suspend-1): every
+/// IOAPIC's redirection entries.
+pub fn save_for_sleep() -> Vec<Vec<(u32, u32)>> {
+    IO_APICS.lock().iter().map(|io| io.entries()).collect()
+}
+
+/// After S3, on the one CPU (suspend-1): the 8259s off again, this
+/// CPU's local APIC on (in x2APIC mode if it was: `enable_local`
+/// switches it), the IOAPICs' entries back, and the timer started.
+///
+/// # Safety
+/// Interrupts off, one CPU, back from S3 with the kernel's tables.
+pub unsafe fn rearm_after_sleep(saved: &[Vec<(u32, u32)>]) {
+    // SAFETY: the caller's word; as at boot (`init`).
+    unsafe { pic::disable() };
+    apic::enable_local(SPURIOUS_VECTOR);
+    for (io, entries) in IO_APICS.lock().iter().zip(saved) {
+        io.restore(entries);
+    }
+    start_timer_here();
+}
+
 pub fn start_timer_here() {
     let cpu = super::cpu();
     let first = super::tsc() + TICK_TSC.load(Ordering::Relaxed);

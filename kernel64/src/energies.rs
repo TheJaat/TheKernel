@@ -109,12 +109,54 @@ pub fn on_tick(now: u64) {
 /// Sets the profile (abi::energy::PROFILE_*); each CPU applies it at
 /// its next tick. False for a number that is none.
 pub fn set_profile(n: u64) -> bool {
-    if Profile::from_number(n).is_none() {
-        return false;
+    use abi::energy::*;
+    let mut s = STATE.lock();
+    match n {
+        PROFILE_AUTO => s.auto = true,
+        SOURCE_MAINS => s.on_battery = Some(false),
+        SOURCE_BATTERY => s.on_battery = Some(true),
+        THERMAL_SLOW => s.slowed = true,
+        THERMAL_NORMAL => s.slowed = false,
+        n if Profile::from_number(n).is_some() => {
+            s.chosen = n;
+            s.auto = false;
+        }
+        _ => return false,
     }
-    PROFILE.store(n, Ordering::Relaxed);
-    SET.fetch_add(1, Ordering::Release);
+    let now = energy::effective(s.chosen, s.auto, s.on_battery, s.slowed);
+    if now != PROFILE.load(Ordering::Relaxed) {
+        PROFILE.store(now, Ordering::Relaxed);
+        SET.fetch_add(1, Ordering::Release);
+    }
     true
+}
+
+/// What the profile in force comes from (thermal-1): the one chosen,
+/// `auto`, the power source the `power` service read, and passive
+/// cooling.
+struct Choice {
+    chosen: u64,
+    auto: bool,
+    on_battery: Option<bool>,
+    slowed: bool,
+}
+
+static STATE: IrqLock<Choice> = IrqLock::new(Choice { chosen: abi::energy::PROFILE_BALANCED, auto: false, on_battery: None, slowed: false });
+
+fn flags() -> u64 {
+    use abi::energy::*;
+    let s = STATE.lock();
+    let mut f = 0;
+    if s.auto {
+        f |= FLAG_AUTO;
+    }
+    if let Some(battery) = s.on_battery {
+        f |= FLAG_SOURCE_KNOWN | if battery { FLAG_ON_BATTERY } else { 0 };
+    }
+    if s.slowed {
+        f |= FLAG_SLOWED;
+    }
+    f
 }
 
 /// ENERGY_INFO's answer: abi::energy's words.
@@ -138,5 +180,6 @@ pub fn info() -> [u64; abi::energy::WORDS] {
         energy::milliwatts(c.last.1, c.last.2),
         PROFILE.load(Ordering::Relaxed),
         u64::from(HWP.load(Ordering::Relaxed)),
+        flags(),
     ]
 }

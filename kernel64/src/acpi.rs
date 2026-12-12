@@ -171,6 +171,18 @@ impl Acpi {
             .collect()
     }
 
+    /// Every table with this signature (the SSDTs: there may be many).
+    pub fn find_all(&self, memory: &impl PhysicalMemory, signature: &[u8; 4]) -> Vec<Table> {
+        self.tables
+            .iter()
+            .filter(|&&address| {
+                let mut found = [0u8; 4];
+                memory.read(address, &mut found) && &found == signature
+            })
+            .filter_map(|&address| read_table(memory, address).ok())
+            .collect()
+    }
+
     /// The first table with this signature.
     pub fn find(&self, memory: &impl PhysicalMemory, signature: &[u8; 4]) -> Result<Table, AcpiError> {
         for &address in &self.tables {
@@ -343,6 +355,41 @@ pub struct Fadt {
     pub pm1a_event: u16,
     pub pm1b_event: u16,
     pub pm1_event_length: u8,
+    /// The general-purpose event blocks (gpe-1): their ports (0: none,
+    /// or not in I/O space) and lengths in bytes - status in the first
+    /// half, enable in the second; GPE1's first event number.
+    pub gpe0_block: u16,
+    pub gpe0_length: u8,
+    pub gpe1_block: u16,
+    pub gpe1_length: u8,
+    pub gpe1_base: u8,
+    /// The FACS's physical address (suspend-1): where the waking vector
+    /// is written before S3. 0 if none.
+    pub facs: u64,
+}
+
+/// The FACS (ACPI 6.5, 5.2.10): what firmware reads on the way back
+/// from S3. `firmware_waking_vector` (32 bits at 12) is where it jumps,
+/// in real mode, to `vector >> 4 : vector & 0xF`; `x_firmware_waking_vector`
+/// (64 bits at 24, version 1 and later) would be used instead if set,
+/// so it is cleared. Writes both into the table's `bytes`; false if
+/// they are not a FACS.
+pub fn set_waking_vector(facs: &mut [u8], vector: u32) -> bool {
+    if facs.len() < 32 || &facs[0..4] != b"FACS" {
+        return false;
+    }
+    facs[12..16].copy_from_slice(&vector.to_le_bytes());
+    if facs.len() > 32 && facs[32] >= 1 {
+        facs[24..32].fill(0);
+    }
+    true
+}
+
+/// PM1 control's value for sleep state `typ` (its SLP_TYP, bits 10-12)
+/// with SLP_EN (bit 13): what puts the machine to sleep, the other bits
+/// as they were.
+pub fn sleep_control(now: u16, typ: u8) -> u16 {
+    (now & !(0x7 << 10)) | (u16::from(typ & 7) << 10) | 1 << 13
 }
 
 /// FADT flags: the reset register is there and works.
@@ -422,6 +469,19 @@ impl Fadt {
             pm1a_event: event(148, 56),
             pm1b_event: event(160, 60),
             pm1_event_length: match b[88] { 0 => 4, n => n },
+            // X_GPE0_BLK and X_GPE1_BLK at 220 and 232, else GPE0_BLK
+            // and GPE1_BLK at 80 and 84; lengths at 92 and 93, GPE1's
+            // base at 94.
+            gpe0_block: event(220, 80),
+            gpe0_length: b[92],
+            gpe1_block: event(232, 84),
+            gpe1_length: b[93],
+            gpe1_base: b[94],
+            // X_FIRMWARE_CTRL (132, ACPI 2+) if set, else FIRMWARE_CTRL (36).
+            facs: match (length >= 140).then(|| u64_at(b, 132)).filter(|&a| a != 0) {
+                Some(wide) => wide,
+                None => u64::from(u32_at(b, 36)),
+            },
         })
     }
 }
@@ -609,6 +669,8 @@ mod tests {
         b[46..48].copy_from_slice(&9u16.to_le_bytes()); // the SCI
         b[56..60].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a events
         b[88] = 4;
+        b[80..84].copy_from_slice(&0x620u32.to_le_bytes()); // GPE0 (q35's)
+        b[92] = 16;
         Table { address: 0x1000, bytes: b }
     }
 
@@ -634,7 +696,49 @@ mod tests {
             pm1a_event: 0x600,
             pm1b_event: 0,
             pm1_event_length: 4,
+            gpe0_block: 0x620,
+            gpe0_length: 16,
+            gpe1_block: 0,
+            gpe1_length: 0,
+            gpe1_base: 0,
+            facs: 0,
         });
+    }
+
+    #[test]
+    fn the_facs_is_found_and_its_waking_vector_set() {
+        let mut t = fadt(244);
+        t.bytes[36..40].copy_from_slice(&0x7FE0_0000u32.to_le_bytes());
+        assert_eq!(Fadt::parse(&t).unwrap().facs, 0x7FE0_0000);
+        t.bytes[132..140].copy_from_slice(&0x1_7FE0_0000u64.to_le_bytes());
+        assert_eq!(Fadt::parse(&t).unwrap().facs, 0x1_7FE0_0000, "X_FIRMWARE_CTRL wins");
+        let mut facs = vec![0u8; 64];
+        facs[0..4].copy_from_slice(b"FACS");
+        facs[4..8].copy_from_slice(&64u32.to_le_bytes());
+        facs[32] = 2; // version
+        facs[24..32].copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
+        assert!(set_waking_vector(&mut facs, 0x9F000));
+        assert_eq!(u32_at(&facs, 12), 0x9F000);
+        assert_eq!(&facs[24..32], &[0; 8], "the 64-bit vector cleared: firmware would prefer it");
+        assert!(!set_waking_vector(&mut [0u8; 64], 1), "not a FACS");
+    }
+
+    #[test]
+    fn the_sleep_control_value() {
+        // QEMU's \_S3 is 1; PM1 control with SCI_EN (bit 0) kept.
+        assert_eq!(sleep_control(0x0001, 1), 0x0001 | 1 << 10 | 1 << 13);
+        assert_eq!(sleep_control(0x1C01, 5), 0x0001 | 5 << 10 | 1 << 13, "the old SLP_TYP replaced");
+    }
+
+    #[test]
+    fn the_wide_gpe_block_wins() {
+        let mut t = fadt(244);
+        put_gas(&mut t, 220, GAS_IO, 0x1880); // X_GPE0_BLK, a PCH's
+        t.bytes[92] = 32;
+        let f = Fadt::parse(&t).unwrap();
+        assert_eq!((f.gpe0_block, f.gpe0_length, f.gpe1_block), (0x1880, 32, 0));
+        put_gas(&mut t, 220, 0, 0xFED0_0000); // in memory: not taken
+        assert_eq!(Fadt::parse(&t).unwrap().gpe0_block, 0);
     }
 
     #[test]

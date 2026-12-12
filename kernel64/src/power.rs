@@ -41,7 +41,6 @@ const RESET_CONTROL: (u16, u8) = (0xCF9, 0x06);
 pub fn offer(to_init: &Object, rsdp: u64) {
     use alloc::sync::Arc;
     use kernel64::acpi::{read_table, Acpi, Fadt};
-    use kernel64::paging::Flags;
 
     use crate::memory_object::MemoryObject;
 
@@ -56,6 +55,13 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         Err(error) => return kprintln!("[acpi] power: {error} - no power control"),
     };
     let (reset_port, reset_value) = fadt.reset.unwrap_or(RESET_CONTROL);
+    // For SUSPEND (suspend-1): the PM1 control ports and the FACS.
+    {
+        use core::sync::atomic::Ordering;
+        SLEEP_PM1A.store(fadt.pm1a_control, Ordering::Relaxed);
+        SLEEP_PM1B.store(fadt.pm1b_control, Ordering::Relaxed);
+        SLEEP_FACS.store(fadt.facs, Ordering::Relaxed);
+    }
     let info = PowerInfo {
         kind: power::ACPI,
         dsdt: dsdt.address,
@@ -72,6 +78,14 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         pm1b_event: fadt.pm1b_event,
         pm1_event_length: fadt.pm1_event_length,
         sci: 0, // below, once its line is routed
+        ssdts: 0, // below
+        ec_data: 0, // below
+        ec_command: 0,
+        gpe0_block: 0, // below
+        gpe0_length: 0,
+        gpe1_block: 0,
+        gpe1_length: 0,
+        gpe1_base: 0,
     };
     // The SCI and the event registers (K15): the power button. Only
     // with an event block in I/O space and a line for the SCI.
@@ -79,29 +93,82 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         .then(|| crate::arch::platform::wire_isa(fadt.sci as u8))
         .flatten();
     let info = PowerInfo { sci: if sci.is_some() { fadt.sci } else { 0 }, ..info };
-    // The DSDT: firmware memory, ordinary RAM, read only - the handle
-    // carries READ and not WRITE, so it can be mapped only so, by
-    // whoever it is passed on to (init copies it for `power`: DUPLICATE
-    // and TRANSFER, which copies keep no more of than this).
-    let table = MemoryObject::device(dsdt.address, dsdt.bytes.len() as u64, Flags::NONE);
-    let ports = |port: u16, width: u8| Object::IoPorts(u32::from(port)..u32::from(port) + u32::from(width));
+    // The firmware's AML, read only, in one object (gpe-1): the DSDT
+    // from its first byte, then the SSDTs (thermal-1) - thermal zones,
+    // batteries, most of a laptop's devices - one after another. Copied,
+    // so `power` needs no addresses, and one handle however many tables:
+    // a message carries at most MESSAGE_HANDLES_MAX, and a handle each
+    // overflowed it on any laptop (5 to 15 SSDTs). The handle carries
+    // READ and not WRITE (init's copy for `power` keeps no more).
     let read = Rights(abi::rights::READ | abi::rights::DUPLICATE | abi::rights::TRANSFER);
-    let mut handles = alloc::vec![
-        (Object::Memory(Arc::new(table)), read),
-        (ports(info.pm1a_control, info.pm1_control_length), Rights::ALL),
-    ];
-    if info.pm1b_control != 0 {
-        handles.push((ports(info.pm1b_control, info.pm1_control_length), Rights::ALL));
-    }
-    if info.smi_command != 0 {
-        handles.push((ports(info.smi_command, 1), Rights::ALL));
-    }
-    handles.push((ports(info.reset_port, 1), Rights::ALL));
-    if let Some(line) = sci {
-        handles.push((ports(info.pm1a_event, info.pm1_event_length), Rights::ALL));
-        if info.pm1b_event != 0 {
-            handles.push((ports(info.pm1b_event, info.pm1_event_length), Rights::ALL));
+    let ssdts: alloc::vec::Vec<_> = Acpi::new(&memory, rsdp).map(|acpi| acpi.find_all(&memory, b"SSDT")).unwrap_or_default();
+    let ssdts = &ssdts[..ssdts.len().min(PowerInfo::SSDTS_MAX)];
+    let total: usize = dsdt.bytes.len() + ssdts.iter().map(|t| t.bytes.len()).sum::<usize>();
+    let page = kernel64::memory::addr::PAGE_SIZE as usize;
+    let Some(copy) = MemoryObject::new(total.div_ceil(page) as u64) else {
+        return kprintln!("[acpi] power: no memory for a copy of the AML ({total} bytes) - no power control");
+    };
+    let frames = copy.frames();
+    let mut at = 0usize;
+    for table in core::iter::once(&dsdt).chain(ssdts) {
+        let mut done = 0;
+        while done < table.bytes.len() {
+            // Up to the end of the frame `at + done` is in.
+            let (frame, offset) = (frames[(at + done) / page], (at + done) % page);
+            let n = (page - offset).min(table.bytes.len() - done);
+            // SAFETY: the object's own new frame, through the direct
+            // map; `offset + n` is at most a page.
+            unsafe { core::ptr::copy_nonoverlapping(table.bytes[done..].as_ptr(), kernel64::memory::addr::phys_to_virt(frame).as_mut_ptr::<u8>().add(offset), n) };
+            done += n;
         }
+        at += table.bytes.len();
+    }
+    let mut handles = alloc::vec![(Object::Memory(Arc::new(copy)), read)];
+    let info = PowerInfo { ssdts: ssdts.len() as u8, ..info };
+    // What is not needed to switch off, each if it still fits in a
+    // message (with the ports merged where they touch: `port_ranges`),
+    // in this order: the embedded controller's two ports (ec-1: the
+    // regions most laptops' `_TMP` and `_BST` read), then the GPE
+    // blocks (gpe-1: the EC's and the firmware's events, by the SCI;
+    // without them, polled). A typical laptop has room for all (8).
+    let fits = |i: &PowerInfo| i.handles() <= abi::MESSAGE_HANDLES_MAX as usize;
+    let (ec_data, ec_command, ec_from) = embedded_controller(&memory, rsdp, &dsdt.bytes, ssdts);
+    let info = match ec_from {
+        Some(_) if fits(&PowerInfo { ec_data, ec_command, ..info }) => PowerInfo { ec_data, ec_command, ..info },
+        Some(_) => {
+            kprintln!("[acpi] power: no handle left for the embedded controller's ports - its regions are not read");
+            info
+        }
+        None => info,
+    };
+    let gpe = |block: u16, length: u8| block != 0 && length != 0 && info.sci != 0;
+    let info = match gpe(fadt.gpe0_block, fadt.gpe0_length) {
+        true if fits(&PowerInfo { gpe0_block: fadt.gpe0_block, gpe0_length: fadt.gpe0_length, ..info }) => {
+            PowerInfo { gpe0_block: fadt.gpe0_block, gpe0_length: fadt.gpe0_length, ..info }
+        }
+        true => {
+            kprintln!("[acpi] power: no handle left for GPE0 - its events are polled");
+            info
+        }
+        false => info,
+    };
+    let info = match gpe(fadt.gpe1_block, fadt.gpe1_length) {
+        true if fits(&PowerInfo { gpe1_block: fadt.gpe1_block, gpe1_length: fadt.gpe1_length, gpe1_base: fadt.gpe1_base, ..info }) => {
+            PowerInfo { gpe1_block: fadt.gpe1_block, gpe1_length: fadt.gpe1_length, gpe1_base: fadt.gpe1_base, ..info }
+        }
+        true => {
+            kprintln!("[acpi] power: no handle left for GPE1 - its events are not seen");
+            info
+        }
+        false => info,
+    };
+    // The ports: ranges that touch are one handle (`port_ranges`), so
+    // that a laptop's fit in a message.
+    let (ranges, n) = info.port_ranges();
+    for &(first, end) in &ranges[..n] {
+        handles.push((Object::IoPorts(first..end), Rights::ALL));
+    }
+    if let Some(line) = sci {
         handles.push((Object::Interrupt(line), Rights::ALL));
     }
     debug_assert_eq!(handles.len(), info.handles());
@@ -110,7 +177,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     message.extend_from_slice(&info.to_bytes());
     match ipc::kernel_send(to_init, &message, handles) {
         Ok(()) => kprintln!(
-            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}{} - handed to init",
+            "[acpi] power: PM1a control {:#x}{}, reset {:#x} <- {:#x}{}, DSDT {} bytes at {:#x}, {} SSDTs{}{}{} - handed to init",
             info.pm1a_control,
             if info.pm1b_control != 0 { alloc::format!(", PM1b control {:#x}", info.pm1b_control) } else { alloc::string::String::new() },
             info.reset_port,
@@ -118,10 +185,56 @@ pub fn offer(to_init: &Object, rsdp: u64) {
             if info.reset_from_fadt { "" } else { " (the PC's; the FADT names none)" },
             info.dsdt_length,
             info.dsdt,
+            info.ssdts,
+            match (info.ec_data, ec_from) {
+                (0, _) | (_, None) => alloc::string::String::new(),
+                (_, Some(from)) => alloc::format!(", EC {:#x}/{:#x} ({from})", info.ec_data, info.ec_command),
+            },
             if info.sci != 0 { alloc::format!(", SCI on IRQ {}, PM1a events {:#x}", info.sci, info.pm1a_event) } else { alloc::string::String::new() },
+            match (info.gpe0_block, info.gpe1_block) {
+                (0, 0) => alloc::string::String::new(),
+                (g0, 0) => alloc::format!(", GPE0 {g0:#x} ({} bytes)", info.gpe0_length),
+                (g0, g1) => alloc::format!(", GPE0 {g0:#x} ({} bytes), GPE1 {g1:#x} ({} bytes, from {})", info.gpe0_length, info.gpe1_length, info.gpe1_base),
+            },
         ),
         Err(error) => kprintln!("[acpi] power: could not hand it to init: {error:?}"),
     }
+    // S3 (suspend-1): a power handle, for SUSPEND, in a message of its
+    // own - the description's 8 handles are full on a laptop (gpe-1).
+    // Only with a FACS: without one there is no waking vector.
+    if fadt.facs != 0 {
+        match ipc::kernel_send(to_init, b"sleep", alloc::vec![(Object::Power, Rights::ALL)]) {
+            Ok(()) => kprintln!("[acpi] power: S3 through the FACS at {:#x} - handed to init", fadt.facs),
+            Err(error) => kprintln!("[acpi] power: could not hand S3 to init: {error:?}"),
+        }
+    }
+}
+
+/// The embedded controller's data and command ports, and where they
+/// came from: the ECDT's (its registers in I/O space), or - when a
+/// table names a PNP0C09 device, as a laptop's DSDT does, and there is
+/// no ECDT - the PC's 0x62 and 0x66, which `power` checks against the
+/// device's `_CRS` before it uses them (the kernel runs no AML).
+/// `(0, 0, None)` if there is no EC.
+#[cfg(target_arch = "x86_64")]
+fn embedded_controller(memory: &crate::mm::DirectMap, rsdp: u64, dsdt: &[u8], ssdts: &[kernel64::acpi::Table]) -> (u16, u16, Option<&'static str>) {
+    use kernel64::acpi::Acpi;
+    if let Ok(ecdt) = Acpi::new(memory, rsdp).and_then(|acpi| acpi.find(memory, b"ECDT")) {
+        // EC_CONTROL and EC_DATA: generic addresses at 36 and 48; space
+        // 1 is I/O, the port at 4.
+        let gas = |at: usize| ecdt.bytes.get(at..at + 12).filter(|g| g[0] == 1).map(|g| u16::from_le_bytes([g[4], g[5]]));
+        if let (Some(command), Some(data)) = (gas(36), gas(48)) {
+            return (data, command, Some("the ECDT"));
+        }
+    }
+    // `Name (_HID, EisaId ("PNP0C09"))`: a DWord, the id compressed;
+    // or the id as a string.
+    const EISA: [u8; 5] = [0x0C, 0x41, 0xD0, 0x0C, 0x09];
+    let names_one = |t: &[u8]| t.windows(EISA.len()).any(|w| w == EISA) || t.windows(7).any(|w| w == b"PNP0C09");
+    if names_one(dsdt) || ssdts.iter().any(|t| names_one(&t.bytes)) {
+        return (0x62, 0x66, Some("a PNP0C09 device: the PC's ports"));
+    }
+    (0, 0, None)
 }
 
 /// The instruction the firmware is called with: 0 none yet, 1 hvc,
@@ -140,12 +253,66 @@ pub fn offer(to_init: &Object, call: Option<kernel64::devicetree::FirmwareCall>)
         return kprintln!("[psci] power: the device tree names no firmware calls - no power control");
     };
     CALL.store(if call == FirmwareCall::Hvc { 1 } else { 2 }, Ordering::Relaxed);
+    // Whether this firmware could suspend the machine (suspend-1):
+    // PSCI_FEATURES(SYSTEM_SUSPEND), a PSCI 1.0 call - said, not used.
+    let suspend = crate::arch::smp::psci_has(call, kernel64::psci::SYSTEM_SUSPEND);
+    kprintln!("[psci] SYSTEM_SUSPEND: {}", if suspend { "offered (not used yet)" } else { "not offered" });
     let info = PowerInfo { kind: power::PSCI, ..PowerInfo::default() };
     let mut message = b"power".to_vec();
     message.extend_from_slice(&info.to_bytes());
     match ipc::kernel_send(to_init, &message, alloc::vec![(Object::Power, Rights::ALL)]) {
         Ok(()) => kprintln!("[psci] power: SYSTEM_OFF and SYSTEM_RESET - handed to init"),
         Err(error) => kprintln!("[psci] power: could not hand it to init: {error:?}"),
+    }
+}
+
+/// What S3 needs from the FADT (suspend-1), kept by `offer`.
+#[cfg(target_arch = "x86_64")]
+static SLEEP_PM1A: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+#[cfg(target_arch = "x86_64")]
+static SLEEP_PM1B: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+#[cfg(target_arch = "x86_64")]
+static SLEEP_FACS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// SUSPEND (K18, suspend-1): on the power handle, the machine to S3
+/// with `types` (abi's call::SUSPEND), the power service having run
+/// `\_PTS(3)`. Returns RESUMED once it is back, the seconds slept
+/// written to `out`.
+pub fn suspend(handle: kernel64::cap::Handle, types: u64, out: u64) -> Result<u64, abi::Error> {
+    ipc::require_power(handle)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::sync::atomic::Ordering;
+        if crate::threads::cpus() != 1 {
+            return Err(abi::Error::AccessDenied);
+        }
+        let facs = SLEEP_FACS.load(Ordering::Relaxed);
+        let pm1a = SLEEP_PM1A.load(Ordering::Relaxed);
+        if facs == 0 || pm1a == 0 {
+            return Err(abi::Error::NotFound);
+        }
+        let types = (types as u8, (types >> 8) as u8);
+        kprintln!("[acpi] suspend: to S3 (SLP_TYP {}/{}), the waking vector in the FACS at {facs:#x}", types.0, types.1);
+        // SAFETY: one CPU (checked above); called from this thread with
+        // interrupts on.
+        match unsafe { crate::arch::suspend::sleep(types, pm1a, SLEEP_PM1B.load(Ordering::Relaxed), facs) } {
+            Ok(slept) => {
+                kprintln!("[acpi] suspend: awake after {slept} s; interrupts, timer and PCI put back");
+                crate::process::copy_to_user(out, &slept.to_le_bytes())?;
+                Ok(abi::hibernate::RESUMED)
+            }
+            Err(why) => {
+                kprintln!("[acpi] suspend: {why}");
+                Err(if why.contains("FACS") { abi::Error::NotFound } else { abi::Error::InvalidArgument })
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // PSCI's SYSTEM_SUSPEND is not used yet: `offer` logs whether
+        // the firmware has it (suspend-1's journal).
+        let _ = (types, out);
+        Err(abi::Error::UnknownCall)
     }
 }
 

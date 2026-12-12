@@ -1,0 +1,119 @@
+#!/bin/sh
+# thermal-test.sh ISO DISK LOG TOOL - ACPI thermal zones (K243, thermal-1),
+# and the battery and AC adapter (K17/K246, battery-1).
+#
+# QEMU has no thermal zones and no battery, so each boot is given them
+# in an SSDT the test makes (TOOL: TheTaaJ's tools/fake-ssdt.py; `-acpitable`), with
+# the temperatures it chooses:
+#   boot 1: 70 °C - over the fan's trip (40) and passive cooling's (60),
+#           under critical (100): the fan switched on through its power
+#           resource, the CPU held at the saver profile (`profile` says);
+#           with two empty SSDTs more, three in all - one handle for all
+#           of them (a handle each made 9, over a message's 8: no power
+#           service at all on such a machine);
+#   boot 2: 105 °C - over critical: `power` asks init to switch off, and
+#           the machine stops cleanly (init's shutdown, then ACPI S5);
+#   boot 3: no zone; a battery at 30000 of 45000 mWh, discharging at
+#           10000 mW, and its adapter unplugged: `power` reads both and
+#           tells the kernel the source is the battery, so `profile auto`
+#           is the saver; `profile balanced` leaves auto;
+#   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
+#           an EmbeddedControl region the zone's _TMP reads) - and none
+#           on QEMU's board: the kernel hands the ports, `power` finds
+#           nothing answers there (0xFF), says so, does not hang, and
+#           the zone is unreadable; the shell still answers. (An EC
+#           that answers is host-tested: devices' acpi_ec, a simulated
+#           one.)
+#   boot 5: a GPE by the SCI (gpe-1). QEMU's q35 raises GPE 2 when a CPU
+#           is plugged in (its DSDT's \_GPE._E02, CPU hotplug): booted
+#           with room for more CPUs, one is added through the monitor,
+#           and `power` must run _E02 by the SCI - its body reads QEMU's
+#           CPU hotplug ports, which `power` does not have, so it fails,
+#           and says so: the dispatch is what is tested. Then the power
+#           button, on the same shared SCI, still switches off;
+#   boot 6: a lid (lid-1) that reads open for its first 30 readings (2 s
+#           apart: about a minute) and closed after. `lid` shows the
+#           default - suspend, which this machine (no \_S3) cannot, so nothing
+#           - `lid off` sets switching off, and the close then switches
+#           the machine off through init.
+set -u
+ISO=$1
+DISK=$2
+LOG=$3
+TOOL=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6)"
+    exit 1
+}
+text() { tr -d '\r\f' < "$1"; }
+has() { text "$1" | grep -aEq "$2" || fail "$3"; }
+keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+python3 -I "$TOOL" "$LOG.warm.aml" --tmp 70 --crt 100 --psv 60 --ac0 40 || fail "the warm SSDT could not be made"
+python3 -I "$TOOL" "$LOG.empty.aml" || fail "the empty SSDT could not be made"
+python3 -I "$TOOL" "$LOG.hot.aml" --tmp 105 --crt 100 --psv 60 --ac0 40 || fail "the critical SSDT could not be made"
+python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the EC SSDT could not be made"
+python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 || fail "the lid SSDT could not be made"
+python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
+
+echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
+STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.warm.aml -acpitable file=$LOG.empty.aml -acpitable file=$LOG.empty.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 180 > /dev/null 2> "$LOG.1.err"
+has "$LOG.1" '^\[acpi\] power: .*, 3 SSDTs' "the kernel did not hand the three SSDTs to power"
+[ "$(text "$LOG.1" | grep -ac '^\[power\] ACPI: SSDT loaded')" = 3 ] || fail "power did not load the three SSDTs from their one object"
+has "$LOG.1" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 1 thermal zones, 0 batteries, 0 AC adapters$' "power did not find the thermal zone"
+has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C, critical 100\.0 °C, passive 60\.0 °C, active 0 40\.0 °C \(\\_SB_\.FAN0\)$' "the zone was not read"
+has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - fan \\_SB_\.FAN0 on \(\\_SB_\.PFAN\._ON_\)$' "the fan was not switched on through its power resource"
+has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - passive cooling on: the CPU held at the saver profile$' "passive cooling did not start"
+has "$LOG.1" '^profile: saver \(held at the saver: a thermal zone asks for passive cooling\)' "the profile was not held at the saver"
+
+echo "Booting with a zone over its critical trip (log: $LOG.2)..."
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.hot.aml" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
+has "$LOG.2" '^\[power\] thermal: \\_TZ_\.TZ00 at 105\.0 °C, at or over its critical 100\.0 °C - switching off, through init$' "power did not act on the critical trip"
+has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off cleanly"
+
+echo "Booting on a fake battery (log: $LOG.3)..."
+STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
+has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
+has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
+has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"
+has "$LOG.3" '^\[power\] the power source: the battery - told to the kernel$' "the kernel was not told the source"
+has "$LOG.3" '^profile: saver \(auto: on battery\)' "profile auto was not the saver on battery"
+has "$LOG.3" '^profile: balanced - ' "profile balanced did not leave auto"
+
+echo "Booting with an EC declared and none there (log: $LOG.4)..."
+STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.ec.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 180 > /dev/null 2> "$LOG.4.err"
+has "$LOG.4" '^\[acpi\] power: .*, EC 0x62/0x66 \(a PNP0C09 device: the PC.s ports\)' "the kernel did not hand the EC's ports"
+has "$LOG.4" '^\[power\] EC \\_SB_\.EC0_ at 0x62/0x66: nothing answers \(status 0xff\) - its regions are not read$' "power did not find the EC missing"
+has "$LOG.4" '^\[power\] thermal: \\_TZ_\.TZ00: its temperature cannot be read \(_TMP\)$' "the zone's EC-read temperature was not refused cleanly"
+has "$LOG.4" '^profile: ' "the shell did not answer after power's EC was found missing"
+
+echo "Booting for a GPE by the SCI: a CPU plugged in (log: $LOG.5)..."
+CPU_TYPE="${TAAJ_CPU:-qemu64}-x86_64-cpu"
+STEPS="see~~:GPE: ~ !device_add,$CPU_TYPE+socket-id=3+core-id=0+thread-id=0 see~~:_E02 ~ !system_powerdown"
+SLOTS=2 SMP="2,maxcpus=4" DISK=$DISK KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.5" 180 > /dev/null 2> "$LOG.5.err"
+has "$LOG.5" '^\[acpi\] power: .*, GPE0 0x[0-9a-f]+ \([0-9]+ bytes\)' "the kernel did not hand GPE0"
+has "$LOG.5" '^\[power\] GPE: [0-9]+ enabled, by the SCI: .*0x02 \\_GPE\._E02 \(edge\)' "power did not enable _E02's GPE"
+has "$LOG.5" '^\[power\] GPE 0x02: \\_GPE\._E02 (run|failed .*), by the SCI$' "the CPU's GPE did not come by the SCI"
+has "$LOG.5" '^\[power\] the power button was pressed - telling init$' "the button was not seen on the shared SCI"
+has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off"
+text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
+
+echo "Booting with a lid that closes (log: $LOG.6)..."
+STEPS="see~~:LID0:,open ~ $(keys 'lid') ret ~ $(keys 'lid off') ret ~"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.6" 180 > /dev/null 2> "$LOG.6.err"
+has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - this machine cannot suspend \(no \\_S3, or no FACS\): nothing is done$' "the lid was not read, or its default not suspend-else-nothing"
+has "$LOG.6" '^lid: on close: suspend - ' "the shell's lid did not show the default"
+has "$LOG.6" '^lid: on close: off - the machine is switched off, through init$' "lid off was not set"
+has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: closed; on close: off' "the close was not seen"
+has "$LOG.6" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the close did not switch the machine off"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6"; do
+    text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
+done
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set"

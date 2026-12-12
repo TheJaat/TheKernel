@@ -225,6 +225,19 @@ pub fn with_epp(request: u64, epp: u8) -> u64 {
     (request & !(0xff << 24)) | (u64::from(epp) << 24)
 }
 
+/// The profile in force (thermal-1): the saver while a thermal zone
+/// asks for passive cooling; under `auto`, the saver on battery and
+/// balanced otherwise (mains, or not known); else the one chosen.
+pub fn effective(chosen: u64, auto: bool, on_battery: Option<bool>, slowed: bool) -> u64 {
+    if slowed || (auto && on_battery == Some(true)) {
+        abi::energy::PROFILE_SAVER
+    } else if auto {
+        abi::energy::PROFILE_BALANCED
+    } else {
+        chosen
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,4 +313,16 @@ mod tests {
         assert_eq!(with_epp(0x8000_2a01, 0xc0), 0xc000_2a01);
         assert_eq!(with_epp(0xffff_ffff_ffff_ffff, 0), 0xffff_ffff_00ff_ffff);
     }
+
+    #[test]
+    fn the_profile_in_force() {
+        use abi::energy::{PROFILE_BALANCED as B, PROFILE_PERFORMANCE as P, PROFILE_SAVER as S};
+        assert_eq!(effective(P, false, Some(true), false), P, "chosen: the source does not matter");
+        assert_eq!(effective(P, true, Some(true), false), S);
+        assert_eq!(effective(P, true, Some(false), false), B);
+        assert_eq!(effective(P, true, None, false), B);
+        assert_eq!(effective(P, false, None, true), S, "hot: the saver, whatever is chosen");
+        assert_eq!(effective(B, true, Some(false), true), S);
+    }
+
 }
