@@ -316,7 +316,13 @@ pub fn fpu() {
     let filled = Arc::new(AtomicU64::new(0));
     let spawn = |me: usize| {
         let (counters, seen, filled) = (Arc::clone(&counters), Arc::clone(&seen), Arc::clone(&filled));
-        threads::spawn("fpu", move || {
+        // `spawn_fp`, not `spawn`: an ordinary kernel thread's vector
+        // registers are neither saved nor loaded at a switch (K254, the
+        // kernel never uses them), so this test's threads - kernel
+        // threads that do - ask for theirs to be kept, as a program
+        // thread's are. They then go through the same save and load as a
+        // program's, with skipped kernel threads (idle) between them.
+        threads::spawn_fp("fpu", move || {
             // Its registers before it set any: the reset state, though
             // the first thread had filled them when this one was made.
             // On RISC-V, first: off (FS), so that nothing it runs could
