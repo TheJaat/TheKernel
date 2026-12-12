@@ -106,7 +106,7 @@ use alloc::sync::Arc;
 #[cfg(test)]
 use alloc::vec::Vec;
 use core::hint;
-use core::sync::atomic::{fence, AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 use crate::smp::{AtomicCpuSet, CpuSet, MAX_CPUS};
 use crate::sync::{SpinLock, SpinLockGuard};
@@ -309,7 +309,31 @@ fn level_of_key(key: u64) -> usize {
 const EMPTY: u64 = u64::MAX;
 /// Never a key either (its level byte is past every level): in
 /// `choose`, a queue not yet looked into.
-const UNSEEN: u64 = u64::MAX - 1;
+/// What `choose` has found in other CPUs' queues, by CPU: nothing until
+/// looked into. A bit per CPU says which were (32 bytes); the keys are
+/// written only for those. It was a word per CPU, all set to "unseen"
+/// at every choice: with MAX_CPUS at 256 (K74), 2 KiB written on every
+/// switch, whatever the number of CPUs (K254).
+struct Seen {
+    looked: CpuSet,
+    keys: [core::mem::MaybeUninit<u64>; MAX_CPUS],
+}
+
+impl Seen {
+    fn new() -> Seen {
+        Seen { looked: CpuSet::EMPTY, keys: [const { core::mem::MaybeUninit::uninit() }; MAX_CPUS] }
+    }
+
+    fn get(&self, cpu: usize) -> Option<u64> {
+        // SAFETY: a key is read only once written (`set` marks it).
+        self.looked.contains(cpu).then(|| unsafe { self.keys[cpu].assume_init() })
+    }
+
+    fn set(&mut self, cpu: usize, key: u64) {
+        self.keys[cpu].write(key);
+        self.looked.insert(cpu);
+    }
+}
 
 /// One CPU's runnable threads that are on no CPU: a queue per level
 /// (`LEVELS`), the most important first - a FIFO each, but the fair
@@ -591,6 +615,13 @@ struct Cpu {
     /// and for a fair thread its deadline (K99). A thread made ready
     /// with an earlier key may take the CPU (`offer_from`).
     running_key: AtomicU64,
+    /// The core it is a hardware thread of (K256): CPUs with the same
+    /// number share one core's execution units (hyper-threads). Until
+    /// `set_core` says otherwise, each CPU is a core of its own.
+    core: AtomicUsize,
+    /// Its NUMA node (K256): where the memory nearest it is. 0 until
+    /// `set_node`, as on a machine with one.
+    node: AtomicUsize,
 }
 
 impl Cpu {
@@ -609,6 +640,8 @@ impl Cpu {
             floor_queued: AtomicU64::new(u64::MAX),
             floor_running: AtomicU64::new(u64::MAX),
             running_key: AtomicU64::new(ANYONE),
+            core: AtomicUsize::new(usize::MAX),
+            node: AtomicUsize::new(0),
         }
     }
 }
@@ -657,6 +690,28 @@ fn at_race(site: &'static str, act: impl FnOnce() + 'static) {
 /// passed over (see "Locks" above).
 const TRIES: usize = 64;
 
+/// What `Scheduler::idle_round` does on the CPU it runs on: the
+/// mechanism's half of the idle loop. The host tests stand in for it.
+pub trait IdleCpu {
+    /// Writes some of the debug log's queue; false once it is empty.
+    fn write_queued(&mut self) -> bool;
+    fn disable_interrupts(&mut self);
+    /// Lets interrupts in: one pending is taken at once.
+    fn enable_interrupts(&mut self);
+    /// Stops this CPU's ticks while it idles (K72). Interrupts masked.
+    fn stop_ticks(&mut self);
+    /// Sleeps until an interrupt is pending, interrupts masked - they
+    /// may be let in as it ends (x86's `sti; hlt`), or stay masked until
+    /// `enable_interrupts` (AArch64's `wfi`). Never sleeps with one
+    /// already pending.
+    fn halt(&mut self);
+    /// Chooses again if asked (`threads::preempt_if_needed`).
+    fn preempt(&mut self);
+    /// A point at which an interrupt is taken, if they are let in. Nothing
+    /// on a CPU, where that may be anywhere; the host tests interrupt here.
+    fn between(&mut self) {}
+}
+
 pub struct Scheduler {
     /// MAX_CPUS of them from the start, so that adding a CPU moves
     /// nothing another CPU may be reading; `count` of them in use.
@@ -676,6 +731,16 @@ pub struct Scheduler {
     /// The policy cannot interrupt anyone; the caller collects this
     /// with `take_pokes` and does.
     pokes: AtomicCpuSet,
+    /// Whether any two CPUs share a core (K256): only then does placing
+    /// a thread look at a CPU's siblings.
+    smt: AtomicBool,
+    /// Whether the CPUs are on more than one NUMA node: only then does
+    /// a wake-up look for a CPU near the memory its thread used.
+    numa: AtomicBool,
+    /// Energy-aware placement (K257): with hyper-threads, a woken thread
+    /// takes an idle sibling of a busy CPU first, so that whole idle
+    /// cores stay asleep. Off: whole idle cores first, for speed.
+    saving: AtomicBool,
 }
 
 /// A thread, as a wait queue keeps it to wake it later: its record,
@@ -728,6 +793,9 @@ impl Scheduler {
             joined: AtomicU64::new(0),
             reference: AtomicU64::new(0),
             pokes: AtomicCpuSet::new(),
+            smt: AtomicBool::new(false),
+            numa: AtomicBool::new(false),
+            saving: AtomicBool::new(false),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
         s.threads.lock().insert(idle, idle_rec.clone());
@@ -771,6 +839,56 @@ impl Scheduler {
         this.reschedule.store(work, SeqCst);
         self.count.store(cpu + 1, SeqCst);
         cpu
+    }
+
+    /// Says CPU `cpu` is a hardware thread of core `core` (K256: read
+    /// from the CPU's topology - CPUID leaf 0xB on x86). CPUs given the
+    /// same core are siblings: a thread made ready goes to an idle CPU
+    /// whose siblings idle too before one whose sibling is busy, as a
+    /// whole core runs one thread faster than half of a busy one.
+    pub fn set_core(&self, cpu: usize, core: usize) {
+        self.cpus[cpu].core.store(core, SeqCst);
+        let count = self.cpu_count();
+        if (0..count).any(|other| other != cpu && self.core_of(other) == core) {
+            self.smt.store(true, SeqCst);
+        }
+    }
+
+    /// CPU `cpu`'s core: its own number's mirror until `set_core`, so
+    /// that no two unset CPUs - nor an unset and a set one - share one.
+    /// The placement policy's hook for power (K257): on, a woken thread
+    /// is packed onto cores already awake; off (the default), spread
+    /// onto idle cores. Which threads it is used for - those that wake
+    /// often for little work, by power-2's per-process wake-up counts -
+    /// is the next step.
+    pub fn set_energy_saving(&self, on: bool) {
+        self.saving.store(on, SeqCst);
+    }
+
+    /// Tells the scheduler CPU `cpu`'s NUMA node (from ACPI's SRAT).
+    pub fn set_node(&self, cpu: usize, node: usize) {
+        self.cpus[cpu].node.store(node, SeqCst);
+        let count = self.cpu_count();
+        if (0..count).any(|other| self.cpus[other].node.load(SeqCst) != node) {
+            self.numa.store(true, SeqCst);
+        }
+    }
+
+    fn core_of(&self, cpu: usize) -> usize {
+        match self.cpus[cpu].core.load(SeqCst) {
+            usize::MAX => usize::MAX - 1 - cpu,
+            core => core,
+        }
+    }
+
+    /// Whether CPU `c`'s whole core idles: every sibling idling too.
+    /// Always true when no two CPUs share a core.
+    fn core_idles(&self, c: usize, count: usize) -> bool {
+        if !self.smt.load(SeqCst) {
+            return true;
+        }
+        let core = self.core_of(c);
+        (0..count).all(|other| other == c || self.core_of(other) != core || self.cpus[other].idling.load(SeqCst))
     }
 
     pub fn cpu_count(&self) -> usize {
@@ -1170,6 +1288,64 @@ impl Scheduler {
         self.cpus[cpu].reschedule.swap(false, SeqCst)
     }
 
+    /// One turn of `cpu`'s idle loop (the mechanism's idle thread runs
+    /// it for ever): empty the debug log's queue, then look once more for
+    /// a request to choose, and halt only if there is none.
+    ///
+    /// The last look is made with interrupts masked, and the halt keeps
+    /// them masked until it ends, so no interrupt runs between the look
+    /// and the halt. One used to (K?-cpu2-idle): the look was made with
+    /// them on, and an interrupt after it could leave this CPU asked to
+    /// choose with nobody left to interrupt it again:
+    ///
+    /// 1. CPU 1 idles, its ticks stopped (K72), and looks: no request.
+    /// 2. CPU 0 offers it thread A (claims it: `reschedule` set) and
+    ///    interrupts it; before CPU 1 answers, CPU 0 takes A itself.
+    /// 3. CPU 1 takes the interrupt there, after its look. Its
+    ///    `schedule` finds nothing, idles again, and finds no request.
+    /// 4. CPU 0 offers thread B: CPU 1 idles and is unclaimed, so it is
+    ///    claimed again, and marked to be interrupted.
+    /// 5. CPU 1's `schedule` ends by collecting that mark - its own, so
+    ///    it sends nothing ("it is not halted") - and CPU 0 finds none.
+    /// 6. CPU 1 returns from the interrupt past its look, and halts.
+    ///
+    /// Asked to choose, never to be interrupted, its ticks stopped: and
+    /// claimed, so every later offer passes it over (`offer_from`). The
+    /// CPU idled while threads waited - until an interrupt of its own
+    /// came, if any. The host test `an_idle_cpu_never_halts_claimed`
+    /// runs those steps.
+    ///
+    /// The fix: the look is the last thing before the halt, with nothing
+    /// that can run in between. An interrupt that comes meanwhile stays
+    /// pending; the halt ends at once, the interrupt is let in, and the
+    /// next turn looks again.
+    pub fn idle_round(&self, cpu: usize, here: &mut impl IdleCpu) {
+        while here.write_queued() {
+            here.between();
+        }
+        here.between();
+        here.disable_interrupts();
+        // The mask is an instruction the compiler knows nothing of: the
+        // look must not be moved before it. This fence is all that keeps
+        // the order "mask, then look", on both CPUs: `disable_interrupts`
+        // is `nomem` asm (x86's `cli`, AArch64's `msr daifset`), which
+        // the compiler may otherwise move memory accesses across. The
+        // CPUs themselves keep it: an interrupt is taken between
+        // instructions, in program order, so one that comes before the
+        // mask is handled before the look - the look sees what it did.
+        compiler_fence(SeqCst);
+        if self.reschedule_pending(cpu) {
+            here.enable_interrupts();
+            here.between();
+            here.preempt();
+            return;
+        }
+        here.stop_ticks();
+        here.halt();
+        here.enable_interrupts();
+        here.between();
+    }
+
     /// The CPUs to interrupt because of what was done since the last
     /// call, one bit each; clears the set. Never the CPU that did it -
     /// though with several CPUs calling, a CPU may collect a bit another
@@ -1321,13 +1497,32 @@ impl Scheduler {
                     !this.reschedule.load(SeqCst)
                 }
         };
-        let order = [cpu, last].into_iter().chain((0..count).map(|n| (cpu + n) % count));
-        for c in order {
-            if claim(c) {
-                if ask && c != cpu {
-                    self.pokes.insert(c);
+        // An idle CPU whose whole core idles first (K256) - or, saving
+        // energy (K257), one whose core is already awake - then any:
+        // with no hyper-threads the first pass takes every idle CPU, and
+        // the second finds none.
+        let pack = self.saving.load(SeqCst);
+        for first in [true, false] {
+            // Then, on a NUMA machine, the CPUs on the node where the
+            // thread last ran - its memory's (K256) - before the rest.
+            let near = self.numa.load(SeqCst).then(|| self.cpus[last.min(MAX_CPUS - 1)].node.load(SeqCst));
+            let order = [cpu, last]
+                .into_iter()
+                .chain((0..count).map(|n| (cpu + n) % count).filter(move |&c| near.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node)))
+                .chain((0..count).map(|n| (cpu + n) % count));
+            for c in order {
+                if first && self.core_idles(c, count) == pack {
+                    continue;
                 }
-                return Some(c);
+                if claim(c) {
+                    if ask && c != cpu {
+                        self.pokes.insert(c);
+                    }
+                    return Some(c);
+                }
+            }
+            if !self.smt.load(SeqCst) {
+                break;
             }
         }
         let mut victim: Option<(usize, u64)> = None;
@@ -1596,13 +1791,11 @@ impl Scheduler {
     fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
         let count = self.cpu_count();
         // What each other queue has for this CPU, once looked into.
-        // UNSEEN until then: a word per CPU, not an Option's two - with
-        // MAX_CPUS at 256 (K74) this is on the stack of every choice.
-        let mut seen: [u64; MAX_CPUS] = [UNSEEN; MAX_CPUS];
+        let mut seen = Seen::new();
         let mut missed = false;
-        let judged = |seen: &[u64; MAX_CPUS], c: usize| {
-            if seen[c] != UNSEEN {
-                return seen[c];
+        let judged = |seen: &Seen, c: usize| {
+            if let Some(key) = seen.get(c) {
+                return key;
             }
             let head = self.cpus[c].head.load(SeqCst);
             if head <= bound { head } else { EMPTY }
@@ -1626,13 +1819,13 @@ impl Scheduler {
             let Some((c, _)) = other else { break };
             let Some(mut guard) = self.lock_second(cpu, c) else {
                 missed = true;
-                seen[c] = EMPTY; // busy: passed over this time
+                seen.set(c, EMPTY); // busy: passed over this time
                 continue;
             };
             let theirs = local(&mut guard);
             let found = theirs.queue.best_for(cpu, bound);
             let key = found.map_or(EMPTY, |place| theirs.queue.key_at(place));
-            seen[c] = key;
+            seen.set(c, key);
             let beaten = key >= own_key || (0..count).any(|o| o != cpu && o != c && judged(&seen, o) < key);
             if let (Some(place), false) = (found, beaten) {
                 let (entry, priority) = theirs.queue.take(place);
@@ -2221,6 +2414,132 @@ mod tests {
         assert_eq!(s.current(0), a);
     }
 
+    /// K256: four CPUs, two cores of two threads ({0, 1}, {2, 3}). a
+    /// runs on CPU 0; b last ran on CPU 1, its sibling, and blocked
+    /// there. Woken, b goes to the idle core (CPU 2 or 3), not back to
+    /// CPU 1, whose core is half busy.
+    #[test]
+    fn a_woken_thread_takes_a_whole_idle_core_before_a_busy_cores_sibling() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_cpu(200);
+        s.add_cpu(300);
+        for (cpu, core) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            s.set_core(cpu, core);
+        }
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let (a, b) = (s.current(0), s.current(1));
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        assert_eq!(s.current(1), 100);
+        for cpu in 2..4 {
+            s.take_reschedule(cpu);
+            s.pick_next(cpu);
+        }
+        s.take_pokes();
+        assert!(s.wake(b, 0));
+        let poked = s.take_pokes().to_mask();
+        assert!(poked == 1 << 2 || poked == 1 << 3, "an idle core's CPU interrupted, not CPU 1: {poked:#b}");
+        assert_eq!(s.current(0), a);
+    }
+
+    /// Saving energy (K257), the same wake-up as above goes to CPU 1, the
+    /// idle sibling of busy CPU 0, and leaves core 1 asleep.
+    #[test]
+    fn saving_energy_a_woken_thread_takes_a_busy_cores_idle_sibling() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_cpu(200);
+        s.add_cpu(300);
+        for (cpu, core) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            s.set_core(cpu, core);
+        }
+        s.set_energy_saving(true);
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let (a, b) = (s.current(0), s.current(1));
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        for cpu in 2..4 {
+            s.take_reschedule(cpu);
+            s.pick_next(cpu);
+        }
+        s.take_pokes();
+        assert!(s.wake(b, 0));
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+        assert_eq!(s.current(0), a);
+    }
+
+    /// On two NUMA nodes, a thread woken goes to an idle CPU on the node
+    /// where it last ran (its memory's), not the first idle one; on one
+    /// node, the first idle one, as before.
+    #[test]
+    fn a_woken_thread_stays_on_its_numa_node() {
+        let poked = |nodes: bool| {
+            let s = Scheduler::new(IDLE);
+            s.add_cpu(100);
+            s.add_cpu(200);
+            s.add_cpu(300);
+            if nodes {
+                for (cpu, node) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+                    s.set_node(cpu, node);
+                }
+            }
+            s.add(1, 0);
+            s.add(2, 2);
+            s.pick_next(0);
+            s.pick_next(2);
+            let b = s.current(2);
+            for cpu in [1, 3] {
+                s.take_reschedule(cpu);
+                s.pick_next(cpu);
+            }
+            s.suspend_current(2, State::Blocked);
+            // Another thread, held to CPU 2, takes it: b's own CPU is busy.
+            s.add_with(3, 2, DEFAULT, 1 << 2);
+            s.take_reschedule(2);
+            s.pick_next(2);
+            assert_eq!(s.current(2), 3);
+            s.take_pokes();
+            assert!(s.wake(b, 0));
+            s.take_pokes().to_mask()
+        };
+        assert_eq!(poked(true), 1 << 3, "the idle CPU on b's node");
+        assert_eq!(poked(false), 1 << 1, "the first idle CPU");
+    }
+
+    /// Without cores set (or with every CPU its own core), the same
+    /// wake-up goes back to CPU 1, as before K256.
+    #[test]
+    fn without_hyper_threads_a_woken_thread_still_goes_back_where_it_ran() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_cpu(200);
+        s.add_cpu(300);
+        for cpu in 0..4 {
+            s.set_core(cpu, cpu);
+        }
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let b = s.current(1);
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        for cpu in 2..4 {
+            s.take_reschedule(cpu);
+            s.pick_next(cpu);
+        }
+        s.take_pokes();
+        assert!(s.wake(b, 0));
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+    }
+
     /// K192: two CPUs, a busy on CPU 0 and b blocked after running on
     /// CPU 1, which then idles. The waker for b, taken while b ran.
     fn sync_setup() -> (Scheduler, ThreadId, ThreadId, Waker) {
@@ -2549,6 +2868,158 @@ mod tests {
         assert!(!s.take_reschedule(1));
         s.tick_slice(1);
         assert!(s.take_reschedule(1));
+    }
+
+    // ---- The idle loop's last look (K?-cpu2-idle) ---------------------
+
+    /// CPU 1's mechanism under `idle_round`, with CPU 0's moves (steps 2
+    /// to 5 of `idle_round`'s comment) played at the `at`th point at
+    /// which CPU 1 lets interrupts in - or, if it halts first, while it
+    /// is halted, as the interrupt that wakes it.
+    struct IdleModel<'a> {
+        s: &'a Scheduler,
+        enabled: bool,
+        at: usize,
+        points: usize,
+        played: bool,
+        /// An interrupt sent to CPU 1 and not yet taken.
+        pending: bool,
+        /// Halted with nothing pending, and nothing more to come.
+        asleep: bool,
+    }
+
+    impl IdleModel<'_> {
+        /// Step 2: CPU 0 offers thread 2 to CPU 1 and interrupts it, then
+        /// takes thread 2 itself (its own thread 1 blocks).
+        fn play(&mut self) {
+            let s = self.s;
+            self.played = true;
+            s.add(2, 0);
+            assert!(s.take_pokes().contains(1), "CPU 1 claimed, and to be interrupted");
+            s.suspend_current(0, State::Blocked);
+            s.pick_next(0);
+            assert_eq!(s.current(0), 2, "CPU 0 took thread 2 back");
+            self.pending = true;
+        }
+
+        /// Steps 3 to 5: CPU 1 takes the interrupt - `preempt_if_needed`,
+        /// then `schedule` - and CPU 0 offers thread 3 between CPU 1's
+        /// choosing and its `tell_idle_cpus`.
+        fn take_interrupt(&mut self) {
+            let s = self.s;
+            self.pending = false;
+            if !s.take_reschedule(1) {
+                return;
+            }
+            assert_eq!(s.pick_next(1), None, "thread 2 is gone: CPU 1 idles on");
+            assert!(!s.take_reschedule(1), "`schedule` looks once more: nothing yet");
+            s.add(3, 0);
+            let collected = s.take_pokes();
+            assert!(collected.contains(1) && collected.without(1).is_empty(), "CPU 1 collects its own mark, and sends nothing");
+            assert!(s.take_pokes().is_empty(), "CPU 0 finds nothing to send");
+        }
+    }
+
+    impl IdleCpu for IdleModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn disable_interrupts(&mut self) {
+            self.enabled = false;
+        }
+        fn enable_interrupts(&mut self) {
+            self.enabled = true;
+            if self.pending {
+                self.take_interrupt();
+            }
+        }
+        fn stop_ticks(&mut self) {}
+        fn halt(&mut self) {
+            if !self.pending && !self.played {
+                self.play(); // what wakes it
+            }
+            if self.pending {
+                if self.enabled {
+                    self.take_interrupt();
+                }
+                return;
+            }
+            self.asleep = true;
+        }
+        fn preempt(&mut self) {
+            if self.s.take_reschedule(1) {
+                self.s.pick_next(1);
+            }
+        }
+        fn between(&mut self) {
+            if self.enabled && !self.played {
+                self.points += 1;
+                if self.points == self.at {
+                    self.play();
+                }
+            }
+            if self.enabled && self.pending {
+                self.take_interrupt();
+            }
+        }
+    }
+
+    /// The idle loop as it was: the look made with interrupts on, then
+    /// `stop_ticks_while_idle`, then `wait_for_interrupt` (AArch64's
+    /// `msr daifclr` and `wfi`: an interrupt between the two returns to
+    /// the `wfi`).
+    fn old_idle_round(s: &Scheduler, cpu: usize, here: &mut IdleModel) {
+        while here.write_queued() {
+            here.between();
+        }
+        here.between();
+        if s.reschedule_pending(cpu) {
+            here.between();
+            here.preempt();
+            return;
+        }
+        here.between();
+        here.disable_interrupts();
+        here.stop_ticks();
+        here.enable_interrupts();
+        here.between();
+        here.enable_interrupts();
+        here.between();
+        here.halt();
+    }
+
+    /// CPU 0 runs thread 1; CPU 1 idles, interrupts on (as they are in
+    /// its loop after its first interrupt). CPU 0's moves come at point
+    /// `at`. Whether CPU 1 ends up running thread 3, and whether it went
+    /// to sleep for ever still claimed.
+    fn idle_cpu_after_moves_at(at: usize, old: bool) -> (bool, bool) {
+        let s = two_cpus();
+        s.add(1, 0);
+        s.pick_next(0);
+        s.take_reschedule(0);
+        s.take_pokes();
+        let mut m = IdleModel { s: &s, enabled: true, at, points: 0, played: false, pending: false, asleep: false };
+        for _ in 0..8 {
+            if old {
+                old_idle_round(&s, 1, &mut m);
+            } else {
+                s.idle_round(1, &mut m);
+            }
+            if m.asleep || s.current(1) == 3 {
+                break;
+            }
+        }
+        (s.current(1) == 3, m.asleep && s.reschedule_pending(1))
+    }
+
+    #[test]
+    fn an_idle_cpu_never_halts_claimed() {
+        // The old order loses CPU 1 when the moves come after its look.
+        assert_eq!(idle_cpu_after_moves_at(2, true), (false, true), "the old idle loop: asleep, claimed, thread 3 waiting");
+        // `idle_round`: wherever they come, CPU 1 runs thread 3.
+        for at in 1..=8 {
+            assert_eq!(idle_cpu_after_moves_at(at, false), (true, false), "moves at point {at}");
+        }
     }
 
     #[test]

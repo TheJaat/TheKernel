@@ -71,6 +71,11 @@ pub mod kind {
     /// A system call is returning: its number - where the time since
     /// its `SYSCALL` went.
     pub const SYSCALL_END: u16 = 9;
+    /// The CPU chose the thread it switches to, whose process is the
+    /// value (as `SWITCH`'s), before its address space is loaded: the
+    /// time from here to its `SWITCH` is the page-table switch (K254,
+    /// asked for by K251).
+    pub const CHOSEN: u16 = 10;
 
     /// Its name, for showing.
     pub fn name(kind: u16) -> &'static str {
@@ -84,6 +89,7 @@ pub mod kind {
             SAMPLE => "sample",
             IPC => "ipc",
             SYSCALL_END => "return",
+            CHOSEN => "chosen",
             _ => "?",
         }
     }
@@ -101,6 +107,10 @@ pub mod ipc {
     pub const WOKEN: u64 = 4;
     /// The thread is about to wait for a message.
     pub const WAITING: u64 = 5;
+    /// The thread entered the scheduler to give up its CPU (K254): from
+    /// `WAITING` to here is the wait's own bookkeeping, from here to
+    /// `kind::CHOSEN` the choosing of the next thread.
+    pub const SCHEDULING: u64 = 6;
 
     /// Its name, for showing.
     pub fn name(step: u64) -> &'static str {
@@ -110,6 +120,7 @@ pub mod ipc {
             QUEUED => "queued",
             WOKEN => "woken",
             WAITING => "waiting",
+            SCHEDULING => "scheduling",
             _ => "?",
         }
     }
@@ -313,7 +324,7 @@ pub mod round_trip {
     use crate::call;
 
     /// How many steps a round trip is taken into.
-    pub const STEPS: usize = 16;
+    pub const STEPS: usize = 20;
 
     /// What each step is, in order: its time is from the step before
     /// it (`AFTER`) to its own event.
@@ -322,7 +333,9 @@ pub mod round_trip {
         "caller: -> the request copied into the waiting server",
         "caller: -> the server woken",
         "caller: -> waiting for the answer",
-        "the server woken -> its thread switched to",
+        "caller: -> the scheduler entered",
+        "the server woken -> its thread chosen",
+        "-> its address space loaded (the switch)",
         "server: -> has the request",
         "server: -> back in its program",
         "server: its program, from the request to its answer",
@@ -331,7 +344,9 @@ pub mod round_trip {
         "server: -> send returns",
         "server: its program, from the send to its next receive",
         "server: receive entered -> waiting",
-        "the caller woken -> its thread switched to",
+        "server: -> the scheduler entered",
+        "the caller woken -> its thread chosen",
+        "-> its address space loaded (the switch back)",
         "caller: -> has the answer",
         "caller: -> call returns",
     ];
@@ -352,6 +367,8 @@ pub mod round_trip {
         (Who::Caller, kind::IPC, ipc::COPIED),
         (Who::Caller, kind::IPC, ipc::WOKEN),
         (Who::Caller, kind::IPC, ipc::WAITING),
+        (Who::Caller, kind::IPC, ipc::SCHEDULING),
+        (Who::ToServer, kind::CHOSEN, 0),
         (Who::ToServer, kind::SWITCH, 0),
         (Who::Server, kind::RECEIVE, 0),
         (Who::Server, kind::SYSCALL_END, call::CHANNEL_RECEIVE),
@@ -361,6 +378,8 @@ pub mod round_trip {
         (Who::Server, kind::SYSCALL_END, call::CHANNEL_SEND),
         (Who::Server, kind::SYSCALL, call::CHANNEL_RECEIVE),
         (Who::Server, kind::IPC, ipc::WAITING),
+        (Who::Server, kind::IPC, ipc::SCHEDULING),
+        (Who::ToCaller, kind::CHOSEN, 0),
         (Who::ToCaller, kind::SWITCH, 0),
         (Who::Caller, kind::RECEIVE, 0),
         (Who::Caller, kind::SYSCALL_END, call::CHANNEL_CALL),
@@ -370,12 +389,21 @@ pub mod round_trip {
     /// switch to the server comes after it is woken, not after the
     /// caller waits (on two CPUs the server may run first), and the
     /// caller's has-the-answer after its switch.
-    const AFTER: [Option<usize>; STEPS] = [None, Some(0), Some(1), Some(2), Some(2), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9), Some(10), Some(11), Some(9), Some(13), Some(14)];
+    // (K254: each switch is two steps - the thread chosen, then its
+    // address space loaded - and the thread giving way is seen entering
+    // the scheduler, a step beside the way: its CPU may not be the one
+    // the other runs on.)
+    const AFTER: [Option<usize>; STEPS] = [
+        None, Some(0), Some(1), Some(2), Some(3), Some(2), Some(5), Some(6), Some(7), Some(8), Some(9), Some(10), Some(11), Some(12), Some(13),
+        Some(14), Some(11), Some(16), Some(17), Some(18),
+    ];
 
     /// The switches: there is none when the thread never stopped (the
     /// answer came before its caller waited, on another CPU). Then the
     /// step takes no time.
-    const OPTIONAL: [bool; STEPS] = [false, false, false, false, true, false, false, false, false, false, false, false, false, true, false, false];
+    const OPTIONAL: [bool; STEPS] = [
+        false, false, false, false, true, true, true, false, false, false, false, false, false, false, false, true, true, true, false, false,
+    ];
 
     /// The whole round trip, from its call entered to its return: the
     /// steps on the way from the last back to the first. (Some steps are
@@ -392,7 +420,7 @@ pub mod round_trip {
     }
 
     /// The step at which the server has the request.
-    const RECEIVED: usize = 5;
+    const RECEIVED: usize = 7;
 
     /// Whether `event` starts a round trip: a channel_call entered.
     pub fn starts(event: &Event) -> bool {
@@ -589,7 +617,7 @@ mod tests {
         let _ = unsafe { Trace::create(m.as_mut_ptr().cast(), m.len() * 8, 1) }.unwrap();
         // Says it is bigger than the memory it is said to be in.
         assert!(unsafe { Trace::open(m.as_mut_ptr().cast(), HEADER + 64) }.is_none());
-        for k in 1..10 {
+        for k in 1..=10 {
             assert!(!kind::name(k).is_empty());
             assert_ne!(kind::name(k), "?", "kind {k} named");
         }
@@ -634,9 +662,12 @@ mod tests {
         assert_eq!(times[0], at(1));
         assert_eq!(times[1], at(2) - at(1));
         assert_eq!(times[2], at(4) - at(2)); // (the SEND between is no step)
-        assert_eq!(times[4], at(6) - at(4)); // switched to after it was woken
-        assert_eq!(times[13], at(15) - at(11)); // the caller woken at 11
-        assert_eq!(times[15], 1000 - at(16));
+        // No CHOSEN events here: each switch's choosing takes no time,
+        // and the switch is timed from the wake-up, as before K254.
+        assert_eq!(times[5], 0);
+        assert_eq!(times[6], at(6) - at(4)); // switched to after it was woken
+        assert_eq!(times[17], at(15) - at(11)); // the caller woken at 11
+        assert_eq!(times[19], 1000 - at(16));
         assert_eq!(round_trip::whole(&times), 1000, "from the call to its return");
         // The server's answer lost: the next round trip's is not taken
         // for it.
@@ -658,7 +689,23 @@ mod tests {
         let mut busy = events.clone();
         busy.remove(15);
         let times = round_trip::take_apart(&busy, 0).expect("without the switch");
-        assert_eq!(times[13], 0);
+        assert_eq!(times[17], 0);
+        // With the choosing traced (K254): a switch is two steps, the
+        // thread chosen and its address space loaded.
+        let mut chosen = Vec::new();
+        for event in &events[..18] {
+            if event.kind == kind::SWITCH {
+                chosen.push(Event { time: event.time - 5, kind: kind::IPC, value: ipc::SCHEDULING, ..*event });
+                chosen.push(Event { time: event.time - 3, kind: kind::CHOSEN, ..*event });
+            }
+            chosen.push(*event);
+        }
+        let times = round_trip::take_apart(&chosen, 0).expect("with the choosing");
+        assert_eq!((times[5], times[6]), (at(6) - 3 - at(4), 3));
+        assert_eq!((times[16], times[17]), (at(15) - 3 - at(11), 3));
+        // The scheduler entered 2 before the choice, after the waiting.
+        assert_eq!((times[4], times[15]), (at(6) - 5 - at(5), at(15) - 5 - at(14)));
+        assert_eq!(round_trip::whole(&times), 1000);
         assert_eq!(round_trip::NAMES.len(), round_trip::STEPS);
     }
 

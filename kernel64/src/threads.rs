@@ -238,18 +238,39 @@ pub fn init() {
 /// to the serial line is slow, and this is time nobody else wants. An
 /// interrupt that makes a thread ready ends it at once, as above - the
 /// queue is emptied a few bytes at a time, with interrupts on between.
+///
+/// Before it halts it looks once more for a request to choose - one a
+/// CPU that went idle because another's queue was busy made itself
+/// (sched.rs, `choose`), or an offer whose interrupt it collected
+/// itself - with interrupts masked until the halt: `idle_round` says
+/// why (K?-cpu2-idle).
 fn idle_loop() {
     loop {
-        while crate::console::write_queued() {}
-        // A CPU that went idle because another's queue was busy asked
-        // itself to look again (sched.rs, `choose`): with no interrupt
-        // coming, it would otherwise wait for its next tick.
-        if policy().reschedule_pending(arch::cpu()) {
-            preempt_if_needed();
-            continue;
-        }
+        policy().idle_round(arch::cpu(), &mut IdleHere);
+    }
+}
+
+/// The idle loop's mechanism, on this CPU (`Scheduler::idle_round`).
+struct IdleHere;
+
+impl kernel64::sched::IdleCpu for IdleHere {
+    fn write_queued(&mut self) -> bool {
+        crate::console::write_queued()
+    }
+    fn disable_interrupts(&mut self) {
+        arch::disable_interrupts();
+    }
+    fn enable_interrupts(&mut self) {
+        arch::enable_interrupts();
+    }
+    fn stop_ticks(&mut self) {
         stop_ticks_while_idle();
-        arch::wait_for_interrupt();
+    }
+    fn halt(&mut self) {
+        arch::halt_masked();
+    }
+    fn preempt(&mut self) {
+        preempt_if_needed();
     }
 }
 
@@ -302,6 +323,23 @@ pub fn add_cpus(count: usize) {
         assert_eq!(policy().add_cpu_handle(id, idle.handle()), cpu);
         t.table.insert(id, idle);
     }
+}
+
+/// Tells the scheduler which core CPU `cpu` is a hardware thread of
+/// (K256), read from the CPU's topology by the architecture's code.
+pub fn set_core(cpu: usize, core: usize) {
+    policy().set_core(cpu, core);
+}
+
+/// The placement policy's hook for power (K257): pack woken threads
+/// onto cores already awake, or spread them (the default).
+pub fn set_energy_saving(on: bool) {
+    policy().set_energy_saving(on);
+}
+
+/// Tells the scheduler CPU `cpu`'s NUMA node (K256).
+pub fn set_node(cpu: usize, node: usize) {
+    policy().set_node(cpu, node);
 }
 
 /// What a started CPU does for the rest of its life: it is its idle
@@ -511,7 +549,9 @@ pub fn preempt_if_asked() {
 /// after anything that can put a thread in a queue. Several CPUs share
 /// the set the policy keeps, so this one may collect a bit another set,
 /// even its own: its own is left out - it is not halted, and chooses
-/// when it next looks (`ASKED`, the end of the interrupt).
+/// when it next looks (`ASKED`, the end of the interrupt, or the idle
+/// loop's last look before it halts, made with interrupts masked for
+/// exactly this: `Scheduler::idle_round`, K?-cpu2-idle).
 fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
     let cpus = policy.take_pokes().without(cpu);
     if !cpus.is_empty() {
@@ -925,6 +965,14 @@ pub fn sleep(ticks: u64) -> bool {
 /// `sleep` does: cut short by a kill or a caught signal. Returns whether
 /// the time came (K24, journal entry 128).
 pub fn sleep_until_ns(until: u64) -> bool {
+    // A time already gone (K254, with portwait-1): done at once, with no
+    // timer set for it - two exits from a KVM guest and an interrupt.
+    // The waiting path would have taken a THREAD_INTERRUPT waiting
+    // (`interrupted`) and still said the time came: so is it here.
+    if now_ns() >= until {
+        let _ = interrupted();
+        return true;
+    }
     let were_enabled = arch::disable_interrupts();
     announce(State::Sleeping(until));
     if interrupted() {
@@ -976,7 +1024,7 @@ fn being_killed() -> bool {
 /// caught signal waiting (process.rs). The call gives up with
 /// Interrupted, and on the way back to user mode the process ends, or
 /// the signal is delivered.
-fn interrupted() -> bool {
+pub(crate) fn interrupted() -> bool {
     // The thread doing an exec (J57) waits for its process's other
     // threads to go, and nothing cuts that short: a kill or a signal is
     // carried to the new program, and decided there.
@@ -1015,6 +1063,8 @@ fn schedule() {
 /// `schedule`, for a thread that yields (`yielding`) or not.
 fn schedule_as(yielding: bool) {
     let were_enabled = arch::disable_interrupts();
+    // K254: from here to `CHOSEN` is the choosing of the next thread.
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::SCHEDULING);
     let cpu = arch::cpu();
     // Ticks back on before choosing (K72): the thread chosen needs its
     // slice counted. Nothing if they were not stopped.
@@ -1087,6 +1137,9 @@ fn schedule_as(yielding: bool) {
                 unsafe { context::load_thread_pointer(next.pointer) };
             }
             let load = next.rsp;
+            // Chosen (K254): from here to `SWITCH` below is the change of
+            // address space, the kernel stack and the I/O ports.
+            crate::tracing::point(abi::trace::kind::CHOSEN, next.process.as_ref().map_or(0, |p| p.pid));
             // A kernel thread (no process) never runs code that uses the
             // vector registers, so its are neither saved nor loaded: the
             // CPU keeps the last program thread's, saved when it left
@@ -1530,7 +1583,24 @@ pub fn wait_any_until(queues: &[&WaitQueue], deadline: Option<u64>, condition: i
 
 /// `wait_any_until`, the deadline in nanoseconds of the clock (`now_ns`)
 /// rather than a tick (K24, journal entry 128).
+///
+/// It first asks whether it need wait at all (K254, with TheJat-WSL's
+/// portwait-1; `kernel64::waits`, tested on the host): what is waited for
+/// already there, or the deadline gone, it answers at once what the
+/// waiting path below would have - not joining the queues, not marked
+/// asleep, and no timer set for a time already past (under KVM some
+/// 17 us: two exits and an interrupt). The answers keep the waiting
+/// path's order: ready first; then, with the deadline gone, interrupted
+/// before timed out. With time left, an interruption is the waiting
+/// path's to find, as before.
 pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condition: impl FnMut() -> bool) -> Waited {
+    use kernel64::waits::{before_waiting, Before};
+    match before_waiting(condition(), deadline, deadline.map_or(0, |_| now_ns()), interrupted) {
+        Before::Ready => return Waited::Done,
+        Before::Interrupted => return Waited::Interrupted,
+        Before::TimedOut => return Waited::TimedOut,
+        Before::Wait => {}
+    }
     loop {
         // Interrupts off from here to the switch: this thread must not
         // be taken off its CPU by the timer while it is marked as

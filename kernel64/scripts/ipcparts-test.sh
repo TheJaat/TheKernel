@@ -86,7 +86,7 @@ for arch in x86_64 aarch64; do
         # Most taken apart: the rest were queued (the server not yet
         # waiting) or cut by the span's ends.
         [ $(($2 * 2)) -ge "$1" ] || fail "$T: only $2 of $1 round trips taken apart"
-        [ "$(grep -acE '^trace:   .* median +[0-9]+ ns, 99% +[0-9]+ ns$' "$T.text")" -eq 17 ] || fail "$T: not every step had its median"
+        [ "$(grep -acE '^trace:   .* median +[0-9]+ ns, 99% +[0-9]+ ns$' "$T.text")" -eq 21 ] || fail "$T: not every step had its median"
         machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg}), $cpus CPU" || echo "AArch64 (emulated), $cpus CPU")
         HEAD="$HEAD $machine |"
         RULE="$RULE---|"

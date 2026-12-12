@@ -275,14 +275,25 @@ pub mod syscall {
     }
 }
 
+/// The idle loop's halt (`Scheduler::idle_round`), called with
+/// interrupts masked, and returning with them still masked: `wfi` ends
+/// when an interrupt is pending even if masked (PSTATE.I does not stop
+/// the wake-up), so one that came after the loop's last look ends it at
+/// once, and is taken when the loop lets interrupts in. Not `nomem`:
+/// whatever the idle loop read before it stays before it.
+pub fn halt_masked() {
+    // SAFETY: wfi changes no register and writes no memory.
+    unsafe { asm!("wfi", options(nostack, preserves_flags)) };
+}
+
 /// Lets interrupts in and sleeps until one is pending; it is taken at
-/// once on waking. For the idle loop - which a CPU started after the
-/// first enters with interrupts still off.
+/// once on waking.
 ///
-/// (An interrupt that arrives between the two instructions is taken
-/// there, and `wfi` then sleeps until the next. Nothing is lost by
-/// that: a thread it made ready was switched to on the way out of the
-/// interrupt, and the timer is never more than a tick away.)
+/// An interrupt that arrives between the two instructions is taken
+/// there, and `wfi` then sleeps until the next. Not for the idle loop:
+/// whatever that interrupt did after the loop last looked would wait
+/// for the next one - and with the ticks stopped (K72) there may be
+/// none (K?-cpu2-idle). The idle loop uses `halt_masked`.
 pub fn wait_for_interrupt() {
     // SAFETY: clears the I mask bit, as `enable_interrupts` does; wfi
     // touches no memory and changes no register.

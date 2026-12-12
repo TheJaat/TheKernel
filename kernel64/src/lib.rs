@@ -58,6 +58,7 @@ pub mod sched;
 pub mod smbios;
 pub mod smp;
 pub mod sync;
+pub mod topology;
 pub mod vtd;
 pub mod xstate;
 pub mod waits;

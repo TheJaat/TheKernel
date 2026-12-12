@@ -213,6 +213,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Now all of them. Everything after this runs on whichever CPU is
     // free.
     arch::smp::release();
+    arch::smp::numa(info.acpi_rsdp);
     if selftest::full() {
         selftest::smp();
         selftest::wakeups();

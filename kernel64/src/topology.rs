@@ -1,0 +1,214 @@
+//! What the scheduler is told about where CPUs sit (K255, K256): which
+//! share a core, which share memory (a NUMA node), and which are
+//! performance or efficiency cores. Read from what each architecture
+//! gives - CPUID on x86, `MPIDR_EL1` on AArch64, ACPI's SRAT - with no
+//! hardware touched here, so that all of it is tested on the host.
+
+use alloc::vec::Vec;
+
+/// A CPU's core, from its `MPIDR_EL1` (AArch64), and whether the
+/// register says the lowest affinity level is hardware threads (its MT
+/// bit). With MT, threads differ only in Aff0, so the core is the
+/// affinity above it; without, each CPU is a core of its own and the
+/// whole affinity names it.
+pub fn mpidr_core(mpidr: u64) -> (u64, bool) {
+    const MT: u64 = 1 << 24;
+    let affinity = (mpidr & 0xFF_FFFF) | ((mpidr >> 32) & 0xFF) << 24;
+    if mpidr & MT != 0 {
+        (affinity >> 8, true)
+    } else {
+        (affinity, false)
+    }
+}
+
+/// A core's kind, from CPUID leaf 0x1A's EAX bits 31:24 on a hybrid x86
+/// CPU (CPUID 7's EDX bit 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreKind {
+    /// A performance core ("Core").
+    Performance,
+    /// An efficiency core ("Atom").
+    Efficiency,
+    /// Not a hybrid CPU, or a kind not known.
+    Unknown,
+}
+
+pub fn core_kind(leaf_1a_eax: u32) -> CoreKind {
+    match leaf_1a_eax >> 24 {
+        0x40 => CoreKind::Performance,
+        0x20 => CoreKind::Efficiency,
+        _ => CoreKind::Unknown,
+    }
+}
+
+/// Where a thread that wants to finish soon should go first on a hybrid
+/// CPU: performance cores, then efficiency ones (the placement policy;
+/// a policy hook may later prefer efficiency cores for background work).
+/// The CPUs in the order to try, given each one's kind.
+pub fn performance_first(kinds: &[CoreKind]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..kinds.len()).collect();
+    order.sort_by_key(|&cpu| match kinds[cpu] {
+        CoreKind::Performance => 0,
+        CoreKind::Unknown => 1,
+        CoreKind::Efficiency => 2,
+    });
+    order
+}
+
+/// What ACPI's SRAT says: each processor's proximity domain (its NUMA
+/// node), and each memory range's.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Srat {
+    /// (local APIC or x2APIC id, or GICC's ACPI processor UID; domain)
+    pub processors: Vec<(u32, u32)>,
+    /// (base, length, domain)
+    pub memory: Vec<(u64, u64, u32)>,
+}
+
+impl Srat {
+    /// From a SRAT's bytes, its 36-byte header included. Entries that
+    /// are not enabled are left out; ones too short end the reading.
+    pub fn parse(table: &[u8]) -> Option<Srat> {
+        const FIRST: usize = 36 + 12;
+        if table.len() < FIRST || &table[..4] != b"SRAT" {
+            return None;
+        }
+        let length = (u32::from_le_bytes(table[4..8].try_into().ok()?) as usize).min(table.len());
+        let u32_at = |at: usize| u32::from_le_bytes([table[at], table[at + 1], table[at + 2], table[at + 3]]);
+        let u64_at = |at: usize| u64::from(u32_at(at)) | u64::from(u32_at(at + 4)) << 32;
+        let mut srat = Srat::default();
+        let mut at = FIRST;
+        while at + 2 <= length {
+            let (kind, size) = (table[at], usize::from(table[at + 1]));
+            if size < 2 || at + size > length {
+                break;
+            }
+            match (kind, size) {
+                // Processor local APIC affinity.
+                (0, 16..) if u32_at(at + 4) & 1 != 0 => {
+                    let domain = u32::from(table[at + 2]) | (u32_at(at + 8) & 0xFFFF_FF00);
+                    srat.processors.push((u32::from(table[at + 3]), domain));
+                }
+                // Memory affinity.
+                (1, 40..) if u32_at(at + 28) & 1 != 0 => {
+                    srat.memory.push((u64_at(at + 8), u64_at(at + 16), u32_at(at + 2)));
+                }
+                // Processor x2APIC affinity.
+                (2, 24..) if u32_at(at + 12) & 1 != 0 => {
+                    srat.processors.push((u32_at(at + 8), u32_at(at + 4)));
+                }
+                // GICC affinity (AArch64).
+                (3, 18..) if u32_at(at + 10) & 1 != 0 => {
+                    srat.processors.push((u32_at(at + 6), u32_at(at + 2)));
+                }
+                _ => {}
+            }
+            at += size;
+        }
+        Some(srat)
+    }
+
+    /// The domain of the processor with this id: None if the table does
+    /// not name it.
+    pub fn domain_of(&self, id: u32) -> Option<u32> {
+        self.processors.iter().find(|&&(named, _)| named == id).map(|&(_, domain)| domain)
+    }
+
+    /// How many domains it names.
+    pub fn domains(&self) -> usize {
+        let mut seen: Vec<u32> = self.processors.iter().map(|&(_, d)| d).chain(self.memory.iter().map(|&(_, _, d)| d)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_mpidr_with_threads_names_its_core_above_aff0() {
+        // MT set: Aff0 is the thread, so 0x0100_0100 and 0x0100_0101
+        // are one core (Aff1 = 1), 0x0100_0200 another.
+        let (a, smt) = mpidr_core(0x8100_0100);
+        assert!(smt);
+        assert_eq!(a, mpidr_core(0x8100_0101).0);
+        assert_ne!(a, mpidr_core(0x8100_0200).0);
+        // No MT: each CPU is a core.
+        assert_eq!(mpidr_core(0x8000_0001), (1, false));
+        assert_ne!(mpidr_core(0x8000_0001).0, mpidr_core(0x8000_0000).0);
+        // Aff3 counts too.
+        assert_ne!(mpidr_core(0x1_8100_0100).0, a);
+    }
+
+    #[test]
+    fn hybrid_kinds_and_their_order() {
+        assert_eq!(core_kind(0x4000_0001), CoreKind::Performance);
+        assert_eq!(core_kind(0x2000_0001), CoreKind::Efficiency);
+        assert_eq!(core_kind(0), CoreKind::Unknown);
+        use CoreKind::*;
+        assert_eq!(performance_first(&[Efficiency, Performance, Efficiency, Performance]), alloc::vec![1, 3, 0, 2]);
+        // Not hybrid: the order is the CPUs' own.
+        assert_eq!(performance_first(&[Unknown; 3]), alloc::vec![0, 1, 2]);
+    }
+
+    /// A SRAT as QEMU writes it for `-numa node,cpus=0-1 -numa node,cpus=2-3`.
+    fn srat() -> Vec<u8> {
+        let mut table = alloc::vec![0u8; 48];
+        table[..4].copy_from_slice(b"SRAT");
+        for (apic, domain) in [(0u8, 0u8), (1, 0), (2, 1), (3, 1)] {
+            let mut entry = [0u8; 16];
+            entry[0] = 0;
+            entry[1] = 16;
+            entry[2] = domain;
+            entry[3] = apic;
+            entry[4] = 1;
+            table.extend_from_slice(&entry);
+        }
+        for (base, length, domain, enabled) in [(0u64, 0x8000_0000u64, 0u32, 1u8), (0x8000_0000, 0x8000_0000, 1, 1), (0, 0, 0, 0)] {
+            let mut entry = [0u8; 40];
+            entry[0] = 1;
+            entry[1] = 40;
+            entry[2..6].copy_from_slice(&domain.to_le_bytes());
+            entry[8..16].copy_from_slice(&base.to_le_bytes());
+            entry[16..24].copy_from_slice(&length.to_le_bytes());
+            entry[28] = enabled;
+            table.extend_from_slice(&entry);
+        }
+        // An x2APIC entry and a disabled processor.
+        let mut x2 = [0u8; 24];
+        x2[0] = 2;
+        x2[1] = 24;
+        x2[4..8].copy_from_slice(&2u32.to_le_bytes());
+        x2[8..12].copy_from_slice(&300u32.to_le_bytes());
+        x2[12] = 1;
+        table.extend_from_slice(&x2);
+        table.extend_from_slice(&[0, 16, 5, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let length = table.len() as u32;
+        table[4..8].copy_from_slice(&length.to_le_bytes());
+        table
+    }
+
+    #[test]
+    fn a_srat_gives_each_cpu_and_range_its_node() {
+        let srat = Srat::parse(&srat()).unwrap();
+        assert_eq!(srat.processors, alloc::vec![(0, 0), (1, 0), (2, 1), (3, 1), (300, 2)]);
+        assert_eq!(srat.memory, alloc::vec![(0, 0x8000_0000, 0), (0x8000_0000, 0x8000_0000, 1)]);
+        assert_eq!(srat.domain_of(2), Some(1));
+        assert_eq!(srat.domain_of(9), None);
+        assert_eq!(srat.domains(), 3);
+    }
+
+    #[test]
+    fn a_short_or_wrong_table_is_no_srat_and_a_cut_entry_ends_it() {
+        assert_eq!(Srat::parse(b"SRAT"), None);
+        let mut table = srat();
+        table[..4].copy_from_slice(b"APIC");
+        assert_eq!(Srat::parse(&table), None);
+        let mut table = srat();
+        // Its length cut in the middle of the third processor.
+        table[4..8].copy_from_slice(&(48u32 + 16 * 2 + 8).to_le_bytes());
+        assert_eq!(Srat::parse(&table).unwrap().processors.len(), 2);
+    }
+}
