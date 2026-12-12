@@ -74,6 +74,20 @@ enum Mapping {
     /// addresses - one would have its pages taken by the walk still
     /// going - and a touch there is a fault, as after the unmap.
     Leaving,
+    /// A late image (shlib-8, PROCESS_MAP_IMAGE): a library loaded after
+    /// the start. Every page mapped when it was, never filled later;
+    /// its code and constants the sealed object's frames, held here.
+    /// Never unmapped (MEMORY_UNMAP refuses): dlclose unloads nothing.
+    Image(#[allow(dead_code)] Arc<MemoryObject>),
+}
+
+/// One of a process's images (shlib-8): where it was put - its load
+/// bias, what "the base of image k" relocations add - and its sealed
+/// file, for PROCESS_IMAGE (None if it had none: a program built into
+/// the kernel, or one read from an unsealed object).
+struct Placed {
+    bias: u64,
+    object: Option<Arc<MemoryObject>>,
 }
 
 /// A mapping's reference to its object; a writable one is counted in
@@ -198,11 +212,12 @@ pub struct Process {
     stack: core::ops::Range<u64>,
     /// Its debugging (K142, debug.rs): stopped threads, breakpoints.
     pub debug: IrqLock<crate::debug::State>,
-    /// The sealed program file whose frames its read-only pages are
-    /// (J29): held while it lives, so they are not freed under it. None
-    /// if every page is its own.
-    #[allow(dead_code)] // held, never read: dropping it frees the frames
-    image: Option<Arc<MemoryObject>>,
+    /// Its images (shlib-8): the one it was started from first, then the
+    /// late ones in the order they were mapped; at most
+    /// `abi::image::IMAGES_MAX`. The first's sealed file is also whose
+    /// frames its read-only pages are (J29): held while it lives, so
+    /// they are not freed under it. Taken after `mappings` and `tables`.
+    images: IrqLock<Vec<Placed>>,
     /// Its writable pages that are still the sealed file's (K87): copied
     /// the first time they are written. Fixed when it is loaded.
     cow: Vec<core::ops::Range<u64>>,
@@ -853,6 +868,9 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
                 drop(mappings);
                 crate::threads::yield_now();
             }
+            // A late image stays (shlib-8): dlclose unloads nothing, and
+            // code other code points into must not go from under it.
+            Some((range, Mapping::Image(_))) if range.start == start => return Err(Error::AccessDenied),
             Some((range, value)) if range.start == start && !matches!(value, Mapping::Leaving) => {
                 break (range.clone(), core::mem::replace(value, Mapping::Leaving));
             }
@@ -1688,9 +1706,12 @@ fn load_from(
 ) -> Result<Loaded, LoadError> {
     // Below the mapping area, and off its first page's neighbour.
     let mut image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    let linked_at = image.span().start;
     if image.movable {
         image.place(program_base(&image), MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
     }
+    // How far it moved: what a late image's "base of image 0" adds.
+    let bias = image.span().start.wrapping_sub(linked_at);
     let mut pages = default_limit();
     if let Some(loader) = current() {
         pages = pages.min(loader.account.limit());
@@ -1718,7 +1739,6 @@ fn load_from(
         return Err(LoadError::OutOfMemory);
     };
 
-    let mut pages_shared = 0u64;
     let mut own = 0u64;
     let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
     let mut zero_fill: Vec<core::ops::Range<u64>> = Vec::new();
@@ -1739,7 +1759,6 @@ fn load_from(
                 if !flags.contains(Flags::NO_EXECUTE) {
                     mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
                 }
-                pages_shared += 1;
                 // A writable page is shared read-only until it is written
                 // (K87): then it gets a copy of its own.
                 if flags.contains(Flags::WRITABLE) {
@@ -1905,13 +1924,212 @@ fn load_from(
         cpu_handed: AtomicU64::new(0),
         started_by: IrqLock::new(None),
         debug: IrqLock::new(crate::debug::State::default()),
-        image: shared.filter(|_| pages_shared > 0).cloned(),
+        // Its file, if sealed: for its read-only pages (J29), and for
+        // PROCESS_IMAGE - kept even if no page is the file's, for imaged
+        // to link a late library against (shlib-8).
+        images: IrqLock::new(alloc::vec![Placed { bias, object: shared.cloned() }]),
         cow,
         zero_fill,
         private_mappings: AtomicUsize::new(0),
     });
     ALL.lock().push(Arc::downgrade(&process));
     Ok(Loaded { process, entry: image.entry })
+}
+
+/// The sealed file of `process`'s image number `index` (shlib-8,
+/// PROCESS_IMAGE): 0 its start image, then its late ones.
+pub fn image_object(process: &Process, index: u64) -> Option<Arc<MemoryObject>> {
+    let images = process.images.lock();
+    images.get(usize::try_from(index).ok()?)?.object.clone()
+}
+
+/// One page of a late image, ready to map (`map_image`): where, which
+/// frame, with what flags, and whether the frame is the process's own
+/// (else the sealed object's, shared).
+struct ReadyPage {
+    at: u64,
+    frame: PhysAddr,
+    flags: Flags,
+    own: bool,
+}
+
+/// PROCESS_MAP_IMAGE's work (shlib-8): maps the late image `object` -
+/// sealed and linked by imaged, which the caller checked - into
+/// `process`, and returns its load bias.
+///
+/// The same rules as a start (`load_from`, elf.rs), in four steps, and
+/// nothing the process can see changes before the last:
+///   1. every check: the file whole (`elf::parse_late`: W^X, each
+///      relocation 8 aligned bytes in a writable segment of this image,
+///      each "base of image k" with k below the images the process
+///      has), and room for one more image;
+///   2. its place taken in the mapping area (a free range, searched for
+///      from the area's random start, K25) - not mapped yet;
+///   3. its pages made, with no lock held (a big library is a lot of
+///      copying, and an interrupt must never wait for it - the watchdog
+///      lesson of entry 286): code and constants that are whole pages
+///      of the file are the sealed object's frames, shared; every other
+///      page is a frame of the process's own, charged to it, with the
+///      relocations written in. Unlike a start, nothing is left for
+///      later: no copy-on-write, no .bss filled at the first touch -
+///      those lists are fixed at the start, and a late library is
+///      small next to its program;
+///   4. all its pages mapped at once, under the locks, and the image
+///      recorded - or, if a page table cannot be had, everything made
+///      given back and the place freed.
+/// RELRO pages are mapped read-only: written here, never again.
+pub fn map_image(process: &Arc<Process>, object: &Arc<MemoryObject>) -> Result<u64, Error> {
+    // 1. Every check.
+    let biases: Vec<u64> = process.images.lock().iter().map(|image| image.bias).collect();
+    if biases.len() >= abi::image::IMAGES_MAX {
+        return Err(Error::TooManyHandles);
+    }
+    let mut image = elf::parse_late(&**object, MAPPING_AREA.end, biases.len()).map_err(|_| Error::NotExecutable)?;
+    let span = image.span();
+    // 2. Its place.
+    let start = process
+        .mappings
+        .lock()
+        .allocate_aligned(span.end - span.start, image.align, Mapping::Image(Arc::clone(object)))
+        .ok_or(Error::OutOfMemory)?;
+    let give_back_place = || {
+        process.mappings.lock().remove(start);
+    };
+    if image.place(start, MAPPING_AREA.end).and_then(|()| image.resolve(&biases)).is_err() {
+        give_back_place();
+        return Err(Error::NotExecutable);
+    }
+    let bias = start.wrapping_sub(span.start);
+    // 3. Its pages.
+    let pages = match ready_pages(process, &image, object) {
+        Ok(pages) => pages,
+        Err(error) => {
+            give_back_place();
+            return Err(error);
+        }
+    };
+    let give_back_pages = |pages: &[ReadyPage]| {
+        let own: Vec<PhysAddr> = pages.iter().filter(|page| page.own).map(|page| page.frame).collect();
+        mm::with_frames(|frames| own.iter().for_each(|&frame| frames.free(frame)));
+        process.account.uncharge(own.len() as u64);
+    };
+    // 4. Mapped, and recorded: with the locks held, so no thread sees
+    // half of it, and the image count cannot pass the limit between
+    // the check and the record.
+    let mapped = {
+        let _mappings = process.mappings.lock();
+        let mut tables = process.tables.lock();
+        let mut images = process.images.lock();
+        match tables.as_mut() {
+            // Ending: its tables are gone.
+            None => Err(Error::InvalidArgument),
+            Some(_) if images.len() >= abi::image::IMAGES_MAX => Err(Error::TooManyHandles),
+            Some(tables) => {
+                let done = mm::with_frames(|frames| {
+                    pages.iter().all(|page| {
+                        let flags = page.flags | Flags::USER | if page.own { Flags::OWNED } else { Flags::NONE };
+                        tables.map(VirtAddr::new(page.at), page.frame, PageSize::Size4K, flags, frames).is_ok()
+                    })
+                });
+                if done {
+                    images.push(Placed { bias, object: Some(Arc::clone(object)) });
+                    Ok(())
+                } else {
+                    // Out of frames for page tables. Nothing ran in these
+                    // pages: the range was never the process's to touch.
+                    unmap_range(tables, start..start + (span.end - span.start));
+                    Err(Error::OutOfMemory)
+                }
+            }
+        }
+    };
+    match mapped {
+        Ok(()) => Ok(bias),
+        Err(error) => {
+            give_back_pages(&pages);
+            give_back_place();
+            Err(error)
+        }
+    }
+}
+
+/// `map_image`'s step 3: every page of the placed late image `image`,
+/// made. Its own frames are charged to the process first; on failure,
+/// what was made is given back.
+fn ready_pages(process: &Process, image: &elf::Image, object: &Arc<MemoryObject>) -> Result<Vec<ReadyPage>, Error> {
+    let mut ready: Vec<ReadyPage> = Vec::new();
+    let made = (|| {
+        for segment in &image.segments {
+            let mut flags = Flags::NONE;
+            if segment.writable {
+                flags |= Flags::WRITABLE;
+            }
+            if !segment.executable {
+                flags |= mm::no_execute();
+            }
+            let first = segment.virtual_range.start & !(PAGE_SIZE - 1);
+            for page in (first..segment.virtual_range.end).step_by(PAGE_SIZE as usize) {
+                // RELRO (shlib-5): written here, never again.
+                let flags = if image.read_only_after_relocation(page) { flags.without(Flags::WRITABLE) } else { flags };
+                let (at, from, bytes) = match image.page(segment, page) {
+                    // Code and constants, whole pages of the file: the
+                    // sealed object's own frames (J29), which nobody can
+                    // write.
+                    elf::Page::File { page_offset, at, from, bytes } => {
+                        match whole_page_of(object, page_offset).filter(|_| !segment.writable) {
+                            Some(frame) => {
+                                if !flags.contains(Flags::NO_EXECUTE) {
+                                    mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
+                                }
+                                ready.push(ReadyPage { at: page, frame, flags, own: false });
+                                continue;
+                            }
+                            None => (at, from, bytes),
+                        }
+                    }
+                    elf::Page::Copy { at, from, bytes } => (at, from, bytes),
+                    elf::Page::Zero => (0, 0, 0),
+                };
+                if !process.account.charge(1) {
+                    return Err(Error::OutOfMemory);
+                }
+                let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
+                    process.account.uncharge(1);
+                    return Err(Error::OutOfMemory);
+                };
+                let contents = phys_to_virt(frame).as_mut_ptr::<u8>();
+                // SAFETY: a fresh frame, reached through the direct map,
+                // and nothing else refers to it yet.
+                let contents = unsafe {
+                    contents.write_bytes(0, PAGE_SIZE as usize);
+                    core::slice::from_raw_parts_mut(contents, PAGE_SIZE as usize)
+                };
+                if bytes > 0 {
+                    elf::Source::read(&**object, from, &mut contents[at..at + bytes]);
+                }
+                // elf.rs checked each lies whole inside one page of a
+                // writable segment of this image.
+                for fix in image.relocations_in(page) {
+                    let at = (fix.address - page) as usize;
+                    contents[at..at + 8].copy_from_slice(&fix.value.to_le_bytes());
+                }
+                if !flags.contains(Flags::NO_EXECUTE) {
+                    mmu::code_written(contents.as_mut_ptr(), PAGE_SIZE as usize);
+                }
+                ready.push(ReadyPage { at: page, frame, flags, own: true });
+            }
+        }
+        Ok(())
+    })();
+    match made {
+        Ok(()) => Ok(ready),
+        Err(error) => {
+            let own: Vec<PhysAddr> = ready.iter().filter(|page| page.own).map(|page| page.frame).collect();
+            mm::with_frames(|frames| own.iter().for_each(|&frame| frames.free(frame)));
+            process.account.uncharge(own.len() as u64);
+            Err(error)
+        }
+    }
 }
 
 /// Where position-independent programs go (K25): 1 TiB from 4 GiB,
@@ -2389,6 +2607,10 @@ pub fn thread_reaped(process: Arc<Process>) {
     process.space.release();
     let mappings = core::mem::replace(&mut *process.mappings.lock(), Regions::new(MAPPING_AREA));
     drop(mappings); // outside the lock: dropping objects takes theirs
+    // And its images (shlib-8's program and libraries; spawn-shlib.md D,
+    // as J57-4's journal asks): a stub keeps none of their objects.
+    let images = core::mem::take(&mut *process.images.lock());
+    drop(images);
     drop(process.ports.lock().take());
 }
 
@@ -2574,6 +2796,7 @@ pub fn report_current(what: &str, registers: &[(&str, u64)], stack_pointer: u64)
             Mapping::Object(_) => (range.clone(), "r??", "memory object"),
             Mapping::Reserved(_) => (range.clone(), "r??", "reserved memory"),
             Mapping::Leaving => (range.clone(), "---", "being unmapped"),
+            Mapping::Image(_) => (range.clone(), "r??", "a library loaded later"),
         });
     }
     memory.sort_by_key(|(range, _, _)| range.start);

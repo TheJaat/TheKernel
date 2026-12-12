@@ -122,6 +122,20 @@ pub struct Image {
     /// as its segment says. Moved with the image. Each object of an
     /// image imaged linked has its own (one per object).
     pub relro: Vec<core::ops::Range<u64>>,
+    /// A late image's relocations of the other kind (shlib-8): "the
+    /// base of the process's image k, plus this", written once `resolve`
+    /// knows the bases. Always empty in a program to start.
+    pub foreign: Vec<Foreign>,
+}
+
+/// One "base of image k" relocation (R_TAAJ_IMAGE_BASE, shlib-8): 8
+/// bytes at `address` (in this image, moved with it) become the load
+/// bias of the process's image `image` plus `addend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Foreign {
+    pub address: u64,
+    pub addend: u64,
+    pub image: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -168,6 +182,26 @@ impl Image {
             r.address = r.address.wrapping_add(delta);
             r.value = r.value.wrapping_add(delta);
         }
+        // Where they are written moves; what is written does not.
+        for r in &mut self.foreign {
+            r.address = r.address.wrapping_add(delta);
+        }
+        Ok(())
+    }
+
+    /// A late image's "base of image k" relocations made ordinary ones,
+    /// now that `biases` - the process's images' load biases, image 0
+    /// first - are known (shlib-8). `parse_late` checked each k against
+    /// the count it was given; one past `biases` now is refused all the
+    /// same, and nothing changes.
+    pub fn resolve(&mut self, biases: &[u64]) -> Result<(), ElfError> {
+        if self.foreign.iter().any(|r| r.image as usize >= biases.len()) {
+            return Err(ElfError::BadRelocations);
+        }
+        for r in self.foreign.drain(..) {
+            self.relocations.push(Relocation { address: r.address, value: biases[r.image as usize].wrapping_add(r.addend) });
+        }
+        self.relocations.sort_unstable();
         Ok(())
     }
 
@@ -279,6 +313,9 @@ pub enum ElfError {
     /// A segment asks for an alignment that is no power of two, or more
     /// than ALIGN_MAX.
     BadAlignment,
+    /// A late image (shlib-8) that is not position-independent: it
+    /// could only go where it was linked, which may be taken.
+    NotMovable,
 }
 
 impl fmt::Display for ElfError {
@@ -303,6 +340,11 @@ const DT_RELRSZ: u64 = 35;
 const DYNAMIC_MAX: u64 = 64 << 10;
 /// "Write the image's address plus the addend": the one relocation a
 /// static PIE needs.
+/// "The base of the process's image k, plus the addend" (shlib-8): k
+/// in the symbol field. TheTaaJ's own, the same on every machine, and
+/// only in a late image (`parse_late`) - imaged writes it where a
+/// library loaded later points into the program or an earlier library.
+pub const R_TAAJ_IMAGE_BASE: u32 = abi::image::R_TAAJ_IMAGE_BASE;
 #[cfg(target_arch = "aarch64")]
 const R_RELATIVE: u32 = 1027;
 /// RISC-V's (K169): R_RISCV_RELATIVE.
@@ -365,6 +407,26 @@ pub fn parse(file: &(impl Source + ?Sized), user_end: u64) -> Result<Image, ElfE
 
 /// `parse`, for a program that must be for `machine`.
 pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -> Result<Image, ElfError> {
+    parse_with(source, user_end, machine, None)
+}
+
+/// A late image (shlib-8: PROCESS_MAP_IMAGE, a library loaded after the
+/// start), for a process that has `images` images already. As `parse`,
+/// and stricter about what the kernel will write:
+///   - it must be position-independent: it goes wherever there is room;
+///   - its relocations may also be "the base of image k, plus this"
+///     (R_TAAJ_IMAGE_BASE), with k below `images`;
+///   - every relocation, of either kind, is 8 aligned bytes inside a
+///     writable segment of this image - never code, never constants,
+///     never anything outside it;
+///   - it needs no entry point (a library has none to run).
+/// All of it is checked here, before anything is mapped: one bad
+/// relocation refuses the whole image.
+pub fn parse_late(source: &(impl Source + ?Sized), user_end: u64, images: usize) -> Result<Image, ElfError> {
+    parse_with(source, user_end, NATIVE_MACHINE, Some(images))
+}
+
+fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late: Option<usize>) -> Result<Image, ElfError> {
     let length = source.file_size();
     if length < 64 {
         return Err(ElfError::TooShort);
@@ -390,6 +452,9 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
     let flags = u32_at(&file, 48);
     if machine == EM_RISCV && (flags & EF_RISCV_FLOAT_ABI != EF_RISCV_FLOAT_ABI_DOUBLE || flags & EF_RISCV_RVE != 0) {
         return Err(ElfError::WrongMachine);
+    }
+    if late.is_some() && !movable {
+        return Err(ElfError::NotMovable);
     }
     let entry = u64_at(&file, 24);
     let header_offset = u64_at(&file, 32);
@@ -486,16 +551,16 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
     if segments.is_empty() {
         return Err(ElfError::NothingToLoad);
     }
-    if !segments.iter().any(|s| s.executable && s.virtual_range.contains(&entry)) {
+    if late.is_none() && !segments.iter().any(|s| s.executable && s.virtual_range.contains(&entry)) {
         return Err(ElfError::EntryNotExecutable);
     }
     // A fixed program's .dynamic, if it has one, is not the kernel's
     // business: it runs where it was linked.
-    let relocations = match dynamic {
-        Some((offset, size)) if movable => relocations(source, length, offset, size, &segments)?,
-        _ => Vec::new(),
+    let (relocations, foreign) = match dynamic {
+        Some((offset, size)) if movable => relocations(source, length, offset, size, &segments, late)?,
+        _ => (Vec::new(), Vec::new()),
     };
-    Ok(Image { entry, segments, stack, headers, movable, relocations, align, relro })
+    Ok(Image { entry, segments, stack, headers, movable, relocations, align, relro, foreign })
 }
 
 /// The whole pages of a PT_GNU_RELRO at `address`, `size` bytes: rounded
@@ -507,14 +572,17 @@ fn relro_pages(address: u64, size: u64) -> Result<Option<core::ops::Range<u64>>,
 }
 
 /// The RELATIVE relocations of a movable program, sorted, from its
-/// .dynamic at `offset` (`size` bytes) in the file.
+/// .dynamic at `offset` (`size` bytes) in the file - and, in a late
+/// image (`late`: the process's image count), its "base of image k"
+/// ones (`parse_late`).
 fn relocations(
     source: &(impl Source + ?Sized),
     length: u64,
     offset: u64,
     size: u64,
     segments: &[Segment],
-) -> Result<Vec<Relocation>, ElfError> {
+    late: Option<usize>,
+) -> Result<(Vec<Relocation>, Vec<Foreign>), ElfError> {
     if size > DYNAMIC_MAX || offset.checked_add(size).is_none_or(|end| end > length) {
         return Err(ElfError::BadRelocations);
     }
@@ -536,7 +604,7 @@ fn relocations(
             _ => {}
         }
     }
-    let Some(table) = table else { return Ok(Vec::new()) };
+    let Some(table) = table else { return Ok((Vec::new(), Vec::new())) };
     let count = table_size / 24;
     if entry_size != 24 || table_size % 24 != 0 || count > RELOCATIONS_MAX {
         return Err(ElfError::BadRelocations);
@@ -553,26 +621,37 @@ fn relocations(
     let mut bytes = alloc::vec![0u8; table_size as usize];
     source.read(at, &mut bytes);
     let mut found = Vec::with_capacity(count as usize);
+    let mut foreign = Vec::new();
     for r in bytes.as_chunks::<24>().0 {
         let (address, info, addend) = (u64_at(r, 0), u64_at(r, 8), u64_at(r, 16));
-        match info as u32 {
-            0 => continue, // R_*_NONE
-            R_RELATIVE => {}
+        // Of another image (shlib-8): only in a late image, and only of
+        // one the process has.
+        let image = match (info as u32, late) {
+            (0, _) => continue, // R_*_NONE
+            (R_RELATIVE, _) => None,
+            (R_TAAJ_IMAGE_BASE, Some(images)) if ((info >> 32) as usize) < images => Some((info >> 32) as u32),
             _ => return Err(ElfError::BadRelocations),
-        }
+        };
         // Whole, and inside a segment: 8 bytes the loader fills, never
-        // across a page, never outside what it maps.
+        // across a page, never outside what it maps. In a late image,
+        // only in a writable segment: what a library loaded later has
+        // written in it is data, never its code or constants.
         if !address.is_multiple_of(8)
             || !segments.iter().any(|s| {
-                s.virtual_range.start <= address && address.checked_add(8).is_some_and(|end| end <= s.virtual_range.end)
+                (late.is_none() || s.writable)
+                    && s.virtual_range.start <= address
+                    && address.checked_add(8).is_some_and(|end| end <= s.virtual_range.end)
             })
         {
             return Err(ElfError::BadRelocations);
         }
-        found.push(Relocation { address, value: addend });
+        match image {
+            None => found.push(Relocation { address, value: addend }),
+            Some(image) => foreign.push(Foreign { address, addend, image }),
+        }
     }
     found.sort_unstable();
-    Ok(found)
+    Ok((found, foreign))
 }
 
 #[cfg(test)]
@@ -822,6 +901,13 @@ mod tests {
     /// 0x1200, then data. `relocations` are (address, type, addend);
     /// `more` goes in .dynamic before its end.
     fn pie(relocations: &[(u64, u32, u64)], more: &[(u64, u64)]) -> Vec<u8> {
+        let relocations: Vec<(u64, u64, u64)> = relocations.iter().map(|&(at, kind, addend)| (at, kind as u64, addend)).collect();
+        pie_info(&relocations, more)
+    }
+
+    /// `pie`, each relocation's whole info word given (its symbol field
+    /// too: a late image's "base of image k" has k there).
+    fn pie_info(relocations: &[(u64, u64, u64)], more: &[(u64, u64)]) -> Vec<u8> {
         let mut f = elf(0x10, &[(RX, 0x1000, 0, 0x100, 0x100), (R, 0x2000, 0x1000, 0x400, 0x400), (RW, 0x3000, 0x2000, 0x40, 0x2000)], 0x2100);
         f[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
         f[56..58].copy_from_slice(&4u16.to_le_bytes());
@@ -834,7 +920,7 @@ mod tests {
         for (n, &(address, kind, addend)) in relocations.iter().enumerate() {
             let r = &mut f[0x2000 + 24 * n..][..24];
             r[0..8].copy_from_slice(&address.to_le_bytes());
-            r[8..16].copy_from_slice(&(kind as u64).to_le_bytes());
+            r[8..16].copy_from_slice(&kind.to_le_bytes());
             r[16..24].copy_from_slice(&addend.to_le_bytes());
         }
         let size = 24 * relocations.len() as u64;
@@ -902,6 +988,81 @@ mod tests {
         assert_eq!(parse(&*pie(&[(0, 0, 0), (0x2008, R_RELATIVE, 1)], &[]), END).unwrap().relocations.len(), 1);
     }
 
+    /// "The base of image k" (shlib-8), as imaged writes it.
+    fn base_of(k: u64) -> u64 {
+        k << 32 | R_TAAJ_IMAGE_BASE as u64
+    }
+
+    #[test]
+    fn a_late_image_points_into_the_images_before_it() {
+        // In the data (0x2000..0x4000, writable): its own pointer, and
+        // one into image 1 - the program is 0, an earlier library 1.
+        let f = pie_info(&[(0x2008, R_RELATIVE as u64, 0x2010), (0x2010, base_of(1), 0x30), (0x2018, base_of(0), 0x40)], &[]);
+        let mut image = parse_late(&*f, END, 2).unwrap();
+        assert_eq!(image.relocations, [Relocation { address: 0x2008, value: 0x2010 }]);
+        assert_eq!(image.foreign, [Foreign { address: 0x2010, addend: 0x30, image: 1 }, Foreign { address: 0x2018, addend: 0x40, image: 0 }]);
+        let base = 0x20_0000_0000;
+        image.place(base, END).unwrap();
+        // Only where it is written moves with it: what is written is
+        // the other image's base, known only now.
+        assert_eq!(image.foreign[0].address, base + 0x2010);
+        let biases = [0x1_0000_0000, 0x18_0000_0000];
+        image.resolve(&biases).unwrap();
+        assert!(image.foreign.is_empty());
+        assert_eq!(
+            image.relocations_in(base + 0x2000),
+            [
+                Relocation { address: base + 0x2008, value: base + 0x2010 },
+                Relocation { address: base + 0x2010, value: biases[1] + 0x30 },
+                Relocation { address: base + 0x2018, value: biases[0] + 0x40 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_late_images_relocations_are_all_checked_before_anything() {
+        let late = |relocations: &[(u64, u64, u64)], images| parse_late(&*pie_info(relocations, &[]), END, images);
+        let fine = (0x2008, R_RELATIVE as u64, 0);
+        // k at or past the images the process has; none at all.
+        assert_eq!(late(&[fine, (0x2010, base_of(2), 0)], 2), Err(ElfError::BadRelocations));
+        assert_eq!(late(&[(0x2010, base_of(0), 0)], 0), Err(ElfError::BadRelocations));
+        assert_eq!(late(&[(0x2010, base_of(u32::MAX as u64), 0)], 32), Err(ElfError::BadRelocations));
+        // Not 8 aligned bytes in a writable segment of this image: in
+        // its constants (0x1000..0x1400) or code, across a line, past
+        // its end - of either kind. One bad one refuses the image.
+        for at in [0x1300, 0x10, 0x2004, 0x3ffc, 0x5000, u64::MAX - 3] {
+            assert_eq!(late(&[fine, (at, base_of(0), 0)], 1), Err(ElfError::BadRelocations), "base of 0 at {at:#x}");
+            assert_eq!(late(&[(at, R_RELATIVE as u64, 0), fine], 1), Err(ElfError::BadRelocations), "relative at {at:#x}");
+        }
+        // A start may have RELATIVE ones in its constants (the kernel
+        // writes them before it runs); a late image may not.
+        assert!(parse(&*pie(&[(0x1300, R_RELATIVE, 0)], &[]), END).is_ok());
+        // Never in a program to start: it has no images before it.
+        assert_eq!(parse(&*pie_info(&[(0x2010, base_of(0), 0)], &[]), END), Err(ElfError::BadRelocations));
+        // Placed only: fixed late images could collide with anything.
+        let mut f = pie_info(&[fine], &[]);
+        f[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        assert_eq!(parse_late(&*f, END, 1), Err(ElfError::NotMovable));
+        // A library has no entry point to check.
+        let mut f = pie_info(&[fine], &[]);
+        f[24..32].copy_from_slice(&0x3000u64.to_le_bytes());
+        assert_eq!(parse(&*f, END), Err(ElfError::EntryNotExecutable));
+        assert!(parse_late(&*f, END, 1).is_ok());
+        // And W^X, as at a start.
+        let mut f = pie_info(&[fine], &[]);
+        f[64 + 4..][..4].copy_from_slice(&(PF_W | PF_X).to_le_bytes());
+        assert_eq!(parse_late(&*f, END, 1), Err(ElfError::WritableAndExecutable));
+    }
+
+    #[test]
+    fn resolving_with_fewer_images_changes_nothing() {
+        let f = pie_info(&[(0x2008, base_of(1), 0)], &[]);
+        let mut image = parse_late(&*f, END, 2).unwrap();
+        let before = image.clone();
+        assert_eq!(image.resolve(&[0x1000_0000]), Err(ElfError::BadRelocations));
+        assert_eq!(image, before);
+    }
+
     #[test]
     fn segments_say_how_they_must_be_aligned() {
         let with = |align: u64| {
@@ -929,7 +1090,7 @@ mod tests {
 
     /// An image of one segment, for `Image::page`.
     fn one(segment: Segment, relocations: Vec<Relocation>) -> Image {
-        Image { entry: 0, segments: vec![segment], stack: STACK_DEFAULT, headers: Vec::new(), movable: true, relocations, align: PAGE, relro: Vec::new() }
+        Image { entry: 0, segments: vec![segment], stack: STACK_DEFAULT, headers: Vec::new(), movable: true, relocations, align: PAGE, relro: Vec::new(), foreign: Vec::new() }
     }
 
     #[test]

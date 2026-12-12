@@ -688,6 +688,35 @@ pub mod call {
     /// speed left as the firmware set it (and HWP's maximum its own).
     /// x86 only (UnknownCall elsewhere). 81.
     pub const PERF_STATES: u64 = 81;
+    /// process_image(index) - a handle to the process's own image
+    /// number `index` (shlib-8, `image`): 0 is the one it was started
+    /// from, then the late ones in the order PROCESS_MAP_IMAGE mapped
+    /// them. READ and TRANSFER only: for imaged to link a library
+    /// against (its symbols), never to write. NotFound past the last,
+    /// and for a program with no sealed file of its own (one built into
+    /// the kernel, or read from a file that was not sealed).
+    pub const PROCESS_IMAGE: u64 = 82;
+    /// process_map_image(image) - maps a late image into the calling
+    /// process (shlib-8: dlopen) and returns its load bias. Only an
+    /// image imaged linked (MEMORY_MARK_LINKED): a sealed object anyone
+    /// else made is AccessDenied, so code still comes only from where
+    /// imaged takes it. The same loader as a start: no segment both
+    /// writable and executable; RELATIVE relocations and "the base of
+    /// image k" ones (`image::R_TAAJ_IMAGE_BASE`, k below the process's
+    /// image count), each 8 aligned bytes inside a writable segment of
+    /// this image - all checked before anything is mapped; RELRO made
+    /// read-only; a free place in the mapping area. All or nothing: a
+    /// failure leaves nothing mapped. At most `image::IMAGES_MAX` images
+    /// a process (TooManyHandles past it). A late image is never
+    /// unmapped (MEMORY_UNMAP refuses it): dlclose unloads nothing.
+    pub const PROCESS_MAP_IMAGE: u64 = 83;
+    /// memory_mark_linked(linker, image) - marks the memory object
+    /// `image` as one imaged linked (shlib-8), so that PROCESS_MAP_IMAGE
+    /// may map it. `linker` is the kernel's linker handle, which only
+    /// imaged is given (init passes on what the kernel offers it, as
+    /// "linker"). The object must be sealed and plain memory: what was
+    /// marked can never change. Marking twice is not an error.
+    pub const MEMORY_MARK_LINKED: u64 = 84;
 }
 
 /// IDLE_STATES' table (K157, idle-states-1): an entry per state, 16
@@ -818,6 +847,22 @@ pub mod cpu_state {
     /// Offline, but on: idling, ticks stopped.
     pub const IDLING: u64 = 4;
     pub const COMING: u64 = 5;
+}
+
+/// Images in a process (shlib-8): the start image and the late ones,
+/// libraries loaded later (dlopen).
+pub mod image {
+    /// The most images one process has: its start image and 31 late
+    /// ones. The kernel keeps each one's load bias, for "the base of
+    /// image k" relocations.
+    pub const IMAGES_MAX: usize = 32;
+    /// A late image's relocation, TheTaaJ's own (the same number on
+    /// every machine): 8 bytes become the load bias of the process's
+    /// image k - k in the relocation's symbol field - plus the addend.
+    /// How a library loaded later points into the program, or into an
+    /// earlier library, without imaged knowing where either was placed.
+    /// The value is "TaJ" and 1, far past any machine's own types.
+    pub const R_TAAJ_IMAGE_BASE: u32 = 0x5461_4A01;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)

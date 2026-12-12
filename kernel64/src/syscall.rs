@@ -153,6 +153,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::CHANNEL_CALL => ipc::call(args[0], args[1]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
             call::MEMORY_COMPOSE => ipc::memory_compose(args[0], args[1]),
+            call::PROCESS_IMAGE => ipc::process_image(args[0]),
+            call::PROCESS_MAP_IMAGE => ipc::process_map_image(args[0]),
+            call::MEMORY_MARK_LINKED => ipc::memory_mark_linked(args[0], args[1]),
             call::PORT_CREATE => ipc::port_create(),
             call::PORT_BIND => ipc::port_bind(args[0], args[1], args[2], args[3]),
             call::PORT_WAIT => ipc::port_wait(args[0], args[1], args[2], args[3]),
@@ -234,6 +237,8 @@ fn allocates(number: u64) -> bool {
             | call::PROCESS_SPAWN
             | call::PROCESS_SPAWN_IMAGE
             | call::PROCESS_PREPARE
+            | call::PROCESS_MAP_IMAGE
+            | call::PROCESS_IMAGE
             | call::THREAD_CREATE
             | call::MEMORY_CREATE
             | call::MEMORY_MAP

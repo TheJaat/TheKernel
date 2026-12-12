@@ -237,6 +237,11 @@ pub const BIG_FRAMES: u64 = BIG_PAGE_FRAMES;
 
 /// `writers`' bit for a sealed object.
 const SEALED: u64 = 1 << 63;
+/// Linked by imaged (shlib-8, MEMORY_MARK_LINKED): set only once sealed,
+/// so never on an object that can still change; PROCESS_MAP_IMAGE maps
+/// nothing else. In the same word as SEALED, which it never goes
+/// without.
+const LINKED: u64 = 1 << 62;
 
 impl MemoryObject {
     /// `pages` fresh, zeroed frames. None if memory runs out.
@@ -496,7 +501,7 @@ impl MemoryObject {
         }
         match self.writers.compare_exchange(0, SEALED, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(()),
-            Err(SEALED) => Ok(()),
+            Err(n) if n & SEALED != 0 => Ok(()),
             Err(_) => Err(abi::Error::AccessDenied),
         }
     }
@@ -514,7 +519,23 @@ impl MemoryObject {
     /// Whether nothing maps it writable now (and it is not sealed: a
     /// sealed one is never written either).
     pub fn writable_mapped_now_none(&self) -> bool {
-        self.writers.load(Ordering::Acquire) & !SEALED == 0
+        self.writers.load(Ordering::Acquire) & !(SEALED | LINKED) == 0
+    }
+
+    /// Marks it linked by imaged (shlib-8): only a sealed object, so
+    /// what was marked never changes after. InvalidArgument if it is not
+    /// sealed. Marking twice is not an error.
+    pub fn mark_linked(&self) -> Result<(), abi::Error> {
+        self.writers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n & SEALED != 0).then_some(n | LINKED))
+            .map(|_| ())
+            .map_err(|_| abi::Error::InvalidArgument)
+    }
+
+    /// Whether imaged linked it (`mark_linked`): what PROCESS_MAP_IMAGE
+    /// asks of an image before it maps it.
+    pub fn linked(&self) -> bool {
+        self.writers.load(Ordering::Acquire) & (SEALED | LINKED) == SEALED | LINKED
     }
 
     pub fn writable_unmapped(&self) {
