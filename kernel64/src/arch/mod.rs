@@ -35,6 +35,10 @@ pub use self::x86_64::{
 // branches adding to the list above do not meet it.
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::halt_masked;
+// The idle loop's deeper states (idle-loop-1, K157): x86 only; AArch64
+// keeps `wfi`.
+#[cfg(target_arch = "x86_64")]
+pub use self::x86_64::{monitor, mwait_masked, time_to_timer_us, tsc};
 
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;

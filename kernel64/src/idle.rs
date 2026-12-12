@@ -210,6 +210,43 @@ impl Published {
     }
 }
 
+impl Published {
+    /// The table as it is, read once, never waiting: None if a writer is
+    /// at it, before or during the read (idle-loop-1). For the idle loop,
+    /// which reads it with interrupts masked: a writer preempted half way
+    /// would keep a spinning reader there until it ran again - and this
+    /// CPU, masked, could not take it. On None the loop halts, as with no
+    /// table, and reads again at its next round.
+    pub fn try_read(&self) -> Option<([Entry; ENTRIES_MAX], usize)> {
+        let before = self.sequence.load(Ordering::Acquire);
+        if before % 2 == 1 {
+            return None;
+        }
+        let count = (self.count.load(Ordering::Relaxed) as usize).min(ENTRIES_MAX);
+        let mut entries = [Entry::default(); ENTRIES_MAX];
+        for (n, e) in entries.iter_mut().enumerate().take(count) {
+            let (a, b) = (self.words[2 * n].load(Ordering::Relaxed), self.words[2 * n + 1].load(Ordering::Relaxed));
+            *e = Entry { kind: a as u32, hint: (a >> 32) as u32, exit_latency_us: b as u32, target_residency_us: (b >> 32) as u32 };
+        }
+        fence(Ordering::Acquire);
+        (self.sequence.load(Ordering::Relaxed) == before).then_some((entries, count))
+    }
+}
+
+/// The longest exit latency the idle loop takes (idle-loop-1): a woken
+/// thread waits this long at most for its CPU to wake. A per-program
+/// request (as Linux's PM QoS) is a later step.
+pub const IDLE_LATENCY_MAX_US: u32 = 200;
+
+/// Which entry of a checked table (`check`: in order of depth) an idle
+/// CPU enters, given `idle_us`, the time until its timer interrupts
+/// (K72: its first sleeper, or its next tick; u64::MAX if neither): the
+/// deepest whose target residency fits that time and whose exit latency
+/// is at most `cap_us`. None: a halt, as with no table.
+pub fn choose(entries: &[Entry], idle_us: u64, cap_us: u32) -> Option<usize> {
+    entries.iter().rposition(|e| u64::from(e.target_residency_us) <= idle_us && e.exit_latency_us <= cap_us)
+}
+
 impl Default for Published {
     fn default() -> Self {
         Published::new()
@@ -255,6 +292,69 @@ mod tests {
 
     fn bytes(entries: &[Entry]) -> std::vec::Vec<u8> {
         entries.iter().flat_map(|e| [e.kind, e.hint, e.exit_latency_us, e.target_residency_us]).flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn a_read_during_a_write_returns_none() {
+        let p = Published::new();
+        p.publish(&[halt(1), mwait(0x10, 50)]);
+        assert_eq!(p.try_read().map(|(_, n)| n), Some(2), "no writer: the table");
+        // A writer at it: the count odd.
+        p.sequence.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(p.try_read(), None, "never waits for the writer");
+        p.sequence.fetch_add(1, Ordering::SeqCst);
+        assert!(p.try_read().is_some());
+    }
+
+    #[test]
+    fn try_read_never_sees_a_torn_table() {
+        // Two tables whose entries differ in every word: a read that
+        // mixed them would show an entry of each.
+        let a = [halt(1), mwait(0x10, 50), mwait(0x20, 100)];
+        let b = [halt(2), mwait(0x11, 60)];
+        let p = std::sync::Arc::new(Published::new());
+        p.publish(&a);
+        let stop = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (p, stop) = (p.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    p.publish(if n % 2 == 0 { &b } else { &a });
+                    n += 1;
+                }
+            })
+        };
+        let (mut whole, mut none) = (0, 0);
+        for _ in 0..200_000 {
+            match p.try_read() {
+                Some((entries, count)) => {
+                    let got = &entries[..count];
+                    assert!(got == a || got == b, "a torn table: {got:?}");
+                    whole += 1;
+                }
+                None => none += 1,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(whole > 0, "some reads got a table ({none} did not)");
+    }
+
+    #[test]
+    fn the_deepest_state_that_fits_is_chosen() {
+        // C1 halt (1 us, 3 us), C2 mwait (50 us, 150 us), C3 (100 us, 300 us).
+        let t = [halt(1), mwait(0x10, 50), mwait(0x20, 100)];
+        assert_eq!(choose(&t, 0, IDLE_LATENCY_MAX_US), None, "a timer due now: a halt");
+        assert_eq!(choose(&t, 2, IDLE_LATENCY_MAX_US), None, "shorter than C1's residency");
+        assert_eq!(choose(&t, 3, IDLE_LATENCY_MAX_US), Some(0));
+        assert_eq!(choose(&t, 299, IDLE_LATENCY_MAX_US), Some(1), "C3 would not pay for itself");
+        assert_eq!(choose(&t, 300, IDLE_LATENCY_MAX_US), Some(2));
+        assert_eq!(choose(&t, u64::MAX, IDLE_LATENCY_MAX_US), Some(2), "no timer: the deepest");
+        assert_eq!(choose(&t, u64::MAX, 60), Some(1), "C3's exit is over the cap");
+        assert_eq!(choose(&[], u64::MAX, IDLE_LATENCY_MAX_US), None, "no table: a halt");
+        // CPU 0's ticks never stop: at most 10 ms to wait.
+        assert_eq!(choose(&t, 10_000, IDLE_LATENCY_MAX_US), Some(2));
     }
 
     #[test]

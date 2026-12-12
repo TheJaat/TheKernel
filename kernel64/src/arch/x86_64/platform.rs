@@ -293,6 +293,20 @@ pub fn stop_ticks() {
     apic::stop_timer();
 }
 
+/// How long until this CPU's timer interrupts, in microseconds: its
+/// next tick, or its first sleeper's time (K72), whichever it is set
+/// for; u64::MAX if neither (an idle CPU with no sleeper). For the idle
+/// loop's choice of state (idle-loop-1). With interrupts off.
+pub fn time_to_timer_us() -> u64 {
+    let armed = ARMED[super::cpu()].load(Ordering::Relaxed);
+    if armed == NO_TICK {
+        return u64::MAX;
+    }
+    let steps = armed.saturating_sub(super::tsc());
+    let hz = TSC_HZ.load(Ordering::Relaxed).max(1);
+    u64::try_from(u128::from(steps) * 1_000_000 / u128::from(hz)).unwrap_or(u64::MAX)
+}
+
 /// Starts them again, the next a tick from now, unless the timer is set
 /// sooner for a sleeper.
 pub fn resume_ticks() {
