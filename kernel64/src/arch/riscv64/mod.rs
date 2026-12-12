@@ -517,3 +517,10 @@ pub mod fault_tests {
         unsafe { address.read_volatile() }
     }
 }
+
+/// A line for a PCI pin wired to `gsi` (K14): not here - this port's
+/// boot reads the device tree, not ACPI's routing, so no route is ever
+/// told (added at night-b16's merge, as AArch64's).
+pub fn wire_pci(_gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    None
+}

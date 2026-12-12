@@ -3048,6 +3048,17 @@ pub mod device {
     pub const POWER: u64 = 9;
     pub const D0: u64 = 0;
     pub const D3HOT: u64 = 3;
+    /// Where the device's wired interrupt arrives (K14, PCI only): the
+    /// firmware's routing (`_PRT`), worked out by the power service from
+    /// the ACPI tables and told here, so that the kernel - which reads no
+    /// AML - can wire the pin. `argument` is `route(gsi, level,
+    /// active_low)`. Once: AccessDenied after that, and after the device
+    /// was given an interrupt of any kind. Then `INTERRUPT`'s WIRED is
+    /// that line, shared with any other device the board wires to it.
+    /// InvalidArgument for a device not on PCI, or a GSI no interrupt
+    /// controller has. 10: written as 8, which desktop-6's DMA_PIECES
+    /// has (docs/merge-plans/devices.md, N; set here at night-b16's merge).
+    pub const ROUTE: u64 = 10;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -3067,6 +3078,21 @@ pub mod device {
     /// only MSI-X has more than entry 0).
     pub const fn interrupt(kind: u64, index: u64) -> u64 {
         kind | index << 16
+    }
+
+    /// ROUTE's argument: global system interrupt `gsi`, level-triggered
+    /// or edge, active low or high.
+    pub const fn route(gsi: u32, level: bool, active_low: bool) -> u64 {
+        gsi as u64 | (level as u64) << 32 | (active_low as u64) << 33
+    }
+
+    /// ROUTE's argument read back: (gsi, level, active_low), or None for
+    /// bits beyond them.
+    pub const fn route_of(argument: u64) -> Option<(u32, bool, bool)> {
+        if argument >> 34 != 0 {
+            return None;
+        }
+        Some((argument as u32, argument >> 32 & 1 == 1, argument >> 33 & 1 == 1))
     }
 
     /// CONFIG_READ's argument.
@@ -3189,6 +3215,15 @@ pub mod power {
     /// How long power waits for every holder's READY in all, then
     /// suspends anyway: a stuck program delays a suspend, never stops it.
     pub const SUSPEND_WAIT_MS: u32 = 2000;
+    /// To power (K14), number 12 (4 is HIBERNATE's, 10 and 11 HOLD's and
+    /// READY's: docs/merge-plans/devices.md, B): "where does this PCI pin's interrupt arrive?" -
+    /// ROUTE, then the bus, the device (slot) and the pin (0-3 for
+    /// INTA#-INTD#), 4 bytes. The answer: 8 bytes, `device::route(gsi,
+    /// level, active_low)` little-endian, as the firmware's `_PRT` says;
+    /// or nothing (0 bytes) where it says nothing - no ACPI, no `_PRT`
+    /// for that bus, no entry for the pin. Whoever holds the device's
+    /// handle then tells the kernel (`device::ROUTE`).
+    pub const ROUTE: u8 = 12;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
@@ -5255,6 +5290,14 @@ pub mod net {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pci_route_round_trips() {
+        use crate::device::{route, route_of};
+        assert_eq!(route_of(route(16, true, false)), Some((16, true, false)));
+        assert_eq!(route_of(route(23, false, true)), Some((23, false, true)));
+        assert_eq!(route_of(1 << 40), None);
+    }
+
     #[test]
     fn a_crash_at_request_names_its_sector() {
         use super::block::{crash_at_request, crash_at_sector, crash_count, crash_request};

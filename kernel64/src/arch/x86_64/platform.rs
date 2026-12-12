@@ -524,6 +524,37 @@ pub fn remap_interrupts() -> Result<usize, &'static str> {
     Ok(planned.len())
 }
 
+/// A line for a PCI pin wired to global system interrupt `gsi` (K14),
+/// with the trigger and polarity the firmware's routing gave. Pins share
+/// lines - a board has a few for all its slots - so a GSI already wired
+/// gives the line it has: each of its drivers waits on it, and each looks
+/// at its own device when it fires. Switched off until a driver waits,
+/// and after each time it fires (as `wire_isa`'s). None if no I/O APIC
+/// has the input, the GSI is one of the kernel's own (an ISA line it
+/// keeps), or no line is left.
+pub fn wire_gsi(gsi: u32, level: bool, active_low: bool) -> Option<&'static interrupts::InterruptLine> {
+    use kernel64::acpi::{Polarity, Trigger};
+    // Held throughout: two drivers asking for one GSI at once get one
+    // line, not two with the I/O APIC pointing at the second only.
+    let io_apics = IO_APICS.lock();
+    if let Some(line) = interrupts::wired_line(gsi + 1) {
+        return Some(line);
+    }
+    // The keyboard's, the mouse's and COM1's GSIs are the kernel's.
+    let kept = ISA_ROUTES.lock().iter().enumerate().any(|(irq, route)| matches!(irq, 1 | 4 | 12) && route.gsi == gsi);
+    if kept {
+        return None;
+    }
+    let io = io_apics.iter().find(|io| io.handles(gsi))?;
+    let (n, line) = interrupts::allocate_wired_line(gsi + 1)?;
+    let (vector, cpu) = device_vector(n);
+    let polarity = if active_low { Polarity::ActiveLow } else { Polarity::ActiveHigh };
+    let trigger = if level { Trigger::Level } else { Trigger::Edge };
+    io.route(gsi, vector, polarity, trigger, cpu);
+    io.set_masked(gsi, true);
+    Some(line)
+}
+
 /// Switches I/O APIC input `gsi` off or on.
 pub fn set_masked(gsi: u32, masked: bool) {
     if let Some(io) = IO_APICS.lock().iter().find(|io| io.handles(gsi)) {
