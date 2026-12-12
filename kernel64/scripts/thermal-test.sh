@@ -30,8 +30,12 @@
 #           with room for more CPUs, one is added through the monitor,
 #           and `power` must run _E02 by the SCI - its body reads QEMU's
 #           CPU hotplug ports, which `power` does not have, so it fails,
-#           and says so: the dispatch is what is tested. Then the power
-#           button, on the same shared SCI, still switches off;
+#           and says so: the dispatch is what is tested. Then
+#           (power-setting-2) settingsd is restarted and power watches it
+#           again; `power.button` set to nothing makes a press do
+#           nothing, and a word that is no action is refused. Then, set
+#           back to off, the power button, on the same shared SCI, still
+#           switches off;
 #   boot 6: a lid (lid-1) that reads open for its first 30 readings (2 s
 #           apart: about a minute) and closed after. `lid` shows the
 #           default - suspend, which this machine (no \_S3) cannot, so nothing
@@ -112,11 +116,23 @@ has "$LOG.4" '^profile: ' "the shell did not answer after power's EC was found m
 
 echo "Booting for a GPE by the SCI: a CPU plugged in (log: $LOG.5)..."
 CPU_TYPE="${TAAJ_CPU:-qemu64}-x86_64-cpu"
-STEPS="see~~:GPE: ~ !device_add,$CPU_TYPE+socket-id=3+core-id=0+thread-id=0 see~~:_E02 ~ !system_powerdown"
+# power-setting-2: settingsd restarted (power watches it again), then
+# power.button: "nothing" - a press does nothing; "reboot" - no action,
+# refused; "off" - the press switches off, as before.
+STEPS="see~~:GPE: ~ !device_add,$CPU_TYPE+socket-id=3+core-id=0+thread-id=0 see~~:_E02 ~ \
+$(keys 'service restart settingsd') ret see:settingsd,has,gone see:watched,again ~ \
+$(keys 'setting set power.button nothing') ret see:on,a,press:,nothing ~ !system_powerdown see:nothing,is,done \
+$(keys 'setting set power.button reboot') ret see:is,no,action ~ $(keys 'setting set power.button off') ret ~ !system_powerdown"
 SLOTS=2 SMP="2,maxcpus=4" DISK=$DISK KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.5" 180 > /dev/null 2> "$LOG.5.err"
 has "$LOG.5" '^\[acpi\] power: .*, GPE0 0x[0-9a-f]+ \([0-9]+ bytes\)' "the kernel did not hand GPE0"
 has "$LOG.5" '^\[power\] GPE: [0-9]+ enabled, by the SCI: .*0x02 \\_GPE\._E02 \(edge\)' "power did not enable _E02's GPE"
 has "$LOG.5" '^\[power\] GPE 0x02: \\_GPE\._E02 (run|failed .*), by the SCI$' "the CPU's GPE did not come by the SCI"
+has "$LOG.5" '^\[power\] button: power\.button - on a press: off$' "power did not say the button's default at its start"
+has "$LOG.5" '^\[power\] settingsd has gone - power\.\* not watched; looking again in 2 s$' "power did not see settingsd go"
+has "$LOG.5" '^\[power\] settingsd is back: power\.\* watched again$' "power did not watch the restarted settingsd"
+has "$LOG.5" '^\[power\] button: power\.button - on a press: nothing$' "a change of power.button was not taken"
+has "$LOG.5" '^\[power\] the power button was pressed - power\.button is nothing: nothing is done$' "a press with power.button nothing was not left alone"
+has "$LOG.5" '^\[power\] button: "power\.button=reboot" is no action \(nothing, suspend, hibernate or off\): kept at nothing$' "power.button=reboot was not refused"
 has "$LOG.5" '^\[power\] the power button was pressed - telling init$' "the button was not seen on the shared SCI"
 has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off"
 text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
@@ -146,4 +162,4 @@ has "$LOG.7" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$'
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart"
