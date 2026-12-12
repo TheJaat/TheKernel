@@ -42,8 +42,9 @@
 #                  a library loaded later (shlib-8): dlopen of liblate.so,
 #                  which dlopentest was not linked with - imaged links it
 #                  and liblatedep.so against the running process's images,
-#                  the kernel maps it; liblatetls.so (thread-locals) and a
-#                  library nobody has are refused
+#                  the kernel maps it; a library nobody has is refused;
+#                  liblatetls.so's thread-locals go in the reserve every
+#                  thread's area keeps (shlib-9), checked in three threads
 #
 # and MAPLATE, in the environment (a Rust program): PROCESS_MAP_IMAGE
 # refuses every image imaged did not mark - its own start image, a
@@ -238,7 +239,7 @@ GOT=$(part asked | sed -n 's/^imagedask: chello-interp: an image of \([0-9]*\) b
 [ -n "$GOT" ] && [ "$GOT" -ge "$SIZE" ] && [ "$GOT" -lt $((SIZE + 65536)) ] ||
     fail "imaged did not prepare a sealed image of chello-interp of $SIZE bytes, rounded up to a page (got: ${GOT:-none})"
 has asked '^imagedask: dynmissing: refused: its library libmissing.so is not in /system/lib' "imaged did not refuse dynmissing, and say why"
-has asked '^imagedask: imaged speaks version 2$' "imaged did not say its version (2 since shlib-8)"
+has asked '^imagedask: imaged speaks version 3$' "imaged did not say its version (3 since shlib-9)"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
 [ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"
@@ -269,7 +270,9 @@ has dyntls 'libtls: its destructor ran' "libtls.so's destructor did not run (shl
 # shlib-8: a library loaded later, linked by imaged against the running
 # process's images, mapped by the kernel; what is refused, refused.
 has dlopen '\[imaged\] linked liblate.so for a running process, against its 1 images, with \[liblatedep.so\]' "imaged did not link liblate.so (with liblatedep.so) for dlopentest"
-has dlopen '\[imaged\] refused loading liblatetls.so later: .*thread-locals in a library loaded later' "imaged did not refuse liblatetls.so's thread-locals"
+# shlib-9: liblatetls.so's thread-locals in the reserve, in three threads.
+has dlopen '\[imaged\] linked liblatetls.so for a running process' "imaged did not link liblatetls.so (thread-locals, in the reserve)"
+has dlopen '^dlopentest: liblatetls.so.s thread-locals right in 3 threads' "liblatetls.so's thread-locals were wrong: $(part dlopen | grep -a 'FAILED' | head -3)"
 has dlopen '^dlopentest: loaded later right' "dlopentest failed: $(part dlopen | grep -a '^dlopentest: FAILED' | head -3)"
 has dlopen 'liblate: its destructor ran' "liblate.so's destructor did not run at exit"
 [ "$(part dlopen | grep -ac 'linked liblate.so for a running process')" -eq 1 ] || fail "liblate.so was linked more than once"
