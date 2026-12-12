@@ -153,4 +153,23 @@ sclient 'hello over TLS from TheTaaJ' "s_client did not get tlsserve's page"
 sclient '(group|Temp Key).*(secp256r1|prime256v1|P-256)' "tlsserve did not take s_client's P-256 key share"
 grep -aq 'Negotiated TLS1.3 group: X25519MLKEM768' "$LOG.sclient-X25519MLKEM768" 2>/dev/null || { cat "$LOG.sclient-X25519MLKEM768" 2>/dev/null; fail "tlsserve did not take s_client's X25519MLKEM768 key share"; }
 grep -aq 'hello over TLS from TheTaaJ' "$LOG.sclient-X25519MLKEM768" || fail "s_client did not get tlsserve's page over X25519MLKEM768"
+# The build of mlkem-native that X25519MLKEM768 ran on (pq-avx2-1),
+# from the CPU QEMU gave: AArch64 its Neon backends; x86_64 QEMU's own
+# CPU (no AVX) the portable C, and `TAAJ_CPU=host` under KVM on a host
+# with AVX2 the AVX2 build. Any other CPU: said, not checked.
+backend=$(grep -a '^tlsserve: ML-KEM-768 by ' "$LOG" | head -1 | tr -d '\r')
+[ -n "$backend" ] || fail "tlsserve did not say which build of mlkem-native it used"
+echo "$backend (CPU: ${TAAJ_CPU:-QEMU's own}, ${TAAJ_ACCEL:-tcg})"
+case "$ARCH:${TAAJ_CPU:-}:${TAAJ_ACCEL:-tcg}" in
+    aarch64:*) expected="native AArch64 (Neon)" ;;
+    x86_64::*) expected="portable C" ;;
+    x86_64:host:kvm) grep -qw avx2 /proc/cpuinfo && expected="AVX2" || expected="portable C" ;;
+    *) expected="" ;;
+esac
+if [ -n "$expected" ]; then
+    case "$backend" in
+        *"mlkem-native, $expected") ;;
+        *) fail "tlsserve's ML-KEM ran on the wrong build: wanted $expected" ;;
+    esac
+fi
 exit 0
