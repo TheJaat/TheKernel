@@ -621,10 +621,10 @@ pub mod call {
     /// package's two sleep types (PM1a's in bits 0-7, PM1b's in 8-15),
     /// which the power service reads from the DSDT. Returns, after the
     /// wake, abi::hibernate::RESUMED with the seconds slept in
-    /// `out` (u64), or an error and nothing done: AccessDenied with more
-    /// than one CPU (until the others can be parked: suspend-1's
-    /// journal), NotFound without a FACS, InvalidArgument if the
-    /// machine did not go to sleep (nothing lost). x86
+    /// `out` (u64), or an error and nothing done: NotFound without a
+    /// FACS, InvalidArgument if the machine did not go to sleep - or
+    /// another CPU did not stop for it (suspend-2) - and nothing was
+    /// lost. x86
     /// only (UnknownCall elsewhere). 78: claimed with suspend-1.
     pub const SUSPEND: u64 = 78;
 }

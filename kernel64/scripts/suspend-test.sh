@@ -4,8 +4,9 @@
 # QEMU's PC offers ACPI S3 when asked (`-global PIIX4_PM.disable_s3=0`;
 # q35's is ICH9-LPC's): its DSDT then has \_S3, and the monitor's
 # `system_wakeup` wakes the machine through the firmware, which jumps to
-# the FACS's waking vector. One CPU: SUSPEND refuses more (the others
-# are not parked yet - suspend-1's journal).
+# the FACS's waking vector. Boots 1 and 2 have one CPU; boot 3 four,
+# the other three parked before the sleep and started again after it
+# (suspend-2).
 #   boot 1: `suspend` typed in the shell. Before: `uptime`, a file
 #           written. Asleep (QEMU says "suspended"), three seconds, then
 #           woken. After: the shell answers, `uptime` has gone on by at
@@ -16,7 +17,11 @@
 #   boot 2: a lid (TOOL: tools/fake-ssdt.py) that closes after 10
 #           readings, the setting left at its default - suspend: the
 #           close suspends the machine, the wake brings it back, and
-#           the shell answers.
+#           the shell answers;
+#   boot 3: 4 CPUs (suspend-2): `suspend` again; the 3 others parked and
+#           started again (the kernel says so), `uptime` on 4 CPUs and
+#           gone on, threadcheck's threads on every CPU pass, a file is
+#           written and read, and the network answers.
 # TCG or KVM alike; every wait is bounded (qemu-boot.sh's steps).
 set -u
 ISO=$1
@@ -26,7 +31,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -68,7 +73,24 @@ has "$LOG.2" '^\[power\] lid \\_SB_\.LID0: closed; on close: suspend' "the close
 has "$LOG.2" '^\[acpi\] suspend: awake after [0-9]+ s' "the lid's close did not suspend the machine, or it did not wake"
 has "$LOG.2" '^up [0-9]+\.[0-9]+ s' "the shell did not answer after the wake"
 
-for l in "$LOG.1" "$LOG.2"; do
+echo "Booting with 4 CPUs, suspending from the shell (log: $LOG.3)..."
+STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
+STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'threadcheck') ret ~~ $(keys 'echo after-the-wake > after4.txt') ret ~ $(keys 'cat after4.txt') ret ~"
+STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
+DISK=$DISK SMP=4 KEYS="$STEPS" QEMU_ARGS="$S3 -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
+    "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
+has "$LOG.3" '^\[acpi\] suspend: awake after [0-9]+ s' "4 CPUs: the machine did not come back"
+has "$LOG.3" '^\[acpi\] suspend: 3 of 3 other CPUs parked and started again$' "4 CPUs: the other CPUs were not all parked and started again"
+has "$LOG.3" 'suspend: slept [0-9]+ s, and back$' "4 CPUs: the shell's suspend got no answer"
+has "$LOG.3" '^up [0-9]+\.[0-9]+ s \([0-9]+ ticks\), on 4 CPUs' "4 CPUs: uptime did not answer after the wake, on 4 CPUs"
+has "$LOG.3" '^threadcheck: .*all passed' "4 CPUs: threads on every CPU did not work after the wake"
+has "$LOG.3" '^after-the-wake$' "4 CPUs: a file could not be written and read after the wake"
+has "$LOG.3" 'bytes from 10\.0\.2\.2: seq=' "4 CPUs: the network did not answer after the wake"
+text "$LOG.3" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.3.uptimes"
+awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.3.uptimes" \
+    || fail "4 CPUs: the clock did not go on across the sleep ($(tr '\n' ' ' < "$LOG.3.uptimes"))"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "suspend-test: suspended from the shell and by the lid, woken; the shell, the clock, the disk and the network worked after"
+echo "suspend-test: suspended from the shell and by the lid, with 1 CPU and with 4, woken; the shell, the clock, the disk, the network and every CPU worked after"

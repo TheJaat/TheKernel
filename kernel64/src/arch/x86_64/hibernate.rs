@@ -55,12 +55,14 @@ pub struct Context {
 }
 
 #[no_mangle]
-static mut HIBERNATE_CONTEXT: Context = Context { rsp: 0, cr3: 0, gdtr: [0; 16], idtr: [0; 16], tr: 0, msr_count: 0, msrs: [[0; 2]; 8] };
+static mut HIBERNATE_CONTEXT: Context = Context::new();
 
 global_asm!(
-    // save(copy: extern "C" fn(*mut u8) -> u64 = rdi, argument = rsi) -> u64
+    // save(copy: extern "C" fn(*mut u8) -> u64 = rdi, argument = rsi,
+    // context = rdx) -> u64. The context in r8 at once: xsave takes EDX.
     ".global hibernate_save",
     "hibernate_save:",
+    "    mov r8, rdx",
     "    push rbp",
     "    push rbx",
     "    push r12",
@@ -98,8 +100,7 @@ global_asm!(
     "12: xsavec64 [rsp]",
     "    jmp 2f",
     "1:  fxsave64 [rsp]",
-    "2:  lea r8, [rip + HIBERNATE_CONTEXT]",
-    "    mov [r8], rsp",
+    "2:  mov [r8], rsp",
     "    mov rax, cr3",
     "    mov [r8 + 8], rax",
     "    sgdt [r8 + 16]",
@@ -127,6 +128,10 @@ global_asm!(
     // trampoline under its own page tables, which map this page too.
     ".global hibernate_resume",
     "hibernate_resume:",
+    "    lea rsi, [rip + HIBERNATE_CONTEXT]",
+    // The same, for any context (suspend-2: each CPU's own, = rsi).
+    ".global context_resume",
+    "context_resume:",
     "    mov cr3, rdi",
     // Every TLB entry dropped, global ones too (the boot that restored
     // had its own kernel at these addresses): CR4.PGE off and on.
@@ -135,7 +140,7 @@ global_asm!(
     "    xor rcx, 0x80",
     "    mov cr4, rcx",
     "    mov cr4, rax",
-    "    lea r8, [rip + HIBERNATE_CONTEXT]",
+    "    mov r8, rsi",
     "    lgdt [r8 + 16]",
     "    lidt [r8 + 32]",
     // The TSS's descriptor is marked busy in the copied GDT (it was
@@ -247,7 +252,7 @@ global_asm!(
 
 extern "C" {
     static hibernate_enter: u8;
-    fn hibernate_save(copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8) -> u64;
+    fn hibernate_save(copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8, context: *mut Context) -> u64;
     static hibernate_resume: u8;
     static hibernate_resume_end: u8;
     static hibernate_trampoline: u8;
@@ -268,7 +273,33 @@ pub unsafe fn save(copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8) -> u6
             *slot = [u64::from(msr), read_msr(msr)];
         }
         context.msr_count = MSRS.len() as u64;
-        hibernate_save(copy, argument)
+        hibernate_save(copy, argument, context)
+    }
+}
+
+impl Context {
+    pub const fn new() -> Context {
+        Context { rsp: 0, cr3: 0, gdtr: [0; 16], idtr: [0; 16], tr: 0, msr_count: 0, msrs: [[0; 2]; 8] }
+    }
+}
+
+/// `save` into `context`, with `extra` MSRs kept too (suspend-2: each
+/// parked CPU's own, PAT among them - S3 resets them, where a
+/// hibernation's restoring boot has set them already). Returned to by
+/// `context_resume` with RESUMED.
+///
+/// # Safety
+/// Interrupts off on this CPU; `context` this CPU's alone until
+/// resumed; `copy` must not switch threads; at most 2 extra MSRs.
+pub unsafe fn save_into(context: *mut Context, extra: &[u32], copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8) -> u64 {
+    // SAFETY: the caller's word.
+    unsafe {
+        let c = &mut *context;
+        for (slot, msr) in c.msrs.iter_mut().zip(MSRS.iter().chain(extra)) {
+            *slot = [u64::from(*msr), read_msr(*msr)];
+        }
+        c.msr_count = (MSRS.len() + extra.len()).min(8) as u64;
+        hibernate_save(copy, argument, context)
     }
 }
 

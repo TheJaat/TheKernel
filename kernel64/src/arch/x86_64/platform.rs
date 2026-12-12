@@ -41,6 +41,9 @@ pub const SPURIOUS_VECTOR: u8 = 0xFF;
 pub const RESCHEDULE_VECTOR: u8 = 0xF0;
 /// Another CPU took away a translation this one may remember (tlb.rs).
 pub const TLB_VECTOR: u8 = 0xF1;
+/// The boot CPU is suspending the machine (suspend-2): this one saves
+/// its state and stops (suspend.rs's `park_here`).
+pub const PARK_VECTOR: u8 = 0xF2;
 const DEVICE_VECTOR_BASE: u8 = 0x30;
 
 /// The vector device line `n` (interrupts::allocate_device_line) is
@@ -210,19 +213,38 @@ pub fn save_for_sleep() -> Vec<Vec<(u32, u32)>> {
     IO_APICS.lock().iter().map(|io| io.entries()).collect()
 }
 
-/// After S3, on the one CPU (suspend-1): the 8259s off again, this
-/// CPU's local APIC on (in x2APIC mode if it was: `enable_local`
-/// switches it), the IOAPICs' entries back, and the timer started.
-///
-/// # Safety
-/// Interrupts off, one CPU, back from S3 with the kernel's tables.
-pub unsafe fn rearm_after_sleep(saved: &[Vec<(u32, u32)>]) {
-    // SAFETY: the caller's word; as at boot (`init`).
-    unsafe { pic::disable() };
-    apic::enable_local(SPURIOUS_VECTOR);
+/// Every IOAPIC entry sent to the CPU with APIC id `apic_id` (suspend-2:
+/// the boot CPU, while the others are parked); `restore_routes` puts
+/// back what `save_for_sleep` read.
+pub fn route_all_to(apic_id: u32) {
+    for io in IO_APICS.lock().iter() {
+        let moved: Vec<(u32, u32)> = io.entries().iter().map(|&(low, _)| (low, apic_id << 24)).collect();
+        io.restore(&moved);
+    }
+}
+
+pub fn restore_routes(saved: &[Vec<(u32, u32)>]) {
     for (io, entries) in IO_APICS.lock().iter().zip(saved) {
         io.restore(entries);
     }
+}
+
+/// After S3 (suspend-1), on the CPU that woke: the 8259s off again,
+/// this CPU's local APIC on (in x2APIC mode if it was: `enable_local`
+/// switches it), and its timer started. The IOAPICs' entries are put
+/// back by `restore_routes`, once the other CPUs are back too.
+///
+/// # Safety
+/// Interrupts off, back from S3 with the kernel's tables.
+pub unsafe fn rearm_after_sleep() {
+    // SAFETY: the caller's word; as at boot (`init`).
+    unsafe { pic::disable() };
+    rearm_this_cpu();
+}
+
+/// This CPU's local APIC on and its timer started: every CPU after S3.
+pub fn rearm_this_cpu() {
+    apic::enable_local(SPURIOUS_VECTOR);
     start_timer_here();
 }
 
@@ -351,6 +373,12 @@ pub fn handle_interrupt(vector: u8) {
         TLB_VECTOR => {
             crate::tlb::answer();
             apic::end_of_interrupt();
+        }
+        // Returns once the machine is back from S3 and this CPU started
+        // again; then the thread it interrupted goes on.
+        PARK_VECTOR => {
+            apic::end_of_interrupt();
+            super::suspend::park_here();
         }
         // Spurious: nothing happened. Neither the APIC nor the masked
         // PICs expect an EOI for these.
