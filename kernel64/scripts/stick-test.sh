@@ -51,6 +51,11 @@ step() { # step NAME COMMAND...
 for copy in bios uefi; do
     cp "$STICK" "$STICK.$copy" || fail "cannot copy the stick"
 done
+# The stick's TaajFS volume id (usb-volid-1), read before the boot - the
+# file service gives a volume without one its id at the first change,
+# after the loader has looked. Empty: the volume has none (made before
+# TaajFS version 20), and the stick is chosen by its MBR signature.
+VOLUME=$(python3 -I "$HERE/volume-id.py" "$STICK")
 cp "$DISK" "$DISK.sata" || fail "cannot copy the disk"
 
 ON_STICK="$(step info 'disk')"
@@ -99,6 +104,21 @@ logged sata '^  loader +TheTaaJBoot \(BIOS\)$' "the BIOS loader did not boot the
 for machine in bios uefi; do
     grep -aEq '\[(blk|ahci|nvme)\]' "$LOG.$machine.text" && fail "$LOG.$machine: another disk driver ran"
     logged $machine '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), [0-9]+ sectors \([0-9]+ MiB\) ready$' "usbstorage did not start the stick"
+    # The stick's identity (K78, usb-disk-2): its MBR signature, which
+    # mkiso wrote - read by the loader, logged by the kernel, the same
+    # one usbstorage was lent and found on the stick it chose.
+    sig=$(od -An -tx4 -j440 -N4 "$STICK.$machine" | tr -d ' ')
+    logged $machine "^  boot disk +MBR signature 0x$sig\$" "the loader did not pass the stick's MBR signature (0x$sig)"
+    logged $machine "^\\[usbstorage\\] the boot disk: MBR signature 0x$sig\$" "usbstorage was not lent the boot disk's identity"
+    # By its TaajFS volume id when the stick has one (usb-volid-1: both
+    # loaders read it), else by the disk.
+    if [ -n "$VOLUME" ]; then
+        logged $machine "^  boot volume +TaajFS volume $VOLUME\$" "the loader did not pass the stick's TaajFS volume id ($VOLUME)"
+        logged $machine "^\\[usbstorage\\] the system's volume: TaajFS volume $VOLUME\$" "usbstorage was not lent the volume id"
+        logged $machine "^\\[usbstorage\\] port [0-9]+: the system's disk \\(it bears the system's TaajFS volume id\\)\$" "usbstorage did not choose the stick by its volume id"
+    else
+        logged $machine "^\\[usbstorage\\] port [0-9]+: the system's disk \\(it bears the boot disk's identity\\)\$" "usbstorage did not choose the stick by what is written on it"
+    fi
     logged $machine '^\[fs\] TaajFS partition: sectors [0-9]+ to [0-9]+$' "fs did not find the TaajFS partition"
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not mount TaajFS from the stick"
     has $machine files '^Hello from the host$' "a file in the stick's TaajFS partition could not be read"

@@ -1503,6 +1503,44 @@ mod tests {
         );
     }
 
+    /// /chosen as TheTaaJBoot's AArch64 loader writes it (K78): the boot
+    /// disk's 18 bytes after the other properties, padded to 20 - read
+    /// back as the kernel reads them, through the tree.
+    #[test]
+    fn the_boot_disk_in_chosen_is_read_back() {
+        let mut value = [0u8; abi::BOOT_DISK_SIZE];
+        value[0] = abi::BOOT_DISK_MBR;
+        value[1] = 4;
+        value[2..6].copy_from_slice(&[0x78, 0x56, 0x34, 0x12]);
+        let blob = Builder::new()
+            .begin("")
+            .begin("chosen")
+            .text("bootargs", &["recovery"])
+            .bytes("taaj,efi-runtime", &[0; 8])
+            .bytes("taaj,boot-disk", &value)
+            .bytes("taaj,boot-volume", &[0x5A; 16])
+            .text("after", &["it"])
+            .end()
+            .end()
+            .blob();
+        let tree = Tree::new(&blob).unwrap();
+        let chosen = tree.find("/chosen").unwrap();
+        let bytes = chosen.property("taaj,boot-disk").expect("the property");
+        assert_eq!(bytes.len(), abi::BOOT_DISK_SIZE, "its length, not its padding");
+        let disk = crate::bootinfo::BootDisk::from_bytes(bytes).expect("a boot disk");
+        assert_eq!(alloc::format!("{disk}"), "MBR signature 0x12345678");
+        assert_eq!(chosen.text("after"), Some("it"), "the padding read past");
+        // Its volume id (usb-volid-1), a property of its own: 16 bytes.
+        let volume = chosen.property("taaj,boot-volume").expect("the volume's property");
+        assert_eq!(crate::bootinfo::volume_from_property(volume), Some([0x5A; 16]));
+        assert_eq!(crate::bootinfo::volume_from_property(&[0x5A; 15]), None, "not 16 bytes");
+        assert_eq!(crate::bootinfo::volume_from_property(&[0; 16]), None, "zeroes");
+        // No property (an older loader, a CD): none.
+        let none = Builder::new().begin("").begin("chosen").end().end().blob();
+        let tree = Tree::new(&none).unwrap();
+        assert_eq!(tree.find("/chosen").unwrap().property("taaj,boot-disk"), None);
+    }
+
     #[test]
     fn properties_are_read_as_what_they_are() {
         let blob = small();

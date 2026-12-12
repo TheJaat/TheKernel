@@ -489,6 +489,29 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             None => kprintln!("[efi] /chosen's taaj,efi-runtime is not one ({} bytes): the crash record will not be written", bytes.len()),
         }
     }
+    // The disk booted from, as written on it (K78): the loader read it
+    // and put it in /chosen; init lends it to the USB stick driver.
+    let boot_disk = tree
+        .as_ref()
+        .and_then(|tree| tree.as_ref().ok())
+        .and_then(|tree| tree.find("/chosen"))
+        .and_then(|chosen| chosen.property("taaj,boot-disk"))
+        .and_then(kernel64::bootinfo::BootDisk::from_bytes);
+    if let Some(disk) = boot_disk {
+        kprintln!("  boot disk      {disk}");
+    }
+    // Its TaajFS volume id (usb-volid-1): a property of its own, 16
+    // bytes, which a kernel of before passes over.
+    let boot_volume = tree
+        .as_ref()
+        .and_then(|tree| tree.as_ref().ok())
+        .and_then(|tree| tree.find("/chosen"))
+        .and_then(|chosen| chosen.property("taaj,boot-volume"))
+        .and_then(kernel64::bootinfo::volume_from_property);
+    if let Some(id) = boot_volume {
+        kprintln!("  boot volume    {}", kernel64::bootinfo::VolumeId(id));
+    }
+    let boot_record = kernel64::bootinfo::boot_record(boot_disk, boot_volume);
     efi::init();
     efi::test_write();
 
@@ -663,7 +686,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 
     // The rest is programs: init, and what init starts. They need
     // threads, and a terminal to be of any use.
-    if threads_run && start_init(&machine, screen, handed) {
+    if threads_run && start_init(&machine, screen, handed, boot_record) {
         idle()
     }
     kprintln!();
@@ -699,6 +722,7 @@ pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
     devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<device::Device>)>,
+    boot_record: Option<[u8; abi::BOOT_RECORD_SIZE]>,
 ) -> bool {
     use ipc::Object;
     use kernel64::cap::Rights;
@@ -757,6 +781,15 @@ pub(crate) fn start_init(
         message.extend_from_slice(line.as_bytes());
         if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
+        }
+    }
+    // The disk booted from (K78) and its volume (usb-volid-1), as the
+    // PC's kernel gives them.
+    if let Some(record) = boot_record {
+        let mut message = b"bootdisk".to_vec();
+        message.extend_from_slice(&record);
+        if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
+            kprintln!("[kernel] the boot disk could not be handed to init: {error:?}");
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -1186,6 +1219,15 @@ fn start_init(info: &BootInfo) {
         message.extend_from_slice(&line.as_bytes()[..line.len().min(abi::COMMAND_LINE_MAX)]);
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
+    // The disk booted from, as written on it (K78): init hands it to the
+    // USB stick driver, which serves the stick bearing it as the
+    // system's disk - not the first stick found.
+    // And its TaajFS volume id (usb-volid-1), after the disk's 18 bytes.
+    if let Some(record) = kernel64::bootinfo::boot_record(info.boot_disk(), info.boot_volume()) {
+        let mut message = b"bootdisk".to_vec();
+        message.extend_from_slice(&record);
+        ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
+    }
     devices::offer(&to_init);
     // Every function has its domain: translation on (K27). From here a
     // device reaches its own DMA memory, as init asks for it, and what
@@ -1322,6 +1364,12 @@ fn report(info: &BootInfo) {
     if let Some(line) = info.command_line() {
         kprintln!("  command line   {line}");
         options(line);
+    }
+    if let Some(disk) = info.boot_disk() {
+        kprintln!("  boot disk      {disk}");
+    }
+    if let Some(id) = info.boot_volume() {
+        kprintln!("  boot volume    {}", kernel64::bootinfo::VolumeId(id));
     }
     if let Some(fb) = info.framebuffer() {
         kprintln!(
