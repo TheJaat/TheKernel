@@ -47,7 +47,14 @@ step() { # step NAME COMMAND...
 }
 
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
-[ "$(stat -c %s "$DISK")" = 16777216 ] || fail "the test disk is not 16 MiB: QEMU's sd-card needs a power of two"
+# The test disk's size worked out, not written (the merge forward of
+# night-b2: main works the size out in its tests since night-b3). QEMU's
+# sd-card wants a power of two.
+BYTES=$(stat -c %s "$DISK")
+SECTORS=$(( BYTES / 512 ))
+KIB=$(( BYTES / 1024 ))
+MIB=$(( KIB / 1024 ))
+[ "$BYTES" -gt 0 ] && [ $(( BYTES & (BYTES - 1) )) = 0 ] || fail "the test disk is $BYTES bytes: QEMU's sd-card needs a power of two"
 
 typed="$(step info 'disk')"
 typed="$typed $(step check 'disk check')"
@@ -76,10 +83,10 @@ grep -aq '\[blk\]' "$LOG.text" && fail "blk ran - there should be no virtio disk
 logged '^\[sdhci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), 132 KiB DMA at 0x[0-9a-f]+, ' \
     "sdhci was not given the controller's registers (BAR 0) and 132 KiB of DMA memory"
 logged '^\[init\] started: .* sdhci ' "init did not start sdhci"
-logged '^\[sdhci\] SD host controller 2\.00 at 00:0[0-9a-f]\.0: card [^ ]+ \(maker 0x[0-9a-f]{2}\), SD 2\.0\+, 32768 sectors \(16 MiB\), [0-9]+ kHz, 4 lines, ADMA2$' \
-    "sdhci did not start the card: SD 2.0, 32768 sectors, four lines, ADMA2"
+logged "^\\[sdhci\\] SD host controller 2\\.00 at 00:0[0-9a-f]\\.0: card [^ ]+ \\(maker 0x[0-9a-f]{2}\\), SD 2\\.0\\+, $SECTORS sectors \\($MIB MiB\\), [0-9]+ kHz, 4 lines, ADMA2\$" \
+    "sdhci did not start the card: SD 2.0, $SECTORS sectors, four lines, ADMA2"
 logged '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the SD card"
-has info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the card's size, from its CSD, is wrong"
+has info "^disk: $SECTORS sectors of 512 bytes \\($KIB KiB\\)\$" "the card's size, from its CSD, is wrong"
 has check '^disk check: all [0-9]+ checks passed$' "disk check failed through sdhci"
 has files '^Hello from the host$' "a file on the card could not be read"
 has files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
@@ -103,10 +110,10 @@ KEYS="$emmc_typed" QEMU_ARGS="$EMMC" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE"
 tr -d '\r' < "$LOG.emmc" > "$LOG.text"
 grep -aq '^== end ==$' "$LOG.text" || fail "the eMMC boot's steps did not all run ($LOG.emmc)"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped on the eMMC boot"
-logged '^\[sdhci\] SD host controller 2\.00 at 00:0[0-9a-f]\.0: card [^ ]+ \(maker 0x[0-9a-f]{2}\), eMMC \(EXT_CSD revision [0-9]+\), user area, 32768 sectors \(16 MiB\), [0-9]+ kHz, 4 lines, ADMA2$' \
-    "sdhci did not start the eMMC: the MMC way, its user area, 32768 sectors, four lines, ADMA2"
+logged "^\\[sdhci\\] SD host controller 2\\.00 at 00:0[0-9a-f]\\.0: card [^ ]+ \\(maker 0x[0-9a-f]{2}\\), eMMC \\(EXT_CSD revision [0-9]+\\), user area, $SECTORS sectors \\($MIB MiB\\), [0-9]+ kHz, 4 lines, ADMA2\$" \
+    "sdhci did not start the eMMC: the MMC way, its user area, $SECTORS sectors, four lines, ADMA2"
 logged '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the eMMC"
-has info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the eMMC's size is wrong"
+has info "^disk: $SECTORS sectors of 512 bytes \\($KIB KiB\\)\$" "the eMMC's size is wrong"
 has check '^disk check: all [0-9]+ checks passed$' "disk check failed on the eMMC"
 has files '^Hello from the host$' "a file on the eMMC could not be read"
 grep -aE '\[sdhci\] (read|write|flush)' "$LOG.text" && fail "the eMMC reported an error"
