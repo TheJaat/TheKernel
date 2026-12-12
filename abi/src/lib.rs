@@ -3059,6 +3059,16 @@ pub mod device {
     /// controller has. 10: written as 8, which desktop-6's DMA_PIECES
     /// has (docs/merge-plans/devices.md, N; set here at night-b16's merge).
     pub const ROUTE: u64 = 10;
+    /// K14: where this PCI function's pin `argument` (1-4, INTA#-INTD#)
+    /// arrives on a root bus - through every PCI-to-PCI bridge above it,
+    /// each rotating it by the slot below (the bridge specification's
+    /// swizzle) - for asking the firmware's `_PRT` (power's `Route`),
+    /// which describes root buses only. The answer: `at_root(bus, slot,
+    /// pin, bridges)`; for a function on a root bus, its own. InvalidArgument
+    /// for a pin out of range, a device not on PCI, or bridges that loop.
+    /// 11: written as 9, which devpower-1's POWER has (devices.md, N; set
+    /// here at night-b16's merge).
+    pub const PIN_AT_ROOT: u64 = 11;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -3093,6 +3103,22 @@ pub mod device {
             return None;
         }
         Some((argument as u32, argument >> 32 & 1 == 1, argument >> 33 & 1 == 1))
+    }
+
+    /// PIN_AT_ROOT's answer: the root bus, the slot there, the pin (1-4)
+    /// there, and how many bridges were crossed.
+    pub const fn at_root(bus: u8, slot: u8, pin: u8, bridges: u8) -> u64 {
+        bus as u64 | (slot as u64) << 8 | (pin as u64) << 16 | (bridges as u64) << 24
+    }
+
+    /// PIN_AT_ROOT's answer read back: (bus, slot, pin, bridges), or None
+    /// for a slot past 31, a pin not 1-4, or bits beyond them.
+    pub const fn at_root_of(answer: u64) -> Option<(u8, u8, u8, u8)> {
+        let (slot, pin) = ((answer >> 8) as u8, (answer >> 16) as u8);
+        if answer >> 32 != 0 || slot > 31 || pin < 1 || pin > 4 {
+            return None;
+        }
+        Some((answer as u8, slot, pin, (answer >> 24) as u8))
     }
 
     /// CONFIG_READ's argument.
@@ -5292,10 +5318,17 @@ pub mod net {
 mod tests {
     #[test]
     fn a_pci_route_round_trips() {
-        use crate::device::{route, route_of};
+        use crate::device::{at_root, at_root_of, route, route_of};
         assert_eq!(route_of(route(16, true, false)), Some((16, true, false)));
         assert_eq!(route_of(route(23, false, true)), Some((23, false, true)));
         assert_eq!(route_of(1 << 40), None);
+        // PIN_AT_ROOT's answer (K14's swizzle).
+        assert_eq!(at_root_of(at_root(0, 3, 2, 1)), Some((0, 3, 2, 1)));
+        assert_eq!(at_root_of(at_root(0xFF, 31, 4, 8)), Some((0xFF, 31, 4, 8)));
+        assert_eq!(at_root_of(at_root(0, 32, 1, 0)), None, "slot 32");
+        assert_eq!(at_root_of(at_root(0, 1, 0, 0)), None, "pin 0");
+        assert_eq!(at_root_of(at_root(0, 1, 5, 0)), None, "pin 5");
+        assert_eq!(at_root_of(1 << 32), None);
     }
 
     #[test]
