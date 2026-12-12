@@ -35,8 +35,12 @@
 //! This file is what the four kinds share: the domains, their windows,
 //! and the walk of their page tables (kernel64::iotables, one walk for
 //! four encodings). Each kind's registers, commands and tables are its
-//! own module, behind `Unit`. Interrupt remapping is not used on the
-//! PC; on RISC-V the MSI page table is only "this file or none".
+//! own module, behind `Unit`.
+//!
+//! Interrupt remapping: VT-d's, per unit (iommu/intel.rs), and AMD-Vi's
+//! (iommu/amd.rs), through `remap`; the SMMU's is not used (an ARM
+//! machine's ITS isolates by itself); on RISC-V the MSI page table is
+//! only "this file or none".
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -58,6 +62,105 @@ mod arm;
 mod intel;
 #[cfg(target_arch = "riscv64")]
 mod riscv;
+#[cfg(target_arch = "x86_64")]
+pub use intel::{device_source, intremap_off};
+#[cfg(target_arch = "x86_64")]
+pub use remap::*;
+
+/// Interrupt remapping on the PC (K27): VT-d's (iommu/intel.rs) or
+/// AMD-Vi's (iommu/amd.rs), whichever units are in use - the same calls
+/// for `platform::remap_interrupts`, `controller::message` and
+/// `IoApic::route`.
+#[cfg(target_arch = "x86_64")]
+mod remap {
+    use super::{amd, intel};
+    use kernel64::pci::Source;
+
+    pub fn remapping() -> bool {
+        intel::remapping() || amd::remapping()
+    }
+
+    /// The source I/O APIC `id`'s messages carry, as the firmware says.
+    pub fn io_apic_source(id: u8) -> Option<Source> {
+        if amd::in_use() {
+            amd::io_apic_source(id)
+        } else {
+            intel::io_apic_source(id)
+        }
+    }
+
+    /// Readies remapping, still off; why not, if not (then it stays off
+    /// on every unit).
+    pub fn prepare_remapping(io_apics: &[u8], sources: alloc::vec::Vec<(u16, Source)>) -> Result<(), &'static str> {
+        if !amd::in_use() {
+            return intel::prepare_remapping(io_apics, sources);
+        }
+        if intel::intremap_is_off() {
+            return Err("intremap=off on the command line");
+        }
+        amd::prepare_remapping(io_apics, &sources)?;
+        intel::set_sources(sources);
+        Ok(())
+    }
+
+    /// An entry for an interrupt to `vector` on APIC `apic`, from
+    /// `source` (I/O APIC `io_apic`'s, if given): its index.
+    pub fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vector: u8, level: bool) -> Option<u16> {
+        if amd::in_use() {
+            amd::interrupt_entry(io_apic, source, apic, vector)
+        } else {
+            intel::interrupt_entry(io_apic, source, apic, vector, level)
+        }
+    }
+
+    /// After `prepare_remapping`, if it is not to go on: AMD-Vi's device
+    /// table back to passing interrupts as they are (it aborted every
+    /// ID's until given a table). VT-d's needs nothing: its switch was
+    /// never thrown.
+    pub fn abandon_remapping() {
+        if amd::in_use() {
+            amd::abandon_remapping();
+        }
+    }
+
+    pub fn start_remapping() -> bool {
+        if amd::in_use() {
+            amd::start_remapping()
+        } else {
+            intel::start_remapping()
+        }
+    }
+
+    /// The message a device sends for entry `index` (made for `vector`
+    /// on `apic`). AMD-Vi's indices are the vectors, so its message is
+    /// the ordinary one (data bits 10:0, the index, are the vector).
+    pub fn remapped_message(index: u16, apic: u8, vector: u8) -> (u64, u32) {
+        if amd::in_use() {
+            debug_assert_eq!(index, u16::from(vector));
+            kernel64::pci::msi_message(apic, vector)
+        } else {
+            kernel64::vtd::remapped_message(index)
+        }
+    }
+
+    /// Whether the hardware itself says remapping is on: VT-d's GSTS.IRES
+    /// does, and `start_remapping` waited for it. AMD-Vi has no such bit
+    /// (remapping is IV in each device table entry, and a unit that
+    /// cannot remap ignores it), and the kernel has no interrupt it can
+    /// raise through the unit at will to see where it lands - so its
+    /// tables are set up, but not confirmed, and the log must not say
+    /// a device is confined when that is not known.
+    pub fn remapping_confirmed() -> bool {
+        !amd::in_use() && intel::remapping()
+    }
+
+    /// Whether the I/O APICs' entries are rewritten in a remappable
+    /// format (VT-d's) - AMD-Vi's are left as they are: their vector
+    /// field is the index.
+    pub fn rewrites_io_apics() -> bool {
+        !amd::in_use()
+    }
+}
 
 /// Where programs' memory goes in a device's addresses (K80): from
 /// 16 MiB - above anything an ISA-era limit reaches - up to 4 GiB, so
