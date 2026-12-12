@@ -162,6 +162,7 @@ pub static USBNET: &[u8] = program!("usbnet");
 pub static USBBT: &[u8] = program!("usbbt");
 /// The Bluetooth host (K219): HCI over usbbt's link, no hardware of its own.
 pub static BTD: &[u8] = program!("btd");
+pub static USBAUDIO: &[u8] = program!("usbaudio");
 /// A virtio GPU's driver (K123): the screen, where the firmware made
 /// none.
 pub static GPU: &[u8] = program!("gpu");
@@ -199,6 +200,13 @@ pub static SERIAL: &[u8] = program!("serial");
 /// which no driver here speaks; its PS/2 mouse is kbd's.)
 #[cfg(not(target_arch = "x86_64"))]
 pub static HID: &[u8] = program!("hid");
+/// virtio-snd's driver (K127) - sound on a machine with no HD Audio,
+/// served as `audio` serves it. Not on the PC. Built in on every other
+/// CPU since night-b17's merge: AArch64's, RISC-V's and LoongArch's
+/// programs share one list (K169, K170), and RISC-V's `virt` has the
+/// same device; LoongArch's programs are empty for now.
+#[cfg(not(target_arch = "x86_64"))]
+pub static VSOUND: &[u8] = program!("vsound");
 
 /// The programs the user-mode self-test runs, and how each must end:
 /// with an exit code of its own, or killed for breaking a rule.
@@ -275,6 +283,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbnet", USBNET),
     ("usbbt", USBBT),
     ("btd", BTD),
+    ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
     ("audio", AUDIO),
@@ -329,11 +338,13 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbnet", USBNET),
     ("usbbt", USBBT),
     ("btd", BTD),
+    ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("edu", EDU),
+    ("vsound", VSOUND),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),

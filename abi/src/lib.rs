@@ -4576,7 +4576,9 @@ pub mod audio {
     pub const STOP: u8 = 5;
     /// Recording (K48), payload as START's: from the card's input - a
     /// microphone or a line in - from now on. What was recorded and not
-    /// taken before is dropped.
+    /// taken before is dropped. A sixth byte, as START's, asks for 24
+    /// or 32 bits (sound-7), each sample in four bytes at their top -
+    /// UNSUPPORTED if the card's input does not take it (ask for 16).
     pub const RECORD: u8 = 6;
     /// Reply payload: what has been recorded since the last TAKE, as
     /// much as a message holds - nothing, if nothing new has come. A
@@ -4592,6 +4594,17 @@ pub mod audio {
     /// sound is mixed with every other program's. Closing it ends its
     /// sound. (The driver itself does not take it: BAD_REQUEST.)
     pub const OPEN: u8 = 9;
+    /// The volume (K237), the audio service's (the driver itself does
+    /// not take it: BAD_REQUEST): `[VOLUME, which, level, muted]` -
+    /// `which` VOLUME_ALL (the sum of every program's sound) or
+    /// VOLUME_STREAM (this session's own), `level` 0 to 100 (more is
+    /// 100), `muted` 0 or 1. Kept until changed, or the service ends.
+    pub const VOLUME: u8 = 10;
+    /// Reply payload: `[level, muted]` of the whole sound, then of this
+    /// session's own - four bytes.
+    pub const VOLUME_GET: u8 = 11;
+    pub const VOLUME_ALL: u8 = 0;
+    pub const VOLUME_STREAM: u8 = 1;
 
     pub const OK: u8 = 0;
     /// A rate or a number of channels the card cannot play.

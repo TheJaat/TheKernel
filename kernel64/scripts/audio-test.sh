@@ -23,6 +23,15 @@
 # (if its PCI function has power management) and the first beep wakes
 # it - D0, set up again - and everything after plays as before.
 #
+# K238's FLAC: `play tone.flac`, a file made by the reference encoder
+# (flac/testdata, tools/flac-fixtures.py) - 24 bits, stereo, 300 ms of
+# 612.5 Hz - decoded on TheTaaJ, and found in the recording.
+#
+# K237's volume: `volume 70` and the WAV file played again - its tone in
+# the recording at 49% of the first time's peak (70% is 0.7 squared of
+# the power, hda::mix::gain); then `volume mute` and once more -
+# played, its bytes sent, but silent, so no tone in the recording.
+#
 #   usage: audio-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk with `beep` on it (make-test-disk).
@@ -58,6 +67,31 @@ chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"LIST" + struct.pack("<I
 open(sys.argv[1], "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
 PY
 "$TFSTOOL" put "$DISK" tone.wav "$LOG.tone.wav" > /dev/null || fail "cannot put the WAV file on the disk"
+# The same tone in two of the other encodings play reads (K48's rest,
+# the wav crate): mu-law (each sample the code whose G.711 value is
+# nearest 8192) and 64-bit float (0.25), in extensible "fmt " chunks -
+# heard below as loud as the 16-bit file.
+python3 -I - "$LOG.tone-mu.wav" "$LOG.tone-float.wav" <<'PY' || fail "cannot make the mu-law and float WAV files"
+import struct, sys
+rate, frames = 22050, 22050 // 4
+def mulaw(code):
+    u = ~code & 0xFF
+    m = (((u & 0x0F) << 3) + 0x84) << ((u & 0x70) >> 4)
+    return 0x84 - m if u & 0x80 else m - 0x84
+up = min(range(256), key=lambda c: abs(mulaw(c) - 8192))
+down = min(range(256), key=lambda c: abs(mulaw(c) + 8192))
+def wav(path, tag, bits, samples):
+    guid = struct.pack("<H", tag) + bytes([0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71])
+    fmt = struct.pack("<HHIIHHHHI", 0xFFFE, 1, rate, rate * bits // 8, bits // 8, bits, 22, bits, 4) + guid
+    chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(samples)) + samples
+    open(path, "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
+high = [(n // 15) % 2 == 0 for n in range(frames)]
+wav(sys.argv[1], 7, 8, bytes(up if h else down for h in high))
+wav(sys.argv[2], 3, 64, b"".join(struct.pack("<d", 0.25 if h else -0.25) for h in high))
+PY
+"$TFSTOOL" put "$DISK" tone-mu.wav "$LOG.tone-mu.wav" > /dev/null || fail "cannot put the mu-law WAV file on the disk"
+"$TFSTOOL" put "$DISK" tone-float.wav "$LOG.tone-float.wav" > /dev/null || fail "cannot put the float WAV file on the disk"
+"$TFSTOOL" put "$DISK" tone.flac "$ROOT/flac/testdata/tone24.flac" > /dev/null || fail "cannot put the FLAC file on the disk"
 rm -f "$LOG.wav" "$LOG.tones"
 # "~~": a line that takes a while (the tone, then its draining).
 # The two beeps at once are one line, `beep 440 3000 & beep 1000 300`:
@@ -69,11 +103,11 @@ rm -f "$LOG.wav" "$LOG.tones"
 # First the card left idle for 5 s (K83, devpower-1): its driver puts
 # it in D3hot - or says it has no power management - and the first beep
 # wakes it.
-typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~"
+typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
-KEYS="$typed" DISK="$DISK" QEMU_ARGS="$SOUND" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
+KEYS="$typed" DISK="$DISK" QEMU_ARGS="$SOUND" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
 
 tr -d '\r' < "$LOG" > "$LOG.text"
 logged() { # logged PATTERN WHY
@@ -83,9 +117,14 @@ grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 logged '^\[audio\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), 136 KiB DMA' \
     "audio was not given the controller's registers and 136 KiB of DMA memory"
-logged '^\[audio\] Intel HD Audio 1\.0: codec 0, DAC [0-9]+ to pin [0-9]+, a ring of 64 KiB; in: codec 1, pin [0-9]+ to ADC [0-9]+$' \
+# The codec's vendor:device id and the quirk table's name for it (K241:
+# QEMU's codecs are its first entries), and the DAC's largest sample
+# (K242: QEMU's take 16 bits only).
+logged '^\[audio\] Intel HD Audio 1\.0: codec 0 \(1af4:00[0-9a-f]{2}, QEMU hda-output[^)]*\), DAC [0-9]+ \(16-bit\) to pin [0-9]+, a ring of 64 KiB; in: codec 1, pin [0-9]+ to ADC [0-9]+$' \
     "audio did not find the first codec's way out and the second's way in"
-logged '\[audio\] playing: 44100 Hz, 2 channel\(s\)' "the driver did not start a stream"
+# The mixer asked for 32-bit samples first; the DAC takes 16 only, so
+# the driver said no and was started at 16 (K242).
+logged '\[audio\] playing: 48000 Hz, 2 channel\(s\), 16-bit' "the driver did not start a stream"
 # Idle power (K83): asleep and woken, or said it cannot sleep.
 if grep -aq '\[audio\] idle for 5 s: the card is in D3hot' "$LOG.text"; then
     logged '\[pci\] [0-9a-f:.]+: D0 -> D3, for its driver' "the kernel did not put the card in D3hot"
@@ -96,29 +135,53 @@ else
 fi
 logged '^beep: 440 Hz for 500 ms, played$' "beep (440 Hz, 500 ms) did not finish"
 logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
-# What the driver played, sound by sound - the mixer's 44.1 kHz stereo,
-# 4 bytes a frame, to the byte: 500 ms (88200), 300 ms (52920), the
-# file's 5512 frames at 22.05 kHz made 11024 (44096), the two beeps
-# mixed - as long as the 3 s one (529200) - the 500 ms recording
-# played back (88200), and the file again from the media player (K236,
-# last: its window takes the keys). More would be silence the mixer put
-# in.
+# What the driver played, sound by sound - the mixer's 48 kHz stereo
+# (K242), 16 bits, 4 bytes a frame, to the byte: 500 ms (96000), 300 ms
+# (57600), the file's 5512 frames at 22.05 kHz made 11999 (47996: the
+# resampler gives ceil(N * 48000 / 22050) frames), the two beeps mixed
+# - as long as the 3 s one (576000) - and the 500 ms recording played
+# back (96000), the FLAC file (57600), then the WAV file twice more at
+# other volumes (K237: 47996 each - a muted stream is still played,
+# silent), and the same tone as mu-law and as 64-bit float (47996 each:
+# both the 16-bit file's 5512 frames at 22.05 kHz), and the file again
+# from the media player (K236, last: its window takes the keys; 47996).
+# More would be silence the mixer put in.
 # Anywhere in a line, not only at its start: the driver's line can come
 # while the test is still typing, after the echo of what it typed
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "88200 52920 44096 529200 88200 44096 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200 44096"
+[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996"
+# K239: how far ahead of the card each sound was as it was fed. Before
+# K239 it was 66 to 83 ms on average; now the lead is 20 ms, longer only
+# after underruns (10 ms each, 100 ms at most - a loaded machine under
+# TCG may need them). All eleven said (the media player's too); none past 100 ms; one at 30 or less.
+leads=$(grep -aoE 'ahead of the card [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun' "$LOG.text")
+[ "$(printf '%s\n' "$leads" | grep -c .)" = 11 ] || fail "the driver did not say how far ahead of the card each sound was"
+printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1; if ($9 <= 30) quick = 1 } END { exit !(quick && !bad) }' \
+    || fail "the sound was too far ahead of the card: $(printf '%s\n' "$leads" | awk '{ printf "%s ", $9 }')ms on average"
+AHEAD=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $9; sep = "/" }')
+logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
-logged '^\[mixer\] 44100 Hz stereo, up to 15 streams at once$' "the audio service did not start"
+logged '^play: tone-mu\.wav: 250 ms at 22050 Hz, 1 channel\(s\), mu-law, played$' "play did not play the mu-law WAV file"
+logged '^play: tone-float\.wav: 250 ms at 22050 Hz, 1 channel\(s\), 64-bit float, played$' "play did not play the float WAV file"
+logged '^\[mixer\] 48000 Hz stereo, 24-bit, up to 15 streams at once$' "the audio service did not start"
+# The 24-bit FLAC file went to the mixer as 24 bits (K242).
+logged '^\[mixer\] stream [0-9]+: 44100 Hz, 2 channel\(s\), 24-bit$' "the FLAC file was not played at 24 bits"
 logged '^\[mixer\] stream [0-9]+: 22050 Hz, 1 channel\(s\)$' "the audio service did not take the file's rate"
 logged '^\[mixer\] stream [0-9]+: 44100 Hz, 2 channel\(s\), with others playing$' "the second beep was not mixed with the first"
 logged '^beep: 440 Hz for 3000 ms, played$' "the background beep did not finish"
-# The driver plays the mixer's stream: 44.1 kHz stereo, whatever the
+# The driver plays the mixer's stream: 48 kHz stereo, whatever the
 # programs' rates.
-grep -aE '\[audio\] playing: ' "$LOG.text" | grep -avq '44100 Hz, 2 channel' && fail "the driver was started at another rate than the mixer's"
+grep -aE '\[audio\] playing: ' "$LOG.text" | grep -avq '48000 Hz, 2 channel' && fail "the driver was started at another rate than the mixer's"
 logged '^beep: 20 to 20000 Hz, for 1 to 10000 ms$' "beep took 5 Hz"
 logged '^play: welcome: not a WAV file$' "play did not refuse a text file"
 logged '\[audio\] recording: 22050 Hz, 1 channel\(s\)' "the driver did not start recording"
+# sound-7: 24 bits asked for. QEMU's micro codec's ADC says 16 only
+# (SUPPORTED_PCM), so the driver refuses 24 and record falls back to 16,
+# says so, and records as before. (A card whose ADC takes 24 would give
+# "..., 24-bit, 19845 bytes": three bytes a sample.)
+logged '^record: the card records 16 bits at most - recording 16$' "record did not fall back to 16 bits on a 16-bit card"
+logged '^record: deep\.wav: 300 ms at 22050 Hz, 1 channel\(s\), 13230 bytes, 0 lost$' "record did not record 300 ms after falling back to 16 bits"
 # 500 ms at 22.05 kHz mono, 16 bits: 22050 bytes, none lost.
 logged '^record: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), 22050 bytes, 0 lost$' "record did not record 500 ms"
 logged '^\[audio\] recorded [0-9]+ bytes, 0 lost$' "the driver lost some of the recording"
@@ -129,6 +192,11 @@ logged '\[player\] tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\)' "player did no
 logged '\[player\] tone\.wav: playing from 0 ms' "player did not start playing"
 logged '\[player\] tone\.wav: played to the end, 250 ms' "player did not play the file to the end"
 grep -aE '\[audio\].*(would not|cannot|did not|not all)' "$LOG.text" && fail "the driver reported a failure"
+logged '^volume: 70%$' "volume 70 did not set the volume"
+logged '^\[mixer\] volume: 70%$' "the audio service did not take volume 70"
+logged '^volume: 70%, muted$' "volume mute did not mute"
+logged '^\[mixer\] volume: 70%, muted$' "the audio service did not mute"
+grep -aEq '^volume: [0-9]+$' "$LOG.text" && fail "volume printed a level without its percent sign"
 # The recording, off the disk: a 44-byte header for 22050 Hz mono
 # 16-bit PCM and 22050 bytes; QEMU's "none" audio is silence.
 "$TFSTOOL" get "$DISK" mic.wav > "$LOG.mic.wav" 2>/dev/null || fail "mic.wav is not on the disk"
@@ -148,14 +216,36 @@ PY
 # from the media player.
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
 python3 -I "$HERE/wav-tones.py" "$LOG.wav" > "$LOG.tones" 2>&1 || fail "the recording could not be read"
-python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have its five tones (see $LOG.tones)"
+python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, or the media player's (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
+peaks = [int(m) for m in re.findall(r"peak (\d+)", open(sys.argv[1]).read())]
 near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # A fourth: the two beeps mixed, as long as the longer (its frequency,
-# by sign changes, is neither's). A fifth: the player's 735 Hz, 250 ms.
-ok = len(tones) == 5 and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000)
-sys.exit(0 if ok and near(tones[4][0], 250) and near(tones[4][1], 735) else 1)
+# by sign changes, is neither's).
+# A fifth: the FLAC file, 300 ms of 612 Hz, about as loud as the WAV
+# file - within 15%. Both are square waves, and since K242's windowed-
+# sinc resampler (and QEMU's own, 48 kHz to the recording's 44.1) a
+# square wave's sampled peak - its Gibbs overshoot - depends on where
+# its edges fall between samples: in three runs the WAV tone peaked at
+# 10427, 10263 and 10306, the FLAC tone at 10419, 10450 and 9295. The
+# linear resampler before gave them all exactly the same peak. (The
+# volume's check, the sixth, compares the same file with itself, and
+# stays within 5 points.)
+# A sixth: the WAV file again at volume 70 - as long, the same pitch,
+# and 0.49 of the first time's peak (within 5 points: QEMU's resampling
+# rounds). The muted seventh is silence: no tone.
+fifth = len(tones) >= 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and abs(peaks[4] - peaks[2]) <= peaks[2] * 15 // 100
+sixth = fifth and near(tones[5][0], 250) and near(tones[5][1], 735) and abs(peaks[5] / peaks[2] - 0.49) <= 0.05
+# The seventh and eighth: the tone as mu-law and as 64-bit float (K48's
+# rest), as long, the same pitch, and as loud as the 16-bit file -
+# within 15%, for the same Gibbs reason as the FLAC file's.
+same = lambda i: near(tones[i][0], 250) and near(tones[i][1], 735) and abs(peaks[i] - peaks[2]) <= peaks[2] * 15 // 100
+eighth = len(tones) >= 8 and same(6) and same(7)
+# The ninth: the media player's (K236), the same file once more, last.
+ninth = len(tones) == 9 and same(8)
+sys.exit(0 if sixth and eighth and ninth and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
 PY
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
+echo "audio-test: every sound heard; ahead of the card on average (ms): $AHEAD"
