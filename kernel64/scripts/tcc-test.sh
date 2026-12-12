@@ -175,10 +175,13 @@ put() {
 }
 
 rm -f "$DISK"
-# 32 MiB: TCC's sources and objects, two C libraries and every program
+# 48 MiB: TCC's sources and objects, two C libraries and every program
 # twice (16 filled up once libc-rust.o carried the C files tcc is not
-# given: tools/build-tcc.sh).
-"$TFSTOOL" mkfs "$DISK" 8192 > /dev/null && truncate -s 32M "$DISK" || fail "cannot make the disk"
+# given: tools/build-tcc.sh). 48 MiB since night-b3 (2026-12-12): with
+# its branches' libc (sh-1, git-1, ninja-1) AArch64's run was left 39
+# blocks free, and the clib that /src/build linked last was cut short
+# ("src/libc/programs/clib is not a program").
+"$TFSTOOL" mkfs "$DISK" 12288 > /dev/null && truncate -s 48M "$DISK" || fail "cannot make the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-zlib.sh" "$DISK" "$LIBZ_A" || fail "cannot put zlib on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-sources.sh" "$DISK" "$ARCH" "$TCC_DIR" || fail "cannot put the sources on the disk"
