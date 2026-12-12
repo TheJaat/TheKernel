@@ -42,8 +42,14 @@ said() { grep -aEq "$1" "$LOG" || fail "$2"; }
 
 "$TFSTOOL" put "$DISK" bin/cquota "$CQUOTA" > /dev/null || fail "cannot put cquota"
 before=$("$TFSTOOL" dump "$DISK" | sed -n 's/.* of \([0-9]*\) free$/\1/p' | tail -1)
-[ "$before" = 4096 ] || fail "the test disk is $before blocks, not 4096"
-truncate -s 20M "$DISK" || fail "cannot grow $DISK"
+# The test disk's size worked out, not written (the merge forward of
+# night-b2: main made the test disks 16 MiB, TEST_DISK_BLOCKS 4096, and
+# works the size out in its tests): the volume fills the disk, and
+# growfs takes it 4 MiB further.
+BLOCKS=$(( $(stat -c %s "$DISK") / 4096 ))
+GROWN=$(( BLOCKS + 1024 ))
+[ "$before" = "$BLOCKS" ] || fail "the test disk is $before blocks, not $BLOCKS"
+truncate -s $(( GROWN * 4096 )) "$DISK" || fail "cannot grow $DISK"
 
 KEYS="$(line 'quota') $(line 'with files cquota') $(line 'quota set 0 1 0') $(line 'echo hi > over') $(line 'quota')"
 KEYS="$KEYS $(line 'quota set 0 0 0') $(line 'fstrim') $(line 'df') $(line 'growfs') $(line 'df') $(line 'echo == end ==')"
@@ -62,14 +68,14 @@ said 'quota: owner 0: at most 1 blocks and - files' "quota set did not say the l
 said 'over: over the disk quota|over the disk quota' "the shell's write past the limit was not refused for the quota"
 said '^ +0 +[0-9]+ +1 +[0-9]+ +-' "quota did not list owner 0 with its limit of 1 block"
 said 'fstrim: /: [0-9]+ blocks discarded' "fstrim did not say how many blocks it discarded"
-said '^ +16384 +[0-9]+ +[0-9]+ +[0-9]+% /.?$' "df did not say 16 MiB before growfs"
-said 'growfs: /: 4096 -> 5120 blocks' "growfs did not grow the volume to the disk"
-said '^ +20480 +[0-9]+ +[0-9]+ +[0-9]+% /.?$' "df did not say 20 MiB after growfs"
+said "^ +$(( BLOCKS * 4 )) +[0-9]+ +[0-9]+ +[0-9]+% /.?\$" "df did not say $(( BLOCKS / 256 )) MiB before growfs"
+said "growfs: /: $BLOCKS -> $GROWN blocks" "growfs did not grow the volume to the disk"
+said "^ +$(( GROWN * 4 )) +[0-9]+ +[0-9]+ +[0-9]+% /.?\$" "df did not say $(( GROWN / 256 )) MiB after growfs"
 grep -aE 'FAILED|KERNEL PANIC|CPU EXCEPTION|panicked' "$LOG" && fail "something failed"
 
 total=$("$TFSTOOL" dump "$DISK" | sed -n 's/.* of \([0-9]*\) free$/\1/p' | tail -1)
-[ "$total" = 5120 ] || fail "the volume on the disk is $total blocks, not 5120"
+[ "$total" = "$GROWN" ] || fail "the volume on the disk is $total blocks, not $GROWN"
 "$TFSTOOL" fsck "$DISK" > "$DISK.fsck" 2>&1 && grep -q "fsck: clean" "$DISK.fsck" || { cat "$DISK.fsck"; fail "fsck is not clean"; }
 told=$(grep -aoE 'fstrim: /: [0-9]+ blocks discarded' "$LOG" | grep -oE '[0-9]+' | head -1)
 rm -f "$DISK" "$DISK.fsck"
-echo "fstools: a quota held (EDQUOT through quotactl, the shell's write refused); fstrim discarded $told blocks; growfs took the volume from 4096 to 5120 blocks, df said 20 MiB; fsck clean"
+echo "fstools: a quota held (EDQUOT through quotactl, the shell's write refused); fstrim discarded $told blocks; growfs took the volume from $BLOCKS to $GROWN blocks, df said $(( GROWN / 256 )) MiB; fsck clean"
