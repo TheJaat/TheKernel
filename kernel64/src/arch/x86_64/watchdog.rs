@@ -32,7 +32,7 @@ pub fn arm(ms: u64) -> Option<&'static str> {
         return None;
     }
     let tco = ich9::tco_ports(config.read32(lpc(), ich9::PMBASE as u8), config.read32(lpc(), ich9::ACPI_CNTL as u8))?;
-    // SAFETY (each port access below): the ICH9's TCO registers, at the
+    // SAFETY: each port access below: the ICH9's TCO registers, at the
     // ports its PMBASE places them; only this module touches them.
     unsafe {
         // Did the TCO reset the machine last time? (The bit is in the
