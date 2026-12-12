@@ -29,6 +29,7 @@ pub mod crashreport;
 pub mod cap;
 pub mod channel;
 pub mod devicetree;
+pub mod display;
 pub mod elf;
 pub mod exec;
 pub mod job;

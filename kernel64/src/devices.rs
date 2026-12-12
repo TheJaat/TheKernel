@@ -34,7 +34,10 @@
 //! user-space driver is confined by the CPU but not by the bus, and the
 //! boot log says so.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
+use core::fmt::Write;
 use alloc::vec::Vec;
 
 use abi::device::{self as op, Bar as BarInfo};
@@ -125,7 +128,11 @@ pub fn offer(to_init: &Object) {
             kprintln!("[pci] {}: the IOMMU - kept by the kernel, not handed to init", d.address);
             continue;
         }
-        BARS.lock().push((d.address, size_bars(&mut config, d)));
+        let bars = size_bars(&mut config, d);
+        if d.class == 0x03 {
+            say_display(&mut config, d, &bars);
+        }
+        BARS.lock().push((d.address, bars));
         let info = PciDeviceInfo {
             bus: d.address.bus,
             device: d.address.device,
@@ -183,6 +190,37 @@ pub fn describe(text: &mut alloc::string::String) {
             info.bus, info.device, info.function, info.vendor_id, info.device_id, info.class, info.subclass, info.interface
         );
     }
+}
+
+/// A display controller (class 03): which, and what the firmware left it
+/// (K217's first step) - its BARs, and on Intel's built-in graphics the
+/// stolen memory and the GTT. Configuration reads only; the screen stays
+/// the firmware's framebuffer.
+fn say_display(config: &mut Config, d: &pci::Device, bars: &[Option<Bar>; 6]) {
+    use kernel64::display::{self, Size};
+    let card = display::identify(d.vendor, d.device);
+    let mut memory = String::new();
+    for (n, bar) in bars.iter().enumerate() {
+        if let Some(Bar::Memory { size, prefetchable, .. }) = bar {
+            let _ = write!(memory, ", BAR {n} {}{}", Size(*size), if *prefetchable { " prefetchable" } else { "" });
+        }
+    }
+    let generation = card.generation.map_or(String::new(), |g| format!(" (generation {g})"));
+    let mut stolen = String::new();
+    if let (true, Some(generation)) = (card.gmch, card.generation) {
+        let gmch = config.read16(d.address, display::GMCH_CONTROL);
+        let (bytes, gtt) = display::intel_memory(generation, gmch);
+        let base = if generation >= 11 {
+            u64::from(config.read32(d.address, display::BDSM_64)) | u64::from(config.read32(d.address, display::BDSM_64 + 4)) << 32
+        } else {
+            u64::from(config.read32(d.address, display::BDSM))
+        } & !0xF_FFFF;
+        let _ = write!(stolen, "; stolen memory {} at {base:#x}, GTT {}", Size(bytes), Size(gtt));
+    }
+    kprintln!(
+        "[gpu] {} {:04x}:{:04x}: {}{generation}{memory}{stolen} - the firmware's framebuffer is used, no driver changes modes yet",
+        d.address, d.vendor, d.device, card.family
+    );
 }
 
 /// Every BAR of an ordinary device (header type 0); a bridge's are the
