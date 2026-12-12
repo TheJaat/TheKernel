@@ -140,6 +140,8 @@ mod pc {
 pub static AHCI: &[u8] = program!("ahci");
 /// The NVMe disk driver.
 pub static NVME: &[u8] = program!("nvme");
+/// The SD card reader's driver (K220).
+pub static SDHCI: &[u8] = program!("sdhci");
 /// The Intel Ethernet card's driver.
 pub static E1000: &[u8] = program!("e1000");
 /// The USB bus driver (an xHCI controller and its hubs), and its class
@@ -251,6 +253,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("blk", BLK),
     ("ahci", AHCI),
     ("nvme", NVME),
+    ("sdhci", SDHCI),
     ("e1000", E1000),
     ("usb", USB),
     ("usbhid", USBHID),
@@ -299,6 +302,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("blk", BLK),
     ("ahci", AHCI),
     ("nvme", NVME),
+    ("sdhci", SDHCI),
     ("e1000", E1000),
     ("usb", USB),
     ("usbhid", USBHID),
