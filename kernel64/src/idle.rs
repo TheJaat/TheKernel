@@ -1,0 +1,352 @@
+//! The CPUs' idle states (K157, idle-states-1): the table the power
+//! service hands the kernel (`call::IDLE_STATES`), checked against what
+//! the CPU says it can do, and kept where the idle loop reads it without
+//! a lock. ACPI stays in the power service: the kernel never sees a
+//! `_CST`, only this small table - and no state entered by a port read.
+//!
+//! Which state an idle CPU enters, and entering it, is the idle loop's
+//! (the scheduler's, written by its lane on this call): this module only
+//! takes the table, refuses what the CPU cannot do, and publishes it.
+
+use abi::idle::{ENTRIES_MAX, ENTRY_BYTES, KIND_HALT, KIND_MWAIT, LATENCY_MAX_US};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: u32,
+    pub hint: u32,
+    pub exit_latency_us: u32,
+    pub target_residency_us: u32,
+}
+
+impl Entry {
+    /// The C-state an mwait hint asks for: bits 7:4 are it, less one
+    /// (0 is C1); a halt is C1.
+    pub fn cstate(&self) -> u32 {
+        if self.kind == KIND_MWAIT {
+            ((self.hint >> 4) & 0xF) + 1
+        } else {
+            1
+        }
+    }
+}
+
+/// What the CPU says it can do, from CPUID (the same on every CPU).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Features {
+    /// Leaf 1, ECX bit 3: MONITOR and MWAIT.
+    pub monitor: bool,
+    /// Leaf 5, EDX: per C-state (a nibble each, C0 in bits 3:0), how
+    /// many mwait sub-states it has. 0 if the leaf is not there.
+    pub substates: u32,
+    /// Leaf 6, EAX bit 2: the local APIC timer runs in every C-state.
+    pub arat: bool,
+    /// 0x8000_0007, EDX bit 8: the TSC runs at one rate in every state.
+    pub invariant_tsc: bool,
+}
+
+/// Why a table was refused: the entry (from 0), and what was wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not a whole number of entries, or more than ENTRIES_MAX.
+    Size,
+    /// A kind there is none of (a port read has none, on purpose).
+    Kind(usize),
+    /// A halt with a hint: a mistake, so not guessed at.
+    HaltHint(usize),
+    /// mwait on a CPU without MONITOR/MWAIT.
+    NoMonitor(usize),
+    /// An mwait hint the CPU does not list (leaf 5), or past 8 bits.
+    Hint(usize),
+    /// Deeper than C1 where the local APIC timer stops in it (no ARAT):
+    /// the CPU would sleep through its own deadline.
+    NoArat(usize),
+    /// Deeper than C1 where the TSC may stop or slow in it: the clock
+    /// would go wrong.
+    NoInvariantTsc(usize),
+    /// An exit latency over LATENCY_MAX_US, or a residency shorter than
+    /// the latency.
+    Latency(usize),
+    /// Not in the order of depth: a latency lower than the one before.
+    Order(usize),
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self {
+            Refusal::Size => write!(f, "not a table of at most {ENTRIES_MAX} entries"),
+            Refusal::Kind(n) => write!(f, "entry {n}: no such kind (halt or mwait)"),
+            Refusal::HaltHint(n) => write!(f, "entry {n}: a halt with an mwait hint"),
+            Refusal::NoMonitor(n) => write!(f, "entry {n}: mwait, and this CPU has no MONITOR/MWAIT"),
+            Refusal::Hint(n) => write!(f, "entry {n}: an mwait hint this CPU does not list"),
+            Refusal::NoArat(n) => write!(f, "entry {n}: deeper than C1, and this CPU's APIC timer stops there (no ARAT)"),
+            Refusal::NoInvariantTsc(n) => write!(f, "entry {n}: deeper than C1, and this CPU's TSC is not invariant"),
+            Refusal::Latency(n) => write!(f, "entry {n}: an exit latency over {LATENCY_MAX_US} us, or a residency below it"),
+            Refusal::Order(n) => write!(f, "entry {n}: shallower than the one before"),
+        }
+    }
+}
+
+/// The caller's bytes as entries; Size if they are not a table.
+pub fn parse(bytes: &[u8]) -> Result<([Entry; ENTRIES_MAX], usize), Refusal> {
+    if bytes.len() % ENTRY_BYTES != 0 || bytes.len() / ENTRY_BYTES > ENTRIES_MAX {
+        return Err(Refusal::Size);
+    }
+    let mut entries = [Entry::default(); ENTRIES_MAX];
+    for (entry, chunk) in entries.iter_mut().zip(bytes.chunks_exact(ENTRY_BYTES)) {
+        let word = |n: usize| u32::from_le_bytes([chunk[4 * n], chunk[4 * n + 1], chunk[4 * n + 2], chunk[4 * n + 3]]);
+        *entry = Entry { kind: word(0), hint: word(1), exit_latency_us: word(2), target_residency_us: word(3) };
+    }
+    Ok((entries, bytes.len() / ENTRY_BYTES))
+}
+
+/// Every entry checked against the CPU; the first refusal, if any. The
+/// whole table is taken or none of it.
+pub fn check(entries: &[Entry], cpu: &Features) -> Result<(), Refusal> {
+    if entries.len() > ENTRIES_MAX {
+        return Err(Refusal::Size);
+    }
+    let mut before = 0;
+    for (n, e) in entries.iter().enumerate() {
+        match e.kind {
+            KIND_HALT if e.hint != 0 => return Err(Refusal::HaltHint(n)),
+            KIND_HALT => {}
+            KIND_MWAIT => {
+                if !cpu.monitor {
+                    return Err(Refusal::NoMonitor(n));
+                }
+                // Leaf 5's nibble for this C-state (C0's is bits 3:0, so
+                // C1's is the second), and the sub-state below it.
+                let nibble = e.cstate();
+                let listed = if nibble < 8 { (cpu.substates >> (4 * nibble)) & 0xF } else { 0 };
+                if e.hint > 0xFF || e.hint & 0xF >= listed {
+                    return Err(Refusal::Hint(n));
+                }
+                if e.cstate() > 1 && !cpu.arat {
+                    return Err(Refusal::NoArat(n));
+                }
+                if e.cstate() > 1 && !cpu.invariant_tsc {
+                    return Err(Refusal::NoInvariantTsc(n));
+                }
+            }
+            _ => return Err(Refusal::Kind(n)),
+        }
+        if e.exit_latency_us > LATENCY_MAX_US || e.target_residency_us < e.exit_latency_us {
+            return Err(Refusal::Latency(n));
+        }
+        if e.exit_latency_us < before {
+            return Err(Refusal::Order(n));
+        }
+        before = e.exit_latency_us;
+    }
+    Ok(())
+}
+
+/// The table, published for the idle loop: a sequence count and the
+/// entries' words, every one an atomic. A writer makes the count odd,
+/// writes, makes it even again; a reader reads the count, the words,
+/// the count again, and tries again if it changed or was odd. Never a
+/// lock, never a pointer freed under a reader (Track A's condition).
+/// One table for every CPU (abi::idle::ALL_CPUS) - per-CPU tables, when
+/// firmware differs between CPUs, are a later step.
+pub struct Published {
+    sequence: AtomicU64,
+    count: AtomicU64,
+    /// Each entry as two words: kind | hint << 32, latency | residency << 32.
+    words: [AtomicU64; 2 * ENTRIES_MAX],
+}
+
+impl Published {
+    pub const fn new() -> Published {
+        Published { sequence: AtomicU64::new(0), count: AtomicU64::new(0), words: [const { AtomicU64::new(0) }; 2 * ENTRIES_MAX] }
+    }
+
+    /// Replaces the table (checked before: `check`). Writers take turns
+    /// on the count itself.
+    pub fn publish(&self, entries: &[Entry]) {
+        let entries = &entries[..entries.len().min(ENTRIES_MAX)];
+        let mut seen = self.sequence.load(Ordering::Relaxed);
+        loop {
+            if seen % 2 == 1 {
+                core::hint::spin_loop();
+                seen = self.sequence.load(Ordering::Relaxed);
+                continue;
+            }
+            match self.sequence.compare_exchange_weak(seen, seen + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
+        // The odd count is seen before any word changes.
+        fence(Ordering::Release);
+        for (n, e) in entries.iter().enumerate() {
+            self.words[2 * n].store(u64::from(e.kind) | u64::from(e.hint) << 32, Ordering::Relaxed);
+            self.words[2 * n + 1].store(u64::from(e.exit_latency_us) | u64::from(e.target_residency_us) << 32, Ordering::Relaxed);
+        }
+        self.count.store(entries.len() as u64, Ordering::Relaxed);
+        self.sequence.store(seen + 2, Ordering::Release);
+    }
+
+    /// The table as it is: its entries and how many. Empty: halt only.
+    pub fn read(&self) -> ([Entry; ENTRIES_MAX], usize) {
+        loop {
+            let before = self.sequence.load(Ordering::Acquire);
+            if before % 2 == 1 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let count = (self.count.load(Ordering::Relaxed) as usize).min(ENTRIES_MAX);
+            let mut entries = [Entry::default(); ENTRIES_MAX];
+            for (n, e) in entries.iter_mut().enumerate().take(count) {
+                let (a, b) = (self.words[2 * n].load(Ordering::Relaxed), self.words[2 * n + 1].load(Ordering::Relaxed));
+                *e = Entry { kind: a as u32, hint: (a >> 32) as u32, exit_latency_us: b as u32, target_residency_us: (b >> 32) as u32 };
+            }
+            // The words are read before the count is looked at again.
+            fence(Ordering::Acquire);
+            if self.sequence.load(Ordering::Relaxed) == before {
+                return (entries, count);
+            }
+        }
+    }
+}
+
+impl Default for Published {
+    fn default() -> Self {
+        Published::new()
+    }
+}
+
+/// The table every CPU's idle loop reads.
+pub static TABLE: Published = Published::new();
+
+/// One line for the kernel's log: `C1 halt; C2 mwait 0x10 (50 us)`.
+pub fn describe(entries: &[Entry]) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut line = alloc::string::String::new();
+    for (n, e) in entries.iter().enumerate() {
+        let _ = write!(line, "{}C{} ", if n > 0 { "; " } else { "" }, e.cstate());
+        let _ = match e.kind {
+            KIND_HALT => write!(line, "halt ({} us)", e.exit_latency_us),
+            _ => write!(line, "mwait {:#04x} ({} us)", e.hint, e.exit_latency_us),
+        };
+    }
+    if entries.is_empty() {
+        line.push_str("halt only");
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+
+    /// A recent Intel CPU: MONITOR, ARAT, an invariant TSC, and leaf 5
+    /// listing 2 C1, 2 C2 (hint 0x1n) and 1 C3 (0x2n) sub-states.
+    const INTEL: Features = Features { monitor: true, substates: 0x0000_1220, arat: true, invariant_tsc: true };
+
+    fn halt(latency: u32) -> Entry {
+        Entry { kind: KIND_HALT, hint: 0, exit_latency_us: latency, target_residency_us: latency * 3 }
+    }
+
+    fn mwait(hint: u32, latency: u32) -> Entry {
+        Entry { kind: KIND_MWAIT, hint, exit_latency_us: latency, target_residency_us: latency * 3 }
+    }
+
+    fn bytes(entries: &[Entry]) -> std::vec::Vec<u8> {
+        entries.iter().flat_map(|e| [e.kind, e.hint, e.exit_latency_us, e.target_residency_us]).flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn a_good_table_is_taken() {
+        let table = [halt(1), mwait(0x10, 50), mwait(0x20, 100)];
+        let (parsed, count) = parse(&bytes(&table)).unwrap();
+        assert_eq!(&parsed[..count], &table);
+        assert_eq!(check(&table, &INTEL), Ok(()));
+        assert_eq!(describe(&table), "C1 halt (1 us); C2 mwait 0x10 (50 us); C3 mwait 0x20 (100 us)");
+        assert_eq!(check(&[], &Features::default()), Ok(()), "empty: halt only, on any CPU");
+        assert_eq!(describe(&[]), "halt only");
+    }
+
+    #[test]
+    fn what_is_not_a_table() {
+        assert_eq!(parse(&[0; 15]).err(), Some(Refusal::Size));
+        assert_eq!(parse(&[0; 5 * ENTRY_BYTES]).err(), Some(Refusal::Size));
+        assert_eq!(parse(&[]).map(|(_, n)| n), Ok(0));
+    }
+
+    #[test]
+    fn what_the_cpu_cannot_do_is_refused() {
+        let io = Entry { kind: 3, hint: 0x415, exit_latency_us: 100, target_residency_us: 300 };
+        assert_eq!(check(&[halt(1), io], &INTEL), Err(Refusal::Kind(1)), "no kind for a port read");
+        assert_eq!(check(&[Entry { hint: 1, ..halt(1) }], &INTEL), Err(Refusal::HaltHint(0)));
+        let no_monitor = Features { monitor: false, ..INTEL };
+        assert_eq!(check(&[halt(1), mwait(0x10, 50)], &no_monitor), Err(Refusal::NoMonitor(1)), "TCG: no MONITOR");
+        assert_eq!(check(&[mwait(0x12, 50)], &INTEL), Err(Refusal::Hint(0)), "C2 has only sub-states 0 and 1");
+        assert_eq!(check(&[mwait(0x30, 50)], &INTEL), Err(Refusal::Hint(0)), "no C4 listed");
+        assert_eq!(check(&[mwait(0x110, 50)], &INTEL), Err(Refusal::Hint(0)), "past 8 bits");
+        assert_eq!(check(&[mwait(0x01, 2)], &INTEL), Ok(()), "C1's second sub-state");
+        let no_arat = Features { arat: false, ..INTEL };
+        assert_eq!(check(&[mwait(0x00, 2)], &no_arat), Ok(()), "C1 needs no ARAT");
+        assert_eq!(check(&[mwait(0x00, 2), mwait(0x10, 50)], &no_arat), Err(Refusal::NoArat(1)));
+        let no_tsc = Features { invariant_tsc: false, ..INTEL };
+        assert_eq!(check(&[mwait(0x10, 50)], &no_tsc), Err(Refusal::NoInvariantTsc(0)));
+        assert_eq!(check(&[mwait(0x10, LATENCY_MAX_US + 1)], &INTEL), Err(Refusal::Latency(0)));
+        let short = Entry { target_residency_us: 10, ..mwait(0x10, 50) };
+        assert_eq!(check(&[short], &INTEL), Err(Refusal::Latency(0)), "residency below its latency");
+        assert_eq!(check(&[mwait(0x10, 50), halt(1)], &INTEL), Err(Refusal::Order(1)));
+        assert_eq!(check(&[halt(1); 5], &INTEL), Err(Refusal::Size));
+        assert!(std::format!("{}", Refusal::NoArat(2)).contains("no ARAT"));
+    }
+
+    #[test]
+    fn the_published_table_is_read_whole() {
+        let p = Published::new();
+        assert_eq!(p.read().1, 0, "nothing given: halt only");
+        let table = [halt(1), mwait(0x10, 50)];
+        p.publish(&table);
+        let (read, count) = p.read();
+        assert_eq!(&read[..count], &table);
+        p.publish(&[]);
+        assert_eq!(p.read().1, 0, "taken back");
+    }
+
+    /// Readers on other threads never see half of one table and half of
+    /// another while a writer replaces it again and again - for as long
+    /// as it takes them to read many times while it writes (a loaded
+    /// host may start them late: the writer keeps going until they have).
+    #[test]
+    fn readers_never_see_a_torn_table() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let p = Arc::new(Published::new());
+        let a = [halt(1), mwait(0x10, 50), mwait(0x20, 100)];
+        let b = [mwait(0x01, 2)];
+        p.publish(&a);
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicU64::new(0));
+        let readers: std::vec::Vec<_> = (0..3)
+            .map(|_| {
+                let (p, done, reads) = (p.clone(), done.clone(), reads.clone());
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let (read, count) = p.read();
+                        assert!(&read[..count] == &a[..] || &read[..count] == &b[..], "a torn table: {:?}", &read[..count]);
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut n = 0u64;
+        while (n < 20_000 || reads.load(Ordering::Relaxed) < 20_000) && started.elapsed() < std::time::Duration::from_secs(20) {
+            p.publish(if n % 2 == 0 { &b } else { &a });
+            n += 1;
+        }
+        done.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert!(reads.load(Ordering::Relaxed) >= 20_000, "the readers hardly ran: {} reads", reads.load(Ordering::Relaxed));
+    }
+}

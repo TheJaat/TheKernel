@@ -98,6 +98,13 @@ DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml -acpitable file=$LOG.cst.
 # processors counted as having none.
 has "$LOG.3" '^\[power\] C-states of \\_SB_\.CPX0: C1 halt, 1 us, 1000 mW; C2 mwait 0x10 coordinated, 50 us, 500 mW; C3 I/O 0x415, 100 us, 100 mW$' "the processor's _CST was not read"
 has "$LOG.3" '^\[power\] C-states: [0-9]+ of [0-9]+ processors have no _CST$' "QEMU's processors (no _CST) were not counted"
+# The table handed to the kernel (idle-states-1, K157), now that power
+# holds "system.power" with the POWER right: C1's halt and C2's mwait
+# (C3's port read left out). The kernel takes it where the CPU has
+# MONITOR/MWAIT (KVM with cpu-pm), and refuses the whole table where it
+# has not (TCG, most KVM guests): either way it was asked, not denied.
+has "$LOG.3" '^\[power\] C-states: (the kernel took 2 states for every CPU|the kernel refused them \(InvalidArgument\))$' "power did not hand the C-states to the kernel"
+text "$LOG.3" | grep -aq 'has no POWER right' && fail "power's system handle had no POWER right"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
 has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"

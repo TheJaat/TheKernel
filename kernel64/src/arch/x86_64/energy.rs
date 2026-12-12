@@ -19,6 +19,18 @@ pub fn cpuid() -> Cpuid {
     Cpuid { intel, amd, family, model, hypervisor: leaf1.ecx & (1 << 31) != 0, ext_power, leaf6_eax }
 }
 
+/// What the idle states may use (K157, idle-states-1): MONITOR/MWAIT
+/// (leaf 1), the mwait sub-states per C-state (leaf 5), ARAT (leaf 6)
+/// and an invariant TSC (0x8000_0007). Checked by kernel64::idle.
+pub fn idle_features() -> kernel64::idle::Features {
+    let most = __cpuid(0).eax;
+    let leaf1 = __cpuid(1);
+    let substates = if most >= 5 { __cpuid(5).edx } else { 0 };
+    let arat = most >= 6 && __cpuid(6).eax & (1 << 2) != 0;
+    let invariant_tsc = __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 8) != 0;
+    kernel64::idle::Features { monitor: leaf1.ecx & (1 << 3) != 0, substates, arat, invariant_tsc }
+}
+
 /// The unit MSR, and the package's and the cores' counters, of
 /// `source` (not None). Only where `energy::source` said so.
 pub fn read(source: Source) -> (u64, u64, u64) {
