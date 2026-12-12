@@ -189,7 +189,16 @@ text "$LOG.pc" | grep -aq "^\[usbstorage\] .*the system's disk" && fail "$LOG.pc
 # out of it - into $LOG.usbserial, where QEMU puts what it sends.
 has "$LOG.pc" '^\[usb\] port [0-9]+: a serial adapter \(0403:6001, full speed\) - to usbserial$' "usb did not hand the serial adapter to usbserial"
 has "$LOG.pc" '^\[usbserial\] port [0-9]+: FTDI adapter \(0403:6001\) - the system log, 115200 8N1, output only$' "usbserial did not take the adapter"
+# The stream's start is kept: usbserial reads the log's ring only as
+# fast as the adapter's outbox has room, so its first line is never what
+# gives way to the ring's backlog (it did: "[lost 6917 bytes]" in its
+# place - TheJat-WSL's mailbox 29). It comes before any loss note.
 grep -aq "TheTaaJ's system log follows; nothing typed here is read" "$LOG.usbserial" || fail "$LOG.usbserial: the adapter did not send the log's first line"
+tr -d '\r' < "$LOG.usbserial" | grep -av '^$' | head -1 | grep -aq "TheTaaJ's system log follows" \
+    || fail "$LOG.usbserial: the log's first line is not the stream's first"
+# And lines from the ring's backlog: usb's handing the adapter on,
+# and usbserial's taking it.
+grep -aqE '^\[usb\] port [0-9]+: a serial adapter \(0403:6001, full speed\) - to usbserial' "$LOG.usbserial" || fail "$LOG.usbserial: usb's line about the adapter did not come out of it"
 grep -aqE '\[usbserial\] port [0-9]+: FTDI adapter' "$LOG.usbserial" || fail "$LOG.usbserial: the log's lines did not come out of the adapter"
 text "$LOG.pc" | grep -aqE '\[usb\] usbserial asked for|\[init\] usbserial ended' && fail "$LOG.pc: usbserial was refused, or ended"
 # The tablet behind q35's hub: driven in the report protocol, its
