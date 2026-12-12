@@ -8,7 +8,12 @@
 #
 # An ESP with a menu of two entries - the kernel, and the kernel with
 # "place=random" - booted four times, each until the kernel idles:
-#   1. no key: the linked place, physical 0x100000, not moved;
+#   1. no key: the linked place, physical 0x100000, not moved - unless
+#      the firmware keeps memory the kernel would cover there, by the
+#      memory map the kernel prints: then it must be moved, clear of
+#      everything the firmware keeps. OVMF keeps 0x800000 (ACPI NVS), so
+#      a kernel of more than 7 MiB cannot be at its linked place there
+#      (night-b5's kernel was the first);
 #   2-4. "2": moved, and to more than one place over the three. Each
 #      boot's kernel must pass the memory self-test - its frames are the
 #      kernel's own where it was put, its code read-only and its data
@@ -90,8 +95,32 @@ place() { # place N: the physical address the kernel said it was loaded at
 
 boot 1 "" "$IDLE"
 ok 1
-[ "$(place 1)" = 0x100000 ] || fail "with no place=random the kernel was not at its linked place, physical 0x100000, but at '$(place 1)'"
-grep -q "moved .* MiB up" "$OUT/boot-1.log.text" && fail "boot 1: moved, with no place=random and 1 MiB free"
+# kept N AT: the first region of boot N's memory map that the firmware
+# keeps and a kernel at physical AT (hexadecimal, as it prints) would
+# cover; nothing if there is none.
+kept() {
+    size=$(sed -n 's/^  kernel  *\(0x[0-9a-f]*\) bytes at physical .*/\1/p' "$OUT/boot-$1.log.text" | head -1)
+    [ -n "$size" ] || fail "boot $1: the kernel did not say its size"
+    sed -n 's/^    \(0x[0-9a-f]*\) - \(0x[0-9a-f]*\)  *[0-9]* KiB  \(.*\)$/\1 \2 \3/p' "$OUT/boot-$1.log.text" |
+        while read -r from to kind; do
+            case $kind in usable | loader) continue ;; esac
+            if [ $((from)) -lt $(($2 + size)) ] && [ $((to)) -gt $(($2)) ]; then
+                echo "$from - $to ($kind)"
+                break
+            fi
+        done
+}
+grep -q "^  memory map  *[0-9]* regions:" "$OUT/boot-1.log.text" || fail "boot 1: no memory map in the log"
+in_the_way=$(kept 1 0x100000)
+if [ -z "$in_the_way" ]; then
+    [ "$(place 1)" = 0x100000 ] || fail "with no place=random the kernel was not at its linked place, physical 0x100000, but at '$(place 1)'"
+    grep -q "moved .* MiB up" "$OUT/boot-1.log.text" && fail "boot 1: moved, with no place=random and 1 MiB free"
+    linked="at its linked place, physical 0x100000, with no option"
+else
+    grep -q "moved [0-9]* MiB up from where it is linked (K135)" "$OUT/boot-1.log.text" || fail "boot 1: the firmware keeps $in_the_way, where the kernel is linked to be, but the kernel does not say it was moved"
+    [ -z "$(kept 1 "$(place 1)")" ] || fail "boot 1: the kernel was put at $(place 1), over what the firmware keeps: $(kept 1 "$(place 1)")"
+    linked="moved to physical $(place 1) with no option, as the firmware keeps $in_the_way"
+fi
 
 places=
 for n in 2 3 4; do
@@ -103,4 +132,4 @@ for n in 2 3 4; do
 done
 distinct=$(echo $places | tr ' ' '\n' | sort -u | wc -l)
 [ "$distinct" -ge 2 ] || fail "three boots with place=random all put the kernel at$places"
-echo "a relocatable kernel (K135): at its linked place, physical $(place 1), with no option; with place=random at$places - each found its image whole and got to idle"
+echo "a relocatable kernel (K135): $linked; with place=random at$places - each found its image whole and got to idle"
