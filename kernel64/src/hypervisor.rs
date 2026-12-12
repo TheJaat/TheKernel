@@ -60,6 +60,48 @@ pub fn timing(answer: Answer) -> Option<(u64, u64)> {
     sane.then_some((tsc_khz * 1000, bus_khz * 1000))
 }
 
+/// KVM's own leaf of features (tsc-2): EAX bit 3 says the guest may
+/// register a pvclock page through `MSR_KVM_SYSTEM_TIME_NEW` ("kvmclock",
+/// `KVM_FEATURE_CLOCKSOURCE2`). KVM fills the page with the scale it uses
+/// itself to turn the TSC into nanoseconds - from the host's own
+/// knowledge of the TSC's rate, to the kHz - so the rate read off it is
+/// the one the host keeps time by, not one measured through VM exits.
+pub const KVM_FEATURES_LEAF: u32 = 0x4000_0001;
+pub const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
+pub const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+/// The page's flags: the TSC is stable (the same rate and count on every
+/// vCPU), so one CPU's scale is everybody's.
+pub const PVCLOCK_TSC_STABLE: u8 = 1 << 0;
+pub const KVM_VENDOR: &[u8; 12] = b"KVMKVMKVM\0\0\0";
+
+/// Whether KVM offers kvmclock: a hypervisor present, it is KVM, and its
+/// leaf of features has the new clock source.
+pub fn has_kvmclock(leaf1_ecx: u32, top: Answer, features: Answer) -> bool {
+    leaf1_ecx & HYPERVISOR_PRESENT != 0
+        && &vendor(top) == KVM_VENDOR
+        && top.eax >= KVM_FEATURES_LEAF
+        && features.eax & KVM_FEATURE_CLOCKSOURCE2 != 0
+}
+
+/// The TSC's rate from a pvclock page's scale: nanoseconds are
+/// `((tsc << shift) * mul) >> 32` (a right shift when `shift` is
+/// negative), so the TSC counts `10^9 * 2^32 / mul` per second, shifted
+/// the other way. Linux's `pvclock_tsc_khz` does the same in kHz. None
+/// for a scale that gives no sane rate (10 MHz to 100 GHz).
+pub fn pvclock_tsc_hz(mul: u32, shift: i8) -> Option<u64> {
+    if mul == 0 || !(-31..=31).contains(&shift) {
+        return None;
+    }
+    let mut hz = (1_000_000_000u128 << 32) / u128::from(mul);
+    if shift < 0 {
+        hz <<= -shift;
+    } else {
+        hz >>= shift;
+    }
+    let hz = u64::try_from(hz).ok()?;
+    (10_000_000..100_000_000_000).contains(&hz).then_some(hz)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +140,26 @@ mod tests {
         assert_eq!(timing(leaf(3_000_000, 500)), None); // a 0.5 MHz bus
         assert_eq!(timing(leaf(3_000_000, 3_000_000)), None); // bus = TSC
         assert_eq!(timing(leaf(2_000_000, 1_000_000)), Some((2_000_000_000, 1_000_000_000)));
+    }
+    #[test]
+    fn kvmclock_rate() {
+        // This PC's host: 2918.4 MHz, which KVM scales with shift -1 and
+        // mul = 2^32 * 10^9 / (2918.4 MHz / 2) (Linux's kvm_get_time_scale).
+        let mul = ((1_000_000_000u128 << 32) / 1_459_200_000) as u32;
+        let hz = pvclock_tsc_hz(mul, -1).unwrap();
+        assert!(hz.abs_diff(2_918_400_000) < 10, "{hz}");
+        // A slow TSC: 800 MHz scaled up, shift +1.
+        let mul = ((1_000_000_000u128 << 32) / 1_600_000_000) as u32;
+        assert!(pvclock_tsc_hz(mul, 1).unwrap().abs_diff(800_000_000) < 10);
+        assert_eq!(pvclock_tsc_hz(0, 0), None);
+        assert_eq!(pvclock_tsc_hz(1, 0), None); // 4e18 Hz: not a clock
+        // Offered only by KVM, and only with the feature bit.
+        let top = named(b"KVMKVMKVM\0\0\0", 0x4000_0001);
+        let yes = Answer { eax: KVM_FEATURE_CLOCKSOURCE2, ebx: 0, ecx: 0, edx: 0 };
+        let no = Answer { eax: 0, ..yes };
+        assert!(has_kvmclock(HYPERVISOR_PRESENT, top, yes));
+        assert!(!has_kvmclock(HYPERVISOR_PRESENT, top, no));
+        assert!(!has_kvmclock(0, top, yes));
+        assert!(!has_kvmclock(HYPERVISOR_PRESENT, named(b"VMwareVMware", 0x4000_0010), yes));
     }
 }

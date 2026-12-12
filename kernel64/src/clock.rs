@@ -15,7 +15,7 @@
 //! The time of day is the real-time clock's reading at boot (rtc.rs),
 //! plus the counter's time since then.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch;
 
@@ -46,28 +46,72 @@ pub fn started() -> bool {
     HZ.load(Ordering::Acquire) != 0
 }
 
+/// The counter's rate as refined after boot (tsc-2), once: from then on
+/// time is `REBASED_NS` at counter `REBASED_AT`, counted on at
+/// `REFINED_HZ`. Set once, before `REFINED` says so (Release); a reader
+/// that sees `REFINED` (Acquire) sees all three. No lock, so an
+/// interrupt or NMI that reads the clock while the rate changes never
+/// waits: it reads the old rate or the new one, and both give the same
+/// time at the moment of the change.
+static REFINED: AtomicBool = AtomicBool::new(false);
+static REFINED_HZ: AtomicU64 = AtomicU64::new(0);
+static REBASED_AT: AtomicU64 = AtomicU64::new(0);
+static REBASED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The clock's line at the moment: (counter, nanoseconds there, rate).
+fn line() -> (u64, u64, u64) {
+    if REFINED.load(Ordering::Acquire) {
+        (REBASED_AT.load(Ordering::Relaxed), REBASED_NS.load(Ordering::Relaxed), REFINED_HZ.load(Ordering::Relaxed))
+    } else {
+        (START.load(Ordering::Relaxed), 0, HZ.load(Ordering::Acquire))
+    }
+}
+
 /// Nanoseconds since `start`; 0 before it.
 pub fn monotonic() -> u64 {
-    let hz = HZ.load(Ordering::Acquire);
+    let (at, ns, hz) = line();
     if hz == 0 {
         return 0;
     }
-    let counted = arch::clock().wrapping_sub(START.load(Ordering::Relaxed));
+    // Never behind the line's start: a CPU whose counter read a little
+    // before the rebase (another CPU's counter, or a read begun before
+    // it) gets the rebase's time, not a wrapped one.
+    let counted = arch::clock().saturating_sub(at);
     // In 128 bits: counted * 10^9 overflows 64 after 18 seconds of a
     // 1 GHz counter.
-    (u128::from(counted) * u128::from(NANOS) / u128::from(hz)) as u64
+    ns + (u128::from(counted) * u128::from(NANOS) / u128::from(hz)) as u64
 }
 
 /// The counter's value at `ns` nanoseconds since `start`: what a timer is
 /// set to, to interrupt then. u64::MAX before the clock starts - no time
 /// can be reached yet.
 pub fn counter_at(ns: u64) -> u64 {
-    let hz = HZ.load(Ordering::Acquire);
+    let (at, base, hz) = line();
     if hz == 0 {
         return u64::MAX;
     }
-    let steps = u128::from(ns) * u128::from(hz) / u128::from(NANOS);
-    START.load(Ordering::Relaxed).saturating_add(u64::try_from(steps).unwrap_or(u64::MAX))
+    let steps = u128::from(ns.saturating_sub(base)) * u128::from(hz) / u128::from(NANOS);
+    at.saturating_add(u64::try_from(steps).unwrap_or(u64::MAX))
+}
+
+/// The counter's rate, better known now than at boot (tsc-2): time goes
+/// on from this moment at `hz`, with no jump - only its pace changes.
+/// Once; false (and nothing changed) if it was done already or the clock
+/// has not started.
+pub fn refine_rate(hz: u64) -> bool {
+    if !started() || hz == 0 || REFINED.load(Ordering::Acquire) {
+        return false;
+    }
+    let were_enabled = arch::disable_interrupts();
+    let at = arch::clock();
+    let (from, base, old) = line();
+    let ns = base + (u128::from(at.saturating_sub(from)) * u128::from(NANOS) / u128::from(old)) as u64;
+    REBASED_AT.store(at, Ordering::Relaxed);
+    REBASED_NS.store(ns, Ordering::Relaxed);
+    REFINED_HZ.store(hz, Ordering::Relaxed);
+    REFINED.store(true, Ordering::Release);
+    arch::restore_interrupts(were_enabled);
+    true
 }
 
 /// The time of day, in nanoseconds since 1 January 1970 UTC.

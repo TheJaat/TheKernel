@@ -194,24 +194,220 @@ pub fn end_of_interrupt() {
     write(EOI, 0);
 }
 
-/// How fast the APIC timer and the TSC run, measured against the PIT:
-/// (timer ticks per second, TSC cycles per second).
+use kernel64::tscrate::{self, Source, Window};
+
+/// One window measured against the PIT: its length in PIT clocks, and
+/// how far the TSC and the APIC timer (bus clock / 16) counted.
 ///
 /// # Safety
 /// Interrupts disabled; uses PIT channel 2.
-pub unsafe fn calibrate() -> (u64, u64) {
-    const WINDOW_US: u64 = 10_000;
+unsafe fn window(microseconds: u64) -> Window {
     write(TIMER_DIVIDE, DIVIDE_BY_16);
     write(LVT_TIMER, MASKED); // count, but raise nothing
-    pit::start(WINDOW_US);
+    let (count, control) = pit::prepare(microseconds);
+    // The start: the count loaded, the gate raised and the APIC timer
+    // started, the TSC read on either side (tsc-3; `pit::prepare` says
+    // why both the load and the gate are inside).
     let tsc_start = super::tsc();
+    pit::begin(count, control);
     write(TIMER_INITIAL, u32::MAX);
-    pit::wait();
+    let started = super::tsc();
+    let (tsc_end, end_gap, usual, longest) = pit::wait_timed(super::tsc);
     let remaining = read(TIMER_CURRENT);
-    let tsc_end = super::tsc();
     write(TIMER_INITIAL, 0); // stop
-    let per_window = u64::from(u32::MAX - remaining);
-    (per_window * 1_000_000 / WINDOW_US, (tsc_end - tsc_start) * 1_000_000 / WINDOW_US)
+    Window {
+        pit_clocks: tscrate::pit_clocks(count),
+        // Each end taken at the middle of the time it is known to lie
+        // in: the start somewhere between the two TSC reads around
+        // `begin`, the end between the last two looks (tsc-3). What is
+        // the same in every window cancels in `from_windows`'s
+        // difference; this halves what is not.
+        tsc: (tsc_end - end_gap / 2) - (tsc_start + (started - tsc_start) / 2),
+        apic: u64::from(u32::MAX - remaining),
+        start_gap: started - tsc_start,
+        end_gap,
+        usual,
+        longest,
+    }
+}
+
+/// Windows measured for `calibrate`: three short, three long, taken in
+/// turn (a stretch of host load then spoils one of each, not all of
+/// one). 90 ms in all - it was one window of 10 ms, too often wrong by
+/// a thousand ppm and more under KVM (tsc-1; `kernel64::tscrate`).
+pub const SHORT_US: u64 = 5_000;
+pub const LONG_US: u64 = 25_000;
+const EACH: usize = 3;
+/// The most windows of each length taken, clean or not (tsc-3).
+const TRIES: usize = 8;
+
+/// What the last calibration kept: windows taken of each length, clean
+/// ones kept of each (short << 32 | long), and their spread in ppm.
+static TRIED: AtomicU64 = AtomicU64::new(0);
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static SPREAD: AtomicU64 = AtomicU64::new(0);
+
+/// (windows taken of each length, clean short ones kept, clean long ones
+/// kept, the spread of the kept ones' rates in ppm): for the boot log.
+pub fn windows_kept() -> (u64, u64, u64, u64) {
+    let kept = KEPT.load(Ordering::Relaxed);
+    (TRIED.load(Ordering::Relaxed), kept >> 32, kept & 0xFFFF_FFFF, SPREAD.load(Ordering::Relaxed))
+}
+
+/// How fast the APIC timer and the TSC run, and where that was learnt:
+/// (timer ticks per second, TSC cycles per second, source, what the PIT
+/// measured when something else was believed).
+///
+/// # Safety
+/// Interrupts disabled; uses PIT channel 2.
+pub unsafe fn calibrate() -> (u64, u64, Source, Option<(u64, u64)>) {
+    // Windows the vCPU was stopped in, at their start or end, are taken
+    // again (tsc-3; `tscrate::Window::clean`), up to TRIES in all of
+    // each length; if too few come clean, the best of what there is.
+    let empty = Window { pit_clocks: 0, tsc: 0, apic: 0, start_gap: 0, end_gap: 0, usual: 0, longest: 0 };
+    let (mut short, mut long) = ([empty; TRIES], [empty; TRIES]);
+    let (mut s, mut l, mut taken) = (0, 0, 0);
+    while (s < EACH || l < EACH) && taken < TRIES {
+        short[taken] = window(SHORT_US);
+        long[taken] = window(LONG_US);
+        s += usize::from(short[taken].clean());
+        l += usize::from(long[taken].clean());
+        taken += 1;
+    }
+    let (short, long) = (&short[..taken], &long[..taken]);
+    let mut kept_short = [empty; TRIES];
+    let mut kept_long = [empty; TRIES];
+    let short = tscrate::keep_clean(short, &mut kept_short);
+    let long = tscrate::keep_clean(long, &mut kept_long);
+    TRIED.store(taken as u64, Ordering::Relaxed);
+    KEPT.store((short.len() as u64) << 32 | long.len() as u64, Ordering::Relaxed);
+    SPREAD.store(tscrate::spread_ppm(short).max(tscrate::spread_ppm(long)), Ordering::Relaxed);
+    let measured = tscrate::from_windows(&short, &long);
+    if let Some((bus, tsc)) = stated_frequencies() {
+        return (bus, tsc, Source::Hypervisor, measured);
+    }
+    // KVM states no 0x4000_0010 unless QEMU is told the TSC's rate, but
+    // its kvmclock page carries the rate it keeps time by (tsc-2). The
+    // APIC timer's bus clock is still measured, against that rate.
+    if let Some(tsc) = kvmclock_tsc() {
+        if let Some(bus) = tscrate::bus_from_windows(tsc, &long) {
+            return (bus, tsc, Source::KvmClock, measured);
+        }
+    }
+    if let Some(tsc) = stated_tsc() {
+        if let Some(bus) = tscrate::bus_from_windows(tsc, &long) {
+            return (bus, tsc, Source::Cpuid15, measured);
+        }
+    }
+    // The PIT's own answer; if even that failed (the windows did not
+    // grow: a PIT that does not count), the longest window alone.
+    let (bus, tsc) = measured.unwrap_or_else(|| {
+        let w = long[0];
+        let rate = |n: u64| n * tscrate::PIT_HZ / w.pit_clocks.max(1);
+        (rate(w.apic), rate(w.tsc))
+    });
+    (bus, tsc, Source::Pit, None)
+}
+
+/// The pvclock page KVM fills for the boot CPU, while the rate is read
+/// (tsc-2): KVM's own layout, `struct pvclock_vcpu_time_info`. 32 bytes,
+/// aligned to 32 so that it never straddles a page.
+#[repr(C, align(32))]
+struct PvClock {
+    version: u32,
+    _pad0: u32,
+    tsc_timestamp: u64,
+    system_time: u64,
+    tsc_to_system_mul: u32,
+    tsc_shift: i8,
+    flags: u8,
+    _pad: [u8; 2],
+}
+
+static mut PVCLOCK: PvClock = PvClock {
+    version: 0,
+    _pad0: 0,
+    tsc_timestamp: 0,
+    system_time: 0,
+    tsc_to_system_mul: 0,
+    tsc_shift: 0,
+    flags: 0,
+    _pad: [0; 2],
+};
+
+/// Whether the last kvmclock page said the TSC is stable on every vCPU.
+static KVMCLOCK_STABLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether kvmclock's page said the TSC runs alike on every vCPU (its
+/// `PVCLOCK_TSC_STABLE` flag) - logged beside the rate.
+pub fn kvmclock_stable() -> bool {
+    KVMCLOCK_STABLE.load(Ordering::Relaxed)
+}
+
+/// The TSC's rate as KVM keeps time by it (tsc-2): registers a pvclock
+/// page for this CPU (`MSR_KVM_SYSTEM_TIME_NEW`, its physical address
+/// with bit 0 to enable), reads the scale once KVM has written it, and
+/// lets the page go again. None where KVM does not offer kvmclock.
+///
+/// The clock itself stays the TSC, counted at this rate: the APIC's
+/// TSC-deadline timer and every deadline are kept in TSC counts. With
+/// the TSC stable (KVM's flag, logged), kvmclock is the TSC times this
+/// scale, so the two keep the same time.
+fn kvmclock_tsc() -> Option<u64> {
+    use core::arch::x86_64::__cpuid;
+    use kernel64::hypervisor::{self, Answer};
+    let ask = |leaf| {
+        let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU
+        Answer { eax: r.eax, ebx: r.ebx, ecx: r.ecx, edx: r.edx }
+    };
+    let top = ask(0x4000_0000);
+    if !hypervisor::has_kvmclock(ask(1).ecx, top, ask(hypervisor::KVM_FEATURES_LEAF)) {
+        return None;
+    }
+    let page = &raw mut PVCLOCK;
+    let physical = super::mmu::kernel_physical(page as u64);
+    // SAFETY: KVM offers the MSR (the feature bit above); the page is a
+    // static of the kernel's, which KVM writes and nothing else touches.
+    // The version is odd while KVM writes; read until it is even and
+    // unchanged around the read.
+    let (mul, shift, flags) = unsafe {
+        super::mmu::write_msr(hypervisor::MSR_KVM_SYSTEM_TIME_NEW, physical | 1);
+        let mut answer = None;
+        for _ in 0..1000 {
+            let before = core::ptr::read_volatile(&raw const (*page).version);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let mul = core::ptr::read_volatile(&raw const (*page).tsc_to_system_mul);
+            let shift = core::ptr::read_volatile(&raw const (*page).tsc_shift);
+            let flags = core::ptr::read_volatile(&raw const (*page).flags);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let after = core::ptr::read_volatile(&raw const (*page).version);
+            if before == after && before & 1 == 0 && before != 0 {
+                answer = Some((mul, shift, flags));
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        // Not kept: nothing reads the page after this.
+        super::mmu::write_msr(hypervisor::MSR_KVM_SYSTEM_TIME_NEW, 0);
+        answer?
+    };
+    KVMCLOCK_STABLE.store(flags & hypervisor::PVCLOCK_TSC_STABLE != 0, Ordering::Relaxed);
+    hypervisor::pvclock_tsc_hz(mul, shift)
+}
+
+/// The TSC's frequency as the CPU states it: CPUID leaf 0x15, with leaf
+/// 0x16's base frequency when no crystal is given
+/// (`kernel64::tscrate::cpuid_15`). None on CPUs without the leaves
+/// (AMD's; Intel's before Skylake) or when they are zeros.
+pub fn stated_tsc() -> Option<u64> {
+    use core::arch::x86_64::__cpuid;
+    let highest = __cpuid(0).eax; // CPUID exists on every x86_64 CPU
+    if highest < 0x15 {
+        return None;
+    }
+    let leaf = __cpuid(0x15);
+    let base = if highest >= 0x16 { __cpuid(0x16).eax } else { 0 };
+    tscrate::cpuid_15(leaf.eax, leaf.ebx, leaf.ecx, base)
 }
 
 /// The same two numbers, when a hypervisor states them: VMware answers

@@ -18,30 +18,59 @@ const CHANNEL_2: u16 = 0x42;
 const COMMAND: u16 = 0x43;
 const SPEAKER: u16 = 0x61; // bit 0: channel 2 gate; bit 1: speaker on; bit 5: channel 2 output
 
-/// Starts a one-shot countdown of `microseconds` on channel 2.
+/// Sets channel 2 up for a window of `microseconds` - mode 0 ("interrupt
+/// on terminal count": its output goes high when the count reaches 0),
+/// binary - all but the count's high byte and the gate (tsc-3): the
+/// caller writes those with `begin`, reading the TSC right around it.
+/// Where the window starts depends on who the PIT is: a real one counts
+/// from the gate's rise; KVM's (`i8254.c`, mode 0) ignores the gate and
+/// counts from the count's load - the high byte. Both happen inside
+/// `begin`, so a stop of this vCPU anywhere there shows in the time it
+/// took, whichever PIT it is. Returns the count, and port 0x61's value
+/// with the gate down, for `begin`.
 ///
 /// # Safety
-/// Programs timer hardware; nothing else may be using channel 2.
-pub unsafe fn start(microseconds: u64) {
+/// Interrupts disabled; uses PIT channel 2 and port 0x61.
+pub unsafe fn prepare(microseconds: u64) -> (u16, u8) {
     let count = (FREQUENCY * microseconds / 1_000_000).min(0xFFFF) as u16;
-    // Gate off and speaker off while programming.
     let control = inb(SPEAKER) & !0b11;
     outb(SPEAKER, control);
-    // Channel 2, low byte then high byte, mode 0 ("interrupt on terminal
-    // count": output goes high when the count reaches 0), binary.
     outb(COMMAND, 0b1011_0000);
     outb(CHANNEL_2, count as u8);
+    (count, control)
+}
+
+/// The count's high byte, then the gate raised: the window starts.
+///
+/// # Safety
+/// After `prepare`, with its answer.
+pub unsafe fn begin(count: u16, control: u8) {
     outb(CHANNEL_2, (count >> 8) as u8);
-    // Raising the gate starts the count.
     outb(SPEAKER, control | 1);
 }
 
-/// Waits until the countdown started by `start` reaches zero.
+/// Waits for channel 2's output to go high (tsc-3), reading the TSC
+/// around every look at it,
+/// and returns the TSC just after the look that saw it high, the time
+/// between that look and the one before (the end fell somewhere in it),
+/// the shortest time between two looks (what one look costs when nothing
+/// comes between), and the longest (a stop of the vCPU, if there was one).
 ///
 /// # Safety
-/// `start` must have been called.
-pub unsafe fn wait() {
-    while inb(SPEAKER) & 0x20 == 0 {
-        core::hint::spin_loop();
+/// After `begin`; port 0x61 is only read.
+pub unsafe fn wait_timed(tsc: impl Fn() -> u64) -> (u64, u64, u64, u64) {
+    let mut before = tsc();
+    let (mut usual, mut longest) = (u64::MAX, 0);
+    loop {
+        let high = inb(SPEAKER) & 0x20 != 0;
+        let now = tsc();
+        let gap = now - before;
+        usual = usual.min(gap);
+        longest = longest.max(gap);
+        if high {
+            return (now, gap, usual, longest);
+        }
+        before = now;
     }
 }
+

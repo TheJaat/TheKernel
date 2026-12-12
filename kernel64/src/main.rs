@@ -222,6 +222,25 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         selftest::say_skipped();
     }
 
+    // The TSC's rate, when only the PIT measured it: refined against the
+    // CMOS clock over its next few seconds (tsc-2), by a thread of its
+    // own that sleeps between the two edges it times. Started after the
+    // selftests: its stack, freed when it ends, would otherwise show in
+    // their counts of free frames (`selftest::files` and `kill` failed
+    // so under TCG). And it stays, asleep, once done - as "alarms" does
+    // (alarms.rs): ending during the boot test's programs, it made the
+    // last `ps` count a thread fewer than the first, which the test
+    // takes for a leak (TCG again). A 64 KiB stack, and only on machines
+    // where nothing states the rate.
+    if platform.source == kernel64::tscrate::Source::Pit {
+        threads::spawn("tsc rate", || {
+            kprintln!("{}", arch::platform::refine_tsc_rate());
+            loop {
+                threads::sleep(interrupts::HZ * 3600);
+            }
+        });
+    }
+
     start_init(info);
 
     // Only in a build with one of the `fault-*` features: proves each
@@ -1018,19 +1037,35 @@ fn report_platform(p: &arch::platform::Report) {
     for &(id, address, gsi_base, inputs) in &p.io_apics {
         kprintln!("[irq] I/O APIC {id} at {address:#x}: GSIs {gsi_base}-{}", gsi_base + inputs - 1);
     }
+    // tsc-1: which source, and what the PIT measured beside it (in ppm
+    // from the rate believed), so every boot log shows how far apart
+    // they are.
     let source = match p.measured {
         Some((bus, tsc)) => alloc::format!(
-            "stated by the hypervisor (the PIT measured {} and {} MHz)",
-            bus / 1_000_000,
-            tsc / 1_000_000
+            "{}; the PIT measured {} and {} Hz ({:+} ppm)",
+            p.source.describe(),
+            bus,
+            tsc,
+            kernel64::tscrate::ppm(tsc, p.tsc_hz)
         ),
-        None => String::from("measured against the PIT"),
+        None => String::from(p.source.describe()),
     };
+    // kvmclock's scale is everybody's only when KVM says the TSC is
+    // stable on every vCPU (tsc-2): said, so a log shows which it was.
+    let source = match p.source {
+        kernel64::tscrate::Source::KvmClock if !arch::platform::kvmclock_stable() => source + " (KVM did not mark the TSC stable)",
+        _ => source,
+    };
+    // tsc-3: how many PIT windows were taken, how many came clean (the
+    // vCPU not stopped at their start or end), and how far apart the
+    // kept ones were.
+    let (taken, short, long, spread) = arch::platform::pit_windows();
+    let source = alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm");
     kprintln!(
-        "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} MHz: {source}",
+        "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
         p.timer_hz,
         p.bus_hz / 1_000_000,
-        p.tsc_hz / 1_000_000
+        p.tsc_hz
     );
     report_irq();
     match p.keyboard_gsi {

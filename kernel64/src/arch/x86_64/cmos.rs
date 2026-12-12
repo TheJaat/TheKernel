@@ -97,3 +97,53 @@ pub fn seconds() -> Option<u64> {
     }
     None
 }
+
+/// The seconds register, as it is (tsc-2) - no waiting for an update to
+/// end: what changes is all that is looked at.
+fn second() -> u8 {
+    let were_enabled = super::disable_interrupts();
+    let second = read(0x00);
+    super::restore_interrupts(were_enabled);
+    second
+}
+
+/// The next edge of the CMOS clock's seconds, as the time-stamp counter
+/// sees it (tsc-2), looking from `from` (a counter value at most a
+/// second before the edge, `hz` its rate as known) for at most `look`
+/// counts. Reads the seconds register back to back, the counter around
+/// every read: the change came between the last read of the old second
+/// and the first of the new. None if no edge came, or if something - an
+/// interrupt, the host - came between two reads for longer than `worst`
+/// counts, which would blur the edge.
+pub fn second_edge(look: u64, worst: u64) -> Option<kernel64::tscrate::Edge> {
+    let tsc = super::tsc;
+    let end = tsc().saturating_add(look);
+    let mut low = tsc();
+    let was = second();
+    loop {
+        let before = tsc();
+        let now = second();
+        let after = tsc();
+        if now != was {
+            return (after - low <= worst).then_some(kernel64::tscrate::Edge { low, high: after });
+        }
+        if after > end {
+            return None;
+        }
+        low = before;
+    }
+}
+
+/// Looks at the seconds register once a tick, for at most `ticks` ticks
+/// (tsc-2), asleep between: the counter just after it changed - within a
+/// tick of the edge - or None.
+pub fn second_changed_within(ticks: u64) -> Option<u64> {
+    let was = second();
+    for _ in 0..ticks {
+        crate::threads::sleep(1);
+        if second() != was {
+            return Some(super::tsc());
+        }
+    }
+    None
+}
