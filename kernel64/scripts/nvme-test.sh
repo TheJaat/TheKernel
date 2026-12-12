@@ -80,7 +80,10 @@ q35="$q35 $(keys 'echo == end ==') ret ~ $(keys 'poweroff') ret"
 
 echo "Booting x86_64 twice with the disk on an NVMe controller: a PC with one added, and a q35 with one that moves 16 KiB a command (logs: $LOG.pc, $LOG.q35)..."
 NVME_PC="-drive file=$DISK.pc,format=raw,if=none,id=n0 -device nvme,serial=taaj0001,drive=n0"
-NVME_Q35="-machine q35 -bios $OVMF -drive file=$DISK.q35,format=raw,if=none,id=n0 -device nvme,serial=taaj0002,drive=n0,mdts=2,logical_block_size=4096,physical_block_size=4096"
+# The q35 says it is a Lenovo N60z's board (SMBIOS type 2): Linux's
+# machine-keyed quirk turns APST off for any drive there - init forwards
+# the machine's names, nvme matches them (dmi-quirks-1).
+NVME_Q35="-machine q35 -bios $OVMF -smbios type=2,manufacturer=LENOVO,product=LXKT-ZXEG-N6 -drive file=$DISK.q35,format=raw,if=none,id=n0 -device nvme,serial=taaj0002,drive=n0,mdts=2,logical_block_size=4096,physical_block_size=4096"
 KEYS="$pc" QEMU_ARGS="$NVME_PC" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.pc" 60 &
 PC_BOOT=$!
 KEYS="$q35" QEMU_ARGS="$NVME_Q35" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.q35" 90 &
@@ -112,6 +115,15 @@ for machine in pc q35; do
     logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1136 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
         "nvme was not given the controller's registers short of the MSI-X table, and an MSI-X interrupt"
     logged $machine '^\[init\] started: .* nvme ' "init did not start nvme"
+    # QEMU's controller has one power state and no APST: the driver says
+    # so and asks for nothing (on a laptop SSD it gives the table).
+    if [ $machine = pc ]; then
+        logged $machine '^\[nvme\] APST: not offered by the controller \(1 power state\(s\)\)$' \
+            "nvme did not read the controller's power states, or asked QEMU's for APST"
+    else
+        logged $machine '^\[nvme\] APST: off - the drive on a Lenovo N60z \(board LXKT-ZXEG-N6\) is known to fail with it' \
+            "the machine's SMBIOS names did not reach nvme, or its machine-keyed quirk did not hold"
+    fi
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the NVMe disk"
