@@ -42,9 +42,13 @@
 #   with programs cargo test --offline
 #                               the test binary built and run: 1 passed
 #
-# hello has a module of 300 small functions (src/lots.rs, written here),
-# so that compiling it in full takes long enough for incremental's
-# saving to show.
+# hello has a module of 1000 small functions (src/lots.rs, written
+# here), so that compiling it in full takes long enough for incremental's
+# saving to show. Every rustc run on TheTaaJ pays some seconds that
+# incremental cannot save (starting rustc, reading std's metadata,
+# linking). With 300 functions, the edited build (9.5 s) and the full one
+# (8.8 s) were the same within noise, though rustc's own times showed
+# lots.rs's code reused (cargo-2's journal).
 
 set -u
 IMAGE=$1
@@ -119,11 +123,11 @@ mod tests {
     }
 }
 EOF
-# 300 functions, each with its own closures and iterators to compile.
+# 1000 functions, each with its own closures and iterators to compile.
 {
     echo "// Written by cargo-test.sh: work for the compiler."
     i=0
-    while [ $i -lt 300 ]; do
+    while [ $i -lt 1000 ]; do
         echo "fn f$i(x: u64) -> u64 {"
         echo "    let v: Vec<u64> = (0..x % 50 + $i).map(|k| k * $i + 1).filter(|k| k % 3 != 0).collect();"
         echo "    v.iter().fold($i, |a, b| a.wrapping_mul(31).wrapping_add(*b))"
@@ -133,7 +137,7 @@ EOF
     echo "pub fn all() -> u64 {"
     echo "    let mut sum = 0u64;"
     i=0
-    while [ $i -lt 300 ]; do
+    while [ $i -lt 1000 ]; do
         echo "    sum = sum.wrapping_add(f$i($i));"
         i=$((i + 1))
     done
