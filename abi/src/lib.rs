@@ -2956,9 +2956,8 @@ pub mod device {
     /// of it, as after its own reset. A device left asleep is woken when
     /// a driver next asks for a BAR. NotFound without PCI power
     /// management; InvalidArgument for a state it does not have. 9:
-    /// devpower-1 claimed 8, which desktop-6's DMA_PIECES had first
-    /// (devices.md's N; set here at night-b12's merge, as
-    /// devices-ops-renumber-power does).
+    /// claimed as 8 with devpower-1, but 8 is desktop-6's DMA_PIECES,
+    /// claimed first (docs/merge-plans/devices.md, N).
     pub const POWER: u64 = 9;
     pub const D0: u64 = 0;
     pub const D3HOT: u64 = 3;
