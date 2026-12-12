@@ -149,6 +149,13 @@ pub static E1000: &[u8] = program!("e1000");
 pub static USB: &[u8] = program!("usb");
 pub static USBHID: &[u8] = program!("usbhid");
 pub static USBSTORAGE: &[u8] = program!("usbstorage");
+pub static USBSERIAL: &[u8] = program!("usbserial");
+/// USB network adapters' driver (usbnet-1): CDC-ECM, served as a card.
+pub static USBNET: &[u8] = program!("usbnet");
+/// The USB Bluetooth radios' transport (K219).
+pub static USBBT: &[u8] = program!("usbbt");
+/// The Bluetooth host (K219): HCI over usbbt's link, no hardware of its own.
+pub static BTD: &[u8] = program!("btd");
 /// A virtio GPU's driver (K123): the screen, where the firmware made
 /// none.
 pub static GPU: &[u8] = program!("gpu");
@@ -258,6 +265,10 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
+    ("usbserial", USBSERIAL),
+    ("usbnet", USBNET),
+    ("usbbt", USBBT),
+    ("btd", BTD),
     ("gpu", GPU),
     ("bochs", BOCHS),
     ("audio", AUDIO),
@@ -307,6 +318,10 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
+    ("usbserial", USBSERIAL),
+    ("usbnet", USBNET),
+    ("usbbt", USBBT),
+    ("btd", BTD),
     ("gpu", GPU),
     ("bochs", BOCHS),
     ("audio", AUDIO),

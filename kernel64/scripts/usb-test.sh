@@ -12,14 +12,23 @@
 #           is moved and clicked, and the display must see the clicks
 #           where the pointer is; the stick must be started (the system's
 #           disk is the virtio one, so it is not used), and a second one
-#           too (K78: usbstorage starts every stick). A tablet (an
-#           absolute pointer without the boot protocol, as VMware's mouse
-#           is) is there too: not driven, and named once - not again
-#           on every port event, as VMware showed it was. And a hub
+#           too (K78: usbstorage starts every stick). A smart card
+#           reader (a class nothing here drives) is there too: not
+#           driven, and named once - not again on every port event, as
+#           VMware showed it was. (Until usb-hid-report-1 that device
+#           was a tablet; a tablet is driven now, and on q35 - here, once
+#           polled, QEMU would give it the mouse's clicks.) And a hub
 #           (K2): driven, its ports powered, nothing on them.
 #   q35     the q35 under UEFI, with NEC's controller (MSI and MSI-X:
-#           MSI is used), and a stick on it - behind a hub (K2), on its first port. The firmware drives both
-#           before the kernel starts, and the driver must take them over.
+#           MSI is used), and a stick on it - behind a hub (K2), on its first port;
+#           on the hub's second, a tablet (usb-hid-report-1): an absolute
+#           pointer without the boot protocol, driven by its report
+#           descriptor; on its third, a network adapter (usbnet-1): QEMU's
+#           usb-net, RNDIS's configuration first and CDC-ECM's second -
+#           found in the second, its address read and checked, handed to
+#           usbnet and served as "nic.usb". The firmware drives the stick
+#           and the tablet before the kernel starts, and the driver must
+#           take them over.
 #   polled  NEC's controller with MSI and MSI-X off: the driver polls.
 #           No disk at all: usb serves the disk's requests, with nothing
 #           in the drive, and fs keeps its files in memory.
@@ -95,8 +104,8 @@ HELD="$(keys 'echo ') !sendkey,a,1000 ret ~"
 # which qemu-boot.sh adds without one too.)
 HOTPLUG="!device_add,usb-kbd see:keys,from,0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
 boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
-    "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -drive if=none,id=stick2,format=raw,file=$DISK.stick2 -device usb-storage,bus=xhci.0,drive=stick2 -device usb-tablet,bus=xhci.0 -device usb-hub,bus=xhci.0" &
-boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick" &
+    "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -drive if=none,id=stick2,format=raw,file=$DISK.stick2 -device usb-storage,bus=xhci.0,drive=stick2 -device usb-ccid,bus=xhci.0 -device usb-hub,bus=xhci.0 -chardev file,id=usbser,path=$LOG.usbserial -device usb-serial,bus=xhci.0,chardev=usbser" &
+boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick -device usb-tablet,bus=xhci.0,port=2.2 -netdev user,id=usbnet0 -device usb-net,bus=xhci.0,port=2.3,netdev=usbnet0,mac=52:54:00:12:34:58" &
 boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &
 boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
 # K2: plugged in behind a hub, once the hub is driven - QEMU's port 1.3,
@@ -128,7 +137,7 @@ for machine in pc q35 polled hot; do
     has "$L" '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' "usb was not given the xHCI controller's registers"
     has "$L" '^\[usb\] xHCI [0-9]+\.[0-9a-f]+ controller at ..:..\..: [0-9]+ ports, [0-9]+ scratchpad pages, ' "the driver did not start the controller"
     has "$L" '^\[usb\] port [0-9]+: keyboard \(0627:0001, [a-zA-Z ]+\) ready$' "the keyboard was not enumerated"
-    text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb(hid|storage)? ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked|refused)' && fail "$L: something failed"
+    text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb(hid|storage|net)? ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked|refused)' && fail "$L: something failed"
 done
 for machine in pc q35 polled; do
     has "$LOG.$machine" '^typed on usb$' "the line typed on the USB keyboard did not arrive"
@@ -146,7 +155,7 @@ has "$LOG.pc" '^\[usb\] port [0-9]+: mouse \(0627:0001, [a-zA-Z ]+\) ready$' "th
 got=$(grep -aoE '\[display\] [a-z]+ button at \([0-9]+, [0-9]+\)' "$LOG.pc" | sed -e 's/\[display\] //' -e 's/ button at//' | paste -sd ';')
 [ "$got" = "left (512, 384);right (612, 434);middle (492, 314)" ] || fail "$LOG.pc: the clicks were seen at: $got"
 # The devices not driven: named, once each.
-for what in 'an input device without the boot protocol \(class 0x03\)'; do
+for what in 'a smart card reader \(class 0x0b\)'; do
     count=$(text "$LOG.pc" | grep -acE "^\[usb\] port [0-9]+: [0-9a-f]{4}:[0-9a-f]{4}, [a-z ]+, $what - not driven$")
     [ "$count" = 1 ] || fail "$LOG.pc: \"$what - not driven\" was logged $count times, not once"
 done
@@ -161,7 +170,25 @@ done
 [ "$(text "$LOG.pc" | grep -acE '^\[usb\] port [0-9]+: a stick \(46f4:0001, [a-zA-Z ]+\) - to usbstorage$')" = 2 ] || fail "$LOG.pc: usb did not hand both sticks to usbstorage"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$' "the USB stick was not started"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready - another stick, not the disk$' "the second USB stick was not started"
+# A serial adapter (usbserial-1): QEMU's usb-serial, an FTDI FT232,
+# set up by usb and handed to usbserial, which writes the system log
+# out of it - into $LOG.usbserial, where QEMU puts what it sends.
+has "$LOG.pc" '^\[usb\] port [0-9]+: a serial adapter \(0403:6001, full speed\) - to usbserial$' "usb did not hand the serial adapter to usbserial"
+has "$LOG.pc" '^\[usbserial\] port [0-9]+: FTDI adapter \(0403:6001\) - the system log, 115200 8N1, output only$' "usbserial did not take the adapter"
+grep -aq "TheTaaJ's system log follows; nothing typed here is read" "$LOG.usbserial" || fail "$LOG.usbserial: the adapter did not send the log's first line"
+grep -aqE '\[usbserial\] port [0-9]+: FTDI adapter' "$LOG.usbserial" || fail "$LOG.usbserial: the log's lines did not come out of the adapter"
+text "$LOG.pc" | grep -aqE '\[usb\] usbserial asked for|\[init\] usbserial ended' && fail "$LOG.pc: usbserial was refused, or ended"
+# The tablet behind q35's hub: driven in the report protocol, its
+# report descriptor read by usbhid, its reports positions.
+has "$LOG.q35" '^\[usb\] port [0-9]+\.2: HID device \(report protocol\) \(0627:0001, [a-z ]+\) ready$' "the tablet was not driven"
+has "$LOG.q35" '^\[usbhid\] port [0-9]+\.2: positions from 0627:0001$' "usbhid did not take the tablet as an absolute pointer"
+text "$LOG.q35" | grep -aqE '^\[usbhid\] .* - not driven|no pointer this drives' && fail "$LOG.q35: usbhid refused the tablet"
 has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 32768 sectors \(16 MiB\) ready$' "the USB stick behind the hub was not started"
+# The network adapter behind q35's hub (usbnet-1): found in its second
+# configuration, its address checked, handed to usbnet, which serves it.
+has "$LOG.q35" '^\[usb\] port [0-9]+\.3: a network adapter \(0525:a4a2, full speed\), 52:54:00:12:34:58 - to usbnet$' "the network adapter was not handed to usbnet"
+has "$LOG.q35" '^\[usbnet\] port [0-9]+\.3: CDC-ECM adapter \(0525:a4a2\), address 52:54:00:12:34:58 - served as nic.usb$' "usbnet did not serve the network adapter"
+text "$LOG.q35" | grep -aqE '\[usb\] usbnet asked for|network adapter.* - not driven' && fail "$LOG.q35: the network adapter was refused"
 # Plugged in while running, typed on, pulled out.
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
 has "$LOG.hot" '^\[usb\] port [0-9]+: unplugged$' "the keyboard was not seen to go"
@@ -173,7 +200,7 @@ has "$L" '^\[usb\] port [0-9]+\.3: keyboard \(0627:0001, [a-zA-Z ]+\) ready$' "t
 has "$L" '^behind the hub$' "the line typed on the keyboard behind the hub did not arrive"
 has "$L" '^\[usb\] port [0-9]+\.3: unplugged$' "the keyboard behind the hub was not seen to go"
 has "$L" '^ps2 after the hub$' "the PS/2 keyboard did not type after the one behind the hub went"
-text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb(hid|storage)? ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked|refused)' && fail "$L: something failed"
+text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usb(hid|storage|net)? ended|has not answered for|^\[usb\] .*(fails every time|cannot be asked|refused)' && fail "$L: something failed"
 
 # The stick as the system's disk.
 tr -d '\r' < "$LOG.stick" > "$LOG.stick.text"
