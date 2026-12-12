@@ -9,11 +9,25 @@
 //! of the kernel's when every command before it is done, which the
 //! kernel waits to see. Refusals are records in the event log, read at
 //! each tick (`poll`).
+//!
+//! Interrupt remapping (K27, `amdvi-ir-1`): each device ID that sends
+//! interrupts gets a table of its own (256 entries), named in the third
+//! word of its device table entry; every other ID's interrupts are
+//! aborted (IV set, IntCtl 00). An entry's index is the interrupt's
+//! vector: a device's message (data bits 10:0) and an I/O APIC's
+//! redirection entry (its vector field) then stay exactly what they
+//! were without remapping - nothing is rewritten when it goes on, and
+//! the I/O APIC's EOIs by vector still match - while an entry says the
+//! one CPU and vector the interrupt may reach, and an index the device
+//! was not given finds no entry. A device's table is made the first
+//! time it is given an interrupt; the unit is told (the entry and the
+//! table invalidated) once its commands run, at `enable`, and at once
+//! after.
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel64::acpi::Acpi;
 use kernel64::amdvi::{self, command, device_id, reg, Event, Ivrs};
@@ -21,7 +35,9 @@ use kernel64::iotables::Format;
 use kernel64::pci::Address;
 
 use super::{table_page, table_pages, words, Claim, Unit, PAGE};
+use crate::irqlock::IrqLock;
 use crate::mm;
+use kernel64::pci::Source;
 
 /// Units whose event logs `poll` reads.
 const MOST: usize = 4;
@@ -44,17 +60,50 @@ fn write64(base: u64, register: usize, value: u64) {
     unsafe { ((base + register as u64) as *mut u64).write_volatile(value) }
 }
 
-struct Amd {
+/// A unit's command ring: shared by `Amd` (which the shared code holds,
+/// under its lock) and interrupt remapping (`REMAP`), so a driver given
+/// an interrupt does not wait on the DMA tables. Lock order: the shared
+/// state's, then `REMAP`, then a ring's - never back.
+struct Ring {
     base: u64,
-    features: u64,
-    /// The device table, 2 MiB.
-    table: u64,
     commands: u64,
     /// Where the next command goes (a byte offset into the ring).
     tail: u64,
     /// The word COMPLETION_WAIT writes, and the last number asked for.
     done: u64,
     sequence: u64,
+    /// The unit reads its commands (from `enable`): before, nothing
+    /// sent would be done, and waiting for it would time out.
+    running: bool,
+}
+
+static RINGS: [IrqLock<Option<Ring>>; MOST] = [const { IrqLock::new(None) }; MOST];
+
+/// Interrupt remapping, per unit (by slot).
+struct Remap {
+    /// The device table (physical), where each ID's third word goes.
+    table: u64,
+    ranges: Vec<(u16, u16)>,
+    /// The I/O APICs its IVHD names: (id, device ID).
+    io_apics: Vec<(u8, u16)>,
+    /// Device IDs given a table: (ID, the table, physical).
+    tables: Vec<(u16, u64)>,
+}
+
+static REMAP: IrqLock<Vec<Remap>> = IrqLock::new(Vec::new());
+/// Remapping prepared (`prepare_remapping`): the device table's third
+/// words are the kernel's, and `attach` keeps them.
+static PREPARED: AtomicBool = AtomicBool::new(false);
+/// Remapping on: every device's interrupts through its table.
+static REMAPPING: AtomicBool = AtomicBool::new(false);
+
+struct Amd {
+    base: u64,
+    features: u64,
+    /// The device table, 2 MiB.
+    table: u64,
+    /// Its index in `RINGS`, `REGISTERS`, `REMAP`.
+    slot: usize,
     ranges: Vec<(u16, u16)>,
     reserved: Vec<(u16, u16, u64, u64)>,
     /// Device IDs attached: told to forget their entries when
@@ -64,6 +113,18 @@ struct Amd {
 }
 
 impl Amd {
+    fn send(&mut self, command: [u64; 2]) {
+        if let Some(ring) = RINGS[self.slot].lock().as_mut() {
+            ring.send(command);
+        }
+    }
+
+    fn wait(&mut self) -> bool {
+        RINGS[self.slot].lock().as_mut().is_some_and(Ring::wait)
+    }
+}
+
+impl Ring {
     /// One command into the ring. Waits for room: the unit reads from
     /// the head, and a full ring is one entry short of it.
     fn send(&mut self, command: [u64; 2]) {
@@ -131,7 +192,16 @@ impl Unit for Amd {
 
     fn attach(&mut self, address: Address, domain: u16, top: u64) -> bool {
         let id = id(address);
-        super::write_entry(self.table + 32 * u64::from(id), &amdvi::device_entry(top, 4, domain), true);
+        let mut entry = amdvi::device_entry(top, 4, domain);
+        // Its interrupts' word kept (interrupt remapping's, if prepared:
+        // its table or "aborted"); `REMAP` held, so that a table given
+        // to it meanwhile is not lost.
+        let _remap = REMAP.lock();
+        if PREPARED.load(Ordering::Relaxed) {
+            // SAFETY: the third word of the ID's entry, through the direct map.
+            entry[2] = unsafe { words(self.table + 32 * u64::from(id)).add(2).read_volatile() };
+        }
+        super::write_entry(self.table + 32 * u64::from(id), &entry, true);
         self.attached.push(id);
         if self.on {
             self.send(command::device(id));
@@ -155,6 +225,9 @@ impl Unit for Amd {
     fn enable(&mut self) -> bool {
         write64(self.base, reg::CONTROL, reg::ENABLE | reg::EVENT_LOG_ON | reg::COMMANDS_ON);
         self.on = true;
+        if let Some(ring) = RINGS[self.slot].lock().as_mut() {
+            ring.running = true;
+        }
         // Whatever the unit read before (the firmware's tables, if it
         // had it on) forgotten: all at once if it can. And each entry
         // the kernel wrote told of, whether or not: a unit may act on an
@@ -172,6 +245,13 @@ impl Unit for Amd {
             for domain in 1..=self.attached.len() as u16 {
                 self.send(command::pages(domain));
             }
+        }
+        // The interrupt tables given before the commands ran (the I/O
+        // APIC's, the first devices'), told of.
+        let ids: Vec<u16> = REMAP.lock().get(self.slot).map(|r| r.tables.iter().map(|&(id, _)| id).collect()).unwrap_or_default();
+        for id in ids {
+            self.send(command::device(id));
+            self.send(command::interrupt_table(id));
         }
         self.on = self.wait();
         self.on
@@ -234,14 +314,17 @@ fn start(unit: &amdvi::Unit, ivrs: &Ivrs, slot: usize) -> Result<(Amd, String), 
     write64(base, reg::STATUS, reg::EVENT_OVERFLOW);
     REGISTERS[slot].store(base, Ordering::Relaxed);
     EVENTS[slot].store(events, Ordering::Release);
+    *RINGS[slot].lock() = Some(Ring { base, commands, tail: 0, done, sequence: 0, running: false });
+    {
+        let mut remaps = REMAP.lock();
+        remaps.truncate(slot);
+        remaps.push(Remap { table, ranges: unit.ranges.clone(), io_apics: unit.io_apics.clone(), tables: Vec::new() });
+    }
     let amd = Amd {
         base,
         features,
         table,
-        commands,
-        tail: 0,
-        done,
-        sequence: 0,
+        slot,
         ranges: unit.ranges.clone(),
         reserved: ivrs.reserved.clone(),
         attached: Vec::new(),
@@ -265,6 +348,11 @@ pub(super) fn poll() {
             // SAFETY: a record of the unit's event log, through the direct map.
             let (low, high) = unsafe { (words(ring + head).read_volatile(), words(ring + head).add(1).read_volatile()) };
             let event = Event::from_words(low, high);
+            if event.interrupt() {
+                kprintln!("[iommu] refused: {} an interrupt ({:#x}) - {}", Address::from_requester(event.id), event.address, event.why());
+                head = (head + 16) % RING_BYTES;
+                continue;
+            }
             let write = if event.code == 2 { event.write() } else { None };
             super::say_refused(Address::from_requester(event.id), write, event.address & !(PAGE - 1), event.why());
             head = (head + 16) % RING_BYTES;
@@ -275,4 +363,140 @@ pub(super) fn poll() {
             write64(base, reg::STATUS, reg::EVENT_OVERFLOW);
         }
     }
+}
+
+use amdvi::source_id;
+
+/// Which unit's IDs hold `id`.
+fn unit_of(remaps: &[Remap], id: u16) -> Option<usize> {
+    remaps.iter().position(|r| r.ranges.iter().any(|&(first, last)| (first..=last).contains(&id)))
+}
+
+/// AMD-Vi units are in use (their remapping is the one to prepare).
+pub(super) fn in_use() -> bool {
+    !REMAP.lock().is_empty()
+}
+
+/// Interrupt remapping is on.
+pub(super) fn remapping() -> bool {
+    REMAPPING.load(Ordering::Relaxed)
+}
+
+/// The device ID I/O APIC `id`'s messages carry, as an IVHD says.
+pub(super) fn io_apic_source(id: u8) -> Option<Source> {
+    REMAP.lock().iter().flat_map(|r| r.io_apics.iter()).find(|&&(i, _)| i == id).map(|&(_, device)| Source::Exact(device))
+}
+
+/// Readies remapping: every I/O APIC (`io_apics`, ids) named by a unit,
+/// every device (`sources`) in a unit's IDs - else why not, and nothing
+/// changed. Then every ID's interrupts aborted (IV set, no table) until
+/// it is given a table. (The unit has no switch for remapping, and no
+/// bit saying it can: a unit that cannot ignores IV, and since the
+/// indices are the vectors, its interrupts arrive as before - the IVHD
+/// naming the I/O APICs is taken as the sign it can.)
+pub(super) fn prepare_remapping(io_apics: &[u8], sources: &[(u16, Source)]) -> Result<(), &'static str> {
+    let remaps = REMAP.lock();
+    if remaps.is_empty() {
+        return Err("no AMD-Vi unit in use");
+    }
+    if remaps.iter().all(|r| r.io_apics.is_empty()) {
+        return Err("its IVRS names no I/O APIC (no interrupt remapping)");
+    }
+    if let Some(id) = io_apics.iter().find(|&&id| !remaps.iter().any(|r| r.io_apics.iter().any(|&(i, _)| i == id))) {
+        kprintln!("[iommu] no IVHD names I/O APIC {id}: its interrupts could not be given entries");
+        return Err("the IVRS does not name every I/O APIC");
+    }
+    if let Some(&(requester, source)) = sources.iter().find(|&&(_, source)| unit_of(&remaps, source_id(source)).is_none()) {
+        kprintln!("[iommu] {requester:#06x}: no AMD-Vi unit has its ID ({source:?}): its interrupts could not be given entries");
+        return Err("a device has no unit");
+    }
+    for remap in remaps.iter() {
+        for n in 0..(amdvi::DEVICE_TABLE_PAGES * PAGE / 32) {
+            // SAFETY: the third word of each entry of the unit's device
+            // table: IV, IntCtl 00 - fixed interrupts aborted.
+            unsafe { words(remap.table + 32 * n).add(2).write_volatile(1) };
+        }
+    }
+    PREPARED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// An entry for interrupts from `source` (or I/O APIC `io_apic`) to
+/// `vector` on the CPU whose APIC id is `apic`, in the table of the ID
+/// they carry, made the first time: its index, which is the vector. None
+/// before `prepare_remapping`, with no unit for the ID, or with the
+/// vector's entry already another CPU's.
+pub(super) fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vector: u8) -> Option<u16> {
+    if !PREPARED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut remaps = REMAP.lock();
+    let id = match io_apic {
+        Some(io) => remaps.iter().flat_map(|r| r.io_apics.iter()).find(|&&(i, _)| i == io)?.1,
+        None => source_id(source),
+    };
+    let unit = unit_of(&remaps, id)?;
+    let remap = &mut remaps[unit];
+    let (table, new) = match remap.tables.iter().find(|&&(i, _)| i == id) {
+        Some(&(_, table)) => (table, false),
+        None => {
+            let table = table_page(true)?;
+            remap.tables.push((id, table));
+            (table, true)
+        }
+    };
+    let entry = amdvi::interrupt_entry(apic, vector);
+    // SAFETY: entry `vector` of the ID's table (a page; 256 of 4 bytes).
+    let slot = unsafe { (words(table) as *mut u32).add(usize::from(vector)) };
+    // SAFETY: as above.
+    let old = unsafe { slot.read_volatile() };
+    if old == entry {
+        return Some(u16::from(vector));
+    }
+    if old != 0 {
+        kprintln!("[iommu] {}: vector {vector} is already another CPU's in its interrupt table", Address::from_requester(id));
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe { slot.write_volatile(entry) };
+    if new {
+        // SAFETY: the third word of the ID's device table entry.
+        unsafe { words(remap.table + 32 * u64::from(id)).add(2).write_volatile(amdvi::interrupt_word(table)) };
+    }
+    if let Some(ring) = RINGS[unit].lock().as_mut().filter(|ring| ring.running) {
+        if new {
+            ring.send(command::device(id));
+        }
+        ring.send(command::interrupt_table(id));
+        if !ring.wait() {
+            kprintln!("[iommu] the AMD-Vi unit did not confirm a new interrupt entry");
+        }
+    }
+    Some(u16::from(vector))
+}
+
+/// Remapping on: from here every interrupt is through its ID's table.
+/// Nothing to switch on the unit (IV in each entry did it); the flag is
+/// for `message` and `route`, which then ask for entries.
+pub(super) fn start_remapping() -> bool {
+    if !PREPARED.load(Ordering::Relaxed) {
+        return false;
+    }
+    REMAPPING.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Remapping given up after `prepare_remapping`: every ID's third word
+/// back to 0 (interrupts passed as they are), the tables forgotten.
+/// Before the unit's commands run (at boot), so nothing to tell it.
+pub(super) fn abandon_remapping() {
+    let mut remaps = REMAP.lock();
+    for remap in remaps.iter_mut() {
+        for n in 0..(amdvi::DEVICE_TABLE_PAGES * PAGE / 32) {
+            // SAFETY: the third word of each entry of the unit's device table.
+            unsafe { words(remap.table + 32 * n).add(2).write_volatile(0) };
+        }
+        remap.tables.clear();
+    }
+    PREPARED.store(false, Ordering::Relaxed);
 }
