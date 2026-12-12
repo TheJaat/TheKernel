@@ -122,6 +122,18 @@ start_qemu() {
     qemu=$!
 }
 
+# Where each CPU is, in $LOG.cpus, for a machine that stopped answering:
+# a CPU spinning on a lock, halted, or in a program. Twice, a second
+# apart - a CPU at the same place both times is stuck there.
+# (devices-irq-dma's bug 3 left nothing else to go by.)
+cpus_now() {
+    for n in 1 2; do
+        echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
+        echo "--" >> "$LOG.cpus"
+        sleep 1
+    done
+}
+
 # True if QEMU has gone and the kernel never ran: not a byte on the
 # serial line, and the boot CPU reset only the two times every start
 # has (power-on, and the firmware's own reset). With several CPUs QEMU
@@ -344,15 +356,7 @@ if [ $finished -eq 0 ]; then
         # Wait until the last line typed has run.
         if ! has_run 100; then
             echo "qemu-boot: the last line typed did not run (each CPU's registers: $LOG.cpus)" >&2
-            # Where each CPU is, for a machine that stopped answering: a
-            # CPU spinning on a lock, halted, or in a program. Twice, a
-            # second apart - a CPU at the same place both times is stuck
-            # there. (devices-irq-dma's bug 3 left nothing else to go by.)
-            for n in 1 2; do
-                echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
-                echo "--" >> "$LOG.cpus"
-                sleep 1
-            done
+            cpus_now
         fi
     elif [ -z "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && grep -q "framebuffer: .*handed to init" "$LOG"; then
         # Nothing to type: the screen is taken once the shell is up and
@@ -391,6 +395,10 @@ else
         fi
         # What was on the screen: the BIOS loader reports only there.
         echo "screendump $LOG.hang.ppm" | nc -U -N "$MONITOR" > /dev/null
+        # And where each CPU is: a boot that stopped between two lines of
+        # its self-tests left nothing else to go by (packages64-test, the
+        # night test of 2026-12-12).
+        cpus_now
         sleep 0.3
     else
         # -no-reboot: a triple fault resets the CPU, and QEMU quits.
