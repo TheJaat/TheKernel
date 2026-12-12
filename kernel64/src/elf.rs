@@ -115,6 +115,13 @@ pub struct Image {
     /// What its loaded segments must be aligned to: a page, or more if
     /// one asks (p_align), up to ALIGN_MAX.
     pub align: u64,
+    /// Read-only once its relocations are written (PT_GNU_RELRO,
+    /// shlib-5): the GOT, `.data.rel.ro`, the constructor arrays - data
+    /// a program never writes, but which the loader must. Whole pages
+    /// only, rounded inward: a page that is partly something else stays
+    /// as its segment says. Moved with the image. Each object of an
+    /// image imaged linked has its own (one per object).
+    pub relro: Vec<core::ops::Range<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -145,6 +152,9 @@ impl Image {
             segment.virtual_range = segment.virtual_range.start + delta..segment.virtual_range.end + delta;
         }
         self.entry = self.entry.wrapping_add(delta);
+        for range in &mut self.relro {
+            *range = range.start.wrapping_add(delta)..range.end.wrapping_add(delta);
+        }
         for h in self.headers.as_chunks_mut::<56>().0 {
             // All but the stack's, whose "address" is none.
             if u32_at(h, 0) != PT_GNU_STACK {
@@ -166,6 +176,12 @@ impl Image {
         let first = self.relocations.partition_point(|r| r.address < page);
         let past = self.relocations.partition_point(|r| r.address < page + PAGE);
         &self.relocations[first..past]
+    }
+
+    /// Whether page `page` (page-aligned) is read-only once its
+    /// relocations are written (PT_GNU_RELRO, shlib-5).
+    pub fn read_only_after_relocation(&self, page: u64) -> bool {
+        self.relro.iter().any(|range| range.start <= page && page + PAGE <= range.end)
     }
 
     /// How the loader fills page `page` (page-aligned) of `segment`: the
@@ -298,6 +314,7 @@ const R_RELATIVE: u32 = 8;
 #[cfg(target_arch = "loongarch64")]
 const R_RELATIVE: u32 = 3;
 const PT_GNU_STACK: u32 = 0x6474_e551;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 /// The "machine" numbers of the CPUs the kernel runs on: which
@@ -393,12 +410,17 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
     let mut align = PAGE;
     // PT_DYNAMIC's place in the file, read once the segments are known.
     let mut dynamic = None;
+    let mut relro = Vec::new();
     for h in headers.as_chunks::<56>().0 {
         if u32_at(h, 0) == PT_INTERP {
             return Err(ElfError::NeedsDynamicLinking);
         }
         if u32_at(h, 0) == PT_DYNAMIC {
             dynamic = Some((u64_at(h, 8), u64_at(h, 32)));
+            continue;
+        }
+        if u32_at(h, 0) == PT_GNU_RELRO {
+            relro.extend(relro_pages(u64_at(h, 16), u64_at(h, 40))?);
             continue;
         }
         if u32_at(h, 0) == PT_GNU_STACK {
@@ -473,7 +495,15 @@ pub fn parse_for(source: &(impl Source + ?Sized), user_end: u64, machine: u16) -
         Some((offset, size)) if movable => relocations(source, length, offset, size, &segments)?,
         _ => Vec::new(),
     };
-    Ok(Image { entry, segments, stack, headers, movable, relocations, align })
+    Ok(Image { entry, segments, stack, headers, movable, relocations, align, relro })
+}
+
+/// The whole pages of a PT_GNU_RELRO at `address`, `size` bytes: rounded
+/// inward (shlib-5). None if no page is wholly inside it.
+fn relro_pages(address: u64, size: u64) -> Result<Option<core::ops::Range<u64>>, ElfError> {
+    let start = address.checked_next_multiple_of(PAGE).ok_or(ElfError::SegmentOutsideUserSpace)?;
+    let end = address.checked_add(size).ok_or(ElfError::SegmentOutsideUserSpace)? & !(PAGE - 1);
+    Ok((start < end).then_some(start..end))
 }
 
 /// The RELATIVE relocations of a movable program, sorted, from its
@@ -899,7 +929,26 @@ mod tests {
 
     /// An image of one segment, for `Image::page`.
     fn one(segment: Segment, relocations: Vec<Relocation>) -> Image {
-        Image { entry: 0, segments: vec![segment], stack: STACK_DEFAULT, headers: Vec::new(), movable: true, relocations, align: PAGE }
+        Image { entry: 0, segments: vec![segment], stack: STACK_DEFAULT, headers: Vec::new(), movable: true, relocations, align: PAGE, relro: Vec::new() }
+    }
+
+    #[test]
+    fn relro_is_read_only_in_whole_pages_and_moves_with_the_image() {
+        // RELRO from 0x2f90 for 0x3070 bytes (libc.so's size, on x86_64):
+        // 0x2000 holds other data before it, so only 0x3000 to 0x6000 -
+        // and nothing at all of a RELRO inside one page, nor of one that
+        // overflows.
+        assert_eq!(relro_pages(0x2f90, 0x3070).unwrap(), Some(0x3000..0x6000));
+        assert_eq!(relro_pages(0x2f90, 0x3000).unwrap(), Some(0x3000..0x5000));
+        assert_eq!(relro_pages(0x2010, 0x800).unwrap(), None);
+        assert!(relro_pages(u64::MAX - 0x10, 0x100).is_err());
+        let data = Segment { virtual_range: 0x2000..0x8000, file_range: 0x2000..0x8000, writable: true, executable: false };
+        let mut image = Image { relro: vec![0x3000..0x6000], ..one(data, Vec::new()) };
+        let read_only: Vec<u64> = (0x2000..0x8000).step_by(PAGE as usize).filter(|&p| image.read_only_after_relocation(p)).collect();
+        assert_eq!(read_only, [0x3000, 0x4000, 0x5000]);
+        image.place(0x7_0000_0000, 0x7_8000_0000).unwrap();
+        assert!(image.read_only_after_relocation(0x7_0000_1000 + 0x2000), "moved with the image");
+        assert!(!image.read_only_after_relocation(0x3000));
     }
 
     #[test]

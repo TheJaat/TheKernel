@@ -1808,6 +1808,12 @@ fn load_from(
             let first = segment.virtual_range.start & !(PAGE_SIZE - 1);
             for page in (first..segment.virtual_range.end).step_by(PAGE_SIZE as usize) {
                 let fixes = image.relocations_in(page);
+                // RELRO (shlib-5): written here, by the loader, and never
+                // again - mapped read-only, so a program's GOT and its
+                // constant pointers cannot be overwritten by a bug. Not
+                // copy-on-write either: a file page stays the sealed
+                // object's. (.bss, filled later, is never RELRO.)
+                let flags = if image.read_only_after_relocation(page) { flags.without(Flags::WRITABLE) } else { flags };
                 match image.page(segment, page) {
                     // .bss (spawn-4): charged above, filled later. The
                     // first touch fills it, as a stack page (`fill`): the
