@@ -33,6 +33,11 @@ impl<const N: usize> LogRing<N> {
         self.length
     }
 
+    /// How many bytes would still fit.
+    pub fn room(&self) -> usize {
+        N - self.length
+    }
+
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }

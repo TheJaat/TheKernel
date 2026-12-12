@@ -202,6 +202,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         selftest::wakeups();
         selftest::pressure();
         selftest::serial();
+        selftest::console_cost();
 
         // User mode: programs in their own address spaces, in ring 3.
         selftest::user();
@@ -568,6 +569,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
                 selftest::wakeups();
                 selftest::pressure();
                 selftest::serial();
+        selftest::console_cost();
 
                 // Programs: in their own address spaces, at exception
                 // level 0, asking for things with `svc`.
@@ -652,6 +654,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     }
     kprintln!();
     kprintln!("[kernel] no programs can run on this machine - halting");
+    console::drain();
     arch::halt_forever()
 }
 
@@ -1354,6 +1357,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "fault-panic"))]
     {
         kprintln!("[test] resetting, for the next boot to find the crash record");
+        console::drain();
         // SAFETY: the PC's reset control register (0xCF9, "full reset");
         // nothing runs after it.
         unsafe { core::arch::asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x06u8, options(nomem, nostack)) };

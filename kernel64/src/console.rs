@@ -10,8 +10,17 @@
 //! Two kinds of text come through here, treated differently:
 //!
 //!   - The kernel's own messages (`kprintln!`) are written at once,
-//!     while the caller waits. They are few, and some must not be
-//!     delayed: a panic is followed by nothing.
+//!     while the caller waits - until the port's transmit interrupt is
+//!     routed (K22). From then on they are queued like programs', in
+//!     order with them, and the interrupt writes them (console-fast-1):
+//!     under KVM every byte polled out was a VM exit or two, ~0.1 ms a
+//!     line and ~3 ms behind a queue of programs' output, all of it
+//!     with interrupts off. Nothing is lost by the wait: a panic, or any
+//!     stop (`break_lock`), writes out everything queued first, polled,
+//!     and then its own words polled too; a kernel line that finds no
+//!     room in the queue writes the queue out at once rather than drop
+//!     anything; and before the kernel halts or resets on purpose it
+//!     drains the queue (`drain`).
 //!   - What programs print (the debug_write call) is queued, and
 //!     written when the CPU is idle. A program does not wait for the
 //!     serial line; and the kernel never keeps interrupts off for the
@@ -100,6 +109,16 @@ static TRANSMITTED: AtomicU64 = AtomicU64::new(0);
 static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
 /// `TRANSMIT_INTERRUPTS` at the last tick.
 static LAST_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Whether the transmit interrupt is on, as last set (console-fast-1):
+/// `kick` then leaves it be, instead of writing the port's interrupt
+/// register - a VM exit - for every line.
+static TRANSMIT_ON: AtomicBool = AtomicBool::new(false);
+
+/// The transmit interrupt on or off, and remembered. The lock is held.
+fn transmit(on: bool) {
+    TRANSMIT_ON.store(on, Ordering::Relaxed);
+    crate::arch::console_transmit_interrupt(on);
+}
 
 /// The serial line itself, for the kernel's own messages.
 struct Console {
@@ -170,6 +189,12 @@ pub fn print(args: fmt::Arguments) {
         let _ = Held { log: &mut log, now }.write_fmt(args);
         return;
     }
+    if !stopping && BY_INTERRUPT.load(Ordering::Relaxed) {
+        // Queued, for the port's interrupt to write (console-fast-1).
+        let _ = Queued { log: &mut log }.write_fmt(args);
+        kick(&mut log);
+        return;
+    }
     if stopping {
         log.let_go();
     }
@@ -181,6 +206,41 @@ pub fn print(args: fmt::Arguments) {
     if let Some(ended) = console.ended {
         log.wrote(Writer::Kernel, ended);
     }
+}
+
+/// A message of the kernel's, queued (console-fast-1): the line is the
+/// kernel's, so its pieces go straight into the queue, in order. A piece
+/// that finds no room writes the queue out first, polled - slow, but a
+/// kernel line is never dropped, as programs' output in a flood is.
+struct Queued<'a> {
+    log: &'a mut Log,
+}
+
+impl Write for Queued<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() > self.log.queue().room() {
+            flush(self.log, usize::MAX);
+        }
+        if text.len() > self.log.queue().room() {
+            // Bigger than the whole queue: straight out, polled.
+            crate::arch::console_write(text);
+            self.log.wrote(Writer::Kernel, text.ends_with('\n'));
+        } else {
+            self.log.write(Writer::Kernel, text.as_bytes(), 0);
+        }
+        crate::logtap::piece(Writer::Kernel, text.as_bytes());
+        Ok(())
+    }
+}
+
+/// Writes out everything queued, polled, now: before the kernel halts or
+/// resets the machine on purpose, when no interrupt will come to write it
+/// (console-fast-1).
+#[allow(dead_code)] // the fault-test builds have no deliberate halt
+pub fn drain() {
+    let mut log = QUEUE.lock();
+    log.let_go();
+    flush(&mut log, usize::MAX);
 }
 
 /// A message of the kernel's that has to wait: its pieces go where a
@@ -212,8 +272,8 @@ pub fn write_later(pid: u64, bytes: &[u8]) {
 /// anything waits. The lock is held, so the interrupt - on this CPU or
 /// another - finds the queue as it is now.
 fn kick(log: &mut Log) {
-    if BY_INTERRUPT.load(Ordering::Relaxed) && !log.queue().is_empty() {
-        crate::arch::console_transmit_interrupt(true);
+    if BY_INTERRUPT.load(Ordering::Relaxed) && !log.queue().is_empty() && !TRANSMIT_ON.load(Ordering::Relaxed) {
+        transmit(true);
     }
 }
 
@@ -230,8 +290,8 @@ pub fn transmit_ready() {
     // again: a new edge. Left as it was, the line stayed up and no edge
     // came again (bug 3).
     if !crate::arch::console_empty() {
-        crate::arch::console_transmit_interrupt(false);
-        crate::arch::console_transmit_interrupt(true);
+        transmit(false);
+        transmit(true);
         return;
     }
     let queue = log.queue();
@@ -241,7 +301,7 @@ pub fn transmit_ready() {
     });
     TRANSMITTED.fetch_add(taken as u64, Ordering::Relaxed);
     if log.queue().is_empty() {
-        crate::arch::console_transmit_interrupt(false);
+        transmit(false);
         // What a flood dropped, said once the queue is empty, as `flush`
         // says it.
         flush(&mut log, 0);
@@ -295,8 +355,8 @@ pub fn write_queued() -> bool {
 /// as it is and writes only into an empty one (`transmit_ready`).
 fn ask_again() {
     ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
-    crate::arch::console_transmit_interrupt(false);
-    crate::arch::console_transmit_interrupt(true);
+    transmit(false);
+    transmit(true);
 }
 
 /// Writes a little of what is queued, from the timer interrupt: what
@@ -355,6 +415,14 @@ pub unsafe fn break_lock() {
     // The kernel is stopping: what it says now goes on the screen too.
     #[cfg(target_arch = "x86_64")]
     crate::lastwords::begin();
+}
+
+/// Writes `text` straight to the port, polled, holding the console's
+/// lock so that nothing else is written meanwhile: the path a panic's
+/// words take, timed by the console selftest (console-fast-1).
+pub fn write_polled(text: &str) {
+    let _log = QUEUE.lock();
+    crate::arch::console_write(text);
 }
 
 /// Like `print!`, for the kernel.
