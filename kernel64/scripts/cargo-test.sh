@@ -7,6 +7,12 @@
 #
 #   usage: cargo-test.sh IMAGE DISK LOG CARGO RUSTC STD_DIR LLD LIB_DIR
 #   APPEND, in the environment: the append program (make user64)
+#   ARCH, in the environment: x86_64 (the default) or aarch64
+#   (rustc-aarch64-1) - the machine cargo and rustc are built for and
+#   booted on, and the target hello is built for. AArch64 is emulated
+#   (TCG): each command is given up to nine minutes there, not three.
+#   SPEED, in the environment: "check" (the default) - the edited build
+#   must be faster than the cold one - or "say", only saying the two.
 #   STD_STAMP, in the environment if given: x.py's .libstd-stamp, which
 #   names std's own files; only those are put from STD_DIR. x.py leaves
 #   the stage 2 compiler's crates there too (rustc-dev, 400 MB), which
@@ -63,7 +69,14 @@ APPEND=${APPEND:?the append program (make user64)}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
-TARGET=x86_64-unknown-taaj
+ARCH=${ARCH:-x86_64}
+case $ARCH in
+x86_64) WAIT='~~ ~~' ;;
+aarch64) WAIT='~~ ~~ ~~ ~~ ~~ ~~' ;;
+*) echo "FAIL: ARCH is x86_64 or aarch64, not $ARCH"; exit 1 ;;
+esac
+SPEED=${SPEED:-check}
+TARGET=$ARCH-unknown-taaj
 # The crates `cargo vendor` takes the dependency from on the host: the
 # rustc release's own (no network here either).
 VENDOR_FROM=${VENDOR_FROM:-$ROOT/host-tools/rustc-1.100.0/vendor}
@@ -153,7 +166,7 @@ EOF
 (cd "$WORK/hello" && CARGO_HOME="$WORK/home" rustup run 1.100.0 cargo vendor --offline --respect-source-config --quiet vendor > /dev/null) \
     || fail "cargo vendor on the host did not vendor itoa"
 ls -d "$WORK/hello/vendor"/itoa* > /dev/null 2>&1 || fail "no itoa in vendor/"
-cat > "$WORK/hello/.cargo/config.toml" <<'EOF'
+cat > "$WORK/hello/.cargo/config.toml" <<EOF
 # Crates from vendor/, beside the project: no network.
 [source.crates-io]
 replace-with = "vendored-sources"
@@ -165,8 +178,8 @@ directory = "vendor"
 # by its path: rustc would look rust-lld up in a PATH of its own making,
 # and std starts a program found so only by forking, which TheTaaJ
 # cannot.
-[target.x86_64-unknown-taaj]
-linker = "/lib/rustlib/x86_64-unknown-taaj/bin/rust-lld"
+[target.$TARGET]
+linker = "/lib/rustlib/$TARGET/bin/rust-lld"
 rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]
 EOF
 
@@ -202,7 +215,7 @@ done
 step() { # step NAME COMMAND...
     out="$(keys "echo == $1 ==") ret ~"
     shift
-    for command in "$@"; do out="$out $(keys "$command") ret ~~ ~~"; done
+    for command in "$@"; do out="$out $(keys "$command") ret $WAIT"; done
     echo "$out"
 }
 steps="$(keys 'cd hello') ret ~"
@@ -214,8 +227,13 @@ steps="$steps $(step cold 'with files append src/main.rs "// cold"' 'with progra
 steps="$steps $(step test 'with programs cargo test --offline')"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
-echo "Booting x86_64: cargo builds a project there (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
+echo "Booting $ARCH: cargo builds a project there (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$steps" SLOTS=3 MEMORY=2G QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err"
+else
+    DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
+fi
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -257,7 +275,9 @@ seconds() { # seconds NAME: cargo's "Finished ... in 12.34s" or "in 1m 05s", in 
 EDITED=$(seconds edited)
 COLD=$(seconds cold)
 [ -n "$EDITED" ] && [ -n "$COLD" ] || fail "cargo did not say how long the edited and cold builds took"
-awk -v e="$EDITED" -v c="$COLD" 'BEGIN { exit !(e < c) }' || fail "the incremental build ($EDITED s) was not faster than one without ($COLD s)"
+if [ "$SPEED" = check ]; then
+    awk -v e="$EDITED" -v c="$COLD" 'BEGIN { exit !(e < c) }' || fail "the incremental build ($EDITED s) was not faster than one without ($COLD s)"
+fi
 # rustc's incremental cache: a directory for the crate, and in it a
 # session finished (s-..., no longer s-...-working) beside its lock file,
 # taken with flock while rustc worked in it.
@@ -275,4 +295,4 @@ grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering 
 
 "$TFSTOOL" get "$DISK" hello/Cargo.lock > "$WORK/Cargo.lock" || fail "cargo wrote no Cargo.lock"
 grep -q '^name = "itoa"$' "$WORK/Cargo.lock" || fail "Cargo.lock does not name itoa"
-echo "x86_64: cargo 1.100.0 on TheTaaJ built hello with itoa from vendor/ (offline), it ran; nothing built again; after an edit, incremental compiled hello alone in $EDITED s (in full: $COLD s), and it said the same; cargo test passed"
+echo "$ARCH: cargo 1.100.0 on TheTaaJ built hello with itoa from vendor/ (offline), it ran; nothing built again; after an edit, incremental compiled hello alone in $EDITED s (in full: $COLD s), and it said the same; cargo test passed"
