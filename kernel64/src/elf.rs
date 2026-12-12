@@ -167,6 +167,78 @@ impl Image {
         let past = self.relocations.partition_point(|r| r.address < page + PAGE);
         &self.relocations[first..past]
     }
+
+    /// How the loader fills page `page` (page-aligned) of `segment`: the
+    /// one place that decides, for process.rs and the host tests.
+    pub fn page(&self, segment: &Segment, page: u64) -> Page {
+        let start = segment.virtual_range.start;
+        let length = segment.file_range.len() as u64;
+        // The part of the file that lands in this page, and where.
+        let from = page.max(start);
+        let to = (page + PAGE).min(start + length);
+        let bytes = to.saturating_sub(from) as usize;
+        let offset = segment.file_range.start as u64 + (from - start);
+        let fixes = !self.relocations_in(page).is_empty();
+        // Nothing of the file in it, nothing to write in it, and
+        // writable: .bss. It gets a frame when first written, zeroed
+        // (the shared zero page when read first), as the stack does -
+        // not at every start (spawn-4).
+        if bytes == 0 && !fixes && segment.writable {
+            return Page::Zero;
+        }
+        let at = (from - page) as usize;
+        // Nothing zeroed past the file's part, nothing written over it:
+        // the file's page, as it is - with, in a segment's first page,
+        // the file's bytes before it (as the loader always shared them).
+        let whole = (page + PAGE).min(segment.virtual_range.end) <= start + length;
+        if whole && !fixes {
+            if let Some(page_offset) = offset.checked_sub(at as u64) {
+                return Page::File { page_offset, at, from: offset, bytes };
+            }
+        }
+        // (Nothing of the file in it: nothing to read, from nowhere.)
+        Page::Copy { at, from: if bytes == 0 { 0 } else { offset }, bytes }
+    }
+}
+
+impl Image {
+    /// How many of its pages are left for the first touch (`Page::Zero`).
+    pub fn later_pages(&self) -> u64 {
+        let mut count = 0;
+        for segment in &self.segments {
+            let first = segment.virtual_range.start & !(PAGE - 1);
+            for page in (first..segment.virtual_range.end).step_by(PAGE as usize) {
+                if self.page(segment, page) == Page::Zero {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Charges `account` now for the pages left for the first touch
+    /// (spawn-4): a program over its limit is refused at load, as when
+    /// every page was filled then, never ended by a touch of its .bss.
+    /// False, and nothing charged, if they do not fit.
+    pub fn charge_later(&self, account: &crate::account::Account) -> bool {
+        account.charge(self.later_pages())
+    }
+}
+
+/// How one page of a program is filled (`Image::page`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// The file's page from `page_offset`, as it is: a sealed object's
+    /// own frame is mapped, shared, if `page_offset` is on a page of it
+    /// (J29; a writable one copied when first written, K87). Otherwise
+    /// it is filled as `Copy` with the same `at`, `from`, `bytes`.
+    File { page_offset: u64, at: usize, from: u64, bytes: usize },
+    /// A frame of its own, zeroed, with `bytes` of the file from `from`
+    /// written at `at` - then the page's relocations over them.
+    Copy { at: usize, from: u64, bytes: usize },
+    /// Nothing yet: writable memory past the file's bytes (.bss), filled
+    /// with zeroes when first touched.
+    Zero,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -824,4 +896,142 @@ mod tests {
         let image = parse(&*typical(), END).unwrap();
         assert!(!image.movable && image.relocations.is_empty());
     }
+
+    /// An image of one segment, for `Image::page`.
+    fn one(segment: Segment, relocations: Vec<Relocation>) -> Image {
+        Image { entry: 0, segments: vec![segment], stack: STACK_DEFAULT, headers: Vec::new(), movable: true, relocations, align: PAGE }
+    }
+
+    #[test]
+    fn code_is_the_files_own_pages() {
+        // Read-only, executable, two and a half pages of file at 0x10000,
+        // from file offset 0x3000: the last page is partly past the file.
+        let code = Segment { virtual_range: 0x10000..0x12800, file_range: 0x3000..0x5800, writable: false, executable: true };
+        let image = one(code.clone(), Vec::new());
+        assert_eq!(image.page(&code, 0x10000), Page::File { page_offset: 0x3000, at: 0, from: 0x3000, bytes: 0x1000 });
+        assert_eq!(image.page(&code, 0x11000), Page::File { page_offset: 0x4000, at: 0, from: 0x4000, bytes: 0x1000 });
+        // The segment's end, inside a page, past which nothing is: still
+        // the file's page (the loader shares it if the file has it whole).
+        assert_eq!(image.page(&code, 0x12000), Page::File { page_offset: 0x5000, at: 0, from: 0x5000, bytes: 0x800 });
+    }
+
+    #[test]
+    fn a_segment_starting_inside_a_page_shares_the_files_page() {
+        // As lld writes them: the address and the offset agree within a
+        // page. The first page holds the file's bytes before it too.
+        let rodata = Segment { virtual_range: 0x20bc0..0x22000, file_range: 0x4bc0..0x6000, writable: false, executable: false };
+        let image = one(rodata.clone(), Vec::new());
+        assert_eq!(image.page(&rodata, 0x20000), Page::File { page_offset: 0x4000, at: 0xbc0, from: 0x4bc0, bytes: 0x440 });
+        // Not agreeing: the page would start before the file - a copy.
+        let odd = Segment { virtual_range: 0x20bc0..0x21000, file_range: 0x100..0x540, writable: false, executable: false };
+        assert_eq!(one(odd.clone(), Vec::new()).page(&odd, 0x20000), Page::Copy { at: 0xbc0, from: 0x100, bytes: 0x440 });
+    }
+
+    #[test]
+    fn bss_is_left_for_the_first_touch() {
+        // Data: one and a half pages of file, then .bss to 0x35000.
+        let data = Segment { virtual_range: 0x30000..0x35000, file_range: 0x8000..0x9800, writable: true, executable: false };
+        let image = one(data.clone(), Vec::new());
+        assert_eq!(image.page(&data, 0x30000), Page::File { page_offset: 0x8000, at: 0, from: 0x8000, bytes: 0x1000 });
+        // Half file, half .bss: its own frame, the rest zeroed.
+        assert_eq!(image.page(&data, 0x31000), Page::Copy { at: 0, from: 0x9000, bytes: 0x800 });
+        for page in [0x32000, 0x33000, 0x34000] {
+            assert_eq!(image.page(&data, page), Page::Zero, "{page:#x}");
+        }
+    }
+
+    #[test]
+    fn a_page_with_relocations_is_a_copy() {
+        let data = Segment { virtual_range: 0x30000..0x33000, file_range: 0x8000..0x9000, writable: true, executable: false };
+        // One in the file's page, one (a hostile file's) in .bss.
+        let fixes = vec![Relocation { address: 0x30010, value: 1 }, Relocation { address: 0x32008, value: 2 }];
+        let image = one(data.clone(), fixes);
+        assert_eq!(image.page(&data, 0x30000), Page::Copy { at: 0, from: 0x8000, bytes: 0x1000 });
+        assert_eq!(image.page(&data, 0x31000), Page::Zero);
+        // .bss with something to write in it is filled now, not later.
+        assert_eq!(image.page(&data, 0x32000), Page::Copy { at: 0, from: 0, bytes: 0 });
+    }
+
+    #[test]
+    fn read_only_memory_past_the_file_is_never_left_for_later() {
+        // Nothing can write it, so nothing would fill it: zeroed now.
+        let rodata = Segment { virtual_range: 0x40000..0x42000, file_range: 0x2000..0x2800, writable: false, executable: false };
+        let image = one(rodata.clone(), Vec::new());
+        assert_eq!(image.page(&rodata, 0x41000), Page::Copy { at: 0, from: 0, bytes: 0 });
+    }
+
+    /// What starting each program would cost the kernel, page by page,
+    /// for the programs named in TAAJ_ELF_FILES (spaces between): the
+    /// journal's numbers (spawn-4). Run by hand:
+    ///   TAAJ_ELF_FILES="build/c/chello ..." cargo test --lib --target x86_64-unknown-linux-gnu \
+    ///       elf::tests::start_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn start_cost() {
+        extern crate std;
+        use std::{eprintln, string::String};
+        let names = std::env::var("TAAJ_ELF_FILES").unwrap_or_default();
+        for name in names.split_whitespace() {
+            let file = std::fs::read(name).unwrap();
+            let machine = u16::from_le_bytes([file[18], file[19]]);
+            let mut image = match parse_for(&*file, END, machine) {
+                Ok(image) => image,
+                Err(error) => {
+                    eprintln!("{name}: {error}");
+                    continue;
+                }
+            };
+            if image.movable {
+                let base = 0x1_0000_0000 + image.span().start % PAGE;
+                image.place(base, END).unwrap();
+            }
+            // (shared, copied, zeroed whole, left for later) pages, and
+            // bytes copied from the file.
+            let (mut shared, mut copied, mut zeroed, mut later, mut bytes_copied) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for segment in &image.segments {
+                let first = segment.virtual_range.start & !(PAGE - 1);
+                for page in (first..segment.virtual_range.end).step_by(PAGE as usize) {
+                    match image.page(segment, page) {
+                        Page::File { page_offset, .. } if page_offset % PAGE == 0 && page_offset + PAGE <= file.len() as u64 => shared += 1,
+                        Page::File { bytes, .. } | Page::Copy { bytes, .. } if bytes > 0 => {
+                            copied += 1;
+                            bytes_copied += bytes as u64;
+                        }
+                        Page::Zero => later += 1,
+                        _ => zeroed += 1,
+                    }
+                }
+            }
+            let mut what = String::new();
+            for (count, kind) in [(shared, "shared"), (copied, "copied"), (zeroed, "zeroed now"), (later, ".bss for later")] {
+                what.push_str(&alloc::format!("{count} {kind}, "));
+            }
+            eprintln!(
+                "{name}: {what}{bytes_copied} bytes copied, {} relocations; a start before spawn-4 zeroed {} pages, now {}",
+                image.relocations.len(),
+                copied + zeroed + later,
+                copied + zeroed
+            );
+        }
+    }
+
+    #[test]
+    fn bss_over_the_limit_is_refused_at_load() {
+        use crate::account::Account;
+        // Code, then data: half a page of file and seven pages of .bss.
+        let code = Segment { virtual_range: 0x10000..0x11000, file_range: 0x1000..0x2000, writable: false, executable: true };
+        let data = Segment { virtual_range: 0x20000..0x28000, file_range: 0x2000..0x2800, writable: true, executable: false };
+        let image = Image { segments: vec![code, data], ..one(Segment { virtual_range: 0..0, file_range: 0..0, writable: false, executable: false }, Vec::new()) };
+        assert_eq!(image.later_pages(), 7);
+        // Room for the two pages filled at load and the seven left: taken.
+        let enough = Account::new(9);
+        assert!(enough.charge(2) && image.charge_later(&enough));
+        assert_eq!(enough.used(), 9);
+        // One page short: refused, and nothing charged for the .bss.
+        let short = Account::new(8);
+        assert!(short.charge(2));
+        assert!(!image.charge_later(&short));
+        assert_eq!(short.used(), 2);
+    }
 }
+

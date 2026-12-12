@@ -206,6 +206,10 @@ pub struct Process {
     /// Its writable pages that are still the sealed file's (K87): copied
     /// the first time they are written. Fixed when it is loaded.
     cow: Vec<core::ops::Range<u64>>,
+    /// Its .bss: no frames at the start, filled when first touched
+    /// (`fill`; spawn-4), as the stack - but charged, all of it, when it
+    /// was loaded, so a touch never meets the limit. Fixed then.
+    zero_fill: Vec<core::ops::Range<u64>>,
     /// Its private mappings of memory objects (K201) now: while none,
     /// a kernel write into the process need not look for them.
     private_mappings: AtomicUsize,
@@ -301,11 +305,26 @@ impl Process {
         let tables = guard.as_mut().ok_or(Error::BadAddress)?;
         let mut at = address;
         while at < end {
-            let translation = tables.translate(VirtAddr::new(at)).ok_or(Error::BadAddress)?;
+            let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
+            let Some(translation) = tables.translate(VirtAddr::new(at)) else {
+                // A page of its .bss or stack not touched yet (spawn-4):
+                // zeroes to read; a frame of its own, zeroed, to write,
+                // as its own write would get one.
+                if !(self.stack.contains(&at) || self.zero_fill.iter().any(|range| range.contains(&at))) {
+                    return Err(Error::BadAddress);
+                }
+                if !write {
+                    let done = (at - address) as usize;
+                    bytes[done..done + chunk].fill(0);
+                    at += chunk as u64;
+                    continue;
+                }
+                self.zeroed_page(tables, at)?;
+                continue;
+            };
             if !translation.flags.contains(Flags::USER) {
                 return Err(Error::BadAddress);
             }
-            let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
             let done = (at - address) as usize;
             let mut physical = translation.physical;
             // A page it may only read and does not own is shared - a sealed
@@ -360,6 +379,35 @@ impl Process {
         if write {
             mmu::code_written(core::ptr::null(), bytes.len());
         }
+        Ok(())
+    }
+
+    /// Gives the page at `at` - of the stack or .bss, never touched - a
+    /// zeroed frame of its own, writable: for the debugger's write.
+    fn zeroed_page(&self, tables: &mut PageTables, at: u64) -> Result<(), Error> {
+        // .bss was charged at load; a stack page is charged now.
+        let prepaid = self.zero_fill.iter().any(|range| range.contains(&at));
+        if !prepaid && !self.account.charge(1) {
+            return Err(Error::OutOfMemory);
+        }
+        let uncharge = || {
+            if !prepaid {
+                self.account.uncharge(1);
+            }
+        };
+        let Some(frame) = mm::program_frame() else {
+            uncharge();
+            return Err(Error::OutOfMemory);
+        };
+        // SAFETY: a fresh frame, through the direct map.
+        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        let flags = Flags::USER | Flags::OWNED | Flags::WRITABLE | mm::no_execute();
+        if tables.map(VirtAddr::new(at & !(PAGE_SIZE - 1)), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
+            mm::with_frames(|frames| frames.free(frame));
+            uncharge();
+            return Err(Error::OutOfMemory);
+        }
+        mmu::commit_mappings();
         Ok(())
     }
 
@@ -1373,7 +1421,8 @@ fn in_chunks(process: &Process, range: core::ops::Range<u64>, mut each: impl FnM
 /// (K92: the zero page, written): every CPU must forget the old one,
 /// once the caller has let the locks go (tlb.rs).
 fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Fault {
-    let access = if process.stack.contains(&address) {
+    let prepaid = process.zero_fill.iter().any(|range| range.contains(&address));
+    let access = if prepaid || process.stack.contains(&address) {
         Access::ReadWrite
     } else {
         match mappings.find(address) {
@@ -1398,7 +1447,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         // A write where the page is mapped read-only though the memory
         // is writable: the zero page, or a debugger's copy of it.
         if write && writable && !translation.flags.contains(Flags::WRITABLE) {
-            return written_at_last(process, tables, page, translation.physical, flags, shoot);
+            return written_at_last(process, tables, page, translation.physical, flags, prepaid, shoot);
         }
         return Fault::Filled;
     }
@@ -1416,7 +1465,8 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     if fill_big(process, mappings, tables, address, access, flags) {
         return Fault::Filled;
     }
-    if !process.charge_own(1) {
+    // .bss was charged when the program was loaded (spawn-4).
+    if !prepaid && !process.charge_own(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     // A program's page: never one of the kernel's reserve (K85); from
@@ -1433,7 +1483,9 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         Some(())
     });
     if mapped.is_none() {
-        process.uncharge_own(1);
+        if !prepaid {
+            process.uncharge_own(1);
+        }
         return Fault::NoMemory;
     }
     mmu::user_page_added(page);
@@ -1444,7 +1496,8 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
 /// shared zero page gets a zeroed frame of its own in its place, charged;
 /// a frame the program already owns (a debugger's copy of the zero page)
 /// is only made writable.
-fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, shoot: &mut bool) -> Fault {
+/// `prepaid`: the page is .bss, charged when the program was loaded.
+fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, prepaid: bool, shoot: &mut bool) -> Fault {
     let page_address = VirtAddr::new(page);
     if physical.align_down(PAGE_SIZE) != mm::zero_frame() {
         tables.unmap(page_address);
@@ -1454,11 +1507,13 @@ fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physic
         mmu::commit_mappings();
         return Fault::Filled;
     }
-    if !process.charge_own(1) {
+    if !prepaid && !process.charge_own(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     let Some(frame) = mm::program_frame() else {
-        process.uncharge_own(1);
+        if !prepaid {
+            process.uncharge_own(1);
+        }
         return Fault::NoMemory;
     };
     // SAFETY: a fresh frame, through the direct map. Zeroed, as the page
@@ -1666,6 +1721,7 @@ fn load_from(
     let mut pages_shared = 0u64;
     let mut own = 0u64;
     let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
+    let mut zero_fill: Vec<core::ops::Range<u64>> = Vec::new();
     let loaded = mm::with_frames(|frames| -> Result<(), LoadError> {
         // A page at `virt`: zeroed, then `bytes` of the file from
         // `from` written at `at` in it.
@@ -1735,6 +1791,12 @@ fn load_from(
             })
         };
 
+        // .bss is charged now, all of it, though filled only when touched
+        // (spawn-4): a program over its limit is refused here, at load -
+        // never ended later by a touch of its own .bss.
+        if !image.charge_later(&account) {
+            return Err(LoadError::OverLimit);
+        }
         for segment in &image.segments {
             let mut flags = Flags::NONE;
             if segment.writable {
@@ -1743,28 +1805,33 @@ fn load_from(
             if !segment.executable {
                 flags |= mm::no_execute();
             }
-            // The file's bytes occupy virtual [start, start + file length).
-            let start = segment.virtual_range.start;
-            let length = segment.file_range.len() as u64;
-            let first = start & !(PAGE_SIZE - 1);
+            let first = segment.virtual_range.start & !(PAGE_SIZE - 1);
             for page in (first..segment.virtual_range.end).step_by(PAGE_SIZE as usize) {
-                // The part of the file that lands in this page, and where.
-                let from = page.max(start);
-                let to = (page + PAGE_SIZE).min(start + length);
-                let bytes = to.saturating_sub(from) as usize;
-                let offset = segment.file_range.start as u64 + (from - start);
-                // A read-only page that is all the file's - nothing of it
-                // zeroed past the file's part - is the sealed object's own
-                // frame (J29). Not OWNED: the object frees it, not the
-                // tables. Not charged: it is counted already, to whoever
-                // made the object.
-                // A page with relocations differs from the file's: a copy.
-                let whole = (page + PAGE_SIZE).min(segment.virtual_range.end) <= start + length;
                 let fixes = image.relocations_in(page);
-                let frame = shared
-                    .filter(|_| whole && fixes.is_empty())
-                    .and_then(|object| whole_page_of(object, offset - (from - page)));
-                map_page(page, flags, (from - page) as usize, offset, bytes, frame, fixes)?;
+                match image.page(segment, page) {
+                    // .bss (spawn-4): charged above, filled later. The
+                    // first touch fills it, as a stack page (`fill`): the
+                    // shared zero page to read, a zeroed frame of its own
+                    // when written - not charged again. Most of a
+                    // program's .bss is never touched, and a start zeroed
+                    // every page of it.
+                    elf::Page::Zero => match zero_fill.last_mut() {
+                        Some(last) if last.end == page => last.end += PAGE_SIZE,
+                        _ => zero_fill.push(page..page + PAGE_SIZE),
+                    },
+                    // A page that is all the file's, nothing written over
+                    // it, is the sealed object's own frame (J29). Not
+                    // OWNED: the object frees it, not the tables - and
+                    // the process holds the object (`image`) as long as
+                    // it exists, so the frame cannot go while mapped. Not
+                    // charged: it is counted already, to whoever made the
+                    // object.
+                    elf::Page::File { page_offset, at, from, bytes } => {
+                        let frame = shared.and_then(|object| whole_page_of(object, page_offset));
+                        map_page(page, flags, at, from, bytes, frame, fixes)?;
+                    }
+                    elf::Page::Copy { at, from, bytes } => map_page(page, flags, at, from, bytes, None, fixes)?,
+                }
             }
         }
         Ok(())
@@ -1834,6 +1901,7 @@ fn load_from(
         debug: IrqLock::new(crate::debug::State::default()),
         image: shared.filter(|_| pages_shared > 0).cloned(),
         cow,
+        zero_fill,
         private_mappings: AtomicUsize::new(0),
     });
     ALL.lock().push(Arc::downgrade(&process));
