@@ -20,8 +20,11 @@
 #
 # In the environment (K221):
 #   IOMMU  intel (the default: VT-d) or amd (`-device amd-iommu`: AMD-Vi)
-#   DISK   nvme (the default), ahci (q35's own SATA controller) or blk
-#          (a virtio disk on PCI) - the system disk's controller
+#   DISK   nvme (the default), ahci (q35's own SATA controller), blk
+#          (a virtio disk on PCI) or sdhci (an SD card in QEMU's
+#          sdhci-pci reader: ADMA2 told the clients' memory, sdhci-k80-1;
+#          DISK then 16 MiB, as sdhci-test.sh's) - the system disk's
+#          controller
 #
 #   usage: iommu-test.sh IMAGE DISK LOG
 #
@@ -104,7 +107,13 @@ case $CONTROLLER in
         ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device virtio-blk-pci,drive=n0,disable-legacy=on,iommu_platform=on"
         STARTED='^\[blk\] virtio disk at [0-9a-f:.]+, the modern interface: [0-9]+ sectors .*MSI-X interrupts$'
         ;;
-    *) fail "DISK_ON is nvme, ahci or blk, not $CONTROLLER" ;;
+    sdhci)
+        # An SD card (sdhci-test.sh's): QEMU's controller has ADMA2, whose
+        # 32-bit descriptors reach the window the kernel maps below 4 GiB.
+        ARGS="$ARGS -device sdhci-pci -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device sd-card,drive=n0"
+        STARTED='^\[sdhci\] SD host controller 2\.00 at [0-9a-f:.]+: card .*, ADMA2$'
+        ;;
+    *) fail "DISK_ON is nvme, ahci, blk or sdhci, not $CONTROLLER" ;;
 esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
 KEYS="$run" QEMU_ARGS="$ARGS" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
