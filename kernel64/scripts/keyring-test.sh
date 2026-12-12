@@ -14,11 +14,19 @@
 #           and takes one from a file (`keyring unlock < pass`, the file
 #           put on the disk from the host and removed after); a signing
 #           key made, its public key shown, and forgotten; a sealing key
-#           has no public key
+#           has no public key. Then a hybrid signing key (keyring-pq-1:
+#           Ed25519 and ML-DSA-65) kept as `packager`: its public key
+#           written to /packages/trusted, a package the host packed
+#           (its block cut off) signed with it on the machine
+#           (`keyring sign packager TheTaaJ package 1 < IN > OUT`), and
+#           `pkg add` takes it; a sealing key signs nothing
 #
-# Then, from the host: /var/keys holds the ring and the kept key, of the
+# Then, from the host: /var/keys holds the ring and the kept keys, of the
 # sizes the format says, and the passphrase is not in /var/keys nor in
-# the system log. (The whole disk would not do: keycheck's program holds
+# the system log; pkgtool takes the machine's package, signed by the
+# kept hybrid key, under the hybrid-only policy.
+#
+# PKG and PKGTOOL: the machine's pkg program, and the host's pkgtool. (The whole disk would not do: keycheck's program holds
 # it, and the file it was given in was there.)
 #
 #   usage: keyring-test.sh ARCH IMAGE DISK LOG
@@ -32,6 +40,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 PASSPHRASE=keycheck-passphrase
+PKG=${PKG:?the machine's pkg program}
+PKGTOOL=${PKGTOOL:?the host's pkgtool}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -85,11 +95,35 @@ has "$LOG.first" '^keycheck$' "keyring list did not list the kept key"
 printf '%s\n' "$PASSPHRASE" > "$LOG.pass"
 "$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "cannot put the passphrase's file on the disk"
 rm -f "$LOG.pass"
+# A package for the machine to sign: packed here with a throwaway Ed25519
+# key, its 102-byte block cut off.
+WORK=$LOG.work
+rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
+(
+    cd "$WORK" || exit 1
+    "$PKGTOOL" key throwaway --classic > /dev/null || exit 1
+    printf 'signed on the machine\n' > note
+    "$PKGTOOL" pack whole.pkg --key throwaway.seed --name hello --version 1.0.0 --file share/hello/note=note > /dev/null || exit 1
+    head -c "$(( $(stat -c %s whole.pkg) - 102 ))" whole.pkg > unsigned.pkg
+) || fail "cannot make the package to sign (in $WORK)"
+for dir in packages packages/trusted; do
+    "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null || fail "cannot make /$dir on the disk"
+done
+"$TFSTOOL" put "$DISK" bin/pkg "$PKG" > /dev/null && "$TFSTOOL" put "$DISK" unsigned.pkg "$WORK/unsigned.pkg" > /dev/null \
+    || fail "cannot put pkg and the package on the disk"
+# Room left for the kept keys and the signed package (the first try, on
+# a disk of 3072 blocks, had 35 free, and keyd's write of a kept key was
+# refused).
+TFSTOOL=$TFSTOOL "$ROOT/tools/disk-room.sh" "$DISK" 192 || fail "too little room left on the disk"
 boot "$LOG.second" "see:[shell],ready see:[keyd],ready $(keys 'keyring state') ret ~ $(keys 'keycheck kept keycheck') ret see~~:[keycheck],kept \
 $(keys 'service restart keyd') ret see:[keyd],ready ~ $(keys 'keyring state') ret ~ \
 $(keys 'keyring unlock') ret ~ $(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked $(keys 'rm pass') ret ~ \
 $(keys 'keyring make sign signer') ret ~ $(keys 'keyring public signer') ret ~ $(keys 'keyring public keycheck') ret ~ \
-$(keys 'keyring forget signer') ret ~ $(keys 'keyring list') ret ~ $(keys 'echo == end ==') ret ~"
+$(keys 'keyring forget signer') ret ~ \
+$(keys 'keyring make sign-hybrid packager') ret ~ $(keys 'keyring public packager raw > /packages/trusted/packager.pub') ret ~ \
+$(keys 'keyring sign packager TheTaaJ package 1 < /unsigned.pkg > /hello.pkg') ret see~~:keyring:,signed $(keys 'pkg add /hello.pkg') ret ~ \
+$(keys 'keyring sign keycheck TheTaaJ package 1 < /unsigned.pkg > /sealed.pkg') ret ~ \
+$(keys 'keyring list') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.second"
 has "$LOG.second" '^== end ==$' "the second boot's steps did not all run"
 has "$LOG.second" '^'"$PROMPT"'\[keyd\] ready: locked; a ring in /var/keys$' "keyd did not find the ring on the disk"
@@ -101,6 +135,13 @@ has "$LOG.second" '^keyring: made signer, a sign key$' "keyring make did not mak
 has "$LOG.second" '^[0-9a-f]{64}$' "keyring public did not show a 32-byte public key"
 has "$LOG.second" '^keyring: not something this kind of key does$' "a sealing key's public key was not refused"
 has "$LOG.second" '^keyring: forgot signer$' "keyring forget did not forget"
+has "$LOG.second" '^keyring: made packager, a sign-hybrid key$' "keyring make did not make a hybrid key"
+has "$LOG.second" '^keyring: [0-9]+ bytes signed by packager, a sign-hybrid key: a block of 3411 bytes$' "keyring sign did not sign with the hybrid key"
+has "$LOG.second" '^pkg: hello 1\.0\.0 in use$' "pkg did not take the package the keyring signed"
+# The service's own process writes it, at any moment: after a prompt, or
+# in the middle of the next line being typed (AArch64, the first run).
+has "$LOG.second" '\[packages\] in use at /system: hello 1\.0\.0$' "the packages service did not take it"
+has "$LOG.second" '^keyring: not something this kind of key does$' "a sealing key signed a package"
 
 # From the host: the ring's file and the kept key's, their sizes; and
 # the passphrase nowhere on the disk.
@@ -108,6 +149,18 @@ ring=$("$TFSTOOL" get "$DISK" var/keys/ring 2>/dev/null | wc -c)
 key=$("$TFSTOOL" get "$DISK" var/keys/keycheck.key 2>/dev/null | wc -c)
 [ "$ring" -eq 94 ] || fail "/var/keys/ring is $ring bytes, not 94"
 [ "$key" -eq 81 ] || fail "/var/keys/keycheck.key is $key bytes, not 81"
+hybrid=$("$TFSTOOL" get "$DISK" var/keys/packager.key 2>/dev/null | wc -c)
+[ "$hybrid" -eq 113 ] || fail "/var/keys/packager.key is $hybrid bytes, not 113 (9 + 64 + 40)"
+# The package the machine signed, and the key it trusted: checked here,
+# by pkgtool, taking hybrid signatures only.
+"$TFSTOOL" get "$DISK" packages/trusted/packager.pub > "$WORK/packager.pub" 2>/dev/null || fail "no /packages/trusted/packager.pub"
+[ "$(stat -c %s "$WORK/packager.pub")" -eq 1984 ] || fail "packager.pub is not a hybrid public key's 1984 bytes"
+"$TFSTOOL" get "$DISK" packages/hello-1.0.0.pkg > "$WORK/hello.pkg" 2>/dev/null || fail "pkg add did not keep /packages/hello-1.0.0.pkg"
+"$PKGTOOL" show "$WORK/hello.pkg" --trust "$WORK/packager.pub" --policy hybrid > "$WORK/show" 2>&1 || fail "pkgtool refused the machine's package: $(cat "$WORK/show")"
+grep -q '^signature hybrid: Ed25519 and ML-DSA-65$' "$WORK/show" || fail "the machine's package is not hybrid-signed"
+[ "$(stat -c %s "$WORK/hello.pkg")" -eq $(( $(stat -c %s "$WORK/unsigned.pkg") + 3411 )) ] || fail "the signed package is not the bytes and a 3411-byte block"
+head -c "$(stat -c %s "$WORK/unsigned.pkg")" "$WORK/hello.pkg" | cmp -s - "$WORK/unsigned.pkg" || fail "keyring sign changed the bytes it signed"
+rm -rf "$WORK"
 "$TFSTOOL" get "$DISK" var/keys/signer.key > /dev/null 2>&1 && fail "the forgotten key is still on the disk"
 "$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the passphrase's file was not removed"
 for file in var/keys/ring var/keys/keycheck.key; do
@@ -119,4 +172,4 @@ grep -aq 'keyring unlock' "$LOG.system" || fail "the system log does not hold th
 rm -f "$LOG.system"
 
 grep -a '^\[keycheck\]' "$LOG.first.text" "$LOG.second.text" | sed 's/^[^:]*://'
-echo "$ARCH: keys used through keyd's channels and never read; the ring made, kept on the disk ($ring + $key bytes), found again and unlocked; the passphrase in neither /var/keys nor the system log"
+echo "$ARCH: keys used through keyd's channels and never read; the ring made, kept on the disk ($ring + $key bytes), found again and unlocked; the passphrase in neither /var/keys nor the system log; a package signed on the machine by a kept hybrid key ($hybrid bytes), taken by pkg and by pkgtool"
