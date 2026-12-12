@@ -432,8 +432,12 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     let back = BACK.load(Ordering::Acquire) - back_before;
     super::platform::restore_routes(&routes);
     restore_pci(&mut config, &headers);
+    // The MSI-X tables, in the devices' BARs, which the configuration
+    // written back does not hold (crate::devices::restore_msix).
+    let entries = crate::devices::restore_msix();
     kernel64::acpi::set_waking_vector(facs_bytes(), 0);
     super::restore_interrupts(were_enabled);
+    kprintln!("[acpi] suspend: {entries} MSI-X entries written again");
     if others > 0 {
         kprintln!("[acpi] suspend: {back} of {others} other CPUs parked and started again");
     }

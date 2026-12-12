@@ -457,12 +457,10 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
     // SAFETY: entry `index` of the table, just mapped; volatile, as for
     // any device register. The vector control word last: it unmasks.
     // (Turning MSI-X on again for a second entry changes nothing.)
-    unsafe {
-        table.write_volatile(message_address as u32);
-        table.add(1).write_volatile((message_address >> 32) as u32);
-        table.add(2).write_volatile(message_data);
-        table.add(3).write_volatile(0);
-    }
+    let entry = MsixEntry { table: table as u64, address: message_address, data: message_data };
+    // SAFETY: as just said.
+    unsafe { entry.write() };
+    MSIX_WRITTEN.lock().push(entry);
     pci::enable_msix(config, address, &msix);
     if index > 0 {
         // The more entries (K79) said once each, with where their
@@ -470,6 +468,56 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
         kprintln!("[pci] {address}: MSI-X entry {index}, a line of its own, message to {message_address:#x}");
     }
     Some(line)
+}
+
+/// One MSI-X table entry the kernel wrote: where (its mapping, kept
+/// for good, as the line is) and what.
+struct MsixEntry {
+    table: u64,
+    address: u64,
+    data: u32,
+}
+
+impl MsixEntry {
+    /// Writes it: address, data, then the vector control word, which
+    /// unmasks it.
+    ///
+    /// # Safety
+    /// `table` must be the entry's mapping, as `msix_to_new_line` made it.
+    unsafe fn write(&self) {
+        let table = self.table as *mut u32;
+        // SAFETY: the caller's promise; volatile, as for any device
+        // register. The vector control word last: it unmasks.
+        unsafe {
+            table.write_volatile(self.address as u32);
+            table.add(1).write_volatile((self.address >> 32) as u32);
+            table.add(2).write_volatile(self.data);
+            table.add(3).write_volatile(0);
+        }
+    }
+}
+
+/// Every MSI-X entry written (each once: a line, once given, is the
+/// device's for good).
+static MSIX_WRITTEN: kernel64::sync::SpinLock<Vec<MsixEntry>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// Writes every MSI-X entry the kernel set up again, after a sleep
+/// (S3) reset the devices. An MSI-X table is in a BAR's memory, not in
+/// the configuration space the sleep code saves and writes back
+/// (`restore_config`), so after the reset every entry is masked and
+/// empty - and nothing writes them again: a driver started again after
+/// the wake is given the line it had, not a new one. Its device then
+/// never interrupts (found with suspend64-test: blk after the wake on
+/// MSI-X, its reads given up on and its writes failed). As Linux's
+/// pci_restore_msi_state. Call after the configuration is written back
+/// (memory decoding on); one CPU, interrupts off.
+pub fn restore_msix() -> usize {
+    let written = MSIX_WRITTEN.lock();
+    for entry in written.iter() {
+        // SAFETY: each was made by `msix_to_new_line`, its mapping kept.
+        unsafe { entry.write() };
+    }
+    written.len()
 }
 
 /// Points the device's MSI message at a new device line, and turns MSI

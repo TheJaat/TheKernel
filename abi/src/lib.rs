@@ -3022,6 +3022,15 @@ pub mod power {
     /// second.
     pub const BATTERY_LOW: u8 = 10;
     pub const BATTERY_CRITICAL: u8 = 5;
+    /// A watcher to power, on its watch channel (K158, suspend-3): wait
+    /// for my READY before each suspend. Sent once.
+    pub const HOLD: u8 = 10;
+    /// A watcher that holds, to power, after EVENT_SUSPENDING: done, it
+    /// may sleep now.
+    pub const READY: u8 = 11;
+    /// How long power waits for every holder's READY in all, then
+    /// suspends anyway: a stuck program delays a suspend, never stops it.
+    pub const SUSPEND_WAIT_MS: u32 = 2000;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
