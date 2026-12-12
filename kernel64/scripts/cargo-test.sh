@@ -6,6 +6,7 @@
 # lld there, and the program runs; then its tests.
 #
 #   usage: cargo-test.sh IMAGE DISK LOG CARGO RUSTC STD_DIR LLD LIB_DIR
+#   APPEND, in the environment: the append program (make user64)
 #
 # CARGO and RUSTC are built for TheTaaJ (tools/build-cargo.sh,
 # tools/build-rustc.sh), STD_DIR the release's std for x86_64-unknown-taaj
@@ -25,8 +26,21 @@
 #   target/debug/hello          "hello: 42 is 42"
 #   with programs cargo build --offline
 #                               nothing compiled again: "Finished"
+#   append src/main.rs "// edited", cargo build --offline
+#                               incremental (on by default again, cargo-2):
+#                               hello alone compiled again, from rustc's
+#                               session directory (locked with flock),
+#                               not itoa; the program says the same
+#   append src/main.rs "// cold", cargo build --offline
+#           --config profile.dev.incremental=false
+#                               hello compiled again in full: the time the
+#                               incremental build is checked against
 #   with programs cargo test --offline
 #                               the test binary built and run: 1 passed
+#
+# hello has a module of 300 small functions (src/lots.rs, written here),
+# so that compiling it in full takes long enough for incremental's
+# saving to show.
 
 set -u
 IMAGE=$1
@@ -37,6 +51,7 @@ RUSTC=$5
 STD_DIR=$6
 LLD=$7
 LIB_DIR=$8
+APPEND=${APPEND:?the append program (make user64)}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -58,7 +73,7 @@ put() {
 directory() {
     "$TFSTOOL" ls "$DISK" "$1" > /dev/null 2>&1 || "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null || fail "cannot make $1 on the disk"
 }
-for file in "$CARGO" "$RUSTC" "$LLD" "$LIB_DIR/libc.a" "$LIB_DIR/cxx.ld"; do
+for file in "$CARGO" "$RUSTC" "$LLD" "$LIB_DIR/libc.a" "$LIB_DIR/cxx.ld" "$APPEND"; do
     [ -f "$file" ] || fail "no $file"
 done
 ls "$STD_DIR"/libstd-*.rlib > /dev/null 2>&1 || fail "no std for $TARGET in $STD_DIR"
@@ -78,6 +93,8 @@ itoa = "1"
 EOF
 cat > "$WORK/hello/src/main.rs" <<'EOF'
 // Formats a number with the itoa crate, and checks it with std's.
+mod lots;
+
 fn says(n: u64) -> String {
     let mut buffer = itoa::Buffer::new();
     format!("{} is {}", buffer.format(n), n)
@@ -85,6 +102,7 @@ fn says(n: u64) -> String {
 
 fn main() {
     println!("hello: {}", says(42));
+    println!("lots: {}", lots::all());
 }
 
 #[cfg(test)]
@@ -97,6 +115,27 @@ mod tests {
     }
 }
 EOF
+# 300 functions, each with its own closures and iterators to compile.
+{
+    echo "// Written by cargo-test.sh: work for the compiler."
+    i=0
+    while [ $i -lt 300 ]; do
+        echo "fn f$i(x: u64) -> u64 {"
+        echo "    let v: Vec<u64> = (0..x % 50 + $i).map(|k| k * $i + 1).filter(|k| k % 3 != 0).collect();"
+        echo "    v.iter().fold($i, |a, b| a.wrapping_mul(31).wrapping_add(*b))"
+        echo "}"
+        i=$((i + 1))
+    done
+    echo "pub fn all() -> u64 {"
+    echo "    let mut sum = 0u64;"
+    i=0
+    while [ $i -lt 300 ]; do
+        echo "    sum = sum.wrapping_add(f$i($i));"
+        i=$((i + 1))
+    done
+    echo "    sum"
+    echo "}"
+} > "$WORK/hello/src/lots.rs"
 cat > "$WORK/home/config.toml" <<EOF
 [source.crates-io]
 replace-with = "release"
@@ -126,6 +165,7 @@ EOF
 # TheTaaJ's disk.
 for d in bin lib lib/rustlib lib/rustlib/$TARGET lib/rustlib/$TARGET/lib lib/rustlib/$TARGET/bin; do directory "$d"; done
 put bin/cargo "$CARGO"
+put append "$APPEND"
 put bin/rustc "$RUSTC"
 put "lib/rustlib/$TARGET/bin/rust-lld" "$LLD"
 for lib in "$STD_DIR"/*.rlib "$STD_DIR"/*.rmeta; do
@@ -153,11 +193,13 @@ steps="$(keys 'cd hello') ret ~"
 steps="$steps $(step version 'cargo -V' 'rustc -V')"
 steps="$steps $(step build 'with programs cargo build --offline' 'target/debug/hello')"
 steps="$steps $(step again 'with programs cargo build --offline')"
+steps="$steps $(step edited 'with files append src/main.rs "// edited"' 'with programs cargo build --offline' 'target/debug/hello')"
+steps="$steps $(step cold 'with files append src/main.rs "// cold"' 'with programs cargo build --offline --config profile.dev.incremental=false' 'target/debug/hello')"
 steps="$steps $(step test 'with programs cargo test --offline')"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64: cargo builds a project there (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 300 > /dev/null 2> "$LOG.err"
+DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -177,6 +219,38 @@ has build 'Finished `dev` profile' "cargo build did not finish"
 has build '^hello: 42 is 42$' "the program cargo built did not run"
 has again 'Finished `dev` profile' "a second cargo build did not finish"
 part again | grep -aq 'Compiling' && fail "a second cargo build compiled something again"
+# Incremental: the edited build compiled hello alone, faster than the
+# same build without incremental, and the program said the same each
+# time.
+has edited 'Compiling hello v0\.1\.0 \(/hello\)' "after an edit, cargo did not compile hello again"
+part edited | grep -aq 'Compiling itoa' && fail "after an edit to hello, cargo compiled itoa again"
+has cold 'Compiling hello v0\.1\.0 \(/hello\)' "with incremental off, cargo did not compile hello again"
+part cold | grep -aq 'Compiling itoa' && fail "with incremental off, cargo compiled itoa again"
+for name in build edited cold; do
+    has $name '^hello: 42 is 42$' "the program said something else after the $name build"
+    [ "$(part $name | grep -a '^lots: ')" = "$(part build | grep -a '^lots: ')" ] || fail "lots: said something else after the $name build"
+done
+grep -aEi 'incremental compilation|could not (create|lock)|lock file|database is locked|ENOLCK|No locks available' "$WORK/log" \
+    && fail "a lock was refused (rustc's session directory, or cargo's)"
+seconds() { # seconds NAME: cargo's "Finished ... in 12.34s" or "in 1m 05s", in seconds
+    part "$1" | grep -a 'Finished `dev` profile' | tail -1 | awk '{
+        if (match($0, / in [0-9]+m [0-9]+s/)) { split(substr($0, RSTART + 4), t, /[ms ]+/); print t[1] * 60 + t[2] }
+        else if (match($0, / in [0-9.]+s/)) print substr($0, RSTART + 4, RLENGTH - 5) + 0
+    }'
+}
+EDITED=$(seconds edited)
+COLD=$(seconds cold)
+[ -n "$EDITED" ] && [ -n "$COLD" ] || fail "cargo did not say how long the edited and cold builds took"
+awk -v e="$EDITED" -v c="$COLD" 'BEGIN { exit !(e < c) }' || fail "the incremental build ($EDITED s) was not faster than one without ($COLD s)"
+# rustc's incremental cache: a directory for the crate, and in it a
+# session finished (s-..., no longer s-...-working) beside its lock file,
+# taken with flock while rustc worked in it.
+CRATE_DIR=$("$TFSTOOL" ls "$DISK" hello/target/debug/incremental 2> /dev/null | grep -o 'hello-[A-Za-z0-9]*' | head -1)
+[ -n "$CRATE_DIR" ] || fail "rustc kept no incremental directory (target/debug/incremental/hello-*)"
+SESSIONS=$("$TFSTOOL" ls "$DISK" "hello/target/debug/incremental/$CRATE_DIR" 2> /dev/null)
+echo "$SESSIONS" | grep -q 's-[^ ]*\.lock' || fail "no session lock file in $CRATE_DIR"
+echo "$SESSIONS" | grep -v '\.lock' | grep -q 's-' || fail "no session directory in $CRATE_DIR"
+echo "$SESSIONS" | grep -q -- '-working' && fail "a session was left unfinished (-working) in $CRATE_DIR"
 has test 'Running unittests src/main\.rs' "cargo test did not run the tests"
 has test 'test tests::itoa_says_what_std_says \.\.\. ok' "the test did not pass"
 has test '^test result: ok\. 1 passed' "cargo test did not say 1 passed"
@@ -185,4 +259,4 @@ grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering 
 
 "$TFSTOOL" get "$DISK" hello/Cargo.lock > "$WORK/Cargo.lock" || fail "cargo wrote no Cargo.lock"
 grep -q '^name = "itoa"$' "$WORK/Cargo.lock" || fail "Cargo.lock does not name itoa"
-echo "x86_64: cargo 1.100.0 on TheTaaJ built hello with itoa from vendor/ (offline), it ran; nothing built again; cargo test passed"
+echo "x86_64: cargo 1.100.0 on TheTaaJ built hello with itoa from vendor/ (offline), it ran; nothing built again; after an edit, incremental compiled hello alone in $EDITED s (in full: $COLD s), and it said the same; cargo test passed"
