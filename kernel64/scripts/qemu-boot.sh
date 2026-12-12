@@ -41,6 +41,11 @@
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
 #              "see~~:TEXT" waits up to ninety seconds.
+#              "next:TEXT" waits (ten seconds at most) until TEXT is in
+#              the log after the last key or monitor command was sent:
+#              `see:` takes TEXT anywhere in the log, so for text an
+#              earlier step printed too it does not wait at all
+#              (focus-check-1).
 #   DISK       a raw disk image, attached as a virtio block device -
 #              DISK_DEVICE's model, virtio-blk-pci if not given (a
 #              modern-only one: "virtio-blk-pci,disable-legacy=on")
@@ -223,6 +228,7 @@ if [ $finished -eq 0 ]; then
         # (typed_line.py; empty if its keys are not plain text).
         python3 "$(dirname "$0")/typed_line.py" $KEYS > "$LOG.lines"
         entered=0
+        mark=0
         last=
         last_before=0
         # The line just entered has run: its own "[shell] ran" line if its
@@ -284,7 +290,18 @@ if [ $finished -eq 0 ]; then
                     [ $ticks -gt 0 ] || echo "qemu-boot: never saw \"$want\"" >&2
                     continue
                     ;;
+                next:*)
+                    want=$(echo "${key#next:}" | tr ',' ' ')
+                    ticks=100
+                    until tail -c +$((mark + 1)) "$LOG" | grep -aqF -- "$want" || [ $ticks -le 0 ]; do
+                        sleep 0.1
+                        ticks=$((ticks - 1))
+                    done
+                    [ $ticks -gt 0 ] || echo "qemu-boot: never saw \"$want\" after the last key" >&2
+                    continue
+                    ;;
                 !*)
+                    mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
                     # Not a key: a command for the monitor. A pause after
                     # it, so the mouse's packet is read before the next.
                     echo "${key#!}" | tr ',+' ' ,' | nc -U -N "$MONITOR" > /dev/null
@@ -299,6 +316,7 @@ if [ $finished -eq 0 ]; then
                     ;;
             esac
             ready_before=$(grep -c "$ready" "$LOG")
+            mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
             if [ "$key" = "ctrl-c" ]; then
                 # Ctrl+C is pressed at something seen to be running: a
                 # program started since the last Enter, then a moment for it

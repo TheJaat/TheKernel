@@ -71,6 +71,11 @@ boot() {
     name=$1
     shift
     log=$OUT/$name.log
+    # The last run's log must be gone before QEMU starts in the background:
+    # the shell empties it only in the child, and a look before that read the
+    # old run's last line, took this boot for finished and stopped it after a
+    # second (riscv64-test's fault boots, the night test of 2026-12-12).
+    rm -f "$log" "$log.text"
     # The kernel switches the machine off itself; the timeout is for a
     # kernel that does not get that far.
     if ! timeout 120 qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -append noinit "$@" -kernel "$IMAGE" > "$log" 2>&1; then
@@ -161,6 +166,7 @@ boot disk -smp 2 -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device vi
 # system runs until it is told otherwise, and nothing here may tell it.
 init_boot() {
     log=$OUT/init.log
+    rm -f "$log" "$log.text"
     keys=$OUT/init.keys
     rm -f "$keys"
     mkfifo "$keys"
@@ -209,6 +215,7 @@ init_boot
 # each part came up.
 screen_boot() {
     log=$OUT/screen.log
+    rm -f "$log" "$log.text"
     qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -smp 2 -kernel "$IMAGE" \
         -device ramfb -device virtio-keyboard-device -device virtio-tablet-device < /dev/null > "$log" 2>&1 &
     qemu=$!
@@ -252,6 +259,7 @@ fault() {
     python3 "$HERE/scripts/fill-symbols.py" "$dir/$TARGET/release/kernel64" > /dev/null
     "$OBJCOPY" -O binary "$dir/$TARGET/release/kernel64" "$OUT/$name.Image"
     log=$OUT/$name.log
+    rm -f "$log" "$log.text"
     qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -kernel "$OUT/$name.Image" > "$log" 2>&1 &
     qemu=$!
     waited=0

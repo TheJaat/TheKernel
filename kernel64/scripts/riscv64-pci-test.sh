@@ -32,6 +32,11 @@ IMAGE=$1
 DISK=$2
 OUT=$(dirname "$IMAGE")
 log=$OUT/pci.log
+# The last run's log must be gone before QEMU starts in the background:
+# the shell empties it only in the child, and a look before that read the
+# old run's last line, took this boot for finished and stopped it after a
+# second (riscv64-test's fault boots, the night test of 2026-12-12).
+rm -f "$log" "$log.text"
 keys=$OUT/pci.keys
 copy=$OUT/pci.img
 cp "$DISK" "$copy"
