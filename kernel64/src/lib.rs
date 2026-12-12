@@ -66,3 +66,4 @@ pub mod iotables;
 pub mod smmuv3;
 pub mod riscviommu;
 pub mod symbols;
+pub mod tscrate;
