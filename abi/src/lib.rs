@@ -163,6 +163,20 @@ pub mod call {
     /// only if the firmware refused. On a PC the same is done in user
     /// space, through ACPI's I/O ports - there is no such handle there.
     pub const POWER: u64 = 25;
+    /// CPU_STATE(system, op, cpu) (K256, sched-26): a CPU's state, or a
+    /// CPU taken offline or brought back. `op` is abi::cpu_state::GET -
+    /// any system handle; the answer is one of abi::cpu_state's states,
+    /// InvalidArgument past the last CPU (so a program counts them) - or
+    /// OFF / ON, only on the system handle **with rights::POWER**
+    /// (AccessDenied without it). OFF answers the state the CPU went to
+    /// (OFF_STATE: switched off by the firmware; IDLING: offline but
+    /// on). Refused, with nothing changed: InvalidArgument for a CPU
+    /// that is not there, CPU 0 (it keeps the time), the last CPU
+    /// online, or one a thread may run on alone (the kernel's log says
+    /// which); Changed for a CPU part way through going or coming, or
+    /// already where it was asked to go. OFF and ON wait until the CPU
+    /// is there. 90.
+    pub const CPU_STATE: u64 = 90;
     /// thread_create(entry, stack, argument, pointer) - a second (third,
     /// ...) thread in this process, sharing its memory and handles. It
     /// starts at `entry` with its stack pointer at `stack` (16-byte
@@ -777,6 +791,22 @@ pub mod thermal {
     /// Intel's digital thermal sensors (IA32_THERM_STATUS).
     pub const SENSOR_INTEL: u64 = 1;
     pub const CPUS_MAX: usize = 256;
+}
+
+/// CPU_STATE's operations and answers (K256, sched-26).
+pub mod cpu_state {
+    pub const GET: u64 = 0;
+    pub const OFF: u64 = 1;
+    pub const ON: u64 = 2;
+    /// The states GET answers (the kernel's `hotplug::State`).
+    pub const ONLINE: u64 = 0;
+    pub const LEAVING: u64 = 1;
+    pub const POWERING_OFF: u64 = 2;
+    /// Switched off by the firmware (PSCI CPU_OFF).
+    pub const OFF_STATE: u64 = 3;
+    /// Offline, but on: idling, ticks stopped.
+    pub const IDLING: u64 = 4;
+    pub const COMING: u64 = 5;
 }
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)

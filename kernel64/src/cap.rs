@@ -252,6 +252,26 @@ mod tests {
         assert_eq!(t.rights(2), Ok(Rights::ALL));
     }
 
+    /// The power right (K157, K256): left out of ALL, so a handle made
+    /// with every right has not got it, and no copy can add it - only
+    /// a handle given it from the start (init's system handle, when
+    /// idle-states-1 gives it one) passes it on.
+    #[test]
+    fn the_power_right_is_not_in_all_and_no_copy_adds_it() {
+        let mut t = table();
+        let system = t.insert("system", Rights::ALL).unwrap();
+        assert_eq!(t.get(system, Rights(POWER)), Err(Error::AccessDenied), "ALL carries POWER");
+        assert_eq!(t.duplicate(system, Rights(POWER)), Err(Error::AccessDenied), "a copy added POWER");
+        assert_eq!(t.duplicate(system, Rights(KNOWN)), Err(Error::AccessDenied));
+        let powered = t.insert("system", Rights(ALL | POWER)).unwrap();
+        assert_eq!(t.get(powered, Rights(POWER)), Ok(&"system"));
+        // Its holder may pass it on, or a copy without it.
+        let passed = t.duplicate(powered, Rights(KNOWN)).unwrap();
+        assert_eq!(t.get(passed, Rights(POWER)), Ok(&"system"));
+        let narrowed = t.duplicate(powered, Rights(ALL)).unwrap();
+        assert_eq!(t.get(narrowed, Rights(POWER)), Err(Error::AccessDenied));
+    }
+
     #[test]
     fn made_up_numbers_are_not_handles() {
         let mut t = table();

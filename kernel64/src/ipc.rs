@@ -1725,6 +1725,47 @@ pub fn kernel_dump(interrupt: Handle) -> Result<u64, Error> {
     Ok(0)
 }
 
+/// CPU_STATE (K256, sched-26): a CPU's state for anyone with a system
+/// handle; taking it offline or bringing it back only with POWER on it,
+/// which rights::ALL leaves out (so no copy made "with every right" has
+/// it). Every request is checked whole first (`hotplug::Cpus::check_*`,
+/// host-tested), and refused with nothing changed.
+pub fn cpu_state(system: Handle, op: u64, cpu: u64) -> Result<u64, Error> {
+    use abi::cpu_state::{GET, OFF, ON};
+    use kernel64::hotplug::Refused;
+    let refused = |why: Refused| {
+        kprintln!("[smp] CPU {cpu}: refused for {} ({why:?})", crate::process::current().map_or(0, |p| p.pid));
+        match why {
+            Refused::MidChange(_) | Refused::Already => Error::Changed,
+            Refused::NoSuchCpu | Refused::KeepsTime | Refused::LastOnline => Error::InvalidArgument,
+        }
+    };
+    match op {
+        GET => {
+            require_system(system)?;
+            let cpu = usize::try_from(cpu).ok().filter(|&cpu| cpu < crate::threads::cpus()).ok_or(Error::InvalidArgument)?;
+            Ok(crate::threads::cpu_state(cpu) as u64)
+        }
+        OFF => {
+            require_system_power(system)?; // sched.md Optional: idle-states-1's check, the same
+            let cpu = crate::threads::check_offline(cpu).map_err(refused)?;
+            match crate::threads::cpu_offline(cpu) {
+                Ok(state) => Ok(state as u64),
+                Err(why) => {
+                    kprintln!("[smp] CPU {cpu}: not taken offline ({why:?})");
+                    Err(if why == kernel64::sched::Offline::Busy { Error::Changed } else { Error::InvalidArgument })
+                }
+            }
+        }
+        ON => {
+            require_system_power(system)?; // sched.md Optional: idle-states-1's check, the same
+            let cpu = crate::threads::check_online(cpu).map_err(refused)?;
+            if crate::threads::cpu_online(cpu) { Ok(abi::cpu_state::ONLINE) } else { Err(Error::Changed) }
+        }
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
 fn require_system(handle: Handle) -> Result<(), Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::System => Ok(()),

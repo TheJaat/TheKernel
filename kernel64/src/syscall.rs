@@ -124,6 +124,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
                 }
             }
             call::RANDOM => crate::random::fill(args[0], args[1]),
+            call::CPU_STATE => ipc::cpu_state(args[0], args[1], args[2]),
             call::PROGRAM_HEADERS => process::program_headers(args[0], args[1]),
             call::SIGNAL_STACK => threads::set_signal_stack(args[0], args[1]),
             call::SIGNALS_REFUSE => threads::set_refuses_signals(args[0]),
@@ -241,5 +242,7 @@ fn allocates(number: u64) -> bool {
             | call::ALARM
             | call::PROCESS_LIST
             | call::PROCESS_NOTIFY
+            // Taking a CPU offline gathers its queue into a list (K256).
+            | call::CPU_STATE
     )
 }

@@ -1090,6 +1090,22 @@ pub fn cpu_offline(cpu: usize) -> Result<kernel64::hotplug::State, kernel64::sch
     Ok(HOTPLUG.state(cpu))
 }
 
+/// Where `cpu` is in going offline and coming back (K256).
+pub fn cpu_state(cpu: usize) -> kernel64::hotplug::State {
+    HOTPLUG.state(cpu)
+}
+
+/// A program's request to take `cpu` offline, checked (CPU_STATE): the
+/// CPU's number, or why not.
+pub fn check_offline(cpu: u64) -> Result<usize, kernel64::hotplug::Refused> {
+    HOTPLUG.check_offline(cpu, cpus(), &policy().online())
+}
+
+/// The same, to bring it back.
+pub fn check_online(cpu: u64) -> Result<usize, kernel64::hotplug::Refused> {
+    HOTPLUG.check_online(cpu, cpus())
+}
+
 /// Brings `cpu` back (K256): switched on again if it was off (the whole
 /// start of a CPU again, `arch::power_on`), its interrupts home, and
 /// threads offered to it. False if it was not offline (or is CPU 0), or
