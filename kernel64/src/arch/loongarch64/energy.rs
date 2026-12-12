@@ -15,4 +15,4 @@ pub fn read(_source: Source) -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
-pub fn set_epp(_epp: u8) {}
+pub fn set_hwp(_epp: u8, _max: u32) {}
