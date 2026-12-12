@@ -2981,6 +2981,13 @@ pub mod power {
     pub const WOKE: u8 = 5;
     /// The shell's `suspend`, on init's power channel: passed to power.
     pub const ASK_SUSPEND: &[u8] = b"suspend";
+    /// init to power (battery-2): the batteries' state, answered
+    /// BATTERIES (protocols::power::Batteries).
+    pub const BATTERY: u8 = 6;
+    /// power to init, the answer to BATTERY, passed to the shell.
+    pub const BATTERIES: u8 = 7;
+    /// The shell's `battery`, on init's power channel.
+    pub const ASK_BATTERY: &[u8] = b"battery";
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
