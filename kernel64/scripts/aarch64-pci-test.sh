@@ -224,7 +224,11 @@ for machine in ahci nvme usb legacy; do
             [ -n "$edu" ] || fail "$machine: the edu device was not found on the bus"
             at=$(tr -d '\r' < "$LOG.$machine" | sed -n 's/.*\[edu\] a page of its own mapped for the device at \(0x[0-9a-f]*\)$/\1/p' | head -1)
             logged $machine "\\[iommu\\] refused: $edu writing $at - " "the SMMU did not say it refused edu's write to $at"
-            [ "$refusals" = 1 ] || fail "$machine: DMA other than edu's last write was refused ($refusals refusals)"
+            # Each of them that one write's: QEMU translates its 64 bytes
+            # a few at a time here, and the SMMU reports every piece (16
+            # events, batch 2's night test; the PC's units report one).
+            others=$(tr -d '\r' < "$LOG.$machine" | grep -a '\[iommu\] refused' | grep -avc "refused: $edu writing $at - ")
+            [ "$others" = 0 ] || fail "$machine: DMA other than edu's last write was refused ($others of $refusals refusals)"
         else
             [ "$refusals" = 0 ] || fail "$machine: the SMMU refused a device's DMA ($refusals refusals)"
         fi

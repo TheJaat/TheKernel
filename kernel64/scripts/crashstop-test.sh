@@ -1,6 +1,6 @@
 #!/bin/sh
 # crashstop-test.sh - every way the kernel stops leaves its last words in
-# the firmware (TheTaaJ K224, crash-words-2, journal entry NNN): not only
+# the firmware (TheTaaJ K224, crash-words-2, journal entry 392): not only
 # a panic (crashwords-test.sh) but a CPU exception the kernel cannot
 # survive and init's end. All three stop in arch::halt_forever, on the CPU
 # that stopped the others, which writes the variable TaajCrash there.
@@ -67,7 +67,10 @@ run() {
     while [ $waited -lt $LIMIT ] && kill -0 $qemu 2> /dev/null; do
         grep -aq "$3" "$log" 2> /dev/null && break
         sleep 0.1
-        waited=$((waited + 1))
+        # Counted from QEMU's start (its log is there), not while
+        # boot-slots.sh waits for its turn: on a full machine that alone
+        # took the whole limit, and the boot was stopped before it began.
+        [ ! -e "$log" ] || waited=$((waited + 1))
     done
     echo quit | nc -U -N "$monitor" > /dev/null 2>&1 || kill $qemu 2> /dev/null || true
     wait $qemu 2> /dev/null || true
