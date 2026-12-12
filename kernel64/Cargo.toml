@@ -43,6 +43,11 @@ pages-64k = []
 # command line's `apic=x2apic` asks: for the night's comparison,
 # `make schedbench64-test KERNEL64_FEATURES=x2apic`, through any loader.
 x2apic = []
+# Frames zeroed ahead by idle CPUs (spawn-6, K212): off by default - the
+# gain measured under 0.2 % of a small program's start, and a frame zeroed
+# ahead is cold in the cache. On for a measuring run:
+# `make schedbench64-test KERNEL64_FEATURES=zero-ahead`; that run decides.
+zero-ahead = []
 # Deliberately fault after booting, to check that each protection holds
 # and each handler reports it correctly. Never in a normal build; `make
 # fault64-test` builds and boots each in turn.

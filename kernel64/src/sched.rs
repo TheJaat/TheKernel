@@ -717,6 +717,14 @@ const TRIES: usize = 64;
 pub trait IdleCpu {
     /// Writes some of the debug log's queue; false once it is empty.
     fn write_queued(&mut self) -> bool;
+    /// One small step of work done ahead while the CPU has nothing to
+    /// run - a frame zeroed for the next page fault (spawn-6); false
+    /// when there is none left. Called with interrupts on, as
+    /// `write_queued`: an interrupt between steps is taken, and a thread
+    /// it wakes runs at once. Nothing, by default.
+    fn work_ahead(&mut self) -> bool {
+        false
+    }
     fn disable_interrupts(&mut self);
     /// Lets interrupts in: one pending is taken at once.
     fn enable_interrupts(&mut self);
@@ -1378,7 +1386,9 @@ impl Scheduler {
     /// pending; the halt ends at once, the interrupt is let in, and the
     /// next turn looks again.
     pub fn idle_round(&self, cpu: usize, here: &mut impl IdleCpu) {
-        while here.write_queued() {
+        // The log first, then work ahead (spawn-6): a step at a time,
+        // interrupts on between, so a woken thread waits for one step.
+        while here.write_queued() || here.work_ahead() {
             here.between();
         }
         here.between();
@@ -3483,6 +3493,61 @@ mod tests {
         let mut m = ArmModel { s: &s, enabled: true, armed: false, halted: false, preempted: false };
         s.idle_round(1, &mut m);
         assert!(m.armed && !m.halted && m.preempted, "seen by the look: CPU 1 chose again, and never halted");
+    }
+
+    /// spawn-6: the idle loop's work ahead runs with interrupts on, a
+    /// step at a time, until there is none; and a request to choose that
+    /// comes between two steps is answered before the next.
+    struct AheadModel<'a> {
+        s: &'a Scheduler,
+        enabled: bool,
+        steps: usize,
+        left: usize,
+        ask_at: usize,
+        preempted_after: Option<usize>,
+    }
+
+    impl IdleCpu for AheadModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn work_ahead(&mut self) -> bool {
+            assert!(self.enabled, "work ahead with interrupts on");
+            if self.left == 0 {
+                return false;
+            }
+            self.left -= 1;
+            self.steps += 1;
+            if self.steps == self.ask_at {
+                // A thread for CPU 1: its interrupt is taken at the next
+                // point, and the switch with it.
+                self.s.cpus[1].reschedule.store(true, SeqCst);
+            }
+            true
+        }
+        fn disable_interrupts(&mut self) {
+            self.enabled = false;
+        }
+        fn enable_interrupts(&mut self) {
+            self.enabled = true;
+        }
+        fn stop_ticks(&mut self) {}
+        fn halt(&mut self) {}
+        fn preempt(&mut self) {}
+        fn between(&mut self) {
+            if self.enabled && self.preempted_after.is_none() && self.s.take_reschedule(1) {
+                self.preempted_after = Some(self.steps);
+            }
+        }
+    }
+
+    #[test]
+    fn work_ahead_yields_to_a_woken_thread_at_once() {
+        let s = one_busy_one_idle();
+        let mut m = AheadModel { s: &s, enabled: true, steps: 0, left: 10, ask_at: 3, preempted_after: None };
+        s.idle_round(1, &mut m);
+        assert_eq!(m.preempted_after, Some(3), "taken right after the step it came in");
+        assert_eq!(m.steps, 10, "the rest done after");
     }
 
     #[test]

@@ -1488,12 +1488,10 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
     // A program's page: never one of the kernel's reserve (K85); from
-    // this CPU's own frames, and zeroed, without the allocator's lock
-    // (K69), which only a new page table takes.
-    let mapped = mm::program_frame().and_then(|frame| {
-        // SAFETY: a fresh frame, through the direct map. Zeroed: what
-        // its last owner left there must not be seen.
-        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    // this CPU's own frames, and zeroed - ahead, by its idle loop, if it
+    // had time (spawn-6) - without the allocator's lock (K69), which only
+    // a new page table takes.
+    let mapped = mm::zeroed_program_frame().and_then(|frame| {
         if tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
             mm::with_frames(|frames| frames.free(frame)); // no frame left for a page table
             return None;
@@ -1528,15 +1526,14 @@ fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physic
     if !prepaid && !process.charge_own(1) {
         return Fault::OverLimit(process.account.used(), process.account.limit());
     }
-    let Some(frame) = mm::program_frame() else {
+    // Zeroed, as the page it takes the place of (ahead, if the idle loop
+    // had time: spawn-6).
+    let Some(frame) = mm::zeroed_program_frame() else {
         if !prepaid {
             process.uncharge_own(1);
         }
         return Fault::NoMemory;
     };
-    // SAFETY: a fresh frame, through the direct map. Zeroed, as the page
-    // it takes the place of.
-    unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
     tables.unmap(page_address);
     mmu::flush(page);
     let _ = tables.map(page_address, frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
