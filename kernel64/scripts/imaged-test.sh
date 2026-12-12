@@ -227,6 +227,10 @@ DYNAMIC=$(part dclib | grep -a '^library: [0-9]')
     fail "dclib (libc.so) and clib (libc.a) failed different checks"
 has dclib 'atexit ran its handlers, newest first' "dclib's atexit handlers did not run"
 has dclib '\[imaged\] linked /dclib with libc.so ahead of time' "imaged did not link dclib with libc.so"
+# spawn-5: both images composed of libc.so's own pages - the same
+# frames, from imaged's one sealed copy of it - and a few of their own.
+has spawned "\[imaged\] linked /dchello with libc.so ahead of time: .*, [1-9][0-9]* of [0-9]+ pages the libraries' own, [0-9]+ its own" "dchello's image does not share libc.so's pages (spawn-5)"
+has dclib "\[imaged\] linked /dclib with libc.so ahead of time: .*, [1-9][0-9]* of [0-9]+ pages the libraries' own, [0-9]+ its own" "dclib's image does not share libc.so's pages (spawn-5)"
 echo "imaged-test: libc.a and libc.so: $STATIC"
 has spawned '^posix_spawn: imaged refused /dynmissing: its library libmissing.so is not in /system/lib' "posix_spawn did not say imaged refused dynmissing"
 part spawned | grep -aq '^missing 0$' && fail "dynmissing ran, though imaged refused it"

@@ -1496,6 +1496,46 @@ pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     process::map_memory(&object, writable, private)
 }
 
+/// call::MEMORY_COMPOSE (spawn-5): a sealed object made of pages of
+/// sealed others (MemoryObject::composed).
+pub fn memory_compose(pieces: u64, count: u64) -> Result<u64, Error> {
+    if count == 0 || count > MemoryObject::PIECES_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = process::copy_from_user(pieces, count * 24)?;
+    let process = me()?;
+    let mut list = Vec::new();
+    list.try_reserve_exact(count as usize).map_err(|_| Error::OutOfMemory)?;
+    let mut held = Vec::new();
+    held.try_reserve_exact(count as usize).map_err(|_| Error::OutOfMemory)?;
+    {
+        let handles = process.handles.lock();
+        for piece in bytes.as_chunks::<24>().0 {
+            let word = |at: usize| u64::from_le_bytes(piece[at..at + 8].try_into().unwrap_or([0; 8]));
+            // READ on every source: the caller composes only what it
+            // could map and read itself.
+            let object = match handles.get(word(0), Rights(rights::READ))? {
+                Object::Memory(object) => Arc::clone(object),
+                _ => return Err(Error::WrongType),
+            };
+            held.push(handles.rights(word(0))?);
+            list.push((object, word(8), word(16)));
+        }
+    }
+    // No right a source handle lacked, and never WRITE (Rights::composed).
+    let rights = Rights::composed(held).ok_or(Error::AccessDenied)?;
+    if process.handles.lock().room() == 0 {
+        return Err(Error::TooManyHandles);
+    }
+    let mut object = MemoryObject::composed(&list)?;
+    // A program started from it gets its maker's limit, as from any
+    // object it made (process::load_limited).
+    object.limited_by(Arc::clone(&process.account));
+    object.made_at(process.sched_priority());
+    let handle = process.handles.lock().insert(Object::Memory(Arc::new(object)), rights);
+    handle
+}
+
 /// call::MEMORY_SEAL (J58): a memory object read-only for good.
 pub fn memory_seal(handle: Handle) -> Result<u64, Error> {
     let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
