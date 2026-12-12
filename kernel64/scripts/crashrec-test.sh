@@ -1,6 +1,6 @@
 #!/bin/sh
 # crashrec-test.sh - the last boot's crash, kept by the firmware (TheTaaJ
-# K224, journal entry NNN): the UEFI variable TaajCrash, read by the
+# K224, journal entry 390): the UEFI variable TaajCrash, read by the
 # loader, checked, deleted, and handed to the kernel.
 #
 #   usage: crashrec-test.sh x86_64 ISO_DIR BUILD_DIR
