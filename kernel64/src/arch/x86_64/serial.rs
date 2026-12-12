@@ -38,18 +38,21 @@ pub fn init() {
     }
 }
 
-fn write_byte(byte: u8) {
+/// Waits for the transmit FIFO to be empty, then puts `bytes` (at most
+/// FIFO_SIZE) in. Polled: the kernel's messages before the transmit
+/// interrupt is routed, and its last words, go this way.
+fn write_fifo(bytes: &[u8]) {
     // SAFETY: as for init - reading the status and writing the data
     // register are the UART's normal operation.
     unsafe {
-        // Wait until the UART can take another byte. With no UART
-        // present the port reads 0xFF, so this falls straight through
-        // rather than hanging a machine without a serial port.
+        // Wait until the FIFO is empty: then FIFO_SIZE bytes fit. With
+        // no UART present the port reads 0xFF, so this falls straight
+        // through rather than hanging a machine without a serial port.
         while inb(COM1 + LINE_STATUS) & LINE_STATUS_TX_EMPTY == 0 {
             core::hint::spin_loop();
         }
-        outb(COM1 + DATA, byte);
     }
+    fill(bytes);
 }
 
 /// Whether the transmit FIFO is empty: FIFO_SIZE bytes may be written
@@ -70,6 +73,10 @@ pub fn transmit_interrupt(on: bool) {
 
 /// Writes `bytes` (at most FIFO_SIZE, "\n" already made "\r\n") into
 /// an empty transmit FIFO, without waiting.
+///
+/// One `out` each. A `rep outsb` was tried (console-fast-1): under KVM it
+/// is no cheaper - KVM and QEMU still take the string a byte at a time,
+/// ~14 us a byte here, the same as a status read and an `out`.
 pub fn fill(bytes: &[u8]) {
     debug_assert!(bytes.len() <= FIFO_SIZE);
     for &byte in bytes {
@@ -78,12 +85,23 @@ pub fn fill(bytes: &[u8]) {
     }
 }
 
+/// Writes `bytes`, polled, a FIFO at a time ("\n" made "\r\n": terminals
+/// expect it; Rust strings use "\n").
 pub fn write_bytes(bytes: &[u8]) {
+    let mut out = [0u8; FIFO_SIZE];
+    let mut n = 0;
     for &byte in bytes {
-        // Terminals expect "\r\n"; Rust strings use "\n".
-        if byte == b'\n' {
-            write_byte(b'\r');
+        let need = if byte == b'\n' { 2 } else { 1 };
+        if n + need > FIFO_SIZE {
+            write_fifo(&out[..n]);
+            n = 0;
         }
-        write_byte(byte);
+        if byte == b'\n' {
+            out[n] = b'\r';
+            n += 1;
+        }
+        out[n] = byte;
+        n += 1;
     }
+    write_fifo(&out[..n]);
 }
