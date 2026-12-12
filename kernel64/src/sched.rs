@@ -1900,6 +1900,15 @@ impl Scheduler {
     fn switch_to(&self, cpu: usize, l: &mut Local, to: Arc<Rec>, priority: Priority, affinity: CpuSet) -> Option<Switch> {
         let from = l.current.id;
         let to_id = to.id;
+        // An interactive thread chosen on a CPU coming out of idle: the
+        // CPU's speed goes up at once (K157, perf::governor's boost), not
+        // after the windows the load rule takes to climb. Chosen, not
+        // woken: a woken thread another CPU takes boosts that one.
+        // Not for a thread that wakes periodically (the sound services):
+        // `perf::governor::Recent`.
+        if l.current.idle && i64::from(priority) <= abi::sched::INTERACTIVE {
+            crate::perf::GOVERNOR.ask_boost(cpu, to_id);
+        }
         to.rq.store(cpu, SeqCst);
         l.current = to;
         l.priority = priority;

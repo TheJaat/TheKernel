@@ -61,6 +61,19 @@ pub fn perf_features(hwp: bool) -> kernel64::perf::Features {
     kernel64::perf::Features { intel: cpu.intel, eist, hypervisor: cpu.hypervisor, hwp, ratio_min, ratio_max }
 }
 
+/// This CPU's speed (K157's P-states): `control`, an entry of the table
+/// power handed over (perf::TABLE, checked against this CPU), into
+/// IA32_PERF_CTL's low 16 bits. The rest of the MSR (bit 32, turbo's
+/// disengage) is kept as the firmware left it, as Linux's acpi-cpufreq
+/// does. Only where perf::TABLE has a table: Intel, EIST, no
+/// hypervisor, no HWP.
+pub fn set_perf_ctl(control: u32) {
+    let msr = kernel64::perf::IA32_PERF_CTL;
+    // SAFETY: the table was taken only where the MSR is there (above);
+    // its values were checked against MSR_PLATFORM_INFO's ratios.
+    unsafe { super::mmu::write_msr(msr, (super::mmu::read_msr(msr) & !0xFFFF) | u64::from(control & 0xFFFF)) }
+}
+
 /// This CPU's HWP request: the preference `epp`, and the maximum
 /// performance `max` (a ratio; 0: left as it is). HWP turned on first
 /// if it is off. Only where `energy::hwp` said so.

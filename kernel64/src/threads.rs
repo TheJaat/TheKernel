@@ -456,9 +456,43 @@ fn charge(cpu: usize, now: u64) {
     // on (K97) - its client's while it serves one that has one (K98).
     if let Some(policy) = try_policy() {
         policy.account(cpu, ran);
+        // The CPU's load, for its speed (K157): busy time, the idle
+        // thread's left out - exact at switches, and with ticks stopped.
+        if !policy.idling(cpu) {
+            kernel64::perf::GOVERNOR.busy(cpu, ran);
+        }
     }
     if let Some(context) = thread.client.as_ref().or(thread.context.as_ref().map(|(c, _)| c)) {
         context.charge(now, ran);
+    }
+}
+
+/// Chooses `cpu`'s speed (K157's P-states, kernel64::perf::governor):
+/// at its tick, and when it leaves its idle thread. Nothing at all
+/// unless a window is over or a boost was asked for; nothing without a
+/// table (none on AArch64, under HWP or a hypervisor); nothing while
+/// power writes one (`try_read` never waits). IA32_PERF_CTL is written
+/// only when the entry changes. Interrupts off, on `cpu` itself.
+fn choose_speed(cpu: usize, now: u64) {
+    use kernel64::perf;
+    // A boost the scheduler asked for, judged now: not for a thread
+    // that wakes periodically (perf::governor::Recent).
+    perf::GOVERNOR.take_asked(cpu, now, &perf::governor::RECENT);
+    if !perf::GOVERNOR.due(cpu, now) {
+        return;
+    }
+    // The version before the table: a table published in between is
+    // seen as new at the next look, never an old one as new.
+    let version = perf::TABLE.version();
+    let table = perf::TABLE.try_read().map(|(entries, count, limit)| (entries, count, limit, version));
+    let policy = perf::Policy::from_profile(crate::energies::profile());
+    match perf::GOVERNOR.decide(cpu, now, table, policy) {
+        Some(perf::Change::To { index, control }) => {
+            arch::energy::set_perf_ctl(control);
+            perf::RESIDENCY.switched(cpu, index, now);
+        }
+        Some(perf::Change::Stop) => perf::RESIDENCY.switched(cpu, perf::NONE, now),
+        None => {}
     }
 }
 
@@ -1135,7 +1169,9 @@ fn schedule_as(yielding: bool) {
     arch::timer_resume_ticks();
     let policy = policy();
     // Count the leaving thread's time before the policy names the next.
-    charge(cpu, crate::clock::monotonic());
+    let now = crate::clock::monotonic();
+    charge(cpu, now);
+    let was_idling = policy.idling(cpu);
     // Rule 1: marked before `pick_next` may queue it - from that moment
     // another CPU may take it, and must wait until it is saved.
     let leaving = here();
@@ -1165,6 +1201,12 @@ fn schedule_as(yielding: bool) {
         None => unsafe { (*leaving).leaving.store(false, Ordering::Release) },
         Some((Switch { to: arriving, .. }, from, to)) => {
             debug_assert_eq!(from, leaving as usize);
+            // Out of idle: the speed for the work (K157) - the boost
+            // for an interactive thread, or the window that ran out
+            // while the CPU slept without ticks.
+            if was_idling {
+                choose_speed(cpu, now);
+            }
             // A program may change its own thread pointer on AArch64
             // (TPIDR_EL0 is writable at EL0): what it holds now is the
             // leaving thread's. On x86_64 only `set_pointer` changes it,
@@ -1360,7 +1402,9 @@ pub fn on_tick() {
     if let Some(policy) = try_policy() {
         let cpu = arch::cpu();
         count_if_busy(policy);
-        charge(cpu, crate::clock::monotonic());
+        let now = crate::clock::monotonic();
+        charge(cpu, now);
+        choose_speed(cpu, now);
         policy.tick(now_ns(), cpu);
         sync_release_at_tick(policy, cpu);
         // Sleepers whose time came: this CPU keeps the time for all,
@@ -1376,7 +1420,9 @@ pub fn on_tick_elsewhere() {
         let cpu = arch::cpu();
         TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
         count_if_busy(policy);
-        charge(cpu, crate::clock::monotonic());
+        let now = crate::clock::monotonic();
+        charge(cpu, now);
+        choose_speed(cpu, now);
         // Any CPU's tick wakes whoever is due (K24): a sleeper's own CPU
         // may be this one, and its timer set for it.
         policy.wake_sleepers(now_ns(), cpu);
