@@ -119,12 +119,25 @@ struct Thread {
     /// Rule 1: set while a CPU is switching away from this thread and has
     /// not yet saved it; a CPU that is to load it waits for it to clear.
     leaving: AtomicBool,
+    /// A kernel thread that uses the vector registers after all, so the
+    /// switch saves and loads them as a program thread's (`spawn_fp`).
+    /// Only hardfloat-1's self-test (selftest/fpu.rs) makes one: it fills
+    /// the registers in kernel threads to prove the switch keeps them.
+    /// Every other kernel thread is skipped (K254, `arch::SKIP_SAVE`).
+    /// Set before the thread is queued, never changed.
+    own_fp: bool,
 }
 
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
+    }
+
+    /// Whether the switch saves and loads its vector registers: a
+    /// program's thread, or a kernel thread made by `spawn_fp`.
+    fn keeps_fp(&self) -> bool {
+        self.process.is_some() || self.own_fp
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -710,6 +723,16 @@ pub fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) -> ThreadId 
     spawn_in(None, name, f)
 }
 
+/// Starts `f` on a new kernel thread whose vector registers are its own:
+/// saved and loaded at every switch, and the reset state at its start,
+/// as a program thread's. For hardfloat-1's self-test only - the kernel
+/// is built soft float, and an ordinary kernel thread's registers are
+/// neither saved nor loaded (K254), so it would find whatever the last
+/// thread on its CPU left in them, and lose its own at every switch.
+pub fn spawn_fp(name: &'static str, f: impl FnOnce() + Send + 'static) -> ThreadId {
+    spawn_thread(None, name, 0, true, f).expect("out of kernel stacks")
+}
+
 /// Starts `f` on a new thread in `process`'s address space (or the
 /// kernel's, for None).
 pub fn spawn_in(
@@ -729,6 +752,19 @@ pub fn try_spawn_in(
     pointer: u64,
     f: impl FnOnce() + Send + 'static,
 ) -> Option<ThreadId> {
+    spawn_thread(process, name, pointer, false, f)
+}
+
+/// `try_spawn_in`, and `own_fp` for `spawn_fp`: set here, before the
+/// thread is queued, so that its very first arrival loads its reset
+/// registers (another CPU may run it at once).
+fn spawn_thread(
+    process: Option<Arc<Process>>,
+    name: &'static str,
+    pointer: u64,
+    own_fp: bool,
+    f: impl FnOnce() + Send + 'static,
+) -> Option<ThreadId> {
     let stack = mm::allocate_stack()?;
     // SAFETY: a freshly mapped stack, nobody else's.
     let rsp = unsafe { context::initial_stack(stack.top()) };
@@ -742,7 +778,8 @@ pub fn try_spawn_in(
     if let Some(process) = &process {
         process.thread_made();
     }
-    let thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
+    let mut thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
+    thread.own_fp = own_fp;
     let handle = thread.handle();
     let id = {
         let mut guard = THREADS.lock();
@@ -1397,10 +1434,13 @@ fn schedule_as(yielding: bool) {
             // CPU keeps the last program thread's, saved when it left
             // (arch::SKIP_SAVE). Most often the idle thread: a CPU that
             // idles between two program threads saves and loads one set,
-            // not two (K254).
+            // not two (K254). Except the self-test's kernel threads that
+            // do use them (`spawn_fp`, `keeps_fp`): skipped, a new one
+            // found the last thread's registers, not the reset state,
+            // and every boot stopped in selftest/fpu.rs (night-b2).
             // SAFETY: as above: the leaving thread is still this CPU's.
-            let skip = if unsafe { (*leaving).process.is_none() } { arch::SKIP_SAVE } else { 0 }
-                | if next.process.is_none() { arch::SKIP_LOAD } else { 0 };
+            let skip = if unsafe { (*leaving).keeps_fp() } { 0 } else { arch::SKIP_SAVE }
+                | if next.keeps_fp() { 0 } else { arch::SKIP_LOAD };
             let root = next.process.as_ref().map_or_else(mm::kernel_root, |p| p.root());
             // The next thread's world: its kernel stack for entries from
             // user mode, and its address space. Both are safe to change
