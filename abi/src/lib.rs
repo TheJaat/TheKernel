@@ -2988,6 +2988,40 @@ pub mod power {
     pub const BATTERIES: u8 = 7;
     /// The shell's `battery`, on init's power channel.
     pub const ASK_BATTERY: &[u8] = b"battery";
+    /// A program on "power.watch" (K159), passed on by init to power
+    /// as it is: one handle, the channel power tells EVENTs on, from now
+    /// until it is closed. power first tells the state as it is (one
+    /// EVENT for each lid, the source and the batteries), then each
+    /// change.
+    pub const WATCH: u8 = 8;
+    /// power to a watcher (protocols::power::Event): `kind` (EVENT_*),
+    /// `value`, and a line to show.
+    pub const EVENT: u8 = 9;
+    /// EVENT's kinds. The power button was pressed (value 0).
+    pub const EVENT_BUTTON: u8 = 1;
+    /// A lid: value 1 open, 0 closed.
+    pub const EVENT_LID: u8 = 2;
+    /// The power source: value 1 mains, 2 the battery (as Batteries'
+    /// `source`).
+    pub const EVENT_SOURCE: u8 = 3;
+    /// The batteries' charge, all of them together: value the percent.
+    /// Told when it moves to another step of 5, and at the low and
+    /// critical levels (BATTERY_LOW, BATTERY_CRITICAL) at once.
+    pub const EVENT_BATTERY: u8 = 4;
+    /// The machine is about to suspend (value 0) - S3, asked or by the
+    /// lid; told before the devices are put to sleep.
+    pub const EVENT_SUSPENDING: u8 = 5;
+    /// Back from suspend (value 1), or a suspend that did not happen
+    /// (value 0, the text says why).
+    pub const EVENT_WOKE: u8 = 6;
+    /// A thermal zone at a trip point: value the tenths of a degree
+    /// Celsius; the text names the zone and the trip.
+    pub const EVENT_THERMAL: u8 = 7;
+    /// The levels EVENT_BATTERY is told at as soon as they are reached,
+    /// on battery: a desktop warns at the first, and should save at the
+    /// second.
+    pub const BATTERY_LOW: u8 = 10;
+    pub const BATTERY_CRITICAL: u8 = 5;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
