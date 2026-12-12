@@ -9,6 +9,12 @@
 #                    x86_64-unknown-none at -C opt-level=3, against Rust's
 #                    own core, alloc and compiler_builtins of the release:
 #                    the rlib is the host's rustc 1.100.0's, byte for byte
+#   with files rustc ... empty
+#                    an empty crate (`#![no_std]` alone) - rustc's fixed
+#                    cost per run, its wall time said (rustc-startup-1:
+#                    1.1 s before, mostly core's 68 MB of metadata read a
+#                    message at a time); a fault only past EMPTY_MAX
+#                    seconds, which is generous: it is there to be seen
 #
 #   usage: rustc-test.sh IMAGE DISK LOG RUSTC
 #   ARCH, in the environment: x86_64 (the default) or aarch64 - the
@@ -45,8 +51,8 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 ARCH=${ARCH:-x86_64}
 case $ARCH in
-x86_64) WAIT='~~ ~~ ~~' ;;
-aarch64) WAIT='~~ ~~ ~~ ~~ ~~ ~~' ;;
+x86_64) WAIT='~~ ~~ ~~' EMPTY_MAX=${EMPTY_MAX:-10} ;;
+aarch64) WAIT='~~ ~~ ~~ ~~ ~~ ~~' EMPTY_MAX=${EMPTY_MAX:-120} ;;
 *) echo "FAIL: ARCH is x86_64 or aarch64, not $ARCH"; exit 1 ;;
 esac
 REF_RUSTC=${REF_RUSTC:-rustup run 1.100.0 rustc}
@@ -92,8 +98,10 @@ done
 for src in "$ROOT"/taajfs/src/*.rs; do
     put "src/taajfs/$(basename "$src")" "$src"
 done
+printf '#![no_std]\n' > "$WORK/empty.rs"
+put src/empty.rs "$WORK/empty.rs"
 
-KEYS="see:[shell],ready $(keys 'rustc -vV') ret ~ $(keys "time with files rustc $FLAGS --remap-path-prefix=/src/taajfs=/src/taajfs -o /out/libtaajfs.rlib /src/taajfs/lib.rs") ret $WAIT $(keys 'echo == end ==') ret ~"
+KEYS="see:[shell],ready $(keys 'rustc -vV') ret ~ $(keys "time with files rustc $FLAGS --remap-path-prefix=/src/taajfs=/src/taajfs -o /out/libtaajfs.rlib /src/taajfs/lib.rs") ret $WAIT $(keys "time with files rustc --crate-type rlib --crate-name empty --target $TARGET -o /out/libempty.rlib /src/empty.rs") ret ~~ ~~ $(keys 'echo == end ==') ret ~"
 echo "Booting $ARCH: rustc, on TheTaaJ (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" SLOTS=3 MEMORY=2G QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
@@ -108,7 +116,7 @@ has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 grep -aq 'panicked at' "$LOG.text" && fail "rustc panicked: $(grep -a -A1 'panicked at' "$LOG.text" | tail -1)"
 grep -aq '^error' "$LOG.text" && fail "rustc said: $(grep -a '^error' "$LOG.text" | head -1)"
-[ "$(grep -ac '"rustc" exited with code 0$' "$LOG.text")" = 2 ] || fail "rustc did not end with 0 both times"
+[ "$(grep -ac '"rustc" exited with code 0$' "$LOG.text")" = 3 ] || fail "rustc did not end with 0 all three times"
 
 # rustc -vV: the lines from its first to LLVM's.
 sed -n '/^rustc 1\.100\.0 /,/^LLVM version: /p' "$LOG.text" > "$WORK/version"
@@ -118,6 +126,10 @@ cmp -s "$WORK/version" "$WORK/host/version" \
 "$TFSTOOL" get "$DISK" out/libtaajfs.rlib > "$WORK/libtaajfs.rlib" || fail "no /out/libtaajfs.rlib on the disk"
 cmp -s "$WORK/libtaajfs.rlib" "$WORK/host/libtaajfs.rlib" \
     || fail "taajfs compiled on TheTaaJ is not the host's ($(wc -c < "$WORK/libtaajfs.rlib") and $(wc -c < "$WORK/host/libtaajfs.rlib") bytes; both in $WORK)"
+# The empty crate's time: the second `time`'s (rustc -vV is not timed).
+EMPTY=$(grep -aEo '^took [0-9.]+ s' "$LOG.text" | sed -n 2p | sed 's/took //; s/ s$//')
+[ -n "$EMPTY" ] || fail "no time for the empty crate"
+awk -v t="$EMPTY" -v max="$EMPTY_MAX" 'BEGIN { exit !(t <= max) }' || fail "the empty crate took $EMPTY s, more than $EMPTY_MAX"
 cat "$WORK/version"
-echo "$ARCH: rustc 1.100.0 on TheTaaJ - rustc -vV the host's; taajfs ($(cat "$ROOT"/taajfs/src/*.rs | wc -l) lines) compiled there for $TARGET in $(grep -aEo '^took [0-9.]+ s' "$LOG.text" | head -1 | sed 's/took //'), $(wc -c < "$WORK/libtaajfs.rlib") bytes, the host's rustc's byte for byte"
+echo "$ARCH: rustc 1.100.0 on TheTaaJ - rustc -vV the host's; taajfs ($(cat "$ROOT"/taajfs/src/*.rs | wc -l) lines) compiled there for $TARGET in $(grep -aEo '^took [0-9.]+ s' "$LOG.text" | head -1 | sed 's/took //'), $(wc -c < "$WORK/libtaajfs.rlib") bytes, the host's rustc's byte for byte; an empty crate in $EMPTY s"
 rm -rf "$WORK"
