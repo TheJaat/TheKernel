@@ -79,13 +79,15 @@ use kernel64::xstate::{How, AVX, AVX512, SSE, X87};
 /// fxsave64, 1 xsave64, 2 xsavec64 - a byte, for switch_context's `cmp`.
 /// And XCR0: set on the boot CPU, copied to each CPU started later
 /// (`enable_fpu_here`).
-static XSAVE: AtomicU8 = AtomicU8::new(0);
+/// (pub(super): the hibernation image's save and restore, power-4, read it
+/// as switch_context does.)
+pub(super) static XSAVE: AtomicU8 = AtomicU8::new(0);
 const SAVE_XSAVE: u8 = 1;
 const SAVE_XSAVEC: u8 = 2;
 static XCR0: AtomicU64 = AtomicU64::new(X87 | SSE);
 /// The block's size, a multiple of 64: CPUID's for XCR0's parts, or
 /// fxsave64's 512. Read by switch_context.
-static AREA: AtomicU64 = AtomicU64::new(LEGACY_AREA);
+pub(super) static AREA: AtomicU64 = AtomicU64::new(LEGACY_AREA);
 
 const CR0_MP: u64 = 1 << 1;
 const CR0_EM: u64 = 1 << 2;

@@ -68,6 +68,15 @@ fn line() -> (u64, u64, u64) {
 }
 
 /// Nanoseconds since `start`; 0 before it.
+/// After a resume (K245, power-4): the counter under the clock is the
+/// new boot's, so the clock is set to go on from `ns`, where it was when
+/// the snapshot was made - sleeps and deadlines keep their meaning.
+pub fn resume_at(ns: u64) {
+    let hz = HZ.load(Ordering::Acquire);
+    let counted = (u128::from(ns) * u128::from(hz) / u128::from(NANOS)) as u64;
+    START.store(arch::clock().wrapping_sub(counted), Ordering::Relaxed);
+}
+
 pub fn monotonic() -> u64 {
     let (at, ns, hz) = line();
     if hz == 0 {

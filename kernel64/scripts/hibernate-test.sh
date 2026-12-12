@@ -22,7 +22,7 @@ LOG=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2)"
+    echo "FAIL: $1 (logs: $LOG.1 to $LOG.4)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -35,20 +35,44 @@ printf 'this disk is a test disk: hibernate may write var/hibernate\n' > "$LOG.m
 "$TFSTOOL" put "$DISK" hibernate-test "$LOG.mark" > /dev/null || fail "cannot mark the disk"
 
 echo "Booting x86_64 to write an image of memory (log: $LOG.1)..."
-STEPS="$(keys 'hibernate image tea-for-two') ret ~~~~~~ $(keys 'hibernate check tea-for-two') ret ~~~~~~ $(keys 'poweroff') ret ~~"
+# The shell's variable is the state that must survive: set before the
+# image, echoed after the resume (boot 3) by the same shell process.
+STEPS="$(keys 'KEPT=tea-and-cake') ret ~ $(keys 'hibernate image tea-for-two') ret ~~~~~~ $(keys 'hibernate check tea-for-two') ret ~~~~~~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write an image"
 has "$LOG.1" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the image did not check on the boot that wrote it"
 WRITTEN=$(text "$LOG.1" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
 
 echo "Booting again to check it (log: $LOG.2)..."
-STEPS="$(keys 'hibernate check tea-for-two') ret ~~~~~~ $(keys 'hibernate check tea-for-three') ret ~~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'rm hibernate-test') ret ~ $(keys 'hibernate check tea-for-two') ret ~"
+STEPS="$(keys 'hibernate check tea-for-two') ret ~~~~~~ $(keys 'hibernate check tea-for-three') ret ~~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate resume tea-for-two') ret ~~"
 DISK=$DISK SMP=2 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
 has "$LOG.2" "^hibernate: /var/hibernate holds a whole image - $WRITTEN pages of a 25[0-9] MiB machine, every page.s seal checked\$" "the image did not check after the power was off"
 has "$LOG.2" '^hibernate: /var/hibernate: the passphrase is not the image.s, or its header was changed$' "a wrong passphrase was not refused"
 has "$LOG.2" '^hibernate: more than one CPU runs' "a snapshot with two CPUs was not refused"
-has "$LOG.2" '^hibernate: this is not a test disk' "a disk without the mark was not left alone"
-for l in "$LOG.1" "$LOG.2"; do
+has "$LOG.2" '^hibernate: more than one CPU runs - an image is resumed with one' "a resume with two CPUs was not refused"
+
+# Boot 3 (power-4): resumed. A wrong passphrase first (nothing done),
+# then the right one: the kernel restores the image and the first
+# boot's kernel, shell and `hibernate image` go on - which prints its
+# "resumed" line, and the shell still has KEPT.
+echo "Booting again to resume it (log: $LOG.3)..."
+STEPS="$(keys 'hibernate resume tea-for-three') ret ~~ $(keys 'hibernate resume tea-for-two') ret see~~:hibernate:,resumed ~ $(keys 'echo the shell kept $KEPT') ret ~"
+DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
+has "$LOG.3" '^hibernate: /var/hibernate: the passphrase is not the image.s, or its header was changed$' "a wrong passphrase was not refused at resume"
+has "$LOG.3" "^hibernate: $WRITTEN pages opened and checked; /var/hibernate put aside" "the image was not opened for the resume"
+has "$LOG.3" '^\[hibernate\] restoring [0-9]+ pages: this boot ends here' "the kernel did not restore the image"
+has "$LOG.3" '^\[hibernate\] resumed: the snapshot made at [0-9]+ ms of uptime goes on' "the image's kernel did not go on"
+has "$LOG.3" '^hibernate: resumed - this machine is back where it was when the image was made$' "the program that made the image did not go on"
+has "$LOG.3" '^the shell kept tea-and-cake$' "the shell did not keep its variable through the resume"
+
+# Boot 4: the image was used once; and a disk without the mark is left
+# alone.
+echo "Booting a fourth time: no image left, and no mark (log: $LOG.4)..."
+STEPS="$(keys 'hibernate check tea-for-two') ret ~~ $(keys 'rm hibernate-test') ret ~ $(keys 'hibernate resume tea-for-two') ret ~"
+DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 180 > /dev/null 2> "$LOG.4.err"
+has "$LOG.4" '^hibernate: no image in /var/hibernate$' "the image was left to be resumed again"
+has "$LOG.4" '^hibernate: this is not a test disk' "a disk without the mark was not left alone"
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "hibernate-test: an image of $WRITTEN pages written, and checked again after the power was off"
+echo "hibernate-test: an image of $WRITTEN pages written, checked after the power was off, and resumed - the shell kept its variable"

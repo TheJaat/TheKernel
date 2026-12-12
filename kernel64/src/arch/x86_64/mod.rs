@@ -23,6 +23,7 @@ pub mod spec;
 pub mod split;
 pub mod syscall;
 pub mod energy;
+pub mod hibernate;
 pub mod thermal;
 
 pub use gdt::set_io_bitmap;
