@@ -68,4 +68,5 @@ pub mod riscviommu;
 pub mod symbols;
 pub mod tscrate;
 pub mod energy;
+pub mod hibernate;
 pub mod thermal;
