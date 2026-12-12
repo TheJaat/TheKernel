@@ -75,6 +75,14 @@ step() { # step NAME COMMAND...
 }
 
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
+# The size the drivers must report, worked out from the image (night-b3):
+# not written here as 24576 sectors, since make-test-disk's size
+# (TEST_DISK_BLOCKS) grows with the programs - it went from 12 to 16 MiB
+# when night-b3's branches (sh-1, git-1, ninja-1: more of libc in each C
+# program, about 50 KiB a tool) left a new disk 35 blocks free.
+SECTORS=$(( $(stat -c %s "$DISK") / 512 ))
+KIB=$(( SECTORS / 2 ))
+MIB=$(( KIB / 1024 ))
 
 GIC_MACHINE=
 MESSAGES='^\[irq\] v2m frame at 0x8020000: device messages raise interrupts [0-9]+ to [0-9]+$'
@@ -181,7 +189,7 @@ for machine in ahci nvme usb legacy; do
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the disk"
-    has $machine info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the disk's size is wrong"
+    has $machine info '^disk: '"$SECTORS"' sectors of 512 bytes \('"$KIB"' KiB\)$' "the disk's size is wrong"
     has $machine check '^disk check: all [0-9]+ checks passed$' "disk check failed"
     has $machine files '^Hello from the host$' "a file on the disk could not be read"
     has $machine files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
@@ -228,7 +236,7 @@ done
 # a message.
 logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 5\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI' \
     "ahci was not given the controller's registers and a message interrupt"
-logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, 32768 sectors \(16 MiB\), .*MSI' \
+logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, '"$SECTORS"' sectors \('"$MIB"' MiB\), .*MSI' \
     "ahci did not find the disk on port 0"
 logged nvme '^\[nvme\] 03:00\.0 [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "nvme was not given the controller's registers and an MSI-X interrupt"
@@ -239,6 +247,6 @@ logged usb '^\[usb\] xHCI .*, MSI-X interrupts$' "the xHCI controller's MSI-X wa
 # the first page is the PC's legacy ports), and driven through them.
 logged legacy '^\[blk\] 01:00\.0 1af4:1001: ports 0x1000\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "the legacy virtio disk was not given its ports in the bridge's I/O window"
-logged legacy '^\[blk\] virtio disk at 01:00\.0: 32768 sectors \(16384 KiB\).*MSI-X interrupts$' "blk did not drive the legacy virtio disk through its ports"
+logged legacy '^\[blk\] virtio disk at 01:00\.0: '"$SECTORS"' sectors \('"$KIB"' KiB\).*MSI-X interrupts$' "blk did not drive the legacy virtio disk through its ports"
 
 echo "PCI Express on AArch64$HOW: the bus from the device tree, bridges numbered and BARs placed by the kernel (ahci behind a root port, nvme behind a switch, a legacy virtio disk's ports in a root port's I/O window), interrupts as messages; ahci, nvme, usb (xHCI, a stick) and blk (legacy virtio, through ports) each drove the system's disk - its size, disk check, files read and written, a program loaded - and the host read back what was written"
