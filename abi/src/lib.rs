@@ -1801,6 +1801,21 @@ pub const CHANNEL_QUEUE_MAX: usize = 32;
 /// The longest command line the kernel hands init, in bytes (as the
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
 pub const COMMAND_LINE_MAX: usize = 127;
+
+/// The disk booted from, as the kernel hands it to init ("bootdisk") and
+/// init lends it to usbstorage (K78): its kind (`BOOT_DISK_MBR`, the MBR's
+/// disk signature, or `BOOT_DISK_GPT`, GPT's disk GUID; 0 none), how
+/// many of the 16 bytes after are the identity (4 or 16), and they.
+pub const BOOT_DISK_SIZE: usize = 18;
+pub const BOOT_DISK_MBR: u8 = 1;
+pub const BOOT_DISK_GPT: u8 = 2;
+/// After those 18 bytes (usb-volid-1): the boot disk's TaajFS volume id
+/// - a length byte (16; 0, or a record that stops before it: none) and
+/// the 16 bytes. A kernel of before sends 18 bytes, an init of before
+/// keeps 18: either way the id is simply not there.
+pub const BOOT_VOLUME_AT: usize = BOOT_DISK_SIZE;
+pub const BOOT_VOLUME_SIZE: usize = 16;
+pub const BOOT_RECORD_SIZE: usize = BOOT_VOLUME_AT + 1 + BOOT_VOLUME_SIZE;
 /// Most startup handles a process may be given, and most processes one
 /// process_wait may watch. Was 8, which the display reached (its screen,
 /// messages, pings, keys, windows, the terminal's link, the window

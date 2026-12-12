@@ -243,7 +243,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         Some(Ok(tree)) if threads_run && !noinit => crate::ramfb(tree),
         _ => None,
     };
-    if threads_run && !noinit && crate::start_init(&machine, screen, handed) {
+    // No boot record on RISC-V yet (K78's boot disk, usb-volid-1): its
+    // loader passes none. night-b11's merge: start_init, shared with
+    // AArch64, took the record after RISC-V's call was written.
+    if threads_run && !noinit && crate::start_init(&machine, screen, handed, None) {
         crate::idle()
     }
     kprintln!();
