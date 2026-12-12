@@ -35,7 +35,9 @@
 #   dyntls, libtls.so
 #                  thread-locals in a program and in its library (shlib-3):
 #                  one block, the library's reached by __tls_get_addr
-#                  (x86_64) or a TLS descriptor (AArch64), in two threads
+#                  (x86_64) or a TLS descriptor (AArch64), in two threads;
+#                  and libtls.so's constructor and destructor run in the
+#                  image's order (shlib-4)
 #
 # TheTaaJ runs:
 #
@@ -239,6 +241,9 @@ has dclib '\[imaged\] linked /dclib with libc.so ahead of time' "imaged did not 
 # shlib-3: thread-locals of the program and of libtls.so in one block.
 has dyntls '\[imaged\] linked /dyntls with libtls.so, libc.so ahead of time' "imaged did not link dyntls with libtls.so and libc.so"
 has dyntls '^dyntls: thread-locals right' "dyntls's thread-locals were wrong: $(part dyntls | grep -a '^dyntls:' | head -1)"
+# shlib-4: libtls.so's constructor ran before dyntls's (dyntls checks it,
+# above), and its destructor after main returned.
+has dyntls 'libtls: its destructor ran' "libtls.so's destructor did not run (shlib-4)"
 # spawn-5: both images composed of libc.so's own pages - the same
 # frames, from imaged's one sealed copy of it - and a few of their own.
 has spawned "\[imaged\] linked /dchello with libc.so ahead of time: .*, [1-9][0-9]* of [0-9]+ pages the libraries' own, [0-9]+ its own" "dchello's image does not share libc.so's pages (spawn-5)"
