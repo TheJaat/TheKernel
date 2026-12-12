@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-use kernel64::pci::{Address, ConfigSpace};
+use kernel64::pci::Address;
 
 use super::mmu::read_msr;
 
@@ -102,35 +102,67 @@ extern "C" fn enter(sleep: *mut u8) -> u64 {
     1
 }
 
-/// One PCI function's header (the first 64 bytes), as before the sleep.
+/// One PCI function's configuration (all 256 bytes: the header, and
+/// the capabilities - MSI's address among them), as before the sleep;
+/// and its power management, if it is an endpoint that has it (K83).
 struct Header {
     address: Address,
-    words: [u32; 16],
+    words: [u32; 64],
+    pm: Option<kernel64::pci::PowerManagement>,
 }
 
 fn save_pci(config: &mut super::pci::Config) -> Vec<Header> {
     kernel64::pci::scan(config)
         .into_iter()
-        .map(|d| {
-            let mut words = [0u32; 16];
-            for (i, w) in words.iter_mut().enumerate() {
-                *w = config.read32(d.address, (i * 4) as u8);
-            }
-            Header { address: d.address, words }
+        .map(|d| Header {
+            address: d.address,
+            words: kernel64::pci::save_config(config, d.address),
+            // Endpoints only: a bridge in D3hot would take the
+            // functions behind it with it, before they are put there.
+            pm: if d.header_type & 0x7F == 0 { kernel64::pci::power_management(config, d.address) } else { None },
         })
         .collect()
 }
 
-/// The headers written back: the BARs and the rest first, the command
-/// register (decoding, bus mastering) last, so a device decodes only
-/// once its addresses are right. The ids and status are not written.
-fn restore_pci(config: &mut super::pci::Config, saved: &[Header]) {
+/// Every endpoint with power management to D3hot (devpower-1), as an
+/// operating system does before S3 - the firmware may cut its power, and
+/// a device asleep first stops cleanly. Interrupts off: busy-waits the
+/// 10 ms once for all.
+fn pci_to_sleep(config: &mut super::pci::Config, saved: &[Header]) -> usize {
+    let mut asleep = 0;
     for h in saved {
-        for i in (4..16).rev() {
-            config.write32(h.address, (i * 4) as u8, h.words[i]);
+        if let Some(pm) = &h.pm {
+            if kernel64::pci::set_power_state(config, h.address, pm, kernel64::pci::D3HOT) {
+                asleep += 1;
+            }
         }
-        config.write32(h.address, 0x0C, h.words[3]);
-        config.write32(h.address, 0x04, h.words[1] & 0xFFFF);
+    }
+    if asleep > 0 {
+        super::delay_us(kernel64::pci::transition_wait_us(kernel64::pci::D0, kernel64::pci::D3HOT));
+    }
+    asleep
+}
+
+/// After the sleep (or when it did not happen): each endpoint back in
+/// D0 (QEMU's reset put them there; a real board's may not have), the
+/// 10 ms waited, then every function's configuration written back -
+/// the capabilities, then the header with the command register last
+/// (kernel64::pci::restore_config).
+fn restore_pci(config: &mut super::pci::Config, saved: &[Header]) {
+    let mut woke = false;
+    for h in saved {
+        if let Some(pm) = &h.pm {
+            if kernel64::pci::power_state(config, h.address, pm) != kernel64::pci::D0 {
+                kernel64::pci::set_power_state(config, h.address, pm, kernel64::pci::D0);
+                woke = true;
+            }
+        }
+    }
+    if woke {
+        super::delay_us(kernel64::pci::transition_wait_us(kernel64::pci::D3HOT, kernel64::pci::D0));
+    }
+    for h in saved {
+        kernel64::pci::restore_config(config, h.address, &h.words);
     }
 }
 
@@ -366,12 +398,15 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
             return Err(why);
         }
     }
+    // The devices to D3hot (K83), now that nothing runs to use them.
+    let asleep = pci_to_sleep(&mut config, &headers);
     let before_tsc = super::tsc();
     // SAFETY: interrupts off, one CPU (the caller's word); `enter`
     // switches nothing and returns only if the sleep did not happen.
     let result = unsafe { super::hibernate::save(enter, (&raw mut plan).cast()) };
     if result != super::hibernate::RESUMED {
         kernel64::acpi::set_waking_vector(facs_bytes(), 0);
+        restore_pci(&mut config, &headers);
         unpark_others(stack);
         super::platform::restore_routes(&routes);
         super::restore_interrupts(were_enabled);
@@ -402,5 +437,6 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     if others > 0 {
         kprintln!("[acpi] suspend: {back} of {others} other CPUs parked and started again");
     }
+    kprintln!("[acpi] suspend: {asleep} PCI devices were put in D3hot, and every function's configuration written back");
     Ok(slept)
 }

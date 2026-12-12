@@ -271,6 +271,67 @@ fn pci_address(device: &Device) -> Option<Address> {
     }
 }
 
+/// Functions put in a lower power state by their drivers (K83), each
+/// with its configuration as it was in D0: written back when it comes
+/// out, if the change reset it.
+static ASLEEP: kernel64::sync::SpinLock<Vec<(Address, [u32; 64])>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// abi::device::POWER (K83, devpower-1): the function to D-state
+/// `state` (D0 or D3hot; D1/D2 where it has them). Its state before.
+/// Waits as long as the change needs (10 ms around D3hot), so the
+/// driver may use the device as soon as this returns; going back to
+/// D0, a function the change reset gets its configuration back (its
+/// BARs, command register and MSI). NotFound for a function without
+/// power management.
+pub fn set_power(device: &Device, state: u64) -> Result<u64, Error> {
+    let address = pci_address(device).ok_or(Error::NotFound)?;
+    let state = u8::try_from(state).map_err(|_| Error::InvalidArgument)?;
+    power(address, state).map(u64::from)
+}
+
+fn power(address: Address, state: u8) -> Result<u8, Error> {
+    let mut config = Config;
+    let pm = pci::power_management(&mut config, address).ok_or(Error::NotFound)?;
+    let from = pci::power_state(&mut config, address, &pm);
+    if from == state {
+        return Ok(from);
+    }
+    if from == pci::D0 {
+        let saved = pci::save_config(&mut config, address);
+        let mut asleep = ASLEEP.lock();
+        asleep.retain(|(at, _)| *at != address);
+        asleep.push((address, saved));
+    }
+    if !pci::set_power_state(&mut config, address, &pm, state) {
+        return Err(Error::InvalidArgument);
+    }
+    let wait = pci::transition_wait_us(from, state);
+    if wait > 0 {
+        // Ticks of 10 ms: one more than the wait, so never less.
+        crate::threads::sleep(wait.div_ceil(10_000) + 1);
+    }
+    if state == pci::D0 {
+        let saved = {
+            let mut asleep = ASLEEP.lock();
+            let at = asleep.iter().position(|(at, _)| *at == address);
+            at.map(|n| asleep.swap_remove(n).1)
+        };
+        if let (Some(saved), false) = (saved, pm.no_soft_reset) {
+            pci::restore_config(&mut config, address, &saved);
+        }
+    }
+    kprintln!("[pci] {address}: D{from} -> D{state}, for its driver");
+    Ok(from)
+}
+
+/// A function its driver left asleep (it ended, or was restarted) is
+/// woken before its BARs are handed again: a new driver finds it on.
+fn wake_if_asleep(address: Address) {
+    if ASLEEP.lock().iter().any(|(at, _)| *at == address) {
+        let _ = power(address, pci::D0);
+    }
+}
+
 /// abi::device::CONFIG_READ.
 pub fn config_read(address: Address, offset: u64, width: u64) -> Result<u64, Error> {
     if !matches!(width, 1 | 2 | 4) || offset % width != 0 || offset + width > 256 {
@@ -285,6 +346,7 @@ pub fn config_read(address: Address, offset: u64, width: u64) -> Result<u64, Err
 /// abi::device::BAR.
 pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
     let address = pci_address(device).ok_or(Error::InvalidArgument)?;
+    wake_if_asleep(address);
     let found = BARS.lock().iter().find(|(at, _)| *at == address).map(|(_, bars)| kernel64::nospec::get(bars, n as usize).copied().flatten());
     let Some(Some(found)) = found else {
         return Err(Error::InvalidArgument);
