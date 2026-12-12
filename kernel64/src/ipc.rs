@@ -1763,8 +1763,27 @@ pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error>
     if profile != abi::energy::KEEP && !crate::energies::set_profile(profile) {
         return Err(Error::InvalidArgument);
     }
-    process::copy_to_user(out, &words_to_bytes(&crate::energies::info()))?;
-    Ok(abi::energy::WORDS as u64)
+    // The longer reply (idle-stats-1) if the reader asks for it in the
+    // first word of `out`, with the room it has; old readers zero it.
+    let asked = process::copy_from_user(out, 8)?;
+    let first = u64::from_le_bytes(asked[..8].try_into().unwrap_or([0; 8]));
+    let mut words = crate::energies::info().to_vec();
+    if first & abi::energy::IDLE_ASK_MASK == abi::energy::IDLE_ASK {
+        let room = (first & 0xFFFF_FFFF) as usize;
+        words.extend(idle_stats(room.min(kernel64::smp::MAX_CPUS)));
+    }
+    process::copy_to_user(out, &words_to_bytes(&words))?;
+    Ok(words.len() as u64)
+}
+
+/// The idle states' counters (idle-stats-1, Track A's idle-loop-1): the
+/// table in force, and each CPU's.
+fn idle_stats(room: usize) -> Vec<u64> {
+    #[cfg(target_arch = "x86_64")]
+    let tsc_hz = crate::arch::platform::tsc_hz();
+    #[cfg(not(target_arch = "x86_64"))]
+    let tsc_hz = 0;
+    kernel64::idle::stats_words(kernel64::idle::TABLE.try_read(), crate::threads::cpus(), room, tsc_hz, crate::threads::idle_states_on)
 }
 
 /// The system handle with DEBUG: HIBERNATE_SNAPSHOT and _RESTORE read

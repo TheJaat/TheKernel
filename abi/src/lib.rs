@@ -734,6 +734,28 @@ pub mod energy {
     pub const FLAG_ON_BATTERY: u64 = 1 << 1;
     pub const FLAG_SOURCE_KNOWN: u64 = 1 << 2;
     pub const FLAG_SLOWED: u64 = 1 << 3;
+
+    /// The longer reply (idle-stats-1, K157): a reader that puts
+    /// `IDLE_ASK | cpus` in the first word of `out` - room for `cpus`
+    /// CPUs' counters - gets, after the WORDS words, the idle states'
+    /// counters: IDLE_HEADER words (IDLE_VERSION, the CPUs there are,
+    /// the CPUs reported, the states in force, then for each of
+    /// abi::idle::ENTRIES_MAX states its kind, mwait hint and exit
+    /// latency in microseconds) and IDLE_PER_CPU words a CPU (for each
+    /// state: how often it was entered, and the microseconds spent in it
+    /// - an mwait state's only: a halt's sleep ends inside its interrupt
+    /// and is not timed). ENERGY_INFO then returns how many words it
+    /// wrote. A reader that does not ask (the first word anything else:
+    /// `taaj::energy_info` zeroes it) gets the WORDS words, as before.
+    pub const IDLE_ASK: u64 = 0x4944_4C45_0000_0000; // "IDLE"
+    pub const IDLE_ASK_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+    pub const IDLE_VERSION: u64 = 1;
+    pub const IDLE_HEADER: usize = 4 + 3 * super::idle::ENTRIES_MAX;
+    pub const IDLE_PER_CPU: usize = 2 * super::idle::ENTRIES_MAX;
+    /// The words of a longer reply with room for `cpus` CPUs.
+    pub const fn words_with_idle(cpus: usize) -> usize {
+        WORDS + IDLE_HEADER + IDLE_PER_CPU * cpus
+    }
 }
 
 /// THERMAL_INFO's answer (K243): words, temperatures in °C, 0 for "no

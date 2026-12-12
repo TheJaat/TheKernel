@@ -324,8 +324,8 @@ static IDLE_ENTERED: [[AtomicU64; abi::idle::ENTRIES_MAX]; MAX_CPUS] = [const { 
 static IDLE_TSC: [[AtomicU64; abi::idle::ENTRIES_MAX]; MAX_CPUS] = [const { [const { AtomicU64::new(0) }; abi::idle::ENTRIES_MAX] }; MAX_CPUS];
 
 /// How often `cpu` chose each idle state, and the TSC's steps it spent
-/// in each (idle-loop-1); zeros on AArch64, or with no table.
-#[allow(dead_code)]
+/// in each (idle-loop-1); zeros on AArch64, or with no table. Read by
+/// ENERGY_INFO's longer reply (idle-stats-1).
 pub fn idle_states_on(cpu: usize) -> ([u64; abi::idle::ENTRIES_MAX], [u64; abi::idle::ENTRIES_MAX]) {
     #[cfg(target_arch = "x86_64")]
     if cpu < MAX_CPUS {

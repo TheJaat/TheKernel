@@ -60,6 +60,10 @@ has '^usage: top \[-n TIMES\] \[-d SECONDS\]$' "top -x did not say how to use it
 # set (no CPU speed control under QEMU: no HWP); auto balanced, no
 # battery being read (K17); a name that is none refused.
 has '^energy: no energy counters: (a virtual machine|not read on this architecture yet).*; profile balanced$' "energy did not say why there are no counters"
+# The idle states' counters (idle-stats-1): ENERGY_INFO's longer reply.
+# No idle-state table here (QEMU's firmware has no _CST), so halt only -
+# but said, which an older kernel's reply could not.
+has '^idle: halt only - no idle-state table from the power service$' "energy did not read the idle states' counters"
 has '^profile: balanced - the CPU.s own choice, the screen off after 10 minutes; no CPU speed control here' "profile did not show the profile"
 has '^profile: saver - the CPU kept slow, the screen off after 2 minutes; no CPU speed control here' "profile saver was not set"
 has '^profile: balanced \(auto: no AC adapter or battery found, so balanced\)' "profile auto was not balanced"
