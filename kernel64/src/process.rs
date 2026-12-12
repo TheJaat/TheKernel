@@ -1893,13 +1893,7 @@ impl Loaded {
 /// and `argument` in RSI.
 pub fn start(loaded: &Loaded, handles: Vec<(Object, Rights)>, argument: u64) -> ThreadId {
     let process = &loaded.process;
-    // The kernel's log (K111): a process the kernel starts may write it;
-    // one a process starts, if that one may and passed it on.
-    let may_log = match current() {
-        None => true,
-        Some(starter) => starter.may_log() && argument & abi::startup::LOG != 0,
-    };
-    process.may_log.store(may_log, Ordering::Relaxed);
+    give_log_right(process, argument);
     let count = handles.len() as u64;
     // The system log names the program on its lines (K136).
     crate::logtap::started(process.pid, &process.name);
@@ -2081,6 +2075,18 @@ impl Drop for Prepared {
     }
 }
 
+/// The kernel's log (K111) for `process`, about to be started or
+/// prepared: one the kernel starts may write it; one a process starts
+/// (the caller, init mostly), if that one may and passed it on with
+/// `argument`'s flags.
+fn give_log_right(process: &Process, argument: u64) {
+    let may_log = match current() {
+        None => true,
+        Some(starter) => starter.may_log() && argument & abi::startup::LOG != 0,
+    };
+    process.may_log.store(may_log, Ordering::Relaxed);
+}
+
 /// PROCESS_PREPARE's kernel half (J57): `loaded` (`load_limited_as`,
 /// `load_sealed_as`) made ready to take `requester`'s place - its startup
 /// handles in its table, and its main thread made and parked at a gate.
@@ -2090,6 +2096,10 @@ pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, R
     loaded.set_sched_group(requester.sched_group().sibling());
     let process = loaded.process;
     debug_assert_eq!(process.link.life.get(), kernel64::exec::PREPARED);
+    // As any program started (the exec then keeps it only if the old
+    // program had it too). Without this every exec'd program lost the
+    // right, and what it printed was on the screen but not in the log.
+    give_log_right(&process, argument);
     let count = handles.len() as u64;
     {
         let mut table = process.handles.lock();
