@@ -43,20 +43,21 @@ impl InterruptController for Gic {
     /// CPU `cpu` (K79: a device's entry n on CPU n, round the CPUs the
     /// kernel started - `kernel64::smp::entry_cpu`, the PC's rule) if
     /// that CPU takes interrupts, else on the boot CPU; the kernel says
-    /// which. Through the ITS: every LPI to the boot CPU still, its one
-    /// collection being that CPU's.
+    /// which. Through the ITS the same (K79-its): the LPI in that CPU's
+    /// collection, or the boot CPU's.
     fn message(&self, cpu: usize, requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
+        let home = kernel64::smp::entry_cpu(cpu, smp::started());
         if let Some((number, address)) = gic::v2m_message() {
             let line = interrupts::allocate_device_line_for(number)?;
-            let home = kernel64::smp::entry_cpu(cpu, smp::started());
             let at = gic::place(number, home);
             gic::enable_shared(number, true);
             gic::disable(number);
             kprintln!("[irq] message interrupt {number} (v2m), entry {cpu}: raised on CPU {at}");
             return Some((line, address, number));
         }
-        let (lpi, address, event) = gic::its_message(requester)?;
+        let (lpi, address, event, at) = gic::its_message(requester, home)?;
         let line = interrupts::allocate_device_line_for(lpi)?;
+        kprintln!("[irq] message interrupt {lpi} (ITS), entry {cpu}: raised on CPU {at}");
         Some((line, address, event))
     }
 
