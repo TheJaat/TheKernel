@@ -83,6 +83,13 @@ pub fn console_empty() -> bool {
     uart::transmit_empty()
 }
 
+/// Whether the transmit interrupt may write (K22): no transmit
+/// interrupt here, so as `console_empty`, as on the PC. (Added at
+/// night-b17's merge of k82-hunt-1, which came before this port.)
+pub fn console_room() -> bool {
+    console_empty()
+}
+
 /// No transmit interrupt (K22), as on AArch64 and RISC-V.
 pub fn console_transmit_interrupt(_on: bool) {}
 

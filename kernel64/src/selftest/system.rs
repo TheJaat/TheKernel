@@ -276,7 +276,7 @@ pub fn pressure() {
 }
 
 /// Programs' output written by the port's transmit interrupt (K22, the
-/// PC's COM1): a line queued as a program's, and within half a second
+/// PC's COM1, AArch64's PL011): a line queued as a program's, and within half a second
 /// the interrupts have taken it - all of it, the idle loop and the tick
 /// leaving it to them. Where the port has no transmit interrupt for the
 /// kernel (AArch64), nothing to check.
@@ -286,7 +286,7 @@ pub fn serial() {
         kprintln!("[selftest] serial: no transmit interrupt here; the idle loop and the tick write programs' output");
         return;
     }
-    let line = b"[selftest] serial: this line went out through COM1's transmit interrupt (K22)\n";
+    let line = b"[selftest] serial: this line went out through the port's transmit interrupt (K22)\n";
     crate::console::write_later(0, line);
     let mut waited = 0;
     while crate::console::transmit_counts().1 - written < line.len() as u64 && waited < 50 {

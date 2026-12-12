@@ -289,7 +289,7 @@ pub fn transmit_ready() {
     // which drops the line, so that the FIFO's emptying raises it
     // again: a new edge. Left as it was, the line stayed up and no edge
     // came again (bug 3).
-    if !crate::arch::console_empty() {
+    if !crate::arch::console_room() {
         transmit(false);
         transmit(true);
         return;

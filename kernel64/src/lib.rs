@@ -44,6 +44,7 @@ pub mod logring;
 pub mod memory;
 pub mod nospec;
 pub mod paging;
+pub mod pl011;
 pub mod pci;
 pub mod policy;
 pub mod psci;

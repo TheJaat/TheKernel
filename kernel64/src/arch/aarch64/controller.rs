@@ -27,6 +27,13 @@ impl InterruptController for Gic {
         if !gic::has_shared(number) {
             return None;
         }
+        // The serial port's, which the kernel has taken (K22): the
+        // driver's line, told of what arrives; the GIC's line left on
+        // (`arch::take_console_line`), and the port's receive half the
+        // thing switched instead.
+        if super::pl011::line() == Some(number) {
+            return interrupts::allocate_device_line_for(number);
+        }
         let line = interrupts::allocate_device_line_for(number)?;
         gic::enable_shared(number, edge);
         gic::disable(number);
@@ -62,6 +69,12 @@ impl InterruptController for Gic {
     }
 
     fn rearm(&self, source: u32) {
+        // The serial port's: its receive half on again (K22) - also for
+        // a driver started again after one that ended while told.
+        if super::pl011::line() == Some(source) {
+            super::pl011::receive_interrupt(true);
+            return;
+        }
         // (An LPI: nothing - `gic::enable` knows.)
         gic::enable(source);
     }
