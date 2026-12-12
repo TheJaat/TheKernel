@@ -103,7 +103,6 @@ use alloc::collections::{BTreeMap, VecDeque};
 #[cfg(test)]
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
-#[cfg(test)]
 use alloc::vec::Vec;
 use core::hint;
 use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
@@ -422,6 +421,18 @@ impl Queue {
         key(level, self.levels[level][0].joined)
     }
 
+    /// Takes the first thread out, whoever may run it (K256: a CPU's
+    /// queue emptied as it goes offline).
+    fn take_any(&mut self) -> Option<Entry> {
+        if self.occupied == 0 {
+            return None;
+        }
+        let level = self.occupied.trailing_zeros() as usize;
+        let entry = self.levels[level].pop_front();
+        self.update(level);
+        entry
+    }
+
     /// Takes the thread at `place` out: it, and its priority.
     fn take(&mut self, (level, at): (usize, usize)) -> (Entry, Priority) {
         let entry = self.levels[level].remove(at).expect("best_for's place");
@@ -627,6 +638,11 @@ struct Cpu {
     /// Its NUMA node (K256): where the memory nearest it is. 0 until
     /// `set_node`, as on a machine with one.
     node: AtomicUsize,
+    /// Taken offline (K256, `offline`): offered nothing, queued nothing,
+    /// running only its idle thread, until `online`. Read under `local`'s
+    /// lock wherever a thread is put in its queue, and set under it, so
+    /// that nothing is queued here once it is set.
+    offline: AtomicBool,
 }
 
 impl Cpu {
@@ -647,6 +663,7 @@ impl Cpu {
             running_key: AtomicU64::new(ANYONE),
             core: AtomicUsize::new(usize::MAX),
             node: AtomicUsize::new(0),
+            offline: AtomicBool::new(false),
         }
     }
 }
@@ -733,6 +750,17 @@ impl<T> core::ops::Deref for OwnLine<T> {
     fn deref(&self) -> &T {
         &self.0
     }
+}
+
+/// Why `offline` refused (K256).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Offline {
+    /// CPU 0 keeps the time for everyone.
+    KeepsTime,
+    NoSuchCpu,
+    Already,
+    /// This thread may run on no other CPU online.
+    Pinned(ThreadId),
 }
 
 pub struct Scheduler {
@@ -999,7 +1027,11 @@ impl Scheduler {
         // owed time nor owing it.
         rec.vruntime.store(self.reference(), SeqCst);
         assert!(self.threads.lock().insert(id, rec.clone()).is_none(), "thread {id} added twice");
-        let settings = rec.settings.lock();
+        let mut settings = rec.settings.lock();
+        // In the directory first, then the CPUs looked at: `offline`
+        // sets its flag first, then looks at the directory - one of the
+        // two sees the other (K256).
+        settings.affinity = self.keep_runnable(settings.affinity);
         self.enqueue(&rec, &settings, cpu);
     }
 
@@ -1158,7 +1190,7 @@ impl Scheduler {
     /// `set_affinity` with a set, which may name CPUs past the first 64
     /// (K258). The caller checks that it names a CPU there is.
     pub fn set_affinity_set(&self, id: ThreadId, affinity: CpuSet, cpu: usize) -> bool {
-        self.change(id, cpu, |settings| settings.affinity = affinity)
+        self.change(id, cpu, |settings| settings.affinity = self.keep_runnable(affinity))
     }
 
     /// Changes `id`'s settings, then puts right where it is: a queued
@@ -1433,10 +1465,18 @@ impl Scheduler {
     /// the thread is there, find nothing and go back to idling.
     fn enqueue(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) {
         let (offered, affinity, last) = (self.offer_key(rec, settings.priority), settings.affinity, settings.last);
-        let on = self.offer_from(offered, affinity, cpu, last, false).unwrap_or_else(|| self.home(affinity, last));
-        {
+        loop {
+            let on = self.offer_from(offered, affinity, cpu, last, false).unwrap_or_else(|| self.home(affinity, last));
+            race_window("chosen");
             let mut guard = self.cpus[on].local.lock();
+            // Taken offline since it was chosen (K256): the flag is set
+            // under this lock, so once it is seen clear here, the CPU's
+            // queue is drained after this push, not before.
+            if on != 0 && self.cpus[on].offline.load(SeqCst) {
+                continue;
+            }
             self.push(on, local(&mut guard), rec.clone(), settings.priority, affinity);
+            break;
         }
         race_window("queued");
         self.offer_from(offered, affinity, cpu, last, true);
@@ -1451,6 +1491,9 @@ impl Scheduler {
         }
         {
             let mut guard = self.cpus[cpu].local.lock();
+            if self.cpus[cpu].offline.load(SeqCst) {
+                return false; // leaving (K256): queued elsewhere, as any wake-up
+            }
             self.push(cpu, local(&mut guard), rec.clone(), settings.priority, settings.affinity);
         }
         *self.cpus[cpu].sync_woken.lock() = Some(rec.clone());
@@ -1486,9 +1529,9 @@ impl Scheduler {
         let last = if last < count { last } else { 0 };
         (0..count)
             .map(|n| (last + n) % count)
-            .filter(|&c| affinity.contains(c))
+            .filter(|&c| affinity.contains(c) && !self.cpus[c].offline.load(SeqCst))
             .min_by_key(|&c| self.cpus[c].waiting.load(SeqCst))
-            .unwrap_or(last)
+            .unwrap_or(0) // none online for it: CPU 0, which never goes (K256)
     }
 
     /// Finds a CPU to take a thread (of `priority` and `affinity`) put in
@@ -1515,7 +1558,7 @@ impl Scheduler {
     /// the CPU asked takes the thread from whichever queue it is in.
     fn offer_from(&self, offered: u64, affinity: CpuSet, cpu: usize, last: usize, ask: bool) -> Option<usize> {
         let count = self.cpu_count();
-        let allowed = |c: usize| c < count && affinity.contains(c);
+        let allowed = |c: usize| c < count && affinity.contains(c) && !self.cpus[c].offline.load(SeqCst);
         let claim = |c: usize| {
             let this = &self.cpus[c];
             allowed(c)
@@ -1736,6 +1779,9 @@ impl Scheduler {
         // would follow the CPU into idling and read there as an offer
         // nobody made.
         this.reschedule.store(false, SeqCst);
+        if this.offline.load(SeqCst) {
+            return self.leave_cpu(cpu, guard);
+        }
         let from = l.current.clone();
         let still_running = from.kind.load(SeqCst) == RUNNABLE;
         // A running thread may stay only on a CPU it is allowed.
@@ -1797,6 +1843,139 @@ impl Scheduler {
             from.rq.store(NOWHERE, SeqCst);
         }
         switch.map(|s| (s, from.handle, to_handle))
+    }
+
+    /// An offline CPU chooses (K256): its idle thread, always. A thread
+    /// still running here goes to another CPU's queue - put there after
+    /// this CPU's lock is let go, as a thread woken is, since the lock
+    /// order puts its settings first. Its `leaving` flag (the
+    /// mechanism's, set before this) keeps whoever takes it from loading
+    /// it before this CPU has saved it.
+    fn leave_cpu(&self, cpu: usize, mut guard: Guard<'_>) -> Option<(Switch, usize, usize)> {
+        let l = local(&mut guard);
+        let from = l.current.clone();
+        if from.idle {
+            return None;
+        }
+        let idle = l.idle.clone();
+        let switch = self.switch_to(cpu, l, idle, IDLE_PRIORITY, ANY);
+        let to = l.current.handle;
+        from.rq.store(NOWHERE, SeqCst);
+        drop(guard);
+        let settings = from.settings.lock();
+        // Still runnable, and in no queue (nobody else queues a running
+        // thread): queued as it gave way, its virtual time as it was.
+        if from.kind.load(SeqCst) == RUNNABLE && from.rq.load(SeqCst) == NOWHERE {
+            self.enqueue(&from, &settings, cpu);
+        }
+        switch.map(|s| (s, from.handle, to))
+    }
+
+    /// The CPUs online now (K256).
+    pub fn online(&self) -> CpuSet {
+        let mut set = CpuSet::EMPTY;
+        for c in (0..self.cpu_count()).filter(|&c| !self.cpus[c].offline.load(SeqCst)) {
+            set.insert(c);
+        }
+        set
+    }
+
+    pub fn is_offline(&self, cpu: usize) -> bool {
+        cpu < self.cpu_count() && self.cpus[cpu].offline.load(SeqCst)
+    }
+
+    /// `affinity`, if it names a CPU online; else every CPU online, as
+    /// Linux does when a thread's last CPU goes ("no longer affine"): a
+    /// thread is never left with nowhere to run. Only for a race with
+    /// `offline`, which refuses a CPU some thread needs (K256).
+    fn keep_runnable(&self, affinity: CpuSet) -> CpuSet {
+        let online = self.online();
+        if affinity.intersection(&online).is_empty() {
+            online
+        } else {
+            affinity
+        }
+    }
+
+    /// Takes `cpu` offline (K256): from now on it is offered no thread
+    /// and queued none; what waits in its queue is put in others'; the
+    /// thread running on it leaves at its next choice, which it is asked
+    /// to make (`take_pokes` says whom to interrupt). The mechanism then
+    /// sees it idle (`idling`) before it stops its interrupts.
+    ///
+    /// Refused: CPU 0 (it keeps the time, and wakes every CPU's
+    /// sleepers - `wake_sleepers` - so those on `cpu` are still woken),
+    /// a CPU that is not there or is offline already, and a CPU that
+    /// some thread may run on alone: the caller must widen its affinity
+    /// first, rather than have it changed behind its back.
+    pub fn offline(&self, cpu: usize, from: usize) -> Result<(), Offline> {
+        if cpu == 0 {
+            return Err(Offline::KeepsTime);
+        }
+        if cpu >= self.cpu_count() {
+            return Err(Offline::NoSuchCpu);
+        }
+        let others = self.online().without(cpu);
+        // The directory's lock let go before any settings' are taken.
+        let threads: Vec<Arc<Rec>> = self.threads.lock().values().filter(|rec| !rec.idle).cloned().collect();
+        let pinned = threads.iter().find_map(|rec| {
+            let settings = rec.settings.lock();
+            (rec.kind.load(SeqCst) != EXITED && settings.affinity.intersection(&others).is_empty()).then_some(rec.id)
+        });
+        if let Some(id) = pinned {
+            return Err(Offline::Pinned(id));
+        }
+        let drained: Vec<Arc<Rec>> = {
+            let mut guard = self.cpus[cpu].local.lock();
+            if self.cpus[cpu].offline.swap(true, SeqCst) {
+                return Err(Offline::Already);
+            }
+            let l = local(&mut guard);
+            let mut drained = Vec::new();
+            while let Some(entry) = l.queue.take_any() {
+                entry.rec.rq.store(NOWHERE, SeqCst);
+                drained.push(entry.rec);
+            }
+            self.publish(cpu, &l.queue);
+            drained
+        };
+        // A thread whose affinity was set between the look above and the
+        // flag: kept runnable all the same (`keep_runnable`, read after
+        // the flag by every setter).
+        let stragglers: Vec<Arc<Rec>> = self.threads.lock().values().filter(|rec| !rec.idle).cloned().collect();
+        for rec in stragglers {
+            let mut settings = rec.settings.lock();
+            settings.affinity = self.keep_runnable(settings.affinity);
+        }
+        // The drained threads, each into an online CPU's queue - their
+        // settings first, as the lock order asks.
+        for rec in drained {
+            let settings = rec.settings.lock();
+            if rec.kind.load(SeqCst) == RUNNABLE && rec.rq.load(SeqCst) == NOWHERE {
+                self.enqueue(&rec, &settings, from);
+            }
+        }
+        if self.cpus[cpu].current.load(SeqCst) != self.cpus[cpu].idle.load(SeqCst) {
+            self.ask(cpu, from);
+        }
+        Ok(())
+    }
+
+    /// Brings `cpu` back (K256): offered threads again from now on.
+    /// Threads that were kept runnable elsewhere keep the affinity they
+    /// were given; nothing else changes.
+    pub fn bring_online(&self, cpu: usize) -> bool {
+        if cpu == 0 || cpu >= self.cpu_count() {
+            return false;
+        }
+        let _guard = self.cpus[cpu].local.lock();
+        let was = self.cpus[cpu].offline.swap(false, SeqCst);
+        // Work waiting anywhere: it may take some at once.
+        if was && (0..self.cpu_count()).any(|c| self.cpus[c].head.load(SeqCst) != EMPTY) {
+            self.cpus[cpu].reschedule.store(true, SeqCst);
+            self.pokes.insert(cpu);
+        }
+        was
     }
 
     /// The thread `cpu` should take: the most important it may run, no
@@ -2770,6 +2949,200 @@ mod tests {
             assert!((170..=230).contains(&ran[id]), "thread {id} ran {} slices of 600: {ran:?}", ran[id]);
         }
         sleepers_match(&s);
+    }
+
+    // ---- CPUs offline and back (K256) ---------------------------------
+
+    /// Four CPUs, idle threads 0, 101, 102, 103.
+    fn four_cpus() -> Scheduler {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            assert_eq!(s.add_cpu(100 + cpu as u64), cpu);
+        }
+        s
+    }
+
+    /// Every CPU chooses, `rounds` times over: what each ran.
+    fn run_rounds(s: &Scheduler, rounds: usize) -> Vec<BTreeSet<ThreadId>> {
+        let mut ran = alloc::vec![BTreeSet::new(); s.cpu_count()];
+        for _ in 0..rounds {
+            for cpu in 0..s.cpu_count() {
+                s.pick_next_yielding(cpu);
+                if !s.is_idle(s.current(cpu)) {
+                    ran[cpu].insert(s.current(cpu));
+                }
+            }
+        }
+        ran
+    }
+
+    #[test]
+    fn an_offline_cpu_runs_nothing_and_its_threads_run_elsewhere() {
+        let s = four_cpus();
+        for id in 1..=8 {
+            s.add(id, 2); // made ready on CPU 2: offered there first
+        }
+        run_rounds(&s, 2);
+        assert!(!s.is_idle(s.current(2)), "CPU 2 runs a thread before it goes");
+        s.take_pokes();
+        assert_eq!(s.offline(2, 0), Ok(()));
+        assert!(s.queued_on(2).is_empty(), "its queue moved: {:?}", s.queued());
+        assert!(s.take_pokes().contains(2) || s.reschedule_of(2), "CPU 2 not asked to give up its thread");
+        s.check_consistent();
+        let ran = run_rounds(&s, 20);
+        assert!(s.is_idle(s.current(2)), "CPU 2 runs {} offline", s.current(2));
+        assert!(ran[2].is_empty(), "CPU 2 ran {:?} offline", ran[2]);
+        let elsewhere: BTreeSet<ThreadId> = ran.iter().flatten().copied().collect();
+        assert_eq!(elsewhere, (1..=8).collect(), "every thread still runs, on the other three");
+        assert!(!s.online().contains(2));
+        s.check_consistent();
+        // Back: it takes threads again.
+        assert!(s.bring_online(2));
+        let ran = run_rounds(&s, 20);
+        assert!(!ran[2].is_empty(), "CPU 2 ran nothing after it came back");
+        s.check_consistent();
+    }
+
+    #[test]
+    fn offline_is_refused_for_cpu_0_a_pinned_thread_and_twice() {
+        let s = four_cpus();
+        assert_eq!(s.offline(0, 0), Err(Offline::KeepsTime));
+        assert_eq!(s.offline(4, 0), Err(Offline::NoSuchCpu));
+        s.add_with(7, 0, 0, 1 << 2);
+        assert_eq!(s.offline(2, 0), Err(Offline::Pinned(7)), "thread 7 may run on CPU 2 alone");
+        assert!(s.online().contains(2), "refused: nothing changed");
+        // Allowed on 2 and 3: 3 stays.
+        assert!(s.set_affinity(7, 0b1100, 0));
+        assert_eq!(s.offline(2, 0), Ok(()));
+        assert_eq!(s.offline(2, 0), Err(Offline::Already));
+        // Now 3 is the last of its CPUs: refused.
+        assert_eq!(s.offline(3, 0), Err(Offline::Pinned(7)));
+        assert!(!s.bring_online(0), "CPU 0 was never offline");
+        assert!(s.bring_online(2));
+        assert!(!s.bring_online(2), "brought back twice");
+    }
+
+    #[test]
+    fn a_thread_kept_to_offline_cpus_only_is_kept_runnable() {
+        let s = four_cpus();
+        s.add(1, 0);
+        assert_eq!(s.offline(3, 0), Ok(()));
+        // Set after: its only CPU is offline - every online one, as
+        // Linux's "no longer affine".
+        assert!(s.set_affinity(1, 1 << 3, 0));
+        assert_eq!(s.affinity(1), Some(s.online().to_mask()));
+        // Made after: the same.
+        s.add_with(2, 0, 0, 1 << 3);
+        assert_eq!(s.affinity(2), Some(0b0111));
+        let ran = run_rounds(&s, 10);
+        assert!(ran[3].is_empty());
+        assert!(ran.iter().flatten().any(|&t| t == 2), "thread 2 never ran");
+        s.check_consistent();
+    }
+
+    #[test]
+    fn a_thread_woken_after_its_cpu_left_is_queued_elsewhere() {
+        let s = four_cpus();
+        s.add(5, 2);
+        run_rounds(&s, 1);
+        let on = (0..4).find(|&c| s.current(c) == 5).expect("thread 5 runs");
+        s.suspend_current(on, State::Blocked);
+        s.pick_next(on); // it last ran on `on`
+        if on != 0 {
+            assert_eq!(s.offline(on, 0), Ok(()));
+        }
+        s.take_pokes();
+        assert!(s.wake(5, on));
+        if on != 0 {
+            assert!(s.queued_on(on).is_empty(), "woken into an offline CPU's queue");
+            assert!(!s.take_pokes().contains(on), "an offline CPU offered a thread");
+        }
+        let ran = run_rounds(&s, 3);
+        assert!(ran.iter().flatten().any(|&t| t == 5));
+        s.check_consistent();
+    }
+
+    /// The race the lock closes: a thread made ready chooses CPU 2's
+    /// queue, and CPU 2 goes offline before the thread is pushed there.
+    /// The push sees the flag under the lock and chooses again.
+    #[test]
+    fn a_cpu_going_offline_between_choice_and_push_gets_nothing() {
+        let s = std::sync::Arc::new(four_cpus());
+        // CPUs 0, 1, 3 busy: an idle CPU 2 is the one offered.
+        for (id, cpu) in [(10, 0), (11, 1), (13, 3)] {
+            s.add_with(id, cpu, 0, 1 << cpu);
+            s.pick_next(cpu);
+        }
+        assert!(s.idling(2));
+        // `offline`'s first step, at that moment: the flag, under CPU 2's
+        // lock. (All of `offline` here would wait for thread 20's
+        // settings, which this same thread holds as it pushes; on two
+        // CPUs it waits for the push to end, and drains it after.)
+        let other = s.clone();
+        at_race("chosen", move || {
+            let _guard = other.cpus[2].local.lock();
+            other.cpus[2].offline.store(true, SeqCst);
+        });
+        s.add(20, 0);
+        assert!(s.queued_on(2).is_empty(), "pushed into CPU 2's queue after it went: {:?}", s.queued());
+        assert!(s.queued().contains(&20), "thread 20 lost");
+        s.check_consistent();
+    }
+
+    /// CPUs going offline and back while others make threads ready and
+    /// choose, on real threads: no thread lost, the queues consistent.
+    #[test]
+    #[cfg_attr(miri, ignore = "real threads for seconds")]
+    fn offline_and_back_while_threads_are_made_ready_on_every_cpu() {
+        use std::sync::atomic::AtomicBool as Flag;
+        let s = std::sync::Arc::new(four_cpus());
+        for id in 1..=12 {
+            s.add(id, (id % 4) as usize);
+        }
+        let stop = std::sync::Arc::new(Flag::new(false));
+        let cpus: Vec<_> = (0..4)
+            .map(|cpu| {
+                let (s, stop) = (s.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        s.pick_next_yielding(cpu);
+                        let me = s.current(cpu);
+                        // (Whether an offline CPU ran something is the
+                        // tests above: here a CPU may be taken offline
+                        // and back between any two of its steps.)
+                        if !s.is_idle(me) {
+                            n += 1;
+                            if n % 3 == 0 {
+                                // Blocks, and is woken from here at once.
+                                s.suspend_current(cpu, State::Blocked);
+                                s.pick_next(cpu);
+                                s.wake(me, cpu);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for round in 0..300 {
+            let cpu = 1 + round % 3;
+            let _ = s.offline(cpu, 0);
+            std::thread::yield_now();
+            s.bring_online(cpu);
+        }
+        stop.store(true, SeqCst);
+        for cpu in cpus {
+            cpu.join().unwrap();
+        }
+        // Every thread is still somewhere: running or queued.
+        let mut found: BTreeSet<ThreadId> = s.queued().into_iter().collect();
+        for cpu in 0..4 {
+            if !s.is_idle(s.current(cpu)) {
+                found.insert(s.current(cpu));
+            }
+        }
+        assert_eq!(found, (1..=12).collect(), "threads lost");
+        s.check_consistent();
     }
 
     #[test]

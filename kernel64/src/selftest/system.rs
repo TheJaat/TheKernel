@@ -128,7 +128,66 @@ pub fn smp() {
     } else {
         kprintln!("[selftest] smp: threads ran on all {cpus} CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked");
         idle_cpus_stop_ticking(cpus);
+        offline_and_back(cpus);
     }
+}
+
+/// K256: the last CPU taken offline while every CPU has a spinning
+/// thread, and back. Offline, it runs none of them for 50 ticks while
+/// the others share them; back, it runs one again. Refused first: CPU 0
+/// (it keeps the time), and the last CPU while a thread may run on it
+/// alone.
+fn offline_and_back(cpus: usize) {
+    use kernel64::sched::Offline;
+    let last = cpus - 1;
+    assert_eq!(threads::cpu_offline(0), Err(Offline::KeepsTime), "CPU 0 was let go offline");
+    if last < 64 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pinned = {
+            let stop = Arc::clone(&stop);
+            threads::spawn("pinned", move || {
+                while !stop.load(Ordering::Relaxed) {
+                    threads::sleep(1);
+                }
+            })
+        };
+        threads::set_affinity(pinned, 1 << last);
+        assert_eq!(threads::cpu_offline(last), Err(Offline::Pinned(pinned)), "a CPU went offline with a thread that may run nowhere else");
+        stop.store(true, Ordering::Relaxed);
+        threads::join(pinned);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(kernel64::smp::AtomicCpuSet::new());
+    let spin = |seen: &Arc<kernel64::smp::AtomicCpuSet>| {
+        let (seen, stop) = (Arc::clone(seen), Arc::clone(&stop));
+        threads::spawn("spinner", move || {
+            while !stop.load(Ordering::Relaxed) {
+                seen.insert(arch::cpu());
+                core::hint::spin_loop();
+            }
+        })
+    };
+    let spinners: Vec<_> = (0..cpus).map(|_| spin(&seen)).collect();
+    threads::sleep(5);
+    threads::cpu_offline(last).expect("the last CPU taken offline");
+    assert!(!threads::online_cpus().contains(last), "an offline CPU is said online");
+    // From now on: who runs where. The offline CPU's own thread left it.
+    let after = Arc::new(kernel64::smp::AtomicCpuSet::new());
+    let watchers: Vec<_> = (0..cpus).map(|_| spin(&after)).collect();
+    threads::sleep(50);
+    let ran = after.get();
+    assert!(!ran.contains(last), "CPU {last} ran a thread while offline: {ran:?}");
+    assert!(threads::cpu_online(last), "the last CPU not brought back");
+    let start = crate::interrupts::ticks();
+    while !after.get().contains(last) && crate::interrupts::ticks() < start + 200 {
+        threads::sleep(1);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for id in spinners.into_iter().chain(watchers) {
+        threads::join(id);
+    }
+    assert!(after.get().contains(last), "CPU {last} ran nothing after it came back");
+    kprintln!("[selftest] CPU {last} taken offline and back (K256): none of {} spinning threads ran on it for 50 ticks, and it ran one again after; CPU 0 and a pinned thread refused", 2 * cpus);
 }
 
 /// K72: a CPU with nothing to run stops its ticks. Over 50 ticks of a

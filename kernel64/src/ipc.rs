@@ -1089,10 +1089,11 @@ fn sched_thread(id: u64) -> Result<kernel64::sched::ThreadId, Error> {
     if me()?.thread_ids().contains(&id) { Ok(id) } else { Err(Error::NotFound) }
 }
 
-/// The CPUs there are, one bit each.
+/// The CPUs there are and online (K256), one bit each, of the first 64:
+/// an affinity naming none of them is refused, and one read back names
+/// only these.
 fn cpus_there() -> u64 {
-    let cpus = crate::threads::cpus();
-    if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 }
+    crate::threads::online_cpus().iter().take_while(|&cpu| cpu < 64).fold(0, |mask, cpu| mask | 1 << cpu)
 }
 
 /// An affinity limited to the CPUs there are; InvalidArgument if it

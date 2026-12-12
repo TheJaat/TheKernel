@@ -320,6 +320,16 @@ fn hardware_id() -> u32 {
     core::arch::x86_64::__cpuid(1).ebx >> 24
 }
 
+/// CPU `cpu` is going offline (K256). On the PC nothing moves yet: an
+/// offline CPU still takes the interrupts routed to it (MSI entries,
+/// the I/O APIC's lines) and hands any thread they make ready to an
+/// online CPU, since it is offered and queued none. Routing them away
+/// on the PC is not done here (K256's journal).
+pub fn cpu_leaving(_cpu: usize) {}
+
+/// CPU `cpu` is back (K256). Nothing to move back (see `cpu_leaving`).
+pub fn cpu_back(_cpu: usize) {}
+
 /// Stops every other CPU, where it stands, for good. For the CPU that
 /// is about to report why the kernel cannot go on: the others must not
 /// carry on meanwhile - running programs, printing over the report,

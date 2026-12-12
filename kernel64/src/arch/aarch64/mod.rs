@@ -566,6 +566,19 @@ static STOPPING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 /// where it stood may not be able to give).
 static STOPPER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// CPU `cpu` is going offline (K256): the interrupt controller sends
+/// the shared interrupts whose home it is to the boot CPU first (Track
+/// C's `gic::cpu_leaving`, K79), so that none waits on a CPU that no
+/// longer looks.
+pub fn cpu_leaving(cpu: usize) {
+    gic::cpu_leaving(cpu);
+}
+
+/// CPU `cpu` is back (K256): its interrupts go home to it again.
+pub fn cpu_back(cpu: usize) {
+    gic::cpu_back(cpu);
+}
+
 /// Stops every other CPU, for a kernel that is about to halt: each is
 /// sent an interrupt whose handler halts it. Not waited for - a CPU
 /// with interrupts off will not answer, and the one that is stopping

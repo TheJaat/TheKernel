@@ -130,6 +130,9 @@ else
     grep -q "\[smp\] $CPUS CPUs run threads" "$LOG"  || fail "the started CPUs did not join the scheduler"
     grep -q "\[selftest\] smp: threads ran on all $CPUS CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked" "$LOG" \
         || fail "SMP self-test"
+    # K256: the last CPU taken offline while threads spin, and back.
+    grep -q "\[selftest\] CPU $((CPUS - 1)) taken offline and back (K256)" "$LOG" \
+        || fail "a CPU taken offline and back"
     # A thread woken by a busy CPU must start on an idle one because
     # that CPU was interrupted, not because its timer happened to tick.
     grep -q "\[selftest\] wake-ups: a thread woken by a busy CPU ran on an idle one" "$LOG" \

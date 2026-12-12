@@ -195,6 +195,15 @@ pub fn timer_wake_by(at: u64) {
     timer::wake_by(at);
 }
 
+/// Hart `cpu` is going offline (K256): nothing to move, as on the
+/// PC - an offline hart still takes what is routed to it and hands any
+/// thread it makes ready to an online one. (Added at night-b18's merge
+/// of sched-24, which came before this port; boot-arch.md W.)
+pub fn cpu_leaving(_cpu: usize) {}
+
+/// Hart `cpu` is back (K256). Nothing to move back.
+pub fn cpu_back(_cpu: usize) {}
+
 pub fn timer_stop_ticks() {
     timer::stop_ticks();
     // No ticks, no beats: not watched while idle (K223), as on x86 and
