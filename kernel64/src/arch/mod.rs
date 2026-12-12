@@ -14,6 +14,8 @@
 /// FP or SIMD instructions, outside `context`). Its frame keeps the
 /// same layout; only the save or the load is left out, and the CPU
 /// keeps the last program thread's registers, saved when it left.
+/// A kernel thread made by `threads::spawn_fp` (the FP self-test's) is
+/// not skipped: it uses them.
 pub const SKIP_SAVE: u64 = 1;
 pub const SKIP_LOAD: u64 = 2;
 
