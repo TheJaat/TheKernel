@@ -199,8 +199,11 @@ done
 for arch in x86_64 aarch64; do
     listing=$("$TFSTOOL" ls "$DISK.$arch" packages 2>&1)
     echo "$listing" | grep -q "hello-3.0.0.pkg" || fail "$arch: hello 3.0.0 is not in /packages: $listing"
-    echo "$listing" | grep -q "hello-[12]" && fail "$arch: an older hello is still in /packages: $listing"
+    # hello 1.0.0 is in the set the first update replaced, kept until
+    # pkg confirm (J102); 2.0.0 was never confirmed, so it is gone.
+    echo "$listing" | grep -q "hello-1.0.0.pkg" || fail "$arch: hello 1.0.0, in the set kept, is not in /packages: $listing"
+    echo "$listing" | grep -q "hello-2" && fail "$arch: hello 2.0.0 is still in /packages: $listing"
     seen=$("$TFSTOOL" get "$DISK.$arch" packages/seen/test 2>&1)
     case "$seen" in "4 "*) ;; *) fail "$arch: /packages/seen/test is \"$seen\", not index 4's" ;; esac
 done
-echo "repository: the disks hold hello 3.0.0 and index 4 as the last seen"
+echo "repository: the disks hold hello 3.0.0, hello 1.0.0 of the set kept, and index 4 as the last seen"
