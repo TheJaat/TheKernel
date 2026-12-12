@@ -17,7 +17,9 @@
 #           10000 mW, and its adapter unplugged: `power` reads both and
 #           tells the kernel the source is the battery, so `profile auto`
 #           is the saver; `profile balanced` leaves auto; `battery`
-#           shows it (battery-2: 66%, 3:00 left, on battery);
+#           shows it (battery-2: 66%, 3:00 left, on battery); and
+#           (cst-1, K157) a processor with three C-states in its _CST
+#           (--cst 1), read and said by `power`;
 #   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
@@ -71,6 +73,7 @@ python3 -I "$TOOL" "$LOG.hot.aml" --tmp 105 --crt 100 --psv 60 --ac0 40 || fail 
 python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the EC SSDT could not be made"
 python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
+python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 || fail "the C-states SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
@@ -90,7 +93,11 @@ has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 contro
 
 echo "Booting on a fake battery (log: $LOG.3)..."
 STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~"
-DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml -acpitable file=$LOG.cst.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
+# cst-1 (K157): the fake processor's _CST read and said, QEMU's own
+# processors counted as having none.
+has "$LOG.3" '^\[power\] C-states of \\_SB_\.CPX0: C1 halt, 1 us, 1000 mW; C2 mwait 0x10 coordinated, 50 us, 500 mW; C3 I/O 0x415, 100 us, 100 mW$' "the processor's _CST was not read"
+has "$LOG.3" '^\[power\] C-states: [0-9]+ of [0-9]+ processors have no _CST$' "QEMU's processors (no _CST) were not counted"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
 has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"
