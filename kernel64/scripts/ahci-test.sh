@@ -55,6 +55,14 @@ step() { # step NAME COMMAND...
 }
 
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
+# The size the drivers must report, worked out from the image (night-b3):
+# not written here as 24576 sectors, since make-test-disk's size
+# (TEST_DISK_BLOCKS) grows with the programs - it went from 12 to 16 MiB
+# when night-b3's branches (sh-1, git-1, ninja-1: more of libc in each C
+# program, about 50 KiB a tool) left a new disk 35 blocks free.
+SECTORS=$(( $(stat -c %s "$DISK") / 512 ))
+KIB=$(( SECTORS / 2 ))
+MIB=$(( KIB / 1024 ))
 cp "$DISK" "$DISK.pc" && cp "$DISK" "$DISK.q35" || fail "cannot copy the disk"
 # The second disk (ahci-ports-3): empty, 48 MiB.
 rm -f "$DISK.second" && truncate -s 48M "$DISK.second" || fail "cannot make the second disk"
@@ -121,13 +129,13 @@ for machine in pc q35; do
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the SATA disk"
-    has $machine info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
+    has $machine info '^disk: '"$SECTORS"' sectors of 512 bytes \('"$KIB"' KiB\)$' "the disk's size, from its IDENTIFY answer, is wrong"
     has $machine check '^disk check: all 10 checks passed$' "disk check failed through ahci (check 2: 8 reads in flight at once, by NCQ)"
     has $machine files '^Hello from the host$' "a file on the SATA disk could not be read"
     grep -aE '\[ahci\] (read|write) of' "$LOG.$machine.text" && fail "$machine: the disk reported an error"
 done
 
-logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 2: QEMU HARDDISK, 32768 sectors \(16 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
+logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 2: QEMU HARDDISK, '"$SECTORS"' sectors \('"$MIB"' MiB\), 8 at once \(NCQ\), MSI interrupts$' \
     "ahci did not find the disk on port 2, past the CD drive on port 0, or did not use NCQ"
 # ahci-ports-3 (K9): both disks, one driver; the second offered to the
 # installer. On the q35, the extras are offered too and closed: no disk.
@@ -136,7 +144,7 @@ logged pc '^\[ahci\] the controller.s disks: ports \[2, 4\]; 3 more channels fro
 logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 4: QEMU HARDDISK, 98304 sectors \(48 MiB\)' "ahci did not start the second disk"
 has pc list '^install: disk 1: 48 MiB$' "install --list did not show the second SATA disk"
 logged q35 '^\[ahci\] the controller.s disks: ports \[3\]; 3 more channels from init$' "the q35's ahci did not take the offer, or found another disk"
-logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, 32768 sectors \(16 MiB\), 8 at once \(NCQ\), MSI interrupts$' \
+logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, '"$SECTORS"' sectors \('"$MIB"' MiB\), 8 at once \(NCQ\), MSI interrupts$' \
     "ahci did not find the disk on the q35's own controller, port 3, past the boot CD on port 2, or did not use NCQ"
 
 has pc files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
