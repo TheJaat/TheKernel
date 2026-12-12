@@ -64,12 +64,11 @@ rm -f "$DISK"
 "$TFSTOOL" put "$DISK" proctest "$PROC" > /dev/null || fail "cannot put proctest on the disk"
 # The shell's cat, for cat /proc/uptime: programs are on the disk, in
 # /bin, since J55 - none of this disk's others is.
-case $ARCH in
-x86_64) USER_TARGET=x86_64-unknown-none ;;
-*) USER_TARGET=aarch64-unknown-none-softfloat ;;
-esac
+# From the Makefile, which knows where programs are built: a directory
+# named here went on giving an old cat after hardfloat-1 moved them.
+CAT=${CAT:?the path of the cat program, built for ARCH}
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
-"$TFSTOOL" put "$DISK" bin/cat "$ROOT/user/target/$USER_TARGET/release/cat" > /dev/null || fail "cannot put cat on the disk"
+"$TFSTOOL" put "$DISK" bin/cat "$CAT" > /dev/null || fail "cannot put cat on the disk"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with programs handles') ret ~~"
 steps="$steps $(keys 'with programs namespace') ret ~~"

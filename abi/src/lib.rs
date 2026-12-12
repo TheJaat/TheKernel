@@ -2952,6 +2952,7 @@ pub mod block {
             OUT_OF_RANGE => "no such sector",
             READ_ONLY => "the disk is read-only",
             NO_MEDIUM => "nothing in the drive",
+            UNSUPPORTED => "the disk does not do that",
             _ => "the disk service did not understand",
         }
     }
@@ -5164,5 +5165,44 @@ mod tests {
             assert!(Run::decode(bad).is_none(), "{bad:?}");
         }
         assert!(Run::decode(b"\x01\x00\x00\x03cat\x00\x00").is_some());
+    }
+
+    /// blk-discard-1's request, and every status it can be answered with.
+    #[test]
+    fn a_discard_says_its_sectors_and_nothing_else_is_one() {
+        use super::block::*;
+        let request = discard_request(0x1_2345_6789, 4096);
+        assert_eq!(discard_range(&request), Some((0x1_2345_6789, 4096)));
+        assert_eq!(discard_range(&request[..DISCARD_REQUEST_SIZE - 1]), None, "cut short");
+        let mut other = request;
+        other[0] = CRASH;
+        assert_eq!(discard_range(&other), None, "another request of that length");
+        let said = [OK, IO_ERROR, OUT_OF_RANGE, READ_ONLY, BAD_REQUEST, NO_MEDIUM, UNSUPPORTED].map(describe);
+        for (n, text) in said.iter().enumerate() {
+            assert!(!said[..n].contains(text), "two statuses say {text:?}");
+        }
+    }
+
+    #[test]
+    fn the_screens_description_comes_back_as_it_was_sent() {
+        use crate::FramebufferInfo;
+        let info = FramebufferInfo {
+            width: 1024,
+            height: 768,
+            pitch: 4096,
+            bpp: 32,
+            red_size: 8,
+            red_shift: 16,
+            green_size: 7,
+            green_shift: 9,
+            blue_size: 6,
+            blue_shift: 1,
+        };
+        let bytes = info.to_bytes();
+        let back = FramebufferInfo::from_bytes(&bytes).unwrap();
+        assert_eq!(back.to_bytes(), bytes);
+        assert_eq!((back.width, back.height, back.pitch, back.bpp), (1024, 768, 4096, 32));
+        assert_eq!((back.red_size, back.red_shift, back.green_size, back.green_shift, back.blue_size, back.blue_shift), (8, 16, 7, 9, 6, 1));
+        assert!(FramebufferInfo::from_bytes(&bytes[1..]).is_none());
     }
 }
