@@ -24,6 +24,11 @@
 #                       the key known now: the host's name
 #   ssh -i stranger -p PORT -o UserKnownHostsFile=known_hosts USER@10.0.2.2 uname -n
 #                       refused: a key sshd does not have
+#   ssh -i id_ed25519 -p PORT2 -o UserKnownHostsFile=known_hosts
+#       -o StrictHostKeyChecking=accept-new USER@10.0.2.2 uname -n
+#                       refused: a second sshd, whose host key is not the
+#                       one known_hosts (put on the disk) has for it - a
+#                       changed key, which accept-new never takes
 
 set -u
 ARCH=$1
@@ -58,53 +63,69 @@ print(" ".join(names.get(c, "shift-" + c.lower() if c.isupper() else c) for c in
 
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
-WORK="$LOG.d"
+# Absolute: sshd reads a relative AuthorizedKeysFile from the home directory.
+WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").d
 rm -rf "$WORK"
 mkdir -p "$WORK"
-for key in host user stranger; do
+for key in host changed-host user stranger; do
     ssh-keygen -q -t ed25519 -N '' -C "ssh-test $key" -f "$WORK/$key" || fail "ssh-keygen"
 done
 cp "$WORK/user.pub" "$WORK/authorized_keys"
 "$TFSTOOL" put "$DISK" id_ed25519 "$WORK/user" > /dev/null || fail "cannot put the key on the disk"
 "$TFSTOOL" put "$DISK" stranger "$WORK/stranger" > /dev/null || fail "cannot put the stranger's key on the disk"
 
-port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-cat > "$WORK/sshd_config" <<EOF
-Port $port
+free_port() {
+    python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+# The servers must end with the test, and must not hold what the test was
+# given (tls-test.sh): each started with every descriptor above 2 closed,
+# from this shell so that its pid is known (-D: sshd itself, not a
+# daemon it forks), and stopped by the trap however the script ends.
+servers=""
+trap '[ -n "$servers" ] && kill -TERM $servers 2>/dev/null' EXIT INT TERM
+# sshd NAME PORT HOSTKEY: an sshd of the test's own, its log LOG.NAME.
+sshd() {
+    cat > "$WORK/$1_config" <<EOF
+Port $2
 ListenAddress 127.0.0.1
-HostKey $WORK/host
+HostKey $WORK/$3
 AuthorizedKeysFile $WORK/authorized_keys
-PidFile $WORK/sshd.pid
+PidFile $WORK/$1.pid
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no
 StrictModes no
 LogLevel VERBOSE
 EOF
-
-# The server must end with the test, and must not hold what the test was
-# given (tls-test.sh): started with every descriptor above 2 closed,
-# from this shell so that its pid is known (-D: sshd itself, not a
-# daemon it forks), and stopped by the trap however the script ends.
-server=""
-trap '[ -n "$server" ] && kill -TERM $server 2>/dev/null' EXIT INT TERM
-python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.execvp(sys.argv[1], sys.argv[1:])' \
-    "$SSHD" -D -e -f "$WORK/sshd_config" < /dev/null > "$LOG.sshd" 2>&1 &
-server=$!
-ticks=0
-until python3 -I -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$port" 2> /dev/null; do
-    ticks=$((ticks + 1))
-    [ $ticks -lt 100 ] || { cat "$LOG.sshd"; fail "sshd did not listen on $port"; }
-    sleep 0.1
-done
+    python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.execvp(sys.argv[1], sys.argv[1:])' \
+        "$SSHD" -D -e -f "$WORK/$1_config" < /dev/null > "$LOG.$1" 2>&1 &
+    servers="$servers $!"
+    ticks=0
+    until python3 -I -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$2" 2> /dev/null; do
+        ticks=$((ticks + 1))
+        [ $ticks -lt 100 ] || { cat "$LOG.$1"; fail "sshd $1 did not listen on $2"; }
+        sleep 0.1
+    done
+}
+port=$(free_port)
+sshd sshd "$port" host
+# A second, with another host key, which known_hosts on the disk says
+# has the first one's: a changed key, refused even with accept-new.
+changed_port=$(free_port)
+sshd changed "$changed_port" changed-host
+echo "[10.0.2.2]:$changed_port $(cut -d' ' -f1-2 "$WORK/host.pub")" > "$WORK/known_hosts"
+"$TFSTOOL" put "$DISK" known_hosts "$WORK/known_hosts" > /dev/null || fail "cannot put known_hosts on the disk"
 
 user=$(id -un)
 known="-p $port -o UserKnownHostsFile=known_hosts $user@10.0.2.2"
 rm -f "$LOG"
 KEYS="$(keys "ssh -i id_ed25519 $known uname -s") ret ~~ \
-$(keys "ssh -v -i id_ed25519 $known -o StrictHostKeyChecking=accept-new uname -s") ret ~~~ \
-$(keys "ssh -i id_ed25519 $known uname -n") ret ~~~ \
-$(keys "ssh -i stranger $known uname -n") ret ~~ $(keys 'echo ssh checked') ret ~"
+$(keys "ssh -v -i id_ed25519 -o StrictHostKeyChecking=accept-new $known uname -s") ret ~~ \
+$(keys "ssh -i id_ed25519 $known uname -n") ret ~~ \
+$(keys "ssh -i stranger $known uname -n") ret ~~ \
+$(keys "ssh -i id_ed25519 -p $changed_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 uname -n") ret ~~ \
+$(keys 'echo ssh checked') ret ~"
 NETDEV="user,id=n0"
 
 echo "Booting $ARCH on QEMU's own network, for SSH to sshd on port $port (log: $LOG)..."
@@ -124,7 +145,10 @@ said "^ssh: SSH-2\.0-OpenSSH_[^;]*; mlkem768x25519-sha256, chacha20-poly1305@ope
 [ "$(grep -ac '^Linux' "$LOG")" -ge 1 ] || fail "uname -s's output did not come back"
 said "^$(uname -n | sed 's/\./\\./g')" "uname -n's output did not come back (the key known by then)"
 said "^ssh: the server refused the key \(it takes: publickey\)" "sshd took a key it does not have"
+said "^ssh: \[10\.0\.2\.2\]:$changed_port's key \(SHA256:[A-Za-z0-9+/]{43}\) is NOT the one in known_hosts" \
+    "ssh took a changed host key (with accept-new)"
 said '^ssh checked' "the shell did not go on after ssh"
 [ "$(grep -c 'Accepted publickey for' "$LOG.sshd")" -eq 2 ] || { cat "$LOG.sshd"; fail "sshd did not accept the key twice"; }
-grep -aiE 'panic|page fault' "$LOG" && fail "the machine faulted"
+grep -q 'Accepted publickey for' "$LOG.changed" && fail "ssh logged in to the sshd whose key changed"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG" && fail "the machine faulted"
 echo "ssh: the machine's ssh ran commands on sshd, its key checked both ways"
