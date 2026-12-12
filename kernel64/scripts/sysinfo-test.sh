@@ -59,6 +59,10 @@ has '^  cores +2 CPUs running: [12] cores?, [12] threads? each$' "sysinfo did no
 has '^Memory +[0-9]+ MiB, [0-9]+ MiB used, [0-9]+ MiB free$' "sysinfo did not show the memory"
 has '^Uptime +([0-9]+ min )?[0-9]+ s$' "sysinfo did not show the uptime"
 has '^  running +[0-9]+ processes, [0-9]+ threads$' "sysinfo did not count the processes"
+# Power (K246, K247, sysinfo-power): the profile at boot, and why there
+# are no energy counters - a virtual machine on a PC, not read yet on
+# AArch64.
+has '^Power +profile balanced; no energy counters \((a virtual machine|not read on this architecture yet)\)$' "sysinfo did not show the power profile and the energy counters"
 has '^ADDRESS  ID         WHAT +DRIVER$' "lsdev did not show its columns"
 has '^[0-9]+ PCI functions, [0-9]+ with a driver running$' "lsdev did not count the functions"
 case "$ARCH:$OVMF" in
