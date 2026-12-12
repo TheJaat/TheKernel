@@ -119,6 +119,8 @@ pub struct Process {
     /// threads.rs when one of them leaves a CPU and at every tick
     /// (clock::PROCESS_CPU, journal entry 114).
     cpu_ns: AtomicU64,
+    /// Its threads' waits that ended in a wake-up (K247).
+    wakeups: AtomicU64,
     /// Scheduling (journal entry 124): the priority its new threads get,
     /// the CPUs they may run on, and its ceiling - the most important
     /// priority it may give itself, its threads or a process it started.
@@ -488,6 +490,16 @@ impl Process {
         asked.swap_remove(at);
         self.interrupts_asked.fetch_sub(1, Ordering::SeqCst);
         true
+    }
+
+    /// Counts a wait of one of its threads that ended in a wake-up
+    /// (threads.rs): what `top` weighs beside CPU time (K247).
+    pub fn add_wakeup(&self) {
+        self.wakeups.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn wakeups(&self) -> u64 {
+        self.wakeups.load(Ordering::Relaxed)
     }
 
     /// Counts `nanoseconds` more of CPU time (threads.rs, under its lock).
@@ -1783,6 +1795,7 @@ fn load_from(
         // not listed, nothing begins on it.
         link: if load_as.is_some() { kernel64::exec::Link::prepared() } else { kernel64::exec::Link::new() },
         cpu_ns: AtomicU64::new(0),
+        wakeups: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
         sched_affinity: IrqLock::new(kernel64::smp::CpuSet::ALL),
         // The first program, the one the kernel loads itself, is init:

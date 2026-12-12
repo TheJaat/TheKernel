@@ -1,0 +1,17 @@
+//! The CPU's energy counters (K247) on AArch64: none read yet. Arm has
+//! no architectural energy counter; a board's are its power-management
+//! firmware's (SCMI's power and sensor protocols, or the SoC's own
+//! meters), each a driver of its own, and QEMU's `virt` has none.
+
+use kernel64::energy::{Cpuid, Source};
+
+pub fn cpuid() -> Cpuid {
+    Cpuid::default()
+}
+
+/// Never asked for: `source` is always None here (see `energies`).
+pub fn read(_source: Source) -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
+pub fn set_epp(_epp: u8) {}

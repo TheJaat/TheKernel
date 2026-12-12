@@ -67,3 +67,5 @@ pub mod smmuv3;
 pub mod riscviommu;
 pub mod symbols;
 pub mod tscrate;
+pub mod energy;
+pub mod thermal;
