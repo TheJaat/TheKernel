@@ -32,6 +32,13 @@ device, so keys go in as QEMU's own key events (the monitor's
        standing for spaces
   see~~:TEXT
        the same, up to ninety seconds: for something that takes a while
+  next:TEXT
+       wait (ten seconds at most) until TEXT is in the log *after* the
+       last key, button or pointer move was sent. `see:` is satisfied by
+       TEXT anywhere in the log, so for text that an earlier step also
+       printed ("[counter] has the focus", "focus: window 1") it does not
+       wait at all, and the next keys raced the change they were meant to
+       follow (focus-check-1)
 
 Why QMP and not the monitor alone: the monitor's `mouse_move` moves
 only relative pointers, so a tablet cannot be moved with it; QMP's
@@ -50,6 +57,7 @@ At the end, the screen is saved to SCREEN (a binary PPM). Then it waits
 until the shell has run every line typed.
 """
 import json
+import os
 import re
 import socket
 import sys
@@ -63,6 +71,22 @@ RAN = b"[shell] ran"
 def count(log, what):
     try:
         return open(log, "rb").read().count(what)
+    except OSError:
+        return 0
+
+
+def size(log):
+    try:
+        return os.path.getsize(log)
+    except OSError:
+        return 0
+
+
+def count_after(log, what, offset):
+    try:
+        with open(log, "rb") as f:
+            f.seek(offset)
+            return f.read().count(what)
     except OSError:
         return 0
 
@@ -187,9 +211,16 @@ def main():
             return wait_until(lambda: count(log, last) > last_before, seconds)
         return wait_until(lambda: count(log, RAN) > ran_before, seconds)
 
+    # Where the log ended when the last key (or pointer event) was sent:
+    # `next:` looks only after it.
+    mark = size(log)
     for token in tokens:
         if token in ("~", "~~"):
             has_run(90 if token == "~~" else 10)
+        elif token.startswith("next:"):
+            want = token[5:].replace(",", " ").encode()
+            if not wait_until(lambda: count_after(log, want, mark) > 0, 10):
+                print(f"qmp-type: never saw {want.decode()!r} after the last key", file=sys.stderr)
         elif token.startswith(("see:", "see~~:")):
             long = token.startswith("see~~:")
             want = token[6 if long else 4:].replace(",", " ").encode()
@@ -204,6 +235,7 @@ def main():
             if parts[0] == "sendkey" and len(parts) == 3:
                 time.sleep(int(parts[2]) / 1000)
         elif token.startswith("@"):
+            mark = size(log)
             pointer(qmp, token)
             # The device's interrupt, the driver, the display: give the
             # arrow time to be drawn where the event put it.
@@ -214,6 +246,7 @@ def main():
                 last = expected[entered]
                 entered += 1
                 last_before = count(log, last) if last is not None else 0
+            mark = size(log)
             qmp.press(token)
             time.sleep(0.05)
     if not has_run(10):

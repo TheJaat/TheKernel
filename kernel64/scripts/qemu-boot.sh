@@ -41,6 +41,11 @@
 #              the log, its commas standing for spaces - for something
 #              a program says when it is ready for the next key.
 #              "see~~:TEXT" waits up to ninety seconds.
+#              "next:TEXT" waits (ten seconds at most) until TEXT is in
+#              the log after the last key or monitor command was sent:
+#              `see:` takes TEXT anywhere in the log, so for text an
+#              earlier step printed too it does not wait at all
+#              (focus-check-1).
 #   DISK       a raw disk image, attached as a virtio block device -
 #              DISK_DEVICE's model, virtio-blk-pci if not given (a
 #              modern-only one: "virtio-blk-pci,disable-legacy=on")
@@ -115,6 +120,18 @@ start_qemu() {
         -monitor "unix:$MONITOR,server,nowait" -qmp "unix:$QMP,server,nowait" \
         -d cpu_reset -D "$LOG.qemu" ${TAAJ_CPU:+-cpu $TAAJ_CPU} $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
     qemu=$!
+}
+
+# Where each CPU is, in $LOG.cpus, for a machine that stopped answering:
+# a CPU spinning on a lock, halted, or in a program. Twice, a second
+# apart - a CPU at the same place both times is stuck there.
+# (devices-irq-dma's bug 3 left nothing else to go by.)
+cpus_now() {
+    for n in 1 2; do
+        echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
+        echo "--" >> "$LOG.cpus"
+        sleep 1
+    done
 }
 
 # True if QEMU has gone and the kernel never ran: not a byte on the
@@ -223,6 +240,7 @@ if [ $finished -eq 0 ]; then
         # (typed_line.py; empty if its keys are not plain text).
         python3 "$(dirname "$0")/typed_line.py" $KEYS > "$LOG.lines"
         entered=0
+        mark=0
         last=
         last_before=0
         # The line just entered has run: its own "[shell] ran" line if its
@@ -284,7 +302,18 @@ if [ $finished -eq 0 ]; then
                     [ $ticks -gt 0 ] || echo "qemu-boot: never saw \"$want\"" >&2
                     continue
                     ;;
+                next:*)
+                    want=$(echo "${key#next:}" | tr ',' ' ')
+                    ticks=100
+                    until tail -c +$((mark + 1)) "$LOG" | grep -aqF -- "$want" || [ $ticks -le 0 ]; do
+                        sleep 0.1
+                        ticks=$((ticks - 1))
+                    done
+                    [ $ticks -gt 0 ] || echo "qemu-boot: never saw \"$want\" after the last key" >&2
+                    continue
+                    ;;
                 !*)
+                    mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
                     # Not a key: a command for the monitor. A pause after
                     # it, so the mouse's packet is read before the next.
                     echo "${key#!}" | tr ',+' ' ,' | nc -U -N "$MONITOR" > /dev/null
@@ -299,6 +328,7 @@ if [ $finished -eq 0 ]; then
                     ;;
             esac
             ready_before=$(grep -c "$ready" "$LOG")
+            mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
             if [ "$key" = "ctrl-c" ]; then
                 # Ctrl+C is pressed at something seen to be running: a
                 # program started since the last Enter, then a moment for it
@@ -326,15 +356,7 @@ if [ $finished -eq 0 ]; then
         # Wait until the last line typed has run.
         if ! has_run 100; then
             echo "qemu-boot: the last line typed did not run (each CPU's registers: $LOG.cpus)" >&2
-            # Where each CPU is, for a machine that stopped answering: a
-            # CPU spinning on a lock, halted, or in a program. Twice, a
-            # second apart - a CPU at the same place both times is stuck
-            # there. (devices-irq-dma's bug 3 left nothing else to go by.)
-            for n in 1 2; do
-                echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
-                echo "--" >> "$LOG.cpus"
-                sleep 1
-            done
+            cpus_now
         fi
     elif [ -z "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && grep -q "framebuffer: .*handed to init" "$LOG"; then
         # Nothing to type: the screen is taken once the shell is up and
@@ -373,6 +395,10 @@ else
         fi
         # What was on the screen: the BIOS loader reports only there.
         echo "screendump $LOG.hang.ppm" | nc -U -N "$MONITOR" > /dev/null
+        # And where each CPU is: a boot that stopped between two lines of
+        # its self-tests left nothing else to go by (packages64-test, the
+        # night test of 2026-12-12).
+        cpus_now
         sleep 0.3
     else
         # -no-reboot: a triple fault resets the CPU, and QEMU quits.

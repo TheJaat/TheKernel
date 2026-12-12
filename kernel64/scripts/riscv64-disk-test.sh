@@ -22,6 +22,11 @@ failed=0
 
 shell_boot() {
     log=$OUT/disk-shell.log
+    # The last run's log must be gone before QEMU starts in the background:
+    # the shell empties it only in the child, and a look before that read the
+    # old run's last line, took this boot for finished and stopped it after a
+    # second (riscv64-test's fault boots, the night test of 2026-12-12).
+    rm -f "$log" "$log.text"
     keys=$OUT/disk-shell.keys
     copy=$OUT/disk-shell.img
     cp "$DISK" "$copy"
@@ -67,6 +72,7 @@ shell_boot() {
 
 screen_boot() {
     log=$OUT/disk-screen.log
+    rm -f "$log" "$log.text"
     copy=$OUT/disk-screen.img
     cp "$DISK" "$copy"
     qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -smp 2 -kernel "$IMAGE" \
