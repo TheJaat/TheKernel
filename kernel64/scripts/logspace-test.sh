@@ -11,7 +11,7 @@
 # log, 16 KiB at a time with a pause between - more than the disk has room
 # for, in small batches that fill it to its last block, as the soak's
 # log did; logd keeps them. Then a program writes
-# a file, reads it back, and copies a 51 KiB program twice. Before logd-space-1 the log took the last of
+# a file, reads it back, and copies a program twice. Before logd-space-1 the log took the last of
 # the disk and that write failed ("the file system is full"); now logd
 # gives space back when the disk is full, and says so.
 set -u
@@ -53,8 +53,11 @@ has '^\[logd\] the disk is full: the system log gave back its older file, and ke
     "logd did not give space back when the disk was full"
 text | grep -aq 'the file system is full' && fail "a write was refused: the disk was left full"
 has '^room-left-after-the-log$' "a program could not write a file after the log filled the disk"
-# 100 KiB more: room a program needs, not scraps between blocks.
-[ "$(text | grep -acE '^ +51272 +copy[12]$')" -eq 2 ] || fail "two copies of a 51 KiB program did not fit after the log filled the disk"
+# Two programs more: room a program needs, not scraps between blocks.
+# Its size is asked of the disk: it changes as the program does.
+size=$("$TFSTOOL" get "$DISK" tools/given 2> /dev/null | wc -c)
+[ "$size" -gt 32768 ] || fail "tools/given is $size bytes: no program of 32 KiB or more to copy"
+[ "$(text | grep -acE "^ +$size +copy[12]$")" -eq 2 ] || fail "two copies of a $size-byte program did not fit after the log filled the disk"
 has '^[0-9-]+ [0-9:.]+ logcheck +info +logcheck: flood: [0-9]+ lines' "logd stopped keeping the log after giving space back"
 text | grep -aEq 'system\.log\.1$' && fail "system.log.1 is still there: the older file was not given back"
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "something failed"

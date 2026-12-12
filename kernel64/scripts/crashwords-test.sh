@@ -80,7 +80,10 @@ run() {
     while [ $waited -lt $LIMIT ] && kill -0 $qemu 2> /dev/null; do
         grep -aq "$done" "$log" 2> /dev/null && break
         sleep 0.1
-        waited=$((waited + 1))
+        # Counted from QEMU's start (its log is there), not while
+        # boot-slots.sh waits for its turn: on a full machine that alone
+        # took the whole limit, and the boot was stopped before it began.
+        [ ! -e "$log" ] || waited=$((waited + 1))
     done
     # Through the monitor, so that QEMU writes the variables' file and
     # ends - not boot-slots.sh around it.
