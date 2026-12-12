@@ -19,6 +19,7 @@
 //! trap entry's, SAVE7 and SAVE8 and TLBRSAVE the TLB refill's.
 
 pub mod context;
+pub mod energy;
 mod controller;
 mod entry;
 pub mod mmu;
@@ -29,6 +30,7 @@ pub mod mmu;
 pub mod pci;
 pub mod smp;
 pub mod spec;
+pub mod thermal;
 pub mod timer;
 mod traps;
 /// QEMU `virt`'s serial port is a 16550, as RISC-V's: the same driver.

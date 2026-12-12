@@ -471,7 +471,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         op::POWER => match device.bus {
             Bus::Pci(_) => crate::devices::set_power(&device, argument),
             // A place in memory has no power states the kernel knows.
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => Err(Error::NotFound),
         },
         _ => Err(Error::InvalidArgument),

@@ -63,7 +63,7 @@ mod riscv64;
 pub use self::riscv64::{
     breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
     disable_interrupts, dma_sync, enable_interrupts, frame_pointer, goldfish_seconds, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
-    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
 };
 
 // The idle loop's halt (K?-cpu2-idle, `sched-13`): a line of its own,
@@ -84,7 +84,7 @@ mod loongarch64;
 pub use self::loongarch64::{
     breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
     device_tree_address, QEMU_DEVICE_TREE, disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
-    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
 };
 
 #[cfg(all(target_arch = "loongarch64", feature = "fault-tests"))]

@@ -16,6 +16,7 @@
 //! code; `sscratch` is free for the trap entry.
 
 pub mod context;
+pub mod energy;
 mod controller;
 mod entry;
 pub mod mmu;
@@ -30,6 +31,7 @@ mod plic;
 mod sbi;
 pub mod smp;
 pub mod spec;
+pub mod thermal;
 pub mod timer;
 mod traps;
 mod uart;

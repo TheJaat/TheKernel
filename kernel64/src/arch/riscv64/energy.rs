@@ -1,0 +1,18 @@
+//! The CPU's energy counters (K247) on RISC-V: none, as on AArch64
+//! (arch/aarch64/energy.rs) - no architectural counter, and QEMU's
+//! `virt` has no meter. Written at night-b12's merge: `energies` (power-2)
+//! calls these on every CPU the kernel is built for, and the RISC-V
+//! port (batch 7) came in after power-2 was written.
+
+use kernel64::energy::{Cpuid, Source};
+
+pub fn cpuid() -> Cpuid {
+    Cpuid::default()
+}
+
+/// Never asked for: `source` is always None here (see `energies`).
+pub fn read(_source: Source) -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
+pub fn set_epp(_epp: u8) {}
