@@ -4812,6 +4812,8 @@ pub mod net {
     /// Only a program given "net.admin" may do that (K56): a port below
     /// PORTS_FOR_ALL, or the filter's rules.
     pub const NOT_ALLOWED: u8 = 10;
+    /// No route is set for that network and prefix (K209).
+    pub const NO_SUCH_ROUTE: u8 = 11;
 
     pub fn describe(status: u8) -> &'static str {
         match status {
@@ -4824,7 +4826,8 @@ pub mod net {
             NO_ROUTE => "that address is not on this network, and there is no way out of it",
             REFUSED => "nothing is listening on that port there",
             RESET => "the other side cut the connection off",
-            NOT_ALLOWED => "only a program given net.admin may do that (a port below 1024, or the filter)",
+            NOT_ALLOWED => "only a program given net.admin may do that (a port below 1024, the filter, or the routes)",
+            NO_SUCH_ROUTE => "no route is set for that network",
             _ => "the network service did not understand",
         }
     }
@@ -5001,6 +5004,127 @@ pub mod net {
     /// `[OK, name...]`; no name if no line has it. A reverse lookup asks
     /// this first, then a name server (PTR).
     pub const HOSTS_NAME: u8 = 17;
+    /// `[INTERFACES]` (K209): each interface. Answer: `[OK, then each
+    /// interface: Interface::SIZE bytes]`, in the stack's order (the
+    /// first card first).
+    pub const INTERFACES: u8 = 18;
+    /// `[ROUTES]` (K209): the routing table, in the order a lookup
+    /// prefers its lines. Answer: `[OK, then each line: Route::SIZE
+    /// bytes]`.
+    pub const ROUTES: u8 = 19;
+    /// `[ROUTE_ADD, network (4), prefix (1), via (4), interface (1)]`,
+    /// net.admin's (K209): a route set, in place of one for the same
+    /// network and prefix. Answer: `[OK]`, NOT_ALLOWED, BAD_REQUEST (no
+    /// such interface, bits past the prefix, a router that is not a
+    /// neighbour on that interface's network), or NO_ROOM.
+    pub const ROUTE_ADD: u8 = 20;
+    /// `[ROUTE_REMOVE, network (4), prefix (1)]`, net.admin's (K209).
+    /// Answer: `[OK]`, NOT_ALLOWED or NO_SUCH_ROUTE.
+    pub const ROUTE_REMOVE: u8 = 21;
+    /// `[GATEWAY_SET, interface (1), gateway (4)]`, net.admin's (K209):
+    /// the interface's router, the default by way of it; 0.0.0.0 none.
+    /// An admin's choice, kept over each new lease's;
+    /// GATEWAY_FROM_DHCP lets it go, for the lease's again. Answer:
+    /// `[OK]`, NOT_ALLOWED or BAD_REQUEST.
+    pub const GATEWAY_SET: u8 = 22;
+    /// GATEWAY_SET's gateway for "the lease's again".
+    pub const GATEWAY_FROM_DHCP: [u8; 4] = [255; 4];
+    /// Where a route came from, in ROUTES' answer (K209): an interface's
+    /// own network, a lease's router, or an admin's (kept over leases).
+    pub const ORIGIN_LINK: u8 = 0;
+    pub const ORIGIN_DHCP: u8 = 1;
+    pub const ORIGIN_ADMIN: u8 = 2;
+    /// A route's kind, in ROUTES' answer.
+    pub const ROUTE_DEFAULT: u8 = 0;
+    pub const ROUTE_NETWORK: u8 = 1;
+    pub const ROUTE_SET: u8 = 2;
+    /// The most lines ROUTES answers: the routes set, and a network and
+    /// a default for each interface.
+    pub const ROUTES_LINES_MAX: usize = 16 + 2 * 4;
+    pub const INTERFACES_MAX: usize = 4;
+
+    /// One interface, in INTERFACES' answer (K209).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Interface {
+        pub mac: [u8; 6],
+        pub address: [u8; 4],
+        pub prefix: u8,
+        pub gateway: [u8; 4],
+        pub mtu: u16,
+        pub up: bool,
+        pub frames_in: u64,
+        pub frames_out: u64,
+    }
+
+    impl Interface {
+        pub const SIZE: usize = 34;
+
+        pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+            let mut out = [0u8; Self::SIZE];
+            out[0..6].copy_from_slice(&self.mac);
+            out[6..10].copy_from_slice(&self.address);
+            out[10] = self.prefix;
+            out[11..15].copy_from_slice(&self.gateway);
+            out[15..17].copy_from_slice(&self.mtu.to_le_bytes());
+            out[17] = u8::from(self.up);
+            out[18..26].copy_from_slice(&self.frames_in.to_le_bytes());
+            out[26..34].copy_from_slice(&self.frames_out.to_le_bytes());
+            out
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> Option<Interface> {
+            if bytes.len() != Self::SIZE || bytes[10] > 32 || bytes[17] > 1 {
+                return None;
+            }
+            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
+            Some(Interface {
+                mac: bytes[0..6].try_into().ok()?,
+                address: bytes[6..10].try_into().ok()?,
+                prefix: bytes[10],
+                gateway: bytes[11..15].try_into().ok()?,
+                mtu: u16::from_le_bytes([bytes[15], bytes[16]]),
+                up: bytes[17] == 1,
+                frames_in: word(18),
+                frames_out: word(26),
+            })
+        }
+    }
+
+    /// One line of the routing table, in ROUTES' answer (K209).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Route {
+        pub network: [u8; 4],
+        pub prefix: u8,
+        /// The router; all zeros: straight to the machine.
+        pub via: [u8; 4],
+        pub interface: u8,
+        /// ROUTE_DEFAULT, ROUTE_NETWORK or ROUTE_SET.
+        pub kind: u8,
+        /// ORIGIN_LINK, ORIGIN_DHCP or ORIGIN_ADMIN.
+        pub origin: u8,
+    }
+
+    impl Route {
+        pub const SIZE: usize = 12;
+
+        pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+            let mut out = [0u8; Self::SIZE];
+            out[0..4].copy_from_slice(&self.network);
+            out[4] = self.prefix;
+            out[5..9].copy_from_slice(&self.via);
+            out[9] = self.interface;
+            out[10] = self.kind;
+            out[11] = self.origin;
+            out
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> Option<Route> {
+            if bytes.len() != Self::SIZE || bytes[4] > 32 || bytes[10] > ROUTE_SET || bytes[11] > ORIGIN_ADMIN {
+                return None;
+            }
+            Some(Route { network: bytes[0..4].try_into().ok()?, prefix: bytes[4], via: bytes[5..9].try_into().ok()?, interface: bytes[9], kind: bytes[10], origin: bytes[11] })
+        }
+    }
     /// An address's state, in INFO6's answer.
     pub const ADDRESS_TENTATIVE: u8 = 0;
     pub const ADDRESS_PREFERRED: u8 = 1;
