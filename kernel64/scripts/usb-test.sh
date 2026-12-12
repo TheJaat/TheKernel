@@ -92,6 +92,14 @@ step() { # step NAME COMMAND...
     echo "$out"
 }
 [ -f "$DISK.long" ] || fail "no test disk at $DISK"
+# The size the drivers must report, worked out from the image (night-b3):
+# not written here as 24576 sectors, since make-test-disk's size
+# (TEST_DISK_BLOCKS) grows with the programs - it went from 12 to 16 MiB
+# when night-b3's branches (sh-1, git-1, ninja-1: more of libc in each C
+# program, about 50 KiB a tool) left a new disk 35 blocks free.
+SECTORS=$(( $(stat -c %s "$DISK") / 512 ))
+KIB=$(( SECTORS / 2 ))
+MIB=$(( KIB / 1024 ))
 # A disk each (QEMU locks an image it writes), and the sticks.
 for copy in pc q35 polled hot hothub stick stick2 q35stick sole hotstick hotstick1 hotstick2; do
     cp "$DISK" "$DISK.$copy" || fail "cannot copy the disk"
@@ -177,7 +185,7 @@ done
 # Both started; neither is the system's disk (that is the virtio one),
 # so both are disks of their own (usb-disk-1): named usb.disk and
 # usb.disk.2, init registering both names of each (part 6).
-[ "$(text "$LOG.pc" | grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$')" = 2 ] || fail "$LOG.pc: usbstorage did not start both sticks"
+[ "$(text "$LOG.pc" | grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), '"$SECTORS"' sectors \('"$MIB"' MiB\) ready$')" = 2 ] || fail "$LOG.pc: usbstorage did not start both sticks"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "the first stick was not served as usb.disk"
 has "$LOG.pc" '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk\.2\.look$' "the second stick was not served as usb.disk.2"
 has "$LOG.pc" '^\[init\] usb\.disk and usb\.disk\.look: usbstorage.s$' "init did not register the first stick's names"
@@ -206,7 +214,7 @@ text "$LOG.pc" | grep -aqE '\[usb\] usbserial asked for|\[init\] usbserial ended
 has "$LOG.q35" '^\[usb\] port [0-9]+\.2: HID device \(report protocol\) \(0627:0001, [a-z ]+\) ready$' "the tablet was not driven"
 has "$LOG.q35" '^\[usbhid\] port [0-9]+\.2: positions from 0627:0001$' "usbhid did not take the tablet as an absolute pointer"
 text "$LOG.q35" | grep -aqE '^\[usbhid\] .* - not driven|no pointer this drives' && fail "$LOG.q35: usbhid refused the tablet"
-has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), 32768 sectors \(16 MiB\) ready$' "the USB stick behind the hub was not started"
+has "$LOG.q35" '^\[usbstorage\] port [0-9]+\.1: disk "QEMU QEMU HARDDISK" \(46f4:0001, full speed\), '"$SECTORS"' sectors \('"$MIB"' MiB\) ready$' "the USB stick behind the hub was not started"
 # The network adapter behind q35's hub (usbnet-1): found in its second
 # configuration, its address checked, handed to usbnet, which serves it.
 has "$LOG.q35" '^\[usb\] port [0-9]+\.3: a network adapter \(0525:a4a2, full speed\), 52:54:00:12:34:58 - to usbnet$' "the network adapter was not handed to usbnet"
@@ -249,13 +257,13 @@ grep -aq '^== end ==$' "$S" || fail "$S: the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$S" && fail "$S: the kernel stopped"
 grep -aEq '\[(blk|ahci|nvme)\]' "$S" && fail "$S: another disk driver ran"
 grep -aE '^\[usbstorage\] the disk: |^\[usb\] .*refused' "$S" && fail "$S: the stick reported an error"
-has "$S" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$' "the stick was not started"
+has "$S" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), '"$SECTORS"' sectors \('"$MIB"' MiB\) ready$' "the stick was not started"
 # The only stick, and init has no other disk: it is the system's (by
 # being the only one - usb::disks::choose), and not named as another.
 has "$S" "^\\[usbstorage\\] port [0-9]+: the system's disk\$" "the sole stick was not taken for the system's disk"
 grep -aq '^\[usbstorage\] port [0-9]+: usb\.disk' "$S" && fail "$S: the system's stick was also named usb.disk"
 has "$S" '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the stick"
-step_has info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
+step_has info '^disk: '"$SECTORS"' sectors of 512 bytes \('"$KIB"' KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
 step_has check '^disk check: all 10 checks passed$' "disk check failed through usbstorage"
 step_has files '^Hello from the host$' "a file on the stick could not be read"
 step_has files '^long: 300 lines, 1200 words, 4692 bytes$' "wc did not count the long file, read in many sectors at once"
