@@ -44,17 +44,36 @@ pub fn read(source: Source) -> (u64, u64, u64) {
     unsafe { (super::mmu::read_msr(unit), super::mmu::read_msr(package), super::mmu::read_msr(cores)) }
 }
 
-/// This CPU's speed preference (HWP's EPP) set to `epp`, HWP turned on
-/// first if it is off. Only where `energy::hwp` said so - and not
-/// under a hypervisor (KVM does not offer HWP; one that did would get
-/// what it asked).
-pub fn set_epp(epp: u8) {
+/// What the speeds may use (K157, pss-2): Intel, EIST, a hypervisor
+/// (leaf 1), and MSR_PLATFORM_INFO's ratios - read only on an Intel
+/// CPU with EIST and no hypervisor (elsewhere it may not be there, and
+/// reading it would fault). `hwp`: energies' finding.
+pub fn perf_features(hwp: bool) -> kernel64::perf::Features {
+    let cpu = cpuid();
+    let eist = __cpuid(1).ecx & (1 << 7) != 0;
+    let (ratio_min, ratio_max) = if cpu.intel && eist && !cpu.hypervisor {
+        // SAFETY: an Intel CPU with EIST, no hypervisor: the MSR is
+        // there (every Intel CPU with EIST since the Core 2).
+        kernel64::perf::platform_ratios(unsafe { super::mmu::read_msr(kernel64::perf::MSR_PLATFORM_INFO) })
+    } else {
+        (0, 0)
+    };
+    kernel64::perf::Features { intel: cpu.intel, eist, hypervisor: cpu.hypervisor, hwp, ratio_min, ratio_max }
+}
+
+/// This CPU's HWP request: the preference `epp`, and the maximum
+/// performance `max` (a ratio; 0: left as it is). HWP turned on first
+/// if it is off. Only where `energy::hwp` said so.
+pub fn set_hwp(epp: u8, max: u32) {
     // SAFETY: CPUID leaf 6 said HWP and EPP are there.
     unsafe {
         if super::mmu::read_msr(energy::IA32_PM_ENABLE) & 1 == 0 {
             super::mmu::write_msr(energy::IA32_PM_ENABLE, 1);
         }
-        let request = super::mmu::read_msr(energy::IA32_HWP_REQUEST);
-        super::mmu::write_msr(energy::IA32_HWP_REQUEST, energy::with_epp(request, epp));
+        let mut request = energy::with_epp(super::mmu::read_msr(energy::IA32_HWP_REQUEST), epp);
+        if max != 0 {
+            request = kernel64::perf::with_hwp_max(request, super::mmu::read_msr(kernel64::perf::IA32_HWP_CAPABILITIES), max);
+        }
+        super::mmu::write_msr(energy::IA32_HWP_REQUEST, request);
     }
 }

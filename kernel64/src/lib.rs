@@ -69,5 +69,6 @@ pub mod symbols;
 pub mod tscrate;
 pub mod energy;
 pub mod idle;
+pub mod perf;
 pub mod hibernate;
 pub mod thermal;
