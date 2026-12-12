@@ -440,9 +440,173 @@ pub mod its {
     }
 }
 
+/// K79: where each shared interrupt goes - its home CPU (the kernel's
+/// number; the boot CPU, 0, unless placed elsewhere: a device's MSI-X
+/// entry n on CPU n, round the CPUs) - and which CPUs take interrupts
+/// now. A line whose home is not online goes to the boot CPU, and back
+/// home when it is. The bookkeeping only; the controller's registers
+/// are the caller's (`route`, called for each line that must move).
+pub mod homes {
+    use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+
+    use crate::smp::MAX_CPUS;
+
+    /// Shared interrupts' numbers are below this (the GIC's 1020).
+    pub const SHARED_MAX: usize = 1020;
+    const WORDS: usize = MAX_CPUS.div_ceil(64);
+
+    pub struct Homes {
+        home: [AtomicU16; SHARED_MAX],
+        online: [AtomicU64; WORDS],
+        /// The CPUs `before_suspend` took out, for `after_resume`.
+        suspended: [AtomicU64; WORDS],
+    }
+
+    impl Default for Homes {
+        fn default() -> Homes {
+            Homes::new()
+        }
+    }
+
+    impl Homes {
+        pub const fn new() -> Homes {
+            Homes { home: [const { AtomicU16::new(0) }; SHARED_MAX], online: [const { AtomicU64::new(0) }; WORDS], suspended: [const { AtomicU64::new(0) }; WORDS] }
+        }
+
+        pub fn is_online(&self, cpu: usize) -> bool {
+            cpu < MAX_CPUS && self.online[cpu / 64].load(Ordering::Acquire) & 1 << (cpu % 64) != 0
+        }
+
+        fn set_online(&self, cpu: usize, on: bool) {
+            if on {
+                self.online[cpu / 64].fetch_or(1 << (cpu % 64), Ordering::AcqRel);
+            } else {
+                self.online[cpu / 64].fetch_and(!(1 << (cpu % 64)), Ordering::AcqRel);
+            }
+        }
+
+        /// Where interrupt `id` goes now: its home, if online; else the
+        /// boot CPU.
+        pub fn now_at(&self, id: u32) -> usize {
+            let home = self.home.get(id as usize).map_or(0, |home| usize::from(home.load(Ordering::Relaxed)));
+            if self.is_online(home) { home } else { 0 }
+        }
+
+        /// Interrupt `id`'s home is `cpu` from now on (a number past
+        /// what is kept, or a CPU past MAX_CPUS: nothing). Returns
+        /// where it goes now; the caller routes it there.
+        pub fn place(&self, id: u32, cpu: usize) -> usize {
+            if (id as usize) < SHARED_MAX && cpu < MAX_CPUS {
+                self.home[id as usize].store(cpu as u16, Ordering::Relaxed);
+            }
+            self.now_at(id)
+        }
+
+        /// Every line below `lines` whose home is `cpu`, to `route`.
+        fn homed(&self, cpu: usize, lines: u32, route: &mut impl FnMut(u32)) {
+            for id in 32..lines.min(SHARED_MAX as u32) {
+                if usize::from(self.home[id as usize].load(Ordering::Relaxed)) == cpu {
+                    route(id);
+                }
+            }
+        }
+
+        /// CPU `cpu` takes interrupts (it started, or is back): its
+        /// lines home. The boot CPU's are where they are - it is every
+        /// line's fallback, and never leaves - so nothing moves for it.
+        pub fn back(&self, cpu: usize, lines: u32, route: &mut impl FnMut(u32)) {
+            if cpu < MAX_CPUS {
+                self.set_online(cpu, true);
+                if cpu != 0 {
+                    self.homed(cpu, lines, route);
+                }
+            }
+        }
+
+        /// Before CPU `cpu` stops taking interrupts (it goes offline):
+        /// its lines to the boot CPU. The boot CPU never leaves.
+        pub fn leaving(&self, cpu: usize, lines: u32, route: &mut impl FnMut(u32)) {
+            if cpu != 0 && cpu < MAX_CPUS {
+                self.set_online(cpu, false);
+                self.homed(cpu, lines, route);
+            }
+        }
+
+        /// Before the machine suspends: every line to the boot CPU, the
+        /// CPUs that were online remembered.
+        pub fn before_suspend(&self, lines: u32, route: &mut impl FnMut(u32)) {
+            for word in 0..WORDS {
+                let mask = self.online[word].load(Ordering::Acquire) & if word == 0 { !1 } else { !0 };
+                self.suspended[word].fetch_or(mask, Ordering::AcqRel);
+                for bit in 0..64 {
+                    if mask & 1 << bit != 0 {
+                        self.leaving(word * 64 + bit, lines, route);
+                    }
+                }
+            }
+        }
+
+        /// After the machine resumes, its CPUs started again: their
+        /// lines home.
+        pub fn after_resume(&self, lines: u32, route: &mut impl FnMut(u32)) {
+            for word in 0..WORDS {
+                let mask = self.suspended[word].swap(0, Ordering::AcqRel);
+                for bit in 0..64 {
+                    if mask & 1 << bit != 0 {
+                        self.back(word * 64 + bit, lines, route);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_go_to_their_home_cpu_only_while_it_is_online() {
+        use homes::Homes;
+        let homes = Homes::new();
+        let mut moved = std::vec::Vec::new();
+        homes.back(0, 288, &mut |id| moved.push(id));
+        // Placed before its CPU is online: the boot CPU, until it is.
+        assert_eq!(homes.place(40, 2), 0);
+        homes.back(1, 288, &mut |id| moved.push(id));
+        homes.back(2, 288, &mut |id| moved.push(id));
+        assert_eq!(moved, [40], "only the line whose home came online moved");
+        assert_eq!(homes.now_at(40), 2);
+        assert_eq!(homes.place(41, 1), 1);
+        assert_eq!(homes.now_at(33), 0, "an unplaced line stays on the boot CPU");
+        // CPU 2 leaves: its line to the boot CPU; CPU 1's stays.
+        moved.clear();
+        homes.leaving(2, 288, &mut |id| moved.push(id));
+        assert_eq!((moved.as_slice(), homes.now_at(40), homes.now_at(41)), (&[40][..], 0, 1));
+        // The boot CPU never leaves.
+        homes.leaving(0, 288, &mut |id| moved.push(id));
+        assert!(homes.is_online(0));
+        homes.back(2, 288, &mut |_| {});
+        // A suspend: all to the boot CPU; a resume: home again.
+        moved.clear();
+        homes.before_suspend(288, &mut |id| moved.push(id));
+        moved.sort();
+        assert_eq!(moved, [40, 41]);
+        assert_eq!((homes.now_at(40), homes.now_at(41)), (0, 0));
+        moved.clear();
+        homes.after_resume(288, &mut |id| moved.push(id));
+        moved.sort();
+        assert_eq!(moved, [40, 41]);
+        assert_eq!((homes.now_at(40), homes.now_at(41)), (2, 1));
+        // A second resume finds nothing to bring back.
+        moved.clear();
+        homes.after_resume(288, &mut |id| moved.push(id));
+        assert!(moved.is_empty());
+        // Lines past what the controller has are never routed; numbers
+        // past what is kept are not placed.
+        assert_eq!(homes.place(5000, 3), 0);
+        homes.leaving(1, 40, &mut |id| panic!("line {id} is past the 40 the controller has"));
+    }
 
     #[test]
     fn an_early_interrupt_is_no_tick_and_a_late_one_counts_every_tick_passed() {

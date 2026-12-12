@@ -39,14 +39,20 @@ impl InterruptController for Gic {
     /// through GICv3's ITS (K207): an LPI of its own, and the ITS's
     /// address and the device's event number as the message - the ITS
     /// tells devices apart by `requester`. None with neither.
-    /// Every one to the boot CPU still: the GIC's distributor routes
-    /// shared interrupts, and it is told to send them all there; the
-    /// ITS's one collection is that CPU's.
-    fn message(&self, _cpu: usize, requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
+    /// Through the v2m frame: a shared interrupt of its own, raised on
+    /// CPU `cpu` (K79: a device's entry n on CPU n, round the CPUs the
+    /// kernel started - `kernel64::smp::entry_cpu`, the PC's rule) if
+    /// that CPU takes interrupts, else on the boot CPU; the kernel says
+    /// which. Through the ITS: every LPI to the boot CPU still, its one
+    /// collection being that CPU's.
+    fn message(&self, cpu: usize, requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
         if let Some((number, address)) = gic::v2m_message() {
             let line = interrupts::allocate_device_line_for(number)?;
+            let home = kernel64::smp::entry_cpu(cpu, smp::started());
+            let at = gic::place(number, home);
             gic::enable_shared(number, true);
             gic::disable(number);
+            kprintln!("[irq] message interrupt {number} (v2m), entry {cpu}: raised on CPU {at}");
             return Some((line, address, number));
         }
         let (lpi, address, event) = gic::its_message(requester)?;

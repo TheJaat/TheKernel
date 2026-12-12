@@ -241,7 +241,7 @@ static ANSWERED: AtomicUsize = AtomicUsize::new(0);
 /// goes (K79). None before any has.
 pub fn apic_id_of(cpu: usize) -> Option<u32> {
     let answered = ANSWERED.load(Ordering::Acquire);
-    (answered > 0).then(|| APIC_IDS[cpu % answered].load(Ordering::Relaxed))
+    (answered > 0).then(|| APIC_IDS[kernel64::smp::entry_cpu(cpu, answered)].load(Ordering::Relaxed))
 }
 
 /// Sends a non-maskable interrupt to every CPU this kernel started but

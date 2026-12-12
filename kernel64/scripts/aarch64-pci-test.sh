@@ -116,13 +116,13 @@ typed="$typed $(keys 'echo == end ==') ret ~"
 
 [ "${GIC:-2}" = 3 ] && HOW="$HOW, on a GICv3 (messages through its ITS, as LPIs)"
 echo "Booting AArch64 four times with the disk on PCI: AHCI, NVMe, a USB stick on xHCI and a legacy virtio disk$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)..."
-boot() { # boot NAME QEMU_ARGS
+boot() { # boot NAME QEMU_ARGS [CPUS]
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
-    KEYS="$typed" MACHINE="$GIC_MACHINE$SMMU_MACHINE" QEMU_ARGS="$2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+    SLOTS="${3:-1}" KEYS="$typed" MACHINE="$GIC_MACHINE$SMMU_MACHINE" QEMU_ARGS="-smp ${3:-1} $2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
 boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0 $EDU" &
 AHCI=$!
-boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down" &
+boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down" 4 &
 NVME=$!
 boot usb "-device qemu-xhci,id=xhci -drive file=$DISK.usb,format=raw,if=none,id=d0 -device usb-storage,bus=xhci.0,drive=d0" &
 USB=$!
@@ -230,6 +230,16 @@ logged ahci '^\[ahci\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]
     "ahci was not given the controller's registers and a message interrupt"
 logged ahci '^\[ahci\] AHCI 1\.0 controller at 01:00\.0, 6 ports; disk on port 0: QEMU HARDDISK, 32768 sectors \(16 MiB\), .*MSI' \
     "ahci did not find the disk on port 0"
+# K79: NVMe's four queues, an MSI-X entry each, on four CPUs - entry n
+# raised on CPU n (the PC's rule), each line's CPU said by the kernel.
+# Through the v2m frame only: the ITS (GIC=3) still sends every LPI to
+# the boot CPU.
+if [ "${GIC:-2}" = 2 ]; then
+    for entry in 0 1 2 3; do
+        logged nvme "^\\[irq\\] message interrupt [0-9]+ \\(v2m\\), entry $entry: raised on CPU $entry\$" \
+            "NVMe's MSI-X entry $entry was not raised on CPU $entry (K79)"
+    done
+fi
 logged nvme '^\[nvme\] 03:00\.0 [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, MSI-X$' \
     "nvme was not given the controller's registers and an MSI-X interrupt"
 logged usb '^\[usb\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x[0-9a-f]+ \(BAR 0\), [0-9]+ KiB DMA at 0x[0-9a-f]+, ' \
