@@ -150,6 +150,8 @@ pub static NVME: &[u8] = program!("nvme");
 pub static SDHCI: &[u8] = program!("sdhci");
 /// The Intel Ethernet card's driver.
 pub static E1000: &[u8] = program!("e1000");
+/// Intel's I219, the chipset's Ethernet (K5).
+pub static I219: &[u8] = program!("i219");
 /// The USB bus driver (an xHCI controller and its hubs), and its class
 /// drivers: keyboards and mice, sticks (K78).
 pub static USB: &[u8] = program!("usb");
@@ -276,6 +278,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("nvme", NVME),
     ("sdhci", SDHCI),
     ("e1000", E1000),
+    ("i219", I219),
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
@@ -331,6 +334,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("nvme", NVME),
     ("sdhci", SDHCI),
     ("e1000", E1000),
+    ("i219", I219),
     ("usb", USB),
     ("usbhid", USBHID),
     ("usbstorage", USBSTORAGE),
