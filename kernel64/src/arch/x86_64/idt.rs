@@ -652,6 +652,12 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
     if vector == NMI && super::stopping() {
         super::halt_forever();
     }
+    // The state dump (K222): where this CPU was, written down, and back
+    // to it. No lock taken, no GS used (it may be a program's): the CPU
+    // is found by its APIC.
+    if vector == NMI && crate::dump::on_nmi(super::smp::cpu_by_apic(), frame.rip, frame.rsp, frame.rbp, frame.cs & 3) {
+        return;
+    }
     let name = NAMES.get(frame.vector as usize).copied().unwrap_or("unknown");
 
     // The gdb stub (K198): the kernel's own breakpoints and steps are

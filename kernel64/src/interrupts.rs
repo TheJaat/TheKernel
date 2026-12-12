@@ -34,6 +34,8 @@ const LATE_TICKS: u64 = HZ / 4;
 /// an interrupt that comes a hair early leaves it where it was, and the
 /// next one catches up. (Before the clock starts, it is the interrupts.)
 pub fn timer_tick() {
+    // This CPU is alive; and now and then, a look at the others (K223).
+    crate::watchdog::beat();
     if crate::arch::cpu() == 0 {
         let interrupts = INTERRUPTS.fetch_add(1, Ordering::Relaxed) + 1;
         let counted = if crate::clock::started() { crate::clock::ticks() } else { interrupts };

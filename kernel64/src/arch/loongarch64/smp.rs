@@ -34,6 +34,13 @@ pub unsafe fn start(machine: &Machine) {
 
 pub fn release() {}
 
+/// The state dump (K222): no NMI here either, as on AArch64 - the
+/// other CPUs are not asked, and the dump says so. (Added at night-b17's
+/// merge of watchdog-1, which came before this port.)
+pub fn nmi_others_for_dump() -> bool {
+    false
+}
+
 pub fn stop_others() {
     STOPPING.store(true, Ordering::Release);
 }

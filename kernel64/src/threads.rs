@@ -1596,6 +1596,69 @@ impl WaitQueue {
     }
 }
 
+/// The thread `cpu` runs, in words, for the state dump (K222): its
+/// name and number, and its program's. Read with no lock, as
+/// `current_for_report`: the thread runs, so it is not freed under us.
+pub fn running_on(cpu: usize) -> Option<alloc::string::String> {
+    let policy = try_policy()?;
+    let handle = CURRENT.get(cpu)?.load(Ordering::Relaxed);
+    if handle == 0 {
+        return None;
+    }
+    let id = policy.current(cpu);
+    // SAFETY: as `current_for_report`: the thread `cpu` runs now.
+    let thread = unsafe { &*at(handle) };
+    Some(match &thread.process {
+        Some(p) => alloc::format!("thread {id} \"{}\" of {} (process {})", thread.name, p.name, p.pid),
+        None => alloc::format!("thread {id} \"{}\" (the kernel's)", thread.name),
+    })
+}
+
+/// Every thread and its state, to the log, for the state dump (K222).
+/// The table's lock is waited for only so long: a machine that looks
+/// frozen may be frozen holding it, and the dump must not freeze too.
+pub fn report_all() {
+    let Some(policy) = try_policy() else { return };
+    let mut spins = 0u64;
+    while THREADS.is_locked() {
+        if spins > 20_000_000 {
+            kprintln!("[dump] threads: the table's lock is held and was not let go - not listed");
+            return;
+        }
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    // Copied out first, the lock let go, then printed: printing with it
+    // held would keep every other CPU from starting or ending a thread
+    // for as long as the serial line takes.
+    let listed: alloc::vec::Vec<(ThreadId, &'static str, Option<(u64, alloc::string::String)>)> = {
+        let guard = THREADS.lock();
+        let Some(threads) = guard.as_ref() else { return };
+        threads.table.iter().map(|(&id, t)| (id, t.name, t.process.as_ref().map(|p| (p.pid, p.name.clone())))).collect()
+    };
+    kprintln!("[dump] {} threads:", listed.len());
+    for (id, name, process) in listed {
+        let state = match policy.state(id) {
+            Some(State::Running) => alloc::format!("running on CPU {}", policy.cpu_of(id).unwrap_or(usize::MAX)),
+            Some(State::Ready) => alloc::string::String::from("ready"),
+            // The scheduler keeps a sleeper's time in nanoseconds of
+            // uptime (`now_ns`), not ticks.
+            // A wait with no time limit is kept as the last instant there
+            // is: "for ever", not 18446744073709 ms (seen in the watchdog's
+            // record, K223).
+            Some(State::Sleeping(until)) if until > u64::MAX / 2 => alloc::string::String::from("sleeping, with no time to wake"),
+            Some(State::Sleeping(until)) => alloc::format!("sleeping until {} ms after boot", until / 1_000_000),
+            Some(State::Blocked) => alloc::string::String::from("blocked (waiting)"),
+            Some(State::Exited) => alloc::string::String::from("ended"),
+            None => alloc::string::String::from("not known to the scheduler"),
+        };
+        match process {
+            Some((pid, program)) => kprintln!("[dump]   thread {id} \"{name}\" of {program} (process {pid}): {state}"),
+            None => kprintln!("[dump]   thread {id} \"{name}\" (the kernel's): {state}"),
+        }
+    }
+}
+
 /// The thread running on this CPU, by name and number - for a panic's
 /// report. None if the table's lock is held (by this CPU, or by one the
 /// panic has stopped) or there is no table yet: a panic must not wait.

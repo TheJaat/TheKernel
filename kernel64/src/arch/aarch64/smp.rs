@@ -361,7 +361,16 @@ pub fn poke(cpus: kernel64::smp::CpuSet) {
     }
 }
 
+/// The state dump (K222): AArch64 has no NMI to ask the other CPUs
+/// with (pseudo-NMIs through the GIC's priorities are a project of
+/// their own); they are not asked, and the dump says so.
+pub fn nmi_others_for_dump() -> bool {
+    false
+}
+
 /// Tells every other CPU to stop, for good. Does not wait for them.
+/// (The line was above nmi_others_for_dump since watchdog-1; put back
+/// at night-b17's merge.)
 pub fn stop_others() {
     let this = super::cpu();
     let running = OTHERS.load(Ordering::Acquire) + 1;

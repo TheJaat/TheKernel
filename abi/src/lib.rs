@@ -595,6 +595,14 @@ pub mod call {
     /// handle, as given to `top` and `ps`, may set it. 75: 73 and 74
     /// are taken on other branches (the mailbox's ids).
     pub const ENERGY_INFO: u64 = 75;
+    /// KERNEL_DUMP(interrupt) (K222): every CPU's state and backtrace,
+    /// and every thread's state, printed to the serial line and the
+    /// log - for the holder of an interrupt line's handle (a device's
+    /// driver: the keyboard's, on Ctrl+Alt+SysRq). QueueFull while
+    /// another dump is being taken. 73: 70 and 71 are `sched-7`'s, 72
+    /// `power-1`'s. (Put here at night-b17's merge - devices.md J: the
+    /// merge left it inside `thermal`.)
+    pub const KERNEL_DUMP: u64 = 73;
     /// HIBERNATE_SNAPSHOT(system) (K245): on the system handle **with
     /// DEBUG** (init's "system.debug"; the "system" others get has not):
     /// a consistent copy of every used

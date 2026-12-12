@@ -28,6 +28,24 @@ pub unsafe fn inb(port: u16) -> u8 {
     value
 }
 
+/// Writes 16 bits to an I/O port.
+///
+/// # Safety
+/// As for `outb`.
+pub unsafe fn outw(port: u16, value: u16) {
+    asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
+}
+
+/// Reads 16 bits from an I/O port.
+///
+/// # Safety
+/// As for `inb`.
+pub unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    asm!("in ax, dx", out("ax") value, in("dx") port, options(nomem, nostack, preserves_flags));
+    value
+}
+
 /// Writes 32 bits to an I/O port.
 ///
 /// # Safety
@@ -43,23 +61,5 @@ pub unsafe fn outl(port: u16, value: u32) {
 pub unsafe fn inl(port: u16) -> u32 {
     let value: u32;
     asm!("in eax, dx", out("eax") value, in("dx") port, options(nomem, nostack, preserves_flags));
-    value
-}
-
-/// Writes 16 bits to an I/O port (ACPI's PM1 control, suspend-1).
-///
-/// # Safety
-/// As for `outb`.
-pub unsafe fn outw(port: u16, value: u16) {
-    asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
-}
-
-/// Reads 16 bits from an I/O port.
-///
-/// # Safety
-/// As for `inb`.
-pub unsafe fn inw(port: u16) -> u16 {
-    let value: u16;
-    asm!("in ax, dx", out("ax") value, in("dx") port, options(nomem, nostack, preserves_flags));
     value
 }

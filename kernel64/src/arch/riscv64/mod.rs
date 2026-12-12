@@ -33,6 +33,12 @@ pub mod smp;
 pub mod spec;
 pub mod thermal;
 pub mod timer;
+/// The hardware watchdog (K223): none yet, as on AArch64 - the same
+/// stubs. A hung CPU is still found and reported (`kernel/watchdog.rs`);
+/// the machine then stays stopped. (Added at night-b17's merge of
+/// watchdog-1, which came before the RISC-V port.)
+#[path = "../aarch64/watchdog.rs"]
+pub mod watchdog;
 mod traps;
 mod uart;
 
@@ -184,10 +190,15 @@ pub fn timer_wake_by(at: u64) {
 
 pub fn timer_stop_ticks() {
     timer::stop_ticks();
+    // No ticks, no beats: not watched while idle (K223), as on x86 and
+    // AArch64 - else an idle CPU would be found "hung".
+    crate::watchdog::quiet();
 }
 
 pub fn timer_resume_ticks() {
     timer::resume_ticks();
+    // Watched again, from now (K223).
+    crate::watchdog::ticking();
 }
 
 /// No random numbers from the hart: Zkr's `seed` register is not asked

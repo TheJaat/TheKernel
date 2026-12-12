@@ -73,3 +73,4 @@ pub mod idle;
 pub mod perf;
 pub mod hibernate;
 pub mod thermal;
+pub mod hangs;

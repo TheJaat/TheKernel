@@ -299,6 +299,13 @@ pub fn poke(cpus: CpuSet) {
     for_others(&cpus, sbi::send_ipi);
 }
 
+/// The state dump (K222): no NMI here either, as on AArch64 - the
+/// other harts are not asked, and the dump says so. (Added at night-b17's
+/// merge of watchdog-1, which came before this port.)
+pub fn nmi_others_for_dump() -> bool {
+    false
+}
+
 /// Tells every other hart to stop, for good. Does not wait for them.
 pub fn stop_others() {
     STOPPING.store(true, Ordering::Release);
