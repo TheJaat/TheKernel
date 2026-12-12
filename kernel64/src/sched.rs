@@ -761,6 +761,9 @@ pub enum Offline {
     Already,
     /// This thread may run on no other CPU online.
     Pinned(ThreadId),
+    /// Another taking offline or bringing back of this CPU is under
+    /// way (the mechanism's, `hotplug`).
+    Busy,
 }
 
 pub struct Scheduler {

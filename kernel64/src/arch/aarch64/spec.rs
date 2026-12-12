@@ -76,6 +76,13 @@ pub fn init(call: Option<FirmwareCall>) {
 /// The process whose tables each CPU last ran, by root.
 static LAST: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// CPU `cpu` was switched off and started again (K256): whatever it
+/// guessed before is gone with it, but what it runs first is to be
+/// treated as new.
+pub fn cpu_started_again(cpu: usize) {
+    LAST[cpu].store(0, Ordering::Relaxed);
+}
+
 /// Workarounds called, for the report.
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 

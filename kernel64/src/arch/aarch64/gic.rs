@@ -105,11 +105,35 @@ pub fn cpu_back(cpu: usize) {
 }
 
 /// Before CPU `cpu` stops taking interrupts (it goes offline): the
-/// lines whose home it is go to the boot CPU. For whoever takes CPUs
-/// offline on AArch64 - nothing does yet.
+/// lines whose home it is go to the boot CPU. Called by
+/// `threads::cpu_offline` (K256), before the CPU switches itself off.
 pub fn cpu_leaving(cpu: usize) {
     HOMES.leaving(cpu, LINES.load(Ordering::Relaxed), &mut route);
     its_rehome();
+}
+
+/// This CPU's side of the controller off, or on again (K256): around a
+/// CPU_OFF, so that nothing is signalled to a CPU on its way off; on
+/// again only if the firmware refused (a CPU started again sets its
+/// side up from the start, `init_here`). Interrupts masked.
+pub fn interface_off() {
+    interface(false);
+}
+
+pub fn interface_on() {
+    interface(true);
+}
+
+fn interface(on: bool) {
+    if VERSION.load(Ordering::Relaxed) == 2 {
+        let interface = PER_CPU[super::cpu()].load(Ordering::Relaxed);
+        // SAFETY: the CPU interface mapped by `init`, its control register.
+        unsafe { write(interface, cpu_interface::CONTROL, if on { cpu_interface::ENABLE } else { 0 }) };
+    } else {
+        // SAFETY: group 1 on or off at this CPU's own interface (set up
+        // by `wake_v3`); nothing else changes.
+        unsafe { asm!("msr icc_igrpen1_el1, {}", "isb", in(reg) u64::from(on), options(nomem, nostack, preserves_flags)) };
+    }
 }
 
 /// Before the machine suspends: every line to the boot CPU. After it

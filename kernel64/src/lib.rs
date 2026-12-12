@@ -37,6 +37,7 @@ pub mod fwcfg;
 pub mod gdbstub;
 pub mod gic;
 pub mod hwdebug;
+pub mod hotplug;
 pub mod hypervisor;
 pub mod ioports;
 pub mod logmerge;

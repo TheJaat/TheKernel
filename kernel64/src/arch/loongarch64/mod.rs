@@ -204,6 +204,31 @@ pub fn cpu_leaving(_cpu: usize) {}
 /// CPU `cpu` is back (K256). Nothing to move back.
 pub fn cpu_back(_cpu: usize) {}
 
+/// The PC's answers (K256): this port does not switch a CPU off when
+/// it is offline - it idles, ticks stopped, and answers interrupts
+/// (the SBI's HSM stop is a later step). So none of these is called.
+/// (Added at night-b18's merge of sched-25, which came before this
+/// port; boot-arch.md W.)
+pub fn can_power_off() -> bool {
+    false
+}
+
+pub fn cpu_quiet() {}
+
+pub fn cpu_unquiet() {}
+
+pub fn power_off() -> kernel64::psci::Refusal {
+    kernel64::psci::Refusal::NotSupported
+}
+
+pub fn wait_until_off(_cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    Err(kernel64::psci::Refusal::NotSupported)
+}
+
+pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    Err(kernel64::psci::Refusal::NotSupported)
+}
+
 pub fn timer_stop_ticks() {
     timer::stop_ticks();
     // No ticks, no beats: not watched while idle (K223), as on x86 and

@@ -330,6 +330,29 @@ pub fn cpu_leaving(_cpu: usize) {}
 /// CPU `cpu` is back (K256). Nothing to move back (see `cpu_leaving`).
 pub fn cpu_back(_cpu: usize) {}
 
+/// The PC's CPUs are not switched off when offline (K256): an offline
+/// CPU idles, ticks stopped, and answers interrupts (INIT and SIPI
+/// again, to bring one back, are not built). So none of these is called.
+pub fn can_power_off() -> bool {
+    false
+}
+
+pub fn cpu_quiet() {}
+
+pub fn cpu_unquiet() {}
+
+pub fn power_off() -> kernel64::psci::Refusal {
+    kernel64::psci::Refusal::NotSupported
+}
+
+pub fn wait_until_off(_cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    Err(kernel64::psci::Refusal::NotSupported)
+}
+
+pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    Err(kernel64::psci::Refusal::NotSupported)
+}
+
 /// Stops every other CPU, where it stands, for good. For the CPU that
 /// is about to report why the kernel cannot go on: the others must not
 /// carry on meanwhile - running programs, printing over the report,

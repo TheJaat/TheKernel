@@ -77,7 +77,9 @@ mod x86 {
         // that loads the tables after this sees them.
         core::sync::atomic::fence(Ordering::SeqCst);
         let running = crate::threads::cpus_running(root);
-        let others = running.without(me);
+        // None switched off (K256): it would never answer, and holds
+        // nothing - it starts again with its TLB empty.
+        let others = crate::threads::to_ask(running, me);
         for (cpu, pending) in PENDING.iter().enumerate() {
             if others.contains(cpu) {
                 {
@@ -113,7 +115,7 @@ mod x86 {
         core::sync::atomic::fence(Ordering::SeqCst);
         // Before the threads start, the boot CPU is the only one.
         let cpus = crate::threads::try_cpus().unwrap_or(1);
-        let others = kernel64::smp::CpuSet::first(cpus).without(me);
+        let others = crate::threads::to_ask(kernel64::smp::CpuSet::first(cpus), me);
         for (cpu, pending) in KERNEL_PENDING.iter().enumerate() {
             if others.contains(cpu) {
                 pending.store(true, Ordering::SeqCst);

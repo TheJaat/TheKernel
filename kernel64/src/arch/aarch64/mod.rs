@@ -579,6 +579,40 @@ pub fn cpu_back(cpu: usize) {
     gic::cpu_back(cpu);
 }
 
+/// Whether a CPU taken offline can be switched off (K256): a firmware
+/// (PSCI) to ask.
+pub fn can_power_off() -> bool {
+    smp::can_power_off()
+}
+
+/// This CPU, about to be switched off: its timer and its side of the
+/// interrupt controller off (interrupts masked by the caller). Undone
+/// by `cpu_unquiet` if the firmware refuses.
+pub fn cpu_quiet() {
+    timer::off_here();
+    gic::interface_off();
+}
+
+pub fn cpu_unquiet() {
+    gic::interface_on();
+    timer::on_here();
+}
+
+/// PSCI's CPU_OFF, for this CPU. Returns only if refused: why.
+pub fn power_off() -> kernel64::psci::Refusal {
+    smp::power_off()
+}
+
+/// Whether CPU `cpu`'s CPU_OFF finished, by the firmware (AFFINITY_INFO).
+pub fn wait_until_off(cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    smp::wait_until_off(cpu)
+}
+
+/// CPU `cpu`, switched off, started again from the beginning.
+pub fn power_on(cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    smp::power_on(cpu)
+}
+
 /// Stops every other CPU, for a kernel that is about to halt: each is
 /// sent an interrupt whose handler halts it. Not waited for - a CPU
 /// with interrupts off will not answer, and the one that is stopping
