@@ -7,6 +7,10 @@
 #
 #   usage: cargo-test.sh IMAGE DISK LOG CARGO RUSTC STD_DIR LLD LIB_DIR
 #   APPEND, in the environment: the append program (make user64)
+#   STD_STAMP, in the environment if given: x.py's .libstd-stamp, which
+#   names std's own files; only those are put from STD_DIR. x.py leaves
+#   the stage 2 compiler's crates there too (rustc-dev, 400 MB), which
+#   the disk has no room for and a program has no use for.
 #
 # CARGO and RUSTC are built for TheTaaJ (tools/build-cargo.sh,
 # tools/build-rustc.sh), STD_DIR the release's std for x86_64-unknown-taaj
@@ -168,8 +172,16 @@ put bin/cargo "$CARGO"
 put append "$APPEND"
 put bin/rustc "$RUSTC"
 put "lib/rustlib/$TARGET/bin/rust-lld" "$LLD"
-for lib in "$STD_DIR"/*.rlib "$STD_DIR"/*.rmeta; do
-    put "lib/rustlib/$TARGET/lib/$(basename "$lib")" "$lib"
+if [ -n "${STD_STAMP:-}" ]; then
+    [ -f "$STD_STAMP" ] || fail "no $STD_STAMP"
+    std_files=$(tr '\0' '\n' < "$STD_STAMP" | sed -n 's|^t.*/\(lib[^/]*\.r[a-z]*\)$|\1|p' | sort -u)
+    [ -n "$std_files" ] || fail "$STD_STAMP names no files"
+else
+    std_files=$(cd "$STD_DIR" && ls *.rlib *.rmeta)
+fi
+for name in $std_files; do
+    [ -f "$STD_DIR/$name" ] || fail "no $name in $STD_DIR"
+    put "lib/rustlib/$TARGET/lib/$name" "$STD_DIR/$name"
 done
 for file in "$LIB_DIR"/*; do
     put "lib/$(basename "$file")" "$file"
