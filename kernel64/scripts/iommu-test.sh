@@ -14,7 +14,14 @@
 #     page is untouched.
 #
 # And the disk works through the IOMMU as anywhere: `disk check`, files
-# read and written. No other DMA may be refused.
+# read and written - its driver handed the clients' memory itself, mapped
+# for the controller (K80's rest, K221: "[block] clients' memory mapped
+# ... no copies"). No other DMA may be refused.
+#
+# In the environment (K221):
+#   IOMMU  intel (the default: VT-d) or amd (`-device amd-iommu`: AMD-Vi)
+#   DISK   nvme (the default), ahci (q35's own SATA controller) or blk
+#          (a virtio disk on PCI) - the system disk's controller
 #
 #   usage: iommu-test.sh IMAGE DISK LOG
 #
@@ -51,12 +58,46 @@ run="$(step check 'disk check')"
 run="$run $(step files 'cat welcome' 'wc long' 'cp long copy' 'wc copy')"
 run="$run $(keys 'echo == end ==') ret ~"
 
-echo "Booting x86_64 on a q35 with an IOMMU, the disk on NVMe and QEMU's edu device (log: $LOG)..."
+IOMMU=${IOMMU:-intel}
+CONTROLLER=${DISK_ON:-nvme}
+echo "Booting x86_64 on a q35 with an IOMMU ($IOMMU), the disk on $CONTROLLER and QEMU's edu device (log: $LOG)..."
 # The IOMMU first: QEMU wants it made before the devices it translates.
 # intremap=off: interrupt remapping is not used (iommu.rs). edu's DMA
 # reaches 32 bits of address (its default is 28).
-ARGS="-machine q35 -bios $OVMF -device intel-iommu,intremap=off"
-ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device nvme,serial=taaj0003,drive=n0"
+case $IOMMU in
+    intel)
+        ARGS="-machine q35 -bios $OVMF -device intel-iommu,intremap=off"
+        # QEMU 10's unit walks 4 levels (48-bit addresses), 8.2's 3 (39-bit).
+        FOUND='^\[iommu\] VT-d [0-9]+\.[0-9]+ at 0xfed90000: [34]-level tables, [0-9]+ domains$'
+        ;;
+    amd)
+        # dma-remap=on: QEMU 10's AMD-Vi translates a device's DMA
+        # only when asked (its default is off: every device's DMA passes
+        # untranslated, the tables never read - bug 2 of iommu-2).
+        ARGS="-machine q35 -bios $OVMF -device amd-iommu,dma-remap=on"
+        FOUND='^\[iommu\] AMD-Vi at 0xfed80000: 4-level tables, 65536 domains, device [0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'
+        ;;
+    *) fail "IOMMU is intel or amd, not $IOMMU" ;;
+esac
+case $CONTROLLER in
+    nvme)
+        ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device nvme,serial=taaj0003,drive=n0"
+        STARTED='^\[nvme\] NVMe 1\.4 controller at .* in 4 queue\(s\), MSI-X interrupts$'
+        ;;
+    ahci)
+        # q35's own SATA controller (ICH9, 00:1f.2), its first port.
+        ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device ide-hd,drive=n0,bus=ide.0"
+        STARTED='^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 0: QEMU HARDDISK, .*MSI interrupts$'
+        ;;
+    blk)
+        # A modern disk that says its DMA goes through the IOMMU
+        # (ACCESS_PLATFORM): a legacy one uses physical addresses
+        # whatever the IOMMU (bug 4 of iommu-2), and blk copies for it.
+        ARGS="$ARGS -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device virtio-blk-pci,drive=n0,disable-legacy=on,iommu_platform=on"
+        STARTED='^\[blk\] virtio disk at [0-9a-f:.]+, the modern interface: [0-9]+ sectors .*MSI-X interrupts$'
+        ;;
+    *) fail "DISK_ON is nvme, ahci or blk, not $CONTROLLER" ;;
+esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
 KEYS="$run" QEMU_ARGS="$ARGS" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
 
@@ -73,10 +114,11 @@ grep -aq '^== end ==$' "$TEXT" || fail "the steps did not all run"
 # edu's lines and the kernel's are not looked for at a line's start:
 # the shell's echo of a key typed just then may come first on the line.
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$TEXT" && fail "the kernel stopped"
-# QEMU 10's unit walks 4 levels (48-bit addresses), 8.2's 3 (39-bit).
-logged '^\[iommu\] VT-d [0-9]+\.[0-9]+ at 0xfed90000: [34]-level tables, [0-9]+ domains$' "the kernel did not find the VT-d unit"
+logged "$FOUND" "the kernel did not find the $IOMMU unit"
 logged '^\[iommu\] translation on: each device reaches only the memory given to it$' "translation was not switched on"
-logged '^\[nvme\] NVMe 1\.4 controller at .* in 4 queue\(s\), MSI-X interrupts$' "nvme did not start, through the IOMMU"
+logged "$STARTED" "$CONTROLLER did not start, through the IOMMU"
+# K80's rest: the driver gave the controller the clients' memory itself.
+logged '\[block\] clients. memory mapped for the device through the IOMMU \(K80\): no copies$' "$CONTROLLER copied the clients' memory instead of mapping it for the controller"
 part check | grep -aEq '^disk check: all 10 checks passed$' || fail "disk check failed through the IOMMU"
 part files | grep -aEq '^long: 300 lines, 1200 words, 4692 bytes$' || fail "a file could not be read through the IOMMU"
 part files | grep -aEq '^copy: 300 lines, 1200 words, 4692 bytes$' || fail "a file written through the IOMMU did not read back"
@@ -93,6 +135,14 @@ edu=$(sed -n 's/^\[pci\] \([0-9a-f:.]*\) 1234:11e8 .*/\1/p' "$TEXT" | head -1)
 [ -n "$edu" ] || fail "the edu device was not found on the bus"
 # (A fault names the page: the mapping's start, where edu wrote +0x200.)
 refused=$at
-logged "\\[iommu\\] refused: $edu writing $refused - " "the IOMMU did not say it refused edu's write to $refused"
-[ "$(grep -ac '\[iommu\] refused' "$TEXT")" = 1 ] || fail "DMA other than edu's last write was refused"
-echo "the IOMMU confined each device: NVMe's disk worked through it, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused"
+if [ "$IOMMU" = amd ]; then
+    # QEMU 10's AMD-Vi records 0 as the address of every page fault, a
+    # record for each piece of edu's copy, and no RW flag for a page not
+    # there ("reaching") - bug 5 of iommu-2: edu's refused, nobody else's.
+    logged "\\[iommu\\] refused: $edu reaching 0x0 - nothing mapped there" "the IOMMU did not say it refused edu's write"
+    [ "$(grep -a '\[iommu\] refused' "$TEXT" | grep -avc "refused: $edu ")" = 0 ] || fail "DMA other than edu's was refused"
+else
+    logged "\\[iommu\\] refused: $edu writing $refused - " "the IOMMU did not say it refused edu's write to $refused"
+    [ "$(grep -ac '\[iommu\] refused' "$TEXT")" = 1 ] || fail "DMA other than edu's last write was refused"
+fi
+echo "the IOMMU ($IOMMU) confined each device: the disk on $CONTROLLER worked through it, its driver giving the controller the clients' memory, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused"

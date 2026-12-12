@@ -14,12 +14,24 @@ use crate::{arch, interrupts, ipc, process, threads};
 const MAX_SLEEP: u64 = 10 * 60 * interrupts::HZ;
 
 /// Runs system call `number`; returns the value for RAX.
+/// Above every call number (`abi::call`): the dispatcher's bound (K278).
+/// `tools/nospec-check.py` fails the build's check if a call reaches it.
+pub const CALLS_LIMIT: u64 = 128;
+
 pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // The entry stub runs with interrupts off. A system call may take a
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
     arch::enable_interrupts();
     crate::tracing::point(abi::trace::kind::SYSCALL, number);
+    // The call number picks an entry of a jump table below (the match),
+    // after a bounds check the CPU may guess past (K278, Spectre v1): a
+    // number far out of range would then be followed through memory
+    // beyond the table. Below CALLS_LIMIT it is masked with no branch
+    // (`nospec`), so even a wrong guess stays in range; above it, it is
+    // made CALLS_LIMIT - a constant no program chooses - which the match
+    // answers UnknownCall, as it did the number itself.
+    let number = if number < CALLS_LIMIT { kernel64::nospec::index_u64(number, CALLS_LIMIT) } else { CALLS_LIMIT };
     // A call that allocates in the kernel is refused here, before it has
     // taken anything, when the kernel's reserve is half gone (K85): one
     // let through finds what it needs in the other half, so no request
@@ -65,6 +77,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2]),
             call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
             call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
+            call::MACHINE_INFO => ipc::machine_info(args[0], args[1], args[2]),
             call::PROCESS_LIST => ipc::process_list(args[0], args[1], args[2]),
             call::PROCESS_SPAWN_IMAGE => ipc::spawn_image(args[0], args[1], args[2]),
             call::PROCESS_PREPARE => ipc::prepare(args[0], args[1], args[2]),
@@ -84,6 +97,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::FUTEX_WAIT => crate::futex::wait(args[0], args[1], crate::futex::Deadline::Tick(args[2])),
             call::FUTEX_WAIT_NS => crate::futex::wait(args[0], args[1], crate::futex::Deadline::Nanoseconds(args[2])),
             call::FUTEX_WAKE => crate::futex::wake_here(args[0], args[1]),
+            call::FUTEX_WAIT_SHARED => crate::futex::wait_shared(args[0], args[1], args[2]),
+            call::FUTEX_WAKE_SHARED => crate::futex::wake_shared(args[0], args[1]),
+            call::ROBUST_LIST_SET => crate::futex::robust_list_set(args[0], args[1]),
             call::FUTEX_REQUEUE => crate::futex::requeue_here(args[0], args[1], args[2], args[3], args[4]),
             call::MEMORY_RESERVE => process::reserve_memory(args[0], args[1]),
             call::MEMORY_LIMIT => process::memory_limit(args[0]),
@@ -94,7 +110,14 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
             call::ALARM => crate::alarms::set(args[0], args[1], args[2]),
             call::SLEEP_UNTIL => {
-                if threads::sleep_until_ns(args[0]) {
+                // A time gone: done at once, with no timer set for it
+                // (portwait-1). The waiting path would have taken a
+                // THREAD_INTERRUPT waiting and still said the time came;
+                // so is it taken here.
+                if threads::now_ns() >= args[0] {
+                    let _ = ipc::interrupted_now();
+                    Ok(0)
+                } else if threads::sleep_until_ns(args[0]) {
                     Ok(0)
                 } else {
                     Err(Error::Interrupted)
@@ -106,6 +129,8 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::SIGNALS_REFUSE => threads::set_refuses_signals(args[0]),
             call::THREAD_INTERRUPT => ipc::thread_interrupt(args[0]),
             call::SCHED_CONTEXT_CREATE => ipc::sched_context_create(args[0], args[1], args[2]),
+            call::SCHED_GROUP_CREATE => ipc::sched_group_create(args[0]),
+            call::SCHED_AFFINITY => ipc::sched_affinity_call(args[0], args[1], args[2], args[3], args[4]),
             call::SCHED_CONTEXT_BIND => ipc::sched_context_bind(args[0], args[1]),
             call::PROCESS_NOTIFY => ipc::notify(args[0], args[1]),
             call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2]),
@@ -146,6 +171,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // kernel's left on the stack to lose.
     process::stop_if_killed();
     arch::disable_interrupts();
+    crate::tracing::point(abi::trace::kind::SYSCALL_END, number);
     abi::encode(result)
 }
 

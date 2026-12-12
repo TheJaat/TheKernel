@@ -1,0 +1,61 @@
+#!/bin/sh
+# wake-test.sh - wakestress.c on TheTaaJ (wake-lost-1): a parent waiting
+# in poll() on a child's output pipe and its own SIGCHLD pipe, child
+# after child, as ctest does - TheJat-WSL's mailbox posts 37 and 38,
+# where about 1 child in 247 was never noticed and the parent waited for
+# ever. Two CPUs, as the cmake tests run.
+#
+#   usage: wake-test.sh ARCH IMAGE DISK LOG WAKESTRESS [CHILDREN]
+#
+# CHILDREN (default 3000): how many. Passes if the program says it
+# reaped them all.
+
+set -u
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+PROGRAM=$5
+CHILDREN=${6:-3000}
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+rm -f "$DISK"
+"$TFSTOOL" mkfs "$DISK" 2048 > /dev/null && truncate -s 8M "$DISK" || fail "cannot make the disk"
+"$TFSTOOL" put "$DISK" wakestress "$PROGRAM" > /dev/null || fail "cannot put wakestress on the disk"
+
+# A step a quarter of a thousand children: each "see~~" waits up to
+# ninety seconds for the next progress line.
+steps="$(keys "with programs wakestress $CHILDREN") ret"
+n=250
+while [ "$n" -le "$CHILDREN" ]; do
+    steps="$steps see~~:wakestress:,$n,children"
+    n=$((n + 250))
+done
+steps="$steps see~~:all,reaped $(keys 'echo == end ==') ret ~"
+
+echo "Booting $ARCH to start $CHILDREN children, each waited for in poll() (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$steps" QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 120
+else
+    DISK="$DISK" SMP=2 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 120
+fi
+
+tr -d '\r' < "$LOG" > "$LOG.text"
+grep -a 'wakestress: failed' "$LOG.text" | head -3
+grep -ac "the gap of mailbox 38" "$LOG.text" | sed "s/^/wake-test: SIGCHLDs that came before their child could be reaped: /"
+grep -aq "^wakestress: $CHILDREN children, all reaped$" "$LOG.text" ||
+    fail "wakestress did not reap all $CHILDREN children - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
+grep -aq '"wakestress" exited with code 0' "$LOG.text" || fail "wakestress did not exit with code 0"
+echo "wake-test: $CHILDREN children, each noticed"

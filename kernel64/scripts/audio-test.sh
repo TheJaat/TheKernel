@@ -62,7 +62,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # of it; the second beep then started after the first had ended, played
 # alone, and nothing was mixed ("88200 52920 44096 529200 52920 88200",
 # trace-read's night test, 2026-12-06, twice).
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~"
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -84,13 +84,15 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # What the driver played, sound by sound - the mixer's 44.1 kHz stereo,
 # 4 bytes a frame, to the byte: 500 ms (88200), 300 ms (52920), the
 # file's 5512 frames at 22.05 kHz made 11024 (44096), the two beeps
-# mixed - as long as the 3 s one (529200) - and the 500 ms recording
-# played back (88200). More would be silence the mixer put in.
+# mixed - as long as the 3 s one (529200) - the 500 ms recording
+# played back (88200), and the file again from the media player (K236,
+# last: its window takes the keys). More would be silence the mixer put
+# in.
 # Anywhere in a line, not only at its start: the driver's line can come
 # while the test is still typing, after the echo of what it typed
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "88200 52920 44096 529200 88200 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200"
+[ "$played" = "88200 52920 44096 529200 88200 44096 " ] || fail "the driver played $played bytes, not 88200 52920 44096 529200 88200 44096"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
 logged '^\[mixer\] 44100 Hz stereo, up to 15 streams at once$' "the audio service did not start"
 logged '^\[mixer\] stream [0-9]+: 22050 Hz, 1 channel\(s\)$' "the audio service did not take the file's rate"
@@ -107,6 +109,10 @@ logged '^record: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), 22050 bytes, 0 lo
 logged '^\[audio\] recorded [0-9]+ bytes, 0 lost$' "the driver lost some of the recording"
 logged '^play: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the recording back"
 logged '^record: 1 to 60000 ms, one or two channels$' "record took 0 ms"
+# The media player (K236): the file read, played in its window, to the end.
+logged '\[player\] tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\)' "player did not read the WAV file"
+logged '\[player\] tone\.wav: playing from 0 ms' "player did not start playing"
+logged '\[player\] tone\.wav: played to the end, 250 ms' "player did not play the file to the end"
 grep -aE '\[audio\].*(would not|cannot|did not|not all)' "$LOG.text" && fail "the driver reported a failure"
 # The recording, off the disk: a 44-byte header for 22050 Hz mono
 # 16-bit PCM and 22050 bytes; QEMU's "none" audio is silence.
@@ -123,16 +129,18 @@ PY
 
 # The recording: three tones - 440 Hz for 500 ms, 1000 Hz for 300 ms,
 # the file's 735 Hz for 250 ms - each within 5% (QEMU resamples to the
-# recording's rate).
+# recording's rate); then the two beeps mixed, and the file's tone again
+# from the media player.
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
 python3 -I "$HERE/wav-tones.py" "$LOG.wav" > "$LOG.tones" 2>&1 || fail "the recording could not be read"
-python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the three tones (see $LOG.tones)"
+python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have its five tones (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
 near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # A fourth: the two beeps mixed, as long as the longer (its frequency,
-# by sign changes, is neither's).
-sys.exit(0 if len(tones) == 4 and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
+# by sign changes, is neither's). A fifth: the player's 735 Hz, 250 ms.
+ok = len(tones) == 5 and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000)
+sys.exit(0 if ok and near(tones[4][0], 250) and near(tones[4][1], 735) else 1)
 PY
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"

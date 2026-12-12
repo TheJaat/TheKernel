@@ -8,11 +8,19 @@ fn main() {
     // One script per architecture: where the kernel is loaded, and
     // what a loader expects to find at its start, differ.
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("cargo sets CARGO_CFG_TARGET_ARCH");
-    let script = if arch == "aarch64" { "linker-aarch64.ld" } else { "linker.ld" };
+    let script = match arch.as_str() {
+        "aarch64" => "linker-aarch64.ld",
+        "riscv64" => "linker-riscv64.ld",
+        "loongarch64" => "linker-loongarch64.ld",
+        _ => "linker.ld",
+    };
     println!("cargo:rustc-link-arg-bins=-T{dir}/{script}");
     println!("cargo:rerun-if-changed={script}");
     // The page size the image's parts are aligned to (linker-aarch64.ld):
     // memory/addr.rs's PAGE_SIZE, which the features choose (K205).
+    if arch == "riscv64" || arch == "loongarch64" {
+        println!("cargo:rustc-link-arg-bins=--defsym=KERNEL_PAGE=0x1000");
+    }
     if arch == "aarch64" {
         let page = if std::env::var_os("CARGO_FEATURE_PAGES_64K").is_some() {
             0x10000

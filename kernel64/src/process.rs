@@ -41,7 +41,7 @@ use kernel64::paging::{Flags, PageSize, PageTables};
 use kernel64::sched::ThreadId;
 
 use crate::arch::{mmu, syscall};
-use crate::irqlock::IrqLock;
+use crate::irqlock::{IrqLock, IrqLockGuard};
 use crate::ipc::Object;
 use crate::memory_object::MemoryObject;
 use crate::{mm, threads};
@@ -68,6 +68,12 @@ enum Mapping {
     /// touched, with a frame of the process's own; what each page
     /// allows, as MEMORY_PROTECT last said (protections.rs).
     Reserved(Protections),
+    /// Being unmapped (K?-long-unmap): its pages are leaving the tables
+    /// a chunk at a time, with the locks given up between chunks. The
+    /// region stays recorded meanwhile, so no new mapping is given its
+    /// addresses - one would have its pages taken by the walk still
+    /// going - and a touch there is a fault, as after the unmap.
+    Leaving,
 }
 
 /// A mapping's reference to its object; a writable one is counted in
@@ -102,6 +108,9 @@ pub struct Process {
     user_root: u64,
     tables: IrqLock<Option<PageTables>>,
     exit_code: AtomicI64,
+    /// Set once its end's watchers have all been sent their signals,
+    /// after the code (kernel64::ends, wake-lost-1).
+    told: kernel64::ends::Told,
     /// Its place in the process's line of execs (J57, kernel64::exec):
     /// the one state word for exec, exit and kill (`link.life`: the first
     /// thread to end the process wins Running to Ending, and it, and only
@@ -117,11 +126,15 @@ pub struct Process {
     /// the CPUs they may run on, and its ceiling - the most important
     /// priority it may give itself, its threads or a process it started.
     sched_priority: AtomicI64,
-    sched_affinity: AtomicU64,
+    /// The CPUs its new threads may run on: a set, which may name CPUs
+    /// past the first 64 (K258).
+    sched_affinity: IrqLock<kernel64::smp::CpuSet>,
     sched_ceiling: AtomicI64,
     /// Its threads' share of the fair class (K100): the process gets one
-    /// share, however many threads it has.
-    sched_group: Arc<kernel64::sched::Group>,
+    /// share, however many threads it has. Set once more, before its
+    /// first thread (`set_sched_group`): a group of processes it was
+    /// started in (sched-18).
+    sched_group: IrqLock<Arc<kernel64::sched::Group>>,
     /// Whether it may write the kernel's log (K111, call::DEBUG_WRITE):
     /// the kernel's first process may; another only if its starter may
     /// and passed it on (abi::startup::LOG).
@@ -340,6 +353,14 @@ impl Process {
             // SAFETY: cache maintenance only.
             unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
         }
+        // On RISC-V (K169) every hart's instruction fetches must be told,
+        // with `fence.i` here and the SBI's on the others: a debugger's
+        // breakpoint was otherwise not seen by a hart that had already
+        // fetched the bytes it replaced.
+        #[cfg(target_arch = "riscv64")]
+        if write {
+            mmu::code_written(core::ptr::null(), bytes.len());
+        }
         Ok(())
     }
 
@@ -394,13 +415,23 @@ impl Process {
         self.sched_priority.store(priority, Ordering::Relaxed);
     }
 
-    /// The CPUs its new threads may run on.
+    /// The CPUs its new threads may run on, as the 64-bit mask
+    /// (SCHED_SET's): all ones for every CPU, else CPUs 0-63.
     pub fn sched_affinity(&self) -> u64 {
-        self.sched_affinity.load(Ordering::Relaxed)
+        self.sched_affinity.lock().to_mask()
     }
 
     pub fn set_sched_affinity(&self, affinity: u64) {
-        self.sched_affinity.store(affinity, Ordering::Relaxed);
+        *self.sched_affinity.lock() = kernel64::smp::CpuSet::from_mask(affinity);
+    }
+
+    /// The CPUs its new threads may run on, all of them (K258).
+    pub fn sched_affinity_set(&self) -> kernel64::smp::CpuSet {
+        *self.sched_affinity.lock()
+    }
+
+    pub fn set_sched_affinity_set(&self, affinity: kernel64::smp::CpuSet) {
+        *self.sched_affinity.lock() = affinity;
     }
 
     /// The most important priority it may give (abi::sched::CEILING).
@@ -423,7 +454,7 @@ impl Process {
 
     /// Its fair share's group (K100).
     pub fn sched_group(&self) -> Arc<kernel64::sched::Group> {
-        Arc::clone(&self.sched_group)
+        Arc::clone(&self.sched_group.lock())
     }
 
     pub fn sched_ceiling(&self) -> i64 {
@@ -474,7 +505,9 @@ impl Process {
     pub fn exit_code(self: &Arc<Process>) -> Option<i64> {
         let ended = kernel64::exec::end_seen(self)?;
         let code = ended.exit_code.load(Ordering::Acquire);
-        (code != RUNNING).then_some(code)
+        // Never a code whose watchers are not all signalled yet: wait for
+        // the end's last step (kernel64::ends, `end_current`).
+        kernel64::ends::seen((code != RUNNING).then_some(code), &ended.told)
     }
 
     /// The record this process is now (J57): itself, or the newest record
@@ -578,6 +611,21 @@ impl Drop for Process {
             self.account.uncharge(self.own_pages.swap(0, Ordering::AcqRel));
         }
     }
+}
+
+/// Where the u32 at `address` is in a memory object mapped shared - not
+/// copy-on-write - into the current process: the object (a reference,
+/// which keeps it and its frames while held) and the offset in it
+/// (K211). An object is always mapped whole, from its start. None for
+/// reserved memory, a private mapping or no mapping: a futex there is
+/// the process's own.
+pub fn shared_word(address: u64) -> Result<Option<(Arc<MemoryObject>, u64)>, Error> {
+    let process = current().ok_or(Error::InvalidArgument)?;
+    let mappings = process.mappings.lock();
+    Ok(match mappings.find(address) {
+        Some((range, Mapping::Object(mapping))) if !mapping.private => Some((Arc::clone(&mapping.object), address - range.start)),
+        _ => None,
+    })
 }
 
 /// Maps all of `object` into the current process; returns the address.
@@ -737,37 +785,54 @@ pub fn map_ports(ports: core::ops::Range<u32>) -> Result<u64, Error> {
 /// memory's here.
 pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
-    let mut mappings = process.mappings.lock();
-    let (range, mapping) = mappings.remove(start).ok_or(Error::InvalidArgument)?;
-    let mut taken = Vec::new();
-    {
-        let mut tables = process.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
-        // A private mapping's pages written are its own copies (K201),
-        // given back like reserved memory's; the rest are the object's.
-        let private = matches!(&mapping, Mapping::Object(ObjectMapping { private: true, .. }));
-        if private {
-            for page in range.clone().step_by(PAGE_SIZE as usize) {
-                match tables.translate(VirtAddr::new(page)) {
-                    Some(translation) if translation.flags.contains(Flags::OWNED) => taken.push(translation.physical),
-                    _ => {}
-                }
+    // The region is marked as leaving, not removed, and the mappings'
+    // lock let go (K?-long-unmap): both locks keep interrupts off, and
+    // a range all touched - 1.5 GiB is 393,216 pages - took seconds
+    // under emulation in one hold. Marked, its addresses are not given
+    // to a new mapping until the walk is done.
+    let (range, mapping) = loop {
+        let mut mappings = process.mappings.lock();
+        match mappings.find_mut(start) {
+            // An `mprotect` or `MADV_DONTNEED` of it under way: after it.
+            Some((_, Mapping::Reserved(protections))) if protections.is_walked() => {
+                drop(mappings);
+                crate::threads::yield_now();
             }
-            process.private_mappings.fetch_sub(1, Ordering::Relaxed);
+            Some((range, value)) if range.start == start && !matches!(value, Mapping::Leaving) => {
+                break (range.clone(), core::mem::replace(value, Mapping::Leaving));
+            }
+            _ => return Err(Error::InvalidArgument),
         }
-        // A whole mapping: its big pages go whole (K91). Flushed here on
-        // this CPU; the others below.
-        let frames = unmap_range(tables, range.clone());
-        if let Mapping::Reserved(_) = &mapping {
-            taken = frames;
-        }
+    };
+    let mut taken = Vec::new();
+    // A private mapping's pages written are its own copies (K201),
+    // given back like reserved memory's; the rest are the object's. Read
+    // before they leave: nothing fills a page of a leaving region.
+    let private = matches!(&mapping, Mapping::Object(ObjectMapping { private: true, .. }));
+    if private {
+        in_chunks(&process, range.clone(), |tables, at| {
+            match tables.translate(VirtAddr::new(at)) {
+                Some(translation) if translation.flags.contains(Flags::OWNED) => taken.push(translation.physical),
+                _ => {}
+            }
+            at + PAGE_SIZE
+        });
+        process.private_mappings.fetch_sub(1, Ordering::Relaxed);
     }
-    drop(mappings);
-    crate::tlb::shootdown(&process, range);
+    // A whole mapping: its big pages go whole (K91). Flushed here on
+    // this CPU; the others below.
+    let mut frames = Vec::new();
+    in_chunks(&process, range.clone(), |tables, at| unmap_at(tables, at, range.end, &mut frames));
+    if let Mapping::Reserved(_) = &mapping {
+        taken = frames;
+    }
+    crate::tlb::shootdown(&process, range.clone());
     if !taken.is_empty() {
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.uncharge_own(taken.len() as u64);
     }
+    // Only now may the addresses be given out again.
+    process.mappings.lock().remove(range.start);
     drop(mapping); // an object's last reference, maybe: frees its frames
     Ok(0)
 }
@@ -825,69 +890,115 @@ fn reserved_range(mappings: &Regions<Mapping>, start: u64, length: u64) -> Resul
 pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error> {
     let access = Access::from_abi(access).ok_or(Error::InvalidArgument)?;
     let process = current().ok_or(Error::InvalidArgument)?;
-    let mut mappings = process.mappings.lock();
-    let range = reserved_range(&mappings, start, length)?;
-    // Every big page in the range in pages of 4 KiB first (K91), before
-    // anything changes: the loop below changes pages one by one.
-    {
-        let mut tables = process.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
-        split_big(tables, &range, true)?;
-    }
-    if let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) {
-        protections.set(range.clone(), access);
-    }
-    let mut changed = false;
-    {
-        let mut tables = process.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
-        let flags = reserved_flags(access);
-        mm::with_frames(|frames| {
-            for page in range.clone().step_by(PAGE_SIZE as usize) {
-                let Some(frame) = tables.unmap(VirtAddr::new(page)) else { continue };
-                mmu::flush(page);
-                // The zero page (K92) stays read-only and not owned,
-                // whatever the access: a write still gets its own frame.
-                let flags = if frame == mm::zero_frame() { flags.without(Flags::OWNED).without(Flags::WRITABLE) } else { flags };
-                // The tables for this page are there (it was mapped), so
-                // mapping it again takes no frame and cannot fail.
-                let _ = tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames);
-                changed = true;
+    let range = {
+        let mut mappings = begin_walk(&process, start, length)?;
+        // Every big page in the range in pages of 4 KiB first (K91), before
+        // anything changes: the walk below changes pages one by one.
+        let split = {
+            let mut tables = process.tables.lock();
+            match tables.as_mut() {
+                Some(tables) => split_big(tables, &(start..start + length), true),
+                None => Err(Error::InvalidArgument),
             }
-        });
-        if changed {
-            mmu::commit_mappings();
+        };
+        let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) else { unreachable!("checked by begin_walk") };
+        if let Err(error) = split {
+            protections.end_walk();
+            return Err(error);
         }
-    }
-    drop(mappings);
+        protections.set(start..start + length, access);
+        start..start + length
+    };
+    // The pages already touched get the new flags - a chunk at a time,
+    // the locks let go between (K?-long-unmap); a fault in the range
+    // waits meanwhile. Only the pages that are there (`next_page`), and
+    // without the frame allocator's lock: no frame is taken here
+    // (K?-oom-stall). Both were held for the whole walk - every page of
+    // a 64 GiB `mmap(PROT_NONE)`, seconds under emulation with
+    // interrupts off.
+    let flags = reserved_flags(access);
+    let mut changed = false;
+    in_chunks(&process, range.clone(), |tables, at| {
+        if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
+            mmu::flush(at);
+            // The zero page (K92) stays read-only and not owned,
+            // whatever the access: a write still gets its own frame.
+            let flags = if frame == mm::zero_frame() { flags.without(Flags::OWNED).without(Flags::WRITABLE) } else { flags };
+            // The tables for this page are there (it was mapped), so
+            // mapping it again takes no frame and cannot fail.
+            let _ = tables.map(VirtAddr::new(at), frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
+            mmu::commit_mappings();
+            changed = true;
+        }
+        at + PAGE_SIZE
+    });
     if changed {
         crate::tlb::shootdown(&process, range);
     }
+    end_walk(&process, start);
     Ok(0)
 }
 
 /// MEMORY_DISCARD: gives back the frames of the pages
 /// `start..start+length` of a reservation, which stays: each page is
 /// zeroed again when next touched. As `unmap_memory`, the pages leave
-/// the tables and every CPU forgets them before the frames are freed.
+/// the tables and every CPU forgets them before the frames are freed -
+/// a chunk at a time, a fault in the range waiting meanwhile.
 pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
-    let mappings = process.mappings.lock();
-    let range = reserved_range(&mappings, start, length)?;
-    let taken = {
-        let mut tables = process.tables.lock();
-        let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
+    let range = {
+        let mut mappings = begin_walk(&process, start, length)?;
         // A big page only partly given back is split first (K91).
-        split_big(tables, &range, false)?;
-        unmap_range(tables, range.clone())
+        let split = {
+            let mut tables = process.tables.lock();
+            match tables.as_mut() {
+                Some(tables) => split_big(tables, &(start..start + length), false),
+                None => Err(Error::InvalidArgument),
+            }
+        };
+        if let Err(error) = split {
+            if let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) {
+                protections.end_walk();
+            }
+            return Err(error);
+        }
+        start..start + length
     };
-    drop(mappings);
+    let mut taken = Vec::new();
+    in_chunks(&process, range.clone(), |tables, at| unmap_at(tables, at, range.end, &mut taken));
     if !taken.is_empty() {
         crate::tlb::shootdown(&process, range);
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.uncharge_own(taken.len() as u64);
     }
+    end_walk(&process, start);
     Ok(0)
+}
+
+/// Checks `start..start+length` (`reserved_range`) and marks it as being
+/// walked in its reservation's record (K?-long-unmap), waiting first for
+/// any walk already under way there. Returns with the mappings' lock
+/// held, for the caller's first changes; the walk itself is done
+/// without it (`in_chunks`), and ended with `end_walk`.
+fn begin_walk(process: &Process, start: u64, length: u64) -> Result<IrqLockGuard<'_, Regions<Mapping>>, Error> {
+    loop {
+        let mut mappings = process.mappings.lock();
+        let range = reserved_range(&mappings, start, length)?;
+        let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) else { unreachable!("reserved_range said so") };
+        if protections.begin_walk(range) {
+            return Ok(mappings);
+        }
+        drop(mappings);
+        crate::threads::yield_now();
+    }
+}
+
+/// The walk `begin_walk` marked at `start` is over.
+fn end_walk(process: &Process, start: u64) {
+    // Still there: an unmapping waits for the walk to end.
+    if let Some((_, Mapping::Reserved(protections))) = process.mappings.lock().find_mut(start) {
+        protections.end_walk();
+    }
 }
 
 /// MEMORY_LIMIT: lowers the current process's limit to `bytes`, if
@@ -933,6 +1044,19 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
     let mut shoot = false;
     let fault = {
         let mappings = process.mappings.lock();
+        // Its pages are being changed, a chunk at a time with the locks
+        // let go between (K?-long-unmap): the instruction runs again
+        // once the walker has had the CPU - by then this page is
+        // settled, or will be at a later try. Not NotOurs: the memory
+        // is still the program's. The CPU is given up first (below, no
+        // lock held), so that on one CPU the toucher does not spin its
+        // whole time slice while the walker waits to run; a fault may
+        // wait here, as a paged one already does (`paged_fault`).
+        if matches!(mappings.find(address), Some((_, Mapping::Reserved(protections))) if protections.walked(address)) {
+            drop(mappings);
+            crate::threads::yield_now();
+            return Fault::Filled;
+        }
         let mut tables = process.tables.lock();
         let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
         fill(&process, &mappings, tables, address, write, &mut shoot)
@@ -1045,7 +1169,10 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             }
             let mut tables = process.tables.lock();
             let tables = tables.as_mut()?;
-            let mapped = paged.with_pages(|pages| match pages.get(n as usize) {
+            // The page's number comes from the faulting address, which
+            // the program chose: masked (K278), so a wrong guess of the
+            // bound does not follow an entry past the end.
+            let mapped = paged.with_pages(|pages| match kernel64::nospec::get(pages, n as usize) {
                 Some(crate::memory_object::Page::Present(frame)) => {
                     if tables.translate(VirtAddr::new(page)).is_none() {
                         let done = mm::with_frames(|frames| tables.map(VirtAddr::new(page), *frame, PageSize::Size4K, flags, frames));
@@ -1057,7 +1184,10 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             });
             match mapped {
                 Some(true) => {
-                    mmu::commit_mappings();
+                    // A page where there was none: on RISC-V only this
+                    // hart is fenced; another that remembered it missing
+                    // takes one spurious fault (rv-fill-fence-1).
+                    mmu::user_page_added(page);
                     return Some(Fault::Filled);
                 }
                 Some(false) => return Some(Fault::NoMemory),
@@ -1151,14 +1281,28 @@ pub static BIG_PAGES: AtomicU64 = AtomicU64::new(0);
 /// cover whole, or every one if `all` (K91): what is done to a part of
 /// one must not be done to the rest.
 fn split_big(tables: &mut PageTables, range: &core::ops::Range<u64>, all: bool) -> Result<(), Error> {
-    let first = range.start & !(BIG - 1);
-    for window in (first..range.end).step_by(BIG as usize) {
+    // Only windows with something in them (`next_page`).
+    let mut window = range.start & !(BIG - 1);
+    while let Some(at) = next_page(tables, window, range.end) {
+        window = at & !(BIG - 1);
         let whole = window >= range.start && window + BIG <= range.end;
         if all || !whole {
             tables.split(VirtAddr::new(window), &mut mm::LockedFrames).map_err(|_| Error::OutOfMemory)?;
         }
+        window += BIG;
     }
     Ok(())
+}
+
+/// The first page at or after `from`, before `end`, that may be mapped
+/// (`PageTables::next_present`): the walks below skip what has no
+/// tables. Page by page, a 64 GiB reservation never touched cost 16M
+/// walks under the process's tables lock, interrupts off - seconds
+/// under emulation, CPU 0 without a tick, services stopped as hung; one
+/// `mmap(PROT_NONE)` from any program could do it (K?-oom-stall). Now a
+/// walk costs what is mapped in the range, not how wide it is.
+fn next_page(tables: &PageTables, from: u64, end: u64) -> Option<u64> {
+    tables.next_present(VirtAddr::new(from), VirtAddr::new(end)).map(|at| at.as_u64())
 }
 
 /// Takes the pages of `range` out of the tables, a big page whole where
@@ -1168,25 +1312,53 @@ fn split_big(tables: &mut PageTables, range: &core::ops::Range<u64>, all: bool) 
 fn unmap_range(tables: &mut PageTables, range: core::ops::Range<u64>) -> Vec<PhysAddr> {
     let mut taken = Vec::new();
     let mut page = range.start;
-    while page < range.end {
-        if page % BIG == 0 && page + BIG <= range.end {
-            if let Some(first) = tables.unmap_big(VirtAddr::new(page)) {
-                mmu::flush(page);
-                taken.extend((0..BIG / PAGE_SIZE).map(|n| PhysAddr::new(first.as_u64() + n * PAGE_SIZE)));
-                page += BIG;
-                continue;
-            }
-        }
-        if let Some(frame) = tables.unmap(VirtAddr::new(page)) {
-            mmu::flush(page);
-            // The zero page (K92) is nobody's to give back.
-            if frame != mm::zero_frame() {
-                taken.push(frame);
-            }
-        }
-        page += PAGE_SIZE;
+    while let Some(at) = next_page(tables, page, range.end) {
+        page = unmap_at(tables, at, range.end, &mut taken);
     }
     taken
+}
+
+/// `unmap_range`'s step: the page at `page` - or the big page starting
+/// there, if it lies before `end` whole - out of the tables, its frames
+/// added to `taken`; where to look next.
+fn unmap_at(tables: &mut PageTables, page: u64, end: u64, taken: &mut Vec<PhysAddr>) -> u64 {
+    if page % BIG == 0 && page + BIG <= end {
+        if let Some(first) = tables.unmap_big(VirtAddr::new(page)) {
+            mmu::flush(page);
+            taken.extend((0..BIG / PAGE_SIZE).map(|n| PhysAddr::new(first.as_u64() + n * PAGE_SIZE)));
+            return page + BIG;
+        }
+    }
+    if let Some(frame) = tables.unmap(VirtAddr::new(page)) {
+        mmu::flush(page);
+        // The zero page (K92) is nobody's to give back.
+        if frame != mm::zero_frame() {
+            taken.push(frame);
+        }
+    }
+    page + PAGE_SIZE
+}
+
+/// Pages a walk handles in one hold of the tables lock (K?-long-unmap):
+/// a few milliseconds under emulation, with interrupts off.
+const CHUNK: usize = 512;
+
+/// Hands each page of `range` that may be mapped (`next_page`) to
+/// `each`, which does its work and says where to look next - CHUNK at
+/// a time, the tables lock taken for each chunk and let go between, so
+/// that this CPU takes its interrupts. Only for a range nobody else
+/// changes meanwhile: a leaving region's. Stops if the tables are gone
+/// (the process is ending: its teardown takes the rest).
+fn in_chunks(process: &Process, range: core::ops::Range<u64>, mut each: impl FnMut(&mut PageTables, u64) -> u64) {
+    let mut page = range.start;
+    loop {
+        let mut tables = process.tables.lock();
+        let Some(tables) = tables.as_mut() else { return };
+        for _ in 0..CHUNK {
+            let Some(at) = next_page(tables, page, range.end) else { return };
+            page = each(tables, at);
+        }
+    }
 }
 
 /// `fault_in`'s work, with both locks held (mappings, then tables).
@@ -1231,7 +1403,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         if tables.map(VirtAddr::new(page), mm::zero_frame(), PageSize::Size4K, zero, &mut mm::LockedFrames).is_err() {
             return Fault::NoMemory; // no frame left for a page table
         }
-        mmu::commit_mappings();
+        mmu::user_page_added(page);
         return Fault::Filled;
     }
     if fill_big(process, mappings, tables, address, access, flags) {
@@ -1257,7 +1429,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         process.uncharge_own(1);
         return Fault::NoMemory;
     }
-    mmu::commit_mappings();
+    mmu::user_page_added(page);
     Fault::Filled
 }
 
@@ -1612,17 +1784,18 @@ fn load_from(
         user_root,
         tables: IrqLock::new(Some(tables)),
         exit_code: AtomicI64::new(RUNNING),
+        told: kernel64::ends::Told::new(),
         // A record prepared for an exec (J57) is Prepared until the swap:
         // not listed, nothing begins on it.
         link: if load_as.is_some() { kernel64::exec::Link::prepared() } else { kernel64::exec::Link::new() },
         cpu_ns: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
-        sched_affinity: AtomicU64::new(u64::MAX),
+        sched_affinity: IrqLock::new(kernel64::smp::CpuSet::ALL),
         // The first program, the one the kernel loads itself, is init:
         // it may give any priority. Every other starts at the default,
         // and only whoever started it can change that (SCHED_SET).
         sched_ceiling: AtomicI64::new(if current().is_none() { abi::sched::HIGHEST } else { abi::sched::DEFAULT }),
-        sched_group: kernel64::sched::Group::new(),
+        sched_group: IrqLock::new(kernel64::sched::Group::new()),
         may_log: AtomicBool::new(false),
         abi_version: AtomicU64::new(1),
         kill_requested: AtomicBool::new(false),
@@ -1707,6 +1880,20 @@ fn randomized_layout() -> (u64, Regions<Mapping>) {
     (stack_top, mappings)
 }
 
+impl Loaded {
+    /// The group its threads share (K100, sched-18): set before it
+    /// starts - its threads take their group when each is made, and a
+    /// group's place among groups is fixed when it is made. A process
+    /// started by a process goes in the group it was handed, or beside
+    /// its starter; one the kernel starts stays at the top.
+    pub fn set_sched_group(&self, group: Arc<kernel64::sched::Group>) {
+        // The two locks one after the other, never one inside the other:
+        // create_thread takes the group's inside the threads' list's.
+        assert!(self.process.threads.lock().is_empty(), "a process's group set after its first thread");
+        *self.process.sched_group.lock() = group;
+    }
+}
+
 /// Starts a loaded program on a new thread, with `handles` as its startup
 /// handles: numbered 1..=n in this order, n passed to `_start` in RDI,
 /// and `argument` in RSI.
@@ -1788,6 +1975,9 @@ pub fn create_thread(entry: u64, stack: u64, argument: u64, pointer: u64) -> Res
 /// and the process with it if it was the last.
 pub fn exit_thread(clear: u64) -> ! {
     let Some(process) = current() else { threads::exit() };
+    // Its robust mutexes first (K211), as Linux does: the memory is
+    // there, and a lock it holds is no less held for `clear`.
+    crate::futex::release_robust();
     if clear != 0 && write_user_word(clear, 0).is_ok() {
         crate::futex::wake(process.pid, clear, u64::MAX);
     }
@@ -1902,6 +2092,8 @@ impl Drop for Prepared {
 /// handles in its table, and its main thread made and parked at a gate.
 /// Nothing runs until the exec opens the gate.
 pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, Rights)>, argument: u64, limit: u64) -> Prepared {
+    // An exec's next self stays in its asker's group family (K100).
+    loaded.set_sched_group(requester.sched_group().sibling());
     let process = loaded.process;
     debug_assert_eq!(process.link.life.get(), kernel64::exec::PREPARED);
     let count = handles.len() as u64;
@@ -2008,7 +2200,9 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     for thread in others {
         threads::join(thread);
     }
-    // 3. Nothing fails from here on.
+    // 3. Nothing fails from here on. The robust mutexes this thread
+    // holds are let go first (K211), as at its end.
+    crate::futex::release_robust();
     old.close_all_handles();
     let cpu = old.cpu_ns();
     old.cpu_handed.store(cpu, Ordering::Release);
@@ -2161,6 +2355,16 @@ fn decide_signal(target: &Process, signal: u64) {
     }
 }
 
+/// The flags of the leaf that maps `address` in the running process's
+/// tables now, if one does: for a fault on a page that is mapped
+/// (RISC-V's spurious faults, rv-fill-fence-1).
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+pub fn user_leaf(address: u64) -> Option<Flags> {
+    let process = current()?;
+    let tables = process.tables.lock();
+    tables.as_ref()?.translate(VirtAddr::new(address)).map(|translation| translation.flags)
+}
+
 /// The process the running thread belongs to.
 pub fn current() -> Option<Arc<Process>> {
     threads::current_process()
@@ -2175,6 +2379,10 @@ pub fn current() -> Option<Arc<Process>> {
 /// `stop_if_killed`), only end themselves.
 fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
     if let Some(process) = current() {
+        // Its robust mutexes (K211) - killed, faulted or exited, every
+        // thread ends here or in exit_thread, in its own address space,
+        // which is torn down only when its last thread is gone.
+        crate::futex::release_robust();
         let me = threads::current();
         process.threads.lock().retain(|&thread| thread != me);
         // An interrupt asked for it and never taken goes with it (J59).
@@ -2197,27 +2405,45 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
             process.close_all_handles();
             // No longer counted against whoever started it (K103).
             drop(process.started_by.lock().take());
-            // Whoever asked to be told (SIGCHLD to a parent): sent before
-            // the exit code is published. A parent waiting for this
-            // child (PROCESS_WAIT, object_wait) returns as soon as it
-            // sees the code - woken, or re-checking on another CPU at
-            // any moment - and must find its SIGCHLD already pending, so
-            // that the handler runs before its wait returns. Publishing
-            // the code first, as this once did, left a window between
-            // the two: under KVM a parent's waitid returned in it, its
-            // handler not yet run (journal entry 105). The list is taken
-            // out of the lock (sending can take the watcher's locks) and
-            // left None, so a watcher who comes now is told at once.
-            let notify = process.notify.lock().take().unwrap_or_default();
-            for (watcher, signal) in notify {
-                if let Some(watcher) = watcher.upgrade() {
-                    send_signal(&watcher, signal);
-                }
-            }
-            // Only now is the end seen: the code, then the wake-up (a
-            // waker changes what the condition reads first).
-            process.exit_code.store(code, Ordering::Release);
-            process.link.life.ended();
+            // The end is told in one order (kernel64::ends, wake-lost-1):
+            // the exit code published, then the watchers' signals sent
+            // (SIGCHLD to a parent), then the end marked told; whoever
+            // reads the code (`exit_code`) waits for the mark. So a
+            // parent's waitid never returns before its SIGCHLD is pending
+            // (journal entry 105, which sent the signals first for that),
+            // and a SIGCHLD handler's waitpid(WNOHANG) always finds the
+            // code (TheJat-WSL's mailbox 38: with the signals first, a
+            // handler on another CPU looked in between, got 0, and its
+            // child was never reaped). Interrupts are off for the three
+            // steps, and nothing in them waits: the readers spinning on
+            // the mark wait only for this CPU, running.
+            //
+            // The list is taken under its lock with the code published in
+            // the same hold: a watcher that finds it gone (`notify_on_end`)
+            // and signals itself at once then also finds the code. The
+            // watchers are dropped after: the last reference to one would
+            // free its tables, which is not for interrupts off.
+            let were_enabled = crate::arch::disable_interrupts();
+            let watchers = kernel64::ends::end(
+                || {
+                    let mut list = process.notify.lock();
+                    process.exit_code.store(code, Ordering::Release);
+                    process.link.life.ended();
+                    let notify = list.take().unwrap_or_default();
+                    drop(list);
+                    notify.into_iter().filter_map(|(watcher, signal)| watcher.upgrade().map(|w| (w, signal))).collect::<Vec<(Arc<Process>, u64)>>()
+                },
+                |watchers| {
+                    for (watcher, signal) in watchers {
+                        send_signal(watcher, *signal);
+                    }
+                },
+                &process.told,
+            );
+            crate::arch::restore_interrupts(were_enabled);
+            drop(watchers);
+            // Then the wake-up: a waker changes what the condition reads
+            // first.
             EXITS.wake_all();
         }
     }
@@ -2284,6 +2510,7 @@ pub fn report_current(what: &str, registers: &[(&str, u64)], stack_pointer: u64)
         memory.push(match mapping {
             Mapping::Object(_) => (range.clone(), "r??", "memory object"),
             Mapping::Reserved(_) => (range.clone(), "r??", "reserved memory"),
+            Mapping::Leaving => (range.clone(), "---", "being unmapped"),
         });
     }
     memory.sort_by_key(|(range, _, _)| range.start);
@@ -2350,6 +2577,8 @@ pub fn stop_if_killed() {
     // list first, which the exec waits on; the reference dropped before
     // the thread ends, as below.
     let leaving = current().filter(|process| process.exec_stopping.load(Ordering::Acquire) && !threads::execing()).map(|process| {
+        // A thread an exec stops ends: its robust mutexes let go (K211).
+        crate::futex::release_robust();
         let me = threads::current();
         process.threads.lock().retain(|&thread| thread != me);
         process.take_interrupt(me);
@@ -2845,6 +3074,22 @@ fn with_user_word<R>(pointer: u64, write: bool, work: impl FnOnce(&core::sync::a
         pieces.first().map(|&(physical, _)| work(unsafe { &*phys_to_virt(PhysAddr::new(physical)).as_ptr() }))
     })?
     .ok_or(Error::BadAddress)
+}
+
+/// Changes the u32 at `pointer` atomically by `change` (None: left as
+/// it is), retried if another thread changed it meanwhile; the value it
+/// had. A robust mutex's word, marked as its owner ends (K211).
+pub fn update_user_word(pointer: u64, change: &mut dyn FnMut(u32) -> Option<u32>) -> Result<u32, Error> {
+    with_user_word(pointer, true, |word| {
+        let mut value = word.load(Ordering::SeqCst);
+        loop {
+            let Some(new) = change(value) else { return value };
+            match word.compare_exchange(value, new, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return value,
+                Err(now) => value = now,
+            }
+        }
+    })
 }
 
 /// Reads the u32 at `pointer` atomically (see `with_user_word`).

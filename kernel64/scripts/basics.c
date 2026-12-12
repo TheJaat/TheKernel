@@ -10,7 +10,9 @@
  *                       computes (every register as it was after), by
  *                       an alarm while it waits in read (which then
  *                       goes on) and in pause, sigsuspend and nanosleep
- *                       (EINTR); a blocked signal waits; SIGSEGV caught;
+ *                       (EINTR); sigsuspend, ppoll and pselect letting a
+ *                       pending one in, or one that comes while they
+ *                       wait; a blocked signal waits; SIGSEGV caught;
  *                       children ended by a signal, or catching it, or
  *                       by abort, as waitpid tells; a file written,
  *                       fsync'd and read back
@@ -24,6 +26,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
@@ -31,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -224,6 +228,53 @@ static void signal_checks(void)
     sigprocmask(SIG_UNBLOCK, &alrm, NULL);
     read(pipe_ends[0], &byte, 1);
 
+    /* A signal already pending, let in by sigsuspend's mask: its handler
+     * is the one waited for (it once waited on for the next). */
+    sigprocmask(SIG_BLOCK, &alrm, NULL);
+    alarms = 0;
+    raise(SIGALRM);
+    check(alarms == 0, "a raised signal that is blocked waits");
+    int64_t at = nanoseconds(CLOCK_MONOTONIC);
+    check(sigsuspend(&none) == -1 && errno == EINTR && alarms == 1, "sigsuspend runs a pending signal it lets in, and returns");
+    check(nanoseconds(CLOCK_MONOTONIC) - at < 500000000, "at once");
+    read(pipe_ends[0], &byte, 1);
+
+    /* ppoll and pselect: the mask while they wait (as ninja waits for its
+     * commands' output with SIGINT blocked but in ppoll). */
+    struct pollfd watch = {pipe_ends[0], POLLIN, 0};
+    struct timespec two = {2, 0}, tenth = {0, 100000000};
+    alarms = 0;
+    raise(SIGALRM);
+    at = nanoseconds(CLOCK_MONOTONIC);
+    check(ppoll(&watch, 1, &two, &none) == -1 && errno == EINTR && alarms == 1, "ppoll runs a pending signal its mask lets in: EINTR");
+    check(nanoseconds(CLOCK_MONOTONIC) - at < 500000000, "at once, not after its timeout");
+    read(pipe_ends[0], &byte, 1);
+    alarms = 0;
+    alarm(1);
+    at = nanoseconds(CLOCK_MONOTONIC);
+    check(ppoll(&watch, 1, NULL, &none) == -1 && errno == EINTR && alarms == 1, "ppoll is ended by a signal its mask lets in while it waits");
+    int64_t took = nanoseconds(CLOCK_MONOTONIC) - at;
+    check(took > 900000000 && took < 3000000000LL, "after the alarm's second");
+    read(pipe_ends[0], &byte, 1);
+    check(ppoll(&watch, 1, &tenth, &none) == 0, "ppoll with nothing to read ends at its timeout: 0");
+    alarms = 0;
+    raise(SIGALRM);
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(pipe_ends[0], &readable);
+    check(pselect(pipe_ends[0] + 1, &readable, NULL, NULL, &two, &none) == -1 && errno == EINTR && alarms == 1,
+          "pselect runs a pending signal its mask lets in: EINTR");
+    read(pipe_ends[0], &byte, 1);
+    write(pipe_ends[1], "b", 1);
+    FD_ZERO(&readable);
+    FD_SET(pipe_ends[0], &readable);
+    check(pselect(pipe_ends[0] + 1, &readable, NULL, NULL, &two, &none) == 1 && FD_ISSET(pipe_ends[0], &readable),
+          "pselect says what is ready");
+    read(pipe_ends[0], &byte, 1);
+    sigprocmask(SIG_SETMASK, NULL, &now);
+    check(sigismember(&now, SIGALRM), "after them all the mask is as it was");
+    sigprocmask(SIG_UNBLOCK, &alrm, NULL);
+
     /* nanosleep cut short: EINTR, and what was left. */
     alarms = 0;
     alarm(1);
@@ -284,6 +335,22 @@ static int finish(pid_t child, int output)
     return status;
 }
 
+/* How many handles this program holds: /proc/self/status's Handles
+ * (the kernel's count); -1 if it cannot be read. */
+static long handles_now(void)
+{
+    FILE *status = fopen("/proc/self/status", "r");
+    if (!status)
+        return -1;
+    char line[128];
+    long handles = -1;
+    while (fgets(line, sizeof line, status))
+        if (strncmp(line, "Handles:", 8) == 0)
+            handles = atol(line + 8);
+    fclose(status);
+    return handles;
+}
+
 static void children_checks(void)
 {
     int output, status;
@@ -310,6 +377,44 @@ static void children_checks(void)
     check(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "a bad pointer not caught: SIGSEGV ends it");
 
     check(kill(getpid() + 1000, SIGTERM) == -1 && errno == EPERM, "kill of a process not its own: EPERM");
+
+    /* Each child in a group of processes beside this program (K100,
+     * posix_spawn's abi::startup::GROUP, in the request's two-byte flags
+     * since sched-20; spawn-group-1): the request with the group is
+     * taken (the kernel makes the child in it, or refuses), and the
+     * group's handle goes with it - none is left here, however many are
+     * started. (Which group a process is in, the kernel shows
+     * nowhere a program can read.) */
+    handles_now(); /* once first: anything libc keeps from reading /proc */
+    long handles_before = handles_now();
+    int started = 0;
+    for (int n = 0; n < 40; n++) {
+        int quick;
+        pid_t one = start("child-quick", &quick);
+        if (one > 0) {
+            started++;
+            finish(one, quick);
+        }
+    }
+    check(started == 40, "posix_spawn with a group: 40 children started and ended");
+    long handles_after = handles_now();
+    check(handles_before > 0 && handles_after == handles_before, "and not one handle left behind (/proc/self/status: Handles)");
+    char *quick_argv[] = {"basics", "child-quick", NULL};
+    char *no_environment[] = {NULL};
+    pid_t with = -1;
+    int ends[2];
+    pipe(ends);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    int failed = posix_spawnp(&with, "basics", &actions, NULL, quick_argv, no_environment);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    char quick_said = 0;
+    check(failed == 0 && read(ends[0], &quick_said, 1) == 1 && quick_said == 'r', "and with no environment (the request's other form)");
+    close(ends[0]);
+    if (failed == 0)
+        waitpid(with, &status, 0);
 }
 
 static void on_term(int signal)
@@ -327,6 +432,10 @@ static void on_abort(int signal)
 
 static int child(const char *what)
 {
+    if (strcmp(what, "child-quick") == 0) {
+        write(1, "r", 1);
+        return 0;
+    }
     if (strcmp(what, "child-catch") == 0)
         signal(SIGTERM, on_term);
     if (strcmp(what, "child-abort") == 0) {

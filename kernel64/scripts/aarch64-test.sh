@@ -95,6 +95,51 @@ need() {
     grep -aEq "$2" "$1" || fail "no line matching: $2"
 }
 
+# timer_selftests LOG: the three timer self-tests' numbers, held to what
+# a correct kernel can print - not only to what a quiet host prints.
+# When the host stops the emulated machine, the timer interrupts it owes
+# come close together afterwards, and the tick count (read from the
+# counter, clock.rs) has every period that passed: so ten interrupts can
+# take under 90 ms, and 35 ms masked can count more than 9 ticks. Seen
+# in the night tests of 2026-12-03 to 08: 77, 86 and 89 ms, 12 and 13
+# ticks (selftest-bounds-1's journal). Those pass, with a note, so that
+# drift stays visible; what fails:
+# - ten interrupts outside 70-299 ms: a host delays the timer's
+#   interrupts and delivers two or three at once (journal entry 128),
+#   so ten can come three periods early, and no more; below that the
+#   timer runs fast - a bug. (The kernel's own bound is 50 ms, wider.)
+# - a count below 3, or above the periods that really passed (the
+#   kernel's measured time / 10 ms + 1) - a count running ahead of the
+#   counter is a bug, not a busy host;
+# - a measured time over 35 s: the longest host stall seen (31.1 s,
+#   2026-12-07) and some.
+timer_selftests() {
+    local log=$1 ms line moved elapsed
+    ms=$(grep -aoE "\[selftest\] timer: 10 interrupts in [0-9]+ ms \(expected 100\)" "$log" | head -1 | sed -E 's/.* in ([0-9]+) ms.*/\1/')
+    if [ -z "$ms" ]; then fail "no line matching: [selftest] timer: 10 interrupts in N ms (expected 100)"; return; fi
+    if [ "$ms" -lt 70 ] || [ "$ms" -gt 299 ]; then
+        fail "$log: 10 timer interrupts in $ms ms: outside 70-299 ms"
+    elif [ "$ms" -lt 90 ]; then
+        echo "  note: $log: 10 timer interrupts in $ms ms - owed ticks came together: host stall suspected"
+    fi
+    for kind in late masked; do
+        if [ $kind = late ]; then
+            line=$(grep -aoE "\[selftest\] late interrupts: 35 ms without any, then [0-9]+ came; the tick count moved on by [0-9]+ \(at least 3\) in [0-9]+ ms" "$log" | head -1)
+            moved=$(echo "$line" | sed -E 's/.*moved on by ([0-9]+) .*/\1/')
+        else
+            line=$(grep -aoE "\[selftest\] interrupts masked for 35 ms: no tick arrived; unmasked: [0-9]+ counted at once, [0-9]+ ms after masking" "$log" | head -1)
+            moved=$(echo "$line" | sed -E 's/.*unmasked: ([0-9]+) counted.*/\1/')
+        fi
+        if [ -z "$line" ]; then fail "no line matching the $kind-interrupts self-test (its count and the ms that passed)"; continue; fi
+        elapsed=$(echo "$line" | sed -E 's/.* ([0-9]+) ms( after masking)?$/\1/')
+        if [ "$moved" -lt 3 ] || [ "$elapsed" -lt 35 ] || [ "$elapsed" -gt 35000 ] || [ "$moved" -gt $((elapsed / 10 + 1)) ]; then
+            fail "$log: $kind interrupts: $moved ticks in $elapsed ms - not between 3 and the periods that passed"
+        elif [ "$moved" -gt 9 ]; then
+            echo "  note: $log: $kind interrupts: $moved ticks in $elapsed ms - host stall suspected"
+        fi
+    done
+}
+
 # ---- build ------------------------------------------------------------
 (cd "$HERE" && cargo build --release --quiet --target $TARGET)
 python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/$TARGET/release/kernel64" > /dev/null
@@ -175,14 +220,13 @@ boot() {
         need "$log" "\[tree\] interrupts  GIC version $gic: shared part at 0x8000000, per-CPU part at 0x80[1a]0000"
         # Interrupts: the controller set up, the timer at its rate (ten
         # ticks are 100 ms; an emulator on a busy machine may stretch
-        # them, never shorten them much), registers kept, masking kept.
+        # them, and shorten them only by delivering owed ones together:
+        # timer_selftests), registers kept, masking kept.
         need "$log" "\[irq\] GIC version $gic: 288 interrupt lines, all off but the timer's"
         need "$log" "\[timer\] the CPU's own: counts at [0-9]+ Hz, interrupt 27, 100 ticks a second"
-        need "$log" "\[selftest\] timer: 10 interrupts in (9[0-9]|[12][0-9][0-9]) ms \(expected 100\)"
-        need "$log" "\[selftest\] late interrupts: 35 ms without any, then [0-9]+ came; the tick count moved on by [3-9]"
+        timer_selftests "$log"
         need "$log" "\[selftest\] context switch: there and back with a known value in each of 11 registers, none changed"
         need "$log" "\[selftest\] interrupts: 5 taken with a known value in each of 28 registers, none changed"
-        need "$log" "\[selftest\] interrupts masked for 35 ms: no tick arrived; unmasked: [3-9] counted at once"
         # The other CPUs: each started by the firmware and saying so
         # itself, all of them counting at once without losing a step
         # under a lock, and then all running threads.
@@ -210,6 +254,7 @@ boot() {
         need "$log" "\[selftest\] threads: two yielding threads ran as \"[ab]+\""
         need "$log" "\[selftest\] threads: a thread that never yields was preempted"
         need "$log" "\[selftest\] threads: sleep\(5\) took [567] ticks; 200 threads spawned and reaped, nothing leaked"
+        need "$log" "\[selftest\] fpu: new threads start with the reset FP state; two threads on one CPU kept their 32 vector registers and rounding modes across [0-9]+ and [0-9]+ switches"
         # Programs, at exception level 0: the ones that keep to the
         # rules end with their own codes, and each of the others is
         # ended for the rule it broke - reading the kernel's memory,

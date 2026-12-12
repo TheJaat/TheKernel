@@ -32,6 +32,12 @@ pub const MEMORY_BAD: u32 = 5;
 /// the entry page tables, the kernel image. Reclaimable later.
 pub const MEMORY_LOADER: u32 = 6;
 
+/// The kinds of `runtime_regions` (K224): the firmware's runtime code,
+/// its data, and the devices it reaches (a variable store's flash).
+pub const RUNTIME_CODE: u32 = 1;
+pub const RUNTIME_DATA: u32 = 2;
+pub const RUNTIME_MMIO: u32 = 3;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryRegion {
@@ -199,6 +205,63 @@ impl BootInfo {
     pub fn loader_name(&self) -> &'static str {
         // SAFETY: as for memory_map - a C string the loader wrote.
         unsafe { c_string(self.loader_name) }.unwrap_or("(unnamed)")
+    }
+
+    /// SMBIOS's entry point (K227), if the loader passed one: a field
+    /// after the 136 bytes every loader writes, there only when `size`
+    /// says so - a kernel started by an older loader gets None, and
+    /// looks for the table itself.
+    pub fn smbios(&self) -> Option<u64> {
+        if (self.size as usize) < size_of::<BootInfo>() + size_of::<u64>() {
+            return None;
+        }
+        // SAFETY: `size` says the loader wrote these 8 bytes, right after
+        // the structure this reference covers, in the same block.
+        let address = unsafe { (self as *const BootInfo).cast::<u8>().add(size_of::<BootInfo>()).cast::<u64>().read_unaligned() };
+        (address != 0).then_some(address)
+    }
+
+    /// The bytes at `offset` past the 136 every loader writes, if `size`
+    /// says the loader wrote them.
+    fn after<T: Copy>(&self, offset: usize) -> Option<T> {
+        if (self.size as usize) < size_of::<BootInfo>() + offset + size_of::<T>() {
+            return None;
+        }
+        // SAFETY: `size` says the loader wrote these bytes, after the
+        // structure this reference covers, in the same block.
+        Some(unsafe { (self as *const BootInfo).cast::<u8>().add(size_of::<BootInfo>() + offset).cast::<T>().read_unaligned() })
+    }
+
+    /// The last boot's crash record (K224, `crashvar`): where the
+    /// loader put the bytes it took out of the firmware's variable
+    /// (physical, in the loader's memory: copy it before that is
+    /// reclaimed), and how many. None if there was none, or the loader
+    /// is older.
+    pub fn crash_record(&self) -> Option<(u64, usize)> {
+        let address: u64 = self.after(144 - 136)?;
+        let size: u32 = self.after(152 - 136)?;
+        (address != 0 && size != 0).then_some((address, size as usize))
+    }
+
+    /// UEFI's runtime services table (physical), for the kernel's
+    /// SetVariable (K224): None on a BIOS boot or from an older loader.
+    pub fn runtime_services(&self) -> Option<u64> {
+        let address: u64 = self.after(160 - 136)?;
+        (address != 0).then_some(address)
+    }
+
+    /// The memory the runtime services use (physical; `kind` one of
+    /// `RUNTIME_*`): what must be mapped where it is for them to run.
+    /// Copy it before the loader's memory is reclaimed.
+    pub fn runtime_regions(&self) -> &'static [MemoryRegion] {
+        let (Some(count), Some(address)) = (self.after::<u32>(156 - 136), self.after::<u64>(168 - 136)) else {
+            return &[];
+        };
+        if address == 0 || count == 0 {
+            return &[];
+        }
+        // SAFETY: the loader wrote `count` regions there, in its block.
+        unsafe { core::slice::from_raw_parts(reach::<MemoryRegion>(address), count as usize) }
     }
 
     pub fn command_line(&self) -> Option<&'static str> {

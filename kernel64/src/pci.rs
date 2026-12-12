@@ -39,6 +39,12 @@ impl Address {
     pub fn requester(&self) -> u16 {
         u16::from(self.bus) << 8 | u16::from(self.device & 0x1F) << 3 | u16::from(self.function & 7)
     }
+
+    /// The function a requester ID names (what an IOMMU's fault record
+    /// says).
+    pub const fn from_requester(id: u16) -> Address {
+        Address { bus: (id >> 8) as u8, device: ((id >> 3) & 0x1F) as u8, function: (id & 7) as u8 }
+    }
 }
 
 impl core::fmt::Display for Address {
@@ -630,6 +636,82 @@ pub fn msi_message(apic: u8, vector: u8) -> (u64, u32) {
     (0xFEE0_0000 | u64::from(apic) << 12, u32::from(vector))
 }
 
+/// What may happen to the functions on the bus, and when, where the
+/// kernel keeps one for itself (rv-iommu-2): an IOMMU that is itself a
+/// PCI function (RISC-V's `riscv-iommu-pci`). Three rules, kept here so
+/// that they can be tested away from any bus:
+///
+/// - the kernel's function is never handed out - no driver, no handle;
+/// - nothing a driver asks turns its bus mastering on (the kernel does
+///   that itself, for the IOMMU's own reads of its tables);
+/// - no other function's bus mastering goes on until the IOMMU is
+///   decided - set up and translating, or found unusable and left
+///   aside (Track E's policy: then devices reach all memory, and the
+///   boot says so). A device must never reach memory between the two.
+///
+/// With nothing kept (every machine but that one), every function may
+/// be handed out and every driver's bus mastering goes on, as before.
+pub struct Gate {
+    kept: Vec<Address>,
+    decided: bool,
+}
+
+/// Why `Gate::may_master` said no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The function is the kernel's own.
+    Kept,
+    /// The IOMMU that will translate it is not set up yet.
+    IommuNotReady,
+}
+
+impl Gate {
+    pub const fn new() -> Gate {
+        Gate { kept: Vec::new(), decided: false }
+    }
+
+    /// The kernel keeps `address`, an IOMMU, for itself. From here, no
+    /// other function's bus mastering until `decided`.
+    pub fn keep_iommu(&mut self, address: Address) {
+        if !self.kept.contains(&address) {
+            self.kept.push(address);
+        }
+        self.decided = false;
+    }
+
+    /// The IOMMU was set up, or will not be used: other functions'
+    /// bus mastering may go on (through it, or not).
+    pub fn decided(&mut self) {
+        self.decided = true;
+    }
+
+    pub fn kept(&self, address: Address) -> bool {
+        self.kept.contains(&address)
+    }
+
+    /// Whether `address` may be handed out, to init and a driver.
+    pub fn may_hand_out(&self, address: Address) -> bool {
+        !self.kept(address)
+    }
+
+    /// Whether a driver may turn `address`'s bus mastering on now.
+    pub fn may_master(&self, address: Address) -> Result<(), Refusal> {
+        if self.kept(address) {
+            Err(Refusal::Kept)
+        } else if !self.kept.is_empty() && !self.decided {
+            Err(Refusal::IommuNotReady)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Default for Gate {
+    fn default() -> Gate {
+        Gate::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +796,8 @@ mod tests {
         assert_eq!(Address { bus: 3, device: 0, function: 0 }.requester(), 0x0300);
         assert_eq!(Address { bus: 0, device: 2, function: 1 }.requester(), 0x0011);
         assert_eq!(Address { bus: 0xFF, device: 31, function: 7 }.requester(), 0xFFFF);
+        assert_eq!(Address::from_requester(0x0011), Address { bus: 0, device: 2, function: 1 });
+        assert_eq!(Address::from_requester(0xFFFF), Address { bus: 0xFF, device: 31, function: 7 });
     }
 
     #[test]
@@ -1000,5 +1084,46 @@ mod tests {
         bus.0.insert(at(0, 3, 0), f);
         set_bar(&mut bus, at(0, 3, 0), 0, 0x80_1000_4000, true);
         assert_eq!(bar(&mut bus, at(0, 3, 0), 0), Some(Bar::Memory { base: 0x80_1000_4000, size: 0x4000, prefetchable: false }));
+    }
+
+    #[test]
+    fn with_nothing_kept_every_function_is_handed_out_and_may_master() {
+        let gate = Gate::new();
+        assert!(gate.may_hand_out(at(0, 1, 0)));
+        assert_eq!(gate.may_master(at(0, 1, 0)), Ok(()));
+        assert_eq!(gate.may_master(at(3, 0, 0)), Ok(()));
+    }
+
+    #[test]
+    fn a_kept_iommu_is_never_handed_out_and_others_wait_for_it() {
+        let (iommu, disk, card) = (at(0, 1, 0), at(0, 2, 0), at(1, 0, 0));
+        let mut gate = Gate::new();
+        gate.keep_iommu(iommu);
+        // Kept: no driver, ever; its bus mastering is the kernel's.
+        assert!(!gate.may_hand_out(iommu));
+        assert!(gate.may_hand_out(disk) && gate.may_hand_out(card));
+        // Before the IOMMU is decided, no device may reach memory.
+        assert_eq!(gate.may_master(disk), Err(Refusal::IommuNotReady));
+        assert_eq!(gate.may_master(card), Err(Refusal::IommuNotReady));
+        assert_eq!(gate.may_master(iommu), Err(Refusal::Kept));
+        gate.decided();
+        assert_eq!(gate.may_master(disk), Ok(()));
+        assert_eq!(gate.may_master(card), Ok(()));
+        // Still the kernel's after.
+        assert_eq!(gate.may_master(iommu), Err(Refusal::Kept));
+        assert!(!gate.may_hand_out(iommu));
+    }
+
+    #[test]
+    fn keeping_an_iommu_again_closes_the_gate_until_it_is_decided() {
+        let mut gate = Gate::new();
+        gate.keep_iommu(at(0, 1, 0));
+        gate.decided();
+        gate.keep_iommu(at(0, 3, 0));
+        assert_eq!(gate.may_master(at(0, 2, 0)), Err(Refusal::IommuNotReady));
+        gate.keep_iommu(at(0, 3, 0));
+        gate.decided();
+        assert_eq!(gate.may_master(at(0, 2, 0)), Ok(()));
+        assert!(!gate.may_hand_out(at(0, 1, 0)) && !gate.may_hand_out(at(0, 3, 0)));
     }
 }

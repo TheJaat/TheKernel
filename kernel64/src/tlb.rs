@@ -221,3 +221,71 @@ pub fn kernel_unmapped(start: u64, end: u64) {
 /// AArch64: mmu::flush was already seen by every CPU, for every ASID.
 #[cfg(target_arch = "aarch64")]
 pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u64>) {}
+
+/// RISC-V (K169): `sfence.vma` reaches only its own hart, so the others
+/// are fenced through the firmware (the SBI's RFENCE, which returns once
+/// they have). Every running hart: the kernel's pages are in every
+/// address space. LoongArch (K170) the same: `invtlb` is this CPU's
+/// alone, and its `forget_everywhere` says how far it reaches.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub fn kernel_unmapped(start: u64, end: u64) {
+    crate::arch::mmu::forget_everywhere(start, end);
+}
+
+/// RISC-V with ASIDs (rv-asid-1): the harts running the process's tables
+/// forget the pages under its tag, through the firmware; those that ran
+/// it before forget its tag when they next run it, by the generation
+/// (spaces.rs). Without ASIDs, every other started hart, every ASID.
+/// The steps and their order are kernel64::riscv64::asid::shootdown's,
+/// host-tested; returns once every hart asked has answered.
+#[cfg(target_arch = "riscv64")]
+pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    use crate::arch::mmu;
+    use kernel64::smp::CpuSet;
+
+    struct Kernel<'a> {
+        process: &'a crate::process::Process,
+        pages: core::ops::Range<u64>,
+    }
+
+    impl kernel64::riscv64::asid::Harts for Kernel<'_> {
+        fn new_generation(&mut self) {
+            self.process.space().moved_on();
+            // The removals and the new generation before the harts are
+            // read (spaces.rs's ordering).
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        fn running(&mut self) -> CpuSet {
+            crate::threads::cpus_running(self.process.root())
+        }
+        fn started(&mut self) -> CpuSet {
+            crate::arch::smp::started()
+        }
+        fn off(&mut self) -> CpuSet {
+            // No hart is taken offline on RISC-V yet (sched-25's states
+            // are AArch64's and the PC's): none to leave out.
+            CpuSet::EMPTY
+        }
+        fn ask(&mut self, harts: CpuSet, asid: Option<u16>) {
+            mmu::forget_on(harts, self.pages.start, self.pages.end, asid);
+        }
+        fn forget_here(&mut self, asid: Option<u16>) {
+            mmu::forget_here(self.pages.start, self.pages.end, asid);
+        }
+    }
+
+    // Interrupts off: this hart is not moved while it decides which
+    // harts are others.
+    let were_enabled = crate::arch::disable_interrupts();
+    let me = crate::arch::cpu();
+    let tag = process.space().tag();
+    kernel64::riscv64::asid::shootdown(mmu::tags_on(), tag, me, &mut Kernel { process, pages });
+    crate::arch::restore_interrupts(were_enabled);
+}
+
+/// LoongArch (K170): no address-space tags yet - every running CPU
+/// forgets the pages (its `forget_everywhere`).
+#[cfg(target_arch = "loongarch64")]
+pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+}

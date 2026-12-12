@@ -118,6 +118,59 @@ impl CpuSet {
     }
 }
 
+/// The bytes a set of MAX_CPUS CPUs takes in a program's buffer
+/// (call::SCHED_AFFINITY, K258): bit n of byte i is CPU 8i + n.
+pub const SET_BYTES: usize = MAX_CPUS / 8;
+
+impl CpuSet {
+    /// A program's buffer as a set: bit n of byte i is CPU 8i + n. Bits
+    /// for CPUs past MAX_CPUS are ignored - there are none - so a buffer
+    /// of any length means what it can (K258).
+    pub fn from_bytes(bytes: &[u8]) -> CpuSet {
+        let mut set = CpuSet::EMPTY;
+        for (i, &byte) in bytes.iter().take(SET_BYTES).enumerate() {
+            set.0[i / 8] |= u64::from(byte) << (8 * (i % 8));
+        }
+        set
+    }
+
+    /// The set into a program's buffer, as `from_bytes` reads one: as
+    /// much of it as fits, and zeros in the rest of `out`.
+    pub fn to_bytes(&self, out: &mut [u8]) {
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = if i < SET_BYTES { (self.0[i / 8] >> (8 * (i % 8))) as u8 } else { 0 };
+        }
+    }
+
+    /// Only the CPUs among the first `count` - those there are.
+    pub fn among_first(&self, count: usize) -> CpuSet {
+        self.intersection(&CpuSet::first(count))
+    }
+}
+
+/// A thread's or process's CPUs into a program's buffer (K258): those
+/// there are (`cpus`), zeros in the rest. InvalidArgument, and nothing
+/// written, if one of them does not fit: a program would otherwise take
+/// the thread for kept to fewer CPUs than it is. A buffer covering every
+/// CPU in the set is enough, however short.
+pub fn affinity_to_program(set: &CpuSet, cpus: usize, out: &mut [u8]) -> Result<(), abi::Error> {
+    let set = set.among_first(cpus);
+    if set.iter().any(|cpu| cpu / 8 >= out.len()) {
+        return Err(abi::Error::InvalidArgument);
+    }
+    set.to_bytes(out);
+    Ok(())
+}
+
+/// The CPUs a program asks a thread or process to run on (K258): its
+/// buffer's set, with the CPUs that are not there (`cpus` there are)
+/// left out; refused if none is left - a thread kept to no CPU would
+/// never run again.
+pub fn affinity_from_program(bytes: &[u8], cpus: usize) -> Result<CpuSet, abi::Error> {
+    let set = CpuSet::from_bytes(bytes).among_first(cpus);
+    if set.is_empty() { Err(abi::Error::InvalidArgument) } else { Ok(set) }
+}
+
 impl core::fmt::Debug for CpuSet {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.debug_set().entries(self.iter()).finish()
@@ -327,6 +380,77 @@ mod tests {
     }
 
     use super::*;
+
+    /// K258: a program's buffer read and written, CPU 8i + n at bit n of
+    /// byte i, at any length.
+    #[test]
+    fn a_cpu_set_goes_to_bytes_and_back() {
+        let mut set = CpuSet::EMPTY;
+        for cpu in [0, 7, 8, 63, 64, 100, 255] {
+            set.insert(cpu);
+        }
+        let mut bytes = [0xEEu8; SET_BYTES + 8];
+        set.to_bytes(&mut bytes);
+        assert_eq!(bytes[0], 0b1000_0001);
+        assert_eq!(bytes[1], 1);
+        assert_eq!(bytes[7], 0x80);
+        assert_eq!(bytes[8], 1);
+        assert_eq!(bytes[12], 1 << 4, "CPU 100: byte 12, bit 4");
+        assert_eq!(bytes[31], 0x80);
+        assert!(bytes[SET_BYTES..].iter().all(|&b| b == 0), "past the kernel's set: zeros");
+        assert_eq!(CpuSet::from_bytes(&bytes), set);
+        // A short buffer: what fits.
+        let mut short = [0u8; 8];
+        set.to_bytes(&mut short);
+        assert_eq!(CpuSet::from_bytes(&short), CpuSet::from_mask(u64::from_le_bytes(short)));
+        assert_eq!(CpuSet::from_bytes(&[]), CpuSet::EMPTY);
+        // A long one: bits for CPUs past MAX_CPUS are ignored.
+        let mut long = [0u8; SET_BYTES + 100];
+        long[SET_BYTES + 3] = 0xFF;
+        long[0] = 1;
+        assert_eq!(CpuSet::from_bytes(&long), CpuSet::one(0));
+    }
+
+    /// K258: a get never truncates: a CPU of the set past the buffer
+    /// is refused, one covering every CPU in it is enough.
+    #[test]
+    fn a_get_that_cannot_hold_every_cpu_is_refused() {
+        let mut set = CpuSet::one(1);
+        set.insert(70);
+        let mut short = [0xEEu8; 8];
+        assert_eq!(affinity_to_program(&set, 96, &mut short), Err(abi::Error::InvalidArgument), "CPU 70 does not fit 8 bytes");
+        assert_eq!(short, [0xEE; 8], "nothing written when refused");
+        // CPU 70 is byte 8: nine bytes hold it.
+        let mut nine = [0xEEu8; 9];
+        assert_eq!(affinity_to_program(&set, 96, &mut nine), Ok(()));
+        assert_eq!(nine, [0b10, 0, 0, 0, 0, 0, 0, 0, 1 << 6]);
+        // On a machine of 64 CPUs CPU 70 is not there: 8 bytes are enough.
+        assert_eq!(affinity_to_program(&set, 64, &mut short), Ok(()));
+        assert_eq!(short, [0b10, 0, 0, 0, 0, 0, 0, 0]);
+        // "Every CPU" on 96: 12 bytes, not fewer; a longer buffer's rest is 0.
+        assert_eq!(affinity_to_program(&CpuSet::ALL, 96, &mut [0u8; 11]), Err(abi::Error::InvalidArgument));
+        let mut long = [0xEEu8; 40];
+        assert_eq!(affinity_to_program(&CpuSet::ALL, 96, &mut long), Ok(()));
+        assert!(long[..12].iter().all(|&b| b == 0xFF) && long[12..].iter().all(|&b| b == 0));
+        // An empty buffer holds nothing.
+        assert_eq!(affinity_to_program(&CpuSet::one(0), 4, &mut []), Err(abi::Error::InvalidArgument));
+    }
+
+    /// K258: only the CPUs there are; none of them is refused.
+    #[test]
+    fn a_programs_affinity_names_a_cpu_there_or_is_refused() {
+        let mut bytes = [0u8; SET_BYTES];
+        bytes[8] = 1; // CPU 64
+        assert_eq!(affinity_from_program(&bytes, 4), Err(abi::Error::InvalidArgument), "CPU 64 on a 4-CPU machine");
+        assert_eq!(affinity_from_program(&bytes, 96), Ok(CpuSet::one(64)));
+        bytes[0] = 0b1001; // CPUs 0 and 3, and 64
+        assert_eq!(affinity_from_program(&bytes, 2), Ok(CpuSet::one(0)), "CPU 3 and 64 are not there");
+        assert_eq!(affinity_from_program(&[], 8), Err(abi::Error::InvalidArgument));
+        assert_eq!(affinity_from_program(&[0xFF; SET_BYTES], MAX_CPUS), Ok(CpuSet::first(MAX_CPUS)));
+        // The 64-bit call's meaning, for CPUs 0-63, is the same set.
+        let mask = 0x8000_0000_0000_0005u64;
+        assert_eq!(CpuSet::from_bytes(&mask.to_le_bytes()), CpuSet::from_mask(mask));
+    }
 
     fn listed(ids: &[(u8, bool)]) -> Vec<Processor> {
         ids.iter().map(|&(apic_id, enabled)| Processor { apic_id: u32::from(apic_id), enabled }).collect()

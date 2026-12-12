@@ -81,9 +81,16 @@ impl<T> CapTable<T> {
 
     /// The slot a handle names, if its generation is current and the slot
     /// is in use.
+    ///
+    /// The slot's number is the program's, and the slot holds a pointer
+    /// the kernel follows: the classic bounds-check-bypass gadget
+    /// (K278, Spectre v1). The index is masked after its check
+    /// (`nospec`), so a wrong guess of the bound reads slot 0, never
+    /// memory past the table.
     fn slot(&self, handle: Handle) -> Option<usize> {
         let index = (handle as u32).checked_sub(1)? as usize;
-        let slot = self.slots.get(index)?;
+        let index = if index < self.slots.len() { crate::nospec::index(index, self.slots.len()) } else { return None };
+        let slot = &self.slots[index];
         (slot.generation == (handle >> 32) as u32 && slot.entry.is_some()).then_some(index)
     }
 
@@ -204,6 +211,24 @@ mod tests {
 
     fn table() -> CapTable<&'static str> {
         CapTable::new(8)
+    }
+
+    /// K278: a handle whose slot is out of range is always no handle,
+    /// with the masked index - never slot 0's object.
+    #[test]
+    fn a_handle_past_the_table_is_no_handle_even_masked() {
+        let mut t = table();
+        let first = t.insert("first", Rights(READ)).unwrap();
+        assert_eq!(first & 0xFFFF_FFFF, 1, "slot 0, which a masked index would read");
+        for slot in [2u64, 3, 8, 1000, u32::MAX as u64] {
+            for generation in [0u64, 1] {
+                let handle = (generation << 32) | slot;
+                assert_eq!(t.get(handle, Rights(0)).err(), Some(Error::InvalidHandle), "handle {handle:#x}");
+                assert_eq!(t.rights(handle).err(), Some(Error::InvalidHandle));
+            }
+        }
+        assert_eq!(t.get(0, Rights(0)).err(), Some(Error::InvalidHandle), "0 is never a handle");
+        assert_eq!(*t.get(first, Rights(READ)).unwrap(), "first");
     }
 
     #[test]

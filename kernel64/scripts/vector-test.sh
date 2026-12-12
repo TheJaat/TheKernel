@@ -8,8 +8,9 @@
 #   1. QEMU's usual CPU, which has neither XSAVE nor AVX: the kernel
 #      saves with fxsave, says so, and vector finds no AVX offered.
 #   2. -cpu max, which has both (under KVM the host's CPU, under TCG
-#      QEMU's): the kernel saves with xsave, x87 SSE AVX at least, and
-#      vector's threads and signal handlers keep every YMM register.
+#      QEMU's): the kernel saves with xsave - xsavec where the CPU has
+#      it (sched-15) - x87 SSE AVX at least, and vector's threads and
+#      signal handlers keep every YMM register.
 
 set -u
 IMAGE=$1
@@ -65,7 +66,7 @@ echo "Booting x86_64 again on -cpu max: XSAVE and AVX (log: $LOG.max)..."
 boot "$LOG.max" max
 tr -d '\r' < "$LOG.max" > "$WORK/max"
 grep -aq '^== end ==$' "$WORK/max" || fail "the second boot's steps did not all run"
-SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE \([0-9]+ bytes\)' "$WORK/max" | head -1)
+SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVEC? \([0-9]+ bytes\)' "$WORK/max" | head -1)
 [ -n "$SAVED" ] || fail "on -cpu max the kernel did not save AVX's registers with xsave"
 grep -aEq '^vector: AVX on: XCR0 0x[0-9a-f]+' "$WORK/max" || fail "vector did not find AVX on"
 grep -a '^vector: ' "$WORK/max" | grep -av 'AVX on\|threads:\|signals:' | head -5

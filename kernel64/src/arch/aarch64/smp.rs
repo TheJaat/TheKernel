@@ -99,7 +99,7 @@ extern "C" {
     fn secondary_start();
 }
 
-fn own_mpidr() -> u64 {
+pub(super) fn own_mpidr() -> u64 {
     let value: u64;
     // SAFETY: reading this CPU's name changes nothing.
     unsafe { asm!("mrs {}, mpidr_el1", out(reg) value, options(nomem, nostack, preserves_flags)) };

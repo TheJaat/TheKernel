@@ -89,8 +89,15 @@ struct Thread {
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
+    /// Its floating-point registers while it is not running, on a CPU
+    /// that keeps them here rather than in the switch frame (RISC-V:
+    /// arch/riscv64/context.rs; empty on the others).
+    fp: context::FpArea,
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
+    /// ROBUST_LIST_SET (K211): its list of the robust mutexes it holds,
+    /// walked when it ends (futex::release_robust); 0 for none.
+    robust_list: u64,
     /// The thread doing its process's exec (J57): its waits are not cut
     /// short, by the exec's stopping of the others or by a kill (which
     /// the exec carries to the new program).
@@ -117,7 +124,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), refuses_signals: false, execing: false, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false) })
     }
 
     /// What the policy keeps to find this record again: its address. A
@@ -542,7 +549,7 @@ pub fn try_spawn_in(
     // A program's new thread gets its process's priority and CPUs.
     let (priority, affinity) = process
         .as_ref()
-        .map_or((kernel64::sched::DEFAULT, kernel64::sched::ANY_CPU), |p| (p.sched_priority() as i8, p.sched_affinity()));
+        .map_or((kernel64::sched::DEFAULT, kernel64::smp::CpuSet::ALL), |p| (p.sched_priority() as i8, p.sched_affinity_set()));
     let process_group = process.as_ref().map(|p| p.sched_group());
     // Counted until it is reaped, off every CPU (J57: what an exec's old
     // record waits for before its tables and tag go).
@@ -563,7 +570,7 @@ pub fn try_spawn_in(
     // One of its process's group (K100): the process gets one fair
     // share, however many threads it has.
     let group = process_group;
-    with(|policy, cpu| policy.add_in_group(id, cpu, priority, affinity, handle, group));
+    with(|policy, cpu| policy.add_on(id, cpu, priority, affinity, handle, group));
     Some(id)
 }
 
@@ -578,6 +585,19 @@ pub fn set_pointer(value: u64) {
     // neither FS nor TPIDR_EL0.
     unsafe { context::load_thread_pointer(value) };
     arch::restore_interrupts(were_enabled);
+}
+
+/// The running thread's thread pointer, as its record has it: for a
+/// CPU whose thread pointer is an ordinary register (RISC-V's `tp`),
+/// which the kernel puts in a program's first frame rather than load
+/// at every switch (arch/riscv64/mod.rs, `enter_user`).
+#[cfg(target_arch = "riscv64")]
+pub fn pointer() -> u64 {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: the running thread's own field; only this CPU touches it.
+    let value = unsafe { (*here()).pointer };
+    arch::restore_interrupts(were_enabled);
+    value
 }
 
 /// SIGNAL_STACK: the running thread's signal stack, `size` bytes from
@@ -596,6 +616,25 @@ pub fn set_signal_stack(base: u64, size: u64) -> Result<u64, abi::Error> {
     unsafe { (*here()).signal_stack = if size == 0 { (0, 0) } else { (base, size) } };
     arch::restore_interrupts(were_enabled);
     Ok(0)
+}
+
+/// ROBUST_LIST_SET (K211): the running thread's robust list's head (0:
+/// none). The caller has checked it.
+pub fn set_robust_list(head: u64) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).robust_list = head };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// The running thread's robust list's head, taken: 0 from then on, so
+/// that it is walked once, however the thread ends.
+pub fn take_robust_list() -> u64 {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let head = unsafe { core::mem::take(&mut (*here()).robust_list) };
+    arch::restore_interrupts(were_enabled);
+    head
 }
 
 /// The running thread's signal stack: (base, size), size 0 for none.
@@ -662,6 +701,25 @@ pub fn current_process() -> Option<Arc<Process>> {
     let process = unsafe { (*here()).process.clone() };
     arch::restore_interrupts(were_enabled);
     process
+}
+
+/// What `cpu` is doing, for a self-test that found it missing: the
+/// thread it runs (by name), its timer interrupts, how often it stopped
+/// its ticks to idle (K72), and whether it has been asked to choose again.
+pub fn describe_cpu(cpu: usize) -> alloc::string::String {
+    let policy = policy();
+    let id = policy.current(cpu);
+    let name = {
+        let guard = THREADS.lock();
+        guard.as_ref().and_then(|t| t.table.get(&id).map(|thread| thread.name)).unwrap_or("?")
+    };
+    let idle = if policy.is_idle(id) { " (idle)" } else { "" };
+    let stopped = STOPPED_IDLE.get(cpu).map_or(0, |n| n.load(Ordering::Relaxed));
+    alloc::format!(
+        "CPU {cpu}: running \"{name}\"{idle}, {} timer interrupts, ticks stopped to idle {stopped} times, asked to choose again: {}",
+        timer_interrupts_on(cpu),
+        if policy.reschedule_pending(cpu) { "yes" } else { "no" },
+    )
 }
 
 /// The names of every thread but the idle threads, in creation order.
@@ -763,6 +821,17 @@ pub fn served() {
 /// allowed leaves it.
 pub fn set_affinity(id: ThreadId, affinity: u64) -> bool {
     with(|policy, cpu| policy.set_affinity(id, affinity, cpu))
+}
+
+/// `set_affinity` with a set, which may name CPUs past 64 (K258).
+pub fn set_affinity_set(id: ThreadId, affinity: kernel64::smp::CpuSet) -> bool {
+    with(|policy, cpu| policy.set_affinity_set(id, affinity, cpu))
+}
+
+/// Thread `id`'s CPUs, all of them (K258); None for an idle thread or
+/// none.
+pub fn affinity_set(id: ThreadId) -> Option<kernel64::smp::CpuSet> {
+    with(|policy, _| policy.affinity_set(id))
 }
 
 /// Thread `id`'s priority and CPUs; None for an idle thread or none.
@@ -978,6 +1047,9 @@ fn schedule_as(yielding: bool) {
                 // SAFETY: as above: not yet saved, so still this CPU's.
                 unsafe { (*leaving).pointer = value };
             }
+            // Its FP registers, where the CPU keeps them in the record.
+            // SAFETY: as above: not yet saved, so still this CPU's.
+            context::fp_leave(unsafe { &mut (*leaving).fp });
             // SAFETY: as above; only an address is taken here, written
             // by the switch before `switched` clears the flag.
             let save = unsafe { &raw mut (*leaving).rsp };
@@ -995,12 +1067,23 @@ fn schedule_as(yielding: bool) {
             // SAFETY: its last CPU is done with it (Acquire above), and
             // no other CPU touches it while it is this CPU's to run.
             let next = unsafe { &*next };
+            // Its FP registers back (or none readable), kernel threads too.
+            context::fp_enter(&next.fp);
             if next.process.is_some() {
                 // SAFETY: as in `set_pointer`. Kernel threads leave it
                 // as it is: it is only read in user mode.
                 unsafe { context::load_thread_pointer(next.pointer) };
             }
             let load = next.rsp;
+            // A kernel thread (no process) never runs code that uses the
+            // vector registers, so its are neither saved nor loaded: the
+            // CPU keeps the last program thread's, saved when it left
+            // (arch::SKIP_SAVE). Most often the idle thread: a CPU that
+            // idles between two program threads saves and loads one set,
+            // not two (K254).
+            // SAFETY: as above: the leaving thread is still this CPU's.
+            let skip = if unsafe { (*leaving).process.is_none() } { arch::SKIP_SAVE } else { 0 }
+                | if next.process.is_none() { arch::SKIP_LOAD } else { 0 };
             let root = next.process.as_ref().map_or_else(mm::kernel_root, |p| p.root());
             // The next thread's world: its kernel stack for entries from
             // user mode, and its address space. Both are safe to change
@@ -1053,7 +1136,7 @@ fn schedule_as(yielding: bool) {
             // SAFETY: interrupts are off; `save` is the leaving thread's,
             // which no other CPU loads until `switched` clears its flag;
             // `load` was saved before its flag was cleared (Acquire above).
-            unsafe { context::switch(save, load) };
+            unsafe { context::switch(save, load, skip) };
             // Running again - possibly much later, possibly on another
             // CPU, which has just switched here from some thread.
             switched();

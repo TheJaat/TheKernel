@@ -27,6 +27,11 @@
 // AArch64 that leaves parts of the shared modules unused for now, which
 // is not a mistake to warn about.
 #![cfg_attr(target_arch = "aarch64", allow(dead_code))]
+// RISC-V 64 (K169) has come less far still: no programs yet, so more of
+// the shared modules go unused there.
+#![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
+// LoongArch64 (K170) is at its first step: one CPU, no programs.
+#![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -40,12 +45,14 @@ mod clock;
 mod device;
 mod devices;
 mod interrupts;
-#[cfg(target_arch = "x86_64")]
 mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
+mod lastboot;
+mod efi;
 mod logtap;
+mod machine;
 mod tracing;
 mod debug;
 mod futex;
@@ -57,8 +64,12 @@ mod pressure;
 mod reclaim;
 mod process;
 mod signals;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 mod mmio_devices;
+#[cfg(target_arch = "riscv64")]
+mod boot_riscv64;
+#[cfg(target_arch = "loongarch64")]
+mod boot_loongarch64;
 mod programs;
 mod random;
 mod selftest;
@@ -107,6 +118,14 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     };
     // Where the image really is (K135): before the memory manager maps it.
     arch::mmu::set_image_place(info.kernel_physical, info.kernel_virtual);
+    // The last boot's crash (K224), and the firmware's runtime services
+    // for the next: kept before the loader's memory may be reused.
+    if let Some((address, size)) = info.crash_record() {
+        // SAFETY: the loader wrote `size` bytes there, in its own block,
+        // still identity-mapped and not yet reused.
+        lastboot::keep(unsafe { core::slice::from_raw_parts(address as *const u8, size.min(kernel64::crashvar::MAX + 1)) });
+    }
+    efi::take(info);
 
     report(info);
 
@@ -114,6 +133,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // re-read through the direct map; the old reference is gone.
     kprintln!();
     let info = start_memory(info, boot_info_address);
+    // The firmware's runtime services, in tables of their own (K224).
+    efi::init();
+    efi::test_write();
 
     // The screen, mapped now for the one time the kernel will draw on
     // it: to say why it stopped. Later may be too late to map anything.
@@ -139,15 +161,11 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     report_platform(&platform);
     // The IOMMU (K27), its tables made, translation still off: devices
     // get their domains as they are handed out (`devices::offer`).
-    match iommu::init(info.acpi_rsdp) {
-        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
-        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
-        iommu::Found::Unit { registers, version, levels, domains } => kprintln!(
-            "[iommu] VT-d {}.{} at {registers:#x}: {levels}-level tables, {domains} domains",
-            version >> 4 & 0xF,
-            version & 0xF
-        ),
-    }
+    report_iommu(iommu::init(info.acpi_rsdp));
+    // What the machine is (K227): the loader, and the firmware's own
+    // description of it, for `machine_info`.
+    machine::set_loader(&alloc::format!("{} ({})", info.loader_name(), info.boot_method_name()));
+    machine::set_firmware(info.smbios());
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
@@ -172,30 +190,37 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     threads::init();
     // Still on one CPU: these checks are about taking turns, and turns
     // are only taken where there is one CPU to share.
-    selftest::threads();
+    if selftest::full() {
+        selftest::threads();
+    }
 
     // Now all of them. Everything after this runs on whichever CPU is
     // free.
     arch::smp::release();
-    selftest::smp();
-    selftest::wakeups();
-    selftest::pressure();
-    selftest::serial();
+    if selftest::full() {
+        selftest::smp();
+        selftest::wakeups();
+        selftest::pressure();
+        selftest::serial();
 
-    // User mode: programs in their own address spaces, in ring 3.
-    selftest::user();
+        // User mode: programs in their own address spaces, in ring 3.
+        selftest::user();
 
-    // IPC: processes talking through channels, by capability.
-    selftest::ipc();
+        // IPC: processes talking through channels, by capability.
+        selftest::ipc();
 
-    // Files: the file service, tested by a client in ring 3.
-    selftest::files();
+        // Files: the file service, tested by a client in ring 3.
+        selftest::files();
 
-    // Kill: ending a program from outside, whatever it is doing.
-    selftest::kill();
+        // Kill: ending a program from outside, whatever it is doing.
+        selftest::kill();
 
-    // The debugger's single-step and hardware slots (K262).
-    selftest::debugger();
+        // The debugger's single-step and hardware slots (K262): inside
+        // the full self-tests, as it starts programs.
+        selftest::debugger();
+    } else {
+        selftest::say_skipped();
+    }
 
     start_init(info);
 
@@ -281,6 +306,19 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
 
     // SAFETY: the boot info is below 1 MiB, now reached via the direct map.
     unsafe { BootInfo::from_physical(info_address) }.expect("boot info vanished")
+}
+
+/// What the IOMMU's search found, said (K27, K221).
+pub(crate) fn report_iommu(found: iommu::Found) {
+    match found {
+        iommu::Found::Nothing => kprintln!("[iommu] none: devices reach all of memory"),
+        iommu::Found::Unused(why) => kprintln!("[iommu] not used - {why}: devices reach all of memory"),
+        iommu::Found::Units(lines) => {
+            for line in lines {
+                kprintln!("[iommu] {line}");
+            }
+        }
+    }
 }
 
 /// The first Rust code to run on AArch64, called by `_start`
@@ -399,6 +437,26 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         assert!(kept, "the device tree is in memory the frame allocator will hand out");
     }
     kprintln!("[tree] read again through the direct map: the same {} nodes, in memory kept out of the allocator", machine.nodes);
+    // For `machine_info` (K227): the tree's own name for the machine.
+    // Here, not where the tree is first read: that is before the heap,
+    // and keeping the name takes memory from it.
+    machine::set_tree(machine.model, None);
+    // The last boot's crash (K224): the loader took it from the
+    // firmware's variable and put it in /chosen.
+    if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,crash-record")) {
+        lastboot::keep(bytes);
+    }
+    // The firmware's runtime services, for the next crash record (K224):
+    // the loader said where in /chosen; their tables made now, after
+    // `mm::init`, as on a PC.
+    if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,efi-runtime")) {
+        match kernel64::efiruntime::parse(bytes) {
+            Some((table, regions)) => efi::keep(table, regions),
+            None => kprintln!("[efi] /chosen's taaj,efi-runtime is not one ({} bytes): the crash record will not be written", bytes.len()),
+        }
+    }
+    efi::init();
+    efi::test_write();
 
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
@@ -419,6 +477,24 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     // to init as a PC's do.
     if let Some(host) = &machine.pci {
         arch::pci::init(host);
+        // The SMMU (K221), its tables made, translation still off:
+        // devices get their domains as they are handed out. Their
+        // messages are writes to the interrupt controller's doorbell -
+        // through the SMMU on ARM - so that page is every device's.
+        let doorbells = machine.msi_frame.iter().map(|frame| frame.start & !0xFFF).chain(machine.its.iter().map(|its| its.start + 0x1_0000)).collect();
+        let found = iommu::init_tree(machine.smmu.map(|smmu| smmu.start), host.iommu_map(), doorbells);
+        let translating = matches!(found, iommu::Found::Units(_));
+        report_iommu(found);
+        // The SMMU confines a device's DMA, but not which interrupt its
+        // message raises: the v2m frame takes any SPI number from any
+        // writer, and its page is mapped for every device - so a device
+        // can raise any of the frame's interrupts, another driver's
+        // included. The ITS looks the writer's DeviceID up: an event
+        // the device was not given goes nowhere. Said once, so the log
+        // shows how far the isolation goes.
+        if translating && machine.msi_frame.is_some() && machine.its.is_none() {
+            kprintln!("[iommu] MSIs through GICv2m: a device can raise any of the frame's interrupts, not only its own (an ITS would tell devices apart)");
+        }
     }
 
     // Interrupts: the controller the tree describes, and the CPU's
@@ -461,29 +537,36 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             threads::init();
             // Still on one CPU: these checks are about taking turns,
             // and turns are only taken where there is one CPU to share.
-            selftest::threads();
+            if selftest::full() {
+                selftest::threads();
+            }
 
             // Now all of them. Everything after this runs on
             // whichever CPU is free.
             arch::smp::release();
-            selftest::smp();
-            selftest::wakeups();
-            selftest::pressure();
-            selftest::serial();
+            if selftest::full() {
+                selftest::smp();
+                selftest::wakeups();
+                selftest::pressure();
+                selftest::serial();
 
-            // Programs: in their own address spaces, at exception
-            // level 0, asking for things with `svc`.
-            selftest::user();
-            selftest::ipc();
-            selftest::files();
-            selftest::kill();
-            selftest::debugger();
+                // Programs: in their own address spaces, at exception
+                // level 0, asking for things with `svc`.
+                selftest::user();
+                selftest::ipc();
+                selftest::files();
+                selftest::kill();
+                // The debugger's single-step and hardware slots (K262).
+                selftest::debugger();
 
-            // A device, driven by a program: the first disk. The
-            // others - and this one again - go to init, every one the
-            // same way (K75): it picks their drivers.
-            kprintln!();
-            selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
+                // A device, driven by a program: the first disk. The
+                // others - and this one again - go to init, every one
+                // the same way (K75): it picks their drivers.
+                kprintln!();
+                selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
+            } else {
+                selftest::say_skipped();
+            }
             // And a screen, if the machine was given one.
             screen = match &tree {
                 Some(Ok(tree)) => ramfb(tree),
@@ -572,8 +655,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 ///
 /// False - and nothing started - if the device tree describes no
 /// serial port with an interrupt.
-#[cfg(target_arch = "aarch64")]
-fn start_init(
+/// The same on RISC-V (K169, rv-devices-2), whose `virt` has a 16550
+/// where AArch64's has a PL011 (`serial` drives either); its screen is
+/// ramfb too (rv-screen-1), and its power the SBI's.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
     devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<device::Device>)>,
@@ -623,6 +709,10 @@ fn start_init(
     kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
     if machine.pci.is_some() {
         devices::offer(&to_init);
+        // Every function has its domain: translation on (K221).
+        if iommu::enable() {
+            kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+        }
     }
     // The command line (K133's menu on AArch64), as the PC's kernel
     // gives it: init reads "recovery" from it.
@@ -633,7 +723,10 @@ fn start_init(
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
     }
+    #[cfg(target_arch = "aarch64")]
     power::offer(&to_init, machine.firmware_call);
+    #[cfg(target_arch = "riscv64")]
+    power::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
@@ -657,15 +750,16 @@ fn start_init(
 
 /// The screen's size. The PC's loader picks the same, so that both
 /// machines show the same console.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SCREEN: (u32, u32) = (1024, 768);
 
 /// A screen, if QEMU was asked for one (`-device ramfb`): memory for
 /// its pixels, and QEMU told where it is (kernel64::fwcfg says how).
 /// None, and a line saying why, if there is no fw_cfg device, no
-/// "etc/ramfb" in it, or no memory.
-#[cfg(target_arch = "aarch64")]
-fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
+/// "etc/ramfb" in it, or no memory. AArch64's and RISC-V's `virt` both
+/// have the fw_cfg device (`qemu,fw-cfg-mmio`) and take `-device ramfb`.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
     use core::sync::atomic::{fence, Ordering};
     use kernel64::fwcfg;
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};
@@ -952,18 +1046,26 @@ fn report_platform(p: &arch::platform::Report) {
     }
 }
 
-/// The end of booting: the boot thread's work is done, so it exits and
-/// leaves the CPU to the threads it started - and to the idle thread.
 /// The kernel's own options on its command line; the rest is init's.
-/// Read before the first program is loaded.
+/// Read before the first self-test and the first program.
 fn options(line: &str) {
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
     }
+    if line.split_ascii_whitespace().any(|word| word == "crashrec=write") {
+        efi::ask_test_write();
+        kprintln!("  crashrec=write: a test crash record is written with SetVariable once memory is up (K224)");
+    }
+    if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
+        selftest::set_quick();
+        kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
+    }
 }
 
-fn idle() -> ! {
+/// The end of booting: the boot thread's work is done, so it exits and
+/// leaves the CPU to the threads it started - and to the idle thread.
+pub(crate) fn idle() -> ! {
     kprintln!();
     kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
     kprintln!("[kernel] idle - the services take it from here");
@@ -1030,7 +1132,7 @@ fn start_init(info: &BootInfo) {
     // Every function has its domain: translation on (K27). From here a
     // device reaches its own DMA memory, as init asks for it, and what
     // its driver maps for it (K80) - nothing else.
-    if iommu::enable(arch::platform::boot_apic_id(), arch::platform::IOMMU_VECTOR) {
+    if iommu::enable() {
         kprintln!("[iommu] translation on: each device reaches only the memory given to it");
     }
     power::offer(&to_init, info.acpi_rsdp);
@@ -1079,6 +1181,19 @@ fn run_fault_test() {
             return;
         }
         panic!("a deliberate panic, for the crash record (fault-panic)");
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "fault-ud"))]
+    {
+        // A CPU exception the kernel cannot survive (K224): its last
+        // words reach the firmware's variable from halt_forever, as a
+        // panic's do; the next boot finds them and goes on.
+        if logtap::found_last_boot() {
+            kprintln!("[test] the boot before this one left its last words: going on as usual");
+            return;
+        }
+        kprintln!("[test] an invalid opcode in the kernel...");
+        arch::fault_tests::invalid_opcode();
+        kprintln!("[test] FAILED: the fault did not happen");
     }
     if cfg!(feature = "fault-double") {
         kprintln!("[test] forcing a double fault...");
@@ -1189,6 +1304,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     kprintln!();
     kprintln!("*** KERNEL PANIC: {info}");
     backtrace::report(None, None, arch::frame_pointer());
+    // The last words, also into the firmware's variable (K224): kept
+    // through a power cut, for the next boot's loader to hand over.
+    logtap::to_firmware();
     // With gdb attached (K198): stopped for it, here, to look around.
     #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
     if arch::gdb::attached() {

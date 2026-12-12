@@ -481,28 +481,72 @@ pub fn selftest_interrupts() {
     }
     let came = taken.load(Ordering::Relaxed) - interrupts_before;
     let after = ticks() - before;
+    // The time that really passed, by the counter: more than 35 ms if
+    // the host stopped this machine meanwhile, and then more ticks -
+    // but never more than the periods that passed, plus one for where
+    // the start fell. Above that the count runs ahead of the time: a bug,
+    // not a busy host.
+    let elapsed = timer::milliseconds_since(start);
+    let most = elapsed * crate::interrupts::HZ / 1000 + 1;
     assert!(during == 0, "{during} timer interrupts arrived while interrupts were masked");
     assert!(came >= 1, "no timer interrupt came within a million spins of unmasking");
     assert!(after >= 3, "after 35 ms masked only {after} ticks were counted, not the 3 that passed");
-    kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once");
+    assert!(after <= most, "{after} ticks were counted in {elapsed} ms: more than the {most} periods that passed");
+    kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once, {elapsed} ms after masking");
 
     let unexpected = UNEXPECTED.load(Ordering::Relaxed);
     assert!(unexpected == 0, "{unexpected} interrupts arrived that nothing asked for");
 }
 
+/// Set once, by the CPU that is stopping the system.
+static STOPPING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Which CPU that is: its MPIDR_EL1 (the hardware's name for it, read
+/// from the CPU itself - not the kernel's number, which a CPU stopped
+/// where it stood may not be able to give).
+static STOPPER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Stops every other CPU, for a kernel that is about to halt: each is
 /// sent an interrupt whose handler halts it. Not waited for - a CPU
 /// with interrupts off will not answer, and the one that is stopping
-/// cannot do anything about that.
+/// cannot do anything about that - but given a moment to get there.
+///
+/// If another CPU is already stopping the system, this one halts
+/// instead: one report, not two through each other, and one call into
+/// the firmware (as on x86_64).
 pub fn stop_other_cpus() {
+    use core::sync::atomic::Ordering;
     disable_interrupts();
+    if STOPPING.swap(true, Ordering::AcqRel) {
+        halt_forever();
+    }
+    STOPPER.store(smp::own_mpidr(), Ordering::Release);
     smp::stop_others();
+    // Long enough for them to get there: the firmware's SetVariable,
+    // which `halt_forever` may call next, must run alone. Not a timed
+    // delay: this may be called before the timer is set up.
+    for _ in 0..200_000 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Whether some CPU is stopping the system.
+pub fn stopping() -> bool {
+    STOPPING.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Stops this CPU for good. `wfi` ("wait for interrupt") sleeps until
 /// one is pending - even a masked one wakes it, hence the loop.
+///
+/// On the CPU that is stopping the system, its last words go into the
+/// firmware's variable first (K224, `logtap::to_firmware`), as on
+/// x86_64: one place, so that no way of stopping misses it. Written
+/// once, whoever asks again.
 pub fn halt_forever() -> ! {
+    use core::sync::atomic::Ordering;
     disable_interrupts();
+    if stopping() && STOPPER.load(Ordering::Acquire) == smp::own_mpidr() {
+        crate::logtap::to_firmware();
+    }
     loop {
         // SAFETY: wfi touches no memory; this CPU simply stops.
         unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };

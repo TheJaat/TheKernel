@@ -104,6 +104,15 @@ impl Space {
         }
     }
 
+    /// Its tag: 0 for none.
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+    pub fn tag(&self) -> u16 {
+        // An atomic since J57 (j57-4): an exec's stub gives its tag back
+        // early (`release`), and reads 0 from then on - a stub runs no
+        // thread, so a shootdown under ASID 0 for it is enough.
+        self.tag.load(Ordering::Acquire)
+    }
+
     /// A shootdown of its tables (x86): the CPUs not running them now
     /// forget them when they next do.
     pub fn moved_on(&self) {

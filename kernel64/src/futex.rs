@@ -14,6 +14,15 @@
 //! went back to sleep. Now a wake takes only its bucket's lock and wakes
 //! only the waiters it chose, each through its own queue.
 //!
+//! Shared futexes (K211): a word in a memory object several programs
+//! map - or one program maps twice - is met by the object and the
+//! offset in it, not by a process and an address. Its waiters are kept
+//! in the same buckets, under a key whose "space" is the object (its
+//! address in the kernel's memory, which no process number reaches)
+//! where a private futex's is the process's number; each such waiter
+//! holds a reference to the object, so that neither it nor its frames
+//! go while it waits, and the key cannot be taken by another object.
+//!
 //! FUTEX_REQUEUE moves waiters from one address to another without
 //! waking them: a condition variable's broadcast wakes one, and moves
 //! the rest to the mutex, where each unlock wakes the next.
@@ -34,14 +43,19 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use abi::Error;
 
 use crate::irqlock::IrqLock;
+use crate::memory_object::MemoryObject;
 use crate::process;
 use crate::threads::{self, WaitQueue, Waited};
 
 struct Waiter {
-    pid: u64,
-    /// Where it waits now: a requeue changes it, under both buckets'
-    /// locks.
+    /// The process's number, or a shared word's object (`Key`).
+    space: u64,
+    /// Where it waits now - an address, or an offset in the object: a
+    /// requeue changes it, under both buckets' locks.
     address: AtomicU64,
+    /// A shared word's object, held while it waits (K211).
+    #[allow(dead_code)]
+    object: Option<Arc<MemoryObject>>,
     /// Set by the wake that chose this waiter: it is no longer in a
     /// bucket, and should return 0.
     woken: AtomicBool,
@@ -54,6 +68,31 @@ const BUCKETS: usize = 64;
 /// Everyone waiting, in the order they began to, in the bucket their
 /// process and address pick.
 static BUCKET: [IrqLock<VecDeque<Arc<Waiter>>>; BUCKETS] = [const { IrqLock::new(VecDeque::new()) }; BUCKETS];
+
+/// Where waiters meet (K211): a process's own address, or a shared
+/// word's object and offset.
+struct Key {
+    space: u64,
+    at: u64,
+    object: Option<Arc<MemoryObject>>,
+}
+
+/// The current process's own `address`.
+fn private_key(address: u64) -> Result<Key, Error> {
+    let pid = process::current().ok_or(Error::InvalidArgument)?.pid;
+    Ok(Key { space: pid, at: address, object: None })
+}
+
+/// `address`'s object and offset if it is in one mapped shared, else
+/// the process's own address, as Linux's shared futexes fall back.
+fn shared_key(address: u64) -> Result<Key, Error> {
+    match process::shared_word(address)? {
+        // The object's address in the kernel's half: above any process
+        // number, so the two kinds of key never meet.
+        Some((object, offset)) => Ok(Key { space: Arc::as_ptr(&object) as u64, at: offset, object: Some(object) }),
+        None => private_key(address),
+    }
+}
 
 fn bucket(pid: u64, address: u64) -> usize {
     // Futex words are at least 4 bytes apart; neighbouring words of one
@@ -72,16 +111,31 @@ pub enum Deadline {
 /// FUTEX_WAIT and FUTEX_WAIT_NS: sleeps while the u32 at `address`
 /// holds `expected`.
 pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Error> {
+    wait_at(private_key(address)?, address, expected, deadline)
+}
+
+/// FUTEX_WAIT_SHARED (K211): `wait` met by `shared_key`.
+pub fn wait_shared(address: u64, expected: u64, deadline: u64) -> Result<u64, Error> {
+    if !address.is_multiple_of(4) {
+        return Err(Error::InvalidArgument);
+    }
+    wait_at(shared_key(address)?, address, expected, Deadline::Nanoseconds(deadline))
+}
+
+/// Sleeps on `key` while the u32 at `address`, this process's, holds
+/// `expected`.
+fn wait_at(key: Key, address: u64, expected: u64, deadline: Deadline) -> Result<u64, Error> {
     let expected = u32::try_from(expected).map_err(|_| Error::InvalidArgument)?;
-    let pid = process::current().ok_or(Error::InvalidArgument)?.pid;
+    let pid = key.space;
     let waiter = Arc::new(Waiter {
-        pid,
-        address: AtomicU64::new(address),
+        space: key.space,
+        address: AtomicU64::new(key.at),
+        object: key.object,
         woken: AtomicBool::new(false),
         queue: WaitQueue::new(),
     });
     {
-        let mut waiters = BUCKET[bucket(pid, address)].lock();
+        let mut waiters = BUCKET[bucket(pid, key.at)].lock();
         if process::read_user_word(address)? != expected {
             return Err(Error::Changed);
         }
@@ -90,8 +144,9 @@ pub fn wait(address: u64, expected: u64, deadline: Deadline) -> Result<u64, Erro
 
     let woken = || !waiter.woken.load(Ordering::Acquire);
     let how = match deadline {
-        Deadline::Tick(at) => threads::wait_any_until(&[&waiter.queue], (at != 0).then_some(at), woken),
-        Deadline::Nanoseconds(at) => threads::wait_any_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
+        // A deadline gone answers at once (portwait-1): no timer set.
+        Deadline::Tick(at) => crate::ipc::wait_until(&[&waiter.queue], (at != 0).then_some(at), woken),
+        Deadline::Nanoseconds(at) => crate::ipc::wait_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
     };
     if how == Waited::Done {
         return Ok(0);
@@ -124,12 +179,21 @@ pub fn wake_here(address: u64, count: u64) -> Result<u64, Error> {
     Ok(wake(pid, address, count))
 }
 
+/// FUTEX_WAKE_SHARED (K211): `wake` met by `shared_key`.
+pub fn wake_shared(address: u64, count: u64) -> Result<u64, Error> {
+    if !address.is_multiple_of(4) {
+        return Err(Error::InvalidArgument);
+    }
+    let key = shared_key(address)?;
+    Ok(wake(key.space, key.at, count))
+}
+
 /// Takes up to `count` of process `pid`'s waiters at `address` out of
 /// `waiters` (their bucket), in order, marked woken.
 fn choose(waiters: &mut VecDeque<Arc<Waiter>>, pid: u64, address: u64, count: u64) -> Vec<Arc<Waiter>> {
     let mut chosen = Vec::new();
     waiters.retain(|w| {
-        let this = (chosen.len() as u64) < count && w.pid == pid && w.address.load(Ordering::Relaxed) == address;
+        let this = (chosen.len() as u64) < count && w.space == pid && w.address.load(Ordering::Relaxed) == address;
         if this {
             w.woken.store(true, Ordering::Release);
             chosen.push(Arc::clone(w));
@@ -175,7 +239,7 @@ pub fn requeue_here(address: u64, wake: u64, more: u64, to: u64, expected: u64) 
     let woken = choose(from, pid, address, wake);
     let mut moved = Vec::new();
     from.retain(|w| {
-        let this = (moved.len() as u64) < more && w.pid == pid && w.address.load(Ordering::Relaxed) == address;
+        let this = (moved.len() as u64) < more && w.space == pid && w.address.load(Ordering::Relaxed) == address;
         if this {
             moved.push(Arc::clone(w));
         }
@@ -195,4 +259,59 @@ pub fn requeue_here(address: u64, wake: u64, more: u64, to: u64, expected: u64) 
         waiter.queue.wake_all();
     }
     Ok(count)
+}
+
+/// call::ROBUST_LIST_SET (K211): where the running thread's robust list
+/// is, or none (`head` 0). Its head must be abi::robust::HEAD_BYTES of
+/// the program's memory, 8-byte aligned; it is read only when the
+/// thread ends, as anything else in the list.
+pub fn robust_list_set(head: u64, length: u64) -> Result<u64, Error> {
+    if length != abi::robust::HEAD_BYTES || !head.is_multiple_of(8) {
+        return Err(Error::InvalidArgument);
+    }
+    if head.checked_add(length).is_none_or(|end| end > abi::USER_END) {
+        return Err(Error::BadAddress);
+    }
+    threads::set_robust_list(head);
+    Ok(0)
+}
+
+/// The running thread's memory, for `kernel64::robust`'s walk: the
+/// program's own, through the user copies - never trusted.
+struct ProgramMemory;
+
+impl kernel64::robust::Memory for ProgramMemory {
+    fn read(&mut self, at: u64) -> Option<u64> {
+        if !at.is_multiple_of(8) {
+            return None;
+        }
+        let bytes = process::copy_from_user(at, 8).ok()?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    fn update(&mut self, at: u64, change: &mut dyn FnMut(u32) -> Option<u32>) -> Option<u32> {
+        process::update_user_word(at, change).ok()
+    }
+
+    fn wake_one(&mut self, at: u64) {
+        // Met as the C library's shared mutexes wait: the object and
+        // offset if shared, else this process's own address.
+        let _ = wake_shared(at, 1);
+    }
+}
+
+/// The running thread is ending (exit, kill, fault - process.rs) or its
+/// program is being replaced (exec): its robust mutexes still held are
+/// marked "owner died" and a waiter of each woken (`kernel64::robust`).
+/// Once: the list is taken. Its address space must still be there.
+pub fn release_robust() {
+    let head = threads::take_robust_list();
+    if head == 0 {
+        return;
+    }
+    let walked = kernel64::robust::release(&mut ProgramMemory, head, threads::current());
+    if walked.ended != kernel64::robust::Ended::Done {
+        let pid = process::current().map_or(0, |p| p.pid);
+        kprintln!("[futex] {pid}: thread {}'s robust list ended {:?} ({} marked)", threads::current(), walked.ended, walked.marked);
+    }
 }

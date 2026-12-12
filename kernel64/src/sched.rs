@@ -241,7 +241,7 @@ impl Rec {
     fn new(id: ThreadId, priority: Priority, affinity: CpuSet, last: usize, handle: usize, group: Option<Arc<Group>>) -> Arc<Rec> {
         let settings = Settings { priority, own: priority, lent: None, affinity, last, until: 0, asleep_on: 0 };
         if let Some(group) = &group {
-            group.runnable.fetch_add(1, SeqCst); // born runnable
+            group.up(); // born runnable
         }
         Arc::new(Rec {
             id,
@@ -260,9 +260,9 @@ impl Rec {
         let old = self.kind.swap(kind, SeqCst);
         if let Some(group) = &self.group {
             if old == RUNNABLE && kind != RUNNABLE {
-                group.runnable.fetch_sub(1, SeqCst);
+                group.down();
             } else if old != RUNNABLE && kind == RUNNABLE {
-                group.runnable.fetch_add(1, SeqCst);
+                group.up();
             }
         }
     }
@@ -436,9 +436,19 @@ fn virtual_slice(priority: Priority) -> u64 {
 /// many of them are runnable - each one's time counts that many times
 /// over in virtual time (`account`), so the group as a whole moves as
 /// one thread does.
+///
+/// A group may sit in another (`within`): a process's group in its
+/// user's, say, or in a terminal's job. The outer one counts its inner
+/// groups that have a thread runnable, and a thread's time is scaled
+/// by every count on the way out: three busy processes in one group,
+/// each of two busy threads, move as one thread does, beside a group
+/// of one process of one thread.
 #[derive(Default)]
 pub struct Group {
     runnable: AtomicUsize,
+    /// The group this one is part of, if any: fixed when it is made, so
+    /// that the chain is read with no lock.
+    parent: Option<Arc<Group>>,
 }
 
 impl Group {
@@ -446,9 +456,76 @@ impl Group {
         Arc::new(Group::default())
     }
 
-    /// How many of its threads are runnable.
+    /// A group inside `parent`. Made with nothing runnable: the parent
+    /// counts it from its first runnable thread on.
+    pub fn within(parent: &Arc<Group>) -> Arc<Group> {
+        Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()) })
+    }
+
+    /// A new group beside this one: in the same parent, or at the top
+    /// if it has none (sched-18). Where a process's child goes when it
+    /// is handed no group of its own, and where an exec's new record
+    /// goes: so that no program leaves its group by starting another.
+    pub fn sibling(&self) -> Arc<Group> {
+        match &self.parent {
+            Some(parent) => Group::within(parent),
+            None => Group::new(),
+        }
+    }
+
+    /// The group this one is part of, if any.
+    pub fn parent(&self) -> Option<&Arc<Group>> {
+        self.parent.as_ref()
+    }
+
+    /// How many of its threads are runnable - or, for a group of
+    /// groups, how many of its groups have one.
     pub fn runnable(&self) -> usize {
         self.runnable.load(SeqCst)
+    }
+
+    /// One more runnable: from none to one, it takes part in its
+    /// parent's share, and its parent counts it. Each step out is taken
+    /// only on that change, so a parent's count is exactly its members
+    /// with a count above zero - once the changes racing with it are
+    /// done. Between, a parent can be a moment behind, or even below
+    /// zero (a member's 1 to 0 carried out before the 0 to 1 that came
+    /// first): the count wraps and comes back, and `scale` takes the
+    /// wrapped value as MOST_IN_GROUP - one tick's time scaled wrongly,
+    /// no more. The wrapped value never goes further out: only a change
+    /// from exactly 0 or 1 does.
+    fn up(&self) {
+        let mut group = self;
+        while group.runnable.fetch_add(1, SeqCst) == 0 {
+            match &group.parent {
+                Some(parent) => group = parent,
+                None => break,
+            }
+        }
+    }
+
+    /// One fewer runnable: down to none, its parent counts it no more.
+    fn down(&self) {
+        let mut group = self;
+        while group.runnable.fetch_sub(1, SeqCst) == 1 {
+            match &group.parent {
+                Some(parent) => group = parent,
+                None => break,
+            }
+        }
+    }
+
+    /// How many times over a thread of this group has its time counted:
+    /// the product of the counts out to the outermost group, each taken
+    /// as at least 1 and at most MOST_IN_GROUP, and the product too.
+    fn scale(&self) -> u64 {
+        let mut many = 1u64;
+        let mut group = Some(self);
+        while let Some(g) = group {
+            many = many.saturating_mul(g.runnable().clamp(1, MOST_IN_GROUP) as u64);
+            group = g.parent.as_deref();
+        }
+        many.min(MOST_IN_GROUP as u64)
     }
 }
 
@@ -769,8 +846,14 @@ impl Scheduler {
 
     /// `add_with_handle`, the thread one of `group` (K100): a process's.
     pub fn add_in_group(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: u64, handle: usize, group: Option<Arc<Group>>) {
+        self.add_on(id, cpu, priority, CpuSet::from_mask(affinity), handle, group);
+    }
+
+    /// `add_in_group` with its CPUs as a set, which may name CPUs past
+    /// the first 64 (K258): a process's own, for its new threads.
+    pub fn add_on(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: CpuSet, handle: usize, group: Option<Arc<Group>>) {
         let priority = priority.clamp(HIGHEST, LOWEST);
-        let rec = Rec::new(id, priority, CpuSet::from_mask(affinity), cpu, handle, group);
+        let rec = Rec::new(id, priority, affinity, cpu, handle, group);
         // A new thread starts where the fair threads are now: neither
         // owed time nor owing it.
         rec.vruntime.store(self.reference(), SeqCst);
@@ -819,7 +902,7 @@ impl Scheduler {
         if l.current.idle || level(l.priority) != FAIR {
             return;
         }
-        let many = l.current.group.as_ref().map_or(1, |g| g.runnable.load(SeqCst).clamp(1, MOST_IN_GROUP)) as u64;
+        let many = l.current.group.as_ref().map_or(1, |g| g.scale());
         let weight = u64::from(crate::policy::weight(l.priority));
         let more = ns.saturating_mul(u64::from(crate::policy::NICE_0)).saturating_mul(many) / (weight * 1000);
         let v = l.current.vruntime.fetch_add(more, SeqCst) + more;
@@ -866,9 +949,14 @@ impl Scheduler {
         self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().priority)
     }
 
-    /// The CPUs `id` may run on.
+    /// The CPUs `id` may run on, as the 64-bit mask (`CpuSet::to_mask`).
     pub fn affinity(&self, id: ThreadId) -> Option<u64> {
-        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().affinity.to_mask())
+        self.affinity_set(id).map(|set| set.to_mask())
+    }
+
+    /// The CPUs `id` may run on, all of them (K258).
+    pub fn affinity_set(&self, id: ThreadId) -> Option<CpuSet> {
+        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().affinity)
     }
 
     /// Gives `id` a new priority. A queued thread is queued again, as
@@ -923,7 +1011,13 @@ impl Scheduler {
     /// on a CPU no longer allowed leaves it at once. The caller checks
     /// that `affinity` names a CPU there is. False as for set_priority.
     pub fn set_affinity(&self, id: ThreadId, affinity: u64, cpu: usize) -> bool {
-        self.change(id, cpu, |settings| settings.affinity = CpuSet::from_mask(affinity))
+        self.set_affinity_set(id, CpuSet::from_mask(affinity), cpu)
+    }
+
+    /// `set_affinity` with a set, which may name CPUs past the first 64
+    /// (K258). The caller checks that it names a CPU there is.
+    pub fn set_affinity_set(&self, id: ThreadId, affinity: CpuSet, cpu: usize) -> bool {
+        self.change(id, cpu, |settings| settings.affinity = affinity)
     }
 
     /// Changes `id`'s settings, then puts right where it is: a queued
@@ -3317,6 +3411,37 @@ mod tests {
         assert_eq!((had.get(&1), had.get(&2)), (None, Some(&300)), "a fair thread ran beside a real-time one");
     }
 
+    /// K258: a thread kept to a CPU past the first 64 runs there, and
+    /// the 64-bit mask still reads its CPUs 0-63 the same.
+    #[test]
+    fn a_thread_kept_to_a_cpu_past_64_runs_only_there() {
+        let idle_of = |cpu: usize| if cpu == 0 { IDLE } else { 1000 + cpu as u64 };
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..70 {
+            assert_eq!(s.add_cpu(idle_of(cpu)), cpu);
+        }
+        let mut set = CpuSet::one(65);
+        s.add_on(1, 0, 0, set, 0, None);
+        assert_eq!(s.affinity_set(1), Some(set));
+        assert_eq!(s.affinity(1), Some(0), "none of CPUs 0-63 in the old mask");
+        // Only CPU 65 takes it.
+        let runs = |cpu: usize| {
+            s.pick_next(cpu);
+            s.current(cpu)
+        };
+        assert_eq!(runs(0), IDLE, "CPU 0 ran a thread kept to CPU 65");
+        assert_eq!(runs(64), idle_of(64));
+        assert_eq!(runs(65), 1);
+        // Moved to CPUs 3 and 66: it leaves 65 at its next choice.
+        set = CpuSet::one(3);
+        set.insert(66);
+        assert!(s.set_affinity_set(1, set, 65));
+        assert_eq!(s.affinity(1), Some(1 << 3), "CPU 3 in the old mask, 66 not");
+        assert_eq!(runs(65), idle_of(65));
+        let took = [runs(3), runs(66)];
+        assert!(took.contains(&1), "neither CPU 3 nor 66 took it: {took:?}");
+    }
+
     /// K100: a group's threads share one share - one CPU, a group of 3
     /// busy threads and a group of 1, about half each.
     #[test]
@@ -3342,6 +3467,103 @@ mod tests {
         s.pick_next(0);
         s.wake(running, 0);
         assert_eq!(group.runnable(), before + 1);
+    }
+
+    /// K100: groups of processes - a group of 3 processes of 2 busy
+    /// threads each gets what a group of 1 process of 1 thread gets,
+    /// and the outer group counts its processes, not their threads.
+    #[test]
+    fn a_group_of_processes_gets_what_one_thread_gets() {
+        let s = Scheduler::new(IDLE);
+        let (user, alone) = (Group::new(), Group::new());
+        let processes = [Group::within(&user), Group::within(&user), Group::within(&user)];
+        for (n, process) in processes.iter().enumerate() {
+            for t in 0..2 {
+                s.add_in_group(10 + 2 * n as u64 + t, 0, 0, ANY_CPU, 0, Some(process.clone()));
+            }
+        }
+        s.add_in_group(1, 0, 0, ANY_CPU, 0, Some(alone.clone()));
+        assert_eq!(user.runnable(), 3, "the outer group counts processes");
+        assert!(processes.iter().all(|p| p.runnable() == 2));
+        assert_eq!(processes[0].scale(), 6, "2 threads x 3 processes");
+        s.pick_next(0);
+        let had = run_ticks(&s, 12000);
+        let group: u64 = (10..16).map(|id| had.get(&id).copied().unwrap_or(0)).sum();
+        let ratio = group as f64 / had[&1] as f64;
+        assert!((0.8..=1.25).contains(&ratio), "the group of 6 threads had {group} ticks, one thread {}: {ratio:.2} to 1", had[&1]);
+        // Within the group, the processes share alike.
+        for n in 0..3u64 {
+            let p = had.get(&(10 + 2 * n)).copied().unwrap_or(0) + had.get(&(11 + 2 * n)).copied().unwrap_or(0);
+            let share = p as f64 / group as f64;
+            assert!((0.25..=0.42).contains(&share), "process {n} had {p} of the group's {group} ticks");
+        }
+    }
+
+    /// K100: an inner group leaves its parent's count only when its
+    /// last runnable thread stops, and comes back with its first.
+    #[test]
+    fn a_process_counts_in_its_group_while_one_of_its_threads_runs() {
+        let user = Group::new();
+        let (a, b) = (Group::within(&user), Group::within(&user));
+        a.up();
+        a.up();
+        b.up();
+        assert_eq!((user.runnable(), a.scale(), b.scale()), (2, 4, 2));
+        a.down();
+        assert_eq!(user.runnable(), 2, "a still has a runnable thread");
+        a.down();
+        assert_eq!((user.runnable(), b.scale()), (1, 1));
+        b.down();
+        assert_eq!(user.runnable(), 0);
+        // Three levels: the scale is the product, capped.
+        let outer = Group::new();
+        let middle = Group::within(&outer);
+        let inner = Group::within(&middle);
+        for _ in 0..100 {
+            inner.up();
+        }
+        assert_eq!((outer.runnable(), middle.runnable(), inner.scale()), (1, 1, MOST_IN_GROUP as u64));
+    }
+
+    /// sched-18: a child handed no group goes beside its starter - in
+    /// the starter's group, counted there - and a top-level process's
+    /// child is at the top too.
+    #[test]
+    fn a_child_handed_no_group_goes_beside_its_starter() {
+        let services = Group::new();
+        let shell = Group::within(&services);
+        let child = shell.sibling();
+        assert!(Arc::ptr_eq(child.parent().unwrap(), &services));
+        child.up();
+        shell.up();
+        assert_eq!(services.runnable(), 2, "both processes counted in the group");
+        let init = Group::new();
+        assert!(init.sibling().parent().is_none(), "beside a top-level process is the top");
+    }
+
+    /// K100: threads of many processes going runnable and not at once
+    /// leave each parent counting exactly its members with a runnable
+    /// thread - whatever order the changes reached it in.
+    #[test]
+    fn a_groups_count_is_exact_after_racing_changes() {
+        let user = Group::new();
+        let processes: Vec<Arc<Group>> = (0..4).map(|_| Group::within(&user)).collect();
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let process = processes[t % 4].clone();
+                scope.spawn(move || {
+                    for _ in 0..20000 {
+                        process.up();
+                        process.down();
+                    }
+                    if t < 2 {
+                        process.up(); // threads 0 and 1 stay runnable
+                    }
+                });
+            }
+        });
+        assert_eq!(processes.iter().map(|p| p.runnable()).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!(user.runnable(), 2);
     }
 
     /// K99: a fair thread woken after a long sleep is placed where the

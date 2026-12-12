@@ -21,7 +21,8 @@ abi = { path = "../abi" }
 heap = { path = "../../heap" }
 # What the AArch64 kernel does not use yet (see the note at the top of
 # main.rs): these move up beside `abi` as the port reaches them.
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+# On RISC-V too (K169, rv-devices-1): `virt` has the same places.
+[target.'cfg(any(target_arch = "aarch64", target_arch = "riscv64"))'.dependencies]
 # virtio-mmio's identifying registers: whether one of the places the
 # device tree describes holds a device at all (mmio_devices.rs) - the
 # bus's own protocol, as PCI's scan is. Which kinds of device there are
@@ -51,6 +52,7 @@ fault-thread-stack = ["fault-tests"] # overflow a kernel thread's stack
 fault-init = ["fault-tests"]         # init is a program that ends
 fault-null = ["fault-tests"]         # read through a null pointer (AArch64 so far)
 fault-panic = ["fault-tests"]        # panic, reset, and find the crash record (K188)
+fault-ud = ["fault-tests"]           # an invalid opcode in the kernel: its last words to the firmware (K224)
 fault-smep = ["fault-tests"]         # run a program's page (K84: needs a CPU with SMEP)
 fault-smap = ["fault-tests"]         # read a program's page (K84: needs a CPU with SMAP)
 
@@ -76,3 +78,9 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 debug = true    # keep symbols - addresses in a fault mean nothing without them
+# K277: an arithmetic overflow is a panic here too, as in the host
+# tests (debug), not a wrong size or index that goes on silently. Where
+# wrapping is meant, the code says so (wrapping_add and the rest). Its
+# cost is measured in the sched-19 journal (size here; schedbench at
+# night), and it stays unless that is large.
+overflow-checks = true

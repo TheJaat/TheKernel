@@ -8,6 +8,15 @@
 //! per CPU outside it, and a checklist for a new CPU: TheTaaJ's
 //! `docs/port-contract.md` (K160).
 
+/// `context::switch`'s `skip`: the leaving thread's vector registers are
+/// not saved, or the arriving thread's not loaded - for a kernel thread,
+/// which never runs code that uses them (the kernel's targets have no
+/// FP or SIMD instructions, outside `context`). Its frame keeps the
+/// same layout; only the save or the load is left out, and the CPU
+/// keeps the last program thread's registers, saved when it left.
+pub const SKIP_SAVE: u64 = 1;
+pub const SKIP_LOAD: u64 = 2;
+
 // The interrupt controller and the timer, behind one interface (K165):
 // each CPU's `interrupt_controller()` and `timer()` give them.
 pub mod irq;
@@ -44,3 +53,39 @@ pub use self::aarch64::{
 
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]
 pub use self::aarch64::fault_tests;
+
+#[cfg(target_arch = "riscv64")]
+mod riscv64;
+
+// RISC-V 64 (K169): as far as the port has come - every hart, user mode
+// in the kernel (no programs built for it yet).
+#[cfg(target_arch = "riscv64")]
+pub use self::riscv64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, goldfish_seconds, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
+};
+
+// The idle loop's halt (K?-cpu2-idle, `sched-13`): a line of its own,
+// as for the other two CPUs.
+#[cfg(target_arch = "riscv64")]
+pub use self::riscv64::halt_masked;
+
+#[cfg(all(target_arch = "riscv64", feature = "fault-tests"))]
+pub use self::riscv64::fault_tests;
+
+#[cfg(target_arch = "loongarch64")]
+mod loongarch64;
+
+// LoongArch64 (K170): its first step - one CPU, the timer, threads; no
+// programs or device interrupts yet. The same list as RISC-V's, but the
+// Goldfish clock (none on LoongArch's `virt`).
+#[cfg(target_arch = "loongarch64")]
+pub use self::loongarch64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_transmit_interrupt, console_fill, context, cpu, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    device_tree_address, QEMU_DEVICE_TREE, disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt,
+};
+
+#[cfg(all(target_arch = "loongarch64", feature = "fault-tests"))]
+pub use self::loongarch64::fault_tests;

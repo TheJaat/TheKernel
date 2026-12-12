@@ -7,6 +7,6 @@
 # "stable" would move under it every six weeks. Raised only on purpose,
 # in all three files at once (user/, libc/, kernel/kernel64/).
 channel = "1.100.0"
-targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
+targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat", "riscv64imac-unknown-none-elf"]
 profile = "minimal"
 components = ["clippy"]

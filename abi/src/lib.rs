@@ -47,6 +47,9 @@ pub mod debug;
 /// The kernel's symbol table: its format and lookup, shared by the
 /// kernel's backtraces and the profiler (TheTaaJ K140).
 pub mod symbols;
+/// What the machine is: `machine_info`'s text, its keys, and how to read
+/// it (TheTaaJ K227).
+pub mod machine;
 /// The exec that keeps the pid, as libc does it (TheTaaJ J57): the order
 /// of its steps, which keeps the caller whole if any fails.
 pub mod exec;
@@ -341,6 +344,31 @@ pub mod call {
     /// tick: exact to the one-shot timer, as SLEEP_UNTIL is (K191).
     /// 0 means no deadline.
     pub const FUTEX_WAIT_NS: u64 = 51;
+    /// futex_wait_shared(address, expected, deadline) - futex_wait_ns
+    /// for a word several programs map (K211): where the u32 at
+    /// `address` is in a memory object mapped shared (not copy-on-write),
+    /// waiters meet by the object and the offset in it, so a thread of
+    /// another program - or of this one through another mapping of the
+    /// object - wakes it with futex_wake_shared. Anywhere else the
+    /// address is this process's own, as futex_wait_ns's. `deadline` in
+    /// nanoseconds of the monotonic clock, 0 for none.
+    pub const FUTEX_WAIT_SHARED: u64 = 70;
+    /// futex_wake_shared(address, count) - futex_wake for a word met as
+    /// futex_wait_shared meets it: wakes up to `count` threads waiting
+    /// there with futex_wait_shared, in the order they began to; how
+    /// many. Threads waiting with futex_wait are not among them.
+    pub const FUTEX_WAKE_SHARED: u64 = 71;
+    /// robust_list_set(head, length) - where the calling thread's list
+    /// of the robust mutexes it holds is (K211, Linux's set_robust_list):
+    /// `head` a robust::HEAD_BYTES-byte head in its memory, 8-byte
+    /// aligned, laid out as `robust` says; `length` must be HEAD_BYTES.
+    /// 0 for `head`: none.
+    /// When the thread ends - exit, kill, fault - or its program is
+    /// replaced by an exec, the kernel walks the list while the memory is
+    /// still there: each word the thread owns is marked
+    /// robust::OWNER_DIED, and one waiter woken (futex_wake_shared's
+    /// meeting). Nothing in the list is trusted: see `robust`.
+    pub const ROBUST_LIST_SET: u64 = 89;
     /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
     /// memory is running low: free frames under twice what the kernel
     /// keeps for itself, before the calls that allocate are refused. A
@@ -476,6 +504,39 @@ pub mod call {
     /// context is served by another (a call that lends its priority,
     /// K65), the server's time is charged to that budget (K98).
     pub const SCHED_CONTEXT_BIND: u64 = 69;
+    /// SCHED_GROUP_CREATE(parent) -> handle (K100, sched-18): a group of
+    /// processes that share one fair share between them, as a process's
+    /// threads share one. Made inside `parent`, a group handle - so only
+    /// whoever holds a group makes groups in it; with `parent` 0, beside
+    /// the caller's own process, in the group the caller is in (at the
+    /// top, for a process in none: init). A child is put in a group by
+    /// handing it over at its start (`startup::GROUP`); a group's place
+    /// never changes. Number 87 (claimed in the mailbox, 156).
+    pub const SCHED_GROUP_CREATE: u64 = 87;
+    /// SCHED_AFFINITY(target, id, op, buffer, length) -> bytes (K258): a
+    /// thread's or a process's CPUs (`target` and `id` as SCHED_SET's),
+    /// as a buffer of bits - bit n of byte i is CPU 8i + n - so that CPUs
+    /// past the first 64 can be named. `op` is sched::AFFINITY_GET or
+    /// AFFINITY_SET. Only the first sched::AFFINITY_BYTES of `length` are
+    /// used (the kernel's CPUs, at most); the count used is returned.
+    /// Setting, bits for CPUs that are not there are ignored, and a set
+    /// with none that is is refused (InvalidArgument); getting, the bits
+    /// for CPUs not there are 0, and a buffer too short for one of the
+    /// CPUs in the set is refused (InvalidArgument), never cut short. SCHED_SET's and SCHED_GET's AFFINITY,
+    /// a u64 of CPUs 0-63, means the same as ever.
+    pub const SCHED_AFFINITY: u64 = 88;
+    /// machine_info(system, out, capacity) -> length - what the machine
+    /// is (K227): its CPU, its firmware's description of it (SMBIOS on a
+    /// PC, the device tree on AArch64), the loader, and every PCI
+    /// function with the program driving it - as `key=value` lines of
+    /// text (`machine`: the keys, and how to read them). Writes the
+    /// text at `out` if it fits in `capacity` bytes, and returns its
+    /// length either way: a length over `capacity` means nothing was
+    /// written - ask again with that much room. `system`: a handle to
+    /// the system, any rights (this only looks). A new call, not a
+    /// longer SystemInfo: a program built for SYSTEM_INFO's 11 words
+    /// gets 11 words, whatever kernel it runs on.
+    pub const MACHINE_INFO: u64 = 74;
     /// process_prepare(launcher, image, request) - J57, exec that keeps
     /// the pid. Two uses:
     /// - All three 0: the caller's ticket, a handle (TRANSFER, DUPLICATE)
@@ -579,7 +640,8 @@ pub mod memory_map {
 }
 
 pub mod port {
-    /// `what`: forget the key.
+    /// `what`: forget the key. Shares its numbers with `wait`'s kinds
+    /// (READY 0, WRITABLE 1, JOB 3): a new kind must not be 2.
     pub const UNBIND: u64 = 2;
     /// Keys one port may have.
     pub const BINDINGS_MAX: usize = 4096;
@@ -591,6 +653,15 @@ pub mod wait {
     pub const READY: u64 = 0;
     /// A channel that a send would not find full.
     pub const WRITABLE: u64 = 1;
+    /// A process (K45, job control): its end, as READY, or a stop or a
+    /// continue not yet told - which `process_wait_events` with
+    /// `wait_events::OPTIONS` then tells. Reading it takes nothing: the
+    /// stop stays to be told, so a wait for READY and JOB on one
+    /// process sees the same. For a shell waiting for its jobs, its
+    /// keys and its channels at once (k45-shell-1). 3, not 2: port_bind
+    /// takes its `what` from these kinds, and 2 there is
+    /// `port::UNBIND`.
+    pub const JOB: u64 = 3;
     /// No deadline.
     pub const FOREVER: u64 = u64::MAX;
 }
@@ -599,6 +670,45 @@ pub mod wait {
 /// from HIGHEST (-20, the most important) to LOWEST (19), DEFAULT 0, as
 /// `nice` counts; in the calls they travel as levels, 0 to 39 (`level`,
 /// `priority`), so that no value looks like an error.
+/// Robust mutexes between programs (K211): call::ROBUST_LIST_SET's
+/// list - Linux's, but with each entry naming its mutex's word rather
+/// than lying inside the mutex, so that `pthread_mutex_t` keeps its size.
+///
+/// The head, HEAD_BYTES at the address the call is given, two u64s:
+/// - the first entry's address, or the head's own for an empty list;
+/// - "pending": the word of a lock being taken or let go at this moment,
+///   not yet on the list or not yet off it (Linux's list_op_pending; 0
+///   for none).
+///
+/// Each entry, 8-byte aligned, two u64s: the next entry's address (the
+/// last one's is the head's), and its mutex's u32 word's (4-byte
+/// aligned).
+///
+/// A word: the owner (`owner_of` its thread's number, the kernel's
+/// SCHED_GET THREAD_ID) in OWNER's bits, WAITING if someone may sleep on
+/// it, and OWNER_DIED once its owner ended holding it. The kernel marks
+/// a word only if its owner is the thread that ended - (word & WAITING)
+/// | OWNER_DIED, nobody owning it - and wakes one waiter if WAITING was
+/// set. It walks at most LIMIT entries and stops at an entry met twice
+/// and at the first one it cannot read.
+pub mod robust {
+    pub const HEAD_BYTES: u64 = 16;
+    /// The most entries the kernel walks (Linux's ROBUST_LIST_LIMIT).
+    pub const LIMIT: usize = 2048;
+    pub const OWNER: u32 = (1 << 28) - 1;
+    pub const WAITING: u32 = 1 << 31;
+    pub const OWNER_DIED: u32 = 1 << 30;
+
+    /// The owner a word holds for thread `thread`: its number, which
+    /// fits OWNER's bits unless 2^28 threads were made since the start -
+    /// then its low bits (never 0, which is "nobody"), as a number is
+    /// reused on Linux. The kernel and the C library both use this.
+    pub const fn owner_of(thread: u64) -> u32 {
+        let owner = (thread & OWNER as u64) as u32;
+        if owner == 0 { OWNER } else { owner }
+    }
+}
+
 pub mod sched {
     /// Targets.
     pub const THREAD: u64 = 0;
@@ -616,6 +726,13 @@ pub mod sched {
     pub const CEILING: u64 = 2;
     /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
     pub const THREAD_ID: u64 = 3;
+
+    /// call::SCHED_AFFINITY's `op` (K258).
+    pub const AFFINITY_GET: u64 = 0;
+    pub const AFFINITY_SET: u64 = 1;
+    /// The most bytes call::SCHED_AFFINITY reads or writes: one bit for
+    /// each CPU the kernel can have (256).
+    pub const AFFINITY_BYTES: u64 = 32;
 
     pub const HIGHEST: i64 = -20;
     pub const LOWEST: i64 = 19;
@@ -794,8 +911,10 @@ pub mod signal {
 
     /// The registers of the code a signal interrupted, as the kernel
     /// saves them on its stack. `registers` holds, on x86_64: rax, rbx,
-    /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30.
-    /// `flags` is RFLAGS or SPSR.
+    /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30;
+    /// on RISC-V: x1 to x31 (x2, the stack pointer, also in `sp`).
+    /// `flags` is RFLAGS or SPSR; 0 on RISC-V, which has none a program
+    /// may set.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Context {
@@ -998,12 +1117,22 @@ pub mod startup {
     /// last, after standard error's.
     pub const DESCRIPTORS: u64 = 1 << 8;
     /// The flags that each stand for one startup handle: the ones
-    /// below the two that do not, and DESCRIPTORS.
+    /// below the two that do not, and DESCRIPTORS. (GROUP brings one
+    /// too, always the last: see there.)
     pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS;
     /// No handle: the new program may write the kernel's log
     /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
     /// here. The kernel's first process may; every other only so.
     pub const LOG: u64 = 1 << 9;
+    /// A group of processes (call::SCHED_GROUP_CREATE, K100): the new
+    /// program is put in it, and keeps the handle - to make groups of
+    /// its own in it, for its children. Without it, a program goes
+    /// beside whoever started it, in that one's group: no program leaves
+    /// its group by starting another. Its handle is the last one handed
+    /// over, whatever the other flags: not one of HANDLES, so a service
+    /// whose grants are plain handles (no flags) finds them where they
+    /// always were, and the group after them.
+    pub const GROUP: u64 = 1 << 10;
     /// The program was started by an exec (J57, PROCESS_EXEC): it took
     /// the place of the program before, with the same pid. Two words of
     /// that program's are at the top of its stack, `EXEC_WORDS` bytes
@@ -1382,6 +1511,10 @@ pub mod init {
     /// Added to `kind`: the program may write the kernel's log (K111,
     /// startup::LOG) - init passes on what it may.
     pub const LOG: u8 = 0x10;
+    // A group of processes to start the program in (K100) is not a
+    // `kind` bit but `flags`' startup::GROUP: see `Run`. Every bit of
+    // `kind` is spoken for - the two kinds, and 0x04 to 0x80 - and 0x08
+    // is the debugger's (start it stopped, K262).
     /// Added to `kind` (J57): not a new program but the asker's next
     /// self, prepared for its exec (PROCESS_PREPARE) and sent back for
     /// PROCESS_EXEC. One more handle, last before the reply's: the
@@ -1412,9 +1545,24 @@ pub mod init {
         Some(length)
     }
 
+    /// A start request, as sent to init:
+    ///
+    ///   [kind] [flags, 2 bytes, little-endian] [name length] [name]
+    ///   [directory length] [directory] [file length] [file] [arguments]
+    ///
+    /// `kind` is BUILT_IN or IMAGE, with the request's own bits above
+    /// them. `flags` are startup flags (`super::startup`): the startup
+    /// handles that come with it (bits 0 to 7, init checks them against
+    /// the handles), and startup::GROUP (bit 10): a group of processes
+    /// (K100, SchedGroup) to start the program in - one more handle,
+    /// after the descriptors' and before the reply's, the shell's job's.
+    /// Without GROUP, init starts the program in a group of its own
+    /// among the sessions'. Two bytes since GROUP moved here from
+    /// `kind`, which has no bit left for it: the startup flags' bits 8
+    /// to 15 are where any later request bit of this sort goes.
     pub struct Run<'a> {
         pub kind: u8,
-        pub flags: u8,
+        pub flags: u16,
         pub name: &'a str,
         pub directory: &'a str,
         pub file: &'a str,
@@ -1436,6 +1584,12 @@ pub mod init {
         /// Whether it is an exec's preparing, with a ticket (EXEC).
         pub fn is_exec(&self) -> bool {
             self.kind & EXEC != 0
+        }
+
+        /// Whether a group of processes comes with it (startup::GROUP in
+        /// `flags`).
+        pub fn has_group(&self) -> bool {
+            u64::from(self.flags) & super::startup::GROUP != 0
         }
 
         /// Whether the program is to write the kernel's log too (LOG).
@@ -1467,12 +1621,13 @@ pub mod init {
         /// Lays the request out in `out`; its length, or None if it
         /// does not fit.
         pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-            let length = 2 + 3 + self.name.len() + self.directory.len() + self.file.len() + self.arguments.len();
+            let length = 3 + 3 + self.name.len() + self.directory.len() + self.file.len() + self.arguments.len();
             if length > out.len() {
                 return None;
             }
-            out[..2].copy_from_slice(&[self.kind, self.flags]);
-            let mut at = 2;
+            out[0] = self.kind;
+            out[1..3].copy_from_slice(&self.flags.to_le_bytes());
+            let mut at = 3;
             // Each string after a byte saying how long it is.
             for text in [self.name, self.directory, self.file] {
                 out[at] = u8::try_from(text.len()).ok()?;
@@ -1484,7 +1639,8 @@ pub mod init {
         }
 
         pub fn decode(message: &'a [u8]) -> Option<Run<'a>> {
-            let (&[kind, flags], mut rest) = message.split_first_chunk::<2>()?;
+            let (&[kind, low, high], mut rest) = message.split_first_chunk::<3>()?;
+            let flags = u16::from_le_bytes([low, high]);
             let mut text = || -> Option<&'a str> {
                 let (&length, after) = rest.split_first()?;
                 let (text, after) = after.split_at_checked(length as usize)?;
@@ -1552,8 +1708,12 @@ pub const CHANNEL_QUEUE_MAX: usize = 32;
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
 pub const COMMAND_LINE_MAX: usize = 127;
 /// Most startup handles a process may be given, and most processes one
-/// process_wait may watch.
-pub const SPAWN_HANDLES_MAX: u64 = 8;
+/// process_wait may watch. Was 8, which the display reached (its screen,
+/// messages, pings, keys, windows, the terminal's link, the window
+/// manager's two channels) before it could be given a crash record and
+/// a hold for its windows (K204). Raising it takes nothing from a
+/// program built for 8: it passes at most that.
+pub const SPAWN_HANDLES_MAX: u64 = 16;
 /// In process_spawn's handle count (and process_spawn_image's): start
 /// the program stopped, for its starter to debug (debug::reason::ENTRY)
 /// - its first thread waits before its first instruction until the
@@ -1897,6 +2057,27 @@ pub mod display {
     /// the focus, the menus, the system's screen and the windows' new
     /// text said aloud (`display reader on|off`, or Ctrl+Alt+S).
     pub const READER: u8 = 18;
+
+    /// Nothing follows. A test (K204): the display ends at once, as a
+    /// crash would end it, and init starts it again - to show that the
+    /// programs' windows are kept in its hold and come back where they
+    /// were, their programs never knowing. Sent by the shell (`display
+    /// crash`), along the terminal's link.
+    pub const CRASH: u8 = 19;
+
+    /// One byte follows, 0 or 1 (K231): the dark theme or the light one
+    /// - the frames, the panel, the menu and the desktop, and every
+    /// window's program told (`gui::protocol::Event::Light`). High
+    /// contrast, when on, wins over both. 20 is power-1's BLANK.
+    pub const THEME: u8 = 21;
+
+    /// One byte follows, 1 to 4 (K232): the desktop on that many of a
+    /// virtio GPU's outputs, side by side - those the host has enabled
+    /// at their own size, the others (a monitor it reports as not
+    /// connected, as Linux's `xrandr --output ... --auto` does) at
+    /// 1024x768. Ctrl+Alt+P switches between one and two. 23: 22 is
+    /// `PANE`, Track B's term-3, which took it first (the mailbox).
+    pub const MONITORS: u8 = 23;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -2296,9 +2477,13 @@ pub mod device {
     /// "dma-coherent" - or 0, when its driver must call `dma_sync`
     /// around each transfer. Nothing at `out`.
     pub const COHERENT: u64 = 6;
-    /// Memory of the driver's own - the memory object `argument`, held
-    /// with WRITE, plain memory (not a pager's, not sealed, not a
-    /// device's) - for the device to read and write (K80): a handle
+    /// Memory of the driver's own - the memory object `argument`, plain
+    /// memory (not a pager's, not a device's) - for the device to read
+    /// and write if the handle holds WRITE (and the object is not
+    /// sealed), or only to read if it holds just READ (K221: data a
+    /// client lent read-only, for a disk to write out; then bit 0 of the
+    /// address given back is set - the address itself is page-aligned)
+    /// (K80): a handle
     /// to the mapping, and the address the device knows it by, at
     /// `out`. In: the u64 at `out` is how many bits of address the
     /// device can make (32 for a 32-bit device; 0 for 64), and the
@@ -2311,6 +2496,18 @@ pub mod device {
     /// mapped: NotFound without one - a driver then copies through the
     /// device's DMA memory, as before.
     pub const DMA_MAP: u64 = 7;
+    /// `argument` pages for a display controller's screens (K232): one
+    /// memory object made of runs of contiguous pages, each at most
+    /// DMA_PAGES_MAX - the CPU maps it as one, as one framebuffer; the
+    /// GPU takes it as a list of pieces (virtio-gpu's
+    /// RESOURCE_ATTACH_BACKING has one entry a run). At `out`, room for
+    /// `1 + 2 * PIECES_MAX` u64s: how many runs, then each run's physical
+    /// address and pages. Only a display controller (PCI class 3): a
+    /// screen is the one buffer a device needs that is bigger than
+    /// DMA_PAGES_MAX - one 1024x768 screen is 3 MiB - and at most
+    /// SCREENS_PAGES_MAX in all, besides its DMA. Kept by whoever asks,
+    /// as DMA is. NotFound for any other device.
+    pub const DMA_PIECES: u64 = 8;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -2319,6 +2516,12 @@ pub mod device {
 
     /// Most DMA pages for one device: 2 MiB.
     pub const DMA_PAGES_MAX: u64 = 512;
+    /// The most runs DMA_PIECES makes: room for runs shorter than
+    /// DMA_PAGES_MAX when memory has no long one free.
+    pub const PIECES_MAX: usize = 64;
+    /// The most DMA_PIECES pages for one display controller: 32 MiB -
+    /// two 2560x1600 screens, or a 2560x1440 one beside a 1024x768.
+    pub const SCREENS_PAGES_MAX: u64 = 16 * DMA_PAGES_MAX;
 
     /// INTERRUPT's argument: the kind, and which of its entries (K79;
     /// only MSI-X has more than entry 0).
@@ -2399,6 +2602,10 @@ pub mod power {
     /// PowerInfo::kind: PSCI firmware calls. One handle: the power
     /// handle (call::POWER).
     pub const PSCI: u8 = 2;
+    /// PowerInfo::kind: RISC-V's - the machine's switch or the SBI's
+    /// SRST call, made by the kernel. One handle: the power handle
+    /// (call::POWER), as PSCI's.
+    pub const SBI: u8 = 3;
 }
 
 /// How this machine is switched off and reset, as the kernel found it
@@ -4357,6 +4564,61 @@ mod tests {
         assert_eq!(Entry::decode(&out[..n]), Some(root), "the root itself can be mounted over");
     }
 
+    /// K100: a run request may carry a group of processes - still an
+    /// image or a built-in program, its group startup::GROUP in `flags`;
+    /// and startup's GROUP moves no other startup handle.
+    #[test]
+    fn a_run_with_a_group_is_still_a_program() {
+        use super::init::*;
+        let run = Run { kind: BUILT_IN | LOG, flags: super::startup::GROUP as u16, name: "hello", directory: "", file: "", arguments: b"" };
+        let mut out = [0u8; 64];
+        let n = run.encode(&mut out).unwrap();
+        let back = Run::decode(&out[..n]).unwrap();
+        assert_eq!(back.what(), BUILT_IN);
+        assert!(back.has_group() && back.may_log() && !back.has_descriptors());
+        use super::startup;
+        let all = startup::HANDLES | startup::GROUP;
+        assert_eq!(startup::index(all, startup::DESCRIPTORS), Some(6));
+        assert_eq!(startup::index(all, startup::GROUP), None, "GROUP's handle is the last, not by index");
+    }
+
+    /// K100 with every other request bit: a group (startup::GROUP, in
+    /// `flags`) and each set of `kind`'s request bits decode to the same
+    /// request - the group seen only by `has_group`, the bits only by
+    /// theirs, the kind the same. And a group uses no bit of `kind`:
+    /// 0x04 and 0x08 are J57's EXEC and K262's STOPPED, on their own
+    /// branches. Merged with them, they go in `BITS` and their checks
+    /// below (docs/merge-plans/sched.md says how).
+    #[test]
+    fn a_group_and_every_request_bit_decode_together() {
+        use super::init::*;
+        use super::startup;
+        const BITS: [u8; 4] = [REPLY, ENVIRONMENT, DESCRIPTORS, LOG];
+        let mut message = [0u8; 64];
+        for what in [BUILT_IN, IMAGE] {
+            for set in 0..1u32 << BITS.len() {
+                let bits = (0..BITS.len()).filter(|n| set & 1 << n != 0).fold(0, |all, n| all | BITS[n]);
+                for group in [false, true] {
+                    for handles in [0, startup::STDOUT | startup::STDIN, startup::KEYBOARD - 1] {
+                        let flags = (handles | if group { startup::GROUP } else { 0 }) as u16;
+                        // An environment needs its arguments' length: none.
+                        let arguments: &[u8] = if bits & ENVIRONMENT != 0 { b"\0\0" } else { b"" };
+                        let run = Run { kind: what | bits, flags, name: "hello", directory: "", file: "", arguments };
+                        let n = run.encode(&mut message).unwrap();
+                        assert_eq!(message[0] & 0x0C, 0, "a group takes no bit of kind");
+                        let back = Run::decode(&message[..n]).unwrap_or_else(|| panic!("kind {:#x} flags {flags:#x}", what | bits));
+                        assert_eq!((back.kind, back.flags, back.what()), (what | bits, flags, what));
+                        assert_eq!(back.has_group(), group);
+                        assert_eq!(back.replies_apart(), bits & REPLY != 0);
+                        assert_eq!(back.has_descriptors(), bits & DESCRIPTORS != 0);
+                        assert_eq!(back.may_log(), bits & LOG != 0);
+                        assert_eq!(u64::from(back.flags) & startup::HANDLES, handles, "the handles' bits as sent");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_stopped_run_is_still_what_it_starts_and_says_so() {
         use super::init::*;
@@ -4387,6 +4649,18 @@ mod tests {
 
     /// K45: the system bit is past every handle count and apart from the
     /// debugger's; the wait's options and events are distinct.
+    /// port_bind takes its `what` from `wait`'s kinds and `port::UNBIND`:
+    /// each must be its own (k45-shell-1 first gave JOB UNBIND's 2).
+    #[test]
+    fn wait_kinds_and_unbind_are_each_their_own() {
+        let kinds = [crate::wait::READY, crate::wait::WRITABLE, crate::wait::JOB, crate::port::UNBIND];
+        for (n, a) in kinds.iter().enumerate() {
+            for b in &kinds[n + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
     #[test]
     fn job_controls_bits_are_their_own() {
         use crate::wait_events::*;
@@ -4733,7 +5007,8 @@ mod tests {
         let run = Run { kind: IMAGE, flags: 5, name: "cat", directory: "", file: "/cat", arguments: b"notes welcome" };
         let mut message = [0u8; 64];
         let length = run.encode(&mut message).unwrap();
-        assert_eq!(length, 3 + 3 + 1 + 1 + 4 + 13);
+        // The header (3), the texts' lengths (3), "cat", "/cat", the rest.
+        assert_eq!(length, 3 + 3 + 3 + 4 + 13);
         let back = Run::decode(&message[..length]).unwrap();
         assert_eq!((back.kind, back.flags, back.name, back.arguments), (IMAGE, 5, "cat", &b"notes welcome"[..]));
         assert_eq!((back.directory, back.file), ("", "/cat"));
@@ -4779,7 +5054,7 @@ mod tests {
         let back = Run::decode(&message[..length]).unwrap();
         assert_eq!((back.what(), back.replies_apart()), (BUILT_IN, false));
         // REPLY alone is no kind.
-        assert!(Run::decode(b"\x80\x00\x03cat\x00\x00").is_none());
+        assert!(Run::decode(b"\x80\x00\x00\x03cat\x00\x00").is_none());
     }
 
     #[test]
@@ -4787,7 +5062,7 @@ mod tests {
         let run = Run { kind: IMAGE, flags: 5, name: "cat", directory: "docs/notes", file: "/cat", arguments: b"today" };
         let mut message = [0u8; 64];
         let length = run.encode(&mut message).unwrap();
-        assert_eq!(length, 3 + 3 + 1 + 10 + 1 + 4 + 5);
+        assert_eq!(length, 3 + 3 + 3 + 10 + 4 + 5);
         let back = Run::decode(&message[..length]).unwrap();
         assert_eq!((back.name, back.directory, back.file, back.arguments), ("cat", "docs/notes", "/cat", &b"today"[..]));
         // A directory and no arguments: the two are not confused.
@@ -4812,8 +5087,8 @@ mod tests {
     #[test]
     fn a_run_request_that_does_not_fit_is_refused() {
         let run = Run { kind: IMAGE, flags: 0, name: "cat", directory: "", file: "", arguments: b"notes" };
-        assert_eq!(run.encode(&mut [0u8; 12]), None);
-        assert_eq!(run.encode(&mut [0u8; 13]), Some(13));
+        assert_eq!(run.encode(&mut [0u8; 13]), None);
+        assert_eq!(run.encode(&mut [0u8; 14]), Some(14));
         let long = "n".repeat(256);
         let run = Run { kind: IMAGE, flags: 0, name: &long, directory: "", file: "", arguments: b"" };
         assert_eq!(run.encode(&mut [0u8; 512]), None);
@@ -4822,7 +5097,7 @@ mod tests {
         let run = Run { kind: IMAGE, flags: 0, name: "cat", directory: "d", file: "/d/cat", arguments: b"" };
         let length = run.encode(&mut message).unwrap();
         assert!(Run::decode(&message[..length - 1]).is_none());
-        assert!(Run::decode(&message[..2 + 4 + 2]).is_none());
+        assert!(Run::decode(&message[..3 + 4 + 2]).is_none());
     }
 
     #[test]
@@ -4832,20 +5107,21 @@ mod tests {
         for bad in [
             &b""[..],
             b"\x01\x00",                // cut short
-            b"\x01\x00\x00",            // no name
-            b"\x01\x00\x05cat",         // the name claims more than there is
-            b"\x01\x00\x03cat",         // no directory length (the request before directories)
-            b"\x01\x00\x03cat\x04doc",  // the directory claims more than there is
-            b"\x01\x00\x03cat\x02\xff\xfe", // a directory that is not text
-            b"\x01\x00\x03cat\x00",     // no file length (the request before files)
-            b"\x01\x00\x03cat\x00\x04/ca", // the file claims more than there is
-            b"\x01\x00\x03cat\x00\x02\xff\xfe", // a file that is not text
-            b"\x03\x00\x03cat",         // no such kind
-            b"\x01\x00\x02\xff\xfe",    // a name that is not text
+            b"\x01\x00\x00\x00",        // no name
+            b"\x01\x00\x03cat\x00\x00",  // the old two-byte header: "c" read as a name's length
+            b"\x01\x00\x00\x05cat",         // the name claims more than there is
+            b"\x01\x00\x00\x03cat",         // no directory length (the request before directories)
+            b"\x01\x00\x00\x03cat\x04doc",  // the directory claims more than there is
+            b"\x01\x00\x00\x03cat\x02\xff\xfe", // a directory that is not text
+            b"\x01\x00\x00\x03cat\x00",     // no file length (the request before files)
+            b"\x01\x00\x00\x03cat\x00\x04/ca", // the file claims more than there is
+            b"\x01\x00\x00\x03cat\x00\x02\xff\xfe", // a file that is not text
+            b"\x03\x00\x00\x03cat",         // no such kind
+            b"\x01\x00\x00\x02\xff\xfe",    // a name that is not text
             b"run hello",               // the old, text request
         ] {
             assert!(Run::decode(bad).is_none(), "{bad:?}");
         }
-        assert!(Run::decode(b"\x01\x00\x03cat\x00\x00").is_some());
+        assert!(Run::decode(b"\x01\x00\x00\x03cat\x00\x00").is_some());
     }
 }

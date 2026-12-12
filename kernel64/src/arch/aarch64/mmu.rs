@@ -361,6 +361,12 @@ pub fn code_written(start: *const u8, length: usize) {
     unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
+/// A page added to a program's tables where there was none: the
+/// table write made visible to the walks, as for any mapping.
+pub fn user_page_added(_page: u64) {
+    commit_mappings();
+}
+
 /// Called after mappings are added, before they are used. This CPU
 /// may go on for a while not seeing a write to a table (the write can
 /// sit in a buffer, and instructions already under way looked before

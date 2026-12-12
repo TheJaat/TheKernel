@@ -481,6 +481,68 @@ static void cancelling_inside_waits(void)
     sem_destroy(&cancel_hold);
 }
 
+/* ---- process-shared mutexes, conditions and semaphores (K211) ----
+ * Here in one program, where they must work as the private ones do: the
+ * kernel meets their waiters by memory object where the memory is one,
+ * and by address here. threadcheck meets one word through two mappings. */
+static pthread_mutex_t shared_mutex;
+static pthread_cond_t shared_cond;
+static sem_t shared_sem;
+static int shared_count, shared_ready;
+
+static void *shared_worker(void *argument)
+{
+    (void)argument;
+    for (int n = 0; n < 2000; n++) {
+        pthread_mutex_lock(&shared_mutex);
+        shared_count++;
+        pthread_mutex_unlock(&shared_mutex);
+    }
+    pthread_mutex_lock(&shared_mutex);
+    while (!shared_ready)
+        pthread_cond_wait(&shared_cond, &shared_mutex);
+    pthread_mutex_unlock(&shared_mutex);
+    sem_post(&shared_sem);
+    return NULL;
+}
+
+static void shared_objects(void)
+{
+    pthread_mutexattr_t ma;
+    pthread_condattr_t ca;
+    int shared = -1;
+    clockid_t clock = -1;
+    pthread_mutexattr_init(&ma);
+    check(pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED) == 0, "pthread_mutexattr_setpshared (K211)");
+    check(pthread_mutexattr_setpshared(&ma, 7) == EINVAL, "pthread_mutexattr_setpshared refuses 7");
+    pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_NORMAL);
+    pthread_mutexattr_getpshared(&ma, &shared);
+    check(shared == PTHREAD_PROCESS_SHARED, "a mutex attribute stays process-shared after settype (K211)");
+    pthread_mutex_init(&shared_mutex, &ma);
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+    shared = -1;
+    pthread_condattr_getclock(&ca, &clock);
+    pthread_condattr_getpshared(&ca, &shared);
+    check(clock == CLOCK_MONOTONIC && shared == PTHREAD_PROCESS_SHARED, "a condition attribute keeps its clock and process-shared (K211)");
+    pthread_cond_init(&shared_cond, &ca);
+    sem_init(&shared_sem, 1, 0);
+    pthread_t workers[4];
+    for (int n = 0; n < 4; n++)
+        pthread_create(&workers[n], NULL, shared_worker, NULL);
+    pause_ms(50);
+    pthread_mutex_lock(&shared_mutex);
+    shared_ready = 1;
+    pthread_cond_broadcast(&shared_cond);
+    pthread_mutex_unlock(&shared_mutex);
+    for (int n = 0; n < 4; n++)
+        sem_wait(&shared_sem);
+    for (int n = 0; n < 4; n++)
+        pthread_join(workers[n], NULL);
+    check(shared_count == 8000, "a process-shared mutex kept 4 threads' 8000 additions exact (K211)");
+}
+
 static void posix_extras(void)
 {
     sem_init(&items, 0, 0);
@@ -957,6 +1019,7 @@ int main(int argc, char **argv)
     conditions();
     broadcasts();
     posix_extras();
+    shared_objects();
     cancelling_inside_waits();
     robust_mutexes();
     rwlocks();

@@ -65,6 +65,12 @@ pub mod kind {
     /// process's (low). On AArch64, at every interrupt (mostly the
     /// timer's).
     pub const SAMPLE: u16 = 7;
+    /// A step of a message's way through the kernel (K251, so that a
+    /// round trip can be taken apart): which, `ipc`'s.
+    pub const IPC: u16 = 8;
+    /// A system call is returning: its number - where the time since
+    /// its `SYSCALL` went.
+    pub const SYSCALL_END: u16 = 9;
 
     /// Its name, for showing.
     pub fn name(kind: u16) -> &'static str {
@@ -76,6 +82,34 @@ pub mod kind {
             FAULT => "fault",
             INTERRUPT => "interrupt",
             SAMPLE => "sample",
+            IPC => "ipc",
+            SYSCALL_END => "return",
+            _ => "?",
+        }
+    }
+}
+
+/// The steps of an `IPC` event (K251): its value.
+pub mod ipc {
+    /// The channel's handle looked up, its rights checked.
+    pub const LOOKED_UP: u64 = 1;
+    /// The message copied straight into a receiver that was waiting.
+    pub const COPIED: u64 = 2;
+    /// The message queued: nobody was waiting with room for it.
+    pub const QUEUED: u64 = 3;
+    /// Whoever waits for it woken.
+    pub const WOKEN: u64 = 4;
+    /// The thread is about to wait for a message.
+    pub const WAITING: u64 = 5;
+
+    /// Its name, for showing.
+    pub fn name(step: u64) -> &'static str {
+        match step {
+            LOOKED_UP => "looked up",
+            COPIED => "copied",
+            QUEUED => "queued",
+            WOKEN => "woken",
+            WAITING => "waiting",
             _ => "?",
         }
     }
@@ -154,6 +188,7 @@ impl Trace {
         (cpus > 0 && slots >= 16 && cpus <= 1024 && size(cpus, slots) <= bytes).then_some(Trace { base, cpus, slots: slots as u64 })
     }
 
+    #[inline]
     fn word(&self, at: usize) -> &AtomicU64 {
         // SAFETY: inside the memory, 8-aligned (`base` is, and every
         // offset used is a multiple of 8); valid while the trace is.
@@ -176,7 +211,10 @@ impl Trace {
         self.slots
     }
 
-    /// Whether tracing is on.
+    /// Whether tracing is on. Inlined (K251): every trace point asks it,
+    /// one at every system call's end among them, and when tracing is
+    /// off that must be a load and a branch, not a call.
+    #[inline]
     pub fn on(&self) -> bool {
         self.word(24).load(Ordering::Relaxed) != 0
     }
@@ -264,6 +302,182 @@ impl Trace {
             }
         }
         lost
+    }
+}
+
+/// A round trip by `channel_call`, taken apart (K251): from the trace's
+/// events, the time each step took - the caller's call, the server's
+/// receive and send, and the switches between them.
+pub mod round_trip {
+    use super::{ipc, kind, Event};
+    use crate::call;
+
+    /// How many steps a round trip is taken into.
+    pub const STEPS: usize = 16;
+
+    /// What each step is, in order: its time is from the step before
+    /// it (`AFTER`) to its own event.
+    pub const NAMES: [&str; STEPS] = [
+        "caller: call entered -> its handle looked up",
+        "caller: -> the request copied into the waiting server",
+        "caller: -> the server woken",
+        "caller: -> waiting for the answer",
+        "the server woken -> its thread switched to",
+        "server: -> has the request",
+        "server: -> back in its program",
+        "server: its program, from the request to its answer",
+        "server: send entered -> the answer copied into the caller",
+        "server: -> the caller woken",
+        "server: -> send returns",
+        "server: its program, from the send to its next receive",
+        "server: receive entered -> waiting",
+        "the caller woken -> its thread switched to",
+        "caller: -> has the answer",
+        "caller: -> call returns",
+    ];
+
+    /// Whose event each step is.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Who {
+        Caller,
+        Server,
+        /// A switch to the server's thread (on any CPU, from anything).
+        ToServer,
+        ToCaller,
+    }
+
+    /// Each step's event: whose, its kind and its value.
+    const EVENTS: [(Who, u16, u64); STEPS] = [
+        (Who::Caller, kind::IPC, ipc::LOOKED_UP),
+        (Who::Caller, kind::IPC, ipc::COPIED),
+        (Who::Caller, kind::IPC, ipc::WOKEN),
+        (Who::Caller, kind::IPC, ipc::WAITING),
+        (Who::ToServer, kind::SWITCH, 0),
+        (Who::Server, kind::RECEIVE, 0),
+        (Who::Server, kind::SYSCALL_END, call::CHANNEL_RECEIVE),
+        (Who::Server, kind::SYSCALL, call::CHANNEL_SEND),
+        (Who::Server, kind::IPC, ipc::COPIED),
+        (Who::Server, kind::IPC, ipc::WOKEN),
+        (Who::Server, kind::SYSCALL_END, call::CHANNEL_SEND),
+        (Who::Server, kind::SYSCALL, call::CHANNEL_RECEIVE),
+        (Who::Server, kind::IPC, ipc::WAITING),
+        (Who::ToCaller, kind::SWITCH, 0),
+        (Who::Caller, kind::RECEIVE, 0),
+        (Who::Caller, kind::SYSCALL_END, call::CHANNEL_CALL),
+    ];
+
+    /// The step each one is timed from: the one before it - but a
+    /// switch to the server comes after it is woken, not after the
+    /// caller waits (on two CPUs the server may run first), and the
+    /// caller's has-the-answer after its switch.
+    const AFTER: [Option<usize>; STEPS] = [None, Some(0), Some(1), Some(2), Some(2), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9), Some(10), Some(11), Some(9), Some(13), Some(14)];
+
+    /// The switches: there is none when the thread never stopped (the
+    /// answer came before its caller waited, on another CPU). Then the
+    /// step takes no time.
+    const OPTIONAL: [bool; STEPS] = [false, false, false, false, true, false, false, false, false, false, false, false, false, true, false, false];
+
+    /// The whole round trip, from its call entered to its return: the
+    /// steps on the way from the last back to the first. (Some steps are
+    /// beside it - the caller going on to wait while its server already
+    /// runs - and are not added.)
+    pub fn whole(times: &[u64; STEPS]) -> u64 {
+        let mut total = 0;
+        let mut step = Some(STEPS - 1);
+        while let Some(s) = step {
+            total += times[s];
+            step = AFTER[s];
+        }
+        total
+    }
+
+    /// The step at which the server has the request.
+    const RECEIVED: usize = 5;
+
+    /// Whether `event` starts a round trip: a channel_call entered.
+    pub fn starts(event: &Event) -> bool {
+        event.kind == kind::SYSCALL && event.value == call::CHANNEL_CALL
+    }
+
+    /// The round trip that starts at `events[start]`, taken apart: each
+    /// step's time in ns, the steps in `NAMES`' order. `events` are
+    /// every CPU's, in order of time. None if it cannot be taken apart:
+    /// the request was queued, not copied (nobody waited for it), or an
+    /// event is missing (lost, or the span ended), or a step came in an
+    /// order this does not know.
+    ///
+    /// Steps are looked for up to the caller's next call, and the
+    /// server's beyond it by as many events again (its last steps, on
+    /// another CPU, may come after the caller has gone on).
+    pub fn take_apart(events: &[Event], start: usize) -> Option<[u64; STEPS]> {
+        let first = events.get(start).filter(|e| starts(e))?;
+        let caller = first.pid;
+        let next = events[start + 1..].iter().position(|e| e.pid == caller && starts(e)).map_or(events.len(), |at| start + 1 + at);
+        let beyond = (next + (next - start)).min(events.len());
+        // The server: the first other process to receive once the
+        // request was copied into a receiver's buffer - the one woken.
+        // (Another may receive in that moment on another CPU; then the
+        // steps after it rarely all match, and a median does not mind
+        // the odd one that does.)
+        let copied = start + events[start..next].iter().position(|e| e.pid == caller && e.kind == kind::IPC && e.value == ipc::COPIED)?;
+        let server = events[copied..next].iter().find(|e| e.kind == kind::RECEIVE && e.pid != caller && e.pid != 0)?.pid;
+        // A request queued is another path: not this one.
+        if events[start..next].iter().any(|e| e.pid == caller && e.kind == kind::IPC && e.value == ipc::QUEUED) {
+            return None;
+        }
+        let mut at = [(0usize, 0u64); STEPS];
+        for step in 0..STEPS {
+            let (from, since) = match AFTER[step] {
+                None => (start, first.time),
+                Some(before) => at[before],
+            };
+            let (who, kind, value) = EVENTS[step];
+            // The switches and the request's receive belong to this
+            // round trip only before the caller's next call; the server's
+            // steps after it may come later, but before it receives
+            // again - so that, an event lost, the next round trip's is
+            // never taken for it.
+            let until = match who {
+                Who::Server if step > RECEIVED => {
+                    let after = at[RECEIVED].0 + 1;
+                    events[after..beyond].iter().position(|e| e.pid == server && e.kind == super::kind::RECEIVE).map_or(beyond, |i| after + i)
+                }
+                _ => next,
+            };
+            let matches = |e: &Event| {
+                e.kind == kind
+                    && match who {
+                        Who::Caller => e.pid == caller && (kind == super::kind::RECEIVE || e.value == value),
+                        Who::Server => e.pid == server && (kind == super::kind::RECEIVE || e.value == value),
+                        Who::ToServer => e.value == u64::from(server),
+                        Who::ToCaller => e.value == u64::from(caller),
+                    }
+            };
+            let found = events.get(from + 1..until).and_then(|span| span.iter().position(matches)).map(|i| from + 1 + i);
+            at[step] = match found {
+                Some(i) => (i, events[i].time),
+                None if OPTIONAL[step] => (from, since),
+                None => return None,
+            };
+        }
+        // An optional switch found after the step that follows it is
+        // another switch: the thread did not stop for this one.
+        for (step, (index, _)) in at.iter().enumerate().filter(|&(s, _)| OPTIONAL[s]) {
+            if let Some(later) = (step + 1..STEPS).find(|&s| AFTER[s] == Some(step)) {
+                if *index > at[later].0 {
+                    return None;
+                }
+            }
+        }
+        let mut times = [0u64; STEPS];
+        for step in 0..STEPS {
+            let since = match AFTER[step] {
+                None => first.time,
+                Some(before) => at[before].1,
+            };
+            times[step] = at[step].1.checked_sub(since)?;
+        }
+        Some(times)
     }
 }
 
@@ -375,8 +589,77 @@ mod tests {
         let _ = unsafe { Trace::create(m.as_mut_ptr().cast(), m.len() * 8, 1) }.unwrap();
         // Says it is bigger than the memory it is said to be in.
         assert!(unsafe { Trace::open(m.as_mut_ptr().cast(), HEADER + 64) }.is_none());
-        for k in 0..8 {
+        for k in 1..10 {
             assert!(!kind::name(k).is_empty());
+            assert_ne!(kind::name(k), "?", "kind {k} named");
         }
     }
+
+    /// One round trip on one CPU: caller 7, server 9.
+    fn one_trip(base: u64, out: &mut Vec<Event>) {
+        use crate::call;
+        let steps: [(u32, u16, u64); 17] = [
+            (7, kind::SYSCALL, call::CHANNEL_CALL),
+            (7, kind::IPC, ipc::LOOKED_UP),
+            (7, kind::IPC, ipc::COPIED),
+            (7, kind::SEND, 16),
+            (7, kind::IPC, ipc::WOKEN),
+            (7, kind::IPC, ipc::WAITING),
+            (7, kind::SWITCH, 9),
+            (9, kind::RECEIVE, 16),
+            (9, kind::SYSCALL_END, call::CHANNEL_RECEIVE),
+            (9, kind::SYSCALL, call::CHANNEL_SEND),
+            (9, kind::IPC, ipc::COPIED),
+            (9, kind::IPC, ipc::WOKEN),
+            (9, kind::SYSCALL_END, call::CHANNEL_SEND),
+            (9, kind::SYSCALL, call::CHANNEL_RECEIVE),
+            (9, kind::IPC, ipc::WAITING),
+            (9, kind::SWITCH, 7),
+            (7, kind::RECEIVE, 16),
+        ];
+        for (n, &(pid, kind, value)) in steps.iter().enumerate() {
+            out.push(Event { number: 0, time: base + 10 * n as u64 + n as u64 * n as u64, kind, cpu: 0, pid, value });
+        }
+        out.push(Event { number: 0, time: base + 1000, kind: kind::SYSCALL_END, cpu: 0, pid: 7, value: crate::call::CHANNEL_CALL });
+    }
+
+    #[test]
+    fn a_round_trip_is_taken_apart_step_by_step() {
+        let mut events = Vec::new();
+        one_trip(0, &mut events);
+        one_trip(5000, &mut events);
+        let times = round_trip::take_apart(&events, 0).expect("taken apart");
+        // Event n is at 10n + n^2; each step from the one before it.
+        let at = |n: u64| 10 * n + n * n;
+        assert_eq!(times[0], at(1));
+        assert_eq!(times[1], at(2) - at(1));
+        assert_eq!(times[2], at(4) - at(2)); // (the SEND between is no step)
+        assert_eq!(times[4], at(6) - at(4)); // switched to after it was woken
+        assert_eq!(times[13], at(15) - at(11)); // the caller woken at 11
+        assert_eq!(times[15], 1000 - at(16));
+        assert_eq!(round_trip::whole(&times), 1000, "from the call to its return");
+        // The server's answer lost: the next round trip's is not taken
+        // for it.
+        let mut lost = events.clone();
+        lost.remove(10);
+        assert!(round_trip::take_apart(&lost, 0).is_none());
+        assert!(round_trip::take_apart(&events, 18).is_some(), "the second");
+        assert!(round_trip::take_apart(&events, 1).is_none(), "not a start");
+        // A step missing: not taken apart.
+        let mut missing = events.clone();
+        missing.remove(7);
+        assert!(round_trip::take_apart(&missing, 0).is_none());
+        // Queued, not copied: another path.
+        let mut queued = events.clone();
+        queued[2].value = ipc::QUEUED;
+        assert!(round_trip::take_apart(&queued, 0).is_none());
+        // On two CPUs the caller need not stop: no switch to it, and
+        // that step takes no time.
+        let mut busy = events.clone();
+        busy.remove(15);
+        let times = round_trip::take_apart(&busy, 0).expect("without the switch");
+        assert_eq!(times[13], 0);
+        assert_eq!(round_trip::NAMES.len(), round_trip::STEPS);
+    }
+
 }
