@@ -39,6 +39,10 @@ console = { path = "../../console" }
 # for it at run time (K161). Not for x86_64, whose pages are 4 KiB.
 pages-16k = []
 pages-64k = []
+# The x2APIC on x86 wherever the CPU has one (sched-14, K252), as the
+# command line's `apic=x2apic` asks: for the night's comparison,
+# `make schedbench64-test KERNEL64_FEATURES=x2apic`, through any loader.
+x2apic = []
 # Deliberately fault after booting, to check that each protection holds
 # and each handler reports it correctly. Never in a normal build; `make
 # fault64-test` builds and boots each in turn.

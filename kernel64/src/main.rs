@@ -1161,6 +1161,12 @@ fn options(line: &str) {
         selftest::set_quick();
         kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
     }
+    // The x2APIC where the CPU has one (sched-14, K252): to compare the
+    // two modes on one build. Read before the interrupts are set up.
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "apic=x2apic") {
+        arch::platform::ask_for_x2apic();
+    }
 }
 
 /// The end of booting: the boot thread's work is done, so it exits and
