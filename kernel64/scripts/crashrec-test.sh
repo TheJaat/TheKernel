@@ -120,7 +120,9 @@ has 2 "the last boot's crash record: [0-9]* bytes, handed to the kernel and dele
 has 2 "\[crash\] the last boot (generation 42) stopped" "the kernel was not given the planted record"
 has 2 "\[crash\] | KERNEL PANIC: planted by crashrec=plant" "the kernel did not show the planted record's text"
 
-boot 3 crashrec=write
+# Until its own line: the x86 machine's STARTED is the line just before it,
+# and a boot ended there was seen to stop before the write (2026-12-12).
+boot 3 crashrec=write "" '\[efi\] crashrec=write: .*SetVariable'
 hasnt 3 "\[crash\]" "the planted record was handed over twice: the loader did not delete it"
 has 3 "\[efi\] runtime services at 0x[0-9a-f]*: [1-9][0-9]* regions" "the kernel did not map the runtime services"
 has 3 "\[efi\] crashrec=write: a crash record of [0-9]* bytes written with SetVariable" "the kernel's SetVariable did not write the record"
