@@ -93,7 +93,7 @@ step() { # step NAME COMMAND...
 }
 [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 # A disk each (QEMU locks an image it writes), and the sticks.
-for copy in pc q35 polled hot hothub stick stick2 q35stick sole; do
+for copy in pc q35 polled hot hothub stick stick2 q35stick sole hotstick hotstick1 hotstick2; do
     cp "$DISK" "$DISK.$copy" || fail "cannot copy the disk"
 done
 click() { echo "!mouse_button,$1 !mouse_button,0"; }
@@ -113,6 +113,12 @@ boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
 # report is all the driver hears of either.
 HOTHUB="see:a,hub,(0409:55aa !device_add,usb-kbd+bus=xhci.0+port=1.3+id=late see:keys,from,0627:0001 $(keys 'echo behind the hub') ret ~ !device_del,late see:unplugged $(keys 'echo ps2 after the hub') ret ~"
 boot hothub "$HOTHUB" "-device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1" &
+# K78's rest (usb-disk-1): a stick plugged in while running - not the
+# system's disk (the machine has its own), so named usb.disk - pulled
+# out (its name withdrawn), and another plugged in (named again). Two
+# drives: QEMU deletes a -drive with the device it was given to.
+HOTSTICK="!device_add,usb-storage+bus=xhci.0+drive=hs1+id=hs1 see:usb.disk !device_del,hs1 see:withdrawn !device_add,usb-storage+bus=xhci.0+drive=hs2+id=hs2 see:usb.disk $(keys 'echo stick back') ret ~"
+boot hotstick "$HOTSTICK" "-device qemu-xhci,id=xhci -drive if=none,id=hs1,format=raw,file=$DISK.hotstick1 -drive if=none,id=hs2,format=raw,file=$DISK.hotstick2" &
 # Typed on the USB keyboard (the last one QEMU has): first, wait for it.
 SOLE="see:keys,from,0627:0001 $(step info 'disk')"
 SOLE="$SOLE $(step check 'disk check')"
@@ -168,8 +174,16 @@ done
 # though the system's disk is the virtio one - both on the PC; on q35
 # behind the hub, on its first port (K2).
 [ "$(text "$LOG.pc" | grep -acE '^\[usb\] port [0-9]+: a stick \(46f4:0001, [a-zA-Z ]+\) - to usbstorage$')" = 2 ] || fail "$LOG.pc: usb did not hand both sticks to usbstorage"
-has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$' "the USB stick was not started"
-has "$LOG.pc" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready - another stick, not the disk$' "the second USB stick was not started"
+# Both started; neither is the system's disk (that is the virtio one),
+# so both are disks of their own (usb-disk-1): named usb.disk and
+# usb.disk.2, init registering both names of each (part 6).
+[ "$(text "$LOG.pc" | grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$')" = 2 ] || fail "$LOG.pc: usbstorage did not start both sticks"
+has "$LOG.pc" '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "the first stick was not served as usb.disk"
+has "$LOG.pc" '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk\.2\.look$' "the second stick was not served as usb.disk.2"
+has "$LOG.pc" '^\[init\] usb\.disk and usb\.disk\.look: usbstorage.s$' "init did not register the first stick's names"
+has "$LOG.pc" '^\[init\] usb\.disk\.2 and usb\.disk\.2\.look: usbstorage.s$' "init did not register the second stick's names"
+text "$LOG.pc" | grep -aq '^\[init\] usbstorage asked for a name it may not have' && fail "$LOG.pc: init refused a stick's name"
+text "$LOG.pc" | grep -aq "^\[usbstorage\] .*the system's disk" && fail "$LOG.pc: a stick was taken for the system's disk beside a virtio one"
 # A serial adapter (usbserial-1): QEMU's usb-serial, an FTDI FT232,
 # set up by usb and handed to usbserial, which writes the system log
 # out of it - into $LOG.usbserial, where QEMU puts what it sends.
@@ -193,6 +207,15 @@ text "$LOG.q35" | grep -aqE '\[usb\] usbnet asked for|network adapter.* - not dr
 has "$LOG.hot" '^the late one$' "the line typed on the keyboard plugged in later did not arrive"
 has "$LOG.hot" '^\[usb\] port [0-9]+: unplugged$' "the keyboard was not seen to go"
 has "$LOG.hot" '^ps2 again$' "the PS/2 keyboard did not type after the USB one went"
+# A stick plugged in, pulled out and another plugged in (usb-disk-1):
+# named usb.disk, withdrawn, named usb.disk again (the lowest free).
+L="$LOG.hotstick"
+[ "$(text "$L" | grep -acE '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$')" = 2 ] || fail "$L: the stick was not served as usb.disk, then again once put back"
+has "$L" '^\[usbstorage\] port [0-9]+: pulled out - usb\.disk withdrawn$' "$L: the stick pulled out did not give its name back"
+has "$L" '^\[registry\] usb\.disk withdrawn$' "$L: the registry was not told usb.disk went"
+has "$L" '^\[registry\] usb\.disk\.look withdrawn$' "$L: the registry was not told usb.disk.look went"
+has "$L" '^stick back$' "$L: the shell did not answer after the stick came back"
+text "$L" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] usbstorage ended|\[init\] fs ended' && fail "$L: something stopped when the stick was pulled out"
 # Plugged in behind a hub while running, typed on, pulled out (K2).
 L="$LOG.hothub"
 has "$L" '^\[usb\] port [0-9]+: a hub \(0409:55aa, full speed\), 8 ports$' "the hub was not driven"
@@ -218,6 +241,10 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$S" && fail "$S: 
 grep -aEq '\[(blk|ahci|nvme)\]' "$S" && fail "$S: another disk driver ran"
 grep -aE '^\[usbstorage\] the disk: |^\[usb\] .*refused' "$S" && fail "$S: the stick reported an error"
 has "$S" '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" \(46f4:0001, [a-zA-Z ]+\), 32768 sectors \(16 MiB\) ready$' "the stick was not started"
+# The only stick, and init has no other disk: it is the system's (by
+# being the only one - usb::disks::choose), and not named as another.
+has "$S" "^\\[usbstorage\\] port [0-9]+: the system's disk\$" "the sole stick was not taken for the system's disk"
+grep -aq '^\[usbstorage\] port [0-9]+: usb\.disk' "$S" && fail "$S: the system's stick was also named usb.disk"
 has "$S" '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the stick"
 step_has info '^disk: 32768 sectors of 512 bytes \(16384 KiB\)$' "the stick's size, from READ CAPACITY, is wrong"
 step_has check '^disk check: all 10 checks passed$' "disk check failed through usbstorage"
