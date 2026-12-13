@@ -490,6 +490,9 @@ pub mod fault_tests {
 
     pub fn execute_data() {
         let address = core::hint::black_box(&raw const DATA as *const ());
+        // For loongarch64-test.sh: a QEMU that never delivers this fault
+        // still says which address it refused.
+        kprintln!("[test] the data is at {:#x}", address as u64);
         // SAFETY: none - this is meant to fault.
         let code: extern "C" fn() = unsafe { core::mem::transmute(address) };
         code();

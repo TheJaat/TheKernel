@@ -109,6 +109,9 @@ boot smp2 -smp 2
 # A fault kernel: built with the feature, booted until its report is
 # complete (the backtrace's last line, or the overflow's one), then
 # QEMU is stopped - the kernel has halted, as it does after any fault.
+#
+# QEMU's log of exceptions (-d int) goes through a pipe that keeps only
+# the first refusal to execute: see fault-nx below.
 fault() {
     name=$1
     want=$2
@@ -117,7 +120,12 @@ fault() {
     python3 "$HERE/scripts/fill-symbols.py" "$dir/$TARGET/release/kernel64" > /dev/null
     log=$OUT/$name.log
     rm -f "$log" "$log.text"
-    qemu-system-loongarch64 -M virt -m 512M -nographic -no-reboot -kernel "$dir/$TARGET/release/kernel64" > "$log" 2>&1 &
+    rm -f "$log.int" "$log.refused"
+    mkfifo "$log.int"
+    # Reads to the end: QEMU must never wait for a full pipe.
+    awk '/Page Not Executable exception/ && !seen { print; fflush(); seen = 1 }' "$log.int" > "$log.refused" &
+    reader=$!
+    qemu-system-loongarch64 -M virt -m 512M -nographic -no-reboot -d int -D "$log.int" -kernel "$dir/$TARGET/release/kernel64" > "$log" 2>&1 &
     qemu=$!
     waited=0
     while [ $waited -lt 120 ]; do
@@ -125,12 +133,41 @@ fault() {
             sleep 1
             break
         fi
+        # Refused, and a few seconds for the kernel to say so.
+        if [ "$name" = fault-nx ] && [ -s "$log.refused" ]; then
+            refused=$((${refused:-0} + 1))
+            [ "$refused" -lt 5 ] || break
+        fi
         sleep 1
         waited=$((waited + 1))
     done
+    # A QEMU in the loop described below takes no notice of a TERM: 10 s,
+    # then a KILL.
     kill $qemu 2>/dev/null || true
+    waited=0
+    while kill -0 $qemu 2>/dev/null && [ $waited -lt 10 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill -9 $qemu 2>/dev/null || true
     wait $qemu 2>/dev/null || true
+    wait $reader 2>/dev/null || true
+    rm -f "$log.int"
     tr -d '\r' < "$log" > "$log.text"
+    # fault-nx: QEMU 10.2 (read at tag v10.2.0, target/loongarch/tcg/
+    # tcg_cpu.c) never delivers this exception. It first reads the
+    # refused instruction for CSR.BADI, from the page it may not be
+    # fetched from: refused again, for ever. Later QEMUs do not read it.
+    # There, QEMU's own line is the proof - at the kernel's `DATA`, the
+    # page was not executable and the CPU did not run it. What the
+    # kernel says of it is not tested then, and the test says that.
+    if [ "$name" = fault-nx ] && ! grep -q "\[test\] FAILED\|$want" "$log.text"; then
+        data=$(sed -n 's/^\[test\] the data is at 0x\([0-9a-f]*\)$/\1/p' "$log.text")
+        if [ -n "$data" ] && grep -qi "pc 0*$data " "$log.refused"; then
+            echo "loongarch64-test: $name passed (the CPU refused to run data at 0x$data; this QEMU never tells the kernel, so its report is not tested)"
+            return
+        fi
+    fi
     if grep -q "\[test\] FAILED" "$log.text" || ! grep -q "$want" "$log.text"; then
         echo "loongarch64-test: $name: FAILED - no \"$want\" - see $log"
         failed=1
