@@ -880,7 +880,9 @@ if [ "$ARCH" = x86_64 ]; then
     grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"
     said '\[term\] window 1: pane [0-9]+.s program said its directory \(5 bytes\)' "the terminal did not record the directory OSC 7 said, /docs (term-23)"
     grep -aq 'program said a directory that is not one' "$LOG" && fail "another machine's OSC 7 directory reached the terminal's check (term-23)"
-    grep -aq 'hidden-address' "$LOG" && fail "a link's address (OSC 8) was logged or shown as text (term-24)"
+    # The terminal's and the display's own lines: what cat writes is in
+    # the PC's log as it is, its escapes and the address among it.
+    grep -aEq '^\[(term|display)\].*hidden-address' "$LOG" && fail "the terminal logged a link's address (OSC 8) (term-24)"
     said '\[term\] window 1: pane [0-9]+.s title: "osc title"' "the terminal did not take OSC 2's title, cleaned of its bidi override (term-17)"
     said '\[term\] window 1: pane [0-9]+.s program asked to set the clipboard \(5 bytes\): refused' "OSC 52 was not refused while terminal.clipboard-write was not allow (term-17)"
     said '\[term\] window 1: pane [0-9]+.s program set the clipboard: 5 bytes' "OSC 52 did not set the clipboard once allowed (term-17)"
