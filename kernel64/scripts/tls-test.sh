@@ -17,7 +17,11 @@
 #                       CertificateVerify RSA-PSS
 #   tlsget 10.0.2.2 EC taaj.test ec-root.der
 #                       ECDSA: a P-384 root and intermediate, a P-256
-#                       leaf; CertificateVerify ECDSA P-256
+#                       leaf; CertificateVerify ECDSA P-256. This
+#                       s_server takes only P-256 key shares (TheTaaJ
+#                       tls-4): tlsget's first, X25519's, is answered
+#                       with a HelloRetryRequest, and tlsget sends a
+#                       P-256 share. The others take X25519's.
 #   tlsget 10.0.2.2 EC384 taaj.test ec-root.der
 #                       the same with a P-384 leaf
 #   tlsget 10.0.2.2 RSA taaj.test ec-root.der
@@ -29,7 +33,9 @@
 #                       TLS 1.3 with an ECDSA P-256 key, its CertificateVerify
 #                       ecdsa_secp256r1_sha256; the host's `openssl s_client`,
 #                       through a port QEMU forwards, checks the chain up to
-#                       ec-root.pem and the name, and gets the page
+#                       ec-root.pem and the name, and gets the page. Its
+#                       key share is P-256's (-groups P-256, tls-4), which
+#                       tlsserve takes, and s_client names
 
 set -u
 ARCH=$1
@@ -71,18 +77,20 @@ free_port() {
 # the script ends.
 servers=""
 trap 'kill -TERM $servers 2>/dev/null' EXIT INT TERM
-# server KIND INTERMEDIATE PORT: s_server with KIND's leaf.
+# server KIND INTERMEDIATE PORT [OPTION...]: s_server with KIND's leaf.
 server() {
+    kind=$1 intermediate=$2 port=$3
+    shift 3
     python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.execvp(sys.argv[1], sys.argv[1:])' \
-        openssl s_server -quiet -www -tls1_3 -accept "$3" -cert "$CERTS/$1leaf.pem" -key "$CERTS/$1leaf.key.pem" \
-        -cert_chain "$CERTS/$2.pem" < /dev/null > "$LOG.$1server" 2>&1 &
+        openssl s_server -quiet -www -tls1_3 -accept "$port" -cert "$CERTS/${kind}leaf.pem" -key "$CERTS/${kind}leaf.key.pem" \
+        -cert_chain "$CERTS/$intermediate.pem" "$@" < /dev/null > "$LOG.${kind}server" 2>&1 &
     servers="$servers $!"
 }
 rm -f "$LOG"
 rsa_port=$(free_port)
 server rsa- rsa-intermediate "$rsa_port"
 ec_port=$(free_port)
-server ec- ec-intermediate "$ec_port"
+server ec- ec-intermediate "$ec_port" -groups P-256
 ec384_port=$(free_port)
 server ec384- ec-intermediate "$ec384_port"
 # (s_server says ACCEPT when it listens; it is quick, and the machine
@@ -99,7 +107,7 @@ python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.e
         ticks=$((ticks + 1))
     done
     printf "GET / HTTP/1.0\r\n\r\n" | timeout 60 openssl s_client -tls1_3 -connect "127.0.0.1:$port" -CAfile "$certs/ec-root.pem" \
-        -servername taaj.test -verify_hostname taaj.test -verify_return_error -ign_eof > "$log.sclient" 2>&1
+        -servername taaj.test -verify_hostname taaj.test -verify_return_error -ign_eof -groups P-256 > "$log.sclient" 2>&1
 ' helper "$LOG" "$CERTS" "$https_port" &
 servers="$servers $!"
 
@@ -120,7 +128,7 @@ else
 fi
 
 checked=$(grep -ac '^tlsget: TLS 1\.3 with taaj\.test, [A-Za-z0-9]*; its certificate checked' "$LOG")
-[ "$checked" -eq 3 ] || fail "tlsget made $checked TLS connections with a checked chain, not 3 (RSA, ECDSA P-256, ECDSA P-384; s_server: $LOG.*server)"
+[ "$checked" -eq 3 ] || fail "tlsget made $checked TLS connections with a checked chain, not 3 (RSA, ECDSA P-256 after a HelloRetryRequest for a P-256 share, ECDSA P-384; s_server: $LOG.*server)"
 [ "$(grep -ac '^HTTP/1\.0 200 ok' "$LOG")" -eq 3 ] || fail "tlsget did not get each s_server's page"
 [ "$(grep -ac '^tlsget: [0-9]* bytes, and the server closed it in order' "$LOG")" -eq 3 ] || fail "tlsget's connections did not end in order"
 said '^tlsget: refused: a certificate signed by no one trusted' "the RSA chain was taken under the ECDSA root"
@@ -135,4 +143,5 @@ said '^tlsserve: 1 connections served' "tlsserve did not end after its one conne
 sclient 'Verify return code: 0 \(ok\)' "s_client did not verify tlsserve's ECDSA chain up to ec-root.pem"
 sclient 'Peer signature type: (ecdsa_secp256r1_sha256|ECDSA)' "tlsserve's CertificateVerify was not ECDSA"
 sclient 'hello over TLS from TheTaaJ' "s_client did not get tlsserve's page"
+sclient '(group|Temp Key).*(secp256r1|prime256v1|P-256)' "tlsserve did not take s_client's P-256 key share"
 exit 0
