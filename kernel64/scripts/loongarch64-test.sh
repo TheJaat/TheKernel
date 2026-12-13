@@ -61,8 +61,10 @@ boot() {
     # second (riscv64-test's fault boots, the night test of 2026-12-12).
     rm -f "$log" "$log.text"
     # The kernel switches the machine off itself; the timeout is for a
-    # kernel that does not get that far.
-    if ! timeout 120 qemu-system-loongarch64 -M virt -m 512M -nographic -no-reboot "$@" -kernel "$ELF" > "$log" 2>&1; then
+    # kernel that does not get that far. -k 10: a QEMU that takes no
+    # notice of the TERM (loongarch64's fault-nx in night-b19's reruns, still
+    # there 4 minutes after) is killed 10 s later (night-b19-fix-16).
+    if ! timeout -k 10 120 qemu-system-loongarch64 -M virt -m 512M -nographic -no-reboot "$@" -kernel "$ELF" > "$log" 2>&1; then
         echo "loongarch64-test: $name: QEMU did not end by itself (the kernel never switched it off) - see $log"
         failed=1
         return
