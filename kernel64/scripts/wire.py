@@ -61,6 +61,11 @@ def pattern(number, i):
 def main():
     ports_file, verdict_file = sys.argv[1], sys.argv[2]
     ours = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # Room for the driver's whole ring of long frames (about 172), sent at
+    # once while this program may be waiting for a CPU: Linux holds 93 of
+    # them by default, and 185 when asked for the most it gives (net64-test
+    # lost some in a full run, night-b19).
+    ours.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
     ours.bind(("127.0.0.1", 0))
     # A port for QEMU: found by asking for any, and given up again.
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
