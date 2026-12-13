@@ -61,7 +61,9 @@ impl Default for Told {
 /// gives whom to tell), `tell` sends the watchers' signals, then `told`
 /// is marked. The caller runs it with interrupts off, and nothing in
 /// `publish` or `tell` may wait for another CPU (an end's readers spin on
-/// `told`). Returns what `publish` gave, for the caller to drop after.
+/// `told`) - nor for a lock whose holder can be switched out: each lock
+/// they take is held with interrupts off everywhere (IrqLock, and
+/// `exec::Record::quietly` for the forward). Returns what `publish` gave, for the caller to drop after.
 pub fn end<W>(publish: impl FnOnce() -> W, tell: impl FnOnce(&W), told: &Told) -> W {
     let watchers = publish();
     tell(&watchers);

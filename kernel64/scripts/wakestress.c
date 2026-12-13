@@ -13,6 +13,16 @@
  *                   "wakestress: N children, all reaped"
  *   wakestress child   what each child runs: one line, then exit
  *
+ *   wakestress watched N   a process that waits for N children, one after
+ *                   the other, in a waitpid that sleeps, while this one
+ *                   asks after it without pause (waitpid, WNOHANG): its
+ *                   record is read all the time, by a thread the timer
+ *                   switches out, as its children's ends signal it. An
+ *                   end and its waiter once stood still for ever so, both
+ *                   CPUs spinning (longnames64-test, night-b19).
+ *                   "wakestress: 250 waited for" and, at the end,
+ *                   "wakestress: N waited for, watched"
+ *
  * A lost wake-up leaves the parent in poll for ever: no more lines.
  */
 #include <errno.h>
@@ -34,6 +44,16 @@ static void on_child(int signal)
     int saved = errno;
     (void)!write(signal_pipe[1], &byte, 1);
     errno = saved;
+}
+
+/* `waiting`'s: told of each end, and that is all - nobody there reads the
+ * signal pipe, which would fill and hold the handler in its write. */
+static volatile sig_atomic_t told;
+
+static void count_child(int signal)
+{
+    (void)signal;
+    told++;
 }
 
 static int one_child(int n)
@@ -99,8 +119,60 @@ static int one_child(int n)
     return 0;
 }
 
+static pid_t start(char *what, char *count)
+{
+    char *argv[] = {"wakestress", what, count, NULL};
+    pid_t child;
+    return posix_spawnp(&child, "wakestress", NULL, NULL, argv, NULL) == 0 ? child : -1;
+}
+
+/* `watched`'s other half: the children waited for. */
+static int wait_for_each(int count)
+{
+    for (int n = 1; n <= count; n++) {
+        int status;
+        pid_t child = start("quiet", NULL), found;
+        if (child < 0) {
+            printf("wakestress: failed: spawn, waited child %d\n", n);
+            return 1;
+        }
+        do
+            found = waitpid(child, &status, 0);
+        while (found < 0 && errno == EINTR);
+        if (found != child || status != 0) {
+            printf("wakestress: failed: waitpid %d status %d, waited child %d\n", (int)found, status, n);
+            return 1;
+        }
+        if (n % 250 == 0)
+            printf("wakestress: %d waited for\n", n);
+    }
+    return 0;
+}
+
+static int watch(char *count)
+{
+    int status;
+    pid_t waiting = start("waiting", count), found;
+    if (waiting < 0) {
+        printf("wakestress: failed: spawn of the waiting one\n");
+        return 1;
+    }
+    while ((found = waitpid(waiting, &status, WNOHANG)) == 0 || (found < 0 && errno == EINTR))
+        ;
+    if (found != waiting || status != 0) {
+        printf("wakestress: failed: the waiting one: waitpid %d status %d\n", (int)found, status);
+        return 1;
+    }
+    printf("wakestress: %s waited for, watched\n", count);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "quiet") == 0)
+        return 0;
+    if (argc > 2 && strcmp(argv[1], "watched") == 0)
+        return watch(argv[2]);
     if (argc > 1 && strcmp(argv[1], "child") == 0) {
         printf("child here\n");
         return 0;
@@ -115,6 +187,11 @@ int main(int argc, char **argv)
     action.sa_handler = on_child;
     sigemptyset(&action.sa_mask);
     sigaction(SIGCHLD, &action, NULL);
+    if (argc > 2 && strcmp(argv[1], "waiting") == 0) {
+        action.sa_handler = count_child;
+        sigaction(SIGCHLD, &action, NULL);
+        return wait_for_each(atoi(argv[2]));
+    }
     for (int n = 1; n <= count; n++) {
         if (one_child(n) != 0)
             return 1;

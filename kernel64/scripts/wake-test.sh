@@ -5,6 +5,11 @@
 # where about 1 child in 247 was never noticed and the parent waited for
 # ever. Two CPUs, as the cmake tests run.
 #
+# Then a process that waits for child after child, its own parent asking
+# after it without pause (`wakestress watched`): an end's signals and a
+# waiter once waited for each other for ever (longnames64-test's hang,
+# night-b19).
+#
 #   usage: wake-test.sh ARCH IMAGE DISK LOG WAKESTRESS [CHILDREN]
 #
 # CHILDREN (default 3000): how many. Passes if the program says it
@@ -42,7 +47,14 @@ while [ "$n" -le "$CHILDREN" ]; do
     steps="$steps see~~:wakestress:,$n,children"
     n=$((n + 250))
 done
-steps="$steps see~~:all,reaped $(keys 'echo == end ==') ret ~"
+WATCHED=1000
+steps="$steps see~~:all,reaped $(keys "with programs wakestress watched $WATCHED") ret"
+n=250
+while [ "$n" -le "$WATCHED" ]; do
+    steps="$steps see~~:wakestress:,$n,waited"
+    n=$((n + 250))
+done
+steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH to start $CHILDREN children, each waited for in poll() (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -58,4 +70,6 @@ grep -ac "the gap of mailbox 38" "$LOG.text" | sed "s/^/wake-test: SIGCHLDs that
 grep -aq "^wakestress: $CHILDREN children, all reaped$" "$LOG.text" ||
     fail "wakestress did not reap all $CHILDREN children - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
 grep -aq '"wakestress" exited with code 0' "$LOG.text" || fail "wakestress did not exit with code 0"
-echo "wake-test: $CHILDREN children, each noticed"
+grep -aq "^wakestress: $WATCHED waited for, watched$" "$LOG.text" ||
+    fail "wakestress watched did not end - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
+echo "wake-test: $CHILDREN children, each noticed; $WATCHED waited for by a process asked after all the while"

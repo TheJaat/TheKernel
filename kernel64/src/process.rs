@@ -276,6 +276,13 @@ impl kernel64::exec::Record for Process {
     fn link(&self) -> &kernel64::exec::Link<Process> {
         &self.link
     }
+
+    fn quietly<R>(act: impl FnOnce() -> R) -> R {
+        let were_enabled = crate::arch::disable_interrupts();
+        let done = act();
+        crate::arch::restore_interrupts(were_enabled);
+        done
+    }
 }
 
 #[derive(Debug)]

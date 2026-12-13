@@ -148,7 +148,8 @@ impl Default for Life {
 pub struct Link<T> {
     pub life: Life,
     /// The record that replaced this one: set once, by `replace`, and
-    /// moved on to each newer one after.
+    /// moved on to each newer one after. Only held `quietly` (`next`,
+    /// `forward`): an end's signals read it (`deliver`).
     next: SpinLock<Option<Arc<T>>>,
     /// The stubs forwarding to this record, so that the next exec moves
     /// them on: weak - a stub nobody holds is freed, and dropped from
@@ -166,14 +167,23 @@ impl<T> Link<T> {
         Link { life: Life::prepared(), next: SpinLock::new(None), before: SpinLock::new(Vec::new()) }
     }
 
-    /// The record that replaced this one, if any.
-    pub fn next(&self) -> Option<Arc<T>> {
-        self.next.lock().clone()
-    }
-
     /// How many stubs forward here (for tests and the process list).
     pub fn stubs(&self) -> usize {
         self.before.lock().iter().filter(|w| w.strong_count() > 0).count()
+    }
+}
+
+impl<T: Record> Link<T> {
+    /// The record that replaced this one, if any.
+    pub fn next(&self) -> Option<Arc<T>> {
+        T::quietly(|| self.next.lock().clone())
+    }
+
+    /// This record replaced by `newer`. What it forwarded to before is
+    /// dropped after the lock: a last reference would free a record.
+    fn forward(&self, newer: &Arc<T>) {
+        let before = T::quietly(|| self.next.lock().replace(newer.clone()));
+        drop(before);
     }
 }
 
@@ -186,6 +196,19 @@ impl<T> Default for Link<T> {
 /// What has a `Link`: the kernel's `Process`, and the tests' records.
 pub trait Record: Sized {
     fn link(&self) -> &Link<Self>;
+
+    /// Runs `act` with nothing able to take this CPU from it: the kernel's
+    /// records turn interrupts off. The forward's lock is held only so.
+    ///
+    /// An end sends its watchers' signals with interrupts off, and whoever
+    /// reads that end spins until they are sent (`ends::Told::wait`) - with
+    /// interrupts off too, in a wait's condition. The signals read the
+    /// watcher's forward. A thread switched out by the timer while it held
+    /// that lock, its CPU then taken by such a reader, never ran again:
+    /// the reader waited for the end, the end for the lock, and the lock's
+    /// holder for the reader's CPU (longnames64-test's hang, night-b19).
+    /// Required, not given a default, so that no kernel's record forgets.
+    fn quietly<R>(act: impl FnOnce() -> R) -> R;
 }
 
 /// The record a process is now (J57): `record` if it was never replaced,
@@ -215,14 +238,14 @@ pub fn now<T: Record>(record: &Arc<T>) -> Option<Arc<T>> {
 pub fn replace<T: Record>(old: &Arc<T>, new: &Arc<T>, mut carry: impl FnMut(&T, &T)) {
     debug_assert_eq!(old.link().life.get(), EXECING);
     carry(old, new);
-    *old.link().next.lock() = Some(new.clone());
+    old.link().forward(new);
     carry(old, new);
     // The stubs before: moved on, and with `old`, kept by `new` (weakly).
     let before = core::mem::take(&mut *old.link().before.lock());
     let mut kept: Vec<Weak<T>> = Vec::with_capacity(before.len() + 1);
     for stub in before {
         if let Some(stub) = stub.upgrade() {
-            *stub.link().next.lock() = Some(new.clone());
+            stub.link().forward(new);
             kept.push(Arc::downgrade(&stub));
         }
     }
@@ -462,9 +485,20 @@ mod tests {
         }
     }
 
+    std::thread_local! {
+        /// How many times this thread ran something `quietly`.
+        static QUIET: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
     impl Record for Rec {
         fn link(&self) -> &Link<Rec> {
             &self.link
+        }
+
+        /// Counted, for `the_forward_is_only_held_quietly`.
+        fn quietly<R>(act: impl FnOnce() -> R) -> R {
+            QUIET.with(|count| count.set(count.get() + 1));
+            act()
         }
     }
 
@@ -587,6 +621,10 @@ mod tests {
     impl Record for Killable {
         fn link(&self) -> &Link<Killable> {
             &self.link
+        }
+
+        fn quietly<R>(act: impl FnOnce() -> R) -> R {
+            act()
         }
     }
 
@@ -846,6 +884,25 @@ mod tests {
         assert_eq!(ticket(Held::Ticket(7)), Ok(7));
         assert_eq!(ticket(Held::Process(7)), Err(abi::Error::WrongType), "a process handle is no ticket");
         assert_eq!(ticket::<u32>(Held::Other), Err(abi::Error::WrongType));
+    }
+
+    /// Each look at a forward, and each change of one, asks for quiet: a
+    /// holder switched out could keep an end's signals waiting for ever
+    /// (`Record::quietly`).
+    #[test]
+    fn the_forward_is_only_held_quietly() {
+        let counted = |act: &mut dyn FnMut()| {
+            let before = QUIET.with(|count| count.get());
+            act();
+            QUIET.with(|count| count.get()) - before
+        };
+        let first = Rec::new();
+        assert_eq!(counted(&mut || drop(now(&first))), 1, "now, never replaced");
+        assert_eq!(counted(&mut || drop(send(&first, 1, |r| &r.pending))), 1, "a signal");
+        let mut second = None;
+        assert_eq!(counted(&mut || second = Some(exec(&first))), 1, "an exec's forward");
+        assert_eq!(counted(&mut || drop(exec(second.as_ref().unwrap()))), 2, "and its stub moved on");
+        assert_eq!(counted(&mut || drop(send(&first, 1, |r| &r.pending))), 2, "a signal through a stub");
     }
 
     #[test]
