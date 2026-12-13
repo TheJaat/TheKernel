@@ -1,6 +1,6 @@
 #!/bin/sh
 # crashwords-test.sh - a panic's last words, kept by the firmware (TheTaaJ
-# K224, the kernel's half; journal entry NNN): the panic handler writes
+# K224, the kernel's half; journal entry 391): the panic handler writes
 # them into the UEFI variable TaajCrash (logtap::to_firmware), and the
 # next boot's loader hands them over, the kernel logs them, and the
 # variable is gone.
@@ -80,7 +80,10 @@ run() {
     while [ $waited -lt $LIMIT ] && kill -0 $qemu 2> /dev/null; do
         grep -aq "$done" "$log" 2> /dev/null && break
         sleep 0.1
-        waited=$((waited + 1))
+        # Counted from QEMU's start (its log is there), not while
+        # boot-slots.sh waits for its turn: on a full machine that alone
+        # took the whole limit, and the boot was stopped before it began.
+        [ ! -e "$log" ] || waited=$((waited + 1))
     done
     # Through the monitor, so that QEMU writes the variables' file and
     # ends - not boot-slots.sh around it.

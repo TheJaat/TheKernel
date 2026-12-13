@@ -136,9 +136,14 @@ said "frame #1: 0x[0-9a-f]+ debugee\`main at debugee\.c:$MAIN_LINE" "$LOG.lldb" 
 # pointers, so __taaj_c_start keeps no frame record of its own: lldb
 # takes _start's record of zeros as its and ends there, without showing
 # _start - but at no address that is no function's.
-said "frame #2: 0x[0-9a-f]+ debugee\`__taaj_c_start" "$LOG.lldb" "bt did not show libc's start under main"
-[ "$ARCH" = aarch64 ] || said "frame #3: 0x[0-9a-f]+ debugee\`_start" "$LOG.lldb" "bt did not end at _start"
-! grep -aEq "frame #4:|frame #[0-9]+: 0x[0-9a-f]+ *$" "$LOG.lldb" || { cat "$LOG.lldb"; fail "bt went on past _start, to an address that is no function's"; }
+# Between main and __taaj_c_start is libc's c::begin since night-b2 (a
+# function of its own, for its small frame): frame 2 is either, as the
+# compiler may put one into the other, and _start is last whatever its
+# number (night-b7: both lldb tests failed on the number).
+said "frame #2: 0x[0-9a-f]+ debugee\`(c::begin|__taaj_c_start)" "$LOG.lldb" "bt did not show libc's start under main"
+[ "$ARCH" = aarch64 ] || said "frame #[34]: 0x[0-9a-f]+ debugee\`_start" "$LOG.lldb" "bt did not end at _start"
+! awk '/frame #[0-9]+:/ { if (last && !/frame #0:/) bad = 1; last = /frame #[1-9][0-9]*: 0x[0-9a-f]+ debugee`_start/ } END { exit !bad }' "$LOG.lldb" \
+    && ! grep -aEq "frame #5:|frame #[0-9]+: 0x[0-9a-f]+ *$" "$LOG.lldb" || { cat "$LOG.lldb"; fail "bt went on past _start, to an address that is no function's"; }
 said '^\[0x0+-0x0+1000\) ---' "$LOG.lldb" "memory region 0 did not say the first page is not mapped (qMemoryRegionInfo)"
 said '^\(int\) n = 6$' "$LOG.lldb" "frame variable n did not say 6"
 said "debugee\`square\(n=6\) at debugee\.c:$NEXT_LINE" "$LOG.lldb" "next did not go on to square's second line ($NEXT_LINE)"

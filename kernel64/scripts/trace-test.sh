@@ -33,7 +33,10 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 echo "Booting $ARCH for tracing (log: $LOG)..."
-STEPS="$(keys 'trace -s 2 -e 12 &') ret ~ $(keys 'ls') ret ~ see:the,last $(keys 'trace -x') ret ~"
+# "the last 12 events", whole: "the last" alone is in the boot's own log
+# since K262 (the debugger's "since the last detach"), so the wait ended
+# at once and the machine with it, before the two seconds were over.
+STEPS="$(keys 'trace -s 2 -e 12 &') ret ~ $(keys 'ls') ret ~ see:the,last,12,events $(keys 'trace -x') ret ~"
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$STEPS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
