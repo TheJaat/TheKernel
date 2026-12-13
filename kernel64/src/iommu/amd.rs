@@ -431,11 +431,18 @@ pub(super) fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vec
         return None;
     }
     let mut remaps = REMAP.lock();
-    let id = match io_apic {
-        Some(io) => remaps.iter().flat_map(|r| r.io_apics.iter()).find(|&&(i, _)| i == io)?.1,
-        None => source_id(source),
+    // An I/O APIC's unit is the one whose IVHD names it (a special
+    // entry); its ID need not be among the unit's devices. QEMU lists
+    // each PCI function by itself and the I/O APIC, 00:14.0, only there:
+    // looked up among the devices, it had no unit, and remapping was
+    // given up (iommu64-amd-test, night-b19).
+    let (unit, id) = match io_apic {
+        Some(io) => remaps.iter().enumerate().find_map(|(unit, r)| r.io_apics.iter().find(|&&(i, _)| i == io).map(|&(_, id)| (unit, id)))?,
+        None => {
+            let id = source_id(source);
+            (unit_of(&remaps, id)?, id)
+        }
     };
-    let unit = unit_of(&remaps, id)?;
     let remap = &mut remaps[unit];
     let (table, new) = match remap.tables.iter().find(|&&(i, _)| i == id) {
         Some(&(_, table)) => (table, false),

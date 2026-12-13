@@ -3079,7 +3079,8 @@ pub mod device {
     pub const INTERRUPT: u64 = 3;
     /// `argument` pages of physically contiguous memory for the device
     /// to read and write: a memory object, and its physical address (a
-    /// u64) at `out`. At most DMA_PAGES_MAX pages for one device in all.
+    /// u64) at `out`. At most DMA_PAGES_MAX pages at once, and
+    /// DMA_DEVICE_PAGES_MAX for one device in all.
     /// Whoever asks keeps it: init does, so that a restarted driver
     /// gets the same memory, and memory the device may still write is
     /// never freed (journal entry 66).
@@ -3168,8 +3169,13 @@ pub mod device {
     pub const MSI: u64 = 2;
     pub const WIRED: u64 = 3;
 
-    /// Most DMA pages for one device: 2 MiB.
+    /// Most DMA pages asked for at once: 2 MiB, physically contiguous.
     pub const DMA_PAGES_MAX: u64 = 512;
+    /// Most DMA pages for one device in all: 8 MiB. An AHCI controller
+    /// with several disks has memory for each (ahci-ports-3): the system
+    /// disk's 257 pages and up to three more times as many. (It was
+    /// DMA_PAGES_MAX: the first further disk's was refused.)
+    pub const DMA_DEVICE_PAGES_MAX: u64 = 4 * DMA_PAGES_MAX;
     /// The most runs DMA_PIECES makes: room for runs shorter than
     /// DMA_PAGES_MAX when memory has no long one free.
     pub const PIECES_MAX: usize = 64;

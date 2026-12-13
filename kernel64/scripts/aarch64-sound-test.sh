@@ -56,7 +56,8 @@ logged '^\[vsound\] played [0-9]+ bytes \([0-9]+ ms\), 0 underrun\(s\), 0 messag
 if grep -aEq '^\[(vsound|blk)\] the device (gave back|broke)' "$LOG.text"; then fail "a driver said its device lied"; fi
 if grep -aEq '^\[vsound\] (the device would not start|started without)' "$LOG.text"; then fail "vsound did not start"; fi
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
-python3 -I "$HERE/wav-tones.py" "$LOG.wav" > "$LOG.tones" 2>&1 || fail "the recording could not be read"
+# `apart`: on a fast host nothing is recorded between the two.
+python3 -I "$HERE/wav-tones.py" "$LOG.wav" apart > "$LOG.tones" 2>&1 || fail "the recording could not be read"
 python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the two tones (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]

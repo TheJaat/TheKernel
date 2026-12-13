@@ -49,7 +49,7 @@ pub struct Device {
     /// entry's line (K79: an MSI-X device may have several). For good -
     /// a restarted driver is given the same ones again.
     interrupts: SpinLock<Vec<(u64, u16, &'static InterruptLine)>>,
-    /// DMA pages given for it so far, at most op::DMA_PAGES_MAX.
+    /// DMA pages given for it so far, at most op::DMA_DEVICE_PAGES_MAX.
     dma_pages: AtomicU64,
     /// A display controller's screens' pages alive now (K232,
     /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
@@ -296,7 +296,7 @@ impl Device {
             return Err(Error::InvalidArgument);
         }
         let before = self.dma_pages.fetch_add(pages, Ordering::AcqRel);
-        if before + pages > op::DMA_PAGES_MAX {
+        if before + pages > op::DMA_DEVICE_PAGES_MAX {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             return Err(Error::InvalidArgument);
         }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wav-tones.py WAV: the tones in a recording, one line each.
+"""wav-tones.py WAV [apart]: the tones in a recording, one line each.
 
 A tone is a run of samples louder than a twentieth of full volume (in
 the first channel), gaps of under 10 ms inside it allowed. For each:
@@ -8,10 +8,18 @@ the wave goes from loud on one side of zero to loud on the other, so a
 square wave and a sine give the same - and its peak, the loudest sample
 (K237's volume is checked by it). Used by audio-test.sh on what QEMU's
 `wav` audiodev recorded.
+
+With `apart`, a run is also cut where its pitch changes. QEMU records
+while a stream runs, so the silence between two sounds played one after
+the other may be shorter than 10 ms, or not there: 440 Hz for 500 ms and
+1000 Hz for 300 ms were "787 ms, 645 Hz" (aarch64-sound-test, night-b19).
+Not for sounds mixed on purpose: those have no one pitch.
 """
 import struct
 import sys
 import wave
+
+apart_too = "apart" in sys.argv[2:]
 
 with wave.open(sys.argv[1], "rb") as w:
     channels, width, rate, frames = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
@@ -32,6 +40,39 @@ for n, s in enumerate(samples):
         last = n
 if start is not None:
     tones.append((start, last))
+
+
+def apart(a, b):
+    """The run from a to b, cut where its pitch changes: the pieces.
+
+    The pitch at a crossing is the median length of the nine half waves
+    from it; a new piece begins where that leaves the piece's own by more
+    than a fifth, and stays so for nine more.
+    """
+    at, side = [], None
+    for n in range(a, b + 1):
+        if abs(samples[n]) > loud:
+            if side is not None and (samples[n] < 0) != side:
+                at.append(n)
+            side = samples[n] < 0
+    half = [y - x for x, y in zip(at, at[1:])]
+    pitch = [sorted(half[i:i + 9])[4] for i in range(len(half) - 8)]
+    cuts, n, own = [a], 0, pitch[0] if pitch else 0
+    while n < len(pitch):
+        here = pitch[n:n + 9]
+        if len(here) == 9 and all(abs(p - own) * 5 > own for p in here):
+            # The nine half waves from n are mostly the new pitch's: the
+            # change is at the first of them that is.
+            own = here[-1]
+            while n < len(half) - 1 and abs(half[n] - own) * 5 > own:
+                n += 1
+            cuts.append(at[n])
+        n += 1
+    return list(zip(cuts, [c - 1 for c in cuts[1:]] + [b]))
+
+
+if apart_too:
+    tones = [piece for a, b in tones for piece in apart(a, b)]
 print(f"{rate} Hz, {channels} channel(s), {frames} frames")
 for a, b in tones:
     if b - a < rate // 50:
