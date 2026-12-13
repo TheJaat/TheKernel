@@ -638,12 +638,25 @@ fn receive_serving(
         // already here: a thread woken by a call's request, lent its
         // priority, then asking for it (after OBJECT_WAIT, say) would
         // otherwise drop the loan and could lose its CPU before taking
-        // the message that brings the loan back. If one comes after
-        // this look, its wake-up lends again.
-        if serving && empty() {
-            crate::threads::served();
-        }
+        // the message that brings the loan back.
+        //
+        // In the queue first, then the loan given back, if there is still
+        // nothing here, under the channel's lock: a message put here
+        // before keeps the loan, and one put here after finds this thread
+        // in the queue and lends again. Given back before joining, as it
+        // was, a server that lost its CPU in between to busier, more
+        // important threads was in no queue for the next call to lend to:
+        // it never ran again, and its caller waited for ever (threadcheck
+        // under emulation, TheTaaJ's lend-race-1).
         let queue = &end.shared.readable[end.end];
+        let joined = serving && empty() && crate::threads::served();
+        if joined {
+            queue.join();
+            let state = end.shared.state.lock();
+            if matches!(state.peek(end.end), Ok(None)) && !state.waiting[end.end].as_ref().is_some_and(|w| w.delivered.is_some()) {
+                crate::threads::give_back();
+            }
+        }
         crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
         let waited = match deadline {
             None => {
@@ -659,6 +672,9 @@ fn receive_serving(
                 crate::threads::Waited::TimedOut => Err(Error::TimedOut),
             },
         };
+        if joined {
+            queue.leave(); // a wait that found something at once never left it
+        }
         if mine {
             // Ours taken back - with its message if one was copied in. A
             // copy under way is let finish: its message must not be lost.

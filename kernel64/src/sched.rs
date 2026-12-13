@@ -1128,6 +1128,11 @@ impl Scheduler {
         self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().own)
     }
 
+    /// Whether `id` runs at a priority lent to it, or would (K65).
+    pub fn holds_loan(&self, id: ThreadId) -> bool {
+        self.rec(id).filter(|rec| !rec.idle).is_some_and(|rec| rec.settings.lock().lent.is_some())
+    }
+
     /// The priority `id` runs at now: its own, or one lent to it.
     pub fn running_priority(&self, id: ThreadId) -> Option<Priority> {
         self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().priority)
@@ -3944,7 +3949,9 @@ mod tests {
         assert_eq!(next(&s), 1);
         assert_eq!(s.queued(), [2, 3]);
         // A call from a thread at -5 is taken by 3: it is lent -5.
+        assert!(!s.holds_loan(3));
         assert!(s.lend(3, Some(-5), 0));
+        assert!(s.holds_loan(3) && !s.holds_loan(1) && !s.holds_loan(IDLE));
         assert_eq!(s.queued(), [3, 2], "the server did not move ahead of the busy one");
         assert!(s.take_reschedule(0), "the server waits behind a running thread less important than its loan");
         assert_eq!(next(&s), 3);
