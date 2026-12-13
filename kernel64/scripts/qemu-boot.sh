@@ -389,8 +389,13 @@ if [ $finished -eq 0 ]; then
             press "$key"
             sleep 0.05
         done
-        # Wait until the last line typed has run.
-        if ! has_run 100; then
+        # Wait until the last line typed has run. One typed to a program
+        # (debug-test's `x 0 1`) never has a "ran" of its own: if the
+        # shell has run any line since that Enter - the program's own,
+        # ended - the machine answers, and is sent no report's keys and
+        # NMI (the NMI's "CPU EXCEPTION" failed a debug64-test whose
+        # every step had passed: night-b8, 2026-12-13).
+        if ! has_run 100 && [ "$(grep -c '\[shell\] ran' "$LOG")" -le "$ran_before" ]; then
             echo "qemu-boot: the last line typed did not run (each CPU's registers: $LOG.cpus)" >&2
             cpus_now
         fi
