@@ -15,8 +15,9 @@
 # sound whose frames repeat at a period - its pitch - and the synthesizer's
 # is about 115 Hz, falling over each phrase; a beep, noise or silence is
 # not that. At least two utterances (`say`'s and the reader's), voiced
-# for 1.5 s at least, at a median pitch of 90 to 145 Hz; the first as
-# long as `say` said it made, within a quarter.
+# for 1.5 s at least, at a median pitch of 90 to 145 Hz; together as
+# long as what the card played, within a fifth, and that no shorter than
+# what was said whole.
 #
 #   usage: speech-test.sh IMAGE DISK LOG
 #
@@ -73,19 +74,33 @@ grep -aE '\[(display|term)\] the screen reader has no voice|\[speaker\] (no soun
 # What was said, in ms: say's, then the screen reader's.
 said=$(grep -aEo '^say: [0-9]+ ms|\[speaker\] said: [0-9]+ ms' "$LOG.text" | grep -aEo '[0-9]+ ms' | grep -aEo '[0-9]+' | paste -sd+ -)
 python3 -I "$HERE/speech-wav.py" "$LOG.wav" > "$LOG.voice" 2>&1 || fail "the recording could not be read"
-python3 -I - "$LOG.voice" "$said" <<'PY' || fail "the recording does not hold the voice (see $LOG.voice)"
+python3 -I - "$LOG.voice" "$said" "$LOG.text" <<'PY' || fail "the recording does not hold the voice (see $LOG.voice)"
 # The utterances, end to end: QEMU's wav recording holds only what the
 # card played, and the speaker starts its stream for each utterance and
 # stops it after, so the silences between them are not in the file - say's
 # 1531 ms and the screen reader's 2653 and 1122 were one utterance of
-# 5360 ms (desktop-2's night test, 2026-12-07). So: their whole length,
-# within a quarter of what say and the speaker said they made, voiced for
-# 1.5 s at least, at a man's pitch.
+# 5360 ms (desktop-2's night test, 2026-12-07). So: their whole length
+# is compared. Not with what say and the speaker said they made, as it
+# was: an utterance cut off by newer text is heard until then, and
+# recorded, and nobody says how long it was (night-c1: 1.3 s of one,
+# 6040 ms recorded where 4773 were said whole). With what the card
+# played, as the audio driver counts it each time its stream stops,
+# within a fifth (the quiet at an utterance's ends is played and not
+# heard: 4320 of 4773 ms in two runs, 6040 of 6234 in that one); and the
+# card must have played all that was said whole. Voiced for 1.5 s at
+# least, at a man's pitch.
 import re, sys
 text, said = open(sys.argv[1]).read(), sum(int(n) for n in sys.argv[2].split("+"))
+played, per_ms = 0, None
+for line in open(sys.argv[3], errors="replace"):
+    if m := re.match(r"\[audio\] playing: (\d+) Hz, (\d+) channel\(s\)(?:, (\d+)-bit)?$", line):
+        per_ms = int(m[1]) * int(m[2]) * (int(m[3] or 16) // 8) / 1000
+    elif m := re.match(r"\[audio\] played (\d+) bytes", line):
+        played += int(m[1]) / per_ms  # no "playing" before it: an error, so a failure
 utterances = [int(m) for m in re.findall(r"utterance at \d+ ms: (\d+) ms", text)]
 voiced, pitch = map(int, re.search(r"voiced: (\d+) ms, median pitch (\d+) Hz", text).groups())
 ok = utterances and voiced >= 1500 and 90 <= pitch <= 145
-ok = ok and abs(sum(utterances) - said) <= said / 4
+ok = ok and abs(sum(utterances) - played) <= played / 5 and played >= said * 0.98
+print(f"recorded {sum(utterances)} ms, played {played:.0f} ms, said whole {said} ms")
 sys.exit(0 if ok else 1)
 PY
