@@ -98,11 +98,16 @@ HOW=
 if [ "${NONCOHERENT:-0}" = 1 ]; then
     # QEMU writes out the tree it would make, for aarch64-boot.sh's
     # machine; the copy without the bridge's "dma-coherent" is passed on.
-    qemu-system-aarch64 -M "virt$GIC_MACHINE" -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2>/dev/null \
-        || fail "QEMU did not write out its device tree"
-    python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent \
-        || fail "the tree without the bridge's dma-coherent could not be made"
-    TREE="-dtb $LOG.noncoherent.dtb"
+    # One for each number of CPUs booted (`boot`): the kernel starts the
+    # CPUs its tree names, and NVMe's boot has 4 (night-b19: with the one
+    # tree of 1 CPU, every one of its interrupts was CPU 0's).
+    for cpus in 1 4; do
+        qemu-system-aarch64 -M "virt$GIC_MACHINE" -smp $cpus -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt-$cpus.dtb" 2>/dev/null \
+            || fail "QEMU did not write out its device tree"
+        python3 -I "$HERE/dtb-without.py" "$LOG.virt-$cpus.dtb" "$LOG.noncoherent-$cpus.dtb" pcie@10000000 dma-coherent \
+            || fail "the tree without the bridge's dma-coherent could not be made"
+    done
+    TREE="-dtb $LOG.noncoherent-"
     BRIDGE='devices do NOT see the caches: their DMA memory uncached'
     HOW=", on a bridge whose devices do not see the caches (their DMA memory uncached)"
 fi
@@ -126,7 +131,8 @@ typed="$typed $(keys 'echo == end ==') ret ~"
 echo "Booting AArch64 four times with the disk on PCI: AHCI, NVMe, a USB stick on xHCI and a legacy virtio disk$HOW (logs: $LOG.ahci, $LOG.nvme, $LOG.usb, $LOG.legacy)..."
 boot() { # boot NAME QEMU_ARGS [CPUS]
     cp "$DISK" "$DISK.$1" || fail "cannot copy the disk"
-    SLOTS="${3:-1}" KEYS="$typed" MACHINE="$GIC_MACHINE$SMMU_MACHINE" QEMU_ARGS="-smp ${3:-1} $2 $TREE" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
+    tree="${TREE:+$TREE${3:-1}.dtb}"
+    SLOTS="${3:-1}" KEYS="$typed" MACHINE="$GIC_MACHINE$SMMU_MACHINE" QEMU_ARGS="-smp ${3:-1} $2 $tree" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.$1" 90 > /dev/null 2>&1
 }
 boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0 $EDU" &
 AHCI=$!
