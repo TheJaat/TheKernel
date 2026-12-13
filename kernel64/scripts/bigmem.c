@@ -92,6 +92,9 @@ static void reserved(void)
         big[at] = (char)(at / PAGE);
     unsigned long grew = __taaj_memory_used() - before;
     check(grew >= 64 * MiB && grew < 66 * MiB, "touching 64 MiB of it took 64 MiB");
+    if (grew < 64 * MiB || grew >= 66 * MiB)
+        printf("bigmem: touching 64 MiB took %lu KiB (%lu KiB before, %lu KiB now)\n", grew / 1024,
+               before / 1024, __taaj_memory_used() / 1024);
     int kept = 1;
     for (unsigned long at = 0; at < 64 * MiB; at += PAGE)
         kept &= big[at] == (char)(at / PAGE);
