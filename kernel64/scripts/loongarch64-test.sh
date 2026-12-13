@@ -55,6 +55,11 @@ boot() {
     name=$1
     shift
     log=$OUT/$name.log
+    # The last run's log must be gone before QEMU starts in the background:
+    # the shell empties it only in the child, and a look before that read the
+    # old run's last line, took this boot for finished and stopped it after a
+    # second (riscv64-test's fault boots, the night test of 2026-12-12).
+    rm -f "$log" "$log.text"
     # The kernel switches the machine off itself; the timeout is for a
     # kernel that does not get that far.
     if ! timeout 120 qemu-system-loongarch64 -M virt -m 512M -nographic -no-reboot "$@" -kernel "$ELF" > "$log" 2>&1; then
@@ -109,6 +114,7 @@ fault() {
     (cd "$HERE" && CARGO_TARGET_DIR=$dir cargo build --release --quiet --target $TARGET --features "$name")
     python3 "$HERE/scripts/fill-symbols.py" "$dir/$TARGET/release/kernel64" > /dev/null
     log=$OUT/$name.log
+    rm -f "$log" "$log.text"
     qemu-system-loongarch64 -M virt -m 512M -nographic -no-reboot -kernel "$dir/$TARGET/release/kernel64" > "$log" 2>&1 &
     qemu=$!
     waited=0

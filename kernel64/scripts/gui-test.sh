@@ -264,7 +264,12 @@ steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify hup in the pane' H
 steps="$steps ctrl-shift-w see:pane,1,closed see:hup,in,the,pane"
 # The light theme (K231, term-4): the terminal's own colours dark on pale,
 # drawn again in them; and dark again.
-steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on !screendump,$LOG.light.ppm"
+steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on"
+# The terminal says so before it has drawn in them, and emulated the
+# drawing takes longer than a picture: one was taken with a quarter of
+# the rows pale (aarch64-gui-test, night-b8). The same picture is taken
+# again, 0.2 s apart; the last is looked at.
+for _ in 1 2 3 4 5 6 7 8; do steps="$steps !screendump,$LOG.light.ppm"; done
 steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
 # xterm's mouse reports (K273): with 1000 set, a click in the terminal
 # is the program's - here the shell's own raw read (`stty raw 2`), which
@@ -327,12 +332,14 @@ steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret
 # A wallpaper (K231, desktop-13), after that - it changes every desktop
 # pixel the checks above count on. x86_64 only: the picture is the web
 # site's (put-site), which only that disk has. Alt+Tab goes to the next
-# window by number, round from calc (the highest) to the terminal (1).
+# window by number, round from calc (8, the highest) to counter (6),
+# then the terminal - 7 since the display's crash above, not 1 (night-b8:
+# one Alt+Tab had `view ...` typed into counter).
 # view's `w` gives the display its picture, `W` takes it away. Each wait
 # is for a line only this step makes (view is not run before it). Two
 # pictures of each state: the frame may follow its log line.
 if [ "$ARCH" = x86_64 ]; then
-    steps="$steps alt-tab $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
+    steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7 $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
     steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
     steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
 fi
@@ -524,7 +531,7 @@ said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's f
 awk '/a mouse report for the program: release/ { r = 1 } r && /ran "stty raw 2"/ { found = 1 } END { exit !found }' "$LOG" || fail "stty raw 2 did not end with the click's two reports (K273)"
 said '\[display\] notification: bye from the trap' "a terminal's shell ended without running its EXIT trap (shell-6)"
 said '\[term\] found "printf": line [0-9]+ of [0-9]+, column [0-9]+, [1-9][0-9]* in sight' "the search's matches in sight were not counted for highlighting (term-10)"
-said '\[term\] window [0-9]*: pane 2 has the keys (Right)' "Ctrl+Shift+Right did not give pane 2 the keys (term-9)"
+said '\[term\] window [0-9]*: pane 2 has the keys \(Right\)' "Ctrl+Shift+Right did not give pane 2 the keys (term-9)"
 grep -ac 'pane 1 has the keys (Left)' "$LOG" | grep -qx 1 || fail "Ctrl+Shift+Left gave pane 1 the keys other than once: at the window's edge the keys stay (term-9)"
 said '\[term\] window [0-9]*: split 0 moved to' "Alt+Shift+Right did not move the line between the panes (term-11)"
 [ "$(grep -ac '\[term\] window [0-9]*: split 0 moved to' "$LOG")" -eq 2 ] || fail "Alt+Shift+Right and Left did not each move the line once (term-11)"
@@ -533,11 +540,16 @@ back=$(grep -a '\[term\] window [0-9]*: split 0 moved to' "$LOG" | tail -1 | sed
 # Back at 50%: the even split's size, rounded as `split_at` rounds.
 [ -n "$first" ] && [ "$back" = "$(( (first + 1) / 2 ))" ] || fail "Alt+Shift+Left did not put the line back in the middle ($back of $first pixels) (term-11)"
 said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
-said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
-said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
-said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC = (term-12)"
+# What the shell says of the bytes is in the PC's log alone: on AArch64
+# the log is a screen too, and a shell with a window of its own writes
+# there only (`tell`). Its waits for "reading" and "raw:" run out there,
+# and are the pauses the keys need (night-b8: never booted before).
+shell_said() { [ "$ARCH" = aarch64 ] || said "$1" "$2"; }
+shell_said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
+shell_said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
+shell_said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC = (term-12)"
 said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
-said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
+shell_said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
@@ -629,7 +641,10 @@ echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "cou
 # stay clear - otherwise the colour check would test the wrong thing.
 sed -n '1,/\[display\] asked to crash/p' "$LOG" | python3 -I -c '
 import re, sys
-log = sys.stdin.read()
+# Up to the picture: the counter for the crash, window 6, is started
+# right after it, and stays (counted as open here, it failed every run:
+# night-b8).
+log, _, _ = sys.stdin.read().rpartition("[shell] line: \"counter &\"")
 opened = set(re.findall(r"\[display\] window (\d+) \"[^\"]*\" opened", log))
 closed = set(re.findall(r"\[display\] window (\d+) closed", log))
 left = sorted(opened - closed - {"1"})
@@ -866,7 +881,9 @@ if [ "$ARCH" = x86_64 ]; then
     # after it waits on a log line, so the link has been read by then.
     printf 'see \033]8;;file:///docs/hidden-address\033\\linktext\033]8;;\033\\ after\n' > "$LOG.osc8"
     "$TFSTOOL" put "$DISK" osc8 "$LOG.osc8" > /dev/null || fail "cannot put osc8 on the disk (term-24)"
-    OSC_KEYS="$(keys 'cat osc8') ret $(keys 'cat osc7') ret see:said,its,directory $(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
+    # By their whole names: the pane with the keys is one put back in
+    # /bin, not in / (term-18; night-b8).
+    OSC_KEYS="$(keys 'cat /osc8') ret $(keys 'cat /osc7') ret see:said,its,directory $(keys 'cat /osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat /osc') ret see:set,the,clipboard:,5,bytes"
     LAYOUT="$LOG.layout"
     echo "Booting again: the terminal opens the panes it kept (log: $LAYOUT)..."
     DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \
@@ -886,7 +903,9 @@ if [ "$ARCH" = x86_64 ]; then
     grep -a '\[term\] layout:' "$LOG" && fail "the kept layout was refused (term-15)"
     said '\[term\] window 1: pane [0-9]+.s program said its directory \(5 bytes\)' "the terminal did not record the directory OSC 7 said, /docs (term-23)"
     grep -aq 'program said a directory that is not one' "$LOG" && fail "another machine's OSC 7 directory reached the terminal's check (term-23)"
-    grep -aq 'hidden-address' "$LOG" && fail "a link's address (OSC 8) was logged or shown as text (term-24)"
+    # The terminal's and the display's own lines: what cat writes is in
+    # the PC's log as it is, its escapes and the address among it.
+    grep -aEq '^\[(term|display)\].*hidden-address' "$LOG" && fail "the terminal logged a link's address (OSC 8) (term-24)"
     said '\[term\] window 1: pane [0-9]+.s title: "osc title"' "the terminal did not take OSC 2's title, cleaned of its bidi override (term-17)"
     said '\[term\] window 1: pane [0-9]+.s program asked to set the clipboard \(5 bytes\): refused' "OSC 52 was not refused while terminal.clipboard-write was not allow (term-17)"
     said '\[term\] window 1: pane [0-9]+.s program set the clipboard: 5 bytes' "OSC 52 did not set the clipboard once allowed (term-17)"

@@ -126,6 +126,54 @@ start_qemu() {
     qemu=$!
 }
 
+# Where each CPU is, in $LOG.cpus, for a machine that stopped answering:
+# a CPU spinning on a lock, halted, or in a program. Twice, a second
+# apart - a CPU at the same place both times is stuck there.
+# (devices-irq-dma's bug 3 left nothing else to go by.)
+cpus_now() {
+    for n in 1 2; do
+        echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
+        echo "--" >> "$LOG.cpus"
+        sleep 1
+    done
+    # K?-cat-stall: more than where each CPU is (no stall had left
+    # any of it yet). All of it in $LOG.stall, the log untouched:
+    # - every register of every CPU - RFLAGS says whether it
+    #   takes interrupts, CR3 whose memory it is in;
+    # - the interrupt controllers: the PIC and each CPU's local
+    #   APIC (a request waiting, or masked: COM1's IRQ 4, a
+    #   cross-CPU interrupt), and how many of each came;
+    # - the kernel's own state dump (K222, Ctrl+Alt+SysRq, once
+    #   debug-1 is in): every CPU's backtrace and every thread's
+    #   state, if the keyboard's driver can still run;
+    # - if no dump came, an NMI, which debug-1's kernel answers
+    #   with the same dump from every CPU - one the keyboard
+    #   cannot reach (a CPU stuck with interrupts off).
+    # The test has failed already; none of this changes its result.
+    {
+        echo "== info registers -a"
+        echo "info registers -a" | nc -U -N "$MONITOR"
+        echo "== info pic"
+        echo "info pic" | nc -U -N "$MONITOR"
+        echo "== info irq"
+        echo "info irq" | nc -U -N "$MONITOR"
+        n=0
+        while [ $n -lt "${SMP:-4}" ]; do
+            echo "== info lapic (CPU $n)"
+            printf 'cpu %d\ninfo lapic\n' $n | nc -U -N "$MONITOR"
+            n=$((n + 1))
+        done
+    } > "$LOG.stall" 2>&1
+    dumps=$(grep -ac '^\[dump\] done' "$LOG")
+    press ctrl-alt-sysrq
+    sleep 2
+    if [ "$(grep -ac '^\[dump\] done' "$LOG")" -le "$dumps" ]; then
+        echo "nmi" | nc -U -N "$MONITOR" > /dev/null
+        sleep 2
+    fi
+    echo "qemu-boot: more on the stall in $LOG.stall, and any [dump] lines in $LOG" >&2
+}
+
 # True if QEMU has gone and the kernel never ran: not a byte on the
 # serial line, and the boot CPU reset only the two times every start
 # has (power-on, and the firmware's own reset). With several CPUs QEMU
@@ -354,54 +402,15 @@ if [ $finished -eq 0 ]; then
             press "$key"
             sleep 0.05
         done
-        # Wait until the last line typed has run.
-        if ! has_run 100; then
+        # Wait until the last line typed has run. One typed to a program
+        # (debug-test's `x 0 1`) never has a "ran" of its own: if the
+        # shell has run any line since that Enter - the program's own,
+        # ended - the machine answers, and is sent no report's keys and
+        # NMI (the NMI's "CPU EXCEPTION" failed a debug64-test whose
+        # every step had passed: night-b8, 2026-12-13).
+        if ! has_run 100 && [ "$(grep -c '\[shell\] ran' "$LOG")" -le "$ran_before" ]; then
             echo "qemu-boot: the last line typed did not run (each CPU's registers: $LOG.cpus)" >&2
-            # Where each CPU is, for a machine that stopped answering: a
-            # CPU spinning on a lock, halted, or in a program. Twice, a
-            # second apart - a CPU at the same place both times is stuck
-            # there. (devices-irq-dma's bug 3 left nothing else to go by.)
-            for n in 1 2; do
-                echo "info registers -a" | nc -U -N "$MONITOR" | grep -aE '^(CPU#|RIP=|RSP=|CS =)' >> "$LOG.cpus"
-                echo "--" >> "$LOG.cpus"
-                sleep 1
-            done
-            # K?-cat-stall: more than where each CPU is (no stall had left
-            # any of it yet). All of it in $LOG.stall, the log untouched:
-            # - every register of every CPU - RFLAGS says whether it
-            #   takes interrupts, CR3 whose memory it is in;
-            # - the interrupt controllers: the PIC and each CPU's local
-            #   APIC (a request waiting, or masked: COM1's IRQ 4, a
-            #   cross-CPU interrupt), and how many of each came;
-            # - the kernel's own state dump (K222, Ctrl+Alt+SysRq, once
-            #   debug-1 is in): every CPU's backtrace and every thread's
-            #   state, if the keyboard's driver can still run;
-            # - if no dump came, an NMI, which debug-1's kernel answers
-            #   with the same dump from every CPU - one the keyboard
-            #   cannot reach (a CPU stuck with interrupts off).
-            # The test has failed already; none of this changes its result.
-            {
-                echo "== info registers -a"
-                echo "info registers -a" | nc -U -N "$MONITOR"
-                echo "== info pic"
-                echo "info pic" | nc -U -N "$MONITOR"
-                echo "== info irq"
-                echo "info irq" | nc -U -N "$MONITOR"
-                n=0
-                while [ $n -lt "${SMP:-4}" ]; do
-                    echo "== info lapic (CPU $n)"
-                    printf 'cpu %d\ninfo lapic\n' $n | nc -U -N "$MONITOR"
-                    n=$((n + 1))
-                done
-            } > "$LOG.stall" 2>&1
-            dumps=$(grep -ac '^\[dump\] done' "$LOG")
-            press ctrl-alt-sysrq
-            sleep 2
-            if [ "$(grep -ac '^\[dump\] done' "$LOG")" -le "$dumps" ]; then
-                echo "nmi" | nc -U -N "$MONITOR" > /dev/null
-                sleep 2
-            fi
-            echo "qemu-boot: more on the stall in $LOG.stall, and any [dump] lines in $LOG" >&2
+            cpus_now
         fi
     elif [ -z "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && grep -q "framebuffer: .*handed to init" "$LOG"; then
         # Nothing to type: the screen is taken once the shell is up and
@@ -440,6 +449,10 @@ else
         fi
         # What was on the screen: the BIOS loader reports only there.
         echo "screendump $LOG.hang.ppm" | nc -U -N "$MONITOR" > /dev/null
+        # And where each CPU is: a boot that stopped between two lines of
+        # its self-tests left nothing else to go by (packages64-test, the
+        # night test of 2026-12-12).
+        cpus_now
         sleep 0.3
     else
         # -no-reboot: a triple fault resets the CPU, and QEMU quits.
