@@ -89,7 +89,9 @@ if [ "$MODE" = x86 ]; then
     boot pc-none 40 "$(keys 'poweroff') ret ~ $(keys 'echo still here') ret ~" "-machine pc,acpi=off" &
     # K15: the power button, pressed through QEMU's monitor once power
     # has armed it - the PIIX4 raises the SCI, as a PC's button would.
-    boot pc-button 60 "see:power,button:,armed !system_powerdown" "" &
+    # And once the shell is there: pressed before it had started, its
+    # SIGTERM found no handler yet (night-b19, on a fast boot).
+    boot pc-button 60 "see:power,button:,armed see:[shell],ready !system_powerdown" "" &
     # The q35's AHCI controller has no disk: its driver ends at once, five
     # times, and init gives up on it (checked below). The shell is ready
     # before that - typed at once, under load, `poweroff` came first, the

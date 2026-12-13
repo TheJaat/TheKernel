@@ -155,7 +155,9 @@ has pc stall '^disk: the driver will answer nothing for 3 s$' "ahci did not take
 has pc stall '\[ahci\] asked to stall' "ahci did not stall"
 has pc stall '\[init\] ahci has not answered for 2 s - stopping it' "init did not notice that ahci stopped answering"
 has pc stall '\[init\] ahci ended with code -1001 - restarting it' "init did not restart ahci"
-[ "$(grep -ac '^\[ahci\] AHCI 1\.0 controller' "$LOG.pc.text")" = 2 ] \
+# The system's disk twice. The second disk's line comes once: a restarted
+# ahci serves the system's alone (ahci-ports-3).
+[ "$(grep -ac '^\[ahci\] AHCI 1\.0 controller.*; disk on port 2: ' "$LOG.pc.text")" = 2 ] \
     || fail "pc: the restarted ahci did not take the controller over"
 has pc after '^0000  4a 41 46 53 ' "the restarted driver did not read sector 0 (TaajFS's JAFS)"
 has pc after '^disk check: all 10 checks passed$' "disk check failed through the restarted driver"

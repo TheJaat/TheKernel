@@ -745,7 +745,7 @@ if [ "$ARCH" = x86_64 ]; then
     # refused, and hangul kana started as [1] in its turn. `kill` waits
     # until the program has ended, so the next line starts only after.
     grep -aqF '[1] ime devanagari' "$LOG" || fail "ime devanagari was not job 1: kill 1 would not end it"
-    grep -aqF '[1] stopped  ime devanagari' "$LOG" || fail "kill 1 did not end ime devanagari"
+    grep -aqF '[1] killed  ime devanagari' "$LOG" || fail "kill 1 did not end ime devanagari"
     grep -aqF 'kill: no job' "$LOG" && fail "a kill found no such job"
     grep -aqF '[1] ime hangul kana' "$LOG" || fail "ime hangul kana did not start as job 1, devanagari's ended"
     said '\[ime\] hangul in window [0-9]+: Ctrl\+Space to turn it on, F8 for kana' "ime hangul kana did not start with both methods"

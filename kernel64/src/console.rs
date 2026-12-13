@@ -233,14 +233,24 @@ impl Write for Queued<'_> {
     }
 }
 
-/// Writes out everything queued, polled, now: before the kernel halts or
-/// resets the machine on purpose, when no interrupt will come to write it
-/// (console-fast-1).
+/// Writes out everything queued, polled, now, and waits until the port has
+/// sent it: before the kernel halts, resets the machine or switches it off
+/// on purpose, when no interrupt will come to write it (console-fast-1) -
+/// and what is still in the port's FIFO goes with the machine. The wait
+/// has an end: a port that never empties must not keep the machine on.
 #[allow(dead_code)] // the fault-test builds have no deliberate halt
 pub fn drain() {
     let mut log = QUEUE.lock();
     log.let_go();
     flush(&mut log, usize::MAX);
+    // 32 bytes at 115200 baud are 3 ms; a look at a port's register is at
+    // least 100 ns on a real machine, a microsecond or two on a virtual one.
+    for _ in 0..100_000 {
+        if crate::arch::console_empty() {
+            break;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// A message of the kernel's that has to wait: its pieces go where a

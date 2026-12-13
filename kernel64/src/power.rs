@@ -350,6 +350,9 @@ fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
         _ => return Err(abi::Error::InvalidArgument),
     };
     kprintln!("[psci] {}", if reset { "SYSTEM_RESET" } else { "SYSTEM_OFF" });
+    // Sent before the machine goes: queued for the port's interrupt, the
+    // line came out as "[p" (aarch64-power-test, night-b19).
+    crate::console::drain();
     let answer = crate::arch::smp::system_power(call, reset);
     // Still here: the firmware said no.
     kprintln!("[psci] the firmware refused: {:?}", kernel64::psci::cpu_on_result(answer));
@@ -382,5 +385,6 @@ pub fn offer(to_init: &Object) {
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
     kprintln!("[sbi] {}", if reset { "reset" } else { "off" });
+    crate::console::drain(); // as above
     crate::arch::smp::system_power(reset)
 }
