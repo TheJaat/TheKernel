@@ -71,7 +71,7 @@ wait_for() { # wait_for PATTERN SECONDS
 wait_for "taaj:/> " 300
 sleep 2
 printf 'primes 50\r' >&3
-wait_for "^primes exited with code" 60
+wait_for '"primes" exited with code' 60
 printf 'cat welcome\r' >&3
 wait_for "^Hello from the host" 30
 exec 3>&-

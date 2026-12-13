@@ -44,7 +44,9 @@ shell_boot() {
     sleep 2
     printf 'primes 50\r' >&3
     waited=0
-    until grep -aq "^primes exited with code" "$log" 2>/dev/null || [ $waited -ge 60 ]; do
+    # The kernel's line ([process] N "primes" exited with code 0): the
+    # shell says nothing of a program that ends with 0 (night-b19-fix-14).
+    until grep -aq '"primes" exited with code' "$log" 2>/dev/null || [ $waited -ge 60 ]; do
         sleep 1
         waited=$((waited + 1))
     done
@@ -62,7 +64,7 @@ shell_boot() {
     for want in "[fs] ready: TaajFS on the disk" \
         "[init] started primes for the shell, from a file" \
         "primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47" \
-        "primes exited with code 0" \
+        '"primes" exited with code 0' \
         "Hello from the host"; do
         grep -qF "$want" "$log.text" || { echo "riscv64-disk-test: shell: missing: $want - see $log"; failed=1; return; }
     done
