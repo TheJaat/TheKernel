@@ -31,6 +31,7 @@ pub mod channel;
 pub mod devicetree;
 pub mod display;
 pub mod elf;
+pub mod ends;
 pub mod exec;
 pub mod job;
 pub mod fwcfg;

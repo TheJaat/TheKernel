@@ -93,8 +93,10 @@ grep -aq 'panicked at' "$LOG.text" && fail "rustc panicked: $(grep -a -A1 'panic
 grep -aq '^error' "$LOG.text" && fail "rustc said: $(grep -a '^error' "$LOG.text" | head -1)"
 [ "$(grep -ac '"rustc" exited with code 0$' "$LOG.text")" = 2 ] || fail "rustc did not end with 0 both times"
 
-# rustc -vV: the lines from its first to LLVM's.
-sed -n '/^rustc 1\.100\.0 /,/^LLVM version: /p' "$LOG.text" > "$WORK/version"
+# rustc -vV: the lines from its first to LLVM's, without a service's line
+# that came between them ("[net] IPv6: the router is fe80::2", the night
+# test of 2026-12-12: rustc's own seven lines were right).
+sed -n '/^rustc 1\.100\.0 /,/^LLVM version: /p' "$LOG.text" | grep -avE '^\[[a-z0-9]+\] ' > "$WORK/version"
 cmp -s "$WORK/version" "$WORK/host/version" \
     || fail "rustc -vV on TheTaaJ is not the host's: $(diff "$WORK/host/version" "$WORK/version" | grep '^[<>]' | head -2 | tr '\n' ' ')"
 
