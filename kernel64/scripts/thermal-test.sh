@@ -146,7 +146,9 @@ STEPS="see~~:GPE: ~ !device_add,$CPU_TYPE+socket-id=3+core-id=0+thread-id=0 see~
 $(keys 'service restart settingsd') ret see:settingsd,has,gone see:watched,again ~ \
 $(keys 'setting set power.button nothing') ret see:on,a,press:,nothing ~ !system_powerdown see:nothing,is,done \
 $(keys 'setting set power.button reboot') ret see:is,no,action ~ $(keys 'setting set power.button off') ret ~ !system_powerdown"
-SLOTS=2 SMP="2,maxcpus=4" DISK=$DISK KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.5" 180 > /dev/null 2> "$LOG.5.err"
+# Four sockets, said: QEMU makes "2,maxcpus=4" one socket of four cores,
+# and refuses a CPU for socket 3.
+SLOTS=2 SMP="2,maxcpus=4,sockets=4,cores=1" DISK=$DISK KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.5" 180 > /dev/null 2> "$LOG.5.err"
 has "$LOG.5" '^\[acpi\] power: .*, GPE0 0x[0-9a-f]+ \([0-9]+ bytes\)' "the kernel did not hand GPE0"
 has "$LOG.5" '^\[power\] GPE: [0-9]+ enabled, by the SCI: .*0x02 \\_GPE\._E02 \(edge\)' "power did not enable _E02's GPE"
 has "$LOG.5" '^\[power\] GPE 0x02: \\_GPE\._E02 (run|failed .*), by the SCI$' "the CPU's GPE did not come by the SCI"

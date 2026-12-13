@@ -55,10 +55,14 @@ fail() {
 }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
+# The bridge goes before the disk behind it: QEMU makes its devices in the
+# order given, and qemu-boot.sh puts the disk's before QEMU_ARGS ("Bus 'br'
+# not found", night-b19: no boot had been tried).
+BRIDGE="pcie-pci-bridge,id=br,bus=pcie.0,addr=0x8"
 echo "Booting a q35 with an e1000, the disk and an xHCI behind a PCI bridge, all without MSI (log: $LOG)..."
-DISK="$DISK" DISK_DEVICE="virtio-blk-pci,disable-modern=on,vectors=0,bus=br,addr=0x2" \
+DISK="$DISK" DISK_DEVICE="$BRIDGE -device virtio-blk-pci,disable-modern=on,vectors=0,bus=br,addr=0x2" \
     KEYS="see~~:this,machine,is" SMP=2 SLOTS=2 \
-    QEMU_ARGS="-machine q35 -bios $OVMF -device pcie-pci-bridge,id=br,bus=pcie.0,addr=0x8 -netdev user,id=n0 -device e1000,netdev=n0,bus=br,addr=0x1 -device qemu-xhci,id=xhci,msi=off,msix=off,bus=br,addr=0x3 -device usb-kbd,bus=xhci.0" \
+    QEMU_ARGS="-machine q35 -bios $OVMF -netdev user,id=n0 -device e1000,netdev=n0,bus=br,addr=0x1 -device qemu-xhci,id=xhci,msi=off,msix=off,bus=br,addr=0x3 -device usb-kbd,bus=xhci.0" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG" 120 > "$LOG.out" 2>&1
 tr -d '\r' < "$LOG" > "$LOG.clean"
 has() { grep -aEq "$1" "$LOG.clean" || fail "$2"; }
@@ -81,9 +85,9 @@ grep -aE '^\[init\] usb .*giving up' "$LOG.clean" && fail "init gave usb up"
 
 MODERN="$LOG.modern"
 echo "Booting a q35 with a modern-only virtio disk, a virtio GPU and a modern-only virtio card, all without MSI-X, behind a PCI bridge (log: $MODERN)..."
-DISK="$DISK" DISK_DEVICE="virtio-blk-pci,disable-legacy=on,disable-modern=off,vectors=0,bus=br,addr=0x3" \
+DISK="$DISK" DISK_DEVICE="$BRIDGE -device virtio-blk-pci,disable-legacy=on,disable-modern=off,vectors=0,bus=br,addr=0x3" \
     KEYS="see~~:[gpu],on,its,pin,now $(keys 'echo pin') ret ~ see:[gpu],a,flush,on,its,pin,shown" SMP=2 SLOTS=2 \
-    QEMU_ARGS="-machine q35 -bios $OVMF -vga none -device pcie-pci-bridge,id=br,bus=pcie.0,addr=0x8 -device virtio-gpu-pci,vectors=0,bus=br,addr=0x4 -netdev user,id=n0 -device virtio-net-pci,disable-legacy=on,disable-modern=off,vectors=0,netdev=n0,bus=br,addr=0x5" \
+    QEMU_ARGS="-machine q35 -bios $OVMF -vga none -device virtio-gpu-pci,vectors=0,bus=br,addr=0x4 -netdev user,id=n0 -device virtio-net-pci,disable-legacy=on,disable-modern=off,vectors=0,netdev=n0,bus=br,addr=0x5" \
     "$HERE/qemu-boot.sh" "$ISO" "$MODERN" 120 > "$MODERN.out" 2>&1
 tr -d '\r' < "$MODERN" > "$MODERN.clean"
 LOG=$MODERN

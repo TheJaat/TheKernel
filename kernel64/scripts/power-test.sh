@@ -188,7 +188,7 @@ else
     # script ends QEMU as soon as the keys are typed, which would be
     # before the machine has switched off - or started again.
     KEYS="$(keys 'poweroff') ret /" SLOTS=2 QEMU_ARGS="-smp 2" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.off" 40 > /dev/null 2>&1 &
-    KEYS="$(keys 'reboot') ret /" SLOTS=2 QEMU_ARGS="-smp 2 -action reboot=reset" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.reboot" 60 > /dev/null 2>&1 &
+    KEYS="$(keys 'reboot') ret see~~:[kernel],idle" SLOTS=2 QEMU_ARGS="-smp 2 -action reboot=reset" "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.reboot" 60 > /dev/null 2>&1 &
     wait
     for machine in off reboot; do
         has "$LOG.$machine" '^\[psci\] power: SYSTEM_OFF and SYSTEM_RESET - handed to init$' "the kernel did not hand on a power handle"
