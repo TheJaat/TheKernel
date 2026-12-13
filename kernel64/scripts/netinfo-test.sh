@@ -95,6 +95,12 @@ has() { # has PATTERN WHY
     grep -aEq "$1" "$LOG.text" || fail "$2"
 }
 F=$(echo "$FAR" | sed 's/\./\\./g')
+# A line of the route table, not a route command as typed: the echo of a
+# typed "route add ..." or "route default none" starts with "route" too,
+# and lands alone on its line when the kernel writes after the prompt
+# (night-c1, aarch64: "taaj:/bin> [net] IPv6: ..." then "route default
+# none"). A table line always says how its network is reached.
+TABLE='^route +[^ ]+ +(by way of|straight on) '
 
 has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
@@ -114,7 +120,7 @@ WANT="answered|route: no default on 0|no route|netinfo: refused: only a program 
 
 # The table with the route set, the longest first.
 has "^route +$F/32 +by way of 10\.0\.2\.2 on 0, admin$" "route did not show the route set, an admin's"
-LINES=$(grep -aE '^route +' "$LOG.text" | sed -n '/\/32 /,$p' | head -2 | sed -E 's/ +/ /g' | tr '\n' '|')
+LINES=$(grep -aE "$TABLE" "$LOG.text" | sed -n '/\/32 /,$p' | head -2 | sed -E 's/ +/ /g' | tr '\n' '|')
 [ "$LINES" = "route $FAR/32 by way of 10.0.2.2 on 0, admin|route 10.0.2.0/24 straight on 0, link|" ] \
     || fail "the route set is not first in the table, before the card's network: $LINES"
 # The service's own account of each change; none for the refused one.
@@ -125,7 +131,7 @@ has "^\[net\] interface 0's router is 10\.0\.2\.3 from now on$" "the service did
 has "^\[net\] interface 0's router is its lease's again: 10\.0\.2\.2$" "the service did not go back to the lease's router"
 # Each default the table showed, in order: the lease's, the admin's (on
 # x86_64 after a new lease), the lease's again.
-DEFAULTS=$(grep -aE '^route +default ' "$LOG.text" | sed -E 's/^route +default +by way of ([0-9.]+) on 0, (dhcp|admin)$/\2 \1/' | tr '\n' '|')
+DEFAULTS=$(grep -aE '^route +default +by way of ' "$LOG.text" | sed -E 's/^route +default +by way of ([0-9.]+) on 0, (dhcp|admin)$/\2 \1/' | tr '\n' '|')
 [ "$DEFAULTS" = "dhcp 10.0.2.2|admin 10.0.2.3|dhcp 10.0.2.2|" ] || fail "the defaults shown were not the lease's, the admin's, the lease's: $DEFAULTS"
 if [ "$ARCH" = x86_64 ]; then
     has '^\[net\] the link is down' "the link was not dropped"
@@ -137,5 +143,5 @@ if [ "$ARCH" = x86_64 ]; then
         || fail "after the new lease, the table did not show the admin's router"
 fi
 [ "$(grep -acE '^\[net\] a route set' "$LOG.text")" = 1 ] || fail "a route was set more than once: the refused one too?"
-grep -aE '^interface |^route |^\[net\] (a route|the route|no router|interface 0|the router an admin|this machine is .* again)' "$LOG.text" | head -24
+grep -aE "^interface |$TABLE|^\\[net\\] (a route|the route|no router|interface 0|the router an admin|this machine is .* again)" "$LOG.text" | head -24
 echo "$ARCH: netinfo showed the interface and the table, each line's origin; a route set by net.admin's program carried a ping the default no longer did, and with it taken away the ping had no route; an admin's router outlasted a new lease (x86_64), and let go was the lease's again; netinfo, given only net, was refused"
