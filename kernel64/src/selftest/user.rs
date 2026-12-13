@@ -393,10 +393,13 @@ pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device:
         // busy one the driver runs late, and many requests finish before
         // it unmasks the line: 9, 10 and 34 interrupts in a run under
         // `make test64`'s load, three times (K?-disk-interrupts, journal
-        // entry 250). What this checks is that the driver waits for the
-        // disk's interrupts - one that never unmasked the line would get
-        // one at most - so 5 a run is the bound.
-        assert!(first >= 5 && second >= 5, "the disk interrupted {first} and {second} times: the driver is not waiting for it");
+        // entry 250) - and once 3 in a run, on a host busier still, which
+        // the bound then, 5, made a panic (test-races-1). What this checks
+        // is that the driver waits for the disk's interrupts: one that
+        // never unmasked the line would get one at most. So 2 a run is
+        // the bound: it finds that fault, and no busy host is mistaken
+        // for it.
+        assert!(first >= 2 && second >= 2, "the disk interrupted {first} and {second} times: the driver is not waiting for it");
     }
     kprintln!(
         "[selftest] disk: blk and blkcheck, twice on one device - every check passed; {} interrupts passed to the driver; nothing leaked",
