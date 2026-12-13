@@ -90,6 +90,10 @@ IMAGEDASK=${IMAGEDASK:?the imagedask program, built for $ARCH}
 MAPLATE=${MAPLATE:?the maplate program, built for $ARCH}
 PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
 C_DIR=${C_DIR:?the C build directory, with libc.so and dynamic/ (tools/build-libc-so.sh)}
+# Made absolute: the dynamic program's make below runs in $WORK, and the
+# Makefile gives a relative build/c (night-b19-fix-9: pkgtool "build/c/libc.so:
+# No such file or directory").
+C_DIR=$(cd "$C_DIR" && pwd) || { echo "imaged-test: no C build directory" >&2; exit 1; }
 for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
