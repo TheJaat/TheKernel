@@ -79,10 +79,10 @@ said() {
     grep -aEq "$1" "$LOG" || fail "$2"
 }
 
-# keys WORDS: lower-case letters and spaces as key names.
-keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/_/spc/g'
-}
+# keys WORDS: as key names.
+# (By key-names.py: `edit +2:3 utf8` has keys of other names - a "+" sent
+# as it stands is refused, and nothing of it typed.)
+keys() { python3 -I "$HERE/key-names.py" "$1"; }
 
 # The pointer, as in gui-test.sh.
 if [ "$ARCH" = aarch64 ]; then
