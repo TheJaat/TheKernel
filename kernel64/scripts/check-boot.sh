@@ -382,7 +382,10 @@ if [ -n "${EXPECT:-}" ]; then
     # logd, fs and the disk's driver, each holding its part of the
     # request: logd one handle, fs and the driver two each, two channels
     # in all (K?-ps-channels: the two tables showed exactly this, once
-    # at the first `ps` and once at the last). That difference, and only
+    # at the first `ps` and once at the last). The driver holds one, not
+    # two, while it flushes: a flush lends it no memory, so it has only
+    # the channel to answer on (night-c2, intremap64-test's first `ps`:
+    # logd +1, fs +2, blk +1, two channels). That difference, and only
     # it - the same processes and threads, nobody else's handles changed
     # - is let through, and said.
     in_flight=$(tr -d '\r' < "$LOG" | awk '
@@ -400,7 +403,7 @@ if [ -n "${EXPECT:-}" ]; then
                 if (c == 0) continue
                 if (name == "logd" && c == s) { logd = 1; continue }
                 if (name == "fs" && c == 2 * s) { fs = 1; continue }
-                if (name ~ /^(blk|ahci|nvme|usb)$/ && c == 2 * s && driver == "") { driver = name; continue }
+                if (name ~ /^(blk|ahci|nvme|usb)$/ && (c == 2 * s || c == s) && driver == "") { driver = name; continue }
                 exit
             }
             if (logd && fs && driver != "") print (s > 0 ? "the last" : "the first") " ps, through logd, fs and " driver
