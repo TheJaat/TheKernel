@@ -1124,8 +1124,12 @@ fn report_platform(p: &arch::platform::Report) {
     // tsc-3: how many PIT windows were taken, how many came clean (the
     // vCPU not stopped at their start or end), and how far apart the
     // kept ones were.
-    let (taken, short, long, spread) = arch::platform::pit_windows();
-    let source = alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm");
+    // night-c2: and when a length had no clean window - a host too busy
+    // to leave the vCPU alone for 5 or 25 ms, 8 times over - that the
+    // PIT's figure above is rough (check-boot.sh reads the words).
+    let (taken, short, long, spread, rough) = arch::platform::pit_windows();
+    let rough = if rough { ", none clean: the PIT's rate is rough" } else { "" };
+    let source = alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm{rough}");
     kprintln!(
         "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
         p.timer_hz,

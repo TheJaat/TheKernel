@@ -247,12 +247,17 @@ const TRIES: usize = 8;
 static TRIED: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static SPREAD: AtomicU64 = AtomicU64::new(0);
+/// Whether one of the lengths had no clean window at all (night-c2): what
+/// was kept is then every window, spoilt ones too, and the PIT's rate is
+/// only rough.
+static ROUGH: AtomicBool = AtomicBool::new(false);
 
 /// (windows taken of each length, clean short ones kept, clean long ones
-/// kept, the spread of the kept ones' rates in ppm): for the boot log.
-pub fn windows_kept() -> (u64, u64, u64, u64) {
+/// kept, the spread of the kept ones' rates in ppm, whether a length had
+/// no clean one): for the boot log.
+pub fn windows_kept() -> (u64, u64, u64, u64, bool) {
     let kept = KEPT.load(Ordering::Relaxed);
-    (TRIED.load(Ordering::Relaxed), kept >> 32, kept & 0xFFFF_FFFF, SPREAD.load(Ordering::Relaxed))
+    (TRIED.load(Ordering::Relaxed), kept >> 32, kept & 0xFFFF_FFFF, SPREAD.load(Ordering::Relaxed), ROUGH.load(Ordering::Relaxed))
 }
 
 /// How fast the APIC timer and the TSC run, and where that was learnt:
@@ -281,6 +286,7 @@ pub unsafe fn calibrate() -> (u64, u64, Source, Option<(u64, u64)>) {
     let short = tscrate::keep_clean(short, &mut kept_short);
     let long = tscrate::keep_clean(long, &mut kept_long);
     TRIED.store(taken as u64, Ordering::Relaxed);
+    ROUGH.store(s == 0 || l == 0, Ordering::Relaxed);
     KEPT.store((short.len() as u64) << 32 | long.len() as u64, Ordering::Relaxed);
     SPREAD.store(tscrate::spread_ppm(short).max(tscrate::spread_ppm(long)), Ordering::Relaxed);
     let measured = tscrate::from_windows(&short, &long);

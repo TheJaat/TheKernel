@@ -75,6 +75,13 @@ if [ "$ARCH" = pc ]; then
     rate=$(grep -a "\[irq\] APIC timer at" "$LOG" | head -1)
     printf '%s' "$rate" | grep -qE "TSC [0-9]+ Hz: (stated by the hypervisor|stated by KVM|stated by the CPU|measured against the PIT)" \
         || fail "the TSC's rate does not say where it came from"
+    # night-c2: that holds for windows the host left alone. Where it
+    # stopped the vCPU in every one of the 8 of a length, the kernel says
+    # so ("none clean": -8784 ppm of a rate that was right, the spread
+    # 251%), and the PIT is no ruler to 1000 ppm. It is still one for a
+    # rate that is plainly wrong: 20% (the worst seen was 8.6%).
+    within=1000
+    printf '%s' "$rate" | grep -q "none clean: the PIT's rate is rough" && within=200000
     # tsc-2: a rate only the PIT measured is refined against the CMOS
     # clock: two second edges 4 s apart, starting after the selftests.
     # Required where the boot lasts minutes (CHECK_REFINE=1, boot64-test's
@@ -89,14 +96,14 @@ if [ "$ARCH" = pc ]; then
         sure=$(printf '%s' "$refined" | sed -n 's/.*to within \([0-9]*\) ppm.*/\1/p')
         [ -n "$sure" ] && [ "$sure" -le 20 ] || fail "the refined TSC rate is not sure to 20 ppm: $refined"
         off=$(printf '%s' "$refined" | sed -n "s/.*the PIT's was \([-+][0-9]*\) ppm.*/\1/p")
-        [ -n "$off" ] && [ "${off#[-+]}" -le 1000 ] || fail "the refined TSC rate is over 1000 ppm from the PIT's: $refined"
+        [ -n "$off" ] && [ "${off#[-+]}" -le $within ] || fail "the refined TSC rate is over $within ppm from the PIT's: $refined"
     elif [ "${CHECK_REFINE:-0}" = 1 ] && printf '%s' "$rate" | grep -q "measured against the PIT"; then
         grep -qa "\[clock\] the TSC's rate not refined" "$LOG" \
             || fail "the TSC's rate, measured against the PIT, was never refined against the CMOS clock (tsc-2)"
     fi
     ppm=$(printf '%s' "$rate" | sed -n 's/.*(\([-+][0-9]*\) ppm).*/\1/p')
     if [ -n "$ppm" ]; then
-        [ "${ppm#[-+]}" -le 1000 ] || fail "the PIT measured the TSC $ppm ppm from the rate stated"
+        [ "${ppm#[-+]}" -le $within ] || fail "the PIT measured the TSC $ppm ppm from the rate stated (over $within)"
     fi
 fi
 grep -q "\[selftest\] late interrupts: 35 ms without any" "$LOG" || fail "late-interrupts self-test (J53): the tick count did not keep the time"
