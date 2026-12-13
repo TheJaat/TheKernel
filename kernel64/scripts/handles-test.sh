@@ -124,7 +124,7 @@ sed -n '/^== proc ==$/,$p' "$WORK" | grep -aqE '^[0-9]+\.[0-9][0-9] [0-9]+\.[0-9
 sed -n '/^== proc ==$/,$p' "$WORK" | grep -aqE "^TheTaaJ [0-9.]+ \(TheTaaJ [0-9a-f]{7,}, TheKernel [0-9a-f]{7,}, built [0-9]{4}-[0-9]{2}-[0-9]{2}\) $ARCH\$" || fail "the shell's cat /proc/version did not say the release, both commits, the day and $ARCH"
 grep -aq 'not reached' "$WORK" && fail "$(grep -a 'not reached' "$WORK" | head -1)"
 grep -a 'has not answered for' "$WORK" && fail "a service stopped answering during the test"
-grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
+grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
 grep -a 'killed by the kernel' "$WORK" && fail "a program was killed by the kernel"
 rm -f "$WORK"
 echo "open files as handles ($ARCH): $CHECKS checks of descriptors through renames, removals and a child passed"

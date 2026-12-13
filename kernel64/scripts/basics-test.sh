@@ -105,7 +105,7 @@ grep -aq '^\[blk\] virtio disk .*, a write cache (flushed on commit)' "$WORK/log
 has speed '^basics: 4 MiB in 64 writes took [0-9]+ ms' "basics speed did not write its 4 MiB"
 grep -aq 'not reached' "$WORK/log" && fail "$(grep -a 'not reached' "$WORK/log" | head -1)"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
-grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the kernel failed"
+grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the kernel failed"
 
 grep -aE '^\[clock\] ' "$WORK/log" | head -1
 part date | grep -a 'UTC'

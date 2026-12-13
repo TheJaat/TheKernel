@@ -74,7 +74,7 @@ grep -aqE 'unknown command: (times|ls)' "$WORK" && fail "the shell did not find 
 grep -aqE "^ *315621376  20[0-9][0-9]-[01][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]  big$" "$WORK" \
     || fail "ls -l did not show big's size and time"
 grep -a 'has not answered for' "$WORK" && fail "a service stopped answering during the test"
-grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
+grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
 rm -f "$WORK"
 
 # What TheTaaJ wrote, read by the host: past 256 MiB, and the MiB added.

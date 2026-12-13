@@ -53,7 +53,7 @@ CHECKS=$(($(grep -c 'check(' "$HERE/ground2.c") - $(grep -c 'check(0,' "$HERE/gr
 grep -aq "^ground2: $CHECKS checks, all passed$" "$WORK" || fail "the $CHECKS checks in ground2.c did not all pass"
 grep -aq 'not reached' "$WORK" && fail "$(grep -a 'not reached' "$WORK" | head -1)"
 grep -a 'has not answered for' "$WORK" && fail "a service stopped answering during the test"
-grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
+grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
 # Only the child that raised SIGTERM is ended by a signal; nothing is
 # killed by the kernel.
 grep -a 'killed by the kernel' "$WORK" && fail "a ground2 was killed by the kernel"

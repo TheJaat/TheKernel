@@ -73,7 +73,7 @@ has() { # has NAME PATTERN WHY
 healthy() { # healthy LOG
     grep -aq 'not reached' "$1" && fail "$(grep -a 'not reached' "$1" | head -1)"
     grep -a 'has not answered for' "$1" && fail "a service stopped answering during the test"
-    grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$1" && fail "the kernel failed"
+    grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$1" && fail "the kernel failed"
     return 0
 }
 

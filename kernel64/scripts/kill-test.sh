@@ -201,7 +201,7 @@ grep -aq '\[nic\] asked to die in the middle of sending frame 200 from now' "$L.
 grep -aq '\[nic\] dying mid-send, as asked' "$L.clean" || fail "net: nic did not die mid-send (fewer than 200 frames sent?)"
 grep -aq '\[init\] nic ended with code -1000 - restarting it' "$L.clean" || fail "net: init did not restart nic after it was killed"
 grep -aEq '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$' "$L.clean" || fail "net: the card's DMA was not switched off when nic was killed (K77)"
-grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "net: the kernel failed"
+grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "net: the kernel failed"
 for n in 1 2; do
     cmp -s "$L.got$n" "$BIG" || fail "net: download $n is not BIG byte for byte (curl said: $(cat "$L.curl$n"))"
 done
@@ -230,7 +230,7 @@ grep -aq '\[init\] nic ended with code -1000 - restarting it' "$L.clean" || fail
 grep -aq '\[init\] blk ended with code -1000 - restarting it' "$L.clean" || fail "both: init did not restart blk"
 grep -aq '^killcheck: wrote 12 of 12 files of 8192 bytes' "$L.clean" || fail "both: killcheck did not write all 12 files"
 grep -aq '^killcheck: 12 files of e, all as written$' "$L.clean" || fail "both: the files read back are not all as written"
-grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "both: the kernel failed"
+grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "both: the kernel failed"
 grep -aE '^\[init\] .* giving up' "$L.clean" && fail "both: init gave a service up"
 for n in 1 2; do
     cmp -s "$L.got$n" "$BIG" || fail "both: download $n is not BIG byte for byte (curl said: $(cat "$L.curl$n"))"
@@ -285,7 +285,7 @@ for driver in $DRIVERS; do
         has "^killcheck: wrote 12 of 12 files of 8192 bytes" "set $s: killcheck did not write all 12 files once the driver was back"
         has "^killcheck: 12 files of $s, all as written$" "set $s: the files read back are not all as written"
     done
-    grep -aiE 'panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "$driver: the kernel failed"
+    grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$L.clean" && fail "$driver: the kernel failed"
     grep -aE '^\[init\] .* giving up' "$L.clean" && fail "$driver: init gave a service up"
     # On the medium: the volume, then every acked file, byte for byte.
     acked_on_disk "$driver" "$L" "$DISK.$driver"

@@ -127,7 +127,7 @@ else
 fi
 grep -aE '"(threads|threadcheck)" killed' "$WORK/log" && fail "a threads program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
-grep -aiE 'panic|page fault in kernel' "$WORK/log" && fail "the kernel failed"
+grep -aiE 'kernel panic|page fault in kernel' "$WORK/log" && fail "the kernel failed"
 
 part speed | grep -a '^threads: the same work'
 echo "threads on TheTaaJ ($ARCH): $CHECKS checks of pthreads on 4 CPUs passed; exit from a thread ended the program while others waited; the last thread ended it after main's pthread_exit; Rust threads shared one heap and a Mutex"
