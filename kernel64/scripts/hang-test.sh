@@ -44,7 +44,11 @@ strip --strip-debug -o "$iso_dir/kernel/kernel.elf" "$target/x86_64-unknown-none
 
 echo "Booting x86_64 to hang a CPU, be reset by the watchdog, and find where each CPU was (log: $LOG)..."
 set +e
-DISK=$DISK SMP=2 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset" \
+# READY_SECONDS: the CPU may hang before the keyboard's driver is ready, and
+# then nothing is said until the watchdog's ten seconds are over and, 24
+# after its last feeding, the machine is reset. With the usual five
+# seconds of silence the boot was ended at 14 s, the hang not yet found.
+DISK=$DISK SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset" \
     KEYS="see:[shell],ready see~~:[logd],the,last,boot's,last,words,are,in,the,system,log $(keys 'log -a -s crash') ret ~" \
     "$HERE/scripts/qemu-boot.sh" "$BUILD/hang64.iso" "$LOG" 120 > /dev/null 2> "$LOG.err"
 set -e

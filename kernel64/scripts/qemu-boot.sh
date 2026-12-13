@@ -53,6 +53,10 @@
 #   DISK       a raw disk image, attached as a virtio block device -
 #              DISK_DEVICE's model, virtio-blk-pci if not given (a
 #              modern-only one: "virtio-blk-pci,disable-legacy=on")
+#   READY_SECONDS  how long the serial line may be silent before the
+#              keyboard's driver is ready (default 5); past it nothing is
+#              typed. More for a machine that stands still on purpose
+#              (hang-test.sh).
 #   SMP        how many CPUs the machine has (default 4)
 #   SLOTS      how many host CPUs the boot keeps busy (default: SMP). A
 #              boot that reads a lot from its disk asks for one more:
@@ -264,7 +268,7 @@ if [ $finished -eq 0 ]; then
     # The driver is a process that starts after the kernel goes idle, and
     # it flushes the controller as it sets it up: type only once it is
     # ready, or the first keys are lost.
-    if [ -n "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && wait_for "\[kbd\] PS/2 keyboard ready" 50; then
+    if [ -n "$KEYS" ] && grep -q "\[kernel\] idle" "$LOG" && wait_for "\[kbd\] PS/2 keyboard ready" $(( ${READY_SECONDS:-5} * 10 )); then
         # One key at a time, with a pause: a real typist, not a burst.
         ready="\[kbd\] PS/2 keyboard ready"
         # What the waits below compare with is counted *before* a key is
