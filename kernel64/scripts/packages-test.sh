@@ -10,10 +10,20 @@
 #   pkgcheck base         /system has base's files, and nothing changes
 #   pkg add /needy.pkg    refused: it needs a package not in use
 #   pkg add /forged.pkg   refused: signed by a key not trusted
+#   pkg add /downgraded.pkg  refused: signed with the Ed25519 half alone
+#                         of the test's hybrid key (pkgsig-pq-1), though
+#                         that half is trusted as a key of its own too
 #   pkg add /hello1.pkg   hello 1.0.0 in use      -> pkgcheck one
 #   pkg add /hello2.pkg   2.0.0 in its place      -> pkgcheck two
 #   pkg remove hello      gone again              -> pkgcheck gone
+#   pkg add /classic.pkg  in use: Ed25519 alone, by a key trusted as such,
+#                         under the default policy
+#   echo hybrid > /packages/policy
+#   pkg add /classic2.pkg refused: only hybrid signatures now
 #   pkg list              what is in use
+#
+# The test's key is hybrid (pkgtool's keys are, since pkgsig-pq-1): every
+# package but the classic ones is signed with Ed25519 and ML-DSA-65.
 #
 #   usage: packages-test.sh ISO A64_IMAGE DISK LOG PKG PKGCHECK A64_PKG A64_PKGCHECK
 
@@ -39,6 +49,12 @@ rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
 (
     cd "$WORK" || exit 1
     "$PKGTOOL" key trusted > /dev/null && "$PKGTOOL" key other > /dev/null || exit 1
+    [ "$(stat -c %s trusted.pub)" = 1984 ] || { echo "the test's key is not hybrid"; exit 1; }
+    "$PKGTOOL" key old --classic > /dev/null || exit 1
+    # The hybrid key's Ed25519 half, as a key of its own: its seed is the
+    # first 32 bytes of the hybrid seed, its public key the first 32 of
+    # the hybrid public key.
+    head -c 32 trusted.seed > half.seed && head -c 32 trusted.pub > half.pub || exit 1
     printf 'the base package\n' > note
     printf 'hello, version one\n' > greeting1
     printf 'only in version one\n' > only-one
@@ -52,10 +68,13 @@ rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
         --file share/hello/greeting=greeting2 --link share/hello/hi=greeting || exit 1
     "$PKGTOOL" pack needy.pkg --key trusted.seed --name needy --version 1.0.0 --needs absent --file share/needy=note || exit 1
     "$PKGTOOL" pack forged.pkg --key other.seed --name hello --version 3.0.0 --file share/hello/greeting=greeting2 || exit 1
+    "$PKGTOOL" pack downgraded.pkg --key half.seed --name down --version 1.0.0 --file share/down=note || exit 1
+    "$PKGTOOL" pack classic.pkg --key old.seed --name classic --version 1.0.0 --file share/classic=note || exit 1
+    "$PKGTOOL" pack classic2.pkg --key old.seed --name classic2 --version 1.0.0 --file share/classic2=note || exit 1
     # A byte of broken's file changed after it was signed: in its last
     # file's bytes, so that what it says it is can still be read.
     size=$(stat -c %s broken.pkg)
-    printf 'X' | dd of=broken.pkg bs=1 seek=$((size - 102 - 2)) conv=notrunc 2> /dev/null || exit 1
+    printf 'X' | dd of=broken.pkg bs=1 seek=$((size - 3411 - 2)) conv=notrunc 2> /dev/null || exit 1
     printf 'base 1.0.0\nbroken 1.0.0\n' > active
 ) > "$WORK/make.log" 2>&1 || fail "cannot make the packages (see $WORK/make.log)"
 
@@ -66,6 +85,8 @@ disk() { # disk FILE PKG PKGCHECK
         "$TFSTOOL" mkdir "$1" "$dir" > /dev/null || fail "cannot make $dir on $1"
     done
     for pair in "bin/pkg=$2" "bin/pkgcheck=$3" "packages/trusted/test.pub=$WORK/trusted.pub" \
+        "packages/trusted/half.pub=$WORK/half.pub" "packages/trusted/old.pub=$WORK/old.pub" \
+        "downgraded.pkg=$WORK/downgraded.pkg" "classic.pkg=$WORK/classic.pkg" "classic2.pkg=$WORK/classic2.pkg" \
         "packages/active=$WORK/active" "packages/base-1.0.0.pkg=$WORK/base.pkg" "packages/broken-1.0.0.pkg=$WORK/broken.pkg" \
         "hello1.pkg=$WORK/hello1.pkg" "hello2.pkg=$WORK/hello2.pkg" "needy.pkg=$WORK/needy.pkg" "forged.pkg=$WORK/forged.pkg"; do
         "$TFSTOOL" put "$1" "${pair%%=*}" "${pair#*=}" > /dev/null || fail "cannot put ${pair%%=*} on $1"
@@ -74,9 +95,10 @@ disk() { # disk FILE PKG PKGCHECK
 
 line() { echo "$(keys "$1") ret ~"; }
 long() { echo "$(keys "$1") ret ~~"; }
-KEYS="see~~:in,use,at,/system $(long 'pkgcheck base') $(line 'pkg add /needy.pkg') $(line 'pkg add /forged.pkg')"
+KEYS="see~~:in,use,at,/system $(long 'pkgcheck base') $(line 'pkg add /needy.pkg') $(line 'pkg add /forged.pkg') $(line 'pkg add /downgraded.pkg')"
 KEYS="$KEYS $(line 'pkg add /hello1.pkg') $(long 'pkgcheck one') $(line 'pkg add /hello2.pkg') $(long 'pkgcheck two')"
-KEYS="$KEYS $(line 'pkg remove hello') $(long 'pkgcheck gone') $(line 'pkg list') $(line 'echo == end ==')"
+KEYS="$KEYS $(line 'pkg remove hello') $(long 'pkgcheck gone') $(line 'pkg add /classic.pkg') $(line 'echo hybrid > /packages/policy')"
+KEYS="$KEYS $(line 'pkg add /classic2.pkg') $(line 'pkg list') $(line 'echo == end ==')"
 
 echo "Booting x86_64 and AArch64 to check packagefs (logs: $LOG.*)..."
 disk "$DISK.x86_64" "$5" "$6"
@@ -91,17 +113,22 @@ KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK.aarch64,if=none,format=raw,id=d0 -devi
 IN_ORDER='pkgcheck: 8 checks passed
 pkg: needy needs absent, which is not in use
 pkg: /forged.pkg: signed by a key not trusted
+pkg: /downgraded.pkg: signed with Ed25519 alone by a key trusted only as hybrid
 pkg: hello 1.0.0 in use
 pkgcheck: 11 checks passed
 pkg: hello 2.0.0 in use, in place of 1.0.0
 pkgcheck: 8 checks passed
 pkg: hello 2.0.0 no longer in use
 pkgcheck: 9 checks passed
+pkg: classic 1.0.0 in use
+pkg: /classic2.pkg: signed with Ed25519 alone, and hybrid signatures are required
 base 1.0.0  the base package
+classic 1.0.0
 == end =='
 ANYWHERE='[packages] broken 1.0.0: not used: its signature does not check
 [packages] in use at /system: base 1.0.0, hello 1.0.0
-[packages] in use at /system: base 1.0.0, hello 2.0.0'
+[packages] in use at /system: base 1.0.0, hello 2.0.0
+[packages] in use at /system: base 1.0.0, classic 1.0.0'
 for arch in x86_64 aarch64; do
     log=$LOG.$arch
     grep -aq "== end ==" "$log" || fail "$arch: the test did not finish (log: $log)"
@@ -123,7 +150,7 @@ for arch in x86_64 aarch64; do
         [ -n "$found" ] || { echo "FAIL: $arch: never saw \"$want\" after line $at (log: $log)"; exit 1; }
         at=$found
     done || exit 1
-    echo "packagefs ($arch): checked at boot, added, replaced, removed, refused twice"
+    echo "packagefs ($arch): checked at boot, added, replaced, removed, refused twice; hybrid signatures, a downgrade refused, Ed25519 alone under each policy"
 done
 for arch in x86_64 aarch64; do
     listing=$("$TFSTOOL" ls "$DISK.$arch" packages 2>&1)
