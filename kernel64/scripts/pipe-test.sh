@@ -165,6 +165,8 @@ steps="$steps $(keys 'echo == script ==') ret ~ $(keys "with programs sh script.
 steps="$steps $(keys 'echo == posix ==') ret ~ $(keys "with programs sh posix.sh -v -o out file") ret ~~"
 # & runs a job in the background (J84): sh waits for it by its $!.
 steps="$steps $(keys 'echo == background ==') ret ~ $(keys "with programs sh -c 'echo bg & wait \$!; echo waited \$?'") ret ~"
+# ... and a job's failing status, by the same wait (sh-jobs-2).
+steps="$steps $(keys 'echo == background-failed ==') ret ~ $(keys "with programs sh -c 'false & wait \$!; echo waited \$?'") ret ~"
 steps="$steps $(keys 'echo == make ==') ret ~ $(keys 'with programs make') ret ~~"
 steps="$steps $(keys 'echo == again ==') ret ~ $(keys 'with programs make') ret ~"
 steps="$steps $(keys 'echo == refused ==') ret ~ $(keys 'with files make refused') ret ~"
@@ -218,6 +220,7 @@ has posix '"sh" exited with code 4' "posix.sh's exit 4 was not its status after 
 has background '^bg$' "sh did not run the job given &"
 has background '^waited 0$' "sh's wait \$! did not give the job's status, 0"
 has background '"sh" exited with code 0' "sh did not exit with code 0 after a job and its wait"
+has background-failed '^waited 1$' "sh's wait \$! did not give a failed job's status, 1"
 has make '"make" exited with code 0' "make did not exit with code 0"
 [ "$(part make | grep -ac '\[init\] started pipes')" -eq 5 ] || fail "make did not start exactly the five commands of its recipes"
 has again '^make: nothing to be done for all$' "a second make did something"
