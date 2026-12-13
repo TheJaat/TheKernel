@@ -1045,14 +1045,25 @@ fn set_serving(serving: bool) {
     arch::restore_interrupts(were_enabled);
 }
 
-/// K65: the running thread has no request left to serve: any loan is
-/// given back.
-pub fn served() {
-    if try_policy().is_some() {
-        with(|policy, cpu| policy.lend(policy.current(cpu), None, cpu));
-        set_serving(false);
-        set_client(None);
+/// K65: the running thread has no request left to serve: what it served
+/// is over, its time its own again. Whether it holds a loan, still to be
+/// given back (`give_back`).
+pub fn served() -> bool {
+    if try_policy().is_none() {
+        return false;
     }
+    set_serving(false);
+    set_client(None);
+    with(|policy, cpu| policy.holds_loan(policy.current(cpu)))
+}
+
+/// K65: the running thread's loan given back. Only once it is in the
+/// queue of who would lend to it again, and with nothing there to serve,
+/// looked at under the lock a message is put there under (ipc.rs): from
+/// here on it may lose its CPU to anyone more important than its own
+/// priority, and only a lender brings it back.
+pub fn give_back() {
+    with(|policy, cpu| policy.lend(policy.current(cpu), None, cpu));
 }
 
 /// Gives thread `id` the CPUs it may run on; one on a CPU no longer
@@ -1703,6 +1714,19 @@ impl WaitQueue {
 
     fn remove(&self, id: ThreadId) {
         self.waiters.lock().retain(|w| w.id() != id);
+    }
+
+    /// The running thread in the queue before it waits, and so lent to by
+    /// `wake_all_lending` from now on (ipc.rs, K65). The wait that
+    /// follows joins too (it is there once) and leaves; `leave` for one
+    /// that did not wait after all.
+    pub fn join(&self) {
+        self.add(&current_waker());
+    }
+
+    /// The running thread out of the queue.
+    pub fn leave(&self) {
+        self.remove(current());
     }
 
     /// Wakes every waiter; each re-checks its condition.
