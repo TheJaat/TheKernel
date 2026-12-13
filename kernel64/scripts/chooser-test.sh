@@ -123,8 +123,8 @@ grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 logged '\[chooser\] ready' "the chooser service did not start"
 logged '\[chooser\] choice 1 for window [0-9]+: save "Save the picture", starting in /$' "the chooser did not start a save at the top"
-[ "$(count '\[display\] window [0-9]+ is the file chooser.s, for window [0-9]+')" -eq 6 ] \
-    || fail "the display did not know the chooser's window each time (6 windows)"
+[ "$(count '\[display\] window [0-9]+ is the file chooser.s, for window [0-9]+')" -eq 8 ] \
+    || fail "the display did not know the chooser's window each time (8 windows: choices 1 to 6, and edit's two)"
 logged '\[chooser\] choice 1: /picture\.png saved' "the first save was not put in place"
 logged '\[paint\] saved picture\.png: [0-9]+ bytes' "paint did not write the file the chooser gave"
 logged '\[chooser\] choice 2: asks to replace /picture\.png' "the chooser did not ask before replacing picture.png"

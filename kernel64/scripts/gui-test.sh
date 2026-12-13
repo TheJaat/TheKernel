@@ -327,12 +327,14 @@ steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret
 # A wallpaper (K231, desktop-13), after that - it changes every desktop
 # pixel the checks above count on. x86_64 only: the picture is the web
 # site's (put-site), which only that disk has. Alt+Tab goes to the next
-# window by number, round from calc (the highest) to the terminal (1).
+# window by number, round from calc (8, the highest) to counter (6),
+# then the terminal - 7 since the display's crash above, not 1 (night-b8:
+# one Alt+Tab had `view ...` typed into counter).
 # view's `w` gives the display its picture, `W` takes it away. Each wait
 # is for a line only this step makes (view is not run before it). Two
 # pictures of each state: the frame may follow its log line.
 if [ "$ARCH" = x86_64 ]; then
-    steps="$steps alt-tab $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
+    steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7 $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
     steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
     steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
 fi
