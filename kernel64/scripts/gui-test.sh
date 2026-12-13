@@ -540,11 +540,16 @@ back=$(grep -a '\[term\] window [0-9]*: split 0 moved to' "$LOG" | tail -1 | sed
 # Back at 50%: the even split's size, rounded as `split_at` rounds.
 [ -n "$first" ] && [ "$back" = "$(( (first + 1) / 2 ))" ] || fail "Alt+Shift+Left did not put the line back in the middle ($back of $first pixels) (term-11)"
 said '\[term\] window [0-9]*: pane [0-9]* answered a report \(4 bytes\)' "the terminal did not answer CSI 5 n (term-6)"
-said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
-said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
-said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC = (term-12)"
+# What the shell says of the bytes is in the PC's log alone: on AArch64
+# the log is a screen too, and a shell with a window of its own writes
+# there only (`tell`). Its waits for "reading" and "raw:" run out there,
+# and are the pauses the keys need (night-b8: never booted before).
+shell_said() { [ "$ARCH" = aarch64 ] || said "$1" "$2"; }
+shell_said 'raw: 1b 5b 30 6e' "the shell did not read the terminal's answer to CSI 5 n, ESC [ 0 n (term-6)"
+shell_said 'raw: 1b 4f 41' "Up did not come as ESC O A after CSI ? 1 h (term-6)"
+shell_said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC = (term-12)"
 said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
-said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
+shell_said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
