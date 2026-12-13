@@ -46,7 +46,7 @@ boot() { # boot LOG CPU
 healthy() { # healthy LOG
     grep -aq 'not reached' "$1" && fail "$(grep -a 'not reached' "$1" | head -1)"
     grep -a 'has not answered for' "$1" && fail "a service stopped answering during the test"
-    grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$1" && fail "the kernel failed"
+    grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$1" && fail "the kernel failed"
     grep -aE '"vector" (killed|stopped)|vector was (killed|ended)' "$1" && fail "vector did not end by itself"
     return 0
 }

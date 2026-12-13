@@ -75,7 +75,7 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     fi
     grep -aq '"schedbench" exited with code 0' "$T" || fail "schedbench did not exit with code 0"
     grep -aE '"schedbench" (killed|ended by signal)' "$T" && fail "a schedbench program was killed"
-    grep -aiE 'kernel panic|page fault in kernel' "$T" && fail "the kernel failed"
+    grep -aiE 'panicked at|kernel panic|page fault in kernel' "$T" && fail "the kernel failed"
 
     # Priorities and affinity (K20, journal entry 124) as behaviour, with
     # generous limits: on one or two CPUs the two programs at nice 0 keep

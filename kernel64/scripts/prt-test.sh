@@ -75,7 +75,7 @@ has "^\[init\] usb: ([0-9a-f]{2}):03\.0 has no MSI: INTA# arrives at GSI $GSI, t
 has "^\[usb\] xHCI .* controller at [0-9a-f]{2}:03\.0: .*its pin's interrupts \(wired\)$" "usb did not take its pin"
 has '^\[usbhid\] port [0-9.]+: keys from 0627:0001$' "the keyboard behind the xHCI on its pin was not handed to usbhid"
 has '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "no address from DHCP over the card's wired pin"
-grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$LOG.clean" && fail "the kernel failed"
+grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$LOG.clean" && fail "the kernel failed"
 grep -aE '^\[init\] (card|blk|disk)[a-z0-9.]* .*giving up' "$LOG.clean" && fail "init gave the card's or the disk's driver up"
 grep -aE '^\[init\] usb .*giving up' "$LOG.clean" && fail "init gave usb up"
 
@@ -107,7 +107,7 @@ has "^\[init\] [a-z0-9.]+: ([0-9a-f]{2}):05\.0 has no MSI: INTA# arrives at GSI 
 has '^\[nic\] virtio network card at [0-9a-f]{2}:05\.0, the modern interface: .*its pin.s interrupts \(wired\)$' \
     "nic did not take the modern card's pin (look for '[nic] not on its pin:' - why its ISR could not be read)"
 has '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "no address from DHCP over the modern card's pin"
-grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$MODERN.clean" && fail "the kernel failed"
+grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$MODERN.clean" && fail "the kernel failed"
 grep -aE '^\[init\] (card|blk|disk)[a-z0-9.]* .*giving up' "$MODERN.clean" && fail "init gave the modern card's or disk's driver up"
 
 echo "prt-test: the card, the disk and the xHCI behind a PCI bridge got their pins' lines through the swizzle (INTB#, INTC#, INTD# of 00:08), and all three work on them; a modern disk too, its pin let down through its ISR structure (INTD#), the GPU moved to its pin once routed (INTA#), and a modern network card on its pin got an address (INTB#)"

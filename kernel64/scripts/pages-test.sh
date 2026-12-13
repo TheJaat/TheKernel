@@ -58,7 +58,7 @@ CHECKS=$((CHECKS - 1))
 grep -aq "^pages: $CHECKS checks, all passed$" "$WORK" || fail "the $CHECKS checks in pages.c did not all pass"
 grep -aq 'not reached' "$WORK" && fail "$(grep -a 'not reached' "$WORK" | head -1)"
 grep -a 'has not answered for' "$WORK" && fail "a service stopped answering during the test"
-grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
+grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
 grep -a '"pages" killed' "$WORK" && fail "pages was killed: a fault it should have caught, or out of memory"
 rm -f "$WORK"
 echo "memory for big programs ($ARCH): $CHECKS checks of mprotect, madvise, munmap of part of a mapping, a heap giving memory back, copies racing an unmap, shared file mappings written back, pread and pwrite, and a program's code shared with its sealed file passed"

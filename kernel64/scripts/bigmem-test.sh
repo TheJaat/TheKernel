@@ -126,7 +126,7 @@ has shoot '"bigmem" killed: ' "the reader of an unmapped page went on"
 has after '^bigmem: my limit is [0-9]{4} MiB$' "a program afterwards did not get the machine's limit"
 grep -aq 'not reached' "$WORK/log" && fail "$(grep -a 'not reached' "$WORK/log" | head -1)"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
-grep -aiE 'kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the kernel failed"
+grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the kernel failed"
 
 part big | grep -a '^bigmem: touched'
 part faults | grep -a '^bigmem: [0-9]* threads touched'
