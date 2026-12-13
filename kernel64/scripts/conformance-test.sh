@@ -33,7 +33,10 @@ fail() {
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 rm -f "$DISK"
-"$TFSTOOL" mkfs "$DISK" 16384 > /dev/null && truncate -s 64M "$DISK" || fail "cannot make $DISK"
+# 128 MiB since night-c1: 314 programs built (pthread_atfork's test
+# builds now), 16144 blocks of them on AArch64 and 17224 on x86_64 - more
+# than the 16379 a 64 MiB volume has free.
+"$TFSTOOL" mkfs "$DISK" 32768 > /dev/null && truncate -s 128M "$DISK" || fail "cannot make $DISK"
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null && "$TFSTOOL" mkdir "$DISK" ct > /dev/null || fail "cannot make the directories"
 "$TFSTOOL" put "$DISK" bin/ctrun "$CTRUN" > /dev/null || fail "cannot put ctrun"
 if [ -n "${SH:-}" ]; then
