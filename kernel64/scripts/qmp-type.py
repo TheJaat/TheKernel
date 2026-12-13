@@ -195,7 +195,12 @@ def pointer(qmp, token):
             numbers = [int(n) for n in finger.split(",")]
             if len(numbers) != (2 if what == "lift" else 4):
                 sys.exit(f"qmp-type: '{token}' is not a touch token")
-            slot, ident = numbers[0], numbers[1]
+            slot = numbers[0]
+            # A lift is tracking id -1, as Linux's protocol B has it: QEMU
+            # hands the number on as it is, whatever the event's type (its
+            # own screens send -1 too). With the finger's own id it stayed
+            # down for ever, and the tap became a long press (night-b19).
+            ident = -1 if what == "lift" else numbers[1]
             mtt = lambda kind, axis, value: {"type": "mtt", "data": {"type": kind, "slot": slot, "tracking-id": ident, "axis": axis, "value": value}}
             events.append(mtt(kind, "x", 0))
             if what != "lift":
