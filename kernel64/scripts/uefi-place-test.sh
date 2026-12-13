@@ -86,7 +86,9 @@ ok() {
     grep -q "the kernel's own are not free" "$t" || fail "boot $1: the kernel's frames were not found where it was put"
     grep -q "^\[selftest\] protections: code RX" "$t" || fail "boot $1: the kernel's image was not mapped as built"
     grep -q "^\[selftest\] memory: all passed" "$t" || fail "boot $1: the memory self-test did not pass"
-    grep -aiq "panic" "$t" && fail "boot $1: the kernel panicked"
+    # The panic's own words (main.rs's handler, "*** KERNEL PANIC: "), not any
+    # "panic": the console self-test prints "written polled as a panic writes".
+    grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$t" && fail "boot $1: the kernel panicked or stopped"
     return 0
 }
 place() { # place N: the physical address the kernel said it was loaded at
