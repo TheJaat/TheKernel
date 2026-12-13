@@ -186,7 +186,7 @@ logged '^record: deep\.wav: 300 ms at 22050 Hz, 1 channel\(s\), 13230 bytes, 0 l
 logged '^record: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), 22050 bytes, 0 lost$' "record did not record 500 ms"
 logged '^\[audio\] recorded [0-9]+ bytes, 0 lost$' "the driver lost some of the recording"
 logged '^play: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the recording back"
-logged '^record: 1 to 60000 ms, one or two channels$' "record took 0 ms"
+logged '^record: 1 to 60000 ms, one or two channels, 16 or 24 bits$' "record took 0 ms"
 # The media player (K236): the file read, played in its window, to the end.
 logged '\[player\] tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\)' "player did not read the WAV file"
 logged '\[player\] tone\.wav: playing from 0 ms' "player did not start playing"
