@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -574,10 +575,37 @@ static int cow(void)
 /* What this program held at the start of main (J29's check). */
 static uint64_t used_at_start;
 
+/* The pages this program's loaded segments cover, from its own program
+ * headers: those it may write (data and zeroed data) and those it may not
+ * (code and constants). */
+static unsigned long writable_pages, readonly_pages;
+static int count_segments(struct dl_phdr_info *info, size_t size, void *unused)
+{
+    (void)size;
+    (void)unused;
+    if (info->dlpi_name && info->dlpi_name[0])
+        return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
+            continue;
+        unsigned long start = ph->p_vaddr & ~(unsigned long)(P - 1);
+        unsigned long end = (ph->p_vaddr + ph->p_memsz + P - 1) & ~(unsigned long)(P - 1);
+        if (ph->p_flags & PF_W)
+            writable_pages += (end - start) / P;
+        else
+            readonly_pages += (end - start) / P;
+    }
+    return 1;
+}
+
 /* J29: a child started by posix_spawn - which seals the program file it
- * read - has the file's pages as its code and constants, not copies; the
- * shell, which started this one, does not seal it. The same program at
- * the same point holds less by those pages. */
+ * read - has the file's pages as its code and constants, not copies. The
+ * shell seals too now, so this one is no unshared copy to compare with;
+ * the child is measured against its own program headers instead. What it
+ * holds at the start of main covers at least its writable pages (so they
+ * are counted when it starts and the comparison means something), and is
+ * at least 16 pages under what a copy of every segment would hold. */
 static void sharing_checks(void)
 {
     unlink("p.used");
@@ -593,9 +621,15 @@ static void sharing_checks(void)
             child_used = 0;
         fclose(f);
     }
-    printf("pages: held at the start of main: %lu KiB started by the shell, %lu KiB by posix_spawn\n",
-           (unsigned long)(used_at_start / 1024), child_used / 1024);
-    check(ran && child_used > 0 && child_used + 16 * P <= used_at_start, "a child from a sealed file has its code shared with it");
+    writable_pages = readonly_pages = 0;
+    dl_iterate_phdr(count_segments, NULL);
+    unsigned long copy = (writable_pages + readonly_pages) * P;
+    printf("pages: held at the start of main: %lu KiB started by the shell, %lu KiB by posix_spawn;"
+           " the program's segments: %lu KiB writable, %lu KiB code and constants\n",
+           (unsigned long)(used_at_start / 1024), child_used / 1024, writable_pages * P / 1024,
+           readonly_pages * P / 1024);
+    check(ran && readonly_pages >= 16 && child_used >= writable_pages * P && child_used + 16 * P <= copy,
+          "a child from a sealed file has its code shared with it");
     unlink("p.used");
 
     /* K87: its data too, until written. */
