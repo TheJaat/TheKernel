@@ -264,7 +264,12 @@ steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify hup in the pane' H
 steps="$steps ctrl-shift-w see:pane,1,closed see:hup,in,the,pane"
 # The light theme (K231, term-4): the terminal's own colours dark on pale,
 # drawn again in them; and dark again.
-steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on !screendump,$LOG.light.ppm"
+steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on"
+# The terminal says so before it has drawn in them, and emulated the
+# drawing takes longer than a picture: one was taken with a quarter of
+# the rows pale (aarch64-gui-test, night-b8). The same picture is taken
+# again, 0.2 s apart; the last is looked at.
+for _ in 1 2 3 4 5 6 7 8; do steps="$steps !screendump,$LOG.light.ppm"; done
 steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
 # xterm's mouse reports (K273): with 1000 set, a click in the terminal
 # is the program's - here the shell's own raw read (`stty raw 2`), which
