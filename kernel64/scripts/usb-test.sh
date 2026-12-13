@@ -217,7 +217,8 @@ order=$(grep -aoE '^\[init\] stopped (shell|kbd|fs|usb|usbhid|usbstorage)$' "$S"
 # K78: the stick's driver restarted alone - the bus and the keyboard's
 # driver never stopped, and the keyboard typed every step after it.
 [ "$(grep -ac '^\[usb\] xHCI ' "$S")" = 1 ] || fail "$S: usb, the bus driver, started more than once"
-grep -aEq '\[init\] (usb|usbhid) (ended|has not answered)' "$S" && fail "$S: the bus or the keyboard's driver stopped with the stick's"
+# ("ended on SIGTERM" is the poweroff's own, since stop-1.)
+grep -aEq '\[init\] (usb|usbhid) (ended with code|has not answered)' "$S" && fail "$S: the bus or the keyboard's driver stopped with the stick's"
 [ "$(grep -acE '^\[usbstorage\] port [0-9]+: disk "QEMU QEMU HARDDISK" .* ready$' "$S")" = 2 ] || fail "$S: the restarted usbstorage was not handed the stick again"
 step_has after '^0000  4a 41 46 53 ' "the restarted usbstorage did not read sector 0 (TaajFS's JAFS)"
 step_has after '^disk check: all 10 checks passed$' "disk check failed through the restarted usbstorage"
