@@ -103,7 +103,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # First the card left idle for 5 s (K83, devpower-1): its driver puts
 # it in D3hot - or says it has no power management - and the first beep
 # wakes it.
-typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~"
+typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -238,6 +238,7 @@ near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # rounds). The muted seventh is silence: no tone.
 fifth = len(tones) >= 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and abs(peaks[4] - peaks[2]) <= peaks[2] * 15 // 100
 sixth = fifth and near(tones[5][0], 250) and near(tones[5][1], 735) and abs(peaks[5] / peaks[2] - 0.49) <= 0.05
+# (Then `volume 100`: unmute alone goes back to 70.)
 # The seventh and eighth: the tone as mu-law and as 64-bit float (K48's
 # rest), as long, the same pitch, and as loud as the 16-bit file -
 # within 15%, for the same Gibbs reason as the FLAC file's.
