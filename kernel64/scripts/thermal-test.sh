@@ -41,14 +41,15 @@
 #           switches off;
 #   boot 6: a lid (lid-1) that reads open for its first 30 readings (2 s
 #           apart: about a minute) and closed after. `lid` shows the
-#           default - suspend, which this machine (no \_S3) cannot, so nothing
-#           - `lid off` sets switching off, and the close then switches
+#           default - suspend to RAM, which this machine can since suspend-1
+#           (QEMU's \_S3) - `lid off` sets switching off, and the close then switches
 #           the machine off through init. `powerwatch 2 &` (K159),
 #           started first, is told the lid open, then closed.
 #           lid-setting-1: power reads settingsd's `power.lid` at its
 #           start (not set: the default) and watches it - `setting set
 #           power.lid nothing` is taken at once, `power.lid sleep` (no
-#           action) is said and ignored; `lid off` then overrides it;
+#           action) is said and ignored - but kept by settingsd, so
+#           `nothing` is set again, for boot 7; `lid off` then overrides it;
 #   boot 7: the same disk again (lid-setting-1): `power.lid` was left
 #           at "nothing" in /etc/settings by boot 6, so power starts with
 #           it - the setting lasts, where `lid off` did not.
@@ -163,13 +164,13 @@ has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 contro
 text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
 
 echo "Booting with a lid that closes (log: $LOG.6)..."
-STEPS="see~~:LID0:,open ~ $(keys 'powerwatch 2 &') ret ~ $(keys 'lid') ret ~ $(keys 'setting set power.lid nothing') ret see:power.lid,-,on,close:,nothing ~ $(keys 'setting set power.lid sleep') ret see:is,no,action ~ $(keys 'lid off') ret ~"
+STEPS="see~~:LID0:,open ~ $(keys 'powerwatch 2 &') ret ~ $(keys 'lid') ret ~ $(keys 'setting set power.lid nothing') ret see:power.lid,-,on,close:,nothing ~ $(keys 'setting set power.lid sleep') ret see:is,no,action ~ $(keys 'setting set power.lid nothing') ret next:power.lid,-,on,close:,nothing ~ $(keys 'lid off') ret ~ see~~:switching,off:,sleep,type ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.6" 180 > /dev/null 2> "$LOG.6.err"
-has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - this machine cannot suspend \(no \\_S3, or no FACS\): nothing is done$' "the lid was not read, or its default not suspend-else-nothing"
+has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - the machine is suspended to RAM \(ACPI S3\)$' "the lid was not read, or its default not suspend"
 has "$LOG.6" '^lid: on close: suspend - ' "the shell's lid did not show the default"
 has "$LOG.6" '^lid: on close: off - the machine is switched off, through init$' "lid off was not set"
 # lid-setting-1: power.lid read at the start (not set), then watched.
-has "$LOG.6" '^\[power\] lid: power\.lid - on close: suspend - this machine cannot suspend' "power did not read power.lid at its start, or not set did not mean the default"
+has "$LOG.6" '^\[power\] lid: power\.lid - on close: suspend - the machine is suspended to RAM \(ACPI S3\)$' "power did not read power.lid at its start, or not set did not mean the default"
 has "$LOG.6" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$' "a change of power.lid was not taken"
 has "$LOG.6" '^\[power\] lid: "power\.lid=sleep" is no action \(nothing, suspend, hibernate or off\): kept at nothing$' "power.lid=sleep was not refused, or not kept at nothing"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: closed; on close: off' "the close was not seen"
