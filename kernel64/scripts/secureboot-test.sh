@@ -196,8 +196,16 @@ hasnt unsigned "TheTaaJBoot" "the firmware ran an unsigned loader under Secure B
 
 # 3. One byte of the kernel changed, its signature not: refused.
 cp "$OUT/$KERNEL" "$OUT/kernel.tampered"
-size=$(stat -c %s "$OUT/kernel.tampered")
-printf '\377' | dd of="$OUT/kernel.tampered" bs=1 seek=$((size / 2)) conv=notrunc 2> /dev/null
+# (Its bits turned over, not a fixed byte written: one kernel in 256 has
+# that byte there already, and the copy was no different.)
+python3 -I -c '
+import os, sys
+with open(sys.argv[1], "r+b") as copy:
+    middle = os.path.getsize(sys.argv[1]) // 2
+    copy.seek(middle)
+    byte = copy.read(1)[0]
+    copy.seek(middle)
+    copy.write(bytes([byte ^ 0xFF]))' "$OUT/kernel.tampered" || fail "cannot change the copy of the kernel"
 cmp -s "$OUT/$KERNEL" "$OUT/kernel.tampered" && fail "the tampered copy is the same as the kernel"
 esp tampered "$OUT/$LOADER.signed" "$OUT/kernel.tampered" "$OUT/$KERNEL.sig"
 boot tampered yes "not booting it"
