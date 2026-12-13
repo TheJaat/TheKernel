@@ -636,7 +636,10 @@ echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "cou
 # stay clear - otherwise the colour check would test the wrong thing.
 sed -n '1,/\[display\] asked to crash/p' "$LOG" | python3 -I -c '
 import re, sys
-log = sys.stdin.read()
+# Up to the picture: the counter for the crash, window 6, is started
+# right after it, and stays (counted as open here, it failed every run:
+# night-b8).
+log, _, _ = sys.stdin.read().rpartition("[shell] line: \"counter &\"")
 opened = set(re.findall(r"\[display\] window (\d+) \"[^\"]*\" opened", log))
 closed = set(re.findall(r"\[display\] window (\d+) closed", log))
 left = sorted(opened - closed - {"1"})
