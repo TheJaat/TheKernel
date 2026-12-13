@@ -858,7 +858,9 @@ if [ "$ARCH" = x86_64 ]; then
     # after it waits on a log line, so the link has been read by then.
     printf 'see \033]8;;file:///docs/hidden-address\033\\linktext\033]8;;\033\\ after\n' > "$LOG.osc8"
     "$TFSTOOL" put "$DISK" osc8 "$LOG.osc8" > /dev/null || fail "cannot put osc8 on the disk (term-24)"
-    OSC_KEYS="$(keys 'cat osc8') ret $(keys 'cat osc7') ret see:said,its,directory $(keys 'cat osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat osc') ret see:set,the,clipboard:,5,bytes"
+    # By their whole names: the pane with the keys is one put back in
+    # /bin, not in / (term-18; night-b8).
+    OSC_KEYS="$(keys 'cat /osc8') ret $(keys 'cat /osc7') ret see:said,its,directory $(keys 'cat /osc') ret see:clipboard,(5,bytes):,refused $(keys 'setting set terminal.clipboard-write allow') ret ~ $(keys 'cat /osc') ret see:set,the,clipboard:,5,bytes"
     LAYOUT="$LOG.layout"
     echo "Booting again: the terminal opens the panes it kept (log: $LAYOUT)..."
     DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \

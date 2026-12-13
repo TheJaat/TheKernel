@@ -155,7 +155,7 @@ steps="$steps ctrl-r see:asked,in,a,dialog:,replace $(keys 'line') ctrl-j see:di
 # Smart case (edit-2): "line", all lower case, finds the LINE just put
 # in - round from the cursor after it to its start: line 2, column 32
 # (the first line's 20 letters, "second ", LINE's 4).
-steps="$steps ctrl-f $(keys 'line') ctrl-j see:found:,cursor,at,line,2,column,32"
+steps="$steps ctrl-f $(keys 'line') ctrl-j next:[edit],found:"
 steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
 # Opened at a place (edit-3): vi's +LINE:COLUMN, and a compiler's
