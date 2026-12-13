@@ -1938,7 +1938,12 @@ pub mod init {
 
     pub const BUILT_IN: u8 = 1;
     pub const IMAGE: u8 = 2;
-    /// Added to `kind`: reply on the last handle (see above).
+    /// Added to `kind`: reply on the last handle (see above). Every asker
+    /// should: without it the answer goes back on the request channel, whose
+    /// other end every program given "init" shares. The shell did without
+    /// until night-c1: a program it had started read beside it, and one
+    /// answer left over made the shell wait for the wrong process from
+    /// then on.
     pub const REPLY: u8 = 0x80;
     /// Added to `kind`: `arguments` carries the new program's
     /// environment too - `NAME=value` words, each ending in a zero byte,
@@ -1970,6 +1975,14 @@ pub mod init {
     /// WSL's debugserver (K262). Never with EXEC: an exec is not started
     /// stopped.
     pub const STOPPED: u8 = 0x08;
+
+    /// In `flags`, not a startup flag: a shell asks, for the line typed at
+    /// it. init's log says "started NAME for the shell" then, and "for a
+    /// program" without it; nothing else depends on it, and init takes it
+    /// off before the program starts. (The shell was known by having no
+    /// REPLY until night-c1: its answers now come on a channel of its own
+    /// too, see REPLY.)
+    pub const SHELL: u16 = 1 << 15;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
@@ -2016,6 +2029,11 @@ pub mod init {
         /// BUILT_IN or IMAGE.
         pub fn what(&self) -> u8 {
             self.kind & !(REPLY | ENVIRONMENT | DESCRIPTORS | LOG | EXEC | STOPPED)
+        }
+
+        /// Whether a shell asks (SHELL in `flags`): for init's log only.
+        pub fn for_shell(&self) -> bool {
+            self.flags & SHELL != 0
         }
 
         /// Whether it is to start stopped, for the asker to debug (STOPPED).
@@ -5830,6 +5848,24 @@ mod tests {
         assert!(Run::decode(&out[..n]).is_none());
     }
 
+
+    /// SHELL (night-c1) is a bit of `flags` that no startup flag has: it
+    /// decodes, and is read beside GROUP, the other bit past the first
+    /// byte, each alone.
+    #[test]
+    fn a_shells_request_says_so_and_nothing_else() {
+        use super::init::*;
+        use super::startup;
+        let taken = startup::HANDLES | startup::KEYBOARD | startup::SCREEN | startup::LOG | startup::GROUP | startup::EXEC;
+        assert_eq!(u64::from(SHELL) & taken, 0);
+        for (flags, shell, group) in [(0, false, false), (SHELL, true, false), (startup::GROUP as u16, false, true), (SHELL | startup::GROUP as u16, true, true)] {
+            let run = Run { kind: IMAGE | REPLY, flags, name: "ls", directory: "", file: "/bin/ls", arguments: b"" };
+            let mut out = [0u8; 64];
+            let n = run.encode(&mut out).unwrap();
+            let back = Run::decode(&out[..n]).expect("decodes");
+            assert_eq!((back.for_shell(), back.has_group(), back.replies_apart()), (shell, group, true));
+        }
+    }
 
     /// EXEC (J57, 0x04) and STOPPED (Track D's, 0x08) side by side
     /// (debug-kernel-2-j57): each decodes, `what` takes both off, and
