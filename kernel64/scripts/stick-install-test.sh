@@ -3,12 +3,13 @@
 # from a USB stick with disks of its own inside, TheTaaJ installed on one
 # of them, and every later start on the disk it was started from.
 #
-#   usage: stick-install-test.sh STICK LOG
+#   usage: stick-install-test.sh STICK LOG [nvme|sata]
 #
 # STICK is a stick image (make's hybrid64) whose TaajFS partition holds
 # the test disk's files and /boot (put-boot). Every machine is a q35
-# under UEFI with two NVMe disks: the first empty and never written, the
-# second 6 GiB - more than the 4 GiB the installer once stopped at.
+# under UEFI with two disks, each an NVMe disk, or both on the one SATA
+# controller (sata-disks-1): the first empty and never written, the second
+# 6 GiB - more than the 4 GiB the installer once stopped at.
 #
 #   live    started from the stick: the stick's files, both disks shown
 #           to the installer, and `install --disk 2 --erase-target`
@@ -23,6 +24,7 @@
 set -u
 STICK=$1
 LOG=$2
+KIND=${3:-nvme}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=${OVMF:?the UEFI firmware}
 FIRST=$LOG.first
@@ -46,10 +48,15 @@ truncate -s 64M "$FIRST" && truncate -s 6G "$TARGET" && cp "$STICK" "$LOG.stick"
 # qemu-boot.sh always gives a CD drive: one that nothing can boot from.
 head -c 65536 /dev/zero > "$LOG.blank" || fail "cannot make the blank CD"
 
+case $KIND in
+    nvme) DEVICE1="nvme,serial=taaj0011" DEVICE2="nvme,serial=taaj0012" ;;
+    sata) DEVICE1="ide-hd,bus=ide.0" DEVICE2="ide-hd,bus=ide.1" ;;
+    *) fail "not a kind of disk: $KIND" ;;
+esac
 boot() { # boot NAME KEYS TARGET TARGET-BOOTINDEX [STICK STICK-BOOTINDEX]
     stick=
     [ $# -lt 6 ] || stick="-drive if=none,id=stick,format=raw,file=$5 -device usb-storage,bus=xhci.0,drive=stick,bootindex=$6"
-    DISK= SMP=2 SLOTS=3 KEYS="$2" QEMU_ARGS="-machine q35 -bios $OVMF -device qemu-xhci,id=xhci $stick -drive if=none,id=first,format=raw,file=$FIRST.$1 -device nvme,serial=taaj0011,drive=first -drive if=none,id=target,format=raw,file=$3 -device nvme,serial=taaj0012,drive=target,bootindex=$4" \
+    DISK= SMP=2 SLOTS=3 KEYS="$2" QEMU_ARGS="-machine q35 -bios $OVMF -device qemu-xhci,id=xhci $stick -drive if=none,id=first,format=raw,file=$FIRST.$1 -device $DEVICE1,drive=first -drive if=none,id=target,format=raw,file=$3 -device $DEVICE2,drive=target,bootindex=$4" \
         "$HERE/qemu-boot.sh" "$LOG.blank" "$LOG.$1" 150 > /dev/null 2> "$LOG.$1.err"
     tr -d '\r' < "$LOG.$1" > "$LOG.$1.text"
 }
@@ -79,7 +86,10 @@ for machine in second beside kept; do
     cp --sparse=always "$TARGET" "$TARGET.$machine" || fail "cannot copy the installed disk"
 done
 cp "$LOG.stick" "$LOG.stick.beside" && cp "$LOG.stick" "$LOG.stick.kept" || fail "cannot copy the stick"
-boot second "$(typed 'disk' 'df' 'cat marker' 'echo internal > marker' 'cat marker' 'echo == end ==')" "$TARGET.second" 0 &
+SECOND="$(typed 'disk' 'df' 'cat marker' 'echo internal > marker' 'cat marker' 'install --list')"
+# The driver started again by the watchdog: the same disk still.
+[ $KIND != sata ] || SECOND="$SECOND $(keys 'disk stall 3') ret see:ahci,ended,with,code,-1001 ~ $(typed 'disk' 'echo again > again' 'cat again')"
+boot second "$SECOND $(typed 'echo == end ==')" "$TARGET.second" 0 &
 # (The stick's marker is told from the disk's copy by a line of its own.)
 boot beside "$(typed 'disk' 'cat marker' 'install --list' 'echo == end ==')" "$TARGET.beside" 1 "$LOG.stick.beside" 0 &
 boot kept "$(typed 'disk' 'cat marker' 'echo == end ==')" "$TARGET.kept" 0 "$LOG.stick.kept" 1 &
@@ -89,11 +99,20 @@ for machine in second beside kept; do ended $machine; done
 BIG='^disk: 12582912 sectors of 512 bytes'
 STICKS="^disk: $(($(stat -c %s "$LOG.stick") / 512)) sectors of 512 bytes"
 for machine in second kept; do
-    logged $machine "^\\[init\\] started from another disk than the first: the system's disk is nvme's" "init did not choose the disk it was started from"
+    case $KIND in
+        nvme) logged $machine "^\\[init\\] started from another disk than the first: the system's disk is nvme's" "init did not choose the disk it was started from" ;;
+        sata) logged $machine "^\\[init\\] the system's disk is number 2 on its SATA controller\$" "init did not choose the disk it was started from" ;;
+    esac
     logged $machine "$BIG" "the system's disk is not the installed one"
     logged $machine '^stick$' "the installed disk does not hold the stick's files"
 done
 logged second '^internal$' "a file on the installed disk could not be written"
+logged second '^install: disk 1: 64 MiB$' "the first disk was not offered to the installer"
+if [ $KIND = sata ]; then
+    logged second '^\[init\] ahci ended with code -1001 - restarting it$' "ahci was not started again"
+    logged second '^again$' "the system's disk could not be written after ahci was started again"
+    [ "$(grep -acE "$BIG" "$LOG.second.text")" = 2 ] || fail "$LOG.second: ahci started again did not serve the same disk"
+fi
 # All of the disk is the volume's, not its first 4 GiB.
 awk '$1 ~ /^[0-9]+$/ && $NF == "/" && $1 > 6000000 { ok = 1 } END { exit !ok }' "$LOG.second.text" || fail "$LOG.second: the installed TaajFS does not fill the disk"
 logged beside '^\[init\] not started from an internal disk: the system.s disk is the USB stick' "init took an installed disk for the stick it was started from"
@@ -104,4 +123,4 @@ for machine in live second beside kept; do
     cmp -s -n $((64 << 20)) "$FIRST.$machine" /dev/zero || fail "$machine: the first disk was written"
 done
 rm -f "$FIRST".* "$TARGET".* "$LOG.stick.beside" "$LOG.stick.kept"
-echo "Installing from a USB stick worked: each start on the disk it was started from, the whole disk used, the other disk untouched"
+echo "Installing from a USB stick worked ($KIND disks): each start on the disk it was started from, the whole disk used, the other disk untouched"
