@@ -3,16 +3,20 @@
 //! Vectors (the IDT slot each source raises):
 //!
 //!   0x00-0x1F  CPU exceptions (idt.rs)
-//!   0x20       local APIC timer
+//!   0x20       COM1's transmitter has room (ISA IRQ 4)
 //!   0x21       the PS/2 controller: keyboard (ISA IRQ 1) and mouse
 //!              (ISA IRQ 12), both through the I/O APIC
+//!   0x22       local APIC timer
+//!   0x23       the IOMMU's faults
 //!   0x30-0x3F  PCI devices' MSI-X messages, one vector per device line
 //!   0xE0-0xEF  the disabled 8259 PICs - only ever spurious
 //!   0xF0       "choose again": sent by one CPU to another (smp.rs)
 //!   0xFF       local APIC spurious interrupt
 //!
-//! An interrupt's vector is also its priority (vector / 16): the timer
-//! and keyboard are lowest, which is fine while they are the only ones.
+//! An interrupt's vector is also its priority. Its class (vector / 16)
+//! says which may interrupt a handler; and of those waiting, the highest
+//! vector goes first, within a class too. So COM1's is the lowest of
+//! all: see `SERIAL_VECTOR`.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -26,11 +30,19 @@ use crate::interrupts;
 use crate::irqlock::IrqLock;
 use crate::mm;
 
-pub const TIMER_VECTOR: u8 = 0x20;
+pub const TIMER_VECTOR: u8 = 0x22;
 pub const KEYBOARD_VECTOR: u8 = 0x21;
 /// COM1's transmitter has room (K22): the kernel's own, as the port is
 /// its console - nothing in user space reads it on the PC.
-pub const SERIAL_VECTOR: u8 = 0x22;
+///
+/// The lowest vector there is. An emulated port has room again as soon
+/// as it is filled, so in a flood of output this interrupt always waits
+/// when its handler ends. Above the timer's (as it was, 0x22 over 0x20)
+/// it went first every time: CPU 0 took no tick until the queue was
+/// empty, 16.8 s once, and the watchdog reset the machine
+/// (serial-tick-1).
+pub const SERIAL_VECTOR: u8 = 0x20;
+const _: () = assert!(SERIAL_VECTOR < KEYBOARD_VECTOR && SERIAL_VECTOR < TIMER_VECTOR);
 /// The IOMMU refused a device's DMA (K27): its fault event.
 pub const IOMMU_VECTOR: u8 = 0x23;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
