@@ -14,9 +14,11 @@
 # one took longer than the watchdog waits for the file service.
 #
 #   live    started from the stick: the stick's files, both disks shown
-#           to the installer, and `install --disk 2 --erase-target`
+#           to the installer, and `install --disk 2 --erase-target`;
+#           then the installed files at /mnt/disk.2, only to be read
 #   second  the stick out: started from the second disk, not the first
-#   beside  started from the stick again, the installed disk beside it
+#   beside  started from the stick again, the installed disk beside it,
+#           its files at /mnt/disk.2 and its volume unchanged by the look
 #   kept    started from the installed disk, the stick still in
 #
 # /marker says whose files a machine has: "stick" is written before the
@@ -74,7 +76,7 @@ for machine in live second beside kept; do
 done
 
 echo "Booting x86_64 from a USB stick beside two disks, and installing on the second (log: $LOG.live)..."
-LIVE="$(typed 'install --list' 'echo stick > marker') $(keys 'install --disk 2 --erase-target') ret see~~:install:,done $(typed 'echo == end ==')"
+LIVE="$(typed 'install --list' 'echo stick > marker' 'cat /mnt/disk.2/marker') $(keys 'install --disk 2 --erase-target') ret see~~:install:,done $(typed 'cat /mnt/disk.2/marker' 'echo == end ==')"
 boot live "$LIVE" "$TARGET" 1 "$LOG.stick" 0
 ended live
 logged live '^\[init\] not started from an internal disk: the system.s disk is the USB stick' "init did not see that it was started from the stick"
@@ -82,6 +84,11 @@ logged live "^\\[usbstorage\\] port [0-9]+: the system's disk" "usbstorage did n
 logged live '^install: disk 1: 64 MiB$' "the installer was not offered the first disk"
 logged live "^install: disk 2: $((GIB * 1024)) MiB\$" "the installer was not offered the second disk"
 logged live '^install: done - the machine can boot TheTaaJ from disk 2' "install did not finish"
+# The other disk's files (mnt-disks-1): none before, its copy of the
+# stick's after - found without a start between.
+MOUNTED="^\\[mnt\\] ready: disk 2's TaajFS at sectors [0-9]+ to [0-9]+, at /mnt/disk\\.2, read only\$"
+logged live "$MOUNTED" "the installed disk's files were not mounted"
+[ "$(grep -acE '^stick$' "$LOG.live.text")" = 1 ] || fail "$LOG.live: the installed disk's marker was not read once, after the install"
 
 echo "Booting from the installed disk, from the stick beside it, and from the disk with the stick in (logs: $LOG.*)..."
 for machine in second beside kept; do
@@ -93,7 +100,7 @@ SECOND="$(typed 'disk' 'df' 'cat marker' 'echo internal > marker' 'cat marker' '
 [ $KIND != sata ] || SECOND="$SECOND $(keys 'disk stall 3') ret see:ahci,ended,with,code,-1001 ~ $(typed 'disk' 'echo again > again' 'cat again')"
 boot second "$SECOND $(typed 'echo == end ==')" "$TARGET.second" 0 &
 # (The stick's marker is told from the disk's copy by a line of its own.)
-boot beside "$(typed 'disk' 'cat marker' 'install --list' 'echo == end ==')" "$TARGET.beside" 1 "$LOG.stick.beside" 0 &
+boot beside "$(typed 'disk' 'cat marker' 'ls /mnt' 'cat /mnt/disk.2/marker' 'echo no > /mnt/disk.2/marker' 'echo no > /mnt/disk.2/new' 'cat /mnt/disk.2/marker' 'install --list' 'echo == end ==')" "$TARGET.beside" 1 "$LOG.stick.beside" 0 &
 boot kept "$(typed 'disk' 'cat marker' 'echo == end ==')" "$TARGET.kept" 0 "$LOG.stick.kept" 1 &
 wait
 for machine in second beside kept; do ended $machine; done
@@ -119,6 +126,13 @@ fi
 awk -v least=$((GIB * 1000000)) '$1 ~ /^[0-9]+$/ && $NF == "/" && $1 > least { ok = 1 } END { exit !ok }' "$LOG.second.text" || fail "$LOG.second: the installed TaajFS does not fill the disk"
 logged beside '^\[init\] not started from an internal disk: the system.s disk is the USB stick' "init took an installed disk for the stick it was started from"
 logged beside "$STICKS" "the system's disk is not the stick"
+logged beside "$MOUNTED" "the installed disk's files were not mounted"
+# The stick's marker, and the disk's twice: the writes were refused.
+[ "$(grep -acE '^stick$' "$LOG.beside.text")" = 3 ] || fail "$LOG.beside: the installed disk's marker was not read, or was changed"
+[ "$(grep -ac 'the files are read-only here' "$LOG.beside.text")" = 2 ] || fail "$LOG.beside: a write to the installed disk was not refused"
+# Its superblocks, which any change writes, are as they were.
+at=$(sed -n "s/^\[mnt\] ready: disk 2's TaajFS at sectors \([0-9]*\) to .*/\1/p" "$LOG.beside.text" | head -1)
+cmp -s -i $((at * 512)) -n 8192 "$TARGET" "$TARGET.beside" || fail "beside: looking at the installed disk changed it"
 logged beside "^install: disk 2: $((GIB * 1024)) MiB\$" "the installed disk was not offered to the installer"
 # Mounted well within the watchdog's 4 s, whatever the disk's size: 1 TiB
 # would have taken about 5 s with its free map read a block at a time.
