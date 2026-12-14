@@ -3810,6 +3810,14 @@ pub mod block {
     /// in flight, nor write them before the discard is answered. Only
     /// on the channel that may write.
     pub const DISCARD: u8 = 11;
+    /// Payload: a number of ticks (u64 LE, 1 to STALL_MAX), with
+    /// FAIL_WRITES added for the writes alone. A test (disk-gone-1):
+    /// answered, and then for that long every READ, WRITE, FLUSH and
+    /// DISCARD (only the last three) is answered IO_ERROR and not done,
+    /// as by a disk that fails for a moment - or, its writes alone, by a
+    /// worn-out SSD. On either channel, as STALL.
+    pub const FAIL: u8 = 12;
+    pub const FAIL_WRITES: u64 = 1 << 63;
     pub const DISCARD_REQUEST_SIZE: usize = 1 + 8 + 4;
 
     /// A DISCARD request.
@@ -3836,6 +3844,24 @@ pub mod block {
         request[0] = CRASH_AT;
         request[1..].copy_from_slice(&sector.to_le_bytes());
         request
+    }
+
+    /// A FAIL request's ticks, and whether only writes fail; None if it
+    /// is not one, or its time is not within the limits.
+    pub fn fail_ticks(request: &[u8]) -> Option<(u64, bool)> {
+        let request: &[u8; REQUEST_SIZE] = request.try_into().ok()?;
+        let payload = u64::from_le_bytes(request[1..].try_into().ok()?);
+        let ticks = payload & !FAIL_WRITES;
+        (request[0] == FAIL && (1..=super::STALL_MAX).contains(&ticks)).then_some((ticks, payload & FAIL_WRITES != 0))
+    }
+
+    /// Whether a FAIL in force is for this request.
+    pub fn fails(op: Option<u8>, only_writes: bool) -> bool {
+        match op {
+            Some(WRITE | WRITE_MANY | FLUSH | DISCARD) => true,
+            Some(READ | READ_MANY) => !only_writes,
+            _ => false,
+        }
     }
 
     /// The sector a CRASH_AT request names; None if it is not one.
