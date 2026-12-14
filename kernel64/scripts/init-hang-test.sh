@@ -65,7 +65,7 @@ count 2 'ended with code' "a service ended with init"
 # the shell's.
 count 1 '^\[init\] dev ended with code -1001 - restarting it$' "service kill dev did not end it, once"
 grep -aEq '^dev running, restarted once' "$text" || fail "a killed service was not started again, or not counted"
-grep -aq '^shell is not killed: the system runs on it' "$text" || fail "service kill shell was not refused"
+grep -aq '^service: shell is not killed: the system runs on it' "$text" || fail "service kill shell was not refused"
 count 1 '^\[init\] registry ended with code 1 - restarting it$' "the registry was not crashed once and started again"
 # The registry: what it had given running programs, it gives again.
 count 1 '^\[registry\] namesurvive may not ask for a crash$' "a program was let crash the registry"
