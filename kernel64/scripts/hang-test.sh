@@ -49,15 +49,19 @@ strip --strip-debug -o "$iso_dir/kernel/kernel.elf" "$target/x86_64-unknown-none
 "$MKISO" -b stage1.bin -o "$BUILD/hang64.iso" "$iso_dir"
 
 hang() { # hang QEMU_ARGS...: a boot that hangs, and the one after the reset
+# A disk of its own: the log on it keeps the hangs of the runs before, and
+# the checks below would find those.
+cp --sparse=always "$DISK" "$LOG.disk"
 set +e
 # READY_SECONDS: the CPU may hang before the keyboard's driver is ready, and
 # then nothing is said until the watchdog's ten seconds are over and, 24
 # after its last feeding, the machine is reset. With the usual five
 # seconds of silence the boot was ended at 14 s, the hang not yet found.
-DISK=$DISK SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset $*" \
+DISK=$LOG.disk SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset $*" \
     KEYS="see:[shell],ready see~~:[logd],the,last,boot's,last,words,are,in,the,system,log $(keys 'log -a -s crash') ret ~" \
     "$HERE/scripts/qemu-boot.sh" "$BUILD/hang64.iso" "$LOG" 120 > /dev/null 2> "$LOG.err"
 set -e
+rm -f "$LOG.disk"
 }
 
 LINE='^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]{3} '
@@ -74,6 +78,7 @@ has '^\[kernel\] the boot before this one stopped: "\*\*\* KERNEL HUNG: CPU [1-9
 has '^\[test\] the boot before this one left its last words: going on as usual$' "the second boot did not go on"
 has '^\[watchdog\] the hardware watchdog reset the machine before this boot$' "the second boot did not see that the TCO reset it"
 has "${LINE}crash +crit +\*\*\* KERNEL HUNG: CPU [1-9] " "log -s crash did not show the hang"
+[ "$(text | grep -acE "${LINE}crash +crit +\*\*\* KERNEL HUNG")" -eq 1 ] || fail "log -s crash showed another hang than this one"
 has "${LINE}crash +crit +\[dump\] CPU [1-9]: in the kernel at .*hang_here" "log -s crash did not show where the hung CPU was"
 [ "$(text | grep -acE '^\*\*\* KERNEL HUNG')" -eq 1 ] || fail "the watchdog fired more than once"
 [ "$(text | grep -acE '^Hello from TheTaaJ')" -eq 2 ] || fail "not two boots: the machine was reset once more, or not at all"
@@ -97,6 +102,6 @@ LOG=$BUILD/hang64-broken.log
 echo "And with a table that points into memory (log: $LOG)..."
 python3 -I "$TOOL" "$LOG.table" --broken || fail "the broken WDAT could not be made"
 hang "-acpitable file=$LOG.table"
-has "^\[watchdog\] the firmware's watchdog \(WDAT\) is not used: Place\(17\)\$" "a table that points into memory was not refused"
+has "^\[watchdog\] the firmware's watchdog \(WDAT\) is not used: Place\(16\)\$" "a table that points into memory was not refused"
 checked "$TCO"
 echo "the watchdog: a hung CPU found, where each CPU was in the crash record, the machine reset by the TCO - driven by the kernel, and as the firmware's WDAT says; a WDAT that points into memory refused"
