@@ -8,8 +8,10 @@
 # STICK is a stick image (make's hybrid64) whose TaajFS partition holds
 # the test disk's files and /boot (put-boot). Every machine is a q35
 # under UEFI with two disks, each an NVMe disk, or both on the one SATA
-# controller (sata-disks-1): the first empty and never written, the second
-# 6 GiB - more than the 4 GiB the installer once stopped at.
+# controller (sata-disks-1): the first empty and never written. The second
+# is 6 GiB on SATA - more than the 4 GiB the installer once stopped at -
+# and 1 TiB on NVMe, as a PC's is (big-mount-1; a sparse file): mounting
+# one took longer than the watchdog waits for the file service.
 #
 #   live    started from the stick: the stick's files, both disks shown
 #           to the installer, and `install --disk 2 --erase-target`
@@ -42,17 +44,17 @@ typed() { # typed COMMAND...: each a line
     for command in "$@"; do out="$out $(keys "$command") ret ~"; done
     echo "$out"
 }
+case $KIND in
+    nvme) DEVICE1="nvme,serial=taaj0011" DEVICE2="nvme,serial=taaj0012" GIB=1024 ;;
+    sata) DEVICE1="ide-hd,bus=ide.0" DEVICE2="ide-hd,bus=ide.1" GIB=6 ;;
+    *) fail "not a kind of disk: $KIND" ;;
+esac
 [ -f "$STICK" ] || fail "no stick image at $STICK"
 rm -f "$FIRST" "$TARGET"
-truncate -s 64M "$FIRST" && truncate -s 6G "$TARGET" && cp "$STICK" "$LOG.stick" || fail "cannot make the disks"
+truncate -s 64M "$FIRST" && truncate -s ${GIB}G "$TARGET" && cp "$STICK" "$LOG.stick" || fail "cannot make the disks"
 # qemu-boot.sh always gives a CD drive: one that nothing can boot from.
 head -c 65536 /dev/zero > "$LOG.blank" || fail "cannot make the blank CD"
 
-case $KIND in
-    nvme) DEVICE1="nvme,serial=taaj0011" DEVICE2="nvme,serial=taaj0012" ;;
-    sata) DEVICE1="ide-hd,bus=ide.0" DEVICE2="ide-hd,bus=ide.1" ;;
-    *) fail "not a kind of disk: $KIND" ;;
-esac
 boot() { # boot NAME KEYS TARGET TARGET-BOOTINDEX [STICK STICK-BOOTINDEX]
     stick=
     [ $# -lt 6 ] || stick="-drive if=none,id=stick,format=raw,file=$5 -device usb-storage,bus=xhci.0,drive=stick,bootindex=$6"
@@ -78,7 +80,7 @@ ended live
 logged live '^\[init\] not started from an internal disk: the system.s disk is the USB stick' "init did not see that it was started from the stick"
 logged live "^\\[usbstorage\\] port [0-9]+: the system's disk" "usbstorage did not serve the stick as the system's disk"
 logged live '^install: disk 1: 64 MiB$' "the installer was not offered the first disk"
-logged live '^install: disk 2: 6144 MiB$' "the installer was not offered the second disk"
+logged live "^install: disk 2: $((GIB * 1024)) MiB\$" "the installer was not offered the second disk"
 logged live '^install: done - the machine can boot TheTaaJ from disk 2' "install did not finish"
 
 echo "Booting from the installed disk, from the stick beside it, and from the disk with the stick in (logs: $LOG.*)..."
@@ -96,7 +98,7 @@ boot kept "$(typed 'disk' 'cat marker' 'echo == end ==')" "$TARGET.kept" 0 "$LOG
 wait
 for machine in second beside kept; do ended $machine; done
 
-BIG='^disk: 12582912 sectors of 512 bytes'
+BIG="^disk: $((GIB << 21)) sectors of 512 bytes"
 STICKS="^disk: $(($(stat -c %s "$LOG.stick") / 512)) sectors of 512 bytes"
 for machine in second kept; do
     case $KIND in
@@ -114,10 +116,17 @@ if [ $KIND = sata ]; then
     [ "$(grep -acE "$BIG" "$LOG.second.text")" = 2 ] || fail "$LOG.second: ahci started again did not serve the same disk"
 fi
 # All of the disk is the volume's, not its first 4 GiB.
-awk '$1 ~ /^[0-9]+$/ && $NF == "/" && $1 > 6000000 { ok = 1 } END { exit !ok }' "$LOG.second.text" || fail "$LOG.second: the installed TaajFS does not fill the disk"
+awk -v least=$((GIB * 1000000)) '$1 ~ /^[0-9]+$/ && $NF == "/" && $1 > least { ok = 1 } END { exit !ok }' "$LOG.second.text" || fail "$LOG.second: the installed TaajFS does not fill the disk"
 logged beside '^\[init\] not started from an internal disk: the system.s disk is the USB stick' "init took an installed disk for the stick it was started from"
 logged beside "$STICKS" "the system's disk is not the stick"
-logged beside '^install: disk 2: 6144 MiB$' "the installed disk was not offered to the installer"
+logged beside "^install: disk 2: $((GIB * 1024)) MiB\$" "the installed disk was not offered to the installer"
+# Mounted well within the watchdog's 4 s, whatever the disk's size: 1 TiB
+# would have taken about 5 s with its free map read a block at a time.
+for machine in second kept; do
+    ms=$(sed -n 's/.*\[fs\] ready: TaajFS on the disk.*mounted in \([0-9]*\)\..*/\1/p' "$LOG.$machine.text" | head -1)
+    [ -n "$ms" ] && [ "$ms" -lt 1500 ] || fail "$LOG.$machine: mounting the installed disk took ${ms:-?} ms"
+    grep -aEq '^\[init\] fs (has not answered|ended)' "$LOG.$machine.text" && fail "$LOG.$machine: the file service was stopped, or ended"
+done
 # Nobody chose the first disk: every byte of it still zero.
 for machine in live second beside kept; do
     cmp -s -n $((64 << 20)) "$FIRST.$machine" /dev/zero || fail "$machine: the first disk was written"
