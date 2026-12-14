@@ -2947,11 +2947,9 @@ pub mod memory_manager {
         pub name: [u8; 16],
         /// The memory charged to it, in bytes (as ProcessEntry's).
         pub memory: u64,
-        /// How many starts it is from the kernel: 0 for what the kernel
-        /// started, 1 for what that started. It does not change when
-        /// whoever started it ends, as a starter's pid would: keeper is
-        /// 0, every init 1, the services 2, their programs more.
-        pub depth: u64,
+        /// Whether it is a system process (SPAWN_SYSTEM): keeper, init, a
+        /// service. init starts the shell's programs too, without it.
+        pub system: bool,
         /// Its threads that wait for memory now.
         pub waiting: u64,
     }
@@ -2961,14 +2959,14 @@ pub mod memory_manager {
 
         pub fn to_words(&self) -> [u64; Self::WORDS] {
             let name = |half: usize| u64::from_le_bytes(core::array::from_fn(|n| self.name[half * 8 + n]));
-            [self.pid, name(0), name(1), self.memory, self.depth, self.waiting]
+            [self.pid, name(0), name(1), self.memory, u64::from(self.system), self.waiting]
         }
 
         pub fn from_words(w: [u64; Self::WORDS]) -> Holder {
             let mut name = [0; 16];
             name[..8].copy_from_slice(&w[1].to_le_bytes());
             name[8..].copy_from_slice(&w[2].to_le_bytes());
-            Holder { pid: w[0], name, memory: w[3], depth: w[4], waiting: w[5] }
+            Holder { pid: w[0], name, memory: w[3], system: w[4] != 0, waiting: w[5] }
         }
 
         pub fn name(&self) -> &str {

@@ -234,9 +234,7 @@ pub struct Process {
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
-    /// How many starts it is from the kernel, and its threads waiting
-    /// for memory now (K86, abi::memory_manager::Holder).
-    pub depth: u64,
+    /// Its threads waiting for memory now (K86).
     pub waiting_for_memory: AtomicU64,
     /// The pages of its own it has counted against `account` and not
     /// given back (J57): its file's, its stack's, reserved memory's as
@@ -1957,10 +1955,6 @@ fn load_from(
         mappings: IrqLock::new(mappings),
         stack: stack_top - image.stack..stack_top,
         account,
-        depth: match load_as {
-            Some(requester) => requester.depth,
-            None => current().map_or(0, |starter| starter.depth + 1),
-        },
         waiting_for_memory: AtomicU64::new(0),
         own_pages: AtomicU64::new(own),
         alive: AtomicUsize::new(0),
