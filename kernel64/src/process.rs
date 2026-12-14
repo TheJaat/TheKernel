@@ -617,6 +617,12 @@ impl Process {
         self.link.life.get() == kernel64::exec::REPLACED
     }
 
+    /// Whether it has pages of its own still: an ended process does until
+    /// its last thread is off every CPU (`thread_reaped`).
+    pub fn has_pages(&self) -> bool {
+        self.own_pages.load(Ordering::Acquire) > 0
+    }
+
     /// Whether someone has asked for this process to end.
     pub fn kill_requested(&self) -> bool {
         self.kill_requested.load(Ordering::Acquire)
@@ -2639,14 +2645,23 @@ fn detach_for_exec(process: &Process) {
 /// tag, its mappings - what is left is the forward and the few words a
 /// waiter reads. The CPU time it used after the hand-over goes to the
 /// process as it is now.
+///
+/// The last of a process that has ended does the same (memory-manager-1):
+/// its memory goes with its last thread, not with the last handle to it.
+/// Until then it went in `Drop`, and whoever held a handle - a shell, its
+/// background job's - held all the memory of a program that was gone.
+/// With none left for the shell itself, neither could go on.
 pub fn thread_reaped(process: Arc<Process>) {
     let left = process.alive.fetch_sub(1, Ordering::AcqRel) - 1;
-    if left != 0 || !process.replaced() {
+    let replaced = process.replaced();
+    if left != 0 || !(replaced || process.link.life.get() == kernel64::exec::ENDED) {
         return;
     }
-    let late = process.cpu_ns().saturating_sub(process.cpu_handed.load(Ordering::Acquire));
-    if late > 0 {
-        process.now().add_cpu(late);
+    if replaced {
+        let late = process.cpu_ns().saturating_sub(process.cpu_handed.load(Ordering::Acquire));
+        if late > 0 {
+            process.now().add_cpu(late);
+        }
     }
     if let Some(tables) = process.tables.lock().take() {
         mm::with_frames(|frames| tables.destroy(frames));
