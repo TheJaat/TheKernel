@@ -62,13 +62,17 @@ drive() { # drive ID IMAGE BUS.PORT[,MORE]: a stick
 CONTROLLERS="-device qemu-xhci,id=one -device qemu-xhci,id=two"
 KBD="see:keys,from,0627:0001"
 AGAIN="next:keys,from,0627:0001"
+# Enter held for 1.5 s: the line runs as it goes down, and its keyboard's
+# driver is started again before it comes up. It must not stay down for
+# the display, which would drop the next Enter as one more repeat.
+HELD="!sendkey,ret,1500"
 
 echo "Booting x86_64 three times with two USB controllers (logs: $LOG.*)..."
 MANY="-device usb-hub,bus=two.0,port=2 -device usb-hub,bus=two.0,port=2.1"
 for port in 1 2 3 4 5 6; do MANY="$MANY -device usb-mouse,bus=two.0,port=2.1.$port"; done
 MANY="$MANY -chardev file,id=line,path=$LOG.line -device usb-serial,bus=two.0,port=2.2,chardev=line -device usb-kbd,bus=two.0,port=2.1.7"
 DISK="$LOG.both.img" SMP=2 SLOTS=3 \
-    KEYS="$KBD $(typed 'echo typed on the second') $(keys 'service restart usb') ret $AGAIN $(typed 'echo after the first') $(keys 'service restart usb2') ret $AGAIN $(typed 'echo after the second' 'echo == end ==')" \
+    KEYS="$KBD $(typed 'echo typed on the second') $(keys 'service restart usb') ret next:served,as $(typed 'echo after the first') $(keys 'service restart usb2') $HELD $AGAIN $(keys 'echo after the second') ret next:ran $(typed 'echo == end ==')" \
     QEMU_ARGS="$CONTROLLERS $(drive s1 "$LOG.both1.img" bus=one.0) $(drive s2 "$LOG.both2.img" bus=two.0,port=1) $MANY" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.both" 120 > /dev/null 2> "$LOG.both.err" &
 DISK="$LOG.silent.img" SMP=2 SLOTS=3 \
