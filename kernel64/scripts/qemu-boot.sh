@@ -45,7 +45,7 @@
 #              the log after the last key or monitor command was sent:
 #              `see:` takes TEXT anywhere in the log, so for text an
 #              earlier step printed too it does not wait at all
-#              (focus-check-1).
+#              (focus-check-1). "next~~:TEXT" waits up to ninety.
 #              "asleep" waits (thirty seconds at most) until the
 #              machine is suspended to RAM - QEMU's monitor says
 #              "suspended" - and three seconds more, so that it has
@@ -360,9 +360,9 @@ if [ $finished -eq 0 ]; then
                     [ $ticks -gt 0 ] || echo "qemu-boot: never saw \"$want\"" >&2
                     continue
                     ;;
-                next:*)
-                    want=$(echo "${key#next:}" | tr ',' ' ')
-                    ticks=100
+                next:*|next~~:*)
+                    if [ "${key#next~~:}" != "$key" ]; then want=${key#next~~:}; ticks=900; else want=${key#next:}; ticks=100; fi
+                    want=$(echo "$want" | tr ',' ' ')
                     until tail -c +$((mark + 1)) "$LOG" | grep -aqF -- "$want" || [ $ticks -le 0 ]; do
                         sleep 0.1
                         ticks=$((ticks - 1))

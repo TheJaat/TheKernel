@@ -1903,6 +1903,12 @@ pub mod keeper {
     pub const TAKE: u8 = 2;
     pub const LIST: u8 = 3;
     pub const FORGET: u8 = 4;
+    /// init is alive (init-hang-1): no name, and four bytes (u32,
+    /// little-endian) - the ticks within which it will say so again, or 0
+    /// for "not again" (it is switching the machine off). Not answered.
+    /// An init silent for longer is hung: keeper ends it and starts the
+    /// next. (Of keeper's own channel only, not of a service's hold.)
+    pub const ALIVE: u8 = 5;
     pub const OK: u8 = 0;
     pub const NONE: u8 = 1;
     /// The longest name a handle is kept under.
@@ -1930,6 +1936,10 @@ pub mod init {
         pub const START: u8 = 4;
         /// Stopped and started again at once: its restarts forgotten.
         pub const RESTART: u8 = 5;
+        /// init itself ("init" only) answers, then never again
+        /// (init-hang-1): a hang, for tests and for faults put in, as
+        /// the drivers' and the file service's "stall" are.
+        pub const STALL: u8 = 6;
 
         pub const OK: u8 = 0;
         pub const NO_SUCH: u8 = 1;
