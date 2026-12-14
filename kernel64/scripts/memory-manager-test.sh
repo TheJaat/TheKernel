@@ -62,7 +62,9 @@ for each in one:1 two:1 three:3; do
     part "${each%:*}" | grep -aEq '(^| )welcome( |$)' || fail "part ${each%:*}: the shell started no program afterwards"
 done
 part three | grep -aq "memuser: has what the ended ones had, 100 MiB" || fail "part three: an ended program's memory did not come back while the shell held its handle"
-before=$(awk '/== without ==$/ { exit } 1' "$text")
+# From memd's start: before it, the kernel's own tests end programs on
+# purpose.
+before=$(awk '/== without ==$/ { exit } /\[memd\] ready/ { on = 1 } on' "$text")
 # Nobody else was ended: no service, not the quiet one, nobody by the
 # kernel for asking next. (The quiet one has 40 MiB and more; one that
 # was ended for having the most had far more.)
