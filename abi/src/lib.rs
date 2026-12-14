@@ -3810,8 +3810,9 @@ pub mod block {
     /// in flight, nor write them before the discard is answered. Only
     /// on the channel that may write.
     pub const DISCARD: u8 = 11;
-    /// Payload: a number of ticks (u64 LE, 1 to STALL_MAX), with
-    /// FAIL_WRITES added for the writes alone. A test (disk-gone-1):
+    /// Payload: a number of ticks (1 to STALL_MAX) in the low 32 bits,
+    /// from the Nth write on (bits 32 to 62, 0 for now: `fail_request`),
+    /// with FAIL_WRITES added for the writes alone. A test (disk-gone-1):
     /// answered, and then for that long every READ, WRITE, FLUSH and
     /// DISCARD (only the last three) is answered IO_ERROR and not done,
     /// as by a disk that fails for a moment - or, its writes alone, by a
@@ -3846,13 +3847,24 @@ pub mod block {
         request
     }
 
-    /// A FAIL request's ticks, and whether only writes fail; None if it
-    /// is not one, or its time is not within the limits.
-    pub fn fail_ticks(request: &[u8]) -> Option<(u64, bool)> {
+    /// A FAIL request: for `ticks`, from write `from` on (0: at once).
+    pub fn fail_request(ticks: u64, from: u32, only_writes: bool) -> [u8; REQUEST_SIZE] {
+        let mut request = [0u8; REQUEST_SIZE];
+        request[0] = FAIL;
+        let payload = (ticks & 0xFFFF_FFFF) | (u64::from(from & 0x7FFF_FFFF) << 32) | if only_writes { FAIL_WRITES } else { 0 };
+        request[1..].copy_from_slice(&payload.to_le_bytes());
+        request
+    }
+
+    /// A FAIL request's ticks, the write it starts at, and whether only
+    /// writes fail; None if it is not one, or its time is not within the
+    /// limits.
+    pub fn fail_ticks(request: &[u8]) -> Option<(u64, u32, bool)> {
         let request: &[u8; REQUEST_SIZE] = request.try_into().ok()?;
         let payload = u64::from_le_bytes(request[1..].try_into().ok()?);
-        let ticks = payload & !FAIL_WRITES;
-        (request[0] == FAIL && (1..=super::STALL_MAX).contains(&ticks)).then_some((ticks, payload & FAIL_WRITES != 0))
+        let ticks = payload & 0xFFFF_FFFF;
+        let from = ((payload >> 32) & 0x7FFF_FFFF) as u32;
+        (request[0] == FAIL && (1..=super::STALL_MAX).contains(&ticks)).then_some((ticks, from, payload & FAIL_WRITES != 0))
     }
 
     /// Whether a FAIL in force is for this request.
@@ -5685,6 +5697,19 @@ mod tests {
         assert_eq!(at_root_of(at_root(0, 1, 0, 0)), None, "pin 0");
         assert_eq!(at_root_of(at_root(0, 1, 5, 0)), None, "pin 5");
         assert_eq!(at_root_of(1 << 32), None);
+    }
+
+    #[test]
+    fn a_fail_request_says_how_long_from_when_and_what() {
+        use super::block::*;
+        assert_eq!(fail_ticks(&fail_request(300, 0, false)), Some((300, 0, false)));
+        assert_eq!(fail_ticks(&fail_request(1, 57, true)), Some((1, 57, true)));
+        assert_eq!(fail_ticks(&fail_request(super::STALL_MAX, 0x7FFF_FFFF, true)), Some((super::STALL_MAX, 0x7FFF_FFFF, true)));
+        assert_eq!(fail_ticks(&fail_request(0, 5, false)), None, "no time");
+        assert_eq!(fail_ticks(&fail_request(super::STALL_MAX + 1, 0, false)), None, "too long");
+        assert_eq!(crash_count(&fail_request(300, 0, false)), None, "not a CRASH");
+        assert!(fails(Some(READ), false) && !fails(Some(READ), true) && fails(Some(WRITE_MANY), true) && fails(Some(FLUSH), true));
+        assert!(!fails(Some(INFO), false) && !fails(Some(SHUT_DOWN), false));
     }
 
     #[test]
