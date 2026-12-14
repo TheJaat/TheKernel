@@ -114,6 +114,26 @@ static LAST_SEEN: AtomicU64 = AtomicU64::new(0);
 /// register - a VM exit - for every line.
 static TRANSMIT_ON: AtomicBool = AtomicBool::new(false);
 
+/// Of each tick (10 ms), the most the transmit interrupt may take of its
+/// CPU, in nanoseconds: half. An emulated port has room again as soon as
+/// it is filled; without an end, a flood of output left CPU 0's threads
+/// next to nothing for as long as it lasted, and init stopped services
+/// that could not answer (serial-share-1). A real port asks every
+/// 1.4 ms, for some microseconds, and never comes near it.
+const SHARE_NS: u64 = 5_000_000;
+/// What it took since the last tick.
+static SPENT_NS: AtomicU64 = AtomicU64::new(0);
+/// The share is used up: the interrupt stays off, whatever is queued,
+/// until the next tick (`write_on_tick`; CPU 0's never stop) or until
+/// that CPU has nothing else to do (`write_queued`).
+static RESTING: AtomicBool = AtomicBool::new(false);
+
+/// The share is whole again. The lock is held; `kick` comes after.
+fn rested() {
+    SPENT_NS.store(0, Ordering::Relaxed);
+    RESTING.store(false, Ordering::Relaxed);
+}
+
 /// The transmit interrupt on or off, and remembered. The lock is held.
 fn transmit(on: bool) {
     TRANSMIT_ON.store(on, Ordering::Relaxed);
@@ -282,6 +302,9 @@ pub fn write_later(pid: u64, bytes: &[u8]) {
 /// anything waits. The lock is held, so the interrupt - on this CPU or
 /// another - finds the queue as it is now.
 fn kick(log: &mut Log) {
+    if RESTING.load(Ordering::Relaxed) {
+        return;
+    }
     if BY_INTERRUPT.load(Ordering::Relaxed) && !log.queue().is_empty() && !TRANSMIT_ON.load(Ordering::Relaxed) {
         transmit(true);
     }
@@ -291,7 +314,18 @@ fn kick(log: &mut Log) {
 /// empty. The next bytes go in; with none left, the interrupt goes off,
 /// until `write_later` has more.
 pub fn transmit_ready() {
+    let began = crate::clock::monotonic();
     let mut log = QUEUE.lock();
+    fill_port(&mut log);
+    let took = crate::clock::monotonic().saturating_sub(began);
+    if SPENT_NS.fetch_add(took, Ordering::Relaxed) + took >= SHARE_NS && !log.queue().is_empty() {
+        RESTING.store(true, Ordering::Relaxed);
+        transmit(false);
+    }
+}
+
+/// `transmit_ready`'s work, the lock held.
+fn fill_port(log: &mut Log) {
     TRANSMIT_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
     // The FIFO has bytes still - the kernel's own message was being
     // written by polling, or two asks crossed - and more would overrun
@@ -314,7 +348,7 @@ pub fn transmit_ready() {
         transmit(false);
         // What a flood dropped, said once the queue is empty, as `flush`
         // says it.
-        flush(&mut log, 0);
+        flush(log, 0);
     }
 }
 
@@ -351,6 +385,15 @@ pub fn transmit_counts() -> (u64, u64, u64) {
 pub fn write_queued() -> bool {
     if BY_INTERRUPT.load(Ordering::Relaxed) {
         let mut log = QUEUE.lock();
+        if RESTING.load(Ordering::Relaxed) {
+            // The CPU that takes the interrupt has nothing else to do:
+            // the port may have all of it.
+            if crate::arch::cpu() == 0 {
+                rested();
+                kick(&mut log);
+            }
+            return false;
+        }
         if !log.queue().is_empty() && crate::arch::console_empty() {
             ask_again();
         }
@@ -375,6 +418,7 @@ fn ask_again() {
 /// else's line to end.
 pub fn write_on_tick() {
     let mut log = QUEUE.lock();
+    rested();
     log.tick(crate::interrupts::ticks());
     // Text held behind a line, let go now, is the port's to ask for too.
     kick(&mut log);
