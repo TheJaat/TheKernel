@@ -46,6 +46,8 @@
 #              `see:` takes TEXT anywhere in the log, so for text an
 #              earlier step printed too it does not wait at all
 #              (focus-check-1). "next~~:TEXT" waits up to ninety.
+#              "ask:COMMAND" is a monitor command whose answer is wanted:
+#              added to LOG.asked ("ask:i,/h,0x668" reads a port).
 #              "asleep" waits (thirty seconds at most) until the
 #              machine is suspended to RAM - QEMU's monitor says
 #              "suspended" - and three seconds more, so that it has
@@ -119,7 +121,7 @@ MONITOR="$LOG.monitor"
 QMP="$LOG.qmp"
 
 start_qemu() {
-    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$LOG.stall" "$MONITOR" "$QMP"
+    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$LOG.stall" "$LOG.asked" "$MONITOR" "$QMP"
     : > "$LOG"
     # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
     # /dev/kvm can be opened); emulated when this script runs on its own.
@@ -358,6 +360,10 @@ if [ $finished -eq 0 ]; then
                         ticks=$((ticks - 1))
                     done
                     [ $ticks -gt 0 ] || echo "qemu-boot: never saw \"$want\"" >&2
+                    continue
+                    ;;
+                ask:*)
+                    echo "${key#ask:}" | tr ',+' ' ,' | nc -U -N "$MONITOR" >> "$LOG.asked"
                     continue
                     ;;
                 next:*|next~~:*)

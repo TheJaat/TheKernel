@@ -27,9 +27,12 @@
 #           holds the suspend and answers too late (`powerwatch 2 hold
 #           5000`, suspend-3) delays it by power's 2 s, no more.
 #   boot 4: q35 with a watchdog described by the firmware (WDAT_TOOL:
-#           tools/fake-wdat.py; watchdog-wdat-1), asleep for over 30 s:
-#           longer than the 24 s it gives the kernel. Held through the
-#           sleep it does not reset the machine; it runs again after.
+#           tools/fake-wdat.py; watchdog-wdat-1). Its control register
+#           is read from outside: running before the sleep, held in it,
+#           running after. Read, and not waited for: QEMU's TCO stands
+#           still in S3 whatever the kernel does, so a machine that
+#           slept past the 24 s proved nothing (a kernel that did not
+#           hold it passed).
 # Boot 1 also runs `powerwatch 3 hold 100` (suspend-3, K158): waited
 # for, it answers, and is told the wake.
 # TCG or KVM alike; every wait is bounded (qemu-boot.sh's steps).
@@ -125,15 +128,18 @@ text "$LOG.3" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.3.
 awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.3.uptimes" \
     || fail "4 CPUs: the clock did not go on across the sleep ($(tr '\n' ' ' < "$LOG.3.uptimes"))"
 
-echo "Booting q35 with the firmware's watchdog, asleep past its time (log: $LOG.4)..."
+echo "Booting q35 with the firmware's watchdog, read before, in and after a sleep (log: $LOG.4)..."
 python3 -I "$WDAT_TOOL" "$LOG.wdat" || fail "the WDAT could not be made"
-STEPS="see~~:this,machine,is $(keys 'suspend') ret asleep asleep asleep asleep asleep asleep asleep asleep asleep asleep asleep !system_wakeup see~~:suspend:,slept"
+STEPS="see~~:this,machine,is ask:i,/h,0x668 $(keys 'suspend') ret asleep ask:i,/h,0x668 !system_wakeup see~~:suspend:,slept ask:i,/h,0x668"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off $S3 -acpitable file=$LOG.wdat" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 300 > /dev/null 2> "$LOG.4.err"
 has "$LOG.4" "^\[watchdog\] the firmware's watchdog \(ACPI's WDAT\): the machine resets 24 s after" "watchdog: the firmware's was not armed"
-slept=$(text "$LOG.4" | sed -n 's/^\[acpi\] suspend: awake after \([0-9]*\) s.*/\1/p' | head -1)
-[ "${slept:-0}" -ge 28 ] || fail "watchdog: the machine slept ${slept:-0} s, not past the watchdog's 24 (reset asleep, or woken early)"
+# The TCO's TCO1_CNT: bit 11 (0x0800) is its halt.
+held=$(tr -d '\r' < "$LOG.4.asked" | sed -n 's/^port.*= 0x\([0-9a-fA-F]*\).*/\1/p' | while read -r value; do
+    [ $((0x$value & 0x800)) -ne 0 ] && printf 'held ' || printf 'runs '
+done)
+[ "$held" = "runs held runs " ] || fail "watchdog: before, in and after the sleep it was: ${held:-not read} (wanted: runs held runs; $LOG.4.asked)"
 has "$LOG.4" '^\[watchdog\] the hardware watchdog, held through the sleep, runs again$' "watchdog: it was not started again after the wake"
 has "$LOG.4" '^up [0-9]+\.[0-9]+ s' "watchdog: the shell did not answer after the wake"
 [ "$(text "$LOG.4" | grep -acE '^Hello from TheTaaJ')" -eq 1 ] || fail "watchdog: the machine was reset"
