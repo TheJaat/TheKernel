@@ -563,7 +563,7 @@ DEVICES=1 DISK_TEST=written DISK_IMAGE="$OUT/disk-noncoherent.img" QEMU_ARGS="-d
 # not tested by the kernel, whose own test speaks the legacy interface
 # only; driven by blk, which speaks both since TheTaaJ's K81 (until
 # then: no driver for it); and not written.
-DEVICES=1 DISK_TEST=driven DISK_IMAGE="$OUT/modern.img" QEMU_ARGS="-global virtio-mmio.force-legacy=false $(disk modern)" ALSO="\[virtio\] 0xa003e00: block device \(modern interface\), 6143 sectors \(3071 KiB\), interrupt 79 \(edge\)
+UNTIL="\[blk\] virtio disk at" DEVICES=1 DISK_TEST=driven DISK_IMAGE="$OUT/modern.img" QEMU_ARGS="-global virtio-mmio.force-legacy=false $(disk modern)" ALSO="\[virtio\] 0xa003e00: block device \(modern interface\), 6143 sectors \(3071 KiB\), interrupt 79 \(edge\)
 \[selftest\] disk: no block device a driver exists for - not run" job modern boot modern 1 512 1 2 hvc
 
 # ---- the faults -------------------------------------------------------

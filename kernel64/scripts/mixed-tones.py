@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mixed-tones.py WAV A B: whether the recording's longest tone has
+"""mixed-tones.py WAV A B [UNDERRUNS]: whether the recording's longest tone has
 frequency A all through it and frequency B in a part of it (K47's audio
 service: two programs' sound mixed).
 
@@ -12,6 +12,11 @@ square wave's fundamental 0.81): a frequency is in a window if its
 share is at least 0.15. Passes if A is in every window, and B in 200 to
 400 ms of them (one beep of 300 ms, whose
 start and end fall inside windows). Prints what it found.
+
+UNDERRUNS: how many the driver said for this sound (0 unless given). Each
+is a silence inside it, of up to 100 ms here (wav-tones.py's `breaks`), which
+does not end the tone, and may leave up to three windows without A - and
+B's beep short of as many.
 """
 import math
 import struct
@@ -19,11 +24,12 @@ import sys
 import wave
 
 path, a, b = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+underruns = int(sys.argv[4]) if len(sys.argv) > 4 else 0
 with wave.open(path, "rb") as w:
     channels, rate, frames = w.getnchannels(), w.getframerate(), w.getnframes()
     data = w.readframes(frames)
 samples = struct.unpack(f"<{len(data) // 2}h", data)[::channels]
-loud, gap = 32768 // 20, rate // 100
+loud, gap = 32768 // 20, rate // 10 if underruns else rate // 100
 tones, start, last = [], None, None
 for n, s in enumerate(samples):
     if abs(s) > loud:
@@ -61,4 +67,4 @@ for at in range(first, end - window, window):
 ms_b = with_b * 50
 print(f"mixed: longest tone at {1000 * first // rate} ms, {1000 * (end - first) // rate} ms long; "
       f"{a} Hz in {with_a} of {count} windows; {b} Hz in {with_b} windows ({ms_b} ms)")
-sys.exit(0 if with_a == count and count > 0 and 200 <= ms_b <= 400 else 1)
+sys.exit(0 if with_a >= count - 3 * underruns and with_a * 2 > count and 200 - 50 * min(underruns, 2) <= ms_b <= 400 else 1)

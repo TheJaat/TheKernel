@@ -29,6 +29,10 @@
 #              say as many as it has CPUs, and one more for a boot that
 #              reads a lot from its disk (QEMU's thread for the disk; see
 #              qemu-boot.sh)
+#   UNTIL      a pattern (grep -E) some service says after the kernel's
+#              idle line: the machine is not stopped before it has, or 30 s
+#              (j95-flaky-2: a busy host ended the machine 0.3 s after the
+#              idle line, before init's disk driver had spoken)
 #   KEYS       keys to type at the serial port once its driver is ready,
 #              by the names QEMU's monitor uses ("shift-h i ret") - the
 #              list the PC's boot test types, typed here as the bytes a
@@ -138,6 +142,14 @@ while [ $ticks -lt $((LIMIT * 10)) ]; do
     sleep 0.1
     ticks=$((ticks + 1))
 done
+
+if [ -n "${UNTIL:-}" ] && grep -aq "\[kernel\] idle" "$LOG"; then
+    ticks=0
+    until grep -aEq "$UNTIL" "$LOG" || [ $ticks -ge 300 ]; do
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+fi
 
 # The driver is a process that starts after the kernel goes idle: type
 # only once it says it is ready - within 30 s: with many boots at once,

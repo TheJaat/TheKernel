@@ -81,6 +81,12 @@ if [ "$ARCH" = pc ]; then
     # 251%), and the PIT is no ruler to 1000 ppm. It is still one for a
     # rate that is plainly wrong: 20% (the worst seen was 8.6%).
     within=1000
+    # j95-flaky-2: and with only one or two clean windows of a length
+    # nothing confirms them: +1275 ppm with 5+1 kept of 8+8 and +1803
+    # with 3+1, of a rate that was right; every boot of that round with
+    # more was within 1000. 5000 then.
+    kept=$(printf '%s' "$rate" | sed -n 's/.*PIT windows kept \([0-9]*\)+\([0-9]*\) of .*/\1 \2/p')
+    for n in $kept; do [ "$n" -lt 3 ] && within=5000; done
     printf '%s' "$rate" | grep -q "none clean: the PIT's rate is rough" && within=200000
     # tsc-2: a rate only the PIT measured is refined against the CMOS
     # clock: two second edges 4 s apart, starting after the selftests.

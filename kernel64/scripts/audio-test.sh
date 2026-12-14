@@ -278,5 +278,6 @@ eighth = len(tones) >= 8 and same(6) and same(7)
 ninth = len(tones) == 9 and same(8)
 sys.exit(0 if sixth and eighth and ninth and all(long(i, w[0]) and near(tones[i][1], w[1]) for i, w in enumerate(want)) and long(3, 3000) else 1)
 PY
-python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
+# The fourth sound's underruns, as above: each a silence in the mix.
+python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 "$(printf '%s' "$underruns" | awk '{ print $4 }')" >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
 echo "audio-test: every sound heard; ahead of the card on average (ms): $AHEAD"
