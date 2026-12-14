@@ -1955,6 +1955,9 @@ pub mod init {
         /// (init-hang-1): a hang, for tests and for faults put in, as
         /// the drivers' and the file service's "stall" are.
         pub const STALL: u8 = 6;
+        /// Its process ended at once, as if it had crashed
+        /// (service-kill-1): init starts it again, and counts it.
+        pub const KILL: u8 = 7;
 
         pub const OK: u8 = 0;
         pub const NO_SUCH: u8 = 1;

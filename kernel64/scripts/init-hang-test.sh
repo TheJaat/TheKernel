@@ -41,7 +41,7 @@ hung() { echo "$(python3 -I "$HERE/key-names.py" 'service stall init') ret next:
 
 [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 KEYS="$(typed 'forever sleep &' 'echo == one ==') $(hung) $(typed 'echo still here' 'echo kept > during' 'ls') next~~:adopted ~~ \
-$(typed 'cat during' 'ps' 'service stop dev' 'service start dev' 'service status dev' 'with files namesurvive &') see:namesurvive:,waiting \
+$(typed 'cat during' 'ps' 'service stop dev' 'service start dev' 'service status dev' 'service kill shell' 'service kill dev') see:dev,ended,with ~ $(typed 'service status dev' 'with files namesurvive &') see:namesurvive:,waiting \
 $(typed 'registry crash') see:namespaces,taken,back $(typed 'write crashed yes') see:answer,as,before $(typed 'ls' 'echo == two ==') $(hung) next~~:adopted ~~ \
 $(typed 'cat welcome' 'echo == end ==') $(python3 -I "$HERE/key-names.py" 'poweroff') ret ~~"
 
@@ -60,7 +60,12 @@ count 2 '^\[keeper\] init does not answer - stopping it$' "keeper did not stop a
 count 2 '^\[keeper\] init ended \(code -?[0-9]+\) - starting it again$' "keeper did not start init again"
 count 2 '^\[init\] adopted, still running:.* registry .*shell' "the next init did not adopt the services"
 count 0 'could not (stop|start) init' "keeper said it could not"
-count 1 'ended with code' "a service ended with init"
+count 2 'ended with code' "a service ended with init"
+# A crash put in (service-kill-1): the service's, counted as one; never
+# the shell's.
+count 1 '^\[init\] dev ended with code -1001 - restarting it$' "service kill dev did not end it, once"
+grep -aEq '^dev running, restarted once' "$text" || fail "a killed service was not started again, or not counted"
+grep -aq '^shell is not killed: the system runs on it' "$text" || fail "service kill shell was not refused"
 count 1 '^\[init\] registry ended with code 1 - restarting it$' "the registry was not crashed once and started again"
 # The registry: what it had given running programs, it gives again.
 count 1 '^\[registry\] namesurvive may not ask for a crash$' "a program was let crash the registry"
