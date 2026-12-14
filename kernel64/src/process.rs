@@ -234,6 +234,10 @@ pub struct Process {
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
+    /// How many starts it is from the kernel, and its threads waiting
+    /// for memory now (K86, abi::memory_manager::Holder).
+    pub depth: u64,
+    pub waiting_for_memory: AtomicU64,
     /// The pages of its own it has counted against `account` and not
     /// given back (J57): its file's, its stack's, reserved memory's as
     /// touched - not memory objects', which give theirs back themselves.
@@ -1114,9 +1118,34 @@ pub enum Fault {
 }
 
 /// A user-mode access to `address` (a write if `write`) found no page.
-/// If the address is reserved, the page is filled now.
+/// If the address is reserved, the page is filled now - or, with no
+/// frame left and a memory manager there (K86), once there is one.
 pub fn fault_in(address: u64, write: bool) -> Fault {
     crate::tracing::point(abi::trace::kind::FAULT, address);
+    match fault_in_now(address, write) {
+        Fault::NoMemory => {}
+        fault => return fault,
+    }
+    // No lock is held here. Tried again at every tick, rather than when
+    // the count of free frames says so: what is free may still not be
+    // what this touch needs (another CPU's own frames, two for a table).
+    let Some(waiting) = crate::pressure::Waiting::begin() else { return Fault::NoMemory };
+    loop {
+        match waiting.a_tick() {
+            crate::pressure::Waited::Tick => {}
+            crate::pressure::Waited::TooLong => return Fault::NoMemory,
+            // A kill or a signal, taken on the way back to the program,
+            // whose instruction then runs again.
+            crate::pressure::Waited::CutShort => return Fault::Filled,
+        }
+        match fault_in_now(address, write) {
+            Fault::NoMemory => {}
+            fault => return fault,
+        }
+    }
+}
+
+fn fault_in_now(address: u64, write: bool) -> Fault {
     let Some(process) = current() else { return Fault::NotOurs };
     if write {
         if let Some(fault) = copy_on_write(&process, address) {
@@ -1928,6 +1957,11 @@ fn load_from(
         mappings: IrqLock::new(mappings),
         stack: stack_top - image.stack..stack_top,
         account,
+        depth: match load_as {
+            Some(requester) => requester.depth,
+            None => current().map_or(0, |starter| starter.depth + 1),
+        },
+        waiting_for_memory: AtomicU64::new(0),
         own_pages: AtomicU64::new(own),
         alive: AtomicUsize::new(0),
         exec_stopping: AtomicBool::new(false),
@@ -2871,6 +2905,18 @@ pub fn kill_current(reason: &str) -> ! {
 /// computing in user mode, at the next timer tick - 10 ms at most.
 pub fn kill(target: &Arc<Process>) {
     kill_with(target, abi::STOPPED);
+}
+
+/// MEMORY_STOP's end (K86): as `kill`, for a program broken off for its
+/// memory. False for the one the system cannot go on without.
+pub fn kill_for_memory(target: &Arc<Process>) -> bool {
+    if target.pid == ESSENTIAL.load(Ordering::Acquire) {
+        return false;
+    }
+    let mib = (target.account.used() * PAGE_SIZE) >> 20;
+    kprintln!("[process] {} {:?} killed: out of memory - the machine has none left, and it was chosen, with {mib} MiB", target.pid, target.name);
+    kill_with(target, abi::KILLED);
+    true
 }
 
 /// `kill`, ending the process with `code` - unless a kill is already

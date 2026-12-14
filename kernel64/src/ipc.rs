@@ -66,6 +66,10 @@ pub enum Object {
     /// Memory running low (K86): ready while free frames are under
     /// twice the kernel's reserve. Anyone may have one.
     Pressure,
+    /// The memory manager's (MEMORY_MANAGER, K86). Held, never read: a
+    /// manager is there for as long as this is.
+    #[allow(dead_code)]
+    MemoryManager(Arc<crate::pressure::Manager>),
     /// The right to look at the whole system: memory, processes.
     System,
     /// A port (K?-port): one wait for many channels.
@@ -1678,6 +1682,8 @@ enum Waitable {
     Job(Arc<process::Process>),
     Interrupt(&'static InterruptLine),
     Pressure,
+    /// A program waiting for memory (K86's manager).
+    Starved,
     /// A key waiting to be handed out (K?-port).
     Port(Arc<Port>),
 }
@@ -1693,6 +1699,7 @@ impl Waitable {
             Waitable::Job(p) => p.exit_code().is_some() || p.has_job_news(abi::wait_events::OPTIONS),
             Waitable::Interrupt(line) => line.is_pending(),
             Waitable::Pressure => crate::pressure::ready(),
+            Waitable::Starved => crate::pressure::starved(),
             Waitable::Port(port) => port.has_pending(),
         }
     }
@@ -1705,6 +1712,7 @@ impl Waitable {
             Waitable::Process(_) | Waitable::Job(_) => &process::EXITS,
             Waitable::Interrupt(line) => line.waiters(),
             Waitable::Pressure => &crate::pressure::WAITERS,
+            Waitable::Starved => &crate::pressure::MANAGERS_WAITING,
             Waitable::Port(port) => &port.waiters,
         }
     }
@@ -1770,6 +1778,7 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
                     Ok(Waitable::Interrupt(line))
                 }
                 (Object::Pressure, abi::wait::READY) => Ok(Waitable::Pressure),
+                (Object::MemoryManager(_), abi::wait::READY) => Ok(Waitable::Starved),
                 (Object::Port(port), abi::wait::READY) => {
                     table.get(h, Rights(rights::RECEIVE))?;
                     Ok(Waitable::Port(Arc::clone(port)))
@@ -1792,6 +1801,63 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
 pub fn memory_pressure() -> Result<u64, Error> {
     let handle = me()?.handles.lock().insert(Object::Pressure, Rights(rights::TRANSFER))?;
     Ok(handle as u64)
+}
+
+/// call::MEMORY_MANAGER (K86): a manager's handle, for who may end
+/// programs: the system handle with KILL. It stays the caller's own.
+pub fn memory_manager(system: Handle) -> Result<u64, Error> {
+    let me = me()?;
+    let mut handles = me.handles.lock();
+    match handles.get(system, Rights(rights::KILL))? {
+        Object::System => {}
+        _ => return Err(Error::WrongType),
+    }
+    let manager = Arc::new(crate::pressure::Manager::new(me.pid));
+    Ok(handles.insert(Object::MemoryManager(manager), Rights(rights::KILL))? as u64)
+}
+
+fn require_manager(handle: Handle) -> Result<(), Error> {
+    match me()?.handles.lock().get(handle, Rights(rights::KILL))? {
+        Object::MemoryManager(_) => Ok(()),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// call::MEMORY_HOLDERS (K86): who runs, and has what.
+pub fn memory_holders(manager: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
+    require_manager(manager)?;
+    if capacity > 256 {
+        return Err(Error::InvalidArgument);
+    }
+    let all = process::all();
+    let running = || all.iter().filter(|p| p.exit_code().is_none());
+    let mut words = Vec::new();
+    for p in running().take(capacity as usize) {
+        let mut name = [0u8; 16];
+        let n = p.name.len().min(16);
+        name[..n].copy_from_slice(&p.name.as_bytes()[..n]);
+        let holder = abi::memory_manager::Holder {
+            pid: p.pid,
+            name,
+            memory: p.account.used() * kernel64::memory::addr::PAGE_SIZE,
+            depth: p.depth,
+            waiting: p.waiting_for_memory.load(core::sync::atomic::Ordering::Acquire),
+        };
+        words.extend_from_slice(&holder.to_words());
+    }
+    process::copy_to_user(out, &words_to_bytes(&words))?;
+    Ok(running().count() as u64)
+}
+
+/// call::MEMORY_STOP (K86): process `pid` ended for its memory. Only
+/// while a program waits for some.
+pub fn memory_stop(manager: Handle, pid: u64) -> Result<u64, Error> {
+    require_manager(manager)?;
+    if !crate::pressure::starved() {
+        return Err(Error::NotFound);
+    }
+    let target = process::all().into_iter().find(|p| p.pid == pid && p.exit_code().is_none()).ok_or(Error::NotFound)?;
+    if process::kill_for_memory(&target) { Ok(0) } else { Err(Error::AccessDenied) }
 }
 
 pub fn require_power(handle: Handle) -> Result<(), Error> {

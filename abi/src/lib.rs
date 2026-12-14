@@ -605,6 +605,20 @@ pub mod call {
     /// that it continued. With `wait_events::NOHANG`, nothing to tell
     /// returns TimedOut at once. Number 91 (claimed in the mailbox).
     pub const PROCESS_WAIT_EVENTS: u64 = 91;
+    /// MEMORY_MANAGER(system) (K86, memory-manager-1): a manager's
+    /// handle, for whoever holds the system handle with KILL. While any
+    /// is held, a program that touches memory when the machine has none
+    /// left waits (abi::memory_manager::WAIT_TICKS at most) instead of
+    /// being ended. The handle is ready (OBJECT_WAIT) while one waits.
+    pub const MEMORY_MANAGER: u64 = 92;
+    /// MEMORY_HOLDERS(manager, out, capacity): the running processes, a
+    /// `memory_manager::Holder` each (as u64 words), `capacity` at most
+    /// (at most 256); returns how many there are.
+    pub const MEMORY_HOLDERS: u64 = 93;
+    /// MEMORY_STOP(manager, pid): ends that process, for the others to
+    /// have its memory - only while a program waits for some (else
+    /// NotFound): the handle is no right to end programs otherwise.
+    pub const MEMORY_STOP: u64 = 94;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -2916,6 +2930,50 @@ impl SystemInfo {
             channels: w[8],
             cpus: w[9],
             busy_ticks: w[10],
+        }
+    }
+}
+
+/// What the memory manager is told (MEMORY_MANAGER, K86).
+pub mod memory_manager {
+    /// How long a program waits for memory before it is ended after all.
+    pub const WAIT_TICKS: u64 = 500;
+
+    /// One running process (MEMORY_HOLDERS).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Holder {
+        pub pid: u64,
+        /// The name, padded with zeros.
+        pub name: [u8; 16],
+        /// The memory charged to it, in bytes (as ProcessEntry's).
+        pub memory: u64,
+        /// How many starts it is from the kernel: 0 for what the kernel
+        /// started, 1 for what that started. It does not change when
+        /// whoever started it ends, as a starter's pid would: keeper is
+        /// 0, every init 1, the services 2, their programs more.
+        pub depth: u64,
+        /// Its threads that wait for memory now.
+        pub waiting: u64,
+    }
+
+    impl Holder {
+        pub const WORDS: usize = 6;
+
+        pub fn to_words(&self) -> [u64; Self::WORDS] {
+            let name = |half: usize| u64::from_le_bytes(core::array::from_fn(|n| self.name[half * 8 + n]));
+            [self.pid, name(0), name(1), self.memory, self.depth, self.waiting]
+        }
+
+        pub fn from_words(w: [u64; Self::WORDS]) -> Holder {
+            let mut name = [0; 16];
+            name[..8].copy_from_slice(&w[1].to_le_bytes());
+            name[8..].copy_from_slice(&w[2].to_le_bytes());
+            Holder { pid: w[0], name, memory: w[3], depth: w[4], waiting: w[5] }
+        }
+
+        pub fn name(&self) -> &str {
+            let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
+            core::str::from_utf8(&self.name[..end]).unwrap_or("?")
         }
     }
 }

@@ -110,6 +110,8 @@ pub static PACKAGES: &[u8] = program!("packages");
 pub static AUDITD: &[u8] = program!("auditd");
 /// The swap service (E5).
 pub static SWAPD: &[u8] = program!("swapd");
+/// The memory manager (K86): whom to end when memory is gone.
+pub static MEMD: &[u8] = program!("memd");
 /// Prepared images (K216): programs that name an interpreter or shared
 /// libraries, prepared ahead of time for init to start.
 pub static IMAGED: &[u8] = program!("imaged");
@@ -272,6 +274,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
     ("swapd", SWAPD),
+    ("memd", MEMD),
     ("imaged", IMAGED),
     ("keyd", KEYD),
     ("fs", FS),
@@ -330,6 +333,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("settingsd", SETTINGSD),
     ("auditd", AUDITD),
     ("swapd", SWAPD),
+    ("memd", MEMD),
     ("imaged", IMAGED),
     ("keyd", KEYD),
     ("fs", FS),
