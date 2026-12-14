@@ -569,6 +569,9 @@ pub fn init(memory: &BootMemory) {
     }
     reserve_occupied(&mut frames);
     BOOT_FREE_FRAMES.store(frames.free_frames() as u64, Ordering::Relaxed);
+    // Whole frames only, as `free_range` takes them.
+    let whole = |r: &core::ops::Range<u64>| (r.end / PAGE_SIZE).saturating_sub(r.start.div_ceil(PAGE_SIZE));
+    MEMORY_FRAMES.store(usable().map(|r| whole(&r)).sum(), Ordering::Relaxed);
     // The kernel's reserve (K85): frames programs cannot take, so that
     // the heap and page tables always find some.
     frames.set_reserve(kernel_reserve(frames.free_frames()));
@@ -1019,6 +1022,16 @@ impl Drop for KernelStack {
 /// bitmap, holes and all - 5 GiB on a PC with 4, its devices just below
 /// 4 GiB.)
 static BOOT_FREE_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The frames of the machine's memory: all the memory map calls usable,
+/// free or not, no holes. What `mem` and its like are told is there
+/// (mem-count-1: told the bitmap's span, AArch64's `virt` machine with
+/// 512 MiB, whose memory starts at 1 GiB, said 1536 MiB, 1070 used).
+static MEMORY_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn memory_frames() -> u64 {
+    MEMORY_FRAMES.load(Ordering::Relaxed)
+}
 
 /// The frames kept for the kernel (K85): a 32nd of what is free at
 /// boot, at least 1 MiB and at most 64 MiB. Enough for the heap and the

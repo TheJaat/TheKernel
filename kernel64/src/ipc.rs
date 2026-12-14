@@ -1897,13 +1897,16 @@ fn words_to_bytes(words: &[u64]) -> Vec<u8> {
 
 pub fn system_info(system: Handle, out: u64) -> Result<u64, Error> {
     require_system(system)?;
-    let (frames_total, frames_free) = crate::mm::with_memory(|_, f| (f.total_frames(), f.free_frames()));
+    let frames_free = crate::mm::with_memory(|_, f| f.free_frames()) as u64;
+    // Never fewer than are free: memory the map did not call usable, given
+    // back after the start, would make "used" wrap round.
+    let frames_total = crate::mm::memory_frames().max(frames_free);
     let (heap_used, heap_total) = crate::mm::heap_usage();
     let info = abi::SystemInfo {
         ticks: crate::interrupts::ticks(),
         ticks_per_second: crate::interrupts::HZ,
-        frames_total: frames_total as u64,
-        frames_free: frames_free as u64,
+        frames_total,
+        frames_free,
         heap_used: heap_used as u64,
         heap_total: heap_total as u64,
         processes: process::all().len() as u64,
