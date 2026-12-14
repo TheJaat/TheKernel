@@ -79,7 +79,11 @@ if [ "$ARCH" = pc ]; then
     # stopped the vCPU in every one of the 8 of a length, the kernel says
     # so ("none clean": -8784 ppm of a rate that was right, the spread
     # 251%), and the PIT is no ruler to 1000 ppm. It is still one for a
-    # rate that is plainly wrong: 20% (the worst seen was 8.6%).
+    # rate that is plainly wrong: 20% (the worst seen was 8.6%) - or, if
+    # the windows are further apart than that, as far as they are apart
+    # (m1-fixes-1: -24% of a rate that was right, the windows 50% apart
+    # while test64 built beside it). A ruler that disagrees with itself
+    # by half cannot say that a rate is a quarter off.
     within=1000
     # j95-flaky-2: and with only one or two clean windows of a length
     # nothing confirms them: +1275 ppm with 5+1 kept of 8+8 and +1803
@@ -87,7 +91,11 @@ if [ "$ARCH" = pc ]; then
     # more was within 1000. 5000 then.
     kept=$(printf '%s' "$rate" | sed -n 's/.*PIT windows kept \([0-9]*\)+\([0-9]*\) of .*/\1 \2/p')
     for n in $kept; do [ "$n" -lt 3 ] && within=5000; done
-    printf '%s' "$rate" | grep -q "none clean: the PIT's rate is rough" && within=200000
+    printf '%s' "$rate" | grep -q "none clean: the PIT's rate is rough" && {
+        within=200000
+        spread=$(printf '%s' "$rate" | sed -n 's/.*, spread \([0-9]*\) ppm.*/\1/p')
+        [ -n "$spread" ] && [ "$spread" -gt $within ] && within=$spread
+    }
     # tsc-2: a rate only the PIT measured is refined against the CMOS
     # clock: two second edges 4 s apart, starting after the selftests.
     # Required where the boot lasts minutes (CHECK_REFINE=1, boot64-test's
