@@ -9,7 +9,8 @@
 #
 #   both    the system's disk is a virtio one. A stick on the first
 #           controller; on the second a stick and, behind a hub behind a
-#           hub, six mice and a keyboard: ten devices, with the hubs.
+#           hub, six mice and a keyboard: ten devices, with the
+#           hubs, and a serial adapter.
 #           Typed on that keyboard, before and after each controller's
 #           driver is started again by itself
 #   silent  the second controller's driver is stopped, then usbstorage
@@ -65,7 +66,7 @@ AGAIN="next:keys,from,0627:0001"
 echo "Booting x86_64 three times with two USB controllers (logs: $LOG.*)..."
 MANY="-device usb-hub,bus=two.0,port=2 -device usb-hub,bus=two.0,port=2.1"
 for port in 1 2 3 4 5 6; do MANY="$MANY -device usb-mouse,bus=two.0,port=2.1.$port"; done
-MANY="$MANY -device usb-kbd,bus=two.0,port=2.1.7"
+MANY="$MANY -chardev file,id=line,path=$LOG.line -device usb-serial,bus=two.0,port=2.2,chardev=line -device usb-kbd,bus=two.0,port=2.1.7"
 DISK="$LOG.both.img" SMP=2 SLOTS=3 \
     KEYS="$KBD $(typed 'echo typed on the second') $(keys 'service restart usb') ret $AGAIN $(typed 'echo after the first') $(keys 'service restart usb2') ret $AGAIN $(typed 'echo after the second' 'echo == end ==')" \
     QEMU_ARGS="$CONTROLLERS $(drive s1 "$LOG.both1.img" bus=one.0) $(drive s2 "$LOG.both2.img" bus=two.0,port=1) $MANY" \
@@ -95,6 +96,10 @@ logged both '^\[usb\] port [0-9]+\.1\.7: keyboard \(0627:0001, [a-zA-Z ]+\) read
 # Six mice, at the start and once the second driver was started again.
 counted both 12 '^\[usb\] port [0-9]+\.1\.[1-6]: mouse \(0627:0001, [a-zA-Z ]+\) ready$' "the six mice were not all driven, twice"
 not both 'more (devices|sticks|keyboards)' "a device found no place"
+# The serial adapter (a real PC's log comes out of one): the log, on it.
+logged both '^\[usbserial\] port 1[0-9][0-9]\.2: FTDI adapter \(0403:6001\) - the system log' "the second controller's serial adapter was not driven"
+grep -aq "TheTaaJ's system log follows" "$LOG.line" || fail "$LOG.line: the second controller's serial adapter did not send the log"
+grep -aq '^after the first' "$LOG.line" || fail "$LOG.line: the adapter stopped when the other controller's driver was started again"
 # Each driver started again: only its own devices went, and came back.
 logged both '^after the first$' "the second controller's keyboard did not type after the first's driver was started again"
 logged both '^after the second$' "the keyboard did not type after its own driver was started again"
@@ -102,7 +107,7 @@ counted both 2 '^\[usbstorage\] port [0-9]{1,2}: disk .* ready$' "the first cont
 counted both 2 '^\[usbstorage\] port 1[0-9][0-9]: disk .* ready$' "the second controller's stick was not started twice: at the start, and after its driver"
 logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "no stick was served as usb.disk"
 logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk\.2\.look$' "no stick was served as usb.disk.2"
-not both '^\[init\] usb(hid|storage) ended' "a class driver ended with a controller's"
+not both '^\[init\] usb(hid|storage|serial) ended' "a class driver ended with a controller's"
 
 logged silent '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "the stick was not served"
 counted silent 2 '^\[usbstorage\] port [0-9]+: served as usb\.disk and' "the stick was not served again with the second controller's driver stopped"
@@ -115,4 +120,4 @@ counted system 2 '^\[usbstorage\] port [0-9]{1,2}: served as usb\.disk and' "the
 logged system '^\[init\] usbstorage ended with code -1001 - restarting it$' "usbstorage was not started again"
 logged system '^kept$' "a file written to the system's stick was not there after usbstorage was started again"
 rm -f "$LOG".*.img "$LOG.blank"
-echo "Two USB controllers worked: ten devices on one, typing on it across each driver's restart, sticks on both, and the system's stick on the second"
+echo "Two USB controllers worked: eleven devices on one, typing on it across each driver's restart, sticks on both, and the system's stick on the second"
