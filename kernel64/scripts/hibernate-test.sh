@@ -37,14 +37,14 @@ printf 'this disk is a test disk: hibernate may write var/hibernate\n' > "$LOG.m
 echo "Booting x86_64 to write an image of memory (log: $LOG.1)..."
 # The shell's variable is the state that must survive: set before the
 # image, echoed after the resume (boot 3) by the same shell process.
-STEPS="$(keys 'KEPT=tea-and-cake') ret ~ $(keys 'hibernate image tea-for-two') ret ~~~~~~ $(keys 'hibernate check tea-for-two') ret ~~~~~~ $(keys 'poweroff') ret ~~"
+STEPS="$(keys 'KEPT=tea-and-cake') ret ~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate check tea-for-two') ret ~~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write an image"
 has "$LOG.1" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the image did not check on the boot that wrote it"
 WRITTEN=$(text "$LOG.1" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
 
 echo "Booting again to check it (log: $LOG.2)..."
-STEPS="$(keys 'hibernate check tea-for-two') ret ~~~~~~ $(keys 'hibernate check tea-for-three') ret ~~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate resume tea-for-two') ret ~~"
+STEPS="$(keys 'hibernate check tea-for-two') ret ~~ $(keys 'hibernate check tea-for-three') ret ~~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate resume tea-for-two') ret ~~"
 DISK=$DISK SMP=2 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
 has "$LOG.2" "^hibernate: /var/hibernate holds a whole image - $WRITTEN pages of a 25[0-9] MiB machine, every page.s seal checked\$" "the image did not check after the power was off"
 has "$LOG.2" '^hibernate: /var/hibernate: the key is not the image.s \(a wrong passphrase, or another ring\), or its header was changed$' "a wrong passphrase was not refused"

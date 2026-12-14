@@ -68,6 +68,11 @@ set -u
 # Boots are timed, so no more of them may run at once than the host has
 # CPUs for: wait for a slot first (boot-slots.sh, which then runs this
 # script again). One slot for each CPU of the machine, unless SLOTS says.
+# A wait is "~" or "~~". Any longer run was pressed as a key of no name and
+# waited for nothing: hibernate-test.sh's "~~~~~~" passed only while the
+# host was quick (j95-flaky-2).
+case "${KEYS:-}" in *"~~~"*) echo "qemu-boot: KEYS has a wait longer than \"~~\" - there is none" >&2; exit 2 ;; esac
+
 if [ -z "${TAAJ_BOOT_HELD:-}" ]; then
     exec "$(dirname "$0")/boot-slots.sh" "${SLOTS:-${SMP:-4}}" "$0" "$@"
 fi
