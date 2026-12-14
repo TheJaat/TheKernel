@@ -1823,14 +1823,16 @@ fn require_manager(handle: Handle) -> Result<(), Error> {
     }
 }
 
-/// call::MEMORY_HOLDERS (K86): who runs, and has what.
+/// call::MEMORY_HOLDERS (K86): who has what. A process that has ended is
+/// there until its pages are back: a manager that saw it gone at its exit
+/// code looked again too soon, and ended the next one for nothing.
 pub fn memory_holders(manager: Handle, out: u64, capacity: u64) -> Result<u64, Error> {
     require_manager(manager)?;
     if capacity > 256 {
         return Err(Error::InvalidArgument);
     }
     let all = process::all();
-    let running = || all.iter().filter(|p| p.exit_code().is_none());
+    let running = || all.iter().filter(|p| p.exit_code().is_none() || p.has_pages());
     let mut words = Vec::new();
     for p in running().take(capacity as usize) {
         let mut name = [0u8; 16];
