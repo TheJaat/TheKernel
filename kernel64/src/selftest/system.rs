@@ -338,6 +338,13 @@ pub fn pressure() {
     threads::join(waiter);
     pressure::pretend_taken(0);
     assert!(!pressure::ready(), "the pressure stayed after the memory came back");
+    // K50: seen as a frame is taken, with no look of the tick's between
+    // (nearly always: a tick may still fall on these two lines).
+    pressure::pretend_taken_unseen(usize::MAX);
+    crate::mm::with_frames(|_| ());
+    assert!(pressure::ready(), "memory pretended gone, and the frame allocator did not say so");
+    pressure::pretend_taken(0);
+    assert!(!pressure::ready(), "the pressure stayed after the memory came back, the second time");
     kprintln!("[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back");
 }
 

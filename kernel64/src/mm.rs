@@ -118,7 +118,13 @@ pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
     if AHEAD > 0 && ZEROED.load(Ordering::Relaxed) > 0 && short_of_frames() {
         give_back_zeroed();
     }
-    f(FRAMES.lock().as_mut().expect("memory not initialised"))
+    let mut frames = FRAMES.lock();
+    let frames = frames.as_mut().expect("memory not initialised");
+    let result = f(frames);
+    // Under the level now: said at once, not at the next tick (K50).
+    // Programs' frames are all taken through here.
+    crate::pressure::note(frames.free_frames(), frames.reserve());
+    result
 }
 
 // ---- each CPU's own frames (K69) ------------------------------------------

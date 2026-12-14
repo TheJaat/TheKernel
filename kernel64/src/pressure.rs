@@ -7,8 +7,11 @@
 //! with a message does, until there is room again, so a program that has
 //! given back what it can waits on it with a deadline or not at all.
 //!
-//! Looked at on the boot CPU's timer tick: the waiters are woken when it
-//! turns ready, not on every tick after.
+//! It turns ready as the frame that crosses the level is taken (K50:
+//! `note`), so a program that looks at it while it allocates sees it
+//! however late a tick is. The boot CPU's timer tick looks too: it wakes
+//! the waiters when it has turned - not on every tick after - and it
+//! alone clears it.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -18,8 +21,14 @@ use crate::threads::WaitQueue;
 /// The threads waiting on a pressure handle.
 pub static WAITERS: WaitQueue = WaitQueue::new();
 
-/// Whether free frames were under the level at the last look.
+/// Whether free frames were under the level at the last look. Written
+/// with the frame allocator's lock held, so that a look that counted
+/// before another never writes after it.
 static LOW: AtomicBool = AtomicBool::new(false);
+
+/// What the last tick's look found: the waiters are woken when that
+/// turns. Not LOW's own turning: `note` may have turned it before.
+static TOLD: AtomicBool = AtomicBool::new(false);
 
 /// Frames the self-test pretends are gone, to see the signal without
 /// running the machine out of memory.
@@ -43,14 +52,39 @@ pub fn ready() -> bool {
 /// LOW set go together, so the last look's answer is a whole one.
 static LOOKING: IrqLock<()> = IrqLock::new(());
 
+/// The frame allocator was just used (its lock still held): `free`
+/// frames are left. Turns the signal on if that is low. Only on - the
+/// tick clears it - and wakes nobody: the caller may hold a process's
+/// tables or the scheduler's lock, so the waiters are the tick's.
+///
+/// K50: with the tick alone, a host that gave CPU 0 no time for a while
+/// let a program on another CPU take everything from the level to the
+/// reserve between two looks. It was ended for want of memory without
+/// having been told that memory was low (bigmem64-test, 1 run of 30).
+pub fn note(free: usize, reserve: usize) {
+    if !LOW.load(Ordering::Relaxed) && low(free.saturating_sub(PRETEND_TAKEN.load(Ordering::Relaxed)), reserve) {
+        LOW.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The self-test's: `frames` more pretended gone, and nobody looking -
+/// the next frame taken is to notice.
+pub fn pretend_taken_unseen(frames: usize) {
+    PRETEND_TAKEN.store(frames, Ordering::Relaxed);
+}
+
 /// Looks again; wakes the waiters if memory has just turned low. The
 /// timer tick's (boot CPU), and the self-test's.
 pub fn check() {
     let turned_low = {
         let _looking = LOOKING.lock();
         let taken = PRETEND_TAKEN.load(Ordering::Relaxed);
-        let now = crate::mm::with_frames(|frames| low(frames.free_frames().saturating_sub(taken), frames.reserve()));
-        LOW.swap(now, Ordering::Relaxed) != now && now
+        let now = crate::mm::with_frames(|frames| {
+            let now = low(frames.free_frames().saturating_sub(taken), frames.reserve());
+            LOW.store(now, Ordering::Relaxed);
+            now
+        });
+        TOLD.swap(now, Ordering::Relaxed) != now && now
     };
     // Woken outside the lock: the waiters' queue has a lock of its own.
     if turned_low {

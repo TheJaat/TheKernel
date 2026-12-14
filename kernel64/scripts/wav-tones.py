@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wav-tones.py WAV [apart]: the tones in a recording, one line each.
+"""wav-tones.py WAV [apart] [breaks]: the tones in a recording, one line each.
 
 A tone is a run of samples louder than a twentieth of full volume (in
 the first channel), gaps of under 10 ms inside it allowed. For each:
@@ -14,12 +14,21 @@ while a stream runs, so the silence between two sounds played one after
 the other may be shorter than 10 ms, or not there: 440 Hz for 500 ms and
 1000 Hz for 300 ms were "787 ms, 645 Hz" (aarch64-sound-test, night-b19).
 Not for sounds mixed on purpose: those have no one pitch.
+
+With `breaks`, silences of up to 100 ms inside a tone do not end it, and
+each line says how many of over 10 ms it has and how long all of over
+3 ms are together ("2 break(s), 32 ms silent"); the pitch is then that
+of the rest. A driver
+that ran out of sound for a moment - an underrun - leaves such a silence
+by design and says so in its log: audio-test.sh holds the two together.
+Not for sounds less than 100 ms apart.
 """
 import struct
 import sys
 import wave
 
 apart_too = "apart" in sys.argv[2:]
+breaks_too = "breaks" in sys.argv[2:]
 
 with wave.open(sys.argv[1], "rb") as w:
     channels, width, rate, frames = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
@@ -29,11 +38,15 @@ if width != 2:
 samples = struct.unpack(f"<{len(data) // 2}h", data)[::channels]
 loud = 32768 // 20
 gap = rate // 100
+ends = rate // 10 if breaks_too else gap
 tones = []
+silences = []  # (where, how long): those of over 3 ms, in samples
 start = last = None
 for n, s in enumerate(samples):
     if abs(s) > loud:
-        if start is None or n - last > gap:
+        if start is not None and rate * 3 // 1000 < n - last <= ends:
+            silences.append((last, n - last))
+        if start is None or n - last > ends:
             if start is not None:
                 tones.append((start, last))
             start = n
@@ -85,5 +98,7 @@ for a, b in tones:
     sides = [x < 0 for x in piece if abs(x) > loud]
     changes = sum(1 for x, y in zip(sides, sides[1:]) if x != y)
     seconds = (b - a + 1) / rate
+    inside = [long for at, long in silences if a <= at <= b]
+    sounding = seconds - (sum(inside) / rate if breaks_too else 0)
     peak = max(abs(x) for x in piece)
-    print(f"tone at {1000 * a // rate} ms: {round(1000 * seconds)} ms, {round(changes / 2 / seconds)} Hz, peak {peak}")
+    print(f"tone at {1000 * a // rate} ms: {round(1000 * seconds)} ms, {round(changes / 2 / sounding)} Hz, peak {peak}" + (f", {sum(long > gap for long in inside)} break(s), {round(1000 * sum(inside) / rate)} ms silent" if breaks_too else ""))

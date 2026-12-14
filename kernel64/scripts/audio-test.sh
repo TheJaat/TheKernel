@@ -215,13 +215,43 @@ PY
 # recording's rate); then the two beeps mixed, and the file's tone again
 # from the media player.
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
-python3 -I "$HERE/wav-tones.py" "$LOG.wav" > "$LOG.tones" 2>&1 || fail "the recording could not be read"
-python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, or the media player's (see $LOG.tones)"
+#
+# A busy host can keep the driver from feeding the card for longer than
+# its lead: the card then plays silence, the driver puts the rest after
+# it, counts an underrun and lengthens its lead (hda::Player::feed). The
+# recording has that silence inside the tone, and counted as two tones it
+# failed a run with every byte played (J95, round 5 of 50: 25 ms in the
+# mixed beeps, 16 ms in the FLAC file, underruns said for both). So a
+# silence is let be inside a tone - no more of them than the driver said
+# underruns for that very sound. One it did not say is still a failure.
+python3 -I "$HERE/wav-tones.py" "$LOG.wav" breaks > "$LOG.tones" 2>&1 || fail "the recording could not be read"
+underruns=$(printf '%s\n' "$leads" | awk '{ printf "%s ", $15 }')
+python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording has a silence inside a sound that the driver did not say (its underruns: $underruns; see $LOG.tones)"
+import re, sys
+breaks = [int(n) for n in re.findall(r"(\d+) break\(s\)", open(sys.argv[1]).read())]
+said = [int(n) for n in sys.argv[2:]]
+# Eleven sounds played, nine heard: the recording played back (the
+# fifth) and the muted file (the eighth) are silence.
+heard = [said[n] for n in (0, 1, 2, 3, 5, 6, 8, 9, 10)] if len(said) == 11 else []
+# As many tones as sounds is the next check's to say.
+sys.exit(0 if heard and all(b <= s for b, s in zip(breaks, heard)) else 1)
+PY
+python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, or the media player's (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
 peaks = [int(m) for m in re.findall(r"peak (\d+)", open(sys.argv[1]).read())]
 near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
+# As long as it should be, within 5%. A sound the driver said underruns
+# for has silences in it: they make it longer (the rest of the sound
+# comes after) or stand where QEMU's recording lost some of it, so it
+# may be too long by them, not too short with them.
+silent = [int(m) for m in re.findall(r"(\d+) ms silent", open(sys.argv[1]).read())]
+said = [int(n) for n in sys.argv[2:]]
+starved = [said[n] > 0 for n in (0, 1, 2, 3, 5, 6, 8, 9, 10)]
+def long(i, wanted):
+    least = tones[i][0] - (silent[i] if starved[i] else 0)
+    return near(tones[i][0], wanted) or least <= wanted <= tones[i][0] or near(least, wanted)
 # A fourth: the two beeps mixed, as long as the longer (its frequency,
 # by sign changes, is neither's).
 # A fifth: the FLAC file, 300 ms of 612 Hz, about as loud as the WAV
@@ -236,17 +266,17 @@ near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # A sixth: the WAV file again at volume 70 - as long, the same pitch,
 # and 0.49 of the first time's peak (within 5 points: QEMU's resampling
 # rounds). The muted seventh is silence: no tone.
-fifth = len(tones) >= 6 and near(tones[4][0], 300) and near(tones[4][1], 612) and abs(peaks[4] - peaks[2]) <= peaks[2] * 15 // 100
-sixth = fifth and near(tones[5][0], 250) and near(tones[5][1], 735) and abs(peaks[5] / peaks[2] - 0.49) <= 0.05
+fifth = len(tones) >= 6 and long(4, 300) and near(tones[4][1], 612) and abs(peaks[4] - peaks[2]) <= peaks[2] * 15 // 100
+sixth = fifth and long(5, 250) and near(tones[5][1], 735) and abs(peaks[5] / peaks[2] - 0.49) <= 0.05
 # (Then `volume 100`: unmute alone goes back to 70.)
 # The seventh and eighth: the tone as mu-law and as 64-bit float (K48's
 # rest), as long, the same pitch, and as loud as the 16-bit file -
 # within 15%, for the same Gibbs reason as the FLAC file's.
-same = lambda i: near(tones[i][0], 250) and near(tones[i][1], 735) and abs(peaks[i] - peaks[2]) <= peaks[2] * 15 // 100
+same = lambda i: long(i, 250) and near(tones[i][1], 735) and abs(peaks[i] - peaks[2]) <= peaks[2] * 15 // 100
 eighth = len(tones) >= 8 and same(6) and same(7)
 # The ninth: the media player's (K236), the same file once more, last.
 ninth = len(tones) == 9 and same(8)
-sys.exit(0 if sixth and eighth and ninth and all(near(t[0], w[0]) and near(t[1], w[1]) for t, w in zip(tones, want)) and near(tones[3][0], 3000) else 1)
+sys.exit(0 if sixth and eighth and ninth and all(long(i, w[0]) and near(tones[i][1], w[1]) for i, w in enumerate(want)) and long(3, 3000) else 1)
 PY
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
 echo "audio-test: every sound heard; ahead of the card on average (ms): $AHEAD"
