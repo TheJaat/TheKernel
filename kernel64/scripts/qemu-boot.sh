@@ -411,6 +411,17 @@ if [ $finished -eq 0 ]; then
             press "$key"
             sleep 0.05
         done
+        # The power button last: the machine is to end itself, stopping its
+        # services one by one - not to be ended 0.6 s after the press because
+        # the last line typed had run before it (thermal64-test, j95-flaky-2:
+        # ended on a busy host between two services). 60 s at most.
+        if [ "${KEYS##* }" = "!system_powerdown" ]; then
+            ticks=600
+            while [ $ticks -gt 0 ] && kill -0 $qemu 2>/dev/null; do
+                sleep 0.1
+                ticks=$((ticks - 1))
+            done
+        fi
         # Wait until the last line typed has run. One typed to a program
         # (debug-test's `x 0 1`) never has a "ran" of its own: if the
         # shell has run any line since that Enter - the program's own,
