@@ -2374,6 +2374,11 @@ mod hibernate {
             }
         }
         kprintln!("[hibernate] restoring {count} pages: this boot ends here");
+        // Sent before this boot goes, as at a power-off: what is still
+        // queued sits in memory the image overwrites. It came out only
+        // while the port's interrupt emptied the queue faster than the
+        // next lines ran (hibernate64-test, serial-share-1).
+        crate::console::drain();
         arch::disable_interrupts();
         // SAFETY: `enter` switches to the restore's tables (which map
         // its own page as now) and jumps to the trampoline's code,
