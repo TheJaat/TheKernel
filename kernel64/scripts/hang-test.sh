@@ -5,7 +5,12 @@
 # TCO timer (q35's hardware watchdog) resets the machine. The next boot,
 # in the same memory, finds the record and goes on.
 #
-#   usage: hang-test.sh STAGE1_BIN STAGE2_BIN DISK BUILD_DIR
+# Then the same with the watchdog described by the firmware
+# (watchdog-wdat-1): a WDAT made by TOOL (tools/fake-wdat.py), which the
+# kernel must use instead of the TCO it knows. And with one that points
+# into memory: refused, and the TCO used.
+#
+#   usage: hang-test.sh STAGE1_BIN STAGE2_BIN DISK BUILD_DIR TOOL
 #
 # The kernel is built with `fault-hang`: a boot that finds no crash
 # record hangs CPU 1 at its next tick, inside the timer interrupt. CPU 0
@@ -21,6 +26,7 @@ STAGE1=$1
 STAGE2=$2
 DISK=$3
 BUILD=$4
+TOOL=$5
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 LOG=$BUILD/hang64.log
 
@@ -42,19 +48,21 @@ cp "$STAGE1" "$STAGE2" "$iso_dir/"
 strip --strip-debug -o "$iso_dir/kernel/kernel.elf" "$target/x86_64-unknown-none/release/kernel64"
 "$MKISO" -b stage1.bin -o "$BUILD/hang64.iso" "$iso_dir"
 
-echo "Booting x86_64 to hang a CPU, be reset by the watchdog, and find where each CPU was (log: $LOG)..."
+hang() { # hang QEMU_ARGS...: a boot that hangs, and the one after the reset
 set +e
 # READY_SECONDS: the CPU may hang before the keyboard's driver is ready, and
 # then nothing is said until the watchdog's ten seconds are over and, 24
 # after its last feeding, the machine is reset. With the usual five
 # seconds of silence the boot was ended at 14 s, the hang not yet found.
-DISK=$DISK SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset" \
+DISK=$DISK SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset $*" \
     KEYS="see:[shell],ready see~~:[logd],the,last,boot's,last,words,are,in,the,system,log $(keys 'log -a -s crash') ret ~" \
     "$HERE/scripts/qemu-boot.sh" "$BUILD/hang64.iso" "$LOG" 120 > /dev/null 2> "$LOG.err"
 set -e
+}
 
 LINE='^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]{3} '
-has '^\[watchdog\] the ICH9.s TCO timer: the machine resets 24 s after the kernel stops feeding it' "the TCO was not armed"
+checked() { # checked WATCHDOG: the two boots did what they should, by it
+has "^\[watchdog\] $1: the machine resets 24 s after the kernel stops feeding it; a CPU silent for 10 s is reported first\$" "$1 was not armed"
 has '^\[test\] CPU [1-9] hangs now, its interrupts off' "no CPU hung"
 has '^\*\*\* KERNEL HUNG: CPU [1-9] has had no timer interrupt for [0-9]+ ms' "the watchdog did not find the hung CPU"
 has '^\[dump\] CPU [1-9]: in the kernel at .*hang_here' "the record does not say where the hung CPU was"
@@ -68,4 +76,27 @@ has '^\[watchdog\] the hardware watchdog reset the machine before this boot$' "t
 has "${LINE}crash +crit +\*\*\* KERNEL HUNG: CPU [1-9] " "log -s crash did not show the hang"
 has "${LINE}crash +crit +\[dump\] CPU [1-9]: in the kernel at .*hang_here" "log -s crash did not show where the hung CPU was"
 [ "$(text | grep -acE '^\*\*\* KERNEL HUNG')" -eq 1 ] || fail "the watchdog fired more than once"
-echo "the watchdog: a hung CPU found, where each CPU was in the crash record, the machine reset by the TCO"
+[ "$(text | grep -acE '^Hello from TheTaaJ')" -eq 2 ] || fail "not two boots: the machine was reset once more, or not at all"
+}
+
+TCO='the ICH9.s TCO timer'
+WDAT="the firmware's watchdog \(ACPI's WDAT\)"
+echo "Booting x86_64 to hang a CPU, be reset by the watchdog, and find where each CPU was (log: $LOG)..."
+hang
+checked "$TCO"
+text | grep -aq 'WDAT' && fail "a WDAT was found where there is none"
+
+LOG=$BUILD/hang64-wdat.log
+echo "Again, with the watchdog described by the firmware (log: $LOG)..."
+python3 -I "$TOOL" "$LOG.table" || fail "the WDAT could not be made"
+hang "-acpitable file=$LOG.table"
+checked "$WDAT"
+text | grep -aEq "^\[watchdog\] $TCO" && fail "the TCO was armed beside the firmware's watchdog"
+
+LOG=$BUILD/hang64-broken.log
+echo "And with a table that points into memory (log: $LOG)..."
+python3 -I "$TOOL" "$LOG.table" --broken || fail "the broken WDAT could not be made"
+hang "-acpitable file=$LOG.table"
+has "^\[watchdog\] the firmware's watchdog \(WDAT\) is not used: Place\(17\)\$" "a table that points into memory was not refused"
+checked "$TCO"
+echo "the watchdog: a hung CPU found, where each CPU was in the crash record, the machine reset by the TCO - driven by the kernel, and as the firmware's WDAT says; a WDAT that points into memory refused"

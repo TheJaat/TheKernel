@@ -400,6 +400,9 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     }
     // The devices to D3hot (K83), now that nothing runs to use them.
     let asleep = pci_to_sleep(&mut config, &headers);
+    // The watchdog held: nobody feeds it asleep, and one the firmware
+    // runs may count on through the sleep (watchdog-wdat-1).
+    super::watchdog::hold();
     let before_tsc = super::tsc();
     // SAFETY: interrupts off, one CPU (the caller's word); `enter`
     // switches nothing and returns only if the sleep did not happen.
@@ -409,6 +412,7 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
         restore_pci(&mut config, &headers);
         unpark_others(stack);
         super::platform::restore_routes(&routes);
+        super::watchdog::feed();
         super::restore_interrupts(were_enabled);
         return Err("the machine did not go to sleep (PM1 control was written, and it ran on)");
     }
@@ -436,6 +440,8 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     // written back does not hold (crate::devices::restore_msix).
     let entries = crate::devices::restore_msix();
     kernel64::acpi::set_waking_vector(facs_bytes(), 0);
+    // The chipset's registers are placed again: its watchdog too.
+    super::watchdog::arm_again();
     super::restore_interrupts(were_enabled);
     kprintln!("[acpi] suspend: {entries} MSI-X entries written again");
     if others > 0 {

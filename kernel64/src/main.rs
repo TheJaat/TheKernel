@@ -216,6 +216,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // free.
     arch::smp::release();
     arch::smp::numa(info.acpi_rsdp);
+    arch::watchdog::find(info);
     if selftest::full() {
         selftest::smp();
         selftest::wakeups();

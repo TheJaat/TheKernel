@@ -5,7 +5,7 @@
 //! on x86; the machine then stays stopped rather than resets.
 
 /// None here.
-pub fn arm(_ms: u64) -> Option<&'static str> {
+pub fn arm(_ms: u64) -> Option<(&'static str, u64)> {
     None
 }
 
@@ -13,8 +13,8 @@ pub fn feed() {}
 
 pub fn hold() {}
 
-pub fn reset_soon(_ms: u64) -> bool {
-    false
+pub fn reset_soon(_ms: u64) -> Option<u64> {
+    None
 }
 
 /// No reset without a firmware call at hand: the kernel stays stopped,

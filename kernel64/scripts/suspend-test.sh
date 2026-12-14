@@ -1,5 +1,5 @@
 #!/bin/sh
-# suspend-test.sh ISO DISK LOG TOOL - suspend to RAM (K18, suspend-1).
+# suspend-test.sh ISO DISK LOG TOOL WDAT_TOOL - suspend to RAM (K18, suspend-1).
 #
 # QEMU's PC offers ACPI S3 when asked (`-global PIIX4_PM.disable_s3=0`;
 # q35's is ICH9-LPC's): its DSDT then has \_S3, and the monitor's
@@ -26,6 +26,10 @@
 #           written and read, and the network answers. A program that
 #           holds the suspend and answers too late (`powerwatch 2 hold
 #           5000`, suspend-3) delays it by power's 2 s, no more.
+#   boot 4: q35 with a watchdog described by the firmware (WDAT_TOOL:
+#           tools/fake-wdat.py; watchdog-wdat-1), asleep for over 30 s:
+#           longer than the 24 s it gives the kernel. Held through the
+#           sleep it does not reset the machine; it runs again after.
 # Boot 1 also runs `powerwatch 3 hold 100` (suspend-3, K158): waited
 # for, it answers, and is told the wake.
 # TCG or KVM alike; every wait is bounded (qemu-boot.sh's steps).
@@ -34,6 +38,7 @@ ISO=$1
 DISK=$2
 LOG=$3
 TOOL=$4
+WDAT_TOOL=$5
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
@@ -120,7 +125,20 @@ text "$LOG.3" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.3.
 awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.3.uptimes" \
     || fail "4 CPUs: the clock did not go on across the sleep ($(tr '\n' ' ' < "$LOG.3.uptimes"))"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3"; do
+echo "Booting q35 with the firmware's watchdog, asleep past its time (log: $LOG.4)..."
+python3 -I "$WDAT_TOOL" "$LOG.wdat" || fail "the WDAT could not be made"
+STEPS="see~~:this,machine,is $(keys 'suspend') ret asleep asleep asleep asleep asleep asleep asleep asleep asleep asleep asleep !system_wakeup see~~:suspend:,slept"
+STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
+DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off $S3 -acpitable file=$LOG.wdat" \
+    "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 300 > /dev/null 2> "$LOG.4.err"
+has "$LOG.4" "^\[watchdog\] the firmware's watchdog \(ACPI's WDAT\): the machine resets 24 s after" "watchdog: the firmware's was not armed"
+slept=$(text "$LOG.4" | sed -n 's/^\[acpi\] suspend: awake after \([0-9]*\) s.*/\1/p' | head -1)
+[ "${slept:-0}" -ge 28 ] || fail "watchdog: the machine slept ${slept:-0} s, not past the watchdog's 24 (reset asleep, or woken early)"
+has "$LOG.4" '^\[watchdog\] the hardware watchdog, held through the sleep, runs again$' "watchdog: it was not started again after the wake"
+has "$LOG.4" '^up [0-9]+\.[0-9]+ s' "watchdog: the shell did not answer after the wake"
+[ "$(text "$LOG.4" | grep -acE '^Hello from TheTaaJ')" -eq 1 ] || fail "watchdog: the machine was reset"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
 echo "suspend-test: suspended from the shell and by the lid, with 1 CPU and with 4, woken; the shell, the clock, the disk, the network and every CPU worked after"

@@ -38,11 +38,16 @@ pub fn start() {
     }
     NEXT_LOOK.store(now + LOOK_MS, Ordering::Relaxed);
     match crate::arch::watchdog::arm(hangs::HARDWARE_MS) {
-        Some(what) => kprintln!(
-            "[watchdog] {what}: the machine resets {} s after the kernel stops feeding it; a CPU silent for {} s is reported first",
-            hangs::HARDWARE_MS / 1000,
-            hangs::HUNG_MS / 1000
-        ),
+        Some((what, ms)) => {
+            // One that cannot count that long resets the machine before a
+            // hung CPU is found: no record then, but no hung machine.
+            let first = if ms > hangs::HUNG_MS + 2 * LOOK_MS { "is reported first" } else { "would be reported, but the reset comes before" };
+            kprintln!(
+                "[watchdog] {what}: the machine resets {} s after the kernel stops feeding it; a CPU silent for {} s {first}",
+                ms / 1000,
+                hangs::HUNG_MS / 1000
+            )
+        }
         None => kprintln!("[watchdog] no hardware watchdog: a CPU silent for {} s is reported, and the machine reset", hangs::HUNG_MS / 1000),
     }
     WATCHING.store(true, Ordering::Release);
@@ -124,12 +129,8 @@ fn hung(cpu: usize, silent: u64) -> ! {
     // The others stopped, as for a panic: nothing more is written.
     crate::arch::stop_other_cpus();
     match crate::arch::watchdog::reset_soon(hangs::RESET_SOON_MS) {
-        true => {
-            // Two timeouts of its steps, as `tco_steps` rounds them.
-            let ms = u64::from(hangs::tco_steps(hangs::RESET_SOON_MS)) * 2 * hangs::TCO_STEP_MS;
-            kprintln!("[watchdog] the hardware resets the machine in {ms} ms")
-        }
-        false => kprintln!("[watchdog] no hardware to reset the machine: resetting it now, if this CPU can"),
+        Some(ms) => kprintln!("[watchdog] the hardware resets the machine in {ms} ms"),
+        None => kprintln!("[watchdog] no hardware to reset the machine: resetting it now, if this CPU can"),
     }
     crate::arch::watchdog::reset_now_if_no_hardware();
     crate::arch::halt_forever()
