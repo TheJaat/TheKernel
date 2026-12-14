@@ -1,0 +1,118 @@
+#!/bin/sh
+# usb-two-test.sh - two USB controllers in one machine (K76), as AMD's
+# PCs and those with Thunderbolt have, and more devices than 8 on one.
+#
+#   usage: usb-two-test.sh ISO DISK STICK LOG
+#
+# DISK is a test disk; STICK is a stick image (make's hybrid64) that
+# boots, with the same files. Three machines at once:
+#
+#   both    the system's disk is a virtio one. A stick on the first
+#           controller; on the second a stick and, behind a hub behind a
+#           hub, six mice and a keyboard: ten devices, with the hubs.
+#           Typed on that keyboard, before and after each controller's
+#           driver is started again by itself
+#   silent  the second controller's driver is stopped, then usbstorage
+#           started again: the first one's stick is served all the same
+#   system  started from a stick on the second controller, another stick
+#           on the first: the system's disk is the one started from,
+#           and is again after usbstorage stalls and is started again
+
+set -u
+ISO=$1
+DISK=$2
+STICK=$3
+LOG=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1"
+    exit 1
+}
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+typed() { # typed COMMAND...: each a line
+    out=
+    for command in "$@"; do out="$out $(keys "$command") ret ~"; done
+    echo "$out"
+}
+logged() { # logged MACHINE PATTERN WHY
+    grep -aEq "$2" "$LOG.$1.text" || fail "$LOG.$1: $3"
+}
+counted() { # counted MACHINE COUNT PATTERN WHY
+    count=$(grep -acE "$3" "$LOG.$1.text")
+    [ "$count" = "$2" ] || fail "$LOG.$1: $4 ($count times, not $2)"
+}
+not() { # not MACHINE PATTERN WHY
+    grep -aEq "$2" "$LOG.$1.text" && fail "$LOG.$1: $3"
+}
+[ -f "$DISK" ] && [ -f "$STICK" ] || fail "no disk at $DISK, or no stick at $STICK"
+for copy in both both1 both2 silent silent1 other; do
+    cp "$DISK" "$LOG.$copy.img" || fail "cannot copy the disk"
+done
+cp "$STICK" "$LOG.system.img" || fail "cannot copy the stick"
+# qemu-boot.sh always gives a CD drive: one that nothing can boot from.
+head -c 65536 /dev/zero > "$LOG.blank" || fail "cannot make the blank CD"
+
+drive() { # drive ID IMAGE BUS.PORT[,MORE]: a stick
+    echo "-drive if=none,id=$1,format=raw,file=$2 -device usb-storage,drive=$1,$3"
+}
+CONTROLLERS="-device qemu-xhci,id=one -device qemu-xhci,id=two"
+KBD="see:keys,from,0627:0001"
+AGAIN="next:keys,from,0627:0001"
+
+echo "Booting x86_64 three times with two USB controllers (logs: $LOG.*)..."
+MANY="-device usb-hub,bus=two.0,port=2 -device usb-hub,bus=two.0,port=2.1"
+for port in 1 2 3 4 5 6; do MANY="$MANY -device usb-mouse,bus=two.0,port=2.1.$port"; done
+MANY="$MANY -device usb-kbd,bus=two.0,port=2.1.7"
+DISK="$LOG.both.img" SMP=2 SLOTS=3 \
+    KEYS="$KBD $(typed 'echo typed on the second') $(keys 'service restart usb') ret $AGAIN $(typed 'echo after the first') $(keys 'service restart usb2') ret $AGAIN $(typed 'echo after the second' 'echo == end ==')" \
+    QEMU_ARGS="$CONTROLLERS $(drive s1 "$LOG.both1.img" bus=one.0) $(drive s2 "$LOG.both2.img" bus=two.0,port=1) $MANY" \
+    "$HERE/qemu-boot.sh" "$ISO" "$LOG.both" 120 > /dev/null 2> "$LOG.both.err" &
+DISK="$LOG.silent.img" SMP=2 SLOTS=3 \
+    KEYS="$KBD $(typed 'service stop usb2') $(keys 'service restart usbstorage') ret next:served,as,usb.disk $(typed 'echo == end ==')" \
+    QEMU_ARGS="$CONTROLLERS -device usb-kbd,bus=one.0 $(drive s1 "$LOG.silent1.img" bus=one.0)" \
+    "$HERE/qemu-boot.sh" "$ISO" "$LOG.silent" 120 > /dev/null 2> "$LOG.silent.err" &
+DISK= SMP=2 SLOTS=3 \
+    KEYS="$KBD $(typed 'disk' 'echo kept > saved') $(keys 'disk stall 3') ret see:usbstorage,ended,with,code,-1001 ~ $(typed 'disk' 'cat saved' 'echo == end ==')" \
+    QEMU_ARGS="$CONTROLLERS -device usb-kbd,bus=one.0 $(drive other "$LOG.other.img" bus=one.0) $(drive sys "$LOG.system.img" bus=two.0,bootindex=0)" \
+    "$HERE/qemu-boot.sh" "$LOG.blank" "$LOG.system" 120 > /dev/null 2> "$LOG.system.err" &
+wait
+
+for machine in both silent system; do
+    tr -d '\r' < "$LOG.$machine" > "$LOG.$machine.text"
+    not $machine 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "the kernel stopped"
+    logged $machine '^== end ==$' "the steps did not all run"
+    not $machine '^\[usb\] .*(fails every time|cannot be asked|refused)' "a USB driver failed"
+    # Each controller has a driver of its own.
+    [ "$(grep -aoE '^\[usb\] xHCI .* controller at [0-9a-f:.]+' "$LOG.$machine.text" | sed 's/.* at //' | sort -u | wc -l)" = 2 ] || fail "$LOG.$machine: not both controllers were driven"
+done
+
+logged both '^typed on the second$' "the line typed on the second controller's keyboard did not arrive"
+logged both '^\[usb\] port [0-9]+\.1: a hub \(0409:55aa, full speed\), 8 ports$' "the hub behind the hub was not driven"
+logged both '^\[usb\] port [0-9]+\.1\.7: keyboard \(0627:0001, [a-zA-Z ]+\) ready$' "the keyboard, the second controller's last device, was not driven"
+# Six mice, at the start and once the second driver was started again.
+counted both 12 '^\[usb\] port [0-9]+\.1\.[1-6]: mouse \(0627:0001, [a-zA-Z ]+\) ready$' "the six mice were not all driven, twice"
+not both 'more (devices|sticks|keyboards)' "a device found no place"
+# Each driver started again: only its own devices went, and came back.
+logged both '^after the first$' "the second controller's keyboard did not type after the first's driver was started again"
+logged both '^after the second$' "the keyboard did not type after its own driver was started again"
+counted both 2 '^\[usbstorage\] port [0-9]{1,2}: disk .* ready$' "the first controller's stick was not started twice: at the start, and after its driver"
+counted both 2 '^\[usbstorage\] port 1[0-9][0-9]: disk .* ready$' "the second controller's stick was not started twice: at the start, and after its driver"
+logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "no stick was served as usb.disk"
+logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk\.2\.look$' "no stick was served as usb.disk.2"
+not both '^\[init\] usb(hid|storage) ended' "a class driver ended with a controller's"
+
+logged silent '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "the stick was not served"
+counted silent 2 '^\[usbstorage\] port [0-9]+: served as usb\.disk and' "the stick was not served again with the second controller's driver stopped"
+
+SECTORS=$(($(stat -c %s "$LOG.system.img") / 512))
+counted system 2 "^disk: $SECTORS sectors of 512 bytes" "the system's disk is not the stick started from, before and after usbstorage was started again"
+counted system 2 "^\\[usbstorage\\] port 1[0-9][0-9]: the system's disk" "the second controller's stick was not chosen, twice"
+not system "^\\[usbstorage\\] port [0-9]{1,2}: the system's disk" "the first controller's stick was taken for the system's"
+counted system 2 '^\[usbstorage\] port [0-9]{1,2}: served as usb\.disk and' "the other stick was not served as usb.disk, twice"
+logged system '^\[init\] usbstorage ended with code -1001 - restarting it$' "usbstorage was not started again"
+logged system '^kept$' "a file written to the system's stick was not there after usbstorage was started again"
+rm -f "$LOG".*.img "$LOG.blank"
+echo "Two USB controllers worked: ten devices on one, typing on it across each driver's restart, sticks on both, and the system's stick on the second"
