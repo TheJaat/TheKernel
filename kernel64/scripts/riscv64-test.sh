@@ -112,7 +112,13 @@ CHECK
     # as read, not booted): the switch keeps each program's entries.
     grep -qF "[memory] ASIDs: 16 bits - a switch between programs keeps" "$log.text" \
         || { echo "riscv64-test: $name: the ASIDs were not found, or not used"; failed=1; return; }
-    grep -qE "^\[selftest\] spaces: every TLB tag given back; [1-9][0-9]* switches kept what the TLB held" "$log.text" \
+    # How many switches kept something is asked where there is one hart:
+    # there every program comes back to the hart it left. On four, the
+    # check's sixteen short programs may each run on a hart once, or move,
+    # and then no switch has anything to keep (m1-fixes-1: 0 kept, 20
+    # forgot; 16 first runs and 4 moves).
+    case $name in plain | sbi-timer) kept='[1-9][0-9]*' ;; *) kept='[0-9]+' ;; esac
+    grep -qE "^\[selftest\] spaces: every TLB tag given back; $kept switches kept what the TLB held" "$log.text" \
         || { echo "riscv64-test: $name: no switch kept what the TLB held, or a tag was not given back"; failed=1; return; }
     # The disk check: only the disk boot has one (rv-devices-1).
     if [ "$name" = disk ]; then
