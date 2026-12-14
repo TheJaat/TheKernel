@@ -1840,7 +1840,7 @@ pub fn memory_holders(manager: Handle, out: u64, capacity: u64) -> Result<u64, E
             pid: p.pid,
             name,
             memory: p.account.used() * kernel64::memory::addr::PAGE_SIZE,
-            depth: p.depth,
+            system: p.is_system(),
             waiting: p.waiting_for_memory.load(core::sync::atomic::Ordering::Acquire),
         };
         words.extend_from_slice(&holder.to_words());
