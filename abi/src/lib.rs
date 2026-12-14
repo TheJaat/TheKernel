@@ -5083,6 +5083,9 @@ pub mod net {
     /// Its sockets and listeners are taken back by the new one; its
     /// connections end, each program told the network went away.
     pub const RESTART: u8 = 15;
+    /// `[CRASH]`, net.admin's (K148's test): the service dies serving
+    /// it, unanswered; after the second time it answers `[BAD_REQUEST]`.
+    pub const CRASH: u8 = 23;
     /// `[HOSTS, name...]` (hosts-1): the addresses `/etc/hosts` gives
     /// the name (at most HOSTS_NAME_MAX bytes), as the service reads it -
     /// for programs given the network and not the files. Answer: `[OK,
