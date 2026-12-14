@@ -1913,8 +1913,9 @@ pub mod keeper {
     pub const NONE: u8 = 1;
     /// The longest name a handle is kept under.
     pub const NAME_MAX: usize = 64;
-    /// The most bytes kept with a name.
-    pub const DATA_MAX: usize = 256;
+    /// The most bytes kept with a name. (2 KiB since registry-hold-1: a
+    /// program's namespace is kept, its names and what each means.)
+    pub const DATA_MAX: usize = 2048;
     /// Kept, with no handles, by the first init.
     pub const STARTED: &str = "init.started";
 }

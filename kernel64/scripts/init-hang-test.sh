@@ -13,6 +13,10 @@
 #   a file written by the shell, and `ls`, which asks init for a program -
 #   answered by the next init
 #   `service stop` and `start` of a service: adopted, and supervised
+#   the registry, the other service everything depends on, crashed while
+#   a program runs: the program goes on finding its services, through the
+#   registry's hold (registry-hold-1, user/src/bin/namesurvive.rs), and it
+#   may not crash the registry itself
 #   hung again: started again again
 #   `poweroff`: the services stopped in order by an init that was itself
 #   started twice; keeper does not take that for a hang
@@ -37,7 +41,8 @@ hung() { echo "$(python3 -I "$HERE/key-names.py" 'service stall init') ret next:
 
 [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 KEYS="$(typed 'forever sleep &' 'echo == one ==') $(hung) $(typed 'echo still here' 'echo kept > during' 'ls') next~~:adopted ~~ \
-$(typed 'cat during' 'ps' 'service stop dev' 'service start dev' 'service status dev' 'echo == two ==') $(hung) next~~:adopted ~~ \
+$(typed 'cat during' 'ps' 'service stop dev' 'service start dev' 'service status dev' 'with files namesurvive &') see:namesurvive:,waiting \
+$(typed 'registry crash') see:namespaces,taken,back $(typed 'write crashed yes') see:answer,as,before $(typed 'ls' 'echo == two ==') $(hung) next~~:adopted ~~ \
 $(typed 'cat welcome' 'echo == end ==') $(python3 -I "$HERE/key-names.py" 'poweroff') ret ~~"
 
 echo "Booting on one CPU and hanging init, twice (log: $LOG)..."
@@ -55,7 +60,13 @@ count 2 '^\[keeper\] init does not answer - stopping it$' "keeper did not stop a
 count 2 '^\[keeper\] init ended \(code -?[0-9]+\) - starting it again$' "keeper did not start init again"
 count 2 '^\[init\] adopted, still running:.* registry .*shell' "the next init did not adopt the services"
 count 0 'could not (stop|start) init' "keeper said it could not"
-count 0 'ended with code' "a service ended with init"
+count 1 'ended with code' "a service ended with init"
+count 1 '^\[init\] registry ended with code 1 - restarting it$' "the registry was not crashed once and started again"
+# The registry: what it had given running programs, it gives again.
+count 1 '^\[registry\] namesurvive may not ask for a crash$' "a program was let crash the registry"
+grep -aEq '^\[registry\] started again: [2-9] programs. namespaces taken back$' "$text" || fail "the registry did not take back what it had given the running programs"
+grep -aq '^namesurvive: both namespaces answer as before$' "$text" || fail "a running program lost its services with the registry"
+grep -aq 'could not be taken back' "$text" && fail "a namespace was lost"
 # Between the hang and the next init: the shell worked by itself.
 between=$(awk '/asked to hang/ { n++ } /init ended/ && n == 1 { exit } n == 1' "$text")
 echo "$between" | grep -aq '^still here$' || fail "the shell did not answer while init was hung"
@@ -69,4 +80,4 @@ grep -aq '^\[init\] switching off: stopping the services$' "$text" || fail "powe
 grep -aq '^\[init\] stopped registry' "$text" || fail "the services were not stopped in order"
 grep -aq 'could not finish' "$text" && fail "the machine was not switched off"
 rm -f "$text" "$LOG.err"
-echo "init hung twice on the only CPU, was stopped and started again by keeper within its limit, and nothing was lost: the services, a program, a file, and what was asked of init meanwhile"
+echo "init hung twice on the only CPU, was stopped and started again by keeper within its limit, and nothing was lost: the services, a program, a file, and what was asked of init meanwhile; the registry crashed and a running program still found its services"
