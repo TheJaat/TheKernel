@@ -160,9 +160,15 @@ impl Write for Console {
         // must not wait for anything.
         if !STOPPING.load(Ordering::Relaxed) {
             crate::logtap::piece(Writer::Kernel, text.as_bytes());
+            #[cfg(target_arch = "x86_64")]
+            crate::netcons::log(text.as_bytes());
         } else {
             // Last words: into the crash record the next boot finds (K188).
             crate::logtap::last_words(text.as_bytes());
+            // And to the host over the network (K225), the card's lock
+            // taken from whoever held it.
+            #[cfg(target_arch = "x86_64")]
+            crate::netcons::last_words(text.as_bytes());
         }
         // And on the screen - once the kernel has taken it, to stop.
         #[cfg(target_arch = "x86_64")]
@@ -249,6 +255,8 @@ impl Write for Queued<'_> {
             self.log.write(Writer::Kernel, text.as_bytes(), 0);
         }
         crate::logtap::piece(Writer::Kernel, text.as_bytes());
+        #[cfg(target_arch = "x86_64")]
+        crate::netcons::log(text.as_bytes());
         Ok(())
     }
 }
@@ -284,6 +292,8 @@ impl Write for Held<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.log.write(Writer::Kernel, text.as_bytes(), self.now);
         crate::logtap::piece(Writer::Kernel, text.as_bytes());
+        #[cfg(target_arch = "x86_64")]
+        crate::netcons::log(text.as_bytes());
         Ok(())
     }
 }
@@ -296,6 +306,8 @@ pub fn write_later(pid: u64, bytes: &[u8]) {
     kick(&mut log);
     drop(log);
     crate::logtap::piece(Writer::Program(pid), bytes);
+    #[cfg(target_arch = "x86_64")]
+    crate::netcons::log(bytes);
 }
 
 /// Where the port asks for bytes (K22): its transmit interrupt on while

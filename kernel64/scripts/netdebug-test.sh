@@ -1,0 +1,139 @@
+#!/bin/sh
+# netdebug-test.sh - the kernel's log over the network (TheTaaJ K225,
+# netdebug-1): with `netdebug=10.0.2.15,10.0.2.2:PORT` on the command line
+# the kernel keeps the Intel card for itself and sends its log to the host
+# as UDP - the boot's lines, and a stopping kernel's last words.
+#
+#   usage: netdebug-test.sh ISO_DIR BUILD_DIR
+#
+# Two boots under UEFI (the command line is the loader's menu.cfg), each
+# with QEMU's user network on an e1000: 10.0.2.2 is the host, whose UDP
+# port PORT is tools/netdebug.py here.
+#   1. the usual kernel, and a virtio card besides: the e1000 is kept by
+#      the kernel and not handed to init, init gets the virtio card, and
+#      the host receives the boot's lines, the same as the serial port's
+#   2. the fault-ud kernel (an invalid opcode in the kernel): the host
+#      receives the CPU exception's last words
+# The Makefile gives KERNEL_SIGN and KERNEL_KEY: the second kernel is
+# signed, as the loader wants under Secure Boot.
+set -eu
+SOURCE=$1
+BUILD=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
+KERNEL_DIR=$(cd "$HERE/.." && pwd)
+TOOLS=$(cd "$HERE/../../../tools" && pwd)
+MKISO=${MKISO:-$TOOLS/mkiso/target/release/mkiso}
+KERNEL_SIGN=${KERNEL_SIGN:?the Makefile gives KERNEL_SIGN}
+KERNEL_KEY=${KERNEL_KEY:?the Makefile gives KERNEL_KEY}
+OUT=$BUILD/netdebug64
+CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+LIMIT=1500
+
+fail() { echo "FAIL: $1 (logs: $OUT/*.log)"; exit 1; }
+for need in "$CODE" "$VARS"; do
+    [ -f "$need" ] || fail "no $need (the firmware)"
+done
+rm -rf "$OUT"
+mkdir -p "$OUT"
+# A free UDP port on this machine, for the host's end.
+PORT=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+LINE="netdebug=10.0.2.15,10.0.2.2:$PORT"
+
+# iso NAME [FEATURE]: a CD like iso64's whose loader gives the kernel
+# LINE; with FEATURE, its kernel built with it (and signed).
+iso() {
+    rm -rf "$OUT/iso"
+    mkdir -p "$OUT/iso"
+    cp -r "$SOURCE"/. "$OUT/iso/"
+    if [ $# -gt 1 ]; then
+        target="$KERNEL_DIR/target/$2"
+        (cd "$KERNEL_DIR" && cargo build --release --quiet --features "$2" --target-dir "$target")
+        python3 "$HERE/fill-symbols.py" "$target/x86_64-unknown-none/release/kernel64" > /dev/null
+        strip --strip-debug -o "$OUT/kernel.elf" "$target/x86_64-unknown-none/release/kernel64"
+        "$KERNEL_SIGN" sign "$KERNEL_KEY" "$OUT/kernel.elf"
+        mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/kernel.elf" ::/kernel/kernel.elf
+        mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/kernel.elf.sig" ::/kernel/kernel.elf.sig
+    fi
+    printf '# netdebug-test.sh\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | %s\n' "$LINE" > "$OUT/menu.cfg"
+    mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
+    "$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/$1.iso" "$OUT/iso" > /dev/null
+    rm -rf "$OUT/iso" "$OUT/kernel.elf" "$OUT/kernel.elf.sig"
+}
+
+# run NAME UNTIL [QEMU options]: one boot, the host listening, until the
+# serial log has UNTIL; then the host's end gets two seconds more.
+run() {
+    name=$1
+    until=$2
+    shift 2
+    log=$OUT/$name.log
+    monitor=$OUT/$name.monitor
+    rm -f "$log" "$monitor" "$OUT/ready"
+    python3 -I "$TOOLS/netdebug.py" --port "$PORT" --log "$OUT/$name.host" --ready "$OUT/ready" --seconds 600 > /dev/null 2> "$OUT/$name.host.err" &
+    host=$!
+    waited=0
+    until [ -e "$OUT/ready" ] || [ $waited -gt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
+    [ -e "$OUT/ready" ] || fail "$name: the host's end did not start"
+    cp "$VARS" "$OUT/vars.fd"
+    "$HERE/boot-slots.sh" 1 qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -machine q35 \
+        -drive if=pflash,format=raw,unit=0,readonly=on,file=$CODE \
+        -drive if=pflash,format=raw,unit=1,file=$OUT/vars.fd \
+        -cdrom "$OUT/$name.iso" -boot d -m 512M -smp 2 -display none -no-reboot \
+        -netdev user,id=debug -device e1000,netdev=debug "$@" \
+        -serial "file:$log" -monitor "unix:$monitor,server,nowait" > "$OUT/$name.qemu" 2>&1 &
+    qemu=$!
+    waited=0
+    while [ $waited -lt $LIMIT ] && kill -0 $qemu 2> /dev/null; do
+        grep -aqE "$until" "$log" 2> /dev/null && break
+        sleep 0.1
+        [ ! -e "$log" ] || waited=$((waited + 1))
+    done
+    sleep 2
+    echo quit | nc -U -N "$monitor" > /dev/null 2>&1 || kill $qemu 2> /dev/null || true
+    wait $qemu 2> /dev/null || true
+    kill $host 2> /dev/null || true
+    wait $host 2> /dev/null || true
+    tr -d '\r' < "$log" > "$log.text" 2> /dev/null || : > "$log.text"
+    tr -d '\r' < "$OUT/$name.host" > "$OUT/$name.host.text" 2> /dev/null || : > "$OUT/$name.host.text"
+    rm -f "$monitor"
+}
+serial() { grep -aqE "$2" "$OUT/$1.log.text" || fail "$1: $3"; }
+host() { grep -aqE "$2" "$OUT/$1.host.text" || fail "$1: $3 (the host received $(wc -c < "$OUT/$1.host.text") bytes)"; }
+
+# 1. The usual kernel.
+iso boot
+run boot '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' -netdev user,id=n0 -device virtio-net-pci,netdev=n0
+serial boot "command line .*$LINE" "the loader did not give the kernel the option"
+serial boot '\[netdebug\] [0-9a-f:.]+ 82540EM kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the card"
+serial boot '\[pci\] [0-9a-f:.]+: kept by the kernel' "the card was not kept from init"
+grep -aE '^\[pci\] .* 8086:100e ' "$OUT/boot.log.text" > /dev/null || fail "boot: no e1000 on the bus"
+# The network service goes on, on the other card.
+serial boot '^\[nic\] virtio network card at ' "init's network driver did not get the virtio card"
+serial boot '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the virtio card"
+grep -aE '^\[nic\] .*(82540EM|e1000)' "$OUT/boot.log.text" && fail "boot: a user-space driver was given the kernel's card"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/boot.log.text" && fail "boot: the kernel stopped"
+serial boot '\[kernel\] idle' "the boot did not finish"
+# The host has the boot's lines: from the card's own line (the first one
+# kept, sent once the host answered ARP) to the end, each as the serial
+# port has it.
+host boot '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
+host boot '^\[kernel\] idle' "the boot's last line did not reach the host"
+# Every kernel line after the card's, in the serial log, is also the
+# host's (both are every piece of the log; programs' lines may be cut
+# differently across pieces, so only the kernel's "[...]" lines are
+# compared).
+after=$(awk '/\[netdebug\] .* kept by the kernel/ { on = 1 } on && /^\[[a-z]+\] / && !/^\[(pci|netdebug)\]/ { print }' "$OUT/boot.log.text" | sort -u)
+missing=$(printf '%s\n' "$after" | grep -avxFf "$OUT/boot.host.text" || true)
+total=$(printf '%s\n' "$after" | grep -ac . || true)
+[ -z "$missing" ] || fail "boot: $(printf '%s\n' "$missing" | grep -ac .) of $total kernel lines did not reach the host, the first: $(printf '%s\n' "$missing" | head -1)"
+[ "$total" -ge 20 ] || fail "boot: only $total kernel lines to compare"
+
+# 2. A kernel that stops: its last words to the host.
+iso ud fault-ud
+run ud '\*\*\* CPU EXCEPTION 6: '
+serial ud '\*\*\* CPU EXCEPTION 6: ' "the kernel did not stop on the invalid opcode"
+host ud '\*\*\* CPU EXCEPTION 6: ' "the CPU exception's last words did not reach the host"
+
+rm -f "$OUT"/*.iso "$OUT/vars.fd"
+echo "the log over the network: the card kept by the kernel, $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them"

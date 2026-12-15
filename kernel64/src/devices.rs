@@ -92,6 +92,25 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
     Some(registers)
 }
 
+/// The kernel keeps `device` for itself (K225: the network card for
+/// debugging): never handed to init, never a driver's bus master. Its
+/// decoding and bus mastering on, for the kernel's own use; where its
+/// registers are (BAR 0) and how big, if that BAR is memory.
+#[cfg(target_arch = "x86_64")]
+pub fn keep(device: &pci::Device) -> Option<(u64, u64)> {
+    GATE.lock().keep(device.address);
+    let mut config = Config;
+    let bars = size_bars(&mut config, device);
+    BARS.lock().push((device.address, bars));
+    let registers = match bars[0] {
+        Some(Bar::Memory { base, size, .. }) => (base, size),
+        _ => return None,
+    };
+    let command = pci::command(&mut config, device.address);
+    pci::set_command(&mut config, device.address, command | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
+    Some(registers)
+}
+
 /// The IOMMU is set up and translating, or will not be used: drivers'
 /// bus mastering may go on (iommu.rs).
 pub fn iommu_decided() {
@@ -125,7 +144,7 @@ pub fn offer(to_init: &Object) {
             d.address, d.vendor, d.device, d.class, d.subclass, d.prog_if
         );
         if !GATE.lock().may_hand_out(d.address) {
-            kprintln!("[pci] {}: the IOMMU - kept by the kernel, not handed to init", d.address);
+            kprintln!("[pci] {}: kept by the kernel (its IOMMU, or its card for debugging), not handed to init", d.address);
             continue;
         }
         let bars = size_bars(&mut config, d);

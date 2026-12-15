@@ -49,6 +49,8 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
+#[cfg(target_arch = "x86_64")]
+mod netcons;
 mod lastboot;
 mod efi;
 mod logtap;
@@ -187,6 +189,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     start_clock(arch::cmos::seconds(), "the CMOS clock");
     arch::enable_interrupts();
     selftest::timer();
+    // The card kept for debugging over the network (K225), if the command
+    // line asks: after the clock (its waits) and the IOMMU's tables (its
+    // DMA), before the devices are handed to init (it is not one of them).
+    netcons::start(info.command_line());
 
     // Separate tables for programs, if this CPU leaks kernel memory
     // (K94): decided, and set up on this CPU, before the others start.

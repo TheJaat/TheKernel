@@ -810,8 +810,14 @@ pub fn msi_message(apic: u8, vector: u8) -> (u64, u32) {
 ///
 /// With nothing kept (every machine but that one), every function may
 /// be handed out and every driver's bus mastering goes on, as before.
+///
+/// The kernel may keep other functions too (`keep`: K225's network card
+/// for debugging): never handed out, never a driver's bus master, and no
+/// wait for anyone else.
 pub struct Gate {
     kept: Vec<Address>,
+    /// An IOMMU is among those kept: others wait for `decided`.
+    iommu: bool,
     decided: bool,
 }
 
@@ -826,15 +832,22 @@ pub enum Refusal {
 
 impl Gate {
     pub const fn new() -> Gate {
-        Gate { kept: Vec::new(), decided: false }
+        Gate { kept: Vec::new(), iommu: false, decided: false }
+    }
+
+    /// The kernel keeps `address` for itself - not an IOMMU, so nobody
+    /// else waits for it (K225's card).
+    pub fn keep(&mut self, address: Address) {
+        if !self.kept.contains(&address) {
+            self.kept.push(address);
+        }
     }
 
     /// The kernel keeps `address`, an IOMMU, for itself. From here, no
     /// other function's bus mastering until `decided`.
     pub fn keep_iommu(&mut self, address: Address) {
-        if !self.kept.contains(&address) {
-            self.kept.push(address);
-        }
+        self.keep(address);
+        self.iommu = true;
         self.decided = false;
     }
 
@@ -857,7 +870,7 @@ impl Gate {
     pub fn may_master(&self, address: Address) -> Result<(), Refusal> {
         if self.kept(address) {
             Err(Refusal::Kept)
-        } else if !self.kept.is_empty() && !self.decided {
+        } else if self.iommu && !self.decided {
             Err(Refusal::IommuNotReady)
         } else {
             Ok(())
@@ -1439,6 +1452,25 @@ mod tests {
         bus.0.insert(at(0, 3, 0), f);
         set_bar(&mut bus, at(0, 3, 0), 0, 0x80_1000_4000, true);
         assert_eq!(bar(&mut bus, at(0, 3, 0), 0), Some(Bar::Memory { base: 0x80_1000_4000, size: 0x4000, prefetchable: false }));
+    }
+
+    #[test]
+    fn a_card_kept_for_debugging_is_never_handed_out_and_nobody_waits_for_it() {
+        let (card, disk) = (at(0, 3, 0), at(0, 4, 0));
+        let mut gate = Gate::new();
+        gate.keep(card);
+        gate.keep(card);
+        assert!(!gate.may_hand_out(card));
+        assert!(gate.may_hand_out(disk));
+        assert_eq!(gate.may_master(card), Err(Refusal::Kept));
+        // Not an IOMMU: nobody's bus mastering waits for a decision.
+        assert_eq!(gate.may_master(disk), Ok(()));
+        // An IOMMU kept as well: the others wait for it, the card stays kept.
+        gate.keep_iommu(at(0, 1, 0));
+        assert_eq!(gate.may_master(disk), Err(Refusal::IommuNotReady));
+        gate.decided();
+        assert_eq!(gate.may_master(disk), Ok(()));
+        assert_eq!(gate.may_master(card), Err(Refusal::Kept));
     }
 
     #[test]

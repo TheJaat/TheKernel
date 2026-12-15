@@ -60,6 +60,10 @@ pub fn timer_tick() {
         // What an IOMMU refused, said (K221: AMD-Vi's and the SMMU's
         // event queues are read, not interrupted for).
         crate::iommu::poll();
+        // The card kept for debugging (K225): the host's questions
+        // answered, and its MAC asked for while it is not known.
+        #[cfg(target_arch = "x86_64")]
+        crate::netcons::poll();
         // Programs' output waits in a queue for an idle moment; on a
         // busy machine this is the only moment there is.
         crate::console::write_on_tick();

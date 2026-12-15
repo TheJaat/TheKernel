@@ -78,3 +78,4 @@ pub mod hibernate;
 pub mod thermal;
 pub mod hangs;
 pub mod wdat;
+pub mod netdebug;
