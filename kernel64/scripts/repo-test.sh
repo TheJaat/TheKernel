@@ -103,6 +103,11 @@ disk() { # disk FILE PKG
         "repo/index=$WORK/repo/index" "repo/hello-3.0.0.pkg=$WORK/repo/hello-3.0.0.pkg"; do
         "$TFSTOOL" put "$1" "${pair%%=*}" "${pair#*=}" > /dev/null || fail "cannot put ${pair%%=*} on $1"
     done
+    # Its programs signed by the key it trusts (K106, k106-2): the shell
+    # grants a /bin program its manifest only if /bin/signed lists it.
+    "$PKGTOOL" sign-bin "$1.signed" --key "$WORK/trusted.seed" "$2" > /dev/null || fail "cannot sign the programs for $1"
+    "$TFSTOOL" put "$1" bin/signed "$1.signed" > /dev/null || fail "cannot put bin/signed on $1"
+    rm -f "$1.signed"
 }
 
 free_port() {
