@@ -1,0 +1,131 @@
+#!/bin/sh
+# users-test.sh - users and the log-in (TheTaaJ K108, users-1 to 3): a
+# user list made in the shell, a log-in at the next start, an
+# administrator's session with the whole disk and a user's with only
+# their view of it, the password never shown or logged, and a damaged
+# list that never starts without a log-in.
+#
+#   usage: users-test.sh ISO DISK LOG
+#
+# Three boots of one machine on one disk (a test disk, make-test-disk):
+#   first   no users: the shell as always. useradd ann (the first: an
+#           administrator), useradd bob; a name refused before any
+#           password is asked; two passwords that differ; users;
+#           cat /etc/users (Argon2id at 64 MiB, 3 passes); poweroff.
+#   second  the log-in: a wrong password and an unknown name refused
+#           alike; bob's session - his home, the system read only, no
+#           other home, no user list, /tmp his own; exit; ann's - the
+#           whole disk; /etc/users broken: the next log-in from its
+#           previous version; that broken too; poweroff.
+#   third   the list and its previous version damaged: no log-in, and
+#           no shell with everything.
+
+set -u
+ISO=$1
+DISK=$2
+LOG=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1"
+    exit 1
+}
+text() { tr -d '\r' < "$1"; }
+has() { # has LOG PATTERN WHY
+    text "$1" | grep -aEq -- "$2" || fail "$1: $3"
+}
+hasnt() { # hasnt LOG PATTERN WHY
+    text "$1" | grep -aEq -- "$2" && fail "$1: $3"
+    return 0
+}
+keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
+line() { echo "$(keys "$1") ret ~"; }
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+echo "Booting three times on one disk for users and the log-in (logs: $LOG.first, .second, .third)..."
+boot() { DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"; }
+# Typed where nothing is shown: the passwords are in no log, on no screen.
+ANN=sesame-ann-7
+BOB=sesame-bob-4
+# A password asked for: typed when the question is on the screen.
+# The log says when one is asked for (the question itself is on the screen).
+pw() { echo "next~~:$1 $(keys "$2") ret"; }
+
+READY='see~~:ready,-,type,a,command'
+boot "$LOG.first" 150 "$READY $(line 'users') \
+$(keys 'useradd ann') ret $(pw [login],asking,for,a,new,password $ANN) $(pw [login],asking,for,it,again $ANN) ~~ \
+$(line 'useradd Bad') \
+$(keys 'useradd bob') ret $(pw [login],asking,for,a,new,password $BOB) $(pw [login],asking,for,it,again $BOB) ~~ \
+$(keys 'useradd carl') ret $(pw [login],asking,for,a,new,password one) $(pw [login],asking,for,it,again two) ~ \
+$(line 'echo secret > /home/ann/mine') $(line 'useradd ann') $(line 'users') $(line 'cat /etc/users') $(line 'cat /etc/private') $(line 'ls /home') $(keys 'poweroff') ret"
+has "$LOG.first" '^no users: TheTaaJ starts without a log-in' "users did not say there were none"
+has "$LOG.first" '^useradd: ann is user 1000, an administrator, home /home/ann$' "the first user was not made an administrator"
+has "$LOG.first" '^From the next start TheTaaJ asks for a name and password\.$' "the first user's making did not say a log-in comes"
+has "$LOG.first" '^useradd: bob is user 1001, home /home/bob$' "bob was not made a user"
+has "$LOG.first" '^useradd: a name is 1 to 32 lower-case' "a bad name was not refused"
+has "$LOG.first" '^the two were not the same: nothing changed$' "two different passwords were not refused"
+has "$LOG.first" '^useradd: there is a user of that name$' "a name twice was not refused"
+[ "$(text "$LOG.first" | grep -aEc '^\[login\] asking for a new password$')" -eq 3 ] || fail "$LOG.first: a password was asked for a refused name (3 asked for: ann, bob, carl)"
+has "$LOG.first" '^ann +1000  administrator$' "users did not list ann"
+has "$LOG.first" '^bob +1001  user$' "users did not list bob"
+has "$LOG.first" '^ann:1000:admin:\$argon2id\$v=19\$m=65536,t=3,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}$' "ann's line is not an Argon2id hash at 64 MiB and 3 passes"
+has "$LOG.first" '^bob:1001:user:\$argon2id\$' "bob's line is not there"
+has "$LOG.first" '^etc/users\.made$' "/etc/private does not hide the users' mark"
+has "$LOG.first" '^\[login\] user 1000 made \(an administrator\)$' "the log did not say the user was made"
+hasnt "$LOG.first" '^useradd: the home' "a home was not made"
+hasnt "$LOG.first" 'carl:' "carl was made with two different passwords"
+hasnt "$LOG.first" 'ready - asking for a name' "the first start asked for a log-in with no users"
+
+# The log-in. After each refusal, the next question; after each session, the log-in again.
+ASK='next~~:[login],ready'
+LOGIN="$(keys 'ann') ret $(pw [login],asking,for,the,password wrong-one) next~~:Wrong,name,or,password $ASK \
+$(keys 'nobody') ret $(pw [login],asking,for,the,password $ANN) next~~:Wrong,name,or,password $ASK \
+$(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
+$(line 'pwd') $(line 'ls /home') $(line 'ls /home/ann') $(line 'cat /etc/users') $(line 'cat /welcome') \
+$(line 'echo x > /etc/mine') $(line 'echo mine > note') $(line 'cat /home/bob/note') \
+$(line 'echo t > /tmp/t') $(line 'cat /tmp/t') $(line 'useradd eve') \
+$(line 'with files cfile cat /home/ann/mine') $(line 'with files cfile cat ../ann/mine') $(line 'mv note /home/ann/note') $(line 'ls /home/bob') \
+$(keys 'exit') ret $ASK \
+$(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
+$(line 'ls /home') $(line 'cat /home/bob/note') $(line 'cat /home/ann/mine') $(line 'echo broken > /etc/users') $(keys 'exit') ret $ASK \
+$(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
+$(line 'echo broken > /etc/users.old') $(keys 'poweroff') ret"
+boot "$LOG.second" 240 "$ASK $LOGIN"
+has "$LOG.second" '^\[login\] ready - asking for a name$' "no log-in was asked for"
+hasnt "$LOG.second" '\[shell\] ready - type a command' "the first terminal's shell showed its prompt with users made"
+[ "$(text "$LOG.second" | grep -aEc '^Wrong name or password\. Try again in [0-9]+ s\.$')" -eq 2 ] || fail "$LOG.second: a wrong password and an unknown name were not refused alike"
+has "$LOG.second" '^\[login\] user 1001 logged in$' "bob did not log in"
+has "$LOG.second" '^/home/bob$' "bob's session did not start in his home"
+has "$LOG.second" '^ +dir  bob/$' "ls /home did not show bob's home"
+BOBS=$(text "$LOG.second" | sed -n '/user 1001 logged in/,/user 1001.s session ended/p')
+echo "$BOBS" | grep -aEq ' dir  ann/' && fail "$LOG.second: bob saw ann's home"
+echo "$BOBS" | grep -aEq '/home/ann: no such file or directory' || fail "$LOG.second: bob reached ann's home"
+echo "$BOBS" | grep -aEq '/etc/users: no such file or directory' || fail "$LOG.second: bob read the user list"
+echo "$BOBS" | grep -aEq 'Hello from the host' || fail "$LOG.second: bob could not read the system's files"
+echo "$BOBS" | grep -aEq 'the files are read-only here' || fail "$LOG.second: bob wrote to /etc"
+# A C program's open, through the view (libc's own path, J62's mounts)
+# and with ".." worked out by the client; a rename into another home.
+echo "$BOBS" | grep -aEq '^cfile: /home/ann/mine: no such file or directory' || fail "$LOG.second: a C program of bob's reached ann's file"
+echo "$BOBS" | grep -aEq '^cfile: \.\./ann/mine: no such file or directory' || fail "$LOG.second: a C program of bob's reached ann's file by .."
+echo "$BOBS" | grep -aEq 'secret' && fail "$LOG.second: bob read ann's file"
+echo "$BOBS" | grep -aEq '^ +[0-9]+  note$' || fail "$LOG.second: bob's note left his home (mv into ann's)"
+has "$LOG.second" '^mine$' "bob could not write in his home"
+has "$LOG.second" '^t$' "bob had no /tmp of his own"
+has "$LOG.second" '^useradd: only an administrator can see or change the users' "bob could change the user list"
+has "$LOG.second" '^\[login\] user 1000 logged in \(an administrator\)$' "ann did not log in"
+has "$LOG.second" '^secret$' "ann could not read her own file (or it was never there to hide)"
+has "$LOG.second" 'list of users was damaged: its previous version is used' "a broken list was not replaced by its previous version"
+[ "$(text "$LOG.second" | grep -aEc '^\[login\] user 1000 logged in')" -eq 2 ] || fail "$LOG.second: ann did not log in twice (the second time from the previous list)"
+hasnt "$LOG.second" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "something failed"
+
+boot "$LOG.third" 60 ""
+has "$LOG.third" '^\[login\] the user list is damaged, and its previous version too' "a damaged list was not said"
+has "$LOG.third" 'No one can log in until it is mended' "the damage was not shown on the screen"
+hasnt "$LOG.third" '\[shell\] ready|\[login\] ready' "a damaged list gave a prompt or a log-in"
+
+# The passwords: in no log and on no screen, at any boot - the system
+# log on the disk is the same lines (logd keeps what the debug log says).
+for log in "$LOG.first" "$LOG.second" "$LOG.third"; do
+    hasnt "$log" 'sesame' "a password is in the log"
+done
+echo "users: made in the shell, the first an administrator; a log-in; a user's session sees only its home and the system; a damaged list fails closed; no password logged"
