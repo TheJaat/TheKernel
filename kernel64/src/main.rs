@@ -64,6 +64,8 @@ mod ipc;
 mod memory_object;
 mod mm;
 mod power;
+#[cfg(target_arch = "x86_64")]
+mod tpm;
 mod pressure;
 mod reclaim;
 mod process;
@@ -1277,6 +1279,8 @@ fn start_init(info: &BootInfo) {
         kprintln!("[iommu] translation on: each device reaches only the memory given to it");
     }
     power::offer(&to_init, info.acpi_rsdp);
+    // The TPM, if ACPI's TPM2 says one is at the PC's place (tpmd-1).
+    tpm::offer(&to_init, info.acpi_rsdp);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);

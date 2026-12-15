@@ -40,6 +40,11 @@ pub enum Bus {
     /// the interrupt the tree names for it, if any.
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     Mmio { start: u64, size: u64, interrupt: Option<u32>, edge: bool },
+    /// A place in memory a firmware table describes, its registers and
+    /// nothing else (tpmd-1: the TPM's TIS page, from ACPI's TPM2 -
+    /// kernel64::tpm2 checks it is the PC's TPM range): one BAR, no
+    /// interrupt, no DMA, no bus mastering, no configuration space.
+    Fixed { start: u64, size: u64 },
 }
 
 /// One device, as handed out.
@@ -129,8 +134,12 @@ impl Drop for BusMaster {
 /// IOMMU that is itself a PCI function).
 #[allow(irrefutable_let_patterns)] // a PC's devices are all on PCI
 fn bus_master(device: &Arc<Device>) -> Result<Arc<BusMaster>, Error> {
-    if let Bus::Pci(address) = device.bus {
-        crate::devices::may_master(address)?;
+    match device.bus {
+        Bus::Pci(address) => crate::devices::may_master(address)?,
+        // Registers only: it does no DMA (tpmd-1).
+        Bus::Fixed { .. } => return Err(Error::NotFound),
+        #[allow(unreachable_patterns)]
+        _ => {}
     }
     let mut held = device.master.lock();
     if let Some(alive) = held.upgrade() {
@@ -149,6 +158,7 @@ fn switch_bus_master(device: &Device, on: bool) {
         // driver's queues, which the next driver resets.
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => {}
+        Bus::Fixed { .. } => {}
     }
 }
 
@@ -236,6 +246,7 @@ impl Device {
             Bus::Pci(address) => address,
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => return Err(Error::NotFound),
+            Bus::Fixed { .. } => return Err(Error::NotFound),
         };
         if crate::devices::config_read(address, 0x0B, 1) != Ok(3) {
             return Err(Error::NotFound);
@@ -294,6 +305,10 @@ impl Device {
     fn dma(&self, pages: u64) -> Result<(MemoryObject, u64), Error> {
         if pages == 0 || pages > op::DMA_PAGES_MAX {
             return Err(Error::InvalidArgument);
+        }
+        // Registers only (tpmd-1): no memory for a device that does no DMA.
+        if let Bus::Fixed { .. } = self.bus {
+            return Err(Error::NotFound);
         }
         let before = self.dma_pages.fetch_add(pages, Ordering::AcqRel);
         if before + pages > op::DMA_DEVICE_PAGES_MAX {
@@ -499,12 +514,14 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             // A place in memory has no power states the kernel knows.
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => Err(Error::NotFound),
+            Bus::Fixed { .. } => Err(Error::NotFound),
         },
         op::PIN_AT_ROOT => crate::devices::pin_at_root(&device, argument),
         op::ROUTE => match device.bus {
             Bus::Pci(_) => device.set_route(argument).map(|()| 0),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => Err(Error::InvalidArgument),
+            Bus::Fixed { .. } => Err(Error::InvalidArgument),
         },
         _ => Err(Error::InvalidArgument),
     }
@@ -516,6 +533,7 @@ fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
         // A place in memory has no configuration space: its registers are all.
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => Err(Error::InvalidArgument),
+        Bus::Fixed { .. } => Err(Error::InvalidArgument),
     }
 }
 
@@ -524,6 +542,12 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
         Bus::Pci(_) => crate::devices::bar(device, n),
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::bar(device, n),
+        // Its registers, uncached: BAR 0 only.
+        Bus::Fixed { start, size } if n == 0 => {
+            let registers = MemoryObject::device(start, size, kernel64::paging::Flags::NO_CACHE | kernel64::paging::Flags::WRITE_THROUGH);
+            Ok((Object::Memory(Arc::new(registers)), Bar { base: start, size, io: false }))
+        }
+        Bus::Fixed { .. } => Err(Error::InvalidArgument),
     }
 }
 
@@ -532,5 +556,7 @@ fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static Inte
         Bus::Pci(_) => crate::devices::interrupt(device, kind, index),
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
+        // No interrupt: its driver polls (tpm2::tis).
+        Bus::Fixed { .. } => Err(Error::NotFound),
     }
 }
