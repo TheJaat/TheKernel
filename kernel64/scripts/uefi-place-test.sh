@@ -23,8 +23,10 @@
 #   5-7. "3": "place=random slide=random" - its virtual addresses moved
 #      too (K135's virtual half, k135-kaslr-2), to more than one place
 #      over the three, each boot as whole as 2-4: the kernel runs from
-#      where the loader moved it, not where it is linked. Boot 1, with
-#      no option, must run at its linked addresses.
+#      where the loader moved it, not where it is linked. Since
+#      k135-kaslr-3 the virtual move is the default, so boots 2-4 run
+#      moved too; boot 1 says "noslide", and must run at its linked
+#      addresses.
 # 1 GiB of memory, so that there are some 500 places to choose from.
 
 set -eu
@@ -40,7 +42,7 @@ fail() { echo "FAIL: $1 (logs: $OUT/boot-*.log)"; exit 1; }
 rm -rf "$OUT"
 mkdir -p "$OUT/iso"
 cp -r "$ISO_DIR"/. "$OUT/iso/"
-printf '# the kernel place test (uefi-place-test.sh)\ntimeout 1\nentry Linked | \\kernel\\kernel.elf |\nentry Random | \\kernel\\kernel.elf | place=random\nentry Moved | \\kernel\\kernel.elf | place=random slide=random\n' > "$OUT/menu.cfg"
+printf '# the kernel place test (uefi-place-test.sh)\ntimeout 1\nentry Linked | \\kernel\\kernel.elf | noslide\nentry Random | \\kernel\\kernel.elf | place=random\nentry Moved | \\kernel\\kernel.elf | place=random slide=random\n' > "$OUT/menu.cfg"
 mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
 "$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/menu.iso" "$OUT/iso"
 
@@ -121,8 +123,8 @@ kept() {
         done
 }
 grep -q "^  memory map  *[0-9]* regions:" "$OUT/boot-1.log.text" || fail "boot 1: no memory map in the log"
-[ "$(virtual 1)" = 0xffffffff80100000 ] || fail "with no slide=random the kernel did not run at its linked addresses, 0xffffffff80100000, but at '$(virtual 1)'"
-grep -q "up from its linked addresses" "$OUT/boot-1.log.text" && fail "boot 1: running moved, with no slide=random"
+[ "$(virtual 1)" = 0xffffffff80100000 ] || fail "with noslide the kernel did not run at its linked addresses, 0xffffffff80100000, but at '$(virtual 1)'"
+grep -q "up from its linked addresses" "$OUT/boot-1.log.text" && fail "boot 1: running moved, with noslide"
 in_the_way=$(kept 1 0x100000)
 if [ -z "$in_the_way" ]; then
     [ "$(place 1)" = 0x100000 ] || fail "with no place=random the kernel was not at its linked place, physical 0x100000, but at '$(place 1)'"
@@ -140,6 +142,8 @@ for n in 2 3 4; do
     ok $n
     grep -q "^  booting Random$" "$OUT/boot-$n.log.text" || fail "boot $n: 2 typed, the random entry did not boot"
     grep -q "moved [0-9]* MiB up from where it is linked (K135)" "$OUT/boot-$n.log.text" || fail "boot $n: place=random, but the kernel says it was not moved"
+    # The default (k135-kaslr-3): moved virtually too, with no option.
+    grep -q "running [0-9]* MiB up from its linked addresses (K135)" "$OUT/boot-$n.log.text" || fail "boot $n: no noslide, but the kernel runs at its linked addresses (the virtual move is the default)"
     places="$places $(place $n)"
 done
 distinct=$(echo $places | tr ' ' '\n' | sort -u | wc -l)
@@ -157,4 +161,4 @@ for n in 5 6 7; do
 done
 distinct=$(echo $virtuals | tr ' ' '\n' | sort -u | wc -l)
 [ "$distinct" -ge 2 ] || fail "three boots with slide=random all ran the kernel at$virtuals"
-echo "a relocatable kernel (K135): $linked; with place=random at$places - each found its image whole and got to idle; with slide=random running at$virtuals"
+echo "a relocatable kernel (K135): $linked; with place=random at$places - each found its image whole and got to idle; at its linked addresses with noslide, moved by default (K135 step 3); with place=random slide=random running at$virtuals"

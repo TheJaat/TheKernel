@@ -2404,7 +2404,15 @@ mod hibernate {
         let (entry, entry_code) = arch::hibernate::resume_entry();
         let text = arch::hibernate::text();
         // Only an image of this kernel, on a machine with this memory.
-        let same_kernel = header.resume.entry == entry && header.resume.text_bytes == text.len() as u64 && header.resume.text_hash == layout::fnv(text);
+        // Its `hibernate_resume` where this kernel's is, give or take
+        // the loader's virtual move (K135, k135-kaslr-3): each boot may
+        // run the kernel at another 2 MiB step, so the image's address
+        // and this boot's need only be the same place in the image -
+        // the text is checked byte for byte below (none of it is
+        // relocated: only data holds addresses).
+        let moved = header.resume.entry.wrapping_sub(entry);
+        let same_place = moved.is_multiple_of(2 << 20) && header.resume.entry >= crate::mm::KERNEL_WINDOW;
+        let same_kernel = same_place && header.resume.text_bytes == text.len() as u64 && header.resume.text_hash == layout::fnv(text);
         if header.page != PAGE_SIZE || header.frames != total || !same_kernel {
             kprintln!("[hibernate] not restored: the image is of another kernel, or of a machine with other memory");
             return Err(Error::InvalidArgument);
@@ -2454,6 +2462,10 @@ mod hibernate {
         let give_back = |safe: &Safe, passed: &[PhysAddr]| {
             crate::mm::with_frames(|f| safe.frames.iter().chain(passed).for_each(|&frame| f.free(frame)));
         };
+        // The image kernel's way back in, at its own address (where its
+        // own tables, loaded there, map its code): not this boot's, when
+        // the loader moved the two boots' kernels differently (K135).
+        let entry = header.resume.entry;
         let built = build(&header, pages, &numbers, &mut safe, entry, entry_code.len() as u64);
         let Some((list, trampoline, root)) = built else {
             give_back(&safe, &passed);

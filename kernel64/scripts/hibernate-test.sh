@@ -80,4 +80,21 @@ has "$LOG.4" '^hibernate: this is not a test disk' "a disk without the mark was 
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
+# UEFI=1 (hibernate64-uefi-test, K135): the loader moved each boot's
+# kernel to a random 2 MiB step, so the boot that hibernated (1) and the
+# one that resumed (3) ran it at two addresses - the resume jumped into
+# the image's kernel at its own. (The same step twice, about one boot in
+# 500, is said, not failed: the resume is then the old case.)
+if [ "${UEFI:-}" = 1 ]; then
+    virtual() { text "$1" | sed -n 's/^  kernel  *0x[0-9a-f]* bytes at physical 0x[0-9a-f]*, virtual \(0x[0-9a-f]*\).*/\1/p' | head -1; }
+    for l in "$LOG.1" "$LOG.3"; do
+        has "$l" 'running [0-9]+ MiB up from its linked addresses \(K135\)' "the UEFI loader did not move the kernel ($l)"
+    done
+    v1=$(virtual "$LOG.1"); v3=$(virtual "$LOG.3")
+    if [ "$v1" = "$v3" ]; then
+        echo "hibernate-test: both boots' kernels at $v1 by chance - the resume across two addresses was not tried this time"
+    else
+        echo "hibernate-test: hibernated with the kernel at $v1, resumed by a boot with it at $v3"
+    fi
+fi
 echo "hibernate-test: an image of $WRITTEN pages written, checked after the power was off, and resumed - the shell kept its variable"
