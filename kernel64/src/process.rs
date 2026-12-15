@@ -742,7 +742,13 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
     // can write must not be one this process can run (W^X across
     // processes).
     let mut flags = Flags::USER | mm::no_execute() | object.cache;
-    if writable {
+    // A private mapping's pages are the object's until written: never
+    // writable here, whatever is asked - a write must fault and get its
+    // copy (K201), or it would land in the object every other mapping
+    // sees (Linux's Dirty COW, CVE-2016-5195, wrote a private mapping's
+    // file this way). MEMORY_MAP never asks for both today; the paged
+    // branch below took WRITABLE off, the plain one did not (cow-audit-1).
+    if writable && !private {
         flags |= Flags::WRITABLE;
     }
     let mut tables = process.tables.lock();
