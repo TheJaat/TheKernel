@@ -83,7 +83,7 @@ has "$LOG.first" '^\[fs\] the disk is encrypted: every request is answered Locke
 [ "$(text "$LOG.first" | grep -aEc '^\[fs\] a log-in did not unlock the disk')" -eq 2 ] \
     || fail "$LOG.first: fs did not refuse the two wrong log-ins"
 has "$LOG.first" '^\[login\] the disk unlocked$' "ann's password did not unlock the disk"
-has "$LOG.first" '^\[fs\] a log-in unlocked the disk$' "fs did not say the disk was unlocked"
+has "$LOG.first" '^\[fs\] a log-in unlocked the disk \(in [0-9]+ ms, the loop answering meanwhile\)$' "fs did not say the disk was unlocked"
 has "$LOG.first" '^\[fs\] ready: TaajFS on the disk' "fs did not serve the disk once unlocked"
 has "$LOG.first" '^Hello from the host$' "a file of the disk could not be read once unlocked"
 has "$LOG.first" '^Read me, from the host$' "a file in a directory could not be read once unlocked"
