@@ -244,7 +244,8 @@ pub fn debugger() {
     match checker.exit_code() {
         Some(0) => kprintln!(
             "[selftest] debugger: entry stop, thread ids, single steps (over a system call, a page fault, into a signal's handler), \
-             a watchpoint, a hardware breakpoint, a read watch on mov ss's word, bad slots refused, detached mid-step"
+             a watchpoint, a hardware breakpoint, a read watch on mov ss's word, bad slots refused, detached mid-step, \
+             the load bias of two starts (IMAGES)"
         ),
         code => kprintln!("[selftest] debugger: FAILED - stepcheck's checks {code:?} (bits: stepcheck.rs)"),
     }
