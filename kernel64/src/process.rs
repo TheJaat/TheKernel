@@ -1177,6 +1177,27 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
         }
         let mut tables = process.tables.lock();
         let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
+        // Mapped since the fault (cow-race-1): a write's copy of a page
+        // still its file's (K87, `own_copy`) takes the page's entry
+        // away, flushes it and maps the copy - AArch64's break before
+        // make, and the same order on every CPU - and another thread's
+        // read in between finds no entry. With both locks held here the
+        // copy is done: the instruction runs again. Before, a page of
+        // the program's image - in no Reserved mapping - was NotOurs at
+        // once, and the program was killed for reading its own data
+        // (5 of 100 runs of aarch64-thread-test, 2026-12-15: `threads`,
+        // "user read at 0x4420f0: not mapped").
+        // A user page only: RISC-V sends every load fault here, a read of
+        // the kernel's half too (`peek`) - mapped, in these same tables,
+        // but never the program's; taken as Filled, it would fault for
+        // ever. A write to a page mapped read-only goes on to `fill` as
+        // before (the zero page's first write).
+        if let Some(translation) = tables.translate(VirtAddr::new(address & !(PAGE_SIZE - 1))) {
+            let users = translation.flags.contains(Flags::USER);
+            if users && (!write || translation.flags.contains(Flags::WRITABLE)) {
+                return Fault::Filled;
+            }
+        }
         fill(&process, &mappings, tables, address, write, &mut shoot)
     };
     if shoot {
