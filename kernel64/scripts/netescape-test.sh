@@ -53,6 +53,6 @@ if grep -aq "ESCAPE" "$LOG"; then
 fi
 grep -aE "^netescape: seed" "$LOG" | head -10
 said "^netescape: $CHILDREN children, $ROUNDS rounds each, seeds $SEED to " "netescape did not start"
-said "^netescape: done - $CHILDREN programs with a connection, a listener and a socket, [0-9]+ probes \([0-9]+ passed on, [1-9][0-9]* datagrams from them seen\), 0 escapes, 0 odd" "netescape did not finish clean"
+said "^netescape: done - $CHILDREN programs with a connection, a listener and a socket, [0-9]+ probes \([0-9]+ passed on, [1-9][0-9]* datagrams from them seen, [0-9]+ channels given up by the service\), 0 escapes, 0 odd" "netescape did not finish clean"
 said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^netescape: done" "$LOG"
