@@ -704,7 +704,8 @@ fi
 # window, put away; "echo " typed as ever; Ctrl+Space turns it on, and
 # "nihao" is composed in its window - not sent to the terminal - until
 # space chooses 你好, which is typed into the terminal; Ctrl+Space turns
-# it off, and Enter goes to the shell as ever: it runs "echo 你好". On a
+# it off, and Enter goes to the shell as ever: it runs "echo 你好拽" (拽
+# from the big dictionary, k234-2: no built-in syllable is zhuai). On a
 # fresh boot, so that it stands alone (the disk has no Chinese font -
 # the window draws boxes, the text is right all the same).
 if [ "$ARCH" = x86_64 ]; then
@@ -718,7 +719,7 @@ if [ "$ARCH" = x86_64 ]; then
     grep -aqF '[ime] committed "你好"' "$LOG" || fail "the input method did not make 你好 of \"nihao\""
     grep -aqF '[display] the input method typed "你好" into window 1' "$LOG" || fail "你好 was not typed into the terminal"
     said '\[display\] input method off' "Ctrl+Space did not turn the input method off"
-    grep -aqF '[shell] line: "echo 你好"' "$LOG" || fail "the shell did not get \"echo 你好\" (the letters went through, or the characters did not)"
+    grep -aqF '[shell] line: "echo 你好拽"' "$LOG" || fail "the shell did not get \"echo 你好拽\" (the letters went through, or the characters did not)"
     # The second input method (ime-2): pinyin's ended (kill 1, its job),
     # `ime devanagari &` the display's input method in its place; "echo "
     # typed, Ctrl+Space, "namaste" turned into Devanagari as typed, space
