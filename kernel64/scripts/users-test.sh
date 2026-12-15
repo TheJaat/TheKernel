@@ -16,7 +16,11 @@
 #           alike; bob's session - his home, the system read only, no
 #           other home, no user list, /tmp his own; exit; ann's - the
 #           whole disk; /etc/users broken: the next log-in from its
-#           previous version; that broken too; poweroff.
+#           previous version; that broken too; poweroff. And each user's
+#           key ring (users-4): bob's made at his log-in, a key kept in
+#           it, locked when he logs out, unlocked with his key at his
+#           next; ann's session never sees it; ann's `passwd bob` while
+#           he is out sets his ring aside.
 #   third   the list and its previous version damaged: no log-in, and
 #           no shell with everything.
 
@@ -47,6 +51,7 @@ boot() { DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev
 # Typed where nothing is shown: the passwords are in no log, on no screen.
 ANN=sesame-ann-7
 BOB=sesame-bob-4
+BOB2=sesame-bob-9
 # A password asked for: typed when the question is on the screen.
 # The log says when one is asked for (the question itself is on the screen).
 pw() { echo "next~~:$1 $(keys "$2") ret"; }
@@ -85,12 +90,17 @@ $(line 'pwd') $(line 'ls /home') $(line 'ls /home/ann') $(line 'cat /etc/users')
 $(line 'echo x > /etc/mine') $(line 'echo mine > note') $(line 'cat /home/bob/note') \
 $(line 'echo t > /tmp/t') $(line 'cat /tmp/t') $(line 'useradd eve') \
 $(line 'with files cfile cat /home/ann/mine') $(line 'with files cfile cat ../ann/mine') $(line 'mv note /home/ann/note') $(line 'ls /home/bob') \
+$(line 'keyring make seal notes') $(line 'keyring list') $(line 'keyring lock') \
 $(keys 'exit') ret $ASK \
+$(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
+$(line 'keyring list') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
-$(line 'ls /home') $(line 'cat /home/bob/note') $(line 'cat /home/ann/mine') $(line 'echo broken > /etc/users') $(keys 'exit') ret $ASK \
+$(line 'ls /home') $(line 'cat /home/bob/note') $(line 'cat /home/ann/mine') $(line 'keyring list') \
+$(keys 'passwd bob') ret $(pw [login],asking,for,a,new,password $BOB2) $(pw [login],asking,for,it,again $BOB2) ~~ \
+$(line 'echo broken > /etc/users') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
 $(line 'echo broken > /etc/users.old') $(keys 'poweroff') ret"
-boot "$LOG.second" 240 "$ASK $LOGIN"
+boot "$LOG.second" 300 "$ASK $LOGIN"
 has "$LOG.second" '^\[login\] ready - asking for a name$' "no log-in was asked for"
 hasnt "$LOG.second" '\[shell\] ready - type a command' "the first terminal's shell showed its prompt with users made"
 [ "$(text "$LOG.second" | grep -aEc '^Wrong name or password\. Try again in [0-9]+ s\.$')" -eq 2 ] || fail "$LOG.second: a wrong password and an unknown name were not refused alike"
@@ -116,6 +126,19 @@ has "$LOG.second" '^\[login\] user 1000 logged in \(an administrator\)$' "ann di
 has "$LOG.second" '^secret$' "ann could not read her own file (or it was never there to hide)"
 has "$LOG.second" 'list of users was damaged: its previous version is used' "a broken list was not replaced by its previous version"
 [ "$(text "$LOG.second" | grep -aEc '^\[login\] user 1000 logged in')" -eq 2 ] || fail "$LOG.second: ann did not log in twice (the second time from the previous list)"
+# Each user's key ring (users-4).
+has "$LOG.second" '^\[keyd\] user 1001.s session: their ring made$' "bob's key ring was not made at his first log-in"
+has "$LOG.second" '^\[login\] user 1001.s key ring made$' "the log-in did not give bob his key ring"
+echo "$BOBS" | grep -aEq '^keyring: made notes, a seal key$' || fail "$LOG.second: bob could not keep a key in his ring"
+has "$LOG.second" '^\[keyd\] made notes, a seal key, in user 1001.s ring$' "bob's key was not kept in his own ring"
+echo "$BOBS" | grep -aEq '^keyring: .*(refused|not a request on a session)' || fail "$LOG.second: bob's session could unlock a ring"
+has "$LOG.second" '^\[keyd\] user 1001.s ring locked: their last session let go of it' "bob's ring was not locked when he logged out"
+has "$LOG.second" '^\[login\] user 1001.s key ring unlocked$' "bob's key ring was not unlocked at his next log-in"
+[ "$(text "$LOG.second" | grep -aEc '^notes$')" -eq 2 ] || fail "$LOG.second: bob's kept key was not listed in both his sessions"
+ANNS=$(text "$LOG.second" | sed -n '/user 1000 logged in/,/user 1000.s session ended/p' | head -n 400)
+echo "$ANNS" | grep -aEq '^notes$' && fail "$LOG.second: ann's session saw bob's kept key"
+has "$LOG.second" "^passwd: bob is not logged in, so their key ring could not be moved to the new password: it was set aside" "passwd did not set bob's locked ring aside"
+has "$LOG.second" '^\[keyd\] user 1001.s ring set aside, as /var/keys/users/1001\.retired$' "keyd did not set bob's ring aside"
 hasnt "$LOG.second" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "something failed"
 
 boot "$LOG.third" 60 ""
@@ -128,4 +151,4 @@ hasnt "$LOG.third" '\[shell\] ready|\[login\] ready' "a damaged list gave a prom
 for log in "$LOG.first" "$LOG.second" "$LOG.third"; do
     hasnt "$log" 'sesame' "a password is in the log"
 done
-echo "users: made in the shell, the first an administrator; a log-in; a user's session sees only its home and the system; a damaged list fails closed; no password logged"
+echo "users: made in the shell, the first an administrator; a log-in; a user's session sees only its home and the system, and a key ring of its own; a damaged list fails closed; no password logged"
