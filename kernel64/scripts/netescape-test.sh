@@ -33,7 +33,7 @@ keys() {
 
 # A card, so that the network service runs; nothing outside is used
 # (every connection is to this machine itself, 127.0.0.1).
-steps="$(keys "with programs netescape $CHILDREN $ROUNDS $SEED") ret ~~ ~~ ~~ ~~ ~~"
+steps="$(keys "netescape $CHILDREN $ROUNDS $SEED") ret ~~ ~~ ~~ ~~ ~~"
 steps="$steps $(keys 'echo still here') ret ~"
 
 echo "Booting $ARCH for the network-escape fuzzer: $CHILDREN programs, $ROUNDS rounds each, seed $SEED (log: $LOG)..."
