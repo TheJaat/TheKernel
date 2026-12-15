@@ -214,6 +214,51 @@ static void between_programs(void)
     check(status_of(child) == 0, "and it ended well");
     close(out[0]);
 
+    /* A stream begun here and handed on (k260-1): a pipe message is
+     * taken whole, so the 3000 bytes after the 6 read here are held in
+     * this program - and must reach the new program first, as a Unix
+     * pipe leaves them for whoever reads next (git's fetch reads a
+     * pack's header, then starts unpack-objects on the pipe). */
+    pipe2(in, O_CLOEXEC);
+    pipe2(out, O_CLOEXEC);
+    memcpy(buffer, "HEADER", 6);
+    memset(buffer + 6, 'y', 3000);
+    check(write(in[1], buffer, 3006) == 3006, "a header and 3000 bytes written in one piece");
+    close(in[1]);
+    check(read(in[0], buffer, 6) == 6 && memcmp(buffer, "HEADER", 6) == 0, "the header read here");
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    child = start(&actions, count);
+    posix_spawn_file_actions_destroy(&actions);
+    close(in[0]);
+    close(out[1]);
+    drain(out[0], buffer, sizeof buffer);
+    check(strcmp(buffer, "3000 bytes\n") == 0, "the rest read by the program it was handed to");
+    check(status_of(child) == 0, "and it ended well");
+    close(out[0]);
+
+    /* Standard input handed on by a program given no file action for
+     * it (k260-1): `relay` starts `count` so, its own input a pipe -
+     * as `git remote-http` starts git's helper. */
+    pipe2(in, O_CLOEXEC);
+    pipe2(out, O_CLOEXEC);
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    char *relay[] = {"pipes", "relay", NULL};
+    child = start(&actions, relay);
+    posix_spawn_file_actions_destroy(&actions);
+    close(in[0]);
+    close(out[1]);
+    memset(buffer, 'z', 1234);
+    check(write(in[1], buffer, 1234) == 1234, "1234 bytes written to a relay");
+    close(in[1]);
+    drain(out[0], buffer, sizeof buffer);
+    check(strcmp(buffer, "1234 bytes\n") == 0, "the program the relay started read its input");
+    check(status_of(child) == 0, "and the relay ended well");
+    close(out[0]);
+
     /* Standard error onto standard output: 2 a copy of 1. */
     pipe2(out, O_CLOEXEC);
     posix_spawn_file_actions_init(&actions);
@@ -650,6 +695,13 @@ int main(int argc, char **argv)
             total += n;
         printf("%ld bytes\n", total);
         return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "relay") == 0) {
+        /* `count`, started with no file action: its input is this
+         * program's, handed on (k260-1). This program reads none. */
+        char *count[] = {"pipes", "count", NULL};
+        pid_t child = start(NULL, count);
+        return child > 0 ? status_of(child) : 1;
     }
     if (argc == 3 && strcmp(argv[1], "exit") == 0)
         return atoi(argv[2]);
