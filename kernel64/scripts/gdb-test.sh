@@ -61,6 +61,15 @@ boot=$!
 until text "$LOG" 2>/dev/null | grep -aq '^\[gdb\] waiting for gdb on COM2' || ! kill -0 $boot 2> /dev/null; do
     sleep 0.1
 done
+# Where the kernel runs (K135): both loaders run it at a random 2 MiB
+# step up from its linked addresses, and it says how far before it waits
+# for gdb ("running N MiB up from its linked addresses"; no line, not
+# moved). `break *ADDRESS` is absolute, so the breakpoint is the linked
+# address plus that. gdb's own symbols are moved by the stub's qOffsets:
+# its naming the stop selftest::run below is the proof the two agree.
+# (python: the shell's arithmetic is signed 64-bit, these are not.)
+SLIDE_MIB=$(text "$LOG" | sed -n 's/^ *running \([0-9]*\) MiB up from its linked addresses (K135)$/\1/p' | head -1)
+RUN=$(python3 -I -c 'import sys; print(hex(int(sys.argv[1], 16) + int(sys.argv[2] or 0) * 2**20))' "$RUN" "$SLIDE_MIB")
 # remotetimeout: gdb gives a stub 2 s to answer a packet, by default;
 # the kernel polls COM2, and on a busy host answers later.
 timeout 90 gdb -batch -nx -ex 'set pagination off' -ex 'set confirm off' -ex 'set remotetimeout 30' \
@@ -71,7 +80,8 @@ wait $boot
 set -e
 
 has "$LOG" '^\[gdb\] waiting for gdb on COM2, the second serial port' "the kernel did not wait for gdb"
-has "$LOG.gdb" '^rip +0xffffffff80[0-9a-f]{6} ' "gdb did not read the stopped kernel's rip"
+# In the window's gigabyte plus a slide of under 1 GiB (K135).
+has "$LOG.gdb" '^rip +0xffffffff[89ab][0-9a-f]{7} ' "gdb did not read the stopped kernel's rip"
 has "$LOG.gdb" '^rsp +0xffff[0-9a-f]+ ' "gdb did not read its rsp"
 has "$LOG.gdb" '^#[0-9]+ +0x[0-9a-f]+ in kernel64::kernel_main' "gdb's backtrace did not reach kernel_main"
 has "$LOG.gdb" '^0xffff[0-9a-f]+( <[^>]*>)?:	0x[0-9a-f]{16}	0x[0-9a-f]{16}$' "gdb did not read the stack's memory"

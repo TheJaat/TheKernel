@@ -158,11 +158,20 @@ OFFER=$(nm -C "$KERNEL_ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::devices::offe
 UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 TCP=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" \
-GDB_COMMANDS="-ex 'target remote 127.0.0.1:$TCP' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'break *$OFFER' -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
+GDB_COMMANDS="-ex 'target remote 127.0.0.1:$TCP' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'set language c' -ex \"break *'kernel64::devices::offer'\" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
     run gdb '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
 gdbout() { grep -aEq "$1" "$OUT/gdb.gdb" || fail "gdb: $2 (gdb said: $(tail -3 "$OUT/gdb.gdb" | tr '\n' ' '))"; }
 serial gdb '^\[gdb\] waiting for gdb over the network' "the kernel did not wait for gdb over the network"
-gdbout '^rip +0xffffffff80[0-9a-f]{6} ' "gdb did not read the stopped kernel's rip"
+# K135: the kernel runs at a random 2 MiB step up, and says how far
+# before it waits for gdb; no line, not moved. The breakpoint above is
+# by name, so gdb moves it by the stub's qOffsets; here the kernel's own
+# word gives where devices::offer must be, and rip at the stop must be
+# exactly that - the two agreeing is the check. (python: the shell's
+# arithmetic is signed 64-bit, these addresses are not.)
+SLIDE_MIB=$(sed -n 's/^ *running \([0-9]*\) MiB up from its linked addresses (K135)$/\1/p' "$OUT/gdb.log.text" | head -1)
+OFFER=$(python3 -I -c 'import sys; print(hex(int(sys.argv[1], 16) + int(sys.argv[2] or 0) * 2**20))' "$OFFER" "$SLIDE_MIB")
+# In the window's gigabyte plus a slide of under 1 GiB.
+gdbout '^rip +0xffffffff[89ab][0-9a-f]{7} ' "gdb did not read the stopped kernel's rip"
 gdbout '^rsp +0xffff[0-9a-f]+ ' "gdb did not read its rsp"
 gdbout '^#[0-9]+ +0x[0-9a-f]+ in kernel64::kernel_main' "gdb's backtrace did not reach kernel_main"
 gdbout '^0xffff[0-9a-f]+( <[^>]*>)?:	0x[0-9a-f]{16}	0x[0-9a-f]{16}$' "gdb did not read the stack's memory"
