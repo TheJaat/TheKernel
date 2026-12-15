@@ -9,6 +9,10 @@
 #                 object as the shell reads a program; one byte changed,
 #                 another name, a path outside /bin, an image still mapped
 #                 writable - each not signed
+#   the shell     (k106-2) a second boot on a copy of the disk whose
+#                 /bin/ls is cat's bytes, put on the host: the shell runs
+#                 it with no names from its manifest, and says so; the
+#                 signed cat still reads a file
 #
 #   usage: signcheck-test.sh ARCH IMAGE DISK LOG SIGNING_PUB LS
 #   (ARCH x86_64 or aarch64; LS the host's copy of the machine's ls)
@@ -64,4 +68,29 @@ done
 has '\[signcheck\] /bin/ls with one byte changed: not signed \(Unsigned\("changed since it was signed"\)\)' "a changed image was not refused"
 has '\[signcheck\] the same image as /tmp/ls: not signed' "an image outside /bin was not refused"
 has '\[signcheck\] [0-9]+ checks, all passed' "signcheck did not pass"
-echo "signcheck ($ARCH): $listed programs in the signed list; signed, changed, unlisted, outside /bin and unsealed images told apart"
+
+# The shell (k106-2): /bin/ls replaced on the host by another program's
+# bytes - not what the list says - gets no names: it cannot read the
+# disk. cat, signed, still can.
+CAT=$(dirname "$LS")/cat
+[ -f "$CAT" ] || fail "no cat beside $LS"
+SWAPPED="$DISK.swapped"
+cp "$DISK" "$SWAPPED" || fail "cannot copy the disk"
+"$TFSTOOL" put "$SWAPPED" bin/ls "$CAT" > /dev/null || fail "cannot put cat's bytes as /bin/ls"
+STEPS="see:[shell],ready $(keys 'ls /welcome') ret ~ $(keys 'cat /welcome') ret ~ $(keys 'echo == end ==') ret ~"
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$STEPS" QEMU_ARGS="-smp 2 -drive file=$SWAPPED,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.shell" 240 > /dev/null 2> "$LOG.shell.err"
+else
+    DISK=$SWAPPED KEYS="$STEPS" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.shell" 240 > /dev/null 2> "$LOG.shell.err"
+fi
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.shell" && fail "the machine faulted (log: $LOG.shell)"
+grep -aEq '^== end ==' "$LOG.shell" || fail "the shell's steps did not all run (log: $LOG.shell)"
+grep -aEq '^\[shell\] ls is not signed \(.*\): started with no names from its manifest' "$LOG.shell" \
+    || fail "the shell ran a /bin/ls that is not as signed with its manifest's names (log: $LOG.shell)"
+grep -aEq '^\[shell\] cat is not signed' "$LOG.shell" && fail "the shell took the signed cat for unsigned (log: $LOG.shell)"
+LSRUN=$(sed -n '/line: "ls \/welcome"/,/line: "cat \/welcome"/p' "$LOG.shell")
+echo "$LSRUN" | grep -aq '^Hello from the host' && fail "the unsigned /bin/ls read the disk (log: $LOG.shell)"
+sed -n '/line: "cat \/welcome"/,$p' "$LOG.shell" | grep -aq 'Hello from the host' || fail "the signed cat could not read /welcome (log: $LOG.shell)"
+rm -f "$SWAPPED"
+echo "signcheck ($ARCH): $listed programs in the signed list; signed, changed, unlisted, outside /bin and unsealed images told apart; the shell runs an unsigned /bin program with no names"
