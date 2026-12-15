@@ -130,6 +130,10 @@ pub static POWER: &[u8] = program!("power");
 pub static HIBERNATE: &[u8] = program!("hibernate");
 /// The system log service (K136): the kernel's log ring, kept in a file.
 pub static LOGD: &[u8] = program!("logd");
+/// An update's packages tried at each start, and put back by themselves
+/// if the start never came up (J102): init starts it before the services.
+/// Built in, so that it runs whatever the disk holds - every CPU's.
+pub static PKGBOOT: &[u8] = program!("pkgboot");
 
 /// Marks the kernel that came up good (K132): init starts it, with the
 /// slot the loader named. Built in, so that it runs whatever the disk
@@ -308,6 +312,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("power", POWER),
     ("hibernate", HIBERNATE),
     ("logd", LOGD),
+    ("pkgboot", PKGBOOT),
     ("kernels", KERNELS),
     ("echod", ECHOD),
     ("echoc", ECHOC),
@@ -367,6 +372,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("registry", REGISTRY),
     ("power", POWER),
     ("logd", LOGD),
+    ("pkgboot", PKGBOOT),
     ("echod", ECHOD),
     ("echoc", ECHOC),
     ("hello", HELLO),
