@@ -132,8 +132,15 @@ said '^\$2 = 36$' "$LOG.gdb" "print result did not say 36"
 said "^#0  square \(n=6\) at .*debugee\.c:$NEXT_LINE" "$LOG.gdb" "bt did not show square first"
 said "^#1  0x[0-9a-f]+ in main \(\) at .*debugee\.c:$MAIN_LINE" "$LOG.gdb" "bt did not show main, which called square"
 # debug-server-2: the entry, threads, hardware slots, the CPU's step.
-said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $ENTRY" "$LOG" "debugserver did not start the program stopped at its entry ($ENTRY)"
-said "^rip +$ENTRY " "$LOG.gdb" "gdb did not find the program at its entry ($ENTRY)"
+# Where the program was put (aslr-c-1: a C program is position-
+# independent, at a random place): debugserver's stop, its bias from the
+# ELF's entry a whole number of pages (0 with "aslr=off"). The debugger
+# must stop there and name it _start - which it can only do if qOffsets
+# moved the program's symbols by that bias.
+AT=$(tr -d '\r' < "$LOG" | sed -n 's/^debugserver: debugee (pid [0-9]*) stopped at its entry \(0x[0-9a-f]*\);.*/\1/p' | head -1)
+[ -n "$AT" ] || fail "debugserver did not start the program stopped at its entry"
+[ $(( (AT - ENTRY) % 4096 )) -eq 0 ] || fail "the program's entry $AT is not its ELF's $ENTRY moved by whole pages"
+said "^rip +$AT +$AT <_start>" "$LOG.gdb" "gdb did not find the program at its entry ($AT, named _start)"
 said "^Hardware watchpoint 2: counter" "$LOG.gdb" "watch counter was not a hardware watchpoint"
 said "^New value = 7" "$LOG.gdb" "the watchpoint did not stop the second thread's store"
 said "^worker \(unused=.*\) at .*debugee\.c:$STORE_LINE|^worker \(unused=.*\) at .*debugee\.c:$((STORE_LINE + 1))" "$LOG.gdb" "the watchpoint's stop was not in worker, at its store"
