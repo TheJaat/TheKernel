@@ -106,8 +106,10 @@ rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
     "$PKGTOOL" pack whole.pkg --key throwaway.seed --name hello --version 1.0.0 --file share/hello/note=note > /dev/null || exit 1
     head -c "$(( $(stat -c %s whole.pkg) - 102 ))" whole.pkg > unsigned.pkg
 ) || fail "cannot make the package to sign (in $WORK)"
+# The test disk has both already since K106 (the build's key, for the
+# signed list of programs): made only if missing.
 for dir in packages packages/trusted; do
-    "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null || fail "cannot make /$dir on the disk"
+    "$TFSTOOL" ls "$DISK" "$dir" > /dev/null 2>&1 || "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null || fail "cannot make /$dir on the disk"
 done
 "$TFSTOOL" put "$DISK" bin/pkg "$PKG" > /dev/null && "$TFSTOOL" put "$DISK" unsigned.pkg "$WORK/unsigned.pkg" > /dev/null \
     || fail "cannot put pkg and the package on the disk"
