@@ -190,3 +190,38 @@ impl Drop for Waiting {
         STARVED.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+/// `attempt`, done again at every tick for as long as it fails for want
+/// of a frame (`no_frame` says which failures are that) and a manager
+/// may free one - the wait `process::fault_in` gives a program's own
+/// touch, given to a system call's work (K86's rest, memory-wait-1).
+///
+/// Only for work done with no lock held: the thread sleeps here. With no
+/// manager, or after WAIT_TICKS, or when a kill or a signal cuts the
+/// wait short, the last failure is the answer, as it was before.
+pub fn retry_for_memory<T, E>(mut attempt: impl FnMut() -> Result<T, E>, no_frame: impl Fn(&E) -> bool) -> Result<T, E> {
+    let mut last = attempt();
+    if !matches!(&last, Err(error) if no_frame(error)) {
+        return last;
+    }
+    let Some(waiting) = Waiting::begin() else { return last };
+    loop {
+        match waiting.a_tick() {
+            Waited::Tick => {}
+            Waited::TooLong | Waited::CutShort => return last,
+        }
+        last = attempt();
+        if !matches!(&last, Err(error) if no_frame(error)) {
+            // Rare - only with memory gone - and the boot test's proof
+            // that the wait, not luck, let the call through.
+            let waited = crate::interrupts::ticks() + abi::memory_manager::WAIT_TICKS - waiting.until;
+            kprintln!(
+                "[memory] {} {:?}: a system call waited {} ms for memory, and went on",
+                waiting.process.pid,
+                waiting.process.name,
+                waited * 1000 / crate::interrupts::HZ
+            );
+            return last;
+        }
+    }
+}

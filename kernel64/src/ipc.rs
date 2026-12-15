@@ -419,7 +419,7 @@ fn handles_to_bytes(handles: &[Handle]) -> Vec<u8> {
 
 pub fn create(out: u64) -> Result<u64, Error> {
     let process = me()?;
-    process::check_writable(out, 16)?;
+    process::check_writable_waiting(out, 16)?;
     let handles = {
         let mut table = process.handles.lock();
         if table.room() < 2 {
@@ -719,8 +719,17 @@ fn receive_serving(
         if length as u64 > capacity || count as u64 > handle_capacity {
             return Err(Error::BufferTooSmall);
         }
-        process::check_writable(buffer, length as u64)?;
-        process::check_writable(handles, count as u64 * 8)?;
+        // Never a wait here, with these locks held (interrupts off): a
+        // page that needs one - no frame left on the machine (K86), or
+        // its pager asked (K88) - is waited for with the locks let go,
+        // and the message looked at again. Nothing is taken until then.
+        if !process::writable_now(buffer, length as u64)? || !process::writable_now(handles, count as u64 * 8)? {
+            drop(state);
+            drop(table);
+            process::check_writable_waiting(buffer, length as u64)?;
+            process::check_writable_waiting(handles, count as u64 * 8)?;
+            continue;
+        }
         if table.room() < count {
             return Err(Error::TooManyHandles);
         }
@@ -939,14 +948,12 @@ fn spawn_from(
     // The priority of whoever made the program file's object, if a
     // program did (below).
     let mut inherited = None;
-    let loaded = match image {
-        None => {
-            let (program, file) = name.and_then(crate::programs::find).ok_or(Error::NotFound)?;
-            match &exec_for {
-                Some(requester) => process::load_limited_as(program, file, None, requester),
-                None => process::load(program, file),
-            }
-        }
+    // With no frame left for it, the load is tried again as frames are
+    // freed, while a memory manager chooses whom to end (K86's rest) -
+    // as a program's own touch waits. Nothing is held meanwhile: no lock,
+    // and nothing loaded (a failed load gives back what it took).
+    let image = match image {
+        None => None,
         Some(image) => {
             let object = match process.handles.lock().get(image, Rights(rights::READ))? {
                 Object::Memory(object) => Arc::clone(object),
@@ -963,26 +970,45 @@ fn spawn_from(
                 *exec = (*exec).min(limit);
             }
             inherited = object.maker_priority();
-            // Sealed, nobody can change it (J58), and its read-only pages
-            // are shared (J29). Otherwise held only here and by the
-            // caller, whose threads wait in this call, it is read as it
-            // is; held anywhere else, it is copied first.
-            match &exec_for {
-                Some(requester) if object.sealed() => process::load_sealed_as(program, &object, limit, requester),
-                Some(requester) if Arc::strong_count(&object) == 2 => process::load_limited_as(program, &*object, limit, requester),
-                Some(requester) => {
-                    let copy = object.copy().ok_or(Error::OutOfMemory)?;
-                    process::load_limited_as(program, &copy, limit, requester)
-                }
-                None if object.sealed() => process::load_sealed(program, &object, limit),
-                None if Arc::strong_count(&object) == 2 => process::load_limited(program, &*object, limit),
-                None => {
-                    let copy = object.copy().ok_or(Error::OutOfMemory)?;
-                    process::load_limited(program, &copy, limit)
-                }
-            }
+            Some((object, program, limit))
         }
     };
+    let built_in = match image {
+        None => Some(name.and_then(crate::programs::find).ok_or(Error::NotFound)?),
+        Some(_) => None,
+    };
+    let loaded = crate::pressure::retry_for_memory(
+        || match (&image, built_in) {
+            (None, Some((program, file))) => match &exec_for {
+                Some(requester) => process::load_limited_as(program, file, None, requester),
+                None => process::load(program, file),
+            },
+            (Some((object, program, limit)), _) => {
+                let (program, limit) = (*program, *limit);
+                // Sealed, nobody can change it (J58), and its read-only
+                // pages are shared (J29). Otherwise held only here and by
+                // the caller, whose threads wait in this call, it is read
+                // as it is; held anywhere else, it is copied first. (The
+                // count is 2 with `image` holding the Arc, as before.)
+                match &exec_for {
+                    Some(requester) if object.sealed() => process::load_sealed_as(program, object, limit, requester),
+                    Some(requester) if Arc::strong_count(object) == 2 => process::load_limited_as(program, &**object, limit, requester),
+                    Some(requester) => {
+                        let copy = object.copy().ok_or(process::LoadError::OutOfMemory)?;
+                        process::load_limited_as(program, &copy, limit, requester)
+                    }
+                    None if object.sealed() => process::load_sealed(program, object, limit),
+                    None if Arc::strong_count(object) == 2 => process::load_limited(program, &**object, limit),
+                    None => {
+                        let copy = object.copy().ok_or(process::LoadError::OutOfMemory)?;
+                        process::load_limited(program, &copy, limit)
+                    }
+                }
+            }
+            (None, None) => unreachable!("a built-in program was found above"),
+        },
+        |error| matches!(error, process::LoadError::OutOfMemory),
+    );
 
     // 2. Loading can still fail - a bad file, out of memory - so it comes
     //    before the handles move. The table is not locked meanwhile: only
@@ -1350,7 +1376,7 @@ pub fn wait_events(handles: u64, count: u64, out: u64, options: u64) -> Result<u
         return Err(Error::InvalidArgument);
     }
     let handles = handles_from_user(handles, count)?;
-    process::check_writable(out, 8 * OUT_WORDS as u64)?;
+    process::check_writable_waiting(out, 8 * OUT_WORDS as u64)?;
     let process = me()?;
     let watched = watched_processes(&process, &handles)?;
     let asked = options & OPTIONS;
@@ -1397,7 +1423,7 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
         return Err(Error::InvalidArgument);
     }
     let handles = handles_from_user(handles, count)?;
-    process::check_writable(code, 8)?;
+    process::check_writable_waiting(code, 8)?;
     let process = me()?;
     let watched: Vec<Arc<process::Process>> = {
         let table = process.handles.lock();
@@ -2788,7 +2814,7 @@ pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Resul
     if capacity == 0 || capacity > abi::port::BINDINGS_MAX as u64 {
         return Err(Error::InvalidArgument);
     }
-    process::check_writable(keys, capacity * 8)?;
+    process::check_writable_waiting(keys, capacity * 8)?;
     let port = port_of(port, rights::RECEIVE)?;
     let deadline = (deadline != abi::wait::FOREVER).then_some(deadline);
     loop {

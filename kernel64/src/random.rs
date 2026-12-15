@@ -98,7 +98,9 @@ pub fn fill(buffer: u64, length: u64) -> Result<u64, abi::Error> {
     while done < length {
         let n = (length - done).min(chunk.len() as u64) as usize;
         counter = chacha::stream(&key, counter, &mut chunk[..n]);
-        crate::process::copy_to_user(buffer + done, &chunk[..n])?;
+        // With no lock held, a page the machine has no frame for is
+        // waited for (K86's rest), as the program's own touch would.
+        crate::process::copy_to_user_waiting(buffer + done, &chunk[..n])?;
         done += n as u64;
     }
     Ok(length)

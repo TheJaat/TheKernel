@@ -3217,9 +3217,47 @@ pub fn fault_signal(signal: u64) -> Option<u64> {
 /// longer its own.) `work` must be short and take no lock of its own:
 /// it copies through the direct map, which never faults.
 fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Error> {
+    user_pages(pointer, length, write, true, work).map_err(Refused::error)
+}
+
+/// Why `user_pages` did not do its work.
+enum Refused {
+    /// Not the program's memory, not for this access, or its own limit
+    /// reached: the call fails.
+    Error(Error),
+    /// The machine had no frame left - not the program's limit: a memory
+    /// manager may free one (K86), so a caller with no lock held may wait.
+    NoFrame,
+    /// A page of a paged object (K88) not in memory, found by a caller
+    /// that asked not to wait for its pager (`writable_now`).
+    Paged,
+}
+
+impl Refused {
+    fn error(self) -> Error {
+        match self {
+            Refused::Error(error) => error,
+            Refused::NoFrame => Error::OutOfMemory,
+            // Not reached: only `writable_now` skips the pager, and it
+            // answers this itself.
+            Refused::Paged => Error::BadAddress,
+        }
+    }
+}
+
+impl From<Error> for Refused {
+    fn from(error: Error) -> Refused {
+        Refused::Error(error)
+    }
+}
+
+/// `with_user_pages`, telling a frame the machine lacks from the rest;
+/// `pager` false: a page of a paged object not in memory is refused
+/// (`Refused::Paged`) rather than its pager asked, which waits.
+fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Refused> {
     let end = pointer.checked_add(length).ok_or(Error::BadAddress)?;
     if end > abi::USER_END {
-        return Err(Error::BadAddress);
+        return Err(Refused::Error(Error::BadAddress));
     }
     let process = current().ok_or(Error::BadAddress)?;
     // Pages still the sealed file's get their own copies first (K87),
@@ -3227,16 +3265,16 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
     if write && (!process.cow.is_empty() || process.private_mappings.load(Ordering::Relaxed) > 0) {
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
             if let Some(Fault::NoMemory) = copy_on_write(&process, page) {
-                return Err(Error::OutOfMemory);
+                return Err(Refused::NoFrame);
             }
         }
     }
     // Pages of paged objects (K88) brought in first, outside the locks:
     // the pager may have to be asked, and asking waits.
-    if crate::reclaim::any_paged() {
+    if pager && crate::reclaim::any_paged() {
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
             if let Some(Fault::NoMemory) = paged_fault(&process, page) {
-                return Err(Error::OutOfMemory);
+                return Err(Refused::NoFrame);
             }
         }
     }
@@ -3250,7 +3288,7 @@ fn with_user_pages<R>(pointer: u64, length: u64, write: bool, work: impl FnOnce(
 }
 
 /// `with_user_pages`' work, with the process's locks held.
-fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: bool, shoot: &mut bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Error> {
+fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: bool, shoot: &mut bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Refused> {
     let mappings = process.mappings.lock();
     let mut tables = process.tables.lock();
     let tables = tables.as_mut().ok_or(Error::BadAddress)?;
@@ -3268,7 +3306,7 @@ fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: b
 /// Where `process`'s byte at `address` is, physically - filled first if
 /// it is reserved and not there yet - with its locks held: Err if it is
 /// not the process's user memory, writable if `write`.
-fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Result<u64, Error> {
+fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Result<u64, Refused> {
     let mut needed = Flags::USER;
     if write {
         needed |= Flags::WRITABLE;
@@ -3279,7 +3317,10 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
         Some(translation) if !(write && !translation.flags.contains(Flags::WRITABLE) && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame()) => translation,
         _ => match fill(process, mappings, tables, address, write, shoot) {
             Fault::Filled => tables.translate(VirtAddr::new(address)).ok_or(Error::BadAddress)?,
-            Fault::NotOurs => return Err(Error::BadAddress),
+            // A paged object's page not in memory, when its pager was
+            // not asked first (`writable_now`).
+            Fault::NotOurs if is_paged(mappings, address) => return Err(Refused::Paged),
+            Fault::NotOurs => return Err(Refused::Error(Error::BadAddress)),
             // The call fails; the program is not ended here, in the
             // middle of a system call, whose callers may hold locks
             // and references the end would never let go.
@@ -3291,15 +3332,21 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
                     (used * PAGE_SIZE) >> 20,
                     (limit * PAGE_SIZE) >> 20
                 );
-                return Err(Error::OutOfMemory);
+                return Err(Refused::Error(Error::OutOfMemory));
             }
-            Fault::NoMemory => return Err(Error::OutOfMemory),
+            Fault::NoMemory => return Err(Refused::NoFrame),
         },
     };
     if !translation.flags.contains(needed) {
-        return Err(Error::BadAddress);
+        return Err(Refused::Error(Error::BadAddress));
     }
     Ok(translation.physical.as_u64())
+}
+
+/// Whether `address` is in a mapping of a paged object (K88), whose
+/// pages come from its pager rather than from `fill`.
+fn is_paged(mappings: &Regions<Mapping>, address: u64) -> bool {
+    matches!(mappings.find(address), Some((_, Mapping::Object(mapping))) if mapping.object.pager().is_some())
 }
 
 /// The most pages `copy_between` copies across: a message's (K62).
@@ -3349,7 +3396,7 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
         let pieces = |process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, start: u64, end: u64, write: bool, out: &mut [(u64, usize); BETWEEN_PAGES], shoot: &mut bool| -> Result<usize, Error> {
             let (mut address, mut count) = (start, 0);
             while address < end {
-                let physical = user_page(process, mappings, tables, address, write, shoot)?;
+                let physical = user_page(process, mappings, tables, address, write, shoot).map_err(Refused::error)?;
                 let chunk = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
                 *out.get_mut(count).ok_or(Error::InvalidArgument)? = (physical, chunk as usize);
                 count += 1;
@@ -3419,6 +3466,38 @@ pub fn copy_from_user(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
 /// fails the call rather than losing, say, a received message.
 pub fn check_writable(pointer: u64, length: u64) -> Result<(), Error> {
     with_user_pages(pointer, length, true, |_| ())
+}
+
+/// `check_writable` for a call that holds no lock (K86's rest): with no
+/// frame left on the machine and a memory manager there, it waits until
+/// one is freed - as the program's own touch of the same page would -
+/// rather than failing the call with OutOfMemory. Each caller is at a
+/// point where the program itself could have faulted: no lock held,
+/// nothing committed.
+pub fn check_writable_waiting(pointer: u64, length: u64) -> Result<(), Error> {
+    crate::pressure::retry_for_memory(|| user_pages(pointer, length, true, true, |_| ()), |refused| matches!(refused, Refused::NoFrame))
+        .map_err(Refused::error)
+}
+
+/// `copy_to_user` for a call that holds no lock: its pages waited for
+/// first (`check_writable_waiting`).
+pub fn copy_to_user_waiting(pointer: u64, bytes: &[u8]) -> Result<(), Error> {
+    check_writable_waiting(pointer, bytes.len() as u64)?;
+    copy_to_user(pointer, bytes)
+}
+
+/// `check_writable` for a call holding IrqLocks (a channel's receive),
+/// which must not sleep: Ok(false) where `check_writable` would have to
+/// wait - for a frame the machine lacks, or for a pager - so that the
+/// caller lets its locks go, waits through `check_writable_waiting`, and
+/// looks again. (Before memory-wait-1 the receive asked the pager with
+/// its locks held, interrupts off.)
+pub fn writable_now(pointer: u64, length: u64) -> Result<bool, Error> {
+    match user_pages(pointer, length, true, false, |_| ()) {
+        Ok(()) => Ok(true),
+        Err(Refused::NoFrame | Refused::Paged) => Ok(false),
+        Err(Refused::Error(error)) => Err(error),
+    }
 }
 
 /// Copies `bytes` into the current process's memory at `pointer`: all of

@@ -7,6 +7,9 @@
 #   once - and while the shell still holds those two, a third must find
 #   their memory free
 #   the shell runs a program after each
+#   one program holds memory, quiet, while another has the kernel write
+#   memory it never touched (RANDOM): the system call waits for memd to
+#   end the holder, and goes on (K86's rest, memory-wait-1)
 #   memd itself is stopped: the kernel ends whoever asks next, as it did
 #   before there was one, and the machine goes on
 #
@@ -36,6 +39,7 @@ $(typed 'echo == one ==' 'memuser grab') ~~ $(typed 'ls' 'echo == two ==' 'memus
 $(typed 'ls' 'echo == three ==' 'with files memuser grab memuser.go &' 'with files memuser grab memuser.go &' 'with files memuser back memuser.go') \
 see~~:has,what,the,ended ~~ ~~ \
 $(typed 'ls' 'echo == services ==' 'service list' 'write memuser.done yes') see:quiet,to,the,end ~ \
+$(typed 'echo == calls ==' 'memuser hold &') see~~:memory,low $(typed 'memuser call 32') see~~:written,by,the,kernel ~ \
 $(typed 'echo == without ==' 'service stop memd' 'memuser grab') ~~ \
 $(typed 'service start memd' 'cat welcome' 'echo == end ==')"
 KEYS=$(echo "$KEYS" | tr '\n' ' ')
@@ -62,6 +66,15 @@ for each in one:1 two:1 three:3; do
     part "${each%:*}" | grep -aEq '(^| )welcome( |$)' || fail "part ${each%:*}: the shell started no program afterwards"
 done
 part three | grep -aq "memuser: has what the ended ones had, 100 MiB" || fail "part three: an ended program's memory did not come back while the shell held its handle"
+# A system call that found no memory waited, and went on: memd ended the
+# quiet holder (not the caller, which asked for far less), and the
+# kernel's own line says the call waited.
+part calls | grep -aq '^memuser: holding [0-9]* MiB, memory low' || fail "part calls: the holder did not take memory until it ran low"
+part calls | grep -aq '^memuser: call: RANDOM refused' && fail "part calls: a system call was refused memory instead of waiting: $(part calls | grep -a 'RANDOM refused')"
+[ "$(part calls | grep -acE "$chosen")" = 1 ] || fail "part calls: memd did not end the holder, once"
+part calls | grep -aq '^memuser: call: 32 MiB written by the kernel, every page' || fail "part calls: the system calls did not all finish"
+part calls | grep -aEq '\[memory\] [0-9]+ "memuser": a system call waited [0-9]+ ms for memory, and went on' \
+    || fail "part calls: no system call waited for memory (the test did not run memory out inside one)"
 # From memd's start: before it, the kernel's own tests end programs on
 # purpose.
 before=$(awk '/== without ==$/ { exit } /\[memd\] ready/ { on = 1 } on' "$text")
@@ -78,4 +91,4 @@ part without | grep -aEq 'killed: out of memory - the machine has none left$' ||
 part without | grep -aEq '^memd started$' || fail "memd was not started again"
 grep -aEo '\[memd\] no memory left: .*' "$text"
 rm -f "$text"
-echo "out of memory five times on $ARCH: each time the program that had taken it was ended, and no service and no quiet program; without memd the machine lives on too"
+echo "out of memory six times on $ARCH (once inside a system call, which waited): each time the program that had taken it was ended, and no service and no quiet program; without memd the machine lives on too"
