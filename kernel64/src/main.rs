@@ -152,9 +152,12 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // The system log's ring (K136): from here on, everything written to
     // the debug log is kept for the log service, the self-tests too.
     logtap::start();
-    // A kernel built for gdb (K198) waits for it here, on COM2.
+    // A kernel built for gdb (K198) waits for it here, on COM2 - or, with
+    // `netdebug=` (K225), over the network once the card is up, below.
     #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
-    arch::gdb::wait_at_boot();
+    if !info.command_line().is_some_and(|line| kernel64::netdebug::options(line).is_some()) {
+        arch::gdb::wait_at_boot();
+    }
     selftest::run();
 
     // Interrupts: find the controllers, set them up, switch on.
@@ -193,6 +196,12 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // line asks: after the clock (its waits) and the IOMMU's tables (its
     // DMA), before the devices are handed to init (it is not one of them).
     netcons::start(info.command_line());
+    // A kernel built for gdb, asked to debug over the network: it waits
+    // for gdb here, the card up (K225) - on COM2 if the card did not start.
+    #[cfg(feature = "gdb-stub")]
+    if info.command_line().is_some_and(|line| kernel64::netdebug::options(line).is_some()) {
+        arch::gdb::wait_at_boot();
+    }
 
     // Separate tables for programs, if this CPU leaks kernel memory
     // (K94): decided, and set up on this CPU, before the others start.

@@ -233,8 +233,9 @@ fn arp_questions_for_this_machine_are_answered_and_others_not() {
 
 #[test]
 fn gdbs_datagrams_are_told_from_the_rest_and_answered() {
+    // The host's MAC not asked for yet: gdb's datagram is answered all
+    // the same, to the frame's sender.
     let mut link = new_link();
-    learnt(&mut link);
     let mut wire = Wire::default();
     // Before gdb has said anything there is nobody to answer.
     assert!(!link.gdb_send(b"+", &mut wire.send()));
@@ -261,6 +262,7 @@ fn gdbs_datagrams_are_told_from_the_rest_and_answered() {
     assert!(link.gdb_send(b"$OK#9a", &mut wire.send()));
     let (source, target, payload) = host_reads(wire.frames.last().unwrap());
     assert_eq!((source, target, payload.as_slice()), (GDB_PORT, 40000, &b"$OK#9a"[..]));
+    assert_eq!(link.host_mac(), None, "the log's host is known by ARP only");
 }
 
 #[test]

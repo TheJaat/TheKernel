@@ -14,6 +14,10 @@
 #      the host receives the boot's lines, the same as the serial port's
 #   2. the fault-ud kernel (an invalid opcode in the kernel): the host
 #      receives the CPU exception's last words
+#   3. the gdb-stub kernel (netdebug-2): it waits for gdb on the card's UDP
+#      port 6667 (forwarded by QEMU); gdb, through tools/netdebug.py --gdb,
+#      reads registers, the stack and memory, stops at a breakpoint in
+#      devices::offer, and detaches - and the boot goes on to the end
 # The Makefile gives KERNEL_SIGN and KERNEL_KEY: the second kernel is
 # signed, as the loader wants under Secure Boot.
 set -eu
@@ -51,6 +55,7 @@ iso() {
         (cd "$KERNEL_DIR" && cargo build --release --quiet --features "$2" --target-dir "$target")
         python3 "$HERE/fill-symbols.py" "$target/x86_64-unknown-none/release/kernel64" > /dev/null
         strip --strip-debug -o "$OUT/kernel.elf" "$target/x86_64-unknown-none/release/kernel64"
+        KERNEL_ELF="$target/x86_64-unknown-none/release/kernel64"
         "$KERNEL_SIGN" sign "$KERNEL_KEY" "$OUT/kernel.elf"
         mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/kernel.elf" ::/kernel/kernel.elf
         mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/kernel.elf.sig" ::/kernel/kernel.elf.sig
@@ -70,7 +75,8 @@ run() {
     log=$OUT/$name.log
     monitor=$OUT/$name.monitor
     rm -f "$log" "$monitor" "$OUT/ready"
-    python3 -I "$TOOLS/netdebug.py" --port "$PORT" --log "$OUT/$name.host" --ready "$OUT/ready" --seconds 600 > /dev/null 2> "$OUT/$name.host.err" &
+    # HOST_ARGS: more for the host's end (gdb's port, for boot 3).
+    python3 -I "$TOOLS/netdebug.py" --port "$PORT" --log "$OUT/$name.host" --ready "$OUT/ready" --seconds 600 ${HOST_ARGS:-} > /dev/null 2> "$OUT/$name.host.err" &
     host=$!
     waited=0
     until [ -e "$OUT/ready" ] || [ $waited -gt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
@@ -80,12 +86,18 @@ run() {
         -drive if=pflash,format=raw,unit=0,readonly=on,file=$CODE \
         -drive if=pflash,format=raw,unit=1,file=$OUT/vars.fd \
         -cdrom "$OUT/$name.iso" -boot d -m 512M -smp 2 -display none -no-reboot \
-        -netdev user,id=debug -device e1000,netdev=debug "$@" \
+        -netdev "user,id=debug${DEBUG_NET:+,$DEBUG_NET}" -device e1000,netdev=debug "$@" \
         -serial "file:$log" -monitor "unix:$monitor,server,nowait" > "$OUT/$name.qemu" 2>&1 &
     qemu=$!
     waited=0
+    gdb_done=
     while [ $waited -lt $LIMIT ] && kill -0 $qemu 2> /dev/null; do
         grep -aqE "$until" "$log" 2> /dev/null && break
+        # GDB_COMMANDS: once the kernel waits for gdb, gdb is run (boot 3).
+        if [ -n "${GDB_COMMANDS:-}" ] && [ -z "$gdb_done" ] && grep -aq '^\[gdb\] waiting for gdb over the network' "$log" 2> /dev/null; then
+            gdb_done=yes
+            eval "timeout 120 gdb -batch -nx -ex 'set pagination off' -ex 'set confirm off' -ex 'set remotetimeout 30' $GDB_COMMANDS \"\$KERNEL_ELF\"" > "$OUT/$name.gdb" 2>&1 || true
+        fi
         sleep 0.1
         [ ! -e "$log" ] || waited=$((waited + 1))
     done
@@ -122,8 +134,11 @@ host boot '^\[kernel\] idle' "the boot's last line did not reach the host"
 # Every kernel line after the card's, in the serial log, is also the
 # host's (both are every piece of the log; programs' lines may be cut
 # differently across pieces, so only the kernel's "[...]" lines are
-# compared).
-after=$(awk '/\[netdebug\] .* kept by the kernel/ { on = 1 } on && /^\[[a-z]+\] / && !/^\[(pci|netdebug)\]/ { print }' "$OUT/boot.log.text" | sort -u)
+# compared). Not the console self-test's polled line: console::write_polled
+# times the serial port alone, straight to it, and so lands in the middle
+# of whatever line COM1's interrupt was sending - one serial line made of
+# two, which no host could have (netdebug-2's bug 1).
+after=$(awk '/\[netdebug\] .* kept by the kernel/ { on = 1 } on && /^\[[a-z]+\] / && !/^\[(pci|netdebug)\]/ && !/written polled as a panic writes/ { print }' "$OUT/boot.log.text" | sort -u)
 missing=$(printf '%s\n' "$after" | grep -avxFf "$OUT/boot.host.text" || true)
 total=$(printf '%s\n' "$after" | grep -ac . || true)
 [ -z "$missing" ] || fail "boot: $(printf '%s\n' "$missing" | grep -ac .) of $total kernel lines did not reach the host, the first: $(printf '%s\n' "$missing" | head -1)"
@@ -135,5 +150,30 @@ run ud '\*\*\* CPU EXCEPTION 6: '
 serial ud '\*\*\* CPU EXCEPTION 6: ' "the kernel did not stop on the invalid opcode"
 host ud '\*\*\* CPU EXCEPTION 6: ' "the CPU exception's last words did not reach the host"
 
+# 3. gdb over the network.
+command -v gdb > /dev/null || fail "gdb is not installed (sudo apt install gdb)"
+iso gdb gdb-stub
+OFFER=$(nm -C "$KERNEL_ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::devices::offer$/0x\1/p' | head -1)
+[ -n "$OFFER" ] || fail "no kernel64::devices::offer in the gdb kernel's symbols"
+UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+TCP=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" \
+GDB_COMMANDS="-ex 'target remote 127.0.0.1:$TCP' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'break *$OFFER' -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
+    run gdb '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
+gdbout() { grep -aEq "$1" "$OUT/gdb.gdb" || fail "gdb: $2 (gdb said: $(tail -3 "$OUT/gdb.gdb" | tr '\n' ' '))"; }
+serial gdb '^\[gdb\] waiting for gdb over the network' "the kernel did not wait for gdb over the network"
+gdbout '^rip +0xffffffff80[0-9a-f]{6} ' "gdb did not read the stopped kernel's rip"
+gdbout '^rsp +0xffff[0-9a-f]+ ' "gdb did not read its rsp"
+gdbout '^#[0-9]+ +0x[0-9a-f]+ in kernel64::kernel_main' "gdb's backtrace did not reach kernel_main"
+gdbout '^0xffff[0-9a-f]+( <[^>]*>)?:	0x[0-9a-f]{16}	0x[0-9a-f]{16}$' "gdb did not read the stack's memory"
+gdbout "^Breakpoint 1, ($OFFER in )?kernel64::devices::offer" "the kernel did not stop at the breakpoint in devices::offer"
+gdbout "^rip +$OFFER " "at the breakpoint, rip was not devices::offer ($OFFER)"
+gdbout 'Detaching from program|detached' "gdb did not detach"
+serial gdb '^\[gdb\] going on$' "the kernel did not go on after gdb"
+serial gdb '^\[kernel\] idle' "the boot did not finish after gdb detached"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/gdb.log.text" && fail "gdb: the kernel stopped"
+# And the log while gdb had it: the lines kept meanwhile reached the host.
+host gdb '^\[gdb\] going on' "the log after gdb did not reach the host"
+
 rm -f "$OUT"/*.iso "$OUT/vars.fd"
-echo "the log over the network: the card kept by the kernel, $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them"
+echo "the log over the network: the card kept by the kernel, $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished"

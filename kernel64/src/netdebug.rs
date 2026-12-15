@@ -232,7 +232,10 @@ impl Link {
                 self.arp_received(&frame[14..], send);
                 None
             }
-            ETHERNET_IPV4 => self.ipv4_received(&frame[14..]),
+            ETHERNET_IPV4 => {
+                let from: [u8; 6] = frame[6..12].try_into().unwrap_or_default();
+                self.ipv4_received(from, &frame[14..])
+            }
             _ => None,
         }
     }
@@ -275,7 +278,7 @@ impl Link {
         }
     }
 
-    fn ipv4_received<'f>(&mut self, packet: &'f [u8]) -> Option<&'f [u8]> {
+    fn ipv4_received<'f>(&mut self, from: [u8; 6], packet: &'f [u8]) -> Option<&'f [u8]> {
         if packet.len() < 20 || packet[0] >> 4 != 4 {
             return None;
         }
@@ -302,7 +305,10 @@ impl Link {
                 return None;
             }
         }
-        self.gdb_peer = Some((self.host_mac?, source));
+        // Answered to the frame's own sender: no ARP needed first. (The
+        // host's MAC is not learnt from it: only ARP says it, and the log
+        // keeps waiting for that.)
+        self.gdb_peer = Some((from, source));
         Some(&datagram[8..length])
     }
 

@@ -5,6 +5,11 @@
 //! breakpoint (`int3`) and every step in the kernel stops it there, for
 //! gdb to look at. On a panic, too.
 //!
+//! With `netdebug=` on the command line (K225, netdebug-2) gdb's bytes
+//! go over the kernel's network card instead (crate::netcons): its
+//! datagrams to port 6667, the stub's answers back, a packet's worth at
+//! a time; `tools/netdebug.py --gdb PORT` is gdb's TCP port on the host.
+//!
 //! Polled, with interrupts off, on the CPU that stopped: the other CPUs
 //! run on (a stop is this CPU's). No locks but the stub's own: memory
 //! is reached by walking the page tables by hand, so that an address
@@ -31,6 +36,32 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 /// later ones it is told of).
 static TOLD: AtomicBool = AtomicBool::new(false);
 static STUB: IrqLock<Option<Stub>> = IrqLock::new(None);
+/// gdb is over the network, not COM2 (set once, at boot).
+static OVER_NET: AtomicBool = AtomicBool::new(false);
+
+/// The stub's bytes not yet sent over the network: sent as one datagram
+/// when the stub next waits for gdb (or when full). Only the stopped CPU
+/// uses it, holding `STUB`.
+struct Out {
+    bytes: [u8; 4096],
+    length: usize,
+}
+
+static OUT: IrqLock<Out> = IrqLock::new(Out { bytes: [0; 4096], length: 0 });
+
+fn over_net() -> bool {
+    OVER_NET.load(Ordering::Relaxed)
+}
+
+/// What is waiting in `OUT`, sent.
+fn flush() {
+    let mut out = OUT.lock();
+    if out.length > 0 {
+        let length = out.length;
+        crate::netcons::gdb_send(&out.bytes[..length]);
+        out.length = 0;
+    }
+}
 
 /// COM2 as COM1 is: 115200 baud, 8N1, polled.
 fn init() {
@@ -47,6 +78,19 @@ fn init() {
 }
 
 fn put(byte: u8) {
+    if over_net() {
+        let full = {
+            let mut out = OUT.lock();
+            let at = out.length;
+            out.bytes[at] = byte;
+            out.length += 1;
+            out.length == out.bytes.len()
+        };
+        if full {
+            flush();
+        }
+        return;
+    }
     // SAFETY: the UART's normal operation.
     unsafe {
         while inb(COM2 + LINE_STATUS) & 0x20 == 0 {
@@ -57,6 +101,16 @@ fn put(byte: u8) {
 }
 
 fn get() -> u8 {
+    if over_net() {
+        // Whatever the stub said goes first: gdb answers it.
+        flush();
+        loop {
+            if let Some(byte) = crate::netcons::gdb_byte() {
+                return byte;
+            }
+            core::hint::spin_loop();
+        }
+    }
     // SAFETY: the UART's normal operation.
     unsafe {
         while inb(COM2 + LINE_STATUS) & 0x01 == 0 {
@@ -149,9 +203,14 @@ pub fn attached() -> bool {
 /// At boot: COM2 ready, gdb awaited - the kernel stops here (an `int3`)
 /// until gdb attaches and lets it go on.
 pub fn wait_at_boot() {
-    init();
     *STUB.lock() = Some(Stub::default());
-    kprintln!("[gdb] waiting for gdb on COM2, the second serial port (target remote ...)");
+    if crate::netcons::on() {
+        OVER_NET.store(true, Ordering::Release);
+        kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb PORT, then target remote :PORT)");
+    } else {
+        init();
+        kprintln!("[gdb] waiting for gdb on COM2, the second serial port (target remote ...)");
+    }
     ATTACHED.store(true, Ordering::Release);
     // SAFETY: a breakpoint: the exception handler takes it to `enter`.
     unsafe { core::arch::asm!("int3") };

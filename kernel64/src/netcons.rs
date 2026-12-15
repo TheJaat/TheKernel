@@ -11,9 +11,11 @@
 //! The protocol is `kernel64::netdebug`'s, host-tested; this is the card,
 //! the locks and when.
 //!
-//! Not yet: the gdb stub over it (the protocol half answers gdb's
-//! datagrams already), other cards (Realtek, the I219's PCH steps,
-//! virtio), AArch64.
+//! The gdb stub uses it too, in a kernel built with `gdb-stub`
+//! (`gdb_byte`, `gdb_send`; netdebug-2): gdb's packets come to port
+//! 6667, and `tools/netdebug.py --gdb PORT` gives gdb a TCP port for them.
+//!
+//! Not yet: other cards (Realtek, the I219's PCH steps, virtio), AArch64.
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -65,7 +67,15 @@ struct Net {
     /// answers: (bytes, length) each.
     inbox: Box<[[u8; 1536]; 4]>,
     lengths: [usize; 4],
+    /// gdb's bytes, as its datagrams brought them, for the stub
+    /// (`gdb_byte`): kept whichever CPU polled the card.
+    gdb: Box<[u8; GDB_IN]>,
+    gdb_at: usize,
+    gdb_kept: usize,
 }
+
+/// gdb's bytes kept for the stub: more than its biggest packet.
+const GDB_IN: usize = 16 * 1024;
 
 // SAFETY: the card's registers and DMA memory are the kernel's alone,
 // reached only under `NET`'s lock.
@@ -129,7 +139,7 @@ pub fn start(line: Option<&str>) {
     };
     let mac = card.address;
     let link = Link::new(options, mac);
-    *NET.lock() = Some(Box::new(Net { card, link, inbox: Box::new([[0; 1536]; 4]), lengths: [0; 4] }));
+    *NET.lock() = Some(Box::new(Net { card, link, inbox: Box::new([[0; 1536]; 4]), lengths: [0; 4], gdb: Box::new([0; GDB_IN]), gdb_at: 0, gdb_kept: 0 }));
     ON.store(true, Ordering::Release);
     let [a, b, c, d] = options.host;
     kprintln!(
@@ -220,7 +230,7 @@ pub fn poll() {
 /// What the card received handled, then `bytes` sent (or kept).
 fn work(net: &mut Net, bytes: Option<&[u8]>) {
     let now = crate::clock::monotonic() / 10_000_000;
-    let Net { card, link, inbox, lengths } = net;
+    let Net { card, link, inbox, lengths, gdb, gdb_at, gdb_kept } = net;
     // Received first: the host's answer to the question this boot asked
     // is often the first frame, and the kept log goes out on it.
     loop {
@@ -237,8 +247,16 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
             break;
         }
         for at in 0..count {
-            // gdb's datagrams are not looked at yet (see the top).
-            let _ = link.received(&inbox[at][..lengths[at]], &mut |frame| card.send(frame));
+            if let Some(bytes) = link.received(&inbox[at][..lengths[at]], &mut |frame| card.send(frame)) {
+                // For the stub; what does not fit is lost, and gdb, which
+                // waits for its '+', sends the packet again.
+                for &byte in bytes {
+                    if *gdb_kept < GDB_IN {
+                        gdb[(*gdb_at + *gdb_kept) % GDB_IN] = byte;
+                        *gdb_kept += 1;
+                    }
+                }
+            }
         }
         if count < inbox.len() {
             break;
@@ -248,6 +266,65 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
         Some(bytes) => link.log(bytes, now, &mut |frame| card.send(frame)),
         None => link.ask(now, &mut |frame| card.send(frame)),
     }
+}
+
+/// `NET`, waited for however long another CPU holds it: for the gdb
+/// stub, which has stopped this CPU and has nothing else to do. None if
+/// the card is not in use, or this CPU holds it already.
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+fn hold_for_gdb<R>(work: impl FnOnce(&mut Net) -> R) -> Option<R> {
+    if !on() {
+        return None;
+    }
+    let me = crate::arch::cpu() + 1;
+    if HOLDER.load(Ordering::Acquire) == me {
+        return None;
+    }
+    let mut net = loop {
+        if let Some(net) = NET.try_lock() {
+            break net;
+        }
+        core::hint::spin_loop();
+    };
+    HOLDER.store(me, Ordering::Release);
+    let result = net.as_mut().map(|net| work(net));
+    HOLDER.store(0, Ordering::Release);
+    result
+}
+
+/// gdb's next byte, if one has come: the card polled first. For the
+/// stub (arch/x86_64/gdb.rs), interrupts off.
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn gdb_byte() -> Option<u8> {
+    hold_for_gdb(|net| {
+        if net.gdb_kept == 0 {
+            work(net, None);
+        }
+        (net.gdb_kept > 0).then(|| {
+            let byte = net.gdb[net.gdb_at];
+            net.gdb_at = (net.gdb_at + 1) % GDB_IN;
+            net.gdb_kept -= 1;
+            byte
+        })
+    })
+    .flatten()
+}
+
+/// The stub's bytes to gdb, in one datagram (or more, if long), to
+/// whoever sent gdb's last; false if nobody has yet.
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn gdb_send(bytes: &[u8]) -> bool {
+    hold_for_gdb(|net| {
+        let Net { card, link, .. } = net;
+        // The ring may be full of the log: the card sends on meanwhile.
+        let mut tries = 0;
+        while card.transmit_full() && tries < 10_000_000 {
+            core::hint::spin_loop();
+            tries += 1;
+        }
+        link.gdb_send(bytes, &mut |frame| card.send(frame))
+    })
+    .unwrap_or(false)
 }
 
 /// For `[netdebug]` lines in a dump: datagrams sent, bytes lost.
