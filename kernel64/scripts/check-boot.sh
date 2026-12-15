@@ -290,6 +290,13 @@ second" ] || fail "\"both\" is not the two files, one after the other"
         [ "$(get bgcount)" = "1 line, 1 word, 3 bytes" ] || fail "\"bgcount\" does not hold the count of the shell's own output"
         # And the keyboard as a program's input: the line typed to
         # `cat > typed`, ended with Ctrl+D, is what the file holds.
+        # K45's SIGTTIN: `cat > ttinf` stopped by Ctrl+Z, sent to the
+        # background by `bg` - where it waited for keys it would never
+        # get, so the shell stopped it again (wants input) - then `fg`:
+        # the line typed reached it after all.
+        if grep -q 'line: "cat > ttinf"' "$LOG"; then
+            [ "$(get ttinf)" = "ttinword" ] || fail "\"ttinf\" does not hold the line typed after fg: a job stopped for input did not get the keyboard back"
+        fi
         if grep -q 'line: "cat > typed"' "$LOG"; then
             [ "$(get typed)" = "kept line" ] || fail "\"typed\" does not hold the line typed to cat: the keyboard did not reach a program's standard input"
         fi
