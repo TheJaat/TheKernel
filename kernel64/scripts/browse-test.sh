@@ -9,9 +9,13 @@
 # crate's test root, which the machine then trusts). Two servers:
 #
 #   browse-host.py      HTTP: a page with a sheet, a picture (SITE's
-#                       look/tile.png), a form and four links; a
+#                       look/tile.png), two forms and four links; a
 #                       redirect, a chunked page, a body too big, an
-#                       answer too slow, a redirect to itself
+#                       answer too slow, a redirect to itself; a login
+#                       by POST that answers 303 with a cookie, and a
+#                       page that says whose cookie came back (K235).
+#                       It keeps connections: the page, its sheet and
+#                       its picture come over one.
 #   openssl s_server    HTTPS (-WWW): a page, its Ed25519 chain checked
 #                       up to root.der, for the name taaj.test
 #
@@ -24,6 +28,8 @@
 #     Backspace, Tab x4, Enter       /big: refused, larger than a page
 #     Tab, Enter                     /slow: given up after ten seconds
 #     Tab, Enter                     /loop: given up after five redirects
+#     Tab, "me", Enter               the login sent by POST: 303 to /home,
+#                                    which the cookie set says is me's
 #     q
 #   browse https://taaj.test:PORT/index.html     over TLS 1.3
 #     q
@@ -63,7 +69,7 @@ printf '# browse64-test: this host, as the machine sees it\n10.0.2.2 taaj.test\n
 "$TFSTOOL" put "$DISK" etc/hosts "$LOG.hosts" > /dev/null || fail "cannot put /etc/hosts on the disk"
 "$TFSTOOL" put "$DISK" etc/tls/root.der "$CERTS/root.der" > /dev/null || fail "cannot put /etc/tls/root.der on the disk"
 
-rm -f "$LOG.ports" "$LOG.host" "$LOG.tls" "$LOG"
+rm -f "$LOG.ports" "$LOG.host" "$LOG.host.peers" "$LOG.tls" "$LOG"
 : > "$LOG.host"
 "$HERE/browse-host.py" "$LOG.ports" "$LOG.host" "$SITE/look/tile.png" &
 peer=$!
@@ -97,6 +103,7 @@ backspace see:back,to \
 tab tab tab tab see:link,2: ret see:cannot,read \
 tab see:link,3: ret see:no,answer,in \
 tab see:link,4: ret see:more,than,5,redirects \
+tab see:field,3: $(keys me) ret see:Home:,me \
 q see:[browse],quit \
 $(keys "browse https://taaj.test:$tls_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit ~"
 
@@ -116,6 +123,8 @@ said "\\[browse\\] fetched http://10\\.0\\.2\\.2:$port/s\\.css: 200" "browse did
 said "\\[browse\\] picture http://10\\.0\\.2\\.2:$port/pic/tile\\.png: 64x32" "browse did not fetch and decode the page's picture (joined with the page's address)"
 said "\\[browse\\] http://10\\.0\\.2\\.2:$port/: 1 style sheet\\(s\\) linked, [0-9]+ CSS rules in all, 1 picture\\(s\\)" "browse did not use the fetched sheet and picture"
 said "\\[browse\\] http://10\\.0\\.2\\.2:$port/: \"Fetched - TheTaaJ\"" "browse did not lay out the fetched page"
+said "\\[browse\\] connections so far: 1 made, 2 requests on a kept one; 0 cookies held" "the page, its sheet and its picture did not come over one kept connection (K235)"
+[ "$(head -3 "$LOG.host.peers" | cut -d' ' -f1 | sort -u | wc -l)" -eq 1 ] || fail "the host saw the page, its sheet and its picture on more than one connection"
 said "\\[browse\\] form 1 sent: http://10\\.0\\.2\\.2:$port/find\\?q=taaj\\+os" "the form was not sent by GET with what was typed"
 grep -qx 'GET /find?q=taaj+os' "$LOG.host" || fail "the host was not asked /find?q=taaj+os"
 said "\\[browse\\] http://10\\.0\\.2\\.2:$port/find\\?q=taaj\\+os: \"Found: taaj os - TheTaaJ\"" "browse did not show the form's answer"
@@ -127,5 +136,11 @@ said "\\[browse\\] cannot read http://10\\.0\\.2\\.2:$port/loop: more than 5 red
 [ "$(grep -c '^GET /loop$' "$LOG.host")" -eq 6 ] || fail "the redirect to itself was not asked exactly six times (the first and five redirects)"
 said "\\[browse\\] fetched https://taaj\\.test:$tls_port/index\\.html: 200" "browse did not fetch the page over HTTPS (s_server: $LOG.tls)"
 said "\\[browse\\] https://taaj\\.test:$tls_port/index\\.html: \"Secure - TheTaaJ\"" "browse did not show the page fetched over HTTPS"
+said "\\[browse\\] form 2 sent by POST: http://10\\.0\\.2\\.2:$port/login, 7 bytes" "the login form was not sent by POST (K235)"
+grep -qx 'POST /login' "$LOG.host" || fail "the host was not sent POST /login"
+grep -qx 'BODY user=me' "$LOG.host" || fail "the POST's body was not user=me"
+said "\\[browse\\] http://10\\.0\\.2\\.2:$port/login redirects \\(303\\) to http://10\\.0\\.2\\.2:$port/home" "browse did not follow the POST's 303"
+grep -A1 -x 'GET /home' "$LOG.host" | grep -qx 'COOKIE session=me' || fail "the cookie the 303 set did not come back with GET /home"
+said "\\[browse\\] http://10\\.0\\.2\\.2:$port/home: \"Home: me - TheTaaJ\"" "browse did not show the page of the session its cookie named"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 exit 0
