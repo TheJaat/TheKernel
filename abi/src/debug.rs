@@ -68,6 +68,14 @@ pub mod op {
     /// On AArch64 they are separate: HW_SET's breakpoint slots are 0 to
     /// n-1, its watchpoint slots `hw::WATCH_SLOTS` + 0 to m-1.
     pub const HW_SLOTS: u64 = 11;
+    /// The process's images' load biases (aslr-c-1): up to `c` written
+    /// at `b`, as u64s - image 0 the program, then its libraries in the
+    /// order they were loaded; returns how many it has (which may be
+    /// more than `c`). A bias is what was added to every address the
+    /// image was linked at: 0 for a program linked where it runs, and
+    /// different at every start for a position-independent one (K25).
+    /// What a debugger answers `qOffsets` with.
+    pub const IMAGES: u64 = 12;
 }
 
 /// HW_SET's kind and length (`c`): the kind in bits 0-1, the length in

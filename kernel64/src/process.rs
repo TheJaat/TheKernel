@@ -1980,6 +1980,12 @@ fn load_from(
     Ok(Loaded { process, entry: image.entry })
 }
 
+/// `process`'s images' load biases (aslr-c-1, the debugger's IMAGES):
+/// 0 its start image, then its late ones, as `image_object` numbers them.
+pub fn image_biases(process: &Process) -> Vec<u64> {
+    process.images.lock().iter().map(|image| image.bias).collect()
+}
+
 /// The sealed file of `process`'s image number `index` (shlib-8,
 /// PROCESS_IMAGE): 0 its start image, then its late ones.
 pub fn image_object(process: &Process, index: u64) -> Option<Arc<MemoryObject>> {

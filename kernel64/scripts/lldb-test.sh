@@ -123,9 +123,17 @@ helper=""
 said() {
     grep -aEq "$1" "$2" || { echo "--- lldb said:"; cat "$LOG.lldb" 2>/dev/null; fail "$3"; }
 }
-said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $ENTRY; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped at its entry"
+# Where the program was put (aslr-c-1: a C program is position-
+# independent, at a random place): debugserver's stop, its bias from the
+# ELF's entry a whole number of pages (0 with "aslr=off"). lldb
+# must stop there and name it _start - which it can only do if qOffsets
+# moved the program's symbols by that bias.
+AT=$(tr -d '\r' < "$LOG" | sed -n 's/^debugserver: debugee (pid [0-9]*) stopped at its entry \(0x[0-9a-f]*\);.*/\1/p' | head -1)
+[ -n "$AT" ] || fail "debugserver did not start the program stopped at its entry"
+[ $(( (AT - ENTRY) % 4096 )) -eq 0 ] || fail "the program's entry $AT is not its ELF's $ENTRY moved by whole pages"
+said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $AT; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped at its entry"
 said "^debugserver: gdb connected" "$LOG" "lldb did not connect through the forwarded port"
-said "$PC = 0x0*${ENTRY#0x} " "$LOG.lldb" "lldb did not find the program at its entry ($ENTRY)"
+said "$PC = 0x0*${AT#0x} +debugee\`_start" "$LOG.lldb" "lldb did not find the program at its entry ($AT, named _start)"
 said "^Breakpoint 1: where = debugee\`square .* at debugee\.c:$SQUARE_LINE" "$LOG.lldb" "lldb did not put a breakpoint at square's first line ($SQUARE_LINE)"
 said "stop reason = breakpoint 1\.1" "$LOG.lldb" "the program did not stop at the breakpoint"
 said "frame #0: 0x[0-9a-f]+ debugee\`square\(n=6\) at debugee\.c:$SQUARE_LINE" "$LOG.lldb" "bt did not show square (n=6) first"
