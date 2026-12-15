@@ -1152,7 +1152,7 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
         // copy is done: the instruction runs again. Before, a page of
         // the program's image - in no Reserved mapping - was NotOurs at
         // once, and the program was killed for reading its own data
-        // (two of 40 runs of aarch64-thread-test, 2026-12-15: `threads`,
+        // (5 of 100 runs of aarch64-thread-test, 2026-12-15: `threads`,
         // "user read at 0x4420f0: not mapped").
         // A user page only: RISC-V sends every load fault here, a read of
         // the kernel's half too (`peek`) - mapped, in these same tables,
