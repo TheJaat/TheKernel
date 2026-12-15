@@ -160,6 +160,19 @@ global_asm!(
     // (TheJat-WSL's mailbox 27, suspend64-test). A far return reloads
     // CS; SS, DS and ES are moved. FS and GS are left: their bases are
     // the MSRs written below, which a selector load would zero.
+    //
+    // The far return pushes two words, so the stack is the saved one
+    // first (hib-fix-1). RSP was still the stack of whoever jumped here,
+    // and CR3 is already the image's: on a hibernation's restore that
+    // is the restoring boot's thread's kernel stack, an address that in
+    // the image is some other thread's stack slot. The push wrote CS
+    // and label 7's address into the middle of a sleeping thread's
+    // frames, and that thread faulted when it woke (hibernate64-test,
+    // ~3 runs in 4 once pkg-rollback-1's pkgboot moved which thread had
+    // that slot: GP in Waitable::ready, reading label 7's bytes
+    // `b8 10 00 00 00 8e d0 8e`). Below the saved stack pointer is the
+    // saved thread's own free stack (the kernel has no red zone).
+    "    mov rsp, [r8]",
     "    push {kernel_code}",
     "    lea rax, [rip + 7f]",
     "    push rax",
