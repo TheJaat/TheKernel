@@ -108,7 +108,7 @@ said '^this came from TheTaaJ: 10 €, schön\.' "mail read 3 did not show the t
 said '^\.a line with a dot first' "a line starting with a dot was not sent as written"
 said '^mail: the server refused: no message with UID 99' "mail read 99 did not say there is no such message"
 host '^IMAP LOGIN "eve" \(password\)' "IMAP did not log in"
-host '^IMAP UID STORE 2 \+FLAGS.SILENT \(\\\\Seen\)' "reading did not mark the message seen"
+host '^IMAP UID STORE 2 \+FLAGS.SILENT \(\\Seen\)' "reading did not mark the message seen"
 said '^mail done' "the shell did not go on"
 grep -a '^mail: ' "$LOG" | head -8
 echo "mail64-test: listed, read, sent and read back over TLS"
