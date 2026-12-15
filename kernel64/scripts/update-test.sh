@@ -23,6 +23,11 @@
 # Between the boots, and after, the host reads the disk: which lists
 # there are, and which packages are kept.
 #
+# update-2: each update that keeps a set takes a TaajFS snapshot first
+# (pkg-update-SEQUENCE-SECONDS) and writes /packages/update.record; pkg
+# list shows it; pkg rollback leaves the snapshot and says so, pkg
+# confirm deletes it; both remove the record.
+#
 #   usage: update-test.sh ISO A64_IMAGE DISK LOG PKG A64_PKG
 
 set -u
@@ -109,6 +114,11 @@ in_order() { # in_order LOG WANT
     done
 }
 
+# Whether the disk holds the update record.
+recorded() { # recorded ARCH
+    "$TFSTOOL" ls "$DISK.$1" packages 2>&1 | awk '{ print $1 }' | grep -qx 'update.record'
+}
+
 # The disk's packages directory: its package files and lists, sorted.
 held() { # held ARCH
     "$TFSTOOL" ls "$DISK.$1" packages 2>&1 | awk '{ print $1 }' | grep -E '\.pkg$|^active' | sort | tr '\n' ' '
@@ -129,6 +139,10 @@ hello 2.0.0" || exit 1
     grep -aqF "pkg: base 1.1.0 in use, in place of 1.0.0" "$LOG.$arch.1" || fail "$arch: base 1.1.0 was not put in use"
     now=$(held $arch)
     [ "$now" = "active active.previous base-1.0.0.pkg base-1.1.0.pkg hello-1.0.0.pkg hello-2.0.0.pkg " ] || fail "$arch: after the update the disk holds: $now"
+    # update-2: the snapshot before it, and the record, shown by pkg list.
+    grep -aEq '^pkg: the disk as it is now kept as snapshot pkg-update-1-[0-9]+ ' "$LOG.$arch.1" || fail "$arch: no snapshot was taken before the update (log: $LOG.$arch.1)"
+    grep -aEq "^pkg: the update: test's index 1 from /repo, at [0-9]+ .*, the disk as it was kept as snapshot pkg-update-1-[0-9]+" "$LOG.$arch.1" || fail "$arch: pkg list did not show the update's record (log: $LOG.$arch.1)"
+    recorded $arch || fail "$arch: no /packages/update.record after the update"
 
     boot $arch 2 "$BOOT2" two
     booted $arch 2 "base 1.1.0, hello 2.0.0"
@@ -137,6 +151,8 @@ base 1.0.0
 hello 1.0.0" || exit 1
     now=$(held $arch)
     [ "$now" = "active base-1.0.0.pkg hello-1.0.0.pkg " ] || fail "$arch: after the rollback the disk holds: $now"
+    grep -aEq '^pkg: the disk from before the update is still kept as snapshot pkg-update-1-[0-9]+: snap rollback' "$LOG.$arch.2" || fail "$arch: pkg rollback did not say the snapshot is kept (log: $LOG.$arch.2)"
+    recorded $arch && fail "$arch: the update record outlived pkg rollback"
 
     boot $arch 3 "$BOOT3" three
     booted $arch 3 "base 1.0.0, hello 1.0.0"
@@ -147,7 +163,9 @@ pkg: confirmed; the set before (base 1.0.0, hello 1.0.0) let go, 2 package files
 base 1.1.0
 hello 2.0.0" || exit 1
     grep -aqF "kept until pkg confirm" "$LOG.$arch.3" && fail "$arch: pkg list still showed a kept set after pkg confirm"
+    grep -aEq '^pkg: snapshot pkg-update-1-[0-9]+ deleted' "$LOG.$arch.3" || fail "$arch: pkg confirm did not delete the update's snapshot (log: $LOG.$arch.3)"
+    recorded $arch && fail "$arch: the update record outlived pkg confirm"
     now=$(held $arch)
     [ "$now" = "active base-1.1.0.pkg hello-2.0.0.pkg " ] || fail "$arch: after the confirm the disk holds: $now"
-    echo "update ($arch): switched, kept across a reboot, rolled back, booted the old set, updated again and confirmed"
+    echo "update ($arch): switched with a snapshot and a record, kept across a reboot, rolled back, booted the old set, updated again and confirmed"
 done
