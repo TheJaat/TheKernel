@@ -867,6 +867,10 @@ if [ "$ARCH" = x86_64 ]; then
     # term-20: and pane 0 in /docs, which its shell - started before the
     # terminal reads the settings - is told after.
     printf 'terminal.directory.0=/docs\nterminal.directory.1=/bin\nterminal.directory.2=/etc\nterminal.directory.3=/nowhere\n' >> "$SETTINGS.new"
+    # term-wait-1: settingsd made to answer 1.5 s late, as a loaded start
+    # once made it (J95 round 18): the terminal must wait for it, and
+    # still put the kept layout back - it once gave up after 250 ms.
+    echo 'test.settingsd.start-delay-ms=1500' >> "$SETTINGS.new"
     "$TFSTOOL" rm "$DISK" etc/settings > /dev/null && "$TFSTOOL" put "$DISK" etc/settings "$SETTINGS.new" > /dev/null || fail "/etc/settings cannot be written (term-15)"
     # term-17: a file whose text sets a title (OSC 2, with a bidi
     # override to be taken out) and the clipboard (OSC 52, "hello") -
@@ -889,6 +893,8 @@ if [ "$ARCH" = x86_64 ]; then
     DISK="$DISK" SMP=1 KEYS="see:[shell],ready see~~:kept,layout,put,back $(keys 'echo restored') ret see:[shell],line:,\"echo,restored\" $OSC_KEYS" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$LAYOUT" 60
     LOG=$LAYOUT
+    said '\[settings\] asked to start late: 1500 ms' "settingsd was not made to start late (term-wait-1)"
+    said '\[term\] the settings service answered after (1[0-9]{3}|[2-4][0-9]{3}) ms' "the terminal did not wait for the late settings service (term-wait-1)"
     said '\[term\] the layout kept in the settings has 3 panes in 2 tabs: a new shell asked for each, 2 in the directory kept' "the terminal did not read the kept layout, with its panes' directories (term-15, term-18)"
     # term-18: each new shell started where its pane's was.
     said '\[shell\] started in /bin' "pane 1's shell did not start in its kept directory, /bin (term-18)"
