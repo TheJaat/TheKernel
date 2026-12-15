@@ -20,7 +20,8 @@
 #           key ring (users-4): bob's made at his log-in, a key kept in
 #           it, locked when he logs out, unlocked with his key at his
 #           next; ann's session never sees it; ann's `passwd bob` while
-#           he is out sets his ring aside.
+#           he is out sets his ring aside - typed `passwd b` and Tab:
+#           an administrator's Tab completes users' names (K267).
 #   third   the list and its previous version damaged: no log-in, and
 #           no shell with everything.
 
@@ -96,7 +97,7 @@ $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,ano
 $(line 'keyring list') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
 $(line 'ls /home') $(line 'cat /home/bob/note') $(line 'cat /home/ann/mine') $(line 'keyring list') \
-$(keys 'passwd bob') ret $(pw [login],asking,for,a,new,password $BOB2) $(pw [login],asking,for,it,again $BOB2) ~~ \
+$(keys 'passwd b') tab ret $(pw [login],asking,for,a,new,password $BOB2) $(pw [login],asking,for,it,again $BOB2) ~~ \
 $(line 'echo broken > /etc/users') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
 $(line 'echo broken > /etc/users.old') $(keys 'poweroff') ret"
