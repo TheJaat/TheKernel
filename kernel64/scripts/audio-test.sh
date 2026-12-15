@@ -32,6 +32,12 @@
 # the power, hda::mix::gain); then `volume mute` and once more -
 # played, its bytes sent, but silent, so no tone in the recording.
 #
+# K238's Opus, last (k238-2; MaK-WSL's 299: after every other sound, so
+# none moves): the media player closed (Alt+F4: its window had the keys)
+# and `play tone.opus` - one second of 880 Hz made by the reference
+# encoder (opus/testdata, tools/opus-tone.py), decoded on TheTaaJ, its
+# pre-skip and end trimmed: 48000 samples, found in the recording.
+#
 #   usage: audio-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk with `beep` on it (make-test-disk).
@@ -92,6 +98,7 @@ PY
 "$TFSTOOL" put "$DISK" tone-mu.wav "$LOG.tone-mu.wav" > /dev/null || fail "cannot put the mu-law WAV file on the disk"
 "$TFSTOOL" put "$DISK" tone-float.wav "$LOG.tone-float.wav" > /dev/null || fail "cannot put the float WAV file on the disk"
 "$TFSTOOL" put "$DISK" tone.flac "$ROOT/flac/testdata/tone24.flac" > /dev/null || fail "cannot put the FLAC file on the disk"
+"$TFSTOOL" put "$DISK" tone.opus "$ROOT/opus/testdata/tone.opus" > /dev/null || fail "cannot put the Opus file on the disk"
 rm -f "$LOG.wav" "$LOG.tones"
 # "~~": a line that takes a while (the tone, then its draining).
 # The two beeps at once are one line, `beep 440 3000 & beep 1000 300`:
@@ -103,7 +110,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # First the card left idle for 5 s (K83, devpower-1): its driver puts
 # it in D3hot - or says it has no power management - and the first beep
 # wakes it.
-typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~"
+typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~ alt-f4 see~~:[player],closed ~ $(keys 'play tone.opus') ret see~~:Opus,played ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -144,22 +151,24 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # other volumes (K237: 47996 each - a muted stream is still played,
 # silent), and the same tone as mu-law and as 64-bit float (47996 each:
 # both the 16-bit file's 5512 frames at 22.05 kHz), and the file again
-# from the media player (K236, last: its window takes the keys; 47996).
+# from the media player (K236: its window takes the keys; 47996), and
+# last the Opus file (k238-2: 48000 frames at 48 kHz, 192000).
 # More would be silence the mixer put in.
 # Anywhere in a line, not only at its start: the driver's line can come
 # while the test is still typing, after the echo of what it typed
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996"
+[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000"
 # K239: how far ahead of the card each sound was as it was fed. Before
 # K239 it was 66 to 83 ms on average; now the lead is 20 ms, longer only
 # after underruns (10 ms each, 100 ms at most - a loaded machine under
-# TCG may need them). All eleven said (the media player's too); none past 100 ms; one at 30 or less.
+# TCG may need them). All twelve said (the media player's and the Opus file's too); none past 100 ms; one at 30 or less.
 leads=$(grep -aoE 'ahead of the card [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun' "$LOG.text")
-[ "$(printf '%s\n' "$leads" | grep -c .)" = 11 ] || fail "the driver did not say how far ahead of the card each sound was"
+[ "$(printf '%s\n' "$leads" | grep -c .)" = 12 ] || fail "the driver did not say how far ahead of the card each sound was"
 printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1; if ($9 <= 30) quick = 1 } END { exit !(quick && !bad) }' \
     || fail "the sound was too far ahead of the card: $(printf '%s\n' "$leads" | awk '{ printf "%s ", $9 }')ms on average"
 AHEAD=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $9; sep = "/" }')
+logged '^play: tone\.opus: 1000 ms at 48000 Hz, 1 channel\(s\), Opus, played$' "play did not play the Opus file"
 logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"
 logged '^play: tone\.wav: 250 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the WAV file"
 logged '^play: tone-mu\.wav: 250 ms at 22050 Hz, 1 channel\(s\), mu-law, played$' "play did not play the mu-law WAV file"
@@ -230,13 +239,13 @@ python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording has a silence
 import re, sys
 breaks = [int(n) for n in re.findall(r"(\d+) break\(s\)", open(sys.argv[1]).read())]
 said = [int(n) for n in sys.argv[2:]]
-# Eleven sounds played, nine heard: the recording played back (the
+# Twelve sounds played, ten heard: the recording played back (the
 # fifth) and the muted file (the eighth) are silence.
-heard = [said[n] for n in (0, 1, 2, 3, 5, 6, 8, 9, 10)] if len(said) == 11 else []
+heard = [said[n] for n in (0, 1, 2, 3, 5, 6, 8, 9, 10, 11)] if len(said) == 12 else []
 # As many tones as sounds is the next check's to say.
 sys.exit(0 if heard and all(b <= s for b, s in zip(breaks, heard)) else 1)
 PY
-python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, or the media player's (see $LOG.tones)"
+python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, the media player's, or the Opus file's (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
@@ -248,7 +257,7 @@ near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # may be too long by them, not too short with them.
 silent = [int(m) for m in re.findall(r"(\d+) ms silent", open(sys.argv[1]).read())]
 said = [int(n) for n in sys.argv[2:]]
-starved = [said[n] > 0 for n in (0, 1, 2, 3, 5, 6, 8, 9, 10)]
+starved = [said[n] > 0 for n in (0, 1, 2, 3, 5, 6, 8, 9, 10, 11)]
 def long(i, wanted):
     least = tones[i][0] - (silent[i] if starved[i] else 0)
     return near(tones[i][0], wanted) or least <= wanted <= tones[i][0] or near(least, wanted)
@@ -274,9 +283,12 @@ sixth = fifth and long(5, 250) and near(tones[5][1], 735) and abs(peaks[5] / pea
 # within 15%, for the same Gibbs reason as the FLAC file's.
 same = lambda i: long(i, 250) and near(tones[i][1], 735) and abs(peaks[i] - peaks[2]) <= peaks[2] * 15 // 100
 eighth = len(tones) >= 8 and same(6) and same(7)
-# The ninth: the media player's (K236), the same file once more, last.
-ninth = len(tones) == 9 and same(8)
-sys.exit(0 if sixth and eighth and ninth and all(long(i, w[0]) and near(tones[i][1], w[1]) for i, w in enumerate(want)) and long(3, 3000) else 1)
+# The ninth: the media player's (K236), the same file once more.
+ninth = len(tones) >= 9 and same(8)
+# The tenth, last: the Opus file (k238-2), one second of 880 Hz - a sine,
+# lossy: its pitch and length, not its peak.
+tenth = len(tones) == 10 and long(9, 1000) and near(tones[9][1], 880)
+sys.exit(0 if sixth and eighth and ninth and tenth and all(long(i, w[0]) and near(tones[i][1], w[1]) for i, w in enumerate(want)) and long(3, 3000) else 1)
 PY
 # The fourth sound's underruns, as above: each a silence in the mix.
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 "$(printf '%s' "$underruns" | awk '{ print $4 }')" >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
