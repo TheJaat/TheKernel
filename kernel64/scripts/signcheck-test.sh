@@ -92,5 +92,31 @@ grep -aEq '^\[shell\] cat is not signed' "$LOG.shell" && fail "the shell took th
 LSRUN=$(sed -n '/line: "ls \/welcome"/,/line: "cat \/welcome"/p' "$LOG.shell")
 echo "$LSRUN" | grep -aq '^Hello from the host' && fail "the unsigned /bin/ls read the disk (log: $LOG.shell)"
 sed -n '/line: "cat \/welcome"/,$p' "$LOG.shell" | grep -aq 'Hello from the host' || fail "the signed cat could not read /welcome (log: $LOG.shell)"
+# The shell's cache (MaK-WSL's review of k106-2): the same swapped disk
+# with no key trusted at boot - ls runs unchecked, with its names - then
+# the build's key trusted while the shell runs: the same ls has none,
+# with no change to /bin/signed; the key taken away again: its names back.
+"$TFSTOOL" put "$SWAPPED" later.pub "$PUB" > /dev/null || fail "cannot put later.pub"
+"$TFSTOOL" rm "$SWAPPED" packages/trusted/build.pub > /dev/null || fail "cannot take build.pub off the disk"
+STEPS="see:[shell],ready $(keys 'echo == unchecked ==') ret ~ $(keys 'ls /welcome') ret ~ \
+$(keys 'cp /later.pub /packages/trusted/build.pub') ret ~ $(keys 'echo == trusted ==') ret ~ $(keys 'ls /welcome') ret ~ \
+$(keys 'rm /packages/trusted/build.pub') ret ~ $(keys 'echo == untrusted ==') ret ~ $(keys 'ls /welcome') ret ~ $(keys 'echo == end ==') ret ~"
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$STEPS" QEMU_ARGS="-smp 2 -drive file=$SWAPPED,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.later" 240 > /dev/null 2> "$LOG.later.err"
+else
+    DISK=$SWAPPED KEYS="$STEPS" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.later" 240 > /dev/null 2> "$LOG.later.err"
+fi
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.later" && fail "the machine faulted (log: $LOG.later)"
+grep -aEq '^== end ==' "$LOG.later" || fail "the steps with a key trusted later did not all run (log: $LOG.later)"
+part() { # part FROM TO: the log between two markers' lines
+    sed -n "/^== $1 ==/,/^== $2 ==/p" "$LOG.later"
+}
+part unchecked trusted | grep -aq '^Hello from the host' || fail "with no key trusted, ls did not run with its names (log: $LOG.later)"
+part unchecked trusted | grep -aq 'is not signed' && fail "with no key trusted, ls was called unsigned (log: $LOG.later)"
+part trusted untrusted | grep -aEq '^\[shell\] ls is not signed \(.*\): started with no names' \
+    || fail "a key trusted while the shell ran was not seen: the unsigned ls kept its names (log: $LOG.later)"
+part trusted untrusted | grep -aq '^Hello from the host' && fail "the unsigned ls read the disk after a key was trusted (log: $LOG.later)"
+part untrusted end | grep -aq '^Hello from the host' || fail "the key taken away again was not seen (log: $LOG.later)"
 rm -f "$SWAPPED"
-echo "signcheck ($ARCH): $listed programs in the signed list; signed, changed, unlisted, outside /bin and unsealed images told apart; the shell runs an unsigned /bin program with no names"
+echo "signcheck ($ARCH): $listed programs in the signed list; signed, changed, unlisted, outside /bin and unsealed images told apart; the shell runs an unsigned /bin program with no names, and sees a key trusted or taken away while it runs"
