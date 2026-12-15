@@ -69,6 +69,10 @@ if [ "$MODE" = x86 ]; then
     OVMF=${OVMF:?the UEFI firmware}
     [ -f "$DISK" ] || fail "no test disk at $DISK"
     cp "$DISK" "$DISK.off" || fail "cannot copy the disk"
+    # K13: QEMU's DSDT has no \_PTS; pc-off's firmware is given one (an
+    # SSDT), which power must run with 5 before it switches off.
+    FAKE_SSDT=${FAKE_SSDT:?the path of tools/fake-ssdt.py}
+    python3 -I "$FAKE_SSDT" "$LOG.pts.aml" --pts 1 || fail "the \\_PTS SSDT could not be made"
     echo "Booting x86_64 six times to switch it off and reset it: a PC and a q35, a PC without ACPI, and a PC whose power button is pressed (logs: $LOG.*)..."
     boot() { # boot NAME LIMIT KEYS QEMU_ARGS [DISK]
         DISK=${5:-} KEYS="$3" QEMU_ARGS="$4" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$ISO" "$LOG.$1" "$2" 2> "$LOG.$1.err" > /dev/null
@@ -82,7 +86,7 @@ if [ "$MODE" = x86 ]; then
     # The history file put there first, as an earlier session would
     # have left it with a mistyped line, and `history -c` before the
     # rest: the file must be gone at once (shell-17).
-    boot pc-off 60 "$(keys 'write /.sh_history typed-by-mistake') ret ~ $(keys 'history -c') ret ~ $(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'forever sleep &') ret ~ $(keys 'poweroff') ret" "" "$DISK.off" &
+    boot pc-off 60 "$(keys 'write /.sh_history typed-by-mistake') ret ~ $(keys 'history -c') ret ~ $(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'forever sleep &') ret ~ $(keys 'poweroff') ret" "-acpitable file=$LOG.pts.aml" "$DISK.off" &
     # "/": wait for the second boot's keyboard driver - the boot script
     # would otherwise end QEMU before the machine has started again.
     boot pc-reboot 60 "$(keys 'reboot') ret /" "-action reboot=reset" &
@@ -118,6 +122,12 @@ if [ "$MODE" = x86 ]; then
             "power did not read \\_S5 from the DSDT"
         text "$LOG.$machine" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[init\] could not' && fail "$LOG.$machine: something failed"
     done
+    # K13: \_S5 read by the AML interpreter agrees with the byte scan
+    # (a disagreement would be said); pc-off's \_PTS(5) was run.
+    for machine in pc-off pc-reboot pc-button q35-off q35-reboot; do
+        text "$LOG.$machine" | grep -aE '^\[power\] \\_S[35]: |_PTS\(5\) failed' && fail "$LOG.$machine: the AML's \\_S5 or \\_PTS went wrong"
+    done
+    has "$LOG.pc-off" '^\[power\] switching off: \\_PTS\(5\) run$' "power did not run the firmware's \\_PTS(5) before switching off"
 
     # The q35's own AHCI controller has no disk, only the CD: its driver
     # gives up, and fs must not wait for it for ever - init closes the
