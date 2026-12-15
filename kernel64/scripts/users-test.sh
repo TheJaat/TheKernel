@@ -87,7 +87,7 @@ ASK='next~~:[login],ready'
 LOGIN="$(keys 'ann') ret $(pw [login],asking,for,the,password wrong-one) next~~:Wrong,name,or,password $ASK \
 $(keys 'nobody') ret $(pw [login],asking,for,the,password $ANN) next~~:Wrong,name,or,password $ASK \
 $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
-$(line 'pwd') $(line 'ls /home') $(line 'ls /home/ann') $(line 'cat /etc/users') $(line 'cat /welcome') \
+$(line 'pwd') $(line 'cat /var/session') $(line 'ls /home') $(line 'ls /home/ann') $(line 'cat /etc/users') $(line 'cat /welcome') \
 $(line 'echo x > /etc/mine') $(line 'echo mine > note') $(line 'cat /home/bob/note') \
 $(line 'echo t > /tmp/t') $(line 'cat /tmp/t') $(line 'useradd eve') \
 $(line 'with files cfile cat /home/ann/mine') $(line 'with files cfile cat ../ann/mine') $(line 'mv note /home/ann/note') $(line 'ls /home/bob') \
@@ -96,7 +96,7 @@ $(keys 'exit') ret $ASK \
 $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
 $(line 'keyring list') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
-$(line 'ls /home') $(line 'cat /home/bob/note') $(line 'cat /home/ann/mine') $(line 'keyring list') \
+$(line 'ls /home') $(line 'cat /var/session') $(line 'cat /home/bob/note') $(line 'cat /home/ann/mine') $(line 'keyring list') \
 $(keys 'passwd b') tab ret $(pw [login],asking,for,a,new,password $BOB2) $(pw [login],asking,for,it,again $BOB2) ~~ \
 $(line 'echo broken > /etc/users') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
@@ -107,6 +107,10 @@ hasnt "$LOG.second" '\[shell\] ready - type a command' "the first terminal's she
 [ "$(text "$LOG.second" | grep -aEc '^Wrong name or password\. Try again in [0-9]+ s\.$')" -eq 2 ] || fail "$LOG.second: a wrong password and an unknown name were not refused alike"
 has "$LOG.second" '^\[login\] user 1001 logged in$' "bob did not log in"
 has "$LOG.second" '^/home/bob$' "bob's session did not start in his home"
+# chooser-session-1: the log-in says who is at the keyboard, for the
+# file chooser - bob's session, then ann's.
+has "$LOG.second" '^user home/bob$' "bob's session did not write who is at the keyboard (/var/session)"
+has "$LOG.second" '^admin home/ann$' "ann's session did not write who is at the keyboard (/var/session)"
 has "$LOG.second" '^ +dir  bob/$' "ls /home did not show bob's home"
 BOBS=$(text "$LOG.second" | sed -n '/user 1001 logged in/,/user 1001.s session ended/p')
 echo "$BOBS" | grep -aEq ' dir  ann/' && fail "$LOG.second: bob saw ann's home"

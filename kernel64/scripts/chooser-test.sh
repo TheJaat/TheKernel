@@ -163,4 +163,38 @@ assert kind == b"IHDR", kind
 w, h = struct.unpack(">II", b[16:24])
 assert (w, h) == (641, 400), (w, h)
 PY
-echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it"
+
+# 7. A user at the keyboard (chooser-session-1, K108): the log-in's
+# session file says bob's session, so every choice goes through bob's
+# view - his home, the system read-only, no other home - and starts in
+# /home/bob (K279). A second boot of the same disk, with ann's home and
+# a file of hers there. In edit, Ctrl+O: up to /home, "ann" typed,
+# Enter, "secret.txt" typed, Enter - through the whole disk that opened
+# ann's file (the control); through bob's view there is no ann to go
+# into, and Escape cancels. Then Ctrl+O again: mine.txt, his own, opens.
+for dir in home home/ann home/bob var; do "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null 2>&1; done
+printf "ann's secret\n" > "$LOG.secret"
+printf "bob's own\n" > "$LOG.mine"
+printf "user home/bob\n" > "$LOG.session"
+"$TFSTOOL" put "$DISK" home/ann/secret.txt "$LOG.secret" > /dev/null || fail "cannot put ann's file"
+"$TFSTOOL" put "$DISK" home/bob/mine.txt "$LOG.mine" > /dev/null || fail "cannot put bob's file"
+"$TFSTOOL" put "$DISK" var/session "$LOG.session" > /dev/null || fail "cannot put the session file"
+steps="$(keys 'edit &') ret see:[edit],window ctrl-o see:[chooser],choice,1,for,window"
+steps="$steps backspace ~ $(keys 'ann') ret ~ $(keys 'secret.txt') ret ~ esc ~"
+steps="$steps ctrl-o see:[chooser],choice,2,for,window $(keys 'mine.txt') ret see:[edit],opened,mine.txt"
+steps="$steps ctrl-q see:[edit],quit $(keys 'echo == end ==') ret ~"
+echo "Booting again with bob at the keyboard: choices through his view only (log: $LOG.user)..."
+KEYS="$steps" DISK="$DISK" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.user" 120
+tr -d '\r' < "$LOG.user" > "$LOG.user.text"
+grep -aq '^== end ==$' "$LOG.user.text" || fail "the second boot's steps did not all run ($LOG.user)"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.user.text" && fail "the kernel stopped ($LOG.user)"
+grep -aEq '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/bob$' "$LOG.user.text" \
+    || fail "bob's choice did not start in his home (K279)"
+grep -aE '\[(chooser|edit)\].*(secret\.txt|/home/ann)' "$LOG.user.text" && fail "bob reached ann's file through the chooser"
+grep -aEq '\[chooser\] choice 1: cancelled' "$LOG.user.text" || fail "the first choice was not cancelled by Escape"
+grep -aEq '\[chooser\] choice 2 for window [0-9]+: open "Open a text", starting in /home/bob$' "$LOG.user.text" \
+    || fail "bob's second choice did not start in his home"
+grep -aEq '\[edit\] opened mine\.txt through the chooser: [0-9]+ lines, 10 bytes' "$LOG.user.text" || fail "bob's own file did not open through his view"
+"$TFSTOOL" rm "$DISK" var/session > /dev/null 2>&1
+
+echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; with a user at the keyboard, choices through their view only, from their home"
