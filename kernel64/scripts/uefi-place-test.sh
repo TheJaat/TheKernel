@@ -20,6 +20,11 @@
 #      not runnable in its own tables - and get as far as idling.
 #      (`big64-test` checks every byte of an image; the plain kernel
 #      has no ballast to check.)
+#   5-7. "3": "place=random slide=random" - its virtual addresses moved
+#      too (K135's virtual half, k135-kaslr-2), to more than one place
+#      over the three, each boot as whole as 2-4: the kernel runs from
+#      where the loader moved it, not where it is linked. Boot 1, with
+#      no option, must run at its linked addresses.
 # 1 GiB of memory, so that there are some 500 places to choose from.
 
 set -eu
@@ -35,7 +40,7 @@ fail() { echo "FAIL: $1 (logs: $OUT/boot-*.log)"; exit 1; }
 rm -rf "$OUT"
 mkdir -p "$OUT/iso"
 cp -r "$ISO_DIR"/. "$OUT/iso/"
-printf '# the kernel place test (uefi-place-test.sh)\ntimeout 1\nentry Linked | \\kernel\\kernel.elf |\nentry Random | \\kernel\\kernel.elf | place=random\n' > "$OUT/menu.cfg"
+printf '# the kernel place test (uefi-place-test.sh)\ntimeout 1\nentry Linked | \\kernel\\kernel.elf |\nentry Random | \\kernel\\kernel.elf | place=random\nentry Moved | \\kernel\\kernel.elf | place=random slide=random\n' > "$OUT/menu.cfg"
 mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
 "$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/menu.iso" "$OUT/iso"
 
@@ -62,7 +67,7 @@ boot() {
     waited=0
     typed=
     while [ $waited -lt 1200 ]; do
-        if [ -n "$2" ] && [ -z "$typed" ] && grep -aq "Choose 1-2" "$log" 2>/dev/null; then
+        if [ -n "$2" ] && [ -z "$typed" ] && grep -aq "Choose 1-3" "$log" 2>/dev/null; then
             for key in $2; do
                 echo "sendkey $key" | nc -U -N "$monitor" > /dev/null 2>&1 || true
                 sleep 0.3
@@ -91,6 +96,9 @@ ok() {
     grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$t" && fail "boot $1: the kernel panicked or stopped"
     return 0
 }
+virtual() { # virtual N: the virtual address the kernel said it runs at
+    sed -n 's/^  kernel  *0x[0-9a-f]* bytes at physical 0x[0-9a-f]*, virtual \(0x[0-9a-f]*\).*/\1/p' "$OUT/boot-$1.log.text" | head -1
+}
 place() { # place N: the physical address the kernel said it was loaded at
     sed -n 's/^  kernel  *0x[0-9a-f]* bytes at physical \(0x[0-9a-f]*\),.*/\1/p' "$OUT/boot-$1.log.text" | head -1
 }
@@ -113,6 +121,8 @@ kept() {
         done
 }
 grep -q "^  memory map  *[0-9]* regions:" "$OUT/boot-1.log.text" || fail "boot 1: no memory map in the log"
+[ "$(virtual 1)" = 0xffffffff80100000 ] || fail "with no slide=random the kernel did not run at its linked addresses, 0xffffffff80100000, but at '$(virtual 1)'"
+grep -q "up from its linked addresses" "$OUT/boot-1.log.text" && fail "boot 1: running moved, with no slide=random"
 in_the_way=$(kept 1 0x100000)
 if [ -z "$in_the_way" ]; then
     [ "$(place 1)" = 0x100000 ] || fail "with no place=random the kernel was not at its linked place, physical 0x100000, but at '$(place 1)'"
@@ -134,4 +144,17 @@ for n in 2 3 4; do
 done
 distinct=$(echo $places | tr ' ' '\n' | sort -u | wc -l)
 [ "$distinct" -ge 2 ] || fail "three boots with place=random all put the kernel at$places"
-echo "a relocatable kernel (K135): $linked; with place=random at$places - each found its image whole and got to idle"
+
+virtuals=
+for n in 5 6 7; do
+    boot $n 3 "$IDLE"
+    ok $n
+    grep -q "^  booting Moved$" "$OUT/boot-$n.log.text" || fail "boot $n: 3 typed, the moved entry did not boot"
+    grep -q "running [0-9]* MiB up from its linked addresses (K135)" "$OUT/boot-$n.log.text" || fail "boot $n: slide=random, but the kernel says it runs at its linked addresses"
+    grep -q "relocations applied (virtual [0-9]* MiB up)" "$OUT/boot-$n.log.text" || fail "boot $n: slide=random, but the loader did not say it applied the relocations for a move"
+    [ "$(virtual $n)" != 0xffffffff80100000 ] || fail "boot $n: slide=random, but the kernel runs at its linked addresses"
+    virtuals="$virtuals $(virtual $n)"
+done
+distinct=$(echo $virtuals | tr ' ' '\n' | sort -u | wc -l)
+[ "$distinct" -ge 2 ] || fail "three boots with slide=random all ran the kernel at$virtuals"
+echo "a relocatable kernel (K135): $linked; with place=random at$places - each found its image whole and got to idle; with slide=random running at$virtuals"

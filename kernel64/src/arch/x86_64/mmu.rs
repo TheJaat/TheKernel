@@ -158,23 +158,60 @@ static IMAGE_DELTA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// moved by whole ones.
 const WINDOW_PAGE: u64 = 2 << 20;
 
+/// Where the image is linked: physical 1 MiB (linker.ld's
+/// KERNEL_PHYSICAL), and that in the window virtually.
+const LINKED_PHYSICAL: u64 = 1 << 20;
+const LINKED_VIRTUAL: u64 = crate::mm::KERNEL_WINDOW + LINKED_PHYSICAL;
+
+/// How far up the loader moved the image's virtual addresses from where
+/// it is linked (K135): 0 from the BIOS loader, and from the UEFI loader
+/// until it chooses a random one. The kernel is position-independent
+/// (k135-kaslr-1), the loader applied its relocations for this move,
+/// and everything that compares an address with the linked ones - the
+/// symbol table, gdb - takes it off first.
+static IMAGE_SLIDE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The most the image may be moved virtually: it must stay in the top
+/// 2 GiB, where the kernel code model puts all of it (its addresses are
+/// sign-extended 32-bit values), with room for the image itself - 1 GiB
+/// up, the window's own size.
+const SLIDE_MAX: u64 = 1 << 30;
+
 /// Records where the loader put the image (K135), from the boot info:
-/// called once, before anything below is asked. A place the window
-/// cannot map is the loader's mistake, said at once.
+/// called once, before anything below is asked. Its bytes may be moved
+/// up from physical 1 MiB, and its addresses up from the window's, each
+/// by whole 2 MiB pages (the pages the window is mapped with), the bytes
+/// within the first GiB and the addresses within 1 GiB of where they are
+/// linked. Anything else is the loader's mistake, said at once.
 pub fn set_image_place(physical: u64, virtual_address: u64) {
-    let delta = virtual_address.wrapping_sub(physical);
-    let moved = crate::mm::KERNEL_WINDOW.wrapping_sub(delta);
+    let moved = physical.wrapping_sub(LINKED_PHYSICAL);
+    let slide = virtual_address.wrapping_sub(LINKED_VIRTUAL);
     assert!(
-        virtual_address >= crate::mm::KERNEL_WINDOW && moved.is_multiple_of(WINDOW_PAGE) && moved < 1 << 30,
-        "the loader put the kernel at physical {physical:#x} for virtual {virtual_address:#x}: not a whole number of 2 MiB pages up from where it is linked, inside the first GiB"
+        moved.is_multiple_of(WINDOW_PAGE) && moved < 1 << 30,
+        "the loader put the kernel at physical {physical:#x}: not a whole number of 2 MiB pages up from 1 MiB, inside the first GiB"
     );
-    IMAGE_DELTA.store(delta, core::sync::atomic::Ordering::Relaxed);
+    assert!(
+        slide.is_multiple_of(WINDOW_PAGE) && slide < SLIDE_MAX,
+        "the loader ran the kernel at virtual {virtual_address:#x}: not a whole number of 2 MiB pages up from {LINKED_VIRTUAL:#x}, within 1 GiB"
+    );
+    IMAGE_DELTA.store(virtual_address.wrapping_sub(physical), core::sync::atomic::Ordering::Relaxed);
+    IMAGE_SLIDE.store(slide, core::sync::atomic::Ordering::Relaxed);
+    kernel64::gdbstub::IMAGE_SLIDE.store(slide, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// How far up from its linked place the loader put the image: 0 from
-/// the BIOS loader, perhaps more from UEFI's (K135).
+/// How far up from its linked place the loader put the image's bytes:
+/// 0 from the BIOS loader mostly, perhaps more from UEFI's (K135).
 pub fn image_moved() -> u64 {
-    crate::mm::KERNEL_WINDOW - IMAGE_DELTA.load(core::sync::atomic::Ordering::Relaxed)
+    // (physical - 1 MiB, by the delta: wrapping, since a virtual move
+    // bigger than the physical one takes it below 0 on the way.)
+    crate::mm::KERNEL_WINDOW.wrapping_sub(IMAGE_DELTA.load(core::sync::atomic::Ordering::Relaxed)).wrapping_add(image_slide())
+}
+
+/// How far up from its linked place the loader moved the image's
+/// addresses (K135): what an address seen running is minus this to be
+/// the linked one.
+pub fn image_slide() -> u64 {
+    IMAGE_SLIDE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where the byte the kernel sees at `virt`, an address inside its own

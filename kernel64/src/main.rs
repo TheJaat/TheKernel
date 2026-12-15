@@ -1409,6 +1409,10 @@ fn report(info: &BootInfo) {
         0 => {}
         moved => kprintln!("                 moved {} MiB up from where it is linked (K135)", moved >> 20),
     }
+    match arch::mmu::image_slide() {
+        0 => {}
+        slide => kprintln!("                 running {} MiB up from its linked addresses (K135)", slide >> 20),
+    }
 
     match (info.ramdisk_address, info.ramdisk_size) {
         (0, _) => kprintln!("  ramdisk        none"),

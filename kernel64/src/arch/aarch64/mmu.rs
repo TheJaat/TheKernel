@@ -116,6 +116,12 @@ pub fn set_load_address(loaded_at: u64) {
     IMAGE_DELTA.store((KERNEL_WINDOW + TEXT_OFFSET).wrapping_sub(loaded_at), Ordering::Relaxed);
 }
 
+/// How far the loader moved the image's addresses from where they are
+/// linked (K135): never here - only the PC's UEFI loader moves them.
+pub fn image_slide() -> u64 {
+    0
+}
+
 /// Where the byte the kernel sees at `virt`, an address inside its own
 /// image, really is. Not a constant as on a PC: an AArch64 machine has
 /// its memory wherever it likes, and the loader puts the image where

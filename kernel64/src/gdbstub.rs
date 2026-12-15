@@ -20,11 +20,19 @@
 //! | `c`, `s` | continue, step one instruction |
 //! | `D`, `k` | detach: breakpoints removed, the kernel goes on |
 //! | `qSupported`, `qAttached`, `qC`, `qfThreadInfo`, `qsThreadInfo`, `H...` | what gdb asks first |
+//! | `qOffsets` | how far the loader moved the kernel from its linked addresses (K135) |
 //!
 //! Anything else gets the empty answer: "not supported", which gdb
 //! knows how to live without.
 
 use alloc::vec::Vec;
+
+/// How far the loader moved the kernel's addresses from where they are
+/// linked (K135; set once at boot, before gdb can attach). gdb reads the
+/// symbols from the linked file, so it asks (`qOffsets`) and adds this
+/// to them. Until the loader chooses a move it is 0, and gdb's answer is
+/// what it assumed.
+pub static IMAGE_SLIDE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The registers, as gdb's x86-64 layout has them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +90,12 @@ pub trait Target {
     /// Writes `data` at `address` - read-only code too (a breakpoint);
     /// false if any of it is not mapped.
     fn write(&mut self, address: u64, data: &[u8]) -> bool;
+}
+
+/// The answer to `qOffsets`: the move, for code, data and .bss alike
+/// (the whole image moves as one).
+fn offsets(slide: u64) -> Vec<u8> {
+    alloc::format!("Text={slide:x};Data={slide:x};Bss={slide:x}").into_bytes()
 }
 
 /// What the kernel does after a packet.
@@ -284,6 +298,7 @@ impl Stub {
             b'q' if rest == b"C" => (b"QC1".to_vec(), Action::Stay),
             b'q' if rest == b"fThreadInfo" => (b"m1".to_vec(), Action::Stay),
             b'q' if rest == b"sThreadInfo" => (b"l".to_vec(), Action::Stay),
+            b'q' if rest == b"Offsets" => (offsets(IMAGE_SLIDE.load(core::sync::atomic::Ordering::Relaxed)), Action::Stay),
             _ => (Vec::new(), Action::Stay),
         }
     }

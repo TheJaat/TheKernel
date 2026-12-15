@@ -44,7 +44,7 @@ fn table() -> Option<Table<'static>> {
 /// byte back (the call), as `report` does. For the state dump (K222).
 pub fn name(address: u64, returned_to: bool) -> alloc::string::String {
     let look = if returned_to { address.saturating_sub(1) } else { address };
-    match table().as_ref().and_then(|t| t.lookup(look)) {
+    match table().as_ref().and_then(|t| t.lookup(look.wrapping_sub(crate::arch::mmu::image_slide()))) {
         Some((name, offset)) => alloc::format!("{address:#018x}  {name}+{:#x}", offset + (look != address) as u64),
         None => alloc::format!("{address:#018x}"),
     }
@@ -67,7 +67,7 @@ pub fn report(at: Option<u64>, link: Option<u64>, frame: u64) {
     // back, is what is inside the calling function.
     let line = |n: usize, address: u64, returned_to: bool| {
         let look = if returned_to { address.saturating_sub(1) } else { address };
-        match table.as_ref().and_then(|t| t.lookup(look)) {
+        match table.as_ref().and_then(|t| t.lookup(look.wrapping_sub(crate::arch::mmu::image_slide()))) {
             Some((name, offset)) => kprintln!("    #{n:<2} {address:#018x}  {name}+{:#x}", offset + (look != address) as u64),
             None => kprintln!("    #{n:<2} {address:#018x}"),
         }
@@ -78,7 +78,7 @@ pub fn report(at: Option<u64>, link: Option<u64>, frame: u64) {
         n = 1;
     }
     if let Some(link) = link {
-        match table.as_ref().and_then(|t| t.lookup(link.saturating_sub(1))) {
+        match table.as_ref().and_then(|t| t.lookup(link.saturating_sub(1).wrapping_sub(crate::arch::mmu::image_slide()))) {
             Some((name, offset)) => kprintln!("    lr  {link:#018x}  {name}+{:#x}", offset + 1),
             None => kprintln!("    lr  {link:#018x}"),
         }

@@ -115,6 +115,7 @@ fn what_gdb_asks_first_is_answered_and_the_rest_is_not_supported() {
         ("qC", "QC1", Action::Stay),
         ("qfThreadInfo", "m1", Action::Stay),
         ("qsThreadInfo", "l", Action::Stay),
+        ("qOffsets", "Text=0;Data=0;Bss=0", Action::Stay),
         ("vMustReplyEmpty", "", Action::Stay),
         ("Z1,1000,1", "", Action::Stay),
         ("c", "", Action::Continue),
@@ -126,4 +127,11 @@ fn what_gdb_asks_first_is_answered_and_the_rest_is_not_supported() {
     }
     assert_eq!(from_hex(b"0"), None);
     assert_eq!(to_hex(&[0xab, 0x01]), b"ab01");
+}
+
+#[test]
+fn the_kernels_move_is_given_to_gdb_for_all_of_it() {
+    // K135: a kernel moved 1 GiB up - gdb adds it to every linked symbol.
+    assert_eq!(offsets(0x4000_0000), b"Text=40000000;Data=40000000;Bss=40000000");
+    assert_eq!(offsets(2 << 20), b"Text=200000;Data=200000;Bss=200000");
 }
