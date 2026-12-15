@@ -26,6 +26,10 @@ PHDRS
     text   PT_LOAD FLAGS(5);    /* R-X */
     rodata PT_LOAD FLAGS(4);    /* R-- */
     data   PT_LOAD FLAGS(6);    /* RW- */
+    /* The kernel is linked position-independent (K135): the loader
+     * finds its relocations through this header, and adds how far it
+     * moved the kernel's virtual addresses to each. */
+    dynamic PT_DYNAMIC;
 }
 
 SECTIONS
@@ -57,6 +61,12 @@ SECTIONS
     {
         *(.rodata .rodata.*)
     } :rodata
+    /* Every address the kernel holds as data (K135): R_X86_64_RELATIVE,
+     * one each - what the loader adds its virtual move to. */
+    .rela.dyn : AT(ADDR(.rela.dyn) - KERNEL_WINDOW)
+    {
+        *(.rela.dyn .rela.*)
+    } :rodata
 
     . = ALIGN(4K);
     __rodata_end = .;
@@ -69,6 +79,13 @@ SECTIONS
          * contents after .bss would force all of .bss into the file. */
         *(.got .got.*)
     } :data
+    /* Where the relocations are (DT_RELA, DT_RELASZ), read by the loader
+     * through PT_DYNAMIC (K135). In the data segment, before .bss, for
+     * the reason .got is. */
+    .dynamic : AT(ADDR(.dynamic) - KERNEL_WINDOW)
+    {
+        *(.dynamic)
+    } :data :dynamic
 
     /* Part of the data segment, but takes no space in the file: the
      * bootloader zero-fills the difference between p_filesz and p_memsz. */

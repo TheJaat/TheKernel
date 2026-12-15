@@ -7,9 +7,19 @@ target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
 rustflags = [
-    # The kernel is linked at a fixed high address and loaded exactly
-    # there; it is not position-independent.
-    "-C", "relocation-model=static",
+    # Position-independent (K135): linked at the window's fixed high
+    # address, but carrying a relocation for each address it holds as
+    # data (R_X86_64_RELATIVE only, about 2000; 0.4% more), so a loader
+    # can run it at another virtual address. -z notext: the interrupt
+    # stubs' table in .rodata holds addresses; the loader writes them
+    # before anything is read-only. --apply-dynamic-relocs: the file
+    # holds the linked addresses too, so a loader that does not move it
+    # (the BIOS one) needs to apply nothing.
+    "-C", "relocation-model=pie",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-znotext",
+    "-C", "link-arg=--apply-dynamic-relocs",
     # "kernel" code model: all code and data live in the top 2 GiB of the
     # address space, so addresses fit in sign-extended 32-bit values.
     # That is what the -2 GiB link address in linker.ld relies on.
