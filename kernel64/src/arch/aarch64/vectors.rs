@@ -380,6 +380,25 @@ pub unsafe fn init() {
 }
 
 /// The signal a program's exception means, if it means one.
+/// A program's `mrs` of the feature ID space, from its trap (FEAT_IDST)
+/// or, on a CPU without it, from the instruction at `at` - read from
+/// the program's memory, where it just tried to run it.
+fn id_register_read(syndrome: Syndrome, at: u64) -> Option<kernel64::aarch64::id_registers::Read> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use kernel64::aarch64::id_registers;
+    let (read, how) = match syndrome.class() {
+        Syndrome::SYSTEM_REGISTER => (id_registers::from_trap(syndrome.details())?, "its trap (FEAT_IDST)"),
+        Syndrome::UNKNOWN => (id_registers::from_instruction(crate::process::read_user_word(at).ok()?)?, "the instruction (no FEAT_IDST)"),
+        _ => return None,
+    };
+    // Once a boot: which way this CPU reports it, for the logs.
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        kprintln!("[cpu] a program read the ID registers: answered, known from {how} (K181)");
+    }
+    Some(read)
+}
+
 fn fault_signal(syndrome: Syndrome) -> Option<u64> {
     use abi::signal::*;
     match syndrome.class() {
@@ -549,6 +568,22 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
             crate::signals::deliver_pending(frame);
             // A debugger's step over this `svc`: it stops here (K262).
             crate::debug::after_syscall(frame);
+            return;
+        }
+        // An `mrs` of the CPU's ID registers (K181): answered as Linux
+        // answers it, and the program goes on past it.
+        if let Some(read) = id_register_read(syndrome, frame.elr) {
+            if read.rt != 31 {
+                frame.x[usize::from(read.rt)] = super::id_registers::value((read.crm, read.op2));
+            }
+            frame.elr += 4;
+            // Under a debugger's step (K262) the `mrs` was the step's
+            // instruction: with PSTATE.SS clear the step exception comes
+            // at once, at the next instruction, not after it has run
+            // too (Linux's `arm64_skip_faulting_instruction` does the
+            // same). Off a step, the bit means nothing.
+            frame.spsr &= !STEP_STATE;
+            crate::signals::on_return(frame);
             return;
         }
         // A read or write that found no page: reserved memory not yet
