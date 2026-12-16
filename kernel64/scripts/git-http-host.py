@@ -13,8 +13,14 @@ each request as a line "METHOD PATH?QUERY STATUS [Git-Protocol]" to
 LOG. With CERT (the chain, leaf first) and KEY it speaks HTTPS (TLS
 1.3). Connections are kept, as http-backend's answers allow. It runs
 until it is killed.
+
+With GIT_HTTP_LOGIN=USER:PASSWORD in its environment (git-login-1),
+the same repositories are under /private/ too, for that login alone
+(HTTP Basic): a request without it, or with another, is answered 401
+and logged "... 401 login" or "... 401 wrong login".
 """
 
+import base64
 import os
 import ssl
 import subprocess
@@ -25,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT, PORTFILE, LOG = sys.argv[1:4]
 CERT, KEY = (sys.argv[4], sys.argv[5]) if len(sys.argv) > 5 else (None, None)
+LOGIN = os.environ.get("GIT_HTTP_LOGIN")
 lock = threading.Lock()
 
 
@@ -34,8 +41,30 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def refuse(self, why):
+        with lock, open(LOG, "a") as log:
+            log.write(f"{self.command} {self.path} 401 {why}\n")
+        body = b"Log in, please.\n"
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="git-http-host"')
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def backend(self):
         url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        if LOGIN and path.startswith("/private/"):
+            length = int(self.headers.get("Content-Length") or 0)
+            given = self.headers.get("Authorization", "")
+            if not given:
+                self.rfile.read(length)
+                return self.refuse("login")
+            if given != "Basic " + base64.b64encode(LOGIN.encode()).decode():
+                self.rfile.read(length)
+                return self.refuse("wrong login")
+            path = path[len("/private"):]
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         env = {
@@ -43,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
             "GIT_PROJECT_ROOT": ROOT,
             "GIT_HTTP_EXPORT_ALL": "1",
             "REQUEST_METHOD": self.command,
-            "PATH_INFO": urllib.parse.unquote(url.path),
+            "PATH_INFO": urllib.parse.unquote(path),
             "QUERY_STRING": url.query,
             "CONTENT_TYPE": self.headers.get("Content-Type", ""),
             "CONTENT_LENGTH": str(len(body)),

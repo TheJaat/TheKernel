@@ -4,12 +4,14 @@
 # helper, carrying git's protocol to the host's `git http-backend`
 # over QEMU's own network.
 #
-#   usage: git-http-test.sh IMAGE DISK LOG GIT HELPERS
+#   usage: git-http-test.sh IMAGE DISK LOG GIT HELPERS SH
 #
 #   IMAGE    the ISO
 #   DISK     the disk to make and boot with
 #   GIT      tools/build-git.sh's git for x86_64
 #   HELPERS  the directory with git-remote-http and git-remote-https
+#   SH       TheTaaJ's sh, as /bin/sh: git runs a credential helper
+#            through it
 #
 # On the host: a bare repository, origin.git, with one commit and a
 # tag, served by git-http-host.py twice - over HTTP, and over HTTPS
@@ -25,6 +27,17 @@
 #   git fetch origin                                     the host's commit
 #   git ls-remote origin
 #   git clone https://taaj.test:PORT/origin.git /secure  over TLS 1.3
+#   Logging in (git-login-1): the HTTPS server keeps /private/ for the
+#   login me, password se@cret (GIT_HTTP_LOGIN):
+#   git clone https://me:se%40cret@taaj.test:PORT/private/origin.git
+#                                         the address's login, after a 401
+#   git -c credential.helper="store --file=/g/creds" clone ...
+#                                         git credential fill's, and
+#                                         approved
+#   /g/wrong: the address with another password: "did not take the
+#   login", and the server saw it refused
+#   /g/nologin: no login and no helper: "asks to log in", git
+#   credential not let prompt (GIT_TERMINAL_PROMPT=0, the helper's own)
 #
 # Then the host's git checks origin.git: whole (fsck --strict), main is
 # the machine's commit on top of the host's, "side" is gone.
@@ -35,6 +48,7 @@ DISK=$2
 LOG=$3
 GIT=$4
 HELPERS=$5
+SH=$6
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -86,7 +100,7 @@ cat "$CERTS/leaf.pem" "$CERTS/intermediate.pem" > "$WORK/chain.pem"
 : > "$LOG.host-tls"
 "$HERE/git-http-host.py" "$WORK/srv" "$WORK/port" "$LOG.host" &
 http=$!
-"$HERE/git-http-host.py" "$WORK/srv" "$WORK/tls-port" "$LOG.host-tls" "$WORK/chain.pem" "$CERTS/leaf.key.pem" &
+GIT_HTTP_LOGIN='me:se@cret' "$HERE/git-http-host.py" "$WORK/srv" "$WORK/tls-port" "$LOG.host-tls" "$WORK/chain.pem" "$CERTS/leaf.key.pem" &
 https=$!
 ticks=0
 until { [ -s "$WORK/port" ] && [ -s "$WORK/tls-port" ]; } || [ $ticks -ge 50 ]; do
@@ -122,8 +136,18 @@ echo step: fetched
 git clone -q https://taaj.test:$tls_port/origin.git /secure
 cd /secure
 git --no-pager log --format=%s -1
+git clone -q https://me:se%40cret@taaj.test:$tls_port/private/origin.git /withurl
+echo step: logged in by the address
+git -c credential.helper="store --file=/g/creds" clone -q https://taaj.test:$tls_port/private/origin.git /withhelper
+cd /withhelper
+git --no-pager log --format=%s -1
+echo step: logged in by the helper
 echo git http script: all done
 EOF
+printf 'git clone -q https://me:wrong@taaj.test:%s/private/origin.git /wrong\n' "$tls_port" > "$WORK/g/wrong"
+printf 'git clone -q https://taaj.test:%s/private/origin.git /nologin\n' "$tls_port" > "$WORK/g/nologin"
+# git-credential-store's file: the login, the URL way (its @ encoded).
+printf 'https://me:se%%40cret@taaj.test:%s\n' "$tls_port" > "$WORK/g/creds"
 printf '# githttp64-test: this host, as the machine sees it\n10.0.2.2 taaj.test\n' > "$WORK/hosts"
 
 put() {
@@ -139,14 +163,19 @@ directory bin
 put bin/git "$GIT"
 put bin/git-remote-http "$HELPERS/git-remote-http"
 put bin/git-remote-https "$HELPERS/git-remote-https"
+put bin/sh "$SH"
 directory g
 put g/run "$WORK/g/run"
+put g/wrong "$WORK/g/wrong"
+put g/nologin "$WORK/g/nologin"
+put g/creds "$WORK/g/creds"
 directory etc
 directory etc/tls
 put etc/hosts "$WORK/hosts"
 put etc/tls/root.der "$CERTS/root.der"
 
 steps="$(keys 'time source /g/run') ret see~~:step:,cloned see~~:step:,pushed see~~:side,made see~~:step:,fetched see~~:all,done ~"
+steps="$steps $(keys 'source /g/wrong') ret ~~ $(keys 'source /g/nologin') ret ~~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting x86_64 on QEMU's own network, git cloning from and pushing to this host (log: $LOG)..."
@@ -175,6 +204,15 @@ grep -q "^POST /origin.git/git-upload-pack 200 version=2" "$LOG.host-tls" || fai
 said '^git http script: all done' "the script did not get to its end (the clone over HTTPS?)"
 [ "$(grep -ac '^Pushed from TheTaaJ' "$LOG")" -ge 1 ] || fail "the clone over HTTPS has not the commit the machine pushed"
 grep -a "source: /g/run: stopped" "$LOG" && fail "the script stopped part way: a git command failed"
+# Logging in (git-login-1).
+grep -q "^GET /private/origin.git/info/refs?service=git-upload-pack 401 login" "$LOG.host-tls" || fail "the private repository was not first asked for without a login"
+said '^step: logged in by the address' "the clone with the address's login did not work"
+said '^step: logged in by the helper' "the clone with git's credential helper did not work"
+[ "$(grep -c '^POST /private/origin.git/git-upload-pack 200 version=2' "$LOG.host-tls")" -ge 2 ] || fail "not both logged-in clones fetched from the private repository"
+grep -q "^GET /private/origin.git/info/refs?service=git-upload-pack 401 wrong login" "$LOG.host-tls" || fail "the wrong password was not sent and refused"
+said 'the server did not take the login for me \(HTTP 401\)' "the wrong password was not said to be refused"
+said 'the server asks to log in \(HTTP 401\), and git credential fill gave none: .*terminal prompts disabled' "a clone with no login and no helper did not say it must log in (and why git gave none)"
+grep -a 'se@cret' "$LOG" && fail "the password was shown"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 
 # ---- on the host: what the machine pushed ----
@@ -186,4 +224,5 @@ printf 'A repository on the host.\nA line from TheTaaJ.\n' > "$WORK/README.want"
 $CHECK show main:README.txt | cmp -s - "$WORK/README.want" || fail "README.txt as pushed is not what the machine wrote"
 $CHECK rev-parse -q --verify refs/heads/side > /dev/null && fail "the branch side was not deleted"
 echo "git on TheTaaJ cloned over HTTP (protocol v2) and HTTPS, pushed a commit, made and deleted a branch, and fetched the host's commit: the host's git finds origin.git whole"
+echo "git logged in to a private repository with the address's login and with a credential helper; a wrong password and none were refused, and said"
 exit 0
