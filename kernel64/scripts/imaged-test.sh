@@ -4,7 +4,11 @@
 #
 #   usage: imaged-test.sh ARCH IMAGE DISK LOG CHELLO
 #
-# CHELLO is chello built for ARCH (a static C program); SH and IMAGEDASK,
+# CHELLO is chello built for ARCH, linked at a fixed address (ET_EXEC,
+# with the linker's empty PT_DYNAMIC: the Makefile's chello-fixed). Every
+# other C program is position-independent since aslr-c-1, its PT_DYNAMIC
+# full of its own relocations, and a copy of one naming an interpreter
+# would be refused by imaged, not imaged (imaged-fix-1); SH and IMAGEDASK,
 # in the environment, the sh and imagedask programs for ARCH. Two copies
 # of chello are made here, changed only in their headers:
 #
@@ -115,8 +119,8 @@ WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-# The two copies: the first empty PT_DYNAMIC (every static program here
-# has one, from the linker) made PT_INTERP; for the second, ET_DYN too.
+# The two copies: the first empty PT_DYNAMIC (chello-fixed has one, from
+# the linker) made PT_INTERP. (One copy: no second one is made.)
 python3 -I - "$CHELLO" "$WORK/chello-interp" <<'PY' || fail "chello's headers could not be changed"
 import struct, sys
 data = bytearray(open(sys.argv[1], "rb").read())
@@ -131,7 +135,7 @@ for n in range(count):
         struct.pack_into("<I", data, at, 3)
         break
 else:
-    sys.exit("no empty PT_DYNAMIC")
+    sys.exit("no empty PT_DYNAMIC (is CHELLO linked at a fixed address, the Makefile's chello-fixed?)")
 open(sys.argv[2], "wb").write(data)
 PY
 

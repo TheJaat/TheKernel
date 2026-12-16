@@ -633,8 +633,14 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
     let vector = frame.vector & 0xFF;
     if vector >= 32 {
         // The profiler's sample (K140): where the timer found this CPU.
+        // The kernel's own places at their linked addresses (K135): the
+        // profile's symbols are linked ones, and an address as it runs
+        // would tell anyone holding `trace` how far the loader moved the
+        // kernel - KASLR undone (profile64-test found "kernel (past the
+        // code)" once the BIOS loader moved it too, k135-bios-1).
         if vector == u64::from(super::platform::TIMER_VECTOR) {
-            crate::tracing::point(abi::trace::kind::SAMPLE, frame.rip);
+            let place = if frame.cs & 3 == 0 { frame.rip.wrapping_sub(super::mmu::image_slide()) } else { frame.rip };
+            crate::tracing::point(abi::trace::kind::SAMPLE, place);
         }
         super::platform::handle_interrupt(vector as u8);
         // About to return to user mode - possibly long after the
