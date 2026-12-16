@@ -8,7 +8,8 @@
 #           kept; a value that is not a volume left alone; one set with
 #           `setting set` put on the mixer by volumed; `volume mute`;
 #   boot 2: the same disk: volumed puts 45%, muted on the mixer, and
-#           `volume` says so.
+#           `volume` says so;
+#   boot 3: the volume keys (volume-keys-1): Up, Down twice, Mute.
 set -u
 ISO=$1
 DISK=$2
@@ -16,7 +17,7 @@ LOG=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -46,8 +47,24 @@ STEPS="see~~:the,volume,is,45% ~ $(keys 'volume') ret see:volume:,45% ~ $(keys '
 DISK=$DISK KEYS="$STEPS" QEMU_ARGS="$SOUND" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
 has "$LOG.2" '^\[volumed\] the volume is 45%, muted \(kept\)$' "the volume kept in boot 1 was not put on the mixer at this start"
 has "$LOG.2" '^volume: 45%, muted$' "the mixer did not have the kept volume"
-for log in "$LOG.1" "$LOG.2"; do
+
+# The volume keys (K237, volume-keys-1): a PS/2 keyboard's, through QEMU's
+# own names for them. From 45%, muted: Up unmutes and steps to 50, Down
+# twice to 40, Mute mutes again - each written by the display to
+# audio.volume and put on the mixer by volumed.
+echo "Booting a third time: the volume keys (log: $LOG.3)..."
+STEPS="see~~:the,volume,is,45% ~ volumeup see:the,volume,is,50% ~ volumedown see:the,volume,is,45% ~ volumedown see:the,volume,is,40% ~ audiomute see:the,volume,is,40%,,muted ~ $(keys 'volume') ret see:volume:,40% ~ $(keys 'poweroff') ret"
+DISK=$DISK KEYS="$STEPS" QEMU_ARGS="$SOUND" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
+has "$LOG.3" '^\[display\] volume key: 50%$' "Volume Up did not unmute and step to 50%"
+has "$LOG.3" '^\[volumed\] the volume is 50% \(kept\)$' "the volume Volume Up set was not put on the mixer"
+has "$LOG.3" '^\[display\] volume key: 40%$' "Volume Down twice did not step to 40%"
+has "$LOG.3" '^\[display\] volume key: 40%, muted$' "Mute did not mute"
+has "$LOG.3" '^\[volumed\] the volume is 40%, muted \(kept\)$' "the muted volume was not put on the mixer"
+has "$LOG.3" '^volume: 40%, muted$' "the mixer did not have the volume the keys set"
+text "$LOG.3" | grep -aq 'volume key:.*not set' && fail "the display could not set the volume"
+
+for log in "$LOG.1" "$LOG.2" "$LOG.3"; do
     text "$log" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped"
 done
 
-echo "volumekept-test: the volume kept in settingsd, read untrusted, watched, and put on the mixer across a boot"
+echo "volumekept-test: the volume kept in settingsd, read untrusted, watched, put on the mixer across a boot, and changed by the volume keys"
