@@ -104,6 +104,61 @@ pub fn take_console_line(serial: Option<kernel64::devicetree::Serial>) {
     kprintln!("[serial] the port's interrupt {line} is the kernel's: its transmit half writes programs' output (K22)");
 }
 
+/// The CPU's ID registers as programs read them (K181): each register
+/// shown (`kernel64::aarch64::id_registers`) at the lowest any CPU has
+/// it. Every CPU notes its own as it starts (`init_cpu`); a program's
+/// `mrs` is answered from here (vectors.rs), not from the CPU it
+/// happens to run on.
+pub mod id_registers {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use kernel64::aarch64::id_registers::{lowest, shown, SHOWN};
+
+    /// Not yet noted: no shown value has all its bits set (each register
+    /// hides some fields).
+    const NONE: u64 = u64::MAX;
+    static VALUES: [AtomicU64; SHOWN.len()] = [const { AtomicU64::new(NONE) }; SHOWN.len()];
+
+    fn hardware(register: (u8, u8)) -> u64 {
+        let value: u64;
+        // SAFETY: reading an ID register at EL1 has no effect.
+        unsafe {
+            match register {
+                (4, 0) => core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) value, options(nomem, nostack)),
+                (6, 0) => core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) value, options(nomem, nostack)),
+                (6, 1) => core::arch::asm!("mrs {}, id_aa64isar1_el1", out(reg) value, options(nomem, nostack)),
+                _ => value = 0,
+            }
+        }
+        value
+    }
+
+    /// This CPU's features, lowered into what every CPU shows.
+    pub fn note_this_cpu() {
+        for (slot, &register) in VALUES.iter().zip(SHOWN.iter()) {
+            let mine = shown(register, hardware(register));
+            // Two CPUs may start at once: each lowers what the other
+            // left.
+            let mut now = slot.load(Ordering::Acquire);
+            loop {
+                let new = if now == NONE { mine } else { lowest(register, now, mine) };
+                match slot.compare_exchange(now, new, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(seen) => now = seen,
+                }
+            }
+        }
+    }
+
+    /// What a program reads from sys_reg(3, 0, 0, CRm, op2): 0 for the
+    /// registers not shown.
+    pub fn value(register: (u8, u8)) -> u64 {
+        SHOWN.iter().position(|&r| r == register).map_or(0, |n| match VALUES[n].load(Ordering::Acquire) {
+            NONE => 0,
+            value => value,
+        })
+    }
+}
+
 /// Points the CPU at the kernel's exception vectors: from here on a
 /// fault is a message rather than silence.
 pub fn init_cpu() {
@@ -114,6 +169,8 @@ pub fn init_cpu() {
         context::enable_fpu();
         // The debugger's registers unlocked, and off (K262).
         debugregs::init_this_cpu();
+        // What this CPU shows programs of its features (K181).
+        id_registers::note_this_cpu();
         // PAN (K84): the kernel touches programs' memory only through
         // its copies.
         if mmu::enable_pan() {

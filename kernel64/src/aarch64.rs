@@ -216,6 +216,12 @@ impl Syndrome {
     pub const HARDWARE_BREAKPOINT_LOWER: u8 = 0x30;
     pub const SOFTWARE_STEP_LOWER: u8 = 0x32;
     pub const WATCHPOINT_LOWER: u8 = 0x34;
+    /// An instruction the CPU does not know, or will not run here: a
+    /// program's `mrs` of an ID register, on a CPU without FEAT_IDST.
+    pub const UNKNOWN: u8 = 0x00;
+    /// A system register's access trapped (FEAT_IDST's class for a
+    /// program's `mrs` of an ID register).
+    pub const SYSTEM_REGISTER: u8 = 0x18;
 
     /// The exception class: bits 26 to 31.
     pub const fn class(self) -> u8 {
@@ -338,6 +344,109 @@ pub const fn cpu_name(midr: u64) -> &'static str {
         (0x51, _) => "a Qualcomm design",
         (0x00, 0x051) => "QEMU's own (\"max\")",
         _ => "an unknown design",
+    }
+}
+
+/// A program's read of the CPU's ID registers (K181's AArch64 half):
+/// what the kernel shows it, as Linux does.
+///
+/// A program cannot read ID_AA64ISAR0_EL1 and the rest itself: at EL0
+/// an `mrs` of the feature ID space - sys_reg(3, 0, 0, CRm, op2), CRm 1
+/// to 7 - is trapped to the kernel. With FEAT_IDST the trap says which
+/// register and which x register (class 0x18). Without it (Cortex-A72,
+/// A53 and other ARMv8.0 cores) it is "unknown" (class 0), and the
+/// instruction itself must be read. The kernel answers with each
+/// register's value as every CPU of the machine has it: only the fields
+/// a program may act on, at the lowest any CPU has (big.LITTLE's cores
+/// may differ). The rest reads 0, as Linux's do. Then the program goes
+/// on at the next instruction. A crypto library learns this way whether
+/// it may use the CPU's AES, PMULL and SHA instructions.
+pub mod id_registers {
+    /// (CRm, op2) of the registers shown, in sys_reg(3, 0, 0, CRm, op2).
+    pub const PFR0: (u8, u8) = (4, 0);
+    pub const ISAR0: (u8, u8) = (6, 0);
+    pub const ISAR1: (u8, u8) = (6, 1);
+    /// The three, in the order the kernel keeps them.
+    pub const SHOWN: [(u8, u8); 3] = [PFR0, ISAR0, ISAR1];
+
+    /// One `mrs` of the feature ID space: which register, into which x
+    /// register (31 is xzr: the value is dropped).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Read {
+        pub crm: u8,
+        pub op2: u8,
+        pub rt: u8,
+    }
+
+    /// The `mrs` of the feature ID space, or None for anything else
+    /// (a write, another register: the program ends as before).
+    fn in_space(read: bool, op0: u32, op1: u32, crn: u32, crm: u32, op2: u32, rt: u32) -> Option<Read> {
+        (read && op0 == 3 && op1 == 0 && crn == 0 && (1..=7).contains(&crm)).then_some(Read { crm: crm as u8, op2: op2 as u8, rt: rt as u8 })
+    }
+
+    /// From a trapped system register access (class 0x18): its
+    /// details' direction (bit 0, 1 a read), CRm (4:1), Rt (9:5), CRn
+    /// (13:10), Op1 (16:14), Op2 (19:17), Op0 (21:20).
+    pub fn from_trap(details: u32) -> Option<Read> {
+        let field = |at: u32, bits: u32| (details >> at) & ((1 << bits) - 1);
+        in_space(details & 1 == 1, field(20, 2), field(14, 3), field(10, 4), field(1, 4), field(17, 3), field(5, 5))
+    }
+
+    /// From the instruction itself (class 0, no FEAT_IDST). MRS is
+    /// 1101 0101 0011 o0 op1 CRn CRm op2 Rt: bits 31 to 20 fixed, op0
+    /// 2 + o0 (bit 19), op1 18:16, CRn 15:12, CRm 11:8, op2 7:5, Rt 4:0.
+    pub fn from_instruction(instruction: u32) -> Option<Read> {
+        if instruction >> 20 != 0xD53 {
+            return None;
+        }
+        let field = |at: u32, bits: u32| (instruction >> at) & ((1 << bits) - 1);
+        in_space(true, 2 + field(19, 1), field(16, 3), field(12, 4), field(8, 4), field(5, 3), field(0, 5))
+    }
+
+    /// The 4-bit fields shown of each register, as a mask; every other
+    /// field reads 0.
+    /// - PFR0: EL0 and EL1 (3:0, 7:4), FP and AdvSIMD (19:16, 23:20),
+    ///   DIT (51:48), CSV2 and CSV3 (59:56, 63:60). Not EL2 and EL3, the
+    ///   GIC, RAS, SVE (the kernel saves no SVE state: a program that
+    ///   used it would lose its registers), MPAM, AMU, RME.
+    /// - ISAR0: AES, SHA1, SHA2, CRC32, Atomic, RDM, SHA3, SM3, SM4, DP,
+    ///   FHM, TS, RNDR. Not TME or TLB (the kernel's).
+    /// - ISAR1: DPB, JSCVT, FCMA, LRCPC, FRINTTS, SB, BF16, DGH, I8MM.
+    ///   Not pointer authentication (APA, API, GPA, GPI: the kernel sets
+    ///   no keys), SPECRES, XS or LS64.
+    pub fn mask(register: (u8, u8)) -> u64 {
+        let fields: &[u32] = match register {
+            PFR0 => &[0, 1, 4, 5, 12, 14, 15],
+            ISAR0 => &[1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 15],
+            ISAR1 => &[0, 3, 4, 5, 8, 9, 11, 12, 13],
+            _ => &[],
+        };
+        fields.iter().fold(0, |mask, &field| mask | 0xF << (4 * field))
+    }
+
+    /// PFR0's FP and AdvSIMD are signed: 0xF (-1) is "none", below 0.
+    fn signed(register: (u8, u8), field: u32) -> bool {
+        register == PFR0 && (field == 4 || field == 5)
+    }
+
+    /// The value shown for `register`, from one CPU's `hardware` value.
+    pub fn shown(register: (u8, u8), hardware: u64) -> u64 {
+        hardware & mask(register)
+    }
+
+    /// Two CPUs' shown values made one: each field the lower of the two,
+    /// so a program never uses what one CPU lacks.
+    pub fn lowest(register: (u8, u8), a: u64, b: u64) -> u64 {
+        (0..16).fold(0, |value, field| {
+            let (x, y) = ((a >> (4 * field)) & 0xF, (b >> (4 * field)) & 0xF);
+            let low = if signed(register, field) {
+                // Sign-extend the 4 bits: 0xF is -1.
+                if ((x as i8) << 4 >> 4) <= ((y as i8) << 4 >> 4) { x } else { y }
+            } else {
+                x.min(y)
+            };
+            value | low << (4 * field)
+        })
     }
 }
 
@@ -468,5 +577,61 @@ mod tests {
         assert_eq!(cpu_name(0x4100_0000), "an Arm design");
         assert_eq!(cpu_name(0x000F_0510), "QEMU's own (\"max\")");
         assert_eq!(cpu_name(0x7700_0000), "an unknown design");
+    }
+
+    #[test]
+    fn a_programs_read_of_the_id_registers_is_decoded_both_ways() {
+        use super::id_registers::*;
+        // mrs x3, id_aa64isar0_el1: op0 3, op1 0, CRn 0, CRm 6, op2 0.
+        assert_eq!(from_instruction(0xD538_0603), Some(Read { crm: 6, op2: 0, rt: 3 }));
+        // mrs x0, id_aa64pfr0_el1; mrs xzr, id_aa64isar1_el1.
+        assert_eq!(from_instruction(0xD538_0400), Some(Read { crm: 4, op2: 0, rt: 0 }));
+        assert_eq!(from_instruction(0xD538_063F), Some(Read { crm: 6, op2: 1, rt: 31 }));
+        // Not the feature space: midr_el1 (CRm 0), sctlr_el1 (CRn 1),
+        // ctr_el0 (op1 3), a write (msr), not a system instruction.
+        assert_eq!(from_instruction(0xD538_0000), None);
+        assert_eq!(from_instruction(0xD538_1000), None);
+        assert_eq!(from_instruction(0xD53B_0020), None);
+        assert_eq!(from_instruction(0xD518_0603), None);
+        assert_eq!(from_instruction(0xD503_201F), None); // nop
+        // The same reads, as FEAT_IDST's trap gives them.
+        let trap = |op0: u32, op1: u32, crn: u32, crm: u32, op2: u32, rt: u32, read: u32| {
+            op0 << 20 | op2 << 17 | op1 << 14 | crn << 10 | rt << 5 | crm << 1 | read
+        };
+        assert_eq!(from_trap(trap(3, 0, 0, 6, 0, 3, 1)), Some(Read { crm: 6, op2: 0, rt: 3 }));
+        assert_eq!(from_trap(trap(3, 0, 0, 7, 2, 9, 1)), Some(Read { crm: 7, op2: 2, rt: 9 }));
+        assert_eq!(from_trap(trap(3, 0, 0, 6, 0, 3, 0)), None, "a write");
+        assert_eq!(from_trap(trap(3, 0, 0, 0, 0, 3, 1)), None, "midr_el1");
+        assert_eq!(from_trap(trap(3, 3, 0, 0, 1, 3, 1)), None, "ctr_el0");
+    }
+
+    #[test]
+    fn only_the_fields_a_program_may_use_are_shown() {
+        use super::id_registers::*;
+        // QEMU's cortex-a72: ID_AA64ISAR0_EL1 0x11120 - AES with PMULL
+        // (2), SHA1, SHA2, CRC32: all shown.
+        assert_eq!(shown(ISAR0, 0x0001_1120), 0x0001_1120);
+        // TLB (59:56) and TME (27:24) hidden.
+        assert_eq!(shown(ISAR0, 0x0200_0000_0F00_0000 | 0x20), 0x20);
+        // PFR0 with SVE (35:32) and the GIC (27:24): neither shown; FP,
+        // AdvSIMD, EL0 and EL1 are.
+        assert_eq!(shown(PFR0, 0x0000_0001_0100_0011), 0x11);
+        // Pointer authentication hidden; JSCVT and LRCPC shown.
+        assert_eq!(shown(ISAR1, 0x0010_1110 | 0x0100_0000 | 0x10 | 0x100), 0x0010_1000);
+        // Registers not shown read 0.
+        assert_eq!(shown((5, 0), u64::MAX), 0);
+        assert_eq!(shown((7, 2), u64::MAX), 0);
+    }
+
+    #[test]
+    fn two_cpus_show_what_both_have() {
+        use super::id_registers::*;
+        // One core with SHA3 (35:32) and AES 2, one with AES 1 only.
+        assert_eq!(lowest(ISAR0, 0x1_0000_0020, 0x10), 0x10);
+        // FP: 1 (with half precision) and 0 (plain) -> 0; 0 and 0xF
+        // (none) -> 0xF, since 0xF is -1.
+        assert_eq!(lowest(PFR0, 0x1_0000, 0x0_0000), 0);
+        assert_eq!(lowest(PFR0, 0x0_0000, 0xF_0000), 0xF_0000);
+        assert_eq!(lowest(PFR0, 0x11_0011, 0x11_0011), 0x11_0011);
     }
 }

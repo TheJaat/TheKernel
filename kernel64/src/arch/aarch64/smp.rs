@@ -442,6 +442,10 @@ extern "C" fn secondary_main(index: u64) -> ! {
         vectors::init();
         // The debugger's registers unlocked, and off (K262).
         super::debugregs::init_this_cpu();
+        // Its features into what programs are shown (K181). The CPUs
+        // start before the first program; one brought back later
+        // (K256) is the same CPU, with the same features.
+        super::id_registers::note_this_cpu();
         // PAN, as on the boot CPU (K84).
         let _ = super::mmu::enable_pan();
         mmu::low_half_off();
