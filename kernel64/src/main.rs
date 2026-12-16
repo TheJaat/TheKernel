@@ -165,6 +165,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Interrupts: find the controllers, set them up, switch on.
     kprintln!();
     let madt = read_madt(info.acpi_rsdp);
+    // The DMAR's word on the x2APIC (sched-27), before the APICs' mode
+    // is chosen.
+    #[cfg(target_arch = "x86_64")]
+    arch::platform::read_x2apic_opt_out(info.acpi_rsdp);
     let ids: alloc::vec::Vec<u32> = madt.processors.iter().filter(|p| p.enabled).map(|p| p.apic_id).collect();
     kprintln!("[acpi] {} CPU(s), APIC ids {ids:?}", ids.len());
     // SAFETY: once, on the boot CPU, interrupts still disabled.
@@ -1189,11 +1193,17 @@ fn options(line: &str) {
         selftest::set_quick();
         kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
     }
-    // The x2APIC where the CPU has one (sched-14, K252): to compare the
-    // two modes on one build. Read before the interrupts are set up.
+    // The APICs' mode (sched-14, sched-27, K252): the x2APIC is the
+    // default where the CPU has one; `apic=xapic` is the way back for a
+    // PC whose x2APIC misbehaves, `apic=x2apic` overrides the DMAR's
+    // opt-out. Read before the interrupts are set up.
     #[cfg(target_arch = "x86_64")]
-    if line.split_ascii_whitespace().any(|word| word == "apic=x2apic") {
-        arch::platform::ask_for_x2apic();
+    for word in line.split_ascii_whitespace() {
+        match word {
+            "apic=x2apic" => arch::platform::ask_for_apic_mode(true),
+            "apic=xapic" => arch::platform::ask_for_apic_mode(false),
+            _ => {}
+        }
     }
 }
 

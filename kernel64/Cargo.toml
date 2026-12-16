@@ -42,10 +42,13 @@ e1000 = { path = "../../e1000" }
 # for it at run time (K161). Not for x86_64, whose pages are 4 KiB.
 pages-16k = []
 pages-64k = []
-# The x2APIC on x86 wherever the CPU has one (sched-14, K252), as the
-# command line's `apic=x2apic` asks: for the night's comparison,
-# `make schedbench64-test KERNEL64_FEATURES=x2apic`, through any loader.
+# The APICs' mode on x86, as the command line's `apic=x2apic` and
+# `apic=xapic` ask, for boots with no command line (the BIOS loader):
+# since sched-27 the x2APIC is the default wherever the CPU has one, so
+# `x2apic` only overrides a DMAR's opt-out, and `xapic` is the way to
+# measure the old mode (`make schedbench64-test KERNEL64_FEATURES=xapic`).
 x2apic = []
+xapic = []
 # Frames zeroed ahead by idle CPUs (spawn-6, K212): off by default - the
 # gain measured under 0.2 % of a small program's start, and a frame zeroed
 # ahead is cold in the cache. On for a measuring run:
