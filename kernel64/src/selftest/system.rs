@@ -361,8 +361,14 @@ pub fn serial() {
     }
     let line = b"[selftest] serial: this line went out through the port's transmit interrupt (K22)\n";
     crate::console::write_later(0, line);
+    // Up to 5 s, though the line takes 0 or 1 ticks: the port drains
+    // only as fast as the host takes its bytes, and a busy host has held
+    // the serial back end still for 550 ms (update64 in full-test-fixes-1's
+    // full test, which then failed here at the old 50 ticks). A transmit
+    // interrupt that never comes still fails, 5 s later (stall-tests-1).
+    const WAIT_TICKS: u64 = 500;
     let mut waited = 0;
-    while crate::console::transmit_counts().1 - written < line.len() as u64 && waited < 50 {
+    while crate::console::transmit_counts().1 - written < line.len() as u64 && waited < WAIT_TICKS {
         threads::sleep(1);
         waited += 1;
     }
