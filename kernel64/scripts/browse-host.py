@@ -24,10 +24,19 @@ answers that end by closing.
     /big         two megabytes and a byte: more than a page may be
     /slow        nothing for fifteen seconds: longer than browse waits
     /loop        302 to itself: more redirects than browse follows
+    /gz          a page in gzip (Content-Encoding), if the request's
+                 Accept-Encoding has gzip; the header is logged as
+                 "ACCEPT-ENCODING ..." (browse-gzip-1)
+    /deflate     a page in deflate (a zlib stream)
+    /bomb        3 MiB of spaces in gzip, 3 KiB on the wire: more than a
+                 page may be, once undone
+    /br          Content-Encoding: br, which browse cannot read
 """
 
+import gzip
 import html
 import sys
+import zlib
 import threading
 import time
 import urllib.parse
@@ -71,6 +80,9 @@ class Handler(BaseHTTPRequestHandler):
             if cookie:
                 log.write(f"COOKIE {cookie}\n")
             peers.write(f"{self.client_address[1]} {self.path}\n")
+            encodings = self.headers.get("Accept-Encoding")
+            if encodings and self.path in ("/gz", "/deflate"):
+                log.write(f"ACCEPT-ENCODING {encodings}\n")
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -121,6 +133,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, b"late", extra=[("Connection", "close")])
             elif url.path == "/loop":
                 self.send(302, b"", extra=[("Location", "/loop")])
+            elif url.path == "/gz":
+                page = b"<!doctype html><title>Gzipped - TheTaaJ</title><p>" + b"Squeezed for the wire. " * 2000
+                if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                    self.send(200, gzip.compress(page, mtime=0), extra=[("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")])
+                else:
+                    self.send(200, b"<!doctype html><title>Not gzipped - TheTaaJ</title>")
+            elif url.path == "/deflate":
+                page = b"<!doctype html><title>Deflated - TheTaaJ</title><p>" + b"Deflated for the wire. " * 500
+                self.send(200, zlib.compress(page), extra=[("Content-Encoding", "deflate")])
+            elif url.path == "/bomb":
+                self.send(200, gzip.compress(b" " * (3 << 20), mtime=0), extra=[("Content-Encoding", "gzip")])
+            elif url.path == "/br":
+                self.send(200, b"\x0b\x02\x80hello\x03", extra=[("Content-Encoding", "br")])
             else:
                 self.send(404, b"<!doctype html><title>Not here</title>")
         except (BrokenPipeError, ConnectionResetError):

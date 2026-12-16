@@ -39,6 +39,9 @@
 #     q
 #   browse https://taaj.test:RSA_PORT/index.html     the RSA chain
 #     q
+#   browse http://10.0.2.2:PORT/gz, /deflate, /bomb, /br   compressed
+#     bodies (browse-gzip-1): two pages undone (q); a bomb refused and
+#     an encoding it cannot read said (browse ends by itself: no q)
 
 set -u
 IMAGE=$1
@@ -118,7 +121,11 @@ tab see:link,4: ret see:more,than,5,redirects \
 tab see:field,3: $(keys me) ret see:Home:,me \
 q see:[browse],quit \
 $(keys "browse https://taaj.test:$tls_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit \
-$(keys "browse https://taaj.test:$rsa_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit ~"
+$(keys "browse https://taaj.test:$rsa_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit \
+$(keys "browse http://10.0.2.2:$port/gz") ret see:Gzipped,-,TheTaaJ q next:[browse],quit \
+$(keys "browse http://10.0.2.2:$port/deflate") ret see:Deflated,-,TheTaaJ q next:[browse],quit \
+$(keys "browse http://10.0.2.2:$port/bomb") ret next:/bomb: ~ \
+$(keys "browse http://10.0.2.2:$port/br") ret next:/br: ~"
 
 echo "Booting x86_64 on QEMU's own network, browsing this host's servers (log: $LOG)..."
 DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
@@ -151,6 +158,11 @@ said "\\[browse\\] fetched https://taaj\\.test:$tls_port/index\\.html: 200" "bro
 said "\\[browse\\] https://taaj\\.test:$tls_port/index\\.html: \"Secure - TheTaaJ\"" "browse did not show the page fetched over HTTPS"
 said "\\[browse\\] fetched https://taaj\\.test:$rsa_port/index\\.html: 200" "browse did not fetch the page over HTTPS with an RSA chain (s_server: $LOG.rsa)"
 said "\\[browse\\] https://taaj\\.test:$rsa_port/index\\.html: \"Secure - TheTaaJ\"" "browse did not show the page fetched with an RSA chain"
+grep -qx 'ACCEPT-ENCODING gzip, deflate' "$LOG.host" || fail "browse did not ask for gzip and deflate"
+said "\\[browse\\] http://10\\.0\\.2\\.2:$port/gz: \"Gzipped - TheTaaJ\", 46[0-9]{3} bytes" "browse did not undo the gzip page (46 kB of text from a few hundred bytes)"
+said "\\[browse\\] http://10\\.0\\.2\\.2:$port/deflate: \"Deflated - TheTaaJ\"" "browse did not undo the deflate page"
+said "\\[browse\\] cannot read http://10\\.0\\.2\\.2:$port/bomb: larger than this reader takes" "browse did not refuse 3 MiB undone from 3 KiB"
+said "\\[browse\\] cannot read http://10\\.0\\.2\\.2:$port/br: sent in an encoding browse cannot read \\(br\\)" "browse did not say it cannot read br"
 said "\\[browse\\] form 2 sent by POST: http://10\\.0\\.2\\.2:$port/login, 7 bytes" "the login form was not sent by POST (K235)"
 grep -qx 'POST /login' "$LOG.host" || fail "the host was not sent POST /login"
 grep -qx 'BODY user=me' "$LOG.host" || fail "the POST's body was not user=me"
