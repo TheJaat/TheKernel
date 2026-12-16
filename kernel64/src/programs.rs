@@ -181,6 +181,9 @@ pub static USBAUDIO: &[u8] = program!("usbaudio");
 pub static GPU: &[u8] = program!("gpu");
 /// QEMU's standard VGA's driver (K217): the screen's mode, when asked.
 pub static BOCHS: &[u8] = program!("bochs");
+/// The TPM's driver (tpmd-1, K182): its FIFO registers, from ACPI's
+/// TPM2 - started where the kernel found one (a PC's, so far).
+pub static TPMD: &[u8] = program!("tpmd");
 /// The sound card's driver (K47): an HD Audio controller.
 pub static AUDIO: &[u8] = program!("audio");
 /// The audio service (K47): several programs' sound mixed for the
@@ -303,6 +306,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
+    ("tpmd", TPMD),
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("edu", EDU),
@@ -363,6 +367,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
+    ("tpmd", TPMD),
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("edu", EDU),
