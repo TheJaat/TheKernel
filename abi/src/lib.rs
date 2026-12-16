@@ -4833,6 +4833,78 @@ pub mod audio {
     pub const VOLUME_ALL: u8 = 0;
     pub const VOLUME_STREAM: u8 = 1;
 
+    /// The setting the whole sound's volume is kept in (K237,
+    /// volume-kept-1): settingsd's `audio.volume`, `LEVEL` or `LEVEL
+    /// muted`. Written by the `volume` command (and the volume keys),
+    /// read and watched by `volumed`, which puts it on the mixer.
+    pub const KEPT_VOLUME: &str = "audio.volume";
+
+    /// `audio.volume`'s value read: `(level, muted)`, or None if it is
+    /// not one. Read untrusted - the file is anyone's who may change
+    /// settings: a level of 0 to 100 in digits, alone or with ` muted`
+    /// after one space, nothing else.
+    pub fn parse_kept_volume(text: &str) -> Option<(u8, bool)> {
+        let (level, muted) = match text.split_once(' ') {
+            Some((level, "muted")) => (level, true),
+            Some(_) => return None,
+            None => (text, false),
+        };
+        if level.is_empty() || level.len() > 3 || !level.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let level: u8 = level.parse().ok()?;
+        (level <= 100).then_some((level, muted))
+    }
+
+    /// The value written for `(level, muted)`: `parse_kept_volume` reads
+    /// it back. At most 10 bytes ("100 muted").
+    pub fn kept_volume(level: u8, muted: bool, out: &mut [u8; 10]) -> &str {
+        let level = level.min(100);
+        let mut n = 0;
+        if level >= 100 {
+            out[n] = b'1';
+            n += 1;
+        }
+        if level >= 10 {
+            out[n] = b'0' + level / 10 % 10;
+            n += 1;
+        }
+        out[n] = b'0' + level % 10;
+        n += 1;
+        if muted {
+            out[n..n + 6].copy_from_slice(b" muted");
+            n += 6;
+        }
+        core::str::from_utf8(&out[..n]).unwrap_or("100")
+    }
+
+    #[cfg(test)]
+    mod kept_volume_tests {
+        use super::{kept_volume, parse_kept_volume};
+
+        #[test]
+        fn a_kept_volume_is_read_back_as_written() {
+            let mut out = [0; 10];
+            for level in 0..=100 {
+                for muted in [false, true] {
+                    assert_eq!(parse_kept_volume(kept_volume(level, muted, &mut out)), Some((level, muted)));
+                }
+            }
+            assert_eq!(kept_volume(7, false, &mut out), "7");
+            assert_eq!(kept_volume(100, true, &mut out), "100 muted");
+        }
+
+        #[test]
+        fn anything_else_is_not_a_volume() {
+            for text in ["", " ", "muted", "101", "1000", "-1", "+5", "70 ", " 70", "70  muted", "70 Muted", "70 mute", "7O", "70 muted x", "0x10"] {
+                assert_eq!(parse_kept_volume(text), None, "{text:?}");
+            }
+            assert_eq!(parse_kept_volume("0"), Some((0, false)));
+            assert_eq!(parse_kept_volume("070"), Some((70, false)));
+            assert_eq!(parse_kept_volume("100 muted"), Some((100, true)));
+        }
+    }
+
     pub const OK: u8 = 0;
     /// A rate or a number of channels the card cannot play.
     pub const UNSUPPORTED: u8 = 1;
