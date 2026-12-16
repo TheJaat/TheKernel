@@ -14,6 +14,11 @@
 #                            60 threads of 8 MiB stacks, a big malloc
 #                            ("bigmem: N checks, all passed")
 #   bigmem big               touches 3 GiB, and gives it back
+#   bigmem shoot-many        bigmem shoot (below), 64 pages unmapped at once (more
+#                            than AArch64 forgets one by one)
+#   bigmem walk              1.5 GiB touched, then mprotect, MADV_DONTNEED
+#                            and munmap over all of it, each timed
+#                            (K?-long-unmap)
 #   bigmem faults            4 threads touch 256 MiB each at once (K69):
 #                            timed, not judged
 #   with programs bigmem limit
@@ -67,10 +72,12 @@ fi
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with files bigmem') ret ~~ ~~"
 steps="$steps $(keys 'echo == big ==') ret ~ $(keys 'bigmem big') ret ~~ ~~ ~~"
+steps="$steps $(keys 'echo == walk ==') ret ~ $(keys 'bigmem walk') ret see~~:page,right ~"
 steps="$steps $(keys 'echo == faults ==') ret ~ $(keys 'bigmem faults') ret ~~"
 steps="$steps $(keys 'echo == limit ==') ret ~ $(keys 'with programs bigmem limit') ret ~~"
 steps="$steps $(keys 'echo == overflow ==') ret ~ $(keys 'bigmem overflow') ret ~"
 steps="$steps $(keys 'echo == shoot ==') ret ~ $(keys 'bigmem shoot') ret ~"
+steps="$steps $(keys 'echo == shoot-many ==') ret ~ $(keys 'bigmem shoot-many') ret ~"
 steps="$steps $(keys 'echo == exhaust ==') ret ~ $(keys 'bigmem hold &') ret see:holding"
 steps="$steps $(keys 'bigmem exhaust') ret ~~ $(keys 'wait') ret ~~"
 [ -n "$BIGOBJ" ] && steps="$steps $(keys 'echo == object ==') ret ~ $(keys 'bigobj') ret ~~"
@@ -104,6 +111,8 @@ has checks "^bigmem: $CHECKS checks, all passed$" "the $CHECKS checks in bigmem.
 has checks '"bigmem" exited with code 0' "bigmem did not exit with code 0"
 has big '^bigmem: touched 3072 MiB in .*every page kept its word: yes; after munmap: 0 MiB$' "3 GiB were not touched, kept and given back"
 has big '"bigmem" exited with code 0' "bigmem big did not exit with code 0"
+has walk '^bigmem: walk: every page right$' "mprotect, MADV_DONTNEED or munmap over 1.5 GiB touched did not keep or give back every page"
+has walk '"bigmem" exited with code 0' "bigmem walk did not exit with code 0"
 has faults '^bigmem: 4 threads touched 1024 MiB at once' "bigmem faults did not run its 4 threads"
 has limit '^bigmem: limit lowered to 64 MiB, raising it refused$' "the limit was not lowered, or was raised"
 has limit '^bigmem: my limit is 64 MiB$' "the program bigmem started did not get its lowered limit"
@@ -123,12 +132,15 @@ if [ -n "$BIGOBJ" ]; then
 fi
 part overflow | grep -aq 'out of memory' && fail "a stack overflow was taken for running out of memory"
 has shoot '"bigmem" killed: ' "the reader of an unmapped page went on"
+has shoot-many '^bigmem: unmapping 64 pages' "bigmem shoot-many did not unmap its 64 pages"
+has shoot-many '"bigmem" killed: ' "the reader of a page unmapped with 63 others went on (long-unmap-3: the tag's entries not forgotten on every CPU)"
 has after '^bigmem: my limit is [0-9]{4} MiB$' "a program afterwards did not get the machine's limit"
 grep -aq 'not reached' "$WORK/log" && fail "$(grep -a 'not reached' "$WORK/log" | head -1)"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the kernel failed"
 
 part big | grep -a '^bigmem: touched'
+part walk | grep -aE '^bigmem: walk: |had no tick'
 part faults | grep -a '^bigmem: [0-9]* threads touched'
 part checks | grep -a '^bigmem: 60 threads'
 echo "a bigger machine ($ARCH, 4 GB): $CHECKS checks of reserved memory, mmap and big stacks passed; 3 GiB touched and given back; a lowered limit was inherited and ended the program at 64 MiB; a stack overflow and a read of a page unmapped on another CPU both ended the program; the machine run out of memory: the pressure signal came, the program was ended, the kernel lived on"
