@@ -132,9 +132,9 @@ keys() {
 flags() { # flags MACHINE INCLUDE
     case $1 in
         x86_64) echo "--target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
-                     "-fstack-protector-strong -Xclang -fstack-clash-protection -fno-pic -mno-red-zone -nostdlibinc -isystem $2 -fno-ident" ;;
+                     "-fstack-protector-strong -Xclang -fstack-clash-protection -fPIE -mno-red-zone -nostdlibinc -isystem $2 -fno-ident" ;;
         aarch64) echo "--target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
-                      "-fstack-protector-strong -Xclang -fstack-clash-protection -fno-pic -nostdlibinc -isystem $2 -fno-ident" ;;
+                      "-fstack-protector-strong -Xclang -fstack-clash-protection -fPIE -nostdlibinc -isystem $2 -fno-ident" ;;
     esac
 }
 OTHER=aarch64
@@ -186,12 +186,15 @@ flags "$OTHER" /include > "$WORK/oflags"
 "$TFSTOOL" put "$DISK" oflags "$WORK/oflags" > /dev/null || fail "cannot put oflags on the disk"
 echo "$sources" > "$WORK/sources"
 "$TFSTOOL" put "$DISK" sources "$WORK/sources" > /dev/null || fail "cannot put sources on the disk"
-# The build's linker options (TAAJ_LDFLAGS, and for AArch64 the 4 KiB
-# pages of TAAJ_A64_LDFLAGS), and what they name.
-echo "-static -nostdlib --gc-sections -s -T user.ld" > "$WORK/ldflags"
+# The build's linker options (TAAJ_LDFLAGS with TAAJ_PIE_LDFLAGS - the
+# programs are static-PIE since aslr-c-1 - and for AArch64 the 4 KiB
+# pages of TAAJ_A64_LDFLAGS), and what they name. (Still -fno-pic and a
+# fixed address here, bin/chello2 was not the build's chello: clang64-test
+# of the full test of 2026-12-16.)
+echo "-static -nostdlib --gc-sections -s -T user.ld -pie --no-dynamic-linker -z text" > "$WORK/ldflags"
 [ "$ARCH" = aarch64 ] && echo "-z max-page-size=4096 --defsym=TAAJ_SEGMENT_SPACING=0x10000" >> "$WORK/ldflags"
 "$TFSTOOL" put "$DISK" ldflags "$WORK/ldflags" > /dev/null || fail "cannot put ldflags on the disk"
-echo "-static -nostdlib -Wl,--gc-sections -s -T user.ld" > "$WORK/lflags"
+echo "-static -nostdlib -Wl,--gc-sections -s -T user.ld -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,text" > "$WORK/lflags"
 [ "$ARCH" = aarch64 ] && echo "-Wl,-z,max-page-size=4096 -Wl,--defsym=TAAJ_SEGMENT_SPACING=0x10000" >> "$WORK/lflags"
 "$TFSTOOL" put "$DISK" lflags "$WORK/lflags" > /dev/null || fail "cannot put lflags on the disk"
 "$TFSTOOL" put "$DISK" user.ld "$ROOT/user/user.ld" > /dev/null || fail "cannot put user.ld on the disk"

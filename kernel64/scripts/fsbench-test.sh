@@ -77,7 +77,11 @@ for arch in x86_64 aarch64; do
         for log in "$T" "$T.mount"; do
             [ -f "$log" ] || fail "no log $log"
             tr -d '\r' < "$log" > "$log.text"
-            grep -aq '^== end ==$' "$log.text" || fail "$log: the steps did not all run"
+            # At a line's start, or after the prompt: typed before the
+            # shell was ready, the echo can split the line and the answer
+            # land on the prompt's ("taaj:/> == end ==", AArch64 on one
+            # CPU, the full test of 2026-12-16).
+            grep -aEq '(^|> )== end ==$' "$log.text" || fail "$log: the steps did not all run"
             grep -aEq 'fsbench: FAILED|fsbench: this program|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$log.text" \
                 && fail "$log: $(grep -aE 'fsbench: FAILED|fsbench: this|PANIC|EXCEPTION|STOPPED' "$log.text" | head -1)"
         done

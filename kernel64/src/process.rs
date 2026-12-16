@@ -949,7 +949,20 @@ pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
     }
     let process = current().ok_or(Error::InvalidArgument)?;
     let usual = if writable { Access::ReadWrite } else { Access::Read };
-    let start = process.mappings.lock().allocate(size, Mapping::Reserved(Protections::new(usual)));
+    // A big reservation (64 MiB or more: a heap's arena, a big mmap) on
+    // a 2 MiB boundary, as map_memory's objects (K93): its touches are
+    // then filled a big page at a time from its first byte. Page-aligned,
+    // its first part-window was filled 4 KiB at a time and the window
+    // holding a touch's end whole, 2 MiB more than touched - once
+    // aslr-c-1 put C programs at random pages, the free space after them
+    // was rarely on a boundary (bigmem64-test: "touching 64 MiB took
+    // 67588 KiB", the full test of 2026-12-16). Not a thread's stack (8
+    // MiB): aligned, its top window is wholly inside it, and the first
+    // push took a whole big page - 60 threads' stacks 120 MiB, not 388
+    // KiB (bigmem's stacks check, when every reservation from 2 MiB up
+    // was aligned).
+    let align = if size >= 32 * BIG { BIG } else { PAGE_SIZE };
+    let start = process.mappings.lock().allocate_aligned(size, align, Mapping::Reserved(Protections::new(usual)));
     start.ok_or(Error::OutOfMemory)
 }
 

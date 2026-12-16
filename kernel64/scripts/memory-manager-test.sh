@@ -69,7 +69,10 @@ part three | grep -aq "memuser: has what the ended ones had, 100 MiB" || fail "p
 # A system call that found no memory waited, and went on: memd ended the
 # quiet holder (not the caller, which asked for far less), and the
 # kernel's own line says the call waited.
-part calls | grep -aq '^memuser: holding [0-9]* MiB, memory low' || fail "part calls: the holder did not take memory until it ran low"
+# (No "^": the holder runs in the background, and its line can land
+# after the shell's prompt - "taaj:/> memuser: holding 207 MiB", AArch64
+# in the full test of 2026-12-16; bigmem-test's hold does the same.)
+part calls | grep -aq 'memuser: holding [0-9]* MiB, memory low' || fail "part calls: the holder did not take memory until it ran low"
 part calls | grep -aq '^memuser: call: RANDOM refused' && fail "part calls: a system call was refused memory instead of waiting: $(part calls | grep -a 'RANDOM refused')"
 [ "$(part calls | grep -acE "$chosen")" = 1 ] || fail "part calls: memd did not end the holder, once"
 part calls | grep -aq '^memuser: call: 32 MiB written by the kernel, every page' || fail "part calls: the system calls did not all finish"
