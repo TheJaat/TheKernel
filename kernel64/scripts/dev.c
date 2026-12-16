@@ -9,6 +9,10 @@
  *   devtest zero             exits 0 if /dev/zero reads zeros
  *   devtest boxed            in a tree of its own: exits 0 if /dev is
  *                            not reachable from there
+ *   devtest notty            its input a pipe holding "secret": exits
+ *                            0 if /dev/tty to read is ENXIO, to write
+ *                            the screen, and getpass NULL with ENXIO,
+ *                            the pipe left unread (j65-tty-1)
  *
  * The program is devtest, not dev: a file "dev" in the root would be
  * hidden under the mount. */
@@ -16,6 +20,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
@@ -84,6 +89,52 @@ static int child(char **argv, const char *root)
     return WEXITSTATUS(status);
 }
 
+/* A child whose standard input is a pipe holding `text`: its exit code,
+ * or -1. */
+static int child_reading(char **argv, const char *text)
+{
+    int ends[2];
+    if (pipe(ends) != 0)
+        return -1;
+    ssize_t length = (ssize_t)strlen(text);
+    int written = write(ends[1], text, length) == length;
+    close(ends[1]);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[0], 0);
+    pid_t pid;
+    int started = written && posix_spawnp(&pid, "devtest", &actions, NULL, argv, environ) == 0;
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[0]);
+    int status;
+    if (!started || waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+        return -1;
+    return WEXITSTATUS(status);
+}
+
+/* With no keyboard (its input the pipe child_reading gives): 0, or the
+ * number of the first thing that was not as it should be. */
+static int without_a_terminal(void)
+{
+    errno = 0;
+    if (open("/dev/tty", O_RDWR) != -1 || errno != ENXIO)
+        return 2; /* read and write: no terminal to read */
+    errno = 0;
+    if (open("/dev/tty", O_RDONLY) != -1 || errno != ENXIO)
+        return 3;
+    int screen = open("/dev/tty", O_WRONLY);
+    if (screen < 0)
+        return 4; /* the screen is there all the same */
+    close(screen);
+    errno = 0;
+    if (getpass("not asked: ") != NULL || errno != ENXIO)
+        return 5; /* a password is not read from a pipe */
+    char got[16] = {0};
+    if (read(0, got, sizeof got - 1) != 7 || strcmp(got, "secret\n") != 0)
+        return 6; /* and the pipe was left as it was */
+    return 0;
+}
+
 static void the_devices(void)
 {
     struct stat status;
@@ -145,6 +196,17 @@ static void the_programs_own(void)
     int tty = open("/dev/tty", O_WRONLY);
     check(tty > 2 && isatty(tty), "/dev/tty: the screen, and a terminal");
     close(tty);
+    /* Started at the shell, this program's input is the keyboard. */
+    tty = open("/dev/tty", O_RDWR);
+    const char *said = "dev: written to /dev/tty, opened to read and write\n";
+    check(tty > 2 && isatty(tty) && (fcntl(tty, F_GETFL) & O_ACCMODE) == O_RDWR, "/dev/tty read-write: the terminal, O_RDWR");
+    check(write(tty, said, strlen(said)) == (ssize_t)strlen(said), "it writes to the screen");
+    struct pollfd watched = {tty, POLLOUT, 0};
+    check(poll(&watched, 1, 0) == 1 && (watched.revents & POLLOUT), "and polls writable");
+    close(tty);
+    tty = open("/dev/tty", O_RDONLY);
+    check(tty > 2 && isatty(tty), "/dev/tty to read: the keyboard");
+    close(tty);
     int in = open("/dev/stdin", O_RDONLY);
     check(in > 2, "/dev/stdin opens");
     close(in);
@@ -158,6 +220,8 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "boxed") == 0)
         return access("/dev/null", F_OK) == 0 ? 1 : 0;
+    if (argc == 2 && strcmp(argv[1], "notty") == 0)
+        return without_a_terminal();
 
     the_devices();
     the_programs_own();
@@ -167,6 +231,10 @@ int main(int argc, char **argv)
     char *boxed[] = {"devtest", "boxed", NULL};
     check(child(boxed, "devbox") == 0, "a child in a tree of its own has none");
     rmdir("devbox");
+    char *notty[] = {"devtest", "notty", NULL};
+    int code = child_reading(notty, "secret\n");
+    errno = code;
+    check(code == 0, "with a pipe for its input: no /dev/tty to read, and getpass reads no pipe (errno: the step)");
     if (failures == 0)
         printf("dev: %d checks, all passed\n", checks);
     else
