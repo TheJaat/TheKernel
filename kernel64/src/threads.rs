@@ -718,6 +718,8 @@ fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
     // A CPU switched off is not interrupted (K256): it would not hear.
     let cpus = policy.take_pokes().without(cpu).difference(&HOTPLUG.off());
     if !cpus.is_empty() {
+        // Each CPU interrupted, for `trace -w` (K252).
+        cpus.iter().for_each(|other| crate::tracing::point(abi::trace::kind::POKE, other as u64));
         arch::interrupt_controller().send(cpus, arch::irq::CrossCpu::Reschedule);
     }
 }

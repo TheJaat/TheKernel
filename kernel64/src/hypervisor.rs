@@ -74,6 +74,24 @@ pub const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
 pub const PVCLOCK_TSC_STABLE: u8 = 1 << 0;
 pub const KVM_VENDOR: &[u8; 12] = b"KVMKVMKVM\0\0\0";
 
+/// KVM's paravirtual end of interrupt (K252, sched-28), EAX bit 6 of
+/// its leaf of features. Each vCPU may give KVM a zeroed 4-byte word
+/// (`MSR_KVM_PV_EOI_EN`: its physical address, bit 0 to enable). When
+/// KVM injects an interrupt whose end needs no write to the APIC, it
+/// sets the word's bit 0; the interrupt's end then clears the bit - in
+/// one instruction, as KVM may change it at any instruction boundary -
+/// instead of writing the APIC's EOI register, a VM exit (3.6 µs on
+/// this PC's nested KVM: every interrupt paid it). Writing the APIC
+/// anyway is always correct (KVM's documentation, msr.rst).
+pub const KVM_FEATURE_PV_EOI: u32 = 1 << 6;
+pub const MSR_KVM_PV_EOI_EN: u32 = 0x4b56_4d04;
+
+/// Whether KVM offers its paravirtual end of interrupt: a hypervisor
+/// present, it is KVM, and its leaf of features has the bit.
+pub fn has_pv_eoi(leaf1_ecx: u32, top: Answer, features: Answer) -> bool {
+    leaf1_ecx & HYPERVISOR_PRESENT != 0 && &vendor(top) == KVM_VENDOR && top.eax >= KVM_FEATURES_LEAF && features.eax & KVM_FEATURE_PV_EOI != 0
+}
+
 /// Whether KVM offers kvmclock: a hypervisor present, it is KVM, and its
 /// leaf of features has the new clock source.
 pub fn has_kvmclock(leaf1_ecx: u32, top: Answer, features: Answer) -> bool {
@@ -141,6 +159,20 @@ mod tests {
         assert_eq!(timing(leaf(3_000_000, 3_000_000)), None); // bus = TSC
         assert_eq!(timing(leaf(2_000_000, 1_000_000)), Some((2_000_000_000, 1_000_000_000)));
     }
+    #[test]
+    fn kvm_pv_eoi_only_where_kvm_offers_it() {
+        let features = |eax| Answer { eax, ebx: 0, ecx: 0, edx: 0 };
+        let kvm = named(KVM_VENDOR, KVM_FEATURES_LEAF);
+        // A KVM offering kvmclock (bits 0, 3), PV EOI (6) and others.
+        assert!(has_pv_eoi(HYPERVISOR_PRESENT, kvm, features(0x0100_7efb)));
+        assert!(!has_pv_eoi(HYPERVISOR_PRESENT, kvm, features(0x0100_7efb & !KVM_FEATURE_PV_EOI)));
+        // No hypervisor bit; another hypervisor with the same bit set;
+        // a KVM without its leaf of features.
+        assert!(!has_pv_eoi(0, kvm, features(KVM_FEATURE_PV_EOI)));
+        assert!(!has_pv_eoi(HYPERVISOR_PRESENT, named(b"Microsoft Hv", KVM_FEATURES_LEAF), features(KVM_FEATURE_PV_EOI)));
+        assert!(!has_pv_eoi(HYPERVISOR_PRESENT, named(KVM_VENDOR, 0x4000_0000), features(KVM_FEATURE_PV_EOI)));
+    }
+
     #[test]
     fn kvmclock_rate() {
         // This PC's host: 2918.4 MHz, which KVM scales with shift -1 and

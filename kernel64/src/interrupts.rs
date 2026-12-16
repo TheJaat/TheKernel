@@ -84,6 +84,8 @@ static POKES: AtomicU64 = AtomicU64::new(0);
 /// count it: `interrupt_done` does the choosing.
 pub fn poked() {
     POKES.fetch_add(1, Ordering::Relaxed);
+    // The other end of a `POKE` (K252, `trace -w`).
+    crate::tracing::point(abi::trace::kind::POKED, 0);
 }
 
 pub fn pokes() -> u64 {

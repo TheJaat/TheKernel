@@ -76,6 +76,13 @@ pub mod kind {
     /// time from here to its `SWITCH` is the page-table switch (K254,
     /// asked for by K251).
     pub const CHOSEN: u16 = 10;
+    /// This CPU interrupted another so that it chooses again (a
+    /// reschedule IPI, K252): the other CPU's number. One event for each
+    /// CPU interrupted.
+    pub const POKE: u16 = 11;
+    /// This CPU took such an interrupt, before it chooses: value 0. From
+    /// a `POKE` to here is the interrupt's way between the CPUs.
+    pub const POKED: u16 = 12;
 
     /// Its name, for showing.
     pub fn name(kind: u16) -> &'static str {
@@ -90,6 +97,8 @@ pub mod kind {
             IPC => "ipc",
             SYSCALL_END => "return",
             CHOSEN => "chosen",
+            POKE => "poke",
+            POKED => "poked",
             _ => "?",
         }
     }
@@ -509,6 +518,100 @@ pub mod round_trip {
     }
 }
 
+/// A thread woken onto another CPU, taken apart (K252, `trace -w`):
+/// from the waker's system call to the woken thread back in its program
+/// on the CPU that was interrupted for it. On a busy machine this is
+/// where a woken thread's time goes - Linux's 9 µs against TheTaaJ's 21
+/// in the same QEMU (sched-27).
+pub mod cross_wake {
+    use super::{ipc, kind, Event};
+
+    /// How many steps a wake is taken into.
+    pub const STEPS: usize = 6;
+
+    /// What each step is, in order: each timed from the one before.
+    pub const NAMES: [&str; STEPS] = [
+        "waker: its system call entered -> the other CPU interrupted",
+        "-> the interrupt taken there",
+        "-> its scheduler entered",
+        "-> the woken thread chosen",
+        "-> its address space loaded (the switch)",
+        "-> back in its program (its system call returns)",
+    ];
+
+    /// Whether `event` starts a wake: another CPU interrupted.
+    pub fn starts(event: &Event) -> bool {
+        event.kind == kind::POKE
+    }
+
+    /// One wake, taken apart.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Wake {
+        /// Each step's time in ns, in `NAMES`' order.
+        pub times: [u64; STEPS],
+        /// Whether the CPU interrupted was running a program (a busy
+        /// one, the woken thread taking it over) rather than idling:
+        /// the two cost differently - an idle CPU wakes from its halt.
+        pub onto_busy: bool,
+    }
+
+    /// The wake that starts at `events[start]` (a `POKE`), taken apart.
+    /// `events` are every CPU's, in order of time. None if it cannot be: the interrupted CPU chose nobody new
+    /// (it was asked, but the thread had gone elsewhere or had run), or
+    /// a step is missing (lost, or the span ended). The waker's step is
+    /// 0 when the interrupt was sent from no system call (a timer's
+    /// wake, an interrupt's).
+    ///
+    /// Each step on the other CPU must be the interrupt's own: its
+    /// scheduler entered before that CPU's program enters another system
+    /// call or the next such interrupt comes (else the interrupt led to
+    /// no switch - the thread was taken elsewhere - and a later switch,
+    /// a busy CPU's ordinary one, must not stand for it); the thread
+    /// chosen and switched to in that same entry, before the next; its
+    /// return before the next. So an event lost, or a wake that did not
+    /// happen there, is never taken apart wrongly - only not at all.
+    pub fn take_apart(events: &[Event], start: usize) -> Option<Wake> {
+        let poke = events.get(start).filter(|e| starts(e))?;
+        let target = u16::try_from(poke.value).ok()?;
+        let on_target = |from: usize| events.iter().enumerate().skip(from).filter(move |(_, e)| e.cpu == target);
+        // The waker's system call: the last one its thread entered on
+        // its CPU, with none returned since.
+        let mut called = poke.time;
+        for e in events[..start].iter().rev().filter(|e| e.cpu == poke.cpu) {
+            if e.kind == kind::SYSCALL_END || e.kind == kind::SWITCH {
+                break;
+            }
+            if e.kind == kind::SYSCALL && e.pid == poke.pid {
+                called = e.time;
+                break;
+            }
+        }
+        let (poked_at, poked) = on_target(start + 1).find(|(_, e)| e.kind == kind::POKED)?;
+        let scheduling = |e: &Event| e.kind == kind::IPC && e.value == ipc::SCHEDULING;
+        let (entered_at, entered) = on_target(poked_at + 1)
+            .take_while(|(_, e)| e.kind != kind::SYSCALL && e.kind != kind::POKED)
+            .find(|(_, e)| scheduling(e))?;
+        // Up to the next scheduler entry there: the choice of this one.
+        let within = |from: usize| on_target(from).take_while(|(_, e)| !scheduling(e) && e.kind != kind::POKED);
+        let (chosen_at, chosen) = within(entered_at + 1).find(|(_, e)| e.kind == kind::CHOSEN)?;
+        // The kernel's own threads and the idle loop are not a woken
+        // program's.
+        let woken = u32::try_from(chosen.value).ok().filter(|&pid| pid != 0)?;
+        let (switched_at, switched) = within(chosen_at + 1).find(|(_, e)| e.kind == kind::SWITCH)?;
+        let (_, back) = on_target(switched_at + 1)
+            .take_while(|(_, e)| !scheduling(e))
+            .find(|(_, e)| e.kind == kind::SYSCALL_END && e.pid == woken)?;
+        let at = [called, poke.time, poked.time, entered.time, chosen.time, switched.time, back.time];
+        let mut times = [0; STEPS];
+        for step in 0..STEPS {
+            times[step] = at[step + 1].checked_sub(at[step])?;
+        }
+        // The interrupt's event is the process it interrupted: 0 if the
+        // CPU was idling (or in a kernel thread).
+        Some(Wake { times, onto_busy: poked.pid != 0 })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -709,4 +812,96 @@ mod tests {
         assert_eq!(round_trip::NAMES.len(), round_trip::STEPS);
     }
 
+    fn at(time: u64, cpu: u16, pid: u32, kind: u16, value: u64) -> Event {
+        Event { number: time, time, kind, cpu, pid, value }
+    }
+
+    #[test]
+    fn a_wake_onto_another_cpu_is_taken_apart_step_by_step() {
+        use cross_wake::{take_apart, STEPS};
+        let sched = ipc::SCHEDULING;
+        // CPU 0's program 7 wakes a thread of program 9 onto busy CPU 1,
+        // where program 5 runs; a stray interrupt of CPU 2 between.
+        let events = [
+            at(100, 0, 7, kind::SYSCALL, 33),
+            at(110, 1, 5, kind::SYSCALL, 1),
+            at(130, 0, 7, kind::POKE, 1),
+            at(131, 2, 0, kind::POKED, 0),
+            at(150, 1, 5, kind::POKED, 0),
+            at(160, 1, 5, kind::IPC, sched),
+            at(175, 1, 5, kind::CHOSEN, 9),
+            at(190, 1, 5, kind::SWITCH, 9),
+            at(195, 1, 5, kind::SYSCALL_END, 1), // not the woken one's
+            at(220, 1, 9, kind::SYSCALL_END, 33),
+        ];
+        let wake = take_apart(&events, 2).unwrap();
+        assert_eq!(wake.times, [30, 20, 10, 15, 15, 30]);
+        assert!(wake.onto_busy, "CPU 1 was running program 5");
+        assert_eq!(wake.times.iter().sum::<u64>(), 120);
+        // The same onto an idling CPU: the interrupt came to no program.
+        let mut onto_idle = events;
+        onto_idle[4] = at(150, 1, 0, kind::POKED, 0);
+        assert_eq!(take_apart(&onto_idle, 2).map(|w| w.onto_busy), Some(false));
+        assert_eq!(take_apart(&events, 0), None, "a wake starts only at a poke");
+        assert_eq!(STEPS, cross_wake::NAMES.len());
+
+        // From no system call (the waker's last call returned): its step is 0.
+        let mut no_call = events;
+        no_call[1] = at(110, 0, 7, kind::SYSCALL_END, 33);
+        assert_eq!(take_apart(&no_call, 2).map(|w| w.times[0]), Some(0));
+
+        // Nothing new chosen before CPU 1's next interrupt: not this wake.
+        let nobody = [
+            at(130, 0, 7, kind::POKE, 1),
+            at(150, 1, 5, kind::POKED, 0),
+            at(160, 1, 5, kind::IPC, sched),
+            at(170, 1, 5, kind::POKED, 0),
+            at(175, 1, 5, kind::CHOSEN, 9),
+            at(190, 1, 5, kind::SWITCH, 9),
+            at(220, 1, 9, kind::SYSCALL_END, 33),
+        ];
+        assert_eq!(take_apart(&nobody, 0), None);
+
+        // The busy program went on into another system call: the
+        // interrupt led to no switch, and a later one is not this wake's.
+        let no_switch = [
+            at(130, 0, 7, kind::POKE, 1),
+            at(150, 1, 5, kind::POKED, 0),
+            at(155, 1, 5, kind::SYSCALL, 34),
+            at(160, 1, 5, kind::IPC, sched),
+            at(175, 1, 5, kind::CHOSEN, 9),
+            at(190, 1, 5, kind::SWITCH, 9),
+            at(220, 1, 9, kind::SYSCALL_END, 33),
+        ];
+        assert_eq!(take_apart(&no_switch, 0), None);
+        // Entered, but nobody chosen in that entry: a later entry's
+        // choice is not this wake's.
+        let chose_later = [
+            at(130, 0, 7, kind::POKE, 1),
+            at(150, 1, 5, kind::POKED, 0),
+            at(160, 1, 5, kind::IPC, sched),
+            at(170, 1, 5, kind::IPC, sched),
+            at(175, 1, 5, kind::CHOSEN, 9),
+            at(190, 1, 5, kind::SWITCH, 9),
+            at(220, 1, 9, kind::SYSCALL_END, 33),
+        ];
+        assert_eq!(take_apart(&chose_later, 0), None);
+
+        // The idle loop chosen (value 0) is no woken program.
+        let mut idle = events;
+        idle[6] = at(175, 1, 5, kind::CHOSEN, 0);
+        assert_eq!(take_apart(&idle, 2), None);
+
+        // The return lost: the next scheduler entry ends the search.
+        let lost = [
+            at(130, 0, 7, kind::POKE, 1),
+            at(150, 1, 5, kind::POKED, 0),
+            at(160, 1, 5, kind::IPC, sched),
+            at(175, 1, 5, kind::CHOSEN, 9),
+            at(190, 1, 5, kind::SWITCH, 9),
+            at(300, 1, 9, kind::IPC, sched),
+            at(320, 1, 9, kind::SYSCALL_END, 33),
+        ];
+        assert_eq!(take_apart(&lost, 0), None);
+    }
 }
