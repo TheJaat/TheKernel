@@ -5,8 +5,10 @@
 #   usage: browse-test.sh IMAGE DISK LOG SITE
 #
 # DISK has browse; this script adds /etc/hosts (taaj.test is 10.0.2.2,
-# this host as the machine sees it) and /etc/tls/root.der (the tls
-# crate's test root, which the machine then trusts). Two servers:
+# this host as the machine sees it), /etc/tls/root.der and rsa-root.der
+# (the tls crate's test roots, which the machine then trusts), and
+# p521.der, a certificate the crate cannot read: left out, and the
+# others trusted all the same (https-roots-1). Three servers:
 #
 #   browse-host.py      HTTP: a page with a sheet, a picture (SITE's
 #                       look/tile.png), two forms and four links; a
@@ -18,6 +20,8 @@
 #                       its picture come over one.
 #   openssl s_server    HTTPS (-WWW): a page, its Ed25519 chain checked
 #                       up to root.der, for the name taaj.test
+#   openssl s_server    the same with an RSA chain, as most of the public
+#                       web's are, up to rsa-root.der (https-roots-1)
 #
 # Typed in the machine's terminal:
 #
@@ -32,6 +36,8 @@
 #                                    which the cookie set says is me's
 #     q
 #   browse https://taaj.test:PORT/index.html     over TLS 1.3
+#     q
+#   browse https://taaj.test:RSA_PORT/index.html     the RSA chain
 #     q
 
 set -u
@@ -68,8 +74,10 @@ printf '# browse64-test: this host, as the machine sees it\n10.0.2.2 taaj.test\n
 "$TFSTOOL" mkdir "$DISK" etc/tls > /dev/null 2>&1
 "$TFSTOOL" put "$DISK" etc/hosts "$LOG.hosts" > /dev/null || fail "cannot put /etc/hosts on the disk"
 "$TFSTOOL" put "$DISK" etc/tls/root.der "$CERTS/root.der" > /dev/null || fail "cannot put /etc/tls/root.der on the disk"
+"$TFSTOOL" put "$DISK" etc/tls/rsa-root.der "$CERTS/rsa-root.der" > /dev/null || fail "cannot put /etc/tls/rsa-root.der on the disk"
+"$TFSTOOL" put "$DISK" etc/tls/p521.der "$CERTS/ec-p521.der" > /dev/null || fail "cannot put /etc/tls/p521.der on the disk"
 
-rm -f "$LOG.ports" "$LOG.host" "$LOG.host.peers" "$LOG.tls" "$LOG"
+rm -f "$LOG.ports" "$LOG.host" "$LOG.host.peers" "$LOG.tls" "$LOG.rsa" "$LOG"
 : > "$LOG.host"
 "$HERE/browse-host.py" "$LOG.ports" "$LOG.host" "$SITE/look/tile.png" &
 peer=$!
@@ -93,6 +101,10 @@ tls_port=$(free_port)
 TLS_LOG=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").tls
 (cd "$WWW" && exec openssl s_server -quiet -WWW -tls1_3 -accept "$tls_port" -cert "$CERTS/leaf.pem" -key "$CERTS/leaf.key.pem" -cert_chain "$CERTS/intermediate.pem" < /dev/null > "$TLS_LOG" 2>&1) &
 tlsd=$!
+rsa_port=$(free_port)
+RSA_LOG=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").rsa
+(cd "$WWW" && exec openssl s_server -quiet -WWW -tls1_3 -accept "$rsa_port" -cert "$CERTS/rsa-leaf.pem" -key "$CERTS/rsa-leaf.key.pem" -cert_chain "$CERTS/rsa-intermediate.pem" < /dev/null > "$RSA_LOG" 2>&1) &
+rsad=$!
 
 front="http://10.0.2.2:$port/"
 KEYS="see:[shell],ready $(keys "browse $front") ret see:Fetched,-,TheTaaJ \
@@ -105,19 +117,20 @@ tab see:link,3: ret see:no,answer,in \
 tab see:link,4: ret see:more,than,5,redirects \
 tab see:field,3: $(keys me) ret see:Home:,me \
 q see:[browse],quit \
-$(keys "browse https://taaj.test:$tls_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit ~"
+$(keys "browse https://taaj.test:$tls_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit \
+$(keys "browse https://taaj.test:$rsa_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit ~"
 
 echo "Booting x86_64 on QEMU's own network, browsing this host's servers (log: $LOG)..."
 DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
     "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 120
-kill -TERM $peer $tlsd 2>/dev/null
-wait $peer $tlsd 2>/dev/null
+kill -TERM $peer $tlsd $rsad 2>/dev/null
+wait $peer $tlsd $rsad 2>/dev/null
 
 echo "  the host was asked:"
 sed 's/^/    /' "$LOG.host"
 grep -ao '\[browse\] .*' "$LOG" | grep -av '^\[browse\] window' | sed 's/^/  /'
 
-said "\\[browse\\] window [0-9]+ open, 640x480; from the web: 1 name\\(s\\) in /etc/hosts, 1 certificate\\(s\\) trusted" "browse did not read /etc/hosts and /etc/tls"
+said "\\[browse\\] window [0-9]+ open, 640x480; from the web: 1 name\\(s\\) in /etc/hosts, 2 certificate\\(s\\) trusted, 1 left out" "browse did not read /etc/hosts and /etc/tls (two roots trusted, the P-521 one left out)"
 said "\\[browse\\] fetched http://10\\.0\\.2\\.2:$port/: 200, [0-9]+ bytes of text/html" "browse did not fetch the front page"
 said "\\[browse\\] fetched http://10\\.0\\.2\\.2:$port/s\\.css: 200" "browse did not fetch the page's style sheet"
 said "\\[browse\\] picture http://10\\.0\\.2\\.2:$port/pic/tile\\.png: 64x32" "browse did not fetch and decode the page's picture (joined with the page's address)"
@@ -136,6 +149,8 @@ said "\\[browse\\] cannot read http://10\\.0\\.2\\.2:$port/loop: more than 5 red
 [ "$(grep -c '^GET /loop$' "$LOG.host")" -eq 6 ] || fail "the redirect to itself was not asked exactly six times (the first and five redirects)"
 said "\\[browse\\] fetched https://taaj\\.test:$tls_port/index\\.html: 200" "browse did not fetch the page over HTTPS (s_server: $LOG.tls)"
 said "\\[browse\\] https://taaj\\.test:$tls_port/index\\.html: \"Secure - TheTaaJ\"" "browse did not show the page fetched over HTTPS"
+said "\\[browse\\] fetched https://taaj\\.test:$rsa_port/index\\.html: 200" "browse did not fetch the page over HTTPS with an RSA chain (s_server: $LOG.rsa)"
+said "\\[browse\\] https://taaj\\.test:$rsa_port/index\\.html: \"Secure - TheTaaJ\"" "browse did not show the page fetched with an RSA chain"
 said "\\[browse\\] form 2 sent by POST: http://10\\.0\\.2\\.2:$port/login, 7 bytes" "the login form was not sent by POST (K235)"
 grep -qx 'POST /login' "$LOG.host" || fail "the host was not sent POST /login"
 grep -qx 'BODY user=me' "$LOG.host" || fail "the POST's body was not user=me"
