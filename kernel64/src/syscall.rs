@@ -151,6 +151,8 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::MEMORY_MANAGER => ipc::memory_manager(args[0]),
             call::MEMORY_HOLDERS => ipc::memory_holders(args[0], args[1], args[2]),
             call::MEMORY_STOP => ipc::memory_stop(args[0], args[1]),
+            call::MEMORY_READ => ipc::memory_read(args[0], args[1], args[2], args[3]),
+            call::MEMORY_WRITE => ipc::memory_write(args[0], args[1], args[2], args[3]),
             call::OBJECT_WAIT_FOR => ipc::object_wait_for(args[0], args[1], args[2]),
             call::OBJECT_WAIT_FOR_NS => ipc::object_wait_for_ns(args[0], args[1], args[2]),
             call::CHANNEL_CALL => ipc::call(args[0], args[1]),

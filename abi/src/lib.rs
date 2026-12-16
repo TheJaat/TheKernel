@@ -619,6 +619,21 @@ pub mod call {
     /// have its memory - only while a program waits for some (else
     /// NotFound): the handle is no right to end programs otherwise.
     pub const MEMORY_STOP: u64 = 94;
+    /// memory_read(object, offset, buffer, length) - `length` bytes of a
+    /// memory object from `offset` copied into the caller's `buffer`,
+    /// with no mapping made (memrw-1, as Zircon's vmo_read): a service
+    /// that takes a client's memory for one request - a disk driver's
+    /// write - copies what it needs, not the whole object mapped and
+    /// unmapped with every page flushed. Needs READ. Plain memory only:
+    /// a paged object (K88) or a device's answers WrongType, and the
+    /// caller maps it instead. At most `MEMORY_COPY_MAX` bytes a call;
+    /// past the object's end, or a bad buffer, InvalidArgument / BadAddress.
+    pub const MEMORY_READ: u64 = 95;
+    /// memory_write(object, offset, buffer, length) - the other way: the
+    /// caller's `buffer` copied into the object at `offset`. Needs WRITE,
+    /// and the object not sealed (J58): counted as a writer while it
+    /// copies, so a seal meanwhile is refused as with a writable mapping.
+    pub const MEMORY_WRITE: u64 = 96;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -2305,6 +2320,58 @@ pub const PROGRAM_NAME_MAX: u64 = 64;
 /// What a process may take in all is its memory limit (MEMORY_LIMIT);
 /// this only bounds one call.
 pub const MEMORY_MAX: u64 = 4 << 30;
+
+/// The most bytes one MEMORY_READ or MEMORY_WRITE copies (memrw-1): a
+/// disk request's largest (128 KiB, `block::SECTORS_MAX` sectors). The
+/// copy is made with the caller's page tables held, so it is bounded.
+pub const MEMORY_COPY_MAX: u64 = 128 * 1024;
+// A disk request's data must fit in one copy, or block_service's
+// MEMORY_READ of it would be refused (memrw-1).
+const _: () = assert!(block::SECTORS_MAX as u64 * block::SECTOR as u64 <= MEMORY_COPY_MAX);
+
+/// The pieces of a copy of `length` bytes from `offset` of an object made
+/// of pages of `page` bytes (memrw-1): (page index, offset in that page,
+/// bytes), in order - each piece within one page. Pure, for the kernel's
+/// MEMORY_READ and MEMORY_WRITE and their host tests.
+pub fn object_pieces(offset: u64, length: u64, page: u64) -> impl Iterator<Item = (usize, usize, usize)> {
+    let end = offset.saturating_add(length);
+    let mut at = offset;
+    core::iter::from_fn(move || {
+        if at >= end || page == 0 {
+            return None;
+        }
+        let within = at % page;
+        let n = (page - within).min(end - at);
+        let piece = ((at / page) as usize, within as usize, n as usize);
+        at += n;
+        Some(piece)
+    })
+}
+
+#[cfg(test)]
+mod object_pieces_tests {
+    use super::object_pieces;
+
+    /// The pieces in a fixed array (abi has no allocator), and how many.
+    fn pieces(offset: u64, length: u64) -> ([(usize, usize, usize); 4], usize) {
+        let mut out = [(0, 0, 0); 4];
+        let mut n = 0;
+        for piece in object_pieces(offset, length, 4096) {
+            out[n] = piece;
+            n += 1;
+        }
+        (out, n)
+    }
+
+    #[test]
+    fn a_copy_is_cut_at_every_page_edge() {
+        assert_eq!(pieces(0, 4096), ([(0, 0, 4096), (0, 0, 0), (0, 0, 0), (0, 0, 0)], 1));
+        assert_eq!(pieces(4000, 5000), ([(0, 4000, 96), (1, 0, 4096), (2, 0, 808), (0, 0, 0)], 3));
+        assert_eq!(pieces(8192, 1).0[0], (2, 0, 1));
+        assert_eq!(pieces(10, 0).1, 0, "nothing to copy");
+        assert_eq!(object_pieces(u64::MAX - 1, 5, 4096).map(|p| p.2).sum::<usize>(), 1, "no wrap past the end");
+    }
+}
 /// The most one MEMORY_RESERVE may ask for: 64 GiB of address space.
 /// Reserving takes no memory, so this can be far more than the machine
 /// has; it only stops a nonsense size.
