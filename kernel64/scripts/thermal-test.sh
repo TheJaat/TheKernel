@@ -53,6 +53,10 @@
 #   boot 7: the same disk again (lid-setting-1): `power.lid` was left
 #           at "nothing" in /etc/settings by boot 6, so power starts with
 #           it - the setting lasts, where `lid off` did not.
+#   boot 8: a battery at 3%, discharging, no mains (battery-critical-1,
+#           K17/K246): power warns, asks init to hibernate 30 s on (it
+#           cannot: nobody logged in), and 30 s after that switches off
+#           through init - `power.critical` at its default.
 set -u
 ISO=$1
 DISK=$2
@@ -61,7 +65,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -75,6 +79,7 @@ python3 -I "$TOOL" "$LOG.hot.aml" --tmp 105 --crt 100 --psv 60 --ac0 40 || fail 
 python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the EC SSDT could not be made"
 python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
+python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 || fail "the C-states SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
@@ -185,7 +190,29 @@ STEPS="see~~:power.lid,-,on,close: ~ $(keys 'poweroff') ret"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.7" 180 > /dev/null 2> "$LOG.7.err"
 has "$LOG.7" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$' "power.lid, set in boot 6, did not last into this start"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7"; do
+# battery-critical-1 (K17/K246): a battery at 3% (1350 of 45000 mWh),
+# discharging, no mains, and power.critical left at its default,
+# hibernate. Warned at once; 30 s on, init asked to hibernate - which it
+# cannot here (nobody logged in: the keyring is locked), so it stays on;
+# 30 s after that, still on the flat battery, switched off through init.
+# Nothing typed: the steps only wait (a boot ends at its last step) for
+# the two steps, then for the machine to stop by itself.
+echo "Booting on a flat battery (log: $LOG.8)..."
+STEPS="see~~:3%,-,asking,init,to,hibernate see~~:3%,-,switching,off,through,init see~~:into,PM1,control,(ACPI,S5)"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.flat.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.8" 180 > /dev/null 2> "$LOG.8.err"
+has "$LOG.8" '^\[power\] battery: power\.critical - at 5% on battery: hibernate - init is asked to hibernate \(with the keyring.s key\), switched off if no image is written$' "power did not say what a flat battery does"
+has "$LOG.8" '^\[power\] battery critical: 3% on battery - hibernate in 30 s unless plugged in$' "power did not warn of the flat battery"
+has "$LOG.8" '^\[power\] battery critical: 3% - asking init to hibernate$' "power did not ask init to hibernate"
+has "$LOG.8" '^\[init\] power asks to hibernate: ' "init was not asked to hibernate"
+has "$LOG.8" '^\[power\] battery critical: 3% - switching off, through init \(still on battery 30 s after: hibernate\)$' "power did not switch off when the hibernation did not happen"
+has "$LOG.8" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the flat battery did not switch the machine off cleanly"
+# The order: warned, then asked, then off - each after its grace.
+warned=$(grep -n 'battery critical: 3% on battery' "$LOG.8" | head -1 | cut -d: -f1)
+asked=$(grep -n 'battery critical: 3% - asking init' "$LOG.8" | head -1 | cut -d: -f1)
+off=$(grep -n 'battery critical: 3% - switching off' "$LOG.8" | head -1 | cut -d: -f1)
+[ "$warned" -lt "$asked" ] && [ "$asked" -lt "$off" ] || fail "the flat battery's steps came out of order"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
 echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart"
