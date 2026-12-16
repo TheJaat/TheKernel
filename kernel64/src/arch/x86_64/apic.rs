@@ -269,6 +269,9 @@ pub fn pv_eoi_off_here() {
     // 0 turns it off.
     unsafe { super::mmu::write_msr(kernel64::hypervisor::MSR_KVM_PV_EOI_EN, 0) };
     PV_EOI[super::cpu()].store(0, Ordering::Release);
+    // No CPU has a word now (a restore runs on one): `end_of_interrupt`
+    // writes the APIC until `pv_eoi_on_here` gives one again.
+    PV_EOI_ON.store(false, Ordering::Release);
 }
 
 use kernel64::tscrate::{self, Source, Window};
