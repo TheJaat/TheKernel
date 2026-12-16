@@ -29,6 +29,13 @@
 #                       refused: a second sshd, whose host key is not the
 #                       one known_hosts (put on the disk) has for it - a
 #                       changed key, which accept-new never takes
+#   ssh -v -i id_ed25519 -p PORT3 -o UserKnownHostsFile=known_hosts
+#       -o StrictHostKeyChecking=accept-new USER@10.0.2.2 sh BULK
+#                       a third sshd, with RekeyLimit 32K: it asks for a
+#                       new key exchange every 32 KiB (ssh-rekey-1), so
+#                       several while BULK (a script here) sends 300000
+#                       zero bytes; -v's last line says all of them came,
+#                       and through how many new exchanges
 
 set -u
 ARCH=$1
@@ -84,9 +91,18 @@ free_port() {
 # daemon it forks), and stopped by the trap however the script ends.
 servers=""
 trap '[ -n "$servers" ] && kill -TERM $servers 2>/dev/null' EXIT INT TERM
-# sshd NAME PORT HOSTKEY: an sshd of the test's own, its log LOG.NAME.
+# sshd NAME PORT HOSTKEY [LINE...]: an sshd of the test's own, its log
+# LOG.NAME, each LINE added to its configuration.
 sshd() {
-    cat > "$WORK/$1_config" <<EOF
+    sshd_name=$1 sshd_port=$2 sshd_key=$3
+    shift 3
+    # Its own lines first: sshd takes the first value of each keyword.
+    : > "$WORK/${sshd_name}_config"
+    for line in "$@"; do
+        echo "$line" >> "$WORK/${sshd_name}_config"
+    done
+    set -- "$sshd_name" "$sshd_port" "$sshd_key"
+    cat >> "$WORK/$1_config" <<EOF
 Port $2
 ListenAddress 127.0.0.1
 HostKey $WORK/$3
@@ -115,6 +131,14 @@ sshd sshd "$port" host
 changed_port=$(free_port)
 sshd changed "$changed_port" changed-host
 echo "[10.0.2.2]:$changed_port $(cut -d' ' -f1-2 "$WORK/host.pub")" > "$WORK/known_hosts"
+# A third, the first's host key, that asks for a new key exchange every
+# 32 KiB either way; DEBUG says each KEXINIT it sends (ssh-rekey-1).
+rekey_port=$(free_port)
+sshd rekey "$rekey_port" host "RekeyLimit 32K" "LogLevel DEBUG"
+# What it sends, as a script: typed at the machine, a command's quotes,
+# pipe and > did not reach its shell in this test. Zeros: the console
+# shows nothing for them, where 300 KB of text took it a while.
+echo 'head -c 300000 /dev/zero' > "$WORK/bulk"
 "$TFSTOOL" put "$DISK" known_hosts "$WORK/known_hosts" > /dev/null || fail "cannot put known_hosts on the disk"
 
 user=$(id -un)
@@ -125,6 +149,7 @@ $(keys "ssh -v -i id_ed25519 -o StrictHostKeyChecking=accept-new $known uname -s
 $(keys "ssh -i id_ed25519 $known uname -n") ret ~~ \
 $(keys "ssh -i stranger $known uname -n") ret ~~ \
 $(keys "ssh -i id_ed25519 -p $changed_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 uname -n") ret ~~ \
+$(keys "ssh -v -i id_ed25519 -p $rekey_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 sh $WORK/bulk") ret ~~ \
 $(keys 'echo ssh checked') ret ~"
 NETDEV="user,id=n0"
 
@@ -150,5 +175,12 @@ said "^ssh: \[10\.0\.2\.2\]:$changed_port's key \(SHA256:[A-Za-z0-9+/]{43}\) is 
 said '^ssh checked' "the shell did not go on after ssh"
 [ "$(grep -c 'Accepted publickey for' "$LOG.sshd")" -eq 2 ] || { cat "$LOG.sshd"; fail "sshd did not accept the key twice"; }
 grep -q 'Accepted publickey for' "$LOG.changed" && fail "ssh logged in to the sshd whose key changed"
+# Re-keying: every byte through several new key exchanges sshd asked for.
+# (Not at a line's start: the zeros, which end in no new line, come first.)
+grep -q 'Accepted publickey for' "$LOG.rekey" || { cat "$LOG.rekey"; fail "sshd with RekeyLimit did not accept the key"; }
+said 'ssh: 300000 bytes of output, ([2-9]|[1-9][0-9]+) new key exchanges the server asked for' \
+    "the 300000 bytes did not all come through two or more new key exchanges"
+exchanges=$(grep -c 'SSH2_MSG_KEXINIT sent' "$LOG.rekey")
+[ "$exchanges" -ge 3 ] || { tail -40 "$LOG.rekey"; fail "sshd sent $exchanges KEXINITs: no new key exchanges to test"; }
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG" && fail "the machine faulted"
-echo "ssh: the machine's ssh ran commands on sshd, its key checked both ways"
+echo "ssh: the machine's ssh ran commands on sshd, its key checked both ways; $((exchanges - 1)) new key exchanges sshd asked for, every byte through them"
