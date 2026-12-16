@@ -1,0 +1,57 @@
+#!/bin/sh
+# viewescape-test.sh - the sandbox-escape fuzzer's file step (TheTaaJ
+# K248, escape-files-1): programs handed only a user's view of the disk
+# (open::VIEW, a session's files) send every file request there is,
+# raw, on paths in, out of and around the home; nothing hidden may be
+# told, nothing outside the home changed (user/src/bin/viewescape.rs).
+#
+#   usage: viewescape-test.sh ARCH IMAGE DISK LOG VIEWESCAPE [CHILDREN [ROUNDS [SEED]]]
+
+set -u
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+VIEWESCAPE=$5
+CHILDREN=${6:-10}
+ROUNDS=${7:-20}
+SEED=${8:-1}
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+rm -f "$DISK"
+"$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+"$TFSTOOL" put "$DISK" viewescape "$VIEWESCAPE" > /dev/null || fail "cannot put viewescape on the disk"
+
+# Up to ten seconds a child: "~~" (ninety seconds each) a few times.
+steps="$(keys "with programs viewescape $CHILDREN $ROUNDS $SEED") ret ~~ ~~ ~~ ~~ ~~"
+steps="$steps $(keys 'echo still here') ret ~"
+
+echo "Booting $ARCH for the view-escape fuzzer: $CHILDREN programs, $ROUNDS rounds each, seed $SEED (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$steps" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 1500
+else
+    DISK="$DISK" KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 1500
+fi
+
+said() { grep -aEq "$1" "$LOG" || fail "$2"; }
+! grep -aq "KERNEL PANIC\|CPU EXCEPTION" "$LOG" || { sed -n '/KERNEL PANIC\|CPU EXCEPTION/,$p' "$LOG" | head -30; fail "the kernel stopped"; }
+if grep -aq "ESCAPE" "$LOG"; then
+    grep -a "ESCAPE" "$LOG" | head -20
+    fail "a program got past its view"
+fi
+said "^viewescape: $CHILDREN children, $ROUNDS rounds each, seeds $SEED to " "viewescape did not start"
+said "^viewescape: done - $CHILDREN programs with eve's view, [0-9]+ probes \([0-9]+ answered Ok\), 0 escapes, 0 odd" "viewescape did not finish clean"
+said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+grep -aE "^viewescape: (done|seed)" "$LOG" | head -3
