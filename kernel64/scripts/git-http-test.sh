@@ -1,0 +1,189 @@
+#!/bin/sh
+# git-http-test.sh - Git on TheTaaJ cloning, pushing and fetching over
+# HTTP and HTTPS (K260): `git-remote-http`, TheTaaJ's own remote
+# helper, carrying git's protocol to the host's `git http-backend`
+# over QEMU's own network.
+#
+#   usage: git-http-test.sh IMAGE DISK LOG GIT HELPERS
+#
+#   IMAGE    the ISO
+#   DISK     the disk to make and boot with
+#   GIT      tools/build-git.sh's git for x86_64
+#   HELPERS  the directory with git-remote-http and git-remote-https
+#
+# On the host: a bare repository, origin.git, with one commit and a
+# tag, served by git-http-host.py twice - over HTTP, and over HTTPS
+# with the tls crate's test chain for the name taaj.test (the machine
+# trusts its root: /etc/tls/root.der; /etc/hosts says taaj.test is
+# 10.0.2.2). Its post-receive hook makes a commit of the host's on the
+# branch "host" after each push, for the machine to fetch.
+#
+# On TheTaaJ (/g/run, sourced by the shell):
+#   git clone http://10.0.2.2:PORT/origin.git /work     version 2
+#   a commit, git push origin main                       a pack
+#   git push origin main:side, then :side                create, delete
+#   git fetch origin                                     the host's commit
+#   git ls-remote origin
+#   git clone https://taaj.test:PORT/origin.git /secure  over TLS 1.3
+#
+# Then the host's git checks origin.git: whole (fsck --strict), main is
+# the machine's commit on top of the host's, "side" is gone.
+
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+GIT=$4
+HELPERS=$5
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+CERTS="$ROOT/tls/tests/certs"
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    [ -n "${http:-}" ] && kill $http $https 2>/dev/null
+    exit 1
+}
+
+said() {
+    grep -aEq "$1" "$LOG" || fail "$2"
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+command -v git > /dev/null || fail "the host has no git to serve and check the repository with"
+WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
+rm -rf "$WORK" "$LOG"
+mkdir -p "$WORK/srv" "$WORK/g" "$WORK/seed"
+
+# ---- the host's repository ----
+GITH="git -c user.name=Host -c user.email=host@thetaaj.invalid -c init.defaultBranch=main"
+$GITH init -q --bare "$WORK/srv/origin.git" || fail "cannot make origin.git"
+git -C "$WORK/srv/origin.git" config http.receivepack true
+$GITH init -q "$WORK/seed"
+printf 'A repository on the host.\n' > "$WORK/seed/README.txt"
+$GITH -C "$WORK/seed" add README.txt
+$GITH -C "$WORK/seed" commit -q -m "From the host"
+$GITH -C "$WORK/seed" tag -a -m "The host's tag" v0
+$GITH -C "$WORK/seed" push -q "$WORK/srv/origin.git" main v0 || fail "cannot seed origin.git"
+cat > "$WORK/srv/origin.git/hooks/post-receive" <<'EOF'
+#!/bin/sh
+# After the machine's push to main: a commit of the host's on "host".
+while read -r old new ref; do
+    [ "$ref" = refs/heads/main ] || continue
+    export GIT_AUTHOR_NAME=Host GIT_AUTHOR_EMAIL=host@thetaaj.invalid GIT_COMMITTER_NAME=Host GIT_COMMITTER_EMAIL=host@thetaaj.invalid
+    commit=$(git commit-tree "$new^{tree}" -p "$new" -m "Made by the host after the push") && git update-ref refs/heads/host "$commit"
+done
+EOF
+chmod +x "$WORK/srv/origin.git/hooks/post-receive"
+
+# ---- the servers ----
+cat "$CERTS/leaf.pem" "$CERTS/intermediate.pem" > "$WORK/chain.pem"
+: > "$LOG.host"
+: > "$LOG.host-tls"
+"$HERE/git-http-host.py" "$WORK/srv" "$WORK/port" "$LOG.host" &
+http=$!
+"$HERE/git-http-host.py" "$WORK/srv" "$WORK/tls-port" "$LOG.host-tls" "$WORK/chain.pem" "$CERTS/leaf.key.pem" &
+https=$!
+ticks=0
+until { [ -s "$WORK/port" ] && [ -s "$WORK/tls-port" ]; } || [ $ticks -ge 50 ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+done
+[ -s "$WORK/port" ] && [ -s "$WORK/tls-port" ] || fail "the git servers (git-http-host.py) did not start"
+read -r port < "$WORK/port"
+read -r tls_port < "$WORK/tls-port"
+
+# ---- the machine's script and disk ----
+cat > "$WORK/g/run" <<EOF
+# Git over HTTP on TheTaaJ (K260).
+git clone -q http://10.0.2.2:$port/origin.git /work
+echo step: cloned
+cd /work
+git config user.name "TheTaaJ Test"
+git config user.email test@thetaaj.invalid
+git config color.ui false
+git config maintenance.auto false
+git --no-pager log --format=%s
+echo A line from TheTaaJ. >> README.txt
+git commit -q -a -m "Pushed from TheTaaJ"
+git push -q origin main
+echo step: pushed
+git push -q origin main:refs/heads/side
+git push -q origin :refs/heads/side
+echo step: side made and deleted
+git fetch -q origin
+git --no-pager log --format=%s -1 origin/host
+git ls-remote origin
+echo step: fetched
+git clone -q https://taaj.test:$tls_port/origin.git /secure
+cd /secure
+git --no-pager log --format=%s -1
+echo git http script: all done
+EOF
+printf '# githttp64-test: this host, as the machine sees it\n10.0.2.2 taaj.test\n' > "$WORK/hosts"
+
+put() {
+    "$TFSTOOL" put "$DISK" "$1" "$2" > /dev/null || fail "cannot put $1 on the disk"
+}
+directory() {
+    "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null 2>&1 || true
+}
+rm -f "$DISK"
+# 32 MiB: git (4 MB), the helpers, two clones, room to write.
+"$TFSTOOL" mkfs "$DISK" 8192 > /dev/null && truncate -s 32M "$DISK" || fail "cannot make the disk"
+directory bin
+put bin/git "$GIT"
+put bin/git-remote-http "$HELPERS/git-remote-http"
+put bin/git-remote-https "$HELPERS/git-remote-https"
+directory g
+put g/run "$WORK/g/run"
+directory etc
+directory etc/tls
+put etc/hosts "$WORK/hosts"
+put etc/tls/root.der "$CERTS/root.der"
+
+steps="$(keys 'time source /g/run') ret see~~:step:,cloned see~~:step:,pushed see~~:side,made see~~:step:,fetched see~~:all,done ~"
+steps="$steps $(keys 'echo done') ret ~"
+
+echo "Booting x86_64 on QEMU's own network, git cloning from and pushing to this host (log: $LOG)..."
+DISK="$DISK" SMP=2 KEYS="$steps" QEMU_ARGS="-netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
+    "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 240
+kill -TERM $http $https 2>/dev/null
+wait $http $https 2>/dev/null
+
+echo "  the host was asked (HTTP):"
+sed 's/^/    /' "$LOG.host"
+echo "  and over HTTPS:"
+sed 's/^/    /' "$LOG.host-tls"
+
+said '\[shell\] line: "time source /g/run"' "the keys did not reach the shell"
+grep -aE 'fatal:|error:' "$LOG" | sed 's/^/  /'
+said '^step: cloned' "the script did not get past the clone"
+said '^From the host' "the clone over HTTP has not the host's commit"
+grep -q "^GET /origin.git/info/refs?service=git-upload-pack 200 version=2" "$LOG.host" || fail "the helper did not ask for protocol version 2"
+grep -q "^POST /origin.git/git-upload-pack 200 version=2" "$LOG.host" || fail "the helper did not POST git's fetch requests"
+said '^step: pushed' "the script did not get past the push"
+[ "$(grep -c '^POST /origin.git/git-receive-pack 200' "$LOG.host")" -eq 3 ] || fail "not three pushes reached the server (main, side made, side deleted)"
+said '^Made by the host after the push' "git fetch did not bring the host's new commit"
+said "^[0-9a-f]{40}	refs/heads/host" "git ls-remote did not list the host's branch"
+said '^step: fetched' "the script did not get past the fetch"
+grep -q "^POST /origin.git/git-upload-pack 200 version=2" "$LOG.host-tls" || fail "nothing was fetched over HTTPS"
+said '^git http script: all done' "the script did not get to its end (the clone over HTTPS?)"
+[ "$(grep -ac '^Pushed from TheTaaJ' "$LOG")" -ge 1 ] || fail "the clone over HTTPS has not the commit the machine pushed"
+grep -a "source: /g/run: stopped" "$LOG" && fail "the script stopped part way: a git command failed"
+grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
+
+# ---- on the host: what the machine pushed ----
+CHECK="git -C $WORK/srv/origin.git"
+$CHECK fsck --strict --no-progress > "$WORK/fsck.out" 2>&1 || fail "the host's git fsck --strict found origin.git broken (see $WORK/fsck.out)"
+[ "$($CHECK log --format=%s main | tr '\n' '|')" = "Pushed from TheTaaJ|From the host|" ] || fail "origin.git's main is not the machine's commit on the host's"
+[ "$($CHECK log -1 --format='%an <%ae>' main)" = "TheTaaJ Test <test@thetaaj.invalid>" ] || fail "the pushed commit's author is not right"
+printf 'A repository on the host.\nA line from TheTaaJ.\n' > "$WORK/README.want"
+$CHECK show main:README.txt | cmp -s - "$WORK/README.want" || fail "README.txt as pushed is not what the machine wrote"
+$CHECK rev-parse -q --verify refs/heads/side > /dev/null && fail "the branch side was not deleted"
+echo "git on TheTaaJ cloned over HTTP (protocol v2) and HTTPS, pushed a commit, made and deleted a branch, and fetched the host's commit: the host's git finds origin.git whole"
+exit 0
