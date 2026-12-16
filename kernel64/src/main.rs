@@ -1147,7 +1147,12 @@ fn report_platform(p: &arch::platform::Report) {
     // PIT's figure above is rough (check-boot.sh reads the words).
     let (taken, short, long, spread, rough) = arch::platform::pit_windows();
     let rough = if rough { ", none clean: the PIT's rate is rough" } else { "" };
-    let source = alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm{rough}");
+    let source = if taken == 0 {
+        // K259: a quick boot believed the stated rate, the PIT not read.
+        alloc::format!("{source}; the PIT not read (selftest=quick: the stated rate believed, the bus clock timed by the TSC)")
+    } else {
+        alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm{rough}")
+    };
     kprintln!(
         "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
         p.timer_hz,

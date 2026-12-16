@@ -200,8 +200,10 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
 
     // What the hypervisor or the CPU states, if either does; else
     // measured (tsc-1). The PIT is read either way, so the log can show
-    // both.
-    let (bus_hz, tsc_hz, source, measured) = apic::calibrate();
+    // both - but in a quick boot (`selftest=quick`, K259), where its
+    // ~100 ms are a check like the self-tests left out, only when
+    // nothing is stated.
+    let (bus_hz, tsc_hz, source, measured) = apic::calibrate(crate::selftest::full());
     report.source = source;
     report.measured = measured;
     report.bus_hz = bus_hz;
