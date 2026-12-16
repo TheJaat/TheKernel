@@ -17,9 +17,17 @@
 //! handed out is the PC's TIS range, and a table that names an address
 //! outside it is refused (MaK-WSL's 302).
 
-/// Where the PC's TPM registers are, and how many bytes.
+/// Where the PC's TPM registers are, and how many bytes: five
+/// localities of a page each. A table's address is checked against the
+/// whole range.
 pub const TIS_BASE: u64 = 0xFED4_0000;
 pub const TIS_SIZE: u64 = 0x5000;
+/// What is handed out: locality 0's page alone (MaK-WSL's 305). The
+/// driver uses locality 0 only; localities 1 to 3 are for dynamic
+/// launch and trusted code - on real TPMs some PCRs are extended or
+/// reset only from them - so a driver that never uses them cannot ask
+/// for them.
+pub const LOCALITY0_SIZE: u64 = 0x1000;
 
 /// The start methods (TCG ACPI Specification, table 8).
 pub const START_TIS: u32 = 6;
@@ -29,7 +37,7 @@ pub const START_CRB_ACPI: u32 = 8;
 /// A TPM 2.0 this kernel hands to a driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tpm2 {
-    /// The FIFO interface: its registers.
+    /// The FIFO interface: its registers - locality 0's page.
     Tis { base: u64, size: u64 },
 }
 
@@ -65,7 +73,7 @@ pub fn parse(table: &[u8]) -> Result<Tpm2, Refused> {
     let control = u64::from_le_bytes(table[40..48].try_into().unwrap_or([0; 8]));
     let method = u32::from_le_bytes(table[48..52].try_into().unwrap_or([0; 4]));
     match method {
-        START_TIS if control == 0 || (TIS_BASE..TIS_BASE + TIS_SIZE).contains(&control) => Ok(Tpm2::Tis { base: TIS_BASE, size: TIS_SIZE }),
+        START_TIS if control == 0 || (TIS_BASE..TIS_BASE + TIS_SIZE).contains(&control) => Ok(Tpm2::Tis { base: TIS_BASE, size: LOCALITY0_SIZE }),
         START_TIS => Err(Refused::Address(control)),
         START_CRB | START_CRB_ACPI => Err(Refused::Crb),
         other => Err(Refused::StartMethod(other)),
@@ -87,7 +95,7 @@ mod tests {
 
     #[test]
     fn the_fifo_interface_is_the_pcs_range_only() {
-        let tis = Ok(Tpm2::Tis { base: TIS_BASE, size: TIS_SIZE });
+        let tis = Ok(Tpm2::Tis { base: TIS_BASE, size: LOCALITY0_SIZE });
         // QEMU's tpm-tis: control area 0.
         assert_eq!(parse(&table(0, START_TIS)), tis);
         assert_eq!(parse(&table(TIS_BASE, START_TIS)), tis);

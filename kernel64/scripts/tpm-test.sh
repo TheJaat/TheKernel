@@ -7,9 +7,11 @@
 #     ("[tpm] a TPM 2.0 with the FIFO interface at 0xfed40000");
 #   - init takes them for tpmd ("[init] a TPM at 0xfed40000");
 #   - tpmd finds a TPM 2.0 behind them, starts it and gets random bytes
-#     from it, and serves "tpm";
-#   - `tpmcheck`, through the service: 16 random bytes, a secret sealed
-#     to PCR 16, unsealed, then refused once PCR 16 is extended.
+#     from it, and serves "tpm" (keyd's) and "tpm.check";
+#   - `tpmcheck`, through "tpm.check": 16 random bytes, PCRs read, PCR 16
+#     extended - and tpmd refusing what "tpm.check" must not do:
+#     extending PCR 9, TPM2_Clear, sealing (MaK-WSL's 305). The shell
+#     has "tpm.check", not "tpm".
 #
 # Then a second boot without a TPM: the kernel says there is no TPM2
 # table, tpmd is not started, and tpmcheck says there is no TPM.
@@ -64,14 +66,19 @@ swtpm=
 
 said() { grep -aEq "$1" "$LOG" || fail "$2"; }
 ! grep -aq "KERNEL PANIC\|CPU EXCEPTION" "$LOG" || fail "the kernel stopped"
-said '\[tpm\] a TPM 2\.0 with the FIFO interface at 0xfed40000 \(0x5000 bytes\): handed to init' "the kernel did not hand the TPM's registers to init"
+said '\[tpm\] a TPM 2\.0 with the FIFO interface at 0xfed40000 \(locality 0, 0x1000 bytes\): handed to init' "the kernel did not hand locality 0's registers to init"
 said '\[init\] a TPM at 0xfed40000: for tpmd' "init did not take the TPM for tpmd"
-said '\[tpmd\] a TPM 2\.0 \(vendor 0x[0-9a-f]{4}, device 0x[0-9a-f]{4}\), FIFO interface: it answers \(8 random bytes\); serving "tpm"' "tpmd did not find the TPM answering"
-said '^tpmcheck: 16 random bytes' "tpmcheck got no random bytes through the service"
-said '^tpmcheck: sealed to PCR 16' "tpmcheck could not seal a secret"
-said '^tpmcheck: unsealed, the same secret' "tpmcheck could not unseal the secret"
-said '^tpmcheck: refused after PCR 16 changed' "the TPM unsealed after PCR 16 changed"
-said '^tpmcheck: sealed, unsealed, refused after PCR 16 changed' "tpmcheck did not finish"
+said '\[tpmd\] a TPM 2\.0 \(vendor 0x[0-9a-f]{4}, device 0x[0-9a-f]{4}\), FIFO interface: it answers \(8 random bytes\); serving "tpm" and "tpm\.check"' "tpmd did not find the TPM answering"
+said '\[registry\] shell gave tpmcheck: tpm\.check' "the shell did not give tpmcheck tpm.check"
+said '^tpmcheck: 16 random bytes' "tpmcheck got no random bytes through tpm.check"
+said '^tpmcheck: PCR 9 [0-9a-f]{64}' "tpmcheck did not read the PCRs"
+said '^tpmcheck: PCR 16 extended' "tpmcheck could not extend PCR 16"
+said '^tpmcheck: extending PCR 9: refused, as it must be' "tpm.check extended PCR 9"
+said '^tpmcheck: TPM2_Clear: refused, as it must be' "tpm.check carried TPM2_Clear"
+said '^tpmcheck: sealing: refused, as it must be' "tpm.check could seal"
+said '\[tpmd\] refused on "tpm\.check": command 0x126 \(command not allowed\)' "tpmd did not log the refused Clear"
+said '^tpmcheck: random bytes, PCRs read, PCR 16 extended; PCR 9, Clear and sealing refused' "tpmcheck did not finish"
+! grep -aq 'shell may ask for: .* tpm ' "$LOG" || fail "the shell has \"tpm\""
 said '\[tpmd\] the first command served' "tpmd did not say it served the commands"
 ! grep -aq '\[tpmd\] a command not carried' "$LOG" || fail "tpmd could not carry a command: $(grep -a '\[tpmd\] a command not carried' "$LOG" | head -1)"
 echo "  $(grep -a '\[tpmd\] a TPM 2.0' "$LOG" | head -1 | tr -d '\r')"
@@ -82,4 +89,4 @@ DISK="$DISK" KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.none" 120
 grep -aq '\[tpm\] no TPM2 table: no TPM' "$LOG.none" || fail "without a TPM, the kernel did not say there is none (log: $LOG.none)"
 grep -aq '^tpmcheck: no TPM here' "$LOG.none" || fail "without a TPM, tpmcheck did not say there is none (log: $LOG.none)"
 ! grep -aq '\[tpmd\]' "$LOG.none" || fail "tpmd was started without a TPM (log: $LOG.none)"
-echo "tpm-test: the TPM found, driven, and used to seal; none without one"
+echo "tpm-test: the TPM found and driven through tpm.check, with what it must not do refused; none without one"
