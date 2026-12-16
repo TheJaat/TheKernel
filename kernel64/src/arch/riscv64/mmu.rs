@@ -244,6 +244,13 @@ pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
 /// makes it forget the tag before it runs the next owner with it.
 pub fn forget_tag(_tag: u16) {}
 
+/// Each of `pages` forgotten (long-unmap-4): page by page here, where
+/// each `flush` waits for nothing remote. Only AArch64 batches its
+/// broadcasts' wait.
+pub fn flush_pages(pages: &[u64]) {
+    pages.iter().for_each(|&page| flush(page));
+}
+
 /// This hart forgets `start..end` - under `asid`, or under every ASID
 /// (None) - page by page if they are few, else all of the ASID.
 pub fn forget_here(start: u64, end: u64, asid: Option<u16>) {

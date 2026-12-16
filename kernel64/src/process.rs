@@ -1590,7 +1590,8 @@ impl Drop for Forget {
         if self.count > FORGET_ONE_BY_ONE {
             mmu::forget_tag(tag);
         } else {
-            self.pages[..self.count].iter().for_each(|&page| mmu::flush(page));
+            // One wait for all of them (long-unmap-4).
+            mmu::flush_pages(&self.pages[..self.count]);
         }
     }
 }

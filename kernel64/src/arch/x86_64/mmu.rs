@@ -365,6 +365,13 @@ pub fn add_user_root(tables: &mut kernel64::paging::PageTables) -> Result<u64, (
 /// when it next gives it to another space (spaces.rs).
 pub fn forget_tag(_tag: u16) {}
 
+/// Each of `pages` forgotten (long-unmap-4): page by page here, where
+/// each `flush` waits for nothing remote. Only AArch64 batches its
+/// broadcasts' wait.
+pub fn flush_pages(pages: &[u64]) {
+    pages.iter().for_each(|&page| flush(page));
+}
+
 /// Drops the TLB's cached translation of the page containing `address`.
 /// Needed after unmapping or changing a mapping; the CPU would otherwise
 /// keep using the old one.

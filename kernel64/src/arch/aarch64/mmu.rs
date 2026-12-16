@@ -409,6 +409,25 @@ pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
 /// Makes every CPU forget what it remembers of the translation of the
 /// page at `virt` - needed after a mapping is removed or changed, or
 /// the old one may go on being used.
+/// Every CPU forgets each of `pages` (taken out or changed under any
+/// ASID), and this waits once for them all: one `tlbi vaae1is` per page,
+/// then a single `dsb ish` (long-unmap-4; TheJat-WSL's point in mail
+/// 238). `flush` page by page would wait for every CPU's answer once per
+/// page.
+pub fn flush_pages(pages: &[u64]) {
+    if pages.is_empty() {
+        return;
+    }
+    for &virt in pages {
+        // SAFETY: only discards remembered translations; the wait for
+        // them is the `dsb` below.
+        unsafe { asm!("tlbi vaae1is, {}", in(reg) (virt >> 12) & 0xFFF_FFFF_FFFF, options(nostack, preserves_flags)) };
+    }
+    // SAFETY: barriers only: every CPU has done the `tlbi`s above, and
+    // this CPU's next instructions see it.
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+}
+
 pub fn flush(virt: u64) {
     // SAFETY: only discards remembered translations. The instruction
     // takes the page number; `dsb` waits until every CPU has done it.
