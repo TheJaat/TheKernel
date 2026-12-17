@@ -2036,6 +2036,14 @@ impl Scheduler {
             let head = self.cpus[c].head.load(SeqCst);
             if head <= bound { head } else { EMPTY }
         };
+        // This CPU's own best, looked at once (sched-31, K252): its queue
+        // is under the lock held throughout and nothing below changes it
+        // - a thread is taken from another queue and returned at once, or
+        // from this one after the loop - so neither each round nor the
+        // end needs to look again. It was looked at in every round and
+        // once more at the end: two looks per switch at least.
+        let own = l.queue.best_for(cpu, bound);
+        let own_key = own.map_or(EMPTY, |place| l.queue.key_at(place));
         let mut rounds = 0;
         loop {
             rounds += 1;
@@ -2043,8 +2051,6 @@ impl Scheduler {
                 missed = true; // queues changing under it: look again soon
                 break;
             }
-            let own = l.queue.best_for(cpu, bound);
-            let own_key = own.map_or(EMPTY, |place| l.queue.key_at(place));
             let mut other: Option<(usize, u64)> = None;
             for c in (0..count).filter(|&c| c != cpu) {
                 let key = judged(&seen, c);
@@ -2070,7 +2076,7 @@ impl Scheduler {
                 return (Some((entry.rec, priority, entry.affinity)), missed);
             }
         }
-        let taken = l.queue.best_for(cpu, bound).map(|place| {
+        let taken = own.map(|place| {
             let (entry, priority) = l.queue.take(place);
             self.publish(cpu, &l.queue);
             (entry.rec, priority, entry.affinity)
