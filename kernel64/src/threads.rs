@@ -799,8 +799,15 @@ pub fn preempt_if_asked() {
 /// loop's last look before it halts, made with interrupts masked for
 /// exactly this: `Scheduler::idle_round`, K?-cpu2-idle).
 fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
+    let cpus = policy.take_pokes().without(cpu);
+    // At nearly every switch nobody is to be poked: nothing more is read
+    // then (sched-32 - this was 192-320 cycles of every switch, most of
+    // it reading every CPU's hotplug state).
+    if cpus.is_empty() {
+        return;
+    }
     // A CPU switched off is not interrupted (K256): it would not hear.
-    let cpus = policy.take_pokes().without(cpu).difference(&HOTPLUG.off());
+    let cpus = HOTPLUG.answering(cpus);
     if !cpus.is_empty() {
         // Each CPU interrupted, for `trace -w` (K252).
         cpus.iter().for_each(|other| crate::tracing::point(abi::trace::kind::POKE, other as u64));

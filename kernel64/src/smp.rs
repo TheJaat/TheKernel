@@ -130,9 +130,27 @@ impl CpuSet {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
 
-    /// The CPUs in it, lowest first.
+    /// The CPUs in it, lowest first. Word by word, a bit at a time
+    /// (`Bits`): a set of one or two CPUs is a few steps, not MAX_CPUS
+    /// (sched-32 - poking and TLB shootdowns walk theirs).
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..MAX_CPUS).filter(|&cpu| self.contains(cpu))
+        self.0.iter().enumerate().flat_map(|(n, &word)| Bits(word).map(move |bit| n * 64 + bit))
+    }
+}
+
+/// The bits set in a word, lowest first.
+struct Bits(u64);
+
+impl Iterator for Bits {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let bit = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1; // the lowest bit cleared
+        Some(bit)
     }
 }
 

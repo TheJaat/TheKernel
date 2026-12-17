@@ -280,10 +280,9 @@ pub fn cpu_by_apic() -> Option<usize> {
 /// APIC, never for the other CPU to take it.
 pub fn poke(cpus: kernel64::smp::CpuSet) {
     let message = smp::interrupt_message(platform::RESCHEDULE_VECTOR);
-    for (cpu, id) in APIC_IDS.iter().enumerate() {
-        if cpus.contains(cpu) {
-            apic::send(id.load(Ordering::Relaxed), message);
-        }
+    // The set's CPUs only (sched-32): it is one or two, APIC_IDS MAX_CPUS.
+    for id in cpus.iter().filter_map(|cpu| APIC_IDS.get(cpu)) {
+        apic::send(id.load(Ordering::Relaxed), message);
     }
 }
 
@@ -291,10 +290,9 @@ pub fn poke(cpus: kernel64::smp::CpuSet) {
 /// forgets what it remembered of the tables it runs (tlb.rs).
 pub fn send_tlb_flush(cpus: kernel64::smp::CpuSet) {
     let message = smp::interrupt_message(platform::TLB_VECTOR);
-    for (cpu, id) in APIC_IDS.iter().enumerate() {
-        if cpus.contains(cpu) {
-            apic::send(id.load(Ordering::Relaxed), message);
-        }
+    // The set's CPUs only (sched-32): it is one or two, APIC_IDS MAX_CPUS.
+    for id in cpus.iter().filter_map(|cpu| APIC_IDS.get(cpu)) {
+        apic::send(id.load(Ordering::Relaxed), message);
     }
 }
 
