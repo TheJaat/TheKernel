@@ -36,6 +36,11 @@ console = { path = "../../console" }
 # over the network (netcons.rs) - the same crate the e1000 driver uses.
 e1000 = { path = "../../e1000" }
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+# The card kept for debugging over the network on AArch64 too
+# (netdebug-aarch64-1): the same crate as a PC's (above).
+e1000 = { path = "../../e1000" }
+
 [features]
 # AArch64's bigger pages (K205): the kernel built for a 16 or 64 KiB
 # granule instead of 4 KiB. One kernel has one page size; programs ask

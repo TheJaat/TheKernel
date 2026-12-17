@@ -15,7 +15,14 @@
 //! (`gdb_byte`, `gdb_send`; netdebug-2): gdb's packets come to port
 //! 6667, and `tools/netdebug.py --gdb PORT` gives gdb a TCP port for them.
 //!
-//! Not yet: other cards (Realtek, the I219's PCH steps, virtio), AArch64.
+//! On AArch64 too (netdebug-aarch64-1): the same card on the PCI Express
+//! bus the device tree describes, its BAR placed by the kernel as a
+//! driver's is, and only where the bus is cache-coherent (the tree's
+//! "dma-coherent"): the rings are ordinary cached memory, which a card
+//! on a bus that does not snoop the caches would read stale. The gdb
+//! stub is x86's only: AArch64 has none yet, over any wire.
+//!
+//! Not yet: other cards (Realtek, the I219's PCH steps, virtio).
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -108,6 +115,13 @@ pub fn start(line: Option<&str>) {
         kprintln!("[netdebug] no Intel gigabit card the kernel can drive (82540EM, 82545EM, 82543GC, 82574L): the log stays on the serial port");
         return;
     };
+    // The rings are cached memory (below): a card that does not see the
+    // CPUs' caches would read old descriptors and write under the caches.
+    #[cfg(target_arch = "aarch64")]
+    if !crate::arch::pci::coherent() {
+        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches (no dma-coherent) - not used", device.address);
+        return;
+    }
     let Some((registers, size)) = crate::devices::keep(device) else {
         kprintln!("[netdebug] {} {model}: its registers (BAR 0) are not memory - not used", device.address);
         return;

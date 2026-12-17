@@ -62,7 +62,7 @@ pub fn timer_tick() {
         crate::iommu::poll();
         // The card kept for debugging (K225): the host's questions
         // answered, and its MAC asked for while it is not known.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         crate::netcons::poll();
         // Programs' output waits in a queue for an idle moment; on a
         // busy machine this is the only moment there is.
