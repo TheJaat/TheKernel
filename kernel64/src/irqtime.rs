@@ -37,7 +37,12 @@ pub struct IrqClock {
     /// timed.
     depth: AtomicU64,
     /// When the time not yet counted began: the outermost handler's
-    /// entry, or the last `take` if one came during it.
+    /// entry, or the last `take` if one came during it. 0: before the
+    /// clock started (`clock::monotonic` reads 0 until then - on
+    /// LoongArch the self-tests run before it). Such a stretch counts
+    /// nothing: counted from 0, a handler that ended after the clock
+    /// started would add the whole uptime (TheJat-WSL's review of
+    /// irq-time-1, mail 250).
     since: AtomicU64,
     /// Time in handlers that ended since the last `take`.
     spent: AtomicU64,
@@ -64,8 +69,7 @@ impl IrqClock {
             0 => {}
             1 => {
                 self.depth.store(0, Relaxed);
-                let since = self.since.load(Relaxed);
-                self.spent.fetch_add(now.saturating_sub(since), Relaxed);
+                self.spent.fetch_add(elapsed(self.since.load(Relaxed), now), Relaxed);
             }
             more => self.depth.store(more - 1, Relaxed),
         }
@@ -76,8 +80,7 @@ impl IrqClock {
     pub fn take(&self, now: u64) -> u64 {
         let mut time = self.spent.swap(0, Relaxed);
         if self.depth.load(Relaxed) > 0 {
-            let since = self.since.swap(now, Relaxed);
-            time += now.saturating_sub(since);
+            time += elapsed(self.since.swap(now, Relaxed), now);
         }
         self.total.fetch_add(time, Relaxed);
         time
@@ -87,7 +90,7 @@ impl IrqClock {
     /// a thread's CPU time between two charges (`PROCESS_CPU`), which
     /// must leave out what the next charge will.
     pub fn pending(&self, now: u64) -> u64 {
-        let running = if self.depth.load(Relaxed) > 0 { now.saturating_sub(self.since.load(Relaxed)) } else { 0 };
+        let running = if self.depth.load(Relaxed) > 0 { elapsed(self.since.load(Relaxed), now) } else { 0 };
         self.spent.load(Relaxed) + running
     }
 
@@ -95,6 +98,12 @@ impl IrqClock {
     pub fn total(&self) -> u64 {
         self.total.load(Relaxed)
     }
+}
+
+/// The time from `since` to `now`: nothing if it began before the clock
+/// started (0), or if the clock seems to have gone back.
+fn elapsed(since: u64, now: u64) -> u64 {
+    if since == 0 { 0 } else { now.saturating_sub(since) }
 }
 
 impl Default for IrqClock {
@@ -151,6 +160,23 @@ mod tests {
         clock.enter(300);
         clock.leave(310);
         assert_eq!(clock.take(400), 10);
+    }
+
+    #[test]
+    fn a_handler_begun_before_the_clock_started_counts_nothing_of_that_stretch() {
+        // LoongArch: an interrupt opened while the clock still read 0,
+        // closed 5 s later, is not 5 s of interrupt time.
+        let clock = IrqClock::new();
+        clock.enter(0);
+        assert_eq!(clock.pending(5_000_000_000), 0);
+        clock.leave(5_000_000_000);
+        assert_eq!(clock.take(5_000_000_100), 0);
+        // One begun before, with a take after the clock started: timed
+        // from the take on.
+        clock.enter(0);
+        assert_eq!(clock.take(6_000), 0);
+        clock.leave(6_040);
+        assert_eq!(clock.take(7_000), 40);
     }
 
     #[test]
