@@ -30,7 +30,7 @@ ISO=$1
 DISK=$2
 LOG=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
-: "${TFSTOOL:?TFSTOOL names the host's tfstool}"
+: "${TFSTOOL:?TFSTOOL names tfstool on the host}"
 
 fail() {
     echo "FAIL: $1"

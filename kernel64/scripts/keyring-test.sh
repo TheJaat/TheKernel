@@ -40,8 +40,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 PASSPHRASE=keycheck-passphrase
-PKG=${PKG:?the machine's pkg program}
-PKGTOOL=${PKGTOOL:?the host's pkgtool}
+# No apostrophes in these words: one ("machine's") opened a quoted
+# string that ran to the next line's ("host's"), so PKGTOOL's line never
+# ran (found by MaK-WSL, full-1218); bash and dash read a quote inside
+# ${VAR:?WORD} differently even within double quotes.
+PKG=${PKG:?the pkg program for the machine}
+PKGTOOL=${PKGTOOL:?pkgtool for the host}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
