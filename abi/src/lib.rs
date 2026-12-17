@@ -619,6 +619,25 @@ pub mod call {
     /// have its memory - only while a program waits for some (else
     /// NotFound): the handle is no right to end programs otherwise.
     pub const MEMORY_STOP: u64 = 94;
+    /// channel_call_reply(channel, request, reply_end) - channel_call
+    /// with the reply waited for at another end (K212's call-reply-1):
+    /// sends a request on `channel` (SEND), then waits for the next
+    /// message at `reply_end` (RECEIVE). For a server many clients
+    /// share one channel to, each request carrying the far end of a
+    /// channel of the caller's own for the answer (init's start
+    /// requests). `request` points at CALL_REPLY_REQUEST_WORDS u64s:
+    /// channel_call's nine, then one the kernel writes - 1 if the
+    /// request was sent (its handles moved with it), else 0: written 1
+    /// before the send and 0 put back if it fails, so that a word the
+    /// program unmapped meanwhile can only err on "sent". Both
+    /// handles are checked before anything is sent. As channel_call, a
+    /// send that fails waits for nothing, and a request sent stays sent
+    /// whatever the wait does (TimedOut, Interrupted, the peer closed):
+    /// a caller that sees an error with the word 1 must not send again
+    /// - it may receive at `reply_end` to wait on. The request lends
+    /// the caller's priority, and the receiver waiting is woken onto
+    /// this CPU (K192), as the answer is woken back (K199).
+    pub const CHANNEL_CALL_REPLY: u64 = 97;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -2195,6 +2214,9 @@ pub const MESSAGE_MAX: u64 = 16 << 10;
 pub const MESSAGE_SMALL: u64 = 1024;
 /// The u64s channel_call's request is made of (K61).
 pub const CALL_REQUEST_WORDS: usize = 9;
+/// The u64s channel_call_reply's request is made of: channel_call's,
+/// and the word the kernel writes to say whether it was sent.
+pub const CALL_REPLY_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 /// Most handles in one message.
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.

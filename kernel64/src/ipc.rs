@@ -591,6 +591,43 @@ pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)))
 }
 
+/// call::CHANNEL_CALL_REPLY (call-reply-1): a send on `handle`, then a
+/// receive at `reply` - `call` for a channel several callers share,
+/// each with an answer channel of its own. The word after channel_call's
+/// nine says whether the request went: 1 written before the send, 0 put
+/// back if the send fails.
+pub fn call_reply(handle: Handle, request: u64, reply: Handle) -> Result<u64, Error> {
+    let words = words_from_user::<{ abi::CALL_REPLY_REQUEST_WORDS }>(request)?;
+    let sent_at = request + abi::CALL_REQUEST_WORDS as u64 * 8;
+    // Both looked up, and their rights checked, before anything is sent:
+    // a reply end that cannot receive must not leave a request behind
+    // that nobody waits for.
+    let process = me()?;
+    let (end, answers) = {
+        let table = process.handles.lock();
+        let end = Arc::clone(table.get(handle, Rights(rights::SEND))?.channel()?);
+        let answers = Arc::clone(table.get(reply, Rights(rights::RECEIVE))?.channel()?);
+        (end, answers)
+    };
+    // "Sent" written before the send, and 0 put back only if it fails:
+    // nothing is written after a send that worked. A word that cannot be
+    // written fails the call here, before anything moves; one that
+    // cannot be put back (the program unmapped it meanwhile) still says
+    // sent - its handles leaked, never closed by a caller that thinks
+    // they are still its own, when they may name new ones by then.
+    process::copy_to_user(sent_at, &1u64.to_le_bytes())?;
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::LOOKED_UP);
+    // A call's request lends its priority (K65), and so its server is
+    // woken onto this CPU (K192), as `call`'s is.
+    let priority = crate::threads::running_priority();
+    if let Err(error) = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end))) {
+        let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
+        return Err(error);
+    }
+    let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
+    receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)))
+}
+
 /// A receive that gives up with TimedOut at tick `deadline`, if any.
 fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
     receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None)

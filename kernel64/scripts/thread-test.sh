@@ -98,6 +98,7 @@ has last 'threads: the last thread ends the program' "the last thread's printf w
 has last '"threads" exited with code 0' "a program whose main called pthread_exit did not end with 0"
 has speed '^threads: the same work: 1 thread' "the speed run did not finish"
 has rust '^threadcheck: 4 threads, 20000 additions and as many blocks, all passed$' "threadcheck did not pass"
+has rust '^threadcheck: call_reply - answered, refused before sending \(4 ways\), peer gone, queue full, timed out, dropped, too big: all as a send and a receive, all passed$' "threadcheck: CHANNEL_CALL_REPLY did not end as a send and a receive would (call-reply-1)"
 has rust "^threadcheck: a server is lent its client.s priority, all passed\$" "threadcheck: a server was not lent its client's priority (K65)"
 has rust '"threadcheck" exited with code 0' "threadcheck did not exit with code 0"
 has rust '^threadcheck: a futex word met through two mappings of one object, all passed \(K211\)$' "threadcheck: a shared futex was not met through two mappings (K211)"
