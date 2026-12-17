@@ -189,6 +189,9 @@ pub static AUDIO: &[u8] = program!("audio");
 /// The audio service (K47): several programs' sound mixed for the
 /// driver.
 pub static MIXER: &[u8] = program!("mixer");
+/// The volume kept across boots (K237): settingsd's audio.volume put on
+/// the mixer.
+pub static VOLUMED: &[u8] = program!("volumed");
 /// The test device's driver (K27, K80): QEMU's edu, its DMA checked
 /// through the IOMMU - VT-d or AMD-Vi on the PC, the SMMUv3 on AArch64.
 pub static EDU: &[u8] = program!("edu");
@@ -309,6 +312,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("tpmd", TPMD),
     ("audio", AUDIO),
     ("mixer", MIXER),
+    ("volumed", VOLUMED),
     ("edu", EDU),
     ("nic", NIC),
     ("net", NET),
@@ -370,6 +374,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("tpmd", TPMD),
     ("audio", AUDIO),
     ("mixer", MIXER),
+    ("volumed", VOLUMED),
     ("edu", EDU),
     ("vsound", VSOUND),
     ("nic", NIC),
