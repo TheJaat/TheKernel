@@ -48,6 +48,30 @@ pub const INTEL: u16 = 0x8086;
 pub const AMD: u16 = 0x1002;
 pub const NVIDIA: u16 = 0x10DE;
 
+/// Which of the card's BARs is its video memory - pixels, to be mapped
+/// for its driver as the firmware's framebuffer is (`Flags::WRITE_THROUGH`
+/// alone: write-combining on the PC), not as registers (uncached, every
+/// access on its own; K283). Uncached, every pixel is a bus write of its
+/// own, and a screen drawn after a mode change is many times slower on a
+/// real PC.
+///
+/// Named card by card, not guessed from the BAR's prefetchable bit: a
+/// virtio GPU (a display controller too) has its registers in a
+/// prefetchable BAR, and so do AMD's cards their doorbells (BAR 2) -
+/// write-combined, a register write could be merged or held back. Only
+/// the cards a driver of TheTaaJ's asks for the video memory of:
+/// - QEMU's standard VGA and bochs-display: BAR 0 (QEMU's docs; BAR 2
+///   is the DISPI registers). Its driver: `bochs`.
+///
+/// A modesetting driver for another card (K217) adds its card here
+/// (Intel's aperture is BAR 2, a Radeon's VRAM BAR 0 - not its BAR 2).
+pub const fn video_memory_bar(vendor: u16, device: u16) -> Option<usize> {
+    match (vendor, device) {
+        (0x1234, 0x1111) => Some(0),
+        _ => None,
+    }
+}
+
 /// The card for PCI ids `vendor`:`device`, if it is a display controller
 /// this knows.
 pub fn identify(vendor: u16, device: u16) -> Card {
@@ -138,6 +162,18 @@ impl core::fmt::Display for Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_named_cards_have_video_memory_mapped_write_combining() {
+        // QEMU's standard VGA: BAR 0, which bochs maps.
+        assert_eq!(video_memory_bar(0x1234, 0x1111), Some(0));
+        // Display controllers whose prefetchable BARs hold registers -
+        // a virtio GPU's, a Radeon's doorbells - and every card no
+        // driver asks for yet: uncached.
+        for (vendor, device) in [(0x1AF4, 0x1050), (AMD, 0x73BF), (INTEL, 0x9A49), (NVIDIA, 0x2684), (0x1B36, 0x0100), (0x15AD, 0x0405)] {
+            assert_eq!(video_memory_bar(vendor, device), None, "{vendor:04x}:{device:04x}");
+        }
+    }
 
     #[test]
     fn cards_are_known_by_their_ids() {

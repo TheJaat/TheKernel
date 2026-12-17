@@ -387,7 +387,7 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
             }
             (Object::IoPorts(base..base + size), BarInfo { base: u64::from(base), size: u64::from(size), io: true })
         }
-        Bar::Memory { base, mut size, .. } => {
+        Bar::Memory { base, mut size, prefetchable } => {
             if base == 0 || size > BAR_MAX {
                 return Err(Error::InvalidArgument);
             }
@@ -410,8 +410,23 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
                 return Err(Error::AccessDenied); // all of it the kernel's
             }
             // Device registers: never cached - every read must reach
-            // the device, every write leave at once and in order.
-            let memory = MemoryObject::device(base, size, Flags::NO_CACHE | Flags::WRITE_THROUGH);
+            // the device, every write leave at once and in order. But a
+            // display controller's video memory is pixels (K283): mapped
+            // as the firmware's framebuffer is (main.rs), write-combining
+            // on the PC - uncached, each pixel would be a bus write of
+            // its own, and a screen drawn after a mode change (`bochs`,
+            // K217's drivers) as slow as the firmware's was before
+            // fb-wc-1.
+            // (Prefetchable as well: memory whose reads have no side
+            // effects and whose writes may be merged, as the PCI spec
+            // says of the bit - a second check of the table.)
+            let (vendor, id) = pci::ids(&mut config, address);
+            let video = prefetchable && kernel64::display::video_memory_bar(vendor, id) == Some(n as usize);
+            let flags = if video { Flags::WRITE_THROUGH } else { Flags::NO_CACHE | Flags::WRITE_THROUGH };
+            if video {
+                kprintln!("[pci] {address}: BAR {n}, {} of video memory, for its driver write-combining (K283)", kernel64::display::Size(size));
+            }
+            let memory = MemoryObject::device(base, size, flags);
             (Object::Memory(Arc::new(memory)), BarInfo { base, size, io: false })
         }
     };

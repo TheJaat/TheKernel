@@ -148,6 +148,10 @@ for y in range(0, height, 2):
     kib=$(grep -aoE '1280x800 framebuffer in [0-9]+ pieces \([0-9]+ KiB\)' "$LOG" | grep -oE '[0-9]+ KiB' | head -1 | cut -d' ' -f1)
     [ -n "$kib" ] && [ "$kib" -le 4096 ] || fail "a GPU of one output was given ${kib:-no} KiB for its screen, not one screen's 4000"
     echo "  the screen's memory, one output: $kib KiB"
+    # The virtio GPU's BARs hold its registers - one is prefetchable -
+    # and stay uncached: only a card named as having video memory in a
+    # BAR has it mapped write-combining (K283, kernel64::display).
+    grep -aq 'of video memory, for its driver write-combining' "$LOG" && fail "a virtio GPU's BAR was handed over write-combining: its registers are there"
     said '\[display\] painted the 1280x800 screen from ring 3' "the display did not draw on the GPU's screen"
     said '\[gpu\] the display.s first flush shown' "the display's changes were not flushed to the GPU"
     said '\[shell\] ran "echo gpu"' "the shell did not run a line typed on the GPU's screen"

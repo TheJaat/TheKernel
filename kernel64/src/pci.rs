@@ -148,6 +148,13 @@ pub enum Bar {
     Memory { base: u64, size: u64, prefetchable: bool },
 }
 
+/// The function's vendor and device ids, read again: for code that has
+/// its address but not the scan's record.
+pub fn ids(config: &mut impl ConfigSpace, address: Address) -> (u16, u16) {
+    let id = config.read32(address, VENDOR);
+    (id as u16, (id >> 16) as u16)
+}
+
 pub fn command(config: &mut impl ConfigSpace, address: Address) -> u16 {
     config.read16(address, COMMAND)
 }
@@ -960,6 +967,14 @@ pub fn interrupt_source(config: &mut impl ConfigSpace, devices: &[Device], targe
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn the_ids_are_read_from_the_function_s_configuration() {
+        let mut bus = Bus::default();
+        let at = Address { bus: 0, device: 2, function: 0 };
+        bus.0.insert(at, function(0x1234, 0x1111, 0x03_00_00, false));
+        assert_eq!(ids(&mut bus, at), (0x1234, 0x1111));
+    }
 
     /// A simulated function: 64 words of configuration space, and BAR
     /// sizes, so sizing behaves as real hardware does.
