@@ -393,6 +393,12 @@ if [ -n "${EXPECT:-}" ] && echo "$EXPECT" | grep -q "registry"; then
     # for cprimes' answers.
     [ "$(grep -c "\[registry\] shell may ask for:" "$LOG")" -ge 2 ] || fail "the new registry was not told the shell's namespace"
     [ "$(grep -c "\[registry\] fs may ask for:" "$LOG")" -ge 2 ]    || fail "the new registry was not told fs's namespace"
+    # Every program asks at its start for the services with_mounts
+    # mounts, given or not: a miss there is not said (registry-quiet-1).
+    # A name it was not given that is no probe still is: EXPECT has the
+    # shell's "disk".
+    grep -aE '\[registry\] .* asked for "(tmp|tmp\.look|mnt|mnt\.look|dev|packages|proc)": it is not in its namespace' "$LOG" \
+        && fail "the registry said a probe of a mount that was not given (taaj::MOUNTS: not said, registry-quiet-1)"
 fi
 if [ -n "${EXPECT:-}" ]; then
     # The output of the commands typed: each pattern must appear.
