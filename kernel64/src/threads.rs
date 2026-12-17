@@ -460,9 +460,15 @@ pub fn set_core(cpu: usize, core: usize) {
 }
 
 /// The placement policy's hook for power (K257): pack woken threads
-/// onto cores already awake, or spread them (the default).
+/// onto cores already awake, or spread them (the default). Set by
+/// `energies::set_profile`: on under the saver profile.
 pub fn set_energy_saving(on: bool) {
     policy().set_energy_saving(on);
+}
+
+/// Whether two CPUs share a core (hyper-threads, K256).
+pub fn cores_shared() -> bool {
+    policy().cores_shared()
 }
 
 /// Tells the scheduler CPU `cpu`'s NUMA node (K256).
