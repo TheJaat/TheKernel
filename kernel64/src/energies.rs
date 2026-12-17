@@ -151,9 +151,33 @@ pub fn set_profile(n: u64) -> bool {
     if now != PROFILE.load(Ordering::Relaxed) {
         PROFILE.store(now, Ordering::Relaxed);
         SET.fetch_add(1, Ordering::Release);
+        // The placement follows the profile (K257, sched-29): under the
+        // saver - chosen, on battery under `auto`, or a zone too hot - a
+        // woken thread takes an idle hyper-thread of a core already
+        // awake before it wakes a whole core, so the other cores stay in
+        // their deep C-states. The threads packed so run slower, as two
+        // share a core: what the saver trades. No change without
+        // hyper-threads (sched.rs `offer_from`).
+        let saving = now == abi::energy::PROFILE_SAVER;
+        if saving != SAVING.swap(saving, Ordering::Relaxed) {
+            crate::threads::set_energy_saving(saving);
+            // Said once per change, for top64-test and for whoever reads
+            // the log after a slow spell on battery - after the lock,
+            // which holds interrupts off.
+            drop(s);
+            match (saving, crate::threads::cores_shared()) {
+                (true, true) => kprintln!("[sched] the saver profile: a woken thread takes an idle hyper-thread of an awake core before it wakes a whole core"),
+                (true, false) => kprintln!("[sched] the saver profile: no CPUs share a core here, so threads are placed as before"),
+                (false, _) => kprintln!("[sched] the saver profile ended: woken threads spread over idle cores again"),
+            }
+        }
     }
     true
 }
+
+/// Whether the scheduler packs woken threads (K257): the saver in
+/// force. Kept here so that a change is said once.
+static SAVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// What the profile in force comes from (thermal-1): the one chosen,
 /// `auto`, the power source the `power` service read, and passive

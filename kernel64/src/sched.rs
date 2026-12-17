@@ -916,15 +916,20 @@ impl Scheduler {
         }
     }
 
-    /// CPU `cpu`'s core: its own number's mirror until `set_core`, so
-    /// that no two unset CPUs - nor an unset and a set one - share one.
     /// The placement policy's hook for power (K257): on, a woken thread
-    /// is packed onto cores already awake; off (the default), spread
-    /// onto idle cores. Which threads it is used for - those that wake
-    /// often for little work, by power-2's per-process wake-up counts -
-    /// is the next step.
+    /// is packed onto cores already awake (an idle hyper-thread beside
+    /// a busy one) before a whole idle core is woken; off (the
+    /// default), spread onto idle cores. On only where CPUs share
+    /// cores: elsewhere there is nothing to pack onto. Set from the
+    /// power profile in force (energies.rs: on under the saver).
     pub fn set_energy_saving(&self, on: bool) {
         self.saving.store(on, SeqCst);
+    }
+
+    /// Whether two CPUs share a core (hyper-threads, K256): where
+    /// `set_energy_saving` has something to pack onto.
+    pub fn cores_shared(&self) -> bool {
+        self.smt.load(SeqCst)
     }
 
     /// Tells the scheduler CPU `cpu`'s NUMA node (from ACPI's SRAT).
@@ -936,6 +941,8 @@ impl Scheduler {
         }
     }
 
+    /// CPU `cpu`'s core: its own number's mirror until `set_core`, so
+    /// that no two unset CPUs - nor an unset and a set one - share one.
     fn core_of(&self, cpu: usize) -> usize {
         match self.cpus[cpu].core.load(SeqCst) {
             usize::MAX => usize::MAX - 1 - cpu,
@@ -1590,8 +1597,11 @@ impl Scheduler {
         // An idle CPU whose whole core idles first (K256) - or, saving
         // energy (K257), one whose core is already awake - then any:
         // with no hyper-threads the first pass takes every idle CPU, and
-        // the second finds none.
-        let pack = self.saving.load(SeqCst);
+        // the second finds none. Packing needs cores of more than one
+        // CPU: without them every core "idles", and packing would skip
+        // every idle CPU in the only pass (sched-29's bug).
+        let smt = self.smt.load(SeqCst);
+        let pack = smt && self.saving.load(SeqCst);
         for first in [true, false] {
             // Then, on a NUMA machine, the CPUs on the node where the
             // thread last ran - its memory's (K256) - before the rest.
@@ -1611,7 +1621,7 @@ impl Scheduler {
                     return Some(c);
                 }
             }
-            if !self.smt.load(SeqCst) {
+            if !smt {
                 break;
             }
         }
@@ -2707,6 +2717,31 @@ mod tests {
         s.take_pokes();
         assert!(s.wake(b, 0));
         assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+        assert_eq!(s.current(0), a);
+    }
+
+    /// Saving energy on CPUs that share no core (no hyper-threads, as
+    /// QEMU's and most ARM machines): there is no awake core's sibling
+    /// to pack onto, so a woken thread still takes an idle CPU. Before
+    /// sched-29 the first pass skipped every idle CPU (each one's "core"
+    /// idles) and the loop ended there, so the thread was never given
+    /// the idle CPU 1, and waited for CPU 0.
+    #[test]
+    fn saving_energy_without_hyper_threads_a_woken_thread_still_takes_an_idle_cpu() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.set_energy_saving(true);
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let (a, b) = (s.current(0), s.current(1));
+        s.suspend_current(1, State::Blocked);
+        s.pick_next(1);
+        assert_eq!(s.current(1), 100);
+        s.take_pokes();
+        assert!(s.wake(b, 0));
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "the idle CPU 1 interrupted");
         assert_eq!(s.current(0), a);
     }
 

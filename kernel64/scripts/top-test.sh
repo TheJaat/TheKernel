@@ -37,7 +37,10 @@ if [ "$ARCH" = aarch64 ]; then
     KEYS="$STEPS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 else
-    DISK=$DISK SMP=2 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
+    # One core of two hyper-threads (sched-29): the saver profile then
+    # packs woken threads (K257), said in the log. QEMU's last -smp is
+    # the one it takes; SMP still says 2 for the script's own counts.
+    DISK=$DISK SMP=2 QEMU_ARGS="-smp 2,sockets=1,cores=1,threads=2" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 fi
 
 ROW='^ +[0-9]+  '
@@ -68,5 +71,15 @@ has '^profile: balanced - the CPU.s own choice, the screen off after 10 minutes;
 has '^profile: saver - the CPU kept slow, the screen off after 2 minutes; no CPU speed control here' "profile saver was not set"
 has '^profile: balanced \(auto: no AC adapter or battery found, so balanced\)' "profile auto was not balanced"
 has '^usage: profile \[saver\|balanced\|performance\|auto\]$' "profile turbo was not refused"
+# The placement follows the profile (K257, sched-29): packed under the
+# saver where CPUs share a core (the PC here, one core of two threads),
+# as before where none do (AArch64's -smp 2); spread again at auto.
+if [ "$ARCH" = aarch64 ]; then
+    has '\[sched\] the saver profile: no CPUs share a core here, so threads are placed as before' "the saver profile did not say the placement stays as it was"
+else
+    has '\[smp\] topology: 2 CPUs on 1 cores' "the kernel did not find one core of two threads"
+    has '\[sched\] the saver profile: a woken thread takes an idle hyper-thread of an awake core before it wakes a whole core' "the saver profile did not pack woken threads"
+fi
+has '\[sched\] the saver profile ended: woken threads spread over idle cores again' "profile auto did not spread woken threads again"
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^top: this program was not given' && fail "something failed"
-echo "top: the busy program first, near 100% and most of the power; memory, threads and handles for each; energy and the profiles"
+echo "top: the busy program first, near 100% and most of the power; memory, threads and handles for each; energy and the profiles; the saver's placement"
