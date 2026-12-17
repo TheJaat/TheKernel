@@ -2032,5 +2032,20 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
         if let Some(how) = ended {
             return how;
         }
+        // Woken (or the switch found a wake-up already come). Going round
+        // again would join the queues, mark this thread waiting, look,
+        // find the wait over and unmark it: two trips through the
+        // scheduler's lock for nothing - 0.8 us of a woken waiter's 1.25
+        // us way back to its program under KVM (K252, return-path-1).
+        // First the question asked on the way in. It answers only what
+        // the waiting path would (ready; or the deadline gone); anything
+        // else - a spurious wake, a kill or a signal with time left - goes
+        // round, to be found under rule 2 as before.
+        match before_waiting(condition(), deadline, deadline.map_or(0, |_| now_ns()), interrupted) {
+            Before::Ready => return Waited::Done,
+            Before::Interrupted => return Waited::Interrupted,
+            Before::TimedOut => return Waited::TimedOut,
+            Before::Wait => {}
+        }
     }
 }
