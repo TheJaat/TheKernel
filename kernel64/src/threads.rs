@@ -646,14 +646,33 @@ static ASKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CP
 /// of when to look:
 /// - RELEASE_NOW: at the end of this system call - a call's request,
 ///   whose caller waits for the answer within the same call;
-/// - RELEASE_NEXT: at the end of the next one, or at the next tick - an
-///   answer, sent by a server whose next call is most likely the wait
-///   for its next request (two calls, not one: there is no "answer and
-///   wait" call). A server that does neither for a while holds its
-///   caller up for a slice at most.
+/// - RELEASE_HELD: at the end of the first system call made SYNC_HOLD_NS
+///   or more after it, or at the next tick - an answer, sent by a server
+///   whose next wait is most likely soon: the wait for its next request.
+///   A server that waits runs its caller here; one that goes on working
+///   lets it go to another CPU after SYNC_HOLD_NS, and one that makes no
+///   system call meanwhile holds it up for a slice at most.
+///
+/// Until sched-30 an answer was held only to the end of the server's
+/// next system call: right when that is the wait (channel_call's
+/// shape), but a server that first closed the channel it answered on -
+/// init, any server of call_reply's shape - let its caller go to another
+/// CPU a few microseconds before it waited, and paid a wake-up across
+/// CPUs for nothing (call-reply-1's journal: 36 us a round trip on two
+/// CPUs where 15 us was possible).
 static SYNC_WOKEN: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
 const RELEASE_NOW: u8 = 1;
-const RELEASE_NEXT: u8 = 2;
+const RELEASE_HELD: u8 = 2;
+/// When a RELEASE_HELD wake-up was made on each CPU (`now_ns`).
+static SYNC_HELD_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// How long an answered caller is held for a server that has not waited
+/// yet. Against what holding it saves: a wake-up across CPUs, 20-56 us
+/// under KVM (entry 181, call-reply-1), more on a PC whose other CPU
+/// sleeps deeply. Long enough for a server's few closing calls before
+/// its wait (2-5 us under KVM); short enough that a server that goes on
+/// working - init's log line after a start, 0.1-3 ms - delays its caller
+/// by less than the wake-up it would have saved.
+const SYNC_HOLD_NS: u64 = 10_000;
 
 /// The tick's part (K199): a sync wake-up still held on this CPU is
 /// released - its waker kept running a whole slice.
@@ -688,10 +707,14 @@ pub fn preempt_if_asked() {
     // ASKED is read: the offer may ask this CPU itself.
     let were_enabled = arch::disable_interrupts();
     let woken = &SYNC_WOKEN[arch::cpu()];
-    // RELEASE_NEXT becomes RELEASE_NOW: this call was the answer's.
+    // A held answer is let go once SYNC_HOLD_NS have passed (the clock
+    // read only then); the answer's own call never lets it go.
     let release = match woken.load(Ordering::Relaxed) {
-        RELEASE_NEXT => woken.compare_exchange(RELEASE_NEXT, RELEASE_NOW, Ordering::Relaxed, Ordering::Relaxed).is_err(),
         0 => false,
+        RELEASE_HELD => {
+            now_ns().saturating_sub(SYNC_HELD_SINCE[arch::cpu()].load(Ordering::Relaxed)) >= SYNC_HOLD_NS
+                && woken.compare_exchange(RELEASE_HELD, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        }
         _ => woken.swap(0, Ordering::Relaxed) != 0,
     };
     arch::restore_interrupts(were_enabled);
@@ -1788,7 +1811,7 @@ impl WaitQueue {
     /// (`answering`) to whoever waits - most likely its caller, waiting
     /// in `channel_call` for exactly this. The first waiter is woken
     /// onto this CPU, which runs it when the server waits for its next
-    /// request; released later if it does not (`RELEASE_NEXT`).
+    /// request; released later if it does not (`RELEASE_HELD`).
     pub fn wake_all_answering(&self) {
         let waiters = self.waiters.lock();
         if waiters.is_empty() {
@@ -1797,7 +1820,8 @@ impl WaitQueue {
         with(|policy, cpu| {
             for (n, waker) in waiters.iter().enumerate() {
                 if n == 0 && policy.wake_by_sync(waker, cpu) {
-                    SYNC_WOKEN[cpu].store(RELEASE_NEXT, Ordering::Relaxed);
+                    SYNC_HELD_SINCE[cpu].store(now_ns(), Ordering::Relaxed);
+                    SYNC_WOKEN[cpu].store(RELEASE_HELD, Ordering::Relaxed);
                 } else {
                     policy.wake_by(waker, cpu);
                 }
