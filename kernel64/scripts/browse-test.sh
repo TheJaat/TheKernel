@@ -120,8 +120,8 @@ tab see:link,3: ret see:no,answer,in \
 tab see:link,4: ret see:more,than,5,redirects \
 tab see:field,3: $(keys me) ret see:Home:,me \
 q see:[browse],quit \
-$(keys "browse https://taaj.test:$tls_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit \
-$(keys "browse https://taaj.test:$rsa_port/index.html") ret see:Secure,-,TheTaaJ q see:[browse],quit \
+$(keys "browse https://taaj.test:$tls_port/index.html") ret next:Secure,-,TheTaaJ q next:[browse],quit \
+$(keys "browse https://taaj.test:$rsa_port/index.html") ret next:Secure,-,TheTaaJ q next:[browse],quit \
 $(keys "browse http://10.0.2.2:$port/gz") ret see:Gzipped,-,TheTaaJ q next:[browse],quit \
 $(keys "browse http://10.0.2.2:$port/deflate") ret see:Deflated,-,TheTaaJ q next:[browse],quit \
 $(keys "browse http://10.0.2.2:$port/bomb") ret next:/bomb: ~ \
