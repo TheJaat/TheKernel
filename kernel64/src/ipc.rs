@@ -1732,6 +1732,77 @@ pub fn memory_size(handle: Handle) -> Result<u64, Error> {
     }
 }
 
+/// The memory object behind `handle` for MEMORY_READ or MEMORY_WRITE
+/// (memrw-1), with `needed` rights, `offset..offset+length` checked to
+/// lie in it: plain memory only - a paged object's pages may be absent
+/// and a device's are not RAM to copy through the direct map
+/// (WrongType, as for a handle that is no memory: the caller maps it
+/// instead).
+fn copy_object(handle: Handle, needed: u32, offset: u64, length: u64) -> Result<Arc<MemoryObject>, Error> {
+    let object = match me()?.handles.lock().get(handle, Rights(needed))? {
+        Object::Memory(object) => Arc::clone(object),
+        _ => return Err(Error::WrongType),
+    };
+    if object.pager().is_some() || !object.owned() || object.cache != kernel64::paging::Flags::NONE {
+        return Err(Error::WrongType);
+    }
+    let end = offset.checked_add(length).ok_or(Error::InvalidArgument)?;
+    if length == 0 || length > abi::MEMORY_COPY_MAX || end > object.size() {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(object)
+}
+
+/// call::MEMORY_READ (memrw-1): `length` bytes of the object from
+/// `offset`, into the caller's memory at `pointer` - read through the
+/// direct map, no mapping made in the caller's tables (so none to take
+/// away, and no TLB to flush), and no kernel buffer: each page of the
+/// object copied straight to the caller. The whole buffer is checked
+/// (and its untouched pages filled, waiting for memory if need be)
+/// first, so a bad buffer fails the call before any byte moves; only a
+/// thread of the caller unmapping it meanwhile can leave it half done.
+pub fn memory_read(handle: Handle, offset: u64, pointer: u64, length: u64) -> Result<u64, Error> {
+    let object = copy_object(handle, rights::READ, offset, length)?;
+    process::check_writable_waiting(pointer, length)?;
+    let mut into = pointer;
+    for (page, within, n) in abi::object_pieces(offset, length, kernel64::memory::addr::PAGE_SIZE) {
+        let source = kernel64::memory::addr::phys_to_virt(object.frames()[page]).as_ptr::<u8>();
+        // SAFETY: a frame of the object, which `object` holds for the
+        // call; `within + n` stays inside the page (`object_pieces`).
+        process::copy_to_user(into, unsafe { core::slice::from_raw_parts(source.add(within), n) })?;
+        into += n as u64;
+    }
+    Ok(0)
+}
+
+/// call::MEMORY_WRITE (memrw-1): the caller's `length` bytes at `pointer`
+/// into the object at `offset`, page by page, with no kernel buffer -
+/// the whole buffer checked first, as in `memory_read`. Counted as a writer while it copies (`writable_mapped`): refused if
+/// sealed, and a seal tried meanwhile is refused, as with a writable
+/// mapping (J58).
+pub fn memory_write(handle: Handle, offset: u64, pointer: u64, length: u64) -> Result<u64, Error> {
+    let object = copy_object(handle, rights::WRITE, offset, length)?;
+    process::check_readable(pointer, length)?;
+    if !object.writable_mapped() {
+        return Err(Error::AccessDenied);
+    }
+    let mut from = pointer;
+    let mut copied = Ok(());
+    for (page, within, n) in abi::object_pieces(offset, length, kernel64::memory::addr::PAGE_SIZE) {
+        let target = kernel64::memory::addr::phys_to_virt(object.frames()[page]).as_mut_ptr::<u8>();
+        // SAFETY: a frame of plain memory the object owns (`copy_object`)
+        // and holds for the call, written through the direct map;
+        // `within + n` stays inside it.
+        copied = unsafe { process::copy_from_user_to(from, target.add(within), n) };
+        if copied.is_err() {
+            break;
+        }
+        from += n as u64;
+    }
+    object.writable_unmapped();
+    copied.map(|()| 0)
+}
+
 /// Something `object_wait` can wait for.
 enum Waitable {
     Channel(Arc<ChannelEnd>),

@@ -3507,6 +3507,37 @@ pub fn copy_from_user(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+/// `length` bytes of the current process's memory at `pointer`, copied
+/// to `target` (memrw-1: MEMORY_WRITE's copy into an object's frame,
+/// with no buffer in between). A memmove: the program may have the very
+/// frame mapped that it is copying into.
+///
+/// # Safety
+/// `target..target+length` must be memory the kernel may write - a
+/// frame of plain memory, through the direct map - and stay so for the
+/// call.
+pub unsafe fn copy_from_user_to(pointer: u64, target: *mut u8, length: usize) -> Result<(), Error> {
+    with_user_pages(pointer, length as u64, false, |pieces| {
+        let mut offset = 0;
+        for &(physical, n) in pieces {
+            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
+            // SAFETY: the source page is mapped for the program (checked)
+            // and stays so while the locks are held; the target is the
+            // caller's promise. `copy`: the two may be the same frame.
+            unsafe { core::ptr::copy(source, target.add(offset), n) };
+            offset += n;
+        }
+    })
+}
+
+/// Whether the current process may have `length` bytes at `pointer`
+/// read - `check_writable`'s twin, for a call that copies from the
+/// program page by page (MEMORY_WRITE, memrw-1) and must not stop half
+/// way on a bad buffer.
+pub fn check_readable(pointer: u64, length: u64) -> Result<(), Error> {
+    with_user_pages(pointer, length, false, |_| ())
+}
+
 /// Whether the current process may have `length` bytes at `pointer`
 /// written - checked before a call commits to anything, so a bad buffer
 /// fails the call rather than losing, say, a received message.
