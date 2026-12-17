@@ -140,6 +140,11 @@ else
         || fail "the CPUs did not count to $total together under a lock"
 fi
 ! grep -qE "\[smp\].*(FAILED|did not answer|not started|staying with 1 CPU)" "$LOG" || fail "a CPU could not be started"
+# The framebuffer write-combining (fb-wc-1),
+# and every CPU's PAT the boot CPU's - one started later, or taken
+# offline and back (K256), with another would map pages differently.
+grep -q "\[memory\] PAT: entry 1 write-combining" "$LOG" || fail "the kernel did not set its PAT"
+! grep -q "its PAT is not the boot CPU's" "$LOG" || fail "a CPU's PAT is not the boot CPU's"
 grep -q "\[selftest\] threads: sleep" "$LOG"      || fail "threads self-test"
 # hardfloat-1: each thread its own FP and vector registers, new threads
 # clean - the selftest asserts, so a kernel without the save panics first.

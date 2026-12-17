@@ -9,6 +9,26 @@ pub(super) const EFER: u32 = 0xC000_0080;
 const EFER_NXE: u64 = 1 << 11;
 const CR0_WP: u64 = 1 << 16;
 const CR4_PGE: u64 = 1 << 7;
+/// IA32_PAT: what each of the eight memory types a page entry's PWT,
+/// PCD and PAT bits pick means.
+const PAT: u32 = 0x277;
+/// The kernel's PAT: the CPU's reset value (0x0007040600070406) but
+/// entry 1 - PWT alone, what `Flags::WRITE_THROUGH` asks - is
+/// write-combining (1) instead of write-through (4), as Linux sets it
+/// (fb-wc-1).
+/// On x86 only the framebuffer is mapped so (main.rs). Write-through
+/// does not combine writes, and under the uncached MTRRs firmware gives
+/// PCI memory it comes out uncached: every 4-byte pixel its own bus
+/// write, tens of ms to copy a 1024x768 screen on a PC. Write-combining
+/// over the same MTRR is write-combining. NO_CACHE with WRITE_THROUGH -
+/// device registers - is entry 3, uncached, unchanged; entries 4 to 7
+/// need the PAT bit, which the kernel never sets (`leaf_entry`).
+/// Under KVM on MaK-WSL it makes no difference: a whole 1024x768
+/// composition, presented, takes a median 0.43-0.62 ms write-combining
+/// against 0.42-0.80 ms write-through, three boots each (fb-wc-1) -
+/// QEMU's emulated framebuffer is host memory either way. It is for
+/// real PCs.
+const PAT_KERNEL: u64 = 0x0007_0406_0007_0106;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 
@@ -118,7 +138,7 @@ pub fn control() -> Control {
     unsafe {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        Control { cr0, cr4, efer: read_msr(EFER) }
+        Control { cr0, cr4, efer: read_msr(EFER), pat: read_msr(PAT) }
     }
 }
 
@@ -127,6 +147,7 @@ pub struct Control {
     pub cr0: u64,
     pub cr4: u64,
     pub efer: u64,
+    pub pat: u64,
 }
 
 /// Makes this CPU's CR0 and CR4 the same as another's (EFER the
@@ -139,6 +160,38 @@ pub struct Control {
 pub unsafe fn set_control(control: Control) {
     asm!("mov cr4, {}", in(reg) control.cr4, options(nostack, preserves_flags));
     asm!("mov cr0, {}", in(reg) control.cr0, options(nostack, preserves_flags));
+    // Every CPU's PAT the same: two CPUs mapping a page as different
+    // types is undefined. Nothing on this CPU has used entry 1 yet.
+    write_msr(PAT, control.pat);
+}
+
+/// The kernel's PAT on the boot CPU (`PAT_KERNEL`), before anything is
+/// mapped with it. Then, as Intel asks of a change to a type that may be
+/// in use (SDM 12.12.4): caches written back and the TLB emptied, global
+/// entries too - in case the loader's mappings used entry 1.
+///
+/// # Safety
+/// Once, early, on the boot CPU, with interrupts off.
+pub unsafe fn set_pat() {
+    write_msr(PAT, PAT_KERNEL);
+    asm!("wbinvd", options(nostack, preserves_flags));
+    let cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    if cr4 & CR4_PGE != 0 {
+        asm!("mov cr4, {}", in(reg) cr4 & !CR4_PGE, options(nostack, preserves_flags));
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    } else {
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+    kprintln!("[memory] PAT: entry 1 write-combining, for the framebuffer (as Linux); device registers uncached");
+}
+
+/// Whether this CPU's PAT is the kernel's (the SMP check).
+pub fn pat_is_kernels() -> bool {
+    // SAFETY: reading an MSR every x86_64 CPU has changes nothing.
+    unsafe { read_msr(PAT) == PAT_KERNEL }
 }
 
 // ---- what the memory manager asks of any CPU ---------------------------

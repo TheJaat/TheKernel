@@ -1241,8 +1241,9 @@ fn start_init(info: &BootInfo) {
             blue_size: fb.blue_size,
             blue_shift: fb.blue_shift,
         };
-        // Device memory: write-through, so pixels reach the screen
-        // rather than waiting in the cache.
+        // Device memory, never cached: write-combining on the PC (PAT
+        // entry 1, `arch::x86_64::mmu::PAT_KERNEL`), so a screen's worth
+        // of pixels goes out in bursts; AArch64's normal uncached memory.
         let size = u64::from(fb.pitch) * u64::from(fb.height);
         let memory = MemoryObject::device(fb.address, size, Flags::WRITE_THROUGH);
         let mut message = b"framebuffer".to_vec();

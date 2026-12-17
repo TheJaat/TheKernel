@@ -103,6 +103,9 @@ pub fn init_cpu() {
         syscall::init();
         context::enable_fpu();
         spec::init_cpu(true);
+        // Write-combining for the framebuffer (`mmu::PAT_KERNEL`): before
+        // the memory manager maps anything with it.
+        mmu::set_pat();
     }
 }
 
