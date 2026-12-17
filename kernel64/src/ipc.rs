@@ -2117,8 +2117,20 @@ pub fn system_info(system: Handle, out: u64) -> Result<u64, Error> {
         cpus: crate::threads::cpus() as u64,
         busy_ticks: crate::threads::busy_ticks(),
     };
-    process::copy_to_user(out, &words_to_bytes(&info.to_words()))?;
-    Ok(0)
+    // The longer reply (K282 step 2) if the reader asks for it in the
+    // first word of `out`, with the room it has; old readers zero it.
+    let asked = process::copy_from_user(out, 8)?;
+    let first = u64::from_le_bytes(asked[..8].try_into().unwrap_or([0; 8]));
+    let mut words = info.to_words().to_vec();
+    let ask = first & abi::SystemInfo::IRQ_ASK_MASK == abi::SystemInfo::IRQ_ASK;
+    if ask {
+        let there = crate::threads::cpus().min(kernel64::smp::MAX_CPUS);
+        let reported = there.min((first & 0xFFFF_FFFF) as usize);
+        words.extend([abi::SystemInfo::IRQ_VERSION, there as u64, reported as u64]);
+        words.extend((0..reported).map(crate::interrupts::irq_ns));
+    }
+    process::copy_to_user(out, &words_to_bytes(&words))?;
+    Ok(if ask { words.len() as u64 } else { 0 })
 }
 
 /// call::MACHINE_INFO (K227): what the machine is, as text

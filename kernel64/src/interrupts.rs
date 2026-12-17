@@ -110,8 +110,9 @@ pub fn handler_left() {
     IRQ_TIME[crate::arch::cpu()].leave(crate::clock::monotonic());
 }
 
-/// All the interrupt time counted on `cpu`, in nanoseconds.
-#[allow(dead_code)] // `ps` and `top` to show it is a later step
+/// All the interrupt time counted on `cpu`, in nanoseconds: what each
+/// charge took (`IrqClock::total`), so up to a tick behind - for
+/// SYSTEM_INFO's longer reply (`ps`, `top`; K282 step 2).
 pub fn irq_ns(cpu: usize) -> u64 {
     IRQ_TIME[cpu].total()
 }

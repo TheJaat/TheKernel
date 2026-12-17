@@ -407,6 +407,11 @@ if [ -n "${EXPECT:-}" ]; then
     # program left something behind - a handle the shell or init forgot.
     [ "$(grep -cE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG")" -ge 2 ] \
         || fail "ps did not run twice"
+    # And each time, the CPUs' time in interrupt handlers - in no
+    # process's CPU since irq-time-1, so `ps` says it (K282 step 2,
+    # SYSTEM_INFO's longer reply), CPU 0's first.
+    [ "$(grep -cE "^interrupt handlers: [0-9]+\.[0-9]{3} s in all \(CPU 0 [0-9]+\.[0-9]{3} s.*\), in no process's CPU above" "$LOG")" -ge 2 ] \
+        || fail "ps did not say the CPUs' interrupt time (K282)"
     # One difference is no leak: a log write on its way at one `ps` and
     # not at the other. logd writes the system log every fifth of a
     # second when there is something new (K136), and typing `ps` is
