@@ -47,6 +47,10 @@ has '^  PID  NAME +CPU% +WAKE/S +POWER% +CPU TIME +MEMORY +THREADS +HANDLES$' "t
 # none on AArch64 - so the shares are of CPU time and wake-ups.
 has '^power: no energy counters here - POWER% is each program.s share of the CPU time and wake-ups$' "top did not say where its power shares come from"
 [ "$(text | grep -ac '^  PID  NAME')" -eq 2 ] || fail "top -n 2 did not show two frames"
+# The CPUs' interrupt share in each frame (K282 step 2): in no program's
+# CPU% since irq-time-1, so top says it on a line of its own.
+[ "$(text | grep -acE "^interrupts: [0-9]+\.[0-9]% of the CPUs' time, most on CPU [01] \([0-9]+\.[0-9]%\) - in no program's CPU% below$")" -eq 2 ] \
+    || fail "top did not show the CPUs' interrupt share in both frames (K282)"
 # The busy program first in each frame, near a whole CPU (over 80%).
 # And the most of the power: over half of it (it never sleeps; the
 # rest wake and sleep).

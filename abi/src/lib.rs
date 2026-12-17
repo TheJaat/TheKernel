@@ -127,6 +127,8 @@ pub mod call {
     pub const OBJECT_WAIT: u64 = 18;
     /// system_info(system, out) - writes a `SystemInfo` (as u64 words).
     /// Needs a system handle: what is running is not everyone's business.
+    /// With `SystemInfo::IRQ_ASK` in the first word of `out`, the longer
+    /// reply (each CPU's interrupt time, K282) and the words written.
     pub const SYSTEM_INFO: u64 = 19;
     /// process_list(system, out, capacity) - writes up to `capacity`
     /// `ProcessEntry`s (as u64 words); returns how many processes exist.
@@ -2956,6 +2958,72 @@ impl SystemInfo {
             cpus: w[9],
             busy_ticks: w[10],
         }
+    }
+
+    /// The longer reply (K282 step 2, the ask word agreed with
+    /// TheJat-WSL, mail 250 - as ENERGY_INFO's `energy::IDLE_ASK`): a
+    /// reader that puts `IRQ_ASK | cpus` in the first word of `out` -
+    /// room for `cpus` CPUs - gets, after the WORDS words, IRQ_HEADER
+    /// words (IRQ_VERSION, the CPUs there are, the CPUs reported) and
+    /// then each reported CPU's time in interrupt handlers since the
+    /// boot, in nanoseconds: the time `irq-time-1` keeps out of every
+    /// thread's CPU time. SYSTEM_INFO then returns how many words it
+    /// wrote. A reader that does not ask (`taaj::system_info` zeroes
+    /// the word) gets the WORDS words and 0, as before - and so does a
+    /// reader that asks of a kernel without it: 0 words said.
+    pub const IRQ_ASK: u64 = 0x4952_5154_0000_0000; // "IRQT"
+    pub const IRQ_ASK_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+    pub const IRQ_VERSION: u64 = 1;
+    pub const IRQ_HEADER: usize = 3;
+    /// The words of a longer reply with room for `cpus` CPUs.
+    pub const fn words_with_irq(cpus: usize) -> usize {
+        Self::WORDS + Self::IRQ_HEADER + cpus
+    }
+
+    /// The longer reply read back: `words` as written, `said` what
+    /// SYSTEM_INFO returned. The CPUs there are, and each reported CPU's
+    /// interrupt nanoseconds - fewer than there are if the room was
+    /// short. None from a kernel without it, or a version not known.
+    pub fn irq_from_words(words: &[u64], said: u64) -> Option<(u64, &[u64])> {
+        let said = usize::try_from(said).ok()?.min(words.len());
+        let header = words.get(Self::WORDS..Self::WORDS + Self::IRQ_HEADER)?;
+        if said < Self::WORDS + Self::IRQ_HEADER || header[0] != Self::IRQ_VERSION {
+            return None;
+        }
+        let reported = usize::try_from(header[2]).ok()?;
+        let start = Self::WORDS + Self::IRQ_HEADER;
+        let per_cpu = words.get(start..start.checked_add(reported)?.min(said))?;
+        Some((header[1], per_cpu))
+    }
+}
+
+#[cfg(test)]
+mod irq_reply_test {
+    use super::SystemInfo;
+
+    #[test]
+    fn the_longer_reply_reads_back_and_an_old_kernel_s_does_not() {
+        extern crate std;
+        let mut words = std::vec![0u64; SystemInfo::words_with_irq(4)];
+        // A kernel without it: the 11 words, 0 said.
+        assert_eq!(SystemInfo::irq_from_words(&words, 0), None);
+        // Two CPUs there, both reported.
+        words[11..16].copy_from_slice(&[SystemInfo::IRQ_VERSION, 2, 2, 1_500, 70]);
+        assert_eq!(SystemInfo::irq_from_words(&words, 16), Some((2, &[1_500u64, 70][..])));
+        // Eight there, room for four: four reported, and the reader can
+        // tell it was cut.
+        words[11..13].copy_from_slice(&[SystemInfo::IRQ_VERSION, 8]);
+        words[13] = 4;
+        words[14..18].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(SystemInfo::irq_from_words(&words, 18), Some((8, &[1u64, 2, 3, 4][..])));
+        // A version not known, or a count past what was written.
+        words[11] = 2;
+        assert_eq!(SystemInfo::irq_from_words(&words, 18), None);
+        words[11] = SystemInfo::IRQ_VERSION;
+        words[13] = 9;
+        assert_eq!(SystemInfo::irq_from_words(&words, 18).map(|(_, c)| c.len()), Some(4));
+        // The ask word is not anything taaj::system_info leaves there.
+        assert_ne!(SystemInfo::IRQ_ASK & SystemInfo::IRQ_ASK_MASK, 0);
     }
 }
 
