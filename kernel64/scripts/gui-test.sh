@@ -158,6 +158,14 @@ fi
 steps="$steps ctrl-shift-c see:copied,9,bytes"
 go 600 500; steps="$steps $MOVES $(click) see:lost,the,focus"
 steps="$steps $(keys 'echo back') ret ~"
+# The repeat's timing as a setting (K116's last part, k116-repeat-1), in
+# the terminal, which has the focus back: off, and c held 1.2 s reaches
+# the shell once; 100,50, and d held 1.2 s comes far more often than b
+# did at the default. Each change waits for the display to say it took
+# it, and the default is put back after.
+steps="$steps $(keys 'setting set keyboard.repeat off') ret next:a,held,key,is,pressed,once !sendkey,c,1200 ret ~"
+steps="$steps $(keys 'setting set keyboard.repeat 100,50') ret next:after,100,ms !sendkey,d,1200 ret ~"
+steps="$steps $(keys 'setting set keyboard.repeat 500,25') ret next:after,500,ms"
 # Paste (K41): into the terminal, after "echo " - the shell gets
 # counter's text as if typed.
 steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
@@ -379,6 +387,21 @@ B_UPS=$(grep -ac '\[counter\] key code 48 up' "$LOG")
 [ "$B_KEYS" -ge 6 ] && [ "$B_KEYS" -le 41 ] || fail "b held for 1.2 s came $B_KEYS times, not 6 to 41: the display did not repeat it (K116)"
 [ "$B_DOWNS" -eq "$B_KEYS" ] || fail "b came $B_KEYS times but counter was told it went down $B_DOWNS times (K116)"
 [ "$B_UPS" -eq 1 ] || fail "counter was told b came up $B_UPS times, not once (K116)"
+# The repeat as set (k116-repeat-1): read at the start (none kept on a
+# fresh disk), then each change taken while running.
+said '\[display\] key repeat: none kept - 500,25 ' "the display did not read keyboard.repeat at its start (none kept: the default)"
+said '\[display\] key repeat: keyboard.repeat says off - a held key is pressed once' "the display did not take keyboard.repeat=off"
+said '\[display\] key repeat: keyboard.repeat says 100,50 - after 100 ms, then 50 a second' "the display did not take keyboard.repeat=100,50"
+said '\[display\] key repeat: keyboard.repeat says 500,25 - after 500 ms, then 25 a second' "the display did not take the default back"
+# Off: c held 1.2 s is one c.
+said '\[shell\] line: "c"' "with keyboard.repeat off, c held 1.2 s did not reach the shell exactly once"
+# 100,50: 100 ms, then 50 a second - about 55 for 1.2 s. At least 25,
+# more than the default can give in that time (about 18, at most 41
+# under load above), so the setting is what made them; at most 130,
+# the b check's slack for a loaded host, so a key is not repeated twice
+# over.
+D_KEYS=$(grep -aoE '\[shell\] line: "d+"' "$LOG" | head -n 1 | tr -cd 'd' | wc -c)
+[ "$D_KEYS" -ge 25 ] && [ "$D_KEYS" -le 130 ] || fail "with keyboard.repeat 100,50, d held 1.2 s came $D_KEYS times, not 25 to 130 (k116-repeat-1)"
 # The Enter that started counter went down in the terminal: counter is
 # not told it came up (K116; seen in entry 151's first log). Counted, not
 # just looked for: a counter may be typed to - an Enter down and up, both
