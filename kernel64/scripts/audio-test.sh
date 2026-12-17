@@ -243,18 +243,27 @@ PY
 # failed a run with every byte played (J95, round 5 of 50: 25 ms in the
 # mixed beeps, 16 ms in the FLAC file, underruns said for both). So a
 # silence is let be inside a tone - no more of them than the driver said
-# underruns for that very sound. One it did not say is still a failure.
+# underruns for that very sound. One it did not say is still a failure -
+# unless the machine itself stood still: QEMU's WAV output keeps the
+# host's time and writes silence for what the card, not run, did not
+# play, with no underrun for the driver to see (full-test-fixes-1's full
+# test: one silence, none said). The kernel says each such stall
+# ("[clock] CPU 0 had no tick for N ms"); one unsaid silence is let be
+# per stall said, in any sound (stall-tests-1).
 python3 -I "$HERE/wav-tones.py" "$LOG.wav" breaks > "$LOG.tones" 2>&1 || fail "the recording could not be read"
 underruns=$(printf '%s\n' "$leads" | awk '{ printf "%s ", $15 }')
-python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording has a silence inside a sound that the driver did not say (its underruns: $underruns; see $LOG.tones)"
+stalls=$(grep -ac '^\[clock\] CPU 0 had no tick for [0-9]* ms' "$LOG.text")
+python3 -I - "$LOG.tones" "$stalls" $underruns <<'PY' || fail "the recording has a silence inside a sound that the driver did not say (its underruns: $underruns; the machine's stalls: $stalls; see $LOG.tones)"
 import re, sys
 breaks = [int(n) for n in re.findall(r"(\d+) break\(s\)", open(sys.argv[1]).read())]
-said = [int(n) for n in sys.argv[2:]]
+stalls = int(sys.argv[2])
+said = [int(n) for n in sys.argv[3:]]
 # Fourteen sounds played, twelve heard: the recording played back (the
 # fifth) and the muted file (the eighth) are silence.
 heard = [said[n] for n in (0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13)] if len(said) == 14 else []
 # As many tones as sounds is the next check's to say.
-sys.exit(0 if heard and all(b <= s for b, s in zip(breaks, heard)) else 1)
+unsaid = sum(max(0, b - s) for b, s in zip(breaks, heard))
+sys.exit(0 if heard and unsaid <= stalls else 1)
 PY
 python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, the media player's, or the Opus, Vorbis and MP3 files' (see $LOG.tones)"
 import re, sys
