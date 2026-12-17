@@ -121,6 +121,8 @@ if [ "$ARCH" = pc ]; then
     fi
 fi
 grep -q "\[selftest\] late interrupts: 35 ms without any" "$LOG" || fail "late-interrupts self-test (J53): the tick count did not keep the time"
+# irq-time-1: the handlers' time counted apart, and not left open.
+grep -q "\[selftest\] interrupt time: [0-9]* timer interrupts in [0-9]* us, [0-9]* us in their handlers" "$LOG" || fail "interrupt-time self-test (irq-time-1)"
 CPUS=${SMP:-4}
 if [ "$CPUS" -eq 1 ]; then
     grep -q "\[smp\] 1 CPU: no others to start" "$LOG" || fail "one CPU: the kernel did not say there were no others"

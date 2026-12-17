@@ -372,6 +372,9 @@ pub fn timer_wake_by(at: u64) {
 /// disabled. Must acknowledge the interrupt (EOI) or the local APIC will
 /// deliver nothing more at this priority.
 pub fn handle_interrupt(vector: u8) {
+    // Its time is the CPU's, not the interrupted thread's (irq-time-1):
+    // timed until just before `interrupt_done`, in every arm.
+    interrupts::handler_entered();
     crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(vector));
     match vector {
         // EOI before `interrupt_done`, which may switch threads: the
@@ -380,6 +383,7 @@ pub fn handle_interrupt(vector: u8) {
         TIMER_VECTOR => {
             on_timer();
             apic::end_of_interrupt();
+            interrupts::handler_left();
             interrupts::interrupt_done();
         }
         KEYBOARD_VECTOR => {
@@ -387,16 +391,19 @@ pub fn handle_interrupt(vector: u8) {
             // kernel only tells it something happened.
             interrupts::KEYBOARD.fire();
             apic::end_of_interrupt();
+            interrupts::handler_left();
             interrupts::interrupt_done();
         }
         SERIAL_VECTOR => {
             crate::console::transmit_ready();
             apic::end_of_interrupt();
+            interrupts::handler_left();
             interrupts::interrupt_done();
         }
         IOMMU_VECTOR => {
             crate::iommu::faults();
             apic::end_of_interrupt();
+            interrupts::handler_left();
             interrupts::interrupt_done();
         }
         v if (DEVICE_VECTOR_BASE..DEVICE_VECTOR_BASE + interrupts::DEVICE_LINES as u8).contains(&v) => {
@@ -410,11 +417,13 @@ pub fn handle_interrupt(vector: u8) {
             }
             interrupts::device_fired(n);
             apic::end_of_interrupt();
+            interrupts::handler_left();
             interrupts::interrupt_done();
         }
         RESCHEDULE_VECTOR => {
             interrupts::poked();
             apic::end_of_interrupt();
+            interrupts::handler_left();
             interrupts::interrupt_done();
         }
         // No `interrupt_done`: nothing was made ready, and the CPU that
@@ -422,20 +431,24 @@ pub fn handle_interrupt(vector: u8) {
         TLB_VECTOR => {
             crate::tlb::answer();
             apic::end_of_interrupt();
+            interrupts::handler_left();
         }
         // Returns once the machine is back from S3 and this CPU started
         // again; then the thread it interrupted goes on.
         PARK_VECTOR => {
             apic::end_of_interrupt();
+            // Not timed: the machine's sleep is nobody's interrupt time.
+            interrupts::handler_left();
             super::suspend::park_here();
         }
         // Spurious: nothing happened. Neither the APIC nor the masked
         // PICs expect an EOI for these.
-        SPURIOUS_VECTOR => {}
-        v if (pic::VECTOR_BASE..pic::VECTOR_BASE + 16).contains(&v) => {}
+        SPURIOUS_VECTOR => interrupts::handler_left(),
+        v if (pic::VECTOR_BASE..pic::VECTOR_BASE + 16).contains(&v) => interrupts::handler_left(),
         _ => {
             kprintln!("[irq] unexpected interrupt {vector:#x}");
             apic::end_of_interrupt();
+            interrupts::handler_left();
         }
     }
 }

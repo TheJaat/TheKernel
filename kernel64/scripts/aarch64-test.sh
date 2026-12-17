@@ -138,6 +138,9 @@ timer_selftests() {
             echo "  note: $log: $kind interrupts: $moved ticks in $elapsed ms - host stall suspected"
         fi
     done
+    # irq-time-1: the handlers' time counted apart, and not left open.
+    grep -aqE "\[selftest\] interrupt time: [0-9]+ timer interrupts in [0-9]+ us, [0-9]+ us in their handlers" "$log" \
+        || fail "$log: no interrupt-time self-test line (irq-time-1)"
 }
 
 # ---- build ------------------------------------------------------------

@@ -504,13 +504,20 @@ static RUNNING_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_
 /// waits is on none and is not counted; an idle thread belongs to no
 /// process. Counting at each tick too keeps a thread that never leaves
 /// its CPU from being counted all at once, much later (journal entry
-/// 114).
+/// 114). Time in interrupt handlers meanwhile is the CPU's, not the
+/// thread's (irq-time-1, `kernel64::irqtime`): left out of its process's
+/// time, its fair share's and its budget. The CPU's speed still counts
+/// it: the CPU was busy.
 fn charge(cpu: usize, now: u64) {
     let since = RUNNING_SINCE[cpu].swap(now, Ordering::Relaxed);
+    // Taken even when nothing is charged, so that interrupts taken
+    // before a CPU's first count are not charged to its first thread.
+    let interrupted = crate::interrupts::IRQ_TIME[cpu].take(now);
     if since == 0 || now <= since {
         return;
     }
-    let ran = now - since;
+    let busy = now - since;
+    let ran = busy - interrupted.min(busy);
     // SAFETY: the running thread's record lives while it runs (rule 4).
     let thread = unsafe { &*here() };
     if let Some(process) = thread.process.as_ref() {
@@ -523,7 +530,7 @@ fn charge(cpu: usize, now: u64) {
         // The CPU's load, for its speed (K157): busy time, the idle
         // thread's left out - exact at switches, and with ticks stopped.
         if !policy.idling(cpu) {
-            kernel64::perf::GOVERNOR.busy(cpu, ran);
+            kernel64::perf::GOVERNOR.busy(cpu, busy);
         }
     }
     if let Some(context) = thread.client.as_ref().or(thread.context.as_ref().map(|(c, _)| c)) {
@@ -628,7 +635,10 @@ pub fn process_cpu_ns() -> Option<u64> {
     let answer = unsafe { (*here()).process.as_ref() }.map(|process| {
         let since = RUNNING_SINCE[cpu].load(Ordering::Relaxed);
         let running = if since != 0 && now > since { now - since } else { 0 };
-        process.cpu_ns() + running
+        // What the next charge leaves out (irq-time-1): the answer
+        // never goes back when it comes.
+        let interrupted = crate::interrupts::IRQ_TIME[cpu].pending(now);
+        process.cpu_ns() + running - interrupted.min(running)
     });
     arch::restore_interrupts(were_enabled);
     answer

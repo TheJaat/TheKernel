@@ -439,6 +439,8 @@ pub fn device_interrupts() -> u64 {
 /// thread if its time is up: the switch happens here, inside the
 /// handler, and the interrupt "returns" when the thread next runs.
 fn interrupt() {
+    // The CPU's time, not the interrupted thread's (irq-time-1).
+    crate::interrupts::handler_entered();
     while let Some((id, raw)) = gic::acknowledge() {
         crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(id));
         if id == timer::interrupt() {
@@ -486,6 +488,7 @@ fn interrupt() {
         }
         gic::end(raw);
     }
+    crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();
 }
 
