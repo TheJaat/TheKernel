@@ -51,7 +51,7 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod netcons;
 mod lastboot;
 mod efi;
@@ -629,6 +629,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             start_clock(machine.rtc.and_then(arch::pl031_seconds), "the PL031", &mut seed);
             arch::enable_interrupts();
             selftest::timer();
+            // The card kept for debugging over the network (K225,
+            // netdebug-aarch64-1), as on a PC: after the clock (its
+            // waits) and the SMMU's tables (its DMA), before the PCI
+            // functions are handed to init.
+            netcons::start(machine.command_line.get());
             arch::selftest_interrupts();
 
             // The other CPUs, if the machine has any: woken, shown to

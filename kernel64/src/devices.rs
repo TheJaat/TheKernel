@@ -95,8 +95,10 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
 /// The kernel keeps `device` for itself (K225: the network card for
 /// debugging): never handed to init, never a driver's bus master. Its
 /// decoding and bus mastering on, for the kernel's own use; where its
-/// registers are (BAR 0) and how big, if that BAR is memory.
-#[cfg(target_arch = "x86_64")]
+/// registers are (BAR 0) and how big, if that BAR is memory - the CPU's
+/// address for it: on AArch64 a BAR no firmware placed is placed here,
+/// as for a driver (`size_bars`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn keep(device: &pci::Device) -> Option<(u64, u64)> {
     GATE.lock().keep(device.address);
     let mut config = Config;
