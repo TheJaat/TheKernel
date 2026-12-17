@@ -50,9 +50,12 @@ has "^ +$HALF +[0-9]+ ms +[0-9]+ forever$" "forever did not have about half the 
 # AArch64, each its own place.
 PLACES=$(text | grep -aE '^ +[0-9]+\.[0-9]% +[0-9]+ ms  forever \([0-9]+\)  at 0x[0-9a-f]+$' | awk '{ sum += $1 } END { printf "%d", sum }')
 [ "${PLACES:-0}" -ge $LOW ] && [ "${PLACES:-0}" -le $HIGH ] || fail "forever's places (its addresses) did not have about half the time between them: ${PLACES:-0}%"
-# The halt is in the idle loop, or in its own function (sched-13's
-# IdleHere), as the compiler inlined it.
-has '^ +[0-9]+\.[0-9]% +[0-9]+ ms  kernel  (kernel64::threads::idle_loop|<kernel64::threads::IdleHere as kernel64::sched::IdleCpu>::halt)$' "the kernel's idle loop was not named by its symbols"
+# The halt is in the idle loop, in its own function (sched-13's
+# IdleHere), or in the scheduler's idle round that calls it (sched-10's
+# `Scheduler::idle_round`, generic over IdleCpu): wherever the compiler
+# inlined it. full-1217's AArch64 build put it in the round (mail 255):
+# a build's inlining is not the profiler's to fix.
+has '^ +[0-9]+\.[0-9]% +[0-9]+ ms  kernel  (kernel64::threads::idle_loop|<kernel64::threads::IdleHere as kernel64::sched::IdleCpu>::halt|<kernel64::sched::Scheduler>::idle_round)$' "the kernel's idle loop was not named by its symbols"
 has '^usage: profile \[-s SECONDS\] \[-n PLACES\]$' "profile -x did not say how to use it"
 text | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^profile: (this program|the handle)' && fail "something failed"
 echo "the profiler: the busy program about half the time, the kernel's functions by name"
