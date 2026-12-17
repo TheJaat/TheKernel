@@ -1,7 +1,7 @@
 //! x86_64.
 
 mod apic;
-pub use apic::{pv_eoi_off_here, pv_eoi_on_here};
+pub use apic::pv_eoi_off_here;
 mod controller;
 pub mod cmos;
 pub mod context;

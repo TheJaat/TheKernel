@@ -259,8 +259,11 @@ pub fn pv_eoi_on_here() {
 /// Takes this CPU's word back from KVM, before a jump into a hibernated
 /// image (`hibernate::restore`): the image's pages overwrite this
 /// kernel's, and KVM must not go on setting a bit in memory that is
-/// then the image's. The image gives KVM its own word when it resumes
-/// (`pv_eoi_on_here`). Interrupts are off, so no end is owed.
+/// then the image's. The image gives KVM its own word when it resumes:
+/// hibernate's resume restarts the timer with
+/// `platform::rearm_this_cpu`, whose `enable_local` ends in
+/// `pv_eoi_on_here` (k245-user-1 and sched-28 merged, next-mak-1).
+/// Interrupts are off, so no end is owed.
 pub fn pv_eoi_off_here() {
     if !PV_EOI_ON.load(Ordering::Acquire) {
         return;
