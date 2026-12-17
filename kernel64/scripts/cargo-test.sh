@@ -264,7 +264,10 @@ for name in build edited cold; do
     has $name '^hello: 42 is 42$' "the program said something else after the $name build"
     [ "$(part $name | grep -a '^lots: ')" = "$(part build | grep -a '^lots: ')" ] || fail "lots: said something else after the $name build"
 done
-grep -aEi 'incremental compilation|could not (create|lock)|lock file|database is locked|ENOLCK|No locks available' "$WORK/log" \
+# (Not in the registry's lines: its list of names a program may ask
+# for says "files.unlock files.slots", whose "lock files" matched -
+# full-1217's cargo64, with nothing refused.)
+grep -av '^\[registry\]' "$WORK/log" | grep -aEi 'incremental compilation|could not (create|lock)|lock file|database is locked|ENOLCK|No locks available' \
     && fail "a lock was refused (rustc's session directory, or cargo's)"
 seconds() { # seconds NAME: cargo's "Finished ... in 12.34s" or "in 1m 05s", in seconds
     part "$1" | grep -a 'Finished `dev` profile' | tail -1 | awk '{
