@@ -71,10 +71,21 @@ fn line() -> (u64, u64, u64) {
 /// After a resume (K245, power-4): the counter under the clock is the
 /// new boot's, so the clock is set to go on from `ns`, where it was when
 /// the snapshot was made - sleeps and deadlines keep their meaning.
+/// The clock is moved by the rebased line, whether the rate was refined
+/// or not: from `START`, "now less the snapshot's time" goes below zero
+/// on a new boot younger than the snapshot - it wrapped, the clock read
+/// 0 until the counter caught up, the tick count (which only rises)
+/// seemed stopped, and every sleeper, fs's too, stood still; and with
+/// the rate refined, the clock reads the rebased line, so moving `START`
+/// alone did nothing (hibernate-user64, k245-user-1: made at 104 s,
+/// resumed by a boot of about 60 s; hibernate64 made its image at 9 s,
+/// so it never saw this). Called with interrupts off, on the only CPU.
 pub fn resume_at(ns: u64) {
-    let hz = HZ.load(Ordering::Acquire);
-    let counted = (u128::from(ns) * u128::from(hz) / u128::from(NANOS)) as u64;
-    START.store(arch::clock().wrapping_sub(counted), Ordering::Relaxed);
+    let hz = if REFINED.load(Ordering::Acquire) { REFINED_HZ.load(Ordering::Relaxed) } else { HZ.load(Ordering::Acquire) };
+    REBASED_AT.store(arch::clock(), Ordering::Relaxed);
+    REBASED_NS.store(ns, Ordering::Relaxed);
+    REFINED_HZ.store(hz, Ordering::Relaxed);
+    REFINED.store(true, Ordering::Release);
 }
 
 pub fn monotonic() -> u64 {

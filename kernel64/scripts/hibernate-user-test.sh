@@ -1,0 +1,111 @@
+#!/bin/sh
+# hibernate-user-test.sh - a hibernated session resumed only at its own
+# user's log-in (TheTaaJ K245, k245-user-1, with TheJat-WSL's
+# k245-keyd-1).
+#
+#   usage: hibernate-user-test.sh ISO DISK LOG
+#
+# Needs TFSTOOL (the host's tfstool) to mark the disk as a test disk:
+# `hibernate` writes nothing to a disk without the file hibernate-test.
+# One CPU and 384 MiB throughout: the snapshot and the resume need one
+# CPU (power-4), and the log-ins' Argon2id takes 64 MiB.
+#
+#   first   no users: power.button set to hibernate (kept by settingsd);
+#           useradd ann (the first: an administrator) and bob; poweroff.
+#   second  ann logs in and the power button is pressed: an
+#           administrator's session has no ring of its own yet (users-4),
+#           so no image, and the machine stays on. She logs out; bob logs
+#           in, sets a shell variable, the button is pressed again: init
+#           starts `hibernate image --keyring`, which finds bob at the
+#           keyboard (/var/session) and seals the image with his own ring
+#           (keyd's HibernateUser, image version 4); written, the machine
+#           switches itself off.
+#   third   init starts `hibernate resume --keyring` (at every boot; with
+#           no image it ends at once, saying nothing), which waits for bob's log-in (keyd's WaitUser). ann logs in
+#           first: nothing is resumed, and her session works. She logs
+#           out; bob logs in: the image is opened with his ring, the
+#           machine is restored, and his first session's shell is back
+#           with its variable.
+
+set -u
+ISO=$1
+DISK=$2
+LOG=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1 (logs: $LOG.first, .second, .third)"
+    exit 1
+}
+text() { tr -d '\r\f' < "$1"; }
+has() { text "$1" | grep -aEq -- "$2" || fail "$1: $3"; }
+hasnt() {
+    text "$1" | grep -aEq -- "$2" && fail "$1: $3"
+    return 0
+}
+keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
+line() { echo "$(keys "$1") ret ~"; }
+# A password: typed when the log-in asks for it (it is on no screen).
+pw() { echo "next~~:$1 $(keys "$2") ret"; }
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+: "${TFSTOOL:?TFSTOOL must name the host's tfstool}"
+printf 'this disk is a test disk: hibernate may write var/hibernate\n' > "$LOG.mark"
+"$TFSTOOL" put "$DISK" hibernate-test "$LOG.mark" > /dev/null || fail "cannot mark the disk"
+
+boot() { DISK=$DISK SMP=1 MEMORY=384M KEYS="$3" "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"; }
+ANN=sesame-ann-7
+BOB=sesame-bob-4
+READY='see~~:ready,-,type,a,command'
+ASK='next~~:[login],ready'
+IN='next~~:ready,in,another,terminal'
+
+echo "Booting to make two users (log: $LOG.first)..."
+boot "$LOG.first" 150 "$READY $(line 'setting set power.button hibernate') \
+$(keys 'useradd ann') ret $(pw [login],asking,for,a,new,password $ANN) $(pw [login],asking,for,it,again $ANN) ~~ \
+$(keys 'useradd bob') ret $(pw [login],asking,for,a,new,password $BOB) $(pw [login],asking,for,it,again $BOB) ~~ \
+$(keys 'poweroff') ret"
+has "$LOG.first" '^setting: power\.button=hibernate$' "power.button was not set"
+has "$LOG.first" '^useradd: ann is user 1000, an administrator' "ann was not made"
+has "$LOG.first" '^useradd: bob is user 1001' "bob was not made"
+
+echo "Booting for ann's session (not hibernated) and bob's (hibernated by the power button) (log: $LOG.second)..."
+boot "$LOG.second" 360 "$ASK $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) $IN \
+!system_powerdown see~~:no,image,,staying,on $(keys 'exit') ret $ASK \
+$(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) $IN \
+$(line 'KEPT=bobs-tea') !system_powerdown"
+has "$LOG.second" '^\[login\] user 1000 logged in \(an administrator\)$' "ann did not log in"
+has "$LOG.second" '^hibernate: an administrator is logged in, and an administrator.s session has no ring of its own yet: no image$' "an administrator's session was not refused"
+has "$LOG.second" '^\[init\] power asks to hibernate: hibernate ended with code 1 - no image, staying on$' "init did not stay on without an image"
+has "$LOG.second" '^\[login\] user 1001 logged in$' "bob did not log in"
+has "$LOG.second" '^\[power\] the power button was pressed - power\.button is hibernate: asking init$' "the power button did not ask init to hibernate"
+has "$LOG.second" '^hibernate: bob is logged in: the image is sealed with their own ring \(user 1001\)$' "the image was not sealed with bob's ring"
+has "$LOG.second" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 3[0-9]{2} MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "no image was written"
+has "$LOG.second" '^\[init\] power asks to hibernate: the image is written - switching off$' "init did not switch off after the image"
+WRITTEN=$(text "$LOG.second" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
+
+echo "Booting again: ann's log-in resumes nothing, bob's resumes his session (log: $LOG.third)..."
+boot "$LOG.third" 360 "$ASK $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) $IN \
+$(line 'echo ann is here') $(keys 'exit') ret $ASK \
+$(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) see~~:hibernate:,resumed ~ \
+$(line 'echo the shell kept $KEPT') $(line 'echo written-after-the-resume > after.txt') $(line 'cat after.txt')"
+
+has "$LOG.third" '^hibernate: /var/hibernate holds bob.s session: it is resumed when bob logs in$' "the resume did not wait for bob"
+has "$LOG.third" '^\[keyd\] a resume waits for user 1001.s log-in$' "keyd did not keep the wait"
+# ann's session: her own, and nothing resumed during it.
+ANNS=$(text "$LOG.third" | sed -n '/user 1000 logged in/,/user 1000.s session ended/p')
+echo "$ANNS" | grep -aEq '^ann is here$' || fail "$LOG.third: ann's session did not work"
+echo "$ANNS" | grep -aEq 'resuming|pages opened and checked' && fail "$LOG.third: ann's log-in resumed bob's session"
+# bob's: his ring opens it, the machine is restored, his shell goes on.
+has "$LOG.third" '^hibernate: bob logged in: resuming their session$' "bob's log-in did not end the wait"
+has "$LOG.third" "^hibernate: $WRITTEN pages opened and checked; /var/hibernate put aside" "the image was not opened with bob's ring"
+has "$LOG.third" '^\[hibernate\] resumed: the snapshot made at [0-9]+ ms of uptime goes on' "the image's kernel did not go on"
+has "$LOG.third" '^hibernate: resumed - this machine is back where it was when the image was made$' "the program that made the image did not go on"
+has "$LOG.third" '^the shell kept bobs-tea$' "bob's shell did not keep its variable through the resume"
+# power-5, by init this time (the run was its own): the drivers, and
+# what uses them, restarted; then the disk works again.
+has "$LOG.third" '^\[init\] resumed from the hibernation image: restarted after the resume: .*(blk|ahci|nvme).* fs' "init did not restart the disk's driver and the file service after the resume"
+has "$LOG.third" '^written-after-the-resume$' "a file could not be written and read after the resume"
+hasnt "$LOG.third" 'hibernate: no key|the user.s ring is locked' "the resume asked for the key before bob's log-in"
+
+echo "hibernate-user-test: bob's session ($WRITTEN pages) sealed with his ring, not resumed by ann's log-in, resumed by his - the shell kept its variable"

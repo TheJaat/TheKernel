@@ -2398,10 +2398,14 @@ mod hibernate {
             // from here: its clock from where it stopped (the counter
             // under it is the new boot's), interrupts as they were.
             crate::clock::resume_at(clock_ns);
-            // The boot that restored this image took its own word back
-            // from KVM before the jump (`pv_eoi_off_here`): this kernel
-            // gives KVM its word again.
-            arch::pv_eoi_on_here();
+            // The timer started again from now, as after S3: its next
+            // tick was remembered as a count of the old boot's TSC, and
+            // the APIC holds what the restoring boot last set - so the
+            // timer could be set for nothing, or for seconds on, and
+            // every sleeper (fs's included) stood still with the tick
+            // count stopped at the snapshot's (hibernate-user64,
+            // k245-user-1).
+            arch::platform::rearm_this_cpu();
             arch::restore_interrupts(were_enabled);
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
             drop(object);
