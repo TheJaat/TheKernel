@@ -157,6 +157,15 @@ pub fn bus_from_windows(tsc_hz: u64, windows: &[Window]) -> Option<u64> {
     Some((u128::from(w.apic) * u128::from(tsc_hz) / u128::from(w.tsc)) as u64)
 }
 
+/// Of windows timed by the TSC alone (K259's quick boot, `apic::
+/// calibrate` with no PIT), the one whose edges were seen most tightly -
+/// the smallest start and end gaps, so the least chance that the vCPU
+/// was stopped between a counter's read and its neighbour's. None if no
+/// window counted at all.
+pub fn cleanest(windows: &[Window]) -> Option<Window> {
+    windows.iter().copied().filter(|w| w.tsc > 0 && w.apic > 0).min_by_key(|w| w.start_gap.saturating_add(w.end_gap))
+}
+
 /// The TSC's frequency from CPUID leaf 0x15 (EAX the denominator, EBX
 /// the numerator of TSC / crystal, ECX the crystal in Hz) and leaf
 /// 0x16's EAX (the base frequency in MHz, or 0) - as Linux's
@@ -218,6 +227,19 @@ pub fn seconds_between(a: Edge, b: Edge, hz: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// K259: of TSC-timed windows, the one with the tightest edges;
+    /// windows that did not count are passed over.
+    #[test]
+    fn the_cleanest_window_has_the_smallest_edges() {
+        let w = |tsc, apic, start_gap, end_gap| Window { pit_clocks: 0, tsc, apic, start_gap, end_gap, usual: 0, longest: 0 };
+        let windows = [w(1000, 50, 40, 40), w(1001, 51, 5, 7), w(0, 0, 0, 0), w(999, 49, 9, 9)];
+        assert_eq!(cleanest(&windows), Some(windows[1]));
+        assert_eq!(cleanest(&[w(0, 0, 0, 0)]), None);
+        assert_eq!(cleanest(&[]), None);
+        // And the bus rate from it, as from a PIT-timed window.
+        assert_eq!(bus_from_windows(3_000_000_000, &[windows[1]]), Some(51 * 3_000_000_000 / 1001));
+    }
+
     use super::*;
 
     /// A window of `ms` on a 2918.4 MHz TSC and a 62.5 MHz timer (KVM's

@@ -311,6 +311,42 @@ unsafe fn window(microseconds: u64) -> Window {
     }
 }
 
+/// One window timed by the TSC alone (K259): the APIC timer run for
+/// `cycles` of a TSC whose rate is stated, with no PIT. The ratio of the
+/// two counts is all `tscrate::bus_from_windows` uses; both counters run
+/// on the host's clocks, so a stop in the middle changes both alike.
+///
+/// # Safety
+/// Interrupts disabled.
+unsafe fn tsc_window(cycles: u64) -> Window {
+    write(TIMER_DIVIDE, DIVIDE_BY_16);
+    write(LVT_TIMER, MASKED); // count, but raise nothing
+    let start = super::tsc();
+    write(TIMER_INITIAL, u32::MAX);
+    let started = super::tsc();
+    let mut last = started;
+    while last - start < cycles {
+        last = super::tsc();
+    }
+    let remaining = read(TIMER_CURRENT);
+    let end = super::tsc();
+    write(TIMER_INITIAL, 0); // stop
+    Window {
+        pit_clocks: 0,
+        tsc: (last + (end - last) / 2) - (start + (started - start) / 2),
+        apic: u64::from(u32::MAX - remaining),
+        start_gap: started - start,
+        end_gap: end - last,
+        usual: 0,
+        longest: 0,
+    }
+}
+
+/// TSC-timed windows for a quick boot's bus clock: three of 3 ms, the
+/// cleanest kept - 9 ms, where the PIT's windows take 90 ms and more.
+const QUICK_US: u64 = 3_000;
+const QUICK_WINDOWS: usize = 3;
+
 /// Windows measured for `calibrate`: three short, three long, taken in
 /// turn (a stretch of host load then spoils one of each, not all of
 /// one). 90 ms in all - it was one window of 10 ms, too often wrong by
@@ -343,9 +379,26 @@ pub fn windows_kept() -> (u64, u64, u64, u64, bool) {
 /// (timer ticks per second, TSC cycles per second, source, what the PIT
 /// measured when something else was believed).
 ///
+/// `cross_check` false (a quick boot, `selftest=quick`, K259): when the
+/// hypervisor or the CPU states the TSC's rate, it is believed without
+/// the PIT's ~100 ms of windows beside it - the bus clock timed against
+/// the TSC itself - and the PIT is not read (`windows_kept` says 0
+/// taken). Nothing stated, the PIT is measured as ever: it is then the
+/// only answer. Every boot with all its self-tests, as the tests boot,
+/// keeps the cross-check (tsc-1).
+///
 /// # Safety
 /// Interrupts disabled; uses PIT channel 2.
-pub unsafe fn calibrate() -> (u64, u64, Source, Option<(u64, u64)>) {
+pub unsafe fn calibrate(cross_check: bool) -> (u64, u64, Source, Option<(u64, u64)>) {
+    if !cross_check {
+        if let Some(quick) = calibrate_stated() {
+            TRIED.store(0, Ordering::Relaxed);
+            KEPT.store(0, Ordering::Relaxed);
+            SPREAD.store(0, Ordering::Relaxed);
+            ROUGH.store(false, Ordering::Relaxed);
+            return quick;
+        }
+    }
     // Windows the vCPU was stopped in, at their start or end, are taken
     // again (tsc-3; `tscrate::Window::clean`), up to TRIES in all of
     // each length; if too few come clean, the best of what there is.
@@ -393,6 +446,29 @@ pub unsafe fn calibrate() -> (u64, u64, Source, Option<(u64, u64)>) {
         (rate(w.apic), rate(w.tsc))
     });
     (bus, tsc, Source::Pit, None)
+}
+
+/// `calibrate` without the PIT (K259): the rates when something states
+/// the TSC's, in the order `calibrate` believes them; None when nothing
+/// does, or the TSC-timed windows did not count.
+///
+/// # Safety
+/// Interrupts disabled.
+unsafe fn calibrate_stated() -> Option<(u64, u64, Source, Option<(u64, u64)>)> {
+    if let Some((bus, tsc)) = stated_frequencies() {
+        return Some((bus, tsc, Source::Hypervisor, None));
+    }
+    let (tsc, source) = match kvmclock_tsc() {
+        Some(tsc) => (tsc, Source::KvmClock),
+        None => (stated_tsc()?, Source::Cpuid15),
+    };
+    let empty = Window { pit_clocks: 0, tsc: 0, apic: 0, start_gap: 0, end_gap: 0, usual: 0, longest: 0 };
+    let mut windows = [empty; QUICK_WINDOWS];
+    for window in windows.iter_mut() {
+        *window = tsc_window(tsc / 1_000_000 * QUICK_US);
+    }
+    let bus = tscrate::bus_from_windows(tsc, &[tscrate::cleanest(&windows)?])?;
+    Some((bus, tsc, source, None))
 }
 
 /// The pvclock page KVM fills for the boot CPU, while the rate is read
