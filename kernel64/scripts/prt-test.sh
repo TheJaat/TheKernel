@@ -51,7 +51,9 @@ ISO=$1
 DISK=$2
 LOG=$3
 OVMF=${OVMF:?the UEFI firmware}
-PRT_SSDT=${PRT_SSDT:?tools/prt-ssdt.py's table (aml/testdata/prt-bridge-ssdt.aml)}
+# No apostrophe in the word after :? - dash would read it as a quote's
+# start and take the lines up to the next one into the word (K14's Bug 2).
+PRT_SSDT=${PRT_SSDT:?the SSDT tools/prt-ssdt.py writes, aml/testdata/prt-bridge-ssdt.aml}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 keys() {
