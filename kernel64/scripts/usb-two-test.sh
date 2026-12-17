@@ -130,9 +130,14 @@ logged both "^\[power\] USB selective suspend: .* \(sent to the second controlle
 # "selective suspend: devices nobody drives" lines would not show it,
 # since the first controller's driver says it again at each minute's
 # policy and after its restart.
-# The second controller's ports are numbered from 100 (K76).
-logged both '^\[usb\] port 1[0-9][0-9]: [0-9a-f]{4}:[0-9a-f]{4}, [a-zA-Z ]+, a smart card reader .*- not driven' "the second controller's smart card reader was not seen as not driven"
-logged both '^\[usb\] port 1[0-9][0-9]: suspended - nobody drives its device \(selective suspend\)$' "the reader nobody drives, on the second controller, was not suspended"
+# usb's own lines number each controller's ports from 1 - only the
+# class drivers' are moved up by 100 for the second (K76), and a first
+# version of this check looked for 1xx in usb's (k83-usb-two-1's bug 1).
+# The reader is the machine's one device nobody drives, so its port is
+# read from its line, and that port must be suspended.
+reader=$(grep -aoE '^\[usb\] port [0-9]+: [0-9a-f]{4}:[0-9a-f]{4}, [a-zA-Z ]+, a smart card reader .*- not driven' "$LOG.both.text" | head -1 | sed -E 's/^\[usb\] port ([0-9]+):.*/\1/')
+[ -n "$reader" ] || fail "$LOG.both: the second controller's smart card reader was not seen as not driven"
+logged both "^\\[usb\\] port $reader: suspended - nobody drives its device \\(selective suspend\\)\$" "the reader nobody drives, on the second controller's port $reader, was not suspended"
 
 logged silent '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "the stick was not served"
 counted silent 2 '^\[usbstorage\] port [0-9]+: served as usb\.disk and' "the stick was not served again with the second controller's driver stopped"
