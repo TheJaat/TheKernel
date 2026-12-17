@@ -403,9 +403,9 @@ pub const BRIDGES_MAX: u8 = 8;
 /// bridges were crossed); None for a pin out of range or a chain longer
 /// than `BRIDGES_MAX`.
 ///
-/// Bridges' own `_PRT`s are not looked at: the firmware's routes are
-/// read for root bridges only (aml::routing::routes), so the swizzle
-/// goes all the way up.
+/// A bridge's own `_PRT`, if it has one, is power's to apply (K14's
+/// bridges: `path_to_root` gives it the bridges, aml::routing::route_path
+/// decides); this is the whole swizzle, for power's `Route`.
 pub fn pin_at_root(config: &mut impl ConfigSpace, address: Address, pin: u8) -> Option<(u8, u8, u8, u8)> {
     if !(1..=4).contains(&pin) {
         return None;
@@ -419,6 +419,25 @@ pub fn pin_at_root(config: &mut impl ConfigSpace, address: Address, pin: u8) -> 
         (bus, slot) = (bridge.bus, bridge.device);
     }
     None
+}
+
+/// The PCI-to-PCI bridges above the function at `address`, from the root
+/// bus down (K14's bridges, for power's `RoutePath`): the root bus, and
+/// each bridge's address, the first on the root bus. Empty for a
+/// function on a root bus; None for a chain longer than `BRIDGES_MAX`
+/// (bridges that loop).
+pub fn path_to_root(config: &mut impl ConfigSpace, address: Address) -> Option<(u8, Vec<Address>)> {
+    let mut bridges = Vec::new();
+    let mut bus = address.bus;
+    while let Some(bridge) = bridge_above(config, bus) {
+        if bridges.len() == usize::from(BRIDGES_MAX) {
+            return None;
+        }
+        bridges.push(bridge);
+        bus = bridge.bus;
+    }
+    bridges.reverse();
+    Some((bus, bridges))
 }
 
 /// One bridge's swizzle: the pin (1-4) a function in `slot` behind it
@@ -1093,6 +1112,20 @@ mod tests {
         // A pin that is not one.
         assert_eq!(pin_at_root(&mut bus, at(2, 5, 0), 0), None);
         assert_eq!(pin_at_root(&mut bus, at(2, 5, 0), 5), None);
+
+        // The bridges themselves, from the root down (K14's bridges).
+        assert_eq!(path_to_root(&mut bus, at(0, 4, 0)), Some((0, vec![])));
+        assert_eq!(path_to_root(&mut bus, at(1, 1, 0)), Some((0, vec![at(0, 2, 0)])));
+        assert_eq!(path_to_root(&mut bus, at(2, 5, 0)), Some((0, vec![at(0, 2, 0), at(1, 3, 0)])));
+        // And the same pin worked out from them, as power's RoutePath does
+        // with no bridge _PRT: the whole swizzle, PIN_AT_ROOT's answer.
+        let (_, path) = path_to_root(&mut bus, at(2, 5, 0)).unwrap();
+        let (mut slot, mut pin) = (5, 3);
+        for bridge in path.iter().rev() {
+            pin = swizzle(slot, pin);
+            slot = bridge.device;
+        }
+        assert_eq!(Some((0, slot, pin, path.len() as u8)), pin_at_root(&mut bus, at(2, 5, 0), 3));
     }
 
     #[test]
@@ -1107,6 +1140,7 @@ mod tests {
         bus.0.insert(at(1, 0, 0), a);
         bus.0.insert(at(2, 0, 0), b);
         assert_eq!(pin_at_root(&mut bus, at(2, 0, 0), 1), None);
+        assert_eq!(path_to_root(&mut bus, at(2, 0, 0)), None);
     }
 
     #[test]

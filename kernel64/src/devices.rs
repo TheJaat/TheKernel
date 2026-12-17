@@ -371,6 +371,15 @@ pub fn pin_at_root(device: &Device, pin: u64) -> Result<u64, Error> {
     Ok(abi::device::at_root(bus, slot, pin, bridges))
 }
 
+/// abi::device::PCI_PATH (K14's bridges): the bridges above the
+/// function, from the root down, for power's `RoutePath`.
+pub fn pci_path(device: &Device) -> Result<u64, Error> {
+    let address = pci_address(device).ok_or(Error::InvalidArgument)?;
+    let (bus, bridges) = kernel64::pci::path_to_root(&mut Config, address).ok_or(Error::InvalidArgument)?;
+    let bytes: Vec<u8> = bridges.iter().map(|b| b.device << 3 | b.function).collect();
+    abi::device::path(bus, &bytes).ok_or(Error::InvalidArgument)
+}
+
 /// abi::device::BAR.
 pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
     let address = pci_address(device).ok_or(Error::InvalidArgument)?;
