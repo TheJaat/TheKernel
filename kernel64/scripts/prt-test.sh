@@ -46,6 +46,16 @@
 # takes it. init asks power with the bridges known (RoutePath), power
 # answers from the bridge's _PRT and says so, and the three devices work
 # on those lines. In the first two boots no bridge _PRT is said.
+#
+# And a fourth (K14's fallback, TheJat-WSL's ask in mail 269): the third
+# boot's machine, but the card at the bottom of six pci-bridges nested
+# behind the bridge in slot 8 - seven bridges, more than a RoutePath can
+# name (abi::device::PATH_BRIDGES_MAX, 6), so PCI_PATH answers nothing
+# and init asks the old way, Route, with the pin the swizzle makes on
+# bus 0 (the kernel follows up to 8 bridges). Power then answers from
+# bus 0's _PRT and says no "own _PRT" for the card, while the disk, in
+# slot 2 of the same bridge, is still routed by the bridge's own _PRT:
+# both questions in one boot. The card must work on its line.
 set -u
 ISO=$1
 DISK=$2
@@ -155,5 +165,38 @@ has '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "no address from DHCP ove
 grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$OWN.clean" && fail "the kernel failed"
 grep -aE '^\[init\] (card|blk|disk|usb)[a-z0-9.]* .*giving up' "$OWN.clean" && fail "init gave a driver up"
 
+# The fourth boot: the card under seven bridges (the fallback to Route).
+# Each pci-bridge in slot 1 of the bus above: INTA# of the card (slot 1)
+# leaves the bridges as B, C, D, A, B, C, and D at the bridge in 00:08 -
+# GSI 23 (q35's wiring, which the SSDT's _PRT follows too).
+DEEP="$LOG.deep"
+NEST=""
+above=br
+for n in 1 2 3 4 5 6; do
+    NEST="$NEST -device pci-bridge,id=pb$n,bus=$above,addr=0x1,chassis_nr=$n,shpc=off,msi=off"
+    above=pb$n
+done
+echo "Booting the third machine with its card under seven bridges, past what a RoutePath names (log: $DEEP)..."
+DISK="$DISK" DISK_DEVICE="$BRIDGE -device virtio-blk-pci,disable-modern=on,vectors=0,bus=br,addr=0x2" \
+    KEYS="see~~:this,machine,is" SMP=2 SLOTS=2 \
+    QEMU_ARGS="-machine q35 -bios $OVMF -acpitable file=$PRT_SSDT$NEST -netdev user,id=n0 -device e1000,netdev=n0,bus=pb6,addr=0x1" \
+    "$HERE/qemu-boot.sh" "$ISO" "$DEEP" 120 > "$DEEP.out" 2>&1
+tr -d '\r' < "$DEEP" > "$DEEP.clean"
+LOG=$DEEP
+has() { grep -aEq "$1" "$DEEP.clean" || fail "$2"; }
+# The disk by RoutePath and the bridge's _PRT, as in the third boot.
+has "^\[power\] PCI: slot 2's INTA# behind 1 bridge\(s\) of bus 0: GSI 22 by \\\\_SB_\.PCI0\.PB08's own _PRT$" \
+    "power did not route the disk (one bridge) by the bridge's _PRT beside the deep card"
+has "^\[init\] [a-z0-9.]+: ([0-9a-f]{2}):02\.0 has no MSI: INTA# arrives at GSI 22, through 1 bridge as INTC# of 00:08$" "init did not give the disk GSI 22"
+# The card by Route: the whole swizzle, then bus 0's _PRT.
+has "^\[init\] [a-z0-9.]+: ([0-9a-f]{2}):01\.0 has no MSI: INTA# arrives at GSI 23, through 7 bridges as INTD# of 00:08$" \
+    "init did not route the card under seven bridges (Route: INTD# of 00:08, GSI 23)"
+grep -aE "^\[power\] PCI: slot 1's INTA# behind" "$DEEP.clean" && fail "power was asked a RoutePath for the card under seven bridges (PCI_PATH should have answered nothing)"
+has '^\[e1000\] [0-9a-f]{2}:01\.0 8086:100e: registers .*, its pin, wired$' "e1000 did not take its pin under seven bridges"
+has '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "no address from DHCP over the card under seven bridges"
+grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$DEEP.clean" && fail "the kernel failed"
+grep -aE '^\[init\] (card|blk|disk)[a-z0-9.]* .*giving up' "$DEEP.clean" && fail "init gave a driver up"
+
 echo "prt-test: the card, the disk and the xHCI behind a PCI bridge got their pins' lines through the swizzle (INTB#, INTC#, INTD# of 00:08), and all three work on them; a modern disk too, its pin let down through its ISR structure (INTD#), the GPU moved to its pin once routed (INTA#), and a modern network card on its pin got an address (INTB#)"
 echo "prt-test: and with the bridge's own _PRT (an SSDT), power routed all three by it (GSIs 21-23), and they work"
+echo "prt-test: and a card under seven bridges, past a RoutePath, was routed the old way (Route, GSI 23) beside the disk by the _PRT, and works"
