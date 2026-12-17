@@ -296,7 +296,11 @@ pub mod call {
     /// process_notify(process, signal) - `signal` to this process when
     /// the process a handle names ends (at once, if it has): how a
     /// program that started a child through init learns of its end -
-    /// libc asks for SIGCHLD. Any right to the handle will do.
+    /// libc asks for SIGCHLD. Any right to the handle will do. A watcher
+    /// that asked for SIGCHLD is also sent it each time the process is
+    /// stopped by job control and each time it is continued (K45, as
+    /// POSIX's parent is), unless it said SIGNAL_NOCLDSTOP; one that
+    /// asked for another signal is sent it at the end only.
     pub const PROCESS_NOTIFY: u64 = 42;
     /// memory_protect(start, length, access) - what this process may do
     /// with the pages of `start..start+length` in its reserved memory
@@ -655,6 +659,13 @@ pub mod call {
     /// the caller's priority, and the receiver waiting is woken onto
     /// this CPU (K192), as the answer is woken back (K199).
     pub const CHANNEL_CALL_REPLY: u64 = 97;
+    /// signal_nocldstop(on) - with `on` 1, this process is no longer sent
+    /// SIGCHLD when a process it watches with SIGCHLD (PROCESS_NOTIFY)
+    /// stops or continues, only when it ends: POSIX's SA_NOCLDSTOP on
+    /// SIGCHLD, which libc's sigaction passes on. With `on` 0, it is
+    /// again (the default). An exec puts the default back, as it does
+    /// SIGCHLD's handler. InvalidArgument for another `on`.
+    pub const SIGNAL_NOCLDSTOP: u64 = 98;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -775,7 +786,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = CHANNEL_CALL_REPLY;
+    pub const LAST: u64 = SIGNAL_NOCLDSTOP;
 }
 
 /// `call::LAST` is the highest call number: read from this file's own
