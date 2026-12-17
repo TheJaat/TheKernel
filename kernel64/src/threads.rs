@@ -313,7 +313,24 @@ impl kernel64::sched::IdleCpu for IdleHere {
             }
         }
     }
+    /// The sleep, its start and length kept for the next idle's choice
+    /// to keep the tick (tick-keep-1, `stop_ticks_while_idle`).
     fn halt(&mut self) {
+        let cpu = arch::cpu();
+        let start = now_ns();
+        IDLE_TIMERS_AT[cpu].store(timer_interrupts_on(cpu), Ordering::Relaxed);
+        self.sleep();
+        IDLE_LAST_NS[cpu].store(now_ns().saturating_sub(start), Ordering::Relaxed);
+    }
+    fn preempt(&mut self) {
+        preempt_if_needed();
+    }
+}
+
+impl IdleHere {
+    /// The sleep itself: the deepest state that pays (idle-loop-1), or a
+    /// halt.
+    fn sleep(&mut self) {
         #[cfg(target_arch = "x86_64")]
         if let Some((entries, count)) = &self.table {
             let entries = &entries[..*count];
@@ -332,9 +349,6 @@ impl kernel64::sched::IdleCpu for IdleHere {
             }
         }
         arch::halt_masked();
-    }
-    fn preempt(&mut self) {
-        preempt_if_needed();
     }
 }
 
@@ -409,9 +423,23 @@ fn power_off_here() {
 ///
 /// Not CPU 0: it keeps the time for everyone (`interrupts::timer_tick`),
 /// and its ticks also write programs' queued output.
+///
+/// Unless its last idle was short and not ended by its timer
+/// (tick-keep-1, `kernel64::idle::keep_tick`): then the tick goes on,
+/// and the wake-up that ends this idle need not start it again - a write
+/// of the timer, under KVM a VM exit of 3-5 us in the wake-up's path.
+/// The timer's count is compared here, not when the sleep ended: after
+/// an mwait (interrupts masked) its interrupt is taken only later. A
+/// tick while the CPU ran between the two idles counts too, and stops
+/// the ticks - the old way, so the safe one.
 fn stop_ticks_while_idle() {
     let cpu = arch::cpu();
     if cpu == 0 {
+        return;
+    }
+    let timer = timer_interrupts_on(cpu) != IDLE_TIMERS_AT[cpu].load(Ordering::Relaxed);
+    if kernel64::idle::keep_tick(IDLE_LAST_NS[cpu].load(Ordering::Relaxed), timer, TICK_NS) {
+        KEPT_IDLE[cpu].fetch_add(1, Ordering::Relaxed);
         return;
     }
     let were_enabled = arch::disable_interrupts();
@@ -424,9 +452,26 @@ fn stop_ticks_while_idle() {
 /// Per CPU: how often it stopped its ticks to idle (K72).
 static STOPPED_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// Per CPU: how often it kept its tick to idle (tick-keep-1).
+static KEPT_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per CPU, of its last idle (tick-keep-1): how long it slept, in
+/// nanoseconds - u64::MAX before the first, so the first stops the
+/// ticks as before - and its timer interrupts' count when it began.
+/// Only that CPU writes and reads its own, with interrupts masked.
+static IDLE_LAST_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
+static IDLE_TIMERS_AT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// Per CPU: its timer interrupts that did something - a tick or a
 /// sleeper's time. With K72 an idle CPU (not 0) has next to none.
 static TIMER_INTERRUPTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// How often `cpu` stopped its ticks to idle (K72), and how often it kept
+/// them (tick-keep-1).
+pub fn ticks_stopped_and_kept(cpu: usize) -> (u64, u64) {
+    let read = |counts: &[AtomicU64; MAX_CPUS]| counts.get(cpu).map_or(0, |n| n.load(Ordering::Relaxed));
+    (read(&STOPPED_IDLE), read(&KEPT_IDLE))
+}
 
 /// Timer interrupts on `cpu` so far (K72's self-test).
 pub fn timer_interrupts_on(cpu: usize) -> u64 {
@@ -984,7 +1029,8 @@ pub fn current_process() -> Option<Arc<Process>> {
 
 /// What `cpu` is doing, for a self-test that found it missing: the
 /// thread it runs (by name), its timer interrupts, how often it stopped
-/// its ticks to idle (K72), and whether it has been asked to choose again.
+/// its ticks to idle (K72) or kept them (tick-keep-1), and whether it has
+/// been asked to choose again.
 pub fn describe_cpu(cpu: usize) -> alloc::string::String {
     let policy = policy();
     let id = policy.current(cpu);
@@ -993,9 +1039,9 @@ pub fn describe_cpu(cpu: usize) -> alloc::string::String {
         guard.as_ref().and_then(|t| t.table.get(&id).map(|thread| thread.name)).unwrap_or("?")
     };
     let idle = if policy.is_idle(id) { " (idle)" } else { "" };
-    let stopped = STOPPED_IDLE.get(cpu).map_or(0, |n| n.load(Ordering::Relaxed));
+    let (stopped, kept) = ticks_stopped_and_kept(cpu);
     alloc::format!(
-        "CPU {cpu}: running \"{name}\"{idle}, {} timer interrupts, ticks stopped to idle {stopped} times, asked to choose again: {}",
+        "CPU {cpu}: running \"{name}\"{idle}, {} timer interrupts, ticks stopped to idle {stopped} times, kept {kept}, asked to choose again: {}",
         timer_interrupts_on(cpu),
         if policy.reschedule_pending(cpu) { "yes" } else { "no" },
     )

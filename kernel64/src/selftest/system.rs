@@ -215,7 +215,10 @@ fn idle_cpus_stop_ticking(cpus: usize) {
             break;
         }
     }
-    kprintln!("[selftest] idle CPUs: at most {best} timer interrupts each in {TICKS} ticks (K72)");
+    // tick-keep-1: an idle after short ones keeps the tick, until the
+    // tick itself ends one - at most one tick more per run of short idles.
+    let (stopped, kept) = (1..cpus).map(threads::ticks_stopped_and_kept).fold((0, 0), |(s, k), (s1, k1)| (s + s1, k + k1));
+    kprintln!("[selftest] idle CPUs: at most {best} timer interrupts each in {TICKS} ticks (K72); since boot, ticks stopped to idle {stopped} times, kept {kept} (tick-keep-1)");
     assert!(best < TICKS / 2, "idle CPUs went on ticking: {best} timer interrupts in {TICKS} ticks");
 }
 
