@@ -750,6 +750,44 @@ pub mod call {
     /// "linker"). The object must be sealed and plain memory: what was
     /// marked can never change. Marking twice is not an error.
     pub const MEMORY_MARK_LINKED: u64 = 84;
+
+    /// The highest call number there is - raised with each new call
+    /// (the numbers above are not in order). What a program that must
+    /// reach every call is checked against: `fuzz` draws numbers past
+    /// it. abi's own test fails while a call above it exists, so it
+    /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
+    /// fuzz's check named the newest call, 97, and could not see one
+    /// added after it).
+    pub const LAST: u64 = CHANNEL_CALL_REPLY;
+}
+
+/// `call::LAST` is the highest call number: read from this file's own
+/// `call` module, every `pub const ...: u64 = N;` in it.
+#[cfg(test)]
+mod last_call_test {
+    #[test]
+    fn last_is_the_highest_call_number() {
+        let source = include_str!("lib.rs");
+        let start = source.find("\npub mod call {").expect("the call module");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("the call module's end")];
+        // no_std: std asked for by name, as the other tests do.
+        extern crate std;
+        let mut numbers = std::vec::Vec::new();
+        for line in body.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("pub const ") {
+                if let Some((_, value)) = rest.split_once(": u64 = ") {
+                    if let Ok(n) = value.trim_end_matches(';').parse::<u64>() {
+                        numbers.push(n);
+                    }
+                }
+            }
+        }
+        assert!(numbers.len() > 90, "only {} calls read: the parse is wrong", numbers.len());
+        let highest = numbers.iter().copied().max().unwrap();
+        assert_eq!(super::call::LAST, highest, "a call numbered {highest} exists: raise call::LAST to it");
+    }
 }
 
 /// IDLE_STATES' table (K157, idle-states-1): an entry per state, 16
