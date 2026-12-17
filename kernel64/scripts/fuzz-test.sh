@@ -57,3 +57,14 @@ said "^fuzz: [0-9]+ made all their calls, [0-9]+ were killed for breaking a rule
 said "^fuzz: done - $CHILDREN programs with no handles, [0-9]+ calls from those that finished, the kernel still here" "fuzz did not finish"
 said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^fuzz: [0-9]+ made all" "$LOG" | head -1
+# Most children make all their calls (fuzz-stops-1; the rule agreed with
+# TheJat-WSL, mail 250): at least 90 in 100. Fewer means a call that
+# waits is drawn as often as the rest - missing from fuzz.rs's WAITING.
+# fuzz ran the first stopped seed again, each call written before it
+# was made: the last one written names the call to list.
+finished=$(grep -aoE "^fuzz: [0-9]+ made all their calls" "$LOG" | head -1 | grep -oE "[0-9]+")
+if [ $((finished * 10)) -lt $((CHILDREN * 9)) ]; then
+    last=$(grep -aoE "^fuzz: call [0-9]+: [0-9]+\(" "$LOG" | tail -1 | sed -E 's/.*: ([0-9]+)\(/\1/')
+    name=$(awk '/^pub mod call \{/{p=1} p&&/^\}/{exit} p' "$HERE/../../abi/src/lib.rs" | grep -oE "pub const [A-Z0-9_]+: u64 = ${last:-x};" | sed -E 's/pub const ([A-Z0-9_]+):.*/\1/')
+    fail "only $finished of $CHILDREN children made all their calls (90 in 100 needed): the stopped ones stood still in call ${last:-unknown}${name:+ ($name)} - list it in fuzz.rs's WAITING if it waits"
+fi
