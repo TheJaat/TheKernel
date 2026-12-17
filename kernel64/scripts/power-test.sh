@@ -139,6 +139,10 @@ if [ "$MODE" = x86 ]; then
         # (night-c1: six, and a window of three missed it).
         text "$LOG.$machine" | awk '
             /^\[init\] ahci ended .* giving up on it$/ { waiting = 1; gave++; next }
+            # tmp is an fs too, and both say "[fs] ready: files in memory,
+            # ..." - in either order with the verdict of the disk fs (the
+            # fix round of full-1218): that line says nothing; passed over.
+            waiting && /^\[fs\] ready: files in memory, / { next }
             waiting && /^\[fs\] / { if ($0 != "[fs] no disk (no disk (or its driver stopped)): files in memory only") bad = 1; waiting = 0; went++ }
             END { exit !(gave > 0 && went == gave && !bad) }' \
             || fail "$LOG.$machine: fs did not go on without the disk driver that gave up"
