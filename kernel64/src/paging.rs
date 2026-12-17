@@ -67,6 +67,8 @@ impl Flags {
     /// Ring 3 may use it. Must be set at every level of the walk.
     pub const USER: Flags = Flags(1 << 2);
     /// PWT: writes go straight to memory instead of staying in the cache.
+    /// Alone, on x86, write-combining (the kernel's PAT entry 1): for the
+    /// framebuffer. With NO_CACHE: uncached, for device registers.
     pub const WRITE_THROUGH: Flags = Flags(1 << 3);
     /// PCD: no caching at all. With WRITE_THROUGH, the default PAT makes
     /// this "uncacheable" - what device registers need: every read must

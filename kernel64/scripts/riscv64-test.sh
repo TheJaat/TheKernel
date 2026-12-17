@@ -112,6 +112,9 @@ CHECK
     # as read, not booted): the switch keeps each program's entries.
     grep -qF "[memory] ASIDs: 16 bits - a switch between programs keeps" "$log.text" \
         || { echo "riscv64-test: $name: the ASIDs were not found, or not used"; failed=1; return; }
+    # irq-time-1: the handlers' time counted apart, and not left open.
+    grep -qE "\[selftest\] interrupt time: [0-9]+ timer interrupts in [0-9]+ us, [0-9]+ us in their handlers" "$log.text" \
+        || { echo "riscv64-test: $name: no interrupt-time self-test line (irq-time-1)"; failed=1; return; }
     # How many switches kept something is asked where there is one hart:
     # there every program comes back to the hart it left. On four, the
     # check's sixteen short programs may each run on a hart once, or move,

@@ -97,6 +97,13 @@ CHECK
         failed=1
         return
     fi
+    # irq-time-1: the handlers' time counted apart, and not left open.
+    # The clock starts after the self-tests here: "not timed" is right.
+    if ! grep -qE "\[selftest\] interrupt time: ([0-9]+ timer interrupts in [0-9]+ us, [0-9]+ us in their handlers|not timed - the clock has not started)" "$log.text"; then
+        echo "loongarch64-test: $name: no interrupt-time self-test line (irq-time-1) - see $log"
+        failed=1
+        return
+    fi
     case $name in
     smp2) grep -qF "[smp] 1 more CPU(s) in the tree: left asleep" "$log.text" || { echo "loongarch64-test: $name: the second CPU was not named"; failed=1; return; } ;;
     esac

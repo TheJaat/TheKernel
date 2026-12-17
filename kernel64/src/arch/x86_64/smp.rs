@@ -673,6 +673,9 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
     }
     note_kind(super::cpu());
     apic::enable_local(platform::SPURIOUS_VECTOR);
+    if !mmu::pat_is_kernels() {
+        kprintln!("[smp] CPU {}: its PAT is not the boot CPU's - the framebuffer's memory type differs here", percpu::index());
+    }
 
     kprintln!(
         "[smp] CPU {} awake: APIC id {}, stack below {:#x}",

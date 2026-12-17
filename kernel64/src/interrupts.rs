@@ -90,6 +90,30 @@ pub fn pokes() -> u64 {
     POKES.load(Ordering::Relaxed)
 }
 
+/// Each CPU's time in interrupt handlers (irq-time-1,
+/// `kernel64::irqtime`): left out of the CPU time of the thread an
+/// interrupt finds running (`threads::charge`).
+pub static IRQ_TIME: [kernel64::irqtime::IrqClock; kernel64::smp::MAX_CPUS] = [const { kernel64::irqtime::IrqClock::new() }; kernel64::smp::MAX_CPUS];
+
+/// A handler begins on this CPU: the first thing each architecture's
+/// does, interrupts off.
+pub fn handler_entered() {
+    IRQ_TIME[crate::arch::cpu()].enter(crate::clock::monotonic());
+}
+
+/// The handler's own work is done: before `interrupt_done`, which may
+/// switch threads - the next thread's time is its own - and before
+/// anything that waits outside interrupts (S3's park).
+pub fn handler_left() {
+    IRQ_TIME[crate::arch::cpu()].leave(crate::clock::monotonic());
+}
+
+/// All the interrupt time counted on `cpu`, in nanoseconds.
+#[allow(dead_code)] // `ps` and `top` to show it is a later step
+pub fn irq_ns(cpu: usize) -> u64 {
+    IRQ_TIME[cpu].total()
+}
+
 /// The last thing every interrupt does, after acknowledging it: if the
 /// interrupt made a thread ready that should run now - a sleeper's time
 /// came, a slice ran out, a driver has work - switch.

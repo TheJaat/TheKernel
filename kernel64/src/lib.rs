@@ -67,6 +67,7 @@ pub mod xstate;
 pub mod waits;
 pub mod amdvi;
 pub mod iotables;
+pub mod irqtime;
 pub mod smmuv3;
 pub mod riscviommu;
 pub mod symbols;

@@ -388,6 +388,34 @@ pub fn timer() {
     assert!(moved >= 3, "after 35 ms without interrupts the tick count moved on by {moved}, not the 3 ticks that passed");
     assert!(moved <= most, "the tick count moved on by {moved} in {elapsed} ms: more than the {most} periods that passed");
     kprintln!("[selftest] late interrupts: 35 ms without any, then {came} came; the tick count moved on by {moved} (at least 3) in {elapsed} ms");
+
+    // Interrupt time (irq-time-1): the handlers open and close their
+    // CPU's clock. Five timer interrupts with this CPU busy here: their
+    // handlers' time must have been counted (more than nothing), and
+    // must be well under the time that passed - a handler that left its
+    // clock open would make it all of it. Up to half a tick may be the
+    // serial port's (`console::SHARE_NS`), so the bound is three
+    // quarters. One CPU still: nothing moves this thread meanwhile.
+    // Not where the clock has not started yet (LoongArch here): nothing
+    // is timed then, and no thread is charged either (`threads::charge`
+    // counts from the clock too).
+    if !crate::clock::started() {
+        kprintln!("[selftest] interrupt time: not timed - the clock has not started (irq-time-1)");
+        return;
+    }
+    let irq = &interrupts::IRQ_TIME[arch::cpu()];
+    let counted = |now: u64| irq.total() + irq.pending(now);
+    let start = crate::clock::monotonic();
+    let (before, interrupts_before) = (counted(start), interrupts::timer_interrupts());
+    while interrupts::timer_interrupts() - interrupts_before < 5 && crate::clock::monotonic() - start < 500_000_000 {
+        core::hint::spin_loop();
+    }
+    let now = crate::clock::monotonic();
+    let (came, spent, elapsed) = (interrupts::timer_interrupts() - interrupts_before, counted(now) - before, now - start);
+    assert!(came >= 5, "interrupt time: only {came} timer interrupts in {} ms", elapsed / 1_000_000);
+    assert!(spent > 0, "interrupt time: {came} timer interrupts, and no time counted in their handlers");
+    assert!(spent < elapsed / 4 * 3, "interrupt time: {} us of {} us counted as in handlers - a clock left open", spent / 1000, elapsed / 1000);
+    kprintln!("[selftest] interrupt time: {came} timer interrupts in {} us, {} us in their handlers - the CPU's, not the thread's (irq-time-1)", elapsed / 1000, spent / 1000);
 }
 
 /// Threads: they take turns, a thread that never yields is still

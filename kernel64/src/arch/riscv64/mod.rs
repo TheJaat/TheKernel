@@ -372,6 +372,8 @@ pub fn device_interrupts() -> u64 {
 /// scheduler may take the CPU (`interrupt_done`), as on the other CPUs.
 fn interrupt(code: u64) {
     use kernel64::riscv64::cause;
+    // The CPU's time, not the interrupted thread's (irq-time-1).
+    crate::interrupts::handler_entered();
     crate::tracing::point(abi::trace::kind::INTERRUPT, code);
     match code {
         cause::TIMER => timer::on_interrupt(),
@@ -407,6 +409,7 @@ fn interrupt(code: u64) {
             kprintln!("[irq] unexpected interrupt, cause {code}");
         }
     }
+    crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();
 }
 

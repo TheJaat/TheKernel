@@ -43,6 +43,11 @@ echo "Booting a PC with QEMU's standard VGA, its mode changed twice (log: $LOG).
 DISK="$DISK" SMP=1 KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 90
 
 said '\[bochs\] QEMU.s VGA, 16 MiB: the firmware.s 1024x768 kept until another is asked' "the driver did not start on the VGA, or not in the firmware's mode"
+# Its video memory (BAR 0, prefetchable) mapped for it write-combining,
+# as the firmware's framebuffer is: uncached, a screen drawn after a
+# mode change would be a bus write a pixel on a real PC (K283). The
+# pictures below show it is drawn right that way too.
+said '\[pci\] 00:0?2\.0: BAR 0, 16 MiB of video memory, for its driver write-combining \(K283\)' "the VGA's video memory was not handed over write-combining"
 said '\[bochs\] asked for the modes: 1024x768 640x480 800x600 1280x720 1280x800' "the modes were not listed, the current first"
 said '\[bochs\] the screen is now 800x600' "800x600 was not set"
 said '\[init\] the screen is now 800x600: the display and the terminal start again on it' "init did not take the 800x600 screen"

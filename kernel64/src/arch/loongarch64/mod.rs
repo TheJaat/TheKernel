@@ -332,6 +332,8 @@ pub fn device_interrupts() -> u64 {
 /// one nothing asked for. Then the scheduler may take the CPU
 /// (`interrupt_done`), as on the other CPUs.
 fn interrupt(pending: u64) {
+    // The CPU's time, not the interrupted thread's (irq-time-1).
+    crate::interrupts::handler_entered();
     crate::tracing::point(abi::trace::kind::INTERRUPT, pending);
     if pending & line::TIMER != 0 {
         timer::on_interrupt();
@@ -341,6 +343,7 @@ fn interrupt(pending: u64) {
         UNEXPECTED.fetch_add(1, Ordering::Relaxed);
         kprintln!("[irq] unexpected interrupt, lines {other:#x}");
     }
+    crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();
 }
 
