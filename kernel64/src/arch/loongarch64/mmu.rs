@@ -191,6 +191,13 @@ pub fn forget_tag(_tag: u16) {
     forget_all();
 }
 
+/// Each of `pages` forgotten (long-unmap-4): page by page here, where
+/// each `flush` waits for nothing remote. Only AArch64 batches its
+/// broadcasts' wait.
+pub fn flush_pages(pages: &[u64]) {
+    pages.iter().for_each(|&page| flush(page));
+}
+
 /// Instructions were written to memory: `ibar` makes this CPU's fetches
 /// see them.
 pub fn code_written(_start: *const u8, _length: usize) {

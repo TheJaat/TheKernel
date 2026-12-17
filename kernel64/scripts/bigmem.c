@@ -10,6 +10,12 @@
  *                       malloc
  *   bigmem big          touches 3 GiB, or what the limit allows, and
  *                       gives it back
+ *   bigmem shoot-many   bigmem shoot with 64 pages unmapped at once: more
+ *                       than a chunk forgets one by one on AArch64
+ *                       (long-unmap-3)
+ *   bigmem walk         touches 1.5 GiB, then mprotect, MADV_DONTNEED
+ *                       and munmap over all of it, each timed
+ *                       (K?-long-unmap: walked in chunks)
  *   bigmem limit        lowers its limit to 64 MiB (setrlimit); a
  *                       program it starts gets it too; then touches
  *                       256 MiB - and is ended, out of memory
@@ -258,6 +264,63 @@ static int big(void)
     return right && took >= want / MiB && after == 0 ? 0 : 1;
 }
 
+/* ---- bigmem walk ---- */
+
+/* The calls that walk every page of a big range that was all touched
+ * (K?-long-unmap): mprotect to read-only and back, MADV_DONTNEED, and
+ * munmap, each timed. They walk 512 pages per hold of the process's
+ * locks, interrupts on between (long-unmap-1, -2); before, one hold
+ * of 1.5 GiB kept interrupts off for its whole walk (measured under
+ * TCG on one CPU, journal long-unmap-3: gaps of 170-290 ms between
+ * ticks, against 20-30 ms after). bigmem-test.sh shows the times and
+ * any "[clock] CPU 0 had no tick" in this part, but does not fail on
+ * it: with its 4 CPUs the walk need not run on CPU 0, the only one
+ * the kernel watches, and a host's stall says the same. Says one line
+ * a call, then "bigmem: walk: every page right" - or what was wrong. */
+static int walk(void)
+{
+    unsigned long want = 1536 * MiB, limit = limit_bytes();
+    if (limit < want + 256 * MiB)
+        want = limit > 512 * MiB ? (limit - 256 * MiB) & ~(MiB - 1) : 256 * MiB;
+    unsigned long *memory = mmap(NULL, want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) {
+        printf("bigmem: walk: mmap of %lu MiB failed\n", want / MiB);
+        return 1;
+    }
+    unsigned long words = want / sizeof *memory, step = PAGE / sizeof *memory;
+    double start = now();
+    for (unsigned long n = 0; n < words; n += step)
+        memory[n] = n;
+    printf("bigmem: walk: touched %lu MiB (%lu pages) in %.2f s\n", want / MiB, want / PAGE, now() - start);
+    int right = 1;
+    start = now();
+    int failed = mprotect(memory, want, PROT_READ);
+    printf("bigmem: walk: mprotect to read-only: %.3f s%s\n", now() - start, failed ? " (FAILED)" : "");
+    right &= !failed;
+    for (unsigned long n = 0; n < words; n += step)
+        right &= memory[n] == n;
+    start = now();
+    failed = mprotect(memory, want, PROT_READ | PROT_WRITE);
+    printf("bigmem: walk: mprotect back to writable: %.3f s%s\n", now() - start, failed ? " (FAILED)" : "");
+    right &= !failed;
+    start = now();
+    failed = madvise(memory, want, MADV_DONTNEED);
+    printf("bigmem: walk: MADV_DONTNEED: %.3f s%s\n", now() - start, failed ? " (FAILED)" : "");
+    right &= !failed;
+    /* Given back: every page reads as zeros, and is touched again for
+     * the munmap to walk. */
+    for (unsigned long n = 0; n < words; n += step) {
+        right &= memory[n] == 0;
+        memory[n] = n;
+    }
+    start = now();
+    failed = munmap(memory, want);
+    printf("bigmem: walk: munmap: %.3f s%s\n", now() - start, failed ? " (FAILED)" : "");
+    right &= !failed;
+    printf(right ? "bigmem: walk: every page right\n" : "bigmem: walk: a page was WRONG\n");
+    return right ? 0 : 1;
+}
+
 /* ---- bigmem limit, bigmem report ---- */
 
 static int report(void)
@@ -328,19 +391,30 @@ static void *reader(void *argument)
     return (void *)sum;
 }
 
-static int shoot(void)
+/* `pages` pages touched; the reader on the last; all unmapped at once.
+ * One page is forgotten by itself; 64 are more than a chunk forgets one
+ * by one on AArch64 (FORGET_ONE_BY_ONE, 32), so there every entry of
+ * the process's tag is forgotten instead (long-unmap-3): "shoot-many"
+ * proves that reaches the reader's CPU too. */
+static int shoot(unsigned long pages)
 {
-    target = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    target[0] = 1;
+    unsigned long *base = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        printf("bigmem: shoot: mmap failed\n");
+        return 1;
+    }
+    for (unsigned long n = 0; n < pages; n++)
+        base[n * (PAGE / sizeof *base)] = 1;
+    target = base + (pages - 1) * (PAGE / sizeof *base);
     pthread_t t;
     pthread_create(&t, NULL, reader, NULL);
     while (!reading)
         ;
     struct timespec moment = { 0, 50 * 1000000L };
     nanosleep(&moment, NULL); /* the reader is at it, on its own CPU */
-    printf("bigmem: unmapping the page another thread is reading\n");
+    printf("bigmem: unmapping %lu page%s, one of which another thread is reading\n", pages, pages == 1 ? "" : "s");
     fflush(stdout);
-    munmap((void *)target, PAGE);
+    munmap(base, pages * PAGE);
     struct timespec second = { 1, 0 };
     nanosleep(&second, NULL);
     printf("bigmem: not reached: the reader went on for a second after the unmap\n");
@@ -448,6 +522,8 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "big") == 0)
         return big();
+    if (strcmp(mode, "walk") == 0)
+        return walk();
     if (strcmp(mode, "limit") == 0)
         return limit();
     if (strcmp(mode, "report") == 0)
@@ -455,7 +531,9 @@ int main(int argc, char **argv)
     if (strcmp(mode, "overflow") == 0)
         return overflow_a_stack();
     if (strcmp(mode, "shoot") == 0)
-        return shoot();
+        return shoot(1);
+    if (strcmp(mode, "shoot-many") == 0)
+        return shoot(64);
     if (strcmp(mode, "faults") == 0)
         return faults();
     if (strcmp(mode, "hold") == 0)
