@@ -30,7 +30,10 @@ has() { text "$1" | grep -aEq "$2" || fail "$3"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
-: "${TFSTOOL:?TFSTOOL must name the host's tfstool}"
+# No apostrophe in the words: bash reads a quote inside ${VAR:?WORD} even
+# within double quotes, and then cannot parse the file (dash can) - found
+# by TheJat-WSL (mail 269), full-1218-mak-fix-1.
+: "${TFSTOOL:?TFSTOOL must name the tfstool of the host}"
 printf 'this disk is a test disk: hibernate may write var/hibernate\n' > "$LOG.mark"
 "$TFSTOOL" put "$DISK" hibernate-test "$LOG.mark" > /dev/null || fail "cannot mark the disk"
 
