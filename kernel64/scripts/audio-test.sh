@@ -275,9 +275,12 @@ import re, sys
 breaks = [int(n) for n in re.findall(r"(\d+) break\(s\)", open(sys.argv[1]).read())]
 stalls = int(sys.argv[2])
 said = [int(n) for n in sys.argv[3:]]
-# Fourteen sounds played, twelve heard: the recording played back (the
-# fifth) and the muted file (the eighth) are silence.
-heard = [said[n] for n in (0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13)] if len(said) == 14 else []
+# Seventeen sounds played, fifteen heard: the recording played back (the
+# fifth) and the muted file (the eighth) are silence. (The count is
+# here and in `starved` below: k48-adpcm-1 added three sounds and first
+# missed both - its bug 3.)
+HEARD = (0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+heard = [said[n] for n in HEARD] if len(said) == 17 else []
 # As many tones as sounds is the next check's to say.
 unsaid = sum(max(0, b - s) for b, s in zip(breaks, heard))
 sys.exit(0 if heard and unsaid <= stalls else 1)
@@ -294,7 +297,8 @@ near = lambda got, wanted: abs(got - wanted) <= wanted * 0.05
 # may be too long by them, not too short with them.
 silent = [int(m) for m in re.findall(r"(\d+) ms silent", open(sys.argv[1]).read())]
 said = [int(n) for n in sys.argv[2:]]
-starved = [said[n] > 0 for n in (0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13)]
+# The sounds heard, as above (17 played, the 5th and 8th silent).
+starved = [said[n] > 0 for n in (0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16)] if len(said) == 17 else [False] * 15
 def long(i, wanted):
     least = tones[i][0] - (silent[i] if starved[i] else 0)
     return near(tones[i][0], wanted) or least <= wanted <= tones[i][0] or near(least, wanted)
