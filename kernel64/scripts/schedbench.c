@@ -6,6 +6,9 @@
  *   schedbench all CPUS      every measurement below; CPUS is how many CPUs
  *                            the machine was booted with (TheTaaJ's sysconf
  *                            does not know), only printed with the results
+ *   schedbench split CPUS    only the wake split (below): for `trace -w`
+ *                            to take its wakes apart with nothing else
+ *                            waking (K252)
  *   schedbench exit          returns at once: what "spawn" starts
  *   schedbench busy FROM TO [NICE]
  *                            waits until FROM, spins until TO (both in
@@ -840,8 +843,18 @@ static int busy(long long from, long long to)
     }
     long long cpu0 = cpu_ns();
     volatile unsigned long spins = 0;
-    while (now_ns() < to)
-        spins++;
+    /* Busy in its own code, as a computing program is: the clock looked
+     * at only every 20000 spins (some microseconds). TheTaaJ has no
+     * vDSO, so each look is a system call; looked at every spin, a busy
+     * CPU made a million a second - a load unlike Linux's, whose
+     * clock_gettime stays in the program - and `trace -w` lost nearly
+     * every event to them (K252, wakeparts-1). */
+    for (;;) {
+        for (int n = 0; n < 20000; n++)
+            spins++;
+        if (now_ns() >= to)
+            break;
+    }
     printf("schedbench: busy %lld ms, %lld ms cpu at nice %d\n", (to - from) / 1000000, (cpu_ns() - cpu0) / 1000000,
            getpriority(PRIO_PROCESS, 0));
     return 0;
@@ -861,6 +874,10 @@ int main(int argc, char **argv)
         if (argc >= 5)
             setpriority(PRIO_PROCESS, 0, atoi(argv[4]));
         return busy(atoll(argv[2]), atoll(argv[3]));
+    }
+    if (argc >= 3 && strcmp(argv[1], "split") == 0) {
+        wake_split(atoi(argv[2]));
+        return 0;
     }
     if (argc >= 3 && strcmp(argv[1], "all") == 0) {
         long long cpu0 = cpu_ns(), start = now_ns();
@@ -886,6 +903,6 @@ int main(int argc, char **argv)
         printf("schedbench: done in %lld ms, %lld ms cpu\n", (now_ns() - start) / 1000000, (cpu_ns() - cpu0) / 1000000);
         return 0;
     }
-    printf("usage: schedbench all CPUS | exit | stamp | busy FROM TO [NICE] | load PATH [ARGS...]\n");
+    printf("usage: schedbench all CPUS | split CPUS | exit | stamp | busy FROM TO [NICE] | load PATH [ARGS...]\n");
     return 2;
 }

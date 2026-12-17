@@ -362,19 +362,65 @@ pub enum ApicMode {
     Xapic { unreached: bool },
 }
 
-/// The local APICs' mode (sched-14). The x2APIC when the firmware left
-/// it on (the way back is switching the APIC off) or a CPU's id needs it
-/// (K7) - and, new, when the kernel's command line asks for it
-/// (`apic=x2apic`), as Linux uses it whenever the CPU has one. Asked
-/// for, not yet the default: until sched-14 no boot test ran in x2APIC
-/// mode, and the night's `schedbench` compares the two before the
-/// default changes. Without an x2APIC, the xAPIC, and CPUs with big ids
-/// are not started.
-pub fn apic_mode(supported: bool, firmware_chose: bool, needs: bool, asked_x2apic: bool) -> ApicMode {
-    if supported && (firmware_chose || needs || asked_x2apic) {
-        ApicMode::X2apic
+/// What the kernel's command line asked of the local APICs' mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApicAsked {
+    /// Nothing: the default.
+    Nothing,
+    /// `apic=x2apic` (or a kernel built with the `x2apic` feature).
+    X2apic,
+    /// `apic=xapic`: the way back, for a PC whose x2APIC misbehaves.
+    Xapic,
+}
+
+/// Why `apic_mode` chose what it did, for the boot log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApicWhy {
+    /// The CPU has no x2APIC (TCG's `qemu64`).
+    NoX2apic,
+    /// The firmware left the x2APIC on: the way back would be switching
+    /// the APIC off.
+    Firmware,
+    /// A CPU's id is above XAPIC_MAX_ID (K7).
+    BigId,
+    /// The command line asked.
+    Asked,
+    /// The firmware's DMAR says not to (its X2APIC_OPT_OUT flag).
+    OptOut,
+    /// The default: the x2APIC wherever the CPU has one (sched-27).
+    Default,
+}
+
+/// The local APICs' mode, and why (sched-14, sched-27, K252).
+///
+/// The x2APIC wherever the CPU has one, as Linux does: an interrupt to
+/// another CPU is then one WRMSR, which KVM takes on its fast path,
+/// where the xAPIC's memory-mapped command register is an APIC-access
+/// exit (on WSL2 through two hypervisors). Measured in sched-27: a wake
+/// onto a busy CPU of 38-43 µs became 21-22 µs, the loaded wake 17-18 µs
+/// became 7-9 µs (Linux's 9-11 µs on the same QEMU).
+///
+/// Except, in this order: no x2APIC, the xAPIC (CPUs with big ids not
+/// started); the firmware left it on or a CPU's id needs it, the x2APIC
+/// whatever was asked; `apic=xapic`, the xAPIC; `apic=x2apic`, the
+/// x2APIC; the DMAR's opt-out (a platform whose interrupt remapping or
+/// firmware cannot take x2APIC mode - Linux honours it too), the xAPIC.
+pub fn apic_mode(supported: bool, firmware_chose: bool, needs: bool, asked: ApicAsked, opt_out: bool) -> (ApicMode, ApicWhy) {
+    let xapic = ApicMode::Xapic { unreached: needs };
+    if !supported {
+        (xapic, ApicWhy::NoX2apic)
+    } else if firmware_chose {
+        (ApicMode::X2apic, ApicWhy::Firmware)
+    } else if needs {
+        (ApicMode::X2apic, ApicWhy::BigId)
+    } else if asked == ApicAsked::Xapic {
+        (xapic, ApicWhy::Asked)
+    } else if asked == ApicAsked::X2apic {
+        (ApicMode::X2apic, ApicWhy::Asked)
+    } else if opt_out {
+        (xapic, ApicWhy::OptOut)
     } else {
-        ApicMode::Xapic { unreached: needs }
+        (ApicMode::X2apic, ApicWhy::Default)
     }
 }
 
@@ -395,16 +441,25 @@ mod tests {
         assert_eq!(destination(7), 7 << 24);
     }
 
-    /// sched-14: the x2APIC when asked for (`apic=x2apic`), as K7 when
-    /// forced; else the xAPIC, as every boot test so far.
+    /// sched-27: the x2APIC wherever the CPU has one; the firmware's
+    /// choice and big ids win over everything; `apic=xapic` over the
+    /// default and the DMAR's opt-out; the opt-out over the default only.
     #[test]
-    fn the_x2apic_when_asked_for_or_forced() {
-        assert_eq!(apic_mode(true, false, false, false), ApicMode::Xapic { unreached: false }, "the default, unchanged");
-        assert_eq!(apic_mode(true, false, false, true), ApicMode::X2apic, "asked for");
-        assert_eq!(apic_mode(true, true, false, false), ApicMode::X2apic, "the firmware's choice stays");
-        assert_eq!(apic_mode(true, false, true, false), ApicMode::X2apic, "a big id needs it");
-        assert_eq!(apic_mode(false, false, false, true), ApicMode::Xapic { unreached: false }, "asked, but none (TCG's qemu64)");
-        assert_eq!(apic_mode(false, false, true, false), ApicMode::Xapic { unreached: true });
+    fn the_x2apic_by_default_with_the_ways_back() {
+        use ApicAsked::{Nothing, X2apic as AskX2, Xapic as AskX};
+        let x2 = ApicMode::X2apic;
+        let x = ApicMode::Xapic { unreached: false };
+        assert_eq!(apic_mode(true, false, false, Nothing, false), (x2, ApicWhy::Default), "the default");
+        assert_eq!(apic_mode(true, false, false, AskX, false), (x, ApicWhy::Asked), "apic=xapic");
+        assert_eq!(apic_mode(true, false, false, AskX2, false), (x2, ApicWhy::Asked), "apic=x2apic");
+        assert_eq!(apic_mode(true, false, false, Nothing, true), (x, ApicWhy::OptOut), "the DMAR's opt-out");
+        assert_eq!(apic_mode(true, false, false, AskX2, true), (x2, ApicWhy::Asked), "asked over the opt-out");
+        assert_eq!(apic_mode(true, true, false, AskX, true), (x2, ApicWhy::Firmware), "the firmware's choice stays");
+        assert_eq!(apic_mode(true, false, true, AskX, true), (x2, ApicWhy::BigId), "a big id needs it");
+        for asked in [Nothing, AskX2, AskX] {
+            assert_eq!(apic_mode(false, false, false, asked, false), (x, ApicWhy::NoX2apic), "none (TCG's qemu64)");
+            assert_eq!(apic_mode(false, true, true, asked, true), (ApicMode::Xapic { unreached: true }, ApicWhy::NoX2apic));
+        }
     }
 
     /// K102: sets past CPU 63 - and a program's all-ones mask is every

@@ -102,6 +102,9 @@ pub struct Dmar {
     /// The firmware says the platform supports interrupt remapping
     /// (flags bit 0, INTR_REMAP).
     pub remaps_interrupts: bool,
+    /// The firmware asks the OS not to switch to x2APIC mode (flags bit
+    /// 1, X2APIC_OPT_OUT): read before the APICs are set up (sched-27).
+    pub x2apic_opt_out: bool,
 }
 
 impl Dmar {
@@ -110,7 +113,7 @@ impl Dmar {
         if body.len() < 12 {
             return Err(AcpiError::BadLength(table.address));
         }
-        let mut dmar = Dmar { address_bits: body[0] + 1, units: Vec::new(), reserved: Vec::new(), reserved_paths: Vec::new(), remaps_interrupts: body[1] & 1 != 0 };
+        let mut dmar = Dmar { address_bits: body[0] + 1, units: Vec::new(), reserved: Vec::new(), reserved_paths: Vec::new(), remaps_interrupts: body[1] & 1 != 0, x2apic_opt_out: body[1] & 2 != 0 };
         // Width, flags, ten reserved bytes; then the structures: a type
         // (u16), a length (u16), the rest.
         let mut rest = &body[12..];
@@ -822,9 +825,14 @@ mod tests {
         let dmar = Dmar::parse(&table(&body)).unwrap();
         assert_eq!(dmar.units[0].io_apics, alloc::vec![(0, 0xFF00)]);
         assert!(dmar.units[0].scope.is_empty(), "an I/O APIC is not a PCI function");
+        assert!(!dmar.x2apic_opt_out, "QEMU's DMAR does not opt out");
         // Without the flag: the firmware does not offer it.
         body[1] = 0;
         assert!(!Dmar::parse(&table(&body)).unwrap().remaps_interrupts);
+        // sched-27: bit 1, X2APIC_OPT_OUT, read on its own.
+        body[1] = 2;
+        let dmar = Dmar::parse(&table(&body)).unwrap();
+        assert!(dmar.x2apic_opt_out && !dmar.remaps_interrupts);
     }
 
     #[test]

@@ -751,6 +751,8 @@ fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
     // A CPU switched off is not interrupted (K256): it would not hear.
     let cpus = policy.take_pokes().without(cpu).difference(&HOTPLUG.off());
     if !cpus.is_empty() {
+        // Each CPU interrupted, for `trace -w` (K252).
+        cpus.iter().for_each(|other| crate::tracing::point(abi::trace::kind::POKE, other as u64));
         arch::interrupt_controller().send(cpus, arch::irq::CrossCpu::Reschedule);
     }
 }
@@ -2063,6 +2065,21 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
         arch::restore_interrupts(were_enabled);
         if let Some(how) = ended {
             return how;
+        }
+        // Woken (or the switch found a wake-up already come). Going round
+        // again would join the queues, mark this thread waiting, look,
+        // find the wait over and unmark it: two trips through the
+        // scheduler's lock for nothing - 0.8 us of a woken waiter's 1.25
+        // us way back to its program under KVM (K252, return-path-1).
+        // First the question asked on the way in. It answers only what
+        // the waiting path would (ready; or the deadline gone); anything
+        // else - a spurious wake, a kill or a signal with time left - goes
+        // round, to be found under rule 2 as before.
+        match before_waiting(condition(), deadline, deadline.map_or(0, |_| now_ns()), interrupted) {
+            Before::Ready => return Waited::Done,
+            Before::Interrupted => return Waited::Interrupted,
+            Before::TimedOut => return Waited::TimedOut,
+            Before::Wait => {}
         }
     }
 }

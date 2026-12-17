@@ -41,6 +41,10 @@ pub use self::x86_64::halt_masked;
 // keeps `wfi`.
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::{monitor, mwait_masked, time_to_timer_us, tsc};
+// KVM's paravirtual end of interrupt, taken back and given again
+// around a hibernated image's restore (sched-28).
+#[cfg(target_arch = "x86_64")]
+pub use self::x86_64::{pv_eoi_off_here, pv_eoi_on_here};
 
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;

@@ -2315,6 +2315,10 @@ mod hibernate {
             // from here: its clock from where it stopped (the counter
             // under it is the new boot's), interrupts as they were.
             crate::clock::resume_at(clock_ns);
+            // The boot that restored this image took its own word back
+            // from KVM before the jump (`pv_eoi_off_here`): this kernel
+            // gives KVM its word again.
+            arch::pv_eoi_on_here();
             arch::restore_interrupts(were_enabled);
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
             drop(object);
@@ -2526,6 +2530,13 @@ mod hibernate {
         // next lines ran (hibernate64-test, serial-share-1).
         crate::console::drain();
         arch::disable_interrupts();
+        // KVM must not write this kernel's paravirtual EOI word once
+        // the image's pages are over it. Only this CPU has one: a
+        // restore runs on one CPU (`restore` refuses otherwise), and
+        // this says so where it matters, should that rule ever go
+        // (TheJat-WSL's point, mail 242).
+        debug_assert_eq!(crate::threads::cpus(), 1);
+        arch::pv_eoi_off_here();
         // SAFETY: `enter` switches to the restore's tables (which map
         // its own page as now) and jumps to the trampoline's code,
         // copied into a frame of its own and mapped executable there;

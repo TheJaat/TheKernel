@@ -13,7 +13,7 @@
 //! before it delivers another of the same or lower priority.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use kernel64::acpi::{Polarity, Trigger};
 
@@ -135,6 +135,7 @@ pub fn enable_local(spurious_vector: u8) {
     write(LVT_ERROR, MASKED);
     write(LVT_TIMER, MASKED);
     write(SPURIOUS, SOFTWARE_ENABLE | u32::from(spurious_vector));
+    pv_eoi_on_here();
 }
 
 /// Sends a non-maskable interrupt to the CPU whose local APIC id is
@@ -191,8 +192,86 @@ pub fn local_id_if_mapped() -> Option<u32> {
     (LOCAL_BASE.load(Ordering::Relaxed) != 0 || x2apic()).then(local_id)
 }
 
+/// Ends the interrupt being handled on this CPU.
+///
+/// Where KVM's paravirtual end of interrupt is on (`pv_eoi_on_here`)
+/// and KVM marked this interrupt as needing no write - bit 0 of this
+/// CPU's word - clearing the bit is the whole end: KVM sees it at its
+/// next look and ends the interrupt itself, with no VM exit. The bit is
+/// tested and cleared in one instruction (`fetch_and`, a `lock and`
+/// that hands back the old word), as KVM requires:
+/// it may set it again for the next interrupt between any two
+/// instructions. Otherwise the APIC is written, as on every PC.
 pub fn end_of_interrupt() {
+    if PV_EOI_ON.load(Ordering::Relaxed) && PV_EOI[super::cpu()].fetch_and(!PV_EOI_PENDING, Ordering::AcqRel) & PV_EOI_PENDING != 0 {
+        return;
+    }
     write(EOI, 0);
+}
+
+/// KVM's paravirtual end of interrupt (K252, sched-28): one word per
+/// CPU, given to KVM by its physical address. A write of the APIC's EOI
+/// register is a VM exit - about 10,400 cycles (3.6 us) on this PC's
+/// nested KVM, measured in the sched-28 journal - and every interrupt
+/// paid one: each tick, each device interrupt, each cross-CPU poke.
+static PV_EOI: [AtomicU32; kernel64::smp::MAX_CPUS] = [const { AtomicU32::new(0) }; kernel64::smp::MAX_CPUS];
+/// Bit 0 of a CPU's word: KVM injected an interrupt whose end may be
+/// this bit cleared.
+const PV_EOI_PENDING: u32 = 1;
+/// Some CPU has given KVM its word: only then does `end_of_interrupt`
+/// look at the words at all.
+static PV_EOI_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether KVM offers its paravirtual end of interrupt: asked at each
+/// `pv_eoi_on_here` (a few CPUID instructions, only as a CPU starts).
+fn kvm_has_pv_eoi() -> bool {
+    use core::arch::x86_64::__cpuid;
+    use kernel64::hypervisor::{self, Answer};
+    let ask = |leaf| {
+        let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU
+        Answer { eax: r.eax, ebx: r.ebx, ecx: r.ecx, edx: r.edx }
+    };
+    let top = ask(0x4000_0000);
+    hypervisor::has_pv_eoi(ask(1).ecx, top, ask(hypervisor::KVM_FEATURES_LEAF))
+}
+
+/// Gives KVM this CPU's word, where KVM offers it: from `enable_local`,
+/// so on every CPU as it starts and again after a suspend, when the
+/// CPU comes back with its MSRs reset. The word is zeroed first: no
+/// interrupt is in service here (the APIC was just set up, with
+/// interrupts off), so no end is owed through it.
+pub fn pv_eoi_on_here() {
+    if !kvm_has_pv_eoi() {
+        return;
+    }
+    let word = &PV_EOI[super::cpu()];
+    word.store(0, Ordering::Release);
+    let physical = super::mmu::kernel_physical(word.as_ptr() as u64);
+    // SAFETY: KVM offers the MSR (the feature bit above). The word is a
+    // static of the kernel's, 4-byte aligned as KVM requires, which
+    // only KVM and this CPU's `end_of_interrupt` touch.
+    unsafe { super::mmu::write_msr(kernel64::hypervisor::MSR_KVM_PV_EOI_EN, physical | 1) };
+    if !PV_EOI_ON.swap(true, Ordering::AcqRel) {
+        kprintln!("[apic] KVM's paravirtual end of interrupt: on (no VM exit to end an interrupt)");
+    }
+}
+
+/// Takes this CPU's word back from KVM, before a jump into a hibernated
+/// image (`hibernate::restore`): the image's pages overwrite this
+/// kernel's, and KVM must not go on setting a bit in memory that is
+/// then the image's. The image gives KVM its own word when it resumes
+/// (`pv_eoi_on_here`). Interrupts are off, so no end is owed.
+pub fn pv_eoi_off_here() {
+    if !PV_EOI_ON.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the MSR was written by `pv_eoi_on_here`, so KVM has it;
+    // 0 turns it off.
+    unsafe { super::mmu::write_msr(kernel64::hypervisor::MSR_KVM_PV_EOI_EN, 0) };
+    PV_EOI[super::cpu()].store(0, Ordering::Release);
+    // No CPU has a word now (a restore runs on one): `end_of_interrupt`
+    // writes the APIC until `pv_eoi_on_here` gives one again.
+    PV_EOI_ON.store(false, Ordering::Release);
 }
 
 use kernel64::tscrate::{self, Source, Window};
