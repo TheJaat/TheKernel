@@ -92,13 +92,18 @@ def mulaw(code):
     return 0x84 - m if u & 0x80 else m - 0x84
 up = min(range(256), key=lambda c: abs(mulaw(c) - 8192))
 down = min(range(256), key=lambda c: abs(mulaw(c) + 8192))
-def wav(path, tag, bits, samples):
+# The mu-law file also has a chunk after its samples, as editors write
+# (a LIST of 1001 bytes, padded): the whole file is one piece from the
+# file service, and play once played such a chunk as sound (k48-adpcm-1,
+# bug 2) - the bytes played below would then be more than 47996.
+def wav(path, tag, bits, samples, after=b""):
     guid = struct.pack("<H", tag) + bytes([0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71])
     fmt = struct.pack("<HHIIHHHHI", 0xFFFE, 1, rate, rate * bits // 8, bits // 8, bits, 22, bits, 4) + guid
-    chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(samples)) + samples
+    chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(samples)) + samples + after
     open(path, "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
 high = [(n // 15) % 2 == 0 for n in range(frames)]
-wav(sys.argv[1], 7, 8, bytes(up if h else down for h in high))
+info = b"INFOICMT" + struct.pack("<I", 989) + b"x" * 989
+wav(sys.argv[1], 7, 8, bytes(up if h else down for h in high), b"LIST" + struct.pack("<I", len(info)) + info + b"\0")
 wav(sys.argv[2], 3, 64, b"".join(struct.pack("<d", 0.25 if h else -0.25) for h in high))
 PY
 "$TFSTOOL" put "$DISK" tone-mu.wav "$LOG.tone-mu.wav" > /dev/null || fail "cannot put the mu-law WAV file on the disk"
@@ -107,6 +112,13 @@ PY
 "$TFSTOOL" put "$DISK" tone.opus "$ROOT/opus/testdata/tone.opus" > /dev/null || fail "cannot put the Opus file on the disk"
 "$TFSTOOL" put "$DISK" tone.ogg "$ROOT/vorbis/testdata/tone660.ogg" > /dev/null || fail "cannot put the Vorbis file on the disk"
 "$TFSTOOL" put "$DISK" tone.mp3 "$ROOT/mp3/testdata/tone523.mp3" > /dev/null || fail "cannot put the MP3 file on the disk"
+# The compressed WAVs (k48-adpcm-1): the wav crate's tone files, made by
+# SoX from 300 ms of 500 Hz at 8 kHz - IMA ADPCM in stereo, MS ADPCM and
+# GSM 6.10. Tones, not the crate's sweep-and-noise files, so that the
+# recording's checks below hear one tone each.
+for f in tone-ima tone-ms tone-gsm; do
+    "$TFSTOOL" put "$DISK" $f.wav "$ROOT/wav/testdata/$f.wav" > /dev/null || fail "cannot put $f.wav on the disk"
+done
 rm -f "$LOG.wav" "$LOG.tones"
 # "~~": a line that takes a while (the tone, then its draining).
 # The two beeps at once are one line, `beep 440 3000 & beep 1000 300`:
@@ -118,7 +130,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # First the card left idle for 5 s (K83, devpower-1): its driver puts
 # it in D3hot - or says it has no power management - and the first beep
 # wakes it.
-typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~ alt-f4 see~~:[player],closed ~ $(keys 'play tone.opus') ret see~~:play:,tone.opus: ~ $(keys 'play tone.ogg') ret see~~:play:,tone.ogg: ~ $(keys 'play tone.mp3') ret see~~:play:,tone.mp3: ~"
+typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~ alt-f4 see~~:[player],closed ~ $(keys 'play tone.opus') ret see~~:play:,tone.opus: ~ $(keys 'play tone.ogg') ret see~~:play:,tone.ogg: ~ $(keys 'play tone.mp3') ret see~~:play:,tone.mp3: ~ $(keys 'play tone-ima.wav') ret see~~:play:,tone-ima.wav: ~ $(keys 'play tone-ms.wav') ret see~~:play:,tone-ms.wav: ~ $(keys 'play tone-gsm.wav') ret see~~:play:,tone-gsm.wav: ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -161,23 +173,28 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 # both the 16-bit file's 5512 frames at 22.05 kHz), and the file again
 # from the media player (K236: its window takes the keys; 47996), and
 # the Opus file (k238-2: 48000 frames at 48 kHz, 192000), the Vorbis
-# file and last the MP3 file (k238-3: 24000 frames at 48 kHz, 96000 each).
+# file and the MP3 file (k238-3: 24000 frames at 48 kHz, 96000 each), and
+# last the IMA ADPCM, MS ADPCM and GSM files (k48-adpcm-1: 2400 frames at
+# 8 kHz each, made 14400 at 48 kHz: 57600 each, the stereo one too).
 # More would be silence the mixer put in.
 # Anywhere in a line, not only at its start: the driver's line can come
 # while the test is still typing, after the echo of what it typed
 # ("000 300[audio] played 529200 bytes", the night test of 2026-12-04).
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
-[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000 96000 96000 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000 96000 96000"
+[ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000 96000 96000 57600 57600 57600 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000 96000 96000 57600 57600 57600"
 # K239: how far ahead of the card each sound was as it was fed. Before
 # K239 it was 66 to 83 ms on average; now the lead is 20 ms, longer only
 # after underruns (10 ms each, 100 ms at most - a loaded machine under
-# TCG may need them). All fourteen said (the media player's, the Opus, Vorbis and MP3 files' too); none past 100 ms; one at 30 or less.
+# TCG may need them). All seventeen said (the media player's, the Opus, Vorbis, MP3 and compressed WAV files' too); none past 100 ms; one at 30 or less.
 leads=$(grep -aoE 'ahead of the card [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun' "$LOG.text")
-[ "$(printf '%s\n' "$leads" | grep -c .)" = 14 ] || fail "the driver did not say how far ahead of the card each sound was"
+[ "$(printf '%s\n' "$leads" | grep -c .)" = 17 ] || fail "the driver did not say how far ahead of the card each sound was"
 printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1; if ($9 <= 30) quick = 1 } END { exit !(quick && !bad) }' \
     || fail "the sound was too far ahead of the card: $(printf '%s\n' "$leads" | awk '{ printf "%s ", $9 }')ms on average"
 AHEAD=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $9; sep = "/" }')
 logged '^play: tone\.mp3: 500 ms at 48000 Hz, 1 channel\(s\), MP3, played$' "play did not play the MP3 file (after its ID3 tag, gapless)"
+logged '^play: tone-ima\.wav: 300 ms at 8000 Hz, 2 channel\(s\), IMA ADPCM, played$' "play did not play the IMA ADPCM file (k48-adpcm-1)"
+logged '^play: tone-ms\.wav: 300 ms at 8000 Hz, 1 channel\(s\), MS ADPCM, played$' "play did not play the MS ADPCM file (k48-adpcm-1)"
+logged '^play: tone-gsm\.wav: 300 ms at 8000 Hz, 1 channel\(s\), GSM 6\.10, played$' "play did not play the GSM 6.10 file (k48-adpcm-1)"
 logged '^play: tone\.ogg: 500 ms at 48000 Hz, 1 channel\(s\), Vorbis, played$' "play did not play the Vorbis file"
 logged '^play: tone\.opus: 1000 ms at 48000 Hz, 1 channel\(s\), Opus, played$' "play did not play the Opus file"
 logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"
@@ -265,7 +282,7 @@ heard = [said[n] for n in (0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13)] if len(said)
 unsaid = sum(max(0, b - s) for b, s in zip(breaks, heard))
 sys.exit(0 if heard and unsaid <= stalls else 1)
 PY
-python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, the media player's, or the Opus, Vorbis and MP3 files' (see $LOG.tones)"
+python3 -I - "$LOG.tones" $underruns <<'PY' || fail "the recording does not have the tones, the quieter one at 70%, the mu-law and float ones, the media player's, or the Opus, Vorbis, MP3 and compressed WAV files' (see $LOG.tones)"
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 want = [(500, 440), (300, 1000), (250, 735)]
@@ -310,9 +327,12 @@ ninth = len(tones) >= 9 and same(8)
 tenth = len(tones) >= 10 and long(9, 1000) and near(tones[9][1], 880)
 # The eleventh: the Vorbis file (k238-3), 500 ms of 660 Hz, lossy too.
 eleventh = len(tones) >= 11 and long(10, 500) and near(tones[10][1], 660)
-# The twelfth, last: the MP3 file (k238-3), 500 ms of 523 Hz.
-twelfth = len(tones) == 12 and long(11, 500) and near(tones[11][1], 523)
-sys.exit(0 if sixth and eighth and ninth and tenth and eleventh and twelfth and all(long(i, w[0]) and near(tones[i][1], w[1]) for i, w in enumerate(want)) and long(3, 3000) else 1)
+# The twelfth: the MP3 file (k238-3), 500 ms of 523 Hz.
+twelfth = len(tones) >= 12 and long(11, 500) and near(tones[11][1], 523)
+# The thirteenth to fifteenth, last: IMA ADPCM, MS ADPCM and GSM 6.10
+# (k48-adpcm-1), each 300 ms of 500 Hz - lossy, so pitch and length.
+fifteenth = len(tones) == 15 and all(long(i, 300) and near(tones[i][1], 500) for i in (12, 13, 14))
+sys.exit(0 if sixth and eighth and ninth and tenth and eleventh and twelfth and fifteenth and all(long(i, w[0]) and near(tones[i][1], w[1]) for i, w in enumerate(want)) and long(3, 3000) else 1)
 PY
 # The fourth sound's underruns, as above: each a silence in the mix.
 python3 -I "$HERE/mixed-tones.py" "$LOG.wav" 440 1000 "$(printf '%s' "$underruns" | awk '{ print $4 }')" >> "$LOG.tones" 2>&1 || fail "the two beeps were not mixed (see $LOG.tones)"
