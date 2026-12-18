@@ -725,14 +725,18 @@ pub fn shared_word(address: u64) -> Result<Option<(Arc<MemoryObject>, u64)>, Err
 /// `private` (K201): read-only, each page copied when first written.
 pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
+    // A copy of a device's page, or of DMA memory, would not be the
+    // device's: plain memory only. Checked before the writer is counted
+    // (k249-lifetime-1): a refusal after it returned with the count
+    // taken and no mapping to give it back - the object unsealable for
+    // good. Unreachable today (MEMORY_MAP never asks for both), and
+    // nothing may return between the count and the mapping below.
+    if private && !(object.owned() && object.cache == Flags::NONE) {
+        return Err(Error::InvalidArgument);
+    }
     // A sealed object is mapped writable by nobody (J58).
     if writable && !object.writable_mapped() {
         return Err(Error::AccessDenied);
-    }
-    // A copy of a device's page, or of DMA memory, would not be the
-    // device's: plain memory only.
-    if private && !(object.owned() && object.cache == Flags::NONE) {
-        return Err(Error::InvalidArgument);
     }
     let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(object), writable, private });
     let mut mappings = process.mappings.lock();

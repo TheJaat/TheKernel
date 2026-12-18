@@ -66,6 +66,24 @@ struct Slot<T> {
     entry: Option<(T, Rights)>,
 }
 
+/// A slot's generation once it is retired (k249-lifetime-1): never
+/// handed out, never freed again. The generation is 32 bits, so after
+/// 2^32 closes of one slot a number held since the first would name the
+/// slot's object of the day again - a handle back from the dead, the
+/// "use after close" the generation is there to stop. A slot whose next
+/// generation would be this one is retired instead: one slot lost in
+/// four billion closes of it, never a stale number made good.
+const RETIRED: u32 = u32::MAX;
+
+impl<T> Slot<T> {
+    /// Empties the slot (its entry already taken) for its next use: true
+    /// if it may be used again, false if it is retired.
+    fn freed(&mut self) -> bool {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation != RETIRED
+    }
+}
+
 pub struct CapTable<T> {
     slots: Vec<Slot<T>>,
     /// Free slot numbers, reused most recently freed first.
@@ -153,8 +171,9 @@ impl<T> CapTable<T> {
         let index = self.slot(handle).ok_or(Error::InvalidHandle)?;
         let slot = &mut self.slots[index];
         let entry = slot.entry.take().expect("checked");
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free.push(index as u32);
+        if slot.freed() {
+            self.free.push(index as u32);
+        }
         self.used -= 1;
         Ok(entry)
     }
@@ -198,11 +217,12 @@ impl<T> CapTable<T> {
             .iter_mut()
             .filter_map(|slot| {
                 let entry = slot.entry.take()?;
-                slot.generation = slot.generation.wrapping_add(1);
+                slot.freed();
                 Some(entry)
             })
             .collect();
-        self.free = (0..self.slots.len() as u32).rev().collect();
+        // Every slot but the retired ones (`RETIRED`).
+        self.free = (0..self.slots.len() as u32).rev().filter(|&index| self.slots[index as usize].generation != RETIRED).collect();
         self.used = 0;
         objects
     }
@@ -387,6 +407,34 @@ mod tests {
         assert!(t.any(|o, _| *o == "b"));
         t.remove(b).unwrap();
         assert!(!t.any(|_, _| true));
+    }
+
+    #[test]
+    fn a_slot_is_retired_before_its_generation_wraps() {
+        // k249-lifetime-1: a handle kept from the slot's first use must
+        // never name a later object, even after 2^32 closes.
+        let mut t = table();
+        let first = t.insert("first", Rights::ALL).unwrap();
+        t.remove(first).unwrap();
+        // Fast-forward the slot to its last usable generation.
+        t.slots[0].generation = RETIRED - 1;
+        let last = t.insert("last", Rights::ALL).unwrap();
+        assert_eq!(last >> 32, u64::from(RETIRED - 1));
+        t.remove(last).unwrap();
+        // Retired: not reused, so the next insert takes a new slot.
+        let next = t.insert("next", Rights::ALL).unwrap();
+        assert_eq!(next as u32, 2, "a new slot, not the retired one");
+        assert_eq!(t.get(last, Rights(0)), Err(Error::InvalidHandle));
+        assert_eq!(t.get(first, Rights(0)), Err(Error::InvalidHandle));
+        assert_eq!(t.get(next, Rights(0)), Ok(&"next"));
+        // Nor after a process's end empties the table.
+        t.take_all();
+        assert!(!t.free.contains(&0), "the retired slot is never free again");
+        let again = t.insert("again", Rights::ALL).unwrap();
+        assert_ne!(again as u32, 1);
+        // A retired slot's generation is never in a handle: a made-up
+        // number with it names nothing.
+        assert_eq!(t.get((u64::from(RETIRED) << 32) | 1, Rights(0)), Err(Error::InvalidHandle));
     }
 
     #[test]

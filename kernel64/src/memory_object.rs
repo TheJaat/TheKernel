@@ -538,8 +538,16 @@ impl MemoryObject {
         self.writers.load(Ordering::Acquire) & (SEALED | LINKED) == SEALED | LINKED
     }
 
+    /// Gives back one `writable_mapped`. Never below none
+    /// (k249-lifetime-1, `kernel64::memory::fewer_writers`): one too many
+    /// would borrow SEALED and LINKED from the count - a written object
+    /// marked sealed and linked. Refused and said instead: a miscount is
+    /// a bug, and the object stays unsealable rather than falsely sealed.
     pub fn writable_unmapped(&self) {
-        self.writers.fetch_sub(1, Ordering::AcqRel);
+        let flags = SEALED | LINKED;
+        if self.writers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| kernel64::memory::fewer_writers(n, flags)).is_err() {
+            kprintln!("[memory] a writable mapping given back that was never counted: a bug - the count kept at none");
+        }
     }
 
     /// Whether the object's frames are its own (not a device's).
