@@ -227,6 +227,12 @@ impl AtomicCpuSet {
         }
     }
 
+    pub fn remove(&self, cpu: usize) {
+        if cpu < MAX_CPUS {
+            self.0[cpu / 64].fetch_and(!(1 << (cpu % 64)), core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Everything in it, which is left empty.
     pub fn take(&self) -> CpuSet {
         let mut words = [0; WORDS];

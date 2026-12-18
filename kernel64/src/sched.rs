@@ -805,6 +805,14 @@ pub struct Scheduler {
     /// The policy cannot interrupt anyone; the caller collects this
     /// with `take_pokes` and does.
     pokes: AtomicCpuSet,
+    /// The CPUs whose queue has a thread waiting: `head` not EMPTY (K258,
+    /// scale-2). Kept by `publish`, under the queue's lock, so it follows
+    /// `head`. A CPU choosing looks into the queues named here, not into
+    /// every CPU's `head`: one cache line of four words for 256 CPUs,
+    /// where the scan read a line of every CPU's at every switch (scale-1:
+    /// a yield 1.2 ns slower for each CPU there is). Written only when a
+    /// queue goes empty or stops being empty - not at every publish.
+    queued: AtomicCpuSet,
     /// Whether any two CPUs share a core (K256): only then does placing
     /// a thread look at a CPU's siblings.
     smt: AtomicBool,
@@ -867,6 +875,7 @@ impl Scheduler {
             joined: AtomicU64::new(0),
             reference: AtomicU64::new(0),
             pokes: AtomicCpuSet::new(),
+            queued: AtomicCpuSet::new(),
             smt: AtomicBool::new(false),
             numa: AtomicBool::new(false),
             saving: AtomicBool::new(false),
@@ -1281,7 +1290,8 @@ impl Scheduler {
         if l.queue.best_for(cpu, bound).is_some() {
             return true;
         }
-        (0..self.cpu_count()).any(|c| {
+        // Only the queues with a thread waiting (K258).
+        self.queued.get().iter().any(|c| {
             let head = self.cpus[c].head.load(SeqCst);
             c != cpu && head != EMPTY && head <= bound
         })
@@ -1460,7 +1470,21 @@ impl Scheduler {
     /// change. Sequentially consistent: see "Nobody sleeps with work
     /// waiting".
     fn publish(&self, cpu: usize, queue: &Queue) {
-        self.cpus[cpu].head.store(queue.head(), SeqCst);
+        let head = queue.head();
+        self.cpus[cpu].head.store(head, SeqCst);
+        // `queued` after `head`, both SeqCst, under this queue's lock. A
+        // waker publishes before it looks for an idling CPU to offer to;
+        // a CPU about to idle says so, fences, then reads `queued`. So, as
+        // with `head` before: either the waker sees it idling, or it sees
+        // the bit ("Nobody sleeps with work waiting").
+        let waiting = head != EMPTY;
+        if self.queued.contains(cpu) != waiting {
+            if waiting {
+                self.queued.insert(cpu);
+            } else {
+                self.queued.remove(cpu);
+            }
+        }
         self.cpus[cpu].waiting.store(queue.count, SeqCst);
         self.cpus[cpu].floor_queued.store(queue.fair_floor(), SeqCst);
     }
@@ -2128,8 +2152,16 @@ impl Scheduler {
                 missed = true; // queues changing under it: look again soon
                 break;
             }
+            // The queues worth judging (K258, scale-2): those with a
+            // thread waiting now, and those already looked into this
+            // time, whose finding stands. A queue not named is EMPTY, as
+            // its `head` would have said: `queued` follows it.
+            let mut worth = self.queued.get();
+            for c in seen.looked.iter() {
+                worth.insert(c);
+            }
             let mut other: Option<(usize, u64)> = None;
-            for c in (0..count).filter(|&c| c != cpu) {
+            for c in worth.iter().filter(|&c| c != cpu && c < count) {
                 let key = judged(&seen, c);
                 if key < own_key && other.is_none_or(|(_, best)| key < best) {
                     other = Some((c, key));
@@ -2145,7 +2177,7 @@ impl Scheduler {
             let found = theirs.queue.best_for(cpu, bound);
             let key = found.map_or(EMPTY, |place| theirs.queue.key_at(place));
             seen.set(c, key);
-            let beaten = key >= own_key || (0..count).any(|o| o != cpu && o != c && judged(&seen, o) < key);
+            let beaten = key >= own_key || worth.iter().any(|o| o != cpu && o != c && o < count && judged(&seen, o) < key);
             if let (Some(place), false) = (found, beaten) {
                 let (entry, priority) = theirs.queue.take(place);
                 self.publish(c, &theirs.queue);
@@ -2296,6 +2328,7 @@ impl Scheduler {
                 assert!(allowed || self.cpus[c].reschedule.load(SeqCst), "CPU {c} runs thread {}, not allowed there, and was not asked to choose", l.current.id);
             }
             assert_eq!(self.cpus[c].head.load(SeqCst), l.queue.head(), "CPU {c} publishes an old key");
+            assert_eq!(self.queued.contains(c), l.queue.head() != EMPTY, "CPU {c}'s bit in `queued` does not follow its queue (K258)");
             for id in l.queue.ids() {
                 assert!(place.insert(id, c).is_none(), "thread {id} in two places");
             }
@@ -3848,6 +3881,70 @@ mod tests {
         // when a thread wakes, and it must be told.
         let (_, poked) = randomized(3);
         assert!(poked > 100, "idling CPUs were hardly ever told of work: {poked} times");
+    }
+
+    /// K258 (scale-2): on 130 CPUs - three words of `queued`, the last
+    /// partly used - threads doing random things, with everything that
+    /// must always be true checked after every step, `queued` following
+    /// every queue among it; and the threads still found and spread over
+    /// the CPUs, though a choice now looks only into the queues `queued`
+    /// names.
+    #[test]
+    #[cfg_attr(miri, ignore = "no unsafe in this module: Miri checks nothing the test does not (K187)")]
+    fn randomized_on_130_cpus_with_the_queued_set() {
+        const CPUS: usize = 130;
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..CPUS {
+            assert_eq!(s.add_cpu(10_000 + cpu as u64), cpu);
+        }
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const THREADS: u64 = 300;
+        for id in 1..=THREADS {
+            s.add(id, (random() % CPUS as u64) as usize);
+        }
+        let mut now = 0;
+        let mut ran_on: BTreeMap<usize, u32> = BTreeMap::new();
+        // 5000 steps: `check_consistent` looks at all 130 CPUs each time
+        // (20 000 took the scheduler's tests from 7 to 60 seconds).
+        for step in 0..5_000 {
+            let cpu = (random() % CPUS as u64) as usize;
+            if step % 64 == 0 {
+                now += 1;
+                s.tick(now, 0);
+            }
+            s.take_pokes();
+            let on_idle = s.current(cpu) >= 10_000 || s.current(cpu) == IDLE;
+            match random() % 10 {
+                0 if !on_idle => s.suspend_current(cpu, State::Sleeping(now + random() % 5)),
+                1 if !on_idle => s.suspend_current(cpu, State::Blocked),
+                2 | 3 => {
+                    s.wake(1 + random() % THREADS, cpu);
+                }
+                _ => {}
+            }
+            s.take_pokes();
+            if random() % 3 != 0 {
+                s.pick_next(cpu);
+            }
+            s.take_pokes();
+            if s.current(cpu) < 10_000 && s.current(cpu) != IDLE {
+                *ran_on.entry(cpu).or_default() += 1;
+            }
+            s.check_consistent();
+        }
+        // Spread: threads ran on CPUs in every word of the set.
+        for word in 0..3 {
+            let lo = word * 64;
+            let hi = (lo + 64).min(CPUS);
+            assert!((lo..hi).any(|c| ran_on.contains_key(&c)), "no thread ran on CPUs {lo}..{hi}");
+        }
+        assert!(ran_on.len() > CPUS / 2, "threads ran on only {} of {CPUS} CPUs", ran_on.len());
     }
 
     /// Four CPUs and `threads` threads doing random things in a random
