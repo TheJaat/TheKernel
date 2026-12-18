@@ -105,9 +105,19 @@ pub fn dump() -> Result<(), abi::Error> {
 
 /// `dump`, saying who asked (`why`): the keys, or the watchdog (K223).
 pub fn dump_for(why: &str) -> Result<(), abi::Error> {
-    // The log's tail on the serial line first, and the dump there too
-    // (K280): not left to a log service that may be what is stuck.
-    crate::console::take_back_for_dump();
+    // Where the dump's lines go is the console's: the log service's, if
+    // it holds the console (K280), carried once. Taking the console back
+    // here (vconsole-2) wrote them twice - on COM1, and on the virtio
+    // console by a log service that had not yet heard it was taken - as
+    // well as the lines it had written but not yet said carried, replayed
+    // (full-1219's sysrq64-test: the dump twice, found by TheJat-WSL,
+    // mail 288). A log service that is stuck is still covered: owed lines
+    // for a second, and the kernel takes the console back itself,
+    // replaying up to the whole queue on COM1 (`console::write_on_tick`);
+    // qemu-boot waits 2 s after Ctrl+Alt+SysRq for the dump. A machine
+    // whose CPUs are stuck with interrupts off never runs the keyboard's
+    // driver to ask: qemu-boot's NMI then, and the watchdog, go through
+    // `console::break_lock`, which takes the console back as any stop.
     if BUSY.swap(true, Ordering::AcqRel) {
         return Err(abi::Error::QueueFull);
     }
