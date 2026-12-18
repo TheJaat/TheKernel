@@ -12,7 +12,11 @@
 #           hub, six mice and a keyboard: ten devices, with the
 #           hubs, a serial and a network adapter.
 #           Typed on that keyboard, before and after each controller's
-#           driver is started again by itself
+#           driver is started again by itself. And a smart card reader
+#           (usb-ccid), which nothing here drives, on the second: power's
+#           selective suspend policy reaches that controller's driver
+#           too, which suspends it (k83-usb-two-1; until then the policy
+#           went to the first controller only)
 #   silent  the second controller's driver is stopped, then usbstorage
 #           started again: the first one's stick is served all the same
 #   system  started from a stick on the second controller, another stick
@@ -70,7 +74,7 @@ HELD="!sendkey,ret,1500"
 echo "Booting x86_64 three times with two USB controllers (logs: $LOG.*)..."
 MANY="-device usb-hub,bus=two.0,port=2 -device usb-hub,bus=two.0,port=2.1"
 for port in 1 2 3 4 5 6; do MANY="$MANY -device usb-mouse,bus=two.0,port=2.1.$port"; done
-MANY="$MANY -chardev file,id=line,path=$LOG.line -device usb-serial,bus=two.0,port=2.2,chardev=line -netdev user,id=net -device usb-net,bus=two.0,port=2.3,netdev=net,mac=52:54:00:12:34:59 -device usb-kbd,bus=two.0,port=2.1.7"
+MANY="$MANY -device usb-ccid,bus=two.0,port=3 -chardev file,id=line,path=$LOG.line -device usb-serial,bus=two.0,port=2.2,chardev=line -netdev user,id=net -device usb-net,bus=two.0,port=2.3,netdev=net,mac=52:54:00:12:34:59 -device usb-kbd,bus=two.0,port=2.1.7"
 DISK="$LOG.both.img" SMP=2 SLOTS=3 \
     KEYS="$KBD $(typed 'echo typed on the second') $(keys 'service restart usb') ret next:served,as $(typed 'echo after the first') $(keys 'service restart usb2') $HELD $AGAIN $(keys 'echo after the second') ret next:ran $(typed 'echo == end ==')" \
     QEMU_ARGS="$CONTROLLERS $(drive s1 "$LOG.both1.img" bus=one.0) $(drive s2 "$LOG.both2.img" bus=two.0,port=1) $MANY" \
@@ -117,6 +121,23 @@ counted both 2 '^\[usbstorage\] port 1[0-9][0-9]: disk .* ready$' "the second co
 logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "no stick was served as usb.disk"
 logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk\.2\.look$' "no stick was served as usb.disk.2"
 not both '^\[init\] usb(hid|storage|serial|net) ended' "a class driver ended with a controller's"
+# Selective suspend on both controllers (k83-usb-two-1): power sends its
+# policy to each bus, each driver says it, and the reader nobody drives -
+# on the second controller, the first having only a stick - is suspended.
+logged both '^\[power\] USB selective suspend: .* \(sent to the bus\)$' "power did not send its policy to the first controller's bus"
+logged both "^\[power\] USB selective suspend: .* \(sent to the second controller's bus\)$" "power did not send its policy to the second controller's bus"
+# That usb2 took it is the reader's suspension below: counting usb's
+# "selective suspend: devices nobody drives" lines would not show it,
+# since the first controller's driver says it again at each minute's
+# policy and after its restart.
+# usb's own lines number each controller's ports from 1 - only the
+# class drivers' are moved up by 100 for the second (K76), and a first
+# version of this check looked for 1xx in usb's (k83-usb-two-1's bug 1).
+# The reader is the machine's one device nobody drives, so its port is
+# read from its line, and that port must be suspended.
+reader=$(grep -aoE '^\[usb\] port [0-9]+: [0-9a-f]{4}:[0-9a-f]{4}, [a-zA-Z ]+, a smart card reader .*- not driven' "$LOG.both.text" | head -1 | sed -E 's/^\[usb\] port ([0-9]+):.*/\1/')
+[ -n "$reader" ] || fail "$LOG.both: the second controller's smart card reader was not seen as not driven"
+logged both "^\\[usb\\] port $reader: suspended - nobody drives its device \\(selective suspend\\)\$" "the reader nobody drives, on the second controller's port $reader, was not suspended"
 
 logged silent '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "the stick was not served"
 counted silent 2 '^\[usbstorage\] port [0-9]+: served as usb\.disk and' "the stick was not served again with the second controller's driver stopped"

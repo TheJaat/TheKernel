@@ -138,12 +138,13 @@ if [ "$MODE" = x86 ]; then
         has "$LOG.$machine" '^\[init\] ahci ended \(code 5\) 5 times in 30 s - giving up on it$' "ahci did not give up on a controller with no disk"
         # After each giving-up, the next thing fs says is that it goes on
         # with no disk - however many other services' lines come between
-        # (night-c1: six, and a window of three missed it).
+        # (night-c1: six, and a window of three missed it). tmp and mnt
+        # are the fs program too, with no disk by design: their "ready:
+        # files in memory" line, said as [fs], can land in between and is
+        # skipped (k83-usb-two-1's power64: tmp's ready line came first
+        # after a reboot, and the check failed with fs right).
         text "$LOG.$machine" | awk '
             /^\[init\] ahci ended .* giving up on it$/ { waiting = 1; gave++; next }
-            # tmp is an fs too, and both say "[fs] ready: files in memory,
-            # ..." - in either order with the verdict of the disk fs (the
-            # fix round of full-1218): that line says nothing; passed over.
             waiting && /^\[fs\] ready: files in memory, / { next }
             waiting && /^\[fs\] / { if ($0 != "[fs] no disk (no disk (or its driver stopped)): files in memory only") bad = 1; waiting = 0; went++ }
             END { exit !(gave > 0 && went == gave && !bad) }' \
