@@ -18,7 +18,9 @@
 # is a virtio-mmio card; any other is on its PCI Express bus (K167).
 #
 # NONCOHERENT=1 (aarch64, K206): the tree's PCI bridge is not
-# "dma-coherent" - a card that does not see the CPUs' caches; the
+# "dma-coherent" (nor is the root, which QEMU also says it on and the
+# kernel would take for the bridge, dt-coherent-1) - a card that does
+# not see the CPUs' caches; the
 # kernel maps its driver's DMA memory uncached, and every check below
 # must pass the same.
 
@@ -38,7 +40,7 @@ if [ "${NONCOHERENT:-0}" = 1 ]; then
     [ "$ARCH" = aarch64 ] || { echo "FAIL: NONCOHERENT is for aarch64's tree"; exit 1; }
     qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2>/dev/null \
         || { echo "FAIL: QEMU did not write out its device tree"; exit 1; }
-    python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent \
+    python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent / dma-coherent \
         || { echo "FAIL: the tree without the bridge's dma-coherent could not be made"; exit 1; }
     TREE="-dtb $LOG.noncoherent.dtb"
 fi

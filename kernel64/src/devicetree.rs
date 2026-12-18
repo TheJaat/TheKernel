@@ -292,6 +292,38 @@ impl<'a> Tree<'a> {
     pub fn by_phandle(&self, phandle: u32) -> Option<Node<'a>> {
         self.nodes().find(|node| node.number("phandle") == Some(phandle))
     }
+
+    /// Whether `target`'s DMA sees the CPUs' caches, as the tree says
+    /// it (dt-coherent-1, K206's rest): the nearest of the node itself
+    /// and the nodes above it that says "dma-coherent" (true) or
+    /// "dma-noncoherent" (false) - the devicetree specification lets a
+    /// bus say it once for all its children, and Linux reads it so
+    /// (`of_dma_is_coherent`: up from the device, "dma-coherent" looked
+    /// for first). None if no node on the way says either: the caller
+    /// picks the architecture's default. (QEMU's `virt` says it on the
+    /// root as well as on each device: a test that wants a device not
+    /// coherent must take both away - aarch64-test, aarch64-pci-test.sh
+    /// and net-test.sh do.)
+    ///
+    /// One walk from the root to `target`, keeping for each depth what
+    /// the nearest node above said: nodes come in order, each after its
+    /// parent, so `said[depth - 1]` is always its own parent's answer.
+    /// A node deeper than DEPTH_MAX is not met by the walk; its own
+    /// properties are all there is to go by.
+    pub fn dma_coherent(&self, target: &Node<'a>) -> Option<bool> {
+        let mut said: [Option<bool>; DEPTH_MAX + 1] = [None; DEPTH_MAX + 1];
+        for node in self.nodes() {
+            let above = node.depth.checked_sub(1).and_then(|parent| said.get(parent).copied().flatten());
+            let here = node.own_dma_coherent().or(above);
+            if let Some(slot) = said.get_mut(node.depth) {
+                *slot = here;
+            }
+            if node.offset == target.offset {
+                return here;
+            }
+        }
+        target.own_dma_coherent()
+    }
 }
 
 /// Some memory, or a device's registers: where, and how much.
@@ -324,6 +356,20 @@ pub struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
+    /// What this node says of its own DMA, alone: Some(true) for
+    /// "dma-coherent", Some(false) for "dma-noncoherent", None for
+    /// neither - Tree::dma_coherent asks the nodes above. Both written:
+    /// "dma-coherent" wins, as Linux looks for it first.
+    fn own_dma_coherent(&self) -> Option<bool> {
+        if self.property("dma-coherent").is_some() {
+            Some(true)
+        } else if self.property("dma-noncoherent").is_some() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// The name without its `@address` part: `memory`.
     pub fn base_name(&self) -> &'a str {
         self.name.split('@').next().unwrap_or(self.name)
@@ -931,7 +977,10 @@ impl<'a> Machine<'a> {
                         None => (None, false),
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
-                        *slot = DeviceSlot { registers, interrupt, edge, coherent: node.property("dma-coherent").is_some() };
+                        // As the tree says it, the node or a bus above it
+                        // (dt-coherent-1); not said: not coherent, the
+                        // safe default (synced, never stale).
+                        *slot = DeviceSlot { registers, interrupt, edge, coherent: tree.dma_coherent(&node).unwrap_or(false) };
                     }
                     machine.virtio_count += 1;
                 }
@@ -1129,7 +1178,8 @@ impl<'a> Machine<'a> {
         let last_bus = last_bus.min((u32::from(first_bus) + room - 1).min(255) as u8);
         let parent_cells = tree.root().and_then(|root| root.number("#address-cells")).unwrap_or(2) as usize;
         let size_cells = node.number("#size-cells").unwrap_or(2) as usize;
-        let mut host = PciHost { ecam, first_bus, last_bus, coherent: node.property("dma-coherent").is_some(), ..PciHost::default() };
+        // The bridge's own word, or a bus above it (dt-coherent-1).
+        let mut host = PciHost { ecam, first_bus, last_bus, coherent: tree.dma_coherent(node).unwrap_or(false), ..PciHost::default() };
         let wide = |part: &[u32]| part.iter().fold(0u64, |value, &cell| value << 32 | u64::from(cell));
         let mut cells = node.numbers("ranges");
         let mut buffer = [0u32; 12];
@@ -1593,6 +1643,88 @@ mod tests {
         // A reg that is not a whole number of entries gives the whole ones.
         let blob = Builder::new().begin("").begin("thing").cells("reg", &[1, 2, 3, 4]).end().end().blob();
         assert_eq!(Tree::new(&blob).unwrap().find("/thing").unwrap().reg().count(), 1);
+    }
+
+    /// dt-coherent-1: "dma-coherent" and "dma-noncoherent" as the
+    /// specification reads them - the node's own, else the nearest bus
+    /// above it that says one; none on the way: None.
+    #[test]
+    fn dma_coherence_is_the_nearest_node_that_says_it() {
+        let blob = Builder::new()
+            .begin("")
+            .begin("soc")
+            .bytes("dma-coherent", &[])
+            .begin("own@1")
+            .bytes("dma-coherent", &[])
+            .end()
+            .begin("child@2")
+            .end()
+            .begin("bus@3")
+            .begin("grandchild@4")
+            .end()
+            .end()
+            .begin("quiet@5")
+            .bytes("dma-noncoherent", &[])
+            .begin("under@6")
+            .end()
+            .begin("says@7")
+            .bytes("dma-coherent", &[])
+            .end()
+            .end()
+            .end()
+            .begin("plain")
+            .begin("alone@8")
+            .end()
+            .begin("off@9")
+            .bytes("dma-noncoherent", &[])
+            .end()
+            .end()
+            .end()
+            .blob();
+        let tree = Tree::new(&blob).unwrap();
+        let said = |name: &str| tree.dma_coherent(&tree.nodes().find(|node| node.name == name).unwrap());
+        assert_eq!(said("own@1"), Some(true), "its own");
+        assert_eq!(said("child@2"), Some(true), "its parent's");
+        assert_eq!(said("grandchild@4"), Some(true), "two levels up");
+        assert_eq!(said("under@6"), Some(false), "a nearer bus's dma-noncoherent beats a coherent one further up");
+        assert_eq!(said("says@7"), Some(true), "its own beats its parent's");
+        assert_eq!(said("alone@8"), None, "nothing on the way: the architecture's default");
+        assert_eq!(said("off@9"), Some(false));
+        assert_eq!(said("plain"), None, "a sibling's word is not inherited");
+        assert_eq!(said(""), None);
+    }
+
+    /// dt-coherent-1: as QEMU's `virt` writes it - "dma-coherent" on
+    /// the root - a virtio device and the PCI bridge that do not say it
+    /// themselves are coherent; with the root's taken away as well (the
+    /// tests' non-coherent trees), not.
+    #[test]
+    fn the_roots_dma_coherent_covers_the_devices() {
+        let tree_with = |root_says: bool| {
+            let mut builder = Builder::new().begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+            if root_says {
+                builder = builder.bytes("dma-coherent", &[]);
+            }
+            builder
+                .begin("virtio_mmio@a000000")
+                .text("compatible", &["virtio,mmio"])
+                .cells("reg", &[0, 0xA00_0000, 0, 0x200])
+                .end()
+                .begin("pcie@10000000")
+                .text("compatible", &["pci-host-ecam-generic"])
+                .cells("#address-cells", &[3])
+                .cells("#size-cells", &[2])
+                .cells("reg", &[0, 0x3000_0000, 0, 0x100_0000])
+                .end()
+                .end()
+                .blob()
+        };
+        for root_says in [true, false] {
+            let blob = tree_with(root_says);
+            let machine = Machine::read(&Tree::new(&blob).unwrap());
+            assert_eq!(machine.virtio()[0].coherent, root_says);
+            assert_eq!(machine.pci.unwrap().coherent, root_says);
+        }
     }
 
     #[test]
