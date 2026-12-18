@@ -235,6 +235,8 @@ struct State {
     /// interrupt doorbells).
     everyone: Vec<u64>,
     on: bool,
+    /// Functions no unit claims, said once each (`attach`).
+    unclaimed: Vec<Address>,
 }
 
 static STATE: IrqLock<Option<State>> = IrqLock::new(None);
@@ -307,7 +309,7 @@ impl iotables::Memory for Frames {
 
 impl State {
     fn new(units: Vec<Box<dyn Unit>>, everyone: Vec<u64>) -> State {
-        State { given: alloc::vec![0; units.len()], units, domains: Vec::new(), everyone, on: false }
+        State { given: alloc::vec![0; units.len()], units, domains: Vec::new(), everyone, on: false, unclaimed: Vec::new() }
     }
 
     fn domain(&mut self, address: Address) -> Option<&mut Domain> {
@@ -395,7 +397,20 @@ pub fn attach(address: Address) -> bool {
         return true;
     }
     let best = (0..state.units.len()).max_by_key(|&n| state.units[n].claims(address));
-    let Some(unit) = best.filter(|&n| state.units[n].claims(address) != Claim::No) else { return true };
+    let Some(unit) = best.filter(|&n| state.units[n].claims(address) != Claim::No) else {
+        // Units are in use, but none claims this function: a PC whose
+        // DMAR has no catch-all unit and does not name it, a unit that
+        // could not be started, or one past the most used (K27). Its DMA
+        // is not translated - it may reach any memory - so that is said,
+        // once, as everything else the IOMMU does not confine is. Not
+        // refused: firmware leaves out a function no unit sits in front
+        // of, and its device must still work.
+        if !state.unclaimed.contains(&address) {
+            state.unclaimed.push(address);
+            kprintln!("[iommu] {address}: in no remapping unit's scope - its DMA is not translated (it may reach all of memory)");
+        }
+        return true;
+    };
     // Domain 0 is kept out: VT-d reserves it when it caches entries
     // that are not present (CM), and an ASID of 0 is the CPUs' own.
     let id = state.given[unit] + 1;
