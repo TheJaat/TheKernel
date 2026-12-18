@@ -271,6 +271,12 @@ has spawned '^dchello 0$' "dchello, linked with libc.so, did not exit with 0"
 STATIC=$(part clib | grep -a '^library: [0-9]')
 DYNAMIC=$(part dclib | grep -a '^library: [0-9]')
 [ -n "$STATIC" ] || fail "clib (libc.a) did not finish its checks"
+# Each must also have passed all its checks, not only agree (TheJat-WSL,
+# mail 290): an early ppoll-1 failed one check in both libcs alike, and
+# the test passed. full-1219's aarch64-imaged failure was caught only
+# because the two differed.
+echo "$STATIC" | grep -qE '^library: [0-9]+ checks, all passed$' || fail "clib (libc.a) said \"$STATIC\", not all its checks passed"
+echo "$DYNAMIC" | grep -qE '^library: [0-9]+ checks, all passed$' || fail "dclib (libc.so) said \"$DYNAMIC\", not all its checks passed"
 [ "$DYNAMIC" = "$STATIC" ] || fail "dclib (libc.so) said \"$DYNAMIC\", clib (libc.a) \"$STATIC\""
 [ "$(part dclib | grep -a '^clib: FAILED' | sort)" = "$(part clib | grep -a '^clib: FAILED' | sort)" ] ||
     fail "dclib (libc.so) and clib (libc.a) failed different checks"
