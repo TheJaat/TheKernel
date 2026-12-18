@@ -97,14 +97,16 @@ BRIDGE='device memory coherent with the caches'
 HOW=
 if [ "${NONCOHERENT:-0}" = 1 ]; then
     # QEMU writes out the tree it would make, for aarch64-boot.sh's
-    # machine; the copy without the bridge's "dma-coherent" is passed on.
+    # machine; the copy without the bridge's "dma-coherent" is passed on
+    # - and without the root's: the kernel takes a bus's word for its
+    # children (dt-coherent-1), and QEMU writes it on the root as well.
     # One for each number of CPUs booted (`boot`): the kernel starts the
     # CPUs its tree names, and NVMe's boot has 4 (night-b19: with the one
     # tree of 1 CPU, every one of its interrupts was CPU 0's).
     for cpus in 1 4; do
         qemu-system-aarch64 -M "virt$GIC_MACHINE" -smp $cpus -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt-$cpus.dtb" 2>/dev/null \
             || fail "QEMU did not write out its device tree"
-        python3 -I "$HERE/dtb-without.py" "$LOG.virt-$cpus.dtb" "$LOG.noncoherent-$cpus.dtb" pcie@10000000 dma-coherent \
+        python3 -I "$HERE/dtb-without.py" "$LOG.virt-$cpus.dtb" "$LOG.noncoherent-$cpus.dtb" pcie@10000000 dma-coherent / dma-coherent \
             || fail "the tree without the bridge's dma-coherent could not be made"
     done
     TREE="-dtb $LOG.noncoherent-"
