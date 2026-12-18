@@ -169,7 +169,8 @@ pub fn offer(to_init: &Object, rsdp: u64) {
         handles.push((Object::IoPorts(first..end), Rights::ALL));
     }
     if let Some(line) = sci {
-        handles.push((Object::Interrupt(line), Rights::ALL));
+        // Its holder (irq-share-1); the SCI's line is new, so it has room.
+        handles.push((Object::Interrupt(line.hold().expect("a new line has room for a holder")), Rights::ALL));
     }
     debug_assert_eq!(handles.len(), info.handles());
 

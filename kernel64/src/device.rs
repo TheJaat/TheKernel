@@ -470,7 +470,9 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
                 return Err(Error::InvalidArgument);
             }
             let line = device.interrupt(kind, index, || new_interrupt(&device, kind, index))?;
-            insert(Object::Interrupt(line))
+            // A holder of its own (irq-share-1): a wired line may be
+            // shared with other devices' drivers; full at irqshare::SHARERS.
+            insert(Object::Interrupt(line.hold().ok_or(Error::OutOfMemory)?))
         }
         op::DMA => {
             crate::process::check_writable(out, 8)?;
