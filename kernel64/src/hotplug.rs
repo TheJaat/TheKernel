@@ -155,10 +155,24 @@ impl Cpus {
         set
     }
 
+    /// Of `candidates`, those that answer: any switched off left out.
+    /// Only the candidates' own states are read - `off()` reads all
+    /// MAX_CPUS of them, and was 130-190 cycles of every switch that
+    /// poked nobody (sched-32).
+    pub fn answering(&self, candidates: CpuSet) -> CpuSet {
+        let mut set = candidates;
+        for cpu in candidates.iter() {
+            if self.state[cpu].load(SeqCst) == State::Off as u8 {
+                set.remove(cpu);
+            }
+        }
+        set
+    }
+
     /// Of `candidates`, the CPUs to interrupt and wait for: not `me`
     /// (it does its own part itself), and none switched off.
     pub fn to_ask(&self, candidates: CpuSet, me: usize) -> CpuSet {
-        candidates.without(me).difference(&self.off())
+        self.answering(candidates.without(me))
     }
 }
 
@@ -265,6 +279,29 @@ mod tests {
         cpus.end_online(5, false);
         assert_eq!(cpus.state(5), State::Off);
         assert!(cpus.off().contains(5));
+    }
+
+    /// `answering` is the candidates less `off()`, whatever the mix -
+    /// it reads only the candidates' states (sched-32).
+    #[test]
+    fn only_the_ones_switched_off_are_left_out() {
+        let cpus = Cpus::new();
+        for cpu in [3, 64, 200] {
+            cpus.begin_offline(cpu).unwrap();
+            cpus.ask_power_off(cpu).unwrap();
+            cpus.going_off(cpu).unwrap();
+        }
+        cpus.begin_offline(5).unwrap();
+        cpus.keep_idling(5).unwrap(); // idling: it answers
+        let mut candidates = CpuSet::EMPTY;
+        for cpu in [0, 3, 5, 63, 64, 65, 200, MAX_CPUS - 1] {
+            candidates.insert(cpu);
+        }
+        let answering = cpus.answering(candidates);
+        assert_eq!(answering, candidates.difference(&cpus.off()));
+        assert_eq!(answering.iter().collect::<alloc::vec::Vec<_>>(), [0, 5, 63, 65, MAX_CPUS - 1]);
+        assert!(cpus.answering(CpuSet::EMPTY).is_empty());
+        assert_eq!(cpus.to_ask(candidates, 0), answering.without(0));
     }
 
     #[test]

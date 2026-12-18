@@ -912,7 +912,8 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     // before they leave: nothing fills a page of a leaving region.
     let private = matches!(&mapping, Mapping::Object(ObjectMapping { private: true, .. }));
     if private {
-        in_chunks(&process, range.clone(), |tables, at, _| {
+        // Reads only: nothing told, nothing to forget.
+        let _ = in_chunks(&process, range.clone(), |tables, at, _| {
             match tables.translate(VirtAddr::new(at)) {
                 Some(translation) if translation.flags.contains(Flags::OWNED) => taken.push(translation.physical),
                 _ => {}
@@ -921,10 +922,11 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
         });
         process.private_mappings.fetch_sub(1, Ordering::Relaxed);
     }
-    // A whole mapping: its big pages go whole (K91). Flushed here on
-    // this CPU; the others below.
+    // A whole mapping: its big pages go whole (K91). Forgotten by the
+    // shootdown below, on every CPU (`in_chunks`); made whatever the
+    // walk found, as before.
     let mut frames = Vec::new();
-    in_chunks(&process, range.clone(), |tables, at, forget| unmap_at(tables, at, range.end, &mut frames, forget));
+    let _ = in_chunks(&process, range.clone(), |tables, at, forget| unmap_at(tables, at, range.end, &mut frames, forget));
     if let Mapping::Reserved(_) = &mapping {
         taken = frames;
     }
@@ -1033,9 +1035,11 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
     // interrupts off.
     let flags = reserved_flags(access);
     let mut changed = false;
-    in_chunks(&process, range.clone(), |tables, at, forget| {
+    // `changed` is set with each page told, so it is what in_chunks says.
+    let _ = in_chunks(&process, range.clone(), |tables, at, forget| {
         if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
-            // Forgotten when the chunk ends (`Forget`): the same frame
+            // Forgotten when the chunk ends (AArch64, `Forget`) or by the
+            // shootdown below (elsewhere, `in_chunks`): the same frame
             // mapped again with other access only, which needs no break
             // before the make on AArch64; until then a CPU may still use
             // the old access, as it may until any change is forgotten.
@@ -1084,9 +1088,15 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
         start..start + length
     };
     let mut taken = Vec::new();
-    in_chunks(&process, range.clone(), |tables, at, forget| unmap_at(tables, at, range.end, &mut taken, forget));
-    if !taken.is_empty() {
+    // Whenever a page left the tables, not only when a frame came back
+    // (unmap-walk-1's bug 1): the zero page (K92) is taken out but never
+    // given back, so a range only read had nothing in `taken` - and the
+    // other CPUs went on seeing zeros where a later write maps a frame.
+    let told = in_chunks(&process, range.clone(), |tables, at, forget| unmap_at(tables, at, range.end, &mut taken, forget));
+    if told {
         crate::tlb::shootdown(&process, range);
+    }
+    if !taken.is_empty() {
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.uncharge_own(taken.len() as u64);
     }
@@ -1519,22 +1529,30 @@ const CHUNK: usize = 512;
 /// changes meanwhile: a leaving region's. Stops if the tables are gone
 /// (the process is ending: its teardown takes the rest).
 ///
-/// `each` tells `Forget` the pages it took out or changed; they are
-/// forgotten (`Forget`'s drop) before the chunk lets the tables lock go,
-/// so between chunks the TLBs agree with the tables, as when each page
-/// was forgotten as it went.
-fn in_chunks(process: &Process, range: core::ops::Range<u64>, mut each: impl FnMut(&mut PageTables, u64, &mut Forget) -> u64) {
+/// `each` tells `Forget` the pages it took out or changed. Returns
+/// whether it told any: **then the caller must `tlb::shootdown` the
+/// range** before what those pages pointed at is reused or the change
+/// is relied on. On AArch64 they are forgotten everywhere when each
+/// chunk ends already (`Forget`'s drop); elsewhere only the shootdown
+/// forgets them, on this CPU too (unmap-walk-1): until it, any CPU may
+/// still use an old translation, as the others always could.
+#[must_use = "pages told to Forget are forgotten only by a tlb::shootdown after the walk"]
+fn in_chunks(process: &Process, range: core::ops::Range<u64>, mut each: impl FnMut(&mut PageTables, u64, &mut Forget) -> u64) -> bool {
     let mut page = range.start;
+    let mut told = false;
     loop {
         let mut tables = process.tables.lock();
-        let Some(tables) = tables.as_mut() else { return };
+        let Some(tables) = tables.as_mut() else { return told };
         // Declared after the lock: dropped - its pages forgotten - before
         // it, on every way out of this block.
         let mut forget = Forget::batched(process);
         for _ in 0..CHUNK {
-            let Some(at) = next_page(tables, page, range.end) else { return };
+            let Some(at) = next_page(tables, page, range.end) else {
+                return told || forget.count > 0;
+            };
             page = each(tables, at, &mut forget);
         }
+        told |= forget.count > 0;
     }
 }
 
@@ -1551,37 +1569,58 @@ const FORGET_ONE_BY_ONE: usize = 32;
 /// forgotten together when it ends: one by one if few, else every
 /// entry under the process's tag (its ASID, `tlbi aside1is` -
 /// `mmu::forget_tag`), as Linux's arm64 flush_tlb_range does past
-/// MAX_DVM_OPS. Elsewhere each page is forgotten at once, as before:
-/// x86's `invlpg` is this CPU's alone and cheap, and the others are
-/// told by the shootdown after the walk.
+/// MAX_DVM_OPS.
+///
+/// Elsewhere a walk's pages are left to the shootdown its caller makes
+/// after it (unmap-walk-1), which forgets them on this CPU as well as
+/// the others: x86's (tlb.rs: page by page up to 32, else CR3 reloaded),
+/// RISC-V's (`forget_here`), LoongArch's (`forget_everywhere`). Until
+/// then each page was forgotten here at once with `invlpg` as well -
+/// the same work twice, and not cheap: ~355 cycles a page under KVM,
+/// 27,000 of the 32,600 an unmap of a 308 KiB READ_INTO buffer took
+/// (schedbench, unmap-walk-1's journal). A walk frees no page tables
+/// (`PageTables::unmap` keeps them), so no paging-structure cache needs
+/// an `invlpg` before the shootdown either.
 struct Forget {
-    /// The process's tag, or None: each page forgotten at once.
-    tag: Option<u16>,
+    /// How this one forgets.
+    how: How,
     pages: [u64; FORGET_ONE_BY_ONE],
     /// How many pages were told, kept or not.
     count: usize,
 }
 
+enum How {
+    /// Each page as it is told (`unmap_range`'s few).
+    AtOnce,
+    /// Kept, and forgotten when the chunk ends under the process's tag
+    /// (AArch64).
+    Tag(u16),
+    /// Left to the caller's shootdown (`in_chunks` says so).
+    Shootdown,
+}
+
 impl Forget {
     /// For a chunk of `process`'s walk (`in_chunks`).
     fn batched(process: &Process) -> Forget {
-        let tag = if cfg!(target_arch = "aarch64") { Some(process.space().tag()) } else { None };
-        Forget { tag, pages: [0; FORGET_ONE_BY_ONE], count: 0 }
+        let how = if cfg!(target_arch = "aarch64") { How::Tag(process.space().tag()) } else { How::Shootdown };
+        Forget { how, pages: [0; FORGET_ONE_BY_ONE], count: 0 }
     }
 
     /// Each page forgotten as it is told.
     fn at_once() -> Forget {
-        Forget { tag: None, pages: [0; FORGET_ONE_BY_ONE], count: 0 }
+        Forget { how: How::AtOnce, pages: [0; FORGET_ONE_BY_ONE], count: 0 }
     }
 
     /// The entry for `page` was taken out or changed.
     fn page(&mut self, page: u64) {
-        if self.tag.is_none() {
-            mmu::flush(page);
-            return;
-        }
-        if let Some(slot) = self.pages.get_mut(self.count) {
-            *slot = page;
+        match self.how {
+            How::AtOnce => mmu::flush(page),
+            How::Shootdown => {}
+            How::Tag(_) => {
+                if let Some(slot) = self.pages.get_mut(self.count) {
+                    *slot = page;
+                }
+            }
         }
         self.count += 1;
     }
@@ -1589,7 +1628,7 @@ impl Forget {
 
 impl Drop for Forget {
     fn drop(&mut self) {
-        let Some(tag) = self.tag else { return };
+        let How::Tag(tag) = self.how else { return };
         if self.count > FORGET_ONE_BY_ONE {
             mmu::forget_tag(tag);
         } else {

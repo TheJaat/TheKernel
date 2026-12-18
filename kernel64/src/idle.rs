@@ -247,6 +247,26 @@ pub fn choose(entries: &[Entry], idle_us: u64, cap_us: u32) -> Option<usize> {
     entries.iter().rposition(|e| u64::from(e.target_residency_us) <= idle_us && e.exit_latency_us <= cap_us)
 }
 
+/// Whether an idle CPU keeps its tick through its next idle (K252,
+/// tick-keep-1), from how its last idle went: `idle_ns` long, and
+/// whether a timer interrupt came since it began (`timer`).
+///
+/// A CPU that stops its ticks to idle (K72) starts them again when it
+/// is woken, and both are writes of its timer. Under KVM each is a VM
+/// exit, 3-5 us on this nested host (tick-keep-1's measurement), and
+/// the start lies in the wake-up's own path: in one wake-up from idle
+/// in ten or more it cost more than all of the rest of the choosing
+/// together. So a CPU in a run of short idles keeps its tick, which then
+/// costs nothing at the wake-up: an idle shorter than a tick, and ended
+/// by something else than its timer (a wake-up, a device), says it is
+/// in such a run. One ended by the timer, or as long as a tick, says it
+/// idles for long: its ticks stop again, as before, after at most one
+/// tick too many. Linux keeps its tick for short idles the same way
+/// (its idle governors' `stop_tick`).
+pub fn keep_tick(idle_ns: u64, timer: bool, tick_ns: u64) -> bool {
+    !timer && idle_ns < tick_ns
+}
+
 impl Default for Published {
     fn default() -> Self {
         Published::new()
@@ -321,6 +341,19 @@ mod tests {
 
     fn mwait(hint: u32, latency: u32) -> Entry {
         Entry { kind: KIND_MWAIT, hint, exit_latency_us: latency, target_residency_us: latency * 3 }
+    }
+
+    /// tick-keep-1: short idles ended by a wake-up keep the tick; one
+    /// ended by the timer, or a tick long or longer, stops it again -
+    /// and so does the start state (no idle yet: u64::MAX).
+    #[test]
+    fn keep_tick_only_in_a_run_of_short_idles() {
+        const TICK: u64 = 10_000_000;
+        assert!(keep_tick(20_000, false, TICK));
+        assert!(keep_tick(TICK - 1, false, TICK));
+        assert!(!keep_tick(TICK, false, TICK));
+        assert!(!keep_tick(20_000, true, TICK));
+        assert!(!keep_tick(u64::MAX, false, TICK));
     }
 
     fn bytes(entries: &[Entry]) -> std::vec::Vec<u8> {
