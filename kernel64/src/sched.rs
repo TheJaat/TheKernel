@@ -2418,6 +2418,9 @@ impl Scheduler {
     /// rounds more if other CPUs change the queues meanwhile; after
     /// 2 rounds per CPU it takes its own best rather than go on, and
     /// says so (`missed`), so that it chooses again soon.
+    ///
+    /// Of queues with equal keys, the one on the nearest NUMA node when
+    /// ACPI's SLIT gave the distances (`closer`), else the lowest CPU.
     fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
         let count = self.cpu_count();
         // What each other queue has for this CPU, once looked into.
@@ -2430,6 +2433,15 @@ impl Scheduler {
             let head = self.cpus[c].head.load(SeqCst);
             if head <= bound { head } else { EMPTY }
         };
+        // Among queues whose best for this CPU is equal - the same key,
+        // which only fair threads of the same virtual deadline share
+        // (the other levels number their threads in order) - the one on
+        // the nearest NUMA node (slit-balance-1, K256), as `offer` does
+        // for a woken thread: its memory is the least far from here.
+        // Asked only on a tie, so the common path loads nothing more;
+        // without a SLIT (or with two nodes, or one: `ladders` false)
+        // never closer, so ties go by CPU order as before.
+        let closer = |a: usize, b: usize| self.closer(cpu, a, b);
         // This CPU's own best, looked at once (sched-31, K252): its queue
         // is under the lock held throughout and nothing below changes it
         // - a thread is taken from another queue and returned at once, or
@@ -2456,7 +2468,7 @@ impl Scheduler {
             let mut other: Option<(usize, u64)> = None;
             for c in worth.iter().filter(|&c| c != cpu && c < count) {
                 let key = judged(&seen, c);
-                if key < own_key && other.is_none_or(|(_, best)| key < best) {
+                if key < own_key && other.is_none_or(|(o, best)| key < best || (key == best && closer(c, o))) {
                     other = Some((c, key));
                 }
             }
@@ -2470,7 +2482,14 @@ impl Scheduler {
             let found = theirs.queue.best_for(cpu, bound);
             let key = found.map_or(EMPTY, |place| theirs.queue.key_at(place));
             seen.set(c, key);
-            let beaten = key >= own_key || worth.iter().any(|o| o != cpu && o != c && o < count && judged(&seen, o) < key);
+            // Beaten by a lower key - or an equal one nearer (`closer`),
+            // which would have been looked into first.
+            let beaten = key >= own_key
+                || worth.iter().any(|o| {
+                    // (`key` is below EMPTY here: below `own_key`.)
+                    let other_key = if o != cpu && o != c && o < count { judged(&seen, o) } else { EMPTY };
+                    other_key < key || (other_key == key && closer(o, c))
+                });
             if let (Some(place), false) = (found, beaten) {
                 let (entry, priority) = theirs.queue.take(place);
                 self.publish(c, &theirs.queue);
@@ -2484,6 +2503,29 @@ impl Scheduler {
             (entry.rec, priority, entry.affinity)
         });
         (taken, missed)
+    }
+
+    /// Whether CPU `a`'s NUMA node is nearer CPU `cpu`'s than CPU `b`'s
+    /// is (slit-balance-1, K256): `cpu`'s own node first, then the nodes
+    /// of its `nearer` list in turn, then any other, all as far. Never,
+    /// without a SLIT's lists (`ladders` false) or for a node past the
+    /// table: `choose` then breaks ties by CPU order, as before.
+    fn closer(&self, cpu: usize, a: usize, b: usize) -> bool {
+        if !self.ladders.load(SeqCst) {
+            return false;
+        }
+        let from = self.cpus[cpu].node.load(SeqCst);
+        if from >= MAX_NODES {
+            return false;
+        }
+        let rank = |c: usize| {
+            let node = self.cpus[c].node.load(SeqCst);
+            if node == from {
+                return 0;
+            }
+            (0..MAX_NODES).map_while(|r| self.nearer(from, r)).position(|n| n == node).map_or(MAX_NODES, |r| r + 1)
+        };
+        rank(a) < rank(b)
     }
 
     /// CPU `other`'s lock, taken while `held`'s is held: waited for if
@@ -2560,6 +2602,20 @@ impl Scheduler {
     #[cfg(test)]
     fn queued(&self) -> Vec<ThreadId> {
         (0..self.cpu_count()).flat_map(|c| self.queued_on(c)).collect()
+    }
+
+    /// A new fair thread `id`, of virtual run time `vruntime`, put
+    /// straight into `cpu`'s queue - offered to no CPU - and its key
+    /// there: work waiting on a chosen node, for `choose` to find.
+    #[cfg(test)]
+    fn queue_at(&self, id: ThreadId, cpu: usize, vruntime: u64) -> u64 {
+        let rec = Rec::new(id, DEFAULT, ANY, cpu, 0, None);
+        rec.vruntime.store(vruntime, SeqCst);
+        assert!(self.threads.lock().insert(id, rec.clone()).is_none(), "thread {id} added twice");
+        let mut guard = self.cpus[cpu].local.lock();
+        let l = local(&mut guard);
+        self.push(cpu, l, rec, DEFAULT, ANY);
+        l.queue.head()
     }
 
     #[cfg(test)]
@@ -3450,6 +3506,62 @@ mod tests {
         assert_eq!(s.nearer(1, 0), Some(0));
         assert_eq!(s.nearer(1, MAX_NODES - 2), Some(MAX_NODES - 1));
         assert_eq!(s.nearer(1, MAX_NODES - 1), None);
+    }
+
+    /// An idle CPU taking work from other CPUs' queues (slit-balance-1):
+    /// the ring of four nodes again, CPU 0 on node 0 idle, CPU 1 on node
+    /// 2 (across the ring), CPU 2 on node 1 (next door), CPU 3 on node 3.
+    /// Fair threads of the same deadline - the same key - wait on CPUs 1
+    /// and 2. With the distances CPU 0 takes the one next door, though
+    /// CPU 1 comes first in CPU order; without them, CPU 1's, as before;
+    /// and a lower key across the ring still wins - distance only breaks
+    /// ties.
+    #[test]
+    fn an_idle_cpu_takes_equal_work_from_the_nearest_node() {
+        // (slit, far's virtual run time below near's) -> what CPU 0 runs.
+        let taken = |slit: bool, earlier_far: u64| {
+            let s = Scheduler::new(IDLE);
+            s.add_cpu(100);
+            s.add_cpu(200);
+            s.add_cpu(300);
+            for (cpu, node) in [(0, 0), (1, 2), (2, 1), (3, 3)] {
+                s.set_node(cpu, node);
+            }
+            if slit {
+                for (node, nearer) in [(0, [1, 3, 2]), (1, [0, 2, 3]), (2, [1, 3, 0]), (3, [0, 2, 1])] {
+                    s.set_nearer(node, &nearer);
+                }
+            }
+            let far = s.queue_at(1, 1, 1000 - earlier_far);
+            let near = s.queue_at(2, 2, 1000);
+            assert_eq!(far + earlier_far, near, "the keys differ by what was asked");
+            s.take_reschedule(0);
+            s.pick_next(0);
+            let current = s.current(0);
+            s.check_consistent();
+            current
+        };
+        assert_eq!(taken(true, 0), 2, "with a SLIT: the equal work on the nearer node");
+        assert_eq!(taken(false, 0), 1, "without: the first CPU's, as before");
+        assert_eq!(taken(true, 1), 1, "a lower key across the ring still comes first");
+        assert_eq!(taken(false, 1), 1);
+        // The CPU's own node before any other, also before its list's
+        // first: CPU 3 on node 0 too, and equal work there and on node 1.
+        let s = Scheduler::new(IDLE);
+        for idle in [100, 200, 300] {
+            s.add_cpu(idle);
+        }
+        for (cpu, node) in [(0, 0), (1, 2), (2, 1), (3, 0)] {
+            s.set_node(cpu, node);
+        }
+        for (node, nearer) in [(0, [1, 3, 2]), (1, [0, 2, 3]), (2, [1, 3, 0])] {
+            s.set_nearer(node, &nearer);
+        }
+        let near = s.queue_at(2, 2, 1000);
+        assert_eq!(s.queue_at(3, 3, 1000), near);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 3, "the CPU's own node first");
+        s.check_consistent();
     }
 
     /// Without cores set (or with every CPU its own core), the same
