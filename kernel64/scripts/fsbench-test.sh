@@ -89,9 +89,15 @@ for arch in x86_64 aarch64; do
             "small files, 1 KiB, 200 of them from 4 threads at once: made and written [0-9.]+ us each, [0-9]+ ms in all" \
             "one big file, 8 MiB: written [0-9]+ MB/s, read [0-9]+ MB/s into memory, [0-9]+ MB/s by messages" \
             "a directory of 2000 names: made [0-9.]+ us, looked up [0-9.]+ us each, listed in [0-9]+ ms, removed [0-9.]+ us each" \
+            "the block check by (PCLMULQDQ|crc32x|tables): the tables' sum at every length to 600 bytes and alignment to 15" \
             "done in [0-9]+ ms" "filled: [0-9]+ files of 1 MiB in [0-9]+ ms, and the volume is full"; do
             grep -aEq "fsbench: $what" "$T.text" || fail "$T: no \"fsbench: $what\""
         done
+        # QEMU's AArch64 CPU (cortex-a72) has the CRC32 instructions: the
+        # block check must have found them (crc32x-1), not fallen back.
+        if [ "$arch" = aarch64 ]; then
+            grep -aq 'fsbench: the block check by crc32x:' "$T.text" || fail "$T: the block check did not use AArch64's CRC32 instructions"
+        fi
         mounted() { sed -n 's/.*\[fs\] ready: TaajFS on the disk.*mounted in \([0-9.]*\) ms.*/\1/p' "$1" | head -1; }
         empty=$(mounted "$T.text")
         full=$(mounted "$T.mount.text")
