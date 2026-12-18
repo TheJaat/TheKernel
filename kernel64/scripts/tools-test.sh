@@ -59,7 +59,11 @@ find t -type d
 diff t/a.c t/b.c"
 # J91's: each with what it needs of the files - to change them (files),
 # or to start programs too (programs) - and two programs in a pipeline
-# (only its first can be given more by `with`).
+# (only its first can be given more by `with`). Then the shell's
+# environment for the programs it starts (TheTaaJ shell-env-1): a
+# `NAME=value` before the program, an exported variable, and a pipeline
+# whose programs each get their own and not the other's (the "|" shows
+# where an empty value is).
 COMMANDS2="with readonly sed -n 2,3p t/fruit
 with readonly sed -e s/apple/APPLE/g -e /fig/d t/fruit
 with readonly awk '\$2 > 2 { print \$1, \$2 * 2 }' t/fruit
@@ -72,7 +76,10 @@ with readonly tar -tf t.tar
 with files patch -i t/ab.diff -o t/a.out t/a.c
 with readonly head -n 5 t/a.out
 with files patch -R -i t/ab.diff t/a.out
-with readonly head -n 5 t/a.out"
+with readonly head -n 5 t/a.out
+GREETING=hello awk 'BEGIN { print ENVIRON[\"GREETING\"] }'
+export TAAJ_EXPORTED=kept; awk 'BEGIN { print ENVIRON[\"TAAJ_EXPORTED\"] }'
+LEFT=one awk 'BEGIN { print ENVIRON[\"LEFT\"], ENVIRON[\"RIGHT\"] \"|\" }' | RIGHT=two awk '{ print \$0, ENVIRON[\"RIGHT\"], ENVIRON[\"LEFT\"] \"|\" }'"
 EXPECTED=$FILES/expected
 : > "$EXPECTED"
 (cd "$FILES" && echo "$COMMANDS" | while IFS= read -r command; do
