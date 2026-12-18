@@ -392,6 +392,43 @@ pub fn sleep_control(now: u16, typ: u8) -> u16 {
     (now & !(0x7 << 10)) | (u16::from(typ & 7) << 10) | 1 << 13
 }
 
+/// The MSRs each CPU reads before an S3 sleep and again after its wake
+/// (s3-msrs-1, K18), by number and name. S3 resets the CPU, so each must
+/// have been put back by the wake's path: hibernation's context (STAR,
+/// LSTAR, FMASK, GS_BASE), the trampoline (EFER, with NXE and SCE), the
+/// suspend code (PAT), the APIC's rearming (APIC_BASE, x2APIC mode),
+/// and the wake's own mending (SPEC_CTRL: the kernel's speculation
+/// guard, set once per CPU at its start, which nothing else sets again).
+/// FS_BASE and KERNEL_GS_BASE are left out: they are a thread's, kept by
+/// the context, and may differ for a reason. SPEC_CTRL is last
+/// (`S3_SPEC_CTRL`): read only on a CPU that has it.
+pub const S3_MSRS: [(u32, &str); 8] = [
+    (0xC000_0080, "EFER"),
+    (0xC000_0081, "STAR"),
+    (0xC000_0082, "LSTAR"),
+    (0xC000_0084, "FMASK"),
+    (0xC000_0101, "GS_BASE"),
+    (0x277, "PAT"),
+    (0x1B, "APIC_BASE"),
+    (0x48, "SPEC_CTRL"),
+];
+/// `S3_MSRS`' index of SPEC_CTRL.
+pub const S3_SPEC_CTRL: usize = 7;
+
+/// Which of `S3_MSRS` a wake did not put back: bit i for the i-th, set
+/// where `after` differs from `before` (both in `S3_MSRS`' order; an MSR
+/// not read is 0 in both). EFER's LMA (bit 10) is the CPU's own and
+/// set by entering long mode, so it is compared too - it must be set
+/// again, or the CPU is not in long mode.
+pub fn s3_msrs_changed(before: &[u64; S3_MSRS.len()], after: &[u64; S3_MSRS.len()]) -> u32 {
+    before.iter().zip(after).enumerate().filter(|(_, (b, a))| b != a).fold(0, |mask, (i, _)| mask | 1 << i)
+}
+
+/// The names of the MSRs in `mask` (`s3_msrs_changed`), in order.
+pub fn s3_msr_names(mask: u32) -> impl Iterator<Item = &'static str> {
+    S3_MSRS.iter().enumerate().filter(move |(i, _)| mask & (1 << i) != 0).map(|(_, (_, name))| *name)
+}
+
 /// FADT flags: the reset register is there and works.
 const FADT_RESET_REGISTER: u32 = 1 << 10;
 /// And: "hardware-reduced ACPI" - no PM1 registers at all.
@@ -721,6 +758,29 @@ mod tests {
         assert_eq!(u32_at(&facs, 12), 0x9F000);
         assert_eq!(&facs[24..32], &[0; 8], "the 64-bit vector cleared: firmware would prefer it");
         assert!(!set_waking_vector(&mut [0u8; 64], 1), "not a FACS");
+    }
+
+    /// s3-msrs-1: the MSRs a wake did not put back are found, by name.
+    #[test]
+    fn the_msrs_a_wake_did_not_put_back_are_named() {
+        let before = [0xD01, 0x0023_0010_0000_0000, 0xFFFF_8000_0010_0000, 0x4_7700, 0xFFFF_8000_0200_0000, 0x0007_0406_0007_0406, 0xFEE0_0D00, 1];
+        assert_eq!(s3_msrs_changed(&before, &before), 0, "all put back");
+        assert_eq!(s3_msr_names(0).count(), 0);
+        // The CPU's reset values where nothing put them back: SPEC_CTRL
+        // 0 (IBRS off), and PAT at its power-on default.
+        let mut after = before;
+        after[S3_SPEC_CTRL] = 0;
+        after[5] = 0x0007_0406_0007_0406 ^ 0x0100;
+        let mask = s3_msrs_changed(&before, &after);
+        assert_eq!(mask, 1 << S3_SPEC_CTRL | 1 << 5);
+        assert_eq!(s3_msr_names(mask).collect::<alloc::vec::Vec<_>>(), ["PAT", "SPEC_CTRL"]);
+        assert_eq!(S3_MSRS[S3_SPEC_CTRL], (0x48, "SPEC_CTRL"));
+        // Every one alone.
+        for i in 0..S3_MSRS.len() {
+            let mut one = before;
+            one[i] ^= 1 << 3;
+            assert_eq!(s3_msrs_changed(&before, &one), 1 << i, "{}", S3_MSRS[i].1);
+        }
     }
 
     #[test]

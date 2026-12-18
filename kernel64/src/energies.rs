@@ -80,6 +80,18 @@ pub fn absent(why: Absent) -> &'static str {
     }
 }
 
+/// This CPU's HWP request set again at its next tick (s3-msrs-1): an S3
+/// wake resets IA32_PM_ENABLE and IA32_HWP_REQUEST, while `APPLIED`
+/// still says this CPU is up to date - so without this the CPU ran on
+/// the firmware's own speed control after every wake, whatever the
+/// profile.
+pub fn apply_again(cpu: usize) {
+    if cpu < MAX_CPUS {
+        // Never a count `SET` reaches: the next tick's comparison fails.
+        APPLIED[cpu].store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
 /// At each timer tick, on every CPU: a new profile's preference set on
 /// this CPU; and on CPU 0, once a second, the counters read.
 pub fn on_tick(now: u64) {

@@ -259,6 +259,19 @@ impl<const CPUS: usize> Governor<CPUS> {
         self.cpus.get(cpu).map_or(NONE, |c| c.written.load(Relaxed) as usize)
     }
 
+    /// `cpu`'s speed register was reset behind the governor's back - an
+    /// S3 wake resets every CPU's IA32_PERF_CTL (s3-perf-1, K18) - so the
+    /// entry last written is no longer what it runs at. Taken as not
+    /// written: `decide` writes only a change, and without this the CPU
+    /// would stay at whatever speed the wake left it until the load
+    /// happened to move the choice - on a quiet machine, never. The
+    /// window and the table are kept; its next end writes the choice,
+    /// whatever it is. True if an entry had been written (the caller's
+    /// residency then counts none until then).
+    pub fn forget(&self, cpu: usize) -> bool {
+        self.cpus.get(cpu).is_some_and(|c| c.written.swap(NONE as u64, Relaxed) != NONE as u64)
+    }
+
     /// Whether `decide` could change anything at `now`: a boost asked
     /// for, or the window over. Cheap - a few loads - so that a tick or
     /// a switch out of idle reads the table only when it is needed.
@@ -439,6 +452,29 @@ mod tests {
         assert_eq!(g.written(1), NONE);
         assert_eq!(g.busy_ns(0), 40 * MS);
         assert_eq!(g.busy_ns(1), 0);
+    }
+
+    #[test]
+    fn a_speed_reset_behind_its_back_is_written_again() {
+        // s3-perf-1: an S3 wake resets IA32_PERF_CTL; the governor must
+        // not take its last write as still in force.
+        let g: Governor<2> = Governor::new();
+        let t = table();
+        let at = |ms: u64| 1000 * MS + ms * MS;
+        assert_eq!(g.decide(0, at(0), reading(&t, 0, 1), Policy::Balanced), None);
+        assert_eq!(g.decide(0, at(10), reading(&t, 0, 1), Policy::Balanced), Some(Change::To { index: 4, control: 8 << 8 }));
+        // Idle again: the slowest, already written - nothing.
+        assert_eq!(g.decide(0, at(20), reading(&t, 0, 1), Policy::Balanced), None);
+        // The wake: the register reset. The same choice is written again.
+        assert!(g.forget(0), "an entry had been written");
+        assert_eq!(g.written(0), NONE);
+        assert_eq!(g.decide(0, at(25), reading(&t, 0, 1), Policy::Balanced), None, "within the window: as before");
+        assert_eq!(g.decide(0, at(30), reading(&t, 0, 1), Policy::Balanced), Some(Change::To { index: 4, control: 8 << 8 }));
+        assert_eq!(g.decide(0, at(40), reading(&t, 0, 1), Policy::Balanced), None, "then only changes, as before");
+        // A CPU the governor never set: nothing to forget; a CPU past the
+        // end: nothing.
+        assert!(!g.forget(1));
+        assert!(!g.forget(7));
     }
 
     #[test]

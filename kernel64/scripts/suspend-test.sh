@@ -73,6 +73,10 @@ has "$LOG.1" '^\[power\] suspend: before the sleep, 2 device power methods run$'
 has "$LOG.1" '^\[power\] suspend: 2 of 2 wake GPEs enabled$' "the wake GPEs were not enabled"
 has "$LOG.1" '^\[power\] suspend: after the wake, 2 device power methods run$' "the devices were not brought back to D0"
 has "$LOG.1" '^\[acpi\] suspend: awake after [0-9]+ s' "the machine did not come back through the waking vector"
+# s3-msrs-1: every CPU's MSRs (EFER, STAR, LSTAR, FMASK, GS_BASE, PAT,
+# APIC_BASE, and SPEC_CTRL where the CPU has it) read back as before the
+# sleep - SPEC_CTRL put back by the wake itself, the rest by their paths.
+has "$LOG.1" '^\[acpi\] suspend: every CPU.s MSRs as before the sleep \(EFER, STAR, LSTAR, FMASK, GS_BASE, PAT, APIC_BASE' "a CPU's MSRs were not all put back after the wake"
 has "$LOG.1" '^\[power\] suspend: ACPI mode, the button, [0-9]+ GPEs and the EC put back$' "power did not put its registers back"
 # The disk's driver, by its program's name (disk.service: `program
 # $disk` - blk for QEMU's virtio disk), never the word "disk" itself.
@@ -114,6 +118,7 @@ DISK=$DISK SMP=4 KEYS="$STEPS" QEMU_ARGS="$S3 -netdev user,id=n0 -device virtio-
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
 has "$LOG.3" '^\[acpi\] suspend: awake after [0-9]+ s' "4 CPUs: the machine did not come back"
 has "$LOG.3" '^\[acpi\] suspend: 3 of 3 other CPUs parked and started again$' "4 CPUs: the other CPUs were not all parked and started again"
+has "$LOG.3" '^\[acpi\] suspend: every CPU.s MSRs as before the sleep \(' "4 CPUs: a CPU's MSRs were not all put back after the wake (s3-msrs-1)"
 # suspend-3: a holder that answers too late (5 s, past power's 2 s)
 # delays the suspend, and does not stop it.
 # Any count of holders (fs-suspend-1 adds the file service, "1 of 2"),

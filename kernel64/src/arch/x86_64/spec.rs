@@ -91,6 +91,18 @@ pub fn found() -> Found {
     ask()
 }
 
+/// Whether this CPU has SPEC_CTRL at all (s3-msrs-1): reading it
+/// otherwise faults. Intel: CPUID leaf 7's EDX says IBRS (26) or SSBD
+/// (31); AMD: leaf 0x8000_0008's EBX says IBRS (14) or SSBD (24) - the
+/// bits Linux's X86_FEATURE_MSR_SPEC_CTRL comes from.
+pub fn has_spec_ctrl() -> bool {
+    let top = __cpuid(0).eax;
+    let intel = top >= 7 && __cpuid_count(7, 0).edx & (IBRS_IBPB | 1 << 31) != 0;
+    let extended = __cpuid(0x8000_0000).eax;
+    let amd = extended >= 0x8000_0008 && __cpuid(0x8000_0008).ebx & (1 << 14 | 1 << 24) != 0;
+    intel || amd
+}
+
 /// Sets up the CPU this runs on: the boot CPU first, then each other as
 /// it starts. Says what was done, on the boot CPU.
 pub fn init_cpu(boot: bool) {
