@@ -107,7 +107,9 @@ fi
 if [ "${TAAJ_VCONSOLE:-0}" != 1 ]; then
     CONSOLE_ARGS=""
 else
-    CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-device,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0"
+    # Named (id=), as every device: one without a name takes a slot in
+    # /machine/peripheral-anon/device[N] (qemu-boot.sh says why).
+    CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-device,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0,id=vconsole0"
 fi
 SCREEN=${SCREEN:-}
 QMP="$LOG.qmp"

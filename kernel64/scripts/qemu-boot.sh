@@ -149,7 +149,12 @@ start_qemu() {
         CONSOLE_ARGS=""
     else
         LOG_ARGS="-chardev file,id=com1,path=$LOG,append=on -serial chardev:com1"
-        CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-pci,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0"
+        # Every device named (id=): one without a name takes a slot in
+        # QEMU's /machine/peripheral-anon/device[N], and the virtconsole
+        # did, so usb-test's hot boot unplugged it in the keyboard's place
+        # (device[1]) and never saw the keyboard go (full-1219's
+        # usb64-test, TheJat-WSL's mail 288).
+        CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-pci,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0,id=vconsole0"
     fi
     qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m "${MEMORY:-512M}" $CD_ARGS \
         -smp "${SMP:-4}" -display none -no-reboot $LOG_ARGS \
