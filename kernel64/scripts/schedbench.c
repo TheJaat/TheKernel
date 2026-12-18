@@ -438,6 +438,8 @@ static void bench_spawn_steps(void)
  * compiler to the 'A' it was written with. */
 const volatile char images_marker[] = "images-marker-A";
 #define IMAGES_COPY "images-copy"
+/* TheTaaJ's libc (spawn.rs): starts served from a kept image so far. */
+unsigned long long __taaj_spawn_images_hits(void);
 
 static int marker(void)
 {
@@ -489,26 +491,51 @@ static void bench_images(void)
         free(bytes);
         return;
     }
-    long long first_us, kept_us, changed_us, again_us;
-    int first = -1, kept = -1, changed = -1, again = -1;
+    /* Before the change: started until a start is served from the kept
+     * image (the first start keeps it - or, if the file service still
+     * had the new file mapped and the seal was refused, the second). A
+     * cache that kept nothing fails here, not only one that kept wrong.
+     * After it: the first start must be read, not served, and run B;
+     * then one is served again. Exit statuses must say A, then B. */
+    long long first_us = 0, kept_us = 0, changed_us = 0, again_us = 0, took;
+    int statuses_ok = 0, kept = 0, changed_read = 0, kept_again = 0;
     if (write_copy(bytes, size) == 0) {
-        first = run_copy(&first_us);
-        kept = run_copy(&kept_us);
+        statuses_ok = run_copy(&first_us) == 11;
+        for (int i = 0; i < 3 && !kept; i++) {
+            unsigned long long hits = __taaj_spawn_images_hits();
+            statuses_ok &= run_copy(&took) == 11;
+            if (__taaj_spawn_images_hits() > hits) {
+                kept = 1;
+                kept_us = took;
+            }
+        }
         at[needle - 1] = 'B';
         if (write_copy(bytes, size) == 0) {
-            changed = run_copy(&changed_us);
-            again = run_copy(&again_us);
+            unsigned long long hits = __taaj_spawn_images_hits();
+            statuses_ok &= run_copy(&changed_us) == 12;
+            changed_read = __taaj_spawn_images_hits() == hits;
+            for (int i = 0; i < 3 && !kept_again; i++) {
+                hits = __taaj_spawn_images_hits();
+                statuses_ok &= run_copy(&took) == 12;
+                if (__taaj_spawn_images_hits() > hits) {
+                    kept_again = 1;
+                    again_us = took;
+                }
+            }
+        } else {
+            statuses_ok = 0;
         }
     }
     unlink(IMAGES_COPY);
     free(bytes);
-    if (first == 11 && kept == 11 && changed == 12 && again == 12)
-        printf("schedbench: images: a program file rewritten in place ran its new contents (posix_spawn: first %lld us, "
+    if (statuses_ok && kept && changed_read && kept_again)
+        printf("schedbench: images: a program file rewritten in place ran its new contents (posix_spawn: read %lld us, "
                "kept %lld us, after the change %lld us, kept again %lld us)\n",
                first_us, kept_us, changed_us, again_us);
     else
-        printf("schedbench: images: failed - exit statuses %d %d, then after the change %d %d (want 11 11 12 12)\n",
-               first, kept, changed, again);
+        printf("schedbench: images: failed - right program each time %d, served from a kept image %d, "
+               "read again after the change %d, kept again %d (want 1 1 1 1)\n",
+               statuses_ok, kept, changed_read, kept_again);
 }
 
 static int load(int argc, char **argv)
