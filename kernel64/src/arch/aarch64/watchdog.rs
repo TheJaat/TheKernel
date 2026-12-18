@@ -33,6 +33,10 @@ pub fn nmi_plan() -> Result<u64, &'static str> {
 
 pub fn nmi_arm_here(_cpu: usize) {}
 
+pub fn nmi_off_here(_cpu: usize) {}
+
+pub fn nmi_forget() {}
+
 pub fn nmi_counter(_cpu: usize) -> bool {
     false
 }

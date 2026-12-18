@@ -145,9 +145,7 @@ pub fn arm(ms: u64) -> Option<(&'static str, u64)> {
 pub fn arm_again() {
     // Each CPU's counters were lost in the sleep: set again at each CPU's
     // next tick (nmi-watchdog-1).
-    for armed in NMI_ARMED.iter() {
-        armed.store(false, Ordering::Relaxed);
-    }
+    nmi_forget();
     let running = match armed() {
         Some(firmware) => {
             firmware.wdat.did_reset(firmware);
@@ -401,6 +399,47 @@ pub fn nmi_arm_here(cpu: usize) {
         super::mmu::write_msr(IA32_PERFEVTSEL0, pmu::CYCLES_EVENT);
     }
     armed.store(true, Ordering::Relaxed);
+}
+
+/// This CPU's counter stopped and its NMI masked, before a hibernation
+/// image is restored over this kernel (nmi-watchdog-1's review): from
+/// `enter` on, the restore's own tables map neither this kernel's IDT
+/// nor its NMI handler, and `cli` does not hold an NMI back - a counter
+/// overflowing while the image is copied (at most 2^31 cycles, about
+/// 0.7 s) would fault on the IDT, then double-fault, and reset the
+/// machine with the hibernated session lost. Interrupts off, on the one
+/// CPU a restore runs on. Nothing if this CPU's counter was never set.
+pub fn nmi_off_here(cpu: usize) {
+    let version = NMI_VERSION.load(Ordering::Acquire);
+    let Some(armed) = NMI_ARMED.get(cpu) else { return };
+    if version == 0 || !armed.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the counter MSRs and the APIC entry `nmi_arm_here` set on
+    // this CPU (CPUID leaf 0xA said they are there); stopped first, so
+    // no overflow can come while the entry is being masked.
+    unsafe {
+        super::mmu::write_msr(IA32_PERFEVTSEL0, 0);
+        if version >= 2 {
+            let control = super::mmu::read_msr(IA32_PERF_GLOBAL_CTRL);
+            super::mmu::write_msr(IA32_PERF_GLOBAL_CTRL, control & !1);
+            super::mmu::write_msr(IA32_PERF_GLOBAL_OVF_CTRL, 1);
+        }
+    }
+    super::apic::performance_masked();
+    armed.store(false, Ordering::Relaxed);
+}
+
+/// Every CPU's counter taken as not set (nmi-watchdog-1's review), so
+/// each sets its own again at its next tick (`nmi_arm_here`): after a
+/// hibernated image is resumed, whose `NMI_ARMED` says what the saving
+/// boot had - the restoring boot stopped its counter before the copy
+/// (`nmi_off_here`), or never had one (`nmi_watchdog=0`, no PMU), so a
+/// `true` here would leave CPU 0 unwatched for good.
+pub fn nmi_forget() {
+    for armed in NMI_ARMED.iter() {
+        armed.store(false, Ordering::Relaxed);
+    }
 }
 
 /// An NMI on `cpu`: true if its counter overflowed - it is set again and

@@ -2408,6 +2408,11 @@ mod hibernate {
             // from here: its clock from where it stopped (the counter
             // under it is the new boot's), interrupts as they were.
             crate::clock::resume_at(clock_ns);
+            // Each CPU's NMI watchdog counter set again at its next tick:
+            // the restoring boot stopped its own before the copy, or had
+            // none, while this image's NMI_ARMED says what the saving boot
+            // had (nmi-watchdog-1's review).
+            arch::watchdog::nmi_forget();
             // The timer started again from now, as after S3: its next
             // tick was remembered as a count of the old boot's TSC, and
             // the APIC holds what the restoring boot last set - so the
@@ -2634,6 +2639,13 @@ mod hibernate {
         // (TheJat-WSL's point, mail 242).
         debug_assert_eq!(crate::threads::cpus(), 1);
         arch::pv_eoi_off_here();
+        // Nor may the NMI watchdog's counter raise an NMI from here: the
+        // restore's tables map neither this kernel's IDT nor its handler,
+        // so an NMI during the copy would fault into a triple fault and
+        // reset the machine, the hibernated session lost (nmi-watchdog-1's
+        // review). The resumed kernel sets its own counter again
+        // (`nmi_forget` in `snapshot`).
+        arch::watchdog::nmi_off_here(arch::cpu());
         // SAFETY: `enter` switches to the restore's tables (which map
         // its own page as now) and jumps to the trampoline's code,
         // copied into a frame of its own and mapped executable there;

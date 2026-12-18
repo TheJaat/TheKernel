@@ -153,6 +153,12 @@ pub fn performance_nmi() {
     write(LVT_PERFORMANCE, 0b100 << 8);
 }
 
+/// The performance-counter entry masked (nmi-watchdog-1's review: before
+/// a hibernation image is restored, `watchdog::nmi_off_here`).
+pub fn performance_masked() {
+    write(LVT_PERFORMANCE, (0b100 << 8) | MASKED);
+}
+
 pub fn nmi(apic_id: u32) {
     if x2apic() {
         command(apic_id, kernel64::smp::nmi_message());
