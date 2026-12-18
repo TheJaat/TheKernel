@@ -3202,8 +3202,12 @@ impl SystemInfo {
 /// The kinds of interrupt whose time is kept apart (irq-time-3), in the
 /// order SYSTEM_INFO's `IRQ_SOURCES_ASK` reply gives them. The kernel's
 /// `irqtime::Source::name` reads its names here, so the two lists can't
-/// drift apart. New kinds go at the end: a reader that knows fewer reads
-/// the first ones.
+/// drift apart. **Never add a kind under `IRQ_SOURCES_ASK`:** a reader
+/// sized its room for this list (`words_with_irq_sources`) and the
+/// kernel, which cannot know the room, writes every kind it has - a
+/// longer list would write past an older reader's room. A new kind needs
+/// a new ask word (or a room field in the ask), with the new kinds at
+/// the end so the reading side's "as many as fit" still holds.
 pub mod irq_source {
     pub const NAMES: [&str; 7] = ["timer", "serial", "keyboard", "device", "reschedule", "tlb", "other"];
 }
