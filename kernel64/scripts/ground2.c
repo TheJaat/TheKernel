@@ -304,6 +304,22 @@ static void loading_checks(void)
     for (int i = 0; random && i < 16; i++)
         zeros += random[i] == 0;
     check(random != NULL && zeros < 4 && getauxval(AT_RANDOM) == (unsigned long)random, "AT_RANDOM: 16 bytes, the same each time");
+    /* AT_HWCAP (hwcap-1, the kernel's CPU_FEATURES), in Linux's bits: on
+       x86_64 CPUID leaf 1's EDX, as Linux gives it; on AArch64 at least
+       FP, ASIMD and CPUID (bits 0, 1, 11), never SVE (22) or pointer
+       authentication (30, 31). One call of the checker for both: the test
+       counts the calls in this file. */
+    unsigned long hwcap = getauxval(AT_HWCAP);
+#if defined(__x86_64__)
+    unsigned int eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    int hwcap_right = hwcap == edx && getauxval(AT_HWCAP2) == 0;
+#elif defined(__aarch64__)
+    int hwcap_right = (hwcap & 0x803) == 0x803 && (hwcap & (1ul << 22 | 1ul << 30 | 1ul << 31)) == 0;
+#else
+    int hwcap_right = hwcap != 0;
+#endif
+    check(hwcap_right, "AT_HWCAP: the CPU's features, in Linux's bits");
     errno = 0;
     check(getauxval(9999) == 0 && errno == ENOENT, "an unknown type: 0, ENOENT");
 

@@ -72,6 +72,12 @@ pub use self::aarch64::halt_masked;
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]
 pub use self::aarch64::fault_tests;
 
+// The ID registers as programs see them (K181), for CPU_FEATURES too
+// (hwcap-1): a line of its own, so branches adding to the list above do
+// not meet it.
+#[cfg(target_arch = "aarch64")]
+pub use self::aarch64::id_registers;
+
 #[cfg(target_arch = "riscv64")]
 mod riscv64;
 
