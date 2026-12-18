@@ -25,7 +25,9 @@
 #           gone on, threadcheck's threads on every CPU pass, a file is
 #           written and read, and the network answers. A program that
 #           holds the suspend and answers too late (`powerwatch 2 hold
-#           5000`, suspend-3) delays it by power's 2 s, no more.
+#           5000`, suspend-3) delays it by the wait, no more - set
+#           to 1 s first with `setting set power.suspend-wait 1000`
+#           (suspend-wait-1), so the log proves the setting was read.
 #   boot 4: q35 with a watchdog described by the firmware (WDAT_TOOL:
 #           tools/fake-wdat.py; watchdog-wdat-1). Its control register
 #           is read from outside: running before the sleep, held in it,
@@ -107,18 +109,22 @@ has "$LOG.2" '^\[acpi\] suspend: awake after [0-9]+ s' "the lid's close did not 
 has "$LOG.2" '^up [0-9]+\.[0-9]+ s' "the shell did not answer after the wake"
 
 echo "Booting with 4 CPUs, suspending from the shell (log: $LOG.3)..."
-STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'powerwatch 2 hold 5000 &') ret ~ $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
+# suspend-wait-1: the holders' wait set to 1 s first (`power.suspend-wait`),
+# so the check below proves power read the setting - not the built-in 2 s.
+# It stays set on this disk for boot 4, which has no stuck holder.
+STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'setting set power.suspend-wait 1000') ret ~ $(keys 'powerwatch 2 hold 5000 &') ret ~ $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'threadcheck') ret ~~ $(keys 'echo after-the-wake > after4.txt') ret ~ $(keys 'cat after4.txt') ret ~"
 STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=4 KEYS="$STEPS" QEMU_ARGS="$S3 -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
 has "$LOG.3" '^\[acpi\] suspend: awake after [0-9]+ s' "4 CPUs: the machine did not come back"
 has "$LOG.3" '^\[acpi\] suspend: 3 of 3 other CPUs parked and started again$' "4 CPUs: the other CPUs were not all parked and started again"
-# suspend-3: a holder that answers too late (5 s, past power's 2 s)
-# delays the suspend, and does not stop it.
+has "$LOG.3" '^\[power\] suspend: power\.suspend-wait - holders waited for 1000 ms at most$' "4 CPUs: power did not take the changed power.suspend-wait"
+# suspend-3: a holder that answers too late (5 s, past the wait - 1 s,
+# set above) delays the suspend, and does not stop it.
 # Any count of holders (fs-suspend-1 adds the file service, "1 of 2"),
 # but powerwatch among those not answering.
-has "$LOG.3" '^\[power\] suspend: [0-9]+ of [1-9][0-9]* holders ready; not answered in 2000 ms, suspending anyway: (.*, )?powerwatch(, .*)?$' "4 CPUs: a stuck holder was not given up on after 2 s"
+has "$LOG.3" '^\[power\] suspend: [0-9]+ of [1-9][0-9]* holders ready; not answered in 1000 ms, suspending anyway: (.*, )?powerwatch(, .*)?$' "4 CPUs: a stuck holder was not given up on after the 1 s set"
 has "$LOG.3" 'suspend: slept [0-9]+ s, and back$' "4 CPUs: the shell's suspend got no answer"
 has "$LOG.3" '^up [0-9]+\.[0-9]+ s \([0-9]+ ticks\), on 4 CPUs' "4 CPUs: uptime did not answer after the wake, on 4 CPUs"
 has "$LOG.3" '^threadcheck: .*all passed' "4 CPUs: threads on every CPU did not work after the wake"
