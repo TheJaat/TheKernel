@@ -27,8 +27,18 @@
 rustc=$1
 shift
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# Inside TheTaaJ (this tree its submodule "kernel"), kernel64 also builds
+# the superproject's crates - heap, console, virtio, e1000 - which cargo
+# names by absolute paths outside this tree: the superproject is the one
+# root then, "./kernel/kernel64/src/..." and "./console/src/..." (MaK-WSL,
+# mailbox 369: "$ROOT=." alone left "~/<tree>/console/..."). Built on its
+# own, this tree is the root.
+TOP=$ROOT
+if [ -f "$ROOT/../.gitmodules" ] && grep -q '^[[:space:]]*path = kernel$' "$ROOT/../.gitmodules"; then
+    TOP=$(cd "$ROOT/.." && pwd)
+fi
 exec "$rustc" "$@" \
     "--remap-path-prefix=$HOME=~" \
     "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup" \
     "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-    "--remap-path-prefix=$ROOT=."
+    "--remap-path-prefix=$TOP=."
