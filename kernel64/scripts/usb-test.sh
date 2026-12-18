@@ -107,10 +107,12 @@ done
 click() { echo "!mouse_button,$1 !mouse_button,0"; }
 MOUSE="$(click 1) !mouse_move,100,50 $(click 2) !mouse_move,-120,-120 $(click 4)"
 HELD="$(keys 'echo ') !sendkey,a,1000 ret ~"
-# (A monitor command's commas stand for spaces, so the keyboard has no
-# id: it is found where QEMU puts devices without one - after the disk,
-# which qemu-boot.sh adds without one too.)
-HOTPLUG="!device_add,usb-kbd see:keys,from,0627:0001 $(keys 'echo the late one') ret ~ !device_del,/machine/peripheral-anon/device[1] see:unplugged $(keys 'echo ps2 again') ret ~"
+# The keyboard is named (a `+` stands for the command's comma, as in
+# HOTHUB) and unplugged by its name. It was found by QEMU's place for
+# devices without one, /machine/peripheral-anon/device[1], after the
+# disk; full-1219's unnamed virtconsole (vconsole-2) took a place there
+# too, and the boot unplugged it instead (mailbox 384).
+HOTPLUG="!device_add,usb-kbd+id=hotkbd see:keys,from,0627:0001 $(keys 'echo the late one') ret ~ !device_del,hotkbd see:unplugged $(keys 'echo ps2 again') ret ~"
 boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
     "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -drive if=none,id=stick2,format=raw,file=$DISK.stick2 -device usb-storage,bus=xhci.0,drive=stick2 -device usb-ccid,bus=xhci.0 -device usb-hub,bus=xhci.0 -chardev file,id=usbser,path=$LOG.usbserial -device usb-serial,bus=xhci.0,chardev=usbser" &
 boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick -device usb-tablet,bus=xhci.0,port=2.2 -netdev user,id=usbnet0 -device usb-net,bus=xhci.0,port=2.3,netdev=usbnet0,mac=52:54:00:12:34:58" &
