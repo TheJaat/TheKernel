@@ -307,8 +307,8 @@ static void loading_checks(void)
     /* AT_HWCAP (hwcap-1, the kernel's CPU_FEATURES), in Linux's bits: on
        x86_64 CPUID leaf 1's EDX, as Linux gives it; on AArch64 at least
        FP, ASIMD and CPUID (bits 0, 1, 11), never SVE (22) or pointer
-       authentication (30, 31). One check( line for both: the test counts
-       them in this file. */
+       authentication (30, 31). One call of the checker for both: the test
+       counts the calls in this file. */
     unsigned long hwcap = getauxval(AT_HWCAP);
 #if defined(__x86_64__)
     unsigned int eax, ebx, ecx, edx;
