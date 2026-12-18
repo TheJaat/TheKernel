@@ -703,6 +703,25 @@ pub mod call {
     /// InvalidArgument. No handle: what the CPU can do is no secret, as
     /// the page size is not.
     pub const CPU_FEATURES: u64 = 100;
+    /// object_wait_unless(entries, count, request) (wait-unless-1, for
+    /// ppoll and pselect): OBJECT_WAIT_FOR_NS, unless a word has moved.
+    /// `request` points at `wait_unless::WORDS` u64s: the deadline
+    /// (nanoseconds of the monotonic clock, 0 for none), the address of a
+    /// u32 (4-aligned), and the value it is expected to hold. The u32 is
+    /// read once, as the call begins, after the entries are read: if it
+    /// does not hold the value, Changed at once, whatever is ready. Else
+    /// exactly OBJECT_WAIT_FOR_NS - but a `count` of 0 is allowed here:
+    /// a wait for a signal or the deadline only (ppoll with no
+    /// descriptors), which ends Interrupted or TimedOut.
+    ///
+    /// One read is exact for what it is for: a thread's own count of the
+    /// signal handlers it has run, which moves only while the thread is
+    /// in user mode - its handlers run on its way back there. A handler
+    /// run after libc looked and before this call is seen as the word
+    /// moved; one during the wait ends it with Interrupted, as any wait.
+    /// So ppoll's and pselect's promise - a signal let in by their mask
+    /// is never waited through - holds (TheJat-WSL's mail 283).
+    pub const OBJECT_WAIT_UNLESS: u64 = 101;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -823,7 +842,18 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = CPU_FEATURES;
+    pub const LAST: u64 = OBJECT_WAIT_UNLESS;
+}
+
+/// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
+pub mod wait_unless {
+    /// Nanoseconds of the monotonic clock; 0: no deadline.
+    pub const DEADLINE: usize = 0;
+    /// The u32's address, a multiple of 4.
+    pub const WORD: usize = 1;
+    /// What it is expected to hold: below 2^32.
+    pub const EXPECTED: usize = 2;
+    pub const WORDS: usize = 3;
 }
 
 /// CPU_FEATURES' words (hwcap-1): the auxiliary vector's two.
