@@ -40,6 +40,22 @@ static APPLIED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// handed over with PERF_STATES; 0 leaves the CPU's own. Applied with
 /// the preference, by each CPU at its tick.
 static HWP_MAX: AtomicU8 = AtomicU8::new(0);
+/// The CPU's speed cap (energy-cap-1): abi::energy::CAP_PERCENT's
+/// word, 1..=100, 100 none. Set by the `power` service (passive
+/// cooling, `_TPC`); the governor's ceiling on its P-state choice
+/// (`cap`), and under HWP part of HWP's maximum, applied by each CPU
+/// at its tick as the preference is.
+static CAP: AtomicU8 = AtomicU8::new(100);
+/// Whether a cap was ever applied under HWP: lifting it must then put
+/// HWP's maximum back up (to `_PPC`'s, or the CPU's highest), where
+/// before any cap the maximum is left as the firmware set it.
+static CAPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The CPU's speed cap in percent, 1..=100 (energy-cap-1): the
+/// governor's ceiling (`kernel64::perf::governor::capped`).
+pub fn cap() -> u32 {
+    u32::from(CAP.load(Ordering::Relaxed))
+}
 
 /// The profile in force (abi::energy::PROFILE_*): the CPU speed's
 /// policy is chosen from it (K157, perf::governor).
@@ -92,7 +108,11 @@ pub fn on_tick(now: u64) {
         APPLIED[cpu].store(set, Ordering::Relaxed);
         if HWP.load(Ordering::Relaxed) != 0 {
             if let Some(profile) = Profile::from_number(PROFILE.load(Ordering::Relaxed)) {
-                arch::energy::set_hwp(profile.epp(), u32::from(HWP_MAX.load(Ordering::Relaxed)));
+                // HWP's maximum: `_PPC`'s, under the cap (energy-cap-1)
+                // - worked out against this CPU's own highest ratio.
+                let ppc = u32::from(HWP_MAX.load(Ordering::Relaxed));
+                let max = kernel64::perf::hwp_ceiling(arch::energy::hwp_highest(), ppc, cap(), CAPPED.load(Ordering::Relaxed));
+                arch::energy::set_hwp(profile.epp(), max);
             }
         }
     }
@@ -130,10 +150,39 @@ pub fn set_hwp_max(ratio: u8) {
     SET.fetch_add(1, Ordering::Release);
 }
 
-/// Sets the profile (abi::energy::PROFILE_*); each CPU applies it at
-/// its next tick. False for a number that is none.
+/// The cap set (energy-cap-1): 1..=100, 100 none. Each CPU takes it
+/// at its next tick - the governor at its next window (within its
+/// window of a few milliseconds: `choose` bounds every choice by it),
+/// HWP's maximum with the preference. Said once per change.
+fn set_cap(percent: u64) {
+    let percent = percent.clamp(1, 100) as u8;
+    let s = STATE.lock();
+    let was = CAP.swap(percent, Ordering::Relaxed);
+    if was == percent {
+        return;
+    }
+    if percent < 100 {
+        CAPPED.store(true, Ordering::Relaxed);
+    }
+    SET.fetch_add(1, Ordering::Release);
+    // After the lock, which holds interrupts off.
+    drop(s);
+    if percent == 100 {
+        kprintln!("[energy] the CPU's speed cap lifted (was {was} %)");
+    } else {
+        kprintln!("[energy] the CPU's speed capped at {percent} % of its fastest (power: passive cooling or the firmware's throttling limit)");
+    }
+}
+
+/// Sets the profile (abi::energy::PROFILE_*), or the cap (CAP_SET |
+/// percent, energy-cap-1); each CPU applies it at its next tick. False
+/// for a number that is none.
 pub fn set_profile(n: u64) -> bool {
     use abi::energy::*;
+    if n & !CAP_MASK == CAP_SET {
+        set_cap(cap_percent(n));
+        return true;
+    }
     let mut s = STATE.lock();
     match n {
         PROFILE_AUTO => s.auto = true,
@@ -229,5 +278,6 @@ pub fn info() -> [u64; abi::energy::WORDS] {
         PROFILE.load(Ordering::Relaxed),
         u64::from(HWP.load(Ordering::Relaxed)),
         flags(),
+        u64::from(CAP.load(Ordering::Relaxed)),
     ]
 }

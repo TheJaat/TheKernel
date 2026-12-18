@@ -16,7 +16,7 @@ use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 /// The choice of each CPU's speed from its load (Track A's half).
 pub mod governor;
-pub use governor::{choose, Change, Policy, GOVERNOR};
+pub use governor::{capped, choose, Change, Policy, GOVERNOR};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
@@ -153,6 +153,32 @@ pub fn with_hwp_max(request: u64, capabilities: u64, ratio: u32) -> u64 {
     let minimum = (request & 0xFF) as u32;
     let max = ratio.min(highest).max(lowest).max(minimum);
     (request & !(0xFF << 8)) | (u64::from(max) << 8)
+}
+
+/// HWP's maximum ratio under the speed cap (energy-cap-1): `ppc` is
+/// `_PPC`'s ratio (0: none handed over), `highest` the CPU's highest
+/// (IA32_HWP_CAPABILITIES' bits 7:0), `percent` the cap (1..=100, 100
+/// none). Capped: `percent` of the highest - rounded down, at or under
+/// the cap - and never over `_PPC`'s; the CPU's lowest is kept by
+/// `with_hwp_max`. Not capped: `_PPC`'s, or 0 (the maximum left as the
+/// firmware set it) unless a cap was applied before (`capped_before`):
+/// then the highest, so that lifting the cap gives the speed back.
+pub fn hwp_ceiling(highest: u32, ppc: u32, percent: u32, capped_before: bool) -> u32 {
+    if percent >= 100 {
+        return if ppc != 0 {
+            ppc
+        } else if capped_before {
+            highest
+        } else {
+            0
+        };
+    }
+    if highest == 0 {
+        // No highest known: nothing to take a share of - _PPC's alone.
+        return ppc;
+    }
+    let cap = (highest * percent / 100).max(1);
+    if ppc != 0 { cap.min(ppc) } else { cap }
 }
 
 /// The table, published for the scheduler: a sequence count, the limit
@@ -330,6 +356,29 @@ mod tests {
 
     fn e(mhz: u32, ratio: u32) -> Entry {
         Entry { mhz, control: ratio << 8, latency_us: 10, power_mw: 0 }
+    }
+
+    #[test]
+    fn the_cap_lowers_hwps_maximum() {
+        // No cap, never capped: _PPC's, or left as it is (0).
+        assert_eq!(hwp_ceiling(40, 30, 100, false), 30);
+        assert_eq!(hwp_ceiling(40, 0, 100, false), 0);
+        // A cap lifted: _PPC's again, or the highest back.
+        assert_eq!(hwp_ceiling(40, 30, 100, true), 30);
+        assert_eq!(hwp_ceiling(40, 0, 100, true), 40);
+        // Capped: a share of the highest, rounded down.
+        assert_eq!(hwp_ceiling(40, 0, 50, true), 20);
+        assert_eq!(hwp_ceiling(45, 0, 33, true), 14);
+        // Never over _PPC's.
+        assert_eq!(hwp_ceiling(40, 15, 50, true), 15);
+        assert_eq!(hwp_ceiling(40, 25, 50, true), 20);
+        // Never 0 (which would mean "left as it is"): at least 1, and
+        // with_hwp_max keeps the CPU's lowest.
+        assert_eq!(hwp_ceiling(40, 0, 1, true), 1);
+        // No highest known: _PPC's alone, never a guess.
+        assert_eq!(hwp_ceiling(0, 0, 50, true), 0);
+        assert_eq!(hwp_ceiling(0, 12, 50, true), 12);
+        assert_eq!(with_hwp_max(0x0808, 0x0800_0028, 1) >> 8 & 0xFF, 8);
     }
 
     fn table() -> [Entry; 4] {

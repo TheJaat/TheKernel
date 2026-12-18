@@ -2159,6 +2159,13 @@ pub fn machine_info(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
 /// first unless `profile` is abi::energy::KEEP.
 pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error> {
     require_system(system)?;
+    // The speed cap (energy-cap-1) is thermal protection, not a
+    // preference: only the power service's handle (rights::POWER) sets
+    // it - `top` and `ps`, which may set a profile, may not lift a cap
+    // that holds a hot CPU down.
+    if profile & !abi::energy::CAP_MASK == abi::energy::CAP_SET {
+        require_system_power(system)?;
+    }
     if profile != abi::energy::KEEP && !crate::energies::set_profile(profile) {
         return Err(Error::InvalidArgument);
     }

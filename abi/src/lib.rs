@@ -911,13 +911,35 @@ pub mod perf {
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there
 /// is none (ABSENT_*, 0 if there is), the package's and the cores'
 /// energy since boot in microjoules, the last second's power of each in
-/// milliwatts, the profile, and whether the CPU takes a speed
-/// preference (HWP: 1).
+/// milliwatts, the profile, whether the CPU takes a speed preference
+/// (HWP: 1), the flags, and the CPU's speed cap in percent
+/// (energy-cap-1).
 pub mod energy {
     /// The words: source, why none, package and cores microjoules,
-    /// package and cores milliwatts, the profile in force, HWP, and
-    /// `FLAG_*` (thermal-1).
-    pub const WORDS: usize = 9;
+    /// package and cores milliwatts, the profile in force, HWP,
+    /// `FLAG_*` (thermal-1), and CAP_PERCENT (energy-cap-1) - added at
+    /// the end, so a reader of the first nine reads as before; the
+    /// longer reply's idle counters follow all WORDS.
+    pub const WORDS: usize = 10;
+    /// Where the cap is (energy-cap-1, agreed with TheJat-WSL, mail
+    /// 299): the fastest the CPU may run, in percent of its fastest
+    /// speed, 1..=100 - 100 is no cap. Set by the `power` service from
+    /// passive cooling (ACPI's passive formula) and the firmware's
+    /// T-state limit (`_TPC`); the kernel holds every CPU's P-state (or
+    /// HWP's maximum) at or under it.
+    pub const CAP_PERCENT: usize = 9;
+    /// ENERGY_INFO's `profile` that sets the cap: `CAP_SET | percent`,
+    /// the percent in the low byte - 0 taken as 100 (no cap), over 100
+    /// as 100. Any other bit set: InvalidArgument. Only with the
+    /// system handle's rights::POWER (the power service's): AccessDenied
+    /// otherwise.
+    pub const CAP_SET: u64 = 0x100;
+    pub const CAP_MASK: u64 = 0xFF;
+    /// The cap `CAP_SET | v` asks for: 1..=100.
+    pub const fn cap_percent(v: u64) -> u64 {
+        let v = v & CAP_MASK;
+        if v == 0 || v > 100 { 100 } else { v }
+    }
     pub const SOURCE_NONE: u64 = 0;
     /// Intel's RAPL MSRs.
     pub const SOURCE_INTEL: u64 = 1;

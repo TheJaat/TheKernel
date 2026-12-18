@@ -74,6 +74,14 @@ pub fn set_perf_ctl(control: u32) {
     unsafe { super::mmu::write_msr(msr, (super::mmu::read_msr(msr) & !0xFFFF) | u64::from(control & 0xFFFF)) }
 }
 
+/// This CPU's highest HWP ratio (IA32_HWP_CAPABILITIES' bits 7:0):
+/// what the speed cap (energy-cap-1) takes its share of. Only where
+/// `energy::hwp` said so (the MSR is there only then).
+pub fn hwp_highest() -> u32 {
+    // SAFETY: CPUID leaf 6 said HWP is there; the caller checks.
+    (unsafe { super::mmu::read_msr(kernel64::perf::IA32_HWP_CAPABILITIES) } & 0xFF) as u32
+}
+
 /// This CPU's HWP request: the preference `epp`, and the maximum
 /// performance `max` (a ratio; 0: left as it is). HWP turned on first
 /// if it is off. Only where `energy::hwp` said so.
