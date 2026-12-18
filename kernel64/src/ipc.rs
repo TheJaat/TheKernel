@@ -1628,7 +1628,20 @@ pub fn memory_compose(pieces: u64, count: u64) -> Result<u64, Error> {
 }
 
 /// call::MEMORY_SEAL (J58): a memory object read-only for good.
+///
+/// One sealed already is answered Ok through any handle to it, WRITE or
+/// not: sealing it again changes nothing, so asks for no right. A shared
+/// image's holder has no WRITE (taaj::images hands out READ copies,
+/// images-1), and the signature check seals what it is about to hash -
+/// refused, every kept program was "not signed" and started without its
+/// names (full-1220's boot64). An object not yet sealed still needs
+/// WRITE: sealing it takes its writers' right away.
 pub fn memory_seal(handle: Handle) -> Result<u64, Error> {
+    if let Ok(Object::Memory(object)) = me()?.handles.lock().get(handle, Rights(0)) {
+        if object.sealed() {
+            return Ok(0);
+        }
+    }
     let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
