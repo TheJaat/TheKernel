@@ -104,9 +104,17 @@ pub fn beat() {
     if NMI_WANTED.load(Ordering::Relaxed) {
         crate::arch::watchdog::nmi_arm_here(cpu);
     }
-    #[cfg(feature = "fault-hang")]
+    #[cfg(all(feature = "fault-hang", not(feature = "fault-hang-all")))]
     if cpu != 0 && HANG_WANTED.swap(false, Ordering::AcqRel) {
         hang_here();
+    }
+    // Every CPU that ticks hangs (nmi-watchdog-2) - before `look`, so no
+    // CPU that ticks can find the others hung: the beats see nothing, and
+    // only the counters' NMIs are left to find it. A CPU whose ticks are
+    // stopped (idle) does not look either, and joins at its next tick.
+    #[cfg(feature = "fault-hang-all")]
+    if HANG_WANTED.load(Ordering::Acquire) {
+        hang_here_all();
     }
     let due = NEXT_LOOK.load(Ordering::Relaxed);
     if now >= due && NEXT_LOOK.compare_exchange(due, now + LOOK_MS, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
@@ -264,17 +272,37 @@ static HANG_WANTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "fault-hang")]
 pub fn hang_soon() {
-    kprintln!("[test] a CPU other than 0 hangs at its next tick, for the watchdog to find");
+    if cfg!(feature = "fault-hang-all") {
+        kprintln!("[test] every CPU hangs at its next tick, its interrupts off: no beat is left, for the NMI watchdog to find");
+    } else {
+        kprintln!("[test] a CPU other than 0 hangs at its next tick, for the watchdog to find");
+    }
     HANG_WANTED.store(true, Ordering::Release);
 }
 
 /// The test of K223 (`fault-hang`): this CPU spins with its interrupts
 /// off, as a kernel bug would, for the watchdog to find.
-#[cfg(feature = "fault-hang")]
+#[cfg(all(feature = "fault-hang", not(feature = "fault-hang-all")))]
 #[inline(never)] // its name in the record: the test looks for it
 fn hang_here() -> ! {
     crate::arch::disable_interrupts();
     kprintln!("[test] CPU {} hangs now, its interrupts off, for the watchdog to find", crate::arch::cpu());
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// The test of nmi-watchdog-2 (`fault-hang-all`): every CPU that ticks
+/// spins here with its interrupts off - a hang of the whole machine, as
+/// a deadlock between CPUs that each turned interrupts off would be. No
+/// CPU beats any more, so none looks: only each CPU's performance-counter
+/// NMI can find it (`on_nmi`). Its name holds `hang_here`, which the
+/// record must show.
+#[cfg(feature = "fault-hang-all")]
+#[inline(never)] // its name in the record: the test looks for it
+fn hang_here_all() -> ! {
+    crate::arch::disable_interrupts();
+    kprintln!("[test] CPU {} hangs now, its interrupts off, with every CPU that ticks, for the NMI watchdog to find", crate::arch::cpu());
     loop {
         core::hint::spin_loop();
     }
