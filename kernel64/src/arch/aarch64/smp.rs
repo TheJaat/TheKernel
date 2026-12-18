@@ -39,6 +39,12 @@ pub fn mpidr_of(cpu: usize) -> Option<u64> {
     (cpu < started()).then(|| MPIDRS[cpu].load(Ordering::Relaxed))
 }
 
+/// Each CPU's kind, by the kernel's number for it (K255): an efficiency
+/// core of a big.LITTLE machine, by the device tree's capacities. Set by
+/// `start`, which has the tree; told to the scheduler by `release`,
+/// after `threads::init`, which is when the scheduler is there to tell.
+static EFFICIENT: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
 /// How many CPUs the kernel started, the boot CPU among them.
 pub fn started() -> usize {
     OTHERS.load(Ordering::Acquire) + 1
@@ -328,6 +334,14 @@ pub unsafe fn start(machine: &Machine) {
         return;
     }
     kprintln!("[smp] {awake} CPUs awake: CPU {others} started by the firmware (PSCI {major}.{minor}, asked by {by})");
+    // Which of the CPUs that woke are efficiency cores (K255): matched
+    // by MPIDR, since CPU n is the nth to answer, not the tree's nth.
+    let names: alloc::vec::Vec<u64> = MPIDRS[..awake].iter().map(|mpidr| mpidr.load(Ordering::Relaxed)).collect();
+    if let Some(kinds) = kernel64::topology::efficiency_by_capacity(machine.cpus(), machine.capacities(), &names) {
+        for (cpu, efficient) in kinds.into_iter().enumerate() {
+            EFFICIENT[cpu].store(efficient, Ordering::Relaxed);
+        }
+    }
     count_together(awake);
 }
 
@@ -345,12 +359,6 @@ fn wait_for(from: usize) -> bool {
     STATE.compare_exchange(from, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err()
 }
 
-/// Lets the started CPUs into the scheduler: gives it an idle thread
-/// for each, and tells them. Returns when every one has its timer
-/// running. Before this they wait; after it, any thread may run on any
-/// of them.
-///
-/// Called once by the boot CPU, after `threads::init`.
 /// Which CPUs share a core (K256), from each one's `MPIDR_EL1`: told to
 /// the scheduler only if the register says there are hardware threads.
 fn topology(cpus: usize) {
@@ -370,6 +378,29 @@ fn topology(cpus: usize) {
     kprintln!("[smp] topology: {cpus} CPUs on {} cores (MPIDR_EL1's MT bit); an idle core is chosen before an idle sibling", cores.len());
 }
 
+/// The CPUs' kinds on a big.LITTLE machine (K255), told to the
+/// scheduler as x86 tells it CPUID 0x1A's: a woken thread goes to an
+/// idle core of its kind first. Only when both kinds are among the
+/// CPUs that started - if every big core failed to start, there is no
+/// choice to make and nothing is said.
+fn kinds(cpus: usize) {
+    let efficient: alloc::vec::Vec<bool> = EFFICIENT[..cpus].iter().map(|flag| flag.load(Ordering::Relaxed)).collect();
+    let efficiency = efficient.iter().filter(|&&flag| flag).count();
+    if efficiency == 0 || efficiency == cpus {
+        return;
+    }
+    for (cpu, &flag) in efficient.iter().enumerate() {
+        crate::threads::set_efficiency(cpu, flag);
+    }
+    kprintln!("[smp] hybrid CPU: {} performance and {efficiency} efficiency cores (the device tree's capacity-dmips-mhz); background threads go to efficiency cores first, the rest to performance cores", cpus - efficiency);
+}
+
+/// Lets the started CPUs into the scheduler: gives it an idle thread
+/// for each, and tells them. Returns when every one has its timer
+/// running. Before this they wait; after it, any thread may run on any
+/// of them.
+///
+/// Called once by the boot CPU, after `threads::init`.
 pub fn release() {
     let others = OTHERS.load(Ordering::Acquire);
     if others == 0 {
@@ -377,6 +408,7 @@ pub fn release() {
     }
     crate::threads::add_cpus(others);
     topology(others + 1);
+    kinds(others + 1);
     RELEASED.store(true, Ordering::Release);
     let mut waited = 0;
     while IDLING.load(Ordering::Acquire) < others && waited < START_TIMEOUT_US {

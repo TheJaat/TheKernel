@@ -544,6 +544,12 @@ pub struct Machine<'a> {
     /// Each CPU's identifier (what its `MPIDR_EL1` register reads).
     pub cpus: CpuIds,
     pub cpu_count: usize,
+    /// Each CPU's `capacity-dmips-mhz` (K255), by its place in `cpus`:
+    /// how much work it does per MHz, relative to the others - the big
+    /// cores of a big.LITTLE machine give the largest number. None
+    /// where the CPU's node does not say (Linux's binding,
+    /// `cpu/cpu-capacity.txt`; read by `topology::efficiency_by_capacity`).
+    pub capacities: CpuCapacities,
     pub serial: Option<Serial>,
     pub interrupt_controller: Option<InterruptController>,
     /// The interrupt numbers of the CPU's four timers, in the tree's
@@ -624,6 +630,17 @@ pub struct CpuIds(pub [u64; Machine::CPUS_MAX]);
 impl Default for CpuIds {
     fn default() -> CpuIds {
         CpuIds([0; Machine::CPUS_MAX])
+    }
+}
+
+/// The CPUs' capacities, by place in `CpuIds` - an array of its own type
+/// for the same reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuCapacities(pub [Option<u32>; Machine::CPUS_MAX]);
+
+impl Default for CpuCapacities {
+    fn default() -> CpuCapacities {
+        CpuCapacities([None; Machine::CPUS_MAX])
     }
 }
 
@@ -939,6 +956,7 @@ impl<'a> Machine<'a> {
                     if let Some(id) = node.reg().next() {
                         if let Some(slot) = machine.cpus.0.get_mut(machine.cpu_count) {
                             *slot = id.start;
+                            machine.capacities.0[machine.cpu_count] = node.number("capacity-dmips-mhz");
                         }
                         machine.cpu_count += 1;
                     }
@@ -1278,6 +1296,11 @@ impl<'a> Machine<'a> {
 
     pub fn cpus(&self) -> &[u64] {
         &self.cpus.0[..self.cpu_count.min(Machine::CPUS_MAX)]
+    }
+
+    /// Each kept CPU's `capacity-dmips-mhz`, in the order of `cpus()`.
+    pub fn capacities(&self) -> &[Option<u32>] {
+        &self.capacities.0[..self.cpu_count.min(Machine::CPUS_MAX)]
     }
 }
 
@@ -1784,6 +1807,61 @@ pub(crate) mod tests {
         let machine = Machine::read(&Tree::new(&blob).unwrap());
         assert_eq!(machine.cpu_count, 20);
         assert_eq!(machine.cpus(), (0..20).collect::<Vec<u64>>(), "all twenty, not the first sixteen");
+    }
+
+    /// A tree of CPUs with these MPIDRs and `capacity-dmips-mhz` values
+    /// (None: the property left out), read as the kernel reads it.
+    fn cpus_with_capacities(cpus: &[(u32, Option<u32>)]) -> (Vec<u64>, Vec<Option<u32>>) {
+        let mut builder = Builder::new().begin("").begin("cpus").cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+        for &(id, capacity) in cpus {
+            builder = builder.begin(&format!("cpu@{id:x}")).text("device_type", &["cpu"]).cells("reg", &[id]);
+            if let Some(capacity) = capacity {
+                builder = builder.cells("capacity-dmips-mhz", &[capacity]);
+            }
+            builder = builder.end();
+        }
+        let blob = builder.end().end().blob();
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        (machine.cpus().to_vec(), machine.capacities().to_vec())
+    }
+
+    #[test]
+    fn a_big_little_tree_names_its_efficiency_cores() {
+        use crate::topology::{big_capacity, efficiency_by_capacity};
+        // 4+4 as a phone's SoC lists them: four little cores (Aff1 = 0,
+        // 446) before four big ones (Aff1 = 1, 1024).
+        let tree: Vec<(u32, Option<u32>)> = (0..4).map(|n| (n, Some(446))).chain((0..4).map(|n| (0x100 + n, Some(1024)))).collect();
+        let (listed, capacities) = cpus_with_capacities(&tree);
+        assert_eq!(capacities, [Some(446), Some(446), Some(446), Some(446), Some(1024), Some(1024), Some(1024), Some(1024)]);
+        assert_eq!(big_capacity(&capacities), Some(1024));
+        // Booted on a big core (its MPIDR with bit 31 set, as the
+        // register reads), the others numbered in the order they
+        // answered: the kinds follow the CPUs, not the tree's order.
+        let started = [0x8000_0101, 0x0, 0x100, 0x1, 0x2, 0x3, 0x102, 0x103];
+        assert_eq!(
+            efficiency_by_capacity(&listed, &capacities, &started),
+            Some(alloc::vec![false, true, false, true, true, true, false, false])
+        );
+        // A started CPU the tree does not name: a performance core.
+        assert_eq!(efficiency_by_capacity(&listed, &capacities, &[0x100, 0x7]), Some(alloc::vec![false, false]));
+    }
+
+    #[test]
+    fn equal_missing_or_single_capacities_say_nothing_of_kinds() {
+        use crate::topology::efficiency_by_capacity;
+        let kinds = |tree: &[(u32, Option<u32>)]| {
+            let (listed, capacities) = cpus_with_capacities(tree);
+            efficiency_by_capacity(&listed, &capacities, &listed)
+        };
+        // Uniform: every CPU 1024.
+        assert_eq!(kinds(&[(0, Some(1024)), (1, Some(1024)), (2, Some(1024)), (3, Some(1024))]), None);
+        // One CPU leaves it out: all treated as equal, as Linux does.
+        assert_eq!(kinds(&[(0, Some(446)), (1, Some(446)), (0x100, Some(1024)), (0x101, None)]), None);
+        // None at all (QEMU's virt).
+        assert_eq!(kinds(&[(0, None), (1, None)]), None);
+        // A single CPU, and none.
+        assert_eq!(kinds(&[(0, Some(578))]), None);
+        assert_eq!(kinds(&[]), None);
     }
 
     #[test]

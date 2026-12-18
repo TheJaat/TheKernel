@@ -55,6 +55,48 @@ pub fn performance_first(kinds: &[CoreKind]) -> Vec<usize> {
     order
 }
 
+/// The big cores' capacity on a machine whose device tree gives each
+/// CPU's `capacity-dmips-mhz` (K255 on AArch64): the largest, when the
+/// CPUs are not all equal. None when they are, when there is no CPU,
+/// or when any CPU leaves the property out - Linux then treats every
+/// CPU as equal (1024, "partial information"), and so does this: a
+/// tree that names some CPUs only cannot say which are the big ones.
+pub fn big_capacity(capacities: &[Option<u32>]) -> Option<u32> {
+    let mut known = capacities.iter().copied();
+    let first = known.next()??;
+    let mut big = first;
+    let mut equal = true;
+    for capacity in known {
+        let capacity = capacity?;
+        big = big.max(capacity);
+        equal &= capacity == first;
+    }
+    (!equal).then_some(big)
+}
+
+/// Which started CPUs are efficiency cores, by the device tree's
+/// capacities (K255 on AArch64): those below the biggest. `listed` and
+/// `capacities` are the tree's CPUs (`Machine::cpus`, `capacities`);
+/// `started` each started CPU's MPIDR, by the kernel's number for it -
+/// the kernel numbers CPUs in the order they answered, not the tree's,
+/// so each is found in the list by its name, as `psci::plan` named it.
+/// A started CPU the list does not name counts as a performance core,
+/// as an unknown kind does on x86. None when the tree says nothing of
+/// kinds (`big_capacity`).
+pub fn efficiency_by_capacity(listed: &[u64], capacities: &[Option<u32>], started: &[u64]) -> Option<Vec<bool>> {
+    let big = big_capacity(capacities)?;
+    Some(
+        started
+            .iter()
+            .map(|&mpidr| {
+                let name = crate::psci::name(mpidr);
+                let place = listed.iter().position(|&id| crate::psci::name(id) == name);
+                place.and_then(|place| capacities.get(place).copied().flatten()).is_some_and(|capacity| capacity < big)
+            })
+            .collect(),
+    )
+}
+
 /// What ACPI's SRAT says: each processor's proximity domain (its NUMA
 /// node), and each memory range's.
 #[derive(Debug, Default, PartialEq, Eq)]
