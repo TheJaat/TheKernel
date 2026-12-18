@@ -50,13 +50,16 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     T="$LOG.$cpus.text"
     grep -aq '^== end ==$' "$T" || fail "the steps did not all run"
     for what in "on $cpus CPUs" "yield [0-9]+ ns each" "handoff [0-9]+ ns one way" "create [0-9]+ us each" \
-        "spawn [0-9]+ us each" "spawn steps: find [0-9]+ us, read [0-9]+ us, call [0-9]+ us" "wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+ us" "scale 1 thread [0-9]+ ms" \
+        "spawn [0-9]+ us each" "spawn steps: find [0-9]+ us, read [0-9]+ us, call [0-9]+ us" "images: a program file rewritten in place ran its new contents" "wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+ us" "scale 1 thread [0-9]+ ms" \
         "scale 8 threads [0-9]+ ms" "fair done" "nice done" "inherit: a child of a program at nice 7 runs at nice 7" "pinned (skipped|2 threads)" \
         "loaded wake, [0-9]+ busy at nice 0: median" "loaded wake, [0-9]+ busy at nice 10: median" "wake split(, [0-9]+ busy: same CPU median| skipped)" "realtime: FIFO and RR 1..99" "done in [0-9]+ ms"; do
         grep -aEq "schedbench: $what" "$T" || fail "no \"schedbench: $what\""
     done
     [ "$(grep -acE 'schedbench: busy 2000 ms, [0-9]+ ms cpu' "$T")" -eq 8 ] || fail "not all eight busy programs (fair, nice) reported"
     grep -aEq 'schedbench: (create|spawn) failed|spawn steps: (schedbench not found|.* could not be mapped|no pipe|the child.s times did not come)' "$T" && fail "a thread or a program could not be started, or the spawn steps could not be measured"
+    # images-1: a kept program image is never started once its file has
+    # changed (the check says the exit statuses it saw).
+    grep -aE 'schedbench: images: failed' "$T" && fail "images-1: a rewritten program file did not run its new contents (or could not be checked)"
     # K253: every check of the real-time calls says what failed.
     grep -aEq 'schedbench: realtime: .* failed' "$T" && fail "a real-time call (K253) did not do what POSIX and the ceiling say"
     # K256: a machine of hyper-threads (`QEMU_ARGS="-smp 4,sockets=1,
