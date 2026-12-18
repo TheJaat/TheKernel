@@ -1891,6 +1891,13 @@ impl Scheduler {
         // The first left is offered on, to an idling CPU only - which
         // takes it from this queue. Only when leaving idle: a busy CPU's
         // every switch does not look.
+        //
+        // This relies on `switch_to` above having run first: its
+        // `publish_current` cleared this CPU's `idling` (its current is no
+        // longer the idle thread), so `offer`, whose search starts at
+        // `cpu` itself, cannot claim this CPU and quietly ask nobody
+        // (TheJat-WSL's review, mailbox 284). Moved above the switch, it
+        // would.
         if from.idle {
             if let Some((offered, affinity)) = l.queue.first() {
                 self.offer(offered, affinity, cpu, cpu, true, false);

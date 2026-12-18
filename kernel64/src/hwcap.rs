@@ -24,8 +24,9 @@ pub fn word(which: u64) -> Result<u64, Error> {
 /// (a program's `wrfsbase` faults: context.rs), so 0.
 #[cfg(target_arch = "x86_64")]
 fn words() -> [u64; 2] {
-    // SAFETY: CPUID leaf 1 exists on every x86_64 CPU, and reads only.
-    let edx = unsafe { core::arch::x86_64::__cpuid(1) }.edx;
+    // Safe to call in this Rust (it needs no `unsafe`): CPUID leaf 1
+    // exists on every x86_64 CPU, and reads only.
+    let edx = core::arch::x86_64::__cpuid(1).edx;
     [u64::from(edx), 0]
 }
 
