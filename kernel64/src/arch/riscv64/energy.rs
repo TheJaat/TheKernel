@@ -17,6 +17,11 @@ pub fn read(_source: Source) -> (u64, u64, u64) {
 
 pub fn set_hwp(_epp: u8, _max: u32) {}
 
+/// No HWP here (energy-cap-1's share is of nothing).
+pub fn hwp_highest() -> u32 {
+    0
+}
+
 /// Never asked for: no P-state table is taken here (perf-loop-1; added
 /// at night-b14's merge, as AArch64's).
 pub fn set_perf_ctl(_control: u32) {}

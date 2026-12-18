@@ -123,6 +123,24 @@ pub fn window_ns(entries: &[Entry]) -> u64 {
     longest_us.saturating_mul(1_000_000).clamp(WINDOW_MIN_NS, WINDOW_MAX_NS)
 }
 
+/// The limit under the speed cap (energy-cap-1): the fastest entry at
+/// or under `percent` of the table's fastest speed, never faster than
+/// `limit` (_PPC). As Linux's ACPI passive cooling caps cpufreq's
+/// maximum at a share of the table's fastest (turbo's entry, where the
+/// table has one); none that slow - the slowest. 100 (or more): the
+/// limit as it is. The answer is in `[limit, last]`, so `choose` and
+/// the boost stay under it.
+pub fn capped(entries: &[Entry], limit: usize, percent: u32) -> usize {
+    let Some(first) = entries.first() else { return limit };
+    let last = entries.len() - 1;
+    let limit = limit.min(last);
+    if percent >= 100 {
+        return limit;
+    }
+    let most = u64::from(first.mhz) * u64::from(percent);
+    (limit..entries.len()).find(|&n| u64::from(entries[n].mhz) * 100 <= most).unwrap_or(last)
+}
+
 /// The fastest entry `policy` lets the CPU run at: `limit` (_PPC), or
 /// for saver the middle of `[limit, last]` (rounded towards the slower).
 fn fastest(entries: &[Entry], limit: usize, policy: Policy) -> usize {
@@ -383,6 +401,35 @@ mod tests {
         assert_eq!(choose(FULL / 2, 99, &t, 1, Policy::Balanced), 2);
         // More than FULL counts as FULL.
         assert_eq!(choose(FULL * 3, 1, &t, 0, Policy::Balanced), 0);
+    }
+
+    #[test]
+    fn the_cap_lowers_the_limit_to_a_share_of_the_fastest() {
+        let t = table();
+        // No cap: the limit as it is (past the end: the last).
+        assert_eq!(capped(&t, 0, 100), 0);
+        assert_eq!(capped(&t, 2, 100), 2);
+        assert_eq!(capped(&t, 9, 100), 4);
+        assert_eq!(capped(&t, 1, 250), 1);
+        // 99% of 2601 is 2574.99: turbo and 2600 are over it - 2000.
+        assert_eq!(capped(&t, 0, 99), 2);
+        // 77% is 2002.77: 2000 is under it.
+        assert_eq!(capped(&t, 0, 77), 2);
+        // 76% is 1976.76: 1400.
+        assert_eq!(capped(&t, 0, 76), 3);
+        // 800 is 30.76% of 2601: under a 31% cap, so allowed.
+        assert_eq!(capped(&t, 0, 31), 4);
+        // Under the slowest: the slowest (the cap cannot stop the CPU).
+        assert_eq!(capped(&t, 0, 1), 4);
+        // The cap never raises a lower _PPC limit.
+        assert_eq!(capped(&t, 3, 99), 3);
+        // No table: the limit as given.
+        assert_eq!(capped(&[], 2, 50), 2);
+        // The governor stays under it: fully busy at 800 with a 76% cap
+        // climbs to 1400 and no further; performance takes the cap.
+        let limit = capped(&t, 0, 76);
+        assert_eq!(choose(FULL, 3, &t, limit, Policy::Balanced), 3);
+        assert_eq!(choose(0, 4, &t, limit, Policy::Performance), 3);
     }
 
     #[test]

@@ -649,7 +649,11 @@ fn choose_speed(cpu: usize, now: u64) {
     // The version before the table: a table published in between is
     // seen as new at the next look, never an old one as new.
     let version = perf::TABLE.version();
-    let table = perf::TABLE.try_read().map(|(entries, count, limit)| (entries, count, limit, version));
+    // The limit (_PPC) lowered under the speed cap (energy-cap-1:
+    // passive cooling, the firmware's throttling limit) - read afresh
+    // each window, so a new cap holds within one.
+    let cap = crate::energies::cap();
+    let table = perf::TABLE.try_read().map(|(entries, count, limit)| (entries, count, perf::capped(&entries[..count.min(entries.len())], limit, cap), version));
     let policy = perf::Policy::from_profile(crate::energies::profile());
     match perf::GOVERNOR.decide(cpu, now, table, policy) {
         Some(perf::Change::To { index, control }) => {
