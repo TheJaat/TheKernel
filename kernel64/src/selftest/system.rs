@@ -197,14 +197,18 @@ fn offline_and_back(cpus: usize) {
     kprintln!("[selftest] CPU {last} taken offline and back (K256): {how}; none of {} spinning threads ran on it for 50 ticks, and it ran one again after; CPU 0 and a pinned thread refused", 2 * cpus);
 }
 
-/// K72: a CPU with nothing to run stops its ticks. Over 50 ticks of a
+/// K72: a CPU with nothing to run stops its ticks. Over 20 ticks of a
 /// machine with nothing else to do, each CPU but 0 (which keeps the
 /// time) is interrupted by its timer a few times at most - for this
-/// thread's own sleep, if it is that CPU's - not 50. Allowed: half.
+/// thread's own sleep, if it is that CPU's - not 20. Allowed: half.
 /// Ten tries, the busiest CPU of each, the quietest try counted: a
 /// service starting meanwhile keeps a CPU busy, and busy it ticks.
+///
+/// 20 ticks, not 50 (K259, boot-10): an idle CPU takes 1-3 timer
+/// interrupts in either, a ticking one all of them, so 20 tells the two
+/// apart as surely - and every full boot waited 0.5 s here; now 0.2 s.
 fn idle_cpus_stop_ticking(cpus: usize) {
-    const TICKS: u64 = 50;
+    const TICKS: u64 = 20;
     let mut best = u64::MAX;
     for _ in 0..10 {
         let before: Vec<u64> = (1..cpus).map(threads::timer_interrupts_on).collect();
@@ -249,11 +253,6 @@ pub fn wakeups() {
     };
 
     let per_microsecond = arch::clock_hz() / 1_000_000;
-    let spin_until = |tsc: u64| {
-        while arch::clock() < tsc {
-            core::hint::spin_loop();
-        }
-    };
     let pokes = interrupts::pokes();
     let mut times: Vec<u64> = Vec::with_capacity(ROUNDS);
     // Rounds woken while another CPU idled. Only those need an interrupt:
@@ -265,13 +264,15 @@ pub fn wakeups() {
     // "only 0" did on AArch64 in the night of 2026-12-01).
     let mut judged = 0usize;
     for round in 1..=ROUNDS {
-        // Long enough for the sleeper to be asleep and off its CPU.
-        threads::sleep(2);
-        // The sleep ends on a tick. Every CPU's timer keeps its own
-        // fixed distance from that tick, so without this wait - a
-        // different part of the 10 ms each round - one lucky distance
-        // would make every round look quick.
-        spin_until(arch::clock() + (round as u64 * 37 % 10) * 1000 * per_microsecond);
+        // A millisecond for the sleeper to be asleep and off its CPU (it
+        // waits again within microseconds of answering), and a different
+        // part of the 10 ms tick each round: without that, one lucky
+        // distance from the tick, which every CPU's timer keeps, could
+        // make every round look quick. One exact sleep for both (K259,
+        // boot-10): this was `sleep(2)` - to the second tick ahead,
+        // 10-20 ms - then a spin for the round's part, about 20 ms a
+        // round and 0.8 s of every full boot; now about 5.5 ms a round.
+        threads::sleep_until_ns(threads::now_ns() + (1 + round as u64 * 37 % 10) * 1_000_000);
         // Another CPU idling, waited for a little (up to 2 ms): then this
         // round is one an interrupt must start. This thread's CPU asked
         // each round: its sleep may have ended on another.
