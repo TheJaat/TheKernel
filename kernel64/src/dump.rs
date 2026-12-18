@@ -105,6 +105,9 @@ pub fn dump() -> Result<(), abi::Error> {
 
 /// `dump`, saying who asked (`why`): the keys, or the watchdog (K223).
 pub fn dump_for(why: &str) -> Result<(), abi::Error> {
+    // The log's tail on the serial line first, and the dump there too
+    // (K280): not left to a log service that may be what is stuck.
+    crate::console::take_back_for_dump();
     if BUSY.swap(true, Ordering::AcqRel) {
         return Err(abi::Error::QueueFull);
     }

@@ -94,13 +94,28 @@ if [ -n "${UEFI:-}" ]; then
 else
     set -- -kernel "$IMAGE"
 fi
+# The log on a virtio console too (K280) - only when TAAJ_VCONSOLE=1.
+# Not by default, unlike the PC's boots: emulated, a PL011 write costs no
+# VM exit, so there is little to win; QEMU's transports in memory are
+# version 1 unless `-global virtio-mmio.force-legacy=false` (which moves
+# the disks to the modern interface too), and vconsole drives version 2
+# only; and aarch64-test counts the devices it gives each machine.
+# virtio-serial-device, in memory, as the disks here are; its own
+# character device appending to LOG, as the serial port's output does
+# (`>>` and `append=on` below): each write whole, in order. Last on the
+# command line, so the other devices keep their places.
+if [ "${TAAJ_VCONSOLE:-0}" != 1 ]; then
+    CONSOLE_ARGS=""
+else
+    CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-device,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0"
+fi
 SCREEN=${SCREEN:-}
 QMP="$LOG.qmp"
 if [ -n "$SCREEN" ]; then
     rm -f "$QMP" "$LOG.ppm"
     qemu-system-aarch64 -M "virt$MACHINE" -cpu "${CPU:-cortex-a72}" -m "${MEMORY:-512M}" \
-        -display none -no-reboot -serial "file:$LOG" -monitor none -qmp "unix:$QMP,server,nowait" \
-        "$@" ${QEMU_ARGS:-} 2> "$LOG.qemu" &
+        -display none -no-reboot -chardev "file,id=com1,path=$LOG,append=on" -serial chardev:com1 -monitor none -qmp "unix:$QMP,server,nowait" \
+        "$@" ${QEMU_ARGS:-} $CONSOLE_ARGS 2> "$LOG.qemu" &
 elif [ -n "$KEYS" ]; then
     # The serial port both ways: out to the log, in from a pipe this
     # script keeps open (QEMU would see the end of input otherwise, as
@@ -113,10 +128,10 @@ elif [ -n "$KEYS" ]; then
     MONITOR="$LOG.monitor"
     rm -f "$MONITOR" "$LOG.cpus" "$LOG.stall"
     qemu-system-aarch64 -M "virt$MACHINE" -cpu "${CPU:-cortex-a72}" -m "${MEMORY:-512M}" \
-        -display none -no-reboot -serial stdio -monitor "unix:$MONITOR,server,nowait" "$@" ${QEMU_ARGS:-} < "$FIFO" > "$LOG" 2> "$LOG.qemu" &
+        -display none -no-reboot -serial stdio -monitor "unix:$MONITOR,server,nowait" "$@" ${QEMU_ARGS:-} $CONSOLE_ARGS < "$FIFO" >> "$LOG" 2> "$LOG.qemu" &
 else
     qemu-system-aarch64 -M "virt$MACHINE" -cpu "${CPU:-cortex-a72}" -m "${MEMORY:-512M}" \
-        -display none -no-reboot -serial "file:$LOG" "$@" ${QEMU_ARGS:-} 2> "$LOG.qemu" &
+        -display none -no-reboot -chardev "file,id=com1,path=$LOG,append=on" -serial chardev:com1 "$@" ${QEMU_ARGS:-} $CONSOLE_ARGS 2> "$LOG.qemu" &
 fi
 qemu=$!
 

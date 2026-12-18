@@ -195,6 +195,10 @@ pub static VOLUMED: &[u8] = program!("volumed");
 /// The test device's driver (K27, K80): QEMU's edu, its DMA checked
 /// through the IOMMU - VT-d or AMD-Vi on the PC, the SMMUv3 on AArch64.
 pub static EDU: &[u8] = program!("edu");
+/// The virtio console's driver (K280): where logd writes the system's
+/// log under a hypervisor, a batch of lines a VM exit, instead of COM1.
+/// The PC's `virtio-serial-pci` and AArch64's `virtio-serial-device`.
+pub static VCONSOLE: &[u8] = program!("vconsole");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
 
@@ -314,6 +318,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("mixer", MIXER),
     ("volumed", VOLUMED),
     ("edu", EDU),
+    ("vconsole", VCONSOLE),
     ("nic", NIC),
     ("net", NET),
     ("registry", REGISTRY),
@@ -376,6 +381,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("mixer", MIXER),
     ("volumed", VOLUMED),
     ("edu", EDU),
+    ("vconsole", VCONSOLE),
     ("vsound", VSOUND),
     ("nic", NIC),
     ("net", NET),

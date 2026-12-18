@@ -33,6 +33,17 @@ static RING: IrqLock<Option<Ring>> = IrqLock::new(None);
 /// The memory, kept from `start` to `offer`.
 static MEMORY: IrqLock<Option<Arc<MemoryObject>>> = IrqLock::new(None);
 
+/// The ring's memory object, by address (K280): a handle to it is the
+/// right to take the console (CONSOLE_HANDOVER). Only compared, never
+/// followed; the object lives for ever (`start` keeps a reference).
+static RING_OBJECT: AtomicUsize = AtomicUsize::new(0);
+/// The ring's place in the direct map, and its bytes (K280): what a
+/// stop reads the ring through, without RING's lock - which the CPU
+/// that stops may hold, and never let go. Reading needs no lock (the
+/// ring's protocol: abi::log).
+static RING_BASE: AtomicUsize = AtomicUsize::new(0);
+static RING_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// The crash record's place: physical (set before memory management
 /// starts), then virtual, through the direct map (set by `start`); 0
 /// for none. No lock: they are read while the kernel stops, when a lock
@@ -184,6 +195,9 @@ pub fn start() {
     // aligned; kept for ever (the reference below).
     let Some(ring) = (unsafe { Ring::create(base, (PAGES * PAGE_SIZE) as usize) }) else { return };
     let memory = Arc::new(memory);
+    RING_OBJECT.store(Arc::as_ptr(&memory) as usize, Ordering::Relaxed);
+    RING_BASE.store(base as usize, Ordering::Relaxed);
+    RING_BYTES.store((PAGES * PAGE_SIZE) as usize, Ordering::Release);
     // The kernel's own reference, never given back: the frames must
     // outlive every other holder, and the kernel writes them for ever.
     core::mem::forget(memory.clone());
@@ -204,6 +218,88 @@ pub fn offer(to_init: &crate::ipc::Object) {
     match crate::ipc::kernel_send(to_init, b"log", alloc::vec![(Object::Memory(memory), rights)]) {
         Ok(()) => kprintln!("[kernel] system log: {} KiB ring, handed to init", PAGES * PAGE_SIZE / 1024),
         Err(error) => kprintln!("[kernel] could not hand the system log to init: {error:?}"),
+    }
+}
+
+/// Whether `object` is the ring's memory (K280: the console's right).
+pub fn is_ring(object: &Arc<MemoryObject>) -> bool {
+    let ring = RING_OBJECT.load(Ordering::Relaxed);
+    ring != 0 && Arc::as_ptr(object) as usize == ring
+}
+
+/// The ring, for reading, without its lock (see RING_BASE).
+fn ring_unlocked() -> Option<Ring> {
+    let bytes = RING_BYTES.load(Ordering::Acquire);
+    if bytes == 0 {
+        return None;
+    }
+    // SAFETY: the ring `start` made, in frames kept for ever, mapped for
+    // ever through the direct map; `open` only reads its header.
+    unsafe { Ring::open(RING_BASE.load(Ordering::Relaxed) as *mut u8, bytes) }
+}
+
+/// Bytes ever written to the ring: the place the next record goes. 0
+/// with no ring.
+pub fn written() -> u64 {
+    ring_unlocked().map_or(0, |ring| ring.written())
+}
+
+/// The console's text in the ring from place `from` - the kernel's and
+/// programs' pieces, what the serial line would have written - given to
+/// `out` piece by piece (K280: the console taken back). Only the last
+/// `most` bytes of the ring (by place) are given, the rest said to be
+/// left out, as is anything the writer came round over. A stop calls
+/// this: no lock, no allocation.
+pub fn replay(from: u64, most: u64, out: &mut dyn FnMut(&[u8])) {
+    use abi::log::{Next, Reader};
+    let Some(ring) = ring_unlocked() else { return };
+    let mut reader = Reader::starting_at(ring, from);
+    let start = ring.written().saturating_sub(most).max(from);
+    let mut skipped = 0u64;
+    let mut lost = 0u64;
+    loop {
+        let at = reader.place();
+        match reader.next() {
+            Next::Record(record) if at < start => skipped += record.text.len() as u64,
+            Next::Record(record) => {
+                if skipped + lost > 0 {
+                    say_left_out(skipped, lost, out);
+                    (skipped, lost) = (0, 0);
+                }
+                if matches!(record.kind, kind::KERNEL | kind::PROGRAM) {
+                    out(record.text);
+                }
+            }
+            Next::Lost(bytes) => lost += bytes,
+            Next::Empty => break,
+        }
+    }
+    if skipped + lost > 0 {
+        say_left_out(skipped, lost, out);
+    }
+}
+
+/// One line for what `replay` did not give, in pieces: a stop may
+/// not allocate.
+fn say_left_out(skipped: u64, lost: u64, out: &mut dyn FnMut(&[u8])) {
+    let mut digits = [0u8; 20];
+    out(b"\n[log] ");
+    out(decimal(skipped, &mut digits));
+    out(b" bytes left out here, ");
+    out(decimal(lost, &mut digits));
+    out(b" written over before they were carried\n");
+}
+
+/// `n` in decimal, in `digits`.
+fn decimal(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &digits[at..];
+        }
     }
 }
 

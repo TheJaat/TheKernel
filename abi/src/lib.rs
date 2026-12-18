@@ -666,6 +666,32 @@ pub mod call {
     /// again (the default). An exec puts the default back, as it does
     /// SIGCHLD's handler. InvalidArgument for another `on`.
     pub const SIGNAL_NOCLDSTOP: u64 = 98;
+    /// console_handover(ring, op, at) (K280, vconsole-2): the console
+    /// - the lines the kernel and programs write, which go on the serial
+    /// line - handed to the log service, which writes them to a virtio
+    /// console: a batch of lines a VM exit, where COM1 costs one a byte.
+    /// `ring` is a handle to the system log's ring, the memory the
+    /// kernel gave init as "log" (or a copy): holding it is the right.
+    /// AccessDenied for any other handle. `op` (abi::console_handover):
+    ///   TAKE: from now on those lines go only into the ring, not on the
+    ///     serial line. Returns once the serial line has written all it
+    ///     had (timed out after ten seconds, the rest written polled):
+    ///     the ring place where it stopped. The caller writes the ring's
+    ///     records of kinds log::kind::KERNEL and PROGRAM from that place
+    ///     on (log::Reader::starting_at): nothing twice, nothing out of
+    ///     order. Taken already: the place last said CARRIED.
+    ///   CARRIED: everything up to ring place `at` is written out (said
+    ///     after each batch, `at` from log::Reader::place). Also the
+    ///     heartbeat: with the ring past the place last said and no
+    ///     CARRIED for a second, the kernel takes the console back - the
+    ///     ring from that place written on the serial line, then
+    ///     everything as before. Changed if it was taken back: TAKE
+    ///     again. InvalidArgument for a place behind the last one said
+    ///     or past the ring's end.
+    /// A stop (panic, fatal fault), a deliberate halt, reset or power
+    /// off takes it back too, first writing on the serial line what was
+    /// not said CARRIED - so a machine's last lines are always there.
+    pub const CONSOLE_HANDOVER: u64 = 99;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -786,7 +812,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = SIGNAL_NOCLDSTOP;
+    pub const LAST: u64 = CONSOLE_HANDOVER;
 }
 
 /// `call::LAST` is the highest call number: read from this file's own
@@ -816,6 +842,15 @@ mod last_call_test {
         let highest = numbers.iter().copied().max().unwrap();
         assert_eq!(super::call::LAST, highest, "a call numbered {highest} exists: raise call::LAST to it");
     }
+}
+
+/// CONSOLE_HANDOVER's operations (K280).
+pub mod console_handover {
+    pub const TAKE: u64 = 0;
+    pub const CARRIED: u64 = 1;
+    /// No CARRIED for this many ticks, with the ring past the place last
+    /// said: the kernel takes the console back (a second).
+    pub const SILENCE_TICKS: u64 = 100;
 }
 
 /// IDLE_STATES' table (K157, idle-states-1): an entry per state, 16

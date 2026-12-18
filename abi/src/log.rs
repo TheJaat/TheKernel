@@ -231,6 +231,20 @@ impl Reader {
         Reader { at: ring.first(), ring, copy: [0; RECORD_MAX] }
     }
 
+    /// Reads from place `at` (K280: where the serial line stopped, as
+    /// CONSOLE_HANDOVER's TAKE says) - a record's start, or the ring's
+    /// end. A place the writer has come round past reads as lost, as
+    /// for any reader that fell behind.
+    pub fn starting_at(ring: Ring, at: u64) -> Reader {
+        Reader { at: at.min(ring.written()), ring, copy: [0; RECORD_MAX] }
+    }
+
+    /// The place of the next record to read: everything before it read
+    /// (CONSOLE_HANDOVER's CARRIED says this).
+    pub fn place(&self) -> u64 {
+        self.at
+    }
+
     /// The next record, or that some were lost, or that there is none.
     pub fn next(&mut self) -> Next<'_> {
         let first = self.ring.first();
@@ -285,6 +299,23 @@ mod tests {
     /// Memory for a ring of `ring` bytes, 8-aligned.
     fn memory(ring: usize) -> Vec<u64> {
         vec![0u64; (HEADER + ring).div_ceil(8)]
+    }
+
+    #[test]
+    fn a_reader_started_at_a_place_reads_from_it_and_says_where_it_is() {
+        let mut memory = memory(8 * RECORD_MAX);
+        // SAFETY: the memory above, 8-aligned, big enough.
+        let ring = unsafe { Ring::create(memory.as_mut_ptr().cast(), memory.len() * 8) }.unwrap();
+        ring.put(kind::KERNEL, 0, 0, b"", b"one\n");
+        let middle = ring.written();
+        ring.put(kind::PROGRAM, 7, 0, b"sh", b"two\n");
+        let mut reader = Reader::starting_at(ring, middle);
+        assert_eq!(reader.place(), middle);
+        assert_eq!(texts(&mut reader), vec![Ok((kind::PROGRAM, 7, 0, b"sh".to_vec(), b"two\n".to_vec()))]);
+        assert_eq!(reader.place(), ring.written(), "all read: the place is the end");
+        // A place past the end is the end.
+        let reader = Reader::starting_at(ring, ring.written() + 100);
+        assert_eq!(reader.place(), ring.written());
     }
 
     fn texts(reader: &mut Reader) -> Vec<Result<(u8, u32, u64, Vec<u8>, Vec<u8>), u64>> {

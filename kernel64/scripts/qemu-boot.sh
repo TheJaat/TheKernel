@@ -60,6 +60,16 @@
 #              typed. More for a machine that stands still on purpose
 #              (hang-test.sh).
 #   SMP        how many CPUs the machine has (default 4)
+#   TAAJ_VCONSOLE  0: no virtio console - the log on COM1 alone, as before
+#              K280 (for a comparison). Otherwise the machine has one, and
+#              COM1 and the console both append to LOG (two QEMU character
+#              devices on the one file, each write whole): the kernel's
+#              early lines and a stop's on COM1, logd's batches on the
+#              console, in the order they were written. (Not one device
+#              multiplexed: a multiplexer takes Ctrl+A for itself, and on
+#              AArch64 the tests type into the serial port.) The console
+#              is the last device on the command line, so every other
+#              keeps its PCI address.
 #   SLOTS      how many host CPUs the boot keeps busy (default: SMP). A
 #              boot that reads a lot from its disk asks for one more:
 #              QEMU does the disk's work in a thread of its own, and a
@@ -130,10 +140,21 @@ start_qemu() {
     else
         CD_ARGS="-cdrom $ISO -boot d"
     fi
+    # The log (K280): COM1 and, unless TAAJ_VCONSOLE=0, a virtio console
+    # (logd writes the log there once vconsole is ready: a batch of lines
+    # a VM exit, where COM1 costs one a byte) - both into LOG. A test's own
+    # `-serial` in QEMU_ARGS is still the second port, COM2.
+    if [ "${TAAJ_VCONSOLE:-1}" = 0 ]; then
+        LOG_ARGS="-serial file:$LOG"
+        CONSOLE_ARGS=""
+    else
+        LOG_ARGS="-chardev file,id=com1,path=$LOG,append=on -serial chardev:com1"
+        CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-pci,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0"
+    fi
     qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m "${MEMORY:-512M}" $CD_ARGS \
-        -smp "${SMP:-4}" -display none -no-reboot -serial "file:$LOG" \
+        -smp "${SMP:-4}" -display none -no-reboot $LOG_ARGS \
         -monitor "unix:$MONITOR,server,nowait" -qmp "unix:$QMP,server,nowait" \
-        -d cpu_reset -D "$LOG.qemu" ${TAAJ_CPU:+-cpu $TAAJ_CPU} $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} &
+        -d cpu_reset -D "$LOG.qemu" ${TAAJ_CPU:+-cpu $TAAJ_CPU} $SCREEN_ARGS $DISK_ARGS ${QEMU_ARGS:-} $CONSOLE_ARGS &
     qemu=$!
 }
 
