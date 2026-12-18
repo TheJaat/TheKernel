@@ -27,7 +27,7 @@
 
 use alloc::vec::Vec;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::pci::Address;
 
@@ -239,9 +239,122 @@ extern "C" fn stop_here(_: *mut u8) -> u64 {
     }
 }
 
+// ---- The MSRs across the sleep (s3-msrs-1, K18) --------------------------
+//
+// S3 resets every CPU. What the wake's path puts back is spread over
+// hibernation's context, the trampoline, this file and the APIC code,
+// and one thing was in none of them: SPEC_CTRL, the kernel's guard
+// against programs' branch guesses (spec.rs, enhanced IBRS), set once
+// per CPU at its start - so after a wake the kernel ran unguarded while
+// its boot line still said "kept from programs' guesses". Now each CPU
+// notes `kernel64::acpi::S3_MSRS` before it sleeps, and after its wake
+// puts SPEC_CTRL back as it was, asks for its HWP request again (also
+// reset, and also never set again), reads the list once more and keeps
+// what differs - which the boot CPU says, so a register some later
+// change forgets to put back is seen in suspend64-test's log, not on a
+// user's machine.
+
+const CHECKED_MSRS: usize = kernel64::acpi::S3_MSRS.len();
+#[allow(clippy::declare_interior_mutable_const)]
+const NOTHING_NOTED: [AtomicU64; CHECKED_MSRS] = [const { AtomicU64::new(0) }; CHECKED_MSRS];
+/// Each CPU's `S3_MSRS` before the sleep (0 for one not read).
+static MSRS_BEFORE: [[AtomicU64; CHECKED_MSRS]; MAX_CPUS] = [NOTHING_NOTED; MAX_CPUS];
+/// Each CPU's MSRs that differed after its wake and mending
+/// (`kernel64::acpi::s3_msrs_changed`'s mask).
+static MSRS_CHANGED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// The CPUs that compared, by number (bit per CPU, the first 64).
+static MSRS_COMPARED: AtomicU64 = AtomicU64::new(0);
+/// The CPUs whose SPEC_CTRL the wake had changed, and that were put back.
+static SPEC_CTRL_PUT_BACK: AtomicUsize = AtomicUsize::new(0);
+
+/// This CPU's `S3_MSRS` now. SPEC_CTRL only on a CPU that has it.
+fn read_checked_msrs() -> [u64; CHECKED_MSRS] {
+    let spec_ctrl = super::spec::has_spec_ctrl();
+    let mut values = [0; CHECKED_MSRS];
+    for (i, (msr, _)) in kernel64::acpi::S3_MSRS.iter().enumerate() {
+        if i != kernel64::acpi::S3_SPEC_CTRL || spec_ctrl {
+            // SAFETY: architectural MSRs on x86-64, and SPEC_CTRL only
+            // where CPUID says it is there.
+            values[i] = unsafe { read_msr(*msr) };
+        }
+    }
+    values
+}
+
+/// Before the sleep, on each CPU: its MSRs noted.
+fn note_msrs(cpu: usize) {
+    let cpu = cpu.min(MAX_CPUS - 1);
+    for (slot, value) in MSRS_BEFORE[cpu].iter().zip(read_checked_msrs()) {
+        slot.store(value, Ordering::Relaxed);
+    }
+}
+
+/// After the wake, on each CPU, interrupts off, before it runs anything
+/// else: SPEC_CTRL as it was, the HWP request asked for again, and the
+/// noted MSRs compared.
+fn mend_msrs(cpu: usize) {
+    let cpu = cpu.min(MAX_CPUS - 1);
+    let before: [u64; CHECKED_MSRS] = core::array::from_fn(|i| MSRS_BEFORE[cpu][i].load(Ordering::Relaxed));
+    if super::spec::has_spec_ctrl() {
+        let (msr, _) = kernel64::acpi::S3_MSRS[kernel64::acpi::S3_SPEC_CTRL];
+        let was = before[kernel64::acpi::S3_SPEC_CTRL];
+        // SAFETY: CPUID says SPEC_CTRL is there; the value is the one
+        // this CPU had before the sleep.
+        unsafe {
+            if read_msr(msr) != was {
+                super::mmu::write_msr(msr, was);
+                SPEC_CTRL_PUT_BACK.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+    crate::energies::apply_again(cpu);
+    let changed = kernel64::acpi::s3_msrs_changed(&before, &read_checked_msrs());
+    MSRS_CHANGED[cpu].store(changed, Ordering::Release);
+    if cpu < 64 {
+        MSRS_COMPARED.fetch_or(1 << cpu, Ordering::AcqRel);
+    }
+}
+
+/// On the boot CPU, once every CPU is back: what the comparison found.
+fn say_msrs(others: usize) {
+    let put_back = SPEC_CTRL_PUT_BACK.swap(0, Ordering::AcqRel);
+    if put_back > 0 {
+        kprintln!("[acpi] suspend: SPEC_CTRL put back on {put_back} CPUs (the wake had reset it: the kernel's speculation guard was off)");
+    }
+    let compared = MSRS_COMPARED.swap(0, Ordering::AcqRel);
+    let mut all = true;
+    for cpu in 0..=others.min(63) {
+        if compared & (1 << cpu) == 0 {
+            kprintln!("[acpi] suspend: CPU {cpu}'s MSRs not compared (not back)");
+            all = false;
+            continue;
+        }
+        let changed = MSRS_CHANGED[cpu].swap(0, Ordering::AcqRel);
+        if changed != 0 {
+            all = false;
+            for name in kernel64::acpi::s3_msr_names(changed) {
+                let i = kernel64::acpi::S3_MSRS.iter().position(|(_, n)| *n == name).unwrap_or(0);
+                kprintln!("[acpi] suspend: CPU {cpu}'s {name} not as before the sleep: {:#x} before", MSRS_BEFORE[cpu][i].load(Ordering::Relaxed));
+            }
+        }
+    }
+    if all {
+        let names = kernel64::acpi::S3_MSRS.iter().enumerate().filter(|(i, _)| *i != kernel64::acpi::S3_SPEC_CTRL || super::spec::has_spec_ctrl()).map(|(_, (_, n))| *n);
+        let mut list = alloc::string::String::new();
+        for (k, name) in names.enumerate() {
+            if k > 0 {
+                list.push_str(", ");
+            }
+            list.push_str(name);
+        }
+        kprintln!("[acpi] suspend: every CPU's MSRs as before the sleep ({list})");
+    }
+}
+
 /// PARK_VECTOR's handler (platform.rs), on each CPU but the boot one.
 pub fn park_here() {
     let cpu = super::cpu();
+    note_msrs(cpu);
     // SAFETY: interrupts off (an interrupt handler); this CPU's context
     // is its own; `stop_here` does not return.
     let result = unsafe { super::hibernate::save_into(context_of(cpu), &[PAT], stop_here, core::ptr::null_mut()) };
@@ -260,6 +373,8 @@ pub fn park_here() {
         unsafe { super::mmu::write_msr(TSC, TSC_NOW.load(Ordering::Acquire)) };
     }
     super::platform::rearm_this_cpu();
+    // Before this CPU returns to the thread it interrupted (s3-msrs-1).
+    mend_msrs(cpu);
     BACK.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -389,6 +504,8 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     let routes = super::platform::save_for_sleep();
     // SAFETY: PAT is architectural on x86-64.
     let pat = unsafe { read_msr(PAT) };
+    MSRS_COMPARED.store(0, Ordering::Release);
+    note_msrs(0);
     let before_seconds = super::cmos::seconds();
     let were_enabled = super::disable_interrupts();
     if others > 0 {
@@ -429,6 +546,8 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
         super::mmu::write_msr(PAT, pat);
         super::platform::rearm_after_sleep();
     }
+    // SPEC_CTRL and the rest (s3-msrs-1), before anything else runs here.
+    mend_msrs(0);
     // The other CPUs, one after another, each taking this one's TSC;
     // then the interrupts sent where they went before.
     let back_before = BACK.load(Ordering::Acquire);
@@ -448,5 +567,6 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
         kprintln!("[acpi] suspend: {back} of {others} other CPUs parked and started again");
     }
     kprintln!("[acpi] suspend: {asleep} PCI devices were put in D3hot, and every function's configuration written back");
+    say_msrs(others);
     Ok(slept)
 }
