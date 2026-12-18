@@ -233,7 +233,7 @@ fn console_handover(ring: u64, op: u64, at: u64) -> Result<u64, Error> {
         return Err(Error::AccessDenied);
     }
     match op {
-        abi::console_handover::TAKE => Ok(crate::console::handover_take()),
+        abi::console_handover::TAKE => Ok(crate::console::handover_take(crate::process::current().map_or(0, |process| process.pid))),
         abi::console_handover::CARRIED => crate::console::handover_carried(at),
         _ => Err(Error::InvalidArgument),
     }

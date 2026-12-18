@@ -2814,6 +2814,9 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
                 stop_the_system(&process.name, how);
             }
             stop_other_threads(&process);
+            // The console, if this was the log service holding it (K280):
+            // the serial line's again before anything else is said.
+            crate::console::holder_ended(process.pid);
             process.close_all_handles();
             // No longer counted against whoever started it (K103).
             drop(process.started_by.lock().take());

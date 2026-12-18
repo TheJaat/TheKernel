@@ -92,6 +92,15 @@ static CARRIED_AT: AtomicU64 = AtomicU64::new(0);
 /// nothing, and the first line after an hour's quiet must not find it
 /// an hour late. Changed only with QUEUE held.
 static OWED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// The process whose TAKE handed it the console (K280), 0 for none: when
+/// it ends - stopped at a switch-off, crashed, killed - the console is
+/// the serial line's again at once (`holder_ended`), not after a
+/// second's silence. Its lines after its end - init's "stopped logd",
+/// every service after it - would otherwise wait in the ring with
+/// nobody to carry them, and a test that ends the machine soon after its
+/// last line (qemu-boot: 0.6 s) would never see them (vconsole-2's bug
+/// 5). Changed only with QUEUE held; read without it.
+static HOLDER: AtomicU64 = AtomicU64::new(0);
 /// TAKE waits this long for the serial line to write what it had (ten
 /// seconds: 64 KiB at 115200 baud is under six); the rest is written
 /// polled.
@@ -380,9 +389,12 @@ fn owed() {
 /// it has written everything before it. Taken already (a log service
 /// started again): the place last said carried, once the first TAKE's
 /// wait is over.
-pub fn handover_take() -> u64 {
+pub fn handover_take(pid: u64) -> u64 {
     let taken = {
         let mut log = QUEUE.lock();
+        // The caller holds it from now: a log service started again
+        // takes it over from the one before.
+        HOLDER.store(pid, Ordering::Relaxed);
         if HANDED.load(Ordering::Relaxed) {
             true
         } else {
@@ -462,6 +474,7 @@ pub fn handover_carried(at: u64) -> Result<u64, abi::Error> {
 /// the queue, for the serial line, before anything after.
 fn take_back(log: &mut Log, most: u64) -> u64 {
     HANDED.store(false, Ordering::Relaxed);
+    HOLDER.store(0, Ordering::Relaxed);
     WATCHING.store(false, Ordering::Relaxed);
     OWED_SINCE.store(0, Ordering::Relaxed);
     let from = CARRIED_AT.load(Ordering::Relaxed);
@@ -621,6 +634,25 @@ fn ask_again() {
     ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
     transmit(false);
     transmit(true);
+}
+
+/// A process ended (K280; `process::end_current`, every end - an exit, a
+/// signal, a kill): if it held the console, the console is the serial
+/// line's again now, from what it last said it carried. One load for
+/// every other process.
+pub fn holder_ended(pid: u64) {
+    if pid == 0 || HOLDER.load(Ordering::Relaxed) != pid {
+        return;
+    }
+    let mut log = QUEUE.lock();
+    if !HANDED.load(Ordering::Relaxed) || HOLDER.load(Ordering::Relaxed) != pid {
+        return;
+    }
+    let from = take_back(&mut log, QUEUE_SIZE as u64);
+    let _ = Queued { log: &mut log }.write_fmt(format_args!(
+        "[log] the log service (process {pid}) ended: the console is the serial line again, from ring place {from}\n"
+    ));
+    kick(&mut log);
 }
 
 /// Writes a little of what is queued, from the timer interrupt: what
