@@ -3617,6 +3617,21 @@ pub mod device {
     /// for a pin out of range, a device not on PCI, or bridges that loop.
     /// 11, after ROUTE (devices.md, N).
     pub const PIN_AT_ROOT: u64 = 11;
+    /// K14's bridges: the PCI-to-PCI bridges above this PCI function,
+    /// from the root bus down, for power's `RoutePath` - a bridge with a
+    /// `_PRT` of its own (a PC's root port, often) routes its slots'
+    /// pins itself, and the swizzle stops there; only power, which reads
+    /// the firmware, knows which. The answer: `path(bus, bridges)`, each
+    /// bridge `device << 3 | function` on the bus above it; none for a
+    /// function on a root bus. InvalidArgument for a device not on PCI,
+    /// bridges that loop, or more than `PATH_BRIDGES_MAX` of them (then
+    /// PIN_AT_ROOT and power's `Route`, the swizzle all the way up, as
+    /// before). `argument` is not used. 12, after PIN_AT_ROOT.
+    pub const PCI_PATH: u64 = 12;
+    /// Most bridges PCI_PATH says: what fits its answer beside the bus
+    /// and the count. A PC has a root port, and a switch's two ports
+    /// under it at most, as a rule.
+    pub const PATH_BRIDGES_MAX: usize = 6;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -3672,6 +3687,37 @@ pub mod device {
             return None;
         }
         Some((answer as u8, slot, pin, (answer >> 24) as u8))
+    }
+
+    /// PCI_PATH's answer: the root bus, the count, and each bridge's
+    /// `device << 3 | function` from the root down, a byte each from bit
+    /// 16. None for more than PATH_BRIDGES_MAX bridges.
+    pub fn path(bus: u8, bridges: &[u8]) -> Option<u64> {
+        if bridges.len() > PATH_BRIDGES_MAX {
+            return None;
+        }
+        let mut answer = bus as u64 | (bridges.len() as u64) << 8;
+        for (k, &bridge) in bridges.iter().enumerate() {
+            answer |= (bridge as u64) << (16 + 8 * k);
+        }
+        Some(answer)
+    }
+
+    /// PCI_PATH's answer read back: the root bus, the bridges' bytes
+    /// (the first `count` of the array), and `count`. None for a count
+    /// past PATH_BRIDGES_MAX or bits beyond the bridges it counts.
+    pub fn path_of(answer: u64) -> Option<(u8, [u8; PATH_BRIDGES_MAX], usize)> {
+        let count = (answer >> 8) as u8 as usize;
+        // Six bridges fill the word: a shift by 64 is no shift in Rust
+        // (and a panic in a debug build), so checked, nothing beyond.
+        if count > PATH_BRIDGES_MAX || answer.checked_shr(16 + 8 * count as u32).unwrap_or(0) != 0 {
+            return None;
+        }
+        let mut bridges = [0u8; PATH_BRIDGES_MAX];
+        for (k, bridge) in bridges.iter_mut().enumerate().take(count) {
+            *bridge = (answer >> (16 + 8 * k)) as u8;
+        }
+        Some((answer as u8, bridges, count))
     }
 
     /// CONFIG_READ's argument.
@@ -3805,6 +3851,15 @@ pub mod power {
     /// the power stack's (HIBERNATE 4 ... READY 11), TheJat-WSL's yes
     /// (docs/merge-plans/devices.md, N).
     pub const ROUTE: u8 = 12;
+    /// To power (K14's bridges), number 13: ROUTE with the bridges above
+    /// the pin's device known - the root bus, each bridge's `device << 3
+    /// | function` from the root down (device::PCI_PATH's, a length byte
+    /// first), the slot behind the last, the pin (0-3): power's
+    /// `RoutePath` (idl/power.idl). Answered as ROUTE is. A bridge with a
+    /// `_PRT` of its own says where its slots' pins go, as on many PCs'
+    /// root ports; with none on the way, exactly ROUTE's answer after
+    /// device::PIN_AT_ROOT.
+    pub const ROUTE_PATH: u8 = 13;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
@@ -6135,6 +6190,15 @@ mod tests {
         assert_eq!(at_root_of(at_root(0, 1, 0, 0)), None, "pin 0");
         assert_eq!(at_root_of(at_root(0, 1, 5, 0)), None, "pin 5");
         assert_eq!(at_root_of(1 << 32), None);
+        // PCI_PATH's answer (K14's bridges).
+        use crate::device::{path, path_of, PATH_BRIDGES_MAX};
+        assert_eq!(path_of(path(0, &[]).unwrap()), Some((0, [0; PATH_BRIDGES_MAX], 0)));
+        assert_eq!(path_of(path(2, &[0x1C << 3, 2 << 3 | 1]).unwrap()), Some((2, [0xE0, 0x11, 0, 0, 0, 0], 2)));
+        let six = [0xFF, 1, 2, 3, 4, 0xF8];
+        assert_eq!(path_of(path(0x80, &six).unwrap()), Some((0x80, six, 6)), "six bridges fill the word");
+        assert_eq!(path(0, &[1; 7]), None, "seven");
+        assert_eq!(path_of(7 << 8), None, "a count past six");
+        assert_eq!(path_of(1 << 8 | 1 << 24), None, "a byte beyond the one counted");
     }
 
     #[test]
