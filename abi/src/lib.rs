@@ -3461,6 +3461,29 @@ pub mod device {
     /// and the count. A PC has a root port, and a switch's two ports
     /// under it at most, as a rule.
     pub const PATH_BRIDGES_MAX: usize = 6;
+    /// K14 (prt-2): a window on this PCI function's configuration space,
+    /// `[start, start + length)` (`window`): a new handle, of a kind of
+    /// its own, on which only CONFIG_READ and CONFIG_WRITE may be asked -
+    /// no BAR, no interrupt, no DMA. For power, which runs the firmware's
+    /// AML: setting an interrupt link writes a chipset's own registers
+    /// (an Intel LPC bridge's PIRQ routing, 0x60-0x6B). init makes it from
+    /// the device handle it holds, for the range a service file names,
+    /// and gives power the window alone. AccessDenied for a range over
+    /// the standard header (below 0x40: the command register, the BARs, a
+    /// bridge's buses) or over a capability the kernel keeps (power
+    /// management, MSI, MSI-X, PCI Express) or cannot size; InvalidArgument
+    /// for an empty range, one past 256 bytes, or a device not on PCI.
+    /// The kernel says each window made, and each write. 13, after
+    /// PCI_PATH.
+    pub const CONFIG_WINDOW: u64 = 13;
+    /// K14 (prt-2): writes configuration space through a window
+    /// (CONFIG_WINDOW): `argument` is `config_write(offset, width, value)`,
+    /// the width 1, 2 or 4 and the offset aligned to it, the whole write
+    /// inside the window. Done as an access of that width, so a
+    /// register's neighbours are not written. AccessDenied outside the
+    /// window, and on a device handle: a device's own handle writes no
+    /// configuration space (its driver's registers are its BARs). 14.
+    pub const CONFIG_WRITE: u64 = 14;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -3552,6 +3575,45 @@ pub mod device {
     /// CONFIG_READ's argument.
     pub const fn config(offset: u64, width: u64) -> u64 {
         offset | width << 16
+    }
+
+    /// CONFIG_WINDOW's argument: the first offset, and how many bytes.
+    pub const fn window(start: u16, length: u16) -> u64 {
+        start as u64 | (length as u64) << 16
+    }
+
+    /// CONFIG_WINDOW's argument read back: `[start, end)`, end up to
+    /// 0x10000 (checked against 256 by the kernel). None for bits past
+    /// the length.
+    pub const fn window_of(argument: u64) -> Option<(u16, u32)> {
+        if argument >> 32 != 0 {
+            return None;
+        }
+        let start = argument as u16;
+        Some((start, start as u32 + (argument >> 16) as u16 as u32))
+    }
+
+    /// CONFIG_WRITE's argument: the offset, the width (1, 2 or 4) and the
+    /// value, in the low 16 bits, the next 8 and the high 32.
+    pub const fn config_write(offset: u16, width: u8, value: u32) -> u64 {
+        offset as u64 | (width as u64) << 16 | (value as u64) << 32
+    }
+
+    /// CONFIG_WRITE's argument read back: the offset, the width and the
+    /// value. None for a width not 1, 2 or 4, an offset not aligned to
+    /// it, a value wider than it, or bits 24-31 set.
+    pub const fn config_write_of(argument: u64) -> Option<(u16, u8, u32)> {
+        let (offset, width, value) = (argument as u16, (argument >> 16) as u8, (argument >> 32) as u32);
+        let fits = match width {
+            1 => value <= 0xFF,
+            2 => value <= 0xFFFF,
+            4 => true,
+            _ => false,
+        };
+        if !fits || offset % width as u16 != 0 || (argument >> 24) as u8 != 0 {
+            return None;
+        }
+        Some((offset, width, value))
     }
 
     /// A BAR, as BAR describes it.
@@ -6028,6 +6090,19 @@ mod tests {
         assert_eq!(path(0, &[1; 7]), None, "seven");
         assert_eq!(path_of(7 << 8), None, "a count past six");
         assert_eq!(path_of(1 << 8 | 1 << 24), None, "a byte beyond the one counted");
+        // CONFIG_WINDOW's and CONFIG_WRITE's arguments (prt-2).
+        use crate::device::{config_write, config_write_of, window, window_of};
+        assert_eq!(window_of(window(0x60, 12)), Some((0x60, 0x6C)));
+        assert_eq!(window_of(window(0xFFFF, 0xFFFF)), Some((0xFFFF, 0x1FFFE)), "no overflow: the kernel refuses it");
+        assert_eq!(window_of(1 << 32), None);
+        assert_eq!(config_write_of(config_write(0x61, 1, 0x0B)), Some((0x61, 1, 0x0B)));
+        assert_eq!(config_write_of(config_write(0x62, 2, 0xBEEF)), Some((0x62, 2, 0xBEEF)));
+        assert_eq!(config_write_of(config_write(0x64, 4, 0xDEAD_BEEF)), Some((0x64, 4, 0xDEAD_BEEF)));
+        assert_eq!(config_write_of(config_write(0x61, 2, 1)), None, "a half-word off its edge");
+        assert_eq!(config_write_of(config_write(0x62, 4, 1)), None, "a word off its edge");
+        assert_eq!(config_write_of(config_write(0x60, 1, 0x100)), None, "a value wider than a byte");
+        assert_eq!(config_write_of(config_write(0x60, 3, 0)), None, "width 3");
+        assert_eq!(config_write_of(config_write(0x60, 1, 0) | 1 << 24), None, "bits 24-31");
     }
 
     #[test]

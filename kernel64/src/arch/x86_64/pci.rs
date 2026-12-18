@@ -12,7 +12,7 @@
 
 use kernel64::pci::{Address, ConfigSpace};
 
-use super::port::{inl, outl};
+use super::port::{inl, outb, outl, outw};
 use crate::irqlock::IrqLock;
 
 const ADDRESS: u16 = 0xCF8;
@@ -47,6 +47,24 @@ impl ConfigSpace for Ports {
         select(address, offset);
         // SAFETY: the kernel's own device setup is the only writer.
         unsafe { outl(DATA, value) };
+    }
+
+    // The narrow writes: the data port's byte (or half) the offset
+    // names - 0xCFC to 0xCFF - written alone, so the word's other bytes
+    // are not written (prt-2).
+    fn write8(&mut self, address: Address, offset: u8, value: u8) {
+        let _guard = LOCK.lock();
+        select(address, offset);
+        // SAFETY: as write32; a configuration window's write, checked
+        // against its range by device.rs.
+        unsafe { outb(DATA + u16::from(offset & 3), value) };
+    }
+
+    fn write16(&mut self, address: Address, offset: u8, value: u16) {
+        let _guard = LOCK.lock();
+        select(address, offset);
+        // SAFETY: as write8; `offset` is even (devices.rs checks).
+        unsafe { outw(DATA + u16::from(offset & 2), value) };
     }
 }
 
