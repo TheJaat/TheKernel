@@ -37,6 +37,9 @@
  *             then a start with a pipe for the child's stdout, through
  *             which the child says when its main began and when it
  *             returned. Medians of SPAWNS
+ *   images    (images-1) a program file rewritten in place, the same
+ *             size, runs its new contents: libc keeps the files it has
+ *             read, and must not start a kept one that has changed
  *   load PATH [ARGS...]   (by hand, K265) how long a big program's file
  *             takes to read, and to start and finish with ARGS
  *   wake      wake-to-run latency: the time from pthread_cond_signal to
@@ -423,6 +426,120 @@ static void bench_spawn_steps(void)
 }
 
 /* ---- load: a big program's file read, and the program run (K265) ----- */
+
+/* ---- images: a program file rewritten in place runs its new contents --- */
+
+/* images-1 (K212): libc keeps each program file it has read, sealed, for
+ * the next start of the same unchanged file (taaj::images) - "unchanged"
+ * by the file's change stamp, size and change time. The danger is a
+ * start that runs a kept image of a file since rewritten. So: this file
+ * copied, started, the copy rewritten with one byte of this marker
+ * changed - the same size - and started again. The marker's last letter
+ * is the exit status's: A 11, B 12. Once in the file: the search below
+ * uses this very array as its needle, and nothing else spells it.
+ * Volatile: read from the file's bytes at every start, not folded by the
+ * compiler to the 'A' it was written with. */
+const volatile char images_marker[] = "images-marker-A";
+#define IMAGES_COPY "images-copy"
+/* TheTaaJ's libc (spawn.rs): starts served from a kept image so far. */
+unsigned long long __taaj_spawn_images_hits(void);
+
+static int marker(void)
+{
+    return images_marker[sizeof images_marker - 2] == 'B' ? 12 : 11;
+}
+
+/* Started, waited for: its exit status (-1 if it could not be), and the
+ * time from posix_spawn's call to its return in `took_us`. */
+static int run_copy(long long *took_us)
+{
+    char *argv[] = {IMAGES_COPY, "marker", NULL};
+    pid_t pid;
+    int status;
+    long long start = now_ns();
+    int failed = posix_spawn(&pid, IMAGES_COPY, NULL, NULL, argv, environ);
+    *took_us = (now_ns() - start) / 1000;
+    if (failed != 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+        return -1;
+    return WEXITSTATUS(status);
+}
+
+static int write_copy(const unsigned char *bytes, size_t size)
+{
+    FILE *out = fopen(IMAGES_COPY, "wb");
+    if (out == NULL)
+        return -1;
+    size_t wrote = fwrite(bytes, 1, size, out);
+    return fclose(out) == 0 && wrote == size ? 0 : -1;
+}
+
+static void bench_images(void)
+{
+    char file[256];
+    struct stat info;
+    if (find_on_path("schedbench", file, sizeof file) != 0 || stat(file, &info) != 0 || info.st_size <= 0) {
+        printf("schedbench: images: failed - schedbench not found\n");
+        return;
+    }
+    size_t size = (size_t)info.st_size;
+    unsigned char *bytes = malloc(size);
+    FILE *in = fopen(file, "rb");
+    size_t got = in && bytes ? fread(bytes, 1, size, in) : 0;
+    if (in)
+        fclose(in);
+    size_t needle = sizeof images_marker - 1;
+    unsigned char *at = got == size ? memmem(bytes, size, (const void *)images_marker, needle) : NULL;
+    if (at == NULL || memmem(at + 1, size - (size_t)(at + 1 - bytes), (const void *)images_marker, needle) != NULL) {
+        printf("schedbench: images: failed - the marker is not in the file once\n");
+        free(bytes);
+        return;
+    }
+    /* Before the change: started until a start is served from the kept
+     * image (the first start keeps it - or, if the file service still
+     * had the new file mapped and the seal was refused, the second). A
+     * cache that kept nothing fails here, not only one that kept wrong.
+     * After it: the first start must be read, not served, and run B;
+     * then one is served again. Exit statuses must say A, then B. */
+    long long first_us = 0, kept_us = 0, changed_us = 0, again_us = 0, took;
+    int statuses_ok = 0, kept = 0, changed_read = 0, kept_again = 0;
+    if (write_copy(bytes, size) == 0) {
+        statuses_ok = run_copy(&first_us) == 11;
+        for (int i = 0; i < 3 && !kept; i++) {
+            unsigned long long hits = __taaj_spawn_images_hits();
+            statuses_ok &= run_copy(&took) == 11;
+            if (__taaj_spawn_images_hits() > hits) {
+                kept = 1;
+                kept_us = took;
+            }
+        }
+        at[needle - 1] = 'B';
+        if (write_copy(bytes, size) == 0) {
+            unsigned long long hits = __taaj_spawn_images_hits();
+            statuses_ok &= run_copy(&changed_us) == 12;
+            changed_read = __taaj_spawn_images_hits() == hits;
+            for (int i = 0; i < 3 && !kept_again; i++) {
+                hits = __taaj_spawn_images_hits();
+                statuses_ok &= run_copy(&took) == 12;
+                if (__taaj_spawn_images_hits() > hits) {
+                    kept_again = 1;
+                    again_us = took;
+                }
+            }
+        } else {
+            statuses_ok = 0;
+        }
+    }
+    unlink(IMAGES_COPY);
+    free(bytes);
+    if (statuses_ok && kept && changed_read && kept_again)
+        printf("schedbench: images: a program file rewritten in place ran its new contents (posix_spawn: read %lld us, "
+               "kept %lld us, after the change %lld us, kept again %lld us)\n",
+               first_us, kept_us, changed_us, again_us);
+    else
+        printf("schedbench: images: failed - right program each time %d, served from a kept image %d, "
+               "read again after the change %d, kept again %d (want 1 1 1 1)\n",
+               statuses_ok, kept, changed_read, kept_again);
+}
 
 static int load(int argc, char **argv)
 {
@@ -864,6 +981,8 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "exit") == 0)
         return 0;
+    if (argc >= 2 && strcmp(argv[1], "marker") == 0)
+        return marker();
     if (argc >= 2 && strcmp(argv[1], "stamp") == 0)
         return stamp();
     if (argc >= 3 && strcmp(argv[1], "load") == 0)
@@ -888,6 +1007,7 @@ int main(int argc, char **argv)
         bench_create();
         bench_spawn();
         bench_spawn_steps();
+        bench_images();
         bench_wake();
         bench_scale();
         bench_fair();
