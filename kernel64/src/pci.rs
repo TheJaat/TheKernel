@@ -639,16 +639,19 @@ pub const WINDOW_FIRST: u16 = 0x40;
 /// (devpower-1), MSI (24 bytes at most: 64-bit, with masking), PCI
 /// Express, MSI-X.
 const KEPT_CAPABILITIES: [(u8, u16); 4] = [(0x01, 8), (0x05, 24), (0x10, 0x3C), (0x11, 12)];
-/// A vendor-specific capability: its header is kept (id, next, length),
-/// its body is the vendor's, as the chipset's other registers are.
+/// A vendor-specific capability: refused whole, as far as its length byte
+/// (at +2) says - at least its 3-byte header. Its body is the vendor's,
+/// and what the vendor keeps there is unknown, so a window over it could
+/// be one over a control the kernel never sees (TheJat-WSL's review,
+/// mail 291: a window touches no capability at all).
 const VENDOR_SPECIFIC: u8 = 0x09;
 
 /// Whether a window over `[start, end)` of the function's configuration
 /// space may be given: inside its first 256 bytes, past the header, and
-/// touching no capability the kernel keeps (`KEPT_CAPABILITIES`), no
-/// vendor-specific capability's header, and nothing of any other
-/// capability - whose size is not known, so it is taken to run to the
-/// next one above it (or the end).
+/// touching no capability: those the kernel keeps by their size
+/// (`KEPT_CAPABILITIES`), a vendor-specific one by its length byte, and
+/// any other - whose size is not known - taken to run to the next one
+/// above it (or the end).
 pub fn window_allowed(config: &mut impl ConfigSpace, address: Address, start: u16, end: u16) -> bool {
     if start < WINDOW_FIRST || end > 0x100 || start >= end {
         return false;
@@ -658,10 +661,10 @@ pub fn window_allowed(config: &mut impl ConfigSpace, address: Address, start: u1
         let at = u16::from(at);
         let span = match KEPT_CAPABILITIES.iter().find(|(kept, _)| *kept == id) {
             Some(&(_, size)) => size,
-            None if id == VENDOR_SPECIFIC => 3,
+            None if id == VENDOR_SPECIFIC => u16::from(config.read8(address, (at as u8).wrapping_add(2))).max(3),
             None => list.iter().map(|&(_, other)| u16::from(other)).filter(|&other| other > at).min().unwrap_or(0x100) - at,
         };
-        end <= at || start >= at + span
+        end <= at || start >= at.saturating_add(span)
     })
 }
 
@@ -1519,9 +1522,9 @@ mod tests {
     }
 
     /// prt-2: a window is given over a chipset's own registers, never
-    /// over the header or the capabilities the kernel keeps.
+    /// over the header or any capability (a vendor-specific one by its length).
     #[test]
-    fn configuration_windows_keep_the_header_and_the_kernels_capabilities() {
+    fn configuration_windows_keep_the_header_and_every_capability() {
         let mut bus = Bus::default();
         // An LPC bridge as Intel's: PIRQ routing at 0x60-0x6B, a
         // vendor-specific capability at 0xE0, last.
@@ -1533,7 +1536,9 @@ mod tests {
         bus.0.insert(a, lpc);
         assert!(window_allowed(&mut bus, a, 0x60, 0x6C), "the PIRQ registers");
         assert!(window_allowed(&mut bus, a, 0x40, 0xE0), "everything below the capability");
-        assert!(window_allowed(&mut bus, a, 0xE3, 0x100), "the vendor's body");
+        assert!(!window_allowed(&mut bus, a, 0xE3, 0x100), "the vendor's body, as far as its length (12)");
+        assert!(!window_allowed(&mut bus, a, 0xE8, 0xEC), "the vendor's last bytes");
+        assert!(window_allowed(&mut bus, a, 0xEC, 0x100), "past the vendor capability");
         assert!(!window_allowed(&mut bus, a, 0xE0, 0xE4), "the vendor capability's header");
         assert!(!window_allowed(&mut bus, a, 0x3C, 0x44), "the header's last bytes");
         assert!(!window_allowed(&mut bus, a, 0x04, 0x06), "the command register");
