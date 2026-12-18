@@ -27,6 +27,7 @@ const SPURIOUS: u64 = 0x0F0;
 const COMMAND_LOW: u64 = 0x300;
 const COMMAND_HIGH: u64 = 0x310;
 const LVT_TIMER: u64 = 0x320;
+const LVT_PERFORMANCE: u64 = 0x340;
 const LVT_ERROR: u64 = 0x370;
 const TIMER_INITIAL: u64 = 0x380;
 const TIMER_CURRENT: u64 = 0x390;
@@ -142,6 +143,22 @@ pub fn enable_local(spurious_vector: u8) {
 /// `apic_id`. Waits a little for it to leave this APIC, but not for
 /// ever: the caller is stopping the system, and must not hang on the
 /// way.
+/// This CPU's performance-counter interrupt delivered as an NMI, not
+/// masked (the NMI watchdog, nmi-watchdog-1). Written again in each such
+/// NMI: some CPUs mask the entry when they deliver it (Intel SDM 3,
+/// 20.6.3.5.8). Lock-free: an MSR or one register write - safe in an NMI.
+pub fn performance_nmi() {
+    // Delivery mode 100 (NMI), the mask bit (16) clear; the vector is
+    // ignored for an NMI.
+    write(LVT_PERFORMANCE, 0b100 << 8);
+}
+
+/// The performance-counter entry masked (nmi-watchdog-1's review: before
+/// a hibernation image is restored, `watchdog::nmi_off_here`).
+pub fn performance_masked() {
+    write(LVT_PERFORMANCE, (0b100 << 8) | MASKED);
+}
+
 pub fn nmi(apic_id: u32) {
     if x2apic() {
         command(apic_id, kernel64::smp::nmi_message());

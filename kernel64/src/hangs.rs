@@ -19,6 +19,17 @@
 //! **Idle CPUs.** A CPU with nothing to run stops its ticks (K72): it
 //! has no beat, and is not hung. Only CPUs that are ticking are
 //! watched; a CPU that starts ticking again counts from then.
+//!
+//! **Every CPU at once** (nmi-watchdog-1). The first layer needs one CPU
+//! still beating to notice the others; a hang of every CPU together -
+//! all spinning with their interrupts off, or a deadlock between them -
+//! left only the hardware's reset, with no record of where any CPU was
+//! (journal 735). So each CPU also has its own performance counter
+//! count its cycles and raise an NMI every `pmu::NMI_MS` or so: an NMI
+//! arrives with interrupts off, and a CPU that finds its own beat older
+//! than `HUNG_MS` there (`stuck`) is hung - it writes the record itself.
+//! As Linux's hard-lockup detector (`watchdog_hld.c`). A halted CPU
+//! counts no cycles, so an idle CPU is not woken by it.
 
 /// A ticking CPU silent this long is hung, in milliseconds. Long, on
 /// purpose: an emulated machine on a loaded host has had its CPUs
@@ -65,6 +76,134 @@ pub fn hung(now: u64, cpus: impl IntoIterator<Item = Cpu>) -> Option<(usize, u64
         Cpu::Since(at) if now.saturating_sub(at) > HUNG_MS => Some((n, now - at)),
         _ => None,
     })
+}
+
+/// This CPU's own beat, seen from its NMI (nmi-watchdog-1): how long it
+/// has been silent if that is past `HUNG_MS` - the same rule as `hung`,
+/// for the one CPU that cannot ask another.
+pub fn stuck(now: u64, cpu: Cpu) -> Option<u64> {
+    hung(now, [cpu]).map(|(_, silent)| silent)
+}
+
+/// A beat this recent means its CPU is still ticking, and will look at
+/// the others within `LOOK_MS`, ms.
+pub const LOOKING_MS: u64 = 2 * LOOK_MS;
+
+/// Whether a CPU other than `me` still beats - and so will find `me`
+/// hung at its next look, and write the fuller record (the hung CPU's
+/// place as its NMI caught it, the looker's own as "here"; hang-test
+/// checks both). The NMI watchdog leaves a hang to the beats then, and
+/// reports only when none is left to (nmi-watchdog-1). A beat read after
+/// `now` (another CPU's clock) counts as recent.
+pub fn others_look(now: u64, me: usize, cpus: impl IntoIterator<Item = Cpu>) -> bool {
+    cpus.into_iter().enumerate().any(|(n, cpu)| n != me && matches!(cpu, Cpu::Since(at) if now.saturating_sub(at) <= LOOKING_MS))
+}
+
+/// x86's architectural performance counters (Intel SDM 3, 20.2), as the
+/// NMI watchdog uses them (nmi-watchdog-1): general counter 0 counts
+/// unhalted core cycles and raises an NMI when it overflows.
+pub mod pmu {
+    /// How often each CPU's counter is meant to raise its NMI, ms: well
+    /// under `HUNG_MS`, so a hang is found at most this much late. A
+    /// counter that cannot count that far raises it more often.
+    pub const NMI_MS: u64 = 2_000;
+
+    /// IA32_PERFEVTSEL0's value: event 0x3C, umask 0 ("UnHalted Core
+    /// Cycles", architectural), in user mode (bit 16) and the kernel (17),
+    /// an interrupt on overflow (20), counting (22).
+    pub const CYCLES_EVENT: u64 = 0x3C | 1 << 16 | 1 << 17 | 1 << 20 | 1 << 22;
+
+    /// A counter written through IA32_PMCx (not its full-width alias,
+    /// which not every CPU has) takes bits 31:0, sign-extended: so it can
+    /// be set at most this many counts short of overflowing.
+    pub const LEGACY_MAX: u64 = (1 << 31) - 1;
+
+    /// What CPUID leaf 0xA says, as used here.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Arch {
+        /// The architectural version (1 has no global control or status).
+        pub version: u8,
+        /// General counters' width in bits.
+        pub width: u8,
+    }
+
+    /// Why there is no counter to use.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Missing {
+        /// Version 0: no architectural counters (TCG, AMD - whose own are
+        /// not used yet - or a hypervisor that offers none).
+        NoCounters,
+        /// No general counter.
+        NoGeneral,
+        /// The cycles event is not offered (EBX bit 0 set, or EBX's
+        /// length too short to cover it).
+        NoCycles,
+        /// Counters narrower than 32 bits, or wider than 64: not as the
+        /// SDM describes.
+        Width,
+    }
+
+    /// Leaf 0xA's EAX and EBX read: the counters, if usable.
+    pub fn decode(eax: u32, ebx: u32) -> Result<Arch, Missing> {
+        let version = eax as u8;
+        let general = (eax >> 8) as u8;
+        let width = (eax >> 16) as u8;
+        let events = (eax >> 24) as u8;
+        if version == 0 {
+            return Err(Missing::NoCounters);
+        }
+        if general == 0 {
+            return Err(Missing::NoGeneral);
+        }
+        // EBX's bit n set means event n is NOT available; only bits below
+        // EAX[31:24] mean anything.
+        if events == 0 || ebx & 1 != 0 {
+            return Err(Missing::NoCycles);
+        }
+        if !(32..=64).contains(&width) {
+            return Err(Missing::Width);
+        }
+        Ok(Arch { version, width })
+    }
+
+    /// The largest count a counter of `width` bits can be set short of
+    /// its overflow and still read as not yet overflowed (`overflowed`)
+    /// - and that a legacy write can set.
+    fn longest(width: u8) -> u64 {
+        let half = 1u64.checked_shl(u32::from(width) - 1).unwrap_or(u64::MAX) - 1;
+        half.min(LEGACY_MAX)
+    }
+
+    /// Counts to the NMI: `ms` of cycles at the TSC's rate (a core at its
+    /// base clock; a faster one gets its NMI sooner), at least 1, at most
+    /// what the counter can be set to.
+    pub fn period(tsc_hz: u64, ms: u64, width: u8) -> u64 {
+        let wanted = u128::from(tsc_hz) * u128::from(ms) / 1000;
+        (u64::try_from(wanted).unwrap_or(u64::MAX)).clamp(1, longest(width))
+    }
+
+    /// The counter's value `period` counts short of overflowing: what is
+    /// written to it. Within `width` bits (as Linux writes it); a legacy
+    /// write's sign extension of bit 31 gives the same value, since
+    /// `period` is under 2^31.
+    pub fn preload(period: u64, width: u8) -> u64 {
+        let mask = 1u64.checked_shl(u32::from(width)).map_or(u64::MAX, |top| top - 1);
+        period.wrapping_neg() & mask
+    }
+
+    /// The counter, as read, has overflowed: started with its top bit set
+    /// (`preload`), it has wrapped past zero and that bit is clear. The
+    /// version-1 way, which needs no global status register (Linux's too).
+    pub fn overflowed(value: u64, width: u8) -> bool {
+        let top = 1u64 << (u32::from(width) - 1);
+        value & top == 0
+    }
+
+    /// How long `period` counts take at the TSC's rate, ms (for the line
+    /// that says it).
+    pub fn period_ms(period: u64, tsc_hz: u64) -> u64 {
+        if tsc_hz == 0 { 0 } else { (u128::from(period) * 1000 / u128::from(tsc_hz)) as u64 }
+    }
 }
 
 /// The ICH9 LPC bridge (q35, and Intel PCs of its age and after): bus
@@ -144,6 +283,84 @@ mod tests {
         assert_eq!(hung(now, [Cpu::Quiet, Cpu::Quiet]), None, "idle for ever is not hung");
         assert_eq!(hung(now, [Cpu::Since(now - HUNG_MS)]), None, "the limit itself is not past it");
         assert_eq!(hung(5, [Cpu::Since(9)]), None, "a beat after now (another CPU's clock read) is not hung");
+    }
+
+    #[test]
+    fn a_cpu_sees_itself_hung_by_the_same_rule() {
+        let now = 50_000;
+        assert_eq!(stuck(now, Cpu::Since(now - HUNG_MS - 1)), Some(HUNG_MS + 1));
+        assert_eq!(stuck(now, Cpu::Since(now - HUNG_MS)), None, "the limit itself is not past it");
+        assert_eq!(stuck(now, Cpu::Quiet), None, "idle, its ticks stopped: not hung");
+        assert_eq!(stuck(now, Cpu::Since(now + 3)), None, "a beat read after now");
+    }
+
+    #[test]
+    fn a_hang_is_left_to_the_beats_while_another_cpu_still_beats() {
+        let now = 80_000;
+        let hung = Cpu::Since(now - HUNG_MS - 5);
+        assert!(others_look(now, 1, [Cpu::Since(now - 3), hung]), "CPU 0 ticks: it will look");
+        assert!(!others_look(now, 1, [Cpu::Quiet, hung]), "CPU 0 idle, its ticks stopped: nobody looks");
+        assert!(!others_look(now, 1, [Cpu::Since(now - HUNG_MS - 9), hung]), "CPU 0 hung too: every CPU at once");
+        assert!(!others_look(now, 1, [Cpu::Since(now - LOOKING_MS - 1), hung]), "a beat too old to count on");
+        assert!(others_look(now, 1, [Cpu::Since(now - LOOKING_MS), hung]), "the limit itself counts");
+        assert!(!others_look(now, 0, [hung]), "one CPU: nobody else");
+        assert!(!others_look(now, 0, [Cpu::Since(now)]), "this CPU's own beat never counts");
+        assert!(others_look(now, 0, [hung, Cpu::Quiet, Cpu::Since(now + 2)]), "a beat read after now");
+    }
+
+    #[test]
+    fn the_counters_are_used_only_as_the_sdm_describes_them() {
+        // KVM's vPMU on a recent Intel CPU: version 2, 4 counters of 48
+        // bits, 7 events, all offered.
+        assert_eq!(pmu::decode(0x0730_0402, 0), Ok(pmu::Arch { version: 2, width: 48 }));
+        assert_eq!(pmu::decode(0, 0), Err(pmu::Missing::NoCounters), "TCG, AMD");
+        assert_eq!(pmu::decode(0x0730_0002, 0), Err(pmu::Missing::NoGeneral));
+        assert_eq!(pmu::decode(0x0730_0402, 1), Err(pmu::Missing::NoCycles), "cycles not offered");
+        assert_eq!(pmu::decode(0x0030_0402, 0), Err(pmu::Missing::NoCycles), "no events described");
+        assert_eq!(pmu::decode(0x0718_0402, 0), Err(pmu::Missing::Width), "24 bits");
+        assert_eq!(pmu::decode(0x0750_0402, 0), Err(pmu::Missing::Width), "80 bits");
+        assert_eq!(pmu::decode(0x0730_0401, 2), Ok(pmu::Arch { version: 1, width: 48 }), "other events missing: still usable");
+    }
+
+    #[test]
+    fn the_period_is_the_wanted_time_within_what_the_counter_takes() {
+        // 1 GHz: 2 s is 2e9 counts, under 2^31.
+        assert_eq!(pmu::period(1_000_000_000, pmu::NMI_MS, 48), 2_000_000_000);
+        // 3 GHz: 6e9 is past a legacy write's reach - capped, so its NMI
+        // comes every ~0.7 s instead, still well under HUNG_MS.
+        assert_eq!(pmu::period(3_000_000_000, pmu::NMI_MS, 48), pmu::LEGACY_MAX);
+        assert!(pmu::period_ms(pmu::period(5_000_000_000, pmu::NMI_MS, 48), 5_000_000_000) * 4 < HUNG_MS);
+        // A 32-bit counter: under 2^31 too, or its top bit would not start set.
+        assert_eq!(pmu::period(3_000_000_000, pmu::NMI_MS, 32), (1 << 31) - 1);
+        assert_eq!(pmu::period(0, pmu::NMI_MS, 48), 1, "a TSC rate not known: at least 1");
+        assert_eq!(pmu::period(u64::MAX, u64::MAX, 64), pmu::LEGACY_MAX, "no overflow on the way");
+    }
+
+    #[test]
+    fn a_preloaded_counter_overflows_after_its_period_and_not_before() {
+        for width in [32u8, 40, 48, 64] {
+            for period in [1u64, 1000, pmu::LEGACY_MAX] {
+                let start = pmu::preload(period, width);
+                let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                assert!(!pmu::overflowed(start, width), "set: not overflowed ({width} bits, {period})");
+                let before = start.wrapping_add(period - 1) & mask;
+                assert!(!pmu::overflowed(before, width), "one count short ({width} bits, {period})");
+                let after = start.wrapping_add(period) & mask;
+                assert_eq!(after, 0, "wrapped to 0 at its period");
+                assert!(pmu::overflowed(after, width));
+                // A legacy write: bits 31:0, sign-extended to the width.
+                let low = start as u32;
+                let extended = (i64::from(low as i32) as u64) & mask;
+                assert_eq!(extended, start, "a legacy write sets the same value ({width} bits, {period})");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cycles_event_counts_everywhere_and_interrupts() {
+        assert_eq!(pmu::CYCLES_EVENT & 0xFF, 0x3C);
+        assert_eq!(pmu::CYCLES_EVENT >> 8 & 0xFF, 0, "umask 0");
+        assert_eq!(pmu::CYCLES_EVENT, 0x0053_003C);
     }
 
     #[test]

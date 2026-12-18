@@ -17,7 +17,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, Ordering};
 use kernel64::bootinfo::{BootInfo, MEMORY_LOADER, MEMORY_USABLE};
 use kernel64::pci::{Address, ConfigSpace};
-use kernel64::hangs::{ich9, tco_steps, HARDWARE_MS, TCO_STEP_MS};
+use kernel64::hangs::{ich9, pmu, tco_steps, HARDWARE_MS, TCO_STEP_MS};
+use kernel64::smp::MAX_CPUS;
 use kernel64::wdat::{Bad, Register, Registers, Space, Wdat};
 
 use super::pci::Ports;
@@ -142,6 +143,9 @@ pub fn arm(ms: u64) -> Option<(&'static str, u64)> {
 /// Back from a sleep in which the chipset lost its power (S3): the one
 /// that was armed, armed again. Before its next feed.
 pub fn arm_again() {
+    // Each CPU's counters were lost in the sleep: set again at each CPU's
+    // next tick (nmi-watchdog-1).
+    nmi_forget();
     let running = match armed() {
         Some(firmware) => {
             firmware.wdat.did_reset(firmware);
@@ -230,6 +234,10 @@ fn arm_tco(ms: u64) -> Option<&'static str> {
 
 /// Fed: its count starts again (and a hold ends).
 pub fn feed() {
+    // The NMI watchdog's hold ends too (nmi-watchdog-1): one load a feed.
+    if NMI_HELD.load(Ordering::Relaxed) {
+        NMI_HELD.store(false, Ordering::Relaxed);
+    }
     if let Some(firmware) = armed() {
         if HELD.swap(false, Ordering::Relaxed) {
             firmware.wdat.go_on(firmware);
@@ -260,6 +268,10 @@ static HELD: AtomicBool = AtomicBool::new(false);
 /// Held: its count stops (a kernel stopped in a debugger, a machine about
 /// to sleep), until fed.
 pub fn hold() {
+    // The NMI watchdog held as well (nmi-watchdog-1): a kernel stopped in
+    // gdb, or CPUs parked for a sleep with their interrupts off, have no
+    // ticks and are not hung.
+    NMI_HELD.store(true, Ordering::Relaxed);
     if let Some(firmware) = armed() {
         firmware.wdat.stop(firmware);
         HELD.store(true, Ordering::Relaxed);
@@ -305,4 +317,158 @@ pub fn reset_now_if_no_hardware() {
     // SAFETY: the PC's reset control register, "full reset"; the kernel
     // has stopped, nothing runs after it.
     unsafe { outb(0xCF9, 0x06) };
+}
+
+// ---- the NMI watchdog (nmi-watchdog-1) -------------------------------------
+//
+// Each CPU's general counter 0 counts its unhalted cycles and raises an
+// NMI when it overflows (kernel64's `hangs::pmu`): the kernel's
+// `watchdog::on_nmi` then looks at that CPU's own beat. Set up on each
+// CPU at its first tick once watching has begun (`nmi_arm_here`), and
+// again after a sleep. Only Intel's architectural counters (CPUID leaf
+// 0xA) - AMD's own are not used yet; under TCG there are none.
+
+const IA32_PMC0: u32 = 0xC1;
+const IA32_PERFEVTSEL0: u32 = 0x186;
+const IA32_PERF_GLOBAL_CTRL: u32 = 0x38F;
+/// IA32_PERF_GLOBAL_OVF_CTRL (version 2-3; GLOBAL_STATUS_RESET, the same
+/// address, from 4): bit 0 clears counter 0's overflow in the status.
+const IA32_PERF_GLOBAL_OVF_CTRL: u32 = 0x390;
+
+/// The counters' version (0: none, or not looked at yet) and width, and
+/// the value each counter is set to - decided once by `nmi_plan`.
+static NMI_VERSION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static NMI_WIDTH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static NMI_PRELOAD: AtomicU64 = AtomicU64::new(0);
+/// Per CPU: its counter is set and its NMI on.
+static NMI_ARMED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Held (`hold`): an NMI is taken and the counter set again, but no CPU
+/// is judged.
+static NMI_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Looks at the CPU's counters, once, on the first CPU: how often each
+/// CPU's NMI will come, in ms, or why there will be none.
+pub fn nmi_plan() -> Result<u64, &'static str> {
+    use core::arch::x86_64::__cpuid;
+    // CPUID is always there on x86_64 (and safe to call).
+    let leaf0 = __cpuid(0);
+    if leaf0.eax < 0xA {
+        return Err("the CPU describes no performance counters (CPUID leaf 0xA)");
+    }
+    // Leaf 0xA is within the maximum leaf.
+    let leaf = __cpuid(0xA);
+    let arch = pmu::decode(leaf.eax, leaf.ebx).map_err(|missing| match missing {
+        pmu::Missing::NoCounters => "no architectural performance counters (an emulated CPU, an AMD one, or none offered by the hypervisor)",
+        pmu::Missing::NoGeneral => "no general performance counter",
+        pmu::Missing::NoCycles => "the counters do not count cycles",
+        pmu::Missing::Width => "the counters' width is not as described",
+    })?;
+    let tsc_hz = super::platform::tsc_hz();
+    if tsc_hz == 0 {
+        return Err("the TSC's rate is not known");
+    }
+    let period = pmu::period(tsc_hz, pmu::NMI_MS, arch.width);
+    NMI_WIDTH.store(arch.width, Ordering::Relaxed);
+    NMI_PRELOAD.store(pmu::preload(period, arch.width), Ordering::Relaxed);
+    NMI_VERSION.store(arch.version, Ordering::Release);
+    Ok(pmu::period_ms(period, tsc_hz))
+}
+
+/// This CPU's counter set and its NMI on, if there is a plan and it is
+/// not on yet: a load and nothing more at every later tick. In the timer
+/// interrupt (interrupts off), on the CPU `cpu`.
+pub fn nmi_arm_here(cpu: usize) {
+    let version = NMI_VERSION.load(Ordering::Acquire);
+    let Some(armed) = NMI_ARMED.get(cpu) else { return };
+    if version == 0 || armed.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the architectural counter MSRs, there because CPUID leaf
+    // 0xA said version >= 1 with a general counter (`nmi_plan`); this
+    // CPU's own, with its interrupts off. Counter 0 is used by nothing
+    // else in the kernel. Stopped before it is set, started last.
+    unsafe {
+        super::mmu::write_msr(IA32_PERFEVTSEL0, 0);
+        super::mmu::write_msr(IA32_PMC0, NMI_PRELOAD.load(Ordering::Relaxed));
+        super::apic::performance_nmi();
+        if version >= 2 {
+            super::mmu::write_msr(IA32_PERF_GLOBAL_OVF_CTRL, 1);
+            let control = super::mmu::read_msr(IA32_PERF_GLOBAL_CTRL);
+            super::mmu::write_msr(IA32_PERF_GLOBAL_CTRL, control | 1);
+        }
+        super::mmu::write_msr(IA32_PERFEVTSEL0, pmu::CYCLES_EVENT);
+    }
+    armed.store(true, Ordering::Relaxed);
+}
+
+/// This CPU's counter stopped and its NMI masked, before a hibernation
+/// image is restored over this kernel (nmi-watchdog-1's review): from
+/// `enter` on, the restore's own tables map neither this kernel's IDT
+/// nor its NMI handler, and `cli` does not hold an NMI back - a counter
+/// overflowing while the image is copied (at most 2^31 cycles, about
+/// 0.7 s) would fault on the IDT, then double-fault, and reset the
+/// machine with the hibernated session lost. Interrupts off, on the one
+/// CPU a restore runs on. Nothing if this CPU's counter was never set.
+pub fn nmi_off_here(cpu: usize) {
+    let version = NMI_VERSION.load(Ordering::Acquire);
+    let Some(armed) = NMI_ARMED.get(cpu) else { return };
+    if version == 0 || !armed.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the counter MSRs and the APIC entry `nmi_arm_here` set on
+    // this CPU (CPUID leaf 0xA said they are there); stopped first, so
+    // no overflow can come while the entry is being masked.
+    unsafe {
+        super::mmu::write_msr(IA32_PERFEVTSEL0, 0);
+        if version >= 2 {
+            let control = super::mmu::read_msr(IA32_PERF_GLOBAL_CTRL);
+            super::mmu::write_msr(IA32_PERF_GLOBAL_CTRL, control & !1);
+            super::mmu::write_msr(IA32_PERF_GLOBAL_OVF_CTRL, 1);
+        }
+    }
+    super::apic::performance_masked();
+    armed.store(false, Ordering::Relaxed);
+}
+
+/// Every CPU's counter taken as not set (nmi-watchdog-1's review), so
+/// each sets its own again at its next tick (`nmi_arm_here`): after a
+/// hibernated image is resumed, whose `NMI_ARMED` says what the saving
+/// boot had - the restoring boot stopped its counter before the copy
+/// (`nmi_off_here`), or never had one (`nmi_watchdog=0`, no PMU), so a
+/// `true` here would leave CPU 0 unwatched for good.
+pub fn nmi_forget() {
+    for armed in NMI_ARMED.iter() {
+        armed.store(false, Ordering::Relaxed);
+    }
+}
+
+/// An NMI on `cpu`: true if its counter overflowed - it is set again and
+/// its entry unmasked, and the NMI was the watchdog's. Lock-free: in an
+/// NMI. A CPU whose counter is not set never claims one (an NMI from
+/// QEMU's monitor, or the dump's, is not the counter's).
+pub fn nmi_counter(cpu: usize) -> bool {
+    if !NMI_ARMED.get(cpu).is_some_and(|armed| armed.load(Ordering::Relaxed)) {
+        return false;
+    }
+    let width = NMI_WIDTH.load(Ordering::Relaxed);
+    // SAFETY: this CPU's counter, set by `nmi_arm_here` (as there).
+    let value = unsafe { super::mmu::read_msr(IA32_PMC0) };
+    if !pmu::overflowed(value, width) {
+        return false;
+    }
+    // SAFETY: as in `nmi_arm_here`. Set again before the entry is
+    // unmasked, so the next NMI is a whole period away.
+    unsafe {
+        super::mmu::write_msr(IA32_PMC0, NMI_PRELOAD.load(Ordering::Relaxed));
+        if NMI_VERSION.load(Ordering::Relaxed) >= 2 {
+            super::mmu::write_msr(IA32_PERF_GLOBAL_OVF_CTRL, 1);
+        }
+    }
+    super::apic::performance_nmi();
+    true
+}
+
+/// Held (`hold`): a kernel in gdb, or a machine about to sleep.
+pub fn nmi_held() -> bool {
+    NMI_HELD.load(Ordering::Relaxed)
 }

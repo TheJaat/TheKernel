@@ -19,6 +19,13 @@
 # proves the hardware did. On q35 (the ICH9 is its chipset); QEMU told
 # to reset rather than quit, and `noreboot=off` said (QEMU's default, but
 # the TCO is what this tests).
+#
+# Last, under KVM only (TAAJ_ACCEL=kvm), a hang of every CPU at once
+# (nmi-watchdog-2): a kernel built with `fault-hang-all`, in which every
+# CPU that ticks spins with its interrupts off. No beat is left to find
+# it: each CPU's performance-counter NMI (nmi-watchdog-1) must - with
+# `-cpu host,pmu=on`, for KVM's virtual counters. TCG has no counters:
+# there the first boot must say so, and the hang of every CPU is skipped.
 
 set -eu
 MKISO=${MKISO:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/mkiso/target/release/mkiso}
@@ -47,6 +54,7 @@ mkdir -p "$iso_dir/kernel"
 cp "$STAGE1" "$STAGE2" "$iso_dir/"
 strip --strip-debug -o "$iso_dir/kernel/kernel.elf" "$target/x86_64-unknown-none/release/kernel64"
 "$MKISO" -b stage1.bin -o "$BUILD/hang64.iso" "$iso_dir"
+ISO=$BUILD/hang64.iso
 
 hang() { # hang QEMU_ARGS...: a boot that hangs, and the one after the reset
 # A disk of its own: the log on it keeps the hangs of the runs before, and
@@ -57,9 +65,9 @@ set +e
 # then nothing is said until the watchdog's ten seconds are over and, 24
 # after its last feeding, the machine is reset. With the usual five
 # seconds of silence the boot was ended at 14 s, the hang not yet found.
-DISK=$LOG.disk SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset $*" \
+TAAJ_CPU=${CPU_MODEL:-${TAAJ_CPU:-}} DISK=$LOG.disk SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset $*" \
     KEYS="see:[shell],ready see~~:[logd],the,last,boot's,last,words,are,in,the,system,log $(keys 'log -a -s crash') ret ~" \
-    "$HERE/scripts/qemu-boot.sh" "$BUILD/hang64.iso" "$LOG" 120 > /dev/null 2> "$LOG.err"
+    "$HERE/scripts/qemu-boot.sh" "$ISO" "$LOG" 120 > /dev/null 2> "$LOG.err"
 set -e
 rm -f "$LOG.disk"
 }
@@ -90,6 +98,11 @@ echo "Booting x86_64 to hang a CPU, be reset by the watchdog, and find where eac
 hang
 checked "$TCO"
 text | grep -aq 'WDAT' && fail "a WDAT was found where there is none"
+# TCG has no performance counters (nmi-watchdog-1): said, not guessed at.
+if [ "${TAAJ_ACCEL:-tcg}" != kvm ]; then
+    has '^\[watchdog\] no performance-counter NMI \(.+\): a hang of every CPU at once is left to the hardware watchdog$' \
+        "TCG's missing performance counters were not said"
+fi
 
 LOG=$BUILD/hang64-wdat.log
 echo "Again, with the watchdog described by the firmware (log: $LOG)..."
@@ -104,4 +117,56 @@ python3 -I "$TOOL" "$LOG.table" --broken || fail "the broken WDAT could not be m
 hang "-acpitable file=$LOG.table"
 has "^\[watchdog\] the firmware's watchdog \(WDAT\) is not used: Place\(16\)\$" "a table that points into memory was not refused"
 checked "$TCO"
-echo "the watchdog: a hung CPU found, where each CPU was in the crash record, the machine reset by the TCO - driven by the kernel, and as the firmware's WDAT says; a WDAT that points into memory refused"
+
+# Every CPU hung at once (nmi-watchdog-2): found by the counters' NMIs.
+checked_all() {
+has "^\[watchdog\] $TCO: the machine resets 24 s after the kernel stops feeding it; a CPU silent for 10 s is reported first\$" "the TCO was not armed"
+has '^\[watchdog\] each CPU.s performance counter raises an NMI every [0-9]+ ms or sooner' \
+    "no performance-counter NMI under KVM with -cpu host,pmu=on (no virtual counters?)"
+has '^\[test\] every CPU hangs at its next tick, its interrupts off' "the hang of every CPU was not asked"
+has '^\[test\] CPU [0-9]+ hangs now, its interrupts off, with every CPU that ticks' "no CPU hung"
+has '^\*\*\* KERNEL HUNG: CPU [0-9]+ has had no timer interrupt for [0-9]+ ms - found by its own performance-counter NMI' \
+    "the NMI watchdog did not find the hang of every CPU"
+has '^\[watchdog\] CPU [0-9]+ was at .*hang_here_all' "the record does not say where the NMI's CPU was"
+has '^\[watchdog\] the hardware resets the machine in [0-9]+ ms$' "the watchdog did not leave the reset to the hardware"
+text | grep -aq '^\[watchdog\] resetting the machine' && fail "the kernel reset the machine itself"
+# One report, and it is the NMI's: a beat's would mean a CPU still looked.
+[ "$(text | grep -acE '^\*\*\* KERNEL HUNG')" -eq 1 ] || fail "the watchdog fired more than once"
+[ "$(text | grep -acE '^\*\*\* KERNEL HUNG.*found by its own performance-counter NMI')" -eq 1 ] || fail "the hang was reported by a beat, not by the NMI"
+has '^\[kernel\] the boot before this one stopped: "\*\*\* KERNEL HUNG: CPU [0-9]+ has had no timer interrupt for [0-9]+ ms' \
+    "the second boot did not find the record (was the machine reset?)"
+has '^\[test\] the boot before this one left its last words: going on as usual$' "the second boot did not go on"
+has '^\[watchdog\] the hardware watchdog reset the machine before this boot$' "the second boot did not see that the TCO reset it"
+has "${LINE}crash +crit +\*\*\* KERNEL HUNG: CPU [0-9]+ " "log -s crash did not show the hang"
+[ "$(text | grep -acE '^Hello from TheTaaJ')" -eq 2 ] || fail "not two boots: the machine was reset once more, or not at all"
+}
+
+# nmi-watchdog-1 programs Intel's architectural counters only (AMD's own
+# are not done): on an AMD host the guest's counters are AMD's, the
+# watchdog rightly says "no performance-counter NMI", and this boot would
+# fail for a reason the test is not about - so it is skipped, said.
+ALL_CPUS=no
+if [ "${TAAJ_ACCEL:-tcg}" = kvm ]; then
+    if grep -q '^vendor_id[[:space:]]*:[[:space:]]*GenuineIntel' /proc/cpuinfo; then
+        ALL_CPUS=yes
+    else
+        echo "Every CPU hung at once: skipped - the host is not Intel, and the NMI watchdog uses Intel's counters only (nmi-watchdog-1)."
+    fi
+fi
+if [ "$ALL_CPUS" = yes ]; then
+    LOG=$BUILD/hang64-all.log
+    echo "And every CPU hung at once, found by the performance counters' NMIs (KVM; log: $LOG)..."
+    target="$HERE/target/fault-hang-all"
+    (cd "$HERE" && cargo build --release --quiet --features fault-hang-all --target-dir "$target")
+    python3 "$HERE/scripts/fill-symbols.py" "$target/x86_64-unknown-none/release/kernel64" > /dev/null
+    strip --strip-debug -o "$iso_dir/kernel/kernel.elf" "$target/x86_64-unknown-none/release/kernel64"
+    ISO=$BUILD/hang64-all.iso
+    "$MKISO" -b stage1.bin -o "$ISO" "$iso_dir"
+    CPU_MODEL=host,pmu=on hang
+    checked_all
+    ALL=", and every CPU hung at once found by the counters' NMIs"
+else
+    echo "Every CPU hung at once: not booted - TCG has no performance counters for the NMI watchdog (KVM only)"
+    ALL=""
+fi
+echo "the watchdog: a hung CPU found, where each CPU was in the crash record, the machine reset by the TCO - driven by the kernel, and as the firmware's WDAT says; a WDAT that points into memory refused$ALL"
