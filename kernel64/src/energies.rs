@@ -158,7 +158,8 @@ pub fn set_profile(n: u64) -> bool {
         // their deep C-states. The threads packed so run slower, as two
         // share a core: what the saver trades. No change without
         // hyper-threads (sched.rs `offer_from`).
-        let saving = now == abi::energy::PROFILE_SAVER;
+        // The rule itself, host-tested: energy::packs (energy-pack-1).
+        let saving = energy::packs(now);
         if saving != SAVING.swap(saving, Ordering::Relaxed) {
             crate::threads::set_energy_saving(saving);
             // Said once per change, for top64-test and for whoever reads

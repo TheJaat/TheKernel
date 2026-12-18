@@ -238,9 +238,30 @@ pub fn effective(chosen: u64, auto: bool, on_battery: Option<bool>, slowed: bool
     }
 }
 
+/// Whether the scheduler packs woken threads onto cores already awake
+/// (K257, energy-pack-1; `Scheduler::set_energy_saving`): under the
+/// saver profile in force - chosen, on battery under `auto`, or held
+/// there by passive cooling - so that idle cores stay asleep. Otherwise
+/// spread, the default: each woken thread on a core of its own.
+pub fn packs(profile: u64) -> bool {
+    profile == abi::energy::PROFILE_SAVER
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K257: packing follows the profile in force, whatever made it so.
+    #[test]
+    fn woken_threads_are_packed_only_under_the_saver_profile() {
+        use abi::energy::*;
+        assert!(packs(effective(PROFILE_BALANCED, true, Some(true), false)), "on battery, auto");
+        assert!(!packs(effective(PROFILE_BALANCED, true, Some(false), false)), "on mains, auto");
+        assert!(!packs(effective(PROFILE_BALANCED, true, None, false)), "source not known: spread");
+        assert!(packs(effective(PROFILE_PERFORMANCE, false, Some(false), true)), "passive cooling");
+        assert!(packs(effective(PROFILE_SAVER, false, None, false)), "chosen");
+        assert!(!packs(effective(PROFILE_PERFORMANCE, false, Some(true), false)), "performance chosen, on battery");
+    }
 
     fn cpu(intel: bool, family: u32, model: u32) -> Cpuid {
         Cpuid { intel, amd: !intel, family, model, ..Cpuid::default() }
