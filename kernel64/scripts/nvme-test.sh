@@ -120,7 +120,7 @@ for machine in pc q35; do
     grep -aq '\[blk\]' "$LOG.$machine.text" && fail "$machine: blk ran - there should be no virtio disk"
     # 0x2000: the registers and the first doorbells, and not the MSI-X
     # table QEMU puts after them in the same BAR.
-    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1136 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
+    logged $machine '^\[nvme\] [0-9a-f:.]+ [0-9a-f]{4}:[0-9a-f]{4}: registers 0x[0-9a-f]+\+0x2000 \(BAR 0\), 1144 KiB DMA at 0x[0-9a-f]+, MSI-X$' \
         "nvme was not given the controller's registers short of the MSI-X table, and an MSI-X interrupt"
     logged $machine '^\[init\] started: .* nvme ' "init did not start nvme"
     # QEMU's controller has one power state and no APST: the driver says
