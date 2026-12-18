@@ -440,14 +440,54 @@ fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64, write: bool) -
 impl Device {
 }
 
+/// A window on a PCI function's configuration space (abi::device::
+/// CONFIG_WINDOW, prt-2, K14): its holder may read the function's space,
+/// as a device handle's may, and write `[start, end)` of it - nothing
+/// else. Made by whoever holds the device (init), for power, whose AML
+/// sets interrupt links by writing a chipset's own registers. The range
+/// was checked once, when it was made (kernel64::pci::window_allowed):
+/// past the header, clear of the capabilities the kernel keeps.
+pub struct ConfigWindow {
+    address: kernel64::pci::Address,
+    start: u16,
+    end: u16,
+}
+
+/// call::DEVICE on a configuration window.
+fn window_call(process: &crate::process::Process, window: &ConfigWindow, which: u64, argument: u64) -> Result<u64, Error> {
+    match which {
+        op::CONFIG_READ => crate::devices::config_read(window.address, argument & 0xFFFF, argument >> 16),
+        op::CONFIG_WRITE => {
+            let (offset, width, value) = op::config_write_of(argument).ok_or(Error::InvalidArgument)?;
+            if offset < window.start || u32::from(offset) + u32::from(width) > u32::from(window.end) {
+                return Err(Error::AccessDenied);
+            }
+            crate::devices::config_write(window.address, offset, width, value)?;
+            // Said every time: AML writes configuration space only to
+            // set a link (_SRS), a handful of times a boot - and a write
+            // to a chipset's register is worth finding in the log.
+            kprintln!("[device] {}: configuration +{offset:#x} = {value:#x} ({width} bytes), by {} ({})", window.address, process.name, process.pid);
+            Ok(0)
+        }
+        // The window gives nothing else of the device.
+        _ => Err(Error::WrongType),
+    }
+}
+
 /// call::DEVICE.
 pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Error> {
     let process = crate::process::current().ok_or(Error::InvalidHandle)?;
     let device = match process.handles.lock().get(handle, Rights(0))? {
         Object::Device(device) => Arc::clone(device),
+        Object::ConfigWindow(window) => {
+            let window = Arc::clone(window);
+            return window_call(&process, &window, which, argument);
+        }
         _ => return Err(Error::WrongType),
     };
-    if process.handles.lock().room() == 0 && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES) {
+    if process.handles.lock().room() == 0
+        && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW)
+    {
         return Err(Error::TooManyHandles);
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
@@ -518,6 +558,24 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         },
         op::PIN_AT_ROOT => crate::devices::pin_at_root(&device, argument),
         op::PCI_PATH => crate::devices::pci_path(&device),
+        op::CONFIG_WINDOW => {
+            let Bus::Pci(address) = device.bus else { return Err(Error::InvalidArgument) };
+            let (start, end) = op::window_of(argument).ok_or(Error::InvalidArgument)?;
+            // Empty, or past the 256 bytes every function has: malformed.
+            // Below 0x40 or over a kept capability: not allowed (below).
+            if end > 0x100 || u32::from(start) >= end {
+                return Err(Error::InvalidArgument);
+            }
+            let end = end as u16;
+            if !crate::devices::config_window_allowed(address, start, end) {
+                return Err(Error::AccessDenied);
+            }
+            kprintln!("[device] {address}: configuration window {start:#x}-{:#x} made, by {} ({})", end - 1, process.name, process.pid);
+            insert(Object::ConfigWindow(Arc::new(ConfigWindow { address, start, end })))
+        }
+        // A device's own handle writes no configuration space: only a
+        // window does.
+        op::CONFIG_WRITE => Err(Error::AccessDenied),
         op::ROUTE => match device.bus {
             Bus::Pci(_) => device.set_route(argument).map(|()| 0),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]

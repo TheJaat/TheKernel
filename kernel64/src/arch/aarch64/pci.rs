@@ -144,6 +144,16 @@ impl ConfigSpace for Numbering {
         map_bus(address.bus);
         Config.write32(address, offset, value)
     }
+
+    fn write8(&mut self, address: Address, offset: u8, value: u8) {
+        map_bus(address.bus);
+        Config.write8(address, offset, value)
+    }
+
+    fn write16(&mut self, address: Address, offset: u8, value: u16) {
+        map_bus(address.bus);
+        Config.write16(address, offset, value)
+    }
 }
 
 /// Whether the bus's devices see the CPUs' caches: the tree's
@@ -174,6 +184,24 @@ impl ConfigSpace for Config {
             // SAFETY: as above; the kernel's own device setup is the
             // only writer.
             unsafe { at.write_volatile(value) };
+        }
+    }
+
+    // The narrow writes (prt-2): a byte or a half-word store at its own
+    // address in the ECAM, which the bus carries with its byte enables
+    // - the word's other bytes untouched.
+    fn write8(&mut self, address: Address, offset: u8, value: u8) {
+        if let Some(at) = register(address, offset) {
+            // SAFETY: inside the register `register` found; a
+            // configuration window's write, checked by device.rs.
+            unsafe { (at as *mut u8).add(usize::from(offset & 3)).write_volatile(value) };
+        }
+    }
+
+    fn write16(&mut self, address: Address, offset: u8, value: u16) {
+        if let Some(at) = register(address, offset) {
+            // SAFETY: as write8; `offset` is even (devices.rs checks).
+            unsafe { (at as *mut u8).add(usize::from(offset & 2)).cast::<u16>().write_volatile(value) };
         }
     }
 }

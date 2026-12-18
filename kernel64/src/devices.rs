@@ -362,6 +362,28 @@ pub fn config_read(address: Address, offset: u64, width: u64) -> Result<u64, Err
     Ok((u64::from(word) >> shift) & mask)
 }
 
+/// abi::device::CONFIG_WRITE (prt-2): `value` written to the register
+/// at `offset`, as an access of `width` bytes - only through a window,
+/// whose range device.rs has checked it against.
+pub fn config_write(address: Address, offset: u16, width: u8, value: u32) -> Result<(), Error> {
+    if !matches!(width, 1 | 2 | 4) || offset % u16::from(width) != 0 || offset + u16::from(width) > 256 {
+        return Err(Error::InvalidArgument);
+    }
+    let offset = offset as u8;
+    match width {
+        1 => Config.write8(address, offset, value as u8),
+        2 => Config.write16(address, offset, value as u16),
+        _ => Config.write32(address, offset, value),
+    }
+    Ok(())
+}
+
+/// Whether a configuration window over `[start, end)` may be given
+/// (abi::device::CONFIG_WINDOW): kernel64::pci::window_allowed.
+pub fn config_window_allowed(address: Address, start: u16, end: u16) -> bool {
+    kernel64::pci::window_allowed(&mut Config, address, start, end)
+}
+
 /// abi::device::PIN_AT_ROOT (K14): the function's pin `pin` (1-4)
 /// followed up through the bridges above it to a root bus.
 pub fn pin_at_root(device: &Device, pin: u64) -> Result<u64, Error> {

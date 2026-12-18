@@ -53,10 +53,19 @@ impl core::fmt::Display for Address {
     }
 }
 
-/// Reads and writes of configuration space, in aligned 32-bit words.
+/// Reads and writes of configuration space, in aligned 32-bit words -
+/// and, for a configuration window (prt-2), 8- and 16-bit writes.
 pub trait ConfigSpace {
     fn read32(&mut self, address: Address, offset: u8) -> u32;
     fn write32(&mut self, address: Address, offset: u8, value: u32);
+    /// The byte at `offset` alone, and the aligned 16 bits at `offset`
+    /// alone. No default made of read32 and write32: writing a whole word
+    /// back writes its other bytes too, and a register whose bits clear
+    /// when written with 1 (a status register, many chipsets' own) would
+    /// lose what it held. Each way of reaching the space does the narrow
+    /// access itself, as AML's ByteAcc and WordAcc fields ask.
+    fn write8(&mut self, address: Address, offset: u8, value: u8);
+    fn write16(&mut self, address: Address, offset: u8, value: u16);
 
     fn read16(&mut self, address: Address, offset: u8) -> u16 {
         (self.read32(address, offset & !3) >> ((offset & 2) * 8)) as u16
@@ -611,6 +620,54 @@ pub fn capabilities(config: &mut impl ConfigSpace, address: Address) -> Vec<(u8,
     list
 }
 
+// ---- Configuration windows (K14, prt-2) ---------------------------------
+//
+// The firmware's AML sets a PCI interrupt link by writing a chipset's
+// own registers - an Intel LPC bridge's PIRQ routing at 0x60-0x6B -
+// through a PCI_Config operation region. power, which runs the AML, is
+// given a window: writes to one range of one function's space, nothing
+// else (abi::device::CONFIG_WINDOW). What a window may never cover is
+// what would let its holder reach past that range: the standard header
+// (0x00-0x3F: the command register's DMA and decoding bits, the BARs,
+// a bridge's bus numbers and windows) and the capabilities the kernel
+// keeps or whose size it cannot know.
+
+/// The first offset a window may start at: past the standard header.
+pub const WINDOW_FIRST: u16 = 0x40;
+
+/// The capabilities the kernel keeps, and their size: power management
+/// (devpower-1), MSI (24 bytes at most: 64-bit, with masking), PCI
+/// Express, MSI-X.
+const KEPT_CAPABILITIES: [(u8, u16); 4] = [(0x01, 8), (0x05, 24), (0x10, 0x3C), (0x11, 12)];
+/// A vendor-specific capability: refused whole, as far as its length byte
+/// (at +2) says - at least its 3-byte header. Its body is the vendor's,
+/// and what the vendor keeps there is unknown, so a window over it could
+/// be one over a control the kernel never sees (TheJat-WSL's review,
+/// mail 291: a window touches no capability at all).
+const VENDOR_SPECIFIC: u8 = 0x09;
+
+/// Whether a window over `[start, end)` of the function's configuration
+/// space may be given: inside its first 256 bytes, past the header, and
+/// touching no capability: those the kernel keeps by their size
+/// (`KEPT_CAPABILITIES`), a vendor-specific one by its length byte, and
+/// any other - whose size is not known - taken to run to the next one
+/// above it (or the end).
+pub fn window_allowed(config: &mut impl ConfigSpace, address: Address, start: u16, end: u16) -> bool {
+    if start < WINDOW_FIRST || end > 0x100 || start >= end {
+        return false;
+    }
+    let list = capabilities(config, address);
+    list.iter().all(|&(id, at)| {
+        let at = u16::from(at);
+        let span = match KEPT_CAPABILITIES.iter().find(|(kept, _)| *kept == id) {
+            Some(&(_, size)) => size,
+            None if id == VENDOR_SPECIFIC => u16::from(config.read8(address, (at as u8).wrapping_add(2))).max(3),
+            None => list.iter().map(|&(_, other)| u16::from(other)).filter(|&other| other > at).min().unwrap_or(0x100) - at,
+        };
+        end <= at || start >= at.saturating_add(span)
+    })
+}
+
 // ---- Device power states (K83, devpower-1) ------------------------------
 //
 // PCI Power Management 1.2: a function with the capability (id 1) has
@@ -1011,6 +1068,20 @@ mod tests {
     impl ConfigSpace for Bus {
         fn read32(&mut self, address: Address, offset: u8) -> u32 {
             self.0.get(&address).map_or(u32::MAX, |f| f.words[offset as usize / 4])
+        }
+
+        // The test bus's narrow writes: its words have no bits that clear
+        // when written, so a word written back is the same thing here.
+        fn write8(&mut self, address: Address, offset: u8, value: u8) {
+            let shift = (offset & 3) * 8;
+            let word = self.read32(address, offset & !3) & !(0xFF << shift) | u32::from(value) << shift;
+            self.write32(address, offset & !3, word);
+        }
+
+        fn write16(&mut self, address: Address, offset: u8, value: u16) {
+            let shift = (offset & 2) * 8;
+            let word = self.read32(address, offset & !3) & !(0xFFFF << shift) | u32::from(value) << shift;
+            self.write32(address, offset & !3, word);
         }
 
         fn write32(&mut self, address: Address, offset: u8, value: u32) {
@@ -1448,6 +1519,55 @@ mod tests {
         assert_eq!((bus.read32(a, 0x84), bus.read32(a, 0x88), bus.read32(a, 0x8C)), (0xFEE0_2000, 0, 0x40));
         assert_eq!(bus.read32(a, 0x90), 0, "message 0 unmasked");
         assert_eq!(bus.read32(a, 0x80) >> 16, 0x018B, "one message, on; what it is capable of kept");
+    }
+
+    /// prt-2: a window is given over a chipset's own registers, never
+    /// over the header or any capability (a vendor-specific one by its length).
+    #[test]
+    fn configuration_windows_keep_the_header_and_every_capability() {
+        let mut bus = Bus::default();
+        // An LPC bridge as Intel's: PIRQ routing at 0x60-0x6B, a
+        // vendor-specific capability at 0xE0, last.
+        let mut lpc = function(0x8086, 0x7000, 0x06_01_00, true);
+        lpc.words[1] = 0x0010_0000;
+        lpc.words[CAPABILITIES as usize / 4] = 0xE0;
+        lpc.words[0xE0 / 4] = 0x000C_0009;
+        let a = at(0, 0x1F, 0);
+        bus.0.insert(a, lpc);
+        assert!(window_allowed(&mut bus, a, 0x60, 0x6C), "the PIRQ registers");
+        assert!(window_allowed(&mut bus, a, 0x40, 0xE0), "everything below the capability");
+        assert!(!window_allowed(&mut bus, a, 0xE3, 0x100), "the vendor's body, as far as its length (12)");
+        assert!(!window_allowed(&mut bus, a, 0xE8, 0xEC), "the vendor's last bytes");
+        assert!(window_allowed(&mut bus, a, 0xEC, 0x100), "past the vendor capability");
+        assert!(!window_allowed(&mut bus, a, 0xE0, 0xE4), "the vendor capability's header");
+        assert!(!window_allowed(&mut bus, a, 0x3C, 0x44), "the header's last bytes");
+        assert!(!window_allowed(&mut bus, a, 0x04, 0x06), "the command register");
+        assert!(!window_allowed(&mut bus, a, 0x10, 0x14), "a BAR");
+        assert!(!window_allowed(&mut bus, a, 0x60, 0x60), "empty");
+        assert!(!window_allowed(&mut bus, a, 0x60, 0x101), "past 256 bytes");
+        // PM at 0x40 (8 bytes), MSI at 0x50 (24), an unknown one (AGP, 2)
+        // at 0x80, then MSI-X at 0xA0 (12), last.
+        let mut f = function(0x1AF4, 0x1041, 0x02_00_00, false);
+        f.words[1] = 0x0010_0000;
+        f.words[CAPABILITIES as usize / 4] = 0x40;
+        f.words[0x40 / 4] = 0x0003_5001;
+        f.words[0x50 / 4] = 0x0080_8005;
+        f.words[0x80 / 4] = 0x0000_A002;
+        f.words[0xA0 / 4] = 0x0000_0011;
+        let b = at(0, 5, 0);
+        bus.0.insert(b, f);
+        assert!(window_allowed(&mut bus, b, 0x48, 0x50), "between PM and MSI");
+        assert!(!window_allowed(&mut bus, b, 0x44, 0x48), "PM's control register");
+        assert!(!window_allowed(&mut bus, b, 0x60, 0x6C), "MSI runs to 0x68");
+        assert!(window_allowed(&mut bus, b, 0x68, 0x80), "past MSI's most");
+        assert!(!window_allowed(&mut bus, b, 0x90, 0x94), "the unknown one runs to the next, 0xA0");
+        assert!(!window_allowed(&mut bus, b, 0xA8, 0xAC), "MSI-X");
+        assert!(window_allowed(&mut bus, b, 0xAC, 0x100), "after MSI-X");
+        // Narrow writes change only their bytes.
+        bus.write32(a, 0x60, 0x8080_8080);
+        bus.write8(a, 0x61, 0x0B);
+        bus.write16(a, 0x62, 0x0A05);
+        assert_eq!(bus.read32(a, 0x60), 0x0A05_0B80);
     }
 
     #[test]

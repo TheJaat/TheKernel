@@ -91,6 +91,10 @@ pub enum Object {
     /// mapped for it in the IOMMU while this is open. Held, never read.
     #[allow(dead_code)]
     DmaMapping(Arc<crate::device::DmaMapping>),
+    /// Writes to one range of one PCI function's configuration space,
+    /// and its reads (prt-2, K14; device.rs): what power is given to set
+    /// the firmware's interrupt links. Nothing else of the device.
+    ConfigWindow(Arc<crate::device::ConfigWindow>),
     /// A scheduling context (K97): a priority and a budget, which a
     /// thread may take on (SCHED_CONTEXT_BIND).
     SchedContext(Arc<kernel64::policy::SchedContext>),
