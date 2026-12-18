@@ -88,8 +88,24 @@ pub fn poked() {
     crate::tracing::point(abi::trace::kind::POKED, 0);
 }
 
+/// CPUs told to choose again: the interrupts that arrived, and the
+/// wake-ups by a watched line that needed none (mwait-poll-1) - so
+/// `selftest::wakeups`'s count of CPUs told means the same either way.
 pub fn pokes() -> u64 {
-    POKES.load(Ordering::Relaxed)
+    POKES.load(Ordering::Relaxed) + POLLED.load(Ordering::Relaxed)
+}
+
+/// Wake-ups that needed no interrupt (mwait-poll-1): `count` CPUs
+/// asleep in MWAIT on the word that asked them.
+static POLLED: AtomicU64 = AtomicU64::new(0);
+
+pub fn polled(count: u32) {
+    POLLED.fetch_add(u64::from(count), Ordering::Relaxed);
+}
+
+/// Of `pokes`, those that needed no interrupt.
+pub fn polled_count() -> u64 {
+    POLLED.load(Ordering::Relaxed)
 }
 
 /// Each CPU's time in interrupt handlers (irq-time-1,

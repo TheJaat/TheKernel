@@ -281,6 +281,10 @@ struct IdleHere {
     /// a writer was at it (`try_read`), or not on x86.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     table: Option<([kernel64::idle::Entry; abi::idle::ENTRIES_MAX], usize)>,
+    /// The watched word's address, once `arm` watched it (mwait-poll-1):
+    /// watched again just before the sleep, after this CPU's own stores.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    watch: usize,
 }
 
 impl kernel64::sched::IdleCpu for IdleHere {
@@ -310,6 +314,7 @@ impl kernel64::sched::IdleCpu for IdleHere {
         if let Some((entries, count)) = &self.table {
             if entries[..*count].iter().any(|e| e.kind == abi::idle::KIND_MWAIT) {
                 arch::monitor(watch.as_ptr().cast_const().cast());
+                self.watch = watch.as_ptr() as usize;
             }
         }
     }
@@ -343,11 +348,22 @@ impl IdleHere {
                     // (K157, idle-depth-1): a thread woken meanwhile is
                     // offered to a shallower idle CPU first.
                     policy().set_idle_exit(cpu, entries[n].exit_latency_us);
-                    // Timed with interrupts still masked: the sleep
-                    // alone, not the interrupt that ends it.
-                    let start = arch::tsc();
-                    arch::mwait_masked(entries[n].hint);
-                    IDLE_TSC[cpu][n].fetch_add(arch::tsc().wrapping_sub(start), Ordering::Relaxed);
+                    // No interrupt needed to wake it (mwait-poll-1): said
+                    // first, the line watched again after this CPU's own
+                    // stores (a store to it may end the watch), then one
+                    // more look - the order `needing_interrupt` relies on.
+                    policy().set_polling(cpu, true);
+                    if self.watch != 0 {
+                        arch::monitor(self.watch as *const u8);
+                    }
+                    if !policy().reschedule_pending(cpu) {
+                        // Timed with interrupts still masked: the sleep
+                        // alone, not the interrupt that ends it.
+                        let start = arch::tsc();
+                        arch::mwait_masked(entries[n].hint);
+                        IDLE_TSC[cpu][n].fetch_add(arch::tsc().wrapping_sub(start), Ordering::Relaxed);
+                    }
+                    policy().set_polling(cpu, false);
                     policy().set_idle_exit(cpu, 0);
                     return;
                 }
@@ -824,6 +840,12 @@ fn tell_idle_cpus(policy: &Scheduler, cpu: usize) {
     }
     // A CPU switched off is not interrupted (K256): it would not hear.
     let cpus = HOTPLUG.answering(cpus);
+    // Those asleep in MWAIT on the asked word woke by the asking
+    // (mwait-poll-1): counted as told, not interrupted.
+    let (cpus, polled) = policy.needing_interrupt(cpus);
+    if polled > 0 {
+        crate::interrupts::polled(polled);
+    }
     if !cpus.is_empty() {
         // Each CPU interrupted, for `trace -w` (K252).
         cpus.iter().for_each(|other| crate::tracing::point(abi::trace::kind::POKE, other as u64));

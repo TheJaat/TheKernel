@@ -258,6 +258,7 @@ pub fn wakeups() {
         }
     };
     let pokes = interrupts::pokes();
+    let polled = interrupts::polled_count();
     let mut times: Vec<u64> = Vec::with_capacity(ROUNDS);
     // Rounds woken while another CPU idled. Only those need an interrupt:
     // a CPU busy with another thread (a service starting, a worker of
@@ -301,6 +302,14 @@ pub fn wakeups() {
     times.sort_unstable();
     let (median, slowest) = (times[ROUNDS / 2], times[ROUNDS - 1]);
     let told = interrupts::pokes() - pokes;
+    // Of those, the CPUs asleep in MWAIT that the asking itself woke
+    // (mwait-poll-1): told, with no interrupt. Said apart, only when
+    // there were any, so the line below (read by check-boot.sh and
+    // aarch64-test.sh) stays as it was.
+    let by_line = interrupts::polled_count() - polled;
+    if by_line > 0 {
+        kprintln!("[selftest] wake-ups: {by_line} of the CPUs told were asleep in mwait and woken by the asking, with no interrupt (mwait-poll-1)");
+    }
     // What is required is that the interrupts were sent and taken,
     // about one for each wake-up. The time is reported and not judged:
     // a tick is 10 000 microseconds and the median here is usually a
