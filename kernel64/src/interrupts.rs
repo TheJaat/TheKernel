@@ -5,7 +5,10 @@
 //! device interrupted and wake its driver. Device drivers run in user
 //! mode; the kernel never touches their hardware.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use kernel64::irqshare::Sharers;
 
 use crate::threads::WaitQueue;
 
@@ -197,40 +200,57 @@ pub fn timer_interrupts() -> u64 {
 /// controller's number for the line, or 0. When one is set, the
 /// handler switches the line off at the controller before it counts
 /// (`source_fired`), and the line is switched on again only when its
-/// driver comes back to wait with nothing pending - by which time the
-/// driver has dealt with the device. The interrupt cannot arrive a second time while the
-/// first is being handled in a program, whichever way the wire is
-/// read, and the kernel needs to know nothing about the device.
+/// drivers come back to wait with nothing pending - by which time they
+/// have dealt with their devices. The interrupt cannot arrive a second
+/// time while the first is being handled in a program, whichever way the
+/// wire is read, and the kernel needs to know nothing about the device.
+///
+/// A wired PCI line may be shared by several devices, each with its own
+/// driver (K14). Each handle given for the line is a holder of its own
+/// (`hold`, a `LineHold`) with a count of its own (`kernel64::irqshare`,
+/// irq-share-1): every firing is counted for every holder, each takes
+/// only its own, and the line is let through only when every holder has
+/// taken every firing. Before, one count was swapped to 0 by whichever
+/// driver woke first, and the other went back to sleep without looking
+/// at its device.
 pub struct InterruptLine {
-    pending: AtomicU64,
+    sharers: Sharers,
     waiters: WaitQueue,
     source: AtomicU32,
 }
 
 impl InterruptLine {
     const fn new() -> InterruptLine {
-        InterruptLine { pending: AtomicU64::new(0), waiters: WaitQueue::new(), source: AtomicU32::new(0) }
+        InterruptLine { sharers: Sharers::new(), waiters: WaitQueue::new(), source: AtomicU32::new(0) }
     }
 
-    /// Fired and not yet waited for? Asked by whoever is about to
-    /// wait for the line, among other things (`object_wait`) - so if
-    /// it has not fired, it is made sure the line can.
-    pub fn is_pending(&self) -> bool {
-        let pending = self.pending.load(Ordering::Relaxed) > 0;
-        if !pending {
+    /// A new holder of the line, for a new handle: None if it has
+    /// `irqshare::SHARERS` already.
+    pub fn hold(&'static self) -> Option<Arc<LineHold>> {
+        let slot = self.sharers.join()?;
+        Some(Arc::new(LineHold { line: self, slot }))
+    }
+
+    fn leave(&self, slot: usize) {
+        if self.sharers.leave(slot) {
             self.rearm();
         }
-        pending
     }
 
-    /// Lets a line that was switched off when it fired through again.
+    /// Lets a line that was switched off when it fired through again,
+    /// if every holder has heard every firing.
     ///
-    /// Only ever called when nothing is pending: then whatever fired
-    /// last has been taken by its driver, and the driver is back to
-    /// wait - it has dealt with the device, or it would not be asking
-    /// for more. While an interrupt is still pending the line stays
-    /// off: the driver has yet to hear of it, and a line still raised
+    /// Called by a holder about to wait with nothing pending: it has
+    /// dealt with its device, or it would not be asking for more. While
+    /// any holder still has a firing to hear the line stays off: that
+    /// driver has yet to look at its device, and a line still raised
     /// would only fire again.
+    fn rearm_if_heard(&self) {
+        if self.sharers.all_taken() {
+            self.rearm();
+        }
+    }
+
     fn rearm(&self) {
         let source = self.source.load(Ordering::Relaxed);
         if source != 0 {
@@ -238,34 +258,63 @@ impl InterruptLine {
         }
     }
 
-    pub fn waiters(&self) -> &WaitQueue {
-        &self.waiters
-    }
-
     /// From the interrupt handler.
     pub fn fire(&self) {
-        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.sharers.fire();
         self.waiters.wake_all();
+    }
+}
+
+/// One holder of an interrupt line: what a handle to it is (irq-share-1).
+/// Duplicates of the handle share it; when the last goes (closed, or its
+/// process ended) the holder leaves the line, and a firing it never
+/// heard no longer keeps the line off for the others.
+pub struct LineHold {
+    line: &'static InterruptLine,
+    slot: usize,
+}
+
+impl LineHold {
+    /// Fired and not yet waited for, for this holder? Asked by whoever is
+    /// about to wait for the line, among other things (`object_wait`) -
+    /// so if it has not, it is made sure the line can fire.
+    pub fn is_pending(&self) -> bool {
+        let pending = self.line.sharers.pending(self.slot);
+        if !pending {
+            self.line.rearm_if_heard();
+        }
+        pending
+    }
+
+    pub fn waiters(&self) -> &WaitQueue {
+        &self.line.waiters
     }
 
     /// Waits until the line has fired; returns how many times it did
-    /// since the last wait. None if the wait was cut short: the
+    /// since this holder last waited. None if the wait was cut short: the
     /// waiting process is being killed.
     pub fn wait(&self) -> Option<u64> {
+        let sharers = &self.line.sharers;
         loop {
-            // About to sleep until the line fires: it must be able to.
-            // If the device has been asking meanwhile, it fires at once.
-            if self.pending.load(Ordering::Relaxed) == 0 {
-                self.rearm();
+            // About to sleep until the line fires: it must be able to,
+            // once the other holders have heard what they had.
+            if !sharers.pending(self.slot) {
+                self.line.rearm_if_heard();
             }
-            if !self.waiters.wait_while(|| self.pending.load(Ordering::Relaxed) == 0) {
+            if !self.line.waiters.wait_while(|| !sharers.pending(self.slot)) {
                 return None;
             }
-            let count = self.pending.swap(0, Ordering::Relaxed);
+            let count = sharers.take(self.slot);
             if count > 0 {
-                return Some(count); // else another holder took it; wait again
+                return Some(count); // else a duplicate of this handle took it; wait again
             }
         }
+    }
+}
+
+impl Drop for LineHold {
+    fn drop(&mut self) {
+        self.line.leave(self.slot);
     }
 }
 

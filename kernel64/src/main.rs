@@ -838,7 +838,7 @@ pub(crate) fn start_init(
     // starts - the launcher with the right to do that.
     let handles = alloc::vec![
         (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
-        (Object::Interrupt(line), Rights::ALL),
+        (Object::Interrupt(line.hold().expect("a new line has room for a holder")), Rights::ALL),
         (Object::Memory(alloc::sync::Arc::new(registers)), Rights::ALL),
         (from_kernel, Rights(abi::rights::RECEIVE)),
         // With POWER (K157), which ALL leaves out: init passes it on
@@ -1308,7 +1308,7 @@ fn start_init(info: &BootInfo) {
     // starts - the launcher with the right to do that.
     let handles = alloc::vec![
         (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
-        (Object::Interrupt(&interrupts::KEYBOARD), Rights::ALL),
+        (Object::Interrupt(interrupts::KEYBOARD.hold().expect("the keyboard's line, held once")), Rights::ALL),
         (Object::IoPorts(0x60..0x61), Rights::ALL),
         (Object::IoPorts(0x64..0x65), Rights::ALL),
         (devices, Rights(abi::rights::RECEIVE)),

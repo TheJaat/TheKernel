@@ -37,7 +37,7 @@ use kernel64::account::{self, Account};
 use kernel64::cap::{Handle, Rights};
 use kernel64::channel::{peer, Channel, Message};
 
-use crate::interrupts::InterruptLine;
+use crate::interrupts::LineHold;
 use crate::memory_object::MemoryObject;
 use crate::irqlock::IrqLock;
 use crate::{arch, process};
@@ -48,7 +48,7 @@ use crate::threads::WaitQueue;
 pub enum Object {
     Channel(Arc<ChannelEnd>),
     /// A device's interrupt line: lets its holder wait for it.
-    Interrupt(&'static InterruptLine),
+    Interrupt(Arc<LineHold>),
     /// A range of I/O ports its holder may enable for itself.
     IoPorts(Range<u32>),
     /// Physical pages that can be mapped, and shared.
@@ -819,11 +819,11 @@ pub fn duplicate(handle: Handle, rights: u64) -> Result<u64, Error> {
 }
 
 pub fn interrupt_wait(handle: Handle) -> Result<u64, Error> {
-    let line = match process::current().ok_or(Error::InvalidHandle)?.handles.lock().get(handle, Rights(rights::RECEIVE))? {
-        Object::Interrupt(line) => *line,
+    let hold = match process::current().ok_or(Error::InvalidHandle)?.handles.lock().get(handle, Rights(rights::RECEIVE))? {
+        Object::Interrupt(hold) => Arc::clone(hold),
         _ => return Err(Error::WrongType),
     };
-    line.wait().ok_or(Error::Interrupted)
+    hold.wait().ok_or(Error::Interrupted)
 }
 
 pub fn ioports_enable(handle: Handle) -> Result<u64, Error> {
@@ -1828,7 +1828,7 @@ enum Waitable {
     /// channels in one wait, and must see a job stop there too. Only
     /// looked at: process_wait_events takes the news.
     Job(Arc<process::Process>),
-    Interrupt(&'static InterruptLine),
+    Interrupt(Arc<LineHold>),
     Pressure,
     /// A program waiting for memory (K86's manager).
     Starved,
@@ -1957,7 +1957,7 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
                 (Object::Process(p), abi::wait::JOB) => Ok(Waitable::Job(Arc::clone(p))),
                 (Object::Interrupt(line), abi::wait::READY) => {
                     table.get(h, Rights(rights::RECEIVE))?;
-                    Ok(Waitable::Interrupt(line))
+                    Ok(Waitable::Interrupt(Arc::clone(line)))
                 }
                 (Object::Pressure, abi::wait::READY) => Ok(Waitable::Pressure),
                 (Object::MemoryManager(_), abi::wait::READY) => Ok(Waitable::Starved),
