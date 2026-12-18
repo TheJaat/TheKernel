@@ -418,16 +418,21 @@ pub fn handover_take() -> u64 {
         }
         crate::threads::sleep(1);
     }
+    // Only if it is still handed: a halt, reset or power off (`drain`)
+    // may have taken it back during the wait - then the log service's
+    // CARRIED finds it not handed, and is told to TAKE again.
     if !taken {
         let _log = QUEUE.lock();
-        // Lines written during the wait are owed from now, not from when
-        // they came: the log service is only now told where to start -
-        // a wait of over a second would otherwise take the console back
-        // at the first tick, before it could say a word.
-        if OWED_SINCE.load(Ordering::Relaxed) != 0 {
-            OWED_SINCE.store(crate::interrupts::ticks().max(1), Ordering::Relaxed);
+        if HANDED.load(Ordering::Relaxed) {
+            // Lines written during the wait are owed from now, not from
+            // when they came: the log service is only now told where to
+            // start - a wait of over a second would otherwise take the
+            // console back at the first tick, before it could say a word.
+            if OWED_SINCE.load(Ordering::Relaxed) != 0 {
+                OWED_SINCE.store(crate::interrupts::ticks().max(1), Ordering::Relaxed);
+            }
+            WATCHING.store(true, Ordering::Relaxed);
         }
-        WATCHING.store(true, Ordering::Relaxed);
     }
     CARRIED_AT.load(Ordering::Relaxed)
 }
