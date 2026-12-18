@@ -78,6 +78,9 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         _ => 0..0,
     };
     let nodes = machine.nodes;
+    // The firmware's random bytes in /chosen (boot-rng-1): taken, and
+    // zeroed in the tree, now - `tree` and `machine` are read no more.
+    let mut seed = crate::take_tree_seed(device_tree);
     mm::init(&mm::BootMemory { regions: &regions[..count], taken: [tree_range, 0..0, 0..0, 0..0], also_mapped: [0..0, 0..0] });
 
     // The low mapping is gone: read the tree again, through the direct map.
@@ -156,7 +159,7 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
                 if found.sstc { "by the hart itself (Sstc)" } else { "by the firmware (SBI)" }
             );
             crate::report_irq();
-            crate::start_clock(machine.riscv.rtc.and_then(arch::goldfish_seconds), "the Goldfish clock");
+            crate::start_clock(machine.riscv.rtc.and_then(arch::goldfish_seconds), "the Goldfish clock", &mut seed);
             arch::enable_interrupts();
             selftest::timer();
             arch::selftest_interrupts();

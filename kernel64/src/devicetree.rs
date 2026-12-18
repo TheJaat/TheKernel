@@ -1232,7 +1232,8 @@ impl<'a> Machine<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+/// Crate-visible for its `Builder`: bootseed.rs's tests make trees too.
+pub(crate) mod tests {
     use super::*;
 
     /// A header as a loader would write it: ten big-endian numbers.
@@ -1312,7 +1313,7 @@ mod tests {
 
     /// Builds a device tree blob, for the tests: nodes are opened and
     /// closed in the order a tree is written.
-    struct Builder {
+    pub(crate) struct Builder {
         structure: Vec<u8>,
         strings: Vec<u8>,
         /// The blob's reserved list: (start, size) pairs.
@@ -1320,7 +1321,7 @@ mod tests {
     }
 
     impl Builder {
-        fn new() -> Builder {
+        pub(crate) fn new() -> Builder {
             Builder { structure: Vec::new(), strings: Vec::new(), reserved: Vec::new() }
         }
 
@@ -1330,7 +1331,7 @@ mod tests {
             }
         }
 
-        fn begin(mut self, name: &str) -> Builder {
+        pub(crate) fn begin(mut self, name: &str) -> Builder {
             self.structure.extend(BEGIN_NODE.to_be_bytes());
             self.structure.extend(name.as_bytes());
             self.structure.push(0);
@@ -1338,12 +1339,12 @@ mod tests {
             self
         }
 
-        fn end(mut self) -> Builder {
+        pub(crate) fn end(mut self) -> Builder {
             self.structure.extend(END_NODE.to_be_bytes());
             self
         }
 
-        fn bytes(mut self, name: &str, value: &[u8]) -> Builder {
+        pub(crate) fn bytes(mut self, name: &str, value: &[u8]) -> Builder {
             let name_offset = self.strings.len() as u32;
             self.strings.extend(name.as_bytes());
             self.strings.push(0);
@@ -1378,7 +1379,7 @@ mod tests {
         /// The finished blob: header, the reserved list (which ends
         /// with a pair of zeroes), the structure (with its END token),
         /// the strings.
-        fn blob(mut self) -> Vec<u8> {
+        pub(crate) fn blob(mut self) -> Vec<u8> {
             self.structure.extend(9u32.to_be_bytes());
             let reserved_offset = HEADER_SIZE as u32;
             let structure_offset = reserved_offset + 16 * (self.reserved.len() as u32 + 1);

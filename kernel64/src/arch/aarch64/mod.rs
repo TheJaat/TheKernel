@@ -780,8 +780,11 @@ pub fn device_tree(physical: u64) -> Option<&'static [u8]> {
     let address = phys_to_virt(PhysAddr::new(physical));
     // SAFETY: the forty bytes are mapped, readable - by entry.rs, which
     // mapped the GiB this address is in to itself, or by the direct
-    // map. Nothing writes there: the loader put the tree in memory the
-    // kernel has kept out of its allocator.
+    // map. Nothing writes there while a slice from here is read: the
+    // loader put the tree in memory the kernel has kept out of its
+    // allocator, and the one write - main.rs's take_tree_seed zeroing
+    // /chosen's random bytes (boot-rng-1) - comes after the last read of
+    // the early slices and before this is called again.
     let header = unsafe { &*address.as_ptr::<[u8; HEADER_SIZE]>() };
     let size = u64::from(Header::parse(header).ok()?.total_size);
     if size > room {

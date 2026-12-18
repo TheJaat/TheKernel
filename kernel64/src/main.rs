@@ -136,6 +136,23 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         lastboot::keep(unsafe { core::slice::from_raw_parts(address as *const u8, size.min(kernel64::crashvar::MAX + 1)) });
     }
     efi::take(info);
+    // The firmware's random bytes (boot-rng-1): copied, then zeroed in
+    // the loader's buffer - before its memory may be reused, and so that
+    // once in the generator's key they are nowhere else.
+    let mut seed = kernel64::bootseed::Seed::new();
+    if let Some((address, length)) = info.rng_seed() {
+        // SAFETY: the loader wrote `length` bytes there, in its handoff
+        // block - identity-mapped, writable, not yet reused - and in a
+        // buffer of their own, apart from the boot info: nothing else
+        // refers to them.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length) };
+        seed.add(bytes);
+        for byte in bytes.iter_mut() {
+            // SAFETY: a byte of the slice above; volatile, so that the
+            // zeroing is not left out as a write nobody reads.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+    }
 
     report(info);
 
@@ -197,7 +214,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // description of it, for `machine_info`.
     machine::set_loader(&alloc::format!("{} ({})", info.loader_name(), info.boot_method_name()));
     machine::set_firmware(info.smbios());
-    start_clock(arch::cmos::seconds(), "the CMOS clock");
+    start_clock(arch::cmos::seconds(), "the CMOS clock", &mut seed);
     arch::enable_interrupts();
     selftest::timer();
     // The card kept for debugging over the network (K225), if the command
@@ -482,6 +499,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         _ => 0..0,
     };
     let nodes = machine.nodes;
+    // The firmware's random bytes in /chosen (boot-rng-1): taken, and
+    // zeroed in the tree, now - `tree` and `machine` are read no more.
+    let mut seed = take_tree_seed(device_tree);
     mm::init(&mm::BootMemory {
         regions: &regions[..count],
         taken: [tree_range, 0..0, 0..0, 0..0],
@@ -606,7 +626,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
                 interrupts::HZ
             );
             report_irq();
-            start_clock(machine.rtc.and_then(arch::pl031_seconds), "the PL031");
+            start_clock(machine.rtc.and_then(arch::pl031_seconds), "the PL031", &mut seed);
             arch::enable_interrupts();
             selftest::timer();
             arch::selftest_interrupts();
@@ -1097,11 +1117,53 @@ fn read_madt(rsdp: u64) -> Madt {
     })
 }
 
+/// The firmware's random bytes in the device tree's `/chosen`
+/// (boot-rng-1: `rng-seed`, `kaslr-seed`, the AArch64 UEFI loader's
+/// `taaj,rng-seed`), copied into a seed for the generator, then zeroed
+/// in the tree, as Linux does - so that they are in the key and nowhere
+/// else (the tree's memory is kept for the life of the system).
+///
+/// Called while the tree is reached through the boot's low mapping
+/// (writable: normal memory, as the image's), after the last read of
+/// the tree made from it and before `mm::init`: the zeroing writes
+/// through a pointer of its own, and every reference to the tree made
+/// before is dead by then. The tree is read again afterwards, through
+/// the direct map, and finds zeroes in those properties.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn take_tree_seed(device_tree: u64) -> kernel64::bootseed::Seed {
+    use kernel64::memory::addr::{phys_to_virt, PhysAddr};
+    let mut seed = kernel64::bootseed::Seed::new();
+    let Some(blob) = arch::device_tree(device_tree) else { return seed };
+    let places = match kernel64::devicetree::Tree::new(blob) {
+        Ok(tree) => kernel64::bootseed::from_tree(&tree, blob, &mut seed),
+        Err(_) => return seed,
+    };
+    // The tree and `blob` are read no more from here.
+    let base = phys_to_virt(PhysAddr::new(device_tree)).as_mut_ptr::<u8>();
+    for (at, length) in places.into_iter().flatten() {
+        for n in at..at + length {
+            // SAFETY: inside the blob (`from_tree` hands back only ranges
+            // within it), which the low mapping maps writable; no live
+            // reference reads these bytes (above).
+            unsafe { base.add(n).write_volatile(0) };
+        }
+    }
+    seed
+}
+
 /// Starts the kernel's clock (clock.rs) from the real-time clock's
-/// reading, if there was one, and says what the date is.
-fn start_clock(rtc: Option<u64>, name: &str) {
+/// reading, if there was one, and says what the date is. `seed` is the
+/// firmware's random bytes (boot-rng-1), for the generator; zeroed once
+/// stirred in.
+fn start_clock(rtc: Option<u64>, name: &str, seed: &mut kernel64::bootseed::Seed) {
     clock::start(rtc);
-    let (instruction, from_cpu, timings) = random::init(rtc.unwrap_or(0));
+    let (bytes, sources) = seed.taken();
+    let (instruction, from_cpu, timings) = random::init(rtc.unwrap_or(0), seed);
+    match (bytes, sources) {
+        (0, _) => kprintln!("[random] no random bytes from the firmware"),
+        (bytes, 1) => kprintln!("[random] {bytes} random bytes from the firmware"),
+        (bytes, sources) => kprintln!("[random] {bytes} random bytes from the firmware, from {sources} sources"),
+    }
     match from_cpu {
         0 => kprintln!("[random] seeded from {timings} timings (no random instruction on this CPU)"),
         n => kprintln!("[random] seeded from {n} numbers from {instruction} and {timings} timings"),

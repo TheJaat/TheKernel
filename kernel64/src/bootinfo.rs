@@ -392,6 +392,17 @@ impl BootInfo {
         volume_id(length, id)
     }
 
+    /// The firmware's random bytes (boot-rng-1): their address and
+    /// length, in a buffer of the loader's own (at 224 and 232). None
+    /// from an older loader (`size` 224 or less: the fields are not
+    /// there), from BIOS, or from firmware with no random source. The
+    /// caller copies them, then zeroes the buffer.
+    pub fn rng_seed(&self) -> Option<(u64, usize)> {
+        let address: u64 = self.after(224 - 136)?;
+        let length: u32 = self.after(232 - 136)?;
+        (address != 0 && length != 0).then_some((address, (length as usize).min(crate::bootseed::SEED_MAX)))
+    }
+
     pub fn command_line(&self) -> Option<&'static str> {
         // SAFETY: as above.
         unsafe { c_string(self.command_line) }.filter(|line| !line.is_empty())
@@ -479,6 +490,37 @@ mod tests {
         assert_eq!(volume_id(16, [0; 16]), None);
         assert_eq!(volume_id(4, [1; 16]), None);
         assert_eq!(alloc::format!("{}", VolumeId(core::array::from_fn(|n| n as u8))), "TaajFS volume 00010203-0405-0607-0809-0a0b0c0d0e0f");
+    }
+
+    #[test]
+    fn the_firmware_seed_is_read_only_when_the_loader_wrote_it() {
+        // A loader of boot-rng-1: 240 bytes, an address and a length.
+        let mut words = alloc::boxed::Box::new([0u64; 30]);
+        words[0] = MAGIC;
+        words[1] = u64::from(VERSION) | 240u64 << 32;
+        words[28] = 0x1234_5000; // RngSeed, at 224
+        words[29] = 32; // RngSeedLength, at 232
+        // SAFETY: 240 bytes, aligned, as a loader writes them.
+        let boot = unsafe { &*(words.as_ptr().cast::<BootInfo>()) };
+        assert_eq!(boot.rng_seed(), Some((0x1234_5000, 32)));
+        // A length past the seed's room is cut to it, not trusted.
+        words[29] = 4096;
+        let boot = unsafe { &*(words.as_ptr().cast::<BootInfo>()) };
+        assert_eq!(boot.rng_seed(), Some((0x1234_5000, crate::bootseed::SEED_MAX)));
+        // None given: 0 and 0.
+        words[28] = 0;
+        words[29] = 0;
+        let boot = unsafe { &*(words.as_ptr().cast::<BootInfo>()) };
+        assert_eq!(boot.rng_seed(), None);
+        // A loader of before (224 bytes, or older), or a Size that stops
+        // inside the length (235): not read, whatever is past its Size.
+        words[28] = 0x1234_5000;
+        words[29] = 32;
+        for size in [224u64, 200, 136, 235] {
+            words[1] = u64::from(VERSION) | size << 32;
+            let boot = unsafe { &*(words.as_ptr().cast::<BootInfo>()) };
+            assert_eq!(boot.rng_seed(), None, "Size {size}");
+        }
     }
 
     #[test]
