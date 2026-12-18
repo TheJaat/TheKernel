@@ -610,6 +610,12 @@ struct Cpu {
     /// around the sleep (`set_idle_exit`); read when a woken thread is
     /// offered to an idle CPU, the shallowest woken first.
     idle_exit_us: AtomicU32,
+    /// Sleeping in MWAIT with `reschedule`'s line watched (K157,
+    /// mwait-poll-1): a request written there wakes it with no
+    /// interrupt, so the CPU asking it need send none. Set by the idle
+    /// loop just before it sleeps, after its last look; cleared when it
+    /// wakes. See `needing_interrupt`.
+    polling: AtomicBool,
     /// Its idle thread's number (fixed once the CPU is added).
     idle: AtomicU64,
     /// Set when this CPU should choose again as soon as possible - a
@@ -662,6 +668,7 @@ impl Cpu {
             priority: AtomicI8::new(IDLE_PRIORITY),
             idling: AtomicBool::new(false),
             idle_exit_us: AtomicU32::new(0),
+            polling: AtomicBool::new(false),
             idle: AtomicU64::new(u64::MAX),
             reschedule: OwnLine(AtomicBool::new(false)),
             sync_woken: SpinLock::new(None),
@@ -987,6 +994,40 @@ impl Scheduler {
     /// sleep in a state with `exit_us` microseconds of exit latency - or
     /// 0, awake again. Only a hint for `offer_from`'s order: a stale word
     /// costs a wake-up from a deeper state than needed, nothing more.
+    pub fn set_polling(&self, cpu: usize, on: bool) {
+        if cpu < MAX_CPUS {
+            self.cpus[cpu].polling.store(on, SeqCst);
+        }
+    }
+
+    /// Of `cpus` (collected by `take_pokes`), those an interrupt must
+    /// still be sent to, and how many need none (K157, mwait-poll-1): a
+    /// CPU in MWAIT watching its `reschedule` was woken by the write that
+    /// asked it, as Linux's idle loop is by a polled need_resched.
+    ///
+    /// Why no wake-up is lost - the store-buffer pairing, each side
+    /// SeqCst: the asker stores `reschedule`, then (here) loads
+    /// `polling`; the idle CPU stores `polling`, re-arms its watch, then
+    /// loads `reschedule` before it sleeps - and after it wakes it stores
+    /// `polling` false and loads `reschedule` again (`idle_round`). If
+    /// this load sees `polling` set, the asker's store came before the
+    /// idle CPU cleared it: so either the idle CPU's look before the
+    /// sleep saw the request (it does not sleep), or the write came
+    /// after the watch was armed (the sleep ends on it), or the look
+    /// after waking sees it. If `polling` reads false, the interrupt is
+    /// sent, as before.
+    pub fn needing_interrupt(&self, mut cpus: CpuSet) -> (CpuSet, u32) {
+        let mut polled = 0;
+        let asked = cpus;
+        for c in asked.iter() {
+            if c < MAX_CPUS && self.cpus[c].polling.load(SeqCst) {
+                cpus.remove(c);
+                polled += 1;
+            }
+        }
+        (cpus, polled)
+    }
+
     pub fn set_idle_exit(&self, cpu: usize, exit_us: u32) {
         if cpu < MAX_CPUS {
             self.cpus[cpu].idle_exit_us.store(exit_us, SeqCst);
@@ -1440,6 +1481,13 @@ impl Scheduler {
         here.halt();
         here.enable_interrupts();
         here.between();
+        // A sleep the watched line ended (mwait-poll-1) came with no
+        // interrupt, so nothing chose at its end: chosen here, before
+        // the next round's work ahead, as the interrupt would have.
+        // (`polling` was cleared before this look: `needing_interrupt`.)
+        if self.reschedule_pending(cpu) {
+            here.preempt();
+        }
     }
 
     /// The CPUs to interrupt because of what was done since the last
@@ -3535,6 +3583,51 @@ mod tests {
         let mut m = ArmModel { s: &s, enabled: true, armed: false, halted: false, preempted: false };
         s.idle_round(1, &mut m);
         assert!(m.armed && !m.halted && m.preempted, "seen by the look: CPU 1 chose again, and never halted");
+    }
+
+    /// mwait-poll-1: a CPU asleep in MWAIT on its `reschedule` needs no
+    /// interrupt - the write that asks it wakes it - and, woken so, it
+    /// chooses at once, though no interrupt's end did.
+    struct PollModel<'a> {
+        s: &'a Scheduler,
+        sent: Option<(CpuSet, u32)>,
+        preempted: bool,
+    }
+
+    impl IdleCpu for PollModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn disable_interrupts(&mut self) {}
+        fn enable_interrupts(&mut self) {}
+        fn stop_ticks(&mut self) {}
+        fn halt(&mut self) {
+            // As x86's halt does with an mwait state: polling said, then
+            // asleep. CPU 0 asks CPU 1 now and collects its pokes.
+            self.s.set_polling(1, true);
+            self.s.ask(1, 0);
+            self.sent = Some(self.s.needing_interrupt(self.s.take_pokes()));
+            // The write to the watched line ended the sleep.
+            self.s.set_polling(1, false);
+        }
+        fn preempt(&mut self) {
+            self.preempted = true;
+        }
+    }
+
+    #[test]
+    fn a_cpu_polling_in_mwait_is_woken_by_the_asking_with_no_interrupt() {
+        let s = one_busy_one_idle();
+        s.take_pokes();
+        let mut m = PollModel { s: &s, sent: None, preempted: false };
+        s.idle_round(1, &mut m);
+        let (left, polled) = m.sent.expect("asked while asleep");
+        assert!(left.is_empty() && polled == 1, "no interrupt for the polling CPU, counted as told");
+        assert!(m.preempted, "woken by the line, it chose at once");
+        // Not polling: the interrupt is sent, as before.
+        s.ask(1, 0);
+        let (left, polled) = s.needing_interrupt(s.take_pokes());
+        assert_eq!((left.to_mask(), polled), (1 << 1, 0));
     }
 
     /// spawn-6: the idle loop's work ahead runs with interrupts on, a
