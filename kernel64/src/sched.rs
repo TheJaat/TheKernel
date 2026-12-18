@@ -421,6 +421,18 @@ impl Queue {
         key(level, self.levels[level][0].joined)
     }
 
+    /// The first thread's key and the CPUs it may run on, whoever may
+    /// run it - what `pick_next_as` offers on when it leaves idle with
+    /// threads still waiting here (K252).
+    fn first(&self) -> Option<(u64, CpuSet)> {
+        if self.occupied == 0 {
+            return None;
+        }
+        let level = self.occupied.trailing_zeros() as usize;
+        let entry = &self.levels[level][0];
+        Some((key(level, entry.joined), entry.affinity))
+    }
+
     /// Takes the first thread out, whoever may run it (K256: a CPU's
     /// queue emptied as it goes offline).
     fn take_any(&mut self) -> Option<Entry> {
@@ -1582,6 +1594,12 @@ impl Scheduler {
     /// differ - another CPU may have claimed that one meanwhile - and
     /// the CPU asked takes the thread from whichever queue it is in.
     fn offer_from(&self, offered: u64, affinity: CpuSet, cpu: usize, last: usize, ask: bool) -> Option<usize> {
+        self.offer(offered, affinity, cpu, last, ask, true)
+    }
+
+    /// `offer_from`, and whether a CPU running somebody less important
+    /// may be asked too (`victims`) - or only an idling one.
+    fn offer(&self, offered: u64, affinity: CpuSet, cpu: usize, last: usize, ask: bool, victims: bool) -> Option<usize> {
         let count = self.cpu_count();
         let allowed = |c: usize| c < count && affinity.contains(c) && !self.cpus[c].offline.load(SeqCst);
         let claim = |c: usize| {
@@ -1624,6 +1642,9 @@ impl Scheduler {
             if !smt {
                 break;
             }
+        }
+        if !victims {
+            return None;
         }
         let mut victim: Option<(usize, u64)> = None;
         for c in (0..count).map(|n| (cpu + n) % count) {
@@ -1861,6 +1882,20 @@ impl Scheduler {
         // The switch comes first: `from` is on no CPU from here on, and
         // only then may it be queued.
         let switch = self.switch_to(cpu, l, to, priority, affinity);
+        // Leaving idle with others still waiting here (K252): this CPU
+        // was claimed for one of them while it idled, then took another -
+        // woken here, or more important - before it answered. Claimed, it
+        // was passed over by every other offer, so the one left would wait
+        // a whole slice behind the one taken while a CPU stood idle (round
+        // 39 of vconsole-1's measurements: the woken `sh` behind `shell`).
+        // The first left is offered on, to an idling CPU only - which
+        // takes it from this queue. Only when leaving idle: a busy CPU's
+        // every switch does not look.
+        if from.idle {
+            if let Some((offered, affinity)) = l.queue.first() {
+                self.offer(offered, affinity, cpu, cpu, true, false);
+            }
+        }
         if still_running {
             if !from.idle {
                 // It gave way on this CPU; another may be idling, or
@@ -2614,6 +2649,45 @@ mod tests {
         s.pick_next(0);
         assert_ne!(s.current(0), IDLE, "an idle CPU takes work from a busy one's queue");
         assert!(s.queued().is_empty());
+        sleepers_match(&s);
+    }
+
+    #[test]
+    fn a_thread_left_waiting_by_a_cpu_that_woke_for_another_goes_to_an_idle_one() {
+        // K252, round 39's race: a woken thread's CPU is claimed while it
+        // idles, then takes another thread before it answers - and the
+        // woken one waited there a whole slice while a CPU stood idle.
+        let s = Scheduler::new(IDLE);
+        for cpu in 0..3 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0); // CPU 0 busy; CPUs 1 and 2 idle
+        s.take_pokes();
+        // Thread 2 woken by CPU 0: CPU 1 claimed, thread 2 in its queue.
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(1), [2]);
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+        // Before CPU 1 answers, thread 3 - more important, and allowed
+        // on CPU 1 alone - joins its queue (claimed CPUs are passed over).
+        s.add_with(3, 0, -3, 1 << 1);
+        assert_eq!(s.queued_on(1).len(), 2);
+        s.take_pokes();
+        // CPU 1 leaves idle with thread 3. Thread 2 is not left behind it:
+        // idle CPU 2 is asked, and takes it from CPU 1's queue.
+        s.pick_next(1);
+        assert_eq!(s.current(1), 3);
+        assert_eq!(s.take_pokes().to_mask(), 1 << 2, "the idle CPU 2 asked to take thread 2");
+        s.pick_next(2);
+        assert_eq!(s.current(2), 2);
+        assert!(s.queued().is_empty());
+        // A CPU that was busy before its choice does not look: a busy
+        // machine's every switch stays as it was.
+        s.add_with(4, 2, DEFAULT, 1 << 2);
+        s.add_with(5, 2, DEFAULT, ANY_CPU);
+        s.take_pokes();
+        end_slice(&s, 2);
+        assert_eq!(s.take_pokes().to_mask() & !(1 << 2), 0, "no idle CPU to ask, and none asked");
         sleepers_match(&s);
     }
 
