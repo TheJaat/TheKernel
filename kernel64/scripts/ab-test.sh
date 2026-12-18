@@ -23,6 +23,12 @@
 #   5. bios-good   "good=b try=a left=1": A tried; `kernels` marks it good
 #   6. bios-broken B made junk, "try=b left=1": tried, and not loadable
 #   7. bios-back   B given up on, A booted by itself
+#   8. bios-recovery  step 4's menu, read by stage2 from FAT (K133's
+#                  BIOS menu): the default kernel (A) with "recovery
+#                  slot=a", boot.state left as it was
+#   9. bios-named  a menu whose entry names \kernel\kernel.elf: that
+#                  file, with the entry's line and no slot - a kernel
+#                  chosen by name is no A/B try, as in the UEFI loader
 #
 # After each, boot.state is read off the disk by the host (mtools).
 #
@@ -212,4 +218,25 @@ grep -aq '^  kernel B was tried and not marked good: booting kernel A$' "$LOG.bi
 grep -aq '^  command line   slot=a$' "$LOG.bios-back.text" || fail "bios-back: kernel A was not booted (slot=a)"
 [ "$(state)" = "good=a try=- left=0" ] || fail "bios-back: boot.state is \"$(state)\", not \"good=a try=- left=0\""
 
-echo "kernels A and B: B tried and marked good, a new A put in place by kernels try, A broken and given up on after one try, B booted by itself; a recovery start with no network that marked nothing; by BIOS too: A tried and marked good, B broken and given up on after one try, A booted by itself"
+# --- 8-9. The BIOS loader's menu on this disk (K133). ----------------------
+# "timeout 0": no wait and no key, the first entry - stage2 looks once.
+printf 'timeout 0\nentry Recovery | default | recovery\n' > "$LOG.menu"
+mcopy -o -i "$ESP" "$LOG.menu" ::/kernel/menu.cfg || fail "cannot add the menu"
+echo "Booting it by BIOS for recovery, the menu read from FAT (log: $LOG.bios-recovery)..."
+boot bios-recovery "^  memory map"
+grep -aq '^  1\. Recovery (recovery)$' "$LOG.bios-recovery.text" || fail "bios-recovery: stage2 did not list the menu's entry"
+grep -aq '^  booting Recovery$' "$LOG.bios-recovery.text" || fail "bios-recovery: stage2 did not boot the menu's entry"
+grep -aq '^  command line   recovery slot=a$' "$LOG.bios-recovery.text" || fail "bios-recovery: the default kernel (A) was not booted with recovery, its slot last"
+[ "$(state)" = "good=a try=- left=0" ] || fail "bios-recovery: boot.state changed to \"$(state)\""
+
+printf 'timeout 0\nentry A by name | \\kernel\\kernel.elf | named\n' > "$LOG.menu"
+mcopy -o -i "$ESP" "$LOG.menu" ::/kernel/menu.cfg || fail "cannot change the menu"
+echo "Booting it by BIOS, the menu naming kernel A's file (log: $LOG.bios-named)..."
+boot bios-named "^  memory map"
+grep -aq '^  booting A by name$' "$LOG.bios-named.text" || fail "bios-named: stage2 did not boot the menu's entry"
+grep -aq '^  command line   named$' "$LOG.bios-named.text" || fail "bios-named: the kernel named was not given the entry's line alone (no slot)"
+grep -aq 'kernel B\|kernel A (it boots' "$LOG.bios-named.text" && fail "bios-named: stage2 made an A/B choice for a kernel named by the menu"
+[ "$(state)" = "good=a try=- left=0" ] || fail "bios-named: boot.state changed to \"$(state)\""
+mdel -i "$ESP" ::/kernel/menu.cfg || fail "cannot take the menu away"
+
+echo "kernels A and B: B tried and marked good, a new A put in place by kernels try, A broken and given up on after one try, B booted by itself; a recovery start with no network that marked nothing; by BIOS too: A tried and marked good, B broken and given up on after one try, A booted by itself; and the BIOS loader's menu on FAT: recovery with A's slot, a kernel named by file with no slot"
