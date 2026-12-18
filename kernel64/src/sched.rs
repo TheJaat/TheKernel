@@ -169,6 +169,12 @@ const IDLE_PRIORITY: Priority = LOWEST + 1;
 
 /// `rq` of a thread that is on no CPU and in no queue.
 const NOWHERE: usize = usize::MAX;
+/// The NUMA nodes whose distances the scheduler keeps (slit-1): a node
+/// numbered higher still has its own CPUs preferred, only not a nearest-
+/// first order of the others.
+const MAX_NODES: usize = 16;
+/// No node: the end of a `nearer` list.
+const NO_NODE: u8 = u8::MAX;
 
 /// A thread's `kind`: what it is doing as far as choosing is concerned.
 /// Ready and Running are one kind, as in Linux: which of the two a thread
@@ -850,6 +856,18 @@ pub struct Scheduler {
     /// Whether the CPUs are on more than one NUMA node: only then does
     /// a wake-up look for a CPU near the memory its thread used.
     numa: AtomicBool,
+    /// For each NUMA node below `MAX_NODES`, the other nodes nearest
+    /// first, from ACPI's SLIT (slit-1), `NO_NODE` after the last: where
+    /// a woken thread looks when no CPU of its own node idles, before
+    /// the rest. Read on the wake path with atomic loads - no lock -
+    /// and written once per node at boot (`set_nearer`), rank by rank
+    /// over a row that is all `NO_NODE`: a wake-up meanwhile sees a
+    /// shorter list, never a wrong one.
+    nearer: [[AtomicU8; MAX_NODES]; MAX_NODES],
+    /// Whether any node has a `nearer` list: only then does a wake-up
+    /// read one, so that without a SLIT, or with two nodes (where the
+    /// only other node is "the rest" anyway), the search is as before.
+    ladders: AtomicBool,
     /// Whether the CPUs are of two kinds, performance and efficiency
     /// (K255): only then does placing a thread look at a CPU's kind.
     hybrid: AtomicBool,
@@ -912,6 +930,8 @@ impl Scheduler {
             queued: AtomicCpuSet::new(),
             smt: AtomicBool::new(false),
             numa: AtomicBool::new(false),
+            nearer: [const { [const { AtomicU8::new(NO_NODE) }; MAX_NODES] }; MAX_NODES],
+            ladders: AtomicBool::new(false),
             hybrid: AtomicBool::new(false),
             saving: AtomicBool::new(false),
         };
@@ -1018,6 +1038,33 @@ impl Scheduler {
         if (0..count).any(|other| self.cpus[other].node.load(SeqCst) != node) {
             self.numa.store(true, SeqCst);
         }
+    }
+
+    /// Tells the scheduler which nodes are nearest `node`, nearest first
+    /// (from ACPI's SLIT, slit-1; `node` itself not among them). Kept
+    /// only with two or more of them: with one, the next node is the
+    /// only other, which "the rest" already reaches in the same order.
+    /// Nodes from `MAX_NODES` up are left out: they come with the rest.
+    pub fn set_nearer(&self, node: usize, nearer: &[usize]) {
+        if node >= MAX_NODES || nearer.len() < 2 {
+            return;
+        }
+        let kept = nearer.iter().copied().filter(|&n| n < MAX_NODES && n != node);
+        let row = &self.nearer[node];
+        let mut rank = 0;
+        for n in kept.take(MAX_NODES - 1) {
+            row[rank].store(n as u8, SeqCst);
+            rank += 1;
+        }
+        row[rank].store(NO_NODE, SeqCst);
+        self.ladders.store(true, SeqCst);
+    }
+
+    /// The `rank`th node nearest `node` (0 the nearest), if its list
+    /// is that long. `node` must be below `MAX_NODES`.
+    fn nearer(&self, node: usize, rank: usize) -> Option<usize> {
+        let n = self.nearer[node].get(rank)?.load(SeqCst);
+        (n != NO_NODE).then_some(usize::from(n))
     }
 
     /// The CPUs of core `core` told their leader: the lowest-numbered of
@@ -1879,10 +1926,15 @@ impl Scheduler {
                 // Then, on a NUMA machine, the CPUs on the node where the
                 // thread last ran - its memory's (K256) - before the rest.
                 let near = self.numa.load(SeqCst).then(|| self.cpus[last.min(MAX_CPUS - 1)].node.load(SeqCst));
+                // With a SLIT (slit-1), when none of those idles, the
+                // CPUs of the other nodes nearest first - only if `near`
+                // has a list (`set_nearer`): otherwise `nodes` is `near`
+                // alone and the order is the old one.
+                let ladder = near.filter(|&node| node < MAX_NODES && self.ladders.load(SeqCst));
                 let rest = || {
-                    (0..count)
-                        .map(|n| (cpu + n) % count)
-                        .filter(move |&c| near.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node))
+                    let nodes = core::iter::once(near).chain((0..MAX_NODES).map_while(move |rank| ladder.and_then(|node| self.nearer(node, rank)).map(Some)));
+                    nodes
+                        .flat_map(move |node| (0..count).map(move |n| (cpu + n) % count).filter(move |&c| node.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node)))
                         .chain((0..count).map(|n| (cpu + n) % count))
                 };
                 // Passed over in this pass: a CPU whose core is not the
@@ -3337,6 +3389,67 @@ mod tests {
         };
         assert_eq!(poked(true), 1 << 3, "the idle CPU on b's node");
         assert_eq!(poked(false), 1 << 1, "the first idle CPU");
+    }
+
+    /// With a SLIT (slit-1): four nodes in a ring, distances 10/20/30/20
+    /// from node 0. b last ran on CPU 2 of node 0, both of whose CPUs are
+    /// busy; CPU 1 (node 2, across the ring) and CPU 3 (node 1, a
+    /// neighbour) idle. The nearer node's CPU is taken, though CPU 1
+    /// comes first in CPU order; without the distances - or with only
+    /// two nodes, where `set_nearer` keeps nothing - CPU 1, as before.
+    #[test]
+    fn a_woken_thread_tries_the_nearest_node_next() {
+        let poked = |slit: bool| {
+            let s = Scheduler::new(IDLE);
+            s.add_cpu(100);
+            s.add_cpu(200);
+            s.add_cpu(300);
+            for (cpu, node) in [(0, 0), (1, 2), (2, 0), (3, 1)] {
+                s.set_node(cpu, node);
+            }
+            if slit {
+                // `Slit::nearest_first` of the ring, for each node.
+                for (node, nearer) in [(0, [1, 3, 2]), (1, [0, 2, 3]), (2, [1, 3, 0]), (3, [0, 2, 1])] {
+                    s.set_nearer(node, &nearer);
+                }
+            }
+            s.add(1, 0);
+            s.add(2, 2);
+            s.pick_next(0);
+            s.pick_next(2);
+            let b = s.current(2);
+            for cpu in [1, 3] {
+                s.take_reschedule(cpu);
+                s.pick_next(cpu);
+            }
+            s.suspend_current(2, State::Blocked);
+            s.add_with(3, 2, DEFAULT, 1 << 2);
+            s.take_reschedule(2);
+            s.pick_next(2);
+            assert_eq!(s.current(2), 3);
+            s.take_pokes();
+            assert!(s.wake(b, 0));
+            s.take_pokes().to_mask()
+        };
+        assert_eq!(poked(true), 1 << 3, "the idle CPU of the nearest node");
+        assert_eq!(poked(false), 1 << 1, "without a SLIT: the first idle CPU in CPU order");
+        // Two nodes: one other node is no order to keep.
+        let s = Scheduler::new(IDLE);
+        s.set_nearer(0, &[1]);
+        s.set_nearer(1, &[0]);
+        assert!(!s.ladders.load(SeqCst));
+        assert_eq!(s.nearer(0, 0), None);
+        // A node past the table, and nodes past it in a list, are left
+        // out; a list keeps at most MAX_NODES - 1 nodes.
+        s.set_nearer(MAX_NODES, &[0, 1]);
+        assert!(!s.ladders.load(SeqCst));
+        s.set_nearer(0, &[MAX_NODES + 3, 2, 1]);
+        assert_eq!((s.nearer(0, 0), s.nearer(0, 1), s.nearer(0, 2)), (Some(2), Some(1), None));
+        let all: Vec<usize> = (0..40).collect();
+        s.set_nearer(1, &all);
+        assert_eq!(s.nearer(1, 0), Some(0));
+        assert_eq!(s.nearer(1, MAX_NODES - 2), Some(MAX_NODES - 1));
+        assert_eq!(s.nearer(1, MAX_NODES - 1), None);
     }
 
     /// Without cores set (or with every CPU its own core), the same

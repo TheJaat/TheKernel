@@ -542,6 +542,12 @@ pub fn set_node(cpu: usize, node: usize) {
     policy().set_node(cpu, node);
 }
 
+/// Tells the scheduler the nodes nearest NUMA node `node`, nearest
+/// first (from ACPI's SLIT, slit-1).
+pub fn set_nearer(node: usize, nearer: &[usize]) {
+    policy().set_nearer(node, nearer);
+}
+
 /// CPU `cpu` is an efficiency core of a hybrid CPU, or not (K255).
 pub fn set_efficiency(cpu: usize, efficient: bool) {
     policy().set_efficiency(cpu, efficient);

@@ -599,6 +599,35 @@ pub fn numa(rsdp: u64) {
         srat.domains(),
         megabytes.join(", ")
     );
+    distances(&memory, rsdp, &srat);
+}
+
+/// The distances between the nodes, from ACPI's SLIT (slit-1), found
+/// as the SRAT is: for each node, the other nodes nearest first, where
+/// a woken thread looks when no CPU of its own node idles. Only with
+/// three nodes or more - with two, the other node is the only choice,
+/// and the order is the old one. No SLIT, or one refused
+/// (`Slit::parse`), leaves the old order: own node, then any.
+fn distances(memory: &mm::DirectMap, rsdp: u64, srat: &kernel64::topology::Srat) {
+    use kernel64::acpi::Acpi;
+    let nodes = srat.domain_list();
+    if nodes.len() < 3 {
+        return;
+    }
+    let Ok(table) = Acpi::new(memory, rsdp).and_then(|acpi| acpi.find(memory, b"SLIT")) else {
+        return;
+    };
+    let Some(slit) = kernel64::topology::Slit::parse(&table.bytes) else {
+        kprintln!("[smp] SLIT refused (size, checksum or distances): nodes other than a thread's own are tried in CPU order");
+        return;
+    };
+    // A node's row in the SLIT is its proximity domain, which is the
+    // node number the scheduler was told (`set_node` above).
+    for &node in &nodes {
+        let nearer: alloc::vec::Vec<usize> = slit.nearest_first(node, &nodes).into_iter().map(|n| n as usize).collect();
+        crate::threads::set_nearer(node as usize, &nearer);
+    }
+    kprintln!("[smp] NUMA: SLIT of {0}x{0} distances used; a woken thread tries the nearest other nodes first", slit.localities());
 }
 
 pub fn release() {
