@@ -30,7 +30,16 @@ pub const SEED_MAX: usize = 64;
 pub const TREE_PROPERTIES: [&str; 3] = ["rng-seed", "kaslr-seed", "taaj,rng-seed"];
 
 /// The firmware's random bytes, gathered from every source there was.
-#[derive(Clone, Copy)]
+///
+/// Neither `Copy` nor `Clone`, and zeroed when dropped (a review of
+/// boot-rng-1): a `Copy` seed returned by value (`take_tree_seed`) or
+/// passed on left whole copies in dead stack frames, so "nowhere but in
+/// the key" was not quite true. Now the one value is moved, lent by
+/// `&mut` to the generator, zeroed there (`forget`) and zeroed again
+/// wherever it ends (`Drop`). A move may still be a memcpy that leaves
+/// the old bytes behind (the compiler decides; with optimisation the
+/// value is usually built in place) - that is not something Rust lets a
+/// type forbid.
 pub struct Seed {
     bytes: [u8; SEED_MAX],
     /// How many of `bytes` hold something: the most any source reached.
@@ -87,6 +96,15 @@ impl Seed {
             unsafe { core::ptr::write_volatile(byte, 0) };
         }
         self.used = 0;
+        // Not moved before or after by the compiler: the bytes are zero
+        // by the time anything that follows runs.
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        self.forget();
     }
 }
 
@@ -213,5 +231,21 @@ mod tests {
         // No /chosen at all.
         let blob = Builder::new().begin("").end().blob();
         assert_eq!(from_tree(&Tree::new(&blob).unwrap(), &blob, &mut seed), [None; 3]);
+    }
+
+    /// A seed is zeroed when it is dropped (the review of boot-rng-1),
+    /// not only when `forget` is called: whatever path drops it - an
+    /// early return, a panic's unwinding in a host test - leaves no
+    /// bytes behind in its last place.
+    #[test]
+    fn a_dropped_seed_is_zeroed() {
+        let mut seed = core::mem::ManuallyDrop::new(Seed::new());
+        seed.add(&[0xA5; 40]);
+        assert!(seed.bytes.iter().any(|&b| b != 0));
+        // SAFETY: dropped once, here; its fields are plain bytes and
+        // numbers, still in `seed`'s memory, read below only to see them.
+        unsafe { core::mem::ManuallyDrop::drop(&mut seed) };
+        assert!(seed.bytes.iter().all(|&b| b == 0));
+        assert_eq!(seed.used, 0);
     }
 }
