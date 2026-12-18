@@ -798,7 +798,10 @@ static void wake_split(int cpus)
  * A program the shell starts has the default ceiling, so every
  * real-time request must be EPERM here - and nothing may change; a bad
  * priority is EINVAL whatever the ceiling; SCHED_OTHER keeps working.
- * (The mapping itself, both ways, is checked on the host: abi's tests.) */
+ * (The mapping itself, both ways, is checked on the host: abi's tests.)
+ * k253-rr-1: sched_rr_get_interval says the slice threads of one
+ * priority take turns at (printed: schedbench-test.sh requires TheTaaJ's
+ * 20 ms), and pthread_setschedprio changes a priority within its policy. */
 static void bench_realtime(void)
 {
     struct sched_param fifo = {50}, low = {0}, high = {100}, other = {0}, got = {-1};
@@ -830,9 +833,15 @@ static void bench_realtime(void)
     setpriority(PRIO_PROCESS, 0, 5);
     EXPECT("SCHED_OTHER keeps nice 5", sched_setscheduler(0, SCHED_OTHER, &other) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
     setpriority(PRIO_PROCESS, 0, 0);
+    struct timespec slice = {-1, -1};
+    EXPECT("an RR interval", sched_rr_get_interval(0, &slice) == 0 && slice.tv_sec == 0 && slice.tv_nsec > 0);
+    EXPECT("pthread_setschedprio 0 in SCHED_OTHER", pthread_setschedprio(pthread_self(), 0) == 0);
+    EXPECT("pthread_setschedprio 50 in SCHED_OTHER is EINVAL", pthread_setschedprio(pthread_self(), 50) == EINVAL);
 #undef EXPECT
     if (failures == 0)
-        printf("schedbench: realtime: FIFO and RR 1..99, EPERM above the ceiling, EINVAL out of range, SCHED_OTHER kept (K253)\n");
+        printf("schedbench: realtime: FIFO and RR 1..99, EPERM above the ceiling, EINVAL out of range, SCHED_OTHER kept, "
+               "RR interval %ld ms (K253)\n",
+               slice.tv_nsec / 1000000);
 }
 
 static int busy(long long from, long long to)

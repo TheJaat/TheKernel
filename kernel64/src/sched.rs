@@ -124,11 +124,13 @@ pub enum State {
     Exited,
 }
 
-/// How many ticks a thread may run before others get a turn.
-pub const SLICE: u64 = 2;
-/// The same in nanoseconds (100 ticks a second, abi::TICKS_PER_SECOND):
-/// a fair thread's slice of virtual time at nice 0 (K99).
-const SLICE_NS: u64 = SLICE * 10_000_000;
+/// How many ticks a thread may run before others get a turn: abi's, so
+/// that what libc's `sched_rr_get_interval` says is what this does (K253).
+pub const SLICE: u64 = abi::sched::SLICE_TICKS;
+/// The same in nanoseconds (abi::TICKS_PER_SECOND ticks a second): a
+/// fair thread's slice of virtual time at nice 0 (K99).
+const SLICE_NS: u64 = abi::sched::SLICE_NS;
+const _: () = assert!(SLICE_NS == SLICE * 10_000_000, "the slice's nanoseconds assume 100 ticks a second, as SLICE_V and the tests do");
 /// The same, in the unit of virtual time: microseconds of a nice-0
 /// thread's running.
 const SLICE_V: u64 = SLICE_NS / 1000;

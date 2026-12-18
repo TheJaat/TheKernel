@@ -1146,6 +1146,13 @@ pub mod robust {
 }
 
 pub mod sched {
+    /// How many ticks a thread runs before another of its priority gets a
+    /// turn (the kernel's `sched::SLICE` is this), and the same in
+    /// nanoseconds: what libc's `sched_rr_get_interval` reports (K253) -
+    /// threads of one real-time priority take turns at its end, as fair
+    /// ones do.
+    pub const SLICE_TICKS: u64 = 2;
+    pub const SLICE_NS: u64 = SLICE_TICKS * (1_000_000_000 / super::TICKS_PER_SECOND);
     /// Targets.
     pub const THREAD: u64 = 0;
     pub const PROCESS: u64 = 1;

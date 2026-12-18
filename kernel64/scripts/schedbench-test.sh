@@ -52,7 +52,7 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     for what in "on $cpus CPUs" "yield [0-9]+ ns each" "handoff [0-9]+ ns one way" "create [0-9]+ us each" \
         "spawn [0-9]+ us each" "spawn steps: find [0-9]+ us, read [0-9]+ us, call [0-9]+ us" "wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+ us" "scale 1 thread [0-9]+ ms" \
         "scale 8 threads [0-9]+ ms" "fair done" "nice done" "inherit: a child of a program at nice 7 runs at nice 7" "pinned (skipped|2 threads)" \
-        "loaded wake, [0-9]+ busy at nice 0: median" "loaded wake, [0-9]+ busy at nice 10: median" "wake split(, [0-9]+ busy: same CPU median| skipped)" "realtime: FIFO and RR 1..99" "done in [0-9]+ ms"; do
+        "loaded wake, [0-9]+ busy at nice 0: median" "loaded wake, [0-9]+ busy at nice 10: median" "wake split(, [0-9]+ busy: same CPU median| skipped)" "realtime: FIFO and RR 1..99.*RR interval 20 ms" "done in [0-9]+ ms"; do
         grep -aEq "schedbench: $what" "$T" || fail "no \"schedbench: $what\""
     done
     [ "$(grep -acE 'schedbench: busy 2000 ms, [0-9]+ ms cpu' "$T")" -eq 8 ] || fail "not all eight busy programs (fair, nice) reported"
