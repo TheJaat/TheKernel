@@ -1725,6 +1725,16 @@ pub fn dma_sync(handle: Handle, offset: u64, length: u64, direction: u64) -> Res
 /// DMA_SYNCs done, for the boot's report (K164).
 pub static DMA_SYNCS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Whether `handle` is the system log's ring (K280: CONSOLE_HANDOVER's
+/// right) - the memory the kernel gave init as "log", or a copy. Any
+/// rights: holding it is the point.
+pub fn is_log_ring(handle: Handle) -> Result<bool, Error> {
+    match me()?.handles.lock().get(handle, Rights(0))? {
+        Object::Memory(object) => Ok(crate::logtap::is_ring(object)),
+        _ => Ok(false),
+    }
+}
+
 pub fn memory_size(handle: Handle) -> Result<u64, Error> {
     match me()?.handles.lock().get(handle, Rights(0))? {
         Object::Memory(object) => Ok(object.size()),

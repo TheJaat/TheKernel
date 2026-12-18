@@ -52,6 +52,22 @@
 //! kernel's is *not* always written before `kprintln!` returns: it may
 //! be held, for those few ticks, behind a program's half line. When
 //! the kernel is stopping nothing is held any more (`break_lock`).
+//!
+//! The console handed over (K280, vconsole-2): under a hypervisor every
+//! byte on COM1 is a VM exit - ~9 µs nested - so a program's start, with
+//! its two lines, cost ~0.9 ms of CPU here, with interrupts off and the
+//! lock held. The log service may take the console (CONSOLE_HANDOVER,
+//! with the ring's handle as its right): from then on the kernel's
+//! lines and programs' go only into the ring (`logtap`), and the log
+//! service writes them to a virtio console, a batch a VM exit. TAKE
+//! says where in the ring the serial line stopped, once the serial line
+//! has written all it had: no line twice, none out of order. Then the
+//! log service says how far it has carried (CARRIED), and the kernel
+//! takes the console back when it is owed lines for a second with no
+//! word (`write_on_tick`), or when it stops, halts, resets or powers
+//! off (`break_lock`, `drain`) - writing first, on the serial line,
+//! what was not said carried. So a hung log service costs a second of
+//! console, and a machine's last lines are never only in memory.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,6 +75,32 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel64::logmerge::{Merge, Writer};
 
 use crate::irqlock::IrqLock;
+
+/// The console handed to the log service (K280): the kernel's lines and
+/// programs' go only into the ring. Set by TAKE, cleared when the kernel
+/// takes it back. Changed only with QUEUE held.
+static HANDED: AtomicBool = AtomicBool::new(false);
+/// The serial line has written all it had when the console was taken:
+/// from here the log service writes, and is watched (`write_on_tick`).
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// The ring place up to which the log service has written the console
+/// out (TAKE's answer, then each CARRIED).
+static CARRIED_AT: AtomicU64 = AtomicU64::new(0);
+/// The tick since which console text is owed - in the ring, past
+/// CARRIED_AT - with no CARRIED since; 0 when nothing is owed. Not the
+/// tick of the last CARRIED: a log service with nothing to carry says
+/// nothing, and the first line after an hour's quiet must not find it
+/// an hour late. Changed only with QUEUE held.
+static OWED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// TAKE waits this long for the serial line to write what it had (ten
+/// seconds: 64 KiB at 115200 baud is under six); the rest is written
+/// polled.
+const DRAIN_TICKS: u64 = 1000;
+/// What is written back on the serial line when the console is taken
+/// back by a stop, a halt or a reset, polled: the last 16 KiB not said
+/// carried (~150 ms under KVM; the lines just before a stop are the ones
+/// that matter). By a silence: as much as the queue holds.
+const STOP_REPLAY: u64 = 16 * 1024;
 
 /// Room for a few screens of text between two idle moments.
 const QUEUE_SIZE: usize = 64 * 1024;
@@ -207,6 +249,14 @@ fn flush(log: &mut Log, limit: usize) -> bool {
 pub fn print(args: fmt::Arguments) {
     let mut log = QUEUE.lock();
     let stopping = STOPPING.load(Ordering::Relaxed);
+    if !stopping && HANDED.load(Ordering::Relaxed) {
+        // The log service writes the console (K280): the ring only. No
+        // lines kept whole here - the log service puts each writer's
+        // pieces back into lines itself.
+        let _ = Ringed.write_fmt(args);
+        owed();
+        return;
+    }
     if !stopping && !log.free_for(Writer::Kernel) {
         // A program is in the middle of a line. This message waits
         // behind it - formatted now, written when that line ends or
@@ -269,6 +319,12 @@ impl Write for Queued<'_> {
 #[allow(dead_code)] // the fault-test builds have no deliberate halt
 pub fn drain() {
     let mut log = QUEUE.lock();
+    if HANDED.load(Ordering::Relaxed) {
+        // The machine goes: the lines the log service did not say it
+        // carried go on the serial line, the power off's own after them
+        // (K280).
+        take_back(&mut log, STOP_REPLAY);
+    }
     log.let_go();
     flush(&mut log, usize::MAX);
     // 32 bytes at 115200 baud are 3 ms; a look at a port's register is at
@@ -298,14 +354,135 @@ impl Write for Held<'_> {
     }
 }
 
+/// A message of the kernel's while the log service has the console
+/// (K280): into the ring - and to the network console, as ever.
+struct Ringed;
+
+impl Write for Ringed {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        crate::logtap::piece(Writer::Kernel, text.as_bytes());
+        #[cfg(target_arch = "x86_64")]
+        crate::netcons::log(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// Console text went into the ring while handed (QUEUE held): owed from
+/// now, if nothing was owed.
+fn owed() {
+    if OWED_SINCE.load(Ordering::Relaxed) == 0 {
+        OWED_SINCE.store(crate::interrupts::ticks().max(1), Ordering::Relaxed);
+    }
+}
+
+/// CONSOLE_HANDOVER's TAKE (K280): the console handed to the log
+/// service. Returns the ring place where the serial line stopped, once
+/// it has written everything before it. Taken already (a log service
+/// started again): the place last said carried, once the first TAKE's
+/// wait is over.
+pub fn handover_take() -> u64 {
+    let taken = {
+        let mut log = QUEUE.lock();
+        if HANDED.load(Ordering::Relaxed) {
+            true
+        } else {
+            // Text held behind a half line let go: it is the serial
+            // line's, before the place.
+            log.let_go();
+            kick(&mut log);
+            CARRIED_AT.store(crate::logtap::written(), Ordering::Relaxed);
+            OWED_SINCE.store(0, Ordering::Relaxed);
+            HANDED.store(true, Ordering::Relaxed);
+            false
+        }
+    };
+    // The serial line's queue written out - by its interrupt, the ticks
+    // or idle CPUs, as ever - and its FIFO empty: nothing it writes can
+    // come after what the log service writes from the place.
+    let started = crate::interrupts::ticks();
+    loop {
+        {
+            let mut log = QUEUE.lock();
+            if taken && (WATCHING.load(Ordering::Relaxed) || !HANDED.load(Ordering::Relaxed)) {
+                break;
+            }
+            if !taken && log.queue().is_empty() && crate::arch::console_empty() {
+                break;
+            }
+            if crate::interrupts::ticks() - started > DRAIN_TICKS {
+                if !taken {
+                    flush(&mut log, usize::MAX);
+                }
+                break;
+            }
+        }
+        crate::threads::sleep(1);
+    }
+    if !taken {
+        let _log = QUEUE.lock();
+        // Lines written during the wait are owed from now, not from when
+        // they came: the log service is only now told where to start -
+        // a wait of over a second would otherwise take the console back
+        // at the first tick, before it could say a word.
+        if OWED_SINCE.load(Ordering::Relaxed) != 0 {
+            OWED_SINCE.store(crate::interrupts::ticks().max(1), Ordering::Relaxed);
+        }
+        WATCHING.store(true, Ordering::Relaxed);
+    }
+    CARRIED_AT.load(Ordering::Relaxed)
+}
+
+/// CONSOLE_HANDOVER's CARRIED (K280): the log service has written the
+/// console out up to ring place `at`.
+pub fn handover_carried(at: u64) -> Result<u64, abi::Error> {
+    let _log = QUEUE.lock();
+    if !HANDED.load(Ordering::Relaxed) || !WATCHING.load(Ordering::Relaxed) {
+        // Taken back, or the TAKE not finished: TAKE (again).
+        return Err(abi::Error::Changed);
+    }
+    let written = crate::logtap::written();
+    if at < CARRIED_AT.load(Ordering::Relaxed) || at > written {
+        return Err(abi::Error::InvalidArgument);
+    }
+    CARRIED_AT.store(at, Ordering::Relaxed);
+    // All carried: nothing owed. Some left (written since the log service
+    // read): owed from now - it said something, so it is alive.
+    let owed = if at == written { 0 } else { crate::interrupts::ticks().max(1) };
+    OWED_SINCE.store(owed, Ordering::Relaxed);
+    Ok(0)
+}
+
+/// The console taken back from the log service (K280), the lock held:
+/// what it did not say carried - the last `most` bytes of it - put in
+/// the queue, for the serial line, before anything after.
+fn take_back(log: &mut Log, most: u64) -> u64 {
+    HANDED.store(false, Ordering::Relaxed);
+    WATCHING.store(false, Ordering::Relaxed);
+    OWED_SINCE.store(0, Ordering::Relaxed);
+    let from = CARRIED_AT.load(Ordering::Relaxed);
+    crate::logtap::replay(from, most, &mut |text| {
+        log.queue().push(text);
+    });
+    from
+}
+
 /// Queues what the program `pid` printed for the log. Never waits: if
 /// there is no room the message is dropped, and counted.
 pub fn write_later(pid: u64, bytes: &[u8]) {
     let mut log = QUEUE.lock();
-    log.write(Writer::Program(pid), bytes, crate::interrupts::ticks());
-    kick(&mut log);
-    drop(log);
+    if HANDED.load(Ordering::Relaxed) {
+        owed();
+    } else {
+        log.write(Writer::Program(pid), bytes, crate::interrupts::ticks());
+        kick(&mut log);
+    }
+    // Into the ring with the lock held (K280): every piece meant for the
+    // console then reaches the ring in the order it reaches the queue,
+    // and TAKE's place - the ring's end, read with the lock held - parts
+    // exactly what the serial line wrote from what it did not. (It was
+    // after the lock, to hold it less; a copy into memory is short.)
     crate::logtap::piece(Writer::Program(pid), bytes);
+    drop(log);
     #[cfg(target_arch = "x86_64")]
     crate::netcons::log(bytes);
 }
@@ -431,6 +608,16 @@ fn ask_again() {
 pub fn write_on_tick() {
     let mut log = QUEUE.lock();
     rested();
+    let since = OWED_SINCE.load(Ordering::Relaxed);
+    if since != 0 && WATCHING.load(Ordering::Relaxed) && crate::interrupts::ticks().saturating_sub(since) > abi::console_handover::SILENCE_TICKS {
+        // The log service owes the console lines and has said nothing for
+        // a second (K280): hung, or gone. The serial line again, from
+        // what it last said it carried.
+        let from = take_back(&mut log, QUEUE_SIZE as u64);
+        let _ = Queued { log: &mut log }.write_fmt(format_args!(
+            "[log] the log service carried nothing for a second: the console is the serial line again, from ring place {from}\n"
+        ));
+    }
     log.tick(crate::interrupts::ticks());
     // Text held behind a line, let go now, is the port's to ask for too.
     kick(&mut log);
@@ -478,6 +665,16 @@ pub unsafe fn break_lock() {
         QUEUE.force_unlock();
     }
     STOPPING.store(true, Ordering::Relaxed);
+    // The log service had the console (K280): what it did not say it
+    // carried goes on the serial line, polled, before the last words.
+    // try_lock: another CPU may have taken the lock in the moment since
+    // it was broken - then the stop's words still come, without these.
+    if HANDED.load(Ordering::Relaxed) {
+        if let Some(mut log) = QUEUE.try_lock() {
+            take_back(&mut log, STOP_REPLAY);
+            flush(&mut log, usize::MAX);
+        }
+    }
     // The kernel is stopping: what it says now goes on the screen too.
     #[cfg(target_arch = "x86_64")]
     crate::lastwords::begin();

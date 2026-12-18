@@ -155,6 +155,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::OBJECT_WAIT_FOR_NS => ipc::object_wait_for_ns(args[0], args[1], args[2]),
             call::CHANNEL_CALL => ipc::call(args[0], args[1]),
             call::CHANNEL_CALL_REPLY => ipc::call_reply(args[0], args[1], args[2]),
+            call::CONSOLE_HANDOVER => console_handover(args[0], args[1], args[2]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
             call::MEMORY_COMPOSE => ipc::memory_compose(args[0], args[1]),
             call::PROCESS_IMAGE => ipc::process_image(args[0]),
@@ -223,6 +224,19 @@ fn debug_write(pointer: u64, length: u64) -> Result<u64, Error> {
     let pid = process::current().map_or(0, |process| process.pid);
     crate::console::write_later(pid, String::from_utf8_lossy(&bytes).as_bytes());
     Ok(length)
+}
+
+/// CONSOLE_HANDOVER (K280): the console to the log service, or how far
+/// it has carried it. The right is a handle to the system log's ring.
+fn console_handover(ring: u64, op: u64, at: u64) -> Result<u64, Error> {
+    if !ipc::is_log_ring(ring)? {
+        return Err(Error::AccessDenied);
+    }
+    match op {
+        abi::console_handover::TAKE => Ok(crate::console::handover_take()),
+        abi::console_handover::CARRIED => crate::console::handover_carried(at),
+        _ => Err(Error::InvalidArgument),
+    }
 }
 
 /// The calls that may allocate kernel memory: they make objects, queue
