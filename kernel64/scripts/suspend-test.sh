@@ -146,5 +146,9 @@ has "$LOG.4" '^up [0-9]+\.[0-9]+ s' "watchdog: the shell did not answer after th
 
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
+    # K280: the console never taken back from logd - after a resume the
+    # virtio console is set up again (vconsole is restarted with the DMA
+    # drivers), not left stalled for the kernel to cover with COM1.
+    text "$l" | grep -aq '\[log\] the log service carried nothing for a second' && fail "the console was taken back from logd ($l): the virtio console stopped writing"
 done
 echo "suspend-test: suspended from the shell and by the lid, with 1 CPU and with 4, woken; the shell, the clock, the disk, the network and every CPU worked after"

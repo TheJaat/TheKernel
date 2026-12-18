@@ -79,6 +79,10 @@ has "$LOG.4" '^written-after-the-resume$' "the file written after the resume was
 has "$LOG.4" '^hibernate: this is not a test disk' "a disk without the mark was not left alone"
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
+    # K280: the console never taken back from logd - after a resume the
+    # virtio console is set up again (vconsole is restarted with the DMA
+    # drivers), not left stalled for the kernel to cover with COM1.
+    text "$l" | grep -aq '\[log\] the log service carried nothing for a second' && fail "the console was taken back from logd ($l): the virtio console stopped writing"
 done
 # UEFI=1 (hibernate64-uefi-test, K135): the loader moved each boot's
 # kernel to a random 2 MiB step, so the boot that hibernated (1) and the

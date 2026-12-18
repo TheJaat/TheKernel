@@ -471,6 +471,23 @@ fn take_back(log: &mut Log, most: u64) -> u64 {
     from
 }
 
+/// The console taken back for a state dump (K280; `dump::dump_for`, the
+/// NMI that qemu-boot sends a machine that stopped answering, or
+/// Ctrl+Alt+SysRq): what the log service did not say carried written on
+/// the serial line now, polled - the last 16 KiB, as at a stop - and the
+/// dump's own lines after it on the serial line too. A hang's evidence
+/// must not wait on a log service that may be the one starved. The
+/// console stays the serial line's for the rest of the boot (the log
+/// service, told so at its next CARRIED, leaves it).
+pub fn take_back_for_dump() {
+    let mut log = QUEUE.lock();
+    if HANDED.load(Ordering::Relaxed) {
+        take_back(&mut log, STOP_REPLAY);
+        log.let_go();
+        flush(&mut log, usize::MAX);
+    }
+}
+
 /// Queues what the program `pid` printed for the log. Never waits: if
 /// there is no room the message is dropped, and counted.
 pub fn write_later(pid: u64, bytes: &[u8]) {

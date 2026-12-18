@@ -195,6 +195,9 @@ if grep -q "framebuffer: .*handed to init" "$LOG"; then
     python3 -I "$(dirname "$0")/check-screen.py" "$LOG.ppm" ${SCREEN_MAX_INK:-} || fail "the screen is not what the display painted"
 fi
 ! grep -qE "KERNEL PANIC|CPU EXCEPTION" "$LOG"     || fail "panic or exception"
+# K280: with a virtio console, logd keeps it the whole boot - the kernel
+# takes it back only from a hung or gone logd, a second owed and silent.
+! grep -aq "\[log\] the log service carried nothing for a second" "$LOG" || fail "the console was taken back from logd: it owed lines for a second"
 if [ -n "$METHOD" ]; then
     grep -qE "loader +TheTaaJBoot.*\($METHOD\)" "$LOG" || fail "not booted via $METHOD"
 fi

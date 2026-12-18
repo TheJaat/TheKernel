@@ -121,6 +121,8 @@ if [ "$MODE" = x86 ]; then
         has "$LOG.$machine" '^\[power\] ACPI: off is sleep type 0/0 \(\\_S5\); reset is 0x[6f] into port 0xcf9; ready$' \
             "power did not read \\_S5 from the DSDT"
         text "$LOG.$machine" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[init\] could not' && fail "$LOG.$machine: something failed"
+        # K280: logd kept the console to the end - nothing taken back.
+        text "$LOG.$machine" | grep -aq '\[log\] the log service carried nothing for a second' && fail "$LOG.$machine: the console was taken back from logd"
     done
     # K13: \_S5 read by the AML interpreter agrees with the byte scan
     # (a disagreement would be said); pc-off's \_PTS(5) was run.
