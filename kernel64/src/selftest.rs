@@ -416,6 +416,28 @@ pub fn timer() {
     assert!(spent > 0, "interrupt time: {came} timer interrupts, and no time counted in their handlers");
     assert!(spent < elapsed / 4 * 3, "interrupt time: {} us of {} us counted as in handlers - a clock left open", spent / 1000, elapsed / 1000);
     kprintln!("[selftest] interrupt time: {came} timer interrupts in {} us, {} us in their handlers - the CPU's, not the thread's (irq-time-1)", elapsed / 1000, spent / 1000);
+
+    // By kind (irq-time-3): the split, read with interrupts off at both
+    // ends - no handler running then, and none ending between the total
+    // and the split - grows by exactly what the total grows by, to the
+    // nanosecond: every piece has ended, and both count the same time.
+    // Over three timer interrupts, the timer's part grows.
+    let quiet = IrqLock::new(());
+    let sample = || {
+        let _off = quiet.lock();
+        (counted(crate::clock::monotonic()), kernel64::irqtime::Source::ALL.map(|s| irq.by_source(s)))
+    };
+    let (total_before, split_before) = sample();
+    let (timer_before, waited_from) = (interrupts::timer_interrupts(), crate::clock::monotonic());
+    while interrupts::timer_interrupts() - timer_before < 3 && crate::clock::monotonic() - waited_from < 500_000_000 {
+        core::hint::spin_loop();
+    }
+    let (total_after, split_after) = sample();
+    let grew: [u64; kernel64::irqtime::Source::COUNT] = core::array::from_fn(|i| split_after[i] - split_before[i]);
+    let timer = grew[kernel64::irqtime::Source::Timer as usize];
+    assert!(timer > 0, "interrupt time by kind: timer interrupts came, and the timer's time did not grow");
+    assert_eq!(grew.iter().sum::<u64>(), total_after - total_before, "interrupt time by kind: the split {grew:?} is not the total");
+    kprintln!("[selftest] interrupt time by kind: {} ns in 3 ticks, the timer's {timer} ns - the split adds up to the total (irq-time-3)", total_after - total_before);
 }
 
 /// Threads: they take turns, a thread that never yields is still

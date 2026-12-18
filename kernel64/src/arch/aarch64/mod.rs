@@ -497,16 +497,21 @@ pub fn device_interrupts() -> u64 {
 /// handler, and the interrupt "returns" when the thread next runs.
 fn interrupt() {
     // The CPU's time, not the interrupted thread's (irq-time-1).
-    crate::interrupts::handler_entered();
+    crate::interrupts::handler_entered_for(kernel64::irqtime::Source::Other);
     while let Some((id, raw)) = gic::acknowledge() {
         crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(id));
+        // Several interrupts in one entry: each one's time is its kind's
+        // (irq-time-3), named after its end of interrupt, below.
+        let mut source = kernel64::irqtime::Source::Other;
         if id == timer::interrupt() {
             timer::on_interrupt();
+            source = kernel64::irqtime::Source::Timer;
         } else if id == kernel64::gic::SOFTWARE_RESCHEDULE {
             // Another CPU made a thread ready while this one sat
             // halted. Nothing to do but count it: the choosing is
             // done below, as after every interrupt.
             crate::interrupts::poked();
+            source = kernel64::irqtime::Source::Reschedule;
         } else if id == kernel64::gic::SOFTWARE_STOP {
             // The kernel is stopping, on another CPU, and says so there.
             gic::end(raw);
@@ -517,6 +522,7 @@ fn interrupt() {
             // raised line would; one more while its driver is busy is
             // counted by the line, and seen when the driver waits.
             DEVICE_INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            source = kernel64::irqtime::Source::Device;
         } else if pl011::line() == Some(id) {
             // The serial port's (K22): the log's bytes, and the driver
             // told of what arrived. The line stays on: the port's own
@@ -524,6 +530,7 @@ fn interrupt() {
             // read.
             pl011::interrupt(|| crate::interrupts::source_fired(id));
             DEVICE_INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            source = kernel64::irqtime::Source::Serial;
         } else if gic::has_shared(id) && {
             // A device's. Off first, then counted: its driver is a
             // program, which will not have dealt with the device by
@@ -534,6 +541,7 @@ fn interrupt() {
             crate::interrupts::source_fired(id)
         } {
             DEVICE_INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            source = kernel64::irqtime::Source::Device;
         } else {
             // Nothing else is enabled, so this should not happen. If
             // it does, say so once and silence the line: a device
@@ -544,6 +552,7 @@ fn interrupt() {
             kprintln!("[irq] unexpected interrupt {id}: disabled");
         }
         gic::end(raw);
+        crate::interrupts::handler_served(source);
     }
     crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();

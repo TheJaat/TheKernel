@@ -98,9 +98,19 @@ pub fn pokes() -> u64 {
 pub static IRQ_TIME: [kernel64::irqtime::IrqClock; kernel64::smp::MAX_CPUS] = [const { kernel64::irqtime::IrqClock::new() }; kernel64::smp::MAX_CPUS];
 
 /// A handler begins on this CPU: the first thing each architecture's
-/// does, interrupts off.
-pub fn handler_entered() {
-    IRQ_TIME[crate::arch::cpu()].enter(crate::clock::monotonic());
+/// does, interrupts off. Its time is `source`'s (irq-time-3): the kind
+/// x86_64's vector or RISC-V's cause says, or Other until a handler that
+/// serves several in one entry names each (`handler_served`).
+pub fn handler_entered_for(source: kernel64::irqtime::Source) {
+    IRQ_TIME[crate::arch::cpu()].enter_for(source, crate::clock::monotonic());
+}
+
+/// A handler that serves several interrupts in one entry (AArch64's
+/// loop) has served one of `source`: the time since the last is its
+/// (irq-time-3). The other architectures know the kind at the entry.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn handler_served(source: kernel64::irqtime::Source) {
+    IRQ_TIME[crate::arch::cpu()].served(source, crate::clock::monotonic());
 }
 
 /// The handler's own work is done: before `interrupt_done`, which may

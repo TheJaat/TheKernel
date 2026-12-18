@@ -406,8 +406,9 @@ pub fn timer_wake_by(at: u64) {
 /// deliver nothing more at this priority.
 pub fn handle_interrupt(vector: u8) {
     // Its time is the CPU's, not the interrupted thread's (irq-time-1):
-    // timed until just before `interrupt_done`, in every arm.
-    interrupts::handler_entered();
+    // timed until just before `interrupt_done`, in every arm - and given
+    // to the vector's kind (irq-time-3).
+    interrupts::handler_entered_for(source_of(vector));
     crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(vector));
     match vector {
         // EOI before `interrupt_done`, which may switch threads: the
@@ -483,6 +484,21 @@ pub fn handle_interrupt(vector: u8) {
             apic::end_of_interrupt();
             interrupts::handler_left();
         }
+    }
+}
+
+/// The kind of interrupt a vector is, for its time (irq-time-3): the
+/// arms of `handle_interrupt`, in the same words.
+fn source_of(vector: u8) -> kernel64::irqtime::Source {
+    use kernel64::irqtime::Source;
+    match vector {
+        TIMER_VECTOR => Source::Timer,
+        KEYBOARD_VECTOR => Source::Keyboard,
+        SERIAL_VECTOR => Source::Serial,
+        v if (DEVICE_VECTOR_BASE..DEVICE_VECTOR_BASE + interrupts::DEVICE_LINES as u8).contains(&v) => Source::Device,
+        RESCHEDULE_VECTOR => Source::Reschedule,
+        TLB_VECTOR => Source::Tlb,
+        _ => Source::Other,
     }
 }
 
