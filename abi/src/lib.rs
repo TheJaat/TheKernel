@@ -2843,6 +2843,19 @@ pub mod display {
     /// 19: 19 is `desktop-3`'s CRASH (agreed in the mailbox, MaK-WSL 10).
     pub const BLANK: u8 = 20;
 
+    /// One byte follows, 1 or 0 (K127, access-keys-1): sticky keys on or
+    /// off - a modifier pressed and let go alone held for the next key,
+    /// twice locked (`input::access`). Off by default. From the shell
+    /// (`display sticky on|off`), a window's Setting (`search`), or the
+    /// keyboard itself: Shift pressed five times.
+    pub const STICKY_KEYS: u8 = 28;
+
+    /// One byte follows (K127, access-keys-1): slow keys - a key counts
+    /// only once held that many ticks of 10 ms (30, 300 ms, is X's
+    /// default); 0 off, the default. From the shell (`display slowkeys
+    /// on|off|MS`), a window's Setting, or the right Shift held 8 s.
+    pub const SLOW_KEYS: u8 = 29;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
