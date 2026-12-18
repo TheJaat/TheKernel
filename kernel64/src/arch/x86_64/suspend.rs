@@ -308,6 +308,15 @@ fn mend_msrs(cpu: usize) {
         }
     }
     crate::energies::apply_again(cpu);
+    // IA32_PERF_CTL too (s3-perf-1): reset by the wake, while the
+    // governor still takes its last write as in force and writes only
+    // changes - so the CPU stayed at the wake's speed (the firmware's,
+    // often the slowest or the fastest) until the load moved the choice.
+    // Forgotten here, the next window writes the choice again; until
+    // then its residency counts no entry, as for a table taken away.
+    if kernel64::perf::GOVERNOR.forget(cpu) {
+        kernel64::perf::RESIDENCY.switched(cpu, kernel64::perf::NONE, crate::threads::now_ns());
+    }
     let changed = kernel64::acpi::s3_msrs_changed(&before, &read_checked_msrs());
     MSRS_CHANGED[cpu].store(changed, Ordering::Release);
     if cpu < 64 {
