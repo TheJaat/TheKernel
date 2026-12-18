@@ -332,8 +332,10 @@ pub fn device_interrupts() -> u64 {
 /// one nothing asked for. Then the scheduler may take the CPU
 /// (`interrupt_done`), as on the other CPUs.
 fn interrupt(pending: u64) {
-    // The CPU's time, not the interrupted thread's (irq-time-1).
-    crate::interrupts::handler_entered();
+    // The CPU's time, not the interrupted thread's (irq-time-1): the
+    // timer's, the only line ECFG lets in, if it is pending
+    // (irq-time-3).
+    crate::interrupts::handler_entered_for(if pending & line::TIMER != 0 { kernel64::irqtime::Source::Timer } else { kernel64::irqtime::Source::Other });
     crate::tracing::point(abi::trace::kind::INTERRUPT, pending);
     if pending & line::TIMER != 0 {
         timer::on_interrupt();

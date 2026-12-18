@@ -27,8 +27,60 @@
 //!
 //! Per CPU, touched only by that CPU with its interrupts off: relaxed
 //! atomics, for the `static` only.
+//!
+//! **By source (irq-time-3, K282 step 3).** The same time, split by the
+//! kind of interrupt that took it (`Source`). By kind, not by device
+//! line: the kernel's work for a device's line is a mask and a wake, and
+//! the driver's own work is its thread's CPU time already. The kinds
+//! that cost the kernel time are the timer (the scheduler's tick), the
+//! serial port (it writes the log's bytes inside its handler: K282's
+//! first finding) and the answers to other CPUs' TLB shootdowns. A
+//! handler names its kind when it knows it (`served`); the time since
+//! the clock's last mark is that kind's. x86_64 knows from the vector,
+//! once; AArch64 and RISC-V serve several sources in one entry, and mark
+//! after each. What is left when the handler ends - the last end of
+//! interrupt, the way out - is the last kind named. Only the outermost
+//! handler is split, as only it is timed: a nested one's time is the
+//! outer one's next kind. The split counts handlers' pieces as they end:
+//! no part of one still running, so it can be a handler behind `total`.
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The kinds of interrupt whose time is kept apart (irq-time-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Source {
+    /// The scheduler's tick, and the one-shot timer.
+    Timer,
+    /// The serial port: the log's bytes written, what arrived told.
+    Serial,
+    /// The PS/2 keyboard's line (x86_64).
+    Keyboard,
+    /// Devices' lines and messages: masked, their drivers woken.
+    Device,
+    /// Another CPU's poke: a thread made ready for this one.
+    Reschedule,
+    /// Another CPU's TLB shootdown, answered.
+    Tlb,
+    /// The rest: spurious, unexpected, the IOMMU's faults, a park for
+    /// sleep, and time before any kind was named.
+    Other,
+}
+
+impl Source {
+    pub const COUNT: usize = 7;
+    pub const ALL: [Source; Source::COUNT] = [Source::Timer, Source::Serial, Source::Keyboard, Source::Device, Source::Reschedule, Source::Tlb, Source::Other];
+
+    /// Its name, from `abi::irq_source::NAMES` - what SYSTEM_INFO's
+    /// `IRQ_SOURCES_ASK` reply is read with - so the two can't drift.
+    pub const fn name(self) -> &'static str {
+        abi::irq_source::NAMES[self as usize]
+    }
+}
+
+/// The ABI's list names every kind (its order: the test
+/// `the_kinds_are_named_as_the_abi_lists_them`).
+const _: () = assert!(abi::irq_source::NAMES.len() == Source::COUNT);
 
 /// One CPU's interrupt clock.
 pub struct IrqClock {
@@ -48,18 +100,67 @@ pub struct IrqClock {
     spent: AtomicU64,
     /// All the interrupt time `take` has handed out.
     total: AtomicU64,
+    /// The outermost handler's time up to here is given to a kind: its
+    /// entry, or the last `served`. Kept apart from `since`, which a
+    /// `take` moves.
+    mark: AtomicU64,
+    /// The kind the time since `mark` belongs to, if no other is named
+    /// (a `Source` as usize).
+    last: AtomicU64,
+    /// Each kind's time, in nanoseconds (irq-time-3).
+    by_source: [AtomicU64; Source::COUNT],
 }
 
 impl IrqClock {
     pub const fn new() -> IrqClock {
-        IrqClock { depth: AtomicU64::new(0), since: AtomicU64::new(0), spent: AtomicU64::new(0), total: AtomicU64::new(0) }
+        IrqClock {
+            depth: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            spent: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            mark: AtomicU64::new(0),
+            last: AtomicU64::new(Source::Other as u64),
+            by_source: [const { AtomicU64::new(0) }; Source::COUNT],
+        }
     }
 
     /// A handler begins, at `now` (`clock::monotonic`).
     pub fn enter(&self, now: u64) {
+        self.enter_for(Source::Other, now);
+    }
+
+    /// A handler begins, at `now`, for an interrupt of a kind already
+    /// known (x86_64's vector says): all its time is that kind's unless
+    /// another is named.
+    pub fn enter_for(&self, source: Source, now: u64) {
         if self.depth.fetch_add(1, Relaxed) == 0 {
             self.since.store(now, Relaxed);
+            self.mark.store(now, Relaxed);
+            self.last.store(source as u64, Relaxed);
         }
+    }
+
+    /// The outermost handler has served an interrupt of `source`, at
+    /// `now`: the time since the last mark is that kind's, and so is
+    /// what is left of the handler if nothing else is named. Inside a
+    /// nested handler, nothing: its time is the outer one's.
+    pub fn served(&self, source: Source, now: u64) {
+        if self.depth.load(Relaxed) == 1 {
+            self.give(source, now);
+        }
+    }
+
+    fn give(&self, source: Source, now: u64) {
+        // A handler begun before the clock started (mark 0) gives the
+        // split nothing at all, though `total` counts it from a `take`
+        // after the start: the split may be behind the total, never
+        // ahead of it.
+        let mark = self.mark.load(Relaxed);
+        if mark != 0 {
+            self.by_source[source as usize].fetch_add(elapsed(mark, now), Relaxed);
+            self.mark.store(now, Relaxed);
+        }
+        self.last.store(source as u64, Relaxed);
     }
 
     /// The handler ends, before anything that may switch threads. One
@@ -70,6 +171,8 @@ impl IrqClock {
             1 => {
                 self.depth.store(0, Relaxed);
                 self.spent.fetch_add(elapsed(self.since.load(Relaxed), now), Relaxed);
+                let last = Source::ALL.get(self.last.load(Relaxed) as usize).copied().unwrap_or(Source::Other);
+                self.give(last, now);
             }
             more => self.depth.store(more - 1, Relaxed),
         }
@@ -98,6 +201,12 @@ impl IrqClock {
     pub fn total(&self) -> u64 {
         self.total.load(Relaxed)
     }
+
+    /// The time `source` has taken on this CPU, in nanoseconds: the
+    /// pieces of handlers that have ended (irq-time-3).
+    pub fn by_source(&self, source: Source) -> u64 {
+        self.by_source[source as usize].load(Relaxed)
+    }
 }
 
 /// The time from `since` to `now`: nothing if it began before the clock
@@ -114,7 +223,18 @@ impl Default for IrqClock {
 
 #[cfg(test)]
 mod tests {
-    use super::IrqClock;
+    use super::{IrqClock, Source};
+
+    #[test]
+    fn the_kinds_are_named_as_the_abi_lists_them() {
+        // irq-time-3: SYSTEM_INFO gives the kinds in `Source::ALL`'s
+        // order, and readers name them by abi's NAMES.
+        for (i, source) in Source::ALL.into_iter().enumerate() {
+            assert_eq!(source as usize, i);
+            assert_eq!(source.name(), abi::irq_source::NAMES[i]);
+        }
+        assert_eq!((Source::Timer.name(), Source::Tlb.name(), Source::Other.name()), ("timer", "tlb", "other"));
+    }
 
     #[test]
     fn handlers_that_ended_are_taken_once() {
@@ -177,6 +297,91 @@ mod tests {
         assert_eq!(clock.take(6_000), 0);
         clock.leave(6_040);
         assert_eq!(clock.take(7_000), 40);
+    }
+
+    fn split(clock: &IrqClock) -> [u64; Source::COUNT] {
+        Source::ALL.map(|s| clock.by_source(s))
+    }
+
+    #[test]
+    fn a_handler_entered_for_a_kind_gives_it_all_its_time() {
+        // x86_64: the vector says the kind at the entry.
+        let clock = IrqClock::new();
+        clock.enter_for(Source::Serial, 1_000);
+        clock.leave(1_400);
+        clock.enter_for(Source::Timer, 2_000);
+        clock.leave(2_030);
+        assert_eq!(clock.by_source(Source::Serial), 400);
+        assert_eq!(clock.by_source(Source::Timer), 30);
+        assert_eq!(split(&clock).iter().sum::<u64>(), clock.take(3_000), "the split adds up to the time taken");
+    }
+
+    #[test]
+    fn several_sources_in_one_entry_are_split_and_the_rest_is_the_last() {
+        // AArch64's loop: the timer, then a device, then the way out.
+        let clock = IrqClock::new();
+        clock.enter(100);
+        clock.served(Source::Timer, 120);
+        clock.served(Source::Device, 125);
+        clock.leave(131);
+        assert_eq!(clock.by_source(Source::Timer), 20);
+        assert_eq!(clock.by_source(Source::Device), 11, "the 6 after the last named are the device's");
+        assert_eq!(clock.by_source(Source::Other), 0);
+        assert_eq!(clock.take(200), 31);
+    }
+
+    #[test]
+    fn a_handler_that_names_nothing_is_other() {
+        let clock = IrqClock::new();
+        clock.enter(10);
+        clock.leave(17);
+        assert_eq!(clock.by_source(Source::Other), 7);
+        // The next handler starts at Other again, not at the last kind.
+        clock.enter(20);
+        clock.served(Source::Tlb, 22);
+        clock.leave(23);
+        clock.enter(30);
+        clock.leave(34);
+        assert_eq!(clock.by_source(Source::Tlb), 3);
+        assert_eq!(clock.by_source(Source::Other), 11);
+    }
+
+    #[test]
+    fn a_nested_handler_is_the_outer_ones_and_a_take_does_not_move_the_split() {
+        let clock = IrqClock::new();
+        clock.enter_for(Source::Timer, 1_000);
+        // The tick charges from inside its handler: `since` moves, the
+        // split's mark does not.
+        assert_eq!(clock.take(1_010), 10);
+        clock.enter(1_020);
+        clock.served(Source::Device, 1_025);
+        clock.leave(1_030);
+        clock.leave(1_050);
+        assert_eq!(clock.by_source(Source::Timer), 50);
+        assert_eq!(clock.by_source(Source::Device), 0);
+        assert_eq!(clock.take(2_000), 40);
+        assert_eq!(split(&clock).iter().sum::<u64>(), clock.total());
+    }
+
+    #[test]
+    fn the_split_of_a_handler_begun_before_the_clock_started_is_nothing() {
+        let clock = IrqClock::new();
+        clock.enter_for(Source::Serial, 0);
+        clock.served(Source::Serial, 5_000);
+        clock.leave(5_010);
+        assert_eq!(clock.by_source(Source::Serial), 0, "a handler begun at 0 is not split");
+        assert_eq!(clock.take(6_000), 0, "nor counted in the total");
+        // One begun at 0 with a take after the start: the total counts
+        // from the take, the split nothing - behind, never ahead.
+        clock.enter_for(Source::Timer, 0);
+        assert_eq!(clock.take(7_000), 0);
+        clock.leave(7_040);
+        assert_eq!(clock.take(8_000), 40);
+        assert_eq!(clock.by_source(Source::Timer), 0);
+        // The next handler, after the start, is split again.
+        clock.enter_for(Source::Timer, 9_000);
+        clock.leave(9_005);
+        assert_eq!(clock.by_source(Source::Timer), 5);
     }
 
     #[test]

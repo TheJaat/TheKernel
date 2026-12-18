@@ -372,8 +372,15 @@ pub fn device_interrupts() -> u64 {
 /// scheduler may take the CPU (`interrupt_done`), as on the other CPUs.
 fn interrupt(code: u64) {
     use kernel64::riscv64::cause;
-    // The CPU's time, not the interrupted thread's (irq-time-1).
-    crate::interrupts::handler_entered();
+    // The CPU's time, not the interrupted thread's (irq-time-1), given
+    // to the cause's kind (irq-time-3): a hart's poke is a reschedule,
+    // and an external interrupt a device's line (AIA's or the PLIC's).
+    crate::interrupts::handler_entered_for(match code {
+        cause::TIMER => kernel64::irqtime::Source::Timer,
+        cause::SOFTWARE => kernel64::irqtime::Source::Reschedule,
+        cause::EXTERNAL => kernel64::irqtime::Source::Device,
+        _ => kernel64::irqtime::Source::Other,
+    });
     crate::tracing::point(abi::trace::kind::INTERRUPT, code);
     match code {
         cause::TIMER => timer::on_interrupt(),

@@ -2166,12 +2166,25 @@ pub fn system_info(system: Handle, out: u64) -> Result<u64, Error> {
     let asked = process::copy_from_user(out, 8)?;
     let first = u64::from_le_bytes(asked[..8].try_into().unwrap_or([0; 8]));
     let mut words = info.to_words().to_vec();
-    let ask = first & abi::SystemInfo::IRQ_ASK_MASK == abi::SystemInfo::IRQ_ASK;
+    // With IRQ_SOURCES_ASK (irq-time-3), the same and then the time by
+    // kind, summed over every CPU there is - not only those the room
+    // reported. The reader sized its room for abi's NAMES
+    // (`words_with_irq_sources`), and the kernel writes exactly those
+    // kinds (`irqtime`'s const assert ties Source::COUNT to NAMES), so
+    // the reply fits the room. A new kind therefore needs a new ask word
+    // (or a room field): the kernel cannot know a smaller room.
+    let sources = first & abi::SystemInfo::IRQ_ASK_MASK == abi::SystemInfo::IRQ_SOURCES_ASK;
+    let ask = sources || first & abi::SystemInfo::IRQ_ASK_MASK == abi::SystemInfo::IRQ_ASK;
     if ask {
         let there = crate::threads::cpus().min(kernel64::smp::MAX_CPUS);
         let reported = there.min((first & 0xFFFF_FFFF) as usize);
         words.extend([abi::SystemInfo::IRQ_VERSION, there as u64, reported as u64]);
         words.extend((0..reported).map(crate::interrupts::irq_ns));
+        if sources {
+            let kinds = kernel64::irqtime::Source::ALL.map(|source| (0..there).map(|cpu| crate::interrupts::irq_ns_by_source(cpu, source)).fold(0u64, u64::saturating_add));
+            words.push(kinds.len() as u64);
+            words.extend(kinds);
+        }
     }
     process::copy_to_user(out, &words_to_bytes(&words))?;
     Ok(if ask { words.len() as u64 } else { 0 })

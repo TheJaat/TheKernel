@@ -123,6 +123,8 @@ fi
 grep -q "\[selftest\] late interrupts: 35 ms without any" "$LOG" || fail "late-interrupts self-test (J53): the tick count did not keep the time"
 # irq-time-1: the handlers' time counted apart, and not left open.
 grep -q "\[selftest\] interrupt time: [0-9]* timer interrupts in [0-9]* us, [0-9]* us in their handlers" "$LOG" || fail "interrupt-time self-test (irq-time-1)"
+# irq-time-3: the same time by kind, adding up to the total.
+grep -q "\[selftest\] interrupt time by kind: [0-9]* ns in 3 ticks, the timer's [0-9]* ns - the split adds up to the total" "$LOG" || fail "interrupt-time-by-kind self-test (irq-time-3)"
 CPUS=${SMP:-4}
 if [ "$CPUS" -eq 1 ]; then
     grep -q "\[smp\] 1 CPU: no others to start" "$LOG" || fail "one CPU: the kernel did not say there were no others"
@@ -421,6 +423,10 @@ if [ -n "${EXPECT:-}" ]; then
     # SYSTEM_INFO's longer reply), CPU 0's first.
     [ "$(grep -cE "^interrupt handlers: [0-9]+\.[0-9]{3} s in all \(CPU 0 [0-9]+\.[0-9]{3} s.*\), in no process's CPU above" "$LOG")" -ge 2 ] \
         || fail "ps did not say the CPUs' interrupt time (K282)"
+    # And what took it, by kind (irq-time-3, SYSTEM_INFO's
+    # IRQ_SOURCES_ASK): the timer always named, first.
+    [ "$(grep -cE "^interrupt handlers by kind: timer [0-9]+\.[0-9]{3} s" "$LOG")" -ge 2 ] \
+        || fail "ps did not say the interrupt time by kind (irq-time-3)"
     # One difference is no leak: a log write on its way at one `ps` and
     # not at the other. logd writes the system log every fifth of a
     # second when there is something new (K136), and typing `ps` is

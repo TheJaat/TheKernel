@@ -3195,6 +3195,51 @@ impl SystemInfo {
         let per_cpu = words.get(start..start.checked_add(reported)?.min(said))?;
         Some((header[1], per_cpu))
     }
+
+    /// The longer reply with the time by kind too (irq-time-3, K282 step
+    /// 3; proposed in mail 383, agreed by TheJat-WSL in mail 289): a
+    /// reader that puts `IRQ_SOURCES_ASK | cpus` in the first word gets
+    /// `IRQ_ASK`'s reply unchanged, then one word - the kinds there are
+    /// - and then each kind's nanoseconds in interrupt handlers since the
+    /// boot, summed over every CPU, in `irq_source::NAMES`' order. A
+    /// second ask word rather than `IRQ_VERSION` 2: a new version would
+    /// make `irq_from_words` refuse every reply until each reader knew
+    /// both. `IRQ_ASK`'s readers are untouched.
+    pub const IRQ_SOURCES_ASK: u64 = 0x4952_5153_0000_0000; // "IRQS"
+    /// The words of a reply with the time by kind, room for `cpus` CPUs
+    /// and every kind this reader knows.
+    pub const fn words_with_irq_sources(cpus: usize) -> usize {
+        Self::words_with_irq(cpus) + 1 + irq_source::NAMES.len()
+    }
+
+    /// The time by kind read back: `words` as written, `said` what
+    /// SYSTEM_INFO returned. None from a kernel without it (nothing said
+    /// after the CPUs, or an `IRQ_ASK` reply); a kernel with more kinds
+    /// than there is room for gives as many as fit, and no more than
+    /// were written are read.
+    pub fn irq_sources_from_words(words: &[u64], said: u64) -> Option<&[u64]> {
+        let said = usize::try_from(said).ok()?.min(words.len());
+        let (_, per_cpu) = Self::irq_from_words(words, said as u64)?;
+        let at = Self::WORDS + Self::IRQ_HEADER + per_cpu.len();
+        if said <= at {
+            return None;
+        }
+        let kinds = usize::try_from(words[at]).ok()?;
+        words.get(at + 1..(at + 1).checked_add(kinds)?.min(said))
+    }
+}
+
+/// The kinds of interrupt whose time is kept apart (irq-time-3), in the
+/// order SYSTEM_INFO's `IRQ_SOURCES_ASK` reply gives them. The kernel's
+/// `irqtime::Source::name` reads its names here, so the two lists can't
+/// drift apart. **Never add a kind under `IRQ_SOURCES_ASK`:** a reader
+/// sized its room for this list (`words_with_irq_sources`) and the
+/// kernel, which cannot know the room, writes every kind it has - a
+/// longer list would write past an older reader's room. A new kind needs
+/// a new ask word (or a room field in the ask), with the new kinds at
+/// the end so the reading side's "as many as fit" still holds.
+pub mod irq_source {
+    pub const NAMES: [&str; 7] = ["timer", "serial", "keyboard", "device", "reschedule", "tlb", "other"];
 }
 
 #[cfg(test)]
@@ -3224,6 +3269,37 @@ mod irq_reply_test {
         assert_eq!(SystemInfo::irq_from_words(&words, 18).map(|(_, c)| c.len()), Some(4));
         // The ask word is not anything taaj::system_info leaves there.
         assert_ne!(SystemInfo::IRQ_ASK & SystemInfo::IRQ_ASK_MASK, 0);
+    }
+
+    #[test]
+    fn the_time_by_kind_reads_back_after_the_cpus_and_not_from_an_irq_ask_reply() {
+        extern crate std;
+        use super::irq_source::NAMES;
+        assert_ne!(SystemInfo::IRQ_SOURCES_ASK & SystemInfo::IRQ_ASK_MASK, SystemInfo::IRQ_ASK);
+        assert_eq!(SystemInfo::IRQ_SOURCES_ASK & !SystemInfo::IRQ_ASK_MASK, 0);
+        let mut words = std::vec![0u64; SystemInfo::words_with_irq_sources(2)];
+        assert_eq!(words.len(), 11 + 3 + 2 + 1 + NAMES.len());
+        // An IRQ_ASK reply (two CPUs, nothing after): its CPUs as
+        // before, no kinds.
+        words[11..16].copy_from_slice(&[SystemInfo::IRQ_VERSION, 2, 2, 1_500, 70]);
+        assert_eq!(SystemInfo::irq_sources_from_words(&words, 16), None);
+        assert_eq!(SystemInfo::irq_from_words(&words, 16), Some((2, &[1_500u64, 70][..])));
+        // A kernel without either: nothing.
+        assert_eq!(SystemInfo::irq_sources_from_words(&words, 0), None);
+        // The kinds read back after the CPUs.
+        words[16] = 3;
+        words[17..20].copy_from_slice(&[1_000, 20, 5]);
+        assert_eq!(SystemInfo::irq_sources_from_words(&words, 20), Some(&[1_000u64, 20, 5][..]));
+        assert_eq!(SystemInfo::irq_from_words(&words, 20), Some((2, &[1_500u64, 70][..])));
+        // More kinds than this reader has room for: as many as fit.
+        words[16] = 99;
+        let all = 17 + NAMES.len();
+        assert_eq!(SystemInfo::irq_sources_from_words(&words, all as u64).map(<[u64]>::len), Some(NAMES.len()));
+        // Cut short: no more than written.
+        words[16] = NAMES.len() as u64;
+        assert_eq!(SystemInfo::irq_sources_from_words(&words, 19).map(<[u64]>::len), Some(2));
+        // Only the count written, no kind: none.
+        assert_eq!(SystemInfo::irq_sources_from_words(&words, 17), Some(&[][..]));
     }
 }
 
