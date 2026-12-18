@@ -662,6 +662,9 @@ struct Cpu {
     /// Its NUMA node (K256): where the memory nearest it is. 0 until
     /// `set_node`, as on a machine with one.
     node: AtomicUsize,
+    /// An efficiency core of a hybrid CPU (K255, CPUID 0x1A's "Atom"):
+    /// set by `set_efficiency`, false everywhere else.
+    efficient: AtomicBool,
     /// Taken offline (K256, `offline`): offered nothing, queued nothing,
     /// running only its idle thread, until `online`. Read under `local`'s
     /// lock wherever a thread is put in its queue, and set under it, so
@@ -689,6 +692,7 @@ impl Cpu {
             running_key: AtomicU64::new(ANYONE),
             core: AtomicUsize::new(usize::MAX),
             node: AtomicUsize::new(0),
+            efficient: AtomicBool::new(false),
             offline: AtomicBool::new(false),
         }
     }
@@ -833,6 +837,9 @@ pub struct Scheduler {
     /// Whether the CPUs are on more than one NUMA node: only then does
     /// a wake-up look for a CPU near the memory its thread used.
     numa: AtomicBool,
+    /// Whether the CPUs are of two kinds, performance and efficiency
+    /// (K255): only then does placing a thread look at a CPU's kind.
+    hybrid: AtomicBool,
     /// Energy-aware placement (K257): with hyper-threads, a woken thread
     /// takes an idle sibling of a busy CPU first, so that whole idle
     /// cores stay asleep. Off: whole idle cores first, for speed.
@@ -892,6 +899,7 @@ impl Scheduler {
             queued: AtomicCpuSet::new(),
             smt: AtomicBool::new(false),
             numa: AtomicBool::new(false),
+            hybrid: AtomicBool::new(false),
             saving: AtomicBool::new(false),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
@@ -965,6 +973,21 @@ impl Scheduler {
     /// `set_energy_saving` has something to pack onto.
     pub fn cores_shared(&self) -> bool {
         self.smt.load(SeqCst)
+    }
+
+    /// Tells the scheduler CPU `cpu`'s kind on a hybrid CPU (K255: CPUID
+    /// 0x1A on x86): an efficiency core, or not. Once both kinds are
+    /// among the CPUs, a thread made ready is offered to an idle CPU of
+    /// its kind first (`offer_from`): a background one (priority 19) to
+    /// an efficiency core, any other to a performance one.
+    pub fn set_efficiency(&self, cpu: usize, efficient: bool) {
+        if cpu >= MAX_CPUS {
+            return;
+        }
+        self.cpus[cpu].efficient.store(efficient, SeqCst);
+        let count = self.cpu_count().max(cpu + 1).min(MAX_CPUS);
+        let some = |kind: bool| (0..count).any(|c| self.cpus[c].efficient.load(SeqCst) == kind);
+        self.hybrid.store(some(true) && some(false), SeqCst);
     }
 
     /// Tells the scheduler CPU `cpu`'s NUMA node (from ACPI's SRAT).
@@ -1733,47 +1756,64 @@ impl Scheduler {
         // every idle CPU in the only pass (sched-29's bug).
         let smt = self.smt.load(SeqCst);
         let pack = smt && self.saving.load(SeqCst);
-        for first in [true, false] {
-            // Then, on a NUMA machine, the CPUs on the node where the
-            // thread last ran - its memory's (K256) - before the rest.
-            let near = self.numa.load(SeqCst).then(|| self.cpus[last.min(MAX_CPUS - 1)].node.load(SeqCst));
-            let rest = || {
-                (0..count)
-                    .map(|n| (cpu + n) % count)
-                    .filter(move |&c| near.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node))
-                    .chain((0..count).map(|n| (cpu + n) % count))
-            };
-            let passed = |c: usize| first && self.core_idles(c, count) == pack;
-            // `last` is guarded as above (`node`): any number may come.
-            let exit = |c: usize| self.cpus[c.min(MAX_CPUS - 1)].idle_exit_us.load(SeqCst);
-            // This CPU, then the thread's last (K101), whatever their
-            // state - then the rest, the shallowest idle state first
-            // (K157, idle-depth-1): the woken thread starts sooner, and a
-            // CPU deep asleep stays so. The least exit latency among
-            // them is found first; if all are alike (no table, as in
-            // QEMU), one pass in the old order.
-            let (shallow, deep) = rest()
-                .filter(|&c| !passed(c) && allowed(c) && self.cpus[c].idling.load(SeqCst))
-                .map(exit)
-                .fold((u32::MAX, 0), |(low, high), e| (low.min(e), high.max(e)));
-            let bounds: &[u32] = if shallow < deep { &[shallow, u32::MAX] } else { &[u32::MAX] };
-            let order = [cpu, last]
-                .into_iter()
-                .map(|c| (c, u32::MAX))
-                .chain(bounds.iter().flat_map(|&bound| rest().map(move |c| (c, bound))));
-            for (c, bound) in order {
-                if passed(c) || exit(c) > bound {
-                    continue;
-                }
-                if claim(c) {
-                    if ask && c != cpu {
-                        self.pokes.insert(c);
+        // On a hybrid CPU (K255): first only the idle CPUs of the kind
+        // the thread wants - an efficiency core for a background thread,
+        // a performance core for any other - in the order below; then
+        // every idle CPU, as before. A background thread then leaves the
+        // fast cores to work someone waits for, and that work starts on
+        // a fast core when one idles. Not hybrid: one pass, the old one.
+        // The kind's pass is the outermost (full-1220, as MaK-WSL's
+        // mail 388 asked): within it, the shallowest idle state first.
+        let wants_efficient = level_of_key(offered) == BACKGROUND;
+        let kinds: &[Option<bool>] = if self.hybrid.load(SeqCst) { &[Some(wants_efficient), None] } else { &[None] };
+        for &kind in kinds {
+            for first in [true, false] {
+                // Then, on a NUMA machine, the CPUs on the node where the
+                // thread last ran - its memory's (K256) - before the rest.
+                let near = self.numa.load(SeqCst).then(|| self.cpus[last.min(MAX_CPUS - 1)].node.load(SeqCst));
+                let rest = || {
+                    (0..count)
+                        .map(|n| (cpu + n) % count)
+                        .filter(move |&c| near.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node))
+                        .chain((0..count).map(|n| (cpu + n) % count))
+                };
+                // Passed over in this pass: a CPU whose core is not the
+                // pass's (K256, K257), or not of the kind wanted (K255).
+                let passed = |c: usize| {
+                    (first && self.core_idles(c, count) == pack)
+                        || kind.is_some_and(|efficient| c >= count || self.cpus[c].efficient.load(SeqCst) != efficient)
+                };
+                // `last` is guarded as above (`node`): any number may come.
+                let exit = |c: usize| self.cpus[c.min(MAX_CPUS - 1)].idle_exit_us.load(SeqCst);
+                // This CPU, then the thread's last (K101), whatever their
+                // state - then the rest, the shallowest idle state first
+                // (K157, idle-depth-1): the woken thread starts sooner, and a
+                // CPU deep asleep stays so. The least exit latency among
+                // them is found first; if all are alike (no table, as in
+                // QEMU), one pass in the old order.
+                let (shallow, deep) = rest()
+                    .filter(|&c| !passed(c) && allowed(c) && self.cpus[c].idling.load(SeqCst))
+                    .map(exit)
+                    .fold((u32::MAX, 0), |(low, high), e| (low.min(e), high.max(e)));
+                let bounds: &[u32] = if shallow < deep { &[shallow, u32::MAX] } else { &[u32::MAX] };
+                let order = [cpu, last]
+                    .into_iter()
+                    .map(|c| (c, u32::MAX))
+                    .chain(bounds.iter().flat_map(|&bound| rest().map(move |c| (c, bound))));
+                for (c, bound) in order {
+                    if passed(c) || exit(c) > bound {
+                        continue;
                     }
-                    return Some(c);
+                    if claim(c) {
+                        if ask && c != cpu {
+                            self.pokes.insert(c);
+                        }
+                        return Some(c);
+                    }
                 }
-            }
-            if !smt {
-                break;
+                if !smt {
+                    break;
+                }
             }
         }
         if !victims {
@@ -4038,6 +4078,57 @@ mod tests {
         s.add_with(2, 0, DEFAULT, ANY_CPU);
         assert_eq!(s.queued_on(1), [2]);
         assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+    }
+
+    /// K255: on a hybrid CPU a woken thread goes to an idle core of its
+    /// kind first - a background one to an efficiency core, any other to
+    /// a performance core - and to any idle CPU once those are taken.
+    #[test]
+    fn a_hybrid_cpu_places_threads_by_core_kind() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0); // CPU 0 busy; CPUs 1-3 idle
+        s.take_pokes();
+        // CPUs 0 and 3 performance cores, 1 and 2 efficiency cores.
+        s.set_efficiency(1, true);
+        s.set_efficiency(2, true);
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(3), [2], "a default thread: the idle performance core, not CPU 1 next in order");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 3);
+        s.add_with(3, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.queued_on(1), [3], "a background thread: an efficiency core");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+        // No performance core idles now: a default thread takes the
+        // remaining efficiency core rather than wait.
+        s.add_with(4, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(2), [4], "every fast core taken: any idle CPU");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 2);
+        s.check_consistent();
+    }
+
+    /// One kind only - every CPU marked efficient, or none, as on every
+    /// CPU but a hybrid one - and the order is the old one.
+    #[test]
+    fn cpus_of_one_kind_keep_the_old_order() {
+        for efficient in [false, true] {
+            let s = Scheduler::new(IDLE);
+            for cpu in 1..4 {
+                s.add_cpu(100 * (cpu as u64 + 1));
+            }
+            s.add(1, 0);
+            s.pick_next(0);
+            s.take_pokes();
+            for cpu in 0..4 {
+                s.set_efficiency(cpu, efficient);
+            }
+            s.add_with(2, 0, DEFAULT, ANY_CPU);
+            assert_eq!(s.queued_on(1), [2], "all efficient: {efficient}");
+            s.add_with(3, 0, LOWEST, ANY_CPU);
+            assert_eq!(s.queued_on(2), [3], "all efficient: {efficient}");
+        }
     }
 
     #[test]

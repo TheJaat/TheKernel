@@ -542,6 +542,11 @@ pub fn set_node(cpu: usize, node: usize) {
     policy().set_node(cpu, node);
 }
 
+/// CPU `cpu` is an efficiency core of a hybrid CPU, or not (K255).
+pub fn set_efficiency(cpu: usize, efficient: bool) {
+    policy().set_efficiency(cpu, efficient);
+}
+
 /// What a started CPU does for the rest of its life: it is its idle
 /// thread from here on, and everything else it ever runs it reaches by
 /// an interrupt switching away from this loop.

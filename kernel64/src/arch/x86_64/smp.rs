@@ -537,10 +537,15 @@ fn topology(cpus: usize) {
     note_kind(0);
     let kinds: alloc::vec::Vec<u8> = KINDS[..cpus.min(KINDS.len())].iter().map(|kind| kind.load(Ordering::Relaxed)).collect();
     if kinds.iter().any(|&kind| kind != 0) {
-        // Seen and said; placement by kind waits for a hybrid machine
-        // to measure on (none here: QEMU shows no hybrid CPU).
+        // Told to the scheduler (K255): a woken thread goes to an idle
+        // core of its kind first - a background one to an efficiency
+        // core, any other to a performance one. A kind not known counts
+        // as a performance core, as `performance_first` ranks it.
+        for (cpu, &kind) in kinds.iter().enumerate() {
+            crate::threads::set_efficiency(cpu, kind == 2);
+        }
         let performance = kinds.iter().filter(|&&kind| kind == 1).count();
-        kprintln!("[smp] hybrid CPU: {performance} performance and {} efficiency cores (CPUID 0x1A)", kinds.iter().filter(|&&kind| kind == 2).count());
+        kprintln!("[smp] hybrid CPU: {performance} performance and {} efficiency cores (CPUID 0x1A); background threads go to efficiency cores first, the rest to performance cores", kinds.iter().filter(|&&kind| kind == 2).count());
     }
     if shift == 0 {
         return;
