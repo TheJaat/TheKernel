@@ -1203,7 +1203,9 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
     let ceiling = me()?.sched_ceiling();
     let priority = |value: u64| {
         let priority = sched::priority(value);
-        if priority < ceiling { Err(Error::AccessDenied) } else { Ok(priority) }
+        // abi's rule, which libc's posix_spawn asks before it starts a
+        // child (spawn-sched-1): one rule, in one place.
+        if sched::within_ceiling(priority, ceiling) { Ok(priority) } else { Err(Error::AccessDenied) }
     };
     match (target, what) {
         (sched::THREAD, sched::PRIORITY) => {
