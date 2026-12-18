@@ -322,11 +322,16 @@ impl kernel64::sched::IdleCpu for IdleHere {
                 let cpu = arch::cpu();
                 IDLE_ENTERED[cpu][n].fetch_add(1, Ordering::Relaxed);
                 if entries[n].kind == abi::idle::KIND_MWAIT {
+                    // Said to the scheduler for the length of the sleep
+                    // (K157, idle-depth-1): a thread woken meanwhile is
+                    // offered to a shallower idle CPU first.
+                    policy().set_idle_exit(cpu, entries[n].exit_latency_us);
                     // Timed with interrupts still masked: the sleep
                     // alone, not the interrupt that ends it.
                     let start = arch::tsc();
                     arch::mwait_masked(entries[n].hint);
                     IDLE_TSC[cpu][n].fetch_add(arch::tsc().wrapping_sub(start), Ordering::Relaxed);
+                    policy().set_idle_exit(cpu, 0);
                     return;
                 }
             }

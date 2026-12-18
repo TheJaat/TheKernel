@@ -105,7 +105,7 @@ use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint;
-use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 use crate::smp::{AtomicCpuSet, CpuSet, MAX_CPUS};
 use crate::sync::{SpinLock, SpinLockGuard};
@@ -604,6 +604,12 @@ struct Cpu {
     current: AtomicU64,
     priority: AtomicI8,
     idling: AtomicBool,
+    /// While it sleeps in an idle state (K157, idle-depth-1): that
+    /// state's exit latency in microseconds, as the firmware's table
+    /// says; 0 awake, or in a halt with no table. Set by the idle loop
+    /// around the sleep (`set_idle_exit`); read when a woken thread is
+    /// offered to an idle CPU, the shallowest woken first.
+    idle_exit_us: AtomicU32,
     /// Its idle thread's number (fixed once the CPU is added).
     idle: AtomicU64,
     /// Set when this CPU should choose again as soon as possible - a
@@ -655,6 +661,7 @@ impl Cpu {
             current: AtomicU64::new(u64::MAX),
             priority: AtomicI8::new(IDLE_PRIORITY),
             idling: AtomicBool::new(false),
+            idle_exit_us: AtomicU32::new(0),
             idle: AtomicU64::new(u64::MAX),
             reschedule: OwnLine(AtomicBool::new(false)),
             sync_woken: SpinLock::new(None),
@@ -976,6 +983,16 @@ impl Scheduler {
 
     /// Whether `cpu` runs its idle thread now (as published at its last
     /// switch): a wake-up for it would need an interrupt.
+    /// The idle loop's word (K157, idle-depth-1): CPU `cpu` is about to
+    /// sleep in a state with `exit_us` microseconds of exit latency - or
+    /// 0, awake again. Only a hint for `offer_from`'s order: a stale word
+    /// costs a wake-up from a deeper state than needed, nothing more.
+    pub fn set_idle_exit(&self, cpu: usize, exit_us: u32) {
+        if cpu < MAX_CPUS {
+            self.cpus[cpu].idle_exit_us.store(exit_us, SeqCst);
+        }
+    }
+
     pub fn idling(&self, cpu: usize) -> bool {
         cpu < self.cpu_count() && self.cpus[cpu].idling.load(SeqCst)
     }
@@ -1596,12 +1613,32 @@ impl Scheduler {
             // Then, on a NUMA machine, the CPUs on the node where the
             // thread last ran - its memory's (K256) - before the rest.
             let near = self.numa.load(SeqCst).then(|| self.cpus[last.min(MAX_CPUS - 1)].node.load(SeqCst));
+            let rest = || {
+                (0..count)
+                    .map(|n| (cpu + n) % count)
+                    .filter(move |&c| near.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node))
+                    .chain((0..count).map(|n| (cpu + n) % count))
+            };
+            let passed = |c: usize| first && self.core_idles(c, count) == pack;
+            // `last` is guarded as above (`node`): any number may come.
+            let exit = |c: usize| self.cpus[c.min(MAX_CPUS - 1)].idle_exit_us.load(SeqCst);
+            // This CPU, then the thread's last (K101), whatever their
+            // state - then the rest, the shallowest idle state first
+            // (K157, idle-depth-1): the woken thread starts sooner, and a
+            // CPU deep asleep stays so. The least exit latency among
+            // them is found first; if all are alike (no table, as in
+            // QEMU), one pass in the old order.
+            let (shallow, deep) = rest()
+                .filter(|&c| !passed(c) && allowed(c) && self.cpus[c].idling.load(SeqCst))
+                .map(exit)
+                .fold((u32::MAX, 0), |(low, high), e| (low.min(e), high.max(e)));
+            let bounds: &[u32] = if shallow < deep { &[shallow, u32::MAX] } else { &[u32::MAX] };
             let order = [cpu, last]
                 .into_iter()
-                .chain((0..count).map(|n| (cpu + n) % count).filter(move |&c| near.is_some_and(|node| self.cpus[c].node.load(SeqCst) == node)))
-                .chain((0..count).map(|n| (cpu + n) % count));
-            for c in order {
-                if first && self.core_idles(c, count) == pack {
+                .map(|c| (c, u32::MAX))
+                .chain(bounds.iter().flat_map(|&bound| rest().map(move |c| (c, bound))));
+            for (c, bound) in order {
+                if passed(c) || exit(c) > bound {
                     continue;
                 }
                 if claim(c) {
@@ -3674,6 +3711,50 @@ mod tests {
         // And it can be offered the next one.
         s.wake(1, 0);
         assert_eq!(s.take_pokes().to_mask(), 0b10);
+    }
+
+    /// K157 (idle-depth-1): a woken thread is offered to the idle CPU
+    /// in the shallowest state first - and, once that one is claimed, to
+    /// the deeper ones in the old order.
+    #[test]
+    fn a_woken_thread_goes_to_the_shallowest_idle_cpu() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0); // CPU 0 busy; CPUs 1-3 idle
+        s.take_pokes();
+        // CPUs 1 and 3 deep (C6's 200 us), CPU 2 shallow (C1E's 3 us).
+        s.set_idle_exit(1, 200);
+        s.set_idle_exit(2, 3);
+        s.set_idle_exit(3, 200);
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(2), [2], "the shallow CPU, not the next in order");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 2);
+        s.add_with(3, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(1), [3], "CPU 2 claimed: the deep ones, in order");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+        s.check_consistent();
+    }
+
+    /// With every idle CPU in the same state - no table, as in QEMU -
+    /// the order is the old one: the next CPU after the waker's.
+    #[test]
+    fn idle_cpus_alike_keep_the_old_order() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0);
+        s.take_pokes();
+        for cpu in 1..4 {
+            s.set_idle_exit(cpu, 50);
+        }
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(1), [2]);
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1);
     }
 
     #[test]
