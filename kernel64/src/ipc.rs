@@ -1891,11 +1891,45 @@ pub fn object_wait_for(entries: u64, count: u64, deadline: u64) -> Result<u64, E
 /// nanoseconds of the monotonic clock (0: none) - what `poll` waits
 /// with, so that a 2 ms timeout is 2 ms, not the next tick.
 pub fn object_wait_for_ns(entries: u64, count: u64, deadline: u64) -> Result<u64, Error> {
+    let entries = wait_entries(entries, count)?;
+    wait_for(&entries, (deadline != 0).then_some(deadline))
+}
+
+/// A wait's `count` entries at `entries`: (handle, what to wait for).
+fn wait_entries(entries: u64, count: u64) -> Result<Vec<(Handle, u64)>, Error> {
     if count == 0 || count > abi::WAIT_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
     let words = handles_from_user(entries, count * 2)?;
-    let entries: Vec<(Handle, u64)> = words.as_chunks::<2>().0.iter().map(|&[h, what]| (h, what)).collect();
+    Ok(words.as_chunks::<2>().0.iter().map(|&[h, what]| (h, what)).collect())
+}
+
+/// call::OBJECT_WAIT_UNLESS (wait-unless-1): `object_wait_for_ns`,
+/// unless the u32 the request names no longer holds what it expects -
+/// read once, here, before any waiting (abi::call::OBJECT_WAIT_UNLESS
+/// says why once is exact). The entries are read first, so that a bad
+/// pointer there is refused whatever the word holds.
+///
+/// No entries at all is a wait for a signal or the deadline only:
+/// ppoll with no descriptors (TheJat-WSL's mail 288). A caught signal
+/// wakes each of its process's threads itself (`decide_signal`), queue
+/// or none, and the wait ends Interrupted. OBJECT_WAIT_FOR_NS still
+/// refuses 0, as it always has.
+pub fn object_wait_unless(entries: u64, count: u64, request: u64) -> Result<u64, Error> {
+    use abi::wait_unless::{DEADLINE, EXPECTED, WORD, WORDS};
+    let entries = if count == 0 { Vec::new() } else { wait_entries(entries, count)? };
+    let words = words_from_user::<WORDS>(request)?;
+    let (word, expected) = (words[WORD], words[EXPECTED]);
+    if !word.is_multiple_of(4) || expected > u64::from(u32::MAX) {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = process::copy_from_user(word, 4)?;
+    // In the CPU's own order: the program wrote it as a plain u32.
+    let now = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if u64::from(now) != expected {
+        return Err(Error::Changed);
+    }
+    let deadline = words[DEADLINE];
     wait_for(&entries, (deadline != 0).then_some(deadline))
 }
 
