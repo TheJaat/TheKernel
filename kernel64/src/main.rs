@@ -1196,6 +1196,12 @@ fn options(line: &str) {
         efi::ask_test_write();
         kprintln!("  crashrec=write: a test crash record is written with SetVariable once memory is up (K224)");
     }
+    // The NMI watchdog off (nmi-watchdog-1): for counters that misbehave,
+    // or a profiler that wants counter 0.
+    if line.split_ascii_whitespace().any(|word| word == "nmi_watchdog=0") {
+        watchdog::nmi_off();
+        kprintln!("  nmi_watchdog=0: no performance-counter NMI watches for a hang of every CPU at once (K223)");
+    }
     if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
         selftest::set_quick();
         kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");

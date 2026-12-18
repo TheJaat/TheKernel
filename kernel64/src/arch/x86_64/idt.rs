@@ -658,11 +658,21 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
     if vector == NMI && super::stopping() {
         super::halt_forever();
     }
-    // The state dump (K222): where this CPU was, written down, and back
-    // to it. No lock taken, no GS used (it may be a program's): the CPU
-    // is found by its APIC.
-    if vector == NMI && crate::dump::on_nmi(super::smp::cpu_by_apic(), frame.rip, frame.rsp, frame.rbp, frame.cs & 3) {
-        return;
+    // The NMI watchdog's counter (nmi-watchdog-1) and the state dump
+    // (K222): where this CPU was, written down, and back to it. No lock
+    // taken, no GS used (it may be a program's): the CPU is found by its
+    // APIC. Both are asked whatever the other says: two NMIs that arrive
+    // together are delivered as one.
+    if vector == NMI {
+        let cpu = super::smp::cpu_by_apic();
+        let counter = crate::watchdog::on_nmi(cpu, frame.rip, frame.cs & 3);
+        let dump = crate::dump::on_nmi(cpu, frame.rip, frame.rsp, frame.rbp, frame.cs & 3);
+        if counter && dump {
+            crate::watchdog::swallow_next(cpu);
+        }
+        if counter || dump || crate::watchdog::swallowed(cpu) {
+            return;
+        }
     }
     let name = NAMES.get(frame.vector as usize).copied().unwrap_or("unknown");
 
