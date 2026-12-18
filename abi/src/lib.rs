@@ -1227,9 +1227,110 @@ pub mod sched {
         Some(REALTIME_MIN + ((REALTIME_LEAST - priority) * range + steps - 1) / steps)
     }
 
+    /// POSIX's policies, sched.h's numbers (Linux's): libc's sched.rs and
+    /// spawn.rs work out kernel priorities from them here, so that the
+    /// host tests below cover the same code the calls run.
+    pub const SCHED_OTHER: i32 = 0;
+    pub const SCHED_FIFO: i32 = 1;
+    pub const SCHED_RR: i32 = 2;
+
+    /// The kernel's priority for POSIX's `policy` and `sched_priority`
+    /// (`posix`), for a thread or process at `current` now; None if they
+    /// are no use together (EINVAL). SCHED_FIFO and SCHED_RR are the
+    /// real-time class (`realtime`, 1..99). SCHED_OTHER takes 0 only: it
+    /// keeps a fair priority as it is (a `nice`), and brings a real-time
+    /// one back to DEFAULT.
+    pub fn for_policy(policy: i32, posix: i64, current: i64) -> Option<i64> {
+        match policy {
+            SCHED_OTHER if posix == 0 => Some(if current <= REALTIME_LEAST { DEFAULT } else { current }),
+            SCHED_FIFO | SCHED_RR => realtime(posix),
+            _ => None,
+        }
+    }
+
+    /// The policy a kernel priority reads back as: the real-time class
+    /// is SCHED_RR (its threads take turns each slice, K253), the rest
+    /// SCHED_OTHER.
+    pub fn policy_of(priority: i64) -> i32 {
+        if posix(priority).is_some() { SCHED_RR } else { SCHED_OTHER }
+    }
+
+    /// Whether a process whose ceiling is `ceiling` may give `priority`
+    /// (to itself, its threads or a process it started): the kernel's
+    /// SCHED_SET rule, which libc's posix_spawn asks before it starts
+    /// anything (EPERM then costs no child).
+    pub fn within_ceiling(priority: i64, ceiling: i64) -> bool {
+        priority >= ceiling
+    }
+
+    /// The priority a program posix_spawn starts must be given before
+    /// its first instruction, from the attributes' flags
+    /// (POSIX_SPAWN_SETSCHEDULER `scheduler`, POSIX_SPAWN_SETSCHEDPARAM
+    /// `param`), its policy and `sched_priority` (`posix`), and the
+    /// caller's own priority (`caller`). POSIX: SETSCHEDULER gives the
+    /// attributes' policy and priority; SETSCHEDPARAM alone the
+    /// attributes' priority in the caller's policy. A new process starts
+    /// at DEFAULT (the kernel's `Process`), so that is `current` here -
+    /// and Ok(None) when the answer is DEFAULT too: nothing to give, the
+    /// start as without the flags. Err(InvalidArgument) for a policy or
+    /// priority that is no use (posix_spawn's EINVAL).
+    pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64) -> Result<Option<i64>, super::Error> {
+        if !scheduler && !param {
+            return Ok(None);
+        }
+        let policy = if scheduler { policy } else { policy_of(caller) };
+        let priority = for_policy(policy, posix, DEFAULT).ok_or(super::Error::InvalidArgument)?;
+        Ok((priority != DEFAULT).then_some(priority))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn policies_give_their_priorities() {
+            assert_eq!(for_policy(SCHED_OTHER, 0, 10), Some(10), "SCHED_OTHER keeps a nice");
+            assert_eq!(for_policy(SCHED_OTHER, 0, -5), Some(DEFAULT), "and brings real time back to the default");
+            assert_eq!(for_policy(SCHED_OTHER, 1, 0), None, "SCHED_OTHER takes 0 only");
+            assert_eq!(for_policy(SCHED_RR, 99, 0), Some(HIGHEST));
+            assert_eq!(for_policy(SCHED_FIFO, 1, 0), Some(REALTIME_LEAST));
+            assert_eq!(for_policy(SCHED_FIFO, 0, 0), None);
+            assert_eq!(for_policy(SCHED_RR, 100, 0), None);
+            assert_eq!(for_policy(3, 0, 0), None, "SCHED_BATCH and the rest are unknown here");
+            assert_eq!(policy_of(-1), SCHED_RR);
+            assert_eq!(policy_of(0), SCHED_OTHER);
+            assert_eq!(policy_of(LOWEST), SCHED_OTHER);
+        }
+
+        #[test]
+        fn posix_spawn_scheduling_attributes() {
+            // Neither flag: nothing given, whatever the attributes hold.
+            assert_eq!(spawned(false, false, 77, 500, -10), Ok(None));
+            // SETSCHEDULER: the attributes' policy and priority.
+            assert_eq!(spawned(true, false, SCHED_RR, 50, DEFAULT), Ok(realtime(50)));
+            assert_eq!(spawned(true, true, SCHED_FIFO, 1, DEFAULT), Ok(Some(REALTIME_LEAST)));
+            // SCHED_OTHER 0 is what a new process has anyway: no stop.
+            assert_eq!(spawned(true, false, SCHED_OTHER, 0, -10), Ok(None));
+            // From a real-time caller too: SETSCHEDULER is the attributes' policy, not the caller's.
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, HIGHEST), Ok(None));
+            assert_eq!(spawned(true, false, SCHED_OTHER, 5, DEFAULT), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, 9, 0, DEFAULT), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, SCHED_RR, 0, DEFAULT), Err(crate::Error::InvalidArgument));
+            // SETSCHEDPARAM alone: the caller's policy, the attributes' priority
+            // (the attributes' policy is not looked at).
+            assert_eq!(spawned(false, true, SCHED_RR, 0, DEFAULT), Ok(None), "a SCHED_OTHER caller: 0 is right");
+            assert_eq!(spawned(false, true, SCHED_RR, 50, 10), Err(crate::Error::InvalidArgument), "and 50 is not");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3), Ok(realtime(50)), "a real-time caller: 50 is");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3), Err(crate::Error::InvalidArgument), "and 0 is not");
+        }
+
+        #[test]
+        fn the_ceiling_rule() {
+            assert!(within_ceiling(DEFAULT, DEFAULT));
+            assert!(within_ceiling(LOWEST, DEFAULT));
+            assert!(!within_ceiling(REALTIME_LEAST, DEFAULT), "real time above the default ceiling");
+            assert!(within_ceiling(HIGHEST, HIGHEST));
+        }
 
         #[test]
         fn posix_realtime_priorities_map_onto_the_class() {
