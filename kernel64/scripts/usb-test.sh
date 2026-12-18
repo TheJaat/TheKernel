@@ -273,10 +273,12 @@ step_has stall '\[usbstorage\] asked to stall' "usbstorage did not stall"
 step_has stall '\[init\] usbstorage has not answered for 2 s - stopping it' "init did not notice that usbstorage stopped answering"
 step_has stall '\[init\] usbstorage ended with code -1001 - restarting it' "init did not restart usbstorage"
 order=$(grep -aoE '^\[init\] stopped (shell|kbd|fs|usb|usbhid|usbstorage)$' "$S" | sed 's/.* //' | paste -sd ' ')
-# The reverse of the start order (K149): the keyboards and the shell,
+# The reverse of the start order (K149), each service first stopped
+# before what it uses (stop-order-1): the shell - which uses names of
+# services started after it, audio and bluetooth - then the keyboards,
 # then the file service, and usbstorage and usb - the disk's drivers
 # here - after it.
-[ "$order" = "usbhid kbd shell fs usbstorage usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
+[ "$order" = "shell usbhid kbd fs usbstorage usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
 # K78: the stick's driver restarted alone - the bus and the keyboard's
 # driver never stopped, and the keyboard typed every step after it.
 [ "$(grep -ac '^\[usb\] xHCI ' "$S")" = 1 ] || fail "$S: usb, the bus driver, started more than once"
