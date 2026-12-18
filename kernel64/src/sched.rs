@@ -670,6 +670,15 @@ struct Cpu {
     /// lock wherever a thread is put in its queue, and set under it, so
     /// that nothing is queued here once it is set.
     offline: AtomicBool,
+    /// Asked at a slice's end to let its thread go to a whole idle core
+    /// (K256, smt-spread-1): read and cleared by `pick_next_as`, which
+    /// looks again under this CPU's lock before moving anything.
+    spread: AtomicBool,
+    /// Its core's lowest-numbered CPU (smt-spread-2), `usize::MAX` for
+    /// itself: a small number standing for the core, so that a set of
+    /// CPUs can stand for a set of cores (`spread_wanted`). Kept by
+    /// `set_core`.
+    leader: AtomicUsize,
 }
 
 impl Cpu {
@@ -694,6 +703,8 @@ impl Cpu {
             node: AtomicUsize::new(0),
             efficient: AtomicBool::new(false),
             offline: AtomicBool::new(false),
+            spread: AtomicBool::new(false),
+            leader: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -952,7 +963,15 @@ impl Scheduler {
     /// whose siblings idle too before one whose sibling is busy, as a
     /// whole core runs one thread faster than half of a busy one.
     pub fn set_core(&self, cpu: usize, core: usize) {
+        let old = self.core_of(cpu);
         self.cpus[cpu].core.store(core, SeqCst);
+        // Both cores' leaders again (smt-spread-2): the one it left and
+        // the one it joined. Over every CPU there may be, not only those
+        // added: a CPU may be told its core before it is added, and a
+        // CPU never told one shares its core with nobody, so it is never
+        // counted in another's.
+        self.lead(old);
+        self.lead(core);
         let count = self.cpu_count();
         if (0..count).any(|other| other != cpu && self.core_of(other) == core) {
             self.smt.store(true, SeqCst);
@@ -999,6 +1018,24 @@ impl Scheduler {
         }
     }
 
+    /// The CPUs of core `core` told their leader: the lowest-numbered of
+    /// them. At `set_core` only - at a CPU's start - so its cost
+    /// (MAX_CPUS loads, twice) is paid once per CPU, not at a slice's end.
+    fn lead(&self, core: usize) {
+        let mut members = (0..MAX_CPUS).filter(|&c| self.core_of(c) == core);
+        let Some(first) = members.next() else { return };
+        self.cpus[first].leader.store(first, SeqCst);
+        members.for_each(|c| self.cpus[c].leader.store(first, SeqCst));
+    }
+
+    /// CPU `cpu`'s core as a CPU number: its leader (`lead`).
+    fn leader_of(&self, cpu: usize) -> usize {
+        match self.cpus[cpu].leader.load(SeqCst) {
+            usize::MAX => cpu,
+            first => first,
+        }
+    }
+
     /// CPU `cpu`'s core: its own number's mirror until `set_core`, so
     /// that no two unset CPUs - nor an unset and a set one - share one.
     fn core_of(&self, cpu: usize) -> usize {
@@ -1016,6 +1053,70 @@ impl Scheduler {
         }
         let core = self.core_of(c);
         (0..count).all(|other| other == c || self.core_of(other) != core || self.cpus[other].idling.load(SeqCst))
+    }
+
+    /// Whether the thread running on `cpu` (allowed `affinity`) should
+    /// leave for a whole idle core (K256, smt-spread-1): hyper-threads,
+    /// not saving energy (K257 packs on purpose), a sibling of `cpu`
+    /// busy - running, or claimed to run - and a CPU the thread may run
+    /// on, online, whose whole core is free: every CPU there idling and
+    /// claimed by nobody. A woken thread already takes a whole idle core
+    /// (`offer`'s first pass), but two threads that were placed on one
+    /// core's two threads while every core was busy stayed there when a
+    /// core freed later: an idle CPU takes queued threads, never running
+    /// ones. "Claimed by nobody" keeps two siblings that look at once from
+    /// both choosing the same free core, and so from swapping cores for
+    /// ever: the first to move claims a CPU of it.
+    ///
+    /// Its cost (smt-spread-2): two passes over the CPUs - the cores
+    /// with a CPU not free marked by their leader (`leader_of`), then the
+    /// first allowed free CPU of an unmarked core other than this one.
+    /// It was (free CPUs) x (CPUs) loads: each candidate's core checked
+    /// across every CPU - 16,000 at 128 CPUs at every slice's end.
+    fn spread_wanted(&self, cpu: usize, affinity: CpuSet) -> bool {
+        if !self.smt.load(SeqCst) || self.saving.load(SeqCst) {
+            return false;
+        }
+        let count = self.cpu_count().min(MAX_CPUS);
+        let own = self.leader_of(cpu);
+        let free = |c: usize| self.cpus[c].idling.load(SeqCst) && !self.cpus[c].reschedule.load(SeqCst);
+        let mut busy = CpuSet::EMPTY;
+        let mut sibling_busy = false;
+        for o in 0..count {
+            if !free(o) {
+                let theirs = self.leader_of(o);
+                busy.insert(theirs);
+                sibling_busy |= o != cpu && theirs == own;
+            }
+        }
+        sibling_busy
+            && (0..count).any(|c| {
+                let theirs = self.leader_of(c);
+                theirs != own && affinity.contains(c) && !self.cpus[c].offline.load(SeqCst) && free(c) && !busy.contains(theirs)
+            })
+    }
+
+    /// `spread_wanted` as smt-spread-1 wrote it, by core numbers and
+    /// quadratic: the reference the linear one is held equal to.
+    #[cfg(test)]
+    fn spread_wanted_by_cores(&self, cpu: usize, affinity: CpuSet) -> bool {
+        if !self.smt.load(SeqCst) || self.saving.load(SeqCst) {
+            return false;
+        }
+        let count = self.cpu_count();
+        let core = self.core_of(cpu);
+        let free = |c: usize| self.cpus[c].idling.load(SeqCst) && !self.cpus[c].reschedule.load(SeqCst);
+        if !(0..count).any(|o| o != cpu && self.core_of(o) == core && !free(o)) {
+            return false;
+        }
+        (0..count).any(|c| {
+            let theirs = self.core_of(c);
+            theirs != core
+                && affinity.contains(c)
+                && !self.cpus[c].offline.load(SeqCst)
+                && free(c)
+                && (0..count).all(|o| self.core_of(o) != theirs || free(o))
+        })
     }
 
     pub fn cpu_count(&self) -> usize {
@@ -1452,6 +1553,11 @@ impl Scheduler {
         l.slice_left = l.slice_left.saturating_sub(1);
         if l.slice_left == 0 {
             if waiting {
+                reschedule.store(true, SeqCst);
+            } else if self.spread_wanted(cpu, l.affinity) {
+                // Its sibling busy and a whole core free (smt-spread-1):
+                // asked to choose, and to let this thread go there.
+                self.cpus[cpu].spread.store(true, SeqCst);
                 reschedule.store(true, SeqCst);
             } else {
                 // Nobody waiting: a fresh slice, so a thread that turns
@@ -2017,9 +2123,16 @@ impl Scheduler {
         }
         let from = l.current.clone();
         let still_running = from.kind.load(SeqCst) == RUNNABLE;
-        // A running thread may stay only on a CPU it is allowed.
+        // A running thread may stay only on a CPU it is allowed - and,
+        // asked at its slice's end to spread (smt-spread-1, K256), not
+        // while its sibling is busy and a whole core is free: looked at
+        // again here, under this CPU's lock, as the tick's look may be
+        // stale. Not staying, it is requeued below and offered on, and
+        // `offer`'s first pass passes over this half-busy core for the
+        // free one.
         let (mine, my_affinity) = (l.priority, l.affinity);
-        let may_stay = still_running && my_affinity.contains(cpu);
+        let spread = this.spread.swap(false, SeqCst);
+        let may_stay = still_running && my_affinity.contains(cpu) && !(spread && !from.idle && self.spread_wanted(cpu, my_affinity));
 
         // The best waiting thread - unless the one running comes before
         // it (`bound`: a more important class or priority, or a fair
@@ -2054,8 +2167,9 @@ impl Scheduler {
             let idle = l.idle.clone();
             let switch = self.switch_to(cpu, l, idle, IDLE_PRIORITY, ANY);
             if still_running && !from.idle {
-                // No longer allowed here: back in a queue, for a CPU it
-                // may run on.
+                // No longer allowed here, or spreading to a free core
+                // (smt-spread-1): back in a queue, for a CPU it may run
+                // on.
                 self.requeue(cpu, l, from.clone(), mine, my_affinity);
             } else if !from.idle {
                 from.rq.store(NOWHERE, SeqCst);
@@ -2969,6 +3083,166 @@ mod tests {
         let poked = s.take_pokes().to_mask();
         assert!(poked == 1 << 2 || poked == 1 << 3, "an idle core's CPU interrupted, not CPU 1: {poked:#b}");
         assert_eq!(s.current(0), a);
+    }
+
+    /// smt-spread-1 (K256): two cores of two threads ({0, 1}, {2, 3}).
+    /// a and b are placed on CPUs 0 and 1 - one core's two threads -
+    /// before CPUs 2 and 3 arrive, so core 1 frees later. At the end of
+    /// a's slice, nobody waiting, CPU 0 lets a go: it is offered to the
+    /// free core, taken there, and b keeps CPU 1. With a's core then
+    /// half idle, b is left where it is at the end of its own slice.
+    fn two_busy_siblings_and_a_free_core(saving: bool) -> (Scheduler, ThreadId, ThreadId) {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        s.add_cpu(200);
+        s.add_cpu(300);
+        for (cpu, core) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            s.set_core(cpu, core);
+        }
+        s.set_energy_saving(saving);
+        for cpu in 2..4 {
+            s.take_reschedule(cpu);
+            s.pick_next(cpu);
+            assert_eq!(s.current(cpu), [200, 300][cpu - 2], "CPU {cpu} idles");
+        }
+        s.take_pokes();
+        let (a, b) = (s.current(0), s.current(1));
+        assert!(a != IDLE && b != 100);
+        (s, a, b)
+    }
+
+    /// smt-spread-2: the linear `spread_wanted` answers as smt-spread-1's
+    /// quadratic one, on 64 CPUs in 32 cores (core numbers anything,
+    /// some CPUs never told theirs, some moved), in thousands of random
+    /// states of idling, claimed, offline, affinity and saving.
+    #[test]
+    fn the_linear_free_core_check_answers_as_the_quadratic_one() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..64u64 {
+            s.add_cpu(1000 + cpu);
+        }
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Cores told in a random order; a few CPUs never told (cores of
+        // their own), a few told twice (moved to another core).
+        let mut order: Vec<usize> = (0..64).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, (next() % (i as u64 + 1)) as usize);
+        }
+        for &cpu in &order {
+            if next() % 10 == 0 {
+                continue;
+            }
+            s.set_core(cpu, 7 * (cpu / 2) + 3);
+            if next() % 12 == 0 {
+                s.set_core(cpu, 7 * ((next() % 32) as usize) + 3);
+            }
+        }
+        assert!(s.smt.load(SeqCst));
+        for c in 0..64 {
+            let first = (0..64).find(|&o| s.core_of(o) == s.core_of(c)).unwrap();
+            assert_eq!(s.leader_of(c), first, "CPU {c}'s leader");
+        }
+        let mut yes = 0;
+        for round in 0..4000 {
+            let busy_share = next() % 8;
+            for c in 0..64 {
+                s.cpus[c].idling.store(next() % 8 >= busy_share, SeqCst);
+                s.cpus[c].reschedule.store(next() % 16 == 0, SeqCst);
+                s.cpus[c].offline.store(next() % 32 == 0, SeqCst);
+            }
+            s.saving.store(next() % 16 == 0, SeqCst);
+            let mut affinity = CpuSet::EMPTY;
+            for c in 0..64 {
+                if next() % 4 != 0 {
+                    affinity.insert(c);
+                }
+            }
+            let cpu = (next() % 64) as usize;
+            let linear = s.spread_wanted(cpu, affinity);
+            assert_eq!(linear, s.spread_wanted_by_cores(cpu, affinity), "round {round}, CPU {cpu}");
+            yes += usize::from(linear);
+        }
+        assert!(yes > 200 && yes < 3800, "both answers met often: {yes} of 4000 said yes");
+        for c in 0..64 {
+            s.cpus[c].offline.store(false, SeqCst);
+            s.cpus[c].reschedule.store(false, SeqCst);
+        }
+    }
+
+    #[test]
+    fn busy_siblings_spread_to_a_free_core_at_a_slice_end() {
+        let (s, a, b) = two_busy_siblings_and_a_free_core(false);
+        for _ in 0..SLICE {
+            s.tick_slice(0);
+        }
+        assert!(s.take_reschedule(0), "CPU 0 asked to choose");
+        s.pick_next(0);
+        assert_eq!(s.current(0), IDLE, "a let go");
+        let poked = s.take_pokes().to_mask();
+        let to = match poked {
+            0b0100 => 2,
+            0b1000 => 3,
+            _ => panic!("a free core's CPU interrupted: {poked:#b}"),
+        };
+        assert!(s.take_reschedule(to));
+        s.pick_next(to);
+        assert_eq!(s.current(to), a, "a taken on the free core");
+        assert_eq!(s.current(1), b, "b kept its CPU");
+        s.check_consistent();
+        // b's slice ends: its sibling now idles - nothing to do.
+        for _ in 0..SLICE {
+            s.tick_slice(1);
+        }
+        assert!(!s.take_reschedule(1), "b left where it is");
+        assert_eq!(s.current(1), b);
+    }
+
+    #[test]
+    fn busy_siblings_stay_when_saving_energy_or_no_core_is_free() {
+        // Saving energy (K257): packing is the point.
+        let (s, a, _) = two_busy_siblings_and_a_free_core(true);
+        for _ in 0..SLICE {
+            s.tick_slice(0);
+        }
+        assert!(!s.take_reschedule(0));
+        assert_eq!(s.current(0), a);
+        // A free core's CPU claimed (a thread offered to it): not free.
+        let (s, a, _) = two_busy_siblings_and_a_free_core(false);
+        s.cpus[3].reschedule.store(true, SeqCst);
+        for _ in 0..SLICE {
+            s.tick_slice(0);
+        }
+        assert!(!s.take_reschedule(0), "core 1 is claimed");
+        assert_eq!(s.current(0), a);
+        // a may not run on core 1: it stays.
+        let (s, a, _) = two_busy_siblings_and_a_free_core(false);
+        assert!(s.set_affinity(a, 0b0011, 0));
+        s.take_pokes();
+        for _ in 0..SLICE {
+            s.tick_slice(0);
+        }
+        assert!(!s.take_reschedule(0), "a is allowed only core 0");
+        // Stale ask: the tick asked, but core 1 was taken before CPU 0
+        // chose - looked at again under the lock, a stays.
+        let (s, a, _) = two_busy_siblings_and_a_free_core(false);
+        for _ in 0..SLICE {
+            s.tick_slice(0);
+        }
+        assert!(s.take_reschedule(0));
+        s.cpus[2].reschedule.store(true, SeqCst);
+        s.pick_next(0);
+        assert_eq!(s.current(0), a, "the ask was stale: a stays");
+        s.check_consistent();
     }
 
     /// Saving energy (K257), the same wake-up as above goes to CPU 1, the
