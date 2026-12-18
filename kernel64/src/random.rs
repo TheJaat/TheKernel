@@ -5,6 +5,9 @@
 //!
 //! **At boot** (`init`, right after the clock starts) the key is stirred
 //! with:
+//!   - the firmware's random bytes, if it gave any (boot-rng-1:
+//!     EFI_RNG_PROTOCOL through the loaders, a device tree's
+//!     `/chosen/rng-seed`; bootseed.rs);
 //!   - the CPU's own random numbers, if it has an instruction for them
 //!     (RDSEED or RDRAND on x86, RNDR on AArch64): 8 of them;
 //!   - the date and the counter's value;
@@ -42,8 +45,17 @@ pub fn add(sample: u64) {
 }
 
 /// Seeds the generator. Returns what went in, for the boot log.
-pub fn init(date: u64) -> (&'static str, usize, usize) {
+///
+/// `seed` is the firmware's random bytes (boot-rng-1, bootseed.rs), if
+/// it gave any: stirred in first, then zeroed here - it is in the key
+/// now and nowhere else. With none, nothing is stirred for it and the
+/// generator starts exactly as it did before.
+pub fn init(date: u64, seed: &mut kernel64::bootseed::Seed) -> (&'static str, usize, usize) {
     let mut generator = GENERATOR.lock();
+    for word in seed.words() {
+        generator.stir(word);
+    }
+    seed.forget();
     let mut from_cpu = 0;
     for _ in 0..8 {
         if let Some(value) = arch::hardware_random() {

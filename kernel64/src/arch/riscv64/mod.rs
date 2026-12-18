@@ -505,7 +505,9 @@ pub fn device_tree(physical: u64) -> Option<&'static [u8]> {
     }
     let address = phys_to_virt(PhysAddr::new(physical));
     // SAFETY: the header's bytes are mapped (entry.rs's GiB, or the
-    // direct map) and nothing writes there.
+    // direct map) and nothing writes there while a slice from here is
+    // read (main.rs's take_tree_seed, boot-rng-1, zeroes /chosen's random
+    // bytes between the early slices' last read and the next call).
     let header = unsafe { &*address.as_ptr::<[u8; HEADER_SIZE]>() };
     let size = u64::from(Header::parse(header).ok()?.total_size);
     if size > room {
