@@ -2856,6 +2856,20 @@ pub mod display {
     /// on|off|MS`), a window's Setting, or the right Shift held 8 s.
     pub const SLOW_KEYS: u8 = 29;
 
+    /// One byte follows (K127, bounce-mouse-keys-1): bounce keys - a key pressed
+    /// again within that many ticks of 10 ms of its own release is
+    /// ignored, press and release (30, 300 ms, is X's default); 0 off,
+    /// the default. From the shell (`display bouncekeys on|off|MS`) or a
+    /// window's Setting (`search`).
+    pub const BOUNCE_KEYS: u8 = 30;
+
+    /// One byte follows, 1 or 0 (K127, bounce-mouse-keys-1): mouse keys on or
+    /// off - the numeric keypad moves the pointer and presses its buttons
+    /// (`input::mousekeys`, X's acceleration). Off by default. From the
+    /// shell (`display mousekeys on|off`), a window's Setting, or the
+    /// keyboard itself: Shift+Alt+NumLock.
+    pub const MOUSE_KEYS: u8 = 31;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
