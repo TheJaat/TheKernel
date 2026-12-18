@@ -1,0 +1,75 @@
+#!/bin/sh
+# jobcheck-test.sh - job control's kernel half in a running system (K45):
+# `jobcheck` (user/src/bin/jobcheck.rs: a stop held until a kill, stop and
+# continue told once each, Ctrl+C ending a stopped job, spawn_system
+# refused, NOHANG) and `chldstop` (chldstop.c, next to this script:
+# SIGCHLD to the parent at a child's stop and continue, SIGNAL_NOCLDSTOP).
+#
+#   usage: jobcheck-test.sh ARCH IMAGE DISK LOG CHLDSTOP
+#
+# JOBCHECK and FOREVER: the programs, built for ARCH; CHLDSTOP is
+# chldstop.c built for ARCH. jobcheck was only ever run by hand ("boot
+# tests for the night", entries 456 and 457) until k45-chld-1 found no
+# test ran it, and made this one.
+
+set -u
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+CHLDSTOP=$5
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+JOBCHECK=${JOBCHECK:?the jobcheck program, built for $ARCH}
+FOREVER=${FOREVER:?the forever program, built for $ARCH}
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+put() {
+    "$TFSTOOL" put "$DISK" "$1" "$2" > /dev/null || fail "cannot put $1 on the disk"
+}
+
+rm -f "$DISK"
+"$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 4M "$DISK" || fail "cannot make the disk"
+put jobcheck "$JOBCHECK"
+put forever "$FOREVER"
+put chldstop "$CHLDSTOP"
+
+# ~~ waits up to 90 s for the line just entered: jobcheck's first check
+# keeps a process stopped 5 s, and each of chldstop's waits up to 3 s.
+steps="$(keys 'with programs jobcheck') ret see~~:jobcheck:,all ~"
+steps="$steps $(keys 'with programs chldstop') ret see~~:chldstop:,all ~"
+steps="$steps $(keys 'echo == end ==') ret ~"
+
+echo "Booting $ARCH for job control's kernel half (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$steps" QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 120
+else
+    DISK="$DISK" SMP=2 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 120
+fi
+
+tr -d '\r' < "$LOG" > "$LOG.text"
+T="$LOG.text"
+grep -aq '^== end ==$' "$T" || fail "the steps did not all run"
+grep -aE '(jobcheck|chldstop): .*FAILED' "$T" && fail "a check failed (above)"
+for n in 1 2 3 4 5; do
+    grep -aEq "^jobcheck: $n passed" "$T" || fail "jobcheck's check $n did not pass"
+done
+grep -aq '^jobcheck: all passed' "$T" || fail "jobcheck did not say all passed"
+for n in 1 2 3 4 5 6; do
+    grep -aEq "^chldstop: $n passed" "$T" || fail "chldstop's check $n did not pass"
+done
+grep -aq '^chldstop: all passed' "$T" || fail "chldstop did not say all passed"
+grep -aq '"jobcheck" exited with code 0' "$T" || fail "jobcheck did not exit with code 0"
+grep -aq '"chldstop" exited with code 0' "$T" || fail "chldstop did not exit with code 0"
+grep -aiE 'panicked at|kernel panic|page fault in kernel' "$T" && fail "the kernel failed"
+echo "job control's kernel half: jobcheck's 5 checks and chldstop's 6 passed on $ARCH"

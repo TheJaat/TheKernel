@@ -189,6 +189,9 @@ pub struct Process {
     /// skipped. None once the process is ending and has sent them all:
     /// a watcher who comes later is told at once (`notify_on_end`).
     notify: IrqLock<Option<Vec<(Weak<Process>, u64)>>>,
+    /// SIGNAL_NOCLDSTOP (K45): not sent SIGCHLD when a child it watches
+    /// stops or continues. A new record (a start, an exec) has it off.
+    no_child_stops: AtomicBool,
     /// Its ELF program headers (PROGRAM_HEADERS).
     headers: Vec<u8>,
     /// Its threads that have not ended: whom a kill, or the end of the
@@ -2064,6 +2067,7 @@ fn load_from(
         signals_ignored: AtomicU64::new(0),
         signals_held: AtomicU64::new(0),
         signal_entry: AtomicU64::new(0),
+        no_child_stops: AtomicBool::new(false),
         job: kernel64::job::Job::new(),
         system: AtomicBool::new(false),
         signals_on_stack: AtomicU64::new(0),
@@ -3210,6 +3214,7 @@ fn stop_job(target: &Process, signal: u64) {
     if target.job.stop(signal) {
         kprintln!("[process] {} {:?}: stopped by {} (K45)", target.pid, target.name, abi::signal::name(signal));
         EXITS.wake_all();
+        tell_watchers_of_job(target);
     }
 }
 
@@ -3220,7 +3225,48 @@ fn continue_job(target: &Process) {
         kprintln!("[process] {} {:?}: continued (K45)", target.pid, target.name);
         JOB.wake_all();
         EXITS.wake_all();
+        tell_watchers_of_job(target);
     }
+}
+
+/// SIGCHLD to each process watching `target` with SIGCHLD
+/// (PROCESS_NOTIFY) that did not say SIGNAL_NOCLDSTOP: a stop or a
+/// continue, as POSIX's parent is told (K45). Watchers of another signal
+/// hear only the end, as PROCESS_NOTIFY has always said.
+///
+/// After the news is in `target.job` and its waiters woken: a SIGCHLD
+/// handler's `waitpid(WNOHANG | WUNTRACED)` finds it, as one finds an
+/// end's code (kernel64::ends). The list is copied under its lock, as
+/// the end does, and the signals sent after: sending takes the
+/// watcher's own locks. A list already gone means the process is
+/// ending, and its watchers are told by the end.
+fn tell_watchers_of_job(target: &Process) {
+    let watchers: Vec<Arc<Process>> = match target.notify.lock().as_ref() {
+        Some(list) => list
+            .iter()
+            .filter(|(_, signal)| *signal == abi::signal::SIGCHLD)
+            .filter_map(|(watcher, _)| watcher.upgrade())
+            .collect(),
+        None => return,
+    };
+    for watcher in &watchers {
+        if !watcher.no_child_stops.load(Ordering::Acquire) {
+            send_signal(watcher, abi::signal::SIGCHLD);
+        }
+    }
+}
+
+/// SIGNAL_NOCLDSTOP (K45): whether this process is sent SIGCHLD for a
+/// watched child's stops and continues (`tell_watchers_of_job`).
+pub fn signal_nocldstop(on: u64) -> Result<u64, Error> {
+    let process = current().ok_or(Error::InvalidArgument)?;
+    let on = match on {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::InvalidArgument),
+    };
+    process.no_child_stops.store(on, Ordering::Release);
+    Ok(0)
 }
 
 /// On the way back to the program, after the debugger's checkpoint: if
