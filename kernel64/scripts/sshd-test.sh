@@ -7,7 +7,7 @@
 # host key and an authorized_keys on it, both made here by ssh-keygen.
 # On the machine:
 #
-#   sshd -h /hostkey -a /authorized_keys -n 6
+#   sshd -h /hostkey -a /authorized_keys -n 7 &
 #
 # and from here, once it says it listens, six connections:
 #
@@ -19,6 +19,18 @@
 #                                          exchanges this client asks for
 #   ssh -i stranger ...                    refused: Permission denied
 #   ssh ... 'nosuchprogram'                sh's complaint, status 127
+#
+# then, typed on the machine, `service restart fs` - the file service
+# ended and started again under sshd, which keeps running - and a
+# seventh:
+#
+#   ssh ... 'echo after fs restart'        its output, through the new fs
+#
+# sshd (libc's posix_spawn) and the session it starts kept handles to
+# the file service and init from their first use (spawn-10); the old
+# file service's are dead, and each must be looked up again (MaK-WSL's
+# mailbox 387: libc's `kept_again` path, and a restarted file service,
+# which no other test covers).
 #
 # Each with StrictHostKeyChecking=yes against the host key's line. Passed
 # over, and said so, without ssh or ssh-keygen here.
@@ -86,11 +98,25 @@ login() {
     login bulk user -o RekeyLimit=32K tester@127.0.0.1 'yes 0123456789 | head -c 300000' < /dev/null
     login stranger stranger tester@127.0.0.1 'echo no' < /dev/null
     login missing user tester@127.0.0.1 nosuchprogram < /dev/null
+    # The machine restarts its file service now (STEPS); the seventh
+    # once it says so.
+    waited=0
+    until grep -aq '^fs: restarted' "$LOG" 2>/dev/null; do
+        [ $waited -ge 240 ] && exit 1
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    login afterfs user tester@127.0.0.1 'echo after fs restart' < /dev/null
     touch "$WORK/done"
 ) &
 peer=$!
 
-STEPS="$(keys 'sshd -h /hostkey -a /authorized_keys -n 6') ret see~~:sshd:,listening see~~:sshd:,6,connections,served ~"
+# In the background (&), so the shell takes `service restart fs` while
+# sshd serves: after the sixth connection (status 127's), and once fs
+# says it is ready again, `echo fs: restarted` tells this host's side.
+STEPS="$(keys 'sshd -h /hostkey -a /authorized_keys -n 7 &') ret see~~:sshd:,listening \
+see~~:status,127 $(keys 'service restart fs') ret next:[fs],ready $(keys 'echo fs: restarted') ret \
+see~~:sshd:,7,connections,served ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:2222"
 echo "Booting $ARCH with sshd, OpenSSH's ssh logging in from this host (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -109,7 +135,7 @@ said() {
 code() {
     [ "$(cat "$WORK/$1.code" 2>/dev/null)" = "$2" ] || fail "$3 (status $(cat "$WORK/$1.code" 2>/dev/null), $(head -c 300 "$WORK/$1.err" 2>/dev/null))"
 }
-[ -f "$WORK/done" ] || fail "this host's ssh did not finish its six connections"
+[ -f "$WORK/done" ] || fail "this host's ssh did not finish its seven connections"
 said '^sshd: listening on port 2222; host key SHA256:' "sshd did not start"
 code hello 0 "echo did not run"
 [ "$(cat "$WORK/hello.out")" = "hello from TheTaaJ" ] || fail "echo's output did not come back: $(head -c 200 "$WORK/hello.out")"
@@ -125,7 +151,10 @@ said '^sshd: 10\.0\.2\.2: "tester" logged in with SHA256:' "sshd did not log the
 said '^sshd: 10\.0\.2\.2: "tester" refused with SHA256:' "sshd did not log the stranger refused"
 said '^sshd: 10\.0\.2\.2: done, status 3, 0 new key exchanges' "sshd did not log exit 3's status"
 said '^sshd: 10\.0\.2\.2: done, status 0, [1-9][0-9]* new key exchanges' "sshd did no new key exchange for the 300000 bytes"
-said '^sshd: 6 connections served' "sshd did not end after six connections"
+said '^fs: restarted' "the file service was not restarted under sshd"
+code afterfs 0 "after the file service was restarted, a command did not run ($(head -c 200 "$WORK/afterfs.out" 2>/dev/null))"
+[ "$(cat "$WORK/afterfs.out")" = "after fs restart" ] || fail "after the file service was restarted, echo's output did not come back: $(head -c 200 "$WORK/afterfs.out")"
+said '^sshd: 7 connections served' "sshd did not end after seven connections"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
-echo "sshd: OpenSSH's ssh logged in to TheTaaJ - output, status, input, 300000 bytes through new key exchanges, a stranger refused"
+echo "sshd: OpenSSH's ssh logged in to TheTaaJ - output, status, input, 300000 bytes through new key exchanges, a stranger refused, a command after the file service was restarted"
 exit 0
