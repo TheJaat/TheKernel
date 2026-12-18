@@ -638,6 +638,17 @@ pub mod call {
     /// the caller's priority, and the receiver waiting is woken onto
     /// this CPU (K192), as the answer is woken back (K199).
     pub const CHANNEL_CALL_REPLY: u64 = 97;
+    /// cpu_features(which) -> word (hwcap-1): the CPU's features, as
+    /// Linux's auxiliary vector gives them - `cpu_features::HWCAP` for
+    /// AT_HWCAP, `cpu_features::HWCAP2` for AT_HWCAP2, in Linux's bit
+    /// layout for this architecture, so that libc's `getauxval` and code
+    /// written for Linux read them as they are. The same on every CPU:
+    /// what all of them have, and what the kernel lets programs use
+    /// (AArch64: from the ID registers as a program's `mrs` reads them,
+    /// K181; no SVE, no pointer authentication). Any other `which`:
+    /// InvalidArgument. No handle: what the CPU can do is no secret, as
+    /// the page size is not.
+    pub const CPU_FEATURES: u64 = 99;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -758,7 +769,15 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = CHANNEL_CALL_REPLY;
+    pub const LAST: u64 = CPU_FEATURES;
+}
+
+/// CPU_FEATURES' words (hwcap-1): the auxiliary vector's two.
+pub mod cpu_features {
+    /// AT_HWCAP's word.
+    pub const HWCAP: u64 = 0;
+    /// AT_HWCAP2's word.
+    pub const HWCAP2: u64 = 1;
 }
 
 /// `call::LAST` is the highest call number: read from this file's own

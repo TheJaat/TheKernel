@@ -42,6 +42,8 @@ mod console; // first, so its macros are visible in every later module
 mod alarms;
 mod arch;
 mod clock;
+// The CPU's features for programs (hwcap-1, CPU_FEATURES).
+mod hwcap;
 mod device;
 mod devices;
 mod interrupts;

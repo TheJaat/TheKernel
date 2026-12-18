@@ -429,6 +429,65 @@ pub mod id_registers {
         register == PFR0 && (field == 4 || field == 5)
     }
 
+    /// Linux's AT_HWCAP and AT_HWCAP2 for arm64 (hwcap-1): what libc's
+    /// `getauxval` answers, and the CPU_FEATURES call. Worked out only
+    /// from the values shown (`shown`, lowest over every CPU), so a bit
+    /// never promises what `mrs` would deny: SVE, pointer authentication,
+    /// BTI, MTE, SSBS and USCAT (PFR1, MMFR2 - not shown) are never set.
+    /// The bit numbers are Linux's (arch/arm64/include/uapi/asm/hwcap.h);
+    /// CPUID (11) is set because the kernel answers a program's `mrs` of
+    /// the ID registers (K181).
+    pub fn hwcaps(pfr0: u64, isar0: u64, isar1: u64) -> [u64; 2] {
+        let field = |value: u64, n: u32| (value >> (4 * n)) & 0xF;
+        // PFR0's FP and AdvSIMD: 0xF is none, 0 is there, 1 is there with
+        // half precision.
+        let (fp, simd) = (field(pfr0, 4), field(pfr0, 5));
+        let (aes, sha2, atomic, ts) = (field(isar0, 1), field(isar0, 3), field(isar0, 5), field(isar0, 13));
+        let (dpb, lrcpc) = (field(isar1, 0), field(isar1, 5));
+        let bits1: [(u32, bool); 28] = [
+            (0, fp != 0xF),               // FP
+            (1, simd != 0xF),             // ASIMD
+            (3, aes >= 1),                // AES
+            (4, aes >= 2),                // PMULL
+            (5, field(isar0, 2) >= 1),    // SHA1
+            (6, sha2 >= 1),               // SHA2
+            (7, field(isar0, 4) >= 1),    // CRC32
+            (8, atomic >= 2),             // ATOMICS
+            (9, fp == 1),                 // FPHP
+            (10, simd == 1),              // ASIMDHP
+            (11, true),                   // CPUID
+            (12, field(isar0, 7) >= 1),   // ASIMDRDM
+            (13, field(isar1, 3) >= 1),   // JSCVT
+            (14, field(isar1, 4) >= 1),   // FCMA
+            (15, lrcpc >= 1),             // LRCPC
+            (16, dpb >= 1),               // DCPOP
+            (17, field(isar0, 8) >= 1),   // SHA3
+            (18, field(isar0, 9) >= 1),   // SM3
+            (19, field(isar0, 10) >= 1),  // SM4
+            (20, field(isar0, 11) >= 1),  // ASIMDDP
+            (21, sha2 >= 2),              // SHA512
+            (23, field(isar0, 12) >= 1),  // ASIMDFHM
+            (24, field(pfr0, 12) >= 1),   // DIT
+            (26, lrcpc >= 2),             // ILRCPC
+            (27, ts >= 1),                // FLAGM
+            (29, field(isar1, 9) >= 1),   // SB
+            // 22 SVE, 25 USCAT, 28 SSBS, 30 PACA, 31 PACG: never.
+            (2, false),                   // EVTSTRM: no event stream
+            (22, false),
+        ];
+        let bits2: [(u32, bool); 7] = [
+            (0, dpb >= 2),                // DCPODP
+            (7, ts >= 2),                 // FLAGM2
+            (8, field(isar1, 8) >= 1),    // FRINT
+            (13, field(isar1, 13) >= 1),  // I8MM
+            (14, field(isar1, 11) >= 1),  // BF16
+            (15, field(isar1, 12) >= 1),  // DGH
+            (16, field(isar0, 15) >= 1),  // RNG
+        ];
+        let fold = |bits: &[(u32, bool)]| bits.iter().fold(0u64, |word, &(bit, on)| word | (on as u64) << bit);
+        [fold(&bits1), fold(&bits2)]
+    }
+
     /// The value shown for `register`, from one CPU's `hardware` value.
     pub fn shown(register: (u8, u8), hardware: u64) -> u64 {
         hardware & mask(register)
@@ -453,6 +512,40 @@ pub mod id_registers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hwcaps_follow_the_shown_fields_and_linuxs_bit_numbers() {
+        use super::id_registers::{hwcaps, shown, ISAR0, ISAR1, PFR0};
+        // QEMU's cortex-a72: FP and AdvSIMD (0), AES 2 (PMULL too), SHA1,
+        // SHA2 1, CRC32 1, nothing of v8.1 on.
+        let pfr0 = 0x0000_0000_0000_0011;
+        let isar0 = 0x0000_0000_0001_1120;
+        let [hwcap, hwcap2] = hwcaps(shown(PFR0, pfr0), shown(ISAR0, isar0), 0);
+        // FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, CPUID.
+        assert_eq!(hwcap, 0b1000_1111_1011);
+        assert_eq!(hwcap2, 0);
+        // No FP at all (0xF): neither FP nor FPHP; no AdvSIMD: neither.
+        assert_eq!(hwcaps(0xFF << 16, 0, 0)[0] & 0b110_0000_0011, 0);
+        // Half precision (1): FP and FPHP, ASIMD and ASIMDHP.
+        assert_eq!(hwcaps(0x11 << 16, 0, 0)[0] & 0b110_0000_0011, 0b110_0000_0011);
+        // Atomics are LSE at 2, not 1; SHA512 is SHA2 at 2.
+        assert_eq!(hwcaps(0, 1 << 20, 0)[0] & 1 << 8, 0);
+        assert_eq!(hwcaps(0, 2 << 20, 0)[0] & 1 << 8, 1 << 8);
+        assert_eq!(hwcaps(0, 2 << 12, 0)[0] & (1 << 6 | 1 << 21), 1 << 6 | 1 << 21);
+        // LRCPC 2 is ILRCPC too; DPB 2 is DCPODP in HWCAP2; TS 2 FLAGM2.
+        assert_eq!(hwcaps(0, 0, 2 << 20)[0] & (1 << 15 | 1 << 26), 1 << 15 | 1 << 26);
+        assert_eq!(hwcaps(0, 0, 2)[1] & 1, 1);
+        assert_eq!(hwcaps(0, 2 << 52, 0)[1] & 1 << 7, 1 << 7);
+        // RNDR, BF16, I8MM, DGH, FRINTTS in HWCAP2.
+        assert_eq!(hwcaps(0, 1 << 60, 0)[1], 1 << 16);
+        assert_eq!(hwcaps(0, 0, 1 << 44 | 1 << 52 | 1 << 48 | 1 << 32)[1], 1 << 14 | 1 << 13 | 1 << 15 | 1 << 8);
+        // Everything a CPU could say, through `shown`: never SVE (22),
+        // USCAT (25), SSBS (28), PACA or PACG (30, 31), EVTSTRM (2).
+        let all = hwcaps(shown(PFR0, u64::MAX & !(0xFF << 16)), shown(ISAR0, u64::MAX), shown(ISAR1, u64::MAX));
+        assert_eq!(all[0] & (1 << 2 | 1 << 22 | 1 << 25 | 1 << 28 | 1 << 30 | 1 << 31), 0);
+        // And PFR0's SVE field (35:32) set changes nothing: not shown.
+        assert_eq!(hwcaps(shown(PFR0, 1 << 32), 0, 0), hwcaps(0, 0, 0));
+    }
 
     #[test]
     fn the_kernel_window_is_one_entry_of_the_top_tables() {

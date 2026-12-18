@@ -1,0 +1,58 @@
+//! The CPU's features for programs, as Linux's auxiliary vector gives
+//! them (hwcap-1, CPU_FEATURES): AT_HWCAP and AT_HWCAP2, in Linux's bit
+//! layout for each architecture, so libc's `getauxval` - and code
+//! written for Linux, which picks a fast path by them (zlib-ng's CRC,
+//! TheJat-WSL's mail 280) - reads them as they are. Only what every CPU
+//! has and the kernel lets programs use.
+
+use abi::cpu_features::{HWCAP, HWCAP2};
+use abi::Error;
+
+/// CPU_FEATURES: the word `which` names.
+pub fn word(which: u64) -> Result<u64, Error> {
+    let [hwcap, hwcap2] = words();
+    match which {
+        HWCAP => Ok(hwcap),
+        HWCAP2 => Ok(hwcap2),
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
+/// x86_64: AT_HWCAP is CPUID leaf 1's EDX, as Linux gives it (the boot
+/// CPU's; every CPU here is the same model). AT_HWCAP2: Linux's two
+/// bits are ring-3 MWAIT and FSGSBASE, and the kernel turns on neither
+/// (a program's `wrfsbase` faults: context.rs), so 0.
+#[cfg(target_arch = "x86_64")]
+fn words() -> [u64; 2] {
+    // SAFETY: CPUID leaf 1 exists on every x86_64 CPU, and reads only.
+    let edx = unsafe { core::arch::x86_64::__cpuid(1) }.edx;
+    [u64::from(edx), 0]
+}
+
+/// AArch64: from the ID registers as programs read them (K181) - the
+/// lowest of every CPU, only the fields shown - so a bit never promises
+/// what `mrs` denies (`kernel64::aarch64::id_registers::hwcaps`).
+#[cfg(target_arch = "aarch64")]
+fn words() -> [u64; 2] {
+    use crate::arch::id_registers::value;
+    use kernel64::aarch64::id_registers::{hwcaps, ISAR0, ISAR1, PFR0};
+    hwcaps(value(PFR0), value(ISAR0), value(ISAR1))
+}
+
+/// RISC-V: Linux's AT_HWCAP is a bit for each single-letter extension
+/// (bit 0 'a', bit 25 'z'). Programs are built for rv64gc and the kernel
+/// keeps their F and D registers (context.rs): I, M, A, F, D and C.
+/// Linux gives no AT_HWCAP2 here.
+#[cfg(target_arch = "riscv64")]
+fn words() -> [u64; 2] {
+    let letter = |c: u8| 1u64 << (c - b'a');
+    [b"imafdc".iter().fold(0, |word, &c| word | letter(c)), 0]
+}
+
+/// LoongArch: only HWCAP_LOONGARCH_CPUCFG (bit 0) - `cpucfg` answers a
+/// program itself. The kernel never turns the FPU on (EUEN 0), so not
+/// FPU, LSX or LASX.
+#[cfg(target_arch = "loongarch64")]
+fn words() -> [u64; 2] {
+    [1, 0]
+}
