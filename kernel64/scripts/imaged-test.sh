@@ -186,7 +186,14 @@ put() {
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 2048 > /dev/null && truncate -s 8M "$DISK" || fail "cannot make the disk"
-put sh "$SH"
+# sh in /bin, signed by the test's own key (K106): the shell grants a
+# program its manifest's names only if it is in /bin or /system and
+# /bin/signed lists it - "with programs sh" gave sh its names, but
+# unsigned it was refused its own.
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make bin on the disk"
+put bin/sh "$SH"
+"$PKGTOOL" sign-bin "$WORK/signed" --key "$WORK/trusted.seed" "$SH" > /dev/null || fail "cannot sign sh"
+put bin/signed "$WORK/signed"
 put imagedask "$IMAGEDASK"
 put chello "$CHELLO"
 put chello-interp "$WORK/chello-interp"
@@ -303,5 +310,6 @@ part timed | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/imaged-test: /'
 part spawned | grep -aq '\[imaged\] prepared /chello$' && fail "posix_spawn asked imaged about a static program"
 grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
+grep -a '\] sh is not signed' "$WORK/log" && fail "sh, in /bin and signed, was refused its manifest (K106)"
 
 echo "imaged on TheTaaJ ($ARCH): not dynamic, a sealed image, and refused, asked directly; through posix_spawn a static program started as always, one naming an interpreter it does not need from its image, programs linked ahead of time with their libraries from /system/lib - libc.so's giving libc.a's answers - and one needing a library nobody has refused"
