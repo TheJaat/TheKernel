@@ -423,6 +423,10 @@ if [ -n "${EXPECT:-}" ]; then
     # SYSTEM_INFO's longer reply), CPU 0's first.
     [ "$(grep -cE "^interrupt handlers: [0-9]+\.[0-9]{3} s in all \(CPU 0 [0-9]+\.[0-9]{3} s.*\), in no process's CPU above" "$LOG")" -ge 2 ] \
         || fail "ps did not say the CPUs' interrupt time (K282)"
+    # And what took it, by kind (irq-time-3, SYSTEM_INFO's
+    # IRQ_SOURCES_ASK): the timer always named, first.
+    [ "$(grep -cE "^interrupt handlers by kind: timer [0-9]+\.[0-9]{3} s" "$LOG")" -ge 2 ] \
+        || fail "ps did not say the interrupt time by kind (irq-time-3)"
     # One difference is no leak: a log write on its way at one `ps` and
     # not at the other. logd writes the system log every fifth of a
     # second when there is something new (K136), and typing `ps` is

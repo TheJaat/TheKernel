@@ -71,18 +71,16 @@ impl Source {
     pub const COUNT: usize = 7;
     pub const ALL: [Source; Source::COUNT] = [Source::Timer, Source::Serial, Source::Keyboard, Source::Device, Source::Reschedule, Source::Tlb, Source::Other];
 
+    /// Its name, from `abi::irq_source::NAMES` - what SYSTEM_INFO's
+    /// `IRQ_SOURCES_ASK` reply is read with - so the two can't drift.
     pub const fn name(self) -> &'static str {
-        match self {
-            Source::Timer => "timer",
-            Source::Serial => "serial",
-            Source::Keyboard => "keyboard",
-            Source::Device => "device",
-            Source::Reschedule => "reschedule",
-            Source::Tlb => "tlb",
-            Source::Other => "other",
-        }
+        abi::irq_source::NAMES[self as usize]
     }
 }
+
+/// The ABI's list names every kind (its order: the test
+/// `the_kinds_are_named_as_the_abi_lists_them`).
+const _: () = assert!(abi::irq_source::NAMES.len() == Source::COUNT);
 
 /// One CPU's interrupt clock.
 pub struct IrqClock {
@@ -226,6 +224,17 @@ impl Default for IrqClock {
 #[cfg(test)]
 mod tests {
     use super::{IrqClock, Source};
+
+    #[test]
+    fn the_kinds_are_named_as_the_abi_lists_them() {
+        // irq-time-3: SYSTEM_INFO gives the kinds in `Source::ALL`'s
+        // order, and readers name them by abi's NAMES.
+        for (i, source) in Source::ALL.into_iter().enumerate() {
+            assert_eq!(source as usize, i);
+            assert_eq!(source.name(), abi::irq_source::NAMES[i]);
+        }
+        assert_eq!((Source::Timer.name(), Source::Tlb.name(), Source::Other.name()), ("timer", "tlb", "other"));
+    }
 
     #[test]
     fn handlers_that_ended_are_taken_once() {

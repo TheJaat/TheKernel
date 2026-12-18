@@ -127,6 +127,12 @@ pub fn irq_ns(cpu: usize) -> u64 {
     IRQ_TIME[cpu].total()
 }
 
+/// The time `source` has taken on `cpu`, in nanoseconds (irq-time-3):
+/// for SYSTEM_INFO's `IRQ_SOURCES_ASK` reply (`ps`, `top`).
+pub fn irq_ns_by_source(cpu: usize, source: kernel64::irqtime::Source) -> u64 {
+    IRQ_TIME[cpu].by_source(source)
+}
+
 /// The last thing every interrupt does, after acknowledging it: if the
 /// interrupt made a thread ready that should run now - a sleeper's time
 /// came, a slice ran out, a driver has work - switch.
