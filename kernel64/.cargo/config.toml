@@ -1,9 +1,23 @@
 [build]
+# The machine's paths out of what rustc writes - panic places, debug
+# information (privacy-paths-1): scripts/rustc-remap.sh says why.
+rustc-wrapper = "scripts/rustc-remap.sh"
 # x86_64-unknown-none: 64-bit x86 with no operating system underneath.
 # It already disables the red zone (an interrupt would trample it) and
 # SSE (no FPU state is saved on a context switch yet), and uses
 # panic=abort.
 target = "x86_64-unknown-none"
+
+
+# The wrapper's version, in every bare-metal crate's flags (cargo joins
+# these with each target's own): cargo does not count a rustc-wrapper in
+# what makes a crate need building again, so without it crates built
+# before the wrapper kept the old paths (privacy-paths-1's first build:
+# 62 of user's crates "Fresh", the paths still in). A new version of the
+# wrapper bumps it here, and everything is built again once (v2: the
+# superproject mapped, mailbox 369).
+[target.'cfg(target_os = "none")']
+rustflags = ["--cfg=taaj_remap_v2", "--check-cfg=cfg(taaj_remap_v2)"]
 
 [target.x86_64-unknown-none]
 rustflags = [
