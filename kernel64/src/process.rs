@@ -3659,9 +3659,16 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
 
 /// Copies `length` bytes from the current process's memory at `pointer`.
 pub fn copy_from_user(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
-    // Room first: allocating takes the heap's lock, which `work` may not.
-    let mut bytes = Vec::with_capacity(length as usize);
-    with_user_pages(pointer, length, false, |pieces| {
+    // The range first (k249-usercopy-1): room reserved for a length
+    // straight from a call, before it is known to be the program's
+    // memory, could ask the heap for 2^64 bytes - and a failed allocation
+    // in the kernel panics. Then room: allocating takes the heap's lock,
+    // which `work` may not. Asked with try_reserve, so a length the heap
+    // cannot meet fails the call (OutOfMemory) instead of the kernel.
+    let length = kernel64::memory::user_copy_length(pointer, length, abi::USER_END).ok_or(Error::BadAddress)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| Error::OutOfMemory)?;
+    with_user_pages(pointer, length as u64, false, |pieces| {
         for &(physical, length) in pieces {
             let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
             // SAFETY: the page is mapped (checked) and stays so while
