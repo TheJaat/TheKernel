@@ -116,10 +116,105 @@ impl Srat {
 
     /// How many domains it names.
     pub fn domains(&self) -> usize {
+        self.domain_list().len()
+    }
+
+    /// The domains it names, each once, in increasing order.
+    pub fn domain_list(&self) -> Vec<u32> {
         let mut seen: Vec<u32> = self.processors.iter().map(|&(_, d)| d).chain(self.memory.iter().map(|&(_, _, d)| d)).collect();
         seen.sort_unstable();
         seen.dedup();
-        seen.len()
+        seen
+    }
+}
+
+/// What ACPI's SLIT says (K256, slit-1; ACPI 6.5 section 5.2.17): the
+/// relative distance between every two "system localities". A locality
+/// is a SRAT proximity domain - row `i` is domain `i` - and the domain
+/// is the node number the scheduler is told (`Srat::domain_of`, used
+/// as is by `smp::numa`), so a node's row is its domain's: no other
+/// mapping is needed. 10 is a node's distance to itself; 20 means
+/// memory twice as far; 255 means not reachable.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Slit {
+    localities: usize,
+    /// Row by row, `localities` squared bytes.
+    distances: Vec<u8>,
+}
+
+impl Slit {
+    /// A node's distance to itself, as the specification fixes it.
+    pub const LOCAL: u8 = 10;
+    /// A node that cannot be reached from the other.
+    pub const UNREACHABLE: u8 = 255;
+    /// More localities than this is no real machine's table: refused, so
+    /// that a corrupt count cannot ask for gigabytes (N squared bytes).
+    const MOST: u64 = 1024;
+
+    /// From a SLIT's bytes, its 36-byte header included. None - the
+    /// table is not used, and the order of nodes stays the scheduler's
+    /// old one - if it is short, has another signature, a bad checksum,
+    /// a length that is not 44 + N * N, no locality, or distances the
+    /// specification forbids: a diagonal other than 10, or another
+    /// distance of 10 or less (0-9 are reserved; Linux refuses the same
+    /// tables, `slit_valid`). A table half right is worse than none: it
+    /// would send threads far from their memory.
+    pub fn parse(table: &[u8]) -> Option<Slit> {
+        const FIRST: usize = 36 + 8;
+        if table.len() < FIRST || &table[..4] != b"SLIT" {
+            return None;
+        }
+        let length = u32::from_le_bytes(table[4..8].try_into().ok()?) as usize;
+        if length < FIRST || length > table.len() {
+            return None;
+        }
+        let table = &table[..length];
+        if table.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) != 0 {
+            return None;
+        }
+        let count = u64::from_le_bytes(table[36..44].try_into().ok()?);
+        if count == 0 || count > Self::MOST || FIRST as u64 + count * count != length as u64 {
+            return None;
+        }
+        let localities = count as usize;
+        let distances = table[FIRST..].to_vec();
+        for from in 0..localities {
+            for to in 0..localities {
+                let distance = distances[from * localities + to];
+                if (from == to) != (distance == Self::LOCAL) || distance < Self::LOCAL {
+                    return None;
+                }
+            }
+        }
+        Some(Slit { localities, distances })
+    }
+
+    /// How many localities (nodes) its matrix has: N, of N by N.
+    pub fn localities(&self) -> usize {
+        self.localities
+    }
+
+    /// The distance from node `from` to node `to`: None if the table has
+    /// no such node.
+    pub fn distance(&self, from: u32, to: u32) -> Option<u8> {
+        let (from, to) = (from as usize, to as usize);
+        (from < self.localities && to < self.localities).then(|| self.distances[from * self.localities + to])
+    }
+
+    /// The other nodes of `nodes` (the SRAT's), nearest to `from` first;
+    /// equally near ones in `nodes`' order. Left out: `from` itself, the
+    /// ones not reachable, and any the table does not name - a thread
+    /// reaches those only with "the rest", as it would without a SLIT.
+    pub fn nearest_first(&self, from: u32, nodes: &[u32]) -> Vec<u32> {
+        let mut near: Vec<(u8, u32)> = nodes
+            .iter()
+            .filter(|&&to| to != from)
+            .filter_map(|&to| self.distance(from, to).map(|d| (d, to)))
+            .filter(|&(d, _)| d != Self::UNREACHABLE)
+            .collect();
+        // Stable: ties keep `nodes`' order.
+        near.sort_by_key(|&(d, _)| d);
+        near.into_iter().map(|(_, to)| to).collect()
     }
 }
 
@@ -198,6 +293,103 @@ mod tests {
         assert_eq!(srat.domain_of(2), Some(1));
         assert_eq!(srat.domain_of(9), None);
         assert_eq!(srat.domains(), 3);
+    }
+
+    /// A SLIT of `n` localities with these distances (row by row), its
+    /// length and checksum right.
+    fn slit_table(n: u64, distances: &[u8]) -> Vec<u8> {
+        let mut table = alloc::vec![0u8; 44];
+        table[..4].copy_from_slice(b"SLIT");
+        table[8] = 1;
+        table[36..44].copy_from_slice(&n.to_le_bytes());
+        table.extend_from_slice(distances);
+        let length = table.len() as u32;
+        table[4..8].copy_from_slice(&length.to_le_bytes());
+        seal(&mut table);
+        table
+    }
+
+    /// Sets the checksum byte (9) so that the whole table sums to 0.
+    fn seal(table: &mut [u8]) {
+        table[9] = 0;
+        let sum = table.iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+        table[9] = 0u8.wrapping_sub(sum);
+    }
+
+    /// Four nodes in a ring: each 20 from its two neighbours, 30 from the
+    /// one across.
+    const RING: [u8; 16] = [10, 20, 30, 20, 20, 10, 20, 30, 30, 20, 10, 20, 20, 30, 20, 10];
+
+    #[test]
+    fn a_good_slit_gives_its_distances() {
+        let slit = Slit::parse(&slit_table(4, &RING)).unwrap();
+        assert_eq!(slit.localities(), 4);
+        assert_eq!(slit.distance(0, 2), Some(30));
+        assert_eq!(slit.distance(3, 0), Some(20));
+        assert_eq!(slit.distance(1, 1), Some(10));
+        assert_eq!(slit.distance(4, 0), None);
+        // One node: only its own distance.
+        let one = Slit::parse(&slit_table(1, &[10])).unwrap();
+        assert_eq!(one.localities(), 1);
+        assert_eq!(one.nearest_first(0, &[0]), alloc::vec![]);
+        // A table given in a longer buffer is read to its own length.
+        let mut longer = slit_table(1, &[10]);
+        longer.extend_from_slice(&[0xAA; 8]);
+        assert_eq!(Slit::parse(&longer), Some(one));
+    }
+
+    #[test]
+    fn a_bad_slit_is_refused() {
+        // Checksum.
+        let mut table = slit_table(4, &RING);
+        table[9] = table[9].wrapping_add(1);
+        assert_eq!(Slit::parse(&table), None);
+        // Size: N says 4 (16 bytes), 15 are there - or 17.
+        assert_eq!(Slit::parse(&slit_table(4, &RING[..15])), None);
+        let mut more = RING.to_vec();
+        more.push(20);
+        assert_eq!(Slit::parse(&slit_table(4, &more)), None);
+        // A length field past the buffer, and a count that would
+        // overflow N * N.
+        let mut table = slit_table(4, &RING);
+        table[4..8].copy_from_slice(&(44u32 + 17).to_le_bytes());
+        seal(&mut table);
+        assert_eq!(Slit::parse(&table), None);
+        assert_eq!(Slit::parse(&slit_table(1 << 32, &RING)), None);
+        // No localities.
+        assert_eq!(Slit::parse(&slit_table(0, &[])), None);
+        // Diagonal not 10.
+        let mut bad = RING;
+        bad[5] = 11;
+        assert_eq!(Slit::parse(&slit_table(4, &bad)), None);
+        assert_eq!(Slit::parse(&slit_table(1, &[20])), None);
+        // Another distance reserved (below 10) or local (10).
+        let mut bad = RING;
+        bad[1] = 9;
+        assert_eq!(Slit::parse(&slit_table(4, &bad)), None);
+        bad[1] = 10;
+        assert_eq!(Slit::parse(&slit_table(4, &bad)), None);
+        // Short, or another table.
+        assert_eq!(Slit::parse(b"SLIT"), None);
+        let mut table = slit_table(1, &[10]);
+        table[..4].copy_from_slice(b"SRAT");
+        seal(&mut table);
+        assert_eq!(Slit::parse(&table), None);
+    }
+
+    #[test]
+    fn on_a_ring_the_nearest_nodes_come_first() {
+        let slit = Slit::parse(&slit_table(4, &RING)).unwrap();
+        let nodes = [0, 1, 2, 3];
+        assert_eq!(slit.nearest_first(0, &nodes), alloc::vec![1, 3, 2]);
+        assert_eq!(slit.nearest_first(1, &nodes), alloc::vec![0, 2, 3]);
+        assert_eq!(slit.nearest_first(2, &nodes), alloc::vec![1, 3, 0]);
+        // Only the SRAT's nodes; one the SLIT does not name is left out.
+        assert_eq!(slit.nearest_first(0, &[0, 2, 3, 7]), alloc::vec![3, 2]);
+        // An unreachable node is left out.
+        let mut far = RING;
+        far[2] = 255;
+        assert_eq!(Slit::parse(&slit_table(4, &far)).unwrap().nearest_first(0, &nodes), alloc::vec![1, 3]);
     }
 
     #[test]
