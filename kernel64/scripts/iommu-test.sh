@@ -23,8 +23,10 @@
 #   DISK   nvme (the default), ahci (q35's own SATA controller), blk
 #          (a virtio disk on PCI) or sdhci (an SD card in QEMU's
 #          sdhci-pci reader: ADMA2 told the clients' memory, sdhci-k80-1;
-#          DISK then 16 MiB, as sdhci-test.sh's) - the system disk's
-#          controller
+#          DISK then 16 MiB, as sdhci-test.sh's) or usb (a stick on
+#          QEMU's qemu-xhci: usbstorage lends the clients' memory to usb,
+#          which maps it for the controller, usb-dma-1) - the system
+#          disk's controller
 #
 #   usage: iommu-test.sh IMAGE DISK LOG
 #
@@ -113,7 +115,16 @@ case $CONTROLLER in
         ARGS="$ARGS -device sdhci-pci -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device sd-card,drive=n0"
         STARTED='^\[sdhci\] SD host controller 2\.00 at [0-9a-f:.]+: card .*, ADMA2$'
         ;;
-    *) fail "DISK_ON is nvme, ahci, blk or sdhci, not $CONTROLLER" ;;
+    usb)
+        # A USB stick on xHCI (usb-dma-1): usbstorage lends each
+        # request's client memory to usb, which maps it for the
+        # controller (DMA_MAP) and runs the bulk transfer in it. With no
+        # other disk, usbstorage serves the one stick as the system's
+        # (kill-test.sh's usb PC). Its start line is usbstorage's choice.
+        ARGS="$ARGS -device qemu-xhci,id=xhci -drive file=$DISK.iommu,format=raw,if=none,id=n0 -device usb-storage,bus=xhci.0,drive=n0"
+        STARTED='^\[usbstorage\] port [0-9.]+: the system.s disk'
+        ;;
+    *) fail "DISK_ON is nvme, ahci, blk, sdhci or usb, not $CONTROLLER" ;;
 esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
 KEYS="$run" QEMU_ARGS="$ARGS" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
@@ -136,6 +147,13 @@ logged '^\[iommu\] translation on: each device reaches only the memory given to 
 logged "$STARTED" "$CONTROLLER did not start, through the IOMMU"
 # K80's rest: the driver gave the controller the clients' memory itself.
 logged '\[block\] clients. memory mapped for the device through the IOMMU \(K80\): no copies$' "$CONTROLLER copied the clients' memory instead of mapping it for the controller"
+# usb (usb-dma-1): the copying fallback never taken - usb found the
+# IOMMU for its controller, and usbstorage never fell back to copies.
+if [ "$CONTROLLER" = usb ]; then
+    grep -aq '\[usb\] no IOMMU for the controller' "$TEXT" && fail "usb found no IOMMU for its controller: the sticks' requests were copied"
+    grep -aq '\[usbstorage\] usb cannot map clients. memory' "$TEXT" && fail "usb could not map the clients' memory: usbstorage copied"
+    grep -aq '\[usbstorage\] usb did not take back a client.s memory' "$TEXT" && fail "usb did not close a client's mapping"
+fi
 if [ "$REMAPS" = yes ]; then
     logged '^\[iommu\] interrupt remapping on: each device raises only its own interrupts \([1-9][0-9]* I/O APIC input\(s\) remapped\)$' "interrupt remapping was not switched on"
 fi
