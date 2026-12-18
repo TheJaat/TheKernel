@@ -1101,7 +1101,11 @@ impl Scheduler {
     /// would. Called by the CPU itself, at each tick and switch.
     pub fn account(&self, cpu: usize, ns: u64) {
         let mut guard = self.cpus[cpu].local.lock();
-        let l = local(&mut guard);
+        self.account_locked(cpu, local(&mut guard), ns);
+    }
+
+    /// `account`, `cpu`'s lock held.
+    fn account_locked(&self, cpu: usize, l: &mut Local, ns: u64) {
         if l.current.idle || level(l.priority) != FAIR {
             return;
         }
@@ -1464,12 +1468,32 @@ impl Scheduler {
     /// Publishes what `cpu` runs: under its lock, at every switch.
     fn publish_current(&self, cpu: usize, l: &Local) {
         let this = &self.cpus[cpu];
-        this.current.store(l.current.id, SeqCst);
-        this.priority.store(l.priority, SeqCst);
+        // K254 (sched-34): a value already there is not written again. A
+        // SeqCst store is an `xchg` on x86, a full barrier of its own:
+        // five of them at every switch, though a thread that keeps the
+        // CPU (a yield with nobody else to run) leaves the first three as
+        // they were, and `account_locked` has just written the fourth.
+        // A store of the value already there is one no reader can tell
+        // from none. `running_key` is always written, last as before:
+        // it keeps this the full barrier it was for whatever follows.
+        // Only this CPU writes these, under its lock (here, in
+        // `account_locked` and before idling in `pick_next_as`), so each
+        // load reads its own last store. Loads are plain moves on x86.
         let idling = Arc::ptr_eq(&l.current, &l.idle);
-        this.idling.store(idling, SeqCst);
         let fair = !idling && level(l.priority) == FAIR;
-        this.floor_running.store(if fair { l.current.vruntime.load(SeqCst) } else { u64::MAX }, SeqCst);
+        let floor = if fair { l.current.vruntime.load(SeqCst) } else { u64::MAX };
+        if this.current.load(SeqCst) != l.current.id {
+            this.current.store(l.current.id, SeqCst);
+        }
+        if this.priority.load(SeqCst) != l.priority {
+            this.priority.store(l.priority, SeqCst);
+        }
+        if this.idling.load(SeqCst) != idling {
+            this.idling.store(idling, SeqCst);
+        }
+        if this.floor_running.load(SeqCst) != floor {
+            this.floor_running.store(floor, SeqCst);
+        }
         this.running_key.store(if idling { ANYONE } else { self.offer_key(&l.current, l.priority) }, SeqCst);
     }
 
@@ -1806,7 +1830,7 @@ impl Scheduler {
 
     /// `pick_next`, with the mechanism's handles of the two threads.
     pub fn pick_next_with_handles(&self, cpu: usize) -> Option<(Switch, usize, usize)> {
-        self.pick_next_as(cpu, false)
+        self.pick_next_as(cpu, false, None)
     }
 
     /// `pick_next` for a thread that yields: it goes to the back of its
@@ -1817,13 +1841,24 @@ impl Scheduler {
     /// by moving a yielding task's deadline a slice on.) Its virtual
     /// time is not changed: the next choice is as fair as before.
     pub fn pick_next_yielding(&self, cpu: usize) -> Option<(Switch, usize, usize)> {
-        self.pick_next_as(cpu, true)
+        self.pick_next_as(cpu, true, None)
     }
 
-    fn pick_next_as(&self, cpu: usize, yielding: bool) -> Option<(Switch, usize, usize)> {
+    /// As `pick_next_with_handles` (or `_yielding`), the running thread's
+    /// `ran` nanoseconds counted first, as `account` counts them - under
+    /// the lock taken to choose, not a lock of their own just before
+    /// (K254, sched-34: the switch's two lock round trips made one).
+    pub fn pick_next_charging(&self, cpu: usize, yielding: bool, ran: Option<u64>) -> Option<(Switch, usize, usize)> {
+        self.pick_next_as(cpu, yielding, ran)
+    }
+
+    fn pick_next_as(&self, cpu: usize, yielding: bool, ran: Option<u64>) -> Option<(Switch, usize, usize)> {
         let this = &self.cpus[cpu];
         let mut guard = this.local.lock();
         let l = local(&mut guard);
+        if let Some(ns) = ran {
+            self.account_locked(cpu, l, ns);
+        }
         // Choosing is what a request to choose asks for. Left set, it
         // would follow the CPU into idling and read there as an offer
         // nobody made.
@@ -4758,6 +4793,45 @@ mod tests {
         assert_eq!(s.pick_next_yielding(0), None, "a thread alone left its CPU for the idle thread");
         s.add_with(3, 0, LOWEST, ANY_CPU);
         assert_eq!(s.pick_next_yielding(0), None, "a yield gave the CPU to a background thread");
+    }
+
+    /// K254 (sched-34): the time counted inside the choice is counted as
+    /// `account` before it counts it - the same switches, the same
+    /// virtual times, the same published floor and key - and a thread
+    /// that keeps its CPU has its new virtual time published.
+    #[test]
+    fn time_counted_in_the_choice_is_counted_as_account_counts_it() {
+        let make = || {
+            let s = Scheduler::new(IDLE);
+            s.add_with(1, 0, 0, ANY_CPU);
+            s.add_with(2, 0, 0, ANY_CPU);
+            s.add_with(3, 0, 5, ANY_CPU);
+            assert_eq!(next(&s), 1);
+            s
+        };
+        let (apart, together) = (make(), make());
+        let steps: [(u64, bool); 8] = [(1_000_000, false), (15_000_000, true), (3_000, true), (40_000_000, false), (0, false), (7_000_000, true), (900_000, false), (25_000_000, true)];
+        for (at, &(ns, yielding)) in steps.iter().enumerate() {
+            apart.account(0, ns);
+            let a = if yielding { apart.pick_next_yielding(0) } else { apart.pick_next_with_handles(0) };
+            let b = together.pick_next_charging(0, yielding, Some(ns));
+            assert_eq!(a.map(|(switch, _, _)| switch), b.map(|(switch, _, _)| switch), "step {at}: another choice");
+            for id in 1..=3 {
+                let v = |s: &Scheduler| s.rec(id).map(|r| r.vruntime.load(SeqCst));
+                assert_eq!(v(&apart), v(&together), "step {at}: thread {id}'s virtual time");
+            }
+            let published = |s: &Scheduler| (s.cpus[0].floor_running.load(SeqCst), s.cpus[0].running_key.load(SeqCst), s.cpus[0].current.load(SeqCst), s.cpus[0].idling.load(SeqCst));
+            assert_eq!(published(&apart), published(&together), "step {at}: what CPU 0 published");
+        }
+        // Alone, it keeps the CPU at a yield, and the floor others are
+        // offered by is its virtual time after this slice, not before.
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        assert_eq!(s.pick_next_charging(0, true, Some(5_000_000)), None);
+        let v = s.rec(1).map(|r| r.vruntime.load(SeqCst)).unwrap();
+        assert!(v > 0, "the 5 ms were not counted");
+        assert_eq!(s.cpus[0].floor_running.load(SeqCst), v, "the floor published is not its virtual time now");
     }
 
     /// K99: a woken fair thread takes the CPU from a fair thread with a

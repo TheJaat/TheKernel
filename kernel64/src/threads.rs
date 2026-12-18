@@ -560,12 +560,23 @@ static RUNNING_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_
 /// time, its fair share's and its budget. The CPU's speed still counts
 /// it: the CPU was busy.
 fn charge(cpu: usize, now: u64) {
+    if let (Some(ran), Some(policy)) = (charged(cpu, now), try_policy()) {
+        policy.account(cpu, ran);
+    }
+}
+
+/// `charge`, all but the fair share's virtual time: the time to give it
+/// (None if none), for the caller to - `schedule_as` hands it to the
+/// policy's choice, which counts it under the CPU's lock it takes to
+/// choose anyway (K254, sched-34). `account` took that lock on its own
+/// just before: two lock round trips on every switch, one now.
+fn charged(cpu: usize, now: u64) -> Option<u64> {
     let since = RUNNING_SINCE[cpu].swap(now, Ordering::Relaxed);
     // Taken even when nothing is charged, so that interrupts taken
     // before a CPU's first count are not charged to its first thread.
     let interrupted = crate::interrupts::IRQ_TIME[cpu].take(now);
     if since == 0 || now <= since {
-        return;
+        return None;
     }
     let busy = now - since;
     let ran = busy - interrupted.min(busy);
@@ -574,19 +585,19 @@ fn charge(cpu: usize, now: u64) {
     if let Some(process) = thread.process.as_ref() {
         process.add_cpu(ran);
     }
-    // Its fair share's virtual time (K99, K100), and the budget it runs
-    // on (K97) - its client's while it serves one that has one (K98).
-    if let Some(policy) = try_policy() {
-        policy.account(cpu, ran);
-        // The CPU's load, for its speed (K157): busy time, the idle
-        // thread's left out - exact at switches, and with ticks stopped.
-        if !policy.idling(cpu) {
-            kernel64::perf::GOVERNOR.busy(cpu, busy);
-        }
+    // The CPU's load, for its speed (K157): busy time, the idle
+    // thread's left out - exact at switches, and with ticks stopped.
+    // (Its fair share's virtual time, K99 and K100, is the caller's to
+    // give: `account` does not change whether the CPU idles.)
+    if try_policy().is_some_and(|policy| !policy.idling(cpu)) {
+        kernel64::perf::GOVERNOR.busy(cpu, busy);
     }
+    // The budget it runs on (K97) - its client's while it serves one
+    // that has one (K98).
     if let Some(context) = thread.client.as_ref().or(thread.context.as_ref().map(|(c, _)| c)) {
         context.charge(now, ran);
     }
+    Some(ran)
 }
 
 /// Chooses `cpu`'s speed (K157's P-states, kernel64::perf::governor):
@@ -1462,7 +1473,10 @@ fn schedule_as(yielding: bool) {
     let policy = policy();
     // Count the leaving thread's time before the policy names the next.
     let now = crate::clock::monotonic();
-    charge(cpu, now);
+    // Its fair share's time is counted by the choice below, under the
+    // lock it takes (K254, sched-34): `ran`, given to the first choice
+    // only.
+    let ran = charged(cpu, now);
     let was_idling = policy.idling(cpu);
     // Rule 1: marked before `pick_next` may queue it - from that moment
     // another CPU may take it, and must wait until it is saved.
@@ -1471,8 +1485,8 @@ fn schedule_as(yielding: bool) {
     // (rule 4); its fields are this CPU's until `switched` clears the
     // flag set here. The same holds for every `*leaving` below.
     unsafe { (*leaving).leaving.store(true, Ordering::SeqCst) };
-    let choose = |policy: &Scheduler| if yielding { policy.pick_next_yielding(cpu) } else { policy.pick_next_with_handles(cpu) };
-    let mut decision = choose(policy);
+    let choose = |policy: &Scheduler, ran: Option<u64>| policy.pick_next_charging(cpu, yielding, ran);
+    let mut decision = choose(policy, ran);
     // Nothing chosen, yet asked to choose again: the policy passed over a
     // lower-numbered CPU's queue whose lock was busy (sched.rs, "Locks")
     // - or somebody asked meanwhile. Choose again now, with this CPU's
@@ -1484,7 +1498,7 @@ fn schedule_as(yielding: bool) {
         if decision.is_some() || !policy.take_reschedule(cpu) {
             break;
         }
-        decision = choose(policy);
+        decision = choose(policy, None);
     }
     // The thread that gives way here may be one an idling CPU can run.
     tell_idle_cpus(policy, cpu);
