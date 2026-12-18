@@ -151,6 +151,11 @@ pub fn set_profile(n: u64) -> bool {
     if now != PROFILE.load(Ordering::Relaxed) {
         PROFILE.store(now, Ordering::Relaxed);
         SET.fetch_add(1, Ordering::Release);
+        // Placement follows the profile (K257, energy-pack-1): under the
+        // saver, woken threads are packed onto cores already awake, so
+        // the idle ones stay asleep. sched-10 made the hook; nothing
+        // turned it on until now. One atomic store: safe under STATE.
+        crate::threads::set_energy_saving(energy::packs(now));
     }
     true
 }
