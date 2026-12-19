@@ -17,11 +17,11 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel64::smp::MAX_CPUS;
-use kernel64::hangs::{self, Cpu, LOOK_MS};
+use kernel64::hangs::{self, Beats, LOOK_MS};
 
 /// Per CPU: its last sign of life (milliseconds of the clock), 0 while
-/// quiet.
-static SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// quiet (`hangs::Beats`, host-tested).
+static SINCE: Beats = Beats::new();
 /// When the next look is due (ms).
 static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
 /// Watching: from `start` (the clock running, every CPU up).
@@ -53,9 +53,10 @@ fn now_ms() -> u64 {
 /// other CPUs are up and the clock runs.
 pub fn start() {
     let now = now_ms();
-    for slot in SINCE.iter().take(crate::threads::cpus().min(MAX_CPUS)) {
-        slot.store(now, Ordering::Relaxed);
-    }
+    // The ticking CPUs count from now; the quiet ones (idle, their ticks
+    // stopped: K72) stay quiet - they have no tick to beat with until
+    // they next run, and were found "hung" 10 s on (watchdog-128).
+    SINCE.start(now, crate::threads::cpus().min(MAX_CPUS));
     NEXT_LOOK.store(now + LOOK_MS, Ordering::Relaxed);
     match crate::arch::watchdog::arm(hangs::HARDWARE_MS) {
         Some((what, ms)) => {
@@ -96,9 +97,7 @@ pub fn beat() {
     }
     let cpu = crate::arch::cpu();
     let now = now_ms();
-    if let Some(slot) = SINCE.get(cpu) {
-        slot.store(now, Ordering::Relaxed);
-    }
+    SINCE.beat(cpu, now);
     // This CPU's counter NMI, set at its first tick (and after a sleep):
     // a load from then on (nmi-watchdog-1).
     if NMI_WANTED.load(Ordering::Relaxed) {
@@ -124,19 +123,13 @@ pub fn beat() {
 
 /// This CPU stops its ticks to idle: not watched until they start.
 pub fn quiet() {
-    if let Some(slot) = SINCE.get(crate::arch::cpu()) {
-        slot.store(0, Ordering::Relaxed);
-    }
+    SINCE.quiet(crate::arch::cpu());
 }
 
 /// This CPU's ticks start (again): watched from now. Called at every
 /// choice of thread, so it is a load when they never stopped.
 pub fn ticking() {
-    if let Some(slot) = SINCE.get(crate::arch::cpu()) {
-        if slot.load(Ordering::Relaxed) == 0 {
-            slot.store(now_ms(), Ordering::Relaxed);
-        }
-    }
+    SINCE.ticking(crate::arch::cpu(), now_ms);
 }
 
 fn look(now: u64) {
@@ -150,11 +143,7 @@ fn look(now: u64) {
         return;
     }
     let cpus = crate::threads::cpus().min(MAX_CPUS);
-    let states = SINCE.iter().take(cpus).map(|slot| match slot.load(Ordering::Relaxed) {
-        0 => Cpu::Quiet,
-        at => Cpu::Since(at),
-    });
-    match hangs::hung(now, states) {
+    match hangs::hung(now, SINCE.states(cpus)) {
         None => crate::arch::watchdog::feed(),
         Some((cpu, silent)) => hung(cpu, silent),
     }
@@ -189,17 +178,13 @@ pub fn on_nmi(cpu: Option<usize>, rip: u64, ring: u64) -> bool {
     if ring != 0 {
         return true;
     }
-    let state = |slot: &AtomicU64| match slot.load(Ordering::Relaxed) {
-        0 => Cpu::Quiet,
-        at => Cpu::Since(at),
-    };
     let now = now_ms();
-    let Some(silent) = SINCE.get(cpu).and_then(|slot| hangs::stuck(now, state(slot))) else { return true };
+    let Some(silent) = SINCE.state(cpu).and_then(|state| hangs::stuck(now, state)) else { return true };
     // Another CPU still beats: its look finds this one within `LOOK_MS`,
     // and its record says more (this CPU's place as caught by the dump's
     // NMI, its own as "here"). Only a hang no beat can see is this NMI's.
     // Every slot is read - those of CPUs not started hold 0, "quiet".
-    if !hangs::others_look(now, cpu, SINCE.iter().map(state)) {
+    if !hangs::others_look(now, cpu, SINCE.states(MAX_CPUS)) {
         hung_in_nmi(cpu, silent, rip);
     }
     true

@@ -206,6 +206,94 @@ pub mod pmu {
     }
 }
 
+/// Each CPU's last sign of life, as the kernel keeps it (the binary's
+/// `watchdog.rs` holds one): milliseconds of the clock, 0 while quiet.
+/// Kept here so that its rules - who may write a CPU's word, and when -
+/// are tested on the host (watchdog-128).
+///
+/// Each CPU writes its own word: a beat (`beat`), stopping its ticks
+/// (`quiet`), starting them (`ticking`). Only `start` writes another
+/// CPU's - and it must not wake a quiet one: a CPU that stopped its
+/// ticks to idle before the watching began has no tick to beat with,
+/// and nothing would put its word back to 0 until it next ran. Before
+/// watchdog-128, `start` stored "now" into every CPU's word; a CPU
+/// still idle 10 s later was "hung" (schedbench at 128 CPUs, CPU 88).
+pub struct Beats {
+    since: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS],
+}
+
+impl Default for Beats {
+    fn default() -> Self {
+        Beats::new()
+    }
+}
+
+impl Beats {
+    pub const fn new() -> Self {
+        Beats { since: [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS] }
+    }
+
+    /// The watching starts at `now` (non-zero) for the first `cpus`: each
+    /// CPU that is ticking counts from now - its word may be old, as
+    /// beats were not kept before - and a quiet one stays quiet. A
+    /// compare-and-swap, not a load and a store: the CPU may go quiet at
+    /// the same moment, and its 0 must not be overwritten.
+    pub fn start(&self, now: u64, cpus: usize) {
+        use core::sync::atomic::Ordering::Relaxed;
+        for slot in self.since.iter().take(cpus) {
+            let mut at = slot.load(Relaxed);
+            while at != 0 {
+                match slot.compare_exchange_weak(at, now, Relaxed, Relaxed) {
+                    Ok(_) => break,
+                    Err(seen) => at = seen,
+                }
+            }
+        }
+    }
+
+    /// A timer tick on `cpu` at `now` (non-zero): watched, from now.
+    pub fn beat(&self, cpu: usize, now: u64) {
+        if let Some(slot) = self.since.get(cpu) {
+            slot.store(now, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `cpu` stops its ticks to idle: not watched.
+    pub fn quiet(&self, cpu: usize) {
+        if let Some(slot) = self.since.get(cpu) {
+            slot.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `cpu`'s ticks start (again) at `now`: watched from then, unless
+    /// they never stopped. `now` is asked for only if they had.
+    pub fn ticking(&self, cpu: usize, now: impl FnOnce() -> u64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        if let Some(slot) = self.since.get(cpu) {
+            if slot.load(Relaxed) == 0 {
+                slot.store(now(), Relaxed);
+            }
+        }
+    }
+
+    /// One CPU's word (the NMI watchdog's own look, nmi-watchdog-1), or
+    /// None past `MAX_CPUS`.
+    pub fn state(&self, cpu: usize) -> Option<Cpu> {
+        self.since.get(cpu).map(|slot| match slot.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => Cpu::Quiet,
+            at => Cpu::Since(at),
+        })
+    }
+
+    /// The first `cpus`, as `hung` takes them.
+    pub fn states(&self, cpus: usize) -> impl Iterator<Item = Cpu> + '_ {
+        self.since.iter().take(cpus).map(|slot| match slot.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => Cpu::Quiet,
+            at => Cpu::Since(at),
+        })
+    }
+}
+
 /// The ICH9 LPC bridge (q35, and Intel PCs of its age and after): bus
 /// 0, device 31, function 0 - its vendor and device in config word 0.
 pub mod ich9 {
@@ -283,6 +371,46 @@ mod tests {
         assert_eq!(hung(now, [Cpu::Quiet, Cpu::Quiet]), None, "idle for ever is not hung");
         assert_eq!(hung(now, [Cpu::Since(now - HUNG_MS)]), None, "the limit itself is not past it");
         assert_eq!(hung(5, [Cpu::Since(9)]), None, "a beat after now (another CPU's clock read) is not hung");
+    }
+
+    /// schedbench at 128 CPUs (watchdog-128): CPU 88 stopped its ticks
+    /// to idle before the watching began, and stayed idle; 10 s later it
+    /// was "hung". A quiet CPU stays quiet through `start`.
+    #[test]
+    fn a_cpu_idle_before_the_watching_starts_is_not_hung_later() {
+        let beats = Beats::new();
+        let (start, cpus) = (5_000, 4);
+        // CPU 0 and 2 ran (and stopped beating before the watching: their
+        // words are old); CPU 1 and 3 went idle.
+        beats.ticking(0, || 100);
+        beats.ticking(1, || 100);
+        beats.ticking(2, || 200);
+        beats.quiet(1);
+        beats.start(start, cpus);
+        assert_eq!(beats.states(cpus).collect::<std::vec::Vec<_>>(), [Cpu::Since(start), Cpu::Quiet, Cpu::Since(start), Cpu::Quiet]);
+        // CPU 0 beats on; CPU 2 stops its ticks; CPU 1 and 3 idle on.
+        let later = start + HUNG_MS + 1;
+        beats.beat(0, later);
+        beats.quiet(2);
+        assert_eq!(hung(later, beats.states(cpus)), None, "idle since before the start is not hung");
+        // But a ticking CPU that the start counted from, silent since,
+        // still is: the start does not hide a real hang.
+        beats.ticking(2, || start);
+        assert_eq!(hung(later, beats.states(cpus)), Some((2, HUNG_MS + 1)));
+    }
+
+    #[test]
+    fn ticking_keeps_the_first_time_and_quiet_clears_it() {
+        let beats = Beats::new();
+        beats.ticking(7, || 10);
+        beats.ticking(7, || unreachable!("ticks that never stopped: no clock read"));
+        assert_eq!(beats.states(8).nth(7), Some(Cpu::Since(10)));
+        beats.quiet(7);
+        assert_eq!(beats.states(8).nth(7), Some(Cpu::Quiet));
+        // Out of range: nothing, no panic.
+        beats.beat(crate::smp::MAX_CPUS, 1);
+        beats.quiet(crate::smp::MAX_CPUS);
+        beats.ticking(crate::smp::MAX_CPUS, || 1);
     }
 
     #[test]
