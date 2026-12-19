@@ -58,6 +58,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use kernel64::cap::Rights;
 use kernel64::hwdebug::{self, Kind, Slots};
 use kernel64::smp::MAX_CPUS;
+use kernel64::exec::LettingGo;
 
 /// A process's debugging, in its `Process`.
 #[derive(Default)]
@@ -552,11 +553,26 @@ pub fn ended(ending: &Process, objects: &[(Object, Rights)]) {
     }
 }
 
+/// A handle with DEBUG to `target` was in a message nobody received,
+/// buried with the channel end it waited at (ipc.rs `bury`): nobody
+/// holds it now. If nobody has claimed `target` yet - a process started
+/// stopped, whose handle was on its way to whoever asked for it - it is
+/// detached and goes on; else its debugger keeps it (debug-buried-1).
+pub fn buried(target: &Process) {
+    if lets_go_as(target, LettingGo::Buried) {
+        detach(target);
+    }
+}
+
 /// Whether `pid`, letting go of a handle with DEBUG to `target`, lets
 /// go of the debugging: it is the debugger, or there is none yet.
 fn lets_go(target: &Process, pid: u64) -> bool {
+    lets_go_as(target, LettingGo::Holder(pid))
+}
+
+fn lets_go_as(target: &Process, who: LettingGo) -> bool {
     let state = target.debug.lock();
-    state.attached && (state.debugger == pid || state.debugger == 0)
+    kernel64::exec::lets_go(state.attached, state.debugger, who)
 }
 
 /// A breakpoint was reached at `address` in the current process. True

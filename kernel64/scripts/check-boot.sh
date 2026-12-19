@@ -182,7 +182,7 @@ fi
 grep -q "\[selftest\] ipc:" "$LOG"                || fail "IPC self-test"
 grep -q "\[selftest\] files:" "$LOG"              || fail "file service self-test"
 grep -q "\[selftest\] kill:" "$LOG"               || fail "kill self-test"
-grep -q "\[selftest\] debugger: entry stop" "$LOG" || fail "debugger self-test (single-step, hardware slots: K262)"
+grep -q "\[selftest\] debugger: entry stop.*buried unread" "$LOG" || fail "debugger self-test (single-step, hardware slots: K262; a buried handle with DEBUG lets go: debug-buried-1)"
 # The mov ss hole is x86's (CVE-2018-8897): `heldback` is an x86
 # program, and the line is printed only there.
 if [ "$ARCH" = pc ]; then
