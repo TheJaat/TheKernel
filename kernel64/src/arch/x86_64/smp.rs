@@ -608,9 +608,12 @@ pub fn numa(rsdp: u64) {
 /// three nodes or more - with two, the other node is the only choice,
 /// and the order is the old one. No SLIT, or one refused
 /// (`Slit::parse`), leaves the old order: own node, then any.
+/// Nodes with CPUs only (slit-balance-2): a node of memory only has no
+/// CPU a woken thread could go to, so it neither counts toward the three
+/// nor takes a place in a list.
 fn distances(memory: &mm::DirectMap, rsdp: u64, srat: &kernel64::topology::Srat) {
     use kernel64::acpi::Acpi;
-    let nodes = srat.domain_list();
+    let nodes = srat.cpu_domain_list();
     if nodes.len() < 3 {
         return;
     }
