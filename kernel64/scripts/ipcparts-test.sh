@@ -67,7 +67,7 @@ for arch in x86_64 aarch64; do
         # K251's step 2 and reply-and-receive: a message with a handle
         # straight to a waiting receiver and queued, and an answer by
         # channel_reply_receive and by a send and a receive, alike.
-        grep -aq '^ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals$' "$T.text" \
+        grep -aq '^ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals, a cycle through another channel and a receiver that cannot take the handles among them$' "$T.text" \
             || fail "$T: $(grep -aE 'ipcbench: (a request with a handle|the two ways)' "$T.text" | head -1) (one copy with handles, and channel_reply_receive, K251)"
         # Twice: traced, then with tracing off (the second, after the line
         # `== untraced ==`) - what a trace point costs while on is not

@@ -103,14 +103,6 @@ impl<H> Channel<H> {
         self.inbox[end].pop_front()
     }
 
-    /// Puts `message` back at the front of `end`'s inbox, its next again:
-    /// a message that was to go straight to a receiver and could not be
-    /// taken there after all (the kernel's K251). Past the inbox's limit
-    /// if need be: it was let in once already.
-    pub fn put_back(&mut self, end: usize, message: Message<H>) {
-        self.inbox[end].push_front(message);
-    }
-
     /// Closes `end`. Returns the messages that were waiting for it, for
     /// the caller to drop (outside any lock).
     pub fn close(&mut self, end: usize) -> VecDeque<Message<H>> {
@@ -170,18 +162,6 @@ mod tests {
         assert_eq!(c.peek(0), Ok(Some((5, 0))));
         c.receive(0);
         assert_eq!(c.peek(0), Err(Error::PeerClosed));
-    }
-
-    #[test]
-    fn a_message_put_back_is_the_next_even_past_the_limit() {
-        let mut c = Channel::new(1);
-        c.send(0, msg("later")).ok().unwrap();
-        assert_eq!(c.can_send(0), Err(Error::QueueFull));
-        c.put_back(1, msg("first"));
-        assert_eq!(c.peek(1), Ok(Some((5, 0))));
-        assert_eq!(text(c.receive(1).unwrap()), "first");
-        assert_eq!(text(c.receive(1).unwrap()), "later");
-        assert!(c.receive(1).is_none());
     }
 
     #[test]

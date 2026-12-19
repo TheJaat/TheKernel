@@ -733,8 +733,10 @@ pub mod call {
     /// or wait::FOREVER) - then one the program sets to 1 and the kernel
     /// writes 0 to if the answer was not sent (its handles then still
     /// the program's). Nothing is written when it was: a word the
-    /// program unmapped can only err on "sent". A send that fails waits
-    /// for nothing and returns its error. Returns as channel_receive.
+    /// program unmapped can only err on "sent". With a `reply_end` of 0
+    /// the word means nothing: there is no answer, and the kernel neither
+    /// reads nor writes it. A send that fails waits for nothing and
+    /// returns its error. Returns as channel_receive.
     /// The answer wakes its caller onto this CPU (K199) and the request
     /// taken lends its sender's priority (K65), as a send and a receive.
     pub const CHANNEL_REPLY_RECEIVE: u64 = 102;
