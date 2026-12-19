@@ -12,6 +12,16 @@
 #   TAAJ_HEAP=swap heapswapc 32   a C program's heap made of swap through
 #                                  libc's malloc, and without the
 #                                  variable not (swapd's log says)
+#   heapswap hostile               a message too big on a session and on
+#                                  a life channel, pieces of a page and
+#                                  too many, a STORE off a page's start,
+#                                  1100 answers nobody waits for, a
+#                                  request too big, sessions and swap
+#                                  memory to their limits: swapd keeps
+#                                  serving, and is never started again
+#   heapswap deaf                  a "swapd" that never answers: the
+#                                  heap waits 10 s, then takes reserved
+#                                  memory
 #   heapswap survive 8 &           a block of heap written, then swapd
 #                                  ended (`service kill swapd`): the
 #                                  block still as written, and the heap
@@ -63,6 +73,13 @@ done
 # session for the first only (each run marked in the log first).
 KEYS="$KEYS $(keys 'echo == c swap ==') ret ~ $(keys 'TAAJ_HEAP=swap heapswapc 32') ret ~~"
 KEYS="$KEYS $(keys 'echo == c reserve ==') ret ~ $(keys 'heapswapc 32') ret ~~ $(keys 'echo == c done ==') ret ~"
+# swapd asked what a hostile program might ask (k208-1's review): it
+# answers each, ends only that program's sessions, serves the others,
+# and is never ended for it.
+KEYS="$KEYS $(keys 'heapswap hostile') ret see~~:heapswap:,hostile:"
+# A "swapd" that never answers: the heap waits 10 s, not for ever, and
+# takes reserved memory.
+KEYS="$KEYS $(keys 'heapswap deaf') ret see~~:heapswap:,deaf:"
 # swapd ended while a heap made of it is in use: init starts it again,
 # and the heap's next piece comes from a new session.
 KEYS="$KEYS $(keys 'heapswap survive 8 &') ret see:heapswap:,survive:,the,first $(keys 'service kill swapd') ret ~"
@@ -105,7 +122,14 @@ sessions() { # sessions FROM TO - swapd's session lines between the two
 [ "$(sessions '== c reserve ==' '== c done ==')" -eq 0 ] || fail "a C program's heap was made of swap without TAAJ_HEAP=swap"
 has '^heapswap: survive: a second block after the wait; 2 sessions; [2-9] swap pieces, [01] reserved regions; every page as written$' \
     "the heap did not go on, from a new session, after swapd was ended and started again"
-[ "$(grep -ac '\[swapd\] ready: memory swapped' "$LOG.text")" -ge 2 ] || fail "swapd was not started again"
+# At the boot, and after `service kill swapd`: never for what heapswap
+# hostile asked.
+[ "$(grep -ac '\[swapd\] ready: memory swapped' "$LOG.text")" -eq 2 ] || fail "swapd was not started again after it was ended, or it ended for a hostile request"
+has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answered, then [0-9]+; 0 swap pieces, [1-9][0-9]* reserved regions; every page as written$' \
+    "the heap did not give up on a swapd that never answered"
+has '^heapswap: hostile: [0-9]+ more sessions then FULL, [0-9]+ swap memory objects then FULL; swapd answered every step and served the others$' \
+    "swapd did not stand up to a hostile program"
+has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
 has '^heapswap: pressure: 160 MiB of heap: 40960 pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' \
     "160 MiB of heap was not read back as written from swap pieces"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
