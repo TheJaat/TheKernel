@@ -2832,6 +2832,12 @@ pub mod display {
     /// at a time, and prints what they cost. Sent by the shell
     /// (`display bench`).
     pub const BENCH: u8 = 5;
+    /// After BENCH, the one byte that asks instead for the composition
+    /// benchmark (k229-measure-1, `display bench compose`): the whole
+    /// screen, a line, a scroll and a drag, each frame timed, with the
+    /// windows solid and translucent - the software baseline K229's GPU
+    /// steps are compared with. BENCH alone is unchanged.
+    pub const BENCH_COMPOSE: u8 = 1;
     /// Followed by a count (u32 LE, at most KEYS_MAX): the desktop
     /// benchmark's key to screen - the display times each of the next
     /// that many keys from its arrival to the screen showing the
