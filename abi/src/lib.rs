@@ -722,6 +722,22 @@ pub mod call {
     /// So ppoll's and pselect's promise - a signal let in by their mask
     /// is never waited through - holds (TheJat-WSL's mail 283).
     pub const OBJECT_WAIT_UNLESS: u64 = 101;
+    /// channel_reply_receive(handle, request, reply_end) - a server's
+    /// answer and its wait for the next request in one call (K251, as
+    /// seL4's ReplyRecv): sends on `reply_end` (SEND), then waits for the
+    /// next message at `handle` (RECEIVE), as channel_send and then
+    /// channel_receive would. A `reply_end` of 0 sends nothing: only the
+    /// receive. `request` points at REPLY_RECEIVE_REQUEST_WORDS u64s:
+    /// channel_call's nine - the answer's data and handles, the buffer
+    /// for the next request and its handles, a deadline (a tick count,
+    /// or wait::FOREVER) - then one the program sets to 1 and the kernel
+    /// writes 0 to if the answer was not sent (its handles then still
+    /// the program's). Nothing is written when it was: a word the
+    /// program unmapped can only err on "sent". A send that fails waits
+    /// for nothing and returns its error. Returns as channel_receive.
+    /// The answer wakes its caller onto this CPU (K199) and the request
+    /// taken lends its sender's priority (K65), as a send and a receive.
+    pub const CHANNEL_REPLY_RECEIVE: u64 = 102;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -842,7 +858,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = OBJECT_WAIT_UNLESS;
+    pub const LAST: u64 = CHANNEL_REPLY_RECEIVE;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -2517,6 +2533,10 @@ pub const CALL_REQUEST_WORDS: usize = 9;
 /// The u64s channel_call_reply's request is made of: channel_call's,
 /// and the word the kernel writes to say whether it was sent.
 pub const CALL_REPLY_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
+/// The u64s channel_reply_receive's request is made of (K251):
+/// channel_call's, and the word the kernel writes 0 to if the answer was
+/// not sent.
+pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 /// Most handles in one message.
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.

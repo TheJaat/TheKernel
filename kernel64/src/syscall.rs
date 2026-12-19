@@ -160,6 +160,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::OBJECT_WAIT_UNLESS => ipc::object_wait_unless(args[0], args[1], args[2]),
             call::CHANNEL_CALL => ipc::call(args[0], args[1]),
             call::CHANNEL_CALL_REPLY => ipc::call_reply(args[0], args[1], args[2]),
+            call::CHANNEL_REPLY_RECEIVE => ipc::reply_receive(args[0], args[1], args[2]),
             call::CONSOLE_HANDOVER => console_handover(args[0], args[1], args[2]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
             call::MEMORY_COMPOSE => ipc::memory_compose(args[0], args[1]),
@@ -255,6 +256,7 @@ fn allocates(number: u64) -> bool {
             | call::CHANNEL_SEND
             | call::CHANNEL_CALL
             | call::CHANNEL_CALL_REPLY
+            | call::CHANNEL_REPLY_RECEIVE
             | call::PORT_CREATE
             | call::PORT_BIND
             | call::HANDLE_DUPLICATE

@@ -132,7 +132,34 @@ struct Waiting {
     priority: Option<i8>,
     /// And its sender's scheduling context (K98).
     client: Option<Arc<kernel64::policy::SchedContext>>,
+    /// How many handles a message may bring (K251): the receiver's
+    /// buffer for their numbers holds this many (at most CARRIED_MAX).
+    handle_capacity: u8,
+    /// What a sender moved here with its message, if it has handles
+    /// (K251, step 2). Boxed: a channel's state holds two `Waiting`s,
+    /// and a channel must stay a small block of the kernel's heap.
+    parked: Option<alloc::boxed::Box<Parked>>,
 }
+
+/// A message's handles, sent straight to a waiting receiver (K251).
+struct Parked {
+    /// For the receiver to install: only it adds to its own table.
+    /// Counted in `Shared::carried`, and followed by `reaches`, while
+    /// they wait here, as in an inbox (K66).
+    carried: Vec<Capability>,
+    /// The message's bytes, still counted against its sender (K103)
+    /// until the receiver has installed its handles: put back in the
+    /// inbox (`Channel::put_back`), it is a queued message again.
+    charge: account::Charge,
+}
+
+/// A channel - its `Shared`, behind an `Arc` - is one of the kernel
+/// heap's small blocks, 512 bytes at most (heap's magazines, K200): one
+/// is made and freed for every answer channel of init's shape. At 536
+/// bytes (k251-1's first `Waiting`, its parked handles not boxed) every
+/// channel_create went to the slower allocator: a round trip in init's
+/// shape took about 600 ns longer.
+const _: () = assert!(core::mem::size_of::<Shared>() + 2 * core::mem::size_of::<usize>() <= 512);
 
 /// A channel's state: its messages, and who waits at each end with a
 /// buffer (K62). Behaves as the channel itself otherwise.
@@ -327,11 +354,13 @@ fn reaches(from: &Arc<Shared>, to: &Arc<Shared>) -> bool {
             continue;
         }
         let state = channel.state.lock();
-        for message in state.queued() {
-            for (object, _) in &message.handles {
-                if let Object::Channel(end) = object {
-                    next.push(Arc::clone(&end.shared));
-                }
+        // Ends in its inboxes, and those a sender parked with a receiver
+        // (K251): the receiver puts them in its inbox if it cannot take
+        // them, so they count as there.
+        let parked = state.waiting.iter().flatten().filter_map(|waiting| waiting.parked.as_ref()).flat_map(|parked| parked.carried.iter());
+        for (object, _) in state.queued().flat_map(|message| message.handles.iter()).chain(parked) {
+            if let Object::Channel(end) = object {
+                next.push(Arc::clone(&end.shared));
             }
         }
     }
@@ -350,9 +379,10 @@ impl Drop for ChannelEnd {
             let mut state = self.shared.state.lock();
             (state.close(self.end), state.waiting[self.end].take())
         };
+        let parked = waiting.as_ref().and_then(|waiting| waiting.parked.as_ref()).map_or(0, |parked| ends_in(&parked.carried));
         drop(waiting);
         let ends: usize = unread.iter().map(|m| ends_in(&m.handles)).sum();
-        self.shared.carried.fetch_sub(ends, Ordering::Relaxed);
+        self.shared.carried.fetch_sub(ends + parked, Ordering::Relaxed);
         self.shared.readable_now(peer(self.end));
         // A send to a closed end fails at once: no longer a wait.
         self.shared.writable_now(peer(self.end));
@@ -401,15 +431,53 @@ fn me() -> Result<Arc<process::Process>, Error> {
     process::current().ok_or(Error::InvalidHandle)
 }
 
-/// `N` u64s from user memory, kept on the stack: a call's request is read
-/// with one allocation, not two (K251).
+/// `N` u64s from user memory, read straight onto the stack: a call's
+/// request with no allocation (K251).
 fn words_from_user<const N: usize>(pointer: u64) -> Result<[u64; N], Error> {
-    let bytes = process::copy_from_user(pointer, N as u64 * 8)?;
     let mut words = [0u64; N];
-    for (word, b) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
-        *word = u64::from_le_bytes(*b);
+    // SAFETY: `words` is this frame's, N * 8 bytes the kernel may write,
+    // for the whole call.
+    unsafe { process::copy_from_user_to(pointer, words.as_mut_ptr().cast::<u8>(), N * 8)? };
+    for word in &mut words {
+        *word = u64::from_le(*word);
     }
     Ok(words)
+}
+
+/// The smallest message with handles sent straight to a waiting
+/// receiver (K251, `send_carrying`); a smaller one is queued. Measured
+/// (`ipcbench`, init's shape, KVM; k251-1's journal): straight to it, a
+/// 16-byte request with its answer end took about 350 ns longer than
+/// queued, a 4 KiB one 16% less and a 16 KiB one 35% less - the copy
+/// and the allocation saved grow with the bytes, the extra checks and
+/// locks do not.
+const DIRECT_CARRYING_MIN: u64 = 4096;
+
+/// Most handles in one message, as a length.
+const CARRIED_MAX: usize = abi::MESSAGE_HANDLES_MAX as usize;
+
+/// A message's `count` handle numbers from user memory, on the stack
+/// (K251): no Vec for them. `count` at most MESSAGE_HANDLES_MAX.
+fn handle_numbers(pointer: u64, count: u64) -> Result<[Handle; CARRIED_MAX], Error> {
+    let mut numbers = [0 as Handle; CARRIED_MAX];
+    let count = usize::try_from(count).ok().filter(|&count| count <= CARRIED_MAX).ok_or(Error::InvalidArgument)?;
+    if count > 0 {
+        // SAFETY: as in `words_from_user`: count * 8 bytes of `numbers`.
+        unsafe { process::copy_from_user_to(pointer, numbers.as_mut_ptr().cast::<u8>(), count * 8)? };
+    }
+    for number in &mut numbers {
+        *number = u64::from_le(*number);
+    }
+    Ok(numbers)
+}
+
+/// The channels whose ends are among `numbers`, as `table` has them:
+/// what a message carrying them would make reachable (K66).
+fn travelling<'a>(table: &'a kernel64::cap::CapTable<Object>, numbers: &'a [Handle]) -> impl Iterator<Item = &'a Arc<Shared>> + 'a {
+    numbers.iter().filter_map(|&h| match table.get(h, Rights(0)) {
+        Ok(Object::Channel(other)) => Some(&other.shared),
+        _ => None,
+    })
 }
 
 fn handles_from_user(pointer: u64, count: u64) -> Result<Vec<Handle>, Error> {
@@ -462,11 +530,17 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     // A request that lends its priority charges its server's time to
     // the caller's budget, if it runs on one (K98).
     let client = priority.and_then(|_| crate::threads::current_context());
-    // One copy (K62): a message with no handles, to a receiver already
-    // waiting with room, goes straight from this process's memory into
-    // its buffer - no queue, nothing allocated. Anything else, or if the
-    // copy cannot be made, is queued as before.
-    if count == 0 {
+    // Its handles' numbers read once, onto the stack (K251).
+    let numbers = handle_numbers(handles, count)?;
+    let numbers = &numbers[..count as usize];
+    // One copy (K62): a message to a receiver already waiting with room
+    // goes straight from this process's memory into its buffer - no
+    // queue, no kernel buffer between. With handles too, from 4 KiB up
+    // (K251, DIRECT_CARRYING_MIN): they are moved to the receiver's place
+    // for it to install. Anything else, or if the copy cannot be made,
+    // is queued as before - and anything refused is refused there, the
+    // same whichever way.
+    if numbers.is_empty() || length >= DIRECT_CARRYING_MIN {
         // Borrowed when known: no reference counted up and down again.
         let looked_up;
         let end = match known {
@@ -476,14 +550,17 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
                 looked_up.as_ref()
             }
         };
-        if let Some(sent) = end.and_then(|end| send_direct(end, data, length, priority, client.clone(), answering)) {
+        let sent = end.and_then(|end| match numbers.is_empty() {
+            true => send_direct(end, data, length, priority, client.clone(), answering),
+            false => send_carrying(end, numbers, data, length, priority, client.clone(), answering),
+        });
+        if let Some(sent) = sent {
             return sent;
         }
     }
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
     let data = process::copy_from_user(data, length)?;
-    let to_move = handles_from_user(handles, count)?;
 
     let process = me()?;
     let mut table = process.handles.lock();
@@ -493,21 +570,14 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     // A message's handles are counted where they came from.
     let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length).ok_or(Error::OutOfMemory)?;
     // A channel end may not travel where it would close a cycle (K66).
-    let travelling: Vec<Arc<Shared>> = to_move
-        .iter()
-        .filter_map(|&h| match table.get(h, Rights(0)) {
-            Ok(Object::Channel(other)) => Some(Arc::clone(&other.shared)),
-            _ => None,
-        })
-        .collect();
-    let nesting = (!travelling.is_empty()).then(|| NESTING.lock());
-    if travelling.iter().any(|other| reaches(other, &end.shared)) {
+    let nesting = travelling(&table, numbers).next().is_some().then(|| NESTING.lock());
+    if travelling(&table, numbers).any(|other| reaches(other, &end.shared)) {
         return Err(Error::InvalidArgument);
     }
     let mut state = end.shared.state.lock();
     // Every check before anything moves: after this point nothing fails.
     state.can_send(end.end)?;
-    let moved = table.remove_all(&to_move, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
+    let moved = table.remove_all(numbers, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
     end.shared.carried.fetch_add(ends_in(&moved), Ordering::Relaxed);
     if state.send(end.end, Message { data, handles: moved, charge: Some(charge), priority, client }).is_err() {
         unreachable!("can_send said yes");
@@ -561,6 +631,85 @@ fn send_direct(
         }
     }
     copied.ok()?;
+    crate::tracing::point(abi::trace::kind::SEND, length);
+    end.shared.readable_after_send(to, priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
+    Some(Ok(0))
+}
+
+/// `send_direct` for a message with handles (K251, step 2): its bytes
+/// copied once, straight into a waiting receiver's buffer, and its
+/// handles moved from the sender's table to the receiver's place, where
+/// the receiver installs them. Some(Ok) if it went, None to queue it:
+/// the queued path makes every check again and gives any refusal, so a
+/// refusal is the same whichever way.
+///
+/// Every check a queued send makes is made here too, as the handles
+/// move, under the same locks in the same order (the handle table,
+/// NESTING, the channel); the handles' rights also before the copy. No
+/// lock is held during the copy: it may have to tell every CPU to forget
+/// a page, and a CPU spinning on NESTING with its interrupts off would
+/// never answer.
+fn send_carrying(
+    end: &Arc<ChannelEnd>,
+    numbers: &[Handle],
+    data: u64,
+    length: u64,
+    priority: Option<i8>,
+    client: Option<Arc<kernel64::policy::SchedContext>>,
+    answering: bool,
+) -> Option<Result<u64, Error>> {
+    let to = peer(end.end);
+    let process = me().ok()?;
+    let may_move = |o: &Object| !end.same_channel(o);
+    // The handles' rights, before the copy: a message refused for them
+    // is not copied. (The cycle check (K66) is made once, as they move:
+    // a send it refuses - a program's mistake - leaves its bytes in the
+    // receiver's buffer, never received.)
+    process.handles.lock().check_all(numbers, Rights(rights::TRANSFER), may_move).ok()?;
+    // Counted against the sender, as a queued message's (K103), until the
+    // receiver has taken it: refused at the limit by the queued path.
+    let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length)?;
+    // The receiver, claimed: nobody else copies into it meanwhile.
+    let (receiver, buffer) = {
+        let mut state = end.shared.state.lock();
+        if state.can_send(end.end).is_err() || state.peek(to) != Ok(None) {
+            return None;
+        }
+        let waiting = state.waiting[to]
+            .as_mut()
+            .filter(|w| !w.busy && w.delivered.is_none() && length <= w.capacity && numbers.len() <= w.handle_capacity as usize)?;
+        // A thread of this same process: `copy_between` copies only
+        // between two, so queued at once.
+        if Arc::ptr_eq(&waiting.process, &process) {
+            return None;
+        }
+        waiting.busy = true;
+        (Arc::clone(&waiting.process), waiting.buffer)
+    };
+    let copied = process::copy_between(&receiver, buffer, data, length).is_ok();
+    if copied {
+        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::COPIED);
+    }
+    let mut table = process.handles.lock();
+    let nesting = travelling(&table, numbers).next().is_some().then(|| NESTING.lock());
+    let cycle = copied && travelling(&table, numbers).any(|other| reaches(other, &end.shared));
+    let mut state = end.shared.state.lock();
+    // Gone if its end closed meanwhile: the queued path says PeerClosed.
+    let waiting = state.waiting[to].as_mut()?;
+    waiting.busy = false;
+    if !copied || cycle {
+        return None;
+    }
+    let moved = table.remove_all(numbers, Rights(rights::TRANSFER), may_move).ok()?;
+    end.shared.carried.fetch_add(ends_in(&moved), Ordering::Relaxed);
+    waiting.delivered = Some(length);
+    waiting.priority = priority;
+    waiting.client = client;
+    waiting.parked = Some(alloc::boxed::Box::new(Parked { carried: moved, charge }));
+    drop(state);
+    drop(nesting);
+    drop(table);
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(to, priority, answering);
     crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
@@ -632,6 +781,39 @@ pub fn call_reply(handle: Handle, request: u64, reply: Handle) -> Result<u64, Er
     receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)))
 }
 
+/// call::CHANNEL_REPLY_RECEIVE (K251): a server's answer sent on
+/// `reply_end` (0: none), then its wait for the next request at
+/// `handle` - its send and its receive in one call, as seL4's ReplyRecv.
+/// Both handles looked up under one lock of the table; the answer sent
+/// first, as a send would, and a receive end that fails its lookup then
+/// fails the call after the answer went, as a receive after a send
+/// would. A send that fails writes 0 in the request's tenth word and
+/// waits for nothing.
+pub fn reply_receive(handle: Handle, request: u64, reply_end: Handle) -> Result<u64, Error> {
+    let words = words_from_user::<{ abi::CALL_REQUEST_WORDS }>(request)?;
+    let sent_at = request + abi::CALL_REQUEST_WORDS as u64 * 8;
+    let process = me()?;
+    let (answer_to, receive_at) = {
+        let table = process.handles.lock();
+        let channel = |h: Handle, needed: u32| table.get(h, Rights(needed)).and_then(Object::channel).cloned();
+        ((reply_end != 0).then(|| channel(reply_end, rights::SEND)), channel(handle, rights::RECEIVE))
+    };
+    if let Some(answer_to) = answer_to {
+        // A plain send: it lends nothing, and as the answer of a thread
+        // serving a call it wakes its caller onto this CPU (K199).
+        let sent = answer_to.and_then(|end| send_lending(reply_end, words[0], words[1], words[2], words[3], None, Some((&process, &end))));
+        if let Err(error) = sent {
+            let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
+            return Err(error);
+        }
+    }
+    let end = receive_at?;
+    let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
+    // The next request: served at its sender's priority (K65), as a
+    // receive's.
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, true, Some((&process, &end)))
+}
+
 /// A receive that gives up with TimedOut at tick `deadline`, if any.
 fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
     receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None)
@@ -660,7 +842,7 @@ fn receive_serving(
             (&looked_up.0, &looked_up.1)
         }
     };
-    loop {
+    'receive: loop {
         // Nothing here yet: say where a message may go (K62), so that a
         // sender can copy it straight into the buffer - if nobody else
         // waits at this end already.
@@ -668,7 +850,17 @@ fn receive_serving(
             let mut state = end.shared.state.lock();
             let free = matches!(state.peek(end.end), Ok(None)) && state.waiting[end.end].is_none();
             if free {
-                state.waiting[end.end] = Some(Waiting { process: Arc::clone(&process), buffer, capacity, busy: false, delivered: None, priority: None, client: None });
+                state.waiting[end.end] = Some(Waiting {
+                    process: Arc::clone(process),
+                    buffer,
+                    capacity,
+                    busy: false,
+                    delivered: None,
+                    priority: None,
+                    client: None,
+                    handle_capacity: handle_capacity.min(CARRIED_MAX as u64) as u8,
+                    parked: None,
+                });
             }
             free
         };
@@ -731,17 +923,59 @@ fn receive_serving(
                         crate::threads::yield_now();
                     }
                     Some(w) if w.delivered.is_some() => {
-                        let (length, sender) = (w.delivered.unwrap_or(0), w.priority);
-                        let client = state.waiting[end.end].take().and_then(|w| w.client);
+                        let Some(Waiting { delivered, priority: sender, client, parked, .. }) = state.waiting[end.end].take() else { unreachable!("just seen") };
                         drop(state);
+                        let (carried, charge) = match parked {
+                            Some(parked) => (parked.carried, Some(parked.charge)),
+                            None => (Vec::new(), None),
+                        };
+                        let length = delivered.unwrap_or(0);
+                        let count = carried.len();
+                        // Handles a sender moved here (K251): installed
+                        // in this process's table, their numbers written
+                        // to its buffer - or, with no room for them or no
+                        // buffer to write to, the message put back in
+                        // the inbox, its next, for the queued path to
+                        // take or refuse as it would have.
+                        let mut numbers = [0u8; CARRIED_MAX * 8];
+                        if count > 0 {
+                            let ends = ends_in(&carried);
+                            let mut table = process.handles.lock();
+                            if table.room() >= count && matches!(process::writable_now(handles, count as u64 * 8), Ok(true)) {
+                                for (n, (object, rights)) in carried.into_iter().enumerate() {
+                                    let number = table.insert(object, rights).expect("room checked");
+                                    numbers[n * 8..n * 8 + 8].copy_from_slice(&number.to_le_bytes());
+                                }
+                                drop(table);
+                                end.shared.carried.fetch_sub(ends, Ordering::Relaxed);
+                            } else {
+                                drop(table);
+                                match process::copy_from_user(buffer, length) {
+                                    Ok(data) => {
+                                        // Its ends still counted: in the inbox now.
+                                        end.shared.state.lock().put_back(end.end, Message { data, handles: carried, charge, priority: sender, client });
+                                        continue 'receive;
+                                    }
+                                    Err(error) => {
+                                        end.shared.carried.fetch_sub(ends, Ordering::Relaxed);
+                                        bury([Message { data: Vec::new(), handles: carried, charge, priority: None, client: None }]);
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                        }
+                        drop(charge);
                         // Served at its sender's priority, as a queued
                         // message is (K65) - with no lock held.
                         if serving {
                             crate::threads::serve_at(sender, client);
                         }
                         end.shared.writable_now(peer(end.end));
+                        if count > 0 {
+                            process::copy_to_user(handles, &numbers[..count * 8])?;
+                        }
                         crate::tracing::point(abi::trace::kind::RECEIVE, length);
-                        return Ok(length);
+                        return Ok(length | (count as u64) << 32);
                     }
                     _ => {
                         state.waiting[end.end] = None;
@@ -756,7 +990,7 @@ fn receive_serving(
         let mut state = end.shared.state.lock();
         // Someone else holding this end may have taken it meanwhile (and
         // the loan its wake-up came with is given back above).
-        let Some((length, count)) = state.peek(end.end)? else { continue };
+        let Some((length, count)) = state.peek(end.end)? else { continue 'receive };
         if length as u64 > capacity || count as u64 > handle_capacity {
             return Err(Error::BufferTooSmall);
         }
@@ -769,7 +1003,7 @@ fn receive_serving(
             drop(table);
             process::check_writable_waiting(buffer, length as u64)?;
             process::check_writable_waiting(handles, count as u64 * 8)?;
-            continue;
+            continue 'receive;
         }
         if table.room() < count {
             return Err(Error::TooManyHandles);
@@ -781,11 +1015,12 @@ fn receive_serving(
         end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
         // Room for one more: who waits to send to this end (K64).
         end.shared.writable_now(peer(end.end));
-        let installed: Vec<Handle> = message
-            .handles
-            .into_iter()
-            .map(|(object, rights)| table.insert(object, rights).expect("room checked"))
-            .collect();
+        // Their numbers on the stack (K251): no Vec.
+        let mut numbers = [0u8; CARRIED_MAX * 8];
+        for (n, (object, rights)) in message.handles.into_iter().enumerate() {
+            let number = table.insert(object, rights).expect("room checked");
+            numbers[n * 8..n * 8 + 8].copy_from_slice(&number.to_le_bytes());
+        }
         drop(table);
         // Served at its sender's priority, if that is more important
         // than this thread's own (K65) - with no lock held.
@@ -793,7 +1028,7 @@ fn receive_serving(
             crate::threads::serve_at(sender, client);
         }
         process::copy_to_user(buffer, &message.data)?;
-        process::copy_to_user(handles, &handles_to_bytes(&installed))?;
+        process::copy_to_user(handles, &numbers[..count * 8])?;
         crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
         return Ok(length as u64 | (count as u64) << 32);
     }

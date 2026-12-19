@@ -188,6 +188,15 @@ impl<T> CapTable<T> {
         needed: Rights,
         allowed: impl Fn(&T) -> bool,
     ) -> Result<Vec<(T, Rights)>, Error> {
+        self.check_all(handles, needed, allowed)?;
+        Ok(handles.iter().map(|&h| self.remove(h).expect("checked")).collect())
+    }
+
+    /// `remove_all`'s checks, and nothing removed: Ok if `remove_all`
+    /// with the same arguments would remove them all now (K251: a
+    /// message's handles checked before its bytes are copied straight to
+    /// its receiver).
+    pub fn check_all(&self, handles: &[Handle], needed: Rights, allowed: impl Fn(&T) -> bool) -> Result<(), Error> {
         for (n, &handle) in handles.iter().enumerate() {
             if !allowed(self.get(handle, needed)?) {
                 return Err(Error::InvalidArgument);
@@ -196,7 +205,7 @@ impl<T> CapTable<T> {
                 return Err(Error::InvalidArgument);
             }
         }
-        Ok(handles.iter().map(|&h| self.remove(h).expect("checked")).collect())
+        Ok(())
     }
 
     /// Whether any handle's object and rights pass `test` - the debugger's
@@ -393,6 +402,27 @@ mod tests {
         assert_eq!(moved, vec![("b", Rights::ALL), ("a", Rights::ALL)]);
         assert_eq!(t.len(), 1);
         assert_eq!(t.get(a, Rights(0)), Err(Error::InvalidHandle));
+    }
+
+    #[test]
+    fn checking_several_handles_says_what_moving_them_would_and_moves_none() {
+        let mut t = table();
+        let a = t.insert("a", Rights::ALL).unwrap();
+        let b = t.insert("b", Rights::ALL).unwrap();
+        let weak = t.insert("weak", Rights(SEND)).unwrap();
+        let transfer = Rights(TRANSFER);
+        for (handles, refused) in [
+            (&[a, 12345][..], Some(Error::InvalidHandle)),
+            (&[a, weak][..], Some(Error::AccessDenied)),
+            (&[a, a][..], Some(Error::InvalidArgument)),
+            (&[b, a][..], None),
+            (&[][..], None),
+        ] {
+            assert_eq!(t.check_all(handles, transfer, |_| true).err(), refused, "{handles:?}");
+            assert_eq!(t.len(), 3, "nothing moved by a check");
+        }
+        assert_eq!(t.check_all(&[a, b], transfer, |o| *o != "b"), Err(Error::InvalidArgument));
+        assert!(t.remove_all(&[b, a], transfer, |_| true).is_ok(), "what the check passed moves");
     }
 
     #[test]
