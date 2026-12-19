@@ -730,27 +730,35 @@ fn send_carrying(
     let nesting = travelling(&table, numbers).next().is_some().then(|| NESTING.lock());
     let cycle = travelling(&table, numbers).any(|other| reaches(other, &end.shared));
     let mut state = end.shared.state.lock();
-    // Gone if its end closed meanwhile: the queued path says PeerClosed.
-    let waiting = state.waiting[to].as_mut()?;
-    waiting.busy = false;
-    // A receiver beginning to end: its table is closed, or about to be
-    // (`Process::close_all_handles`, after the flag): nothing put in it.
-    if cycle || theirs.room() < numbers.len() || receiver.must_stop() {
-        return None;
-    }
-    let moved = table.remove_all(numbers, Rights(rights::TRANSFER), may_move).ok()?;
-    let mut installed = Installed { numbers: [0; CARRIED_MAX], count: moved.len() };
-    for (n, (object, rights)) in moved.into_iter().enumerate() {
-        installed.numbers[n] = theirs.insert(object, rights).expect("room checked");
-    }
-    waiting.delivered = Some(length);
-    waiting.priority = priority;
-    waiting.client = client;
-    waiting.installed = Some(alloc::boxed::Box::new(installed));
+    let delivered = 'commit: {
+        // Gone if its end closed meanwhile: the queued path says PeerClosed.
+        let Some(waiting) = state.waiting[to].as_mut() else { break 'commit false };
+        waiting.busy = false;
+        // A receiver beginning to end: its table is closed, or about to
+        // be (`Process::close_all_handles`, after the flag): nothing put
+        // in it.
+        if cycle || theirs.room() < numbers.len() || receiver.must_stop() {
+            break 'commit false;
+        }
+        let Ok(moved) = table.remove_all(numbers, Rights(rights::TRANSFER), may_move) else { break 'commit false };
+        let mut installed = Installed { numbers: [0; CARRIED_MAX], count: moved.len() };
+        for (n, (object, rights)) in moved.into_iter().enumerate() {
+            installed.numbers[n] = theirs.insert(object, rights).expect("room checked");
+        }
+        waiting.delivered = Some(length);
+        waiting.priority = priority;
+        waiting.client = client;
+        waiting.installed = Some(alloc::boxed::Box::new(installed));
+        true
+    };
+    // Let go in the order taken backwards, whichever way it went.
     drop(state);
     drop(nesting);
     drop(theirs);
     drop(table);
+    if !delivered {
+        return None;
+    }
     drop(charge);
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(to, priority, answering);
@@ -998,7 +1006,27 @@ fn receive_serving(
                             for (n, number) in installed.numbers[..count].iter().enumerate() {
                                 bytes[n * 8..n * 8 + 8].copy_from_slice(&number.to_le_bytes());
                             }
-                            process::copy_to_user(handles, &bytes[..count * 8])?;
+                            // Written last, as a queued receive does. A page
+                            // that needs waiting for (a frame, its pager)
+                            // is waited for, with no lock held, and the
+                            // numbers written again. If they still cannot be
+                            // (the program made its buffer unwritable while
+                            // it waited), the handles are closed, as the
+                            // program would close them: it never learns
+                            // their numbers. By number - a slot reused
+                            // meanwhile has another generation, and is not
+                            // closed.
+                            let numbers = &bytes[..count * 8];
+                            let written = process::copy_to_user(handles, numbers).or_else(|_| {
+                                process::check_writable_waiting(handles, numbers.len() as u64)?;
+                                process::copy_to_user(handles, numbers)
+                            });
+                            if let Err(error) = written {
+                                for &number in &installed.numbers[..count] {
+                                    let _ = close(number);
+                                }
+                                return Err(error);
+                            }
                         }
                         crate::tracing::point(abi::trace::kind::RECEIVE, length);
                         return Ok(length | (count as u64) << 32);
