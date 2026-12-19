@@ -71,14 +71,17 @@ grep -aE "displayescape: |\[display\] (input method|window [0-9]+ (is|wants to b
 said '\[display\] window [0-9]+ "victim" opened' "displayescape did not open its victim (no window server?)"
 VICTIM=$(grep -aoE '\[display\] window [0-9]+ "victim" opened' "$LOG" | tail -n 1 | sed 's/.*window \([0-9]*\) .*/\1/')
 said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "the attacker did not get the input method's role"
-said "displayescape: the input method, waiting $WAIT ticks" "displayescape did not wait for Ctrl+Space"
+# displayescape's own lines are judged as its log gives them
+# (`[displayescape] ...`): on AArch64, with a screen, its standard output
+# is in term's window, and only the log is on the serial line.
+said "\\[displayescape\\] displayescape: the input method, waiting $WAIT ticks" "displayescape did not wait for Ctrl+Space"
 said "\\[display\\] input method on, typing into window $VICTIM\b" "Ctrl+Space did not turn the input method on into the victim's window ($VICTIM)"
 said "\\[display\\] input method off, typing into window $VICTIM\b" "Ctrl+Space did not turn the input method off again"
 ! grep -aq "displayescape: the input method was not turned on and off" "$LOG" || fail "displayescape did not see the input method turned on and off"
 said "\\[display\\] window [0-9]+, the input method, typed [0-9]+ bytes with no key of the user's to answer: refused" \
     "the display did not refuse what the input method typed with no key to answer (ime-credit-1)"
-said "displayescape: Commit as the input method, no key to answer: refused" "the input method's Commits were not judged refused"
-said "displayescape: [0-9]+ attempts \\(and $ROUNDS random messages\\), every one refused; the window server still serves" \
+said "\\[displayescape\\] displayescape: Commit as the input method, no key to answer: refused" "the input method's Commits were not judged refused"
+said "\\[displayescape\\] displayescape: [0-9]+ attempts \\(and $ROUNDS random messages\\), every one refused; the window server still serves" \
     "displayescape did not finish clean"
 said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "displayescape: [0-9]+ attempts" "$LOG"
