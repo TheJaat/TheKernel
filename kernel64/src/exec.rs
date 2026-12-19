@@ -423,6 +423,34 @@ pub fn stays_stopped(stop: bool, must_stop: bool) -> bool {
     stop && !must_stop
 }
 
+/// Who lets go of a handle with DEBUG to a process (K142).
+pub enum LettingGo {
+    /// A process: closing the handle, or ending with it (`debug::closed`,
+    /// `debug::ended`).
+    Holder(u64),
+    /// Nobody: the handle was in a message nobody received, buried with
+    /// the channel end it waited at (debug-buried-1).
+    Buried,
+}
+
+/// Whether letting go of a handle with DEBUG lets go of the debugging
+/// (K142): only of a process attached; by its debugger (whoever last
+/// used the call), or by anyone while none has claimed it yet (a
+/// process started stopped, `debug::stop_at_entry`: its handle is passed
+/// on, and the first to use it is its debugger). A handle buried unread
+/// lets go only of an unclaimed one: its debugger, if any, may still
+/// hold another handle, and is let go of at its own close or end. Unless
+/// it did let go here, a child started stopped whose handle was in an
+/// unread answer stayed stopped before its first instruction for ever
+/// (TheJat-WSL, mails 328, 329: libc-drain-1, start-drain-1).
+pub fn lets_go(attached: bool, debugger: u64, who: LettingGo) -> bool {
+    attached
+        && match who {
+            LettingGo::Holder(pid) => debugger == pid || debugger == 0,
+            LettingGo::Buried => debugger == 0,
+        }
+}
+
 /// What a handle given as an exec's ticket holds (J57), as PREPARE's
 /// init half sees it.
 pub enum Held<P> {
@@ -877,6 +905,22 @@ mod tests {
         assert!(stays_stopped(true, false));
         assert!(!stays_stopped(true, true), "let go for the exec, or a kill");
         assert!(!stays_stopped(false, false));
+    }
+
+    #[test]
+    fn a_buried_debug_handle_lets_go_of_an_unclaimed_process_only() {
+        // Unclaimed (started stopped, debugger 0): whoever lets go frees
+        // it - a holder, or a message buried unread (debug-buried-1).
+        assert!(lets_go(true, 0, LettingGo::Buried), "a stopped child's handle buried: let go");
+        assert!(lets_go(true, 0, LettingGo::Holder(5)));
+        // Claimed: only its debugger lets go; a buried handle does not
+        // (the debugger may hold another).
+        assert!(lets_go(true, 7, LettingGo::Holder(7)));
+        assert!(!lets_go(true, 7, LettingGo::Holder(5)));
+        assert!(!lets_go(true, 7, LettingGo::Buried));
+        // Not attached: nothing to let go of.
+        assert!(!lets_go(false, 0, LettingGo::Buried));
+        assert!(!lets_go(false, 0, LettingGo::Holder(0)));
     }
 
     #[test]

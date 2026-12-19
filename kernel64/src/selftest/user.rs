@@ -202,7 +202,9 @@ pub fn files() {
 /// The debugger's use of the CPU (K262): `stepcheck`, given a launcher,
 /// starts `stepee` stopped and single-steps it - over a system call, a
 /// page fault, into a signal's handler - stops it at a watchpoint and a
-/// hardware breakpoint, refuses bad slots, and detaches mid-step; its
+/// hardware breakpoint, refuses bad slots, detaches mid-step, and sees
+/// a stopped program let go when its handle with DEBUG is buried
+/// unread (debug-buried-1); its
 /// exit code is a bit for each check that failed (stepcheck.rs). A
 /// failure is said, as FAILED, and the boot goes on: the boot tests
 /// look for the line.
@@ -245,7 +247,7 @@ pub fn debugger() {
         Some(0) => kprintln!(
             "[selftest] debugger: entry stop, thread ids, single steps (over a system call, a page fault, into a signal's handler), \
              a watchpoint, a hardware breakpoint, a read watch on mov ss's word, bad slots refused, detached mid-step, \
-             the load bias of two starts (IMAGES)"
+             the load bias of two starts (IMAGES), a stopped program let go when its handle with DEBUG was buried unread"
         ),
         code => kprintln!("[selftest] debugger: FAILED - stepcheck's checks {code:?} (bits: stepcheck.rs)"),
     }

@@ -383,7 +383,10 @@ fn bury(messages: impl IntoIterator<Item = Message<Capability>>) {
         loop {
             let next = GRAVEYARD.lock().pop();
             match next {
-                Some(message) => drop(message), // may bury more
+                Some(message) => {
+                    let_go_of_debugging(&message.handles);
+                    drop(message); // may bury more
+                }
                 None => break,
             }
         }
@@ -392,6 +395,34 @@ fn bury(messages: impl IntoIterator<Item = Message<Capability>>) {
         // DRAINING still set and left it to us.
         if GRAVEYARD.lock().is_empty() {
             return;
+        }
+    }
+}
+
+/// A buried message's handles are dropped, not closed: `close`'s hook
+/// for a process handle with DEBUG (`debug::closed`) is never reached,
+/// and the process's end (`debug::ended`) sees only its own table. So a
+/// child started stopped whose handle was in an unread answer (init's,
+/// to whoever asked for it) stayed stopped before its first instruction
+/// for ever, held by nobody (TheJat-WSL, mails 328, 329: fixed in libc's
+/// `ask_init` by libc-drain-1 and in `taaj::start` by start-drain-1, for
+/// those two callers only). Here for every message buried: the handle
+/// lets go of the debugging as a close would (debug-buried-1). Called
+/// after the graveyard's lock is let go, as the message's own drop is:
+/// what `debug::detach` takes - the process's debug lock, the
+/// debuggers' wait queue, the log - are leaves, held by nothing that
+/// drops a channel end. (The one bury under a channel's lock, a refused
+/// `kernel_send`, carries the kernel's own objects: never a process.)
+/// No recursion: a channel end in the message, buried in turn, goes on
+/// the graveyard's pile, and is looked at when popped. Every other kind of
+/// object does all of its letting go in its `Drop`; DEBUG is the only
+/// right a close has a hook for.
+fn let_go_of_debugging(handles: &[Capability]) {
+    for (object, rights) in handles {
+        if let Object::Process(target) = object {
+            if rights.contains(Rights(rights::DEBUG)) {
+                crate::debug::buried(target);
+            }
         }
     }
 }
