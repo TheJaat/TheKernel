@@ -460,8 +460,37 @@ if [ -n "${EXPECT:-}" ]; then
             }
             if (logd && fs && driver != "") print (s > 0 ? "the last" : "the first") " ps, through logd, fs and " driver
         }')
+    # And one more (full-1220's night run, boot64-uefi): power's watch
+    # of its settings made late. When settingsd does not answer power's
+    # watch in time at the start, power keeps its defaults and asks again
+    # 2 s later ("looking again"); if the first `ps` falls in between, the
+    # watch's channel - one end in power, one in settingsd - is made
+    # after it. That is let through only as exactly that: the same
+    # processes and threads, one channel more, power and settingsd one
+    # handle more each, nobody else's handles changed but the shell's
+    # (which holds no more channels for it: what it gains is its kept
+    # program images, images-1), and power's "watched again" line
+    # logged between the two `ps`.
+    late_watch=$(tr -d '\r' < "$LOG" | awk '
+        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
+        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
+            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
+        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
+        n == 1 && !inside && /^\[power\] settingsd is back: power\.\* watched again/ { again = 1 }
+        END {
+            if (n < 2 || sum[1] != sum[n] || channels[n] - channels[1] != 1 || !again) exit
+            for (name in names) {
+                c = handles[n, name] - handles[1, name]
+                if (c == 0 || name == "shell") continue
+                if ((name == "power" || name == "settingsd") && c == 1) { seen[name] = 1; continue }
+                exit
+            }
+            if (seen["power"] && seen["settingsd"]) print "yes"
+        }')
     if [ -n "$in_flight" ]; then
         echo "check-boot: the channels differ by a log write on its way at $in_flight - not a leak"
+    elif [ -n "$late_watch" ]; then
+        echo "check-boot: one channel more - power's watch of its settings, made after the first ps (settingsd answered late) - not a leak"
     elif [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -ne 1 ]; then
         # Both tables, so that the log says whose handles changed: the
         # first `ps` and the last, each process with what it holds
