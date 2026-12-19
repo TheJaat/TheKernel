@@ -126,6 +126,16 @@ impl Srat {
         seen.dedup();
         seen
     }
+
+    /// The domains with processors, each once, in increasing order: the
+    /// ones a thread can run on (slit-balance-2). A domain of memory
+    /// only is left out.
+    pub fn cpu_domain_list(&self) -> Vec<u32> {
+        let mut seen: Vec<u32> = self.processors.iter().map(|&(_, d)| d).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen
+    }
 }
 
 /// What ACPI's SLIT says (K256, slit-1; ACPI 6.5 section 5.2.17): the
@@ -293,6 +303,13 @@ mod tests {
         assert_eq!(srat.domain_of(2), Some(1));
         assert_eq!(srat.domain_of(9), None);
         assert_eq!(srat.domains(), 3);
+        assert_eq!(srat.cpu_domain_list(), alloc::vec![0, 1, 2]);
+        // A domain of memory only (slit-balance-2): a node, but not one
+        // with CPUs.
+        let mut srat = srat;
+        srat.memory.push((0x1_0000_0000, 0x4000_0000, 7));
+        assert_eq!(srat.domain_list(), alloc::vec![0, 1, 2, 7]);
+        assert_eq!(srat.cpu_domain_list(), alloc::vec![0, 1, 2]);
     }
 
     /// A SLIT of `n` localities with these distances (row by row), its

@@ -175,6 +175,9 @@ const NOWHERE: usize = usize::MAX;
 const MAX_NODES: usize = 16;
 /// No node: the end of a `nearer` list.
 const NO_NODE: u8 = u8::MAX;
+/// A node not in another's `nearer` list: its rank in `ranks`, after
+/// every listed node (which rank 1 up to MAX_NODES - 1).
+const UNRANKED: u8 = MAX_NODES as u8;
 
 /// A thread's `kind`: what it is doing as far as choosing is concerned.
 /// Ready and Running are one kind, as in Linux: which of the two a thread
@@ -864,6 +867,15 @@ pub struct Scheduler {
     /// over a row that is all `NO_NODE`: a wake-up meanwhile sees a
     /// shorter list, never a wrong one.
     nearer: [[AtomicU8; MAX_NODES]; MAX_NODES],
+    /// The same lists the other way round (slit-balance-2): `ranks[from]
+    /// [node]` is 1 + `node`'s place in `from`'s `nearer` list (1 the
+    /// nearest), `UNRANKED` (= MAX_NODES) for a node not in it - what
+    /// `closer` ranks it, one load where a scan of the list cost up to
+    /// MAX_NODES. Written with the list, in its order, at boot
+    /// (`set_nearer`): a steal meanwhile sees the ranks of a prefix of
+    /// the list and the rest unranked, as the scan of a shorter list
+    /// gave.
+    ranks: [[AtomicU8; MAX_NODES]; MAX_NODES],
     /// Whether any node has a `nearer` list: only then does a wake-up
     /// read one, so that without a SLIT, or with two nodes (where the
     /// only other node is "the rest" anyway), the search is as before.
@@ -931,6 +943,7 @@ impl Scheduler {
             smt: AtomicBool::new(false),
             numa: AtomicBool::new(false),
             nearer: [const { [const { AtomicU8::new(NO_NODE) }; MAX_NODES] }; MAX_NODES],
+            ranks: [const { [const { AtomicU8::new(UNRANKED) }; MAX_NODES] }; MAX_NODES],
             ladders: AtomicBool::new(false),
             hybrid: AtomicBool::new(false),
             saving: AtomicBool::new(false),
@@ -1051,12 +1064,27 @@ impl Scheduler {
         }
         let kept = nearer.iter().copied().filter(|&n| n < MAX_NODES && n != node);
         let row = &self.nearer[node];
+        // The ranks, worked out first: a node listed twice keeps its
+        // first place, as the scan of the list found it.
+        let mut ranks = [UNRANKED; MAX_NODES];
+        let mut order = [0; MAX_NODES];
         let mut rank = 0;
         for n in kept.take(MAX_NODES - 1) {
             row[rank].store(n as u8, SeqCst);
+            order[rank] = n;
             rank += 1;
+            if ranks[n] == UNRANKED {
+                ranks[n] = rank as u8;
+            }
         }
         row[rank].store(NO_NODE, SeqCst);
+        // Stored in the list's order, then the unlisted ones (only a
+        // second call for the node has any to undo): a reader sees the
+        // ranks of a prefix, as it sees a prefix of `row`.
+        let unlisted = (0..MAX_NODES).filter(|&n| ranks[n] == UNRANKED);
+        for n in order[..rank].iter().copied().chain(unlisted) {
+            self.ranks[node][n].store(ranks[n], SeqCst);
+        }
         self.ladders.store(true, SeqCst);
     }
 
@@ -2518,14 +2546,19 @@ impl Scheduler {
         if from >= MAX_NODES {
             return false;
         }
-        let rank = |c: usize| {
-            let node = self.cpus[c].node.load(SeqCst);
-            if node == from {
-                return 0;
-            }
-            (0..MAX_NODES).map_while(|r| self.nearer(from, r)).position(|n| n == node).map_or(MAX_NODES, |r| r + 1)
-        };
+        let rank = |c: usize| self.rank(from, self.cpus[c].node.load(SeqCst));
         rank(a) < rank(b)
+    }
+
+    /// How near node `node` is to node `from` (below MAX_NODES): 0 for
+    /// `from` itself, 1 up for the nodes of its `nearer` list in turn,
+    /// MAX_NODES for any other - one load of `ranks` (slit-balance-2),
+    /// not a scan of the list for each queue `closer` compares.
+    fn rank(&self, from: usize, node: usize) -> usize {
+        if node == from {
+            return 0;
+        }
+        self.ranks[from].get(node).map_or(MAX_NODES, |r| usize::from(r.load(SeqCst)))
     }
 
     /// CPU `other`'s lock, taken while `held`'s is held: waited for if
@@ -3506,6 +3539,85 @@ mod tests {
         assert_eq!(s.nearer(1, 0), Some(0));
         assert_eq!(s.nearer(1, MAX_NODES - 2), Some(MAX_NODES - 1));
         assert_eq!(s.nearer(1, MAX_NODES - 1), None);
+    }
+
+    /// `rank` by the `ranks` table (slit-balance-2) gives what the scan
+    /// of the `nearer` list gave in slit-balance-1 (`scanned`, its code
+    /// kept here), for every pair of nodes and for nodes past the table,
+    /// on lists from several SLITs: none, two nodes, a ring, asymmetric
+    /// distances, ties, an unreachable node, more nodes than the table,
+    /// a list that keeps one node, one with a node twice, and a node
+    /// told twice, the second list shorter.
+    #[test]
+    fn the_rank_table_ranks_as_the_scan_of_the_list_did() {
+        let scanned = |s: &Scheduler, from: usize, node: usize| {
+            if node == from {
+                return 0;
+            }
+            (0..MAX_NODES).map_while(|r| s.nearer(from, r)).position(|n| n == node).map_or(MAX_NODES, |r| r + 1)
+        };
+        let same = |s: &Scheduler, what: &str| {
+            for from in 0..MAX_NODES {
+                for node in (0..MAX_NODES + 2).chain([usize::MAX]) {
+                    assert_eq!(s.rank(from, node), scanned(s, from, node), "{what}: node {node} from node {from}");
+                }
+            }
+        };
+        // `Slit::nearest_first`'s order: by distance, ties in node order,
+        // unreachable (255) left out.
+        let lists = |slit: &[&[u8]]| -> Vec<Vec<usize>> {
+            (0..slit.len())
+                .map(|from| {
+                    let mut near: Vec<(u8, usize)> = (0..slit.len()).filter(|&to| to != from && slit[from][to] != 255).map(|to| (slit[from][to], to)).collect();
+                    near.sort_by_key(|&(d, _)| d);
+                    near.into_iter().map(|(_, to)| to).collect()
+                })
+                .collect()
+        };
+        let told = |slit: &[&[u8]], what: &str| {
+            let s = Scheduler::new(IDLE);
+            for (node, nearer) in lists(slit).iter().enumerate() {
+                s.set_nearer(node, nearer);
+            }
+            same(&s, what);
+            s
+        };
+        same(&Scheduler::new(IDLE), "no SLIT");
+        let s = told(&[&[10, 20], &[20, 10]], "two nodes");
+        assert!(!s.ladders.load(SeqCst));
+        told(&[&[10, 20, 30, 20], &[20, 10, 20, 30], &[30, 20, 10, 20], &[20, 30, 20, 10]], "a ring");
+        let s = told(&[&[10, 12, 40, 25, 31], &[50, 10, 13, 22, 17], &[21, 33, 10, 16, 40], &[17, 29, 44, 10, 11], &[60, 14, 20, 35, 10]], "asymmetric");
+        assert_eq!((s.rank(0, 1), s.rank(0, 3), s.rank(0, 4), s.rank(0, 2)), (1, 2, 3, 4));
+        assert_eq!((s.rank(1, 2), s.rank(1, 4), s.rank(1, 0)), (1, 2, 4), "node 1's own row, not node 0's read backwards");
+        told(&[&[10, 20, 20, 30], &[20, 10, 30, 20], &[20, 30, 10, 20], &[30, 20, 20, 10]], "ties");
+        let s = told(&[&[10, 20, 255], &[20, 10, 30], &[255, 30, 10]], "an unreachable node");
+        assert_eq!(s.rank(0, 2), MAX_NODES);
+        // Twenty nodes, distances from a fixed sequence: lists longer than
+        // the table, with nodes past it.
+        let mut x = 7u32;
+        let rows: Vec<Vec<u8>> = (0..20)
+            .map(|from| {
+                (0..20)
+                    .map(|to| {
+                        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                        if from == to { 10 } else { 11 + (x >> 16) as u8 % 90 }
+                    })
+                    .collect()
+            })
+            .collect();
+        let rows: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
+        told(&rows, "twenty nodes");
+        let s = Scheduler::new(IDLE);
+        s.set_nearer(0, &[MAX_NODES + 3, 2]);
+        assert_eq!((s.nearer(0, 0), s.nearer(0, 1)), (Some(2), None));
+        same(&s, "a list keeping one node");
+        s.set_nearer(1, &[3, 2, 3, 0]);
+        same(&s, "a node twice");
+        assert_eq!(s.rank(1, 3), 1);
+        s.set_nearer(2, &[5, 4, 3, 1, 0]);
+        s.set_nearer(2, &[0, 3]);
+        same(&s, "a node told twice");
+        assert_eq!((s.rank(2, 0), s.rank(2, 3), s.rank(2, 5)), (1, 2, MAX_NODES));
     }
 
     /// An idle CPU taking work from other CPUs' queues (slit-balance-1):
