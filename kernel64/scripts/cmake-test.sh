@@ -22,7 +22,12 @@
 #                               and read back, a regular expression; its
 #                               version; a file(DOWNLOAD) from https
 #                               refused, and said so (curl is built
-#                               without TLS)
+#                               without TLS); one from a file:// URL
+#                               copied; a small tree packed by
+#                               file(ARCHIVE_CREATE) as tar.gz, tar.bz2,
+#                               tar.xz, tar.zst, zip, 7z and pax, each
+#                               unpacked by file(ARCHIVE_EXTRACT) the
+#                               same (and read by the host's tools)
 #   with files cmake -E ...     make_directory, copy, sha256sum (the
 #                               host's sum), echo
 #   with programs cmake -G Ninja -S . -B out ...
@@ -33,13 +38,21 @@
 #   out/prog                    "prog: 42"
 #   with programs ninja -C out  ninja: no work to do.
 #   append util.c, ninja        util.c alone compiled again, and the link
-#   with programs ctest --test-dir out
-#                               two tests, "runs" passed and "fails"
-#                               (prog fail: exit code 1) failed, and said
+#   with programs ctest --test-dir out   (CTEST_RUNS times, default 10;
+#                               every second run with -j3)
+#                               three tests: "runs" passed, "fails"
+#                               (prog fail: exit code 1) failed, "slow"
+#                               (prog sleep) stopped at its TIMEOUT of
+#                               3 s; each run ended (a hang is named)
 #   with programs cpack -G TGZ --config out/CPackConfig.cmake -B pkg
 #                               pkg/proj-1.0.tar.gz, which the host's tar
 #                               lists: bin/prog, lib/libutil.a,
 #                               include/util.h
+#   with programs cmake -E chdir unpacked cmake -E tar xvf ../pkg/...
+#                               cpack's package unpacked on TheTaaJ, its
+#                               prog run, its files' sums those ninja
+#                               built; cmake -E tar cJf and --format=zip
+#                               archives made there, which the host reads
 
 set -u
 ARCH=$1
@@ -56,6 +69,7 @@ TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 NINJA=${NINJA:?ninja, built for $ARCH}
 SH=${SH:?the sh program, built for $ARCH}
 APPEND=${APPEND:-}
+CTEST_RUNS=${CTEST_RUNS:-10}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -80,12 +94,15 @@ target_link_libraries(prog PRIVATE util)
 enable_testing()
 add_test(NAME runs COMMAND prog)
 add_test(NAME fails COMMAND prog fail)
+# Never ends by itself: ctest stops it at its limit (SIGSTOP, SIGKILL).
+add_test(NAME slow COMMAND prog sleep)
+set_tests_properties(slow PROPERTIES TIMEOUT 3)
 install(TARGETS prog util RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
 install(FILES util.h DESTINATION include)
 set(CPACK_PACKAGE_FILE_NAME proj-1.0)
 include(CPack)
 EOF
-printf '#include <stdio.h>\n#include "util.h"\n\nint main(int argc, char **argv)\n{\n    (void)argv;\n    if (argc > 1) {\n        printf("prog: asked to fail\\n");\n        return 1;\n    }\n    printf("prog: %%d\\n", twice(21));\n    return 0;\n}\n' > "$WORK/main.c"
+printf '#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n#include "util.h"\n\nint main(int argc, char **argv)\n{\n    if (argc > 1 && strcmp(argv[1], "sleep") == 0) {\n        printf("prog: sleeping\\n");\n        fflush(stdout);\n        for (;;)\n            sleep(1);\n    }\n    if (argc > 1) {\n        printf("prog: asked to fail\\n");\n        return 1;\n    }\n    printf("prog: %%d\\n", twice(21));\n    return 0;\n}\n' > "$WORK/main.c"
 printf '#include "util.h"\n\nint twice(int x)\n{\n    return 2 * x;\n}\n' > "$WORK/util.c"
 printf 'int twice(int x);\n' > "$WORK/util.h"
 cat > "$WORK/check.cmake" <<'EOF'
@@ -108,6 +125,53 @@ file(DOWNLOAD "https://example.invalid/none" "${CMAKE_CURRENT_LIST_DIR}/none" ST
 list(GET status 0 code)
 list(GET status 1 why)
 message("script: download from https: ${code}, ${why}")
+# curl's FILE protocol: a file:// URL is copied, byte for byte.
+file(DOWNLOAD "file://${CMAKE_CURRENT_LIST_DIR}/written.txt" "${CMAKE_CURRENT_LIST_DIR}/fetched.txt" STATUS status)
+list(GET status 0 code)
+file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/written.txt" want)
+file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/fetched.txt" got)
+if(got STREQUAL want)
+  set(same same)
+else()
+  set(same differs)
+endif()
+message("script: download from file: ${code}, ${same}")
+# The archive libraries (libarchive, with zlib, bzip2, liblzma and zstd):
+# a small tree packed in each format and compression, unpacked again
+# elsewhere and compared file by file. Relative paths are the working
+# directory's (/proj).
+file(MAKE_DIRECTORY tree/sub)
+file(WRITE tree/a.txt "alpha\n")
+string(REPEAT "TheTaaJ packs and unpacks this line.\n" 200 long)
+file(WRITE tree/sub/b.txt "${long}")
+foreach(kind gnutar:GZip:tar.gz gnutar:BZip2:tar.bz2 gnutar:XZ:tar.xz gnutar:Zstd:tar.zst zip:None:zip 7zip:None:7z paxr:None:tar)
+  string(REPLACE ":" ";" kind "${kind}")
+  list(GET kind 0 format)
+  list(GET kind 1 compression)
+  list(GET kind 2 extension)
+  if(compression STREQUAL None)
+    file(ARCHIVE_CREATE OUTPUT packed.${extension} PATHS tree FORMAT ${format})
+  else()
+    file(ARCHIVE_CREATE OUTPUT packed.${extension} PATHS tree FORMAT ${format} COMPRESSION ${compression})
+  endif()
+  file(REMOVE_RECURSE unpacked-${extension})
+  file(ARCHIVE_EXTRACT INPUT packed.${extension} DESTINATION unpacked-${extension})
+  set(result same)
+  foreach(name tree/a.txt tree/sub/b.txt)
+    if(NOT EXISTS unpacked-${extension}/${name})
+      set(result "no ${name}")
+      break()
+    endif()
+    file(SHA256 ${name} want)
+    file(SHA256 unpacked-${extension}/${name} got)
+    if(NOT got STREQUAL want)
+      set(result "${name} differs")
+      break()
+    endif()
+  endforeach()
+  file(SIZE packed.${extension} size)
+  message("archive: ${extension} (${format}, ${compression}): ${result}, ${size} bytes")
+endforeach()
 EOF
 
 put() {
@@ -141,8 +205,22 @@ steps="$steps $(step again 'with programs ninja -C out')"
 if [ -n "$APPEND" ]; then
     steps="$steps $(step source 'with files append util.c "int unused;"' 'with programs ninja -C out')"
 fi
-steps="$steps $(step ctest 'with programs ctest --test-dir out' 'echo ctest: ended')"
+# ctest CTEST_RUNS times (cmake-3 saw it hang about 1 run in 3: a lost
+# wake-up after a child's end), every second run with three tests at once.
+ctest_runs=""
+run=1
+while [ "$run" -le "$CTEST_RUNS" ]; do
+    if [ $((run % 2)) = 0 ]; then jobs=' -j3'; else jobs=''; fi
+    ctest_runs="$ctest_runs $(keys "with programs ctest --test-dir out$jobs") ret ~~ $(keys "echo ctest: ended $run") ret ~"
+    run=$((run + 1))
+done
+steps="$steps $(keys 'echo == ctest ==') ret ~ $ctest_runs"
 steps="$steps $(step cpack 'with programs cpack -G TGZ --config out/CPackConfig.cmake -B pkg')"
+# cpack's package unpacked on TheTaaJ by cmake -E tar, and its program
+# run from it; then a tar.xz and a zip made there, for the host to read.
+steps="$steps $(step tar 'with files cmake -E make_directory unpacked' 'with programs cmake -E chdir unpacked cmake -E tar xvf ../pkg/proj-1.0.tar.gz' \
+    'unpacked/proj-1.0/bin/prog' 'with files cmake -E sha256sum unpacked/proj-1.0/bin/prog out/prog unpacked/proj-1.0/lib/libutil.a out/libutil.a unpacked/proj-1.0/include/util.h' \
+    'with files cmake -E tar cJf made.tar.xz made' 'with files cmake -E tar tvf made.tar.xz' 'with files cmake -E tar cf made.zip --format=zip made')"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to configure and build a project with cmake, ninja and tcc, there (log: $LOG)..."
@@ -173,6 +251,11 @@ has script '^script: CMake 4\.2\.3$' "cmake -P did not say it is CMake 4.2.3"
 has script '^script: download from https: 1, "?Unsupported protocol"?$' "file(DOWNLOAD) from https was not refused as an unsupported protocol"
 has script '^script: 42 TAAJ 4:cmake a,b,c 2$' "cmake -P did not compute what the script asks"
 has script '^script: on TheTaaJ, CMAKE_ROOT /share/cmake-4\.2$' "cmake -P: not TheTaaJ, or CMake's files not where they were put"
+has script '^script: download from file: 0, same$' "file(DOWNLOAD) from a file:// URL did not copy the file"
+for kind in 'tar\.gz \(gnutar, GZip\)' 'tar\.bz2 \(gnutar, BZip2\)' 'tar\.xz \(gnutar, XZ\)' 'tar\.zst \(gnutar, Zstd\)' \
+    'zip \(zip, None\)' '7z \(7zip, None\)' 'tar \(paxr, None\)'; do
+    has script "^archive: $kind: same, [0-9]+ bytes\$" "file(ARCHIVE_CREATE) and file(ARCHIVE_EXTRACT): $kind did not come back the same"
+done
 sum=$(sha256sum "$WORK/util.h" | cut -d' ' -f1)
 has e "^$sum  made/copy\.h$" "cmake -E sha256sum of a copy made by cmake -E copy is not the host's sum of util.h"
 has e '^e: echoed$' "cmake -E echo"
@@ -190,11 +273,45 @@ if [ -n "$APPEND" ]; then
         || fail "after util.c changed, ninja did not compile util.c alone"
     has source 'Linking C executable prog$' "after util.c changed, ninja did not link again"
 fi
-has ctest 'Test +#1: runs \.+ +Passed' "ctest did not pass the test that runs"
-has ctest 'Test +#2: fails \.+\*\*\*Failed' "ctest did not fail the test that fails"
-has ctest '^50% tests passed, 1 tests failed out of 2$' "ctest did not count one passed and one failed"
-has ctest '^[[:space:]]+2 - fails \(Failed\)$' "ctest did not name the failed test"
+# Each run: its summary, and its end. The first run that did not end is
+# where ctest hung: the log's lines before the next run's mark say where.
+ended=0
+run=1
+while [ "$run" -le "$CTEST_RUNS" ]; do
+    if ! part ctest | grep -aqx "ctest: ended $run"; then
+        echo "ctest run $run of $CTEST_RUNS did not end; its last lines:"
+        part ctest | awk -v n="$((run - 1))" 'BEGIN { on = (n == 0) } $0 == "ctest: ended " n { on = 1; next } on' | tail -n 15
+        fail "ctest hung in run $run of $CTEST_RUNS (runs before it: $ended ended)"
+    fi
+    ended=$run
+    run=$((run + 1))
+done
+for what in "Test +#1: runs \.+ +Passed|the test that runs did not pass" \
+    "Test +#2: fails \.+\*\*\*Failed|the test that fails did not fail" \
+    "Test +#3: slow \.+\*\*\*Timeout +[0-9.]+ sec|the test that sleeps did not time out" \
+    "^33% tests passed, 2 tests failed out of 3\$|the summary is not one passed and two failed" \
+    "^[[:space:]]+2 - fails \(Failed\)\$|the failed test is not named" \
+    "^[[:space:]]+3 - slow \(Timeout\)\$|the test that timed out is not named"; do
+    [ "$(count ctest "${what%%|*}")" = "$CTEST_RUNS" ] \
+        || fail "ctest, in $(count ctest "${what%%|*}") of its $CTEST_RUNS runs, not every one: ${what#*|}"
+done
+# ctest stopped the sleeping test at its limit of 3 s, not much later.
+slowest=$(part ctest | sed -nE 's/.*Test +#3: slow \.+\*\*\*Timeout +([0-9.]+) sec.*/\1/p' | sort -n | tail -n 1)
+awk -v t="$slowest" 'BEGIN { exit !(t >= 3 && t < 10) }' || fail "the test that sleeps was stopped after $slowest s (its limit: 3 s)"
 has cpack 'CPack: - package: /proj/pkg/proj-1\.0\.tar\.gz generated\.$' "cpack did not make pkg/proj-1.0.tar.gz"
+for name in bin/prog lib/libutil.a include/util.h; do
+    has tar "^x proj-1\\.0/$name\$" "cmake -E tar xvf did not unpack $name from cpack's package"
+done
+has tar '^prog: 42$' "the program unpacked from cpack's package by cmake -E tar did not run"
+sums() { part tar | sed -nE "s#^([0-9a-f]{64})  $1\$#\1#p"; }
+for pair in "unpacked/proj-1.0/bin/prog out/prog" "unpacked/proj-1.0/lib/libutil.a out/libutil.a"; do
+    unpacked=$(sums "${pair% *}")
+    [ -n "$unpacked" ] && [ "$unpacked" = "$(sums "${pair#* }")" ] \
+        || fail "cmake -E tar: ${pair% *} is not the same as ${pair#* } (sha256: $unpacked, $(sums "${pair#* }"))"
+done
+[ "$(sums unpacked/proj-1.0/include/util.h)" = "$(sha256sum "$WORK/util.h" | cut -d' ' -f1)" ] \
+    || fail "cmake -E tar: the unpacked util.h is not the one put on the disk"
+has tar ' made/copy\.h$' "cmake -E tar tvf did not list made/copy.h in the tar.xz it made"
 grep -aE '"(cmake|ctest|cpack|ninja|tcc|sh)" killed' "$WORK/log" && fail "cmake, ctest, cpack, ninja, tcc or sh was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 
@@ -211,4 +328,26 @@ done
 mkdir -p "$WORK/unpacked" && tar -xzf "$WORK/proj-1.0.tar.gz" -C "$WORK/unpacked" || fail "the host's tar cannot unpack cpack's package"
 cmp -s "$WORK/unpacked/proj-1.0/include/util.h" "$WORK/util.h" || fail "util.h in cpack's package is not the one put on the disk"
 
-echo "cmake on TheTaaJ ($ARCH) configured a project with tcc (TinyCC) - a static library (tcc -ar) and a program linked with it - ninja built it and it ran; ctest ran its two tests (one failed, as it should), cpack packed it (the host's tar read it); cmake --version, --help, -P (an https download refused) and -E too"
+# What libarchive wrote on TheTaaJ, read by the host's tools: cmake -E
+# tar's tar.xz and zip, and file(ARCHIVE_CREATE)'s tar.gz, tar.xz, zip
+# (and tar.zst if the host has zstd).
+mkdir -p "$WORK/made" || fail "cannot make $WORK/made"
+"$TFSTOOL" get "$DISK" proj/made.tar.xz > "$WORK/made/made.tar.xz" || fail "cmake -E tar cJf made no made.tar.xz"
+tar -xJf "$WORK/made/made.tar.xz" -C "$WORK/made" && cmp -s "$WORK/made/made/copy.h" "$WORK/util.h" \
+    || fail "the host's tar cannot unpack cmake -E tar's made.tar.xz, or its copy.h is not util.h"
+"$TFSTOOL" get "$DISK" proj/made.zip > "$WORK/made/made.zip" || fail "cmake -E tar --format=zip made no made.zip"
+python3 -I -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("made/copy.h"))' "$WORK/made/made.zip" \
+    | cmp -s - "$WORK/util.h" || fail "the host's zipfile cannot read made/copy.h from cmake -E tar's made.zip, or it is not util.h"
+extensions="tar.gz tar.xz tar.bz2"
+command -v zstd > /dev/null && extensions="$extensions tar.zst"
+for extension in $extensions zip; do
+    "$TFSTOOL" get "$DISK" "proj/packed.$extension" > "$WORK/made/packed.$extension" || fail "file(ARCHIVE_CREATE) left no packed.$extension"
+    case $extension in
+        zip) python3 -I -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("tree/sub/b.txt"))' "$WORK/made/packed.zip" ;;
+        *) tar -xOf "$WORK/made/packed.$extension" tree/sub/b.txt ;;
+    esac > "$WORK/made/b.$extension" || fail "the host cannot read tree/sub/b.txt from file(ARCHIVE_CREATE)'s packed.$extension"
+    [ "$(wc -l < "$WORK/made/b.$extension")" = 200 ] && [ "$(sort -u "$WORK/made/b.$extension")" = "TheTaaJ packs and unpacks this line." ] \
+        || fail "tree/sub/b.txt in packed.$extension is not the 200 lines written"
+done
+
+echo "cmake on TheTaaJ ($ARCH) configured a project with tcc (TinyCC) - a static library (tcc -ar) and a program linked with it - ninja built it and it ran; ctest ran its three tests $CTEST_RUNS times (one failed and one timed out, as they should; slowest stop ${slowest} s), cpack packed it, cmake -E tar unpacked it there and its program ran (the host's tar read it too); file(ARCHIVE_*) in seven formats, cmake -E tar's tar.xz and zip read back by the host; cmake --version, --help, -P (an https download refused, a file:// one copied) and -E too"
