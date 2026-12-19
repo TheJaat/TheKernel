@@ -221,7 +221,11 @@ PY
 #     answered Cancelled, his chooser told ABANDONED, and it exits.
 #   - ann (an administrator) logs in. bob's `edit` is still open: Alt+Tab
 #     to it, Ctrl+O - refused, its session ended; never ann's whole disk
-#     (the machine's chooser is given no choice in this boot at all).
+#     (bob's session's chooser is gone, and the machine's is not asked).
+#   - ann's own `edit` (chooser-admin-1): her session has the machine's
+#     door, so its Ctrl+O goes to the machine's chooser - which starts in
+#     /home/ann, her home (from the session file the log-in wrote: a
+#     starting folder only), not at the top. Escape; Ctrl+Q.
 for dir in home/ann home/bob; do "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null 2>&1; done
 printf "ann's secret\n" > "$LOG.secret"
 printf "bob's own\n" > "$LOG.mine"
@@ -236,7 +240,8 @@ steps="$steps ctrl-o see:[chooser],choice,3,for,window alt-tab next:focus:,windo
 steps="$steps see:[display],session,1,ended $ASK"
 steps="$steps $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal"
 steps="$steps alt-tab next:focus:,window ctrl-o next:[edit],the,chooser:,refused"
-steps="$steps alt-tab next:focus:,window,1, $(keys 'echo == end ==') ret ~"
+steps="$steps alt-tab next:focus:,window,1, $(keys 'edit &') ret next:[edit],window ctrl-o next:[chooser],choice,1,for,window"
+steps="$steps esc next:[chooser],choice,1:,cancelled ctrl-q next:[edit],quit $(keys 'echo == end ==') ret ~"
 echo "Booting again with users: bob's choices through his own session's chooser only (log: $LOG.user)..."
 KEYS="$steps" DISK="$DISK" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.user" 150
 tr -d '\r' < "$LOG.user" > "$LOG.user.text"
@@ -252,10 +257,12 @@ user_logged '\[chooser\] ready \(for a session, through its files only\)' "bob's
 # TheJat-WSL's point 1: a program bob started through init opened its
 # window through his session's door, and its choice went to his chooser.
 user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 1$' "edit's Ctrl+O did not go to bob's session's chooser"
-grep -aEq '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser$' "$LOG.user.text" && fail "a choice in bob's session went to the machine's chooser ($LOG.user)"
+# Until ann logs in: her own choice, after, is the machine's chooser's.
+sed '/^\[login\] user 1000 logged in/q' "$LOG.user.text" > "$LOG.user.bob"
+grep -aEq '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser$' "$LOG.user.bob" && fail "a choice in bob's session went to the machine's chooser ($LOG.user)"
 user_logged '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/bob$' "bob's choice did not start in his home"
 user_logged '\[chooser\] choice 2 for window [0-9]+: open "Open a text", starting in /home/bob$' "bob's second choice did not start in his home"
-grep -aE '\[(chooser|edit)\].*(secret\.txt|/home/ann)' "$LOG.user.text" && fail "bob reached ann's file through the chooser ($LOG.user)"
+grep -aE '\[(chooser|edit)\].*(secret\.txt|/home/ann)' "$LOG.user.bob" && fail "bob reached ann's file through the chooser ($LOG.user)"
 user_logged '\[chooser\] choice 1: cancelled' "the first choice was not cancelled by Escape"
 user_logged '\[edit\] opened mine\.txt through the chooser: [0-9]+ lines, 10 bytes' "bob's own file did not open through his view"
 user_logged '\[chooser\] choice 3 for window [0-9]+: open' "the third choice was not passed to bob's chooser"
@@ -268,7 +275,11 @@ user_logged '\[chooser\] its requests ended: done' "bob's chooser did not end wi
 user_logged '^\[login\] user 1000 logged in' "ann did not log in"
 user_logged '\[display\] window [0-9]+ asks for a file: refused, its session ended' "bob's edit's choice after his session's end was not refused"
 user_logged '\[edit\] the chooser: refused' "edit was not told its choice was refused"
-[ "$(grep -aEc '\[chooser\] choice [0-9]+ for window' "$LOG.user.text")" -eq 3 ] \
-    || fail "a chooser was given a choice it should not have: only bob's three ($LOG.user)"
+# ann's own choice (chooser-admin-1): the machine's chooser, from her home.
+user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser$' "ann's edit's Ctrl+O did not go to the machine's chooser"
+user_logged '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/ann$' "ann's choice did not start in her home"
+[ "$(grep -aEc '\[chooser\] choice [0-9]+: cancelled' "$LOG.user.text")" -eq 2 ] || fail "ann's choice was not cancelled by Escape ($LOG.user)"
+[ "$(grep -aEc '\[chooser\] choice [0-9]+ for window' "$LOG.user.text")" -eq 4 ] \
+    || fail "a chooser was given a choice it should not have: only bob's three and ann's one ($LOG.user)"
 
-echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; a user's session's choices through its own chooser and their view only, its open choice cancelled at its end, its windows' later choices refused"
+echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; a user's session's choices through its own chooser and their view only, its open choice cancelled at its end, its windows' later choices refused; an administrator's choice from their home"
