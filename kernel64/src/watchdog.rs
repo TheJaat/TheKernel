@@ -12,11 +12,11 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel64::smp::MAX_CPUS;
-use kernel64::hangs::{self, Cpu, LOOK_MS};
+use kernel64::hangs::{self, Beats, LOOK_MS};
 
 /// Per CPU: its last sign of life (milliseconds of the clock), 0 while
-/// quiet.
-static SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// quiet (`hangs::Beats`, host-tested).
+static SINCE: Beats = Beats::new();
 /// When the next look is due (ms).
 static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
 /// Watching: from `start` (the clock running, every CPU up).
@@ -33,9 +33,10 @@ fn now_ms() -> u64 {
 /// other CPUs are up and the clock runs.
 pub fn start() {
     let now = now_ms();
-    for slot in SINCE.iter().take(crate::threads::cpus().min(MAX_CPUS)) {
-        slot.store(now, Ordering::Relaxed);
-    }
+    // The ticking CPUs count from now; the quiet ones (idle, their ticks
+    // stopped: K72) stay quiet - they have no tick to beat with until
+    // they next run, and were found "hung" 10 s on (watchdog-128).
+    SINCE.start(now, crate::threads::cpus().min(MAX_CPUS));
     NEXT_LOOK.store(now + LOOK_MS, Ordering::Relaxed);
     match crate::arch::watchdog::arm(hangs::HARDWARE_MS) {
         Some((what, ms)) => {
@@ -60,9 +61,7 @@ pub fn beat() {
     }
     let cpu = crate::arch::cpu();
     let now = now_ms();
-    if let Some(slot) = SINCE.get(cpu) {
-        slot.store(now, Ordering::Relaxed);
-    }
+    SINCE.beat(cpu, now);
     #[cfg(feature = "fault-hang")]
     if cpu != 0 && HANG_WANTED.swap(false, Ordering::AcqRel) {
         hang_here();
@@ -75,19 +74,13 @@ pub fn beat() {
 
 /// This CPU stops its ticks to idle: not watched until they start.
 pub fn quiet() {
-    if let Some(slot) = SINCE.get(crate::arch::cpu()) {
-        slot.store(0, Ordering::Relaxed);
-    }
+    SINCE.quiet(crate::arch::cpu());
 }
 
 /// This CPU's ticks start (again): watched from now. Called at every
 /// choice of thread, so it is a load when they never stopped.
 pub fn ticking() {
-    if let Some(slot) = SINCE.get(crate::arch::cpu()) {
-        if slot.load(Ordering::Relaxed) == 0 {
-            slot.store(now_ms(), Ordering::Relaxed);
-        }
-    }
+    SINCE.ticking(crate::arch::cpu(), now_ms);
 }
 
 fn look(now: u64) {
@@ -101,11 +94,7 @@ fn look(now: u64) {
         return;
     }
     let cpus = crate::threads::cpus().min(MAX_CPUS);
-    let states = SINCE.iter().take(cpus).map(|slot| match slot.load(Ordering::Relaxed) {
-        0 => Cpu::Quiet,
-        at => Cpu::Since(at),
-    });
-    match hangs::hung(now, states) {
+    match hangs::hung(now, SINCE.states(cpus)) {
         None => crate::arch::watchdog::feed(),
         Some((cpu, silent)) => hung(cpu, silent),
     }
