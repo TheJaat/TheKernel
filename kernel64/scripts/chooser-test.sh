@@ -32,6 +32,8 @@
 #      the chooser told ABANDONED, a new one refused. A second session's
 #      chooser ending while it lives: its open choice Cancelled, the next
 #      refused, never the machine's chooser (TheJat-WSL's point 3).
+#   Then ann (the first user: an administrator) and bob are made, for
+#   the second boot's log-ins.
 #
 # Then the disk is read here: picture.png a PNG of 641x400 (its magic
 # and IHDR), no picture.png.saving; untitled.txt is "hello chooser", no
@@ -117,6 +119,13 @@ steps="$steps $(keys 'edit &') ret see:[edit],window $(keys 'hello chooser') ctr
 steps="$steps $(keys ' again') ctrl-o see:[edit],unsaved,changes:,ctrl+o ctrl-o see:[chooser],choice,8,for,window $(keys 'untitled.txt') ret see:[edit],opened,untitled.txt"
 steps="$steps ctrl-q see:[edit],quit"
 steps="$steps $(keys 'choosecheck session') ret see:[choosecheck],session:"
+# The users for the second boot (as users-test.sh makes them): typed
+# where nothing is shown, each password when it is asked for.
+ANN=sesame-ann-7
+BOB=sesame-bob-4
+pw() { echo "next~~:$1 $(keys "$2") ret"; }
+steps="$steps $(keys 'useradd ann') ret $(pw [login],asking,for,a,new,password $ANN) $(pw [login],asking,for,it,again $ANN) ~~"
+steps="$steps $(keys 'useradd bob') ret $(pw [login],asking,for,a,new,password $BOB) $(pw [login],asking,for,it,again $BOB) ~~"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 to save and open files through the chooser (log: $LOG)..."
@@ -177,6 +186,8 @@ logged '\[display\] session 2: its file chooser ended' "the display did not see 
 logged '\[choosecheck\] its chooser ended: the open choice cancelled' "the open choice was not cancelled when its chooser ended"
 logged '\[display\] window [0-9]+ asks for a file: refused, its session.s file chooser ended' "a choice after the chooser's end was not refused"
 logged '\[choosecheck\] its chooser ended: the next refused' "the window was not told its choice was refused"
+logged '^useradd: ann is user 1000, an administrator' "ann was not made (an administrator) for the second boot"
+logged '^useradd: bob is user 1001' "bob was not made for the second boot"
 
 "$TFSTOOL" get "$DISK" untitled.txt > "$LOG.txt" 2>/dev/null || fail "untitled.txt is not on the disk"
 [ "$(cat "$LOG.txt")" = "hello chooser" ] || fail "untitled.txt is not the text edit saved (see $LOG.txt)"
@@ -193,37 +204,71 @@ w, h = struct.unpack(">II", b[16:24])
 assert (w, h) == (641, 400), (w, h)
 PY
 
-# 7. A user at the keyboard (chooser-session-1, K108): the log-in's
-# session file says bob's session, so every choice goes through bob's
-# view - his home, the system read-only, no other home - and starts in
-# /home/bob (K279). A second boot of the same disk, with ann's home and
-# a file of hers there. In edit, Ctrl+O: up to /home, "ann" typed,
-# Enter, "secret.txt" typed, Enter - through the whole disk that opened
-# ann's file (the control); through bob's view there is no ann to go
-# into, and Escape cancels. Then Ctrl+O again: mine.txt, his own, opens.
-for dir in home home/ann home/bob var; do "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null 2>&1; done
+# 7. Users' sessions, each with its own chooser (chooser-session-2, the
+# third boot its journal proposed; it replaces chooser-session-1's second
+# boot, which played a user by writing /var/session). A second boot of
+# the same disk, now with users: ann's home has a file of hers.
+#   - bob logs in and starts `edit` from his shell - through init
+#     (TheJat-WSL's point 1): its window comes through his session's
+#     door, and its Ctrl+O goes to his session's chooser, never the
+#     machine's. Up to the top, "ann", Enter, "secret.txt", Enter: his
+#     view has no other home, so nothing of ann's is reached (through
+#     the whole disk it would be); Escape cancels. Ctrl+O again:
+#     mine.txt, his own, opens. Both start in /home/bob: the log-in
+#     names his home to his chooser.
+#   - Ctrl+O a third time, and with that choice open, Alt+Tab to the
+#     terminal and `exit`: his session ends - the open choice is
+#     answered Cancelled, his chooser told ABANDONED, and it exits.
+#   - ann (an administrator) logs in. bob's `edit` is still open: Alt+Tab
+#     to it, Ctrl+O - refused, its session ended; never ann's whole disk
+#     (the machine's chooser is given no choice in this boot at all).
+for dir in home/ann home/bob; do "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null 2>&1; done
 printf "ann's secret\n" > "$LOG.secret"
 printf "bob's own\n" > "$LOG.mine"
-printf "user home/bob\n" > "$LOG.session"
 "$TFSTOOL" put "$DISK" home/ann/secret.txt "$LOG.secret" > /dev/null || fail "cannot put ann's file"
 "$TFSTOOL" put "$DISK" home/bob/mine.txt "$LOG.mine" > /dev/null || fail "cannot put bob's file"
-"$TFSTOOL" put "$DISK" var/session "$LOG.session" > /dev/null || fail "cannot put the session file"
-steps="$(keys 'edit &') ret see:[edit],window ctrl-o see:[chooser],choice,1,for,window"
-steps="$steps backspace ~ $(keys 'ann') ret ~ $(keys 'secret.txt') ret ~ esc ~"
+ASK='next~~:[login],ready'
+steps="$ASK $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal"
+steps="$steps $(keys 'edit &') ret see:[edit],window ctrl-o see:[chooser],choice,1,for,window"
+steps="$steps backspace ~ $(keys 'ann') ret ~ $(keys 'secret.txt') ret ~ esc see:[chooser],choice,1:,cancelled"
 steps="$steps ctrl-o see:[chooser],choice,2,for,window $(keys 'mine.txt') ret see:[edit],opened,mine.txt"
-steps="$steps ctrl-q see:[edit],quit $(keys 'echo == end ==') ret ~"
-echo "Booting again with bob at the keyboard: choices through his view only (log: $LOG.user)..."
-KEYS="$steps" DISK="$DISK" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.user" 120
+steps="$steps ctrl-o see:[chooser],choice,3,for,window alt-tab next:focus:,window,1, $(keys 'exit') ret"
+steps="$steps see:[display],session,1,ended $ASK"
+steps="$steps $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal"
+steps="$steps alt-tab next:focus:,window ctrl-o next:[edit],the,chooser:,refused"
+steps="$steps alt-tab next:focus:,window,1, $(keys 'echo == end ==') ret ~"
+echo "Booting again with users: bob's choices through his own session's chooser only (log: $LOG.user)..."
+KEYS="$steps" DISK="$DISK" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.user" 150
 tr -d '\r' < "$LOG.user" > "$LOG.user.text"
+user_logged() { # user_logged PATTERN WHY
+    grep -aEq "$1" "$LOG.user.text" || fail "$2 ($LOG.user)"
+}
 grep -aq '^== end ==$' "$LOG.user.text" || fail "the second boot's steps did not all run ($LOG.user)"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.user.text" && fail "the kernel stopped ($LOG.user)"
-grep -aEq '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/bob$' "$LOG.user.text" \
-    || fail "bob's choice did not start in his home (K279)"
-grep -aE '\[(chooser|edit)\].*(secret\.txt|/home/ann)' "$LOG.user.text" && fail "bob reached ann's file through the chooser"
-grep -aEq '\[chooser\] choice 1: cancelled' "$LOG.user.text" || fail "the first choice was not cancelled by Escape"
-grep -aEq '\[chooser\] choice 2 for window [0-9]+: open "Open a text", starting in /home/bob$' "$LOG.user.text" \
-    || fail "bob's second choice did not start in his home"
-grep -aEq '\[edit\] opened mine\.txt through the chooser: [0-9]+ lines, 10 bytes' "$LOG.user.text" || fail "bob's own file did not open through his view"
-"$TFSTOOL" rm "$DISK" var/session > /dev/null 2>&1
+user_logged '^\[login\] user 1001 logged in$' "bob did not log in"
+user_logged "^\[login\] user 1001's session is the display's session 1, with its own file chooser$" "bob's session was not registered with the display"
+user_logged '\[display\] session 1 registered' "the display did not register bob's session"
+user_logged '\[chooser\] ready \(for a session, through its files only\)' "bob's session's chooser did not start"
+# TheJat-WSL's point 1: a program bob started through init opened its
+# window through his session's door, and its choice went to his chooser.
+user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 1$' "edit's Ctrl+O did not go to bob's session's chooser"
+grep -aEq '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser$' "$LOG.user.text" && fail "a choice in bob's session went to the machine's chooser ($LOG.user)"
+user_logged '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/bob$' "bob's choice did not start in his home"
+user_logged '\[chooser\] choice 2 for window [0-9]+: open "Open a text", starting in /home/bob$' "bob's second choice did not start in his home"
+grep -aE '\[(chooser|edit)\].*(secret\.txt|/home/ann)' "$LOG.user.text" && fail "bob reached ann's file through the chooser ($LOG.user)"
+user_logged '\[chooser\] choice 1: cancelled' "the first choice was not cancelled by Escape"
+user_logged '\[edit\] opened mine\.txt through the chooser: [0-9]+ lines, 10 bytes' "bob's own file did not open through his view"
+user_logged '\[chooser\] choice 3 for window [0-9]+: open' "the third choice was not passed to bob's chooser"
+# His session ended with that choice open.
+user_logged "^\[login\] user 1001's session ended" "bob's session did not end"
+user_logged '\[display\] window [0-9]+: its session ended: the choice cancelled' "the open choice was not cancelled at the session's end"
+user_logged '\[edit\] the chooser: cancelled' "edit was not told its open choice was cancelled"
+user_logged '\[chooser\] its requests ended: done' "bob's chooser did not end with his session"
+# ann's session: bob's edit's Ctrl+O refused, never her whole disk.
+user_logged '^\[login\] user 1000 logged in' "ann did not log in"
+user_logged '\[display\] window [0-9]+ asks for a file: refused, its session ended' "bob's edit's choice after his session's end was not refused"
+user_logged '\[edit\] the chooser: refused' "edit was not told its choice was refused"
+[ "$(grep -aEc '\[chooser\] choice [0-9]+ for window' "$LOG.user.text")" -eq 3 ] \
+    || fail "a chooser was given a choice it should not have: only bob's three ($LOG.user)"
 
-echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; with a user at the keyboard, choices through their view only, from their home"
+echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; a user's session's choices through its own chooser and their view only, its open choice cancelled at its end, its windows' later choices refused"
