@@ -5,7 +5,9 @@
 # them, attach handles, and scribble over the rings, while the parent
 # keeps a connection and a socket of its own busy; none may see or
 # change the parent's bytes, be handed what it did not ask for, or
-# stop the network service (user/src/bin/netescape.rs).
+# stop the network service (user/src/bin/netescape.rs). Each child's last
+# datagrams, left in its socket's channel as it ends, must be seen as its
+# own, never in the next child's time (netescape-1).
 #
 #   usage: netescape-test.sh ARCH IMAGE DISK LOG [CHILDREN [ROUNDS [SEED]]]
 #
@@ -53,6 +55,6 @@ if grep -aq "ESCAPE" "$LOG"; then
 fi
 grep -aE "^netescape: seed" "$LOG" | head -10
 said "^netescape: $CHILDREN children, $ROUNDS rounds each, seeds $SEED to " "netescape did not start"
-said "^netescape: done - $CHILDREN programs with a connection, a listener and a socket, [0-9]+ probes \([0-9]+ passed on, [1-9][0-9]* datagrams from them seen, [0-9]+ channels given up by the service\), 0 escapes, 0 odd" "netescape did not finish clean"
+said "^netescape: done - $CHILDREN programs with a connection, a listener and a socket, [0-9]+ probes \([0-9]+ passed on, [1-9][0-9]* datagrams from them seen, [1-9][0-9]* of the [0-9]+ sent as they ended, [0-9]+ channels given up by the service\), 0 escapes, 0 odd" "netescape did not finish clean"
 said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^netescape: done" "$LOG"
