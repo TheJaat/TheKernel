@@ -1322,16 +1322,26 @@ pub mod sched {
     /// caller's own priority (`caller`). POSIX: SETSCHEDULER gives the
     /// attributes' policy and priority; SETSCHEDPARAM alone the
     /// attributes' priority in the caller's policy. A new process starts
-    /// at DEFAULT (the kernel's `Process`), so that is `current` here -
-    /// and Ok(None) when the answer is DEFAULT too: nothing to give, the
-    /// start as without the flags. Err(InvalidArgument) for a policy or
-    /// priority that is no use (posix_spawn's EINVAL).
+    /// at DEFAULT (the kernel's `Process`), so that is `current` for
+    /// SETSCHEDULER - and Ok(None) when the answer is DEFAULT too:
+    /// nothing to give, the start as without the flags.
+    /// Err(InvalidArgument) for a policy or priority that is no use
+    /// (posix_spawn's EINVAL).
+    ///
+    /// SETSCHEDPARAM alone from a SCHED_OTHER caller (spawn-sched-2):
+    /// the child keeps the caller's nice, as on Linux - glibc's child
+    /// calls sched_setparam(0, param), which for SCHED_OTHER takes
+    /// sched_priority 0 only and leaves the nice it inherited from its
+    /// parent as it is. So the caller's priority is `current` there,
+    /// and a niced caller's child is given that nice (`for_policy`'s
+    /// "keeps a nice"); a real-time caller's priority is not a nice and
+    /// `for_policy` ignores it for the real-time policies.
     pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64) -> Result<Option<i64>, super::Error> {
         if !scheduler && !param {
             return Ok(None);
         }
-        let policy = if scheduler { policy } else { policy_of(caller) };
-        let priority = for_policy(policy, posix, DEFAULT).ok_or(super::Error::InvalidArgument)?;
+        let (policy, current) = if scheduler { (policy, DEFAULT) } else { (policy_of(caller), caller) };
+        let priority = for_policy(policy, posix, current).ok_or(super::Error::InvalidArgument)?;
         Ok((priority != DEFAULT).then_some(priority))
     }
 
@@ -1374,6 +1384,16 @@ pub mod sched {
             assert_eq!(spawned(false, true, SCHED_RR, 50, 10), Err(crate::Error::InvalidArgument), "and 50 is not");
             assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3), Ok(realtime(50)), "a real-time caller: 50 is");
             assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3), Err(crate::Error::InvalidArgument), "and 0 is not");
+            // spawn-sched-2: SETSCHEDPARAM 0 alone from a niced SCHED_OTHER
+            // caller keeps its nice, as Linux's sched_setparam in the child;
+            // a non-zero priority stays EINVAL. SETSCHEDULER is unchanged:
+            // the attributes' SCHED_OTHER 0 is the default, whatever the
+            // caller's nice (Linux keeps the nice there too, as for a start
+            // with no flag: the inheriting item, spawn-sched-2's journal).
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, 5), Ok(Some(5)), "a niced caller's child keeps nice 5");
+            assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST), Ok(Some(LOWEST)), "the attributes' policy is not looked at");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
         }
 
         #[test]
