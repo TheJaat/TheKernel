@@ -23,6 +23,15 @@
 #      untitled.txt; Enter saves it. " again" typed, Ctrl+O warns of the
 #      unsaved change, Ctrl+O again asks the chooser; "untitled.txt",
 #      Enter opens it - the saved text, without " again". Ctrl+Q.
+#   6b. `choosecheck session` (chooser-session-2): it plays the log-in -
+#      registers a session on the display's door (SESSION) with a chooser
+#      channel it reads itself. SESSION through the session's door is
+#      refused; a window opened through the session's door has its Ctrl+O
+#      passed to the session's chooser - the machine's chooser gets no
+#      choice 9; the hold closed, the open choice is answered Cancelled,
+#      the chooser told ABANDONED, a new one refused. A second session's
+#      chooser ending while it lives: its open choice Cancelled, the next
+#      refused, never the machine's chooser (TheJat-WSL's point 3).
 #
 # Then the disk is read here: picture.png a PNG of 641x400 (its magic
 # and IHDR), no picture.png.saving; untitled.txt is "hello chooser", no
@@ -107,6 +116,7 @@ steps="$steps $(keys 'choosecheck abandon picture.png &') ret see:[chooser],choi
 steps="$steps $(keys 'edit &') ret see:[edit],window $(keys 'hello chooser') ctrl-s see:[chooser],choice,7,for,window ret see:[chooser],choice,7:,/untitled.txt,saved"
 steps="$steps $(keys ' again') ctrl-o see:[edit],unsaved,changes:,ctrl+o ctrl-o see:[chooser],choice,8,for,window $(keys 'untitled.txt') ret see:[edit],opened,untitled.txt"
 steps="$steps ctrl-q see:[edit],quit"
+steps="$steps $(keys 'choosecheck session') ret see:[choosecheck],session:"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 to save and open files through the chooser (log: $LOG)..."
@@ -148,6 +158,25 @@ logged '\[chooser\] choice 7: /untitled\.txt saved' "edit's save was not put in 
 logged '\[edit\] saved untitled\.txt through the chooser: 13 bytes, 1 lines' "edit did not write the file the chooser gave"
 logged '\[chooser\] choice 8 for window [0-9]+: open "Open a text"' "edit's second Ctrl+O did not ask the chooser to open"
 logged '\[edit\] opened untitled\.txt through the chooser: 1 lines, 13 bytes' "edit did not open its saved text through the chooser"
+
+# 6b. A session's own door and chooser (chooser-session-2).
+logged '\[choosecheck\] session: done' "the session check did not finish (see its last [choosecheck] line)"
+logged '\[display\] session 1 registered' "the display did not register the session"
+logged '\[choosecheck\] a session through a session.s door: refused \(1\)' "SESSION through a session's door was not refused"
+logged '\[display\] a session refused: it was not asked on the machine.s door' "the display did not say why it refused"
+logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 1' "the session's window's choice was not routed to its session"
+logged '\[choosecheck\] the session.s chooser was given window [0-9]+.s choice' "the session's chooser did not get the choice"
+count '\[chooser\] choice 9 ' | grep -q '^0$' || fail "the machine's chooser got a session's choice"
+logged '\[display\] session 1 ended' "the hold closed did not end the session"
+logged '\[display\] window [0-9]+: its session ended: the choice cancelled' "the display did not cancel the ended session's choice"
+logged '\[choosecheck\] its session ended: the open choice cancelled' "the window was not told Cancelled at its session's end"
+logged '\[choosecheck\] the session.s chooser was told: abandoned' "the session's chooser was not told the choice was abandoned"
+logged '\[display\] window [0-9]+ asks for a file: refused, its session ended' "a choice after the session's end was not refused"
+logged '\[choosecheck\] after its session ended: refused' "the window was not told its choice was refused"
+logged '\[display\] session 2: its file chooser ended' "the display did not see the second session's chooser end"
+logged '\[choosecheck\] its chooser ended: the open choice cancelled' "the open choice was not cancelled when its chooser ended"
+logged '\[display\] window [0-9]+ asks for a file: refused, its session.s file chooser ended' "a choice after the chooser's end was not refused"
+logged '\[choosecheck\] its chooser ended: the next refused' "the window was not told its choice was refused"
 
 "$TFSTOOL" get "$DISK" untitled.txt > "$LOG.txt" 2>/dev/null || fail "untitled.txt is not on the disk"
 [ "$(cat "$LOG.txt")" = "hello chooser" ] || fail "untitled.txt is not the text edit saved (see $LOG.txt)"
