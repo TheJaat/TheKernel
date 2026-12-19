@@ -13,9 +13,13 @@
 #   first   ann's password unlocks the disk; useradd ann (an
 #           administrator: her home as before), useradd bob (his home
 #           given his key); poweroff.
-#   second  bob logs in: his ring made, his key given; a file written in
-#           his home and read; exit - his key taken back. ann logs in:
-#           his file is there, but Locked to her; poweroff.
+#   second  bob logs in: his ring made, his key given with his session's
+#           hold; a file written in his home and read; exit - his key
+#           taken back by his session's number. ann logs in: his file is
+#           there, but Locked to her; holdcheck (k184-rest-1) - the
+#           file service's session holds, its last left open for the
+#           file service to count out when holdcheck exits, as when a
+#           log-in is killed; poweroff.
 #   third   bob logs in again: his ring unlocked, the same key, his file
 #           read; poweroff.
 #   host    the disk's own key (ann's slot) does not open bob's file.
@@ -68,7 +72,7 @@ hasnt "$LOG.first" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "somethin
 boot "$LOG.second" 300 "$(unlock bob $BOB) next~~:ready,in,another,terminal \
 $(line "echo $WORDS > /home/bob/diary") $(line 'cat /home/bob/diary') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
-$(line 'ls /home/bob') $(line 'cat /home/bob/diary') $(keys 'poweroff') ret"
+$(line 'ls /home/bob') $(line 'cat /home/bob/diary') $(line 'holdcheck') $(keys 'poweroff') ret"
 has "$LOG.second" '^\[login\] user 1001 logged in$' "bob was not logged in"
 has "$LOG.second" "^\[login\] user 1001's key ring made$" "bob's key ring was not made"
 has "$LOG.second" "^\[login\] user 1001's files' key given to the file service$" "bob's files' key was not given"
@@ -77,6 +81,18 @@ BOBS=$(text "$LOG.second" | sed -n '/user 1001 logged in/,/user 1001.s session e
 echo "$BOBS" | grep -aEq "^$WORDS\$" || fail "$LOG.second: bob could not read the file he wrote in his home"
 has "$LOG.second" "^\[login\] user 1001's files locked again$" "bob's files' key was not taken back at his session's end"
 has "$LOG.second" "^\[[a-z.]+\] user 1001's key let go" "the file service did not let bob's key go"
+# His log-in held his session (k184-rest-1) and ended it by its number.
+has "$LOG.second" "^\[[a-z.]+\] user 1001's session [0-9]+ logged out: counted out$" "bob's log-out did not end his session by its number"
+# holdcheck's: its checks, then its last session counted out by the file
+# service when its hold closed - with no log-out - and the key let go.
+has "$LOG.second" '^\[holdcheck\] [0-9]+ checks, all passed; session [0-9]+ left open$' "holdcheck's checks did not all pass"
+hasnt "$LOG.second" '^\[holdcheck\] FAILED' "a holdcheck check failed"
+has "$LOG.second" "^\[[a-z.]+\] user 64000's session [0-9]+ logged out: counted out$" "holdcheck's first session was not ended by its number"
+GONE=$(text "$LOG.second" | grep -anE "^\[[a-z.]+\] user 64000's session [0-9]+ ended without its log-out: counted out$" | head -1 | cut -d: -f1)
+[ -n "$GONE" ] || fail "$LOG.second: the file service did not count out the session whose hold closed"
+LET=$(text "$LOG.second" | grep -anE "^\[[a-z.]+\] user 64000's key let go" | head -1 | cut -d: -f1)
+[ -n "$LET" ] && [ "$LET" -gt "$GONE" ] || fail "$LOG.second: user 64000's key was not let go when its last session's hold closed"
+[ "$(text "$LOG.second" | grep -acE "^\[[a-z.]+\] user 64000's key let go")" -eq 1 ] || fail "$LOG.second: user 64000's key let go more than once - at the first of two sessions"
 ANNS=$(text "$LOG.second" | sed -n '/user 1000 logged in/,$p')
 echo "$ANNS" | grep -aEq '^ *[0-9]+ +diary$' || fail "$LOG.second: bob's file was not listed to ann (its name is not sealed with his key)"
 echo "$ANNS" | grep -aEq 'locked: the disk until someone logs in, or a file until its user does' \
