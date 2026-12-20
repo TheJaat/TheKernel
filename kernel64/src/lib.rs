@@ -59,6 +59,7 @@ pub mod riscv64;
 pub mod loongarch64;
 pub mod rtc;
 pub mod sched;
+pub mod sigqueue;
 pub mod smbios;
 pub mod smp;
 pub mod sync;

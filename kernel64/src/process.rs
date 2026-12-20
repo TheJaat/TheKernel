@@ -173,6 +173,16 @@ pub struct Process {
     /// says where its signals go (signal_setup with an entry) - POSIX's
     /// blocked signals staying pending across an exec. 0 otherwise.
     signals_held: AtomicU64,
+    /// Signals kept pending, not delivered (sigqueue-1, SIGNAL_HOLD):
+    /// the real-time signals every thread of the program blocks, said by
+    /// its library - left in the queue below, each send its own, until
+    /// a thread unblocks them or sigwaitinfo takes them (SIGNAL_TAKE).
+    signals_blocked: AtomicU64,
+    /// The pending signals' infos (kernel64::sigqueue): who sent each
+    /// and why, a real-time signal's every send. Every change to
+    /// `signals_pending` is made under this lock, so that a bit and its
+    /// infos change together.
+    signal_infos: IrqLock<kernel64::sigqueue::Queue>,
     signal_entry: AtomicU64,
     /// Job control (K45): stopped by a signal, and what its waiters have
     /// not been told (kernel64::job).
@@ -188,7 +198,9 @@ pub struct Process {
     /// been started by init. Weak: a process that went first is
     /// skipped. None once the process is ending and has sent them all:
     /// a watcher who comes later is told at once (`notify_on_end`).
-    notify: IrqLock<Option<Vec<(Weak<Process>, u64)>>>,
+    /// Each with the signal it asked for and the number its news says
+    /// (PROCESS_NOTIFY's `id`; 0: this process's pid).
+    notify: IrqLock<Option<Vec<(Weak<Process>, u64, u64)>>>,
     /// SIGNAL_NOCLDSTOP (K45): not sent SIGCHLD when a child it watches
     /// stops or continues. A new record (a start, an exec) has it off.
     no_child_stops: AtomicBool,
@@ -2109,6 +2121,8 @@ fn load_from(
         signals_caught: AtomicU64::new(0),
         signals_ignored: AtomicU64::new(0),
         signals_held: AtomicU64::new(0),
+        signals_blocked: AtomicU64::new(0),
+        signal_infos: IrqLock::new(kernel64::sigqueue::Queue::new()),
         signal_entry: AtomicU64::new(0),
         no_child_stops: AtomicBool::new(false),
         job: kernel64::job::Job::new(),
@@ -2772,17 +2786,31 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
             }
             new.kill_requested.store(true, Ordering::Release);
         }
-        let mut pending = old.signals_pending.swap(0, Ordering::AcqRel);
+        // The pending signals and their infos, together (sigqueue-1):
+        // each real-time send carried as its own.
+        let (mut pending, mut infos) = {
+            let mut infos = old.signal_infos.lock();
+            (old.signals_pending.swap(0, Ordering::AcqRel), core::mem::take(&mut *infos))
+        };
         if list_moved_now {
             // The signals the program's library kept pending itself
             // (blocked when they came): POSIX keeps them across the exec,
-            // decided here like the kernel's own.
+            // decided here like the kernel's own. Their infos stayed with
+            // the library: the kernel's stands in.
             pending |= kept & !abi::signal::UNBLOCKABLE;
         }
         while pending != 0 {
             let signal = u64::from(pending.trailing_zeros());
             pending &= pending - 1;
-            decide_signal(new, signal);
+            loop {
+                let (info, more) = infos.take(signal);
+                // Full only if sends to the new record filled it
+                // meanwhile: then this one is dropped, as a send would be.
+                let _ = decide_signal(new, info);
+                if !more {
+                    break;
+                }
+            }
         }
     });
     crate::logtap::started(new.pid, &new.name);
@@ -2849,32 +2877,42 @@ pub fn thread_reaped(process: Arc<Process>) {
 
 /// A signal decided by `target`'s own handlers (one record, no forward
 /// followed): pending if caught, an end if it ends a program by default,
-/// nothing if ignored.
-fn decide_signal(target: &Process, signal: u64) {
+/// nothing if ignored. QueueFull for a real-time signal with
+/// abi::signal::QUEUE_MAX waiting already (sigqueue-1): not sent.
+fn decide_signal(target: &Process, info: abi::signal::Info) -> Result<(), Error> {
     use abi::signal::{bit, exit_code, SIGCONT, STOPPED_BY_DEFAULT};
+    let signal = u64::from(info.signal);
     let bit = bit(signal);
     if target.link.life.get() == kernel64::exec::ENDED {
-        return;
+        return Ok(());
     }
     // K45: SIGCONT continues a stopped process whatever its handlers say
     // (caught or ignored, it still continues), and drops the stop
     // signals waiting; a stop signal drops a SIGCONT waiting. POSIX.
     if signal == SIGCONT {
-        target.signals_pending.fetch_and(!STOPPED_BY_DEFAULT, Ordering::AcqRel);
+        target.drop_pending(STOPPED_BY_DEFAULT);
         continue_job(target);
     } else if STOPPED_BY_DEFAULT & bit != 0 {
-        target.signals_pending.fetch_and(!abi::signal::bit(SIGCONT), Ordering::AcqRel);
+        target.drop_pending(abi::signal::bit(SIGCONT));
     }
     let caught = target.signals_caught.load(Ordering::Acquire);
     let ignored = target.signals_ignored.load(Ordering::Acquire);
-    let held = target.signals_held.load(Ordering::Acquire);
+    let held = target.held_now();
     let (by_default, stopping) = target.signal_defaults();
     match kernel64::exec::decide(bit, caught, ignored, held, by_default, stopping) {
         kernel64::exec::Decision::Pending => {
+            // The info kept and the bit set in one hold of the lock: a
+            // thread taking it finds both (`take_signal`).
+            {
+                let mut infos = target.signal_infos.lock();
+                if infos.put(info) == kernel64::sigqueue::Put::Full {
+                    return Err(Error::QueueFull);
+                }
+                target.signals_pending.fetch_or(bit, Ordering::AcqRel);
+            }
             // Pending first, then the wake-up: a thread woken looks for
             // it (threads.rs, rule 2), and one that was not waiting finds
             // it on its way back to user mode.
-            target.signals_pending.fetch_or(bit, Ordering::AcqRel);
             for &thread in target.threads.lock().iter() {
                 threads::wake(thread);
             }
@@ -2888,6 +2926,36 @@ fn decide_signal(target: &Process, signal: u64) {
         }
         kernel64::exec::Decision::Stop => stop_job(target, signal),
         kernel64::exec::Decision::Nothing => {}
+    }
+    Ok(())
+}
+
+impl Process {
+    /// The signals the kernel keeps pending now rather than deliver: an
+    /// exec's hold (J57) and the library's real-time mask (SIGNAL_HOLD).
+    fn held_now(&self) -> u64 {
+        self.signals_held.load(Ordering::Acquire) | self.signals_blocked.load(Ordering::Acquire)
+    }
+
+    /// Drops the signals of `mask` pending, with their infos.
+    fn drop_pending(&self, mask: u64) {
+        let mut infos = self.signal_infos.lock();
+        let mut dropped = self.signals_pending.fetch_and(!mask, Ordering::AcqRel) & mask;
+        while dropped != 0 {
+            infos.forget(u64::from(dropped.trailing_zeros()));
+            dropped &= dropped - 1;
+        }
+    }
+
+    /// Takes one send of `signal`, pending: its info, and its bit
+    /// cleared unless more of its sends wait. Under the infos' lock,
+    /// which the caller holds.
+    fn take_pending(&self, infos: &mut kernel64::sigqueue::Queue, signal: u64) -> abi::signal::Info {
+        let (info, more) = infos.take(signal);
+        if !more {
+            self.signals_pending.fetch_and(!abi::signal::bit(signal), Ordering::AcqRel);
+        }
+        info
     }
 }
 
@@ -2970,11 +3038,16 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
                     process.link.life.ended();
                     let notify = list.take().unwrap_or_default();
                     drop(list);
-                    notify.into_iter().filter_map(|(watcher, signal)| watcher.upgrade().map(|w| (w, signal))).collect::<Vec<(Arc<Process>, u64)>>()
+                    notify
+                        .into_iter()
+                        .filter_map(|(watcher, signal, id)| watcher.upgrade().map(|w| (w, signal, id)))
+                        .collect::<Vec<(Arc<Process>, u64, u64)>>()
                 },
                 |watchers| {
-                    for (watcher, signal) in watchers {
-                        send_signal(watcher, *signal);
+                    // Each with the child's news (sigqueue-1): its pid,
+                    // CLD_EXITED or CLD_KILLED, and its status.
+                    for (watcher, signal, id) in watchers {
+                        let _ = send_signal(watcher, abi::signal::Info::child_ended(*signal, news_id(*id, process.pid), code));
                     }
                 },
                 &process.told,
@@ -3194,14 +3267,14 @@ pub fn signal_on_stack(signal: u64) -> bool {
 
 /// PROCESS_NOTIFY's work: `signal` to `watcher` when `target` ends - at
 /// once, if it has.
-pub fn notify_on_end(target: &Arc<Process>, watcher: &Arc<Process>, signal: u64) {
+pub fn notify_on_end(target: &Arc<Process>, watcher: &Arc<Process>, signal: u64, id: u64) {
     // Under the record's lock: end_current takes the list (leaving None)
     // under it too, so either it finds this entry, or this finds the list
     // gone. Gone, it may also have been moved by an exec (J57, Track A's
     // review): then the entry goes on the record the process is now
     // (`exec::register`), and only a process that has ended tells the
     // watcher at once.
-    let entry = (Arc::downgrade(watcher), signal);
+    let entry = (Arc::downgrade(watcher), signal, id);
     let put = kernel64::exec::register(target, entry, |at: &Process, entry| match at.notify.lock().as_mut() {
         Some(list) => {
             list.push(entry);
@@ -3210,7 +3283,22 @@ pub fn notify_on_end(target: &Arc<Process>, watcher: &Arc<Process>, signal: u64)
         None => Err(entry),
     });
     if put.is_err() {
-        send_signal(watcher, signal);
+        // Ended: the code is published before the list is taken (the
+        // end's one hold), on the record the end was - the newest.
+        let at = kernel64::exec::now(target).unwrap_or_else(|| Arc::clone(target));
+        let code = at.exit_code.load(Ordering::Acquire);
+        let _ = send_signal(watcher, abi::signal::Info::child_ended(signal, news_id(id, at.pid), code));
+    }
+}
+
+/// Whose news a watcher is told it is (sigqueue-1): the number it asked
+/// for (PROCESS_NOTIFY's `id`) - libc numbers its children itself - or
+/// the process's pid.
+fn news_id(id: u64, pid: u64) -> u64 {
+    if id != 0 {
+        id
+    } else {
+        pid
     }
 }
 
@@ -3226,16 +3314,22 @@ pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
     Ok(process.headers.len() as u64)
 }
 
-/// Sends `signal` to `target` (see above for what that does).
-pub fn send_signal(target: &Arc<Process>, signal: u64) {
+/// Sends `info`'s signal to `target` (see above for what that does),
+/// with `info` for its handler. QueueFull: a real-time signal the
+/// target has abi::signal::QUEUE_MAX of waiting (sigqueue-1).
+pub fn send_signal(target: &Arc<Process>, info: abi::signal::Info) -> Result<(), Error> {
     use abi::signal::{exit_code, SIGKILL};
-    if signal == SIGKILL {
-        return kill_with(target, exit_code(SIGKILL));
+    if u64::from(info.signal) == SIGKILL {
+        kill_with(target, exit_code(SIGKILL));
+        return Ok(());
     }
     // Decided by each record it reaches (J57, Track A's review): an exec
     // that replaced the target meanwhile has the new program's handlers,
-    // and the signal is decided again there.
-    kernel64::exec::deliver(target, |at| decide_signal(at, signal));
+    // and the signal is decided again there. The last record's answer
+    // is the send's.
+    let mut result = Ok(());
+    kernel64::exec::deliver(target, |at| result = decide_signal(at, info));
+    result
 }
 
 // ---- job control (K45) ----------------------------------------------
@@ -3260,7 +3354,7 @@ fn stop_job(target: &Process, signal: u64) {
     if target.job.stop(signal) {
         kprintln!("[process] {} {:?}: stopped by {} (K45)", target.pid, target.name, abi::signal::name(signal));
         EXITS.wake_all();
-        tell_watchers_of_job(target);
+        tell_watchers_of_job(target, signal);
     }
 }
 
@@ -3271,13 +3365,15 @@ fn continue_job(target: &Process) {
         kprintln!("[process] {} {:?}: continued (K45)", target.pid, target.name);
         JOB.wake_all();
         EXITS.wake_all();
-        tell_watchers_of_job(target);
+        tell_watchers_of_job(target, abi::signal::SIGCONT);
     }
 }
 
 /// SIGCHLD to each process watching `target` with SIGCHLD
 /// (PROCESS_NOTIFY) that did not say SIGNAL_NOCLDSTOP: a stop or a
-/// continue, as POSIX's parent is told (K45). Watchers of another signal
+/// continue, as POSIX's parent is told (K45) - `by` the signal that
+/// stopped it, or SIGCONT; its info CLD_STOPPED or CLD_CONTINUED, with
+/// the child's pid and `by` (sigqueue-1). Watchers of another signal
 /// hear only the end, as PROCESS_NOTIFY has always said.
 ///
 /// After the news is in `target.job` and its waiters woken: a SIGCHLD
@@ -3286,18 +3382,18 @@ fn continue_job(target: &Process) {
 /// the end does, and the signals sent after: sending takes the
 /// watcher's own locks. A list already gone means the process is
 /// ending, and its watchers are told by the end.
-fn tell_watchers_of_job(target: &Process) {
-    let watchers: Vec<Arc<Process>> = match target.notify.lock().as_ref() {
+fn tell_watchers_of_job(target: &Process, by: u64) {
+    let watchers: Vec<(Arc<Process>, u64)> = match target.notify.lock().as_ref() {
         Some(list) => list
             .iter()
-            .filter(|(_, signal)| *signal == abi::signal::SIGCHLD)
-            .filter_map(|(watcher, _)| watcher.upgrade())
+            .filter(|(_, signal, _)| *signal == abi::signal::SIGCHLD)
+            .filter_map(|(watcher, _, id)| watcher.upgrade().map(|watcher| (watcher, *id)))
             .collect(),
         None => return,
     };
-    for watcher in &watchers {
+    for (watcher, id) in &watchers {
         if !watcher.no_child_stops.load(Ordering::Acquire) {
-            send_signal(watcher, abi::signal::SIGCHLD);
+            let _ = send_signal(watcher, abi::signal::Info::child_job(news_id(*id, target.pid), by));
         }
     }
 }
@@ -3341,64 +3437,109 @@ pub fn job_checkpoint() -> bool {
 }
 
 /// Whether the current process has a caught signal waiting: a wait it
-/// is in ends early (threads.rs), so that the signal is taken.
+/// is in ends early (threads.rs), so that the signal is taken. Or a
+/// held one its SIGNAL_TAKE waits for (sigqueue-1): that wait ends
+/// early too, and takes it.
 pub fn signal_waiting() -> bool {
+    let Some(process) = current() else { return false };
+    let pending = process.signals_pending.load(Ordering::Acquire);
+    let held = process.held_now();
     // A thread that refuses signals (SIGNALS_REFUSE) waits on: ended
     // early, it would find nothing to take, wait again and end again, a
     // loop for as long as the signal waits for another thread.
-    // Held signals (J57) do not count: nothing would take them.
-    crate::threads::takes_signals()
-        && current().is_some_and(|process| {
-            // Stopped (K45): caught signals wait until it continues -
-            // nor would a held thread spin, cut short again and again.
-            !process.job.stopped()
-                && kernel64::exec::deliverable(process.signals_pending.load(Ordering::Acquire), process.signals_held.load(Ordering::Acquire)) != 0
-        })
+    // Held signals (J57, SIGNAL_HOLD) do not count: nothing would take
+    // them - but for a SIGNAL_TAKE waiting for them.
+    // Stopped (K45): caught signals wait until it continues - nor would
+    // a held thread spin, cut short again and again.
+    (crate::threads::takes_signals() && !process.job.stopped() && kernel64::exec::deliverable(pending, held) != 0)
+        || kernel64::sigqueue::awaited(pending, held, crate::threads::awaited_signals()).is_some()
 }
 
 /// Takes the lowest-numbered signal waiting for the current process, if
-/// one is: (the signal, where to deliver it). Another thread may take
-/// it first; each signal is taken once.
-pub fn take_signal() -> Option<(u64, u64)> {
+/// one is: (its info, where to deliver it). Another thread may take
+/// it first; each send is taken once.
+pub fn take_signal() -> Option<(abi::signal::Info, u64)> {
     // Not on a thread that refuses them (SIGNALS_REFUSE): left pending
     // for the next of the process's other threads on its way back.
     if !crate::threads::takes_signals() {
         return None;
     }
     let process = current()?;
-    let mut pending = process.signals_pending.load(Ordering::Acquire);
     loop {
-        let held = process.signals_held.load(Ordering::Acquire);
         let entry = process.signal_entry.load(Ordering::Acquire);
         let (by_default, stopping) = process.signal_defaults();
-        let taken = kernel64::exec::take(pending, held, entry, by_default, stopping)?;
-        let signal = match taken {
-            kernel64::exec::Take::Deliver(signal) | kernel64::exec::Take::Default(signal, _) => signal,
+        // Chosen and taken under the infos' lock, which every change to
+        // the pending bits is made under: no other thread takes it
+        // meanwhile, and its info comes with it.
+        let (taken, info) = {
+            let mut infos = process.signal_infos.lock();
+            let pending = process.signals_pending.load(Ordering::Acquire);
+            let taken = kernel64::exec::take(pending, process.held_now(), entry, by_default, stopping)?;
+            let signal = match taken {
+                kernel64::exec::Take::Deliver(signal) | kernel64::exec::Take::Default(signal, _) => signal,
+            };
+            (taken, process.take_pending(&mut infos, signal))
         };
-        let bit = abi::signal::bit(signal);
-        match process.signals_pending.compare_exchange(pending, pending & !bit, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => match taken {
-                kernel64::exec::Take::Deliver(_) => return Some((signal, entry)),
-                // Never a jump to an entry of 0 (J57, the coordinator's
-                // rule 3): with no handler entry, the signal's default,
-                // now - the end (on this way back), or nothing.
-                kernel64::exec::Take::Default(_, kernel64::exec::Decision::End) => {
-                    kill_with(&process, abi::signal::exit_code(signal));
-                    drop(process);
-                    stop_if_killed();
-                    return None;
-                }
-                // Its default a stop (K45): stopped now; this thread is
-                // held at its next way back (`job_checkpoint`).
-                kernel64::exec::Take::Default(_, kernel64::exec::Decision::Stop) => {
-                    stop_job(&process, signal);
-                    pending &= !bit;
-                }
-                kernel64::exec::Take::Default(..) => pending &= !bit,
-            },
-            Err(now) => pending = now,
+        match taken {
+            kernel64::exec::Take::Deliver(_) => return Some((info, entry)),
+            // Never a jump to an entry of 0 (J57, the coordinator's
+            // rule 3): with no handler entry, the signal's default,
+            // now - the end (on this way back), or nothing.
+            kernel64::exec::Take::Default(signal, kernel64::exec::Decision::End) => {
+                kill_with(&process, abi::signal::exit_code(signal));
+                drop(process);
+                stop_if_killed();
+                return None;
+            }
+            // Its default a stop (K45): stopped now; this thread is
+            // held at its next way back (`job_checkpoint`).
+            kernel64::exec::Take::Default(signal, kernel64::exec::Decision::Stop) => stop_job(&process, signal),
+            kernel64::exec::Take::Default(..) => {}
         }
     }
+}
+
+/// SIGNAL_HOLD (sigqueue-1): the real-time signals the library says
+/// every thread blocks, kept pending here. Letting some go delivers
+/// those pending on the way back from this call.
+pub fn signal_hold(mask: u64) -> Result<u64, Error> {
+    if mask & !abi::signal::REALTIME != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let process = current().ok_or(Error::InvalidArgument)?;
+    process.signals_blocked.store(mask, Ordering::Release);
+    Ok(0)
+}
+
+/// SIGNAL_TAKE (sigqueue-1): sigwaitinfo's take of a held signal of
+/// `set`, its info written at `out`; 0 if none. With `wait` not 0 and
+/// none there, FUTEX_WAIT_NS(wait, expected, deadline), which a held
+/// signal of `set` coming ends too (`signal_waiting`).
+pub fn signal_take(set: u64, out: u64, wait: u64, expected: u64, deadline: u64) -> Result<u64, Error> {
+    let process = current().ok_or(Error::InvalidArgument)?;
+    // Written before anything is taken: a bad pointer loses no signal.
+    copy_to_user(out, &[0u8; abi::signal::INFO_SIZE])?;
+    let taken = {
+        let mut infos = process.signal_infos.lock();
+        let pending = process.signals_pending.load(Ordering::Acquire);
+        kernel64::sigqueue::awaited(pending, process.held_now(), set).map(|signal| process.take_pending(&mut infos, signal))
+    };
+    if let Some(info) = taken {
+        // The same page as the check above: only a program unmapping it
+        // meanwhile, from another thread, loses the signal.
+        copy_to_user(out, &info.to_bytes())?;
+        return Ok(u64::from(info.signal));
+    }
+    if wait == 0 {
+        return Ok(0);
+    }
+    // The set marked before the wait looks: a signal sent after the look
+    // above is pending as the wait begins (`before_waiting` asks
+    // `signal_waiting`), or wakes it (decide_signal wakes every thread).
+    crate::threads::set_awaited_signals(set);
+    let result = crate::futex::wait(wait, expected, crate::futex::Deadline::Nanoseconds(deadline));
+    crate::threads::set_awaited_signals(0);
+    result.map(|_| 0)
 }
 
 /// Where a fault's signal (SIGSEGV, SIGILL, ...) goes, if the current
