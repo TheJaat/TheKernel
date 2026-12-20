@@ -11,14 +11,21 @@
 # as ann.
 #
 #   first   ann's password unlocks the disk; useradd ann (an
-#           administrator: her home as before), useradd bob (his home
-#           given his key); poweroff.
-#   second  bob logs in: his ring made, his key given; a file written in
-#           his home and read; exit - his key taken back. ann logs in:
-#           his file is there, but Locked to her; poweroff.
+#           administrator: her home given her key too, k184-rest-3),
+#           useradd bob (his home given his key); poweroff.
+#   second  bob logs in: his ring made, his key given with his session's
+#           hold; a file written in his home and read; exit - his key
+#           taken back by his session's number. ann logs in: his file is
+#           there, but Locked to her; her own ring made and her key
+#           given (k184-rest-3), a file written in her home and read;
+#           holdcheck (k184-rest-1) - the
+#           file service's session holds, its last left open for the
+#           file service to count out when holdcheck exits, as when a
+#           log-in is killed; poweroff.
 #   third   bob logs in again: his ring unlocked, the same key, his file
 #           read; poweroff.
-#   host    the disk's own key (ann's slot) does not open bob's file.
+#   host    the disk's own key (ann's slot) opens neither bob's file
+#           nor ann's own: each is sealed with its user's key.
 
 set -u
 ISO=$1
@@ -50,6 +57,7 @@ boot() { DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev
 ANN=sesame-ann-7
 BOB=sesame-bob-4
 WORDS=bobs-diary-page-one-42
+ANNWORDS=anns-own-note-17
 pw() { echo "next~~:$1 $(keys "$2") ret"; }
 LOCKED='next~~:[login],the,disk,is,locked'
 unlock() { echo "$LOCKED $(keys "$1") ret $(pw [login],asking,for,the,password "$2")"; }
@@ -62,13 +70,14 @@ $(keys 'poweroff') ret"
 has "$LOG.first" '^useradd: ann is user 1000, an administrator, home /home/ann$' "ann was not made the first user"
 has "$LOG.first" '^useradd: bob is user 1001, home /home/bob$' "bob was not made a user"
 has "$LOG.first" "^\[login\] user 1001's home is sealed with their own key$" "bob's home was not given his key"
-hasnt "$LOG.first" "^\[login\] user 1000's home is sealed" "an administrator's home was given a key of theirs"
+has "$LOG.first" "^\[login\] user 1000's home is sealed with their own key$" "ann's home, an administrator's, was not given her key"
 hasnt "$LOG.first" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "something failed"
 
 boot "$LOG.second" 300 "$(unlock bob $BOB) next~~:ready,in,another,terminal \
 $(line "echo $WORDS > /home/bob/diary") $(line 'cat /home/bob/diary') $(keys 'exit') ret $ASK \
 $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal \
-$(line 'ls /home/bob') $(line 'cat /home/bob/diary') $(keys 'poweroff') ret"
+$(line 'ls /home/bob') $(line 'cat /home/bob/diary') $(line "echo $ANNWORDS > /home/ann/note") $(line 'cat /home/ann/note') \
+$(line 'holdcheck') $(keys 'poweroff') ret"
 has "$LOG.second" '^\[login\] user 1001 logged in$' "bob was not logged in"
 has "$LOG.second" "^\[login\] user 1001's key ring made$" "bob's key ring was not made"
 has "$LOG.second" "^\[login\] user 1001's files' key given to the file service$" "bob's files' key was not given"
@@ -77,7 +86,25 @@ BOBS=$(text "$LOG.second" | sed -n '/user 1001 logged in/,/user 1001.s session e
 echo "$BOBS" | grep -aEq "^$WORDS\$" || fail "$LOG.second: bob could not read the file he wrote in his home"
 has "$LOG.second" "^\[login\] user 1001's files locked again$" "bob's files' key was not taken back at his session's end"
 has "$LOG.second" "^\[[a-z.]+\] user 1001's key let go" "the file service did not let bob's key go"
+# His log-in held his session (k184-rest-1) and ended it by its number.
+has "$LOG.second" "^\[[a-z.]+\] user 1001's session [0-9]+ logged out: counted out$" "bob's log-out did not end his session by its number"
+# holdcheck's: its checks, then its last session counted out by the file
+# service when its hold closed - with no log-out - and the key let go.
+has "$LOG.second" '^\[holdcheck\] [0-9]+ checks, all passed; session [0-9]+ left open$' "holdcheck's checks did not all pass"
+hasnt "$LOG.second" '^\[holdcheck\] FAILED' "a holdcheck check failed"
+has "$LOG.second" "^\[[a-z.]+\] user 64000's session [0-9]+ logged out: counted out$" "holdcheck's first session was not ended by its number"
+GONE=$(text "$LOG.second" | grep -anE "^\[[a-z.]+\] user 64000's session [0-9]+ ended without its log-out: counted out$" | head -1 | cut -d: -f1)
+[ -n "$GONE" ] || fail "$LOG.second: the file service did not count out the session whose hold closed"
+LET=$(text "$LOG.second" | grep -anE "^\[[a-z.]+\] user 64000's key let go" | head -1 | cut -d: -f1)
+[ -n "$LET" ] && [ "$LET" -gt "$GONE" ] || fail "$LOG.second: user 64000's key was not let go when its last session's hold closed"
+[ "$(text "$LOG.second" | grep -acE "^\[[a-z.]+\] user 64000's key let go")" -eq 1 ] || fail "$LOG.second: user 64000's key let go more than once - at the first of two sessions"
 ANNS=$(text "$LOG.second" | sed -n '/user 1000 logged in/,$p')
+# An administrator's own key (k184-rest-3): her ring made at her first
+# log-in, her files' key given for her session, her note read back.
+has "$LOG.second" "^\[login\] user 1000's key ring made$" "ann's key ring, an administrator's, was not made"
+has "$LOG.second" "^\[login\] user 1000's files' key given to the file service$" "ann's files' key was not given"
+has "$LOG.second" "^\[[a-z.]+\] user 1000's key loaded: their files open$" "the file service did not load ann's key"
+echo "$ANNS" | grep -aEq "^$ANNWORDS\$" || fail "$LOG.second: ann could not read the note she wrote in her home"
 echo "$ANNS" | grep -aEq '^ *[0-9]+ +diary$' || fail "$LOG.second: bob's file was not listed to ann (its name is not sealed with his key)"
 echo "$ANNS" | grep -aEq 'locked: the disk until someone logs in, or a file until its user does' \
     || fail "$LOG.second: bob's file was not Locked to ann while he was logged out"
@@ -101,8 +128,16 @@ if "$TFSTOOL" get "$DISK" home/bob/diary >> "$LOG.host" 2>&1; then
 fi
 grep -aqF "$WORDS" "$LOG.host" && fail "bob's words came out with the disk's own key (log: $LOG.host)"
 grep -aqF "$WORDS" "$DISK" && fail "bob's words are on the disk as he wrote them"
+# ann's note too (k184-rest-3): an administrator's home is sealed with her
+# own key, which the disk's slots (hers among them) do not hold.
+"$TFSTOOL" ls "$DISK" home/ann >> "$LOG.host" 2>&1 || fail "tfstool could not list ann's home (log: $LOG.host)"
+if "$TFSTOOL" get "$DISK" home/ann/note >> "$LOG.host" 2>&1; then
+    fail "the disk's own key opened ann's note (log: $LOG.host)"
+fi
+grep -aqF "$ANNWORDS" "$LOG.host" && fail "ann's words came out with the disk's own key (log: $LOG.host)"
+grep -aqF "$ANNWORDS" "$DISK" && fail "ann's words are on the disk as she wrote them"
 
 for log in "$LOG.first" "$LOG.second" "$LOG.third"; do
     hasnt "$log" 'sesame' "a password is in the log"
 done
-echo "user-keys: a user's home sealed with their own key, given for their session and taken back after; locked to an administrator meanwhile; the same key at the next log-in; not opened by the disk's key"
+echo "user-keys: a user's home sealed with their own key - an administrator's too - given for their session and taken back after; locked to an administrator meanwhile; the same key at the next log-in; not opened by the disk's key"
