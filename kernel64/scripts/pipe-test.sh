@@ -211,7 +211,7 @@ done
 has script '"sh" exited with code 3' "set -e did not stop the script at pipes exit 3"
 part script | grep -aq 'not reached' && fail "the script went on after a failure, with set -e"
 for line in 'said: alias' 'local: inner' 'after: outer' 'sh: r: is read only' 'readonly: kept' 'opt: v' 'opt: o out' \
-    'rest: file' '/pipes' 'cd is a special shell builtin' '0027' 'files: 32' 'pipefail: 3' 'trap: exit 4'; do
+    'rest: file' '/pipes' 'cd is a special shell builtin' '0027' 'files: 256' 'pipefail: 3' 'trap: exit 4'; do
     has posix "^$line\$" "posix.sh did not say: $line"
 done
 has posix '"sh" exited with code 4' "posix.sh's exit 4 was not its status after the EXIT trap"
