@@ -60,7 +60,10 @@ grep -a "race: odd" "$LOG" | head -5
 # "random": the program draws the seed and says it - kept in the log,
 # so a finding can be repeated with that number.
 [ "$SEED" = random ] && SEEN='[0-9]+' || SEEN=$SEED
-said "^race: $ROUNDS rounds a probe, seed $SEEN([^0-9]|$)" "race did not start"
+# The start line may come right after the shell's prompt, on its line
+# ("taaj:/> race: 20000 rounds ...", aarch64-race in full-1222): the
+# program's first write can beat the echo of the newline.
+said "^(taaj:[^ ]*> )?race: $ROUNDS rounds a probe, seed $SEEN([^0-9]|$)" "race did not start"
 said "^race: sends: [1-9][0-9]* delivered" "probe 1 delivered nothing"
 said "^race: compositions: [1-9][0-9]* made and checked, [1-9][0-9]* refused" "probe 2 did not see the race both ways"
 said "^race: receives: [1-9][0-9]* written, [1-9][0-9]* refused, [1-9][0-9]* buffers taken away, [1-9][0-9]* sentinel pages checked" "probe 3 did not see the race both ways"

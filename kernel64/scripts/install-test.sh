@@ -60,7 +60,11 @@ step() { # step NAME COMMAND...
 [ -f "$DISK" ] && [ -f "$DISK.long" ] || fail "no test disk at $DISK"
 "$TFSTOOL" get "$DISK" boot/kernel.elf > "$LOG.kernel.elf" 2>/dev/null || fail "no /boot/kernel.elf on the test disk"
 "$TFSTOOL" get "$DISK" boot/BOOTX64.EFI > "$LOG.BOOTX64.EFI" 2>/dev/null || fail "no /boot/BOOTX64.EFI on the test disk"
-rm -f "$TARGET" "$OTHER" && truncate -s 64M "$TARGET" && truncate -s 48M "$OTHER" || fail "cannot make the target disks"
+# 96 MiB (full-1222-fix-1): install copies every file, /boot/kernel.elf
+# (12.3 MB) with them, into the target's TaajFS, and in 64 MiB (TaajFS
+# 30 MiB) they no longer fitted - "no free blocks". TaajFS is then 62 MiB,
+# by install's Layout::of: (96 MiB - the GPT - the ESP) in whole blocks.
+rm -f "$TARGET" "$OTHER" && truncate -s 96M "$TARGET" && truncate -s 48M "$OTHER" || fail "cannot make the target disks"
 
 # --- 1. The live system installs. -------------------------------------
 live="$(step list 'install --list')"
@@ -91,14 +95,14 @@ grep -aq '^== end ==$' "$LOG.live.text" || fail "live: the steps did not all run
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.live.text" && fail "live: the kernel stopped"
 logged live '\[init\] the second disk \(nvme, [0-9a-f:.]+\): for the installer, as "install.disk"' "init did not start a driver for the second disk"
 logged live '\[init\] the third disk \(nvme, [0-9a-f:.]+\): for the installer, as "install.disk.2"' "init did not start a driver for the third disk (K76)"
-has live list '^install: disk 1: 64 MiB$' "install --list did not show disk 1"
+has live list '^install: disk 1: 96 MiB$' "install --list did not show disk 1"
 has live list '^install: disk 2: 48 MiB$' "install --list did not show disk 2"
 has live choose '^install: 2 disks to install on - say which: install --disk N .*nothing written$' "install with two disks and none chosen did not refuse"
 logged live '\[fs\] ready: TaajFS on the disk' "fs did not use the system disk (virtio) - did it take the second?"
-has live dry '^install: disk 1, 64 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 30 MiB \(every file\)$' \
+has live dry '^install: disk 1, 96 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 62 MiB \(every file\)$' \
     "install did not size the second disk's partitions"
 has live dry '^install: nothing written' "install without --erase-target did not stop before writing"
-has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 30 MiB$' "install did not write the partition table"
+has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 62 MiB$' "install did not write the partition table"
 has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf, kernel/kernel\.elf\.sig$' "install did not fill the EFI system partition"
 has live erase '^install: TaajFS: [0-9]+ files in [0-9]+ directories, [0-9]+ KiB$' "install did not copy the files"
 has live erase '^install: the BIOS loader, before the first partition$' "install did not write the BIOS loader"

@@ -67,7 +67,23 @@ set +e
 # seconds of silence the boot was ended at 14 s, the hang not yet found.
 TAAJ_CPU=${CPU_MODEL:-${TAAJ_CPU:-}} DISK=$LOG.disk SMP=2 READY_SECONDS=60 FINISHED_ONLY='\[kernel\] idle' QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off -action reboot=reset $*" \
     KEYS="see:[shell],ready see~~:[logd],the,last,boot's,last,words,are,in,the,system,log $(keys 'log -a -s crash') ret ~" \
-    "$HERE/scripts/qemu-boot.sh" "$ISO" "$LOG" 120 > /dev/null 2> "$LOG.err"
+    "$HERE/scripts/qemu-boot.sh" "$ISO" "$LOG" 120 > /dev/null 2> "$LOG.err" &
+booting=$!
+# A boot that hangs, its reset, and the boot after it: two kernels. A
+# third means the machine is resetting over and over (a hang no one
+# reports - full-1222's 449 boots): QEMU is told to quit, through the
+# monitor qemu-boot.sh opens, and the checks below say what is missing.
+# qemu-boot.sh's 120 s counts only silence, and every reset prints.
+while kill -0 $booting 2>/dev/null; do
+    kernels=$(grep -ac 'Hello from TheTaaJ' "$LOG" 2>/dev/null)
+    if [ "${kernels:-0}" -gt 2 ]; then
+        echo "hang-test: a third boot - the machine resets over and over; stopped" | tee -a "$LOG.err" >&2
+        echo quit | nc -U -N "$LOG.monitor" > /dev/null 2>&1
+        break
+    fi
+    sleep 2
+done
+wait $booting
 set -e
 rm -f "$LOG.disk"
 }
@@ -147,7 +163,14 @@ has "${LINE}crash +crit +\*\*\* KERNEL HUNG: CPU [0-9]+ " "log -s crash did not 
 # fail for a reason the test is not about - so it is skipped, said.
 ALL_CPUS=no
 if [ "${TAAJ_ACCEL:-tcg}" = kvm ]; then
-    if grep -q '^vendor_id[[:space:]]*:[[:space:]]*GenuineIntel' /proc/cpuinfo; then
+    # And the host's own counters must be there: under WSL2 the host is
+    # Intel but has no arch_perfmon (no "cpu" event source), the guest's
+    # -cpu host,pmu=on has none either, the watchdog says "no
+    # performance-counter NMI", nothing finds the hang, and the TCO resets
+    # the machine for ever - 449 boots in 3 h 48 min in full-1222.
+    if grep -q '^vendor_id[[:space:]]*:[[:space:]]*GenuineIntel' /proc/cpuinfo && ! grep -qw arch_perfmon /proc/cpuinfo; then
+        echo "Every CPU hung at once: skipped - the host's CPU shows no architectural performance counters (arch_perfmon; WSL2 hides them), so the NMI watchdog has none (nmi-watchdog-1)."
+    elif grep -q '^vendor_id[[:space:]]*:[[:space:]]*GenuineIntel' /proc/cpuinfo; then
         ALL_CPUS=yes
     else
         echo "Every CPU hung at once: skipped - the host is not Intel, and the NMI watchdog uses Intel's counters only (nmi-watchdog-1)."
