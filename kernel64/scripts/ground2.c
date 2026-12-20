@@ -481,9 +481,12 @@ static void file_checks(void)
     check(real != NULL && strcmp(real, "/ground2") == 0, "realpath: /ground2");
     free(real);
 
-    /* Directories as descriptors: only with O_DIRECTORY. */
-    errno = 0;
-    check(open("/", O_RDONLY) == -1 && errno == EISDIR, "open of a directory without O_DIRECTORY: EISDIR, as before");
+    /* Directories as descriptors: with O_DIRECTORY, or opened only to
+     * read without it (open-dir-1, as on Linux; it was EISDIR). */
+    int root = open("/", O_RDONLY);
+    check(root >= 0, "open of a directory to read, without O_DIRECTORY, opens it");
+    if (root >= 0)
+        close(root);
     errno = 0;
     check(open("ground2", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR, "a file with O_DIRECTORY: ENOTDIR");
     mkdir("gdir", 0755);
