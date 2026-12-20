@@ -1,0 +1,145 @@
+#!/bin/sh
+# heapswap-test.sh - a program's heap made of swap (K208): on a machine
+# with little memory (192 MiB),
+#
+#   heapswap touch 32 [reserve]    a 32 MiB block, every page touched
+#                                  once: the cost a page, reserved memory
+#                                  against swap pieces, twice each, in
+#                                  turn; and the pages counted against
+#                                  heapswap itself
+#   heapswap malloc N [reserve]    many blocks of many sizes made and
+#                                  given back, both ways, twice each
+#   TAAJ_HEAP=swap heapswapc 32   a C program's heap made of swap through
+#                                  libc's malloc, and without the
+#                                  variable not (swapd's log says)
+#   heapswap hostile               a message too big on a session and on
+#                                  a life channel, pieces of a page and
+#                                  too many, a STORE off a page's start,
+#                                  1100 answers nobody waits for, a
+#                                  request too big, sessions and swap
+#                                  memory to their limits: swapd keeps
+#                                  serving, and is never started again
+#   heapswap deaf                  a "swapd" that never answers: the
+#                                  heap waits 10 s, then takes reserved
+#                                  memory
+#   heapswap survive 8 &           a block of heap written, then swapd
+#                                  ended (`service kill swapd`): the
+#                                  block still as written, and the heap
+#                                  grows again from the swapd started
+#                                  again, in a new session
+#   heapswap pressure 160          160 MiB of heap - more than the machine
+#                                  has free - written and read back: the
+#                                  kernel sends heap pages to swapd, which
+#                                  keeps them in /var/swap, and every one
+#                                  comes back as written
+#
+#   usage: heapswap-test.sh ARCH IMAGE DISK LOG
+#
+# ARCH is x86_64 (IMAGE the ISO) or aarch64 (IMAGE the kernel). DISK is
+# a test disk with room for /var/swap: 160 MiB and more.
+
+set -u
+ARCH=$1
+IMAGE=$2
+DISK=$3
+LOG=$4
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+fail() {
+    echo "FAIL: $1 (log: $LOG)"
+    exit 1
+}
+
+keys() {
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
+}
+
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+# heapswap pressure says nothing until it is done: waited for by its
+# line (each see~~ at most ninety seconds), not by quiet.
+WAIT="see~~:heapswap:,pressure see~~:heapswap:,pressure see~~:heapswap:,pressure see~~:heapswap:,pressure see~~:heapswap:,pressure see~~:heapswap:,pressure"
+KEYS=""
+for how in reserve swap reserve swap; do
+    word=$how
+    [ "$how" = swap ] && word=""
+    KEYS="$KEYS $(keys "heapswap touch 32 $word") ret ~~"
+done
+for how in reserve swap reserve swap; do
+    word=$how
+    [ "$how" = swap ] && word=""
+    KEYS="$KEYS $(keys "heapswap malloc 200000 $word") ret ~~"
+done
+# A C program, with TAAJ_HEAP=swap and without: swapd opens a heap's
+# session for the first only (each run marked in the log first).
+KEYS="$KEYS $(keys 'echo == c swap ==') ret ~ $(keys 'TAAJ_HEAP=swap heapswapc 32') ret ~~"
+KEYS="$KEYS $(keys 'echo == c reserve ==') ret ~ $(keys 'heapswapc 32') ret ~~ $(keys 'echo == c done ==') ret ~"
+# swapd asked what a hostile program might ask (k208-1's review): it
+# answers each, ends only that program's sessions, serves the others,
+# and is never ended for it.
+KEYS="$KEYS $(keys 'heapswap hostile') ret see~~:heapswap:,hostile:"
+# A "swapd" that never answers: the heap waits 10 s, not for ever, and
+# takes reserved memory.
+KEYS="$KEYS $(keys 'heapswap deaf') ret see~~:heapswap:,deaf:"
+# swapd ended while a heap made of it is in use: init starts it again,
+# and the heap's next piece comes from a new session.
+KEYS="$KEYS $(keys 'heapswap survive 8 &') ret see:heapswap:,survive:,the,first $(keys 'service kill swapd') ret ~"
+KEYS="$KEYS see~~:heapswap:,survive:,a,second"
+KEYS="$KEYS $(keys 'heapswap pressure 160') ret $WAIT $(keys 'echo == end ==') ret ~"
+
+echo "Booting $ARCH with 192 MiB of memory: heaps made of swap, measured, then 160 MiB of heap pushed out to swap and read back (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    MEMORY=192M KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 300 > /dev/null 2>&1
+else
+    MEMORY=192M DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 300 > /dev/null 2>&1
+fi
+tr -d '\r' < "$LOG" > "$LOG.text"
+has() { # has PATTERN WHY
+    grep -aEq "$1" "$LOG.text" || fail "$2"
+}
+
+has '^== end ==$' "the steps did not all run"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
+has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
+grep -aE '^heapswapc?: .*WRONG' "$LOG.text" && fail "a heap's pages or blocks came back wrong"
+[ "$(grep -acE '^heapswap: touch \(reserve\): 8192 pages, [0-9]+ ns a page; .* 0 swap pieces, [1-9][0-9]* reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+    || fail "reserved memory was not touched twice as asked"
+# The swapped heap's pages are counted against the program (its own swap
+# objects), not swapd: 32 MiB touched, 32 MiB more.
+[ "$(grep -acE '^heapswap: touch \(swap\): 8192 pages, [0-9]+ ns a page; 3[2-9] MiB more counted against heapswap; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+    || fail "the heap was not made of swap pieces counted against its program"
+[ "$(grep -acE '^heapswap: malloc \(reserve\): 200000 blocks made and given back, [0-9]+ ns each; 0 swap pieces, [1-9][0-9]* reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
+    || fail "the malloc runs on reserved memory did not end well"
+[ "$(grep -acE '^heapswap: malloc \(swap\): 200000 blocks made and given back, [0-9]+ ns each; [1-9][0-9]* swap pieces, [01] reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
+    || fail "the malloc runs on swap pieces did not end well"
+# Between each marker and heapswapc's line: a session for the first run,
+# none for the second.
+sessions() { # sessions FROM TO - swapd's session lines between the two
+    awk -v from="$1" -v to="$2" '$0 ~ "^" from "$" { on = 1; next } $0 ~ "^" to "$" { on = 0 } on && /\[swapd\] a heap.s session/ { n++ } END { print n + 0 }' "$LOG.text"
+}
+[ "$(grep -ac '^heapswapc: 32 MiB of heap from malloc: every page as written$' "$LOG.text")" -eq 2 ] || fail "heapswapc's heap did not come back as written, both ways"
+[ "$(sessions '== c swap ==' '== c reserve ==')" -eq 1 ] || fail "TAAJ_HEAP=swap did not make a C program's heap of swap"
+[ "$(sessions '== c reserve ==' '== c done ==')" -eq 0 ] || fail "a C program's heap was made of swap without TAAJ_HEAP=swap"
+has '^heapswap: survive: a second block after the wait; 2 sessions; [2-9] swap pieces, [01] reserved regions; every page as written$' \
+    "the heap did not go on, from a new session, after swapd was ended and started again"
+# At the boot, and after `service kill swapd`: never for what heapswap
+# hostile asked.
+[ "$(grep -ac '\[swapd\] ready: memory swapped' "$LOG.text")" -eq 2 ] || fail "swapd was not started again after it was ended, or it ended for a hostile request"
+has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answered, then [0-9]+; 0 swap pieces, [1-9][0-9]* reserved regions; every page as written$' \
+    "the heap did not give up on a swapd that never answered"
+has '^heapswap: hostile: [0-9]+ more sessions then FULL, [0-9]+ swap memory objects then FULL; swapd answered every step and served the others$' \
+    "swapd did not stand up to a hostile program"
+has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
+has '^heapswap: pressure: 160 MiB of heap: 40960 pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' \
+    "160 MiB of heap was not read back as written from swap pieces"
+has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
+    "no heap page was sent to swapd"
+
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+"$TFSTOOL" get "$DISK" var/swap > "$LOG.swap" 2>/dev/null || fail "no /var/swap on the disk after the boot"
+pages=$(($(wc -c < "$LOG.swap") / 4096))
+rm -f "$LOG.swap"
+[ "$pages" -gt 0 ] || fail "/var/swap is empty: no heap page was written to it"
+grep -a '^heapswap: \|\[memory\] memory short' "$LOG.text" | tail -9
+echo "$ARCH: a heap made of swap pieces counted against its program; 160 MiB of heap on a 192 MiB machine pushed out to /var/swap ($pages pages there) and read back"
