@@ -160,7 +160,10 @@ static void what_open_refuses(void)
     check(open("f", O_CREAT | O_EXCL | O_WRONLY) == -1 && errno == EEXIST, "O_EXCL: it is there");
     check(open("f", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR, "O_DIRECTORY on a file");
     mkdir("g", 0755);
-    check(open("g", O_RDONLY) == -1 && errno == EISDIR, "a directory, without O_DIRECTORY");
+    int plain = open("g", O_RDONLY);
+    check(plain >= 0, "a directory, without O_DIRECTORY, to read (open-dir-1: as Linux)");
+    if (plain >= 0)
+        close(plain);
     check(open("g", O_WRONLY | O_DIRECTORY) == -1 && errno == EISDIR, "a directory, to write");
     int dir = open("g", O_RDONLY | O_DIRECTORY);
     check(dir >= 0, "a directory, with O_DIRECTORY");
@@ -171,6 +174,77 @@ static void what_open_refuses(void)
     check(open("nothing", O_RDONLY) == -1 && errno == ENOENT, "nothing there");
     unlink("f");
     rmdir("g");
+}
+
+/* A directory opened only to read, without O_DIRECTORY, opens
+ * (open-dir-1), as on Linux: POSIX's EISDIR is for opening one to write.
+ * CPython's shutil.rmtree, os.fwalk and TemporaryDirectory's cleanup
+ * open each directory so and walk it by the descriptor. */
+static void opens_a_directory_to_read(void)
+{
+    mkdir("od", 0755);
+    int inside = open("od/inside", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(inside >= 0 && write(inside, "in", 2) == 2, "a file in the directory");
+    if (inside >= 0)
+        close(inside);
+    int fd = open("od", O_RDONLY);
+    check(fd >= 0, "open(directory, O_RDONLY) opens it");
+    struct stat status;
+    check(fstat(fd, &status) == 0 && S_ISDIR(status.st_mode), "fstat on it: a directory");
+    int through = openat(fd, "inside", O_RDONLY);
+    char two[3] = {0};
+    check(through >= 0 && read(through, two, 2) == 2 && strcmp(two, "in") == 0, "openat relative to it reads the file in it");
+    if (through >= 0)
+        close(through);
+    char byte;
+    errno = 0;
+    check(read(fd, &byte, 1) == -1 && errno == EISDIR, "reading it: EISDIR");
+    errno = 0;
+    check(pread(fd, &byte, 1, 0) == -1 && errno == EISDIR, "pread of it: EISDIR");
+    DIR *listing = fdopendir(fd);
+    int seen = 0;
+    struct dirent *entry;
+    while (listing != NULL && (entry = readdir(listing)) != NULL)
+        seen |= strcmp(entry->d_name, "inside") == 0;
+    check(listing != NULL && seen, "fdopendir on it lists the file");
+    if (listing != NULL)
+        closedir(listing); /* closes fd too */
+    /* Through a symbolic link, the descriptor is the directory the link
+     * leads to: fstat says its number, not the link's, as on Linux.
+     * shutil.rmtree tells it was given a link so - lstat and fstat
+     * disagree - and must then refuse, not empty what it leads to. */
+    struct stat link_status, dir_status, opened_status;
+    check(symlink("od", "odlink") == 0, "a link to the directory");
+    int linked = open("odlink", O_RDONLY);
+    check(linked >= 0 && fstat(linked, &opened_status) == 0 && S_ISDIR(opened_status.st_mode), "opened through the link: a directory");
+    check(lstat("odlink", &link_status) == 0 && S_ISLNK(link_status.st_mode) && stat("od", &dir_status) == 0
+              && opened_status.st_ino != link_status.st_ino && opened_status.st_ino == dir_status.st_ino,
+          "fstat through the link is the directory's number, not the link's");
+    through = openat(linked, "inside", O_RDONLY);
+    check(through >= 0, "openat through the link's descriptor finds the file");
+    if (through >= 0)
+        close(through);
+    if (linked >= 0)
+        close(linked);
+    linked = open("odlink", O_RDONLY | O_DIRECTORY);
+    check(linked >= 0 && fstat(linked, &opened_status) == 0 && opened_status.st_ino == dir_status.st_ino, "with O_DIRECTORY too");
+    if (linked >= 0)
+        close(linked);
+    unlink("odlink");
+    errno = 0;
+    check(open("od", O_WRONLY) == -1 && errno == EISDIR, "to write, without O_DIRECTORY: EISDIR");
+    errno = 0;
+    check(open("od", O_RDWR) == -1 && errno == EISDIR, "to read and write: EISDIR");
+    errno = 0;
+    check(open("od", O_RDONLY | O_TRUNC) == -1 && errno == EISDIR, "O_TRUNC on it: EISDIR");
+    errno = 0;
+    check(open("od", O_RDONLY | O_CREAT, 0644) == -1 && errno == EISDIR, "O_CREAT on it: EISDIR");
+    errno = 0;
+    check(open("od", O_RDONLY | O_CREAT | O_EXCL, 0644) == -1 && errno == EEXIST, "O_CREAT | O_EXCL on it: EEXIST");
+    fd = open("od", O_RDONLY);
+    check(fd >= 0 && close(fd) == 0, "and closed again");
+    unlink("od/inside");
+    check(rmdir("od") == 0, "removed by its name after");
 }
 
 int main(int argc, char **argv)
@@ -185,6 +259,7 @@ int main(int argc, char **argv)
     outlives_a_replacing_rename();
     passed_to_a_child();
     what_open_refuses();
+    opens_a_directory_to_read();
     if (failures == 0)
         printf("handles: %d checks, all passed\n", checks);
     else
