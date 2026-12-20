@@ -58,6 +58,8 @@ for arch in x86_64 aarch64; do
             && fail "$T: $(grep -aE 'ipcbench: (could not|no |the round trips|a bulk)|FAILED|PANIC|EXCEPTION|STOPPED' "$T.text" | head -1)"
         for what in "round trip, two programs, 16 bytes: median [0-9]+ ns, 99% [0-9]+ ns" \
             "round trip, two threads, 16 bytes: median [0-9]+ ns, 99% [0-9]+ ns" "messages, 1024 bytes: [0-9]+ MB/s \(8 MiB\)" \
+            "round trip, two programs, one channel, the server answering with channel_reply_receive: channel_call median [0-9]+ ns, 99% [0-9]+ ns" \
+            "round trip, two programs, init's shape \\(an answer channel each; the server receives at once, no wait first\\): send and receive median [0-9]+ ns, 99% [0-9]+ ns; channel_call_reply median [0-9]+ ns, 99% [0-9]+ ns" \
             "shared memory, 1 MiB at a time: [0-9]+ MB/s \(16 MiB\), every byte checked" "done in [0-9]+ ms" \
             "4 clients, 50 us of work a request: a server with 1 thread [0-9]+ requests/s, with 4 threads [0-9]+ requests/s; every reply its own request's, no client served by two threads at once: yes"; do
             grep -aEq "^ipcbench: $what" "$T.text" || fail "$T: no \"ipcbench: $what\""

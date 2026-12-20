@@ -60,10 +60,15 @@ for arch in x86_64 aarch64; do
         [ -f "$T" ] || fail "no log $T"
         tr -d '\r\f' < "$T" | sed "s/$(printf '\033')\\[2J$(printf '\033')\\[H//g" > "$T.text"
         grep -aq '^== end ==$' "$T.text" || fail "$T: the steps did not all run"
-        grep -aEq 'ipcbench: (could not|no |a call failed|the channel)|^trace: (this program was not|the handle is not|tracing is on)|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$T.text" \
+        grep -aEq 'ipcbench: (could not|no |a call failed|the channel|the two ways)|^trace: (this program was not|the handle is not|tracing is on)|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$T.text" \
             && fail "$T: $(grep -aE 'ipcbench: (could not|no |a call|the channel)|^trace: (this|the handle|tracing)|PANIC|EXCEPTION|STOPPED' "$T.text" | head -1)"
         grep -aq '^ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals$' "$T.text" \
             || fail "$T: $(grep -a 'ipcbench: a call and a send' "$T.text" | head -1) (the fast way and the general one, K251)"
+        # K251's step 2 and reply-and-receive: a message with a handle
+        # straight to a waiting receiver and queued, and an answer by
+        # channel_reply_receive and by a send and a receive, alike.
+        grep -aq '^ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals, a cycle through another channel and a receiver that cannot take the handles among them$' "$T.text" \
+            || fail "$T: $(grep -aE 'ipcbench: (a request with a handle|the two ways)' "$T.text" | head -1) (one copy with handles, and channel_reply_receive, K251)"
         # Twice: traced, then with tracing off (the second, after the line
         # `== untraced ==`) - what a trace point costs while on is not
         # what it costs while off.
