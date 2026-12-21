@@ -264,7 +264,9 @@ pub mod call {
     /// Its `signal::Info` says SI_USER and the sender's pid; a
     /// real-time signal is queued (SIGNAL_QUEUE, sigqueue-1) - and with
     /// signal::QUEUE_MAX waiting it is not refused, as kill is not on
-    /// Linux: it merges into the signal's pending bit, its info lost.
+    /// Linux: it is queued past it, up to twice QUEUE_MAX records in
+    /// all; past those it merges into one more delivery of the signal,
+    /// after its records, with the first such send's info. Never lost.
     pub const SIGNAL_SEND: u64 = 36;
     /// signal_return(context) - back from a signal handler: every
     /// register as the `signal::Context` at `context` says, the flags
@@ -764,7 +766,8 @@ pub mod call {
     /// signal (signal::RTMIN..=RTMAX) is queued, each send its own
     /// delivery; QueueFull past signal::QUEUE_MAX waiting (Linux's
     /// EAGAIN) for a code below 0 - one of 0 or more, given to this
-    /// process, merges as SIGNAL_SEND's does. Otherwise as SIGNAL_SEND.
+    /// process, is queued past it as SIGNAL_SEND's is. Otherwise as
+    /// SIGNAL_SEND.
     pub const SIGNAL_QUEUE: u64 = 103;
     /// signal_hold(mask) (sigqueue-1) - the signals the kernel keeps
     /// pending, not delivered, until a later call lets them go: libc's
@@ -1731,7 +1734,9 @@ pub mod signal {
 
     /// The most real-time signals one process may have waiting, queued
     /// (Linux's RLIMIT_SIGPENDING; POSIX asks for at least 32): a send
-    /// past it fails with QueueFull, EAGAIN to C.
+    /// past it fails with QueueFull, EAGAIN to C - unless its code is 0
+    /// or more (kill's SI_USER, the kernel's own): those are never
+    /// refused (SIGNAL_SEND).
     pub const QUEUE_MAX: usize = 64;
 
     /// Who sent a signal and why: what a handler installed with

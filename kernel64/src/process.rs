@@ -2877,8 +2877,9 @@ pub fn thread_reaped(process: Arc<Process>) {
 
 /// A signal decided by `target`'s own handlers (one record, no forward
 /// followed): pending if caught, an end if it ends a program by default,
-/// nothing if ignored. QueueFull for a real-time signal with
-/// abi::signal::QUEUE_MAX waiting already (sigqueue-1): not sent.
+/// nothing if ignored. QueueFull for a real-time signal with a code
+/// below 0 and abi::signal::QUEUE_MAX waiting already (sigqueue-1): not
+/// sent. A kill's or the kernel's is never refused (sigqueue::Queue::put).
 fn decide_signal(target: &Process, info: abi::signal::Info) -> Result<(), Error> {
     use abi::signal::{bit, exit_code, SIGCONT, STOPPED_BY_DEFAULT};
     let signal = u64::from(info.signal);
@@ -3315,8 +3316,9 @@ pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
 }
 
 /// Sends `info`'s signal to `target` (see above for what that does),
-/// with `info` for its handler. QueueFull: a real-time signal the
-/// target has abi::signal::QUEUE_MAX of waiting (sigqueue-1).
+/// with `info` for its handler. QueueFull: a real-time signal with a
+/// code below 0, which the target has abi::signal::QUEUE_MAX of waiting
+/// (sigqueue-1).
 pub fn send_signal(target: &Arc<Process>, info: abi::signal::Info) -> Result<(), Error> {
     use abi::signal::{exit_code, SIGKILL};
     if u64::from(info.signal) == SIGKILL {
