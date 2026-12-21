@@ -1,4 +1,7 @@
 [build]
+# Its build stays here, not in the workspace's target/ at the top
+# (repro-1: ../../Cargo.toml). Relative to this file's directory's parent.
+target-dir = "target"
 # The machine's paths out of what rustc writes - panic places, debug
 # information (privacy-paths-1): scripts/rustc-remap.sh says why.
 rustc-wrapper = "scripts/rustc-remap.sh"
@@ -76,3 +79,19 @@ rustflags = [
     "-C", "relocation-model=static",
     "-C", "force-frame-pointers=yes",
 ]
+
+# The release and dev profiles: in this crate's Cargo.toml until
+# repro-1, which made it a member of the top workspace (../../Cargo.toml).
+# No unwinding: there is nothing to unwind into. A panic prints and halts.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = true    # keep symbols - addresses in a fault mean nothing without them
+# K277: an arithmetic overflow is a panic here too, as in the host
+# tests (debug), not a wrong size or index that goes on silently. Where
+# wrapping is meant, the code says so (wrapping_add and the rest). Its
+# cost is measured in the sched-19 journal (size here; schedbench at
+# night), and it stays unless that is large.
+overflow-checks = true
