@@ -2120,6 +2120,72 @@ pub mod stream {
     /// key's bytes never begin with a zero byte followed by "key".
     pub const LITERAL: &[u8] = b"\0key\0";
 
+    /// On a shell's keys, from its terminal (K185, winch-1): the
+    /// terminal's size changed - RESIZED, then the new columns and rows,
+    /// each a u16 LE (as display::size_answer gives them), 1 at least.
+    /// The terminal answers SIZE with the new size from then on; the
+    /// shell sends SIGWINCH to its foreground job, whose programs ask
+    /// SIZE again (TIOCGWINSZ), and at its prompt draws its line again
+    /// if the new width needs it. Sent by `term` when a pane's cells
+    /// change (its window resized, a split, zoom) and by an SSH session's
+    /// pty on a window-change. Not typed, as LAUNCH.
+    ///
+    /// Never passed on to a program as keys: the shell hands keys on as
+    /// DATA messages (`stream`), and a program's reader of a keyboard -
+    /// taaj::Input, libc's - skips any message that does not start with
+    /// DATA, so even one that reached it raw would be read as nothing.
+    pub const RESIZED: &[u8] = b"\0resized\0";
+    /// A RESIZED message's length.
+    pub const RESIZED_LEN: usize = RESIZED.len() + 4;
+
+    /// The RESIZED message for a terminal of `columns` by `rows`.
+    pub fn resized_message(columns: u16, rows: u16) -> [u8; RESIZED_LEN] {
+        let mut message = [0u8; RESIZED_LEN];
+        message[..RESIZED.len()].copy_from_slice(RESIZED);
+        message[RESIZED.len()..RESIZED.len() + 2].copy_from_slice(&columns.to_le_bytes());
+        message[RESIZED.len() + 2..].copy_from_slice(&rows.to_le_bytes());
+        message
+    }
+
+    /// The columns and rows a RESIZED message gives; None if it is not
+    /// one - another length, or a 0.
+    pub fn resized(message: &[u8]) -> Option<(u16, u16)> {
+        match *message.strip_prefix(RESIZED)? {
+            [c0, c1, r0, r1] => {
+                let size = (u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]));
+                (size.0 > 0 && size.1 > 0).then_some(size)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod resized_tests {
+        use super::*;
+
+        #[test]
+        fn a_resized_message_is_read_back_only_whole() {
+            let message = resized_message(132, 43);
+            assert_eq!(&message[..], b"\0resized\0\x84\0\x2b\0");
+            assert_eq!(resized(&message), Some((132, 43)));
+            assert_eq!(resized(&resized_message(u16::MAX, 1)), Some((u16::MAX, 1)));
+            // Cut short, one byte more, a 0, another mark, typed text.
+            for cut in 0..RESIZED_LEN {
+                assert_eq!(resized(&message[..cut]), None, "{cut} bytes");
+            }
+            assert_eq!(resized(&[&message[..], b"x"].concat()), None);
+            assert_eq!(resized(&resized_message(0, 24)), None);
+            assert_eq!(resized(&resized_message(80, 0)), None);
+            assert_eq!(resized(b"\0launch\0\x84\0\x2b\0"), None);
+            assert_eq!(resized(b"resized\x84\0\x2b\0"), None);
+            // Not any other mark either.
+            assert!(launched(&message).is_none() && opened(&message).is_none() && pane_asked(&message).is_none() && start_in(&message).is_none());
+            assert_eq!(as_typed(&message), &message[..]);
+            // Not DATA: a stream's reader takes it for no part of it.
+            assert_ne!(message[0], DATA);
+        }
+    }
+
     /// A piece of keys as the program reading is to have it: a LITERAL
     /// key's mark taken off, anything else as it is.
     pub fn as_typed(piece: &[u8]) -> &[u8] {
