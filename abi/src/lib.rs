@@ -262,8 +262,9 @@ pub mod call {
     /// waits is woken for it (its call ends Interrupted). SIGKILL is
     /// process_kill, with the exit code signal::exit_code(SIGKILL).
     /// Its `signal::Info` says SI_USER and the sender's pid; a
-    /// real-time signal is queued, QueueFull when the target has
-    /// signal::QUEUE_MAX waiting (SIGNAL_QUEUE, sigqueue-1).
+    /// real-time signal is queued (SIGNAL_QUEUE, sigqueue-1) - and with
+    /// signal::QUEUE_MAX waiting it is not refused, as kill is not on
+    /// Linux: it merges into the signal's pending bit, its info lost.
     pub const SIGNAL_SEND: u64 = 36;
     /// signal_return(context) - back from a signal handler: every
     /// register as the `signal::Context` at `context` says, the flags
@@ -762,7 +763,8 @@ pub mod call {
     /// between its threads with the info it came with. A real-time
     /// signal (signal::RTMIN..=RTMAX) is queued, each send its own
     /// delivery; QueueFull past signal::QUEUE_MAX waiting (Linux's
-    /// EAGAIN). Otherwise as SIGNAL_SEND.
+    /// EAGAIN) for a code below 0 - one of 0 or more, given to this
+    /// process, merges as SIGNAL_SEND's does. Otherwise as SIGNAL_SEND.
     pub const SIGNAL_QUEUE: u64 = 103;
     /// signal_hold(mask) (sigqueue-1) - the signals the kernel keeps
     /// pending, not delivered, until a later call lets them go: libc's

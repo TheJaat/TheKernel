@@ -7,9 +7,12 @@
 //! queued: every send is its own record and its own delivery, in the
 //! order sent, at most abi::signal::QUEUE_MAX of them for the process -
 //! a send past that fails (QueueFull, C's EAGAIN), as Linux's past
-//! RLIMIT_SIGPENDING. Which signal goes first is the pending bits'
-//! business (the lowest number, `exec::take`); this only says which of
-//! that signal's sends.
+//! RLIMIT_SIGPENDING - unless kill or the kernel sent it (a code of 0
+//! or more: SI_USER, SI_KERNEL, ...), which is never refused: it merges
+//! into the signal's pending bit with no record of its own, as Linux's
+//! does (`__send_signal`: only a code other than SI_USER gets EAGAIN).
+//! Which signal goes first is the pending bits' business (the lowest
+//! number, `exec::take`); this only says which of that signal's sends.
 //!
 //! Fixed arrays, no allocation: the queue is changed under the process's
 //! IrqLock, from a sender's call or an alarm, with interrupts off.
@@ -25,6 +28,8 @@ pub enum Put {
     /// info kept. Still pending: the send did what it asked.
     Merged,
     /// A real-time signal, with QUEUE_MAX waiting already: not sent.
+    /// Only for a code below 0 (sigqueue's SI_QUEUE, a thread's
+    /// SI_TKILL): the sender can be told, and asked for a queue.
     Full,
 }
 
@@ -53,7 +58,12 @@ impl Queue {
         let signal = u64::from(info.signal);
         if is_realtime(signal) {
             if self.len == QUEUE_MAX {
-                return Put::Full;
+                // kill's SI_USER (and the kernel's own) is not refused:
+                // POSIX's kill has no EAGAIN. It merges - its bit set,
+                // its info lost: `take` gives the kernel's once no
+                // record of the signal is left (sigqueue-1, the second
+                // review, finding 8: kill(getpid(), SIGRTMIN) failed).
+                return if info.code >= 0 { Put::Merged } else { Put::Full };
             }
             self.queued[self.len] = info;
             self.len += 1;
@@ -175,6 +185,25 @@ mod tests {
         assert_eq!(queue.put(Info::user(SIGUSR1, 5)), Put::Kept);
         queue.take(RTMIN);
         assert_eq!(queue.put(queued(RTMIN, 100)), Put::Kept, "room again once one is taken");
+    }
+
+    #[test]
+    fn kill_past_the_cap_merges_and_is_never_refused() {
+        let mut queue = Queue::new();
+        for n in 0..QUEUE_MAX as u64 {
+            assert_eq!(queue.put(queued(RTMIN, n)), Put::Kept);
+        }
+        // kill's SI_USER and the kernel's own: merged, never refused.
+        assert_eq!(queue.put(Info::user(RTMIN + 1, 9)), Put::Merged, "kill of another real-time signal");
+        assert_eq!(queue.put(Info::user(RTMIN, 9)), Put::Merged, "kill of the queued one");
+        assert_eq!(queue.put(Info::kernel(RTMIN + 2)), Put::Merged);
+        // sigqueue's SI_QUEUE and a thread's SI_TKILL still are.
+        assert_eq!(queue.put(queued(RTMIN + 1, 9)), Put::Full);
+        let tkill = Info { signal: (RTMIN + 1) as u32, code: code::SI_TKILL, pid: 5, uid: 0, status: 0, value: 0 };
+        assert_eq!(queue.put(tkill), Put::Full);
+        assert_eq!(queue.queued(), QUEUE_MAX, "a merged one takes no record");
+        // Its bit, set by the caller, is taken with the kernel's info.
+        assert_eq!(queue.take(RTMIN + 1), (Info::kernel(RTMIN + 1), false));
     }
 
     #[test]
