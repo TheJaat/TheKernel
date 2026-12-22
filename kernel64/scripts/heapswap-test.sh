@@ -80,6 +80,9 @@ KEYS="$KEYS $(keys 'heapswap hostile') ret see~~:heapswap:,hostile:"
 # A "swapd" that never answers: the heap waits 10 s, not for ever, and
 # takes reserved memory.
 KEYS="$KEYS $(keys 'heapswap deaf') ret see~~:heapswap:,deaf:"
+# A swap object made with ZERO (k208-zero-1): the kernel's zeros at a
+# first touch, never asked of the pager; MEMORY_DISCARD gives them back.
+KEYS="$KEYS $(keys 'heapswap zero') ret see~~:heapswap:,zero:"
 # swapd ended while a heap made of it is in use: init starts it again,
 # and the heap's next piece comes from a new session.
 KEYS="$KEYS $(keys 'heapswap survive 8 &') ret see:heapswap:,survive:,the,first $(keys 'service kill swapd') ret ~"
@@ -130,6 +133,8 @@ has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answer
 has '^heapswap: hostile: [0-9]+ more sessions then FULL, [0-9]+ swap memory objects then FULL; swapd answered every step and served the others$' \
     "swapd did not stand up to a hostile program"
 has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
+has '^heapswap: zero: 256 pages touched, 0 asked of the pager, (25[6-9]|26[0-4]) counted; 128 of 128 discarded given back; ZERO alone refused; every page zeros at its first touch, as written, and zeros again once discarded$' \
+    "a ZERO object's pages were asked of the pager, not counted, not given back by a discard, or not zeros (k208-zero-1)"
 has '^heapswap: pressure: 160 MiB of heap: 40960 pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' \
     "160 MiB of heap was not read back as written from swap pieces"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
