@@ -254,6 +254,14 @@ pub mod call {
     /// nothing for those in signal::IGNORED_BY_DEFAULT, or stops it for
     /// those in signal::STOPPED_BY_DEFAULT (K45). SIGKILL and SIGSTOP
     /// are never caught or ignored.
+    ///
+    /// A thread a caught signal is delivered to is in that signal's
+    /// entry until its next system call (sigqueue-2): meanwhile no other
+    /// signal is delivered to it on an interrupt's or a fault's way
+    /// back - only on a system call's, signal_return's included. So an
+    /// entry blocks what its handler blocks before its first call (the
+    /// kernel blocks nothing itself), and makes one before code that
+    /// may run long; until it does, other signals wait.
     pub const SIGNAL_SETUP: u64 = 35;
     /// signal_send(process, signal) - sends `signal` (1 to 63) to the
     /// process a handle with the KILL right names, or to this one
