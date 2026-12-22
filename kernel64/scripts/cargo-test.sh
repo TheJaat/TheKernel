@@ -166,6 +166,16 @@ EOF
 (cd "$WORK/hello" && CARGO_HOME="$WORK/home" rustup run 1.100.0 cargo vendor --offline --respect-source-config --quiet vendor > /dev/null) \
     || fail "cargo vendor on the host did not vendor itoa"
 ls -d "$WORK/hello/vendor"/itoa* > /dev/null 2>&1 || fail "no itoa in vendor/"
+# INCREMENTAL_INFO=1 (an experiment, cache-why-1): rustc says what it
+# reused from its incremental cache, in every build alike (fingerprints
+# equal), "[incremental]" lines printed at the end.
+INFO_FLAG=
+INFO_ENV=
+if [ "${INCREMENTAL_INFO:-}" = 1 ]; then
+    INFO_FLAG=', "-Zincremental-info"'
+    INFO_ENV='[env]
+RUSTC_BOOTSTRAP = "1"'
+fi
 cat > "$WORK/hello/.cargo/config.toml" <<EOF
 # Crates from vendor/, beside the project: no network.
 [source.crates-io]
@@ -180,7 +190,8 @@ directory = "vendor"
 # cannot.
 [target.$TARGET]
 linker = "/lib/rustlib/$TARGET/bin/rust-lld"
-rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]
+rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"$INFO_FLAG]
+$INFO_ENV
 EOF
 
 # TheTaaJ's disk.
@@ -275,6 +286,10 @@ seconds() { # seconds NAME: cargo's "Finished ... in 12.34s" or "in 1m 05s", in 
         else if (match($0, / in [0-9.]+s/)) print substr($0, RSTART + 4, RLENGTH - 5) + 0
     }'
 }
+if [ "${INCREMENTAL_INFO:-}" = 1 ]; then
+    echo "== rustc's incremental lines, by step"
+    for name in build again edited; do echo "-- $name"; part "$name" | grep -a 'incremental' | head -20; done
+fi
 EDITED=$(seconds edited)
 COLD=$(seconds cold)
 [ -n "$EDITED" ] && [ -n "$COLD" ] || fail "cargo did not say how long the edited and cold builds took"
