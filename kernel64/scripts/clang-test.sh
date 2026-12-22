@@ -52,10 +52,12 @@
 #
 # The disk is laid out as TheTaaJ's clang expects to find it:
 #
-#   /clang                     the program
+#   /bin/clang                 the program, in /bin and signed
+#                              (clang-manifest-1), as on a run disk
 #   /lib/clang/23/include      its headers (stddef.h, stdarg.h, the
-#                              intrinsics), found from /clang's own
-#                              file: TheTaaJ tells a program which it is
+#                              intrinsics), found from /bin/clang's own
+#                              file (/bin/../lib/clang/23): TheTaaJ tells
+#                              a program which it is
 #   /include                   the C library's headers
 #   /libc/programs/*.c         TheTaaJ's eleven C programs, under the
 #                              names the build compiles them by: assert
@@ -66,8 +68,11 @@
 #                              takes, 256 bytes
 #   /sources                   the eleven names, another response file
 #   /bad.c                     a mistake
-#   /ld.lld                    lld, named for the linker it is to be (as
-#                              on the host, it decides by its name)
+#   /bin/ld.lld                lld, named for the linker it is to be (as
+#                              on the host, it decides by its name); in
+#                              /bin beside clang, which looks for its
+#                              linker there, and signed
+#   /bin/llvm-ar               the archiver, signed
 #   /lib/libc.a, /user.ld      the C library and the linker script
 #   /ldflags                   the options TheTaaJ's build links its C
 #                              programs with (the Makefile's TAAJ_LDFLAGS
@@ -117,6 +122,21 @@
 #   with files clang ... -o bin/z       given the files but not the right
 #                                       to start programs: clang cannot
 #                                       start ld.lld (EPERM)
+#
+# By name (clang-manifest-1): clang, ld.lld and llvm-ar in /bin, signed
+# by the build's key in /bin/signed, get their manifests' names
+# (user/manifests/clang.manifest: files, tmp, dev, packages, init;
+# ld.lld's and llvm-ar's the same without init) with no `with`:
+#
+#   clang libc/programs/chello.c -o bin/byname
+#                                       compiled and linked with no flags,
+#                                       ld.lld started by clang: the same
+#                                       bytes as bin/plain, made `with
+#                                       programs`; and run
+#   ld.lld @ldflags chello.o lib/libc.a -o bin/lldname
+#                                       the build's chello, byte for byte
+#   llvm-ar rcs lib/libwords.a cwords.o, llvm-ar t lib/libwords.a
+#                                       an archive made and listed
 #   echo done
 #
 # The programs are compared with the build's own: its linker script
@@ -185,10 +205,9 @@ mkdir -p "$WORK/libc/programs"
     || fail "the host's clang (in $HOST_BIN) is not 23.1.5, so its output is not what TheTaaJ's must match"
 [ -d "$RESOURCE" ] || fail "no headers for clang in $RESOURCE (tools/build-llvm.py puts them there)"
 
-# 49152 blocks, 192 MiB: clang alone is 82 MB (the PC's) or 72 MB (AArch64's).
-"$TFSTOOL" mkfs "$DISK" 49152 > /dev/null || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" clang "$BIN_DIR/clang" > /dev/null || fail "cannot put clang on the disk"
-"$TFSTOOL" put "$DISK" ld.lld "$BIN_DIR/lld" > /dev/null || fail "cannot put ld.lld on the disk"
+# 57344 blocks, 224 MiB: clang alone is 89 MB (the PC's) or 72 MB
+# (AArch64's), ld.lld 53, llvm-ar 13 (192 MiB before llvm-ar came).
+"$TFSTOOL" mkfs "$DISK" 57344 > /dev/null || fail "cannot make the disk"
 put_tree() { # put_tree FROM TO: every file under FROM, at TO on the disk
     for directory in $(cd "$1" && find . -type d | sort); do
         directory=${directory#./}
@@ -210,6 +229,11 @@ put_tree() { # put_tree FROM TO: every file under FROM, at TO on the disk
 for directory in lib lib/clang lib/clang/23 lib/clang/23/include include libc libc/programs bin tmp; do
     "$TFSTOOL" mkdir "$DISK" $directory > /dev/null || fail "cannot make $directory on the disk"
 done
+# The tools in /bin (clang-manifest-1): signed below with sh, so that
+# each runs by name with its manifest's names.
+"$TFSTOOL" put "$DISK" bin/clang "$BIN_DIR/clang" > /dev/null || fail "cannot put clang on the disk"
+"$TFSTOOL" put "$DISK" bin/ld.lld "$BIN_DIR/lld" > /dev/null || fail "cannot put ld.lld on the disk"
+"$TFSTOOL" put "$DISK" bin/llvm-ar "$BIN_DIR/llvm-ar" > /dev/null || fail "cannot put llvm-ar on the disk"
 put_tree "$RESOURCE" lib/clang/23/include
 put_tree "$ROOT/libc/include" include
 sources=""
@@ -254,7 +278,12 @@ done
 printf 'libc %s\nlibc-dev %s\n' "$LIBC_VERSION" "$LIBC_DEV_VERSION" > "$WORK/active"
 "$TFSTOOL" put "$DISK" packages/active "$WORK/active" > /dev/null || fail "cannot put packages/active on the disk"
 "$TFSTOOL" put "$DISK" bin/sh "$SH" > /dev/null || fail "cannot put sh on the disk"
-"$PKGTOOL" sign-bin "$WORK/signed" --key "$SIGNING.seed" "$SH" > /dev/null || fail "cannot sign sh"
+# sign-bin takes each program's own file name: links under the names
+# they have on the disk (lld is ld.lld there).
+mkdir -p "$WORK/as" && ln -sf "$BIN_DIR/clang" "$WORK/as/clang" && ln -sf "$BIN_DIR/lld" "$WORK/as/ld.lld" \
+    && ln -sf "$BIN_DIR/llvm-ar" "$WORK/as/llvm-ar" || fail "cannot name the tools to sign"
+"$PKGTOOL" sign-bin "$WORK/signed" --key "$SIGNING.seed" "$SH" "$WORK/as/clang" "$WORK/as/ld.lld" "$WORK/as/llvm-ar" > /dev/null \
+    || fail "cannot sign sh, clang, ld.lld and llvm-ar"
 "$TFSTOOL" put "$DISK" bin/signed "$WORK/signed" > /dev/null || fail "cannot put bin/signed on the disk"
 printf 'int f(void) {\n    return x;\n}\n' > "$WORK/bad.c"
 "$TFSTOOL" put "$DISK" bad.c "$WORK/bad.c" > /dev/null || fail "cannot put bad.c on the disk"
@@ -304,6 +333,12 @@ steps="$steps $(keys 'with readonly clang -### -shared chello.o -o libd.so') ret
 steps="$steps $(keys 'with programs clang libc/programs/chello.c -o bin/plain') ret ~~ ~~ ~~ ~~ ~~"
 steps="$steps $(keys "with programs sh -c 'bin/plain one two; echo plain \$?'") ret ~~ ~~"
 steps="$steps $(keys 'with files clang -H -c libc/programs/cwords.c -o hcwords.o') ret ~~ ~~"
+# clang-manifest-1: the toolchain by name, with its manifests' names.
+steps="$steps $(keys 'clang libc/programs/chello.c -o bin/byname') ret ~~ ~~ ~~ ~~ ~~"
+steps="$steps $(keys "with programs sh -c 'bin/byname one two; echo byname \$?'") ret ~~ ~~"
+steps="$steps $(keys 'ld.lld @ldflags chello.o lib/libc.a -o bin/lldname') ret ~~ ~~"
+steps="$steps $(keys 'llvm-ar rcs lib/libwords.a cwords.o') ret ~~"
+steps="$steps $(keys 'llvm-ar t lib/libwords.a') ret ~~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to compile and link TheTaaJ's C programs with clang and lld there (log: $LOG)..."
@@ -324,12 +359,13 @@ sed 's/\x1b\[[0-9;]*m//g' "$LOG" > "$PLAIN" || fail "cannot read the log"
 said '\[shell\] line: "with readonly clang --version"' "the keys did not reach the shell"
 said '^TheTaaJ clang version 23\.1\.5' "clang did not say its version"
 said "^Target: $ARCH-unknown-taaj" "clang did not say it is for TheTaaJ on $ARCH"
-# Found from the file it was started from: /clang, so /lib/clang/23.
+# Found from the file it was started from: /bin/clang, so /lib/clang/23.
 said '^/lib/clang/23[[:space:]]*$' "clang did not find its headers from its own file (-print-resource-dir)"
-# Seven, shlib-12's four (three -### and the dynamic link) and
-# libc-dev-1's seven (five -###, plain, -H).
-[ "$(grep -ac '"clang" exited with code 0' "$PLAIN")" -eq 18 ] \
-    || fail "clang did not finish all eighteen of its jobs with exit code 0"
+# Seven, shlib-12's four (three -### and the dynamic link),
+# libc-dev-1's seven (five -###, plain, -H) and clang-manifest-1's one
+# (by name).
+[ "$(grep -ac '"clang" exited with code 0' "$PLAIN")" -eq 19 ] \
+    || fail "clang did not finish all nineteen of its jobs with exit code 0"
 said "^bad\.c:2:12: error: use of undeclared identifier 'x'" "clang did not say what is wrong in bad.c, and where"
 # argv[0] is the name clang was started by, as on the host: "clang:".
 said "^clang: error: no such file or directory: 'nothere\.c'" "clang did not sign its complaint about nothere.c with its name"
@@ -337,19 +373,20 @@ said "^clang: error: no such file or directory: 'nothere\.c'" "clang did not sig
     || fail "clang did not fail on bad.c, on nothere.c, linking without the C library and without the right to start ld.lld"
 said '\[shell\] line: "echo done"' "the shell did not get its keys back"
 said '^TheTaaJ LLD 23\.1\.5 \(compatible with GNU linkers\)' "ld.lld did not say its version"
-[ "$(grep -ac '"ld.lld" exited with code 0' "$PLAIN")" -eq 12 ] \
-    || fail "ld.lld did not say its version and link all eleven programs with exit code 0"
+[ "$(grep -ac '"ld.lld" exited with code 0' "$PLAIN")" -eq 13 ] \
+    || fail "ld.lld did not say its version and link all eleven programs, and bin/lldname by name, with exit code 0"
 # The program linked on TheTaaJ, run there.
 said '^Hello from C' "chello, linked on TheTaaJ, did not run"
 said '^argv\[2\] two' "chello did not get its arguments"
 said '"bin/chello" exited with code 0' "chello, linked on TheTaaJ, did not end well"
 said "^ld\.lld: error: undefined symbol: [a-z_]+" "ld.lld did not say which symbols are missing without the C library"
 said '"ld.lld" exited with code 1' "ld.lld did not fail without the C library"
-# clang starting ld.lld itself: the program it was asked for, run.
-said '\[init\] started /ld\.lld for a program, from a file' "clang did not start ld.lld"
-[ "$(grep -ac '"/ld.lld" exited with code 0' "$PLAIN")" -eq 3 ] || fail "the ld.lld clang started did not link chello2, dchello and plain"
+# clang starting ld.lld itself: the program it was asked for, run -
+# /bin/ld.lld, beside /bin/clang, where its driver looks first.
+said '\[init\] started /bin/ld\.lld for a program, from a file' "clang did not start /bin/ld.lld"
+[ "$(grep -ac '"/bin/ld.lld" exited with code 0' "$PLAIN")" -eq 4 ] || fail "the ld.lld clang started did not link chello2, dchello, plain and byname"
 said '"bin/chello2" exited with code 0' "chello2, compiled and linked by clang on TheTaaJ, did not run"
-said '"/ld.lld" exited with code 1' "the ld.lld clang started did not fail without the C library"
+said '"/bin/ld.lld" exited with code 1' "the ld.lld clang started did not fail without the C library"
 # Twice: the link without the C library, and the one clang was not let
 # start (clang says "exit code 1" for that too). An exit code read wrong
 # would make the first "failed due to signal".
@@ -404,7 +441,14 @@ said 'ld\.lld" "-shared" "-z" "now" "chello\.o" "/system/lib/library_note\.o" "-
 # chello with no flags: linked, run.
 said '^plain 0' "bin/plain, made by clang with no flags, did not run and exit with 0"
 said '^\. /system/include/[a-z]+\.h' "clang -H did not read a header from /system/include (the libc-dev package)"
-grep -aE '"/?(clang|ld\.lld)" killed' "$PLAIN" && fail "clang or ld.lld was killed"
+# clang-manifest-1: by name, with the manifests' names - none of the
+# three refused its names (in /bin, signed), clang let start ld.lld.
+grep -aE '\[shell\] (clang|ld\.lld|llvm-ar) is not signed' "$PLAIN" && fail "clang, ld.lld or llvm-ar, in /bin and signed, was refused its manifest"
+said '\[shell\] line: "clang libc/programs/chello\.c -o bin/byname"' "the keys for clang by name did not reach the shell"
+said '^byname 0' "bin/byname, made by clang started by name, did not run and exit with 0"
+[ "$(grep -ac '"llvm-ar" exited with code 0' "$PLAIN")" -eq 2 ] || fail "llvm-ar, by name, did not make and list lib/libwords.a"
+said '^cwords\.o[[:space:]]*$' "llvm-ar t did not list cwords.o in lib/libwords.a"
+grep -aE '"/?(bin/)?(clang|ld\.lld|llvm-ar)" killed' "$PLAIN" && fail "clang, ld.lld or llvm-ar was killed"
 grep -a 'has not answered for' "$PLAIN" && fail "a service stopped answering during the test"
 
 same=""
@@ -434,8 +478,17 @@ cmp -s "$WORK/host-dchello" "$WORK/got-dchello" || fail "bin/dchello, made by cl
 "$HOST_BIN/llvm-readelf" -h -l -d "$WORK/got-plain" > "$WORK/plain.elf" 2>&1 || fail "bin/plain is not an ELF file"
 grep -q 'Type:[[:space:]]*DYN' "$WORK/plain.elf" || fail "bin/plain, made by clang with no flags, is not position-independent"
 grep -qE 'INTERP|NEEDED|TEXTREL' "$WORK/plain.elf" && fail "bin/plain, made by clang with no flags, is not a static PIE (an interpreter, a library or text relocations)"
-# chello's lines four times: bin/chello, chello2, dchello and plain.
-[ "$(grep -ac '^argv\[2\] two' "$PLAIN")" -ge 4 ] || fail "bin/plain did not get its arguments (chello's lines)"
+# chello's lines five times: bin/chello, chello2, dchello, plain and byname.
+[ "$(grep -ac '^argv\[2\] two' "$PLAIN")" -ge 5 ] || fail "bin/plain or bin/byname did not get its arguments (chello's lines)"
+# clang-manifest-1: by name, the same program as `with programs` made
+# from the same file and flags (none) - the names a program is given
+# change nothing in what it writes; and ld.lld by name, the build's own.
+"$TFSTOOL" get "$DISK" bin/byname > "$WORK/got-byname" 2> /dev/null || fail "clang by name wrote no bin/byname"
+cmp -s "$WORK/got-plain" "$WORK/got-byname" || fail "bin/byname, made by clang started by name, is not bin/plain's bytes"
+"$TFSTOOL" get "$DISK" bin/lldname > "$WORK/got-lldname" 2> /dev/null || fail "ld.lld by name wrote no bin/lldname"
+cmp -s "$C_BIN/chello" "$WORK/got-lldname" || fail "bin/lldname, linked by ld.lld started by name, is not the build's chello"
+"$TFSTOOL" get "$DISK" lib/libwords.a > "$WORK/got-libwords.a" 2> /dev/null || fail "llvm-ar by name wrote no lib/libwords.a"
+"$HOST_BIN/llvm-ar" t "$WORK/got-libwords.a" | grep -qx 'cwords.o' || fail "lib/libwords.a, made by llvm-ar on TheTaaJ, does not hold cwords.o"
 linked=""
 for program in $PROGRAMS; do
     "$TFSTOOL" get "$DISK" "bin/$program" > "$WORK/got-$program" 2> /dev/null || fail "ld.lld on TheTaaJ wrote no bin/$program"
@@ -449,6 +502,7 @@ echo "ld.lld on TheTaaJ ($ARCH) linked, byte for byte as the build's own program
 echo "clang on TheTaaJ ($ARCH) compiled and linked chello in one, starting ld.lld itself: the build's chello, byte for byte"
 echo "clang -pie on TheTaaJ ($ARCH) made dchello, dynamic: the host's ld.lld's bytes; imaged linked it with the libc package's libc.so, and it ran"
 echo "clang with no flags on TheTaaJ ($ARCH) made bin/plain, a static PIE, from the libc-dev package's headers, libc.a and user.ld, and it ran"
+echo "clang, ld.lld and llvm-ar on TheTaaJ ($ARCH) ran by name, with their manifests' names: bin/byname as bin/plain, bin/lldname the build's chello, lib/libwords.a an archive"
 echo "the timed steps took (s): $times"
 [ -s "$WORK/left-out" ] && echo "clang's headers not on the disk (names over 64 bytes): $(tr '\n' ' ' < "$WORK/left-out")"
 exit 0
