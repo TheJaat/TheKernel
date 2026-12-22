@@ -117,6 +117,9 @@ pub static MEMD: &[u8] = program!("memd");
 pub static IMAGED: &[u8] = program!("imaged");
 /// The keyring (K182): keys a program may use, never read.
 pub static KEYD: &[u8] = program!("keyd");
+/// Logging in from another machine (K185, logind-1): whose session an
+/// SSH connection may start, checked again here, never in sshd.
+pub static LOGIND: &[u8] = program!("logind");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -291,6 +294,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("memd", MEMD),
     ("imaged", IMAGED),
     ("keyd", KEYD),
+    ("logind", LOGIND),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
@@ -354,6 +358,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("memd", MEMD),
     ("imaged", IMAGED),
     ("keyd", KEYD),
+    ("logind", LOGIND),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
