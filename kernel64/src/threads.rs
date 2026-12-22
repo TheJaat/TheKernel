@@ -95,6 +95,12 @@ struct Thread {
     fp: context::FpArea,
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
+    /// A signal was delivered to it, and it has made no system call
+    /// since (sigqueue-2): it is still in the signal's entry, before
+    /// the library has blocked what the handler blocks. No signal is
+    /// delivered on an interrupt's or a fault's way back meanwhile
+    /// (`signals::on_return`).
+    in_signal_entry: bool,
     /// SIGNAL_TAKE's wait (sigqueue-1): the held signals that end it as
     /// they come - sigwaitinfo's set - while it waits; 0 otherwise.
     awaited_signals: u64,
@@ -134,7 +140,7 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, in_signal_entry: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -1025,6 +1031,25 @@ pub fn set_refuses_signals(refuse: u64) -> Result<u64, abi::Error> {
     unsafe { (*here()).refuses_signals = refuse == 1 };
     arch::restore_interrupts(were_enabled);
     Ok(0)
+}
+
+/// Marks the running thread as in a signal's entry (`on`: a signal was
+/// just delivered to it) or out of it (it made a system call, the
+/// library's first once the signal is blocked) - sigqueue-2.
+pub fn set_signal_entry(on: bool) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).in_signal_entry = on };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// Whether the running thread is in a signal's entry (`set_signal_entry`).
+pub fn in_signal_entry() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let on = unsafe { (*here()).in_signal_entry };
+    arch::restore_interrupts(were_enabled);
+    on
 }
 
 /// SIGNAL_TAKE (sigqueue-1): the held signals the running thread's

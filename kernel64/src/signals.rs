@@ -96,7 +96,13 @@ pub fn deliver_with(frame: &mut impl UserFrame, info: &Info, entry: u64) {
     bytes[CONTEXT_SIZE..].copy_from_slice(&info.to_bytes());
     let at = top.checked_sub(STACK_SKIP + bytes.len() as u64).map(|at| at & !15);
     match at.map(|at| (at, process::copy_to_user(at, &bytes))) {
-        Some((at, Ok(()))) => frame.enter(entry, at, signal, at),
+        Some((at, Ok(()))) => {
+            frame.enter(entry, at, signal, at);
+            // In the signal's entry until its next system call: no other
+            // signal on an interrupt's way back meanwhile (sigqueue-2,
+            // `on_return`).
+            crate::threads::set_signal_entry(true);
+        }
         _ => process::kill_current("no room on its stack for a signal"),
     }
 }
@@ -106,6 +112,8 @@ pub fn deliver_with(frame: &mut impl UserFrame, info: &Info, entry: u64) {
 /// context, or one whose program counter is not the program's, ends the
 /// process: there is nowhere sensible to return to.
 pub fn return_from(frame: &mut impl UserFrame, pointer: u64) {
+    // A system call: the entry, if the thread was still in one, is over.
+    crate::threads::set_signal_entry(false);
     let context = process::copy_from_user(pointer, CONTEXT_SIZE as u64).ok().and_then(|bytes| Context::from_bytes(&bytes));
     match context {
         Some(context) if context.pc < abi::USER_END => frame.restore(&context),
@@ -129,7 +137,20 @@ pub fn on_return(frame: &mut impl UserFrame) {
     // makes a system call included (the timer's interrupt).
     crate::threads::throttle_if_spent();
     process::stop_if_killed();
-    deliver_pending(frame);
+    // Not into a signal's entry (sigqueue-2): a thread a signal was
+    // delivered to runs its library's entry until that blocks what the
+    // handler blocks - the signal itself, its mask - which it tells the
+    // kernel with a system call (SIGNAL_HOLD, SIGNAL_SETUP); until then
+    // the kernel blocks nothing. An interrupt in that window delivered
+    // the next real-time signal on top, and its handler ran first: in
+    // clib's checks, the 5 queued SIGRTMIN ran 1 2 3 4 0, and the 49th
+    // of 64 ran after the kill. Its next system call (`syscall::dispatch`,
+    // `return_from`) ends the entry, and what waits is delivered on that
+    // call's way back - as Linux blocks the signal and the handler's
+    // mask itself as it delivers. Ended by a kill, it still ends here.
+    if !crate::threads::in_signal_entry() {
+        deliver_pending(frame);
+    }
     // A stop signal's default taken just now (K45): held here, before
     // the program runs another instruction; a kill meanwhile ends it.
     if process::job_checkpoint() {

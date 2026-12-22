@@ -23,6 +23,10 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
     arch::enable_interrupts();
+    // A system call: a signal's entry, if the thread was in one, is
+    // over - the library blocks what the handler blocks before its
+    // first (sigqueue-2, signals.rs's `on_return`).
+    crate::threads::set_signal_entry(false);
     crate::tracing::point(abi::trace::kind::SYSCALL, number);
     // The call number picks an entry of a jump table below (the match),
     // after a bounds check the CPU may guess past (K278, Spectre v1): a
