@@ -1419,7 +1419,7 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
         }
         // Never stored (a ZERO object's, K208): zeroed here, counted
         // against the object's maker, and mapped at the next look.
-        if paged.zero && paged.page(n) == crate::memory_object::Page::Fresh {
+        if false && paged.zero && paged.page(n) == crate::memory_object::Page::Fresh {
             // Room first, if memory is short, as MEMORY_SUPPLY makes it
             // (K89): a program touching its heap makes no system call,
             // on whose way out reclaim would otherwise run - without
