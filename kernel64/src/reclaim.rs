@@ -96,6 +96,14 @@ pub fn make_room() {
     run();
 }
 
+/// Whether memory is still short of what reclaim aims for, with paged
+/// objects there to take pages of (K208): a zero-filled first touch
+/// then waits for the pages sent to their pager rather than take the
+/// last frames.
+pub fn short() -> bool {
+    any_paged() && wanted() > 0
+}
+
 /// Gives back up to `want` pages: clean ones first, then swap pages.
 fn reclaim(want: usize) {
     if RUNNING.swap(true, Ordering::Acquire) {

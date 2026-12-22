@@ -46,6 +46,9 @@ use crate::threads::WaitQueue;
 /// A page of a paged object (K88).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    /// Not there, and never sent to the pager (a ZERO object's, K208):
+    /// zero-filled by the kernel at its first touch.
+    Fresh,
     /// Not there; the pager not asked yet.
     Missing,
     /// Not there; the pager asked.
@@ -54,6 +57,15 @@ pub enum Page {
     Present(PhysAddr),
     /// Being taken out of every mapping and given back (K89, E5): wait.
     Evicting(PhysAddr),
+}
+
+/// Why a Fresh page could not be filled (K208).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZeroRefused {
+    /// The account is at its limit: the toucher is ended for it.
+    OverLimit,
+    /// No frame free: the toucher waits for memory, as for reserved memory.
+    NoFrame,
 }
 
 /// A paged object's pages, and its pager (K88).
@@ -65,6 +77,8 @@ pub struct Paged {
     key: u64,
     /// A swap object (E5): pages written by programs, kept by the pager.
     pub swap: bool,
+    /// Pages never stored are zero-filled here, not asked for (K208).
+    pub zero: bool,
     /// Woken when a page arrives or an eviction ends.
     pub changed: WaitQueue,
     /// Where it is mapped: (process, start), for an eviction to take a
@@ -134,7 +148,7 @@ impl Paged {
             let mut pages = self.pages.lock();
             let slot = &mut pages[n as usize];
             match slot {
-                Page::Missing | Page::Asked => {
+                Page::Fresh | Page::Missing | Page::Asked => {
                     *slot = Page::Present(frame);
                     true
                 }
@@ -179,6 +193,72 @@ impl Paged {
         if self.mapped_count.load(Ordering::Acquire) != seen.1 {
             *seen = self.mappings();
         }
+    }
+
+    /// A Fresh page made present, zeroed (K208), charged to `account`:
+    /// Ok if it is not Fresh any more, whoever made it so.
+    pub fn fill_zero(&self, n: u64, account: Option<&Arc<Account>>) -> Result<(), ZeroRefused> {
+        if self.page(n) != Page::Fresh {
+            return Ok(());
+        }
+        if account.is_some_and(|account| !account.charge(1)) {
+            return Err(ZeroRefused::OverLimit);
+        }
+        let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
+            if let Some(account) = account {
+                account.uncharge(1);
+            }
+            return Err(ZeroRefused::NoFrame);
+        };
+        // SAFETY: a fresh frame, through the direct map: zeroed, so that
+        // what its last owner left there does not leak.
+        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        let taken = {
+            let mut pages = self.pages.lock();
+            let fresh = pages.get(n as usize) == Some(&Page::Fresh);
+            if fresh {
+                pages[n as usize] = Page::Present(frame);
+            }
+            fresh
+        };
+        if !taken {
+            mm::with_frames(|frames| frames.free(frame));
+            if let Some(account) = account {
+                account.uncharge(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts dropping page `n` of a ZERO object for MEMORY_DISCARD
+    /// (K208): its frame if it is there (now Evicting, to be taken out of
+    /// every mapping and freed by `end_discard`). A page not there is
+    /// Fresh at once - its copy at the pager, if any, never asked for
+    /// again. A page the pager is asked for, or being evicted, stays.
+    pub fn begin_discard(&self, n: u64) -> Option<PhysAddr> {
+        let mut pages = self.pages.lock();
+        match pages.get(n as usize).copied() {
+            Some(Page::Present(frame)) => {
+                pages[n as usize] = Page::Evicting(frame);
+                Some(frame)
+            }
+            Some(Page::Missing) => {
+                pages[n as usize] = Page::Fresh;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends `begin_discard`: the page Fresh, its waiters woken.
+    pub fn end_discard(&self, n: u64) {
+        {
+            let mut pages = self.pages.lock();
+            if let Some(Page::Evicting(_)) = pages.get(n as usize) {
+                pages[n as usize] = Page::Fresh;
+            }
+        }
+        self.changed.wake_all();
     }
 
     /// Starts evicting page `n` if it is there: its frame, now Evicting.
@@ -402,16 +482,17 @@ impl MemoryObject {
     /// A paged object of `pages` pages, none there yet (K88): asked of
     /// the pager through `pager` as they are touched. None if the list
     /// of its pages has no room.
-    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool) -> Option<MemoryObject> {
+    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool) -> Option<MemoryObject> {
         let mut list = Vec::new();
         list.try_reserve_exact(pages as usize).ok()?;
-        list.resize(pages as usize, Page::Missing);
+        list.resize(pages as usize, if zero { Page::Fresh } else { Page::Missing });
         let paged = Paged {
             size: pages * PAGE_SIZE,
             pages: IrqLock::new(list),
             pager,
             key,
             swap,
+            zero,
             changed: WaitQueue::new(),
             mapped: IrqLock::new(Vec::new()),
             mapped_count: AtomicU64::new(0),

@@ -1099,6 +1099,12 @@ pub mod pager {
     pub const STORE: u8 = 2;
     /// MEMORY_PAGED's flag: a swap object.
     pub const SWAP: u64 = 1;
+    /// MEMORY_PAGED's flag, with SWAP only (K208): a page never sent to
+    /// the pager in a STORE is zero-filled by the kernel at its first
+    /// touch, counted against the object's maker - no FILL is sent for
+    /// it. MEMORY_DISCARD of a writable mapping of one drops its pages,
+    /// zero again at their next touch. A heap made of swap.
+    pub const ZERO: u64 = 2;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
 

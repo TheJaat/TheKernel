@@ -1853,7 +1853,9 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
 pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
-    if size == 0 || size > abi::MEMORY_MAX || flags & !abi::pager::SWAP != 0 {
+    let known = abi::pager::SWAP | abi::pager::ZERO;
+    // ZERO only with SWAP (K208): a clean object's pages are its pager's.
+    if size == 0 || size > abi::MEMORY_MAX || flags & !known != 0 || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0) {
         return Err(Error::InvalidArgument);
     }
     let process = me()?;
@@ -1865,7 +1867,7 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0).ok_or(Error::OutOfMemory)?;
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0).ok_or(Error::OutOfMemory)?;
     // Its pages are counted against its maker as they arrive.
     object.charged_to(Arc::clone(&process.account));
     object.made_at(process.sched_priority());
