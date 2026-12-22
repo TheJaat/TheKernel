@@ -112,13 +112,16 @@ has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
 grep -aE '^heapswapc?: .*WRONG' "$LOG.text" && fail "a heap's pages or blocks came back wrong"
-[ "$(grep -acE '^heapswap: touch \(reserve\): 8192 pages, [0-9]+ ns a page; .* 0 swap pieces, [1-9][0-9]* reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+# A `reserve` run's heap may hold one swap piece: swap is on by default
+# (swap-default-1), and the program's start grows its heap before
+# heapswap turns it off. Its block, made after, is reserved memory.
+[ "$(grep -acE '^heapswap: touch \(reserve\): 8192 pages, [0-9]+ ns a page; .* [01] swap pieces, [1-9][0-9]* reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
     || fail "reserved memory was not touched twice as asked"
 # The swapped heap's pages are counted against the program (its own swap
 # objects), not swapd: 32 MiB touched, 32 MiB more.
 [ "$(grep -acE '^heapswap: touch \(swap\): 8192 pages, [0-9]+ ns a page; 3[2-9] MiB more counted against heapswap; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
     || fail "the heap was not made of swap pieces counted against its program"
-[ "$(grep -acE '^heapswap: malloc \(reserve\): 200000 blocks made and given back, [0-9]+ ns each; 0 swap pieces, [1-9][0-9]* reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
+[ "$(grep -acE '^heapswap: malloc \(reserve\): 200000 blocks made and given back, [0-9]+ ns each; [01] swap pieces, [1-9][0-9]* reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
     || fail "the malloc runs on reserved memory did not end well"
 [ "$(grep -acE '^heapswap: malloc \(swap\): 200000 blocks made and given back, [0-9]+ ns each; [1-9][0-9]* swap pieces, [01] reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
     || fail "the malloc runs on swap pieces did not end well"
