@@ -128,7 +128,9 @@ sessions() { # sessions FROM TO - swapd's session lines between the two
 [ "$(grep -ac '^heapswapc: 32 MiB of heap from malloc: every page as written$' "$LOG.text")" -eq 2 ] || fail "heapswapc's heap did not come back as written, both ways"
 [ "$(sessions '== c swap ==' '== c reserve ==')" -eq 1 ] || fail "TAAJ_HEAP=swap did not make a C program's heap of swap"
 [ "$(sessions '== c reserve ==' '== c done ==')" -eq 0 ] || fail "a C program's heap was made of swap without TAAJ_HEAP=swap"
-has '^heapswap: survive: a second block after the wait; 2 sessions; [2-9] swap pieces, [01] reserved regions; every page as written$' \
+# heapswap survive and limit run in the background (&): their lines may
+# follow the shell's prompt on one line, so they are found after it too.
+has '(^|> )heapswap: survive: a second block after the wait; 2 sessions; [2-9] swap pieces, [01] reserved regions; every page as written$' \
     "the heap did not go on, from a new session, after swapd was ended and started again"
 # At the boot, and after `service kill swapd`: never for what heapswap
 # hostile asked.
@@ -140,10 +142,10 @@ has '^heapswap: hostile: [0-9]+ more sessions then FULL, [0-9]+ swap memory obje
 has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
 has '^heapswap: zero: 256 pages touched, 0 asked of the pager, (25[6-9]|26[0-4]) counted; 128 of 128 discarded given back; ZERO alone refused; every page zeros at its first touch, as written, and zeros again once discarded$' \
     "a ZERO object's pages were asked of the pager, not counted, not given back by a discard, or not zeros (k208-zero-1)"
-has '^heapswap: limit: [0-9]+ KiB, [0-9]+ KiB used; touching 256 pages of a swap object$' "heapswap limit did not start"
+has '(^|> )heapswap: limit: [0-9]+ KiB, [0-9]+ KiB used; touching 256 pages of a swap object$' "heapswap limit did not start"
 has '"heapswap" killed: out of memory - [0-9]+ MiB used, its limit is [0-9]+ MiB' \
     "a swap object's page touched past the limit did not end its toucher (supply-limit-1; 1136's hang)"
-grep -aq '^heapswap: limit: WRONG' "$LOG.text" && fail "a swap object's pages were touched past the limit"
+grep -aqE '(^|> )heapswap: limit: WRONG' "$LOG.text" && fail "a swap object's pages were touched past the limit"
 has '^heapswap: pressure: 160 MiB of heap: 40960 pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' \
     "160 MiB of heap was not read back as written from swap pieces"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
