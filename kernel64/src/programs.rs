@@ -121,7 +121,8 @@ pub static KEYD: &[u8] = program!("keyd");
 /// SSH connection may start, checked again here, never in sshd.
 pub static LOGIND: &[u8] = program!("logind");
 /// The machine's sshd (K185 step 5, sshd-4): a service init starts when
-/// an administrator asks, with the network and logind's name only. A
+/// an administrator asks, or at each boot once an administrator kept it
+/// on (sshd-boot-1), with the network and logind's name only. A
 /// user's own sshd (sshd-2's) is the same program, from the disk.
 pub static SSHD: &[u8] = program!("sshd");
 pub static SHELL: &[u8] = program!("shell");

@@ -2592,6 +2592,13 @@ pub mod init {
         /// Its process ended at once, as if it had crashed
         /// (service-kill-1): init starts it again, and counts it.
         pub const KILL: u8 = 7;
+        /// A `start when-asked` service kept on at boot (sshd-boot-1):
+        /// init lists it in /etc/init/enabled, then starts it now if it
+        /// is not running. Any other service is REFUSED.
+        pub const ENABLE: u8 = 8;
+        /// Taken out of /etc/init/enabled - not started at boot - and
+        /// stopped now if it runs (sshd-boot-1).
+        pub const DISABLE: u8 = 9;
 
         pub const OK: u8 = 0;
         pub const NO_SUCH: u8 = 1;
