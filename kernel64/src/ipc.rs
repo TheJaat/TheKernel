@@ -193,7 +193,9 @@ struct Shared {
     /// given back its count when the channel goes. None for the kernel's.
     account: Option<Arc<Account>>,
     /// The ports told when an end becomes ready (K?-port). Taken after
-    /// the channel's state is let go, before a port's.
+    /// the channel's state is let go. No port's lock is taken while it
+    /// is held, and no port dropped: `Port::drop` takes it (deadlock-1,
+    /// see `tell_ports`).
     watches: IrqLock<Vec<Watch>>,
 }
 
@@ -244,16 +246,37 @@ impl Shared {
     }
 
     fn tell_ports(&self, end: usize, what: u64) {
-        let mut watches = self.watches.lock();
-        if watches.is_empty() {
-            return;
-        }
-        // Ports gone since: their bindings with them.
-        watches.retain(|watch| watch.port.strong_count() > 0);
-        for watch in watches.iter().filter(|w| w.end == end && w.what == what) {
-            if let Some(port) = watch.port.upgrade() {
-                port.post(watch.key);
+        // The ports to tell are gathered under `watches` and told after
+        // it is let go (deadlock-1). A watch holds its port weakly, so
+        // telling one takes a strong reference for the while; if the
+        // port's holder closes it meanwhile, that reference is the last,
+        // and dropping it runs `Port::drop` - which takes the `watches`
+        // of every channel the port is bound to, this one among them.
+        // Dropped under this lock, that was the same spinlock twice on
+        // one CPU with interrupts off: the CPU stopped for good, and
+        // every CPU that touched the channel after it (aarch64-keys-test
+        // hung with three CPUs on one channel's `watches`; portrace-test
+        // hangs at once without this). With a port bound to two
+        // channels it could be a cycle as well: telling A dropping a
+        // port bound to B while telling B drops one bound to A. So no
+        // port is posted to or dropped while a channel's `watches` is
+        // held. The Vec is made only when a port is to be told.
+        let ports: Vec<(Arc<Port>, u64)> = {
+            let mut watches = self.watches.lock();
+            if watches.is_empty() {
+                return;
             }
+            // Ports gone since: their bindings with them. (Dropping a
+            // Weak frees at most the memory, never runs `Port::drop`.)
+            watches.retain(|watch| watch.port.strong_count() > 0);
+            watches
+                .iter()
+                .filter(|w| w.end == end && w.what == what)
+                .filter_map(|w| w.port.upgrade().map(|port| (port, w.key)))
+                .collect()
+        };
+        for (port, key) in ports {
+            port.post(key);
         }
     }
 }
