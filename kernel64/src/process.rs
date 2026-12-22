@@ -1450,6 +1450,13 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
                 Err(_) => return Some(Fault::NoMemory),
             }
         }
+        // The pager's answer refused at the maker's limit
+        // (supply-limit-1): ended, as for reserved memory; the page is
+        // Missing again for whoever touches it next.
+        if paged.take_refusal(n) {
+            let account = object.account();
+            return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
+        }
         // Not there: the pager asked, and a wait until the page comes -
         // or an eviction ends, or the page goes missing again, when it
         // is asked for once more.

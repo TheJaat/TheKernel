@@ -53,6 +53,11 @@ pub enum Page {
     Missing,
     /// Not there; the pager asked.
     Asked,
+    /// Not there; the pager answered, but the page would have taken the
+    /// object's maker past its limit (supply-limit-1). The toucher
+    /// waiting for it is ended "out of memory", as at a first touch of
+    /// reserved memory, and the page is Missing again.
+    Refused,
     /// There.
     Present(PhysAddr),
     /// Being taken out of every mapping and given back (K89, E5): wait.
@@ -134,6 +139,20 @@ impl Paged {
             return Ok(());
         }
         if account.is_some_and(|account| !account.charge(1)) {
+            // Its toucher told, not left waiting for an answer that will
+            // not come (1136's hang): the pager tries again a while, but
+            // the toucher, like one of reserved memory, is ended now.
+            let refused = {
+                let mut pages = self.pages.lock();
+                let asked = pages.get(n as usize) == Some(&Page::Asked);
+                if asked {
+                    pages[n as usize] = Page::Refused;
+                }
+                asked
+            };
+            if refused {
+                self.changed.wake_all();
+            }
             return Err(abi::Error::OutOfMemory);
         }
         let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
@@ -148,7 +167,7 @@ impl Paged {
             let mut pages = self.pages.lock();
             let slot = &mut pages[n as usize];
             match slot {
-                Page::Fresh | Page::Missing | Page::Asked => {
+                Page::Fresh | Page::Missing | Page::Asked | Page::Refused => {
                     *slot = Page::Present(frame);
                     true
                 }
@@ -242,12 +261,24 @@ impl Paged {
                 pages[n as usize] = Page::Evicting(frame);
                 Some(frame)
             }
-            Some(Page::Missing) => {
+            Some(Page::Missing | Page::Refused) => {
                 pages[n as usize] = Page::Fresh;
                 None
             }
             _ => None,
         }
+    }
+
+    /// The toucher's half of a Refused page: Missing again (asked for
+    /// at the next touch), and true - the toucher is to be ended - if it
+    /// was Refused; false if someone else took it back first, or it came.
+    pub fn take_refusal(&self, n: u64) -> bool {
+        let mut pages = self.pages.lock();
+        let refused = pages.get(n as usize) == Some(&Page::Refused);
+        if refused {
+            pages[n as usize] = Page::Missing;
+        }
+        refused
     }
 
     /// Ends `begin_discard`: the page Fresh, its waiters woken.
