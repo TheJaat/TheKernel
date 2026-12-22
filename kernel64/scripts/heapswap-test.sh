@@ -139,7 +139,9 @@ has '(^|> )heapswap: survive: a second block after the wait; 2 sessions; [2-9] s
 # At the boot, and after `service kill swapd`: never for what heapswap
 # hostile asked.
 [ "$(grep -ac '\[swapd\] ready: memory swapped' "$LOG.text")" -eq 2 ] || fail "swapd was not started again after it was ended, or it ended for a hostile request"
-has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answered, then [0-9]+; 0 swap pieces, [1-9][0-9]* reserved regions; every page as written$' \
+# Its swap pieces are its start's (swap-default-1: on by default); what
+# it made after the wait is reserved.
+has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answered, then [0-9]+; [0-9]+ swap pieces, [1-9][0-9]* reserved regions; every page as written$' \
     "the heap did not give up on a swapd that never answered"
 has '^heapswap: hostile: [0-9]+ more sessions then FULL, [0-9]+ swap memory objects then FULL; swapd answered every step and served the others$' \
     "swapd did not stand up to a hostile program"
