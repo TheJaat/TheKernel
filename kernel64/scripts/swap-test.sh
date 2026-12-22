@@ -10,6 +10,9 @@
 #                  kernel sent pages to swapd, which kept them in /var/swap,
 #                  encrypted (K183: none of swapcheck's markers is in the
 #                  file, read from the disk afterwards)
+#   swapcheck 160 & again, with the file service killed while its pages
+#                  go to swapd: swapd keeps what it could not write and
+#                  tries again, so every page comes back (swapd-keep-1)
 #
 #   usage: swap-test.sh ARCH IMAGE DISK LOG
 #
@@ -36,14 +39,20 @@ keys() {
 # swapcheck says nothing until it is done, which takes minutes: waited
 # for by its line (each see~~ at most ninety seconds), not by quiet.
 WAIT="see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB"
-KEYS="$(keys 'pagecheck') ret see~~:pagecheck:,memory,short $(keys 'swapcheck 160') ret $WAIT $(keys 'echo == end ==') ret ~"
+KEYS="$(keys 'pagecheck') ret see~~:pagecheck:,memory,short $(keys 'swapcheck 160') ret $WAIT"
+# The file service restarted while pages go to swap (swapd-keep-1): a
+# second swapcheck, in the background; once the kernel says pages went to
+# their pagers again, fs is killed (init starts it again). swapd keeps
+# what it could not write and tries again: every page comes back.
+KEYS="$KEYS $(keys 'swapcheck 160 &') ret next~~:sent,to,their,pagers $(keys 'service kill fs') ret ~"
+KEYS="$KEYS next~~:swapcheck:,160,MiB next~~:swapcheck:,160,MiB next~~:swapcheck:,160,MiB next~~:swapcheck:,160,MiB $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH with 192 MiB of memory: a pager's pages given back and asked for again, then 160 MiB of swap (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     MEMORY=192M KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 240 > /dev/null 2>&1
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 360 > /dev/null 2>&1
 else
-    MEMORY=192M DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 240 > /dev/null 2>&1
+    MEMORY=192M DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 360 > /dev/null 2>&1
 fi
 tr -d '\r' < "$LOG" > "$LOG.text"
 has() { # has PATTERN WHY
@@ -61,6 +70,11 @@ has '^pagecheck: memory short after [0-9]+ MiB taken; [1-9][0-9]* pages given ba
 has '^pagecheck: [1-9][0-9]* mappings made and read whole while memory was short; every byte as the pager gave it$' \
     "a mapping made during an eviction read a page the kernel had freed"
 has '^swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0-9]+ ticks; every page as written$' "swap memory was not read back as written"
+# The second, in the background: its line may follow the prompt.
+[ "$(grep -acE '(^|> )swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0-9]+ ticks; every page as written$' "$LOG.text")" -eq 2 ] \
+    || fail "swap memory was not read back as written across the file service's restart (swapd-keep-1)"
+has '\[init\] fs ended with code -?[0-9]+ - restarting it' "the file service was not restarted during the second swapcheck"
+grep -aq '\[swapd\] .*pages not kept\|could not be read back: zeros' "$LOG.text" && fail "swapd forgot pages, or gave zeros for one it had kept"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
     "no page was sent to swapd"
 has '\[swapd\] ready: .*each page encrypted with a key made at boot' "swapd did not say its pages are encrypted"
