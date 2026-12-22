@@ -9,9 +9,10 @@
 #                                  heapswap itself
 #   heapswap malloc N [reserve]    many blocks of many sizes made and
 #                                  given back, both ways, twice each
-#   TAAJ_HEAP=swap heapswapc 32   a C program's heap made of swap through
-#                                  libc's malloc, and without the
-#                                  variable not (swapd's log says)
+#   heapswapc 32                  a C program's heap made of swap through
+#                                  libc's malloc by default, with
+#                                  TAAJ_HEAP=swap too, and with
+#                                  TAAJ_HEAP=reserved not (it says which)
 #   heapswap hostile               a message too big on a session and on
 #                                  a life channel, pieces of a page and
 #                                  too many, a STORE off a page's start,
@@ -69,10 +70,11 @@ for how in reserve swap reserve swap; do
     [ "$how" = swap ] && word=""
     KEYS="$KEYS $(keys "heapswap malloc 200000 $word") ret ~~"
 done
-# A C program, with TAAJ_HEAP=swap and without: swapd opens a heap's
-# session for the first only (each run marked in the log first).
-KEYS="$KEYS $(keys 'echo == c swap ==') ret ~ $(keys 'TAAJ_HEAP=swap heapswapc 32') ret ~~"
-KEYS="$KEYS $(keys 'echo == c reserve ==') ret ~ $(keys 'heapswapc 32') ret ~~ $(keys 'echo == c done ==') ret ~"
+# A C program: by default (swap-default-1), with TAAJ_HEAP=swap, and
+# with TAAJ_HEAP=reserved - it says its heap's regions of each kind.
+KEYS="$KEYS $(keys 'heapswapc 32') ret ~~"
+KEYS="$KEYS $(keys 'TAAJ_HEAP=swap heapswapc 32') ret ~~"
+KEYS="$KEYS $(keys 'TAAJ_HEAP=reserved heapswapc 32') ret ~~"
 # swapd asked what a hostile program might ask (k208-1's review): it
 # answers each, ends only that program's sessions, serves the others,
 # and is never ended for it.
@@ -120,14 +122,13 @@ grep -aE '^heapswapc?: .*WRONG' "$LOG.text" && fail "a heap's pages or blocks ca
     || fail "the malloc runs on reserved memory did not end well"
 [ "$(grep -acE '^heapswap: malloc \(swap\): 200000 blocks made and given back, [0-9]+ ns each; [1-9][0-9]* swap pieces, [01] reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
     || fail "the malloc runs on swap pieces did not end well"
-# Between each marker and heapswapc's line: a session for the first run,
-# none for the second.
-sessions() { # sessions FROM TO - swapd's session lines between the two
-    awk -v from="$1" -v to="$2" '$0 ~ "^" from "$" { on = 1; next } $0 ~ "^" to "$" { on = 0 } on && /\[swapd\] a heap.s session/ { n++ } END { print n + 0 }' "$LOG.text"
-}
-[ "$(grep -ac '^heapswapc: 32 MiB of heap from malloc: every page as written$' "$LOG.text")" -eq 2 ] || fail "heapswapc's heap did not come back as written, both ways"
-[ "$(sessions '== c swap ==' '== c reserve ==')" -eq 1 ] || fail "TAAJ_HEAP=swap did not make a C program's heap of swap"
-[ "$(sessions '== c reserve ==' '== c done ==')" -eq 0 ] || fail "a C program's heap was made of swap without TAAJ_HEAP=swap"
+# heapswapc's three runs, in order: by default and with TAAJ_HEAP=swap
+# its heap is swap pieces from a session of its own; with
+# TAAJ_HEAP=reserved, reserved regions and no session (swap-default-1).
+[ "$(grep -ac '^heapswapc: 32 MiB of heap from malloc: every page as written$' "$LOG.text")" -eq 3 ] || fail "heapswapc's heap did not come back as written, all three ways"
+REGIONS="$(grep -aE '^heapswapc: [0-9]+ swap pieces, [0-9]+ reserved regions, [0-9]+ sessions$' "$LOG.text" | tr '\n' '|')"
+echo "$REGIONS" | grep -qE '^heapswapc: [1-9][0-9]* swap pieces, [01] reserved regions, 1 sessions\|heapswapc: [1-9][0-9]* swap pieces, [01] reserved regions, 1 sessions\|heapswapc: 0 swap pieces, [1-9][0-9]* reserved regions, 0 sessions\|$' \
+    || fail "a C program's heap was not swap by default and with TAAJ_HEAP=swap, and reserved with TAAJ_HEAP=reserved: $REGIONS"
 # heapswap survive and limit run in the background (&): their lines may
 # follow the shell's prompt on one line, so they are found after it too.
 has '(^|> )heapswap: survive: a second block after the wait; 2 sessions; [2-9] swap pieces, [01] reserved regions; every page as written$' \
