@@ -44,6 +44,19 @@ rustflags = [
     # Every function keeps a frame record (rbp), so a panic can walk from
     # one frame to its caller's and say how it got there (backtrace.rs).
     "-C", "force-frame-pointers=yes",
+    # The linker script, last (buildrs-1: kernel64/build.rs passed it
+    # until then). The linker runs where cargo runs rustc - the
+    # workspace's root: TheTaaJ's top (../../Cargo.toml), or kernel64
+    # itself in a tree of the kernel alone (kernel-build-test's) - and
+    # takes a -T name from there or from a -L directory, so the one name
+    # is found from either. No build script: cargo hashes the builder's
+    # `rustc -vV` host line into a build script's crate, and the kernel's
+    # hashes followed it (kernel-build-1; TheTaaJ's buildrs-1 journal
+    # entry). Its other two duties: KERNEL_PAGE is memory/addr.rs's (the
+    # other CPUs' scripts), the big-image ballast main.rs's; cargo links
+    # again when a script changes because main.rs reads them (its end).
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker.ld",
 ]
 
 # AArch64 (`cargo build --target aarch64-unknown-none-softfloat`).
@@ -56,6 +69,9 @@ rustflags = [
     "-C", "relocation-model=static",
     # A frame record (x29) in every function, as on x86_64.
     "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-aarch64.ld",
 ]
 
 # RISC-V 64 (K169): `cargo build --target riscv64imac-unknown-none-elf`.
@@ -68,6 +84,9 @@ rustflags = [
 rustflags = [
     "-C", "relocation-model=static",
     "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-riscv64.ld",
 ]
 
 # LoongArch64 (K170): `cargo build --target loongarch64-unknown-none-softfloat`.
@@ -78,6 +97,9 @@ rustflags = [
 rustflags = [
     "-C", "relocation-model=static",
     "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-loongarch64.ld",
 ]
 
 # The release and dev profiles: in this crate's Cargo.toml until
