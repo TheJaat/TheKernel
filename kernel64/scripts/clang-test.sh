@@ -324,13 +324,19 @@ steps="$steps $(keys 'with programs clang @cflags @lflags libc/programs/chello.c
 steps="$steps $(keys 'bin/chello2 one two') ret ~~"
 steps="$steps $(keys 'with programs clang @cflags -nostdlib libc/programs/cwords.c -o bin/y') ret ~~ ~~ ~~ ~~ ~~"
 steps="$steps $(keys 'with files clang @cflags @lflags libc/programs/cwords.c lib/libc.a -o bin/z') ret ~~ ~~"
-steps="$steps $(keys 'with readonly clang @cflags -### chello.o -o bin/q') ret ~~"
-steps="$steps $(keys 'with readonly clang @cflags -### -pie chello.o -o bin/q') ret ~~"
-steps="$steps $(keys 'with readonly clang @cflags -### -shared chello.o -o libq.so') ret ~~"
+# The link alone, with @cflags for the target: its compile options are
+# unused, and @cflags' -Werror makes that an error (-fno-ident; the
+# first boot of these steps, m4-all-1's test64) - said not to matter.
+steps="$steps $(keys 'with readonly clang @cflags -Wno-unused-command-line-argument -### chello.o -o bin/q') ret ~~"
+steps="$steps $(keys 'with readonly clang @cflags -Wno-unused-command-line-argument -### -pie chello.o -o bin/q') ret ~~"
+steps="$steps $(keys 'with readonly clang @cflags -Wno-unused-command-line-argument -### -shared chello.o -o libq.so') ret ~~"
 steps="$steps $(keys 'with programs clang @cflags @dflags libc/programs/chello.c -o bin/dchello') ret ~~ ~~ ~~ ~~ ~~"
 steps="$steps $(keys "with programs sh -c 'bin/dchello one two; echo dchello \$?'") ret ~~ ~~"
 # libc-dev-1: clang with no flags, on TheTaaJ's own triple.
-steps="$steps $(keys 'with readonly clang -### libc/programs/chello.c -o bin/q') ret ~~"
+# With files, not readonly: even with -### clang makes the temporary
+# object's name in /tmp, and read-only it said "unable to make
+# temporary file" (m4-all-1's test64). -### runs nothing either way.
+steps="$steps $(keys 'with files clang -### libc/programs/chello.c -o bin/q') ret ~~"
 steps="$steps $(keys 'with readonly clang -### -fno-pie -fno-stack-protector -fno-stack-clash-protection -nostdlibinc -c libc/programs/chello.c -o nopie.o') ret ~~"
 steps="$steps $(keys 'with readonly clang -### -static chello.o -o bin/s') ret ~~"
 steps="$steps $(keys 'with readonly clang -### -pie chello.o -o bin/d') ret ~~"
