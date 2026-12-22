@@ -88,6 +88,7 @@ LOGIN="$(keys 'ann') ret $(pw [login],asking,for,the,password wrong-one) next~~:
 $(keys 'nobody') ret $(pw [login],asking,for,the,password $ANN) next~~:Wrong,name,or,password $ASK \
 $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
 $(line 'pwd') $(line 'cat /var/session') $(line 'ls /home') $(line 'ls /home/ann') $(line 'cat /etc/users') $(line 'cat /welcome') \
+$(line 'cat /system/share/probe') $(line 'echo x > /system/share/probe') $(line 'cat /system/share/probe') \
 $(line 'echo x > /etc/mine') $(line 'echo mine > note') $(line 'cat /home/bob/note') \
 $(line 'echo t > /tmp/t') $(line 'cat /tmp/t') $(line 'useradd eve') \
 $(line 'with files cfile cat /home/ann/mine') $(line 'with files cfile cat ../ann/mine') $(line 'mv note /home/ann/note') $(line 'ls /home/bob') \
@@ -118,6 +119,11 @@ echo "$BOBS" | grep -aEq '/home/ann: no such file or directory' || fail "$LOG.se
 echo "$BOBS" | grep -aEq '/etc/users: no such file or directory' || fail "$LOG.second: bob read the user list"
 echo "$BOBS" | grep -aEq 'Hello from the host' || fail "$LOG.second: bob could not read the system's files"
 echo "$BOBS" | grep -aEq 'the files are read-only here' || fail "$LOG.second: bob wrote to /etc"
+# /system, read-only (users-system-1, the user's decision of
+# 2026-12-22): bob reads the probe package's file, before and after a
+# write to it, which changed nothing.
+[ "$(echo "$BOBS" | grep -aEc '^probe: the system, read only$')" -eq 2 ] || fail "$LOG.second: bob could not read /system, or his write changed it"
+echo "$BOBS" | grep -aEq '^x$' && fail "$LOG.second: bob's write to /system was read back"
 # A C program's open, through the view (libc's own path, J62's mounts)
 # and with ".." worked out by the client; a rename into another home.
 echo "$BOBS" | grep -aEq '^cfile: /home/ann/mine: no such file or directory' || fail "$LOG.second: a C program of bob's reached ann's file"
