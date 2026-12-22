@@ -128,7 +128,10 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
     let pages = paged.pages();
     let mappings = paged.mappings();
     // MUTANT (evict-race-1-wide, never pushed): the race's window made wide.
-    crate::arch::delay_us(20_000);
+    let until = crate::threads::now_ns() + 20_000_000;
+    while crate::threads::now_ns() < until {
+        core::hint::spin_loop();
+    }
     let mut given = 0;
     for _ in 0..pages {
         if given >= want {
