@@ -24,7 +24,7 @@
 //! context is the program's to change, so the kernel takes from it only
 //! what a program may set anyway (`UserFrame::restore`).
 
-use abi::signal::{Context, CONTEXT_SIZE, STACK_SKIP};
+use abi::signal::{Context, Info, CONTEXT_SIZE, INFO_SIZE, STACK_SKIP};
 
 use crate::process;
 
@@ -56,15 +56,24 @@ pub trait UserFrame {
 /// On the way back to user mode: delivers a caught signal, if one is
 /// waiting for the process.
 pub fn deliver_pending(frame: &mut impl UserFrame) {
-    if let Some((signal, entry)) = process::take_signal() {
-        deliver(frame, signal, entry);
+    if let Some((info, entry)) = process::take_signal() {
+        deliver_with(frame, &info, entry);
     }
 }
 
-/// Delivers `signal` to the program `frame` belongs to, at `entry`. A
-/// program whose stack cannot take the context - overflowed, or not
-/// memory at all - ends: there is nowhere to run its handler.
+/// Delivers a fault's `signal` (SIGSEGV, SIGILL, ...) to the program
+/// `frame` belongs to, at `entry`: the kernel's own (SI_KERNEL).
 pub fn deliver(frame: &mut impl UserFrame, signal: u64, entry: u64) {
+    deliver_with(frame, &Info::kernel(signal), entry);
+}
+
+/// Delivers `info`'s signal to the program `frame` belongs to, at
+/// `entry`, the info right above the context (sigqueue-1): the handler
+/// finds it at `context + CONTEXT_SIZE`. A program whose stack cannot
+/// take the two - overflowed, or not memory at all - ends: there is
+/// nowhere to run its handler.
+pub fn deliver_with(frame: &mut impl UserFrame, info: &Info, entry: u64) {
+    let signal = u64::from(info.signal);
     let mut context = frame.context();
     context.signal = signal;
     // On the thread's signal stack, if the signal asks for it and the
@@ -80,9 +89,13 @@ pub fn deliver(frame: &mut impl UserFrame, signal: u64, entry: u64) {
         sp
     };
     // 16-byte aligned, below the red zone. The stack is the program's;
-    // a value that wraps is no stack at all.
-    let at = top.checked_sub(STACK_SKIP + CONTEXT_SIZE as u64).map(|at| at & !15);
-    match at.map(|at| (at, process::copy_to_user(at, &context.to_bytes()))) {
+    // a value that wraps is no stack at all. One copy of both: the
+    // context, and the info above it.
+    let mut bytes = [0u8; CONTEXT_SIZE + INFO_SIZE];
+    bytes[..CONTEXT_SIZE].copy_from_slice(&context.to_bytes());
+    bytes[CONTEXT_SIZE..].copy_from_slice(&info.to_bytes());
+    let at = top.checked_sub(STACK_SKIP + bytes.len() as u64).map(|at| at & !15);
+    match at.map(|at| (at, process::copy_to_user(at, &bytes))) {
         Some((at, Ok(()))) => frame.enter(entry, at, signal, at),
         _ => process::kill_current("no room on its stack for a signal"),
     }

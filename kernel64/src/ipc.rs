@@ -1701,23 +1701,59 @@ pub fn signal(handle: Handle, signal: u64) -> Result<u64, Error> {
     if !(1..=abi::signal::MAX).contains(&signal) {
         return Err(Error::InvalidArgument);
     }
-    let target = if handle == abi::signal::SELF {
-        me()?
-    } else {
-        match me()?.handles.lock().get(handle, Rights(rights::KILL))? {
-            Object::Process(target) => Arc::clone(target),
-            _ => return Err(Error::WrongType),
+    let me = me()?;
+    let target = signal_target(&me, handle)?;
+    process::send_signal(&target, abi::signal::Info::user(signal, me.pid))?;
+    Ok(0)
+}
+
+/// The process a signal's handle names: this one (signal::SELF), or
+/// one a handle with KILL names.
+fn signal_target(me: &Arc<process::Process>, handle: Handle) -> Result<Arc<process::Process>, Error> {
+    if handle == abi::signal::SELF {
+        return Ok(Arc::clone(me));
+    }
+    match me.handles.lock().get(handle, Rights(rights::KILL))? {
+        Object::Process(target) => Ok(Arc::clone(target)),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// SIGNAL_QUEUE (sigqueue-1): a signal with the `abi::signal::Info` at
+/// `info`. To another process the kernel says who sent it - the
+/// sender's pid and uid, never the info's - and only a code a program
+/// may choose goes (`abi::signal::may_send`): a program cannot pass its
+/// signal off as the kernel's, a child's news, kill's or one of the
+/// target's own threads'. To itself, the info goes as it is: the
+/// library hands a signal on between its threads with the info it came
+/// with, and a program can deceive only itself.
+pub fn signal_queue(handle: Handle, info: u64) -> Result<u64, Error> {
+    let bytes = process::copy_from_user(info, abi::signal::INFO_SIZE as u64)?;
+    let mut info = abi::signal::Info::from_bytes(&bytes).ok_or(Error::InvalidArgument)?;
+    if !(1..=abi::signal::MAX).contains(&u64::from(info.signal)) {
+        return Err(Error::InvalidArgument);
+    }
+    let me = me()?;
+    let target = signal_target(&me, handle)?;
+    if !Arc::ptr_eq(&target, &me) {
+        if !abi::signal::may_send(info.code) {
+            return Err(Error::AccessDenied);
         }
-    };
-    process::send_signal(&target, signal);
+        info.pid = me.pid as u32;
+        info.uid = 0;
+        info.status = 0;
+    }
+    process::send_signal(&target, info)?;
     Ok(0)
 }
 
 /// PROCESS_NOTIFY: `signal` to the caller when the process `handle`
 /// names ends. Any right to the handle will do: whoever may wait for a
-/// process may as well be told it ended.
-pub fn notify(handle: Handle, signal: u64) -> Result<u64, Error> {
-    if !(1..=abi::signal::MAX).contains(&signal) {
+/// process may as well be told it ended. `id` is the number the news
+/// says it is of (0: the process's pid) - the watcher's own name for
+/// it, which tells it nothing it did not choose.
+pub fn notify(handle: Handle, signal: u64, id: u64) -> Result<u64, Error> {
+    if !(1..=abi::signal::MAX).contains(&signal) || id > i32::MAX as u64 {
         return Err(Error::InvalidArgument);
     }
     let me = me()?;
@@ -1725,7 +1761,7 @@ pub fn notify(handle: Handle, signal: u64) -> Result<u64, Error> {
         Object::Process(target) => Arc::clone(target),
         _ => return Err(Error::WrongType),
     };
-    process::notify_on_end(&target, &me, signal);
+    process::notify_on_end(&target, &me, signal, id);
     Ok(0)
 }
 

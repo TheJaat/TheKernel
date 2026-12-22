@@ -376,7 +376,7 @@ static void children_checks(void)
     status = finish(child, output);
     check(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "a bad pointer not caught: SIGSEGV ends it");
 
-    check(kill(getpid() + 1000, SIGTERM) == -1 && errno == EPERM, "kill of a process not its own: EPERM");
+    check(kill(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH, "kill of a pid that is no process of its own: ESRCH");
 
     /* Each child in a group of processes beside this program (K100,
      * posix_spawn's abi::startup::GROUP, in the request's two-byte flags
