@@ -127,6 +127,14 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
     let Some(paged) = object.pager() else { return 0 };
     let pages = paged.pages();
     let mut mappings = paged.mappings();
+    // MUTANT (never pushed): pagecheck's object (clean, 512 pages) only,
+    // a 20 ms window after the look at the mappings.
+    if !paged.swap && pages == 512 {
+        let until = crate::threads::now_ns() + 20_000_000;
+        while crate::threads::now_ns() < until {
+            core::hint::spin_loop();
+        }
+    }
     let mut given = 0;
     for _ in 0..pages {
         if given >= want {
@@ -161,6 +169,10 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
 
 /// A page's frame given back, and its maker's count of it.
 fn free(object: &MemoryObject, frame: PhysAddr) {
+    // MUTANT (never pushed): a freed frame poisoned, so a mapping left
+    // on it reads 0xA5, not the bytes it had.
+    // SAFETY: the frame is no one's now (that is what is tested).
+    unsafe { kernel64::memory::addr::phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0xA5, kernel64::memory::addr::PAGE_SIZE as usize) };
     mm::with_frames(|frames| frames.free(frame));
     if let Some(account) = object.account() {
         account.uncharge(1);
