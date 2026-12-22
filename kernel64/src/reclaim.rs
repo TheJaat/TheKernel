@@ -126,7 +126,7 @@ fn reclaim(want: usize) {
 fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
     let Some(paged) = object.pager() else { return 0 };
     let pages = paged.pages();
-    let mappings = paged.mappings();
+    let mut mappings = paged.mappings();
     let mut given = 0;
     for _ in 0..pages {
         if given >= want {
@@ -134,7 +134,10 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
         }
         let n = paged.hand.fetch_add(1, Ordering::Relaxed) % pages;
         let Some(frame) = paged.begin_eviction(n) else { continue };
-        for (process, start) in &mappings {
+        // A mapping made since the look above may hold the page
+        // (evict-race-1): looked at again.
+        paged.mappings_since(&mut mappings);
+        for (process, start) in &mappings.0 {
             process::unmap_paged(process, object, *start, n, frame);
         }
         // A swap page's bytes to its pager first; if its channel will

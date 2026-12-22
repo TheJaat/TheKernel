@@ -70,6 +70,10 @@ pub struct Paged {
     /// Where it is mapped: (process, start), for an eviction to take a
     /// page out of every mapping. Stale entries are passed over.
     mapped: IrqLock<Vec<(Weak<crate::process::Process>, u64)>>,
+    /// Mappings added so far (evict-race-1): an eviction that looked at
+    /// `mapped` before a page was Evicting looks again if this moved -
+    /// a mapping made meanwhile may have mapped the page.
+    mapped_count: AtomicU64,
     /// Where the next eviction looks first.
     pub hand: AtomicU64,
 }
@@ -148,15 +152,33 @@ impl Paged {
     }
 
     /// Notes a mapping of the object at `start` in `process`.
+    /// Called before the new mapping maps any page (under the pages'
+    /// lock): what `mappings_since` relies on.
     pub fn mapped_at(&self, process: &Arc<crate::process::Process>, start: u64) {
         let mut mapped = self.mapped.lock();
         mapped.retain(|(process, _)| process.strong_count() > 0);
         mapped.push((Arc::downgrade(process), start));
+        self.mapped_count.fetch_add(1, Ordering::Release);
     }
 
-    /// Its mappings now: (process, start), of the processes still alive.
-    pub fn mappings(&self) -> Vec<(Arc<crate::process::Process>, u64)> {
-        self.mapped.lock().iter().filter_map(|(process, start)| process.upgrade().map(|process| (process, *start))).collect()
+    /// Its mappings now: (process, start), of the processes still alive,
+    /// and how many mappings had been added when they were looked at.
+    pub fn mappings(&self) -> (Vec<(Arc<crate::process::Process>, u64)>, u64) {
+        let mapped = self.mapped.lock();
+        let count = self.mapped_count.load(Ordering::Acquire);
+        (mapped.iter().filter_map(|(process, start)| process.upgrade().map(|process| (process, *start))).collect(), count)
+    }
+
+    /// For a page made Evicting (or dropped) after `seen` was looked at
+    /// (evict-race-1): the mappings again if any was added since - one
+    /// may have mapped the page before it was Evicting, and must lose it
+    /// too, or its frame would be freed under it. A mapping added after
+    /// the page was Evicting found it so, and did not map it: the pages'
+    /// lock, taken by both, orders them.
+    pub fn mappings_since(&self, seen: &mut (Vec<(Arc<crate::process::Process>, u64)>, u64)) {
+        if self.mapped_count.load(Ordering::Acquire) != seen.1 {
+            *seen = self.mappings();
+        }
     }
 
     /// Starts evicting page `n` if it is there: its frame, now Evicting.
@@ -392,6 +414,7 @@ impl MemoryObject {
             swap,
             changed: WaitQueue::new(),
             mapped: IrqLock::new(Vec::new()),
+            mapped_count: AtomicU64::new(0),
             hand: AtomicU64::new(0),
         };
         Some(MemoryObject {
