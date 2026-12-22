@@ -232,8 +232,8 @@ step() { # step NAME COMMAND...
 steps="$(keys 'cd hello') ret ~"
 steps="$steps $(step version 'cargo -V' 'rustc -V')"
 steps="$steps $(step build 'with programs cargo build --offline' 'target/debug/hello')"
-steps="$steps $(step again 'with programs cargo build --offline')"
-steps="$steps $(step edited 'with files append src/main.rs "// edited"' 'with programs cargo build --offline' 'target/debug/hello')"
+steps="$steps $(step again 'with programs cargo build --offline' 'top -n 1')"
+steps="$steps $(step edited 'with files append src/main.rs "// edited"' 'with programs cargo build --offline' 'top -n 1' 'target/debug/hello')"
 steps="$steps $(step cold 'with files append src/main.rs "// cold"' 'with programs cargo build --offline --config profile.dev.incremental=false' 'target/debug/hello')"
 steps="$steps $(step test 'with programs cargo test --offline')"
 steps="$steps $(keys 'echo == end ==') ret ~"
@@ -243,7 +243,7 @@ if [ "$ARCH" = aarch64 ]; then
     KEYS="$steps" SLOTS=3 MEMORY=2G QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err"
 else
-    DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
+    DISK=$DISK KEYS="$steps" SMP=2 MEMORY=${CARGO_MEMORY:-2G} "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
 fi
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
@@ -292,6 +292,7 @@ if [ "${INCREMENTAL_INFO:-}" = 1 ]; then
 fi
 EDITED=$(seconds edited)
 COLD=$(seconds cold)
+echo "cache-why: edited $EDITED s, cold $COLD s, memory ${CARGO_MEMORY:-2G}"
 [ -n "$EDITED" ] && [ -n "$COLD" ] || fail "cargo did not say how long the edited and cold builds took"
 if [ "$SPEED" = check ]; then
     awk -v e="$EDITED" -v c="$COLD" 'BEGIN { exit !(e < c) }' || fail "the incremental build ($EDITED s) was not faster than one without ($COLD s)"
