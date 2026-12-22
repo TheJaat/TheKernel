@@ -27,8 +27,8 @@ PHDRS
     data   PT_LOAD FLAGS(6);    /* RW- */
 }
 
-/* KERNEL_PAGE is the kernel's page size, given by build.rs: 4K, or
- * 16K or 64K with `pages-16k`/`pages-64k` (K205). mm.rs maps each part
+/* KERNEL_PAGE is the kernel's page size, memory/addr.rs's PAGE_SIZE as a
+ * symbol: 4K, or 16K or 64K with `pages-16k`/`pages-64k` (K205). mm.rs maps each part
  * of the image page by page with its own permissions, so no page may
  * hold two parts. */
 

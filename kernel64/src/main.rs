@@ -1057,14 +1057,14 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
 }
 
 /// Only in a `big-image` build: the kernel carries 1 MiB it does not
-/// need (build.rs says why that much), which puts its end past 6 MiB - far past the 3 MiB wall the BIOS
+/// need (BALLAST_BYTES says why that much), which puts its end past 6 MiB - far past the 3 MiB wall the BIOS
 /// loader had until K130 (it staged the whole file at 3 MiB, and the
 /// segments had to fit below). If the loader read all of it to the right
-/// place, every byte is what the build script wrote. (256 KiB from entry
+/// place, every byte is what the build made. (256 KiB from entry
 /// 122 until K130, to stay under that wall.)
 #[cfg(all(target_arch = "x86_64", feature = "big-image"))]
 fn check_big_image() {
-    static BALLAST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ballast.bin"));
+    static BALLAST: &[u8] = &BALLAST_BYTES;
     // `black_box`: the compiler must read the bytes from memory when
     // the kernel runs, not work the answer out while compiling.
     let ballast = core::hint::black_box(BALLAST);
@@ -1586,3 +1586,54 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
     arch::halt_forever()
 }
+
+/// For the `big-image` feature (check_big_image): megabytes of ballast
+/// that cannot be compressed away or mistaken for zeroes, and that the
+/// kernel can check byte by byte once it runs - byte `i` is
+/// `(i * 2654435761) >> 13` in 32 bits, the rule check_big_image checks.
+/// 1 MiB: the kernel itself ends past 5 MiB now, well past the 3 MiB the
+/// BIOS loader used to stage the whole file at (K130), so the ballast need
+/// only make it bigger - and must keep it below 8 MiB, where OVMF keeps
+/// memory of its own and the UEFI loader cannot place it. It was 4 MiB,
+/// then 3: K117 (text shaping, 370 KB) took the end to 0x825800, and the
+/// memory lane's K71 and K92 to 0x861ad8, each past 8 MiB.
+///
+/// Worked out by the compiler. Until buildrs-1 the build script wrote it
+/// to a file the kernel included; a build script is gone because cargo
+/// hashes the builder's `rustc -vV` host line into its crate's hashes
+/// (TheTaaJ's buildrs-1 journal entry). `i * 2654435761` in 32 bits is
+/// kept as a running sum: a million steps of constant evaluation with no
+/// call in them (not even `bytes.len()`). With `wrapping_mul` and `len`
+/// (calls each step) rustc said "constant evaluation is taking a long
+/// time" - an error without `allow(long_running_const_eval)`, a warning
+/// with it; the bytes are the same (measured).
+///
+/// A `const`, not a `static`: `&BALLAST_BYTES` in BALLAST is then an
+/// unnamed constant, as `include_bytes!`'s was, and the kernel the same
+/// code as with the build script's file (a named static made rustc lay
+/// out the crate's code otherwise: measured).
+#[cfg(all(target_arch = "x86_64", feature = "big-image"))]
+const BALLAST_BYTES: [u8; 1024 * 1024] = {
+    let mut bytes = [0u8; 1024 * 1024];
+    let mut i = 0;
+    let mut product: u64 = 0; // i * 2654435761, in 32 bits
+    while i < 1024 * 1024 {
+        bytes[i] = (product >> 13) as u8;
+        product = (product + 2_654_435_761) & 0xffff_ffff;
+        i += 1;
+    }
+    bytes
+};
+
+// The linker scripts (.cargo/config.toml gives the linker the CPU's: -T),
+// read here so that they are in the kernel's dep-info and cargo links it
+// again when one changes - the build script's rerun-if-changed until
+// buildrs-1. Constants nothing uses: none of their bytes are in the kernel.
+#[cfg(target_arch = "x86_64")]
+const _: &[u8] = include_bytes!("../linker.ld");
+#[cfg(target_arch = "aarch64")]
+const _: &[u8] = include_bytes!("../linker-aarch64.ld");
+#[cfg(target_arch = "riscv64")]
+const _: &[u8] = include_bytes!("../linker-riscv64.ld");
+#[cfg(target_arch = "loongarch64")]
+const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
