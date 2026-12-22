@@ -56,6 +56,10 @@ has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
 has '^pagecheck: 512 pages read: 512 asked of the pager, 0 more read again$' "the paged object's pages were not each asked for once"
 has '^pagecheck: memory short after [0-9]+ MiB taken; [1-9][0-9]* pages given back meanwhile and asked of the pager again; every byte as the pager gave it$' \
     "pages of the paged object were not given back and asked for again, or came back wrong"
+# A mapping made while pages are given back loses each one given back
+# after it (evict-race-1): read through, every byte is the pager's.
+has '^pagecheck: [1-9][0-9]* mappings made and read whole while memory was short; every byte as the pager gave it$' \
+    "a mapping made during an eviction read a page the kernel had freed"
 has '^swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0-9]+ ticks; every page as written$' "swap memory was not read back as written"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
     "no page was sent to swapd"
