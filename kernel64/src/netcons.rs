@@ -221,10 +221,35 @@ pub fn poll() {
     let Some(mut net) = NET.try_lock() else { return };
     let me = crate::arch::cpu() + 1;
     HOLDER.store(me, Ordering::Release);
+    let mut dropped = 0;
     if let Some(net) = net.as_mut() {
         work(net, None);
+        dropped = net.link.dropped;
     }
     HOLDER.store(0, Ordering::Release);
+    drop(net);
+    tell_losses(dropped);
+}
+
+/// What was not sent, and so is on the serial port but not the host's:
+/// said once a tick when it grew, after the lock is let go (the line is
+/// itself a piece of the log, sent like any other). Without it a lost
+/// piece - another CPU sending for more than 1 ms, which a vCPU taken
+/// off its CPU by a loaded host does at once - could not be told from a
+/// fault: m4-all-1's first test64, netdebug64-test, one line of 242 not
+/// the host's and no word of why. netdebug-test.sh allows as many
+/// missing lines as said here, and no more.
+fn tell_losses(dropped: u64) {
+    static BUSY_TOLD: AtomicU64 = AtomicU64::new(0);
+    static DROPPED_TOLD: AtomicU64 = AtomicU64::new(0);
+    let busy = BUSY.load(Ordering::Relaxed);
+    let busy_before = BUSY_TOLD.swap(busy, Ordering::Relaxed);
+    let dropped_before = DROPPED_TOLD.swap(dropped, Ordering::Relaxed);
+    if busy > busy_before || dropped > dropped_before {
+        kprintln!(
+            "[netdebug] not sent: {busy} pieces in all while another CPU was sending, {dropped} bytes in all with the backlog or the card's ring full"
+        );
+    }
 }
 
 /// What the card received handled, then `bytes` sent (or kept).

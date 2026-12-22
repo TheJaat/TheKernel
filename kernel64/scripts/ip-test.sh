@@ -105,8 +105,12 @@ common() {
         said "$1" '\[nic\] virtio network card at .*the modern interface' "the card was not driven through the modern interface"
     fi
     said "$1" '\[net\] this machine is 10\.0\.2\.15/24 on card ..:..:..:..:..:.., with its router at 10\.0\.2\.2' "the network service did not start"
-    said "$1" "^56 bytes from 10\.0\.2\.2: seq=1 ttl=$2 time" "the first ping to the router was not answered"
-    said "$1" "^56 bytes from 10\.0\.2\.2: seq=2 ttl=$2 time" "the second ping to the router was not answered"
+    # (No "^" on ping's answers: the next line, typed ahead, can be
+    # echoed first on the same line - m4-all-1's first test64, aarch64's
+    # virtio-modern boot: "udpsend 10.0.2.2 37412 hell56 bytes from ...".
+    # The count below still says both came.)
+    said "$1" "56 bytes from 10\.0\.2\.2: seq=1 ttl=$2 time" "the first ping to the router was not answered"
+    said "$1" "56 bytes from 10\.0\.2\.2: seq=2 ttl=$2 time" "the second ping to the router was not answered"
     said "$1" '^2 sent to 10\.0\.2\.2, 2 answered' "ping did not count two answers"
     said "$1" '^udpsend: 15 bytes from port 49152 to 10\.0\.2\.2:' "udpsend did not send from the first free port"
     said "$1" '^udpsend: 21 bytes back from 10\.0\.2\.2:[0-9]+: pong: hello from taaj' "the datagram to the router was not answered"

@@ -280,8 +280,13 @@ printf 'libc %s\nlibc-dev %s\n' "$LIBC_VERSION" "$LIBC_DEV_VERSION" > "$WORK/act
 "$TFSTOOL" put "$DISK" bin/sh "$SH" > /dev/null || fail "cannot put sh on the disk"
 # sign-bin takes each program's own file name: links under the names
 # they have on the disk (lld is ld.lld there).
-mkdir -p "$WORK/as" && ln -sf "$BIN_DIR/clang" "$WORK/as/clang" && ln -sf "$BIN_DIR/lld" "$WORK/as/ld.lld" \
-    && ln -sf "$BIN_DIR/llvm-ar" "$WORK/as/llvm-ar" || fail "cannot name the tools to sign"
+# BIN_DIR is the Makefile's, relative to the tree: a link holds its
+# target as written and is read from its own directory, so the links name
+# it from the root (m4-all-1's first test64: "build/clang64.log.work/as/
+# clang: No such file or directory").
+BIN_ABS=$(cd "$BIN_DIR" && pwd) || fail "no $BIN_DIR"
+mkdir -p "$WORK/as" && ln -sf "$BIN_ABS/clang" "$WORK/as/clang" && ln -sf "$BIN_ABS/lld" "$WORK/as/ld.lld" \
+    && ln -sf "$BIN_ABS/llvm-ar" "$WORK/as/llvm-ar" || fail "cannot name the tools to sign"
 "$PKGTOOL" sign-bin "$WORK/signed" --key "$SIGNING.seed" "$SH" "$WORK/as/clang" "$WORK/as/ld.lld" "$WORK/as/llvm-ar" > /dev/null \
     || fail "cannot sign sh, clang, ld.lld and llvm-ar"
 "$TFSTOOL" put "$DISK" bin/signed "$WORK/signed" > /dev/null || fail "cannot put bin/signed on the disk"

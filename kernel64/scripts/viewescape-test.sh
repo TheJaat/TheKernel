@@ -33,8 +33,13 @@ rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" put "$DISK" viewescape "$VIEWESCAPE" > /dev/null || fail "cannot put viewescape on the disk"
 
-# Up to ten seconds a child: "~~" (ninety seconds each) a few times.
-steps="$(keys "with programs viewescape $CHILDREN $ROUNDS $SEED") ret ~~ ~~ ~~ ~~ ~~"
+# "~~" waits up to ninety seconds for the line to have run, and once it
+# has, at once: twelve of them are up to 18 minutes, inside the boot's
+# 1500 s. A child takes ~10 s alone, but ~60 s under TCG on a loaded host
+# (m4-all-1's first test64: aarch64, 7 children in 450 s - the five
+# waits of before ran out, and "echo still here" was typed in the
+# middle).
+steps="$(keys "with programs viewescape $CHILDREN $ROUNDS $SEED") ret ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~"
 steps="$steps $(keys 'echo still here') ret ~"
 
 echo "Booting $ARCH for the view-escape fuzzer: $CHILDREN programs, $ROUNDS rounds each, seed $SEED (log: $LOG)..."

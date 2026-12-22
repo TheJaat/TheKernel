@@ -568,7 +568,17 @@ static void posix_extras(void)
     check(sem_timedwait(&items, &soon) == -1 && errno == ETIMEDOUT, "sem_timedwait on 0: ETIMEDOUT");
     sem_post(&items);
     check(sem_timedwait(&items, &soon) == 0, "sem_timedwait with one there: had at once, deadline past or not");
-    check(sem_open("/x", 0) == SEM_FAILED && errno == ENOSYS, "named semaphores: ENOSYS");
+    /* Named semaphores are real since named-sem-1 (over /shm, which
+     * this program is not given): a name never made, opened without
+     * O_CREAT, fails - with ENOENT, or a refusal where there is no /shm -
+     * not ENOSYS any more. clib checks them whole, with /shm (m4-all-1's
+     * first test64: this check still wanted ENOSYS). */
+    errno = 0;
+    sem_t *never = sem_open("/x", 0);
+    int no_named = errno;
+    if (never != SEM_FAILED || no_named == ENOSYS || no_named == 0)
+        printf("threads: sem_open of a name never made: %s, errno %d\n", never == SEM_FAILED ? "failed" : "opened", no_named);
+    check(never == SEM_FAILED && no_named != ENOSYS && no_named != 0, "a named semaphore never made, opened without O_CREAT: an error, not ENOSYS");
     sem_destroy(&items);
 
     pthread_barrier_init(&barrier, NULL, BARRIER_THREADS);
