@@ -14,7 +14,9 @@
 #           and takes one from a file (`keyring unlock < pass`, the file
 #           put on the disk from the host and removed after); a signing
 #           key made, its public key shown, and forgotten; a sealing key
-#           has no public key. Then a hybrid signing key (keyring-pq-1:
+#           has no public key. `ckeys` (kernel-keyring-1): a C program's
+#           kernel signing key made in keyd, 1 MiB signed by SignMemory
+#           and checked (taaj/keys.h), then forgotten. Then a hybrid signing key (keyring-pq-1:
 #           Ed25519 and ML-DSA-65) kept as `packager`: its public key
 #           written to /packages/trusted, a package the host packed
 #           (its block cut off) signed with it on the machine
@@ -126,6 +128,7 @@ $(keys 'service restart keyd') ret see:[keyd],ready ~ $(keys 'keyring state') re
 $(keys 'keyring unlock') ret ~ $(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked $(keys 'rm pass') ret ~ \
 $(keys 'keyring make sign signer') ret ~ $(keys 'keyring public signer') ret ~ $(keys 'keyring public keycheck') ret ~ \
 $(keys 'keyring forget signer') ret ~ \
+$(keys 'ckeys') ret see~~:ckeys:,checks $(keys 'keyring forget kernel.ckeys') ret ~ \
 $(keys 'keyring make sign-hybrid packager') ret ~ $(keys 'keyring public packager raw > /packages/trusted/packager.pub') ret ~ \
 $(keys 'keyring sign packager TheTaaJ package 1 < /unsigned.pkg > /hello.pkg') ret see~~:keyring:,signed $(keys 'pkg add /hello.pkg') ret ~ \
 $(keys 'keyring sign keycheck TheTaaJ package 1 < /unsigned.pkg > /sealed.pkg') ret ~ \
@@ -141,6 +144,10 @@ has "$LOG.second" '^keyring: made signer, a sign key$' "keyring make did not mak
 has "$LOG.second" '^[0-9a-f]{64}$' "keyring public did not show a 32-byte public key"
 has "$LOG.second" '^keyring: not something this kind of key does$' "a sealing key's public key was not refused"
 has "$LOG.second" '^keyring: forgot signer$' "keyring forget did not forget"
+# taaj/keys.h (kernel-keyring-1): a C program's kernel signing key, kept
+# by keyd - made, 1 MiB signed through SignMemory, checked.
+has "$LOG.second" '^ckeys: [0-9]+ checks, all passed$' "ckeys: the kernel signing key in keyd did not sign 1 MiB that checks"
+has "$LOG.second" '^keyring: forgot kernel\.ckeys$' "keyring forget did not forget kernel.ckeys"
 has "$LOG.second" '^keyring: made packager, a sign-hybrid key$' "keyring make did not make a hybrid key"
 has "$LOG.second" '^keyring: [0-9]+ bytes signed by packager, a sign-hybrid key: a block of 3411 bytes$' "keyring sign did not sign with the hybrid key"
 has "$LOG.second" '^pkg: hello 1\.0\.0 in use$' "pkg did not take the package the keyring signed"
