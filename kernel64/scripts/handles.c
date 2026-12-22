@@ -276,9 +276,8 @@ static void follows_links_from_a_directory(void)
     check(symlink(target, "lk/abs") == 0 && symlink(file, "lk/absfile") == 0 && symlink("sub", "lk/rel") == 0
               && symlink("../lt", "lk/up") == 0 && symlink("/tmp", "lk/tmp") == 0,
           "links in the directory: absolute, to a file, relative, upwards, to /tmp");
-    /* What a stat through a link says is checked by kind and size, not
-     * st_ino: libc numbers a file by the path it was named by (status.rs's
-     * inode), the link's for a name through one, wherever asked from. */
+    /* Kinds and sizes here; st_ino and st_dev through links are
+     * numbers_a_file_not_a_name's (k264-3). */
     struct stat seen;
     int dir = open("lk", O_RDONLY | O_DIRECTORY);
     check(dir >= 0, "the directory opened");
@@ -336,6 +335,106 @@ static void follows_links_from_a_directory(void)
     check(rmdir("lk") == 0 && rmdir("lt") == 0, "removed after");
 }
 
+/* Whether `name` is listed in `directory` with d_ino `number`. */
+static int listed_as(const char *directory, const char *name, ino_t number)
+{
+    DIR *dir = opendir(directory);
+    if (dir == NULL)
+        return 0;
+    int found = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL)
+        found |= strcmp(entry->d_name, name) == 0 && entry->d_ino == number;
+    closedir(dir);
+    return found;
+}
+
+/* st_ino and st_dev say which file, not which name (k264-3): a symbolic
+ * link and what it leads to - followed by stat, fstat of what open
+ * gave, fstatat from a directory descriptor, readdir's d_ino - had two
+ * numbers, the names each was asked by, so os.path.samefile(link,
+ * target) was False. A hard link's two names share the file's number
+ * (the service's, STAT's `file`); two files never do; /tmp, another
+ * service's mount, is another st_dev. */
+static void numbers_a_file_not_a_name(void)
+{
+    char here[256], absolute[320];
+    if (getcwd(here, sizeof here) == NULL)
+        strcpy(here, "/");
+    const char *slash = here[strlen(here) - 1] == '/' ? "" : "/";
+    snprintf(absolute, sizeof absolute, "%s%snf/a", here, slash);
+    mkdir("nf", 0755);
+    mkdir("nf/d", 0755);
+    const char *made[] = {"nf/a", "nf/b", "nf/d/f", "/tmp/handles-nf"};
+    int all_made = 1;
+    for (int i = 0; i < 4; i++) {
+        int fd = open(made[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        all_made &= fd >= 0 && write(fd, "n", 1) == 1;
+        if (fd >= 0)
+            close(fd);
+    }
+    check(all_made, "four files to number, one in /tmp");
+    check(symlink("a", "nf/la") == 0 && symlink(absolute, "nf/abs") == 0 && symlink("d", "nf/ld") == 0
+              && symlink("/tmp/handles-nf", "nf/lt") == 0,
+          "links: relative, absolute, to a directory, to /tmp");
+    struct stat a, b, seen, itself;
+    check(stat("nf/a", &a) == 0 && stat("nf/b", &b) == 0, "the two files stat'ed");
+    check(a.st_ino != b.st_ino, "two files: two st_ino");
+    check(stat("nf/la", &seen) == 0 && seen.st_ino == a.st_ino && seen.st_dev == a.st_dev,
+          "stat through a relative link: the target's st_ino and st_dev");
+    check(stat("nf/abs", &seen) == 0 && seen.st_ino == a.st_ino && seen.st_dev == a.st_dev,
+          "stat through an absolute link: the same");
+    check(lstat("nf/la", &itself) == 0 && S_ISLNK(itself.st_mode) && itself.st_ino != a.st_ino,
+          "lstat of the link: the link's own st_ino");
+    int fd = open("nf/la", O_RDONLY);
+    check(fd >= 0 && fstat(fd, &seen) == 0 && seen.st_ino == a.st_ino && seen.st_dev == a.st_dev,
+          "fstat of what open of the link gave: the target's");
+    if (fd >= 0)
+        close(fd);
+    int dir = open("nf", O_RDONLY | O_DIRECTORY);
+    check(dir >= 0 && fstatat(dir, "abs", &seen, 0) == 0 && seen.st_ino == a.st_ino,
+          "fstatat from a directory descriptor through a link: the target's");
+    check(dir >= 0 && fstatat(dir, "la", &seen, AT_SYMLINK_NOFOLLOW) == 0 && seen.st_ino == itself.st_ino,
+          "fstatat AT_SYMLINK_NOFOLLOW: the link's, as lstat");
+    if (dir >= 0)
+        close(dir);
+    struct stat inside, through;
+    check(stat("nf/d/f", &inside) == 0 && stat("nf/ld/f", &through) == 0 && inside.st_ino == through.st_ino,
+          "a file through a link to its directory: its own st_ino");
+    check(listed_as("nf/ld", "f", inside.st_ino), "readdir through that link: d_ino as stat's");
+    check(listed_as("nf", "a", a.st_ino) && listed_as("nf", "la", itself.st_ino), "readdir: d_ino as lstat's");
+    struct stat in_tmp;
+    check(stat("/tmp/handles-nf", &in_tmp) == 0 && stat("nf/lt", &seen) == 0 && seen.st_ino == in_tmp.st_ino
+              && seen.st_dev == in_tmp.st_dev,
+          "through a link to /tmp: the mount's file, its st_dev too");
+    check(strncmp(here, "/tmp", 4) == 0 || in_tmp.st_dev != a.st_dev, "/tmp's st_dev is not the disk's");
+    /* A second name (J109): one file, one number. The disk is TaajFS,
+     * which has hard links. (Each check runs once, whatever happens:
+     * handles-test.sh counts them.) */
+    int linked = link("nf/a", "nf/h") == 0;
+    check(linked, "a hard link made");
+    struct stat h;
+    check(linked && stat("nf/a", &a) == 0 && stat("nf/h", &h) == 0 && h.st_ino == a.st_ino && h.st_dev == a.st_dev
+              && a.st_nlink == 2,
+          "a hard link: both names one st_ino, st_nlink 2");
+    check(linked && a.st_ino != b.st_ino, "and still not the other file's");
+    check(linked && stat("nf/la", &seen) == 0 && seen.st_ino == a.st_ino, "the symbolic link to it says the same");
+    check(linked && listed_as("nf", "a", a.st_ino) && listed_as("nf", "h", a.st_ino), "readdir: both names its number");
+    fd = open("nf/h", O_RDONLY);
+    check(linked && fd >= 0 && fstat(fd, &seen) == 0 && seen.st_ino == a.st_ino, "fstat through the second name: the same");
+    if (fd >= 0)
+        close(fd);
+    unlink("nf/h");
+    unlink("nf/la");
+    unlink("nf/abs");
+    unlink("nf/ld");
+    unlink("nf/lt");
+    for (int i = 0; i < 4; i++)
+        unlink(made[i]);
+    rmdir("nf/d");
+    check(rmdir("nf") == 0, "removed after");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "write-fd") == 0) {
@@ -350,6 +449,7 @@ int main(int argc, char **argv)
     what_open_refuses();
     opens_a_directory_to_read();
     follows_links_from_a_directory();
+    numbers_a_file_not_a_name();
     if (failures == 0)
         printf("handles: %d checks, all passed\n", checks);
     else
