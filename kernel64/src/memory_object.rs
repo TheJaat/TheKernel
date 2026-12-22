@@ -159,6 +159,21 @@ impl Paged {
             if let Some(account) = account {
                 account.uncharge(1);
             }
+            // No frame now: the page Missing again, and its toucher asks
+            // once more when memory is less short - not left waiting on
+            // a pager that has given up (supply-limit-1). The pager need
+            // not try again itself.
+            let given_back = {
+                let mut pages = self.pages.lock();
+                let asked = pages.get(n as usize) == Some(&Page::Asked);
+                if asked {
+                    pages[n as usize] = Page::Missing;
+                }
+                asked
+            };
+            if given_back {
+                self.changed.wake_all();
+            }
             return Err(abi::Error::OutOfMemory);
         };
         // SAFETY: a fresh frame, through the direct map.
@@ -271,14 +286,19 @@ impl Paged {
 
     /// The toucher's half of a Refused page: Missing again (asked for
     /// at the next touch), and true - the toucher is to be ended - if it
-    /// was Refused; false if someone else took it back first, or it came.
-    pub fn take_refusal(&self, n: u64) -> bool {
-        let mut pages = self.pages.lock();
-        let refused = pages.get(n as usize) == Some(&Page::Refused);
-        if refused {
-            pages[n as usize] = Page::Missing;
-        }
-        refused
+    /// was Refused and `account` is at its limit still. False if someone
+    /// else took the refusal first, the page came, or the account has
+    /// room now (memory given back since; the toucher asks again).
+    pub fn take_refusal(&self, n: u64, account: Option<&Arc<Account>>) -> bool {
+        let refused = {
+            let mut pages = self.pages.lock();
+            let refused = pages.get(n as usize) == Some(&Page::Refused);
+            if refused {
+                pages[n as usize] = Page::Missing;
+            }
+            refused
+        };
+        refused && account.is_some_and(|account| account.used() >= account.limit())
     }
 
     /// Ends `begin_discard`: the page Fresh, its waiters woken.

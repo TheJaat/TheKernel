@@ -1382,6 +1382,7 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
     let paged = object.pager()?;
     let page = address & !(PAGE_SIZE - 1);
     let n = (page - start) / PAGE_SIZE;
+    let mut asked_before = false;
     loop {
         {
             let mappings = process.mappings.lock();
@@ -1453,15 +1454,26 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
         // The pager's answer refused at the maker's limit
         // (supply-limit-1): ended, as for reserved memory; the page is
         // Missing again for whoever touches it next.
-        if paged.take_refusal(n) {
+        if paged.take_refusal(n, object.account()) {
             let account = object.account();
             return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
+        }
+        // Asked before in this fault, and Missing again: given back for
+        // want of a frame (supply). Asked again only after a tick and
+        // reclaim's turn while memory is short, so that toucher and
+        // pager do not trade FILLs and refusals as fast as they can. A
+        // first ask never waits: that is every swap-in's.
+        if asked_before && crate::reclaim::short() {
+            crate::reclaim::make_room();
+            if !crate::threads::sleep(1) {
+                return Some(Fault::Filled); // a kill or a signal first
+            }
         }
         // Not there: the pager asked, and a wait until the page comes -
         // or an eviction ends, or the page goes missing again, when it
         // is asked for once more.
         match paged.ask(n) {
-            Ok(()) => {}
+            Ok(()) => asked_before = true,
             // Its channel full - of pages on their way to it, most often:
             // asked again in a moment, once the pager has read some.
             Err(Error::QueueFull) => {
