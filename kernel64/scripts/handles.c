@@ -247,6 +247,95 @@ static void opens_a_directory_to_read(void)
     check(rmdir("od") == 0, "removed by its name after");
 }
 
+/* A symbolic link met by a name from a directory descriptor leads where
+ * it would from anywhere (k264-2): an absolute target from the
+ * namespace's root - it was looked for inside the directory, so
+ * os.fwalk saw a link to a directory as a file (CPython's test_os) - a
+ * relative one from the link's own directory, ".." in it upwards, and
+ * a mount (/tmp) as seen everywhere. And O_NOFOLLOW (same branch): a
+ * name that is itself a link is not opened, ELOOP. */
+static void follows_links_from_a_directory(void)
+{
+    char here[256], target[320], file[320];
+    if (getcwd(here, sizeof here) == NULL)
+        strcpy(here, "/");
+    const char *slash = here[strlen(here) - 1] == '/' ? "" : "/";
+    snprintf(target, sizeof target, "%s%slt", here, slash);
+    snprintf(file, sizeof file, "%s%slt/x", here, slash);
+    mkdir("lk", 0755);
+    mkdir("lk/sub", 0755);
+    mkdir("lt", 0755);
+    int fd = open("lt/x", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0 && write(fd, "xx", 2) == 2, "a file to lead to");
+    if (fd >= 0)
+        close(fd);
+    fd = open("/tmp/handles-link", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0 && write(fd, "tmp", 3) == 3, "a file in /tmp");
+    if (fd >= 0)
+        close(fd);
+    check(symlink(target, "lk/abs") == 0 && symlink(file, "lk/absfile") == 0 && symlink("sub", "lk/rel") == 0
+              && symlink("../lt", "lk/up") == 0 && symlink("/tmp", "lk/tmp") == 0,
+          "links in the directory: absolute, to a file, relative, upwards, to /tmp");
+    /* What a stat through a link says is checked by kind and size, not
+     * st_ino: libc numbers a file by the path it was named by (status.rs's
+     * inode), the link's for a name through one, wherever asked from. */
+    struct stat seen;
+    int dir = open("lk", O_RDONLY | O_DIRECTORY);
+    check(dir >= 0, "the directory opened");
+    check(fstatat(dir, "abs", &seen, 0) == 0 && S_ISDIR(seen.st_mode), "fstatat through an absolute link: the directory it names");
+    check(fstatat(dir, "abs", &seen, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(seen.st_mode), "with AT_SYMLINK_NOFOLLOW: the link");
+    check(fstatat(dir, "absfile", &seen, 0) == 0 && S_ISREG(seen.st_mode) && seen.st_size == 2,
+          "fstatat through an absolute link to a file: the file");
+    char two[4] = {0};
+    int through = openat(dir, "abs/x", O_RDONLY);
+    check(through >= 0 && read(through, two, 3) == 2 && strcmp(two, "xx") == 0, "openat through an absolute link on the way");
+    if (through >= 0)
+        close(through);
+    through = openat(dir, "absfile", O_RDONLY);
+    check(through >= 0, "openat of an absolute link to a file");
+    if (through >= 0)
+        close(through);
+    check(faccessat(dir, "abs/x", F_OK, 0) == 0, "faccessat through an absolute link");
+    check(fstatat(dir, "rel", &seen, 0) == 0 && S_ISDIR(seen.st_mode), "a relative link: from the link's own directory");
+    through = openat(dir, "up/x", O_RDONLY);
+    check(through >= 0 && fstat(through, &seen) == 0 && seen.st_size == 2, "a relative link upwards (../lt): its file");
+    if (through >= 0)
+        close(through);
+    char three[4] = {0};
+    through = openat(dir, "tmp/handles-link", O_RDONLY);
+    check(through >= 0 && read(through, three, 3) == 3 && strcmp(three, "tmp") == 0, "through a link to /tmp: the mount's file");
+    if (through >= 0)
+        close(through);
+    char said[320] = {0};
+    check(readlinkat(dir, "abs", said, sizeof said - 1) == (ssize_t)strlen(target) && strcmp(said, target) == 0,
+          "readlinkat says the target as written");
+    /* O_NOFOLLOW: the last name only. */
+    errno = 0;
+    check(openat(dir, "absfile", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP, "openat of a link with O_NOFOLLOW: ELOOP");
+    errno = 0;
+    check(open("lk/abs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW) == -1 && errno == ELOOP,
+          "O_DIRECTORY | O_NOFOLLOW of a link to a directory: ELOOP");
+    fd = open("lt/x", O_RDONLY | O_NOFOLLOW);
+    check(fd >= 0, "O_NOFOLLOW of a file opens it");
+    if (fd >= 0)
+        close(fd);
+    fd = open("lk/abs/x", O_RDONLY | O_NOFOLLOW);
+    check(fd >= 0, "O_NOFOLLOW with a link only on the way opens");
+    if (fd >= 0)
+        close(fd);
+    if (dir >= 0)
+        close(dir);
+    unlink("lk/abs");
+    unlink("lk/absfile");
+    unlink("lk/rel");
+    unlink("lk/up");
+    unlink("lk/tmp");
+    unlink("lt/x");
+    unlink("/tmp/handles-link");
+    rmdir("lk/sub");
+    check(rmdir("lk") == 0 && rmdir("lt") == 0, "removed after");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "write-fd") == 0) {
@@ -260,6 +349,7 @@ int main(int argc, char **argv)
     passed_to_a_child();
     what_open_refuses();
     opens_a_directory_to_read();
+    follows_links_from_a_directory();
     if (failures == 0)
         printf("handles: %d checks, all passed\n", checks);
     else

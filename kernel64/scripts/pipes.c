@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,8 +165,13 @@ static void in_one_program(void)
     close(ends[0]);
     check(pipe(ends) == 0, "a second pipe");
     close(ends[0]);
+    /* Nobody reading: SIGPIPE, as on Linux (k264-2) - at its
+     * default it would end this program, so it is ignored here: EPIPE
+     * alone. clib's broken_pipes checks the default and a handler. */
+    signal(SIGPIPE, SIG_IGN);
     errno = 0;
-    check(write(ends[1], "x", 1) == -1 && errno == EPIPE, "nobody reading: EPIPE");
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE, "nobody reading, SIGPIPE ignored: EPIPE");
+    signal(SIGPIPE, SIG_DFL);
     close(ends[1]);
 }
 

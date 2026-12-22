@@ -17,6 +17,11 @@
 #   SH     (in the environment) the sh program for ARCH
 #   WAITS  (in the environment) how many 90-second waits the run may
 #          take (default 6: nine minutes)
+#   IGNORE (in the environment) test cases left out of every module,
+#          regrtest's `-i PATTERN` for each word (k264-2): a test
+#          that hangs on TheTaaJ - test_threading's
+#          test_main_thread_after_fork_from_dummy_thread (k264-1) - would
+#          else take the module's whole time limit and its counts
 #
 # Each module runs as its own `python3 -m test -v NAME` (suite.py), with
 # a time limit of seven minutes (SUITE_LIMIT, seconds, on the disk's
@@ -32,6 +37,7 @@ shift 5
 TESTS="$*"
 SH=${SH:?the sh program, built for $ARCH}
 WAITS=${WAITS:-6}
+IGNORE=${IGNORE:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -77,6 +83,12 @@ os.makedirs(OUT, exist_ok=True)
 TMP = os.environ.get("SUITE_TMP", "/r/tmp")
 os.makedirs(TMP, exist_ok=True)
 os.environ["TMPDIR"] = TMP
+# Test cases left out of every module (python-suite.sh's IGNORE): one
+# pattern a line in /r/ignore, each given to regrtest as -i.
+IGNORED = []
+if os.path.exists("/r/ignore"):
+    for pattern in open("/r/ignore").read().split():
+        IGNORED += ["-i", pattern]
 
 
 def counts(text):
@@ -96,7 +108,7 @@ for name in sys.argv[1:]:
     start = time.monotonic()
     with open(path, "w") as out:
         try:
-            done = subprocess.run([sys.executable, "-m", "test", "-v", "--timeout", str(LIMIT - 20), name],
+            done = subprocess.run([sys.executable, "-m", "test", "-v", "--timeout", str(LIMIT - 20), *IGNORED, name],
                                   stdout=out, stderr=subprocess.STDOUT, timeout=LIMIT)
             code = done.returncode
         except subprocess.TimeoutExpired:
@@ -109,6 +121,7 @@ for name in sys.argv[1:]:
 print("suite: done", flush=True)
 EOF
 echo "python3 /r/suite.py $TESTS" > "$WORK/r/run"
+for pattern in $IGNORE; do echo "$pattern"; done > "$WORK/r/ignore"
 
 put() {
     "$TFSTOOL" put "$DISK" "$1" "$2" > /dev/null || fail "cannot put $1 on the disk"
@@ -141,13 +154,14 @@ put_tree "$WORK/test" lib/python3.14/test || fail "cannot put the tests on the d
 directory r
 put r/suite.py "$WORK/r/suite.py"
 put r/run "$WORK/r/run"
+[ -s "$WORK/r/ignore" ] && put r/ignore "$WORK/r/ignore"
 
 steps="$(keys 'time source /r/run') ret"
 n=0
 while [ $n -lt "$WAITS" ]; do steps="$steps ~~"; n=$((n + 1)); done
 steps="$steps $(keys 'echo done') ret ~"
 
-echo "Booting $ARCH to run CPython's tests: $TESTS (log: $LOG)..."
+echo "Booting $ARCH to run CPython's tests: $TESTS${IGNORE:+ (left out: $IGNORE)} (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$steps" SLOTS=2 MEMORY=1G QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 600
