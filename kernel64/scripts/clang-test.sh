@@ -34,6 +34,22 @@
 # chello -pie, imaged links it with libc.so when sh starts it, and it is
 # what the host's ld.lld makes of the same object with the same files.
 #
+# clang with no flags at all (K216, libc-dev-1), from the environment:
+#   LIBC_DEV_PKG  the libc-dev package (make libc-dev-package64 or
+#              libc-dev-package-aarch64), in use beside LIBC_PKG: the C
+#              library's headers at /system/include, libc.a and user.ld
+#              at /system/lib
+# On TheTaaJ's own triple ($ARCH-unknown-taaj, clang's default) the
+# driver compiles -fPIE with the stack protector and stack-clash
+# protection, finds the headers in /system/include, and links a static
+# PIE with -T /system/lib/user.ld and libc.a from /system/lib - what
+# TheTaaJ's build gives its C programs. -### shows those jobs; chello is
+# compiled and linked with no flags (bin/plain) and run, and is a static
+# PIE (read on the host); -H shows a header read from /system/include;
+# the defaults turned off (-fno-pie, -fno-stack-protector,
+# -fno-stack-clash-protection, -nostdlibinc) are off; -static, -pie and
+# -shared on the default triple give their own links.
+#
 # The disk is laid out as TheTaaJ's clang expects to find it:
 #
 #   /clang                     the program
@@ -132,6 +148,9 @@ SH=${SH:?the sh program, built for $ARCH}
 PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
 LIBC_VERSION=$(basename "$LIBC_PKG" .pkg)
 LIBC_VERSION=${LIBC_VERSION#libc-}
+LIBC_DEV_PKG=${LIBC_DEV_PKG:?the libc-dev package (make libc-dev-package64 or libc-dev-package-aarch64)}
+LIBC_DEV_VERSION=$(basename "$LIBC_DEV_PKG" .pkg)
+LIBC_DEV_VERSION=${LIBC_DEV_VERSION#libc-dev-}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -231,7 +250,8 @@ for directory in packages packages/trusted; do
 done
 "$TFSTOOL" put "$DISK" packages/trusted/build.pub "$SIGNING.pub" > /dev/null || fail "cannot put the build's key on the disk"
 "$TFSTOOL" put "$DISK" "packages/libc-$LIBC_VERSION.pkg" "$LIBC_PKG" > /dev/null || fail "cannot put the libc package on the disk"
-printf 'libc %s\n' "$LIBC_VERSION" > "$WORK/active"
+"$TFSTOOL" put "$DISK" "packages/libc-dev-$LIBC_DEV_VERSION.pkg" "$LIBC_DEV_PKG" > /dev/null || fail "cannot put the libc-dev package on the disk"
+printf 'libc %s\nlibc-dev %s\n' "$LIBC_VERSION" "$LIBC_DEV_VERSION" > "$WORK/active"
 "$TFSTOOL" put "$DISK" packages/active "$WORK/active" > /dev/null || fail "cannot put packages/active on the disk"
 "$TFSTOOL" put "$DISK" bin/sh "$SH" > /dev/null || fail "cannot put sh on the disk"
 "$PKGTOOL" sign-bin "$WORK/signed" --key "$SIGNING.seed" "$SH" > /dev/null || fail "cannot sign sh"
@@ -275,6 +295,15 @@ steps="$steps $(keys 'with readonly clang @cflags -### -pie chello.o -o bin/q') 
 steps="$steps $(keys 'with readonly clang @cflags -### -shared chello.o -o libq.so') ret ~~"
 steps="$steps $(keys 'with programs clang @cflags @dflags libc/programs/chello.c -o bin/dchello') ret ~~ ~~ ~~ ~~ ~~"
 steps="$steps $(keys "with programs sh -c 'bin/dchello one two; echo dchello \$?'") ret ~~ ~~"
+# libc-dev-1: clang with no flags, on TheTaaJ's own triple.
+steps="$steps $(keys 'with readonly clang -### libc/programs/chello.c -o bin/q') ret ~~"
+steps="$steps $(keys 'with readonly clang -### -fno-pie -fno-stack-protector -fno-stack-clash-protection -nostdlibinc -c libc/programs/chello.c -o nopie.o') ret ~~"
+steps="$steps $(keys 'with readonly clang -### -static chello.o -o bin/s') ret ~~"
+steps="$steps $(keys 'with readonly clang -### -pie chello.o -o bin/d') ret ~~"
+steps="$steps $(keys 'with readonly clang -### -shared chello.o -o libd.so') ret ~~"
+steps="$steps $(keys 'with programs clang libc/programs/chello.c -o bin/plain') ret ~~ ~~ ~~ ~~ ~~"
+steps="$steps $(keys "with programs sh -c 'bin/plain one two; echo plain \$?'") ret ~~ ~~"
+steps="$steps $(keys 'with files clang -H -c libc/programs/cwords.c -o hcwords.o') ret ~~ ~~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to compile and link TheTaaJ's C programs with clang and lld there (log: $LOG)..."
@@ -297,9 +326,10 @@ said '^TheTaaJ clang version 23\.1\.5' "clang did not say its version"
 said "^Target: $ARCH-unknown-taaj" "clang did not say it is for TheTaaJ on $ARCH"
 # Found from the file it was started from: /clang, so /lib/clang/23.
 said '^/lib/clang/23[[:space:]]*$' "clang did not find its headers from its own file (-print-resource-dir)"
-# Seven, and shlib-12's four: three -### and the dynamic link.
-[ "$(grep -ac '"clang" exited with code 0' "$PLAIN")" -eq 11 ] \
-    || fail "clang did not finish all eleven of its jobs with exit code 0"
+# Seven, shlib-12's four (three -### and the dynamic link) and
+# libc-dev-1's seven (five -###, plain, -H).
+[ "$(grep -ac '"clang" exited with code 0' "$PLAIN")" -eq 18 ] \
+    || fail "clang did not finish all eighteen of its jobs with exit code 0"
 said "^bad\.c:2:12: error: use of undeclared identifier 'x'" "clang did not say what is wrong in bad.c, and where"
 # argv[0] is the name clang was started by, as on the host: "clang:".
 said "^clang: error: no such file or directory: 'nothere\.c'" "clang did not sign its complaint about nothere.c with its name"
@@ -317,7 +347,7 @@ said "^ld\.lld: error: undefined symbol: [a-z_]+" "ld.lld did not say which symb
 said '"ld.lld" exited with code 1' "ld.lld did not fail without the C library"
 # clang starting ld.lld itself: the program it was asked for, run.
 said '\[init\] started /ld\.lld for a program, from a file' "clang did not start ld.lld"
-[ "$(grep -ac '"/ld.lld" exited with code 0' "$PLAIN")" -eq 2 ] || fail "the ld.lld clang started did not link chello2 and dchello"
+[ "$(grep -ac '"/ld.lld" exited with code 0' "$PLAIN")" -eq 3 ] || fail "the ld.lld clang started did not link chello2, dchello and plain"
 said '"bin/chello2" exited with code 0' "chello2, compiled and linked by clang on TheTaaJ, did not run"
 said '"/ld.lld" exited with code 1' "the ld.lld clang started did not fail without the C library"
 # Twice: the link without the C library, and the one clang was not let
@@ -328,16 +358,15 @@ said '"/ld.lld" exited with code 1' "the ld.lld clang started did not fail witho
 said '^clang: error: unable to execute command: posix_spawn failed: not permitted' \
     "clang, not given the right to start programs, was not refused"
 # shlib-12: the driver's three links, as -### shows them.
-# Static by default: on x86_64 TheTaaJ's own link job (-Bstatic before
-# -lc, from /lib); on AArch64 the bare-metal one, as before shlib-12
-# (-Bstatic first, -lc in a group) - a dynamic link goes to the former.
-if [ "$ARCH" = aarch64 ]; then
-    said 'ld\.lld" "-Bstatic" .*"chello\.o" .*"-lc" .*"-o" "bin/q"' \
-        "clang's link by default is not the bare-metal static one on AArch64"
-else
-    said 'ld\.lld" "chello\.o" "-L/lib" "-Bstatic" "-lc" "-o" "bin/q"' \
-        "clang's link by default is not static, with -Bstatic -lc from /lib"
-fi
+# @cflags names *-none-elf, the bare-metal toolchain's on both CPUs
+# (LLVM 23's isX86BareMetal and isAArch64BareMetal): its static link is
+# that toolchain's own (-Bstatic first, -lc in a group), as before
+# shlib-12; a dynamic one goes to TheTaaJ's link job. (shlib-12 expected
+# TaajLinker's static link on x86_64, which LLVM 18 gave *-none-elf
+# there; libc-dev-1 found it on the host, a driver built with
+# -D__TAAJ__.)
+said 'ld\.lld" "-Bstatic" .*"chello\.o" .*"-lc" .*"-o" "bin/q"' \
+    "clang's link by default for $ARCH-unknown-none-elf is not the bare-metal static one"
 said 'ld\.lld" "-pie" "-z" "now" "chello\.o" "/system/lib/libc_nonshared\.a" "-L/system/lib" "-lc" "-o" "bin/q"' \
     "clang -pie does not link with libc_nonshared.a and libc.so from /system/lib, -z now"
 said 'ld\.lld" "-shared" "-z" "now" "chello\.o" "/system/lib/library_note\.o" "-L/system/lib" "-lc" "-o" "libq\.so"' \
@@ -346,6 +375,35 @@ said 'ld\.lld" "-shared" "-z" "now" "chello\.o" "/system/lib/library_note\.o" "-
 said "^\\[packages\\] in use at /system: libc $LIBC_VERSION" "the libc package is not in use at /system"
 said '\[imaged\] linked /?bin/dchello with libc\.so ahead of time' "imaged did not link dchello, made by clang on TheTaaJ, with libc.so"
 said '^dchello 0' "dchello, a dynamic program clang made on TheTaaJ, did not run and exit with 0"
+# libc-dev-1: the defaults of TheTaaJ's own triple. The compile job,
+# each part looked for on its own (the line is long):
+said "^\\[packages\\] in use at /system: .*libc-dev $LIBC_DEV_VERSION" "the libc-dev package is not in use at /system"
+said '"-triple" "'"$ARCH"'-unknown-taaj"' "clang with no flags did not compile for $ARCH-unknown-taaj"
+said '"-pic-level" "2" "-pic-is-pie"' "clang with no flags does not compile -fPIE"
+said '"-stack-protector" "2"' "clang with no flags does not compile with -fstack-protector-strong"
+said '"-fstack-clash-protection"' "clang with no flags does not compile with stack-clash protection"
+said '"-internal-isystem" "/system/include" "-internal-isystem" "/include"' \
+    "clang with no flags does not look for headers in /system/include, then /include"
+# The link: a static PIE, user.ld and libc.a from the libc-dev package
+# (/system/lib), a disk's loose /lib after it; on AArch64 the page flags.
+PAGES=""
+[ "$ARCH" = aarch64 ] && PAGES=' "-z" "max-page-size=4096" "--defsym=TAAJ_SEGMENT_SPACING=0x10000"'
+said 'ld\.lld" "-pie" "--no-dynamic-linker" "-z" "text" "-Bstatic"'"$PAGES"' "[^"]*chello[^"]*\.o" "-T" "/system/lib/user\.ld" "-L/system/lib" "-L/lib" "-lc" "-o" "bin/q"' \
+    "clang with no flags does not link a static PIE with /system/lib's user.ld and libc.a"
+# Turned off, they are off: the compile job writing nopie.o has none.
+NOPIE=$(grep -a '"-cc1"' "$PLAIN" | grep -a '"nopie\.o"') || fail "no compile job for nopie.o (-###)"
+for flag in '"-pic-is-pie"' '"-stack-protector"' '"-fstack-clash-protection"' '"/system/include"'; do
+    case $NOPIE in *"$flag"*) fail "clang -fno-pie -fno-stack-protector -fno-stack-clash-protection -nostdlibinc still gave $flag" ;; esac
+done
+said 'ld\.lld" "-Bstatic"'"$PAGES"' "chello\.o" "-T" "/system/lib/user\.ld" "-L/system/lib" "-L/lib" "-lc" "-o" "bin/s"' \
+    "clang -static on TheTaaJ's triple does not link at a fixed address with user.ld and libc.a"
+said 'ld\.lld" "-pie" "-z" "now"'"$PAGES"' "chello\.o" "-T" "/system/lib/user\.ld" "/system/lib/libc_nonshared\.a" "-L/system/lib" "-lc" "-o" "bin/d"' \
+    "clang -pie on TheTaaJ's triple does not link a dynamic program with user.ld, libc_nonshared.a and libc.so"
+said 'ld\.lld" "-shared" "-z" "now" "chello\.o" "/system/lib/library_note\.o" "-L/system/lib" "-lc" "-o" "libd\.so"' \
+    "clang -shared on TheTaaJ's triple does not link a library as shlib-12 does"
+# chello with no flags: linked, run.
+said '^plain 0' "bin/plain, made by clang with no flags, did not run and exit with 0"
+said '^\. /system/include/[a-z]+\.h' "clang -H did not read a header from /system/include (the libc-dev package)"
 grep -aE '"/?(clang|ld\.lld)" killed' "$PLAIN" && fail "clang or ld.lld was killed"
 grep -a 'has not answered for' "$PLAIN" && fail "a service stopped answering during the test"
 
@@ -369,6 +427,15 @@ mkdir -p "$WORK/syslib" && cp "$C_BIN/libc.so" "$C_BIN/libc_nonshared.a" "$WORK/
     "$WORK/syslib/libc_nonshared.a" -L"$WORK/syslib" -lc -o "$WORK/host-dchello" || fail "the host's ld.lld could not link dchello"
 "$TFSTOOL" get "$DISK" bin/dchello > "$WORK/got-dchello" 2> /dev/null || fail "clang on TheTaaJ wrote no bin/dchello"
 cmp -s "$WORK/host-dchello" "$WORK/got-dchello" || fail "bin/dchello, made by clang -pie on TheTaaJ, is not what the host's ld.lld makes"
+# bin/plain: a static PIE as make's programs are - position-independent
+# (DYN), no interpreter, no libraries named, no text relocations - with
+# chello's output (above: plain 0, and chello's lines once more).
+"$TFSTOOL" get "$DISK" bin/plain > "$WORK/got-plain" 2> /dev/null || fail "clang with no flags wrote no bin/plain"
+"$HOST_BIN/llvm-readelf" -h -l -d "$WORK/got-plain" > "$WORK/plain.elf" 2>&1 || fail "bin/plain is not an ELF file"
+grep -q 'Type:[[:space:]]*DYN' "$WORK/plain.elf" || fail "bin/plain, made by clang with no flags, is not position-independent"
+grep -qE 'INTERP|NEEDED|TEXTREL' "$WORK/plain.elf" && fail "bin/plain, made by clang with no flags, is not a static PIE (an interpreter, a library or text relocations)"
+# chello's lines four times: bin/chello, chello2, dchello and plain.
+[ "$(grep -ac '^argv\[2\] two' "$PLAIN")" -ge 4 ] || fail "bin/plain did not get its arguments (chello's lines)"
 linked=""
 for program in $PROGRAMS; do
     "$TFSTOOL" get "$DISK" "bin/$program" > "$WORK/got-$program" 2> /dev/null || fail "ld.lld on TheTaaJ wrote no bin/$program"
@@ -381,6 +448,7 @@ echo "clang on TheTaaJ ($ARCH) wrote, byte for byte as the host's:$same"
 echo "ld.lld on TheTaaJ ($ARCH) linked, byte for byte as the build's own programs:$linked"
 echo "clang on TheTaaJ ($ARCH) compiled and linked chello in one, starting ld.lld itself: the build's chello, byte for byte"
 echo "clang -pie on TheTaaJ ($ARCH) made dchello, dynamic: the host's ld.lld's bytes; imaged linked it with the libc package's libc.so, and it ran"
+echo "clang with no flags on TheTaaJ ($ARCH) made bin/plain, a static PIE, from the libc-dev package's headers, libc.a and user.ld, and it ran"
 echo "the timed steps took (s): $times"
 [ -s "$WORK/left-out" ] && echo "clang's headers not on the disk (names over 64 bytes): $(tr '\n' ' ' < "$WORK/left-out")"
 exit 0
