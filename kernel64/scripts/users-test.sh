@@ -89,6 +89,7 @@ $(keys 'nobody') ret $(pw [login],asking,for,the,password $ANN) next~~:Wrong,nam
 $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
 $(line 'pwd') $(line 'cat /var/session') $(line 'ls /home') $(line 'ls /home/ann') $(line 'cat /etc/users') $(line 'cat /welcome') \
 $(line 'cat /system/share/probe') $(line 'echo x > /system/share/probe') $(line 'cat /system/share/probe') \
+$(line 'setting set power.lid nothing') $(line 'setting set ssh.admins yes') \
 $(line 'echo x > /etc/mine') $(line 'echo mine > note') $(line 'cat /home/bob/note') \
 $(line 'echo t > /tmp/t') $(line 'cat /tmp/t') $(line 'useradd eve') \
 $(line 'with files cfile cat /home/ann/mine') $(line 'with files cfile cat ../ann/mine') $(line 'mv note /home/ann/note') $(line 'ls /home/bob') \
@@ -124,6 +125,13 @@ echo "$BOBS" | grep -aEq 'the files are read-only here' || fail "$LOG.second: bo
 # write to it, which changed nothing.
 [ "$(echo "$BOBS" | grep -aEc '^probe: the system, read only$')" -eq 2 ] || fail "$LOG.second: bob could not read /system, or his write changed it"
 echo "$BOBS" | grep -aEq '^x$' && fail "$LOG.second: bob's write to /system was read back"
+# The ordinary settings, by an ordinary user at the console
+# (user-settings-1, the user's decision of 2026-12-22); never a guarded
+# one (settings-guard-1: ssh.admins only on settings.admin).
+echo "$BOBS" | grep -aEq '^setting: power.lid=nothing$' || fail "$LOG.second: bob could not change an ordinary setting"
+has "$LOG.second" '^\[settings\] power.lid=nothing$' "settingsd did not keep bob's power.lid"
+echo "$BOBS" | grep -aEq "^setting: ssh.admins can be changed only in an administrator's session$" || fail "$LOG.second: bob was not refused ssh.admins"
+hasnt "$LOG.second" '^\[settings\] ssh.admins=yes$' "bob turned administrators' SSH log-ins on"
 # A C program's open, through the view (libc's own path, J62's mounts)
 # and with ".." worked out by the client; a rename into another home.
 echo "$BOBS" | grep -aEq '^cfile: /home/ann/mine: no such file or directory' || fail "$LOG.second: a C program of bob's reached ann's file"
