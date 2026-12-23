@@ -21,6 +21,9 @@
 #           (cst-1, K157) a processor with three C-states in its _CST
 #           (--cst 1), read and said by `power`, and three P-states in
 #           its _PSS with _PCT and _PPC (--pss 1, pss-1), said too;
+#           and (tstates-apply-1) four T-states in its _TSS with _PTC
+#           and _TPC 1 (--tss 1): handed to the kernel, which refuses
+#           them in a virtual machine, so _TPC's 75 % stays a speed cap;
 #   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
@@ -80,7 +83,7 @@ python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the
 python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
-python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 || fail "the C-states SSDT could not be made"
+python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
@@ -120,6 +123,17 @@ has "$LOG.3" '^\[power\] P-states: [0-9]+ of [0-9]+ processors have no _PSS$' "Q
 # EIST; a hypervisor) - checked, and said by both.
 has "$LOG.3" '^\[perf\] a table refused: this CPU.s speed is not set through IA32_PERF_CTL here' "the kernel did not check the P-state table against the CPU"
 has "$LOG.3" '^\[power\] P-states: not handed over - the kernel cannot set this CPU.s speed' "power did not hand the P-states to the kernel, or did not say the answer"
+# tstates-apply-1 (K157's T-states): the same processor's _TSS, _PTC
+# and _TPC (a method) read and said; the table handed to the kernel
+# (THROTTLE_STATES), which checks it against the CPU and refuses it in
+# QEMU (a hypervisor; no clock modulation) - so power keeps _TPC's 75 %
+# as the speed cap (energy-cap-1's), and nothing is modulated.
+has "$LOG.3" '^\[power\] T-states of \\_SB_\.CPX0: 100% 4000 mW, 75% 3000 mW, 50% 2000 mW, 25% 1000 mW \(5 us\); control the CPU.s MSRs; _TPC 1: at most 75%$' "the processor's _TSS was not read"
+has "$LOG.3" '^\[power\] T-states: [0-9]+ of [0-9]+ processors have no _TSS$' "QEMU's processors (no _TSS) were not counted"
+has "$LOG.3" '^\[throttle\] a table refused: this CPU.s clock is not modulated through IA32_CLOCK_MODULATION here' "the kernel did not check the T-state table against the CPU"
+has "$LOG.3" '^\[power\] T-states: not handed over - the kernel cannot modulate this CPU.s clock .*; _TPC kept as the CPU.s speed cap$' "power did not hand the T-states to the kernel, or did not say the answer"
+has "$LOG.3" '^\[power\] thermal: the CPU capped at 75 % \(the firmware.s throttling limit \(_TPC\)\)$' "_TPC did not stay the speed cap when the kernel refused the T-states"
+text "$LOG.3" | grep -aq '^\[throttle\] every CPU' && fail "the kernel modulated the clock in a virtual machine"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
 has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"

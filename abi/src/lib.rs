@@ -796,6 +796,24 @@ pub mod call {
     /// what that wait returns; the wait also ends, Interrupted, as soon
     /// as a signal of `set` is held pending, so the caller takes again.
     pub const SIGNAL_TAKE: u64 = 105;
+    /// THROTTLE_STATES(system, table, count, limit) (K157,
+    /// tstates-apply-1): the CPUs' throttling states (T-states: on-demand
+    /// clock modulation), on the system handle **with POWER** (the power
+    /// service's, from the firmware's `_TSS`). `table` is `count` (at
+    /// most abi::throttle::ENTRIES_MAX) entries of
+    /// abi::throttle::ENTRY_BYTES, the full clock first; `limit` (the
+    /// firmware's `_TPC`) is the state every CPU runs at, an index into
+    /// it - its control value written to IA32_CLOCK_MODULATION by each
+    /// CPU at its next tick. The kernel checks every entry against the
+    /// CPU (Intel's clock modulation, CPUID leaf 1 EDX bit 22; no
+    /// hypervisor; each control value a duty cycle the CPU takes, and
+    /// within half a step of the share the entry says) and takes the
+    /// whole table or none: InvalidArgument for a table it refuses,
+    /// NotFound on a CPU it cannot modulate. Returns the entries taken.
+    /// `count` 0: no table, every CPU back at the full clock (if a table
+    /// was ever taken; otherwise the MSR is left as the firmware set
+    /// it). x86 only (UnknownCall elsewhere). 106.
+    pub const THROTTLE_STATES: u64 = 106;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -916,7 +934,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = SIGNAL_TAKE;
+    pub const LAST: u64 = THROTTLE_STATES;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1010,6 +1028,24 @@ pub mod perf {
     /// PERF_STATES' answer where the CPU chooses its own speed: this
     /// bit, and the ratio made HWP's maximum in the low byte.
     pub const HWP: u64 = 1 << 32;
+}
+
+/// THROTTLE_STATES' table (K157, tstates-apply-1): an entry per state,
+/// 16 bytes, little-endian - the share of the clock in percent (u32,
+/// 1-100), the value written to IA32_CLOCK_MODULATION for it (u32: bit
+/// 4 enables modulation, the duty cycle in bits 3:1 in eighths, or 3:0
+/// in sixteenths with the extended duty cycle), the worst transition
+/// latency in microseconds (u32), the power in milliwatts (u32, 0 if
+/// not known). The full clock (100, 0) first, shares strictly falling.
+/// No state set through a port: a `_PTC` in System I/O, or none (the
+/// processor block's P_CNT), is the power service's to refuse.
+pub mod throttle {
+    pub const ENTRIES_MAX: usize = 16;
+    pub const ENTRY_BYTES: usize = 16;
+    /// The longest transition latency taken: 10 ms.
+    pub const LATENCY_MAX_US: u32 = 10_000;
+    /// IA32_CLOCK_MODULATION's enable bit.
+    pub const CONTROL_ENABLE: u32 = 1 << 4;
 }
 
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there

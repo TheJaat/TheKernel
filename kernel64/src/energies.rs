@@ -105,8 +105,15 @@ pub fn apply_again(cpu: usize) {
     if cpu < MAX_CPUS {
         // Never a count `SET` reaches: the next tick's comparison fails.
         APPLIED[cpu].store(u64::MAX, Ordering::Relaxed);
+        // And its clock modulation (tstates-apply-1): a wake resets
+        // IA32_CLOCK_MODULATION to the full clock too.
+        THROTTLED[cpu].store(u64::MAX, Ordering::Relaxed);
     }
 }
+
+/// How many times each CPU has written the throttling state in force
+/// (kernel64::throttle::APPLIED's count, tstates-apply-1).
+static THROTTLED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// At each timer tick, on every CPU: a new profile's preference set on
 /// this CPU; and on CPU 0, once a second, the counters read.
@@ -114,6 +121,14 @@ pub fn on_tick(now: u64) {
     let cpu = arch::cpu();
     if cpu >= MAX_CPUS {
         return;
+    }
+    // The T-state in force (tstates-apply-1): written by each CPU to its
+    // own IA32_CLOCK_MODULATION, once per change - and never before
+    // the power service handed a table the CPU was checked to take.
+    #[cfg(target_arch = "x86_64")]
+    if let Some((control, count)) = kernel64::throttle::APPLIED.due(THROTTLED[cpu].load(Ordering::Relaxed)) {
+        THROTTLED[cpu].store(count, Ordering::Relaxed);
+        arch::energy::set_clock_modulation(control);
     }
     let set = SET.load(Ordering::Acquire);
     if APPLIED[cpu].load(Ordering::Relaxed) != set {
