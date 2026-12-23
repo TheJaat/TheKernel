@@ -35,9 +35,10 @@
 #   bt pair C2:54:61:61:4A:02 random       paired with Just Works; btd
 #                                          closes it: a keyboard must be
 #                                          paired with a passkey; nothing
-#                                          it types reaches the shell
-#   bt bonds                               both, the second Just Works
-#   bt forget C2:54:61:61:4A:02 random     forgotten
+#                                          it types reaches the shell; its
+#                                          bond forgotten (bt-classic-1),
+#                                          so it is not reconnected
+#   bt bonds                               the first keyboard's alone
 
 set -u
 ISO_DIR=$1
@@ -89,8 +90,7 @@ see~~:a,bonded,device,is,back \
 see~~:[shell],ran,\"echo,bt-again-ok\" \
 $(keys "bt pair $JUST_WORKS random") ret ~~ \
 see~~:a,keyboard,must,be,paired,with,a,passkey \
-$(step 'bt bonds')\
-$(step "bt forget $JUST_WORKS random")"
+$(step 'bt bonds')"
 
 echo "Booting with btsim (log: $LOG)..."
 rm -f "$LOG" "$LOG.text"
@@ -119,16 +119,17 @@ said '\[shell\] ran "echo bt-again-ok"' "what the keyboard typed after it came b
 said '^bt-again-ok$' "the shell did not print what the keyboard typed after it came back"
 # Just Works: bonded, and closed for it; nothing it typed taken.
 said "^\[btd\] link 0x[0-9a-f]+: paired with $JUST_WORKS random \(Just Works: not protected against a man in the middle\); bonded" "the Just Works keyboard did not pair"
-said "^\[btd\] link 0x[0-9a-f]+: a keyboard must be paired with a passkey; this one was not \(bt forget it, then bt pair it again\): closed" "btd did not close the Just Works keyboard"
+said "^\[btd\] link 0x[0-9a-f]+: a keyboard must be paired with a passkey; this one was not: closed, and its bond forgotten \(bt pair it again, with a passkey\)" "btd did not close the Just Works keyboard"
+said "^\[btd\] $JUST_WORKS random: its Just Works bond forgotten" "btd kept the Just Works keyboard's bond"
 said "^\[btsim\] keyboard $JUST_WORKS: typing its line" "the Just Works keyboard did not try to type"
 grep -aq 'justworks' "$LOG.text" && fail "what the Just Works keyboard typed reached the shell"
-# The bonds, and the Just Works one forgotten.
+# The bonds: the keyboard's alone, the Just Works one forgotten - and so
+# never reconnected (bt-sim-1's bug: 400 times a minute).
 said "^$KEYBOARD random, protected against a man in the middle$" "bt bonds did not list the keyboard as protected"
-said "^$JUST_WORKS random, Just Works: not protected against a man in the middle$" "bt bonds did not list the Just Works keyboard"
-said '^forgotten$' "bt forget did not forget the Just Works keyboard"
+grep -aq "^$JUST_WORKS random, Just Works" "$LOG.text" && fail "bt bonds still lists the Just Works keyboard"
+back=$(grep -ac "a bonded device is back, at $JUST_WORKS" "$LOG.text")
+[ "$back" -eq 0 ] || fail "the Just Works keyboard was reconnected $back times"
 rm -rf "$WORK"
 
-back=$(grep -ac "a bonded device is back, at $JUST_WORKS" "$LOG.text")
 grep -a '^\[btsim\]\|^\[btd\]' "$LOG.text" | grep -v "$JUST_WORKS" | head -40
-echo "bt-sim-test: (the Just Works keyboard was reconnected $back times, and closed each time)"
-echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard bonded, closed, nothing typed; the bonds listed"
+echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; the bonds listed"
