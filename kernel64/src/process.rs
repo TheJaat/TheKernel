@@ -1473,16 +1473,35 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             // program touching 1 MiB, eight minutes). So it waits while
             // pages are given back, gives up after IDLE_TICKS with none,
             // and later touches do not wait at all until some are.
+            //
+            // But not while reclaim is only held up by its pager
+            // (m5-swap-1): pages are there to take, and the pager's
+            // channel is full of the last ones sent - swapd is writing
+            // them through the file service, which can take longer than
+            // IDLE_TICKS. Called stalled then, the toucher stopped
+            // waiting and took every frame down to the kernel's reserve
+            // in a few milliseconds; the file service and swapd, which
+            // were to make room, had none, and memd ended the toucher -
+            // swapcheck 160 on a 192 MiB machine, killed with 128 MiB in
+            // swap64-test once its memory became a ZERO piece (k289-1).
+            // So a pager that is behind is given the whole WAIT_TICKS
+            // before reclaim is called stalled; one that never reads
+            // (deaf) costs that once, as before swapd-safe-1, not at
+            // every touch.
             const IDLE_TICKS: u32 = 10;
+            const WAIT_TICKS: u32 = 200;
+            let patience = || if crate::reclaim::held_up() { WAIT_TICKS } else { IDLE_TICKS };
             let mut waited = 0;
             let mut idle = 0;
+            let mut limit = patience();
             let mut seen = crate::reclaim::given();
-            while waited < 200 && idle < IDLE_TICKS && crate::reclaim::short() && !crate::reclaim::stalled() {
+            while waited < WAIT_TICKS && idle < limit && crate::reclaim::short() && !crate::reclaim::stalled() {
                 if !crate::threads::sleep(1) {
                     return Some(Fault::Filled); // a kill or a signal first
                 }
                 crate::reclaim::make_room();
                 waited += 1;
+                limit = patience();
                 let now = crate::reclaim::given();
                 if now == seen {
                     idle += 1;
@@ -1491,7 +1510,7 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
                     seen = now;
                 }
             }
-            if idle >= IDLE_TICKS {
+            if idle >= limit {
                 crate::reclaim::note_stalled(seen);
             }
             match paged.fill_zero(n, object.account()) {
