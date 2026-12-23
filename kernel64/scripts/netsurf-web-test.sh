@@ -90,7 +90,7 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 # The test CA and the leaf, valid from yesterday (the machine's clock is
-# this host's) for two days.
+# this host's) to the day after tomorrow.
 FROM=$(date -u -d '-1 day' +%Y%m%d%H%M%SZ)
 TO=$(date -u -d '+2 days' +%Y%m%d%H%M%SZ)
 cat > "$WORK/ext.cnf" <<'EOF'
