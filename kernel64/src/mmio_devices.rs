@@ -73,7 +73,27 @@ pub fn describe(found: &Found) -> MmioDeviceInfo {
 /// A device handle for a device found.
 pub fn handle(found: &Found) -> Device {
     let slot = &found.slot;
-    Device::new(Bus::Mmio { start: slot.registers.start, size: slot.registers.size, interrupt: slot.interrupt, edge: slot.edge }, slot.coherent)
+    Device::new(
+        Bus::Mmio { start: slot.registers.start, size: slot.registers.size, interrupt: slot.interrupt, edge: slot.edge, mapped: found.mapped },
+        slot.coherent,
+    )
+}
+
+/// Resets the virtio device whose registers the kernel sees at
+/// `mapped` (virtio-reset-1): 0 written to its status register, which
+/// both of virtio-mmio's interfaces take as "reset" - the device drops
+/// its queues and its features, and does no more DMA until a driver
+/// sets it up again. For when its driver has ended (`device.rs`,
+/// `switch_bus_master`).
+pub fn reset(mapped: u64) {
+    if mapped == 0 {
+        return;
+    }
+    // SAFETY: `mapped` is the start of a place's registers, inside the
+    // stretch `find` mapped as device memory and never unmapped; the
+    // status register is four bytes at a multiple of four, written
+    // volatile and little-endian, as virtio-mmio's are.
+    unsafe { (mapped as *mut u32).byte_add(mmio::STATUS as usize).write_volatile(0u32.to_le()) };
 }
 
 /// abi::device::BAR: a place has one, its registers - a memory object
@@ -112,6 +132,8 @@ pub struct Found {
     pub identity: Identity,
     /// For a block device: how many 512-byte sectors it has.
     pub sectors: Option<u64>,
+    /// Where the kernel sees its registers (`find`'s mapping, kept).
+    pub mapped: u64,
 }
 
 /// Looks at every place the tree describes and says what is there.
@@ -159,7 +181,7 @@ pub fn find(machine: &Machine) -> Vec<Found> {
                 let sectors = (identity.device == mmio::DEVICE_BLOCK)
                     .then(|| u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32);
                 report(slot, &identity, sectors);
-                found.push(Found { slot: *slot, identity, sectors });
+                found.push(Found { slot: *slot, identity, sectors, mapped: registers as u64 });
             }
             Err(Nothing::Empty) => empty += 1,
             Err(Nothing::NotVirtio { magic }) => {

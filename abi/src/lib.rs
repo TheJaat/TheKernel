@@ -3220,6 +3220,27 @@ pub mod display {
         [KEY, code[0], code[1], u8::from(down)]
     }
 
+    /// KEY's last byte in `keys_up_message` (K285): not a key, but "a
+    /// keyboard's driver has just started - every key a driver said was
+    /// down is up". The display then lets go of each key it holds down,
+    /// as if each had come up: told to the window that heard its down,
+    /// its repeat stopped. A driver that ends (a crash, a kill) never
+    /// says its keys' ups; without this the display repeated the last
+    /// one for good after a restart (suspend64's "zJJJJ...") and took the
+    /// key's next press for one more repeat. The code bytes are 0.
+    ///
+    /// The display cannot tell which driver a key came from, so a USB
+    /// keyboard's driver starting lets go of a PS/2 key held at that
+    /// moment too - pressed again, it is down again. A display older
+    /// than this passes the message over (its last byte is not 0 or 1).
+    pub const KEYS_UP: u8 = 2;
+
+    /// The KEYS_UP message: sent by each keyboard driver once, as it
+    /// starts, before any key of its own.
+    pub fn keys_up_message() -> [u8; KEY_SIZE] {
+        [KEY, 0, 0, KEYS_UP]
+    }
+
     /// Followed by a keyboard layout's name (ASCII, 1 to LAYOUT_NAME_MAX
     /// bytes, "us" or "dvorak"): the characters keys make from now on
     /// (K116). The display turns every keyboard's keys into characters
@@ -7214,7 +7235,11 @@ mod tests {
             assert!(message[3] <= 1);
             assert_eq!(u16::from_le_bytes([message[1], message[2]]), code);
             assert_eq!(message[3] == 1, down);
+            // Never the drivers' start (K285).
+            assert_ne!(message, crate::display::keys_up_message());
         }
+        // KEYS_UP: a KEY of code 0 whose last byte no key has.
+        assert_eq!(crate::display::keys_up_message(), [KEY, 0, 0, crate::display::KEYS_UP]);
     }
 
     #[test]
