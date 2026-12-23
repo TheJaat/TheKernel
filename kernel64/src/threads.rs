@@ -56,7 +56,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize
 
 use kernel64::ioports::PortBitmap;
 use kernel64::policy::SchedContext;
-use kernel64::sched::{Scheduler, State, Switch, ThreadId, Waker};
+use kernel64::sched::{Hold, Scheduler, State, Switch, ThreadId, Waker};
 use kernel64::smp::MAX_CPUS;
 
 use crate::arch::{self, context, mmu, syscall};
@@ -799,6 +799,26 @@ fn sync_release_at_tick(policy: &Scheduler, cpu: usize) {
     }
 }
 
+/// A sync wake-up's release (RELEASE_NOW or RELEASE_HELD) set on `cpu`,
+/// as `wake_all_lending` and `wake_all_answering` set theirs.
+fn mark_sync(cpu: usize, release: u8) {
+    if release == RELEASE_HELD {
+        SYNC_HELD_SINCE[cpu].store(now_ns(), Ordering::Relaxed);
+    }
+    SYNC_WOKEN[cpu].store(release, Ordering::Relaxed);
+}
+
+/// A thread held for the running one (K251) and not switched to: queued
+/// as its sync wake-up would have queued it, with the same release - so
+/// that a waker that does not wait after all, or finds somebody more
+/// important ready, leaves things as the plain wake-up and wait did.
+/// Interrupts are off.
+fn release_held(policy: &Scheduler, cpu: usize, held: &Waker, release: u8) {
+    if policy.release_held(held, cpu) {
+        mark_sync(cpu, release);
+    }
+}
+
 /// Asks the policy something, with interrupts off - its locks are taken
 /// by the timer interrupt too - and afterwards tells whoever it asked.
 fn with<R>(f: impl FnOnce(&'static Scheduler, usize) -> R) -> R {
@@ -1389,7 +1409,7 @@ pub fn count() -> usize {
 /// (A fair thread does not keep it for an earlier deadline here, as it
 /// would at a tick: `Scheduler::pick_next_yielding`.)
 pub fn yield_now() {
-    schedule_as(true);
+    schedule_as(true, None);
 }
 
 /// Says that the current thread will leave the CPU into `state` at the
@@ -1547,11 +1567,15 @@ fn current_waker() -> Waker {
 /// Asks the policy for the next thread and switches to it, if it is a
 /// different one.
 fn schedule() {
-    schedule_as(false);
+    schedule_as(false, None);
 }
 
-/// `schedule`, for a thread that yields (`yielding`) or not.
-fn schedule_as(yielding: bool) {
+/// `schedule`, for a thread that yields (`yielding`) or not; and for one
+/// that has a thread held for it (`held`, K251's direct switch: see
+/// `wake_and_wait`), with the release its wake-up would have had. True
+/// if the held thread was switched to straight; if not, it was queued
+/// before the choice, which may still take it.
+fn schedule_as(yielding: bool, held: Option<(&Waker, u8)>) -> bool {
     let were_enabled = arch::disable_interrupts();
     // K254: from here to `CHOSEN` is the choosing of the next thread.
     crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::SCHEDULING);
@@ -1575,7 +1599,23 @@ fn schedule_as(yielding: bool) {
     // flag set here. The same holds for every `*leaving` below.
     unsafe { (*leaving).leaving.store(true, Ordering::SeqCst) };
     let choose = |policy: &Scheduler, ran: Option<u64>| policy.pick_next_charging(cpu, yielding, ran);
-    let mut decision = choose(policy, ran);
+    // A thread held for this one (K251): switched to straight, if that is
+    // the choice the policy would make; else queued, as its wake-up would
+    // have queued it, before the choice that follows.
+    let mut handed = false;
+    let mut decision = match held {
+        Some((waker, release)) => match policy.hand_over(cpu, waker, ran) {
+            Some(decision) => {
+                handed = true;
+                Some(decision)
+            }
+            None => {
+                release_held(policy, cpu, waker, release);
+                choose(policy, ran)
+            }
+        },
+        None => choose(policy, ran),
+    };
     // Nothing chosen, yet asked to choose again: the policy passed over a
     // lower-numbered CPU's queue whose lock was busy (sched.rs, "Locks")
     // - or somebody asked meanwhile. Choose again now, with this CPU's
@@ -1713,6 +1753,7 @@ fn schedule_as(yielding: bool) {
     }
     reap();
     arch::restore_interrupts(were_enabled);
+    handed
 }
 
 /// How often `schedule` chooses again at once when the policy passed over
@@ -1971,7 +2012,8 @@ impl WaitQueue {
             // others - a pool's other threads, which will find the
             // message taken - are woken as any.
             for (n, waker) in waiters.iter().enumerate() {
-                policy.lend_more(waker.id(), priority, cpu);
+                // By its record: no look-up in the directory (K251).
+                policy.lend_more_by(waker, priority, cpu);
                 if n == 0 && policy.wake_by_sync(waker, cpu) {
                     SYNC_WOKEN[cpu].store(RELEASE_NOW, Ordering::Relaxed);
                 } else {
@@ -2001,6 +2043,38 @@ impl WaitQueue {
                 }
             }
         });
+    }
+
+    /// `wake_all_lending` (lending `lend`) or `wake_all_answering` - the
+    /// one `release` says - for a waker about to wait (K251): the first
+    /// waiter is held for it (`Scheduler::hold_by`), to be switched to
+    /// straight, if it can be; returned then. Interrupts are off, and
+    /// stay off until the held thread is switched to or released.
+    fn wake_all_holding(&self, lend: Option<i8>, release: u8) -> Option<Waker> {
+        let waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return None;
+        }
+        with(|policy, cpu| {
+            let mut held = None;
+            for (n, waker) in waiters.iter().enumerate() {
+                // Lent before it is held: it runs at the loan, chosen or
+                // switched to (K65).
+                if let Some(priority) = lend {
+                    policy.lend_more_by(waker, priority, cpu);
+                }
+                if n > 0 {
+                    policy.wake_by(waker, cpu);
+                    continue;
+                }
+                match policy.hold_by(waker, cpu) {
+                    Hold::Held => held = Some(waker.clone()),
+                    Hold::Woken => mark_sync(cpu, release),
+                    Hold::NotWaiting => {}
+                }
+            }
+            held
+        })
     }
 
     fn holds(&self, id: ThreadId) -> bool {
@@ -2115,6 +2189,105 @@ pub fn rule_3_holds() -> bool {
     let held = queue.holds(me);
     queue.remove(me);
     held
+}
+
+/// K251's direct switch: wakes whoever waits in `wake` - lent `lend`
+/// (K65), as `wake_all_lending` wakes a call's request's server, or as
+/// `wake_all_answering` wakes an answer's caller (`answering`, K199) -
+/// and then waits in `wait` while `still_empty`, as `wait_while`. The two
+/// halves of a call's round trip have this shape: the request's wake-up
+/// and the wait for the answer, in channel_call; the answer's wake-up and
+/// the wait for the next request, in channel_reply_receive.
+///
+/// When the first waiter may run on this CPU and nothing as important is
+/// ready, this CPU switches straight to it as this thread waits: it is
+/// made runnable but queued nowhere (`Scheduler::hold_by`), and given the
+/// CPU with the rest of this thread's slice (`Scheduler::hand_over`) - no
+/// queueing and taking out again, no look through the queues, one look at
+/// the policy for the waiter's waker and its "I am waiting". Anything else
+/// - nobody waiting, a waiter that may not run here or has not left its
+/// CPU yet, something more important ready, this thread woken or
+/// interrupted before it switches, the condition already over - is
+/// exactly the wake-up and `wait_while` it replaces: the held thread is
+/// queued as the wake-up would have queued it, with the same release of
+/// the sync hold (K192, K199, sched-30).
+///
+/// `between`: what the waker does after the wake-up and before the wait,
+/// with interrupts off (ipc.rs: its trace points, and a server's loan
+/// given back, K65). A plain wake-up comes first, as before: a server
+/// that gave back its loan with its caller still asleep could lose its
+/// CPU to anything between the two priorities, and keep its caller
+/// waiting with it.
+///
+/// What it keeps of `wait_while`: rule 2 (here "I am waiting" is said,
+/// then the waker put in the queue, then the look - a wake-up between the
+/// first two finds the thread marked and unmarks it; the look sees what
+/// it was for), and its answer: false if the wait was cut short by a kill
+/// or a signal (`interrupted`).
+#[must_use = "a wait can be cut short: check before relying on the condition"]
+pub fn wake_and_wait(
+    wake: &WaitQueue,
+    lend: Option<i8>,
+    answering: bool,
+    wait: &WaitQueue,
+    between: impl FnOnce(),
+    mut still_empty: impl FnMut() -> bool,
+) -> bool {
+    // The wake-up `ipc.rs` would have made (`readable_after_send`): a
+    // lending one for a call's request, an answering one for an answer,
+    // else plain - which holds nobody: only a sync wake-up's thread is
+    // meant for this CPU.
+    let release = if lend.is_some() {
+        RELEASE_NOW
+    } else if answering {
+        RELEASE_HELD
+    } else {
+        0
+    };
+    // Off from the wake-up to the switch: a held thread is in no queue,
+    // and must not be left so while this thread is preempted.
+    let were_enabled = arch::disable_interrupts();
+    let held = if release == 0 {
+        wake.wake_all();
+        None
+    } else {
+        wake.wake_all_holding(lend, release)
+    };
+    between();
+    let Some(held) = held else {
+        arch::restore_interrupts(were_enabled);
+        return wait.wait_while(still_empty);
+    };
+    // Rule 2 (see above), with one look at the policy.
+    let me = with(|policy, cpu| policy.suspend_current_waker(cpu, State::Blocked));
+    wait.add(&me);
+    let ended = if !still_empty() {
+        Some(true)
+    } else if interrupted() {
+        Some(false)
+    } else {
+        None
+    };
+    match ended {
+        Some(_) => {
+            stay();
+            with(|policy, cpu| release_held(policy, cpu, &held, release));
+        }
+        // If a wake-up came since the look, this returns at once, as in
+        // `wait_any_until_ns`, the held thread queued.
+        None => {
+            schedule_as(false, Some((&held, release)));
+            count_wakeup();
+        }
+    }
+    wait.remove(me.id());
+    arch::restore_interrupts(were_enabled);
+    if let Some(done) = ended {
+        return done;
+    }
+    // Woken: what `wait_any_until_ns` asks after its switch; a wake-up
+    // for another reason, a kill or a signal waits as it does.
+    !still_empty() || wait.wait_while(still_empty)
 }
 
 /// Blocks for as long as `condition` holds, woken by any of `queues` -
