@@ -49,6 +49,8 @@
 #                                   time server (K156): 2030, which the
 #                                   machine could not have had by chance;
 #                                   the RTC written too
+#   timesync 10.0.2.2:NTP           again: now only milliseconds off,
+#                                   slewed, not stepped (ntp-slew-1)
 #   netinfo                         what the service counted
 #   tlsget 10.0.2.2 TLS taaj.test root.der
 #                                   a page over TLS 1.3 (K37) from openssl
@@ -143,7 +145,7 @@ $(keys "cnet addrs six.taaj.test 4 $dns") ret ~ $(keys "cnet addrs big.taaj.test
 $(keys "cnet name 10.0.2.99 $dns") ret ~ $(keys "cnet name fd00::99 $dns") ret ~ $(keys "cnet name 127.0.0.1 $dns") ret ~ $(keys "cnet name 10.0.2.96 $dns") ret ~ \
 $(keys "cnet host taaj.test $dns") ret ~ $(keys "cnet hostaddr 10.0.2.99 $dns") ret ~ \
 $(keys 'netfilter drop 10.0.2.2 icmp') ret ~ $(keys 'netfilter') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ \
-$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys "tlsget 10.0.2.2 $tls_port taaj.test root.der") ret ~~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
+$(keys 'netfilter clear') ret ~ $(keys 'ping 10.0.2.2 1') ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys "timesync 10.0.2.2:$ntp_port") ret ~ $(keys 'netinfo') ret ~ $(keys "tlsget 10.0.2.2 $tls_port taaj.test root.der") ret ~~ $(keys 'netsurvive') ret ~~ $(keys 'echo net checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$echo_port-:7,hostfwd=tcp:127.0.0.1:$serve_port-:8000"
 # Every packet to LOG.pcap: when netinfo counts a "no such connection"
 # answer, tcp-resets.py says which segment it answered (TheTaaJ K52).
@@ -189,6 +191,12 @@ said '^filtered [1-9][0-9]* packets dropped' "netinfo did not count what the fil
 WINDOW='2030-01-02 03:(0[4-9]|1[0-3]):[0-5][0-9] UTC'
 said "^timesync: the clock is now $WINDOW" "timesync did not set the clock from the time server (K156)"
 said "\[clock\] set to $WINDOW by process [0-9]+ .*now says $WINDOW" "the real-time clock was not written (K156)"
+# The second ask, seconds after the first: the clock already right to a
+# few ms, so the kernel slews it (at most 128 ms is slewed) - the first
+# was a step, from 1970 or the RTC's time to 2030.
+said '\[net\] the time from 10\.0\.2\.2:[0-9]+ \(stratum 1\): the clock moved -?[0-9]+ ms \(stepped\)' "the first network time was not stepped (ntp-slew-1)"
+said '\[net\] the time from 10\.0\.2\.2:[0-9]+ \(stratum 1\): the clock moved -?[0-9]+ ms \(slewed\)' "the second network time, milliseconds off, was not slewed (ntp-slew-1)"
+said '\[clock\] slewing -?[0-9]+ us by process [0-9]+ \(in [0-9]+ s, never going back\)' "the kernel did not say it slewed the clock (ntp-slew-1)"
 said '^cnet: self: [0-9]+ checks, all passed' "cnet self: this machine did not reach itself (loopback, UDP, non-blocking, poll or many sockets)"
 said '^cnet: taaj\.test is 10\.0\.2\.99, port 80' "getaddrinfo did not find taaj.test's first address"
 said '^cnet: taaj\.test is 10\.0\.2\.98, port 80' "getaddrinfo did not find taaj.test's second address"

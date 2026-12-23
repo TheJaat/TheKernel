@@ -2569,14 +2569,39 @@ pub fn require_power(handle: Handle) -> Result<(), Error> {
 }
 
 /// CLOCK_SET (K156): the time of day, by whoever holds the system with
-/// WRITE; written to the real-time clock too, and read back.
-pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
+/// WRITE - set, or moved by an offset (ADJUST, slewed when small,
+/// ntp-slew-1); written to the real-time clock too, and read back.
+pub fn clock_set(system: Handle, value: u64, how: u64) -> Result<u64, Error> {
+    if how != abi::clock::SET && how != abi::clock::ADJUST {
+        return Err(Error::InvalidArgument);
+    }
     match me()?.handles.lock().get(system, Rights(abi::rights::WRITE))? {
         Object::System => {}
         _ => return Err(Error::WrongType),
     }
     let was = crate::clock::realtime();
-    crate::clock::set_realtime(nanoseconds);
+    let (nanoseconds, answer) = if how == abi::clock::ADJUST {
+        let offset = value as i64;
+        let target = was.saturating_add_signed(offset);
+        match crate::clock::adjust_realtime(offset) {
+            // Slewed: the clock reaches `target` over the slew; said
+            // here, and the real-time clock written with it now (its
+            // whole seconds cannot tell the difference).
+            kernel64::slew::How::Slew => {
+                kprintln!(
+                    "[clock] slewing {} us by process {} (in {} s, never going back)",
+                    offset / 1000,
+                    crate::process::current().map_or(0, |p| p.pid),
+                    kernel64::slew::duration_ns(offset) / 1_000_000_000
+                );
+                (target, abi::clock::SLEWED)
+            }
+            kernel64::slew::How::Step => (target, abi::clock::STEPPED),
+        }
+    } else {
+        crate::clock::set_realtime(value);
+        (value, abi::clock::STEPPED)
+    };
     let seconds = nanoseconds / 1_000_000_000;
     #[cfg(target_arch = "x86_64")]
     let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
@@ -2595,7 +2620,7 @@ pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
         name,
         rtc.map_or(alloc::string::String::from("nothing"), |seconds| alloc::format!("{} UTC", kernel64::rtc::Date::from_unix_seconds(seconds)))
     );
-    Ok(0)
+    Ok(answer)
 }
 
 /// KERNEL_DUMP (K222): every CPU's and thread's state to the log -
@@ -2772,7 +2797,8 @@ fn require_system_debug(system: Handle) -> Result<(), Error> {
 }
 
 /// HIBERNATE_SNAPSHOT (K245): every used frame from 1 MiB up copied,
-/// with interrupts off on the only CPU running, into a new memory
+/// with interrupts off on the boot CPU and every other CPU parked
+/// (k245-smp-1), into a new memory
 /// object (kernel64::hibernate's layout), handed to the caller - or, when a later boot
 /// restores it, abi::hibernate::RESUMED (power-4). Not
 /// charged to it: it is the system's, asked on the system handle (with DEBUG), and
@@ -2780,7 +2806,7 @@ fn require_system_debug(system: Handle) -> Result<(), Error> {
 pub fn hibernate_snapshot(system: Handle) -> Result<u64, Error> {
     require_system_debug(system)?;
     #[cfg(target_arch = "x86_64")]
-    return hibernate::snapshot();
+    return hibernate::on_boot_cpu(hibernate::snapshot);
     #[cfg(not(target_arch = "x86_64"))]
     Err(Error::UnknownCall)
 }
@@ -2877,7 +2903,7 @@ pub fn perf_states(system: Handle, domain: u64, table: u64, count: u64, limit: u
 pub fn hibernate_restore(system: Handle, memory: Handle) -> Result<u64, Error> {
     require_system_debug(system)?;
     #[cfg(target_arch = "x86_64")]
-    return hibernate::restore(memory);
+    return hibernate::on_boot_cpu(|| hibernate::restore(memory));
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = memory;
@@ -2900,6 +2926,41 @@ mod hibernate {
 
     /// What `copy` returns when more became used than the slack allowed.
     const NO_ROOM: u64 = u64::MAX;
+
+    /// Runs `f` on the boot CPU (k245-smp-1), as S3's SUSPEND does: the
+    /// image goes on as the CPU its snapshot was made on, so that must be
+    /// the one a restoring boot runs its restore on - the boot CPU in
+    /// both, the one the firmware starts and the kernel numbers 0, with
+    /// the same local APIC id (the header's `apic_ids`). This thread
+    /// moves there for the call, and back to its CPUs after - after a
+    /// resume too: its affinity is on its stack, in the image.
+    pub fn on_boot_cpu(f: impl FnOnce() -> Result<u64, Error>) -> Result<u64, Error> {
+        let me = crate::threads::current();
+        let affinity = crate::threads::scheduling(me).map_or(kernel64::sched::ANY_CPU, |(_, a)| a);
+        crate::threads::set_affinity(me, 1);
+        for _ in 0..100 {
+            if arch::cpu() == 0 {
+                break;
+            }
+            crate::threads::yield_now();
+        }
+        let result = if arch::cpu() == 0 {
+            f()
+        } else {
+            kprintln!("[hibernate] this thread did not get to the boot CPU: nothing done");
+            Err(Error::TimedOut)
+        };
+        crate::threads::set_affinity(me, affinity);
+        result
+    }
+
+    /// The CPUs this boot runs, as `Resume` holds them: how many, and
+    /// their local APIC ids in the kernel's order, hashed.
+    fn cpus_now() -> (u64, u64) {
+        let cpus = crate::threads::cpus();
+        let ids = (0..cpus).map(|cpu| arch::smp::apic_id_of(cpu).unwrap_or(u32::MAX));
+        (cpus as u64, layout::apic_ids_hash(ids))
+    }
 
     /// What the copy inside `arch::hibernate::save` works from: it is
     /// called through the assembly, so with one pointer.
@@ -2942,9 +3003,6 @@ mod hibernate {
     }
 
     pub fn snapshot() -> Result<u64, Error> {
-        if crate::threads::cpus() != 1 {
-            return Err(Error::AccessDenied);
-        }
         let process = me()?;
         if process.handles.lock().room() == 0 {
             return Err(Error::TooManyHandles);
@@ -2966,15 +3024,30 @@ mod hibernate {
         let text = arch::hibernate::text();
         let text_hash = layout::fnv(text);
         let clock_ns = crate::clock::monotonic();
-        // The copy: nothing else runs on this, the only CPU, while it
-        // is made - not the timer, not a device's interrupt. Inside the
-        // frames' lock (`is_free` is read throughout), so the image has
-        // it held - and when it is resumed, `save` returns RESUMED
-        // inside it, and leaving this closure lets it go as now.
+        let (cpus, apic_ids) = cpus_now();
+        // The copy: nothing else runs while it is made - not the timer,
+        // not a device's interrupt, not another CPU, each parked first
+        // (k245-smp-1): it saved its state, in memory and so in the
+        // copy, and halted with interrupts off, holding no IrqLock. One
+        // that does not stop in time (its interrupts off, waiting for
+        // this one, whose are off too) fails the snapshot, never hangs
+        // it. Inside the frames' lock (`is_free` is read throughout), so
+        // the image has it held - and when it is resumed, `save` returns
+        // RESUMED inside it, and leaving this closure lets it go as now.
         let were_enabled = arch::disable_interrupts();
+        // SAFETY: on the boot CPU (`on_boot_cpu`), interrupts off;
+        // `unpark_after_snapshot` follows on every path below.
+        let parked = match unsafe { arch::suspend::park_for_snapshot() } {
+            Ok(parked) => parked,
+            Err(why) => {
+                arch::restore_interrupts(were_enabled);
+                kprintln!("[hibernate] no snapshot: {why}");
+                return Err(Error::TimedOut);
+            }
+        };
         let copied = crate::mm::with_frames(|f| {
             let mut work = Copy { frames: f, own: &own, pages: object.frames(), total, count_most, index };
-            // SAFETY: interrupts off, one CPU (checked above); `copy`
+            // SAFETY: interrupts off, the other CPUs parked; `copy`
             // switches nothing and returns.
             unsafe { arch::hibernate::save(copy, (&raw mut work).cast()) }
         });
@@ -2996,12 +3069,27 @@ mod hibernate {
             // count stopped at the snapshot's (hibernate-user64,
             // k245-user-1).
             arch::platform::rearm_this_cpu();
+            // The CPUs the snapshot parked, started again by INIT-SIPI as
+            // after S3 (k245-smp-1): the restoring boot left each in
+            // INIT's wait (`suspend::stop_for_restore`), and each goes on
+            // from its own saved state, in the thread it was parked in.
+            // SAFETY: the boot CPU, interrupts off, the frames' lock let
+            // go when the closure above returned.
+            let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
             arch::restore_interrupts(were_enabled);
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
+            if cpus > 1 {
+                kprintln!("[hibernate] resumed: {back} of {} other CPUs started again", cpus - 1);
+            }
             drop(object);
             return Ok(abi::hibernate::RESUMED);
         }
+        // SAFETY: as for the resume above.
+        let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
         arch::restore_interrupts(were_enabled);
+        if cpus > 1 {
+            kprintln!("[hibernate] snapshot: {back} of {} other CPUs parked for the copy and started again", cpus - 1);
+        }
         if copied == NO_ROOM {
             return Err(Error::OutOfMemory);
         }
@@ -3013,6 +3101,8 @@ mod hibernate {
             text_hash,
             text_bytes: text.len() as u64,
             clock_ns,
+            cpus,
+            apic_ids,
         };
         // The header: the index as laid out (room for `count_most`
         // numbers), which may be more than `count` needs.
@@ -3108,9 +3198,6 @@ mod hibernate {
     }
 
     pub fn restore(memory: Handle) -> Result<u64, Error> {
-        if crate::threads::cpus() != 1 {
-            return Err(Error::AccessDenied);
-        }
         let object = match me()?.handles.lock().get(memory, Rights(abi::rights::READ))? {
             Object::Memory(object) => Arc::clone(object),
             _ => return Err(Error::WrongType),
@@ -3133,6 +3220,12 @@ mod hibernate {
         let same_kernel = same_place && header.resume.text_bytes == text.len() as u64 && header.resume.text_hash == layout::fnv(text);
         if header.page != PAGE_SIZE || header.frames != total || !same_kernel {
             kprintln!("[hibernate] not restored: the image is of another kernel, or of a machine with other memory");
+            return Err(Error::InvalidArgument);
+        }
+        let (cpus, apic_ids) = cpus_now();
+        if header.resume.cpus != cpus || header.resume.apic_ids != apic_ids {
+            let plural = if header.resume.cpus == 1 { "" } else { "s" };
+            kprintln!("[hibernate] not restored: the image was made with {} CPU{plural}, this boot runs {cpus} (or as many, numbered otherwise)", header.resume.cpus);
             return Err(Error::InvalidArgument);
         }
         let count = header.count;
@@ -3190,36 +3283,51 @@ mod hibernate {
             return Err(Error::OutOfMemory);
         };
 
+        // The endpoints, found now: the scan allocates, and from the
+        // park on below nothing should need more than an IrqLock.
+        let mut config = arch::pci::Config;
+        let endpoints: Vec<_> = kernel64::pci::scan(&mut config).into_iter().filter(|d| d.header_type & 0x7f == 0).map(|d| d.address).collect();
+        let were_enabled = arch::disable_interrupts();
+        // The other CPUs out of the way first (k245-smp-1): parked, then
+        // in INIT's wait, where nothing of theirs runs or reads memory
+        // while the image is copied over this kernel - and from where the
+        // image's kernel starts them again by INIT-SIPI. One that does not
+        // stop in time refuses the restore with everything still running
+        // here: interrupts on again, the frames given back, the image
+        // left for another try.
+        // SAFETY: on the boot CPU (`on_boot_cpu`), interrupts off, and
+        // after Ok nothing below but the restore.
+        if let Err(why) = unsafe { arch::suspend::stop_for_restore() } {
+            arch::restore_interrupts(were_enabled);
+            give_back(&safe, &passed);
+            kprintln!("[hibernate] not restored: {why}");
+            return Err(Error::TimedOut);
+        }
         // No device may write memory from here: the image's drivers
         // will find their devices stopped, not writing into memory
         // that is now someone else's (power-4's journal: restarting
         // them is the next step).
-        let mut config = arch::pci::Config;
-        for device in kernel64::pci::scan(&mut config) {
-            if device.header_type & 0x7f == 0 {
-                crate::devices::bus_master(device.address, false);
-            }
+        for address in endpoints {
+            crate::devices::bus_master(address, false);
         }
         kprintln!("[hibernate] restoring {count} pages: this boot ends here");
         // Sent before this boot goes, as at a power-off: what is still
         // queued sits in memory the image overwrites. It came out only
         // while the port's interrupt emptied the queue faster than the
-        // next lines ran (hibernate64-test, serial-share-1).
+        // next lines ran (hibernate64-test, serial-share-1). Polled, so
+        // with interrupts off as here.
         crate::console::drain();
-        arch::disable_interrupts();
         // KVM must not write this kernel's paravirtual EOI word once
-        // the image's pages are over it. Only this CPU has one: a
-        // restore runs on one CPU (`restore` refuses otherwise), and
-        // this says so where it matters, should that rule ever go
-        // (TheJat-WSL's point, mail 242).
-        debug_assert_eq!(crate::threads::cpus(), 1);
+        // the image's pages are over it: this CPU's word, the others'
+        // given back as they were parked (`stop_for_restore`).
         arch::pv_eoi_off_here();
         // Nor may the NMI watchdog's counter raise an NMI from here: the
         // restore's tables map neither this kernel's IDT nor its handler,
         // so an NMI during the copy would fault into a triple fault and
         // reset the machine, the hibernated session lost (nmi-watchdog-1's
         // review). The resumed kernel sets its own counter again
-        // (`nmi_forget` in `snapshot`).
+        // (`nmi_forget` in `snapshot`). The other CPUs stopped theirs as
+        // they were parked.
         arch::watchdog::nmi_off_here(arch::cpu());
         // SAFETY: `enter` switches to the restore's tables (which map
         // its own page as now) and jumps to the trampoline's code,

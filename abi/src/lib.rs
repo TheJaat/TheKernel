@@ -463,13 +463,17 @@ pub mod call {
     /// on one port; a key goes to one of them. deadline: a tick count, or
     /// wait::FOREVER; TimedOut past it.
     pub const PORT_WAIT: u64 = 58;
-    /// clock_set(system, nanoseconds) - sets the time of day (the
+    /// clock_set(system, nanoseconds, how) - with `how` clock::SET (0),
+    /// sets the time of day (the
     /// REALTIME clock) to `nanoseconds` since 1970, UTC, and writes it to
     /// the machine's real-time clock, which keeps it while the machine
     /// is off (K156, TheTaaJ net-4: what network time found). `system`
     /// is a handle to the system with WRITE - init's, and what it gives
     /// on; a copy with no rights (what programs get, to look) is
-    /// AccessDenied. MONOTONIC does not move.
+    /// AccessDenied. MONOTONIC does not move. With clock::ADJUST, moves
+    /// it by a signed offset instead, slewing a small one so that it
+    /// never goes back (ntp-slew-1); the real-time clock is written as
+    /// for a set.
     pub const CLOCK_SET: u64 = 59;
     /// object_wait_for_ns(entries, count, deadline) - object_wait_for
     /// with the deadline in nanoseconds of the monotonic clock (CLOCK's),
@@ -826,21 +830,23 @@ pub mod call {
     /// DEBUG** (init's "system.debug"; the "system" others get has not):
     /// a consistent copy of every used
     /// frame of memory, made with interrupts off, as a new memory object
-    /// (its layout: kernel64::hibernate) - for `hibernate`. Only with one
-    /// CPU running (AccessDenied otherwise: the other CPUs are not yet
-    /// stopped for it), on x86 (UnknownCall on AArch64), and with as
-    /// much memory free as is used (OutOfMemory). 76: claimed in the
-    /// mailbox with this branch.
+    /// (its layout: kernel64::hibernate) - for `hibernate`. Made on the
+    /// boot CPU, every other CPU parked for it (k245-smp-1): TimedOut
+    /// if one did not stop within a second (all run on, nothing made).
+    /// On x86 only (UnknownCall on AArch64), and with as much memory
+    /// free as is used (OutOfMemory). 76: claimed in the mailbox with
+    /// this branch.
     pub const HIBERNATE_SNAPSHOT: u64 = 76;
     /// HIBERNATE_RESTORE(system, memory) (K245's resume, power-4): on the
     /// system handle with DEBUG, the image of a snapshot (laid out as
     /// HIBERNATE_SNAPSHOT's object, by `hibernate resume`) replaces all
     /// of memory, and the kernel and every program in it go on from the
     /// snapshot - its HIBERNATE_SNAPSHOT returning hibernate::RESUMED.
-    /// Returns only if refused: AccessDenied with more than one CPU,
-    /// InvalidArgument for an image of another kernel (its text's hash)
-    /// or of a machine with other memory, OutOfMemory without room to
-    /// work. x86 only (UnknownCall elsewhere). 77: claimed in the
+    /// Returns only if refused: InvalidArgument for an image of another
+    /// kernel (its text's hash), of a machine with other memory, or made
+    /// with other CPUs than this boot runs (their count and APIC ids,
+    /// k245-smp-1); TimedOut if this boot's other CPUs did not all stop
+    /// for it; OutOfMemory without room to work. x86 only (UnknownCall elsewhere). 77: claimed in the
     /// mailbox with power-4.
     pub const HIBERNATE_RESTORE: u64 = 77;
     /// SUSPEND(system, types) (K18, suspend-1): on the system handle,
@@ -1974,6 +1980,17 @@ pub mod clock {
     /// a moment in which a host stops a virtual CPU counts to the thread
     /// that was on it.
     pub const PROCESS_CPU: u64 = 2;
+
+    /// CLOCK_SET's third word (ntp-slew-1): the time of day set to the
+    /// second word, nanoseconds since 1970 - a jump (K156's, and what a
+    /// 0 there always meant).
+    pub const SET: u64 = 0;
+    /// The time of day moved by the second word, an i64's bits in
+    /// nanoseconds: slewed - taken in at 500 ppm, never going back - if
+    /// it is at most 128 ms, else stepped. Answers SLEWED or STEPPED.
+    pub const ADJUST: u64 = 1;
+    pub const STEPPED: u64 = 0;
+    pub const SLEWED: u64 = 1;
 }
 
 /// The most threads one process may have at once (THREAD_CREATE says
