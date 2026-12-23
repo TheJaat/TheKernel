@@ -96,6 +96,12 @@ for repo in (".", "kernel", "bootloader"):
 print(count)
 ' "$ROOT" "$ONE" "$TWO" > "$WORK/copied" 2> "$WORK/copy.err" || fail "cannot copy the tree: $(tail -2 "$WORK/copy.err")"
 
+# The host's LLVM 23 (make's HOST_LLVM, host-tools/ - not a tracked file,
+# so not in the copies): the kernels are stripped with its llvm-objcopy
+# since image-strip-1, and the copies found none (m4-all-1's night test).
+HOST_LLVM=${HOST_LLVM:-$ROOT/host-tools/llvm-23.1.5}
+[ -x "$HOST_LLVM/bin/llvm-objcopy" ] || fail "no LLVM 23.1.5 in $HOST_LLVM (make host-llvm)"
+
 # The two builds, one after the other. GIT_CEILING_DIRECTORIES: a copy
 # inside ROOT (build/) must not find ROOT's repository - the stamps
 # come from the command line, as above.
@@ -103,7 +109,7 @@ for tree in "$ONE" "$TWO"; do
     [ "$tree" = "$ONE" ] && name=one || name=two
     unset CARGO_TARGET_DIR
     (cd "$tree" && GIT_CEILING_DIRECTORIES=$WORK make --no-print-directory $TARGETS \
-        KERNEL_KEY="$WORK/kernel.key" TAAJ_COMMIT="$TAAJ_COMMIT" TAAJ_KERNEL_COMMIT="$TAAJ_KERNEL_COMMIT" \
+        KERNEL_KEY="$WORK/kernel.key" HOST_LLVM="$HOST_LLVM" TAAJ_COMMIT="$TAAJ_COMMIT" TAAJ_KERNEL_COMMIT="$TAAJ_KERNEL_COMMIT" \
         TAAJ_BUILD_DATE="$TAAJ_BUILD_DATE" SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH") > "$LOG.$name" 2>&1 \
         || fail "the build in $tree failed (log: $LOG.$name): $(tail -2 "$LOG.$name")"
 done
@@ -117,6 +123,9 @@ done
 # clock's macros (__?TIME?__ ...: NASM always defines them and has no
 # SOURCE_DATE_EPOCH; nasm-test.sh says the same) - a listing is a
 # reader's aid, and the code it lists (stage1.bin, mbr.bin) is compared.
+# Nor crypto-c's record of what it ran (build/crypto-c/*/crypto-c.sh and
+# .log, buildrs-1): the commands, with the place in them as a .d file
+# has; the objects they make are compared.
 python3 -I -c '
 import filecmp, os, sys
 one, two = sys.argv[1], sys.argv[2]
@@ -125,7 +134,7 @@ def outputs(tree):
     for top in ("build", "bootloader/build"):
         for d, _, files in os.walk(os.path.join(tree, top)):
             for f in files:
-                if not f.endswith((".d", ".lst")):
+                if not f.endswith((".d", ".lst")) and f not in ("crypto-c.sh", "crypto-c.log"):
                     found.add(os.path.relpath(os.path.join(d, f), tree))
     for crate in ("user", "libc", "kernel/kernel64"):
         target = os.path.join(tree, crate, "target")

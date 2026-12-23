@@ -96,7 +96,7 @@ put dchello "$C_DIR/dynamic/chello"
 put dynwait "$C_DIR/dynamic/dynwait"
 put libc-next.pkg "$WORK/libc-next.pkg"
 
-steps="$(keys 'echo == first ==') ret ~ $(keys "with programs sh -c 'dchello; echo first \$?; dchello; echo again \$?'") ret ~~"
+steps="see~~:in,use,at,/system: $(keys 'echo == first ==') ret ~ $(keys "with programs sh -c 'dchello; echo first \$?; dchello; echo again \$?'") ret ~~"
 steps="$steps $(keys 'echo == restart ==') ret ~ $(keys 'service restart imaged') ret ~~ see~~:[imaged],ready"
 steps="$steps $(keys "with programs sh -c 'dchello; echo restarted \$?'") ret ~~"
 steps="$steps $(keys 'echo == stopped ==') ret ~ $(keys 'service stop imaged') ret ~~"
@@ -104,7 +104,14 @@ steps="$steps $(keys "with programs sh -c 'chello; echo static \$?; dchello; ech
 steps="$steps $(keys 'echo == started ==') ret ~ $(keys 'service start imaged') ret ~~"
 steps="$steps $(keys "with programs sh -c 'dchello; echo started \$?'") ret ~~"
 steps="$steps $(keys 'echo == upgrade ==') ret ~"
-steps="$steps $(keys "with programs sh -c 'dynwait upgraded & dchello; echo before \$?; pkg add /libc-next.pkg; echo added \$?; dchello; echo after \$?; echo yes > upgraded; wait \$!; echo waited \$?'") ret ~~"
+# `read go` after `pkg add`: pkg's "in use" is said when the list is
+# written; the packages service takes the new tree on its next look
+# (its watch, then 0.2 s for the rest of the change), and a dchello
+# run before that was linked with the old libc.so again (m4-all-1's
+# night test, both machines). The line is typed only once packages
+# has said the new version.
+steps="$steps $(keys "with programs sh -c 'dynwait upgraded & dchello; echo before \$?; pkg add /libc-next.pkg; echo added \$?; read go; dchello; echo after \$?; echo yes > upgraded; wait \$!; echo waited \$?'") ret"
+steps="$steps see~~:in,use,at,/system:,libc,$NEXT $(keys go) ret ~~"
 steps="$steps $(keys 'echo == pressure ==') ret ~ $(keys "with programs sh -c 'dchello; echo kept \$?'") ret ~~"
 steps="$steps $(keys 'memuser hold &') ret ~ see~~:memory,low see~~:[imaged],memory,runs,low $(keys 'kill %1') ret ~~"
 steps="$steps $(keys "with programs sh -c 'dchello; echo rebuilt \$?'") ret ~~"
@@ -123,13 +130,18 @@ part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
 }
 has() { # has NAME PATTERN WHY
-    part "$1" | grep -aEq "$2" || fail "$3"
+    # Less a prompt first on the line: a background program's line comes
+    # after it (memuser's, aarch64, m4-all-1's night test).
+    part "$1" | sed 's/^taaj:[^>]*> //' | grep -aEq "$2" || fail "$3"
 }
 
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$WORK/log" && fail "the kernel stopped"
-grep -aq '^\[imaged\] ready' "$WORK/log" || fail "imaged did not start"
+# Not anchored, here and below: a typed key's echo may come first on a
+# log line (aarch64, m4-all-1's night test).
+grep -aq '\[imaged\] ready' "$WORK/log" || fail "imaged did not start"
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
-USED=$(grep -a '^\[packages\] in use at /system: ' "$WORK/log" | head -1)
+# Not anchored: a typed key's echo may land first on the line.
+USED=$(grep -ao '\[packages\] in use at /system: .*' "$WORK/log" | head -1)
 case "$USED" in *"libc $LIBC_VERSION"*) ;; *) fail "libc $LIBC_VERSION was not in use at the start (${USED:-no line})" ;; esac
 
 # Kept, then taken (cache.rs).
@@ -139,7 +151,7 @@ has first '\[imaged\] /dchello from its kept image' "the second dchello was not 
 has first '^again 0$' "dchello, from its kept image, did not run"
 
 # A new imaged: nothing kept, everything made again on demand.
-[ "$(grep -ac '^\[imaged\] ready' "$WORK/log")" -ge 3 ] || fail "imaged was not started three times (the boot, the restart, the start)"
+[ "$(grep -ac '\[imaged\] ready' "$WORK/log")" -ge 3 ] || fail "imaged was not started three times (the boot, the restart, the start)"
 has restart '\[imaged\] linked /dchello with libc\.so ahead of time' "the restarted imaged did not link dchello again"
 has restart '^restarted 0$' "dchello did not run after imaged's restart"
 
@@ -154,7 +166,7 @@ has started '^started 0$' "dchello did not run once imaged was started again"
 has upgrade '^dynwait: started' "dynwait did not start"
 has upgrade '^before 0$' "dchello did not run before the upgrade"
 has upgrade '^added 0$' "pkg add did not put the new libc package in use"
-grep -aq "^\\[packages\\] in use at /system: .*libc $NEXT" "$WORK/log" || fail "libc $NEXT was not in use at /system after pkg add"
+grep -aq "\\[packages\\] in use at /system: .*libc $NEXT" "$WORK/log" || fail "libc $NEXT was not in use at /system after pkg add"
 has upgrade '\[imaged\] /dchello: 1 kept image\(s\) of it put out' "dchello's image of the old libc.so was not put out after the upgrade"
 has upgrade '\[imaged\] linked /dchello with libc\.so ahead of time: .*, kept$' "dchello was not linked with the new libc.so and kept"
 has upgrade '^after 0$' "dchello did not run with the new libc.so"
@@ -164,7 +176,7 @@ has upgrade '^waited 0$' "dynwait did not exit 0"
 # Memory low: the cache let go, and made again.
 has pressure '^kept 0$' "dchello did not run before memory ran low"
 has pressure '^memuser: holding [0-9]+ MiB, memory low' "memuser did not run memory low"
-has pressure '^\[imaged\] memory runs low: [1-9][0-9]* kept images' "imaged did not let its kept images go when memory ran low"
+has pressure '\[imaged\] memory runs low: [1-9][0-9]* kept images' "imaged did not let its kept images go when memory ran low"
 has pressure '\[imaged\] linked /dchello with libc\.so ahead of time' "dchello was not linked again after its image was let go"
 has pressure '^rebuilt 0$' "dchello did not run after its image was let go"
 
@@ -172,5 +184,5 @@ grep -aE '"(dchello|dynwait|chello|sh)" killed' "$WORK/log" && fail "a program w
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -a '\] sh is not signed' "$WORK/log" && fail "sh, in /bin and signed, was refused its manifest (K106)"
 
-grep -a '^\[imaged\]' "$WORK/log" | sed 's/^/imaged-restart-test: /'
+grep -ao '\[imaged\].*' "$WORK/log" | sed 's/^/imaged-restart-test: /'
 echo "imaged on TheTaaJ ($ARCH): restarted and stopped without a static start failing, libc upgraded under a running program that finished on its old pages while new starts got the new one, and its images let go when memory ran low and made again on demand"

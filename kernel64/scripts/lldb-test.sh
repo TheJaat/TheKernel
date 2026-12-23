@@ -128,11 +128,14 @@ said() {
 # ELF's entry a whole number of pages (0 with "aslr=off"). lldb
 # must stop there and name it _start - which it can only do if qOffsets
 # moved the program's symbols by that bias.
-AT=$(tr -d '\r' < "$LOG" | sed -n 's/^debugserver: debugee (pid [0-9]*) stopped at its entry \(0x[0-9a-f]*\);.*/\1/p' | head -1)
+# The guest's lines are not anchored: the prompt or a typed key may
+# come first on one (aarch64: "taaj:/> debugserver: ...", m4-all-1's
+# night test). lldb's own output (.lldb) is the host's, and stays so.
+AT=$(tr -d '\r' < "$LOG" | sed -n 's/.*debugserver: debugee (pid [0-9]*) stopped at its entry \(0x[0-9a-f]*\);.*/\1/p' | head -1)
 [ -n "$AT" ] || fail "debugserver did not start the program stopped at its entry"
 [ $(( (AT - ENTRY) % 4096 )) -eq 0 ] || fail "the program's entry $AT is not its ELF's $ENTRY moved by whole pages"
-said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $AT; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped at its entry"
-said "^debugserver: gdb connected" "$LOG" "lldb did not connect through the forwarded port"
+said "debugserver: debugee \(pid [0-9]+\) stopped at its entry $AT; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped at its entry"
+said "debugserver: gdb connected" "$LOG" "lldb did not connect through the forwarded port"
 said "$PC = 0x0*${AT#0x} +debugee\`_start" "$LOG.lldb" "lldb did not find the program at its entry ($AT, named _start)"
 said "^Breakpoint 1: where = debugee\`square .* at debugee\.c:$SQUARE_LINE" "$LOG.lldb" "lldb did not put a breakpoint at square's first line ($SQUARE_LINE)"
 said "stop reason = breakpoint 1\.1" "$LOG.lldb" "the program did not stop at the breakpoint"
@@ -158,6 +161,6 @@ said "debugee\`square\(n=6\) at debugee\.c:$NEXT_LINE" "$LOG.lldb" "next did not
 said '^\(int\) result = 36$' "$LOG.lldb" "frame variable result did not say 36"
 said "Return value: \(int\) \\\$0 = 36" "$LOG.lldb" "finish did not return to main with 36"
 said "^Process [0-9]+ exited with status = 7" "$LOG.lldb" "the program did not finish with its exit code (7) under lldb"
-said '^debugserver: debugee exited with code 7' "$LOG" "debugserver did not see the program end"
-said '^debugger checked' "$LOG" "the shell did not go on after debugserver"
+said 'debugserver: debugee exited with code 7' "$LOG" "debugserver did not see the program end"
+said 'debugger checked' "$LOG" "the shell did not go on after debugserver"
 exit 0

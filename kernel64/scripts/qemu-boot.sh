@@ -417,6 +417,19 @@ if [ $finished -eq 0 ]; then
                     continue
                     ;;
             esac
+            # The screen off (K244: nothing typed for 10 minutes, as in a
+            # long build): the first key only wakes it and is not typed -
+            # user-build-test's "echo" came as "cho" (m4-all-1's night
+            # test). A lone Shift wakes it first, then the key is typed.
+            off=$(grep -ac '^\[display\] the screen is off' "$LOG")
+            if [ "$off" -gt "$(grep -ac '\[display\] the screen is on again' "$LOG")" ]; then
+                press shift
+                ticks=50
+                until [ "$(grep -ac '\[display\] the screen is on again' "$LOG")" -ge "$off" ] || [ $ticks -le 0 ]; do
+                    sleep 0.1
+                    ticks=$((ticks - 1))
+                done
+            fi
             ready_before=$(grep -c "$ready" "$LOG")
             mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
             if [ "$key" = "ctrl-c" ]; then
