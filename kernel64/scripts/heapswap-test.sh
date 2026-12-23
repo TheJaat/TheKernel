@@ -13,12 +13,12 @@
 #                                  libc's malloc by default, with
 #                                  TAAJ_HEAP=swap too, and with
 #                                  TAAJ_HEAP=reserved not (it says which)
-#   heapswap hostile               a message too big on a session and on
-#                                  a life channel, pieces of a page and
+#   heapswap hostile               a message too big on a session,
+#                                  LiveMemory refused (K289), pieces of a page and
 #                                  too many, a STORE off a page's start,
 #                                  1100 answers nobody waits for, a
-#                                  request too big, sessions and swap
-#                                  memory to their limits: swapd keeps
+#                                  request too big, sessions to their
+#                                  limit: swapd keeps
 #                                  serving, and is never started again
 #   heapswap deaf                  a "swapd" that never answers: the
 #                                  heap waits 10 s, then takes reserved
@@ -143,7 +143,7 @@ has '(^|> )heapswap: survive: a second block after the wait; 2 sessions; [2-9] s
 # it made after the wait is reserved.
 has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answered, then [0-9]+; [0-9]+ swap pieces, [1-9][0-9]* reserved regions; every page as written$' \
     "the heap did not give up on a swapd that never answered"
-has '^heapswap: hostile: [0-9]+ more sessions then FULL, [0-9]+ swap memory objects then FULL; swapd answered every step and served the others$' \
+has '^heapswap: hostile: [0-9]+ more sessions then FULL, LiveMemory refused; swapd answered every step and served the others$' \
     "swapd did not stand up to a hostile program"
 has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
 has '^heapswap: zero: 256 pages touched, 0 asked of the pager, (25[6-9]|26[0-4]) counted; 128 of 128 discarded given back; ZERO alone refused; every page zeros at its first touch, as written, and zeros again once discarded$' \
