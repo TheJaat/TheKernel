@@ -183,6 +183,9 @@ pub static USBNET: &[u8] = program!("usbnet");
 pub static USBBT: &[u8] = program!("usbbt");
 /// The Bluetooth host (K219): HCI over usbbt's link, no hardware of its own.
 pub static BTD: &[u8] = program!("btd");
+/// A simulated Bluetooth radio with two LE keyboards (bt-sim-1): init
+/// starts it in usbbt's place only for the `btsim` word.
+pub static BTSIM: &[u8] = program!("btsim");
 pub static USBAUDIO: &[u8] = program!("usbaudio");
 /// A virtio GPU's driver (K123): the screen, where the firmware made
 /// none.
@@ -320,6 +323,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbnet", USBNET),
     ("usbbt", USBBT),
     ("btd", BTD),
+    ("btsim", BTSIM),
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
@@ -385,6 +389,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbnet", USBNET),
     ("usbbt", USBBT),
     ("btd", BTD),
+    ("btsim", BTSIM),
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
