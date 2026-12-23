@@ -74,6 +74,11 @@
 #                  "dlopentest: loaded later right"
 #   with programs maplate
 #                  "maplate: every try refused"
+#   with programs sh -c dynnice
+#                  dynnice (linked with libc.so) at nice 7 and under 64
+#                  MiB starts itself linked again: the child runs at nice
+#                  7 under 64 MiB, its spawner's - not imaged's, the
+#                  image's first maker (k212-images-2, K212)
 #   TAAJ_SPAWN_TIMES=1 chello, dchello, twice
 #                  libc's own timing of each start: printed, for the
 #                  journal (K212). dchello's image is the one kept when
@@ -108,7 +113,7 @@ LIBC_VERSION=${LIBC_VERSION#libc-}
 C_DIR=$(cd "$C_DIR" && pwd) || { echo "imaged-test: no C build directory" >&2; exit 1; }
 [ -f "$LIBC_PKG" ] || fail "no $LIBC_PKG (make libc-package64 or libc-package-aarch64)"
 [ -f "$BUILD_PUB" ] || fail "no $BUILD_PUB"
-for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so; do
+for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/dynnice dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
 case $ARCH in
@@ -214,6 +219,7 @@ put clib "$C_DIR/clib"
 put dclib "$C_DIR/dynamic/clib"
 put dyntls "$C_DIR/dynamic/dyntls"
 put dlopentest "$C_DIR/dynamic/dlopentest"
+put dynnice "$C_DIR/dynamic/dynnice"
 put maplate "$MAPLATE"
 # What clib's file checks read: `welcome`, 20 bytes, and a `docs/`.
 printf 'Hello from the host\n' > "$WORK/welcome"
@@ -235,6 +241,7 @@ steps="$steps $(keys 'echo == dclib ==') ret ~ $(keys 'with programs sh -c dclib
 steps="$steps $(keys 'echo == dyntls ==') ret ~ $(keys 'with programs sh -c dyntls') ret ~~"
 steps="$steps $(keys 'echo == dlopen ==') ret ~ $(keys 'with programs sh -c dlopentest') ret ~~"
 steps="$steps $(keys 'echo == maplate ==') ret ~ $(keys 'with programs maplate') ret ~~"
+steps="$steps $(keys 'echo == nice ==') ret ~ $(keys 'with programs sh -c dynnice') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
 steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
@@ -320,6 +327,10 @@ has dlopen 'liblate: its destructor ran' "liblate.so's destructor did not run at
 [ "$(part dlopen | grep -ac 'linked liblate.so for a running process')" -eq 1 ] || fail "liblate.so was linked more than once"
 has maplate '^maplate: a sealed copy it made itself: refused \(AccessDenied\)' "PROCESS_MAP_IMAGE did not refuse a sealed image the process made itself"
 has maplate '^maplate: every try refused' "maplate: $(part maplate | grep -a 'MAPPED\|FAILED' | head -3)"
+# A linked program's child, through imaged's image made the spawner's
+# own (libc's `mine`): the spawner's nice and limit, not imaged's.
+has nice '^dynnice: child at nice 7 under 64 MiB$' "a linked program's child did not run at its spawner's nice 7 under its 64 MiB: $(part nice | grep -a '^dynnice' | head -2)"
+has nice '^dynnice: started a child at nice 7 under 64 MiB$' "dynnice did not finish: $(part nice | grep -a 'dynnice' | head -3)"
 # spawn-5: both images composed of libc.so's own pages - the same
 # frames, from imaged's one sealed copy of it - and a few of their own.
 has spawned "\[imaged\] linked /dchello with libc.so ahead of time: .*, [1-9][0-9]* of [0-9]+ pages the libraries' own, [0-9]+ its own" "dchello's image does not share libc.so's pages (spawn-5)"
@@ -335,7 +346,7 @@ part timed | grep -aq '\[imaged\] linked /dchello' && fail "imaged linked dchell
 # The timings are for the journal: printed, not judged.
 part timed | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/imaged-test: /'
 part spawned | grep -aq '\[imaged\] prepared /chello$' && fail "posix_spawn asked imaged about a static program"
-grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate)" killed' "$WORK/log" && fail "a program was killed"
+grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate|dynnice)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -a '\] sh is not signed' "$WORK/log" && fail "sh, in /bin and signed, was refused its manifest (K106)"
 
