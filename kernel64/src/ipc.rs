@@ -220,22 +220,22 @@ impl Shared {
         self.tell_ports(end, abi::wait::READY);
     }
 
-    /// `readable_now` for a message sent by a thread serving a call
-    /// (K199): most likely the answer its caller waits for, woken onto
-    /// this CPU (`WaitQueue::wake_all_answering`).
-    fn readable_answering(&self, end: usize) {
-        self.readable[end].wake_all_answering();
+    /// The wake-up a sent message makes, and the ports told.
+    fn readable_after_send(&self, end: usize, priority: Option<i8>, answering: bool) {
+        self.wake_readers(end, priority, answering);
         self.tell_ports(end, abi::wait::READY);
     }
 
-    /// The wake-up a sent message makes: lending for a call's request
-    /// (`priority`), as an answer if the sender serves a call and lends
-    /// nothing, else plain.
-    fn readable_after_send(&self, end: usize, priority: Option<i8>, answering: bool) {
+    /// The wake-up a sent message makes of whoever waits to receive at
+    /// `end`: lending for a call's request (`priority`); as an answer if
+    /// the sender serves a call and lends nothing (K199) - most likely
+    /// the answer its caller waits for, woken onto this CPU
+    /// (`WaitQueue::wake_all_answering`); else plain.
+    fn wake_readers(&self, end: usize, priority: Option<i8>, answering: bool) {
         if priority.is_none() && answering {
-            self.readable_answering(end);
+            self.readable[end].wake_all_answering();
         } else {
-            self.readable_lending(end, priority);
+            self.readable[end].wake_all_lending(priority);
         }
     }
 
@@ -558,19 +558,70 @@ pub fn create(out: u64) -> Result<u64, Error> {
 }
 
 pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) -> Result<u64, Error> {
-    send_lending(handle, data, length, handles, count, None, None)
+    send_lending(handle, data, length, handles, count, None, None, false).map(|_| 0)
 }
 
 /// A channel end looked up once for a whole call (K251): the caller's
 /// process, and the end its handle names, its rights checked.
 type Known<'a> = Option<(&'a Arc<process::Process>, &'a Arc<ChannelEnd>)>;
 
+/// A message's wake-up of its receiver, not made yet (K251, the direct
+/// switch): `channel_call`'s request and `channel_reply_receive`'s answer
+/// leave it to their own wait that follows in the same system call,
+/// which makes it as it waits (`threads::wake_and_wait`) - and, when the
+/// receiver may run on this CPU, switches straight to it. Only a message
+/// that went straight into a waiting receiver (K62, K251's step 2) is
+/// deferred, and only by those two calls: a plain send wakes at once.
+/// The ports are told at once, as ever.
+///
+/// Made when dropped, if nothing took it: no way out of a call - an error
+/// on the way to its wait, a wait with a deadline - loses it.
+struct Deferred<'a> {
+    shared: &'a Shared,
+    end: usize,
+    priority: Option<i8>,
+    answering: bool,
+    pending: bool,
+}
+
+impl Deferred<'_> {
+    /// The wake-up made with the wait for a message at `queue`, while
+    /// `empty` (as `wait_while`): false if the wait was cut short.
+    /// `between`: as `wake_and_wait`'s.
+    fn wake_and_wait(mut self, queue: &crate::threads::WaitQueue, between: impl FnOnce(), empty: impl FnMut() -> bool) -> bool {
+        self.pending = false;
+        crate::threads::wake_and_wait(&self.shared.readable[self.end], self.priority, self.answering, queue, between, empty)
+    }
+}
+
+impl Drop for Deferred<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.shared.wake_readers(self.end, self.priority, self.answering);
+            crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
+        }
+    }
+}
+
 /// `send`, the message carrying `priority` to lend whoever takes it
 /// (K65): a call's request carries its caller's.
 ///
 /// `known`: the end, looked up already by `call` - the one copy is then
 /// made with no second look at the handle table.
-fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64, priority: Option<i8>, known: Known) -> Result<u64, Error> {
+///
+/// `defer` (with `known` only): a message that goes straight to a waiting
+/// receiver leaves its wake-up to the caller's own wait, returned (K251).
+#[allow(clippy::too_many_arguments)]
+fn send_lending<'k>(
+    handle: Handle,
+    data: u64,
+    length: u64,
+    handles: u64,
+    count: u64,
+    priority: Option<i8>,
+    known: Known<'k>,
+    defer: bool,
+) -> Result<Option<Deferred<'k>>, Error> {
     if length > abi::MESSAGE_MAX || count > abi::MESSAGE_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -599,12 +650,17 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
                 looked_up.as_ref()
             }
         };
+        let defer = defer && known.is_some();
         let sent = end.and_then(|end| match numbers.is_empty() {
-            true => send_direct(end, data, length, priority, client.clone(), answering),
-            false => send_carrying(end, numbers, data, length, priority, client.clone(), answering),
+            true => send_direct(end, data, length, priority, client.clone(), answering, defer),
+            false => send_carrying(end, numbers, data, length, priority, client.clone(), answering, defer),
         });
         if let Some(sent) = sent {
-            return sent;
+            // Deferred only with `known`: its end is the one sent on.
+            return Ok(match (sent?, known) {
+                (true, Some((_, end))) => Some(Deferred { shared: &end.shared, end: peer(end.end), priority, answering, pending: true }),
+                _ => None,
+            });
         }
     }
     // Copy everything in first: user memory is read once, so the process
@@ -638,13 +694,15 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(peer(end.end), priority, answering);
     crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
-    Ok(0)
+    Ok(None)
 }
 
 /// `send`'s one copy (K62): Some(result) if the message went straight
 /// to a waiting receiver (or the end refused it), None to queue it.
 /// A call's request lends its `priority` here too (K65): to the receiver,
 /// as its wake-up comes, and again as it takes the copy.
+/// With `defer`, the receiver is not woken: Some(Ok(true)) says that its
+/// wake-up is the caller's to make (K251, `Deferred`).
 fn send_direct(
     end: &Arc<ChannelEnd>,
     data: u64,
@@ -652,7 +710,8 @@ fn send_direct(
     priority: Option<i8>,
     client: Option<Arc<kernel64::policy::SchedContext>>,
     answering: bool,
-) -> Option<Result<u64, Error>> {
+    defer: bool,
+) -> Option<Result<bool, Error>> {
     let to = peer(end.end);
     // The receiver, claimed: nobody else copies into it meanwhile.
     let (receiver, buffer) = {
@@ -681,9 +740,20 @@ fn send_direct(
     }
     copied.ok()?;
     crate::tracing::point(abi::trace::kind::SEND, length);
+    Some(Ok(woken_after_send(end, to, priority, answering, defer)))
+}
+
+/// A message delivered straight to the receiver at `to` (K62, K251):
+/// its wake-up made now - or, with `defer`, left to the caller (true),
+/// only the ports told.
+fn woken_after_send(end: &ChannelEnd, to: usize, priority: Option<i8>, answering: bool, defer: bool) -> bool {
+    if defer {
+        end.shared.tell_ports(to, abi::wait::READY);
+        return true;
+    }
     end.shared.readable_after_send(to, priority, answering);
     crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
-    Some(Ok(0))
+    false
 }
 
 /// `send_direct` for a message with handles (K251, step 2): its bytes
@@ -691,7 +761,8 @@ fn send_direct(
 /// handles moved from the sender's table into the receiver's, under both
 /// tables' locks, as the message goes. Some(Ok) if it went, None to
 /// queue it: the queued path makes every check again and gives any
-/// refusal, so a refusal is the same whichever way.
+/// refusal, so a refusal is the same whichever way. `defer`: as
+/// `send_direct`'s.
 ///
 /// Every check is made before the copy - the handles' rights, the
 /// cycle check (K66), the charge (K103), the receiver's room - and made
@@ -708,6 +779,7 @@ fn send_direct(
 /// send made the cycle; the receiver began to end) queues the message
 /// after its bytes were copied: the receiver's buffer then holds bytes
 /// it was not given, as after any receive that returned none.
+#[allow(clippy::too_many_arguments)]
 fn send_carrying(
     end: &Arc<ChannelEnd>,
     numbers: &[Handle],
@@ -716,7 +788,8 @@ fn send_carrying(
     priority: Option<i8>,
     client: Option<Arc<kernel64::policy::SchedContext>>,
     answering: bool,
-) -> Option<Result<u64, Error>> {
+    defer: bool,
+) -> Option<Result<bool, Error>> {
     let to = peer(end.end);
     let process = me().ok()?;
     let may_move = |o: &Object| !end.same_channel(o);
@@ -815,9 +888,7 @@ fn send_carrying(
     }
     drop(charge);
     crate::tracing::point(abi::trace::kind::SEND, length);
-    end.shared.readable_after_send(to, priority, answering);
-    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
-    Some(Ok(0))
+    Some(Ok(woken_after_send(end, to, priority, answering, defer)))
 }
 
 /// How often `send_carrying` tries for the receiver's table before it
@@ -845,11 +916,13 @@ pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     // program that then computes for an hour - and lends nothing. Read
     // here, before any lock is taken: the scheduler has locks of its own.
     let priority = crate::threads::running_priority();
-    send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)))?;
+    // The server's wake-up made with this thread's wait for the answer
+    // (K251): straight to it, where it may run here.
+    let deferred = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)), true)?;
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The answer is not a new request: whatever this thread was lent for
     // the one it is serving (a server calling another) it keeps.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)))
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)), deferred)
 }
 
 /// call::CHANNEL_CALL_REPLY (call-reply-1): a send on `handle`, then a
@@ -881,12 +954,12 @@ pub fn call_reply(handle: Handle, request: u64, reply: Handle) -> Result<u64, Er
     // A call's request lends its priority (K65), and so its server is
     // woken onto this CPU (K192), as `call`'s is.
     let priority = crate::threads::running_priority();
-    if let Err(error) = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end))) {
+    if let Err(error) = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)), false) {
         let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
         return Err(error);
     }
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
-    receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)))
+    receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)), None)
 }
 
 /// call::CHANNEL_REPLY_RECEIVE (K251): a server's answer sent on
@@ -906,30 +979,45 @@ pub fn reply_receive(handle: Handle, request: u64, reply_end: Handle) -> Result<
         let channel = |h: Handle, needed: u32| table.get(h, Rights(needed)).and_then(Object::channel).cloned();
         ((reply_end != 0).then(|| channel(reply_end, rights::SEND)), channel(handle, rights::RECEIVE))
     };
-    if let Some(answer_to) = answer_to {
-        // A plain send: it lends nothing, and as the answer of a thread
-        // serving a call it wakes its caller onto this CPU (K199).
-        let sent = answer_to.and_then(|end| send_lending(reply_end, words[0], words[1], words[2], words[3], None, Some((&process, &end))));
-        if let Err(error) = sent {
-            let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
-            return Err(error);
-        }
-    }
+    let refused = |error: Error| {
+        let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
+        Err(error)
+    };
+    let answer_to = match answer_to {
+        Some(Ok(end)) => Some(end),
+        Some(Err(error)) => return refused(error),
+        None => None,
+    };
+    // A plain send: it lends nothing, and as the answer of a thread
+    // serving a call it wakes its caller onto this CPU (K199) - made with
+    // the wait for the next request (K251), straight to the caller where
+    // it may run here.
+    let deferred = match &answer_to {
+        Some(end) => match send_lending(reply_end, words[0], words[1], words[2], words[3], None, Some((&process, end)), true) {
+            Ok(deferred) => deferred,
+            Err(error) => return refused(error),
+        },
+        None => None,
+    };
+    // A receive end refused: the answer's wake-up made as `deferred` goes.
     let end = receive_at?;
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The next request: served at its sender's priority (K65), as a
     // receive's.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, true, Some((&process, &end)))
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, true, Some((&process, &end)), deferred)
 }
 
 /// A receive that gives up with TimedOut at tick `deadline`, if any.
 fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
-    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None)
+    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None, None)
 }
 
 /// The receive; `serving`: the message taken is the next one this thread
 /// serves (K65) - false for a call's answer.
 /// `known`: the end, looked up already by `call` (K251).
+/// `deferred`: a message's wake-up this thread's send left to its wait
+/// (K251, the direct switch), made with the first wait.
+#[allow(clippy::too_many_arguments)]
 fn receive_serving(
     handle: Handle,
     buffer: u64,
@@ -939,6 +1027,7 @@ fn receive_serving(
     deadline: Option<u64>,
     serving: bool,
     known: Known,
+    mut deferred: Option<Deferred>,
 ) -> Result<u64, Error> {
     let looked_up;
     let (process, end) = match known {
@@ -1008,25 +1097,50 @@ fn receive_serving(
         let joined = serving && empty() && crate::threads::served();
         if joined {
             queue.join();
-            let state = end.shared.state.lock();
-            if matches!(state.peek(end.end), Ok(None)) && !state.waiting[end.end].as_ref().is_some_and(|w| w.delivered.is_some()) {
-                crate::threads::give_back();
-            }
         }
-        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
-        let waited = match deadline {
-            None => {
-                if queue.wait_while(empty) {
+        // The loan given back - after a deferred wake-up (K251), with
+        // interrupts off (`wake_and_wait`'s `between`): given back with
+        // its caller still asleep, a server could lose its CPU to anything
+        // between the two priorities, and keep its caller waiting with it.
+        let ready_to_wait = || {
+            if joined {
+                let state = end.shared.state.lock();
+                if matches!(state.peek(end.end), Ok(None)) && !state.waiting[end.end].as_ref().is_some_and(|w| w.delivered.is_some()) {
+                    crate::threads::give_back();
+                }
+            }
+            crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
+        };
+        let waited = match (deadline, deferred.take()) {
+            (None, Some(deferred)) => {
+                let between = || {
+                    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
+                    ready_to_wait();
+                };
+                if deferred.wake_and_wait(queue, between, &empty) {
                     Ok(())
                 } else {
                     Err(Error::Interrupted)
                 }
             }
-            Some(_) => match wait_until(&[queue], deadline, empty) {
-                crate::threads::Waited::Done => Ok(()),
-                crate::threads::Waited::Interrupted => Err(Error::Interrupted),
-                crate::threads::Waited::TimedOut => Err(Error::TimedOut),
-            },
+            (None, None) => {
+                ready_to_wait();
+                if queue.wait_while(&empty) {
+                    Ok(())
+                } else {
+                    Err(Error::Interrupted)
+                }
+            }
+            // A wait with a deadline: the wake-up made first, as before.
+            (Some(_), deferred) => {
+                drop(deferred);
+                ready_to_wait();
+                match wait_until(&[queue], deadline, &empty) {
+                    crate::threads::Waited::Done => Ok(()),
+                    crate::threads::Waited::Interrupted => Err(Error::Interrupted),
+                    crate::threads::Waited::TimedOut => Err(Error::TimedOut),
+                }
+            }
         };
         if joined {
             queue.leave(); // a wait that found something at once never left it
