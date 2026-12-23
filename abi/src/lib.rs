@@ -463,13 +463,17 @@ pub mod call {
     /// on one port; a key goes to one of them. deadline: a tick count, or
     /// wait::FOREVER; TimedOut past it.
     pub const PORT_WAIT: u64 = 58;
-    /// clock_set(system, nanoseconds) - sets the time of day (the
+    /// clock_set(system, nanoseconds, how) - with `how` clock::SET (0),
+    /// sets the time of day (the
     /// REALTIME clock) to `nanoseconds` since 1970, UTC, and writes it to
     /// the machine's real-time clock, which keeps it while the machine
     /// is off (K156, TheTaaJ net-4: what network time found). `system`
     /// is a handle to the system with WRITE - init's, and what it gives
     /// on; a copy with no rights (what programs get, to look) is
-    /// AccessDenied. MONOTONIC does not move.
+    /// AccessDenied. MONOTONIC does not move. With clock::ADJUST, moves
+    /// it by a signed offset instead, slewing a small one so that it
+    /// never goes back (ntp-slew-1); the real-time clock is written as
+    /// for a set.
     pub const CLOCK_SET: u64 = 59;
     /// object_wait_for_ns(entries, count, deadline) - object_wait_for
     /// with the deadline in nanoseconds of the monotonic clock (CLOCK's),
@@ -1976,6 +1980,17 @@ pub mod clock {
     /// a moment in which a host stops a virtual CPU counts to the thread
     /// that was on it.
     pub const PROCESS_CPU: u64 = 2;
+
+    /// CLOCK_SET's third word (ntp-slew-1): the time of day set to the
+    /// second word, nanoseconds since 1970 - a jump (K156's, and what a
+    /// 0 there always meant).
+    pub const SET: u64 = 0;
+    /// The time of day moved by the second word, an i64's bits in
+    /// nanoseconds: slewed - taken in at 500 ppm, never going back - if
+    /// it is at most 128 ms, else stepped. Answers SLEWED or STEPPED.
+    pub const ADJUST: u64 = 1;
+    pub const STEPPED: u64 = 0;
+    pub const SLEWED: u64 = 1;
 }
 
 /// The most threads one process may have at once (THREAD_CREATE says

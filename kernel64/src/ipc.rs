@@ -2455,14 +2455,39 @@ pub fn require_power(handle: Handle) -> Result<(), Error> {
 }
 
 /// CLOCK_SET (K156): the time of day, by whoever holds the system with
-/// WRITE; written to the real-time clock too, and read back.
-pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
+/// WRITE - set, or moved by an offset (ADJUST, slewed when small,
+/// ntp-slew-1); written to the real-time clock too, and read back.
+pub fn clock_set(system: Handle, value: u64, how: u64) -> Result<u64, Error> {
+    if how != abi::clock::SET && how != abi::clock::ADJUST {
+        return Err(Error::InvalidArgument);
+    }
     match me()?.handles.lock().get(system, Rights(abi::rights::WRITE))? {
         Object::System => {}
         _ => return Err(Error::WrongType),
     }
     let was = crate::clock::realtime();
-    crate::clock::set_realtime(nanoseconds);
+    let (nanoseconds, answer) = if how == abi::clock::ADJUST {
+        let offset = value as i64;
+        let target = was.saturating_add_signed(offset);
+        match crate::clock::adjust_realtime(offset) {
+            // Slewed: the clock reaches `target` over the slew; said
+            // here, and the real-time clock written with it now (its
+            // whole seconds cannot tell the difference).
+            kernel64::slew::How::Slew => {
+                kprintln!(
+                    "[clock] slewing {} us by process {} (in {} s, never going back)",
+                    offset / 1000,
+                    crate::process::current().map_or(0, |p| p.pid),
+                    kernel64::slew::duration_ns(offset) / 1_000_000_000
+                );
+                (target, abi::clock::SLEWED)
+            }
+            kernel64::slew::How::Step => (target, abi::clock::STEPPED),
+        }
+    } else {
+        crate::clock::set_realtime(value);
+        (value, abi::clock::STEPPED)
+    };
     let seconds = nanoseconds / 1_000_000_000;
     #[cfg(target_arch = "x86_64")]
     let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
@@ -2481,7 +2506,7 @@ pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
         name,
         rtc.map_or(alloc::string::String::from("nothing"), |seconds| alloc::format!("{} UTC", kernel64::rtc::Date::from_unix_seconds(seconds)))
     );
-    Ok(0)
+    Ok(answer)
 }
 
 /// KERNEL_DUMP (K222): every CPU's and thread's state to the log -
