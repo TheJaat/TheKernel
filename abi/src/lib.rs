@@ -520,6 +520,9 @@ pub mod call {
     /// page at `offset` of a paged object becomes a copy of the page at
     /// `page` in the caller's memory, and whoever waits for it runs on.
     /// Nothing if it is there already. Needs WRITE.
+    /// A `page` of 0 (K294): the pager cannot have that page - the one
+    /// waiting for it is ended, "a page lost", and it is asked for again
+    /// at its next touch. Nothing if nobody asked for it.
     pub const MEMORY_SUPPLY: u64 = 66;
     /// memory_compose(pieces, count) - a new memory object made of pages
     /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -

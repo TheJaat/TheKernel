@@ -58,6 +58,12 @@ pub enum Page {
     /// waiting for it is ended "out of memory", as at a first touch of
     /// reserved memory, and the page is Missing again.
     Refused,
+    /// Not there; the pager answered that it cannot be had (K294: a
+    /// MEMORY_SUPPLY of no page - swapd's copy unreadable, its file
+    /// gone). The toucher waiting for it is ended "a page lost", not left
+    /// waiting for good, and the page is Missing again: asked for at the
+    /// next touch, should the pager have it by then.
+    Lost,
     /// There.
     Present(PhysAddr),
     /// Being taken out of every mapping and given back (K89, E5): wait.
@@ -182,7 +188,7 @@ impl Paged {
             let mut pages = self.pages.lock();
             let slot = &mut pages[n as usize];
             match slot {
-                Page::Fresh | Page::Missing | Page::Asked | Page::Refused => {
+                Page::Fresh | Page::Missing | Page::Asked | Page::Refused | Page::Lost => {
                     *slot = Page::Present(frame);
                     true
                 }
@@ -278,12 +284,45 @@ impl Paged {
                 pages[n as usize] = Page::Evicting(frame);
                 Some(frame)
             }
-            Some(Page::Missing | Page::Refused) => {
+            Some(Page::Missing | Page::Refused | Page::Lost) => {
                 pages[n as usize] = Page::Fresh;
                 None
             }
             _ => None,
         }
+    }
+
+    /// The pager's "cannot be had" for page `n` (K294): Lost if it was
+    /// asked for, and its waiters woken; nothing otherwise (there by now,
+    /// or not asked: no toucher waits on it).
+    pub fn lose(&self, n: u64) -> Result<(), abi::Error> {
+        if n >= self.pages() {
+            return Err(abi::Error::InvalidArgument);
+        }
+        let lost = {
+            let mut pages = self.pages.lock();
+            let asked = pages[n as usize] == Page::Asked;
+            if asked {
+                pages[n as usize] = Page::Lost;
+            }
+            asked
+        };
+        if lost {
+            self.changed.wake_all();
+        }
+        Ok(())
+    }
+
+    /// The toucher's half of a Lost page: Missing again, and true - the
+    /// toucher is to be ended. False if someone else took it first, or
+    /// the page came meanwhile.
+    pub fn take_loss(&self, n: u64) -> bool {
+        let mut pages = self.pages.lock();
+        let lost = pages.get(n as usize) == Some(&Page::Lost);
+        if lost {
+            pages[n as usize] = Page::Missing;
+        }
+        lost
     }
 
     /// The toucher's half of a Refused page: Missing again (asked for

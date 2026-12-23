@@ -1228,6 +1228,8 @@ pub enum Fault {
     OverLimit(u64, u64),
     /// Reserved, but the machine has no frame left.
     NoMemory,
+    /// Its pager said the page cannot be had (K294): ended, said so.
+    Lost,
 }
 
 /// A user-mode access to `address` (a write if `write`) found no page.
@@ -1505,6 +1507,11 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             let account = object.account();
             return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
         }
+        // Its pager cannot give it back (K294): ended, and said why - not
+        // left waiting for an answer that will not come.
+        if paged.take_loss(n) {
+            return Some(Fault::Lost);
+        }
         // Asked before in this fault, and Missing again: given back for
         // want of a frame (supply). Asked again only after a tick and
         // reclaim's turn while memory is short, so that toucher and
@@ -1541,7 +1548,7 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
 }
 
 /// Kills the current process for a page it could not have - the fault
-/// handlers' answer to OverLimit and NoMemory.
+/// handlers' answer to OverLimit, NoMemory and Lost (K294).
 pub fn out_of_memory(fault: Fault) -> ! {
     match fault {
         Fault::OverLimit(used, limit) => {
@@ -1551,6 +1558,7 @@ pub fn out_of_memory(fault: Fault) -> ! {
                 format_args!("killed: out of memory - {} MiB used, its limit is {} MiB", mib(used), mib(limit)),
             )
         }
+        Fault::Lost => end_current(abi::KILLED, format_args!("killed: a page of its memory was lost - its pager could not give it back")),
         _ => end_current(abi::KILLED, format_args!("killed: out of memory - the machine has none left")),
     }
 }
@@ -3824,6 +3832,10 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
                 return Err(Refused::Error(Error::OutOfMemory));
             }
             Fault::NoMemory => return Err(Refused::NoFrame),
+            // A page its pager cannot give back (K294): the call fails,
+            // as for an address that cannot be read - not ended here,
+            // for the reason above.
+            Fault::Lost => return Err(Refused::Error(Error::BadAddress)),
         },
     };
     if !translation.flags.contains(needed) {

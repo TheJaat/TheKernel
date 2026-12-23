@@ -1947,6 +1947,13 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64) -> Result<u64, Erro
     if offset % size != 0 {
         return Err(Error::InvalidArgument);
     }
+    // No page: the pager cannot have it (K294) - its toucher is ended
+    // and told, not left waiting. (Before K294 a 0 was InvalidArgument,
+    // as any unreadable address: a pager may try it and fall back.)
+    if page == 0 {
+        paged.lose(offset / size)?;
+        return Ok(0);
+    }
     let bytes = process::copy_from_user(page, size)?;
     // Room first, if memory is short: pages of other paged objects
     // given back (K89), so that this one has a frame.
