@@ -60,6 +60,12 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     # images-1: a kept program image is never started once its file has
     # changed (the check says the exit statuses it saw).
     grep -aE 'schedbench: images: failed' "$T" && fail "images-1: a rewritten program file did not run its new contents (or could not be checked)"
+    # k212-shared-images-1: a second spawner is given the file service's
+    # image of a program its parent started (the test disk is TaajFS,
+    # whose service keeps them) - every one of the three, all four starts;
+    # and one told not to ask reads the file, then starts from its own.
+    [ "$(grep -acE 'schedbench: images: a second spawner, the file service.s image: .*\(the file service.s image 4, its own kept 0\)' "$T")" -eq 3 ] || fail "k212-shared-images-1: a second spawner was not given the file service's image"
+    [ "$(grep -acE 'schedbench: images: a second spawner, reading itself: .*\(the file service.s image 0, its own kept 3\)' "$T")" -eq 3 ] || fail "k212-shared-images-1: a second spawner told not to ask the file service did not read and keep the file"
     # K253: every check of the real-time calls says what failed.
     # K251's Linux comparison: two pipes between two threads.
     grep -aE 'schedbench: pipe not measured' "$T" && fail "a byte could not go there and back through two pipes"
@@ -113,6 +119,12 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
         # K212's step 1: the start taken apart (schedbench.c says how).
         steps=$(grep -aEo 'spawn steps: find [0-9]+ us, read [0-9]+ us, call [0-9]+ us \(init and kernel at least -?[0-9]+ us\), call to waitpid [0-9]+ us; with a pipe: call [0-9]+ us, to the child.s main [0-9]+ us, exit to waitpid [0-9]+' "$T" | head -1 | grep -Eo -- '-?[0-9]+')
         echo "spawn_steps_us=$(echo $steps | awk '{print $1 "/" $2 "/" $4 "/" $5 " - piped " $7 "/" $8}')"
+        # k212-shared-images-1: a second spawner's first start - given the
+        # file service's image, and reading the file itself (as before) -
+        # each the median of three; and its fourth start (the file
+        # service's image again / its own kept image).
+        med() { grep -aEo "second spawner, $1: first start [0-9]+ us, fourth [0-9]+" "$T" | grep -Eo '[0-9]+' | sed -n "$2~2p" | sort -n | sed -n 2p; }
+        echo "second_us=$(med 'the file service.s image' 1)/$(med 'reading itself' 1); fourth $(med 'the file service.s image' 2)/$(med 'reading itself' 2)"
         echo "wake_us=$(v 'wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+' 1)/$(v 'wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+' 3)/$(v 'wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+' 4)"
         echo "scale1_ms=$(v 'scale 1 thread [0-9]+' 2)"
         echo "scale4=$(grep -aEo 'scale 4 threads [0-9]+ ms, [0-9]+\.[0-9]+ times' "$T" | grep -Eo '[0-9]+\.[0-9]+')"
@@ -142,6 +154,7 @@ rows = [("CPUs", "cpus", ""), ("yield (a switch)", "yield_ns", " ns"),
         ("a sleep already over: median/99%", "gone_ns", " ns"), ("hand-off, one way", "handoff_ns", " ns"),
         ("thread made and joined", "create_us", " us"), ("program started and waited for", "spawn_us", " us"),
         ("... find/read/init and kernel/to waitpid - piped: to main/exit to waitpid", "spawn_steps_us", " us"),
+        ("a second spawner's first start, given the file service's image/reading itself; its fourth", "second_us", " us"),
         ("wake-to-run: median/99%/worst", "wake_us", " us"), ("arithmetic, 1 thread", "scale1_ms", " ms"),
         ("... on 4 threads: speed-up", "scale4", "x"), ("... on 8 threads: speed-up", "scale8", "x"),
         ("4 busy programs, 2 s: CPU each", "fair_cpu_ms", " ms"),
