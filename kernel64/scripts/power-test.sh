@@ -88,8 +88,13 @@ if [ "$MODE" = x86 ]; then
     # rest: the file must be gone at once (shell-17).
     boot pc-off 60 "$(keys 'write /.sh_history typed-by-mistake') ret ~ $(keys 'history -c') ret ~ $(keys 'write saved before-off') ret ~ $TERM_TRAP ret ~ $(keys 'forever sleep &') ret ~ $(keys 'poweroff') ret" "-acpitable file=$LOG.pts.aml" "$DISK.off" &
     # "/": wait for the second boot's keyboard driver - the boot script
-    # would otherwise end QEMU before the machine has started again.
-    boot pc-reboot 60 "$(keys 'reboot') ret /" "-action reboot=reset" &
+    # would otherwise end QEMU before the machine has started again. Then
+    # the second boot's shell, which the check below asks for: it says
+    # ready well after kbd - once settingsd has answered the terminal
+    # (term-wait-1 waits up to 5 s) and the window's opening has played.
+    # Ended 0.6 s after kbd's line, as it was, a boot whose settingsd took
+    # 470 ms lost the shell's line (m5-boot-1, bug 15).
+    boot pc-reboot 60 "$(keys 'reboot') ret / next:[shell],ready" "-action reboot=reset" &
     boot pc-none 40 "$(keys 'poweroff') ret ~ $(keys 'echo still here') ret ~" "-machine pc,acpi=off" &
     # K15: the power button, pressed through QEMU's monitor once power
     # has armed it - the PIIX4 raises the SCI, as a PC's button would.
@@ -103,7 +108,7 @@ if [ "$MODE" = x86 ]; then
     # not give up" (the second night, entry 156). So: that line first.
     GAVE_UP="see:ahci,ended,(code,5),5,times,in,30,s,-,giving,up,on,it"
     boot q35-off 90 "$GAVE_UP $(keys 'poweroff') ret" "$Q35" &
-    boot q35-reboot 120 "$GAVE_UP $(keys 'reboot') ret /" "$Q35 -action reboot=reset" &
+    boot q35-reboot 120 "$GAVE_UP $(keys 'reboot') ret / next:[shell],ready" "$Q35 -action reboot=reset" &
     wait
 
     # The kernel's part: what it found, and handed on.
