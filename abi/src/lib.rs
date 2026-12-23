@@ -5009,6 +5009,10 @@ pub mod nic {
     /// The card cuts a TCP segment longer than a frame into frames of
     /// a HINT's `segment` bytes of data (TSO).
     pub const OFFLOAD_SEGMENT: u8 = 4;
+    /// With OFFLOAD_SEGMENT (K228 step 2): a segment to cut up sent
+    /// through the rings (LISTEN_RING) may be SEGMENTED_LARGE bytes long,
+    /// not only SEGMENTED_MAX. Through messages it stays SEGMENTED_MAX.
+    pub const OFFLOAD_SEGMENT_LARGE: u8 = 8;
     /// Bytes of a frame, with more to come.
     pub const PART: u8 = 2;
     /// The last bytes of a frame - or all of it.
@@ -5095,6 +5099,11 @@ pub mod nic {
     /// The longest frame a HINT with a segment may come with: a TCP
     /// segment of up to 16 KiB of data and its headers (K58's TSO).
     pub const SEGMENTED_MAX: usize = 16 * 1024 + FRAME_MAX - 1460;
+    /// The longest frame a HINT with a segment may come with through the
+    /// rings, to a card that says OFFLOAD_SEGMENT_LARGE (K228 step 2):
+    /// 64 KiB less one, headers and all: under Linux's GSO limit (65536),
+    /// and inside IPv4's 65535-byte packet.
+    pub const SEGMENTED_LARGE: usize = 64 * 1024 - 1;
 
     /// Frames through shared rings (K54), in place of messages: `[
     /// LISTEN_RING, types as LISTEN's]` with two handles, the channel
