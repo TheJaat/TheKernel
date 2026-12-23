@@ -2097,6 +2097,34 @@ pub mod startup {
     /// for those two words and two spare: 32, a multiple of 16.
     pub const EXEC_WORDS: u64 = 32;
 
+    /// Not a flag: bits 32 to 39 say where a program's channel to the
+    /// registry is when it was given one among handles of its own order,
+    /// as a service is (its file's grants), not as SERVICES: 1 + its
+    /// startup handle's number, 0 for none (k286-2). For its heap's
+    /// "swap" (K208): `taaj::services()` still reads SERVICES alone, so
+    /// what a service's own code finds there is unchanged. The kernel
+    /// does not read it.
+    pub const NAMES_AT_SHIFT: u32 = 32;
+    pub const NAMES_AT_MASK: u64 = 0xff << NAMES_AT_SHIFT;
+
+    /// The argument's NAMES_AT field for startup handle `handle`; 0 (none)
+    /// if it is past what the field holds.
+    pub const fn names_at(handle: u64) -> u64 {
+        if handle < 255 {
+            (handle + 1) << NAMES_AT_SHIFT
+        } else {
+            0
+        }
+    }
+
+    /// The startup handle the NAMES_AT field of `flags` names, if any.
+    pub const fn names_handle(flags: u64) -> Option<u64> {
+        match (flags & NAMES_AT_MASK) >> NAMES_AT_SHIFT {
+            0 => None,
+            at => Some(at - 1),
+        }
+    }
+
     /// Which of the startup handles flag `flag` stands for (counting
     /// from 0), given the flags a program was started with - if it has
     /// that one at all. Handles come in the order of their flags' bits,
@@ -6765,6 +6793,19 @@ pub mod net {
 
 #[cfg(test)]
 mod tests {
+    /// NAMES_AT (k286-2): a startup handle's number in, the same out;
+    /// none for 0 and for one past the field; clear of every flag.
+    #[test]
+    fn names_at_round_trips_clear_of_the_flags() {
+        use super::startup::{names_at, names_handle, EXEC, GROUP, HANDLES, LOG, NAMES_AT_MASK, SCREEN};
+        for handle in [0, 1, 7, 254] {
+            assert_eq!(names_handle(names_at(handle) | GROUP | EXEC | LOG), Some(handle));
+        }
+        assert_eq!(names_at(255), 0, "past the field: none");
+        assert_eq!(names_handle(GROUP | EXEC | HANDLES | SCREEN), None);
+        assert_eq!(NAMES_AT_MASK & (GROUP | EXEC | HANDLES | LOG | SCREEN), 0);
+    }
+
     #[test]
     fn a_pci_route_round_trips() {
         use crate::device::{at_root, at_root_of, route, route_of};
