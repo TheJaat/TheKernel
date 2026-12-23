@@ -1147,14 +1147,17 @@ fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Resu
     let first = (start - at) / PAGE_SIZE;
     let mut freed = 0;
     for n in first..first + length / PAGE_SIZE {
-        // A page on its way in (Asked: its pager's answer would put the
-        // old bytes back after this returned) or out (Evicting: it would
-        // end Missing, its stored copy asked for again) is waited out
-        // first, as a toucher waits, then discarded (K291): zero at its
-        // next touch, whatever was in flight. A wait cut short (a kill,
-        // a signal) ends the discard there, Interrupted: the pages before
-        // it are discarded, this one and those after are not.
-        if !paged.changed.wait_while(|| matches!(paged.page(n), crate::memory_object::Page::Asked | crate::memory_object::Page::Evicting(_))) {
+        // A page on its way out (Evicting: it would end Missing, its
+        // stored copy asked for again) is waited out first, as a toucher
+        // waits - an eviction always ends - then discarded (K291): zero
+        // at its next touch. One on its way in (Asked) is not waited for:
+        // its pager may be gone (the review of k291-1: a wait for ever,
+        // under the heap's lock) - `begin_discard` makes it Fresh, and
+        // the pager's answer, if it comes, is passed over. A wait cut
+        // short (a kill, a signal) ends the discard there, Interrupted:
+        // the pages before it are discarded, this one and those after
+        // are not.
+        if !paged.changed.wait_while(|| matches!(paged.page(n), crate::memory_object::Page::Evicting(_))) {
             if let Some(account) = object.account() {
                 account.uncharge(freed);
             }
@@ -3770,8 +3773,13 @@ fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl
     // the pager may have to be asked, and asking waits.
     if pager && crate::reclaim::any_paged() {
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
-            if let Some(Fault::NoMemory) = paged_fault(&process, page) {
-                return Err(Refused::NoFrame);
+            match paged_fault(&process, page) {
+                Some(Fault::NoMemory) => return Err(Refused::NoFrame),
+                // Its pager cannot give it back (K294): the call fails,
+                // as for an address that cannot be read - here, where it
+                // is known, not later by way of a page found missing.
+                Some(Fault::Lost) => return Err(Refused::Error(Error::BadAddress)),
+                _ => {}
             }
         }
     }
@@ -3832,9 +3840,9 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
                 return Err(Refused::Error(Error::OutOfMemory));
             }
             Fault::NoMemory => return Err(Refused::NoFrame),
-            // A page its pager cannot give back (K294): the call fails,
-            // as for an address that cannot be read - not ended here,
-            // for the reason above.
+            // `fill` gives no Lost (a paged object's page is `paged_fault`'s,
+            // above in `user_pages`, which fails the call for it); here
+            // for the match's sake, failing the call as there.
             Fault::Lost => return Err(Refused::Error(Error::BadAddress)),
         },
     };

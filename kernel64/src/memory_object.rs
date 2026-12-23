@@ -61,8 +61,10 @@ pub enum Page {
     /// Not there; the pager answered that it cannot be had (K294: a
     /// MEMORY_SUPPLY of no page - swapd's copy unreadable, its file
     /// gone). The toucher waiting for it is ended "a page lost", not left
-    /// waiting for good, and the page is Missing again: asked for at the
-    /// next touch, should the pager have it by then.
+    /// waiting for good, and the page is Missing again (`take_loss`):
+    /// asked for at the next touch. If that toucher was ended first, by
+    /// something else, the page stays Lost and the next toucher is ended
+    /// at once, unasked - the loss is lasting, as swapd says it is.
     Lost,
     /// There.
     Present(PhysAddr),
@@ -147,7 +149,10 @@ impl Paged {
         if n >= self.pages() || bytes.len() != PAGE_SIZE as usize {
             return Err(abi::Error::InvalidArgument);
         }
-        if matches!(self.page(n), Page::Present(_) | Page::Evicting(_)) {
+        // There already; or Fresh in a ZERO object - never asked for, so
+        // an answer to it is stale: one asked for before a discard made
+        // it Fresh (K291), whose old bytes must not come back.
+        if matches!(self.page(n), Page::Present(_) | Page::Evicting(_)) || (self.zero && self.page(n) == Page::Fresh) {
             return Ok(());
         }
         if account.is_some_and(|account| !account.charge(1)) {
@@ -194,7 +199,14 @@ impl Paged {
             let mut pages = self.pages.lock();
             let slot = &mut pages[n as usize];
             match slot {
-                Page::Fresh | Page::Missing | Page::Asked | Page::Refused | Page::Lost => {
+                // Fresh only in an object without ZERO (the guard in
+                // `ask`): a ZERO object's Fresh page is passed over, as
+                // above, should a discard have come meanwhile.
+                Page::Missing | Page::Asked | Page::Refused | Page::Lost => {
+                    *slot = Page::Present(frame);
+                    true
+                }
+                Page::Fresh if !self.zero => {
                     *slot = Page::Present(frame);
                     true
                 }
@@ -280,22 +292,35 @@ impl Paged {
     /// (K208): its frame if it is there (now Evicting, to be taken out of
     /// every mapping and freed by `end_discard`). A page not there is
     /// Fresh at once - its copy at the pager, if any, never asked for
-    /// again. A page the pager is asked for, or being evicted, stays:
-    /// the caller waits those out first (`process::discard_paged`, K291),
-    /// so one found here came in the meantime.
+    /// again. A page the pager is asked for is Fresh at once too (K291),
+    /// its toucher woken to zero-fill it: the pager's answer, if it ever
+    /// comes, is stale and `supply` passes it over - a discard never waits
+    /// for a pager, which may be gone. A page being evicted stays: the
+    /// caller waits that out first (`process::discard_paged`; an eviction
+    /// always ends), so one found here began in the meantime.
     pub fn begin_discard(&self, n: u64) -> Option<PhysAddr> {
-        let mut pages = self.pages.lock();
-        match pages.get(n as usize).copied() {
-            Some(Page::Present(frame)) => {
-                pages[n as usize] = Page::Evicting(frame);
-                Some(frame)
+        let asked = {
+            let mut pages = self.pages.lock();
+            match pages.get(n as usize).copied() {
+                Some(Page::Present(frame)) => {
+                    pages[n as usize] = Page::Evicting(frame);
+                    return Some(frame);
+                }
+                Some(Page::Missing | Page::Refused | Page::Lost) => {
+                    pages[n as usize] = Page::Fresh;
+                    false
+                }
+                Some(Page::Asked) => {
+                    pages[n as usize] = Page::Fresh;
+                    true
+                }
+                _ => false,
             }
-            Some(Page::Missing | Page::Refused | Page::Lost) => {
-                pages[n as usize] = Page::Fresh;
-                None
-            }
-            _ => None,
+        };
+        if asked {
+            self.changed.wake_all();
         }
+        None
     }
 
     /// The pager's "cannot be had" for page `n` (K294): Lost if it was
