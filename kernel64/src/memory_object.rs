@@ -268,7 +268,9 @@ impl Paged {
     /// (K208): its frame if it is there (now Evicting, to be taken out of
     /// every mapping and freed by `end_discard`). A page not there is
     /// Fresh at once - its copy at the pager, if any, never asked for
-    /// again. A page the pager is asked for, or being evicted, stays.
+    /// again. A page the pager is asked for, or being evicted, stays:
+    /// the caller waits those out first (`process::discard_paged`, K291),
+    /// so one found here came in the meantime.
     pub fn begin_discard(&self, n: u64) -> Option<PhysAddr> {
         let mut pages = self.pages.lock();
         match pages.get(n as usize).copied() {

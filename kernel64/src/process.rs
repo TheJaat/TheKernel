@@ -1147,6 +1147,19 @@ fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Resu
     let first = (start - at) / PAGE_SIZE;
     let mut freed = 0;
     for n in first..first + length / PAGE_SIZE {
+        // A page on its way in (Asked: its pager's answer would put the
+        // old bytes back after this returned) or out (Evicting: it would
+        // end Missing, its stored copy asked for again) is waited out
+        // first, as a toucher waits, then discarded (K291): zero at its
+        // next touch, whatever was in flight. A wait cut short (a kill,
+        // a signal) ends the discard there, Interrupted: the pages before
+        // it are discarded, this one and those after are not.
+        if !paged.changed.wait_while(|| matches!(paged.page(n), crate::memory_object::Page::Asked | crate::memory_object::Page::Evicting(_))) {
+            if let Some(account) = object.account() {
+                account.uncharge(freed);
+            }
+            return Some(Err(Error::Interrupted));
+        }
         let Some(frame) = paged.begin_discard(n) else { continue };
         // A mapping made since the look above may hold the page, as for
         // an eviction (evict-race-1): looked at again.
