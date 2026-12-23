@@ -13,12 +13,29 @@
 #   SH       (in the environment) the sh program, for sh -c
 #
 # The disk: /bin/netsurf, /bin/sh; its resources in /share/netsurf (the second
-# place it looks, NETSURF_FB_RESPATH); the page /www/t.html - a heading,
-# an orange block of 200 x 100 by CSS, a paragraph and a link. The
+# place it looks, NETSURF_FB_RESPATH); the fonts in /fonts, as
+# tools/put-fonts.sh puts them on every disk with a desktop; the page
+# /www/t.html - a heading, an orange block of 200 x 100 by CSS, a
+# paragraph and a link, and a line in bold, in italic, in monospace, in
+# serif and in Chinese. The
 # shell's programs get no environment yet, so sh -c gives NetSurf its
 # two settings: where to write the screen (NSFB_TAAJ_DUMP) and when to
-# stop (NSFB_TAAJ_SECONDS). The screen goes to the disk, not /tmp, to be
+# stop (NSFB_TAAJ_SECONDS). NSFB_TAAJ_DUMP is also what keeps the
+# surface headless: without it (or NSFB_TAAJ_HEADLESS) it opens a window
+# (k235-window-1; netsurf-window-test.sh tests that), and sh -c's names
+# have none. The screen goes to the disk, not /tmp, to be
 # taken off it after; netsurf-check.py checks it.
+#
+# The text (k235-fonts-1) is TheTaaJ's TrueType rasteriser's, through
+# libc's taaj/font.h (ports/netsurf/taaj-font.c): NetSurf says so at its
+# start, and says each font it reads from /fonts when it first wants it.
+# The page's text is sans-serif, CSS's default (k235-fonts-2): DejaVu
+# Sans from /fonts/sans, its bold face for the heading (h1 is bold), its
+# oblique one for the italic; DejaVu Serif from /fonts/serif for the
+# serif; the code in the built-in DejaVu Sans Mono; Noto Sans CJK for
+# the Chinese. netsurf-check.py
+# then finds the heading anti-aliased: grey levels between the text's
+# black and the page's white, which the built-in bitmap font never has.
 set -u
 ARCH=$1
 IMAGE=$2
@@ -48,6 +65,7 @@ cat > "$WORK/t.html" <<'EOF'
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <title>TheTaaJ test page</title>
 <style>
 body { background: #ffffff; color: #000000; margin: 8px; }
@@ -59,6 +77,7 @@ h1 { font-size: 24px; }
 <h1>NetSurf on TheTaaJ</h1>
 <div id="block"></div>
 <p>A paragraph below the block, and <a href="t.html">a link</a>.</p>
+<p><b>Bold</b>, <i>italic</i>, <code>code</code>, <span style="font-family: serif">serif</span> and 中文.</p>
 </body>
 </html>
 EOF
@@ -69,8 +88,9 @@ directory() {
     "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null 2>&1 || true
 }
 rm -f "$DISK"
-# 16 MiB: NetSurf (3 MB), its resources, the screen it writes (1.4 MB).
-"$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+# 24 MiB: NetSurf (4 MB), its resources, the fonts (8.1 MB), the screen
+# it writes (1.4 MB).
+"$TFSTOOL" mkfs "$DISK" 6144 > /dev/null && truncate -s 24M "$DISK" || fail "cannot make the disk"
 directory bin
 put bin/netsurf "$NETSURF"
 put bin/sh "$SH"
@@ -79,6 +99,7 @@ directory share/netsurf
 for file in "$RES"/*; do
     put "share/netsurf/$(basename "$file")" "$file"
 done
+TFSTOOL="$TFSTOOL" "$ROOT/tools/put-fonts.sh" "$DISK" > /dev/null || fail "cannot put the fonts on the disk"
 directory www
 put www/t.html "$WORK/t.html"
 directory out
@@ -91,6 +112,14 @@ said '\[shell\] line: "sh -c ' "the keys did not reach the shell"
 said '\[shell\] line: "echo done"' "the shell did not get its keys back"
 grep -aE 'netsurf.*(exited with code [1-9]|ended by signal)' "$LOG" && fail "NetSurf did not end well"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
+said '\[netsurf\] fonts: TrueType' "NetSurf did not start its TrueType fonts (ports/netsurf/taaj-font.c)"
+said '\[netsurf\] fonts: TrueType.*, 4 sans-serif faces from /fonts/sans, 2 serif from /fonts/serif' "NetSurf did not find DejaVu Sans and DejaVu Serif in /fonts/sans and /fonts/serif"
+said '\[netsurf\] font /fonts/sans/DejaVuSans\.ttf loaded' "DejaVu Sans was not read for the page's text (sans-serif, the default)"
+said '\[netsurf\] font /fonts/sans/DejaVuSans-Bold\.ttf loaded' "DejaVu Sans Bold was not read for the heading"
+said '\[netsurf\] font /fonts/sans/DejaVuSans-Oblique\.ttf loaded' "DejaVu Sans Oblique was not read for the italic"
+said '\[netsurf\] font /fonts/serif/DejaVuSerif\.ttf loaded' "DejaVu Serif was not read for the serif"
+said '\[netsurf\] font /fonts/NotoSansCJK-Regular\.ttf loaded' "the Chinese font was not read from /fonts for the Chinese"
+grep -a '\[netsurf\] font .*left out' "$LOG" && fail "a font in /fonts was left out"
 "$TFSTOOL" get "$DISK" out/screen.ppm > "$WORK/screen.ppm" 2> /dev/null \
     || fail "NetSurf wrote no screen to /out/screen.ppm"
 python3 -I "$HERE/netsurf-check.py" "$WORK/screen.ppm" || fail "the page was not drawn as laid out (screen: $WORK/screen.ppm)"
