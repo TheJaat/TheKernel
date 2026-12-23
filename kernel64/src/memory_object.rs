@@ -126,6 +126,12 @@ impl Paged {
         let mut pages = self.pages.lock();
         match pages.get(n as usize) {
             Some(Page::Missing) => {}
+            // Fresh is a ZERO object's alone (made so, or discarded): the
+            // toucher zero-fills it and never asks. One in another object
+            // would be asked for as missing - not left Fresh, which the
+            // toucher's loop would find again and again for ever, spinning
+            // (k208-zero-1's "Not done": unreachable today, a guard).
+            Some(Page::Fresh) if !self.zero => {}
             Some(_) => return Ok(()),
             None => return Err(abi::Error::InvalidArgument),
         }
