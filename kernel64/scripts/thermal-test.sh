@@ -59,7 +59,13 @@
 #   boot 8: a battery at 3%, discharging, no mains (battery-critical-1,
 #           K17/K246): power warns, asks init to hibernate 30 s on (it
 #           cannot: nobody logged in), and 30 s after that switches off
-#           through init - `power.critical` at its default.
+#           through init - `power.critical` at its default;
+#   boot 9: a battery that notifies (battery-trip-1, K17): its _BST
+#           drains 1000 mWh a read from 30000 of 45000 down to 26000, and
+#           its _BTP keeps the trip power sets - the charge's next step
+#           (60 %, 27000 mWh). When the charge falls under it, _BST does
+#           Notify (BAT0, 0x80), as firmware does: power must set the
+#           trip, take the Notify, and set the next (55 %).
 set -u
 ISO=$1
 DISK=$2
@@ -68,7 +74,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -84,6 +90,7 @@ python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 || fail "the lid SSDT co
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
+python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
@@ -226,7 +233,25 @@ asked=$(grep -n 'battery critical: 3% - asking init' "$LOG.8" | head -1 | cut -d
 off=$(grep -n 'battery critical: 3% - switching off' "$LOG.8" | head -1 | cut -d: -f1)
 [ "$warned" -lt "$asked" ] && [ "$asked" -lt "$off" ] || fail "the flat battery's steps came out of order"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8"; do
+echo "Booting on a battery that notifies at its trip (log: $LOG.9)..."
+STEPS="see~~:notify,at,24750 ~ $(keys 'poweroff') ret"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
+# Each read drains 1000: the first says 29000 (64 %), and the trip is
+# set where the reading next moves - under 60 %.
+has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 64%, 29000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the notifying battery was not read"
+has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 27000 mWh \(_BTP: the next step, 60%\)$' "power did not set the battery's trip (_BTP)"
+# Under it (26000): the table's _BST notified - which it does only when
+# a trip was stored, so _BTP really was run - and power took it.
+has "$LOG.9" '^\[power\] battery: the firmware notifies a battery.s or an adapter.s change - read at once' "power did not take the battery's Notify"
+has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 57%, 26000 of 45000 mWh' "the battery under its trip was not read"
+has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 24750 mWh \(_BTP: the next step, 55%\)$' "power did not set the next trip"
+set_at=$(grep -an 'notify at 27000 mWh' "$LOG.9" | head -1 | cut -d: -f1)
+told_at=$(grep -an 'the firmware notifies a battery' "$LOG.9" | head -1 | cut -d: -f1)
+[ -n "$set_at" ] && [ -n "$told_at" ] && [ "$set_at" -lt "$told_at" ] || fail "the battery notified before its trip was set"
+[ "$(text "$LOG.9" | grep -ac 'notify at 27000 mWh')" = 1 ] || fail "the same trip was set more than once"
+text "$LOG.9" | grep -aq '_BTP) failed' && fail "the battery's _BTP failed"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
 echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart"
