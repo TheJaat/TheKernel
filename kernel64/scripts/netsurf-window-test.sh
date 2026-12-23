@@ -10,7 +10,9 @@
 #   DISK     the disk to make and boot with
 #   NETSURF  tools/build-netsurf.sh's program, RES its resources
 #
-# The disk: /bin/netsurf, its resources in /share/netsurf, and the page
+# The disk: /bin/netsurf, its resources in /share/netsurf, the fonts in
+# /fonts (k235-fonts-2: NetSurf draws in DejaVu Sans from /fonts/sans,
+# and says so), and the page
 # /www/w.html - a heading, an orange block of 200 x 100 by CSS 120
 # pixels below it, a paragraph with a link, and 2000 pixels more so that
 # the page can scroll. In the terminal, `netsurf -w 640 -h 480
@@ -23,7 +25,8 @@
 # screen; two or three screens a step, the first that passes, since a
 # frame may follow the line or key it waits on):
 #   1. once NetSurf says "a page loaded": the block solid at its size,
-#      white beside it, the heading above it;
+#      white beside it, the heading above it, anti-aliased (TrueType:
+#      grey levels, which the built-in bitmap font has not);
 #   2. Down (a key down and up, Linux's 108 to NSFB_KEY_DOWN): the block
 #      exactly 100 pixels higher - the page scrolled;
 #   3. Alt+F8, Left, Enter (the window manager's resize by keys, as in
@@ -98,8 +101,11 @@ directory() {
     "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null 2>&1 || true
 }
 rm -f "$DISK" "$LOG".[123]*.ppm "$LOG".[123].check "$LOG".[123].this
-# 16 MiB: NetSurf (3 MB) and its resources.
-"$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+# 24 MiB: NetSurf (4 MB), its resources, and /fonts (8.1 MB: put by
+# tools/put-fonts.sh, as on every disk with a desktop - k235-fonts-2, so
+# that the text is TrueType, DejaVu Sans, as a user's is).
+"$TFSTOOL" mkfs "$DISK" 6144 > /dev/null && truncate -s 24M "$DISK" || fail "cannot make the disk"
+TFSTOOL="$TFSTOOL" "$ROOT/tools/put-fonts.sh" "$DISK" > /dev/null || fail "cannot put the fonts on the disk"
 directory bin
 put bin/netsurf "$NETSURF"
 directory share
@@ -126,6 +132,9 @@ grep -aq 'nsfb taaj: no window' "$LOG" && fail "$(grep -a 'nsfb taaj: no window'
 said '\[netsurf\] a window of 640x480' "NetSurf did not open its window"
 said '\[display\] window [0-9]+ "NetSurf" opened, 640x480' "the display did not open NetSurf's window at 640x480"
 said '\[netsurf\] a page loaded' "NetSurf did not say the page loaded"
+said '\[netsurf\] fonts: TrueType.*, 4 sans-serif faces from /fonts/sans, 2 serif from /fonts/serif' "NetSurf did not start its TrueType fonts with DejaVu Sans and Serif from /fonts (k235-fonts-2)"
+grep -a '\[netsurf\] font .*left out' "$LOG" && fail "a font in /fonts was left out"
+said '\[netsurf\] font /fonts/sans/DejaVuSans-Bold\.ttf loaded' "DejaVu Sans Bold was not read for the heading"
 FIRST=$(check first 1) || { echo "$FIRST"; exit 1; }
 echo "$FIRST" | sed '$d'
 AT=$(echo "$FIRST" | tail -n 1)

@@ -17,7 +17,10 @@ pictures: every #e01a7a pixel is in one solid 160 x 120 rectangle - the
           block's line falls) the JPEG's 37 x 29 pixels, within a mean
           of 8 levels of libjpeg's (the crate's own test holds it to 2;
           this allows for the screen's colour depth) and none more than
-          64 off; prints where each is.
+          64 off; and the paragraph below them anti-aliased - at least
+          GREYS_MIN grey levels in GREY_PIXELS_MIN pixels in the 70
+          pixels below the JPEG (k235-fonts-2: TrueType, not the bitmap
+          font); prints where each is.
 refused:  no #e01a7a pixels at all (fewer than 16, for a cursor): the
           page was not shown - NetSurf's error page is.
 
@@ -28,6 +31,15 @@ import sys
 PINK = (0xE0, 0x1A, 0x7A)
 PNG = (160, 120)
 PHOTO = (37, 29)
+# Anti-aliased text (k235-fonts-2, as netsurf-check.py): TheTaaJ's
+# TrueType glyphs blended onto the page leave grey levels between the
+# text's black and the page's white; the built-in bitmap font draws
+# each pixel all or nothing. A grey here is a pixel whose channels are
+# within 12 of each other (the screen's depth may round them apart), by
+# its mean, from 16 to 239 (black and white, rounded, are not greys).
+GREYS_MIN = 8
+GREY_PIXELS_MIN = 30
+TEXT_BAND = 70
 
 
 def fail(why):
@@ -112,6 +124,20 @@ def photo_at(screen, reference, x0, y0):
     return total / (PHOTO[0] * PHOTO[1] * 3), most
 
 
+def greys(screen, xs, ys):
+    """The grey levels in the band, and how many pixels have one."""
+    width, height, pixels = screen
+    levels = {}
+    for y in ys:
+        for x in xs:
+            if 0 <= x < width and 0 <= y < height:
+                at = (y * width + x) * 3
+                p = pixels[at:at + 3]
+                if max(p) - min(p) <= 12 and 16 <= sum(p) // 3 <= 239:
+                    levels[sum(p) // 3] = levels.get(sum(p) // 3, 0) + 1
+    return len(levels), sum(levels.values())
+
+
 def pictures(screen, reference_path):
     with open(reference_path, "rb") as f:
         reference = f.read()
@@ -131,6 +157,12 @@ def pictures(screen, reference_path):
         fail(f"the JPEG is not below the PNG at ({x}, {y}): the nearest match, at ({px}, {py}), is a mean of {mean:.1f} levels off, at most {most}")
     print(f"the PNG: solid {PNG[0]} x {PNG[1]} #e01a7a at ({x}, {y})")
     print(f"the JPEG: {PHOTO[0]} x {PHOTO[1]} at ({px}, {py}), a mean of {mean:.2f} levels from libjpeg's, at most {most}")
+    below = py + PHOTO[1] + 1
+    levels, grey_pixels = greys(screen, range(x, x + 400), range(below, below + TEXT_BAND))
+    if levels < GREYS_MIN or grey_pixels < GREY_PIXELS_MIN:
+        fail(f"the text below the JPEG is not anti-aliased: {levels} grey levels in {grey_pixels} pixels, "
+             f"not {GREYS_MIN} in {GREY_PIXELS_MIN} (the bitmap font, not TrueType?)")
+    print(f"the text below: {levels} grey levels in {grey_pixels} pixels")
 
 
 def refused(screen):

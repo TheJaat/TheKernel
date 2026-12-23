@@ -14,7 +14,10 @@ orange. Every pixel of exactly that colour is the block's, so:
 
 first:    the orange pixels are one solid 200 x 100 rectangle, the page
           beside it (100 pixels to its right, on its rows) is white, and
-          there is dark text above it within the window's width; prints
+          there is dark text above it within the window's width, and
+          that text is anti-aliased - at least GREYS_MIN grey levels in
+          GREY_PIXELS_MIN pixels (k235-fonts-2: TrueType, not the bitmap
+          font); prints
           the block's top-left, "X Y", last;
 scrolled: the same solid block, at (X, Y - 100): the page moved up by
           the 100 pixels one Down key scrolls (the front end's
@@ -30,6 +33,27 @@ import sys
 ORANGE = (0xFF, 0x80, 0x00)
 BLOCK = (200, 100)
 SCROLL = 100
+
+
+# Anti-aliased text (k235-fonts-2, as netsurf-check.py): TheTaaJ's
+# TrueType glyphs blended onto the page leave grey levels between the
+# text's black and the page's white; the built-in bitmap font draws
+# each pixel all or nothing. A grey here is a pixel whose channels are
+# within 12 of each other (the screen's depth may round them apart), by
+# its mean, from 16 to 239 (black and white, rounded, are not greys).
+GREYS_MIN = 8
+GREY_PIXELS_MIN = 30
+
+
+def greys(screen, xs, ys):
+    """The grey levels in the band, and how many pixels have one."""
+    levels = {}
+    for y in ys:
+        for x in xs:
+            p = pixel(screen, x, y)
+            if max(p) - min(p) <= 12 and 16 <= sum(p) // 3 <= 239:
+                levels[sum(p) // 3] = levels.get(sum(p) // 3, 0) + 1
+    return len(levels), sum(levels.values())
 
 
 def fail(why):
@@ -122,8 +146,12 @@ def main():
                    for y in range(max(0, top - 170), max(0, top - 60)) for x in range(left, min(width, left + 400)))
         if dark < 50:
             fail(f"no text above the block at ({left}, {top}): the heading was not drawn ({dark} dark pixels)")
+        levels, grey_pixels = greys(screen, range(left, min(width, left + 400)), range(max(0, top - 170), max(0, top - 60)))
+        if levels < GREYS_MIN or grey_pixels < GREY_PIXELS_MIN:
+            fail(f"the heading above the block at ({left}, {top}) is not anti-aliased: {levels} grey levels in {grey_pixels} pixels, "
+                 f"not {GREYS_MIN} in {GREY_PIXELS_MIN} (the bitmap font, not TrueType?)")
         print(f"netsurf-window-check: the block 200 x 100 at ({left}, {top}), white beside it, "
-              f"{dark} dark pixels of text above")
+              f"{dark} dark pixels of text above, {levels} grey levels in {grey_pixels} pixels")
         print(f"{left} {top}")
     elif args[0] == "scrolled":
         was = (int(args[2]), int(args[3]))

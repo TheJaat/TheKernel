@@ -32,7 +32,9 @@
 #   1. netsurf -w 640 -h 480 http://10.0.2.2:HTTP/start
 #        the redirect followed, the page and its pictures fetched; on the
 #        screen the PNG solid at its size and the JPEG below it within a
-#        few levels of libjpeg's pixels (netsurf-web-check.py pictures);
+#        few levels of libjpeg's pixels, and the paragraph below them
+#        anti-aliased - TrueType, from the disk's /fonts (k235-fonts-2)
+#        (netsurf-web-check.py pictures);
 #        the broken PNG and the 9000 x 9000 one refused, said, and the
 #        page drawn all the same
 #   2. netsurf -w 640 -h 480 https://web.taaj.test:HTTPS/start
@@ -123,8 +125,11 @@ directory() {
     "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null 2>&1 || true
 }
 rm -f "$DISK" "$LOG".[123]*.ppm "$LOG".[123].check "$LOG".[123].this
-# 16 MiB: NetSurf (3.5 MB) and its resources.
-"$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+# 24 MiB: NetSurf (4 MB), its resources, and /fonts (8.1 MB: put by
+# tools/put-fonts.sh, as on every disk with a desktop - k235-fonts-2, so
+# that the text is TrueType, DejaVu Sans, as a user's is).
+"$TFSTOOL" mkfs "$DISK" 6144 > /dev/null && truncate -s 24M "$DISK" || fail "cannot make the disk"
+TFSTOOL="$TFSTOOL" "$ROOT/tools/put-fonts.sh" "$DISK" > /dev/null || fail "cannot put the fonts on the disk"
 directory bin
 put bin/netsurf "$NETSURF"
 directory share
@@ -192,6 +197,9 @@ said "\\[netsurf\\] fetched $PLAIN/photo.jpg: 200, $(wc -c < "$PHOTO.jpg") bytes
 said "\\[netsurf\\] picture $PLAIN/broken.png refused: " "the broken PNG was not refused"
 said "\\[netsurf\\] picture $PLAIN/huge.png refused: larger than the limit" "the 9000 x 9000 PNG was not refused for its size"
 heard "^http GET /photo.jpg 10.0.2.2:$http$" "the server was not asked for the JPEG over http"
+said '\[netsurf\] fonts: TrueType.*, 4 sans-serif faces from /fonts/sans, 2 serif from /fonts/serif' "NetSurf did not start its TrueType fonts with DejaVu Sans and Serif from /fonts (k235-fonts-2)"
+grep -a '\[netsurf\] font .*left out' "$LOG" && fail "a font in /fonts was left out"
+said '\[netsurf\] font /fonts/sans/DejaVuSans\.ttf loaded' "DejaVu Sans was not read for the page's text"
 echo " http:"
 check pictures 1 "$PHOTO.rgb"
 
