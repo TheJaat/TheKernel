@@ -46,7 +46,9 @@
  *             returned. Medians of SPAWNS
  *   images    (images-1) a program file rewritten in place, the same
  *             size, runs its new contents: libc keeps the files it has
- *             read, and must not start a kept one that has changed
+ *             read, and must not start a kept one that has changed; and
+ *             (k212-shared-images-1) a second spawner's starts of the
+ *             same file, given the file service's image, and read itself
  *   load PATH [ARGS...]   (by hand, K265) how long a big program's file
  *             takes to read, and to start and finish with ARGS
  *   wake      wake-to-run latency: the time from pthread_cond_signal to
@@ -507,6 +509,9 @@ const volatile char images_marker[] = "images-marker-A";
  * become no check. */
 #ifndef __linux__
 unsigned long long __taaj_spawn_images_hits(void);
+/* k212-shared-images-1: starts given the file service's image of the
+ * program (one for every spawner), not read by this process. */
+unsigned long long __taaj_spawn_images_shared(void);
 #endif
 
 static int marker(void)
@@ -514,20 +519,31 @@ static int marker(void)
     return images_marker[sizeof images_marker - 2] == 'B' ? 12 : 11;
 }
 
+#define SECOND_SPAWNERS 3
+/* Each second spawner's starts: the first, and the fourth - by then
+ * whatever a process sets up at its first path requests (its private
+ * root, j115-13, after three) is done in both kinds alike. */
+#define SECOND_STARTS 4
+
 #ifndef __linux__ /* images' helpers: TheTaaJ's check only (above) */
 /* Started, waited for: its exit status (-1 if it could not be), and the
  * time from posix_spawn's call to its return in `took_us`. */
-static int run_copy(long long *took_us)
+static int run_copy_in(char **environment, long long *took_us)
 {
     char *argv[] = {IMAGES_COPY, "marker", NULL};
     pid_t pid;
     int status;
     long long start = now_ns();
-    int failed = posix_spawn(&pid, IMAGES_COPY, NULL, NULL, argv, environ);
+    int failed = posix_spawn(&pid, IMAGES_COPY, NULL, NULL, argv, environment);
     *took_us = (now_ns() - start) / 1000;
     if (failed != 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
         return -1;
     return WEXITSTATUS(status);
+}
+
+static int run_copy(long long *took_us)
+{
+    return run_copy_in(environ, took_us);
 }
 
 static int write_copy(const unsigned char *bytes, size_t size)
@@ -537,6 +553,53 @@ static int write_copy(const unsigned char *bytes, size_t size)
         return -1;
     size_t wrote = fwrite(bytes, 1, size, out);
     return fclose(out) == 0 && wrote == size ? 0 : -1;
+}
+
+/* Starts by this process not read by it: from its own kept image, or
+ * given the file service's (k212-shared-images-1). */
+static unsigned long long served(void)
+{
+    return __taaj_spawn_images_hits() + __taaj_spawn_images_shared();
+}
+
+/* k212-shared-images-1: `images-copy second shared|own` - a second
+ * spawner: a new process, its own cache empty, starting the program its
+ * parent has started already - SECOND_STARTS times. `shared`: as every start is now,
+ * given the file service's image (kept there by the parent's starts).
+ * `own`: with TAAJ_SPAWN_SHARED=0 in the new program's environment, so
+ * libc reads the file itself and keeps it, as every start did before:
+ * the first start is what a second spawner's first start cost, the
+ * later ones from its own kept image. Each kind's starts are a new
+ * process's first to fourth, so the two are measured alike. Each must run
+ * the program (exit status 11). TAAJ_SPAWN_TIMES=1 in the environment
+ * too: libc says each start's steps on stderr. */
+static int second_spawner(const char *mode)
+{
+    int own = strcmp(mode, "own") == 0;
+    long long took[SECOND_STARTS] = {0};
+    int count = 0;
+    while (environ[count] != NULL)
+        count++;
+    char **environment = malloc(((size_t)count + 3) * sizeof *environment);
+    if (environment == NULL)
+        return 1;
+    memcpy(environment, environ, (size_t)count * sizeof *environment);
+    environment[count] = "TAAJ_SPAWN_TIMES=1";
+    environment[count + 1] = own ? "TAAJ_SPAWN_SHARED=0" : NULL;
+    environment[count + 2] = NULL;
+    int ok = 1;
+    for (int i = 0; i < SECOND_STARTS; i++)
+        ok &= run_copy_in(environment, &took[i]) == 11;
+    free(environment);
+    if (!ok) {
+        printf("schedbench: images: failed - a second spawner's start did not run the program\n");
+        return 1;
+    }
+    printf("schedbench: images: a second spawner, %s: first start %lld us, fourth %lld us (the file service's image %llu, "
+           "its own kept %llu)\n",
+           own ? "reading itself" : "the file service's image", took[0], took[SECOND_STARTS - 1], __taaj_spawn_images_shared(),
+           __taaj_spawn_images_hits());
+    return 0;
 }
 #endif
 
@@ -569,28 +632,50 @@ static void bench_images(void)
      * had the new file mapped and the seal was refused, the second). A
      * cache that kept nothing fails here, not only one that kept wrong.
      * After it: the first start must be read, not served, and run B;
-     * then one is served again. Exit statuses must say A, then B. */
+     * then one is served again. Exit statuses must say A, then B.
+     * Since k212-shared-images-1 "served" is either way a start is not
+     * read by this process: its own kept image, or the file service's
+     * (kept there, for every spawner, and forgotten when the file is
+     * written). On TheTaaJ's disks the second is what serves; the first
+     * only where the service keeps no images, or is full. Either way a
+     * stale image runs A after the change. */
     long long first_us = 0, kept_us = 0, changed_us = 0, again_us = 0, took;
-    int statuses_ok = 0, kept = 0, changed_read = 0, kept_again = 0;
+    int statuses_ok = 0, kept = 0, changed_read = 0, kept_again = 0, seconds_ok = 1;
+    unsigned long long shared_before = __taaj_spawn_images_shared();
     if (write_copy(bytes, size) == 0) {
         statuses_ok = run_copy(&first_us) == 11;
         for (int i = 0; i < 3 && !kept; i++) {
-            unsigned long long hits = __taaj_spawn_images_hits();
+            unsigned long long was = served();
             statuses_ok &= run_copy(&took) == 11;
-            if (__taaj_spawn_images_hits() > hits) {
+            if (served() > was) {
                 kept = 1;
                 kept_us = took;
             }
         }
+        /* k212-shared-images-1: second spawners, each a new process
+         * (it says its own line, and fails the check if its starts did
+         * not run the program), the two kinds in turn. Before the change:
+         * they start the same file. */
+        for (int i = 0; i < 2 * SECOND_SPAWNERS; i++) {
+            char *argv[] = {IMAGES_COPY, "second", i % 2 ? "own" : "shared", NULL};
+            pid_t pid;
+            int status;
+            if (posix_spawn(&pid, IMAGES_COPY, NULL, NULL, argv, environ) != 0 || waitpid(pid, &status, 0) != pid ||
+                !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                seconds_ok = 0;
+        }
         at[needle - 1] = 'B';
         if (write_copy(bytes, size) == 0) {
+            /* Not this process's own kept image: it was read, or given
+             * the file service's - which forgot its copy at the write. A
+             * stale one, from either, runs A: the exit status says. */
             unsigned long long hits = __taaj_spawn_images_hits();
             statuses_ok &= run_copy(&changed_us) == 12;
             changed_read = __taaj_spawn_images_hits() == hits;
             for (int i = 0; i < 3 && !kept_again; i++) {
-                hits = __taaj_spawn_images_hits();
+                unsigned long long was = served();
                 statuses_ok &= run_copy(&took) == 12;
-                if (__taaj_spawn_images_hits() > hits) {
+                if (served() > was) {
                     kept_again = 1;
                     again_us = took;
                 }
@@ -601,14 +686,15 @@ static void bench_images(void)
     }
     unlink(IMAGES_COPY);
     free(bytes);
-    if (statuses_ok && kept && changed_read && kept_again)
+    unsigned long long shared = __taaj_spawn_images_shared() - shared_before;
+    if (statuses_ok && kept && changed_read && kept_again && seconds_ok)
         printf("schedbench: images: a program file rewritten in place ran its new contents (posix_spawn: read %lld us, "
-               "kept %lld us, after the change %lld us, kept again %lld us)\n",
-               first_us, kept_us, changed_us, again_us);
+               "kept %lld us, after the change %lld us, kept again %lld us; the file service's image %llu times)\n",
+               first_us, kept_us, changed_us, again_us, shared);
     else
         printf("schedbench: images: failed - right program each time %d, served from a kept image %d, "
-               "read again after the change %d, kept again %d (want 1 1 1 1)\n",
-               statuses_ok, kept, changed_read, kept_again);
+               "read again after the change %d, kept again %d, second spawners %d (want 1 1 1 1 1)\n",
+               statuses_ok, kept, changed_read, kept_again, seconds_ok);
 #endif
 }
 
@@ -1063,6 +1149,10 @@ int main(int argc, char **argv)
         return 0;
     if (argc >= 2 && strcmp(argv[1], "marker") == 0)
         return marker();
+#ifndef __linux__
+    if (argc >= 3 && strcmp(argv[1], "second") == 0)
+        return second_spawner(argv[2]);
+#endif
     if (argc >= 2 && strcmp(argv[1], "stamp") == 0)
         return stamp();
     if (argc >= 3 && strcmp(argv[1], "load") == 0)
