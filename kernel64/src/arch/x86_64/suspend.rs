@@ -557,13 +557,22 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     }
     // SPEC_CTRL and the rest (s3-msrs-1), before anything else runs here.
     mend_msrs(0);
+    // Every function's configuration written back before any other CPU
+    // runs again (suspend-lines-1). A started CPU goes straight back to
+    // the thread it was parked in, and user space has no freezer: a
+    // driver there touched its device while its BARs did not decode -
+    // vconsole, with 4 CPUs, read a status of 0 and an offer of no
+    // features, and init gave up on it after five restarts, its log
+    // lines lost (suspend64-test's boot 3, full-1222). Done here, with
+    // the others still parked, as `pci_to_sleep` was before the sleep:
+    // the same locks, the same one CPU.
+    restore_pci(&mut config, &headers);
     // The other CPUs, one after another, each taking this one's TSC;
     // then the interrupts sent where they went before.
     let back_before = BACK.load(Ordering::Acquire);
     unpark_others(stack);
     let back = BACK.load(Ordering::Acquire) - back_before;
     super::platform::restore_routes(&routes);
-    restore_pci(&mut config, &headers);
     // The MSI-X tables, in the devices' BARs, which the configuration
     // written back does not hold (crate::devices::restore_msix).
     let entries = crate::devices::restore_msix();

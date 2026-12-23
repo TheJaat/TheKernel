@@ -117,6 +117,14 @@ pub static MEMD: &[u8] = program!("memd");
 pub static IMAGED: &[u8] = program!("imaged");
 /// The keyring (K182): keys a program may use, never read.
 pub static KEYD: &[u8] = program!("keyd");
+/// Logging in from another machine (K185, logind-1): whose session an
+/// SSH connection may start, checked again here, never in sshd.
+pub static LOGIND: &[u8] = program!("logind");
+/// The machine's sshd (K185 step 5, sshd-4): a service init starts when
+/// an administrator asks, or at each boot once an administrator kept it
+/// on (sshd-boot-1), with the network and logind's name only. A
+/// user's own sshd (sshd-2's) is the same program, from the disk.
+pub static SSHD: &[u8] = program!("sshd");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -291,6 +299,8 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("memd", MEMD),
     ("imaged", IMAGED),
     ("keyd", KEYD),
+    ("logind", LOGIND),
+    ("sshd", SSHD),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
@@ -354,6 +364,8 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("memd", MEMD),
     ("imaged", IMAGED),
     ("keyd", KEYD),
+    ("logind", LOGIND),
+    ("sshd", SSHD),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),

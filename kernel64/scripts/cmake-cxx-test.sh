@@ -219,6 +219,13 @@ part() { # part NAME: the lines after "== NAME ==", up to the next mark
 has() { # has NAME PATTERN WHY
     part "$1" | grep -aEq "$2" || fail "$3"
 }
+said() { # said NAME: what the programs of part NAME printed, on one line -
+    # the system's own lines ("[process] 149 ... exited", "[shell] ran")
+    # left out, as the serial log can put one between a program's lines
+    # (aarch64-cmake-cxx-test, test64 of 2026-12-22: "one: 2", then the
+    # process's exit, then "three: 1"); a program's line never starts with "["
+    part "$1" | grep -av '^\[' | tr '\n' ' '
+}
 
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
 has version '^TheTaaJ clang version 23\.1\.5' "clang++ --version did not say it is TheTaaJ's clang 23.1.5"
@@ -231,13 +238,13 @@ has build 'Building CXX object CMakeFiles/tally\.dir/tally\.cpp\.o$' "ninja did 
 has build 'Building CXX object CMakeFiles/count\.dir/main\.cpp\.o$' "ninja did not compile main.cpp"
 has build 'Linking CXX static library libtally\.a$' "ninja did not archive libtally.a"
 has build 'Linking CXX executable count$' "ninja did not link count"
-part run | tr '\n' ' ' | grep -aq 'one: 2 three: 1 two: 1 ' || fail "count did not count its words with std::map: $(part run | tr '\n' ' ')"
+said run | grep -aq 'one: 2 three: 1 two: 1 ' || fail "count did not count its words with std::map: $(said run)"
 has run '^caught: no words$' "count did not catch the exception tally threw (libc++abi, libunwind)"
 has ctest '^100% tests passed, 0 tests failed out of 2$' "ctest did not pass both tests"
 has makefiles '^-- Build files have been written to: /proj/mk$' "cmake did not write Makefiles"
 has makefiles 'Linking CXX static library libtally\.a$' "make did not archive libtally.a"
 has makefiles '\[100%\] Built target count$' "make did not build count"
-part makefiles | tr '\n' ' ' | grep -aq 'one: 2 three: 1 two: 1 ' || fail "count, built by make, did not count its words"
+said makefiles | grep -aq 'one: 2 three: 1 two: 1 ' || fail "count, built by make, did not count its words: $(said makefiles)"
 grep -aE '"(cmake|ctest|ninja|make|clang|clang\+\+|ld\.lld|sh)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 

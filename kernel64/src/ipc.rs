@@ -193,7 +193,9 @@ struct Shared {
     /// given back its count when the channel goes. None for the kernel's.
     account: Option<Arc<Account>>,
     /// The ports told when an end becomes ready (K?-port). Taken after
-    /// the channel's state is let go, before a port's.
+    /// the channel's state is let go. No port's lock is taken while it
+    /// is held, and no port dropped: `Port::drop` takes it (deadlock-1,
+    /// see `tell_ports`).
     watches: IrqLock<Vec<Watch>>,
 }
 
@@ -244,16 +246,37 @@ impl Shared {
     }
 
     fn tell_ports(&self, end: usize, what: u64) {
-        let mut watches = self.watches.lock();
-        if watches.is_empty() {
-            return;
-        }
-        // Ports gone since: their bindings with them.
-        watches.retain(|watch| watch.port.strong_count() > 0);
-        for watch in watches.iter().filter(|w| w.end == end && w.what == what) {
-            if let Some(port) = watch.port.upgrade() {
-                port.post(watch.key);
+        // The ports to tell are gathered under `watches` and told after
+        // it is let go (deadlock-1). A watch holds its port weakly, so
+        // telling one takes a strong reference for the while; if the
+        // port's holder closes it meanwhile, that reference is the last,
+        // and dropping it runs `Port::drop` - which takes the `watches`
+        // of every channel the port is bound to, this one among them.
+        // Dropped under this lock, that was the same spinlock twice on
+        // one CPU with interrupts off: the CPU stopped for good, and
+        // every CPU that touched the channel after it (aarch64-keys-test
+        // hung with three CPUs on one channel's `watches`; portrace-test
+        // hangs at once without this). With a port bound to two
+        // channels it could be a cycle as well: telling A dropping a
+        // port bound to B while telling B drops one bound to A. So no
+        // port is posted to or dropped while a channel's `watches` is
+        // held. The Vec is made only when a port is to be told.
+        let ports: Vec<(Arc<Port>, u64)> = {
+            let mut watches = self.watches.lock();
+            if watches.is_empty() {
+                return;
             }
+            // Ports gone since: their bindings with them. (Dropping a
+            // Weak frees at most the memory, never runs `Port::drop`.)
+            watches.retain(|watch| watch.port.strong_count() > 0);
+            watches
+                .iter()
+                .filter(|w| w.end == end && w.what == what)
+                .filter_map(|w| w.port.upgrade().map(|port| (port, w.key)))
+                .collect()
+        };
+        for (port, key) in ports {
+            port.post(key);
         }
     }
 }
@@ -1701,23 +1724,59 @@ pub fn signal(handle: Handle, signal: u64) -> Result<u64, Error> {
     if !(1..=abi::signal::MAX).contains(&signal) {
         return Err(Error::InvalidArgument);
     }
-    let target = if handle == abi::signal::SELF {
-        me()?
-    } else {
-        match me()?.handles.lock().get(handle, Rights(rights::KILL))? {
-            Object::Process(target) => Arc::clone(target),
-            _ => return Err(Error::WrongType),
+    let me = me()?;
+    let target = signal_target(&me, handle)?;
+    process::send_signal(&target, abi::signal::Info::user(signal, me.pid))?;
+    Ok(0)
+}
+
+/// The process a signal's handle names: this one (signal::SELF), or
+/// one a handle with KILL names.
+fn signal_target(me: &Arc<process::Process>, handle: Handle) -> Result<Arc<process::Process>, Error> {
+    if handle == abi::signal::SELF {
+        return Ok(Arc::clone(me));
+    }
+    match me.handles.lock().get(handle, Rights(rights::KILL))? {
+        Object::Process(target) => Ok(Arc::clone(target)),
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// SIGNAL_QUEUE (sigqueue-1): a signal with the `abi::signal::Info` at
+/// `info`. To another process the kernel says who sent it - the
+/// sender's pid and uid, never the info's - and only a code a program
+/// may choose goes (`abi::signal::may_send`): a program cannot pass its
+/// signal off as the kernel's, a child's news, kill's or one of the
+/// target's own threads'. To itself, the info goes as it is: the
+/// library hands a signal on between its threads with the info it came
+/// with, and a program can deceive only itself.
+pub fn signal_queue(handle: Handle, info: u64) -> Result<u64, Error> {
+    let bytes = process::copy_from_user(info, abi::signal::INFO_SIZE as u64)?;
+    let mut info = abi::signal::Info::from_bytes(&bytes).ok_or(Error::InvalidArgument)?;
+    if !(1..=abi::signal::MAX).contains(&u64::from(info.signal)) {
+        return Err(Error::InvalidArgument);
+    }
+    let me = me()?;
+    let target = signal_target(&me, handle)?;
+    if !Arc::ptr_eq(&target, &me) {
+        if !abi::signal::may_send(info.code) {
+            return Err(Error::AccessDenied);
         }
-    };
-    process::send_signal(&target, signal);
+        info.pid = me.pid as u32;
+        info.uid = 0;
+        info.status = 0;
+    }
+    process::send_signal(&target, info)?;
     Ok(0)
 }
 
 /// PROCESS_NOTIFY: `signal` to the caller when the process `handle`
 /// names ends. Any right to the handle will do: whoever may wait for a
-/// process may as well be told it ended.
-pub fn notify(handle: Handle, signal: u64) -> Result<u64, Error> {
-    if !(1..=abi::signal::MAX).contains(&signal) {
+/// process may as well be told it ended. `id` is the number the news
+/// says it is of (0: the process's pid) - the watcher's own name for
+/// it, which tells it nothing it did not choose.
+pub fn notify(handle: Handle, signal: u64, id: u64) -> Result<u64, Error> {
+    if !(1..=abi::signal::MAX).contains(&signal) || id > i32::MAX as u64 {
         return Err(Error::InvalidArgument);
     }
     let me = me()?;
@@ -1725,7 +1784,7 @@ pub fn notify(handle: Handle, signal: u64) -> Result<u64, Error> {
         Object::Process(target) => Arc::clone(target),
         _ => return Err(Error::WrongType),
     };
-    process::notify_on_end(&target, &me, signal);
+    process::notify_on_end(&target, &me, signal, id);
     Ok(0)
 }
 

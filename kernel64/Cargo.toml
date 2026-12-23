@@ -88,16 +88,6 @@ separate-tables = []
 # Never in a normal build; `make big64-test` builds and boots it.
 big-image = []
 
-# No unwinding: there is nothing to unwind into. A panic prints and halts.
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-debug = true    # keep symbols - addresses in a fault mean nothing without them
-# K277: an arithmetic overflow is a panic here too, as in the host
-# tests (debug), not a wrong size or index that goes on silently. Where
-# wrapping is meant, the code says so (wrapping_add and the rest). Its
-# cost is measured in the sched-19 journal (size here; schedbench at
-# night), and it stays unless that is large.
-overflow-checks = true
+# The profiles are in .cargo/config.toml (repro-1): this crate is a
+# member of the workspace at the tree's top (../../Cargo.toml says why),
+# and a member's own [profile] would be ignored.

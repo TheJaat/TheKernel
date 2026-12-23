@@ -141,7 +141,20 @@ host boot '^\[kernel\] idle' "the boot's last line did not reach the host"
 after=$(awk '/\[netdebug\] .* kept by the kernel/ { on = 1 } on && /^\[[a-z]+\] / && !/^\[(pci|netdebug)\]/ && !/written polled as a panic writes/ { print }' "$OUT/boot.log.text" | sort -u)
 missing=$(printf '%s\n' "$after" | grep -avxFf "$OUT/boot.host.text" || true)
 total=$(printf '%s\n' "$after" | grep -ac . || true)
-[ -z "$missing" ] || fail "boot: $(printf '%s\n' "$missing" | grep -ac .) of $total kernel lines did not reach the host, the first: $(printf '%s\n' "$missing" | head -1)"
+# Only as many may be missing as the kernel said it did not send
+# (netcons::tell_losses: pieces given up while another CPU was sending -
+# a vCPU off its CPU on a loaded host - and bytes with no room): a piece
+# lost and said is the design (the log never waits long); one lost and
+# not said is a fault (m4-all-1's first test64).
+if [ -n "$missing" ]; then
+    lost=$(grep -aoE '^\[netdebug\] not sent: [0-9]+ pieces in all while another CPU was sending, [0-9]+ bytes in all' "$OUT/boot.log.text" | tail -1)
+    pieces=$(printf '%s\n' "$lost" | sed -n 's/.*not sent: \([0-9]*\) pieces.*/\1/p')
+    bytes=$(printf '%s\n' "$lost" | sed -n 's/.* \([0-9]*\) bytes in all/\1/p')
+    count=$(printf '%s\n' "$missing" | grep -ac .)
+    [ "${pieces:-0}" -gt 0 ] || [ "${bytes:-0}" -gt 0 ] && [ "$count" -le $(( ${pieces:-0} + ${bytes:-0} )) ] \
+        || fail "boot: $count of $total kernel lines did not reach the host, and the kernel said it lost ${pieces:-no} pieces and ${bytes:-no} bytes; the first: $(printf '%s\n' "$missing" | head -1)"
+    echo "netdebug-test: $count of $total kernel lines not the host's - the kernel said so ($lost)"
+fi
 [ "$total" -ge 20 ] || fail "boot: only $total kernel lines to compare"
 
 # 2. A kernel that stops: its last words to the host.

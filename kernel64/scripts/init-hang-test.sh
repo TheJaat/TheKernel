@@ -62,8 +62,10 @@ count 2 '^\[init\] adopted, still running:.* registry .*shell' "the next init di
 count 0 'could not (stop|start) init' "keeper said it could not"
 count 2 'ended with code' "a service ended with init"
 # A crash put in (service-kill-1): the service's, counted as one; never
-# the shell's.
-count 1 '^\[init\] dev ended with code -1001 - restarting it$' "service kill dev did not end it, once"
+# the shell's. Not at the line's start: the shell's "dev killed" can come
+# on the serial line just before init's line, with no line between
+# (inithang64-test, test64 of 2026-12-22: "dev killed[init] dev ended ...").
+count 1 '(^|killed)\[init\] dev ended with code -1001 - restarting it$' "service kill dev did not end it, once"
 grep -aEq '^dev running, restarted once' "$text" || fail "a killed service was not started again, or not counted"
 grep -aq '^service: shell is not killed: the system runs on it' "$text" || fail "service kill shell was not refused"
 count 1 '^\[init\] registry ended with code 1 - restarting it$' "the registry was not crashed once and started again"

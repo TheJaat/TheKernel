@@ -37,7 +37,12 @@ for cpus in 2 4; do
     rm -f "$LOG.$cpus" "$LOG.$cpus.text" "$LOG.$cpus.out"
     cp "$DISK" "$LOG.$cpus.disk" && "$TFSTOOL" put "$LOG.$cpus.disk" schedbench "$SCHEDBENCH" > /dev/null || fail "cannot make $LOG.$cpus.disk"
     # ~~ waits up to 90 s for the line just entered; the split takes ~4 s.
-    steps="$(keys 'trace -s 5 -e 0 -w &') ret ~ $(keys "with programs schedbench split $cpus") ret ~~ $(keys 'wait') ret ~~"
+    # Traced for 20 s, not 5: trace starts before schedbench is typed,
+    # and on a loaded host its 5 s ran out before schedbench's busy
+    # programs started (m4-all-1's first test64: 4 CPUs, "only 27 wakes
+    # onto a busy CPU taken apart", trace's summary before schedbench's
+    # first line).
+    steps="$(keys 'trace -s 20 -e 0 -w &') ret ~ $(keys "with programs schedbench split $cpus") ret ~~ $(keys 'wait') ret ~~"
     steps="$steps $(keys 'echo == untraced ==') ret ~ $(keys "with programs schedbench split $cpus") ret ~~ $(keys 'echo == end ==') ret ~"
     DISK="$LOG.$cpus.disk" SMP=$cpus KEYS="$steps" "$HERE/qemu-boot.sh" "$ISO" "$LOG.$cpus" 90 > "$LOG.$cpus.out" 2>&1 &
 done

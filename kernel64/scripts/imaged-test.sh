@@ -94,10 +94,20 @@ IMAGEDASK=${IMAGEDASK:?the imagedask program, built for $ARCH}
 MAPLATE=${MAPLATE:?the maplate program, built for $ARCH}
 PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
 C_DIR=${C_DIR:?the C build directory, with libc.so and dynamic/ (tools/build-libc-so.sh)}
+# The base libc package (K216 step 6, shlib-12): libc.so comes to
+# /system/lib from it, as on any disk - not from this test's own package,
+# which only says it needs libc (pkgtool's rule: a file has one owner).
+# Signed by the build's key, trusted here beside the test's own.
+LIBC_PKG=${LIBC_PKG:?the libc package (make libc-package64 or libc-package-aarch64)}
+BUILD_PUB=${BUILD_PUB:?the public key of the build, which signed LIBC_PKG}
+LIBC_VERSION=$(basename "$LIBC_PKG" .pkg)
+LIBC_VERSION=${LIBC_VERSION#libc-}
 # Made absolute: the dynamic program's make below runs in $WORK, and the
 # Makefile gives a relative build/c (night-b19-fix-9: pkgtool "build/c/libc.so:
 # No such file or directory").
 C_DIR=$(cd "$C_DIR" && pwd) || { echo "imaged-test: no C build directory" >&2; exit 1; }
+[ -f "$LIBC_PKG" ] || fail "no $LIBC_PKG (make libc-package64 or libc-package-aarch64)"
+[ -f "$BUILD_PUB" ] || fail "no $BUILD_PUB"
 for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
@@ -172,11 +182,11 @@ PY
         ld.lld -pie -z now -e _start dynhello.o libmissing.so -o dynmissing &&
         "$PKGTOOL" key trusted > /dev/null &&
         "$PKGTOOL" pack dynlib.pkg --key trusted.seed --name dynlib --version 1.0.0 --summary "imaged-test's library" \
-            --dir lib --file lib/libdyn.so=libdyn.so --file "lib/libc.so=$C_DIR/libc.so" \
+            --needs libc --dir lib --file lib/libdyn.so=libdyn.so \
             --file "lib/libtls.so=$C_DIR/dynamic/libtls.so" \
             --file "lib/liblate.so=$C_DIR/dynamic/liblate.so" --file "lib/liblatedep.so=$C_DIR/dynamic/liblatedep.so" \
             --file "lib/liblatetls.so=$C_DIR/dynamic/liblatetls.so" &&
-        printf 'dynlib 1.0.0\n' > active
+        printf 'libc %s\ndynlib 1.0.0\n' "$LIBC_VERSION" > active
 ) > "$WORK/make.log" 2>&1 || fail "cannot build dynlink/'s program and library (see $WORK/make.log)"
 
 
@@ -213,6 +223,8 @@ for dir in packages packages/trusted; do
     "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null || fail "cannot make $dir on the disk"
 done
 put packages/trusted/test.pub "$WORK/trusted.pub"
+put packages/trusted/build.pub "$BUILD_PUB"
+put "packages/libc-$LIBC_VERSION.pkg" "$LIBC_PKG"
 put packages/active "$WORK/active"
 put packages/dynlib-1.0.0.pkg "$WORK/dynlib.pkg"
 
@@ -246,6 +258,15 @@ has() { # has NAME PATTERN WHY
 
 grep -aq '^\[imaged\] ready' "$WORK/log" || fail "imaged did not start"
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
+# The base libc package (shlib-12) and the test's, both in use: the
+# package service checked libc's signature by the build's key and
+# dynlib's "needs libc" against it (either order).
+USED=$(grep -a '^\[packages\] in use at /system: ' "$WORK/log" | tail -1)
+case "$USED" in
+    *"libc $LIBC_VERSION"*"dynlib 1.0.0"* | *"dynlib 1.0.0"*"libc $LIBC_VERSION"*) ;;
+    *) grep -a '^\[packages\]' "$WORK/log" | head -10
+       fail "the packages in use are not libc $LIBC_VERSION and dynlib 1.0.0 (${USED:-no line})" ;;
+esac
 SIZE=$(wc -c < "$CHELLO")
 has asked '^imagedask: chello: not dynamic$' "imaged did not answer \"not dynamic\" for a static program"
 # A memory object is a whole number of pages: the image is the program's

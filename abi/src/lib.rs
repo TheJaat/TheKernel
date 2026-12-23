@@ -254,6 +254,14 @@ pub mod call {
     /// nothing for those in signal::IGNORED_BY_DEFAULT, or stops it for
     /// those in signal::STOPPED_BY_DEFAULT (K45). SIGKILL and SIGSTOP
     /// are never caught or ignored.
+    ///
+    /// A thread a caught signal is delivered to is in that signal's
+    /// entry until its next system call (sigqueue-2): meanwhile no other
+    /// signal is delivered to it on an interrupt's or a fault's way
+    /// back - only on a system call's, signal_return's included. So an
+    /// entry blocks what its handler blocks before its first call (the
+    /// kernel blocks nothing itself), and makes one before code that
+    /// may run long; until it does, other signals wait.
     pub const SIGNAL_SETUP: u64 = 35;
     /// signal_send(process, signal) - sends `signal` (1 to 63) to the
     /// process a handle with the KILL right names, or to this one
@@ -261,6 +269,12 @@ pub mod call {
     /// time one of its threads heads for user mode, and a thread that
     /// waits is woken for it (its call ends Interrupted). SIGKILL is
     /// process_kill, with the exit code signal::exit_code(SIGKILL).
+    /// Its `signal::Info` says SI_USER and the sender's pid; a
+    /// real-time signal is queued (SIGNAL_QUEUE, sigqueue-1) - and with
+    /// signal::QUEUE_MAX waiting it is not refused, as kill is not on
+    /// Linux: it is queued past it, up to twice QUEUE_MAX records in
+    /// all; past those it merges into one more delivery of the signal,
+    /// after its records, with the first such send's info. Never lost.
     pub const SIGNAL_SEND: u64 = 36;
     /// signal_return(context) - back from a signal handler: every
     /// register as the `signal::Context` at `context` says, the flags
@@ -293,14 +307,19 @@ pub mod call {
     /// InvalidArgument for a size below SIGNAL_STACK_MIN (other than 0),
     /// BadAddress for one outside the program's memory.
     pub const SIGNAL_STACK: u64 = 41;
-    /// process_notify(process, signal) - `signal` to this process when
-    /// the process a handle names ends (at once, if it has): how a
+    /// process_notify(process, signal, id) - `signal` to this process
+    /// when the process a handle names ends (at once, if it has): how a
     /// program that started a child through init learns of its end -
     /// libc asks for SIGCHLD. Any right to the handle will do. A watcher
     /// that asked for SIGCHLD is also sent it each time the process is
     /// stopped by job control and each time it is continued (K45, as
     /// POSIX's parent is), unless it said SIGNAL_NOCLDSTOP; one that
-    /// asked for another signal is sent it at the end only.
+    /// asked for another signal is sent it at the end only. Each with
+    /// a `signal::Info` saying what happened (`Info::child_ended`,
+    /// `child_job`) and whose news it is: `id` - what the watcher calls
+    /// the process, libc's number for its child (sigqueue-1) - or, for
+    /// an `id` of 0, the process's pid. InvalidArgument for an `id`
+    /// above 2^31 - 1 (C's pid_t).
     pub const PROCESS_NOTIFY: u64 = 42;
     /// memory_protect(start, length, access) - what this process may do
     /// with the pages of `start..start+length` in its reserved memory
@@ -740,6 +759,43 @@ pub mod call {
     /// The answer wakes its caller onto this CPU (K199) and the request
     /// taken lends its sender's priority (K65), as a send and a receive.
     pub const CHANNEL_REPLY_RECEIVE: u64 = 102;
+    /// signal_queue(process, info) (sigqueue-1, M4) - SIGNAL_SEND with
+    /// a `signal::Info` (at `info`, `signal::INFO_SIZE` bytes): its
+    /// signal, its code and its value go with it, and the handler is
+    /// given them (`signal::Info` says where). To another process
+    /// (a handle with the KILL right) only a code a program may choose
+    /// - below 0 and not SI_TKILL (`signal::may_send`; Linux's
+    /// rt_sigqueueinfo refuses the others too): AccessDenied for the
+    /// rest. Who sent it is the kernel's to say: `pid` and `uid` are
+    /// the sender's, `status` 0, whatever the info says. To this
+    /// process (signal::SELF) the info goes as it is - a program may
+    /// tell itself anything, as on Linux: libc hands a signal on
+    /// between its threads with the info it came with. A real-time
+    /// signal (signal::RTMIN..=RTMAX) is queued, each send its own
+    /// delivery; QueueFull past signal::QUEUE_MAX waiting (Linux's
+    /// EAGAIN) for a code below 0 - one of 0 or more, given to this
+    /// process, is queued past it as SIGNAL_SEND's is. Otherwise as
+    /// SIGNAL_SEND.
+    pub const SIGNAL_QUEUE: u64 = 103;
+    /// signal_hold(mask) (sigqueue-1) - the signals the kernel keeps
+    /// pending, not delivered, until a later call lets them go: libc's
+    /// real-time signals that every thread of the program blocks, so
+    /// that they wait in the kernel's queue - each with its info, counted
+    /// against signal::QUEUE_MAX - rather than be taken and merged. Only
+    /// signal::REALTIME's bits; InvalidArgument for any other. Taken
+    /// with SIGNAL_TAKE, or delivered once the mask lets them go.
+    pub const SIGNAL_HOLD: u64 = 104;
+    /// signal_take(set, info, wait, expected, deadline) (sigqueue-1,
+    /// for sigwaitinfo and sigtimedwait) - the
+    /// lowest-numbered signal of `set` pending and held (SIGNAL_HOLD),
+    /// taken - its handler not run - with its `signal::Info` written at
+    /// `info`; returns its number, or 0 if none is. With `wait` not 0
+    /// (the address of a u32, 4-aligned) and none pending, it then waits
+    /// as FUTEX_WAIT_NS(wait, expected, deadline) does - libc's word
+    /// that moves when it keeps a signal pending itself - and returns
+    /// what that wait returns; the wait also ends, Interrupted, as soon
+    /// as a signal of `set` is held pending, so the caller takes again.
+    pub const SIGNAL_TAKE: u64 = 105;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -860,7 +916,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = CHANNEL_REPLY_RECEIVE;
+    pub const LAST: u64 = SIGNAL_TAKE;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1528,8 +1584,9 @@ pub const ALARM_MAX: u64 = 366 * 24 * 3600 * 1_000_000_000;
 /// delivered at `entry` - the program's own code, libc's trampoline -
 /// on the stack the program was using, below what it had there: the
 /// kernel writes a `Context` (the registers as they were) and starts
-/// `entry(signal, context)` with the stack pointer at the context.
-/// When the handler is done, signal_return(context) puts everything
+/// `entry(signal, context)` with the stack pointer at the context, and
+/// the signal's `Info` - who sent it and why - right above the context
+/// (sigqueue-1). When the handler is done, signal_return(context) puts everything
 /// back. Floating-point registers are the trampoline's to save: the
 /// kernel never touches them on the way.
 pub mod signal {
@@ -1674,9 +1731,191 @@ pub mod signal {
     /// pointer without moving it, is left alone.
     pub const STACK_SKIP: u64 = 128;
 
+    /// The real-time signals (sigqueue-1): Linux's numbers from 34, as
+    /// glibc and musl give SIGRTMIN, up to MAX - 63 here, Linux's 64 being
+    /// past a 64-bit mask whose bit 0 is no signal. Each send of one is
+    /// queued, its own delivery with its own info, the lowest number
+    /// first; a standard signal sent again while pending is one, its
+    /// first info kept. Their default ends the program.
+    pub const RTMIN: u64 = 34;
+    pub const RTMAX: u64 = MAX;
+    /// Their bits.
+    pub const REALTIME: u64 = !((1 << RTMIN) - 1);
+
+    pub const fn is_realtime(signal: u64) -> bool {
+        signal >= RTMIN && signal <= RTMAX
+    }
+
+    /// The most real-time signals one process may have waiting, queued
+    /// (Linux's RLIMIT_SIGPENDING; POSIX asks for at least 32): a send
+    /// past it fails with QueueFull, EAGAIN to C - unless its code is 0
+    /// or more (kill's SI_USER, the kernel's own): those are never
+    /// refused (SIGNAL_SEND).
+    pub const QUEUE_MAX: usize = 64;
+
+    /// Who sent a signal and why: what a handler installed with
+    /// SA_SIGINFO, and sigwaitinfo, are told (C's siginfo_t, which libc
+    /// fills from it). The kernel writes one at every delivery, right
+    /// above the `Context` - at `context + CONTEXT_SIZE` - and SIGNAL_TAKE
+    /// writes one where it is asked to. `pid` and `uid` are the
+    /// sender's, filled by the kernel for a signal from another process
+    /// (SIGNAL_QUEUE): a sender cannot choose them. 0 for the kernel's
+    /// own. `uid` is 0 while processes have no users of their own.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Info {
+        pub signal: u32,
+        /// One of the `code` values: SI_USER, SI_QUEUE, ..., CLD_EXITED, ...
+        pub code: i32,
+        pub pid: u32,
+        pub uid: u32,
+        /// SIGCHLD's: the exit code (CLD_EXITED, its low 8 bits), or the
+        /// signal that ended, stopped or continued the child.
+        pub status: i64,
+        /// sigqueue's value (C's union sigval): 0 for a signal sent
+        /// without one.
+        pub value: u64,
+    }
+
+    pub const INFO_SIZE: usize = 32;
+    const _: () = assert!(core::mem::size_of::<Info>() == INFO_SIZE && INFO_SIZE % 16 == 0);
+
+    /// si_code's values, Linux's numbers.
+    pub mod code {
+        /// Sent by kill or SIGNAL_SEND.
+        pub const SI_USER: i32 = 0;
+        /// Sent by the kernel itself: an alarm, the terminal's keys, a
+        /// fault.
+        pub const SI_KERNEL: i32 = 0x80;
+        /// Sent by sigqueue, with a value.
+        pub const SI_QUEUE: i32 = -1;
+        /// A timer's (timer_create).
+        pub const SI_TIMER: i32 = -2;
+        /// Sent to one thread (pthread_kill, raise).
+        pub const SI_TKILL: i32 = -6;
+        /// SIGCHLD's: the child exited, a signal ended it (dumped: never
+        /// said - nothing is dumped), it was stopped, or continued.
+        pub const CLD_EXITED: i32 = 1;
+        pub const CLD_KILLED: i32 = 2;
+        pub const CLD_DUMPED: i32 = 3;
+        pub const CLD_STOPPED: i32 = 5;
+        pub const CLD_CONTINUED: i32 = 6;
+    }
+
+    /// Whether a program may send another process a signal with `code`
+    /// (SIGNAL_QUEUE): only those below 0, and not SI_TKILL - the
+    /// codes 0 and above say the kernel or kill sent it, SI_TKILL that
+    /// a thread of the process itself did. Linux's rule.
+    pub const fn may_send(code: i32) -> bool {
+        code < 0 && code != code::SI_TKILL
+    }
+
+    impl Info {
+        pub const fn none() -> Info {
+            Info { signal: 0, code: 0, pid: 0, uid: 0, status: 0, value: 0 }
+        }
+
+        /// `signal` from the kernel itself (SI_KERNEL).
+        pub const fn kernel(signal: u64) -> Info {
+            Info { signal: signal as u32, code: code::SI_KERNEL, pid: 0, uid: 0, status: 0, value: 0 }
+        }
+
+        /// `signal` sent by process `pid` with kill (SI_USER).
+        pub const fn user(signal: u64, pid: u64) -> Info {
+            Info { signal: signal as u32, code: code::SI_USER, pid: pid as u32, uid: 0, status: 0, value: 0 }
+        }
+
+        /// SIGCHLD (or the signal a watcher asked for) for child `pid`,
+        /// which ended with exit code `exit`: CLD_KILLED with the signal
+        /// for one a signal ended - or the one Unix would have ended it
+        /// by, as libc's waitpid says: SIGSEGV for a fault the kernel
+        /// killed it for, SIGKILL for process_kill, SIGPIPE for no
+        /// reader - else CLD_EXITED with the code's low 8 bits.
+        pub const fn child_ended(signal: u64, pid: u64, exit: i64) -> Info {
+            let killed_by = match exit {
+                crate::KILLED => SIGSEGV,
+                crate::STOPPED => SIGKILL,
+                crate::NO_READER => SIGPIPE,
+                _ => match of_exit_code(exit) {
+                    Some(signal) => signal,
+                    None => 0,
+                },
+            };
+            let (code, status) = if killed_by != 0 { (code::CLD_KILLED, killed_by as i64) } else { (code::CLD_EXITED, exit & 0xff) };
+            Info { signal: signal as u32, code, pid: pid as u32, uid: 0, status, value: 0 }
+        }
+
+        /// SIGCHLD for child `pid`, stopped by `by` (CLD_STOPPED) or, with
+        /// `by` SIGCONT, continued (CLD_CONTINUED).
+        pub const fn child_job(pid: u64, by: u64) -> Info {
+            let code = if by == SIGCONT { code::CLD_CONTINUED } else { code::CLD_STOPPED };
+            Info { signal: SIGCHLD as u32, code, pid: pid as u32, uid: 0, status: by as i64, value: 0 }
+        }
+
+        pub fn to_bytes(&self) -> [u8; INFO_SIZE] {
+            let mut bytes = [0u8; INFO_SIZE];
+            bytes[0..4].copy_from_slice(&self.signal.to_le_bytes());
+            bytes[4..8].copy_from_slice(&self.code.to_le_bytes());
+            bytes[8..12].copy_from_slice(&self.pid.to_le_bytes());
+            bytes[12..16].copy_from_slice(&self.uid.to_le_bytes());
+            bytes[16..24].copy_from_slice(&self.status.to_le_bytes());
+            bytes[24..32].copy_from_slice(&self.value.to_le_bytes());
+            bytes
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> Option<Info> {
+            if bytes.len() != INFO_SIZE {
+                return None;
+            }
+            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
+            let half = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]));
+            Some(Info { signal: half(0), code: half(4) as i32, pid: half(8), uid: half(12), status: word(16) as i64, value: word(24) })
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn an_info_goes_through_bytes_and_back() {
+            let info = Info { signal: 40, code: code::SI_QUEUE, pid: 7, uid: 0, status: -3, value: 0x1234_5678_9abc };
+            assert_eq!(Info::from_bytes(&info.to_bytes()), Some(info));
+            assert_eq!(Info::from_bytes(&info.to_bytes()[1..]), None);
+            // C's view (libc's signal.c reads these offsets).
+            assert_eq!(&info.to_bytes()[4..8], &(-1i32).to_le_bytes());
+            assert_eq!(&info.to_bytes()[24..32], &0x1234_5678_9abcu64.to_le_bytes());
+        }
+
+        #[test]
+        fn codes_a_program_may_send() {
+            assert!(may_send(code::SI_QUEUE));
+            assert!(may_send(code::SI_TIMER));
+            assert!(!may_send(code::SI_USER), "kill's code is the kernel's to give");
+            assert!(!may_send(code::SI_TKILL), "a thread of the target's own");
+            assert!(!may_send(code::SI_KERNEL));
+            assert!(!may_send(code::CLD_EXITED));
+        }
+
+        #[test]
+        fn a_childs_news() {
+            let exited = Info::child_ended(SIGCHLD, 9, 300);
+            assert_eq!((exited.code, exited.status, exited.pid), (code::CLD_EXITED, 300 & 0xff, 9));
+            let killed = Info::child_ended(SIGCHLD, 9, exit_code(SIGTERM));
+            assert_eq!((killed.code, killed.status), (code::CLD_KILLED, SIGTERM as i64));
+            assert_eq!(Info::child_ended(SIGCHLD, 9, crate::KILLED).status, SIGSEGV as i64);
+            assert_eq!(Info::child_ended(SIGCHLD, 9, crate::STOPPED).status, SIGKILL as i64);
+            assert_eq!(Info::child_ended(SIGCHLD, 9, crate::NO_READER).status, SIGPIPE as i64);
+            assert_eq!(Info::child_job(9, SIGTSTP).code, code::CLD_STOPPED);
+            assert_eq!(Info::child_job(9, SIGCONT).code, code::CLD_CONTINUED);
+        }
+
+        #[test]
+        fn the_real_time_range() {
+            assert!(!is_realtime(33) && is_realtime(RTMIN) && is_realtime(RTMAX) && !is_realtime(MAX + 1));
+            assert_eq!(REALTIME, (RTMIN..=RTMAX).fold(0, |mask, signal| mask | bit(signal)));
+            assert_eq!(REALTIME & UNBLOCKABLE, 0);
+        }
 
         #[test]
         fn a_context_goes_through_bytes_and_back() {
@@ -2126,6 +2365,72 @@ pub mod stream {
     /// key's bytes never begin with a zero byte followed by "key".
     pub const LITERAL: &[u8] = b"\0key\0";
 
+    /// On a shell's keys, from its terminal (K185, winch-1): the
+    /// terminal's size changed - RESIZED, then the new columns and rows,
+    /// each a u16 LE (as display::size_answer gives them), 1 at least.
+    /// The terminal answers SIZE with the new size from then on; the
+    /// shell sends SIGWINCH to its foreground job, whose programs ask
+    /// SIZE again (TIOCGWINSZ), and at its prompt draws its line again
+    /// if the new width needs it. Sent by `term` when a pane's cells
+    /// change (its window resized, a split, zoom) and by an SSH session's
+    /// pty on a window-change. Not typed, as LAUNCH.
+    ///
+    /// Never passed on to a program as keys: the shell hands keys on as
+    /// DATA messages (`stream`), and a program's reader of a keyboard -
+    /// taaj::Input, libc's - skips any message that does not start with
+    /// DATA, so even one that reached it raw would be read as nothing.
+    pub const RESIZED: &[u8] = b"\0resized\0";
+    /// A RESIZED message's length.
+    pub const RESIZED_LEN: usize = RESIZED.len() + 4;
+
+    /// The RESIZED message for a terminal of `columns` by `rows`.
+    pub fn resized_message(columns: u16, rows: u16) -> [u8; RESIZED_LEN] {
+        let mut message = [0u8; RESIZED_LEN];
+        message[..RESIZED.len()].copy_from_slice(RESIZED);
+        message[RESIZED.len()..RESIZED.len() + 2].copy_from_slice(&columns.to_le_bytes());
+        message[RESIZED.len() + 2..].copy_from_slice(&rows.to_le_bytes());
+        message
+    }
+
+    /// The columns and rows a RESIZED message gives; None if it is not
+    /// one - another length, or a 0.
+    pub fn resized(message: &[u8]) -> Option<(u16, u16)> {
+        match *message.strip_prefix(RESIZED)? {
+            [c0, c1, r0, r1] => {
+                let size = (u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]));
+                (size.0 > 0 && size.1 > 0).then_some(size)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod resized_tests {
+        use super::*;
+
+        #[test]
+        fn a_resized_message_is_read_back_only_whole() {
+            let message = resized_message(132, 43);
+            assert_eq!(&message[..], b"\0resized\0\x84\0\x2b\0");
+            assert_eq!(resized(&message), Some((132, 43)));
+            assert_eq!(resized(&resized_message(u16::MAX, 1)), Some((u16::MAX, 1)));
+            // Cut short, one byte more, a 0, another mark, typed text.
+            for cut in 0..RESIZED_LEN {
+                assert_eq!(resized(&message[..cut]), None, "{cut} bytes");
+            }
+            assert_eq!(resized(&[&message[..], b"x"].concat()), None);
+            assert_eq!(resized(&resized_message(0, 24)), None);
+            assert_eq!(resized(&resized_message(80, 0)), None);
+            assert_eq!(resized(b"\0launch\0\x84\0\x2b\0"), None);
+            assert_eq!(resized(b"resized\x84\0\x2b\0"), None);
+            // Not any other mark either.
+            assert!(launched(&message).is_none() && opened(&message).is_none() && pane_asked(&message).is_none() && start_in(&message).is_none());
+            assert_eq!(as_typed(&message), &message[..]);
+            // Not DATA: a stream's reader takes it for no part of it.
+            assert_ne!(message[0], DATA);
+        }
+    }
+
     /// A piece of keys as the program reading is to have it: a LITERAL
     /// key's mark taken off, anything else as it is.
     pub fn as_typed(piece: &[u8]) -> &[u8] {
@@ -2301,6 +2606,13 @@ pub mod init {
         /// Its process ended at once, as if it had crashed
         /// (service-kill-1): init starts it again, and counts it.
         pub const KILL: u8 = 7;
+        /// A `start when-asked` service kept on at boot (sshd-boot-1):
+        /// init lists it in /etc/init/enabled, then starts it now if it
+        /// is not running. Any other service is REFUSED.
+        pub const ENABLE: u8 = 8;
+        /// Taken out of /etc/init/enabled - not started at boot - and
+        /// stopped now if it runs (sshd-boot-1).
+        pub const DISABLE: u8 = 9;
 
         pub const OK: u8 = 0;
         pub const NO_SUCH: u8 = 1;

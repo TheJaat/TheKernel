@@ -17,6 +17,16 @@
 # TheTaaJ's are compared with. The host's clang, llc and llvm-mc are
 # taken from the same directory, and must be 23.1.5 too.
 #
+# The tools are in /bin, signed by the build's key in /bin/signed, and
+# started by name (llvm-manifests-1): each gets its manifest's names -
+# files, tmp and dev (user/manifests/llc.manifest, llvm-mc's,
+# llvm-tblgen's) - with no `with`. What they write being the host's,
+# byte for byte, says those names were enough.
+#
+#   SIGNING    the build's key (its .seed signs /bin/signed, its .pub is
+#              trusted in /packages/trusted)
+#   PKGTOOL    pkgtool, to sign them
+#
 # The steps:
 #
 #   llvm-tblgen --version          "TheTaaJ LLVM version 23.1.5"
@@ -55,6 +65,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 TBLGEN=${LLVM_TBLGEN:-llvm-tblgen}
+SIGNING=${SIGNING:?the signing key of the build, without .seed or .pub}
+PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
 HOST_BIN=$(dirname "$(command -v "$TBLGEN")")
 LLVM=$ROOT/ports/llvm/llvm
 WORK=$LOG.work
@@ -86,9 +98,17 @@ for tool in clang llc llvm-mc; do
 done
 # 32768 blocks, 128 MiB: llc alone is 29 MB (AArch64) or 34 MB (the PC).
 "$TFSTOOL" mkfs "$DISK" 32768 > /dev/null || fail "cannot make the disk"
-for tool in llvm-tblgen llc llvm-mc; do
-    "$TFSTOOL" put "$DISK" $tool "$BIN_DIR/$tool" > /dev/null || fail "cannot put $tool on the disk"
+# In /bin, signed (llvm-manifests-1): by name, with their manifests.
+for directory in bin packages packages/trusted; do
+    "$TFSTOOL" mkdir "$DISK" $directory > /dev/null || fail "cannot make $directory on the disk"
 done
+for tool in llvm-tblgen llc llvm-mc; do
+    "$TFSTOOL" put "$DISK" bin/$tool "$BIN_DIR/$tool" > /dev/null || fail "cannot put $tool on the disk"
+done
+"$TFSTOOL" put "$DISK" packages/trusted/build.pub "$SIGNING.pub" > /dev/null || fail "cannot put the build's key on the disk"
+"$PKGTOOL" sign-bin "$WORK/signed" --key "$SIGNING.seed" "$BIN_DIR/llvm-tblgen" "$BIN_DIR/llc" "$BIN_DIR/llvm-mc" > /dev/null \
+    || fail "cannot sign llvm-tblgen, llc and llvm-mc"
+"$TFSTOOL" put "$DISK" bin/signed "$WORK/signed" > /dev/null || fail "cannot put bin/signed on the disk"
 
 # The code: cwords.c in LLVM's language for each machine, from the
 # host's clang, as clang -c on TheTaaJ writes it too (clang-test.sh).
@@ -134,18 +154,18 @@ printf 'class Thing;\ndef something : Nothing;\n' > "$WORK/bad.td"
 "$TFSTOOL" put "$DISK" bad.td "$WORK/bad.td" > /dev/null || fail "cannot put bad.td on the disk"
 count=$(wc -l < "$WORK/sources.list")
 
-steps="$(keys 'with readonly llvm-tblgen --version') ret ~~"
+steps="$(keys 'llvm-tblgen --version') ret ~~"
 echo "$JOBS" | while read -r output input option; do
-    echo "$(keys "time with files llvm-tblgen $option -I src/llvm/include src/llvm/$input -o $output") ret ~~"
+    echo "$(keys "time llvm-tblgen $option -I src/llvm/include src/llvm/$input -o $output") ret ~~"
 done > "$WORK/steps"
-steps="$steps $(cat "$WORK/steps") $(keys 'with files llvm-tblgen bad.td') ret ~"
-steps="$steps $(keys 'with readonly llvm-mc --version') ret ~~"
-steps="$steps $(keys 'time with files llc -O2 x86_64.ll -o x86_64.s') ret ~~"
-steps="$steps $(keys 'time with files llc -O2 -filetype=obj aarch64.ll -o aarch64.o') ret ~~"
-steps="$steps $(keys 'time with files llvm-mc -triple=x86_64-unknown-none-elf -filetype=obj x86_64.s -o x86_64.o') ret ~~"
-steps="$steps $(keys 'time with files llvm-mc -triple=aarch64-unknown-none-elf -filetype=obj aarch64.s -o mc-aarch64.o') ret ~~"
-steps="$steps $(keys 'with files llc bad.ll -o bad.s2') ret ~~"
-steps="$steps $(keys 'with files llvm-mc -triple=x86_64-unknown-none-elf -filetype=obj bad.s -o bad.o') ret ~~"
+steps="$steps $(cat "$WORK/steps") $(keys 'llvm-tblgen bad.td') ret ~"
+steps="$steps $(keys 'llvm-mc --version') ret ~~"
+steps="$steps $(keys 'time llc -O2 x86_64.ll -o x86_64.s') ret ~~"
+steps="$steps $(keys 'time llc -O2 -filetype=obj aarch64.ll -o aarch64.o') ret ~~"
+steps="$steps $(keys 'time llvm-mc -triple=x86_64-unknown-none-elf -filetype=obj x86_64.s -o x86_64.o') ret ~~"
+steps="$steps $(keys 'time llvm-mc -triple=aarch64-unknown-none-elf -filetype=obj aarch64.s -o mc-aarch64.o') ret ~~"
+steps="$steps $(keys 'llc bad.ll -o bad.s2') ret ~~"
+steps="$steps $(keys 'llvm-mc -triple=x86_64-unknown-none-elf -filetype=obj bad.s -o bad.o') ret ~~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH to run llvm-tblgen on $count .td files, and llc and llvm-mc on cwords.c (log: $LOG)..."
@@ -158,7 +178,10 @@ else
     DISK="$DISK" SMP=2 SLOTS=3 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
 fi
 
-said '\[shell\] line: "with readonly llvm-tblgen --version"' "the keys did not reach the shell"
+said '\[shell\] line: "llvm-tblgen --version"' "the keys did not reach the shell"
+# By name (llvm-manifests-1): in /bin and signed, none refused its
+# manifest's names.
+grep -aE '\[shell\] (llvm-tblgen|llc|llvm-mc) is not signed' "$LOG" && fail "llvm-tblgen, llc or llvm-mc, in /bin and signed, was refused its manifest"
 said '^TheTaaJ LLVM version 23\.1\.5' "llvm-tblgen did not say its version"
 [ "$(grep -ac '"llvm-tblgen" exited with code 0' "$LOG")" -eq 4 ] \
     || fail "llvm-tblgen did not finish all four of its jobs with exit code 0"

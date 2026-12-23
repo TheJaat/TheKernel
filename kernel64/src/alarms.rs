@@ -116,7 +116,9 @@ fn ring() {
             (due, alarms.iter().map(|alarm| alarm.at).min())
         };
         for process in due {
-            process::send_signal(&process, abi::signal::SIGALRM);
+            // The kernel's own (SI_KERNEL), as Linux's alarm and
+            // setitimer say; a standard signal: never QueueFull.
+            let _ = process::send_signal(&process, abi::signal::Info::kernel(abi::signal::SIGALRM));
         }
         // Until the next is due, or the list changes. Rule 2 of
         // threads.rs: a change after `seen` was read is seen here.
