@@ -99,7 +99,7 @@ has "$LOG.2" '^\[power\] thermal: \\_TZ_\.TZ00 at 105\.0 °C, at or over its cri
 has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off cleanly"
 
 echo "Booting on a fake battery (log: $LOG.3)..."
-STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~"
+STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~ $(keys 'top -n 2') ret ~~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml -acpitable file=$LOG.cst.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
 # cst-1 (K157): the fake processor's _CST read and said, QEMU's own
 # processors counted as having none.
@@ -112,6 +112,14 @@ has "$LOG.3" '^\[power\] C-states: [0-9]+ of [0-9]+ processors have no _CST$' "Q
 # has not (TCG, most KVM guests): either way it was asked, not denied.
 has "$LOG.3" '^\[power\] C-states: (the kernel took 2 states for every CPU|the kernel refused them \(InvalidArgument\))$' "power did not hand the C-states to the kernel"
 text "$LOG.3" | grep -aq 'has no POWER right' && fail "power's system handle had no POWER right"
+# top-idle-1 (K157/K247): `top` says the idle states over each refresh
+# where the kernel took the table - C1's entries, C2's share of the
+# CPUs' time - and says nothing of them where it refused it.
+if text "$LOG.3" | grep -aq '^\[power\] C-states: the kernel took 2 states'; then
+    has "$LOG.3" "^idle: C1 [0-9]+ entries; C2 [0-9]+ entries, [0-9]+\.[0-9]% of the CPUs' time$" "top did not say the idle states over its interval"
+else
+    text "$LOG.3" | grep -aq '^idle: C' && fail "top said idle states the kernel had refused"
+fi
 # pss-1 (K157's P-states): the same processor's _PSS, _PCT and _PPC
 # (a method) read and said - nothing handed to the kernel yet.
 has "$LOG.3" '^\[power\] P-states of \\_SB_\.CPX0: 2400 MHz 35000 mW, 1800 MHz 20000 mW, 800 MHz 6000 mW \(10 us\); control the CPU.s MSRs; _PPC 1: up to 1800 MHz$' "the processor's _PSS was not read"
