@@ -460,8 +460,16 @@ pub fn threads() {
             let log = Arc::clone(&log);
             let started = Arc::clone(&started);
             threads::spawn("turns", move || {
+                // Both on CPU 0 (m5-boot-1): on two CPUs the two run at
+                // once, a yield there finds nobody waiting and keeps the
+                // CPU - so `bbbaaa` is a right order when the emulator
+                // gives a's CPU no time for a moment (smp4-el2v3's
+                // panic, and irq-time-1's on fault-nx). What this checks
+                // is a yield between two threads on one CPU (K99, entry
+                // 331). A CPU no longer allowed is left at once.
+                threads::set_affinity(threads::current(), 1);
                 started.fetch_add(1, Ordering::SeqCst);
-                while started.load(Ordering::SeqCst) < 2 {
+                while started.load(Ordering::SeqCst) < 2 || arch::cpu() != 0 {
                     threads::yield_now();
                 }
                 for _ in 0..3 {
