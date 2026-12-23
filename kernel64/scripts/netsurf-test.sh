@@ -17,7 +17,10 @@
 # an orange block of 200 x 100 by CSS, a paragraph and a link. The
 # shell's programs get no environment yet, so sh -c gives NetSurf its
 # two settings: where to write the screen (NSFB_TAAJ_DUMP) and when to
-# stop (NSFB_TAAJ_SECONDS). The screen goes to the disk, not /tmp, to be
+# stop (NSFB_TAAJ_SECONDS). NSFB_TAAJ_DUMP is also what keeps the
+# surface headless: without it (or NSFB_TAAJ_HEADLESS) it opens a window
+# (k235-window-1; netsurf-window-test.sh tests that), and sh -c's names
+# have none. The screen goes to the disk, not /tmp, to be
 # taken off it after; netsurf-check.py checks it.
 set -u
 ARCH=$1
