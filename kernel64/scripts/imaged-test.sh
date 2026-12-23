@@ -261,7 +261,9 @@ grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
 # The base libc package (shlib-12) and the test's, both in use: the
 # package service checked libc's signature by the build's key and
 # dynlib's "needs libc" against it (either order).
-USED=$(grep -a '^\[packages\] in use at /system: ' "$WORK/log" | tail -1)
+# Anywhere in a line (m6-all-1's full test): the echo of keys typed
+# meanwhile can come first - "ask[packages] in use at /system: ...".
+USED=$(grep -ao '\[packages\] in use at /system: .*' "$WORK/log" | tail -1)
 case "$USED" in
     *"libc $LIBC_VERSION"*"dynlib 1.0.0"* | *"dynlib 1.0.0"*"libc $LIBC_VERSION"*) ;;
     *) grep -a '^\[packages\]' "$WORK/log" | head -10
