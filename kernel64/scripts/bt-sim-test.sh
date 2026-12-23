@@ -1,8 +1,9 @@
 #!/bin/sh
-# bt-sim-test.sh - Bluetooth LE keyboards end to end without a radio
-# (TheTaaJ K219, bt-sim-1). QEMU has no Bluetooth device; the kernel's
-# command line word `btsim` starts btsim, a simulated radio, in usbbt's
-# place. Behind it are two LE keyboards (bluetooth::sim):
+# bt-sim-test.sh - Bluetooth keyboards end to end without a radio
+# (TheTaaJ K219, bt-sim-1, bt-classic-hid-1). QEMU has no Bluetooth
+# device; the kernel's command line word `btsim` starts btsim, a
+# simulated radio, in usbbt's place. Behind it are two LE keyboards and
+# two classic ones (bluetooth::sim):
 #
 #   C2:54:61:61:4A:01  shows a passkey (DisplayOnly); once paired and
 #                      its notifications on, types `echo bt-typed-ok`;
@@ -12,11 +13,20 @@
 #   C2:54:61:61:4A:02  Just Works only (NoInputNoOutput); types
 #                      `echo bt-justworks-typed` as soon as its link is
 #                      encrypted - which must never reach the shell
+#   00:54:61:61:4A:03  classic, KeyboardOnly: types the six digits the
+#                      host shows (Secure Simple Pairing's Passkey
+#                      Entry); once its HID channels are open, types
+#                      `echo bt-classic-ok`
+#   00:54:61:61:4A:04  classic, Just Works only; once encrypted, opens
+#                      its own interrupt channel to the host and types
+#                      `echo bt-classic-justworks-typed` - refused
 #
 # Everything but the radio is the real code: btd's HCI, L2CAP, the
 # security manager (LE Secure Connections, passkey entry), the bonds,
 # the reconnection of a bonded device, HID over GATT, the Report Map,
-# and the keys to the shell as a USB keyboard's.
+# the classic pairer (Secure Connections only, AES-CCM, a 16-byte key),
+# SDP and the HID profile's channels, and the keys to the shell as a USB
+# keyboard's.
 #
 #   usage: bt-sim-test.sh ISO_DIR DISK LOG
 #
@@ -38,7 +48,17 @@
 #                                          it types reaches the shell; its
 #                                          bond forgotten (bt-classic-1),
 #                                          so it is not reconnected
-#   bt bonds                               the first keyboard's alone
+#   bt pair 00:54:61:61:4A:03 classic      bt shows six digits; the
+#                                          keyboard types them; paired,
+#                                          bonded; its SDP record read,
+#                                          its HID channels opened; the
+#                                          shell runs echo bt-classic-ok
+#   bt pair 00:54:61:61:4A:04 classic      Just Works: closed, its bond
+#                                          forgotten; its own interrupt
+#                                          channel refused; nothing it
+#                                          types reaches the shell
+#   bt bonds                               the first LE keyboard and the
+#                                          classic one
 
 set -u
 ISO_DIR=$1
@@ -51,6 +71,8 @@ MKISO=${MKISO:-$ROOT/tools/mkiso/target/release/mkiso}
 RADIO=00:54:61:61:4A:B0
 KEYBOARD=C2:54:61:61:4A:01
 JUST_WORKS=C2:54:61:61:4A:02
+CLASSIC=00:54:61:61:4A:03
+CLASSIC_JW=00:54:61:61:4A:04
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -90,6 +112,10 @@ see~~:a,bonded,device,is,back \
 see~~:[shell],ran,\"echo,bt-again-ok\" \
 $(keys "bt pair $JUST_WORKS random") ret ~~ \
 see~~:a,keyboard,must,be,paired,with,a,passkey \
+$(keys "bt pair $CLASSIC classic") ret \
+see~~:[shell],ran,\"echo,bt-classic-ok\" \
+$(keys "bt pair $CLASSIC_JW classic") ret ~~ \
+see~~:$CLASSIC_JW,classic:,its,Just,Works,bond,forgotten \
 $(step 'bt bonds')"
 
 echo "Booting with btsim (log: $LOG)..."
@@ -129,7 +155,32 @@ said "^$KEYBOARD random, protected against a man in the middle$" "bt bonds did n
 grep -aq "^$JUST_WORKS random, Just Works" "$LOG.text" && fail "bt bonds still lists the Just Works keyboard"
 back=$(grep -ac "a bonded device is back, at $JUST_WORKS" "$LOG.text")
 [ "$back" -eq 0 ] || fail "the Just Works keyboard was reconnected $back times"
+# Classic (bt-classic-hid-1): Passkey Entry, the digits shown here and
+# typed on the keyboard; Secure Connections, AES-CCM, a whole key.
+said "^Type [0-9]{6} on the device, then Enter on it\.$" "bt pair did not show the classic keyboard's passkey"
+shown=$(grep -aoE '^Type [0-9]{6} on the device' "$LOG.text" | tail -1 | cut -d' ' -f2)
+said "^\[btsim\] classic keyboard $CLASSIC: types the passkey $shown the host shows" "the classic keyboard was not given the digits bt showed"
+said "^\[btd\] link 0x[0-9a-f]+: paired with $CLASSIC classic \(Secure Connections, protected against a man in the middle\); bonded" "the classic keyboard was not paired with its passkey"
+said "^\[btsim\] classic keyboard $CLASSIC: paired \(passkey entry, key type 8\), bonded" "the classic keyboard's key is not an authenticated P-256 one"
+said "^\[btsim\] classic keyboard $CLASSIC: encrypted \(AES-CCM, 16 bytes\)" "the classic keyboard's link was not encrypted"
+# SDP (in pieces), then the control and interrupt channels, in order.
+said "^\[btsim\] classic keyboard $CLASSIC: its SDP record sent from byte 64" "btd did not read the classic keyboard's SDP record in pieces"
+said "^\[btsim\] classic keyboard $CLASSIC: channel to PSM 0x0001 closed by the host" "btd did not close SDP's channel"
+order=$(grep -aoE "^\[btsim\] classic keyboard $CLASSIC: channel to PSM 0x00(01|11|13) open" "$LOG.text" | grep -oE '0x00[0-9]{2}' | tr '\n' ' ')
+[ "$order" = "0x0001 0x0011 0x0013 " ] || fail "the classic keyboard's channels were not opened SDP, control, interrupt ($order)"
+said "^\[btd\] link 0x[0-9a-f]+: a classic keyboard \(63 bytes of report descriptor\), typing" "btd did not take the classic keyboard's report descriptor"
+said '\[shell\] ran "echo bt-classic-ok"' "what the classic keyboard typed did not reach the shell"
+said '^bt-classic-ok$' "the shell did not print what the classic keyboard typed"
+# Classic Just Works: closed, forgotten; its own channel refused.
+said "^\[btd\] link 0x[0-9a-f]+: paired with $CLASSIC_JW classic \(Just Works: not protected against a man in the middle\); bonded" "the classic Just Works keyboard did not pair"
+said "^\[btd\] $CLASSIC_JW classic: its Just Works bond forgotten" "btd kept the classic Just Works keyboard's bond"
+said "^\[btsim\] classic keyboard $CLASSIC_JW: its own channel to PSM 0x0013 refused by the host \(2\)" "btd did not refuse the classic Just Works keyboard's own interrupt channel"
+said "^\[btsim\] classic keyboard $CLASSIC_JW: typing its line" "the classic Just Works keyboard did not try to type"
+grep -aq "^\[btsim\] classic keyboard $CLASSIC_JW: the host asked for PSM 0x001[13]" "$LOG.text" && fail "btd asked a Just Works keyboard for a HID channel"
+grep -aq 'classic-justworks' "$LOG.text" && fail "what the classic Just Works keyboard typed reached the shell"
+said "^$CLASSIC classic, protected against a man in the middle$" "bt bonds did not list the classic keyboard as protected"
+grep -aq "^$CLASSIC_JW classic" "$LOG.text" && fail "bt bonds still lists the classic Just Works keyboard"
 rm -rf "$WORK"
 
-grep -a '^\[btsim\]\|^\[btd\]' "$LOG.text" | grep -v "$JUST_WORKS" | head -40
-echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; the bonds listed"
+grep -a '^\[btsim\]\|^\[btd\]' "$LOG.text" | grep -v "$JUST_WORKS\|$CLASSIC_JW" | head -60
+echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed"
