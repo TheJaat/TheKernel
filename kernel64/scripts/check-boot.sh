@@ -487,8 +487,38 @@ if [ -n "${EXPECT:-}" ]; then
             }
             if (seen["power"] && seen["settingsd"]) print "yes"
         }')
+    # And writes in flight at the first `ps` only (m4-all-1's full test,
+    # 2026-12-23, boot64-test: logd -1, fs -5, blk -4, 168 -> 164
+    # channels, the services restarted between). Since J78 the file
+    # service keeps up to four disk requests in flight (`IN_FLIGHT`),
+    # each one channel - its answer end in fs, the request's two handles
+    # in the driver once taken, in neither while still queued - so
+    # several in flight give no one fixed difference to match, as the
+    # one-write rule above does. But a leak is something left behind:
+    # MORE at the end. This is let through only when the last `ps` holds
+    # fewer channels than the first, the same processes and threads, and
+    # the only handles that differ are fewer at the end, in logd, fs and
+    # a disk's driver - the write path. More at the end keeps the strict
+    # rule above.
+    drained=$(tr -d '\r' < "$LOG" | awk '
+        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
+        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
+            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
+        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
+        END {
+            if (n < 2 || sum[1] != sum[n] || channels[n] >= channels[1]) exit
+            for (name in names) {
+                c = handles[n, name] - handles[1, name]
+                if (c == 0 || name == "shell") continue
+                if (c < 0 && name ~ /^(logd|fs|blk|ahci|nvme|usb|usbstorage)$/) { fewer = fewer " " name; continue }
+                exit
+            }
+            if (fewer != "") print channels[1] - channels[n] " channel(s) fewer at the end, in" fewer
+        }')
     if [ -n "$in_flight" ]; then
         echo "check-boot: the channels differ by a log write on its way at $in_flight - not a leak"
+    elif [ -n "$drained" ]; then
+        echo "check-boot: writes in flight at the first ps, done by the last - $drained - not a leak"
     elif [ -n "$late_watch" ]; then
         echo "check-boot: one channel more - power's watch of its settings, made after the first ps (settingsd answered late) - not a leak"
     elif [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -ne 1 ]; then
