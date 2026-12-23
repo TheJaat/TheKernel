@@ -69,6 +69,25 @@
 #                                          types reaches the shell
 #   bt bonds                               the first LE keyboard and the
 #                                          classic one
+#
+# The bonds across boots (bt-keyring-1): the ring was locked all along,
+# so btd said once that the bonds wait for it, and wrote nothing.
+#
+#   keyring unlock < /pass                 the system ring made (the file
+#                                          put on the disk from the host,
+#                                          removed after); btd, told by
+#                                          keyd, keeps the bond: sealed
+#                                          with bluetooth.bonds, in
+#                                          /var/bluetooth/bonds
+#   service restart btd                    a new btd reads it back, and
+#                                          the keyboard is reconnected
+#                                          with its bond - no passkey -
+#                                          and types bt-again-ok again
+#   bt bonds                               both, read back
+#
+# Then, from the host: /var/bluetooth/bonds is a sealed table of one LE
+# and one classic bond (8 + 56 + 24 bytes, and the seal's 40), not the
+# table itself.
 
 set -u
 ISO_DIR=$1
@@ -77,6 +96,9 @@ LOG=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 MKISO=${MKISO:-$ROOT/tools/mkiso/target/release/mkiso}
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+# The system ring's passphrase, for this test's disk alone.
+PASSPHRASE=bt-sim-passphrase
 # bluetooth/src/sim.rs's.
 RADIO=00:54:61:61:4A:B0
 KEYBOARD=C2:54:61:61:4A:01
@@ -102,6 +124,9 @@ step() { # step COMMAND: typed, then waited for
 }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
+printf '%s\n' "$PASSPHRASE" > "$LOG.pass"
+"$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "cannot put the passphrase's file on the disk"
+rm -f "$LOG.pass"
 
 # The CD, with the word on its command line.
 WORK=$LOG.work
@@ -127,6 +152,10 @@ see~~:[shell],ran,\"echo,bt-classic-ok\" \
 see~~:[shell],ran,\"echo,bt-classic-again-ok\" \
 $(keys "bt pair $CLASSIC_JW classic") ret ~~ \
 see~~:$CLASSIC_JW,classic:,its,Just,Works,bond,forgotten \
+$(step 'bt bonds')\
+$(keys 'keyring unlock < /pass') ret see~~:keyring:,unlocked see~~:[btd],bonds,kept,in $(keys 'rm /pass') ret ~ \
+$(keys 'service restart btd') ret see~~:[btd],bonds,loaded,from \
+next~~:a,bonded,device,is,back next~~:[shell],ran,\"echo,bt-again-ok\" \
 $(step 'bt bonds')"
 
 echo "Booting with btsim (log: $LOG)..."
@@ -208,7 +237,27 @@ grep -aq "^\[btsim\] classic keyboard $CLASSIC_JW: the host asked for PSM 0x001[
 grep -aq 'classic-justworks' "$LOG.text" && fail "what the classic Just Works keyboard typed reached the shell"
 said "^$CLASSIC classic, protected against a man in the middle$" "bt bonds did not list the classic keyboard as protected"
 grep -aq "^$CLASSIC_JW classic" "$LOG.text" && fail "bt bonds still lists the classic Just Works keyboard"
+# Across boots (bt-keyring-1): waited for the ring, said once; kept once
+# it was unlocked; read back by a new btd; the keyboard back with its
+# bond, never paired again.
+[ "$(grep -ac '\[btd\] bonds wait for the keyring to be unlocked' "$LOG.text")" -eq 1 ] || fail "btd did not say once that the bonds wait for the keyring"
+said '^keyring: unlocked \(a new ring, made with this passphrase\)$' "keyring unlock < /pass did not make the ring"
+said '\[keyd\] made bluetooth.bonds, a seal key' "keyd did not make the bonds' sealing key"
+said '\[btd\] bonds kept in /var/bluetooth/bonds: 1 LE, 1 classic, sealed by the keyring$' "btd did not keep the bond once the ring was unlocked"
+said '\[btd\] bonds loaded from /var/bluetooth/bonds: 1 LE, 1 classic$' "the restarted btd did not read the bond back"
+[ "$(grep -ac "\[btd\] radio 0: a bonded device is back, at $KEYBOARD random: reconnecting" "$LOG.text")" -ge 2 ] || fail "the restarted btd did not reconnect the keyboard"
+[ "$(grep -ac "\[btd\] link 0x[0-9a-f]*: $KEYBOARD random connected, encrypted with its bond" "$LOG.text")" -ge 2 ] || fail "the keyboard did not come back to the restarted btd with its bond"
+[ "$(grep -ac '^\[btsim\] passkey ' "$LOG.text")" -eq 1 ] || fail "the keyboard was paired again after btd's restart"
+[ "$(grep -ac '\[shell\] ran "echo bt-again-ok"' "$LOG.text")" -ge 2 ] || fail "what the keyboard typed after btd's restart did not reach the shell"
+[ "$(grep -ac "^$KEYBOARD random, protected against a man in the middle$" "$LOG.text")" -ge 2 ] || fail "bt bonds did not list the bond read back"
+grep -aq '\[btd\] \(bonds: \|.*set aside\|no keyring.bluetooth\|no file service\)' "$LOG.text" && fail "btd's bonds failed (see the log)"
+grep -aq 'bt-sim-passphrase' "$LOG.text" && fail "the passphrase is in the log"
+"$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "/pass was not removed"
+"$TFSTOOL" get "$DISK" var/bluetooth/bonds > "$WORK/bonds" 2> /dev/null || fail "no /var/bluetooth/bonds on the disk"
+[ "$(stat -c %s "$WORK/bonds")" -eq $((8 + 56 + 24 + 40)) ] || fail "/var/bluetooth/bonds is $(stat -c %s "$WORK/bonds") bytes, not one LE and one classic bond sealed (128)"
+grep -aq 'TBB' "$WORK/bonds" && fail "/var/bluetooth/bonds holds the table itself, not sealed"
+"$TFSTOOL" get "$DISK" var/bluetooth/bonds.new > /dev/null 2>&1 && fail "bonds.new was left on the disk"
 rm -rf "$WORK"
 
 grep -a '^\[btsim\]\|^\[btd\]' "$LOG.text" | grep -v "$JUST_WORKS\|$CLASSIC_JW" | head -60
-echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed, away and back by itself with its bond, typed again; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed"
+echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed, away and back by itself with its bond, typed again; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed; kept sealed once the ring was unlocked, read back by a restarted btd, the keyboard back with its bond"
