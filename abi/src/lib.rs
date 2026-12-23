@@ -5013,6 +5013,12 @@ pub mod nic {
     /// through the rings (LISTEN_RING) may be SEGMENTED_LARGE bytes long,
     /// not only SEGMENTED_MAX. Through messages it stays SEGMENTED_MAX.
     pub const OFFLOAD_SEGMENT_LARGE: u8 = 8;
+    /// The card may hand over a TCP segment longer than a frame, joined
+    /// from many as they came in (K228 step 3: virtio's GUEST_TSO4, the
+    /// host's GRO) - up to JOINED_MAX bytes, and only
+    /// to a listener on the rings: through messages a frame stays
+    /// FRAME_MAX, and a joined one is dropped there.
+    pub const OFFLOAD_JOINED: u8 = 16;
     /// Bytes of a frame, with more to come.
     pub const PART: u8 = 2;
     /// The last bytes of a frame - or all of it.
@@ -5104,6 +5110,10 @@ pub mod nic {
     /// 64 KiB less one, headers and all: under Linux's GSO limit (65536),
     /// and inside IPv4's 65535-byte packet.
     pub const SEGMENTED_LARGE: usize = 64 * 1024 - 1;
+    /// The longest frame a card that says OFFLOAD_JOINED hands over: an
+    /// IPv4 packet's most (65535) and the Ethernet header. A listener on
+    /// the rings reads into this much room, or skips what is longer.
+    pub const JOINED_MAX: usize = FRAME_MAX - 1500 + 65535;
 
     /// Frames through shared rings (K54), in place of messages: `[
     /// LISTEN_RING, types as LISTEN's]` with two handles, the channel
