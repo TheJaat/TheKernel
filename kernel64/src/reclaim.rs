@@ -104,6 +104,27 @@ pub fn short() -> bool {
     any_paged() && wanted() > 0
 }
 
+/// Pages given back so far, in all: dropped clean ones and ones sent to
+/// their pager. Moving, reclaim is getting somewhere.
+pub fn given() -> u64 {
+    DROPPED.load(Ordering::Relaxed) + STORED.load(Ordering::Relaxed)
+}
+
+/// `given()` when a first touch last stopped waiting because nothing was
+/// given back (swapd-safe-1); u64::MAX before any.
+static STALLED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether reclaim has given nothing back since a first touch last found
+/// it stalled: then waiting for it again is for nothing.
+pub fn stalled() -> bool {
+    given() == STALLED_AT.load(Ordering::Relaxed)
+}
+
+/// Notes reclaim stalled at `given` pages given back.
+pub fn note_stalled(given: u64) {
+    STALLED_AT.store(given, Ordering::Relaxed);
+}
+
 /// Gives back up to `want` pages: clean ones first, then swap pages.
 fn reclaim(want: usize) {
     if RUNNING.swap(true, Ordering::Acquire) {

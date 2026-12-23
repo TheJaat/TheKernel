@@ -1434,13 +1434,35 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             // program writing its heap outran swapd's writes: memd ended
             // it with the machine out of memory, and the file service
             // swapd writes through stood still for want of any.
+            //
+            // Only while reclaim gets somewhere (swapd-safe-1): short
+            // stays true when nothing more can be taken - every swap page
+            // already out, or the want made by reserved memory or the
+            // kernel - and then each first touch of every swapped heap
+            // waited its two seconds (a review of the M5 stack: a
+            // program touching 1 MiB, eight minutes). So it waits while
+            // pages are given back, gives up after IDLE_TICKS with none,
+            // and later touches do not wait at all until some are.
+            const IDLE_TICKS: u32 = 10;
             let mut waited = 0;
-            while waited < 200 && crate::reclaim::short() {
+            let mut idle = 0;
+            let mut seen = crate::reclaim::given();
+            while waited < 200 && idle < IDLE_TICKS && crate::reclaim::short() && !crate::reclaim::stalled() {
                 if !crate::threads::sleep(1) {
                     return Some(Fault::Filled); // a kill or a signal first
                 }
                 crate::reclaim::make_room();
                 waited += 1;
+                let now = crate::reclaim::given();
+                if now == seen {
+                    idle += 1;
+                } else {
+                    idle = 0;
+                    seen = now;
+                }
+            }
+            if idle >= IDLE_TICKS {
+                crate::reclaim::note_stalled(seen);
             }
             match paged.fill_zero(n, object.account()) {
                 Ok(()) => continue,
