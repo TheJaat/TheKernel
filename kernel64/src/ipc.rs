@@ -1937,7 +1937,7 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
 }
 
 /// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory.
-pub fn memory_supply(handle: Handle, offset: u64, page: u64) -> Result<u64, Error> {
+pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) -> Result<u64, Error> {
     let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
@@ -1958,6 +1958,16 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64) -> Result<u64, Erro
     // Room first, if memory is short: pages of other paged objects
     // given back (K89), so that this one has a frame.
     crate::reclaim::make_room();
+    // A page given back unasked (K288, abi::pager::give_back_word): the
+    // fourth word is the pager's count of the page's STOREs, plus one.
+    // 0 Taken, 1 Stale. A pager older than K288 passes 0: an answer.
+    if given_back != 0 {
+        let stores = u16::try_from(given_back - 1).map_err(|_| Error::InvalidArgument)?;
+        return match paged.give_back(offset / size, &bytes, object.account(), stores)? {
+            crate::memory_object::GiveBack::Taken => Ok(0),
+            crate::memory_object::GiveBack::Stale => Ok(1),
+        };
+    }
     paged.supply(offset / size, &bytes, object.account())?;
     Ok(0)
 }
