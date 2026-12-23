@@ -1,6 +1,6 @@
 #!/bin/sh
 # bt-sim-test.sh - Bluetooth keyboards end to end without a radio
-# (TheTaaJ K219, bt-sim-1, bt-classic-hid-1). QEMU has no Bluetooth
+# (TheTaaJ K219, bt-sim-1, bt-classic-hid-1, bt-classic-again-1). QEMU has no Bluetooth
 # device; the kernel's command line word `btsim` starts btsim, a
 # simulated radio, in usbbt's place. Behind it are two LE keyboards and
 # two classic ones (bluetooth::sim):
@@ -16,7 +16,10 @@
 #   00:54:61:61:4A:03  classic, KeyboardOnly: types the six digits the
 #                      host shows (Secure Simple Pairing's Passkey
 #                      Entry); once its HID channels are open, types
-#                      `echo bt-classic-ok`
+#                      `echo bt-classic-ok`; then goes away, pages the
+#                      host a second later, authenticates and encrypts
+#                      with its key, opens its own HID channels and
+#                      types `echo bt-classic-again-ok`
 #   00:54:61:61:4A:04  classic, Just Works only; once encrypted, opens
 #                      its own interrupt channel to the host and types
 #                      `echo bt-classic-justworks-typed` - refused
@@ -53,9 +56,16 @@
 #                                          bonded; its SDP record read,
 #                                          its HID channels opened; the
 #                                          shell runs echo bt-classic-ok
+#   (nothing typed)                        the keyboard goes away and
+#                                          pages the host (page scan on:
+#                                          a classic bond); taken, secured
+#                                          with its bond - no passkey -
+#                                          its own channels; the shell
+#                                          runs echo bt-classic-again-ok
 #   bt pair 00:54:61:61:4A:04 classic      Just Works: closed, its bond
 #                                          forgotten; its own interrupt
-#                                          channel refused; nothing it
+#                                          channel refused (3: security
+#                                          block); nothing it
 #                                          types reaches the shell
 #   bt bonds                               the first LE keyboard and the
 #                                          classic one
@@ -114,6 +124,7 @@ $(keys "bt pair $JUST_WORKS random") ret ~~ \
 see~~:a,keyboard,must,be,paired,with,a,passkey \
 $(keys "bt pair $CLASSIC classic") ret \
 see~~:[shell],ran,\"echo,bt-classic-ok\" \
+see~~:[shell],ran,\"echo,bt-classic-again-ok\" \
 $(keys "bt pair $CLASSIC_JW classic") ret ~~ \
 see~~:$CLASSIC_JW,classic:,its,Just,Works,bond,forgotten \
 $(step 'bt bonds')"
@@ -166,15 +177,32 @@ said "^\[btsim\] classic keyboard $CLASSIC: encrypted \(AES-CCM, 16 bytes\)" "th
 # SDP (in pieces), then the control and interrupt channels, in order.
 said "^\[btsim\] classic keyboard $CLASSIC: its SDP record sent from byte 64" "btd did not read the classic keyboard's SDP record in pieces"
 said "^\[btsim\] classic keyboard $CLASSIC: channel to PSM 0x0001 closed by the host" "btd did not close SDP's channel"
-order=$(grep -aoE "^\[btsim\] classic keyboard $CLASSIC: channel to PSM 0x00(01|11|13) open" "$LOG.text" | grep -oE '0x00[0-9]{2}' | tr '\n' ' ')
+order=$(grep -aoE "^\[btsim\] classic keyboard $CLASSIC: channel to PSM 0x00(01|11|13) open" "$LOG.text" | head -3 | grep -oE '0x00[0-9]{2}' | tr '\n' ' ')
 [ "$order" = "0x0001 0x0011 0x0013 " ] || fail "the classic keyboard's channels were not opened SDP, control, interrupt ($order)"
 said "^\[btd\] link 0x[0-9a-f]+: a classic keyboard \(63 bytes of report descriptor\), typing" "btd did not take the classic keyboard's report descriptor"
 said '\[shell\] ran "echo bt-classic-ok"' "what the classic keyboard typed did not reach the shell"
 said '^bt-classic-ok$' "the shell did not print what the classic keyboard typed"
+# Back (bt-classic-again-1): page scan on, the keyboard's page taken, its
+# bond's key, AES-CCM, 16 bytes; no second passkey; its own channels.
+said "^\[btd\] radio 0: page scan on" "btd did not page scan with a classic bond"
+said "^\[btsim\] classic keyboard $CLASSIC: goes away" "the classic keyboard did not go away"
+said "^\[btsim\] classic keyboard $CLASSIC: pages the host$" "the classic keyboard did not page the host (or it did not page scan)"
+said "^\[btd\] link 0x[0-9a-f]+: $CLASSIC classic is back \(it connected to this host\): securing it with its bond" "btd did not take the classic keyboard's page"
+said "^\[btsim\] classic keyboard $CLASSIC: back on link 0x[0-9a-f]+, authenticated with its bond's key, encrypted \(AES-CCM, 16 bytes\)" "the classic keyboard did not come back with its bond's key and AES-CCM"
+said "^\[btd\] link 0x[0-9a-f]+: $CLASSIC classic connected, encrypted with its bond \(protected against a man in the middle\)" "btd did not secure the classic keyboard back with its bond"
+[ "$(grep -ac "^\[btsim\] classic keyboard $CLASSIC: types the passkey" "$LOG.text")" -eq 1 ] || fail "the classic keyboard was paired again when it came back (a second passkey)"
+[ "$(grep -acE '^Type [0-9]{6} on the device' "$LOG.text")" -eq 1 ] || fail "bt showed a second classic passkey"
+said "^\[btd\] link 0x[0-9a-f]+: a keyboard back: its channels awaited \(its report descriptor kept\)" "btd did not wait for the classic keyboard's own channels"
+said "^\[btsim\] classic keyboard $CLASSIC: asks the host for PSM 0x0011" "the classic keyboard did not open its own control channel"
+said "^\[btsim\] classic keyboard $CLASSIC: asks the host for PSM 0x0013" "the classic keyboard did not open its own interrupt channel"
+grep -aq "^\[btsim\] classic keyboard $CLASSIC: its own channel to PSM" "$LOG.text" && fail "btd refused the classic keyboard's own channel"
+[ "$(grep -ac "^\[btsim\] classic keyboard $CLASSIC: its SDP record sent from byte 0" "$LOG.text")" -eq 1 ] || fail "btd read the classic keyboard's SDP record again"
+said '\[shell\] ran "echo bt-classic-again-ok"' "what the classic keyboard typed when back did not reach the shell"
+said '^bt-classic-again-ok$' "the shell did not print what the classic keyboard typed when back"
 # Classic Just Works: closed, forgotten; its own channel refused.
 said "^\[btd\] link 0x[0-9a-f]+: paired with $CLASSIC_JW classic \(Just Works: not protected against a man in the middle\); bonded" "the classic Just Works keyboard did not pair"
 said "^\[btd\] $CLASSIC_JW classic: its Just Works bond forgotten" "btd kept the classic Just Works keyboard's bond"
-said "^\[btsim\] classic keyboard $CLASSIC_JW: its own channel to PSM 0x0013 refused by the host \(2\)" "btd did not refuse the classic Just Works keyboard's own interrupt channel"
+said "^\[btsim\] classic keyboard $CLASSIC_JW: its own channel to PSM 0x0013 refused by the host \(3\)" "btd did not refuse the classic Just Works keyboard's own interrupt channel"
 said "^\[btsim\] classic keyboard $CLASSIC_JW: typing its line" "the classic Just Works keyboard did not try to type"
 grep -aq "^\[btsim\] classic keyboard $CLASSIC_JW: the host asked for PSM 0x001[13]" "$LOG.text" && fail "btd asked a Just Works keyboard for a HID channel"
 grep -aq 'classic-justworks' "$LOG.text" && fail "what the classic Just Works keyboard typed reached the shell"
@@ -183,4 +211,4 @@ grep -aq "^$CLASSIC_JW classic" "$LOG.text" && fail "bt bonds still lists the cl
 rm -rf "$WORK"
 
 grep -a '^\[btsim\]\|^\[btd\]' "$LOG.text" | grep -v "$JUST_WORKS\|$CLASSIC_JW" | head -60
-echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed"
+echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed, away and back by itself with its bond, typed again; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed"
