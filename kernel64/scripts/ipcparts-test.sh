@@ -12,7 +12,9 @@
 # the same requests by channel_call and by a send and a receive, which
 # must get the same answers and the same refusals; then channel_calls to
 # another program, ten a tick, for two seconds; and once more when
-# trace is done, untraced. This checks that the
+# trace is done, untraced; then, traced again, `ipcbench calls replying`:
+# the same calls, the server answering each with channel_reply_receive
+# (K251), whose round trips trace takes apart as their own. This checks that the
 # answers were the same, that the calls ran, that trace saw them and took most of them
 # apart step by step with no event lost - never how fast: a busy host or
 # an emulated CPU is slower, and that is not a failure. The numbers go
@@ -38,15 +40,15 @@ disk() { # disk FROM TO PROGRAM
     cp "$1" "$2" && "$TFSTOOL" put "$2" ipcbench "$3" > /dev/null || fail "cannot make $2"
 }
 # ~~ waits up to 90 s for the line just entered.
-STEPS="$(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == untraced ==') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
+STEPS="$(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == untraced ==') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'echo == replying ==') ret ~ $(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls replying') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 and AArch64 on 1 and 2 CPUs to take round trips apart (logs: $LOG.*)..."
 for cpus in 1 2; do
     disk "$DISK" "$LOG.x86_64.$cpus.disk" "$IPCBENCH"
-    DISK="$LOG.x86_64.$cpus.disk" SMP=$cpus KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64.$cpus" 90 > /dev/null 2>&1 &
+    DISK="$LOG.x86_64.$cpus.disk" SMP=$cpus KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64.$cpus" 150 > /dev/null 2>&1 &
     disk "$A64_DISK" "$LOG.aarch64.$cpus.disk" "$A64_IPCBENCH"
     SLOTS=$cpus KEYS="$STEPS" QEMU_ARGS="-smp $cpus -drive file=$LOG.aarch64.$cpus.disk,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
-        "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64.$cpus" 150 > /dev/null 2>&1 &
+        "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64.$cpus" 240 > /dev/null 2>&1 &
 done
 wait
 
@@ -62,6 +64,11 @@ for arch in x86_64 aarch64; do
         grep -aq '^== end ==$' "$T.text" || fail "$T: the steps did not all run"
         grep -aEq 'ipcbench: (could not|no |a call failed|the channel|the two ways)|^trace: (this program was not|the handle is not|tracing is on)|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$T.text" \
             && fail "$T: $(grep -aE 'ipcbench: (could not|no |a call|the channel)|^trace: (this|the handle|tracing)|PANIC|EXCEPTION|STOPPED' "$T.text" | head -1)"
+        # The replying run (K251) is checked on its own, below; the
+        # checks up to it read the log before it.
+        sed -n '/^== replying ==$/,$p' "$T.text" > "$T.replying"
+        sed '/^== replying ==$/q' "$T.text" > "$T.text.first"
+        mv "$T.text.first" "$T.text"
         grep -aq '^ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals$' "$T.text" \
             || fail "$T: $(grep -a 'ipcbench: a call and a send' "$T.text" | head -1) (the fast way and the general one, K251)"
         # K251's step 2 and reply-and-receive: a message with a handle
@@ -92,6 +99,8 @@ for arch in x86_64 aarch64; do
         # waiting) or cut by the span's ends.
         [ $(($2 * 2)) -ge "$1" ] || fail "$T: only $2 of $1 round trips taken apart"
         [ "$(grep -acE '^trace:   .* median +[0-9]+ ns, 99% +[0-9]+ ns$' "$T.text")" -eq 21 ] || fail "$T: not every step had its median"
+        # That server answers with a send and a receive: none the other way.
+        grep -aq '^trace: of those taken apart, answered by channel_reply_receive: 0$' "$T.text" || fail "$T: $(grep -a 'trace: of those taken apart' "$T.text" | head -1) (the server sends and receives)"
         machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg}), $cpus CPU" || echo "AArch64 (emulated), $cpus CPU")
         HEAD="$HEAD $machine |"
         RULE="$RULE---|"
@@ -103,6 +112,21 @@ for arch in x86_64 aarch64; do
         echo "round trips taken apart, of those seen (events lost)|$2 of $1 ($3)" >> "$T.steps"
         echo "$traced" | sed -n 's/^ipcbench: an empty system call (process_id), timed from the program: median \([0-9]*\) ns.*/an empty system call (traced)|\1/p' >> "$T.steps"
         echo "$untraced" | sed -n 's/^ipcbench: an empty system call (process_id), timed from the program: median \([0-9]*\) ns.*/an empty system call, not traced|\1/p' >> "$T.steps"
+        # The server answering with channel_reply_receive (K251): every
+        # round trip taken apart that way, each step's median.
+        R=$T.replying
+        grep -aEq '^ipcbench: calls answered by channel_reply_receive, 10 a tick: [0-9]+ round trips, median [0-9]+ ns, 99% [0-9]+ ns$' "$R" || fail "$T: ipcbench did not make its calls to a server answering with channel_reply_receive"
+        replied=$(sed -n 's/^.*trace: round trips by channel_call: \([0-9]*\) seen, \([0-9]*\) taken apart (\([0-9]*\) events lost)$/\1 \2 \3/p' "$R")
+        [ -n "$replied" ] || fail "$T: trace did not take the replying server's round trips apart"
+        set -- $seen $replied
+        [ "$4" -ge 100 ] || fail "$T: trace saw only $4 round trips to the replying server"
+        [ $(($5 * 2)) -ge "$4" ] || fail "$T: only $5 of $4 round trips to the replying server taken apart"
+        grep -aq "^trace: of those taken apart, answered by channel_reply_receive: $5\$" "$R" || fail "$T: $(grep -a 'trace: of those taken apart' "$R" | head -1), of $5 (each by channel_reply_receive)"
+        [ "$(grep -acE '^trace:   .* median +[0-9]+ ns, 99% +[0-9]+ ns$' "$R")" -eq 21 ] || fail "$T: not every step of the replying server's round trip had its median"
+        sed -n 's/^trace:   \(.*[^ ]\) *median *\([0-9]*\) ns.*/\1, the server replying and receiving in one call|\2/p' "$R" >> "$T.steps"
+        sed -n 's/^ipcbench: calls answered by channel_reply_receive, 10 a tick: [0-9]* round trips, median \([0-9]*\) ns.*/the round trip to the server replying and receiving in one call, timed from the program (traced)|\1/p' "$R" >> "$T.steps"
+        echo "round trips to the server replying and receiving in one call taken apart, of those seen (events lost)|$5 of $4 ($6)" >> "$T.steps"
+        set -- $seen
         echo "$untraced" | sed -n 's/^ipcbench: a wait with its deadline gone, nothing ready: port_wait median \([0-9]*\) ns, object_wait_until median \([0-9]*\) ns, sleep_until median \([0-9]*\) ns.*/port_wait, its deadline gone, not traced|\1\
 object_wait_until, its deadline gone, not traced|\2\
 sleep_until, its time gone, not traced|\3/p' >> "$T.steps"
@@ -127,4 +151,4 @@ done
     done
 } > "$SUMMARY"
 cat "$SUMMARY"
-echo "round trips taken apart: every step, on 1 and 2 CPUs, on both machines"
+echo "round trips taken apart: every step, on 1 and 2 CPUs, on both machines, and with the server answering by channel_reply_receive"
