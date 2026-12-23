@@ -77,7 +77,7 @@ python3 -I "$TOOL" "$LOG.warm.aml" --tmp 70 --crt 100 --psv 60 --ac0 40 || fail 
 python3 -I "$TOOL" "$LOG.empty.aml" || fail "the empty SSDT could not be made"
 python3 -I "$TOOL" "$LOG.hot.aml" --tmp 105 --crt 100 --psv 60 --ac0 40 || fail "the critical SSDT could not be made"
 python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the EC SSDT could not be made"
-python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 || fail "the lid SSDT could not be made"
+python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 --backlight 1 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 || fail "the C-states SSDT could not be made"
@@ -169,7 +169,7 @@ has "$LOG.5" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 contro
 text "$LOG.5" | grep -aq 'a storm: disabled' && fail "a GPE stormed"
 
 echo "Booting with a lid that closes (log: $LOG.6)..."
-STEPS="see~~:LID0:,open ~ $(keys 'powerwatch 2 &') ret ~ $(keys 'lid') ret ~ $(keys 'setting set power.lid nothing') ret see:power.lid,-,on,close:,nothing ~ $(keys 'setting set power.lid sleep') ret see:is,no,action ~ $(keys 'setting set power.lid nothing') ret next:power.lid,-,on,close:,nothing ~ $(keys 'lid off') ret ~ see~~:switching,off:,sleep,type ~"
+STEPS="see~~:LID0:,open ~ $(keys 'powerwatch 2 &') ret ~ $(keys 'lid') ret ~ $(keys 'setting set power.lid nothing') ret see:power.lid,-,on,close:,nothing ~ $(keys 'setting set power.lid sleep') ret see:is,no,action ~ $(keys 'setting set power.lid nothing') ret next:power.lid,-,on,close:,nothing ~ $(keys 'brightness 40') ret see:power.brightness,40% ~ $(keys 'brightness 101') ret see:usage:,brightness ~ $(keys 'lid off') ret ~ see~~:switching,off:,sleep,type ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.6" 180 > /dev/null 2> "$LOG.6.err"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - the machine is suspended to RAM \(ACPI S3\)$' "the lid was not read, or its default not suspend"
 has "$LOG.6" '^lid: on close: suspend - ' "the shell's lid did not show the default"
@@ -180,6 +180,13 @@ has "$LOG.6" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$'
 has "$LOG.6" '^\[power\] lid: "power\.lid=sleep" is no action \(nothing, suspend, hibernate or off\): kept at nothing$' "power.lid=sleep was not refused, or not kept at nothing"
 has "$LOG.6" '^\[power\] lid \\_SB_\.LID0: closed; on close: off' "the close was not seen"
 has "$LOG.6" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the close did not switch the machine off"
+# brightness-1 (K220): the table's panel found (70 at the start), the
+# shell's `brightness 40` kept as power.brightness and applied by power
+# (40 is a level the panel lists); 101 refused by the shell.
+has "$LOG.6" '^\[power\] backlight: \\_SB_\.GFX0\.LCD0, levels 10-100 \(5 levels; 100 on mains, 40 on battery\), now 70$' "power did not find the panel's backlight"
+has "$LOG.6" '^brightness: 40% - ' "the shell did not keep brightness 40"
+has "$LOG.6" '^\[power\] backlight: \\_SB_\.GFX0\.LCD0: power\.brightness 40% - level 40$' "power did not set the panel to the kept brightness"
+has "$LOG.6" '^usage: brightness PERCENT' "brightness 101 was not refused"
 # K159: powerwatch, in the background, told the lid open, then its close
 # - before init began switching off (power tells its watchers first).
 has "$LOG.6" 'powerwatch: lid \\_SB_\.LID0: open \(lid 1\)$' "powerwatch was not told the lid was open"
@@ -189,6 +196,9 @@ echo "Booting again with the same disk: power.lid lasts (log: $LOG.7)..."
 STEPS="see~~:power.lid,-,on,close: ~ $(keys 'poweroff') ret"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.lid.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.7" 180 > /dev/null 2> "$LOG.7.err"
 has "$LOG.7" '^\[power\] lid: power\.lid - on close: nothing - nothing is done$' "power.lid, set in boot 6, did not last into this start"
+# brightness-1: the panel starts at 70 again (the firmware's), and power
+# sets the kept 40 at its start.
+has "$LOG.7" '^\[power\] backlight: \\_SB_\.GFX0\.LCD0: power\.brightness 40% - level 40$' "power.brightness, set in boot 6, was not applied at this start"
 
 # battery-critical-1 (K17/K246): a battery at 3% (1350 of 45000 mWh),
 # discharging, no mains, and power.critical left at its default,
