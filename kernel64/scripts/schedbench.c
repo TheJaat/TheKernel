@@ -27,6 +27,13 @@
  *   handoff   two threads passing a turn back and forth through a mutex
  *             and a condition: a wake-up through the kernel's futexes, and
  *             the woken thread's way back to a CPU - one way, in ns
+ *   pipe      (K251, M6) a byte sent back and forth between two threads
+ *             through two pipes: a round trip of POSIX's own way between
+ *             two parts of a program - on TheTaaJ through its channels and
+ *             libc, on Linux through its kernel's pipes - median and 99th
+ *             centile of PIPES, in ns. The same source on both systems
+ *             (tools/schedbench-linux), so IPC has a Linux figure beside
+ *             it (entry 379 had none)
  *   create    pthread_create and pthread_join of a thread that returns
  *   spawn     posix_spawn of a program that exits at once, and waitpid
  *   spawn steps   the same, taken apart (K212's first step): what a
@@ -184,6 +191,56 @@ static void bench_handoff(void)
     long long took = now_ns() - start;
     pthread_join(other, NULL);
     printf("schedbench: handoff %lld ns one way (%d round trips)\n", took / (2LL * HANDOFFS), HANDOFFS);
+}
+
+/* ---- pipe: a byte there and back through two pipes (K251) ------------- */
+
+#define PIPES 2000
+static int pipe_there[2], pipe_back[2];
+
+static void *pipe_partner(void *unused)
+{
+    (void)unused;
+    char byte;
+    for (int i = 0; i < PIPES + 1; i++) {
+        if (read(pipe_there[0], &byte, 1) != 1 || write(pipe_back[1], &byte, 1) != 1)
+            break;
+    }
+    return NULL;
+}
+
+static void bench_pipe(void)
+{
+    static long long took[PIPES];
+    if (pipe(pipe_there) != 0 || pipe(pipe_back) != 0) {
+        printf("schedbench: pipe not measured: pipe() failed (errno %d)\n", errno);
+        return;
+    }
+    pthread_t other;
+    pthread_create(&other, NULL, pipe_partner, NULL);
+    char byte = 'x';
+    int done = 0;
+    /* One round first, not counted: the partner's first wait, and both
+     * pipes' first use. */
+    for (int i = 0; i < PIPES + 1; i++) {
+        long long start = now_ns();
+        if (write(pipe_there[1], &byte, 1) != 1 || read(pipe_back[0], &byte, 1) != 1)
+            break;
+        if (i > 0)
+            took[done++] = now_ns() - start;
+    }
+    pthread_join(other, NULL);
+    close(pipe_there[0]);
+    close(pipe_there[1]);
+    close(pipe_back[0]);
+    close(pipe_back[1]);
+    if (done < PIPES) {
+        printf("schedbench: pipe not measured: a read or write failed after %d round trips\n", done);
+        return;
+    }
+    qsort(took, PIPES, sizeof took[0], by_value);
+    printf("schedbench: pipe %lld ns round trip, 99th %lld ns (%d round trips, 2 threads, 1 byte)\n",
+           took[PIPES / 2], took[PIPES * 99 / 100], PIPES);
 }
 
 /* ---- create: a thread made and joined ---------------------------------- */
@@ -441,14 +498,23 @@ static void bench_spawn_steps(void)
  * compiler to the 'A' it was written with. */
 const volatile char images_marker[] = "images-marker-A";
 #define IMAGES_COPY "images-copy"
-/* TheTaaJ's libc (spawn.rs): starts served from a kept image so far. */
+/* TheTaaJ's libc (spawn.rs): starts served from a kept image so far.
+ * Not on Linux (tools/schedbench-linux builds this file with glibc):
+ * there the check is skipped, said so, and the rest still builds - since
+ * images-1 the Linux build failed to link here (m6, 2026-12-23). Not a
+ * weak symbol: in a static link a weak reference does not pull its
+ * object out of libc's archive, and TheTaaJ's check could quietly
+ * become no check. */
+#ifndef __linux__
 unsigned long long __taaj_spawn_images_hits(void);
+#endif
 
 static int marker(void)
 {
     return images_marker[sizeof images_marker - 2] == 'B' ? 12 : 11;
 }
 
+#ifndef __linux__ /* images' helpers: TheTaaJ's check only (above) */
 /* Started, waited for: its exit status (-1 if it could not be), and the
  * time from posix_spawn's call to its return in `took_us`. */
 static int run_copy(long long *took_us)
@@ -472,9 +538,13 @@ static int write_copy(const unsigned char *bytes, size_t size)
     size_t wrote = fwrite(bytes, 1, size, out);
     return fclose(out) == 0 && wrote == size ? 0 : -1;
 }
+#endif
 
 static void bench_images(void)
 {
+#ifdef __linux__
+    printf("schedbench: images: not measured here (TheTaaJ's libc only)\n");
+#else
     char file[256];
     struct stat info;
     if (find_on_path("schedbench", file, sizeof file) != 0 || stat(file, &info) != 0 || info.st_size <= 0) {
@@ -539,6 +609,7 @@ static void bench_images(void)
         printf("schedbench: images: failed - right program each time %d, served from a kept image %d, "
                "read again after the change %d, kept again %d (want 1 1 1 1)\n",
                statuses_ok, kept, changed_read, kept_again);
+#endif
 }
 
 static int load(int argc, char **argv)
@@ -1013,6 +1084,7 @@ int main(int argc, char **argv)
         bench_yield();
         bench_gone();
         bench_handoff();
+        bench_pipe();
         bench_create();
         bench_spawn();
         bench_spawn_steps();

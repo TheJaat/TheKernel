@@ -49,7 +49,7 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     tr -d '\r' < "$LOG.$cpus" > "$LOG.$cpus.text"
     T="$LOG.$cpus.text"
     grep -aq '^== end ==$' "$T" || fail "the steps did not all run"
-    for what in "on $cpus CPUs" "yield [0-9]+ ns each" "handoff [0-9]+ ns one way" "create [0-9]+ us each" \
+    for what in "on $cpus CPUs" "yield [0-9]+ ns each" "handoff [0-9]+ ns one way" "pipe [0-9]+ ns round trip, 99th [0-9]+ ns" "create [0-9]+ us each" \
         "spawn [0-9]+ us each" "spawn steps: find [0-9]+ us, read [0-9]+ us, call [0-9]+ us" "images: a program file rewritten in place ran its new contents" "wake median [0-9]+ us, 99% [0-9]+ us, worst [0-9]+ us" "scale 1 thread [0-9]+ ms" \
         "scale 8 threads [0-9]+ ms" "fair done" "nice done" "inherit: a child of a program at nice 7 runs at nice 7" "pinned (skipped|2 threads)" \
         "loaded wake, [0-9]+ busy at nice 0: median" "loaded wake, [0-9]+ busy at nice 10: median" "wake split(, [0-9]+ busy: same CPU median| skipped)" "realtime: FIFO and RR 1..99.*RR interval 20 ms" "done in [0-9]+ ms"; do
@@ -61,6 +61,8 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     # changed (the check says the exit statuses it saw).
     grep -aE 'schedbench: images: failed' "$T" && fail "images-1: a rewritten program file did not run its new contents (or could not be checked)"
     # K253: every check of the real-time calls says what failed.
+    # K251's Linux comparison: two pipes between two threads.
+    grep -aE 'schedbench: pipe not measured' "$T" && fail "a byte could not go there and back through two pipes"
     grep -aEq 'schedbench: realtime: .* failed' "$T" && fail "a real-time call (K253) did not do what POSIX and the ceiling say"
     # K256: a machine of hyper-threads (`QEMU_ARGS="-smp 4,sockets=1,
     # cores=2,threads=2" SCHEDBENCH_CPUS=4 SCHEDBENCH_CORES=2`): the
@@ -105,6 +107,7 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
         echo "yield_ns=$(v 'yield [0-9]+')"
         echo "gone_ns=$(v 'gone [0-9]+ ns median, 99% [0-9]+' 1)/$(v 'gone [0-9]+ ns median, 99% [0-9]+' 3)"
         echo "handoff_ns=$(v 'handoff [0-9]+')"
+        echo "pipe_ns=$(v 'pipe [0-9]+ ns round trip, 99th [0-9]+' 1)/$(v 'pipe [0-9]+ ns round trip, 99th [0-9]+' 3)"
         echo "create_us=$(v 'create [0-9]+')"
         echo "spawn_us=$(v 'spawn [0-9]+')"
         # K212's step 1: the start taken apart (schedbench.c says how).
