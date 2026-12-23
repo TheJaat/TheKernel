@@ -5,18 +5,21 @@
 //! The snapshot is a memory object: `index_pages(count)` pages of index
 //! - the header's words, then each copied frame's number, in order -
 //! then the copies, one page each, in the same order. Consistent: the
-//! copies are made with interrupts off on the only CPU running, so no
-//! program, driver or interrupt changes memory while they are made.
+//! copies are made with interrupts off on the boot CPU, every other CPU
+//! parked (k245-smp-1), so no program, driver or interrupt changes
+//! memory while they are made.
 //! What is copied: every frame the allocator says is used from 1 MiB up
 //! (below: the firmware's and the real-mode loader's), except the
 //! snapshot's own.
 
 /// The header's first word: "TAAJSNAP".
 pub const MAGIC: u64 = u64::from_le_bytes(*b"TAAJSNAP");
-pub const VERSION: u64 = 2;
+/// 3 (k245-smp-1): the CPUs' two words added to the resume words.
+pub const VERSION: u64 = 3;
 /// Words before the frame numbers: magic, version, the machine's
-/// frames, the copies, the index's pages, the page size.
-pub const HEADER_WORDS: usize = 12;
+/// frames, the copies, the index's pages, the page size, then the eight
+/// resume words.
+pub const HEADER_WORDS: usize = 14;
 /// Frames below this are not copied (1 MiB of 4 KiB pages; the page
 /// size is 4 KiB on every machine with a snapshot - x86 only).
 pub const FIRST_FRAME: u64 = 256;
@@ -38,7 +41,7 @@ pub fn pages_for(used: u64, page: u64, slack: u64) -> u64 {
 /// resume words after the first six.
 pub fn header(frames: u64, count: u64, index: u64, page: u64, resume: &Resume) -> [u64; HEADER_WORDS] {
     let r = resume;
-    [MAGIC, VERSION, frames, count, index, page, r.entry, r.entry_physical, r.cr3, r.text_hash, r.text_bytes, r.clock_ns]
+    [MAGIC, VERSION, frames, count, index, page, r.entry, r.entry_physical, r.cr3, r.text_hash, r.text_bytes, r.clock_ns, r.cpus, r.apic_ids]
 }
 
 /// What the kernel that made a snapshot needs of the one that restores
@@ -57,6 +60,15 @@ pub struct Resume {
     pub text_bytes: u64,
     /// The monotonic clock when it was made: the clock goes on from it.
     pub clock_ns: u64,
+    /// How many CPUs ran, and their local APIC ids in the kernel's
+    /// order, hashed (`apic_ids_hash`), k245-smp-1. The image's kernel
+    /// starts its parked CPUs again by INIT-SIPI to the ids it knows,
+    /// and goes on as the CPU it was made on: an image is restored only
+    /// by a boot that runs the same CPUs, the same one first - another
+    /// CPU count would leave threads queued on a CPU that never comes
+    /// back, and a CPU numbered otherwise could be sent INIT by itself.
+    pub cpus: u64,
+    pub apic_ids: u64,
 }
 
 /// A header read back.
@@ -77,7 +89,7 @@ pub fn read_header(words: &[u64], pages: u64) -> Option<Header> {
         return None;
     }
     let (frames, count, index, page) = (w[2], w[3], w[4], w[5]);
-    let resume = Resume { entry: w[6], entry_physical: w[7], cr3: w[8], text_hash: w[9], text_bytes: w[10], clock_ns: w[11] };
+    let resume = Resume { entry: w[6], entry_physical: w[7], cr3: w[8], text_hash: w[9], text_bytes: w[10], clock_ns: w[11], cpus: w[12], apic_ids: w[13] };
     // The index may have room for more than were copied (it is laid
     // out before the copy, for the most there can be).
     (index >= index_pages(count, page) && index + count <= pages && count <= frames).then_some(Header { frames, count, index, page, resume })
@@ -107,6 +119,16 @@ pub fn list_pages(count: u64, page: u64) -> u64 {
     count.div_ceil(pairs_per_list_page(page)).max(1)
 }
 
+/// The CPUs' local APIC ids, in the kernel's order, as one word
+/// (`Resume::apic_ids`).
+pub fn apic_ids_hash(ids: impl Iterator<Item = u32>) -> u64 {
+    let mut bytes = alloc::vec::Vec::new();
+    for id in ids {
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    fnv(&bytes)
+}
+
 /// FNV-1a, 64 bits: not a secret's hash - the image is sealed - only
 /// "is this the same kernel".
 pub fn fnv(bytes: &[u8]) -> u64 {
@@ -120,11 +142,11 @@ mod tests {
     #[test]
     fn the_index_and_its_header() {
         assert_eq!(index_pages(0, 4096), 1);
-        // 500 numbers fill the first page with the twelve words.
-        assert_eq!(index_pages(500, 4096), 1);
-        assert_eq!(index_pages(501, 4096), 2);
+        // 498 numbers fill the first page with the fourteen words.
+        assert_eq!(index_pages(498, 4096), 1);
+        assert_eq!(index_pages(499, 4096), 2);
         assert_eq!(pages_for(10_000, 4096, 256), 10_256 + index_pages(10_256, 4096));
-        let resume = Resume { entry: 1, entry_physical: 2, cr3: 3, text_hash: 4, text_bytes: 5, clock_ns: 6 };
+        let resume = Resume { entry: 1, entry_physical: 2, cr3: 3, text_hash: 4, text_bytes: 5, clock_ns: 6, cpus: 2, apic_ids: 7 };
         let h = header(65_536, 10_000, index_pages(10_000, 4096), 4096, &resume);
         assert_eq!(read_header(&h, 10_100), Some(Header { frames: 65_536, count: 10_000, index: 20, page: 4096, resume }));
         assert_eq!(read_header(&h, 10_019), None, "more than the object holds");
@@ -136,7 +158,11 @@ mod tests {
         bad = h;
         bad[0] ^= 1;
         assert_eq!(read_header(&bad, 20_000), None);
-        assert_eq!(read_header(&h[..11], 20_000), None);
+        assert_eq!(read_header(&h[..13], 20_000), None);
+        // An image of the old layout (version 2, twelve words) is not one.
+        bad = h;
+        bad[1] = 2;
+        assert_eq!(read_header(&bad, 20_000), None);
     }
 
     #[test]
@@ -157,5 +183,8 @@ mod tests {
         assert_eq!(list_pages(256, 4096), 2);
         assert_eq!(fnv(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(apic_ids_hash([0u32, 1].into_iter()), fnv(&[0, 0, 0, 0, 1, 0, 0, 0]));
+        assert_ne!(apic_ids_hash([0u32, 1].into_iter()), apic_ids_hash([1u32, 0].into_iter()), "the order counts: CPU 0 first");
+        assert_ne!(apic_ids_hash([0u32].into_iter()), apic_ids_hash([0u32, 1].into_iter()));
     }
 }

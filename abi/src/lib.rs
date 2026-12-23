@@ -826,21 +826,23 @@ pub mod call {
     /// DEBUG** (init's "system.debug"; the "system" others get has not):
     /// a consistent copy of every used
     /// frame of memory, made with interrupts off, as a new memory object
-    /// (its layout: kernel64::hibernate) - for `hibernate`. Only with one
-    /// CPU running (AccessDenied otherwise: the other CPUs are not yet
-    /// stopped for it), on x86 (UnknownCall on AArch64), and with as
-    /// much memory free as is used (OutOfMemory). 76: claimed in the
-    /// mailbox with this branch.
+    /// (its layout: kernel64::hibernate) - for `hibernate`. Made on the
+    /// boot CPU, every other CPU parked for it (k245-smp-1): TimedOut
+    /// if one did not stop within a second (all run on, nothing made).
+    /// On x86 only (UnknownCall on AArch64), and with as much memory
+    /// free as is used (OutOfMemory). 76: claimed in the mailbox with
+    /// this branch.
     pub const HIBERNATE_SNAPSHOT: u64 = 76;
     /// HIBERNATE_RESTORE(system, memory) (K245's resume, power-4): on the
     /// system handle with DEBUG, the image of a snapshot (laid out as
     /// HIBERNATE_SNAPSHOT's object, by `hibernate resume`) replaces all
     /// of memory, and the kernel and every program in it go on from the
     /// snapshot - its HIBERNATE_SNAPSHOT returning hibernate::RESUMED.
-    /// Returns only if refused: AccessDenied with more than one CPU,
-    /// InvalidArgument for an image of another kernel (its text's hash)
-    /// or of a machine with other memory, OutOfMemory without room to
-    /// work. x86 only (UnknownCall elsewhere). 77: claimed in the
+    /// Returns only if refused: InvalidArgument for an image of another
+    /// kernel (its text's hash), of a machine with other memory, or made
+    /// with other CPUs than this boot runs (their count and APIC ids,
+    /// k245-smp-1); TimedOut if this boot's other CPUs did not all stop
+    /// for it; OutOfMemory without room to work. x86 only (UnknownCall elsewhere). 77: claimed in the
     /// mailbox with power-4.
     pub const HIBERNATE_RESTORE: u64 = 77;
     /// SUSPEND(system, types) (K18, suspend-1): on the system handle,

@@ -18,6 +18,10 @@
 //! the trampoline's own tables to the old kernel's frame). That loads
 //! the old CR3 and tables and returns from `save` a second time, with
 //! RESUMED: the old kernel goes on from where the snapshot was made.
+//! With more than one CPU (k245-smp-1) the others were parked for the
+//! snapshot, each in a context of its own (`save_into`, suspend.rs), and
+//! the restoring boot put its own in INIT's wait before the copy: the
+//! image's kernel starts them again by INIT-SIPI, as after S3.
 //! Linux does the same (arch/x86/power/hibernate_asm_64.S): the boot
 //! kernel copies, the image kernel resumes itself.
 
@@ -297,10 +301,12 @@ extern "C" {
 /// when the copy it made is resumed in a later boot.
 ///
 /// # Safety
-/// Interrupts off, one CPU running; `copy` must not switch threads.
+/// Interrupts off, on the boot CPU, every other CPU parked
+/// (`suspend::park_for_snapshot`, k245-smp-1) or none running;
+/// `copy` must not switch threads.
 pub unsafe fn save(copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8) -> u64 {
-    // SAFETY: one CPU, interrupts off (the caller's word): nothing else
-    // touches the context.
+    // SAFETY: interrupts off, the others parked (the caller's word):
+    // nothing else touches the context.
     unsafe {
         let context = &mut *(&raw mut HIBERNATE_CONTEXT);
         for (slot, msr) in context.msrs.iter_mut().zip(MSRS) {

@@ -442,6 +442,16 @@ pub fn nmi_forget() {
     }
 }
 
+/// CPU `cpu`'s counter taken as not set, so it sets it again at its next
+/// tick: a parked CPU started again by INIT-SIPI (after S3, or a
+/// hibernation's snapshot or resume - k245-smp-1), whose local APIC the
+/// INIT reset, the counter's entry masked with it.
+pub fn nmi_forget_cpu(cpu: usize) {
+    if let Some(armed) = NMI_ARMED.get(cpu) {
+        armed.store(false, Ordering::Relaxed);
+    }
+}
+
 /// An NMI on `cpu`: true if its counter overflowed - it is set again and
 /// its entry unmasked, and the NMI was the watchdog's. Lock-free: in an
 /// NMI. A CPU whose counter is not set never claims one (an NMI from

@@ -7,8 +7,9 @@
 #
 # Needs TFSTOOL (the host's tfstool) to mark the disk as a test disk:
 # `hibernate` writes nothing to a disk without the file hibernate-test.
-# One CPU and 384 MiB throughout: the snapshot and the resume need one
-# CPU (power-4), and the log-ins' Argon2id takes 64 MiB.
+# One CPU and 384 MiB throughout: the log-ins' Argon2id takes 64 MiB.
+# (One CPU was needed until k245-smp-1; hibernate-test.sh now makes and
+# resumes an image with two, and this test keeps the one-CPU case.)
 #
 #   first   no users: power.button set to hibernate (kept by settingsd);
 #           useradd ann (the first: an administrator) and bob; poweroff.
