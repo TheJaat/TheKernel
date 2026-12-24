@@ -98,3 +98,25 @@ pub fn set_hwp(epp: u8, max: u32) {
         super::mmu::write_msr(energy::IA32_HWP_REQUEST, request);
     }
 }
+
+/// What the throttling states may use (K157, tstates-apply-1): Intel,
+/// on-demand clock modulation (leaf 1, EDX bit 22), its extended duty
+/// cycle (leaf 6, EAX bit 5), a hypervisor (leaf 1). Checked by
+/// kernel64::throttle.
+pub fn throttle_features() -> kernel64::throttle::Features {
+    let cpu = cpuid();
+    let leaf1 = __cpuid(1);
+    kernel64::throttle::Features { intel: cpu.intel, clock_modulation: leaf1.edx & (1 << 22) != 0, extended: cpu.leaf6_eax & (1 << 5) != 0, hypervisor: cpu.hypervisor }
+}
+
+/// This CPU's clock modulation (K157's T-states): `control`, a checked
+/// entry of the table power handed over (throttle::APPLIED), into
+/// IA32_CLOCK_MODULATION's low five bits; the rest of the MSR is kept.
+/// Only once a table was taken: Intel, clock modulation, no hypervisor.
+pub fn set_clock_modulation(control: u32) {
+    let msr = kernel64::throttle::IA32_CLOCK_MODULATION;
+    // SAFETY: a table was taken only where CPUID says the MSR is there
+    // and no hypervisor is between (kernel64::throttle::check); its
+    // values were checked against the duty cycles the CPU takes.
+    unsafe { super::mmu::write_msr(msr, (super::mmu::read_msr(msr) & !0x1F) | u64::from(control & 0x1F)) }
+}

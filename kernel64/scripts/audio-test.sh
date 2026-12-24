@@ -118,7 +118,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # First the card left idle for 5 s (K83, devpower-1): its driver puts
 # it in D3hot - or says it has no power management - and the first beep
 # wakes it.
-typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~ alt-f4 see~~:[player],closed ~ $(keys 'play tone.opus') ret see~~:play:,tone.opus: ~ $(keys 'play tone.ogg') ret see~~:play:,tone.ogg: ~ $(keys 'play tone.mp3') ret see~~:play:,tone.mp3: ~"
+typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~ alt-f4 see~~:[player],closed ~ $(keys 'play tone.opus') ret see~~:play:,tone.opus: ~ $(keys 'play tone.ogg') ret see~~:play:,tone.ogg: ~ $(keys 'play tone.mp3') ret see~~:play:,tone.mp3: ~ $(keys 'soundlag') ret see~~:soundlag:,the,last ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -169,15 +169,22 @@ logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
 played=$(grep -aoE '\[audio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
 [ "$played" = "96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000 96000 96000 " ] || fail "the driver played $played bytes, not 96000 57600 47996 576000 96000 57600 47996 47996 47996 47996 47996 192000 96000 96000"
 # K239: how far ahead of the card each sound was as it was fed. Before
-# K239 it was 66 to 83 ms on average; now the lead is 20 ms, longer only
-# after underruns (10 ms each, 100 ms at most - a loaded machine under
-# TCG may need them). All fourteen said (the media player's, the Opus, Vorbis and MP3 files' too); none past 100 ms; one at 30 or less.
-leads=$(grep -aoE 'ahead of the card [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun' "$LOG.text")
+# K239 it was 66 to 83 ms on average; sound-3 made the lead 20 ms,
+# k239-lead-1 10, longer only after underruns (10 ms each, 100 ms at
+# most - a loaded machine under TCG may need them; 5 s steady steps it
+# back). All fourteen said (the media player's, the Opus, Vorbis and MP3 files' too); none past 100 ms; one at 30 or less.
+# Each line ends with the longest the lead was ("at most N ms").
+# And `soundlag` (k239-lead-1) says LATENCY: the last sound's lead and
+# underruns, as the driver keeps them.
+leads=$(grep -aoE 'ahead of the card [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun\(s\), at most [0-9]+ ms' "$LOG.text")
 [ "$(printf '%s\n' "$leads" | grep -c .)" = 14 ] || fail "the driver did not say how far ahead of the card each sound was"
 printf '%s\n' "$leads" | awk '{ if ($9 > 100) bad = 1; if ($9 <= 30) quick = 1 } END { exit !(quick && !bad) }' \
     || fail "the sound was too far ahead of the card: $(printf '%s\n' "$leads" | awk '{ printf "%s ", $9 }')ms on average"
 AHEAD=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $9; sep = "/" }')
 logged '^play: tone\.mp3: 500 ms at 48000 Hz, 1 channel\(s\), MP3, played$' "play did not play the MP3 file (after its ID3 tag, gapless)"
+# The MP3 file was the last sound: soundlag says its lead (10 ms or more,
+# 100 at most) and its underruns, and how far ahead of the card it was.
+logged 'soundlag: the last sound: lead [0-9]+\.[0-9] ms \(at most [0-9]+\.[0-9] ms\), [0-9]+ underrun\(s\); ahead of the card [0-9]+\.[0-9] ms to [0-9]+\.[0-9] ms, [0-9]+\.[0-9] ms on average, over [0-9]+ piece\(s\)' "soundlag did not say the last sound's lead and underruns"
 logged '^play: tone\.ogg: 500 ms at 48000 Hz, 1 channel\(s\), Vorbis, played$' "play did not play the Vorbis file"
 logged '^play: tone\.opus: 1000 ms at 48000 Hz, 1 channel\(s\), Opus, played$' "play did not play the Opus file"
 logged '^play: tone\.flac: 300 ms at 44100 Hz, 2 channel\(s\), 24-bit FLAC, played$' "play did not play the FLAC file"

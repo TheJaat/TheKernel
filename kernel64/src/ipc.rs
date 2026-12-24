@@ -2898,6 +2898,55 @@ pub fn perf_states(system: Handle, domain: u64, table: u64, count: u64, limit: u
     }
 }
 
+/// THROTTLE_STATES (K157, tstates-apply-1): the power service's table of
+/// throttling states, checked against this CPU (kernel64::throttle,
+/// host-tested); `limit`'s control value written to
+/// IA32_CLOCK_MODULATION by every CPU at its next tick, or the table
+/// refused whole - said in the log either way, and a change of the
+/// state in force said once.
+pub fn throttle_states(system: Handle, table: u64, count: u64, limit: u64) -> Result<u64, Error> {
+    require_system_power(system)?;
+    if count > abi::throttle::ENTRIES_MAX as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use kernel64::throttle;
+        let bytes = if count == 0 { Vec::new() } else { process::copy_from_user(table, count * abi::throttle::ENTRY_BYTES as u64)? };
+        let (entries, n) = throttle::parse(&bytes).map_err(|why| {
+            kprintln!("[throttle] a table refused: {why}");
+            Error::InvalidArgument
+        })?;
+        let entries = &entries[..n];
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let features = crate::arch::energy::throttle_features();
+        if let Err(why) = throttle::check(entries, limit, &features) {
+            kprintln!("[throttle] a table refused: {why}");
+            return Err(if why == throttle::Refusal::NotThisCpu { Error::NotFound } else { Error::InvalidArgument });
+        }
+        let control = entries.get(limit).map_or(0, |e| e.control);
+        let was = throttle::APPLIED.value();
+        if n == 0 && was.is_none() {
+            // Never modulated by this kernel: left as the firmware set it.
+            return Ok(0);
+        }
+        throttle::APPLIED.set(control);
+        if was != Some(control) {
+            if n == 0 {
+                kprintln!("[throttle] no table: every CPU at the full clock");
+            } else {
+                kprintln!("[throttle] every CPU: {}", throttle::describe(entries, limit));
+            }
+        }
+        Ok(n as u64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (table, limit);
+        Err(Error::UnknownCall)
+    }
+}
+
 /// HIBERNATE_RESTORE (K245's resume): replaces this boot's memory with
 /// the image in `memory` and goes on in it. Returns only if it refused.
 pub fn hibernate_restore(system: Handle, memory: Handle) -> Result<u64, Error> {
