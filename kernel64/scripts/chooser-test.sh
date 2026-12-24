@@ -24,9 +24,10 @@
 #      unsaved change, Ctrl+O again asks the chooser; "untitled.txt",
 #      Enter opens it - the saved text, without " again". Ctrl+Q.
 #   6b. `choosecheck session` (chooser-session-2): it plays the log-in -
-#      registers a session on the display's door (SESSION) with a chooser
-#      channel it reads itself. SESSION through the session's door is
-#      refused; a window opened through the session's door has its Ctrl+O
+#      registers a session on the display's session door
+#      (`windows.sessions`, k279-door-1: SESSION on `windows` is refused)
+#      with a chooser channel it reads itself. SESSION through the
+#      session's door is refused; a window opened through the session's door has its Ctrl+O
 #      passed to the session's chooser - the machine's chooser gets no
 #      choice 9; the hold closed, the open choice is answered Cancelled,
 #      the chooser told ABANDONED, a new one refused. A second session's
@@ -173,9 +174,11 @@ logged '\[edit\] opened untitled\.txt through the chooser: 1 lines, 13 bytes' "e
 
 # 6b. A session's own door and chooser (chooser-session-2).
 logged '\[choosecheck\] session: done' "the session check did not finish (see its last [choosecheck] line)"
+logged '\[choosecheck\] a session through the machine.s windows: refused \(5\)' "SESSION on the machine's windows was not refused (k279-door-1)"
+logged '\[display\] a session refused: it was not asked on the display.s session door' "the display did not say why it refused SESSION on windows"
 logged '\[display\] session 1 registered' "the display did not register the session"
 logged '\[choosecheck\] a session through a session.s door: refused \(1\)' "SESSION through a session's door was not refused"
-logged '\[display\] a session refused: it was not asked on the machine.s door' "the display did not say why it refused"
+logged '\[display\] a session refused: it came through a session.s door' "the display did not say why it refused"
 logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 1' "the session's window's choice was not routed to its session"
 logged '\[choosecheck\] the session.s chooser was given window [0-9]+.s choice' "the session's chooser did not get the choice"
 count '\[chooser\] choice 9 ' | grep -q '^0$' || fail "the machine's chooser got a session's choice"
