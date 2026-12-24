@@ -412,8 +412,10 @@ pub mod call {
     /// meeting). Nothing in the list is trusted: see `robust`.
     pub const ROBUST_LIST_SET: u64 = 89;
     /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
-    /// memory is running low: free frames under twice what the kernel
-    /// keeps for itself, before the calls that allocate are refused. A
+    /// memory is running low: free frames under the swap level, where
+    /// the kernel starts sending pages to their pagers (three times what
+    /// it keeps for itself on most machines; twice until swap-stall-1),
+    /// before the calls that allocate are refused. A
     /// program with a cache gives some back. It stays ready while memory
     /// is low (K86, TheTaaJ memory-1).
     pub const MEMORY_PRESSURE: u64 = 52;

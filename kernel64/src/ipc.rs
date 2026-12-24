@@ -78,7 +78,7 @@ pub enum Object {
     /// are all closed the moment it ends, which breaks it.
     Process(Arc<process::Process>),
     /// Memory running low (K86): ready while free frames are under
-    /// twice the kernel's reserve. Anyone may have one.
+    /// the swap level (`pressure::low`). Anyone may have one.
     Pressure,
     /// The memory manager's (MEMORY_MANAGER, K86). Held, never read: a
     /// manager is there for as long as this is.
@@ -2021,6 +2021,14 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
         .expect("one has ended");
     process::copy_to_user(code, &exit_code.to_le_bytes())?;
     Ok(index as u64)
+}
+
+/// Whether `kernel_send` on `end` would be taken now: the channel's peer
+/// open and its queue not full (swap-stall-1: reclaim looks before it
+/// unmaps a page whose STORE the channel would refuse). A look only:
+/// the queue may fill before the send.
+pub fn kernel_can_send(end: &Object) -> bool {
+    end.channel().is_ok_and(|end| end.shared.state.lock().can_send(end.end).is_ok())
 }
 
 /// Sends a message from the kernel itself, on a channel end it holds.
