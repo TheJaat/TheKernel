@@ -195,6 +195,9 @@ pub static USBAUDIO: &[u8] = program!("usbaudio");
 pub static GPU: &[u8] = program!("gpu");
 /// QEMU's standard VGA's driver (K217): the screen's mode, when asked.
 pub static BOCHS: &[u8] = program!("bochs");
+/// A laptop's touchpad on I2C (i2c-hid-1, K220): Intel's Serial IO I2C
+/// controllers and the HID-over-I2C devices the firmware puts on them.
+pub static I2CHID: &[u8] = program!("i2chid");
 /// The TPM's driver (tpmd-1, K182): its FIFO registers, from ACPI's
 /// TPM2 - started where the kernel found one (a PC's, so far).
 pub static TPMD: &[u8] = program!("tpmd");
@@ -331,6 +334,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
+    ("i2chid", I2CHID),
     ("tpmd", TPMD),
     ("audio", AUDIO),
     ("mixer", MIXER),
@@ -398,6 +402,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
+    ("i2chid", I2CHID),
     ("tpmd", TPMD),
     ("audio", AUDIO),
     ("mixer", MIXER),

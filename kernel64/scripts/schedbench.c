@@ -603,6 +603,62 @@ static int second_spawner(const char *mode)
 }
 #endif
 
+#ifndef __linux__
+/* k212-images-2: a program file past one MAP (4 MiB): schedbench and
+ * zeros after it, BIG_SIZE bytes in all - asked of the file service in
+ * two pieces (taaj::images, SHARED_PIECES) and composed into one image.
+ * Started twice, rewritten in place at the same size with the marker
+ * changed, started again: each start given the file service's image,
+ * and the last one the new contents. The pieces are looked at again by
+ * change stamp: a stale piece beside a new one would run A. */
+#define IMAGES_BIG "images-big"
+#define BIG_SIZE ((size_t)6 << 20)
+
+static int run_big(void)
+{
+    char *argv[] = {IMAGES_BIG, "marker", NULL};
+    pid_t pid;
+    int status;
+    if (posix_spawn(&pid, IMAGES_BIG, NULL, NULL, argv, environ) != 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+        return -1;
+    return WEXITSTATUS(status);
+}
+
+static int write_big(const unsigned char *bytes)
+{
+    FILE *out = fopen(IMAGES_BIG, "wb");
+    if (out == NULL)
+        return -1;
+    size_t wrote = fwrite(bytes, 1, BIG_SIZE, out);
+    return fclose(out) == 0 && wrote == BIG_SIZE ? 0 : -1;
+}
+
+/* `bytes`, `size` of them: schedbench's own, its marker's last letter
+ * at `at`. */
+static void bench_images_big(const unsigned char *bytes, size_t size, size_t at)
+{
+    unsigned char *big = size < BIG_SIZE ? calloc(BIG_SIZE, 1) : NULL;
+    if (big == NULL) {
+        printf("schedbench: images: big failed - no room for the copy\n");
+        return;
+    }
+    memcpy(big, bytes, size);
+    big[at] = 'A';
+    unsigned long long before = __taaj_spawn_images_shared();
+    int ok = write_big(big) == 0 && run_big() == 11 && run_big() == 11;
+    big[at] = 'B';
+    ok = ok && write_big(big) == 0 && run_big() == 12;
+    unsigned long long shared = __taaj_spawn_images_shared() - before;
+    unlink(IMAGES_BIG);
+    free(big);
+    if (ok)
+        printf("schedbench: images: a program of %zu bytes, past one MAP, ran its new contents (the file service's image %llu of 3)\n",
+               BIG_SIZE, shared);
+    else
+        printf("schedbench: images: big failed - a program past one MAP did not run its contents each time\n");
+}
+#endif
+
 static void bench_images(void)
 {
 #ifdef __linux__
@@ -685,8 +741,9 @@ static void bench_images(void)
         }
     }
     unlink(IMAGES_COPY);
-    free(bytes);
     unsigned long long shared = __taaj_spawn_images_shared() - shared_before;
+    bench_images_big(bytes, size, (size_t)(at - bytes) + needle - 1);
+    free(bytes);
     if (statuses_ok && kept && changed_read && kept_again && seconds_ok)
         printf("schedbench: images: a program file rewritten in place ran its new contents (posix_spawn: read %lld us, "
                "kept %lld us, after the change %lld us, kept again %lld us; the file service's image %llu times)\n",

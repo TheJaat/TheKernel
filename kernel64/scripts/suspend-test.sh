@@ -63,7 +63,7 @@ echo "Booting, suspending from the shell (log: $LOG.1)..."
 STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'echo before-sleep > before.txt') ret ~ $(keys 'powerwatch 3 hold 100 &') ret ~"
 STEPS="$STEPS $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'cat before.txt') ret ~ $(keys 'echo after-the-wake > after.txt') ret ~ $(keys 'cat after.txt') ret ~"
-STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
+STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ !screendump,$LOG.1.wake.ppm $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=1 KEYS="$STEPS" QEMU_ARGS="$S3 -acpitable file=$LOG.power.aml -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^\[power\] suspend: S3 is sleep type [0-9]+/[0-9]+ \(\\_S3\)$' "power did not find S3 (\\_S3 and the kernel's handle)"
@@ -84,6 +84,45 @@ has "$LOG.1" '^\[power\] suspend: ACPI mode, the button, [0-9]+ GPEs and the EC 
 # $disk` - blk for QEMU's virtio disk), never the word "disk" itself.
 has "$LOG.1" '^\[init\] woke from S3: restarted after the resume:.* (blk|ahci|nvme|disk)( |$)' "init did not restart the disk's driver"
 has "$LOG.1" 'suspend: slept [0-9]+ s, and back$' "the shell's suspend got no answer"
+# suspend-screen-1: the services restarted after the wake are init's
+# again, not given up - so the poweroff at the end stops them: the file
+# service (told to finish first) and the disk's driver, after the wake.
+woke_line=$(text "$LOG.1" | grep -aEn '\[init\] woke from S3: restarted after the resume:' | head -1 | cut -d: -f1)
+[ -n "$woke_line" ] || fail "init did not say what it restarted after the wake"
+for restarted in fs blk; do
+    stopped_line=$(text "$LOG.1" | grep -an "^\[init\] stopped $restarted\( \|$\)" | tail -1 | cut -d: -f1)
+    [ -n "$stopped_line" ] && [ "$stopped_line" -gt "$woke_line" ] \
+        || fail "init did not stop $restarted at the poweroff after the wake (left given up by the restart)"
+done
+# The screen after the wake (screen-after-wake-1, K158): QEMU's standard
+# VGA (bochs, qemu-boot.sh's -vga std) forgets its mode at the wake, a
+# reset. init asks the started-again bochs for the screen it had, bochs
+# sets it, and the display and the terminal start again on it. Matched
+# anywhere in a line: a typed echo may share it.
+size=$(text "$LOG.1" | sed -n 's/.*\[init\] after the wake: the screen (\([0-9]*x[0-9]*\)) asked of bochs again$/\1/p' | head -1)
+[ -n "$size" ] || fail "init did not ask bochs for the screen after the wake"
+woke_at=$(text "$LOG.1" | grep -aEn '\[init\] woke from S3: restarted after the resume:.* bochs( |$)' | head -1 | cut -d: -f1)
+[ -n "$woke_at" ] || fail "init did not restart bochs after the wake"
+set_at=$(text "$LOG.1" | grep -an "\\[bochs\\] the screen is now $size\$" | tail -1 | cut -d: -f1)
+[ -n "$set_at" ] && [ "$set_at" -gt "$woke_at" ] || fail "bochs did not set the screen ($size) again after the wake"
+has "$LOG.1" "\\[init\\] the screen is now $size: the display and the terminal start again on it\$" "the display and the terminal were not started again on the screen after the wake"
+# And it shows: QEMU's screen is that mode (its text mode, 720x400,
+# if nothing set one), and not one colour.
+[ -f "$LOG.1.wake.ppm" ] || fail "no screen dump after the wake"
+python3 -I -c '
+import sys
+import re
+data = open(sys.argv[1], "rb").read()
+header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+if not header:
+    sys.exit("the screen dump is not a binary PPM")
+size = "%sx%s" % (header[1].decode(), header[2].decode())
+if size != sys.argv[2]:
+    sys.exit("the screen after the wake is %s, not %s" % (size, sys.argv[2]))
+pixels = data[header.end():]
+if len(set(pixels[i:i + 3] for i in range(0, len(pixels), 3))) < 2:
+    sys.exit("the screen after the wake is one colour")
+' "$LOG.1.wake.ppm" "$size" || fail "the screen after the wake is not the one before it"
 has "$LOG.1" '^before-sleep$' "the file written before the sleep was not read after it"
 has "$LOG.1" '^after-the-wake$' "a file could not be written and read after the wake"
 has "$LOG.1" 'bytes from 10\.0\.2\.2: seq=' "the network did not answer after the wake"

@@ -14,7 +14,13 @@
 pub const MAGIC: [u8; 8] = *b"TAAJSYM1";
 /// How big the block is. The x86_64 kernel's functions took some 30 KiB;
 /// the AArch64 kernel's passed 64 KiB with the port (K?-port, TheTaaJ ipc-2).
-pub const BLOCK_SIZE: usize = 128 * 1024;
+/// 256 KiB since round 4 (2026-12-24, symbols-256k-1): a kernel built for
+/// netdebug64-test needed 131255 bytes of 131072, 1865 functions. Twice
+/// the room: the block is read-only data the kernel never copies, and the
+/// profiler takes its size from the memory object, not from here.
+/// `kernel64/scripts/fill-symbols.py` and `tools/fill-symbols.c` keep the
+/// same number.
+pub const BLOCK_SIZE: usize = 256 * 1024;
 const HEADER: usize = 16;
 const ENTRY: usize = 16;
 
