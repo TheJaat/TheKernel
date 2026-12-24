@@ -1,8 +1,10 @@
 //! The memory-pressure signal (K86, TheTaaJ memory-1): a handle
 //! (call::MEMORY_PRESSURE) that any program may wait on, with the others
 //! it waits on (OBJECT_WAIT), and that is ready while free frames are
-//! under twice the kernel's reserve - before the calls that allocate are
-//! refused (at half of it, `mm::kernel_room`). A program that keeps a
+//! under the swap level (`memory::reclaim_level`: 3 x the kernel's
+//! reserve on most machines; twice it until swap-stall-1), where reclaim
+//! starts too - before the calls that allocate are refused (at half the
+//! reserve, `mm::kernel_room`). A program that keeps a
 //! cache gives some back when it is ready; it stays ready, as a channel
 //! with a message does, until there is room again, so a program that has
 //! given back what it can waits on it with a deadline or not at all.
@@ -35,9 +37,13 @@ static TOLD: AtomicBool = AtomicBool::new(false);
 /// running the machine out of memory.
 static PRETEND_TAKEN: AtomicUsize = AtomicUsize::new(0);
 
-/// The level: twice the reserve.
+/// The level: the swap level (`memory::reclaim_level`, 3 x reserve on
+/// most machines), where reclaim starts. Twice the reserve until
+/// swap-stall-1: with reclaim at 3 x reserve since swap-restart-1, fs's
+/// cache grew under reclaim by the very pages it sent to swap, and
+/// swapping crawled. One level: caches give back where programs swap.
 pub fn low(free: usize, reserve: usize) -> bool {
-    free < reserve.saturating_mul(2)
+    kernel64::memory::reclaim_level::short(free, reserve)
 }
 
 /// Whether a pressure handle is ready.
