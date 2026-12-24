@@ -172,14 +172,39 @@ pub const DR6_STEP: u64 = 1 << 14;
 /// is in the kernel's half, a program's GS never is (FSGSBASE is off,
 /// and nothing lets a program set it). Neither in the kernel's half: no
 /// CPU block yet, early in a CPU's start, where no program has run.
-/// `cr3` as read; `split` and `kernel_cr3` from the CPU's block.
+/// `cr3` as read; `split` and `user_cr3` (the program's tables, as the
+/// way out loads them) from the CPU's block. `in_entry`: 1 if the
+/// interrupted instruction is in the entry code (`.text.user_entry`,
+/// `__user_entry_start` to its end), as the stub found it.
+///
+/// **The program's tables are loaded only if CR3 is exactly them, in
+/// the entry code** (nmi-tables-1). In ring 0 a program's tables are
+/// loaded only there: between the way in's start and its `mov cr3`, and
+/// from the way out's `mov cr3` on - and then CR3 is this CPU's
+/// `user_cr3`, written with `kernel_cr3` when it switched to the
+/// process (`activate_space`).
+///
+/// The rule before (r2-test-1) was "CR3 is not `kernel_cr3`", and it
+/// was wrong anywhere else. The idle thread, kernel threads and the
+/// boot tables all run on the kernel's own tables, and `kernel_cr3` is
+/// not written for them: it is 0 before this CPU's first process, or an
+/// ended process's whose tables may have been freed. An NMI there loaded
+/// it - CR3 0, or a freed root - and the next instruction fetch faulted,
+/// a double fault, the machine reset. In round 3's full test that lost
+/// seven fault tests and crashstop64, as the other CPUs were stopped
+/// with NMIs. Asking only "in the entry code" was not enough either:
+/// the interrupt stubs are there too, and an idle CPU woken by its
+/// timer runs them on the kernel's tables (fault-stack, in the first
+/// try of this fix). Comparing with `user_cr3` is exact: the kernel's
+/// own tables are never a program's user tables. A #DB taken in the
+/// kernel (a kernel watchpoint) had the same hole.
 ///
 /// On the pages a program's tables map (`.text.user_entry`), because
 /// `debug_entry` calls it before it knows which tables are loaded; it
 /// touches nothing but its arguments.
 #[cfg_attr(all(target_arch = "x86_64", target_os = "none"), link_section = ".text.user_entry")]
 #[inline(never)]
-pub extern "C" fn debug_entry(gs_base: u64, kernel_gs_base: u64, cr3: u64, split: u64, kernel_cr3: u64) -> u64 {
+pub extern "C" fn debug_entry(gs_base: u64, kernel_gs_base: u64, cr3: u64, split: u64, user_cr3: u64, in_entry: u64) -> u64 {
     const KERNEL_HALF: u64 = 1 << 63;
     // CR3 as read never has bit 63 (keep the TLB); the stored value may.
     const ROOT_AND_TAG: u64 = !(1 << 63);
@@ -190,7 +215,7 @@ pub extern "C" fn debug_entry(gs_base: u64, kernel_gs_base: u64, cr3: u64, split
     } else {
         return 0;
     };
-    let tables = split != 0 && cr3 & ROOT_AND_TAG != kernel_cr3 & ROOT_AND_TAG;
+    let tables = split != 0 && in_entry != 0 && user_cr3 != 0 && cr3 & ROOT_AND_TAG == user_cr3 & ROOT_AND_TAG;
     if !swap && !tables {
         return 0;
     }
@@ -293,24 +318,49 @@ mod tests {
         use super::entry::*;
         let block = 0xffff_8000_0123_4000; // a CPU's block: the kernel's half
         let user_gs = 0; // a program's GS (it cannot set one)
-        let kernel_cr3 = 0x1000 | 5 | 1 << 63; // root, tag, keep the TLB
-        let user_cr3 = 0x2000 | 5 | 1 << 11;
+        let user_cr3 = 0x2000 | 5 | 1 << 11 | 1 << 63; // root, tag, the user bit, keep the TLB
+        let loaded = 0x2000 | 5 | 1 << 11; // the same, as CR3 reads (never bit 63)
         // Kernel GS, kernel tables: the usual path - with or without
-        // separate tables, and whether CR3 says "keep" or not.
-        assert_eq!(debug_entry(block, user_gs, 0x1000 | 5, 1, kernel_cr3), 0);
-        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, 0), 0);
-        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, kernel_cr3), 0);
+        // separate tables.
+        assert_eq!(debug_entry(block, user_gs, 0x1000 | 5, 1, user_cr3, 1), 0);
+        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, 0, 1), 0);
         // `syscall` after `mov ss`: the program's GS, its tables.
-        assert_eq!(debug_entry(user_gs, block, user_cr3, 1, kernel_cr3), HELD_BACK | SWAP_GS | LOAD_TABLES);
+        assert_eq!(debug_entry(user_gs, block, loaded, 1, user_cr3, 1), HELD_BACK | SWAP_GS | LOAD_TABLES);
         // Without separate tables: only GS is the program's.
-        assert_eq!(debug_entry(user_gs, block, 0x3000, 0, 0x3000), HELD_BACK | SWAP_GS);
+        assert_eq!(debug_entry(user_gs, block, 0x3000, 0, 0, 1), HELD_BACK | SWAP_GS);
         // A program GS that looks like a pointer into its own half.
-        assert_eq!(debug_entry(0x7fff_ffff_f000, block, 0x3000, 0, 0x3000), HELD_BACK | SWAP_GS);
+        assert_eq!(debug_entry(0x7fff_ffff_f000, block, 0x3000, 0, 0, 1), HELD_BACK | SWAP_GS);
         // The kernel's GS, the program's tables (between the entry's
         // `swapgs` and its CR3 load, or the way out's).
-        assert_eq!(debug_entry(block, user_gs, user_cr3, 1, kernel_cr3), HELD_BACK | LOAD_TABLES);
+        assert_eq!(debug_entry(block, user_gs, loaded, 1, user_cr3, 1), HELD_BACK | LOAD_TABLES);
         // No CPU block yet: nothing of a program's can be there.
-        assert_eq!(debug_entry(0, 0, 0x1000, 0, 0), 0);
+        assert_eq!(debug_entry(0, 0, 0x1000, 0, 0, 1), 0);
+    }
+
+    /// nmi-tables-1: the kernel's own tables are never taken for a
+    /// program's - the NMIs that reset round 3's machines.
+    #[test]
+    fn an_nmi_on_the_kernels_own_tables_loads_nothing() {
+        use super::entry::*;
+        let block = 0xffff_8000_0123_4000;
+        let user_gs = 0;
+        let user_cr3 = 0x2000 | 5 | 1 << 11 | 1 << 63;
+        let boot_tables = 0x0f62_000;
+        // The idle thread, before this CPU ran any process: no user_cr3.
+        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, 0, 0), 0);
+        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, 0, 1), 0);
+        // The idle thread or a kernel thread after a process (user_cr3 an
+        // ended process's): away from the entry code, and in an
+        // interrupt's stub there (the timer waking an idle CPU).
+        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, user_cr3, 0), 0);
+        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, user_cr3, 1), 0);
+        // A process's own kernel tables, in a stub: not its user tables.
+        assert_eq!(debug_entry(block, user_gs, 0x2000 | 5, 1, user_cr3, 1), 0);
+        // The program's tables but away from the entry code cannot
+        // happen; were it to, nothing is loaded rather than a guess.
+        assert_eq!(debug_entry(block, user_gs, 0x2000 | 5 | 1 << 11, 1, user_cr3, 0), 0);
+        // GS is read from the CPU's MSRs wherever it came: unchanged.
+        assert_eq!(debug_entry(user_gs, block, boot_tables, 1, user_cr3, 0), HELD_BACK | SWAP_GS);
     }
 
     #[test]

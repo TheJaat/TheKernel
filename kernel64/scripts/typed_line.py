@@ -86,7 +86,15 @@ def lines(keys):
     text, plain = b"", True
     layout = None  # US: the keys' own characters
     for key in keys:
-        if key in NOT_KEYS or key[:4] in ("see:", "ask:") or key[:5] == "next:":
+        # (The long waits too, "see~~:" and "next~~:": taken for keys, they
+        # made the line after them "not plain text", waited for by the
+        # count of lines run - bt-sim-1.)
+        if key in NOT_KEYS or key[:4] in ("see:", "ask:") or key[:5] == "next:" or key[:6] == "see~~:" or key[:7] == "next~~:":
+            continue
+        if key[:7] == "digits:":
+            # Digits read from the log as it runs (qemu-boot.sh): the
+            # line's text is not known here.
+            plain = False
             continue
         if key[:1] in ("!", "@"):
             # The pointer, or a monitor command: whatever was typed before it
