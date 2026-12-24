@@ -656,7 +656,8 @@ pub struct DeviceSlot {
     /// How the interrupt is signalled: by a change of the line (an
     /// "edge") or by the line being held (a "level").
     pub edge: bool,
-    /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164).
+    /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164;
+    /// unsaid, the architecture's default - `Machine::read`).
     pub coherent: bool,
 }
 
@@ -726,7 +727,8 @@ pub struct PciHost {
     pub windows: [PciWindow; PciHost::WINDOWS_MAX],
     pub window_count: usize,
     /// Whether its devices' memory accesses see the CPUs' caches
-    /// ("dma-coherent"): if not, a driver must clean and invalidate
+    /// ("dma-coherent"; unsaid, the architecture's default -
+    /// `Machine::read`): if not, a driver must clean and invalidate
     /// them around DMA (K164).
     pub coherent: bool,
     /// `msi-map`: which ID the ITS is told a device's messages come
@@ -824,6 +826,12 @@ pub struct Riscv {
     /// memory a page is (a device's, not cached). Without it those bits
     /// must be zero, and the platform decides by address.
     pub svpbmt: bool,
+    /// The first CPU has Zicbom - cache-block cleaning and flushing
+    /// (`cbo.clean`, `cbo.flush`), how a driver's memory is made to
+    /// agree with a device that does not see the caches (K206) - and
+    /// the tree gives its block size (`riscv,cbom-block-size`, a power
+    /// of two): that size in bytes; 0 without either.
+    pub cbom_block: u32,
     /// The first CPU has Ssaia: the supervisor's CSRs for the AIA
     /// (`siselect`, `sireg`, `stopei`), without which an IMSIC cannot be
     /// driven (rv-aia-1).
@@ -936,6 +944,15 @@ impl<'a> Machine<'a> {
         let mut imsic_count = 0;
         let mut aplic_nodes: [Option<Node<'a>>; 4] = [None, None, None, None];
         let mut aplic_count = 0;
+        // A device whose tree says nothing of its DMA and the caches
+        // (no "dma-coherent" or "dma-noncoherent" on it or a bus above
+        // it): on RISC-V it sees the caches - the devicetree
+        // specification's "dma-noncoherent" exists for that architecture's
+        // boards that do not, and Linux takes RISC-V's devices as coherent
+        // unless told (ARCH_DMA_DEFAULT_COHERENT); QEMU's `virt` says it
+        // on its PCI bridge only, not on the virtio devices. Elsewhere
+        // (AArch64) not coherent, the safe default (k206-1).
+        let default_coherent = tree.nodes().any(|node| node.text("device_type") == Some("cpu") && node.is_compatible("riscv"));
 
         for node in tree.nodes() {
             machine.nodes += 1;
@@ -996,16 +1013,16 @@ impl<'a> Machine<'a> {
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
                         // As the tree says it, the node or a bus above it
-                        // (dt-coherent-1); not said: not coherent, the
-                        // safe default (synced, never stale).
-                        *slot = DeviceSlot { registers, interrupt, edge, coherent: tree.dma_coherent(&node).unwrap_or(false) };
+                        // (dt-coherent-1); not said: the architecture's
+                        // default (`default_coherent`).
+                        *slot = DeviceSlot { registers, interrupt, edge, coherent: tree.dma_coherent(&node).unwrap_or(default_coherent) };
                     }
                     machine.virtio_count += 1;
                 }
             }
 
             if node.is_compatible("pci-host-ecam-generic") && machine.pci.is_none() {
-                machine.pci = Machine::pci_host(tree, &node);
+                machine.pci = Machine::pci_host(tree, &node, default_coherent);
             }
 
             if node.is_compatible("arm,gic-v2m-frame") && machine.msi_frame.is_none() {
@@ -1050,6 +1067,11 @@ impl<'a> Machine<'a> {
                 };
                 machine.riscv.sstc = has("sstc");
                 machine.riscv.svpbmt = has("svpbmt");
+                // The block size is the CPU node's (or `cpus`', which
+                // some trees use for all of them): a CPU said to have
+                // Zicbom without a usable size cannot use it.
+                let block = node.number("riscv,cbom-block-size").or_else(|| tree.find("/cpus").and_then(|cpus| cpus.number("riscv,cbom-block-size")));
+                machine.riscv.cbom_block = if has("zicbom") { crate::riscv64::cbom::block_size(block).unwrap_or(0) } else { 0 };
                 machine.riscv.ssaia = has("ssaia");
             }
             if node.name == "cpus" || node.name.starts_with("cpus@") {
@@ -1183,8 +1205,9 @@ impl<'a> Machine<'a> {
 
     /// A host bridge's ECAM, buses and windows. Its `ranges` are three
     /// cells of bus address (the first says which space), the parent's
-    /// cells of CPU address, and its own of size.
-    fn pci_host(tree: &Tree<'a>, node: &Node<'a>) -> Option<PciHost> {
+    /// cells of CPU address, and its own of size. `default_coherent`:
+    /// what a bridge is whose tree says nothing of the caches.
+    fn pci_host(tree: &Tree<'a>, node: &Node<'a>, default_coherent: bool) -> Option<PciHost> {
         let ecam = node.reg().next().filter(|range| range.size >= 1 << 20)?;
         let mut buses = node.numbers("bus-range");
         let (first_bus, last_bus) = match (buses.next(), buses.next()) {
@@ -1197,7 +1220,7 @@ impl<'a> Machine<'a> {
         let parent_cells = tree.root().and_then(|root| root.number("#address-cells")).unwrap_or(2) as usize;
         let size_cells = node.number("#size-cells").unwrap_or(2) as usize;
         // The bridge's own word, or a bus above it (dt-coherent-1).
-        let mut host = PciHost { ecam, first_bus, last_bus, coherent: tree.dma_coherent(node).unwrap_or(false), ..PciHost::default() };
+        let mut host = PciHost { ecam, first_bus, last_bus, coherent: tree.dma_coherent(node).unwrap_or(default_coherent), ..PciHost::default() };
         let wide = |part: &[u32]| part.iter().fold(0u64, |value, &cell| value << 32 | u64::from(cell));
         let mut cells = node.numbers("ranges");
         let mut buffer = [0u32; 12];
@@ -2440,6 +2463,70 @@ pub(crate) mod tests {
                 ns16550: true,
             })
         );
+    }
+
+    /// k206-1: a RISC-V tree as QEMU's `virt` writes it - "dma-coherent"
+    /// on the PCI bridge, nothing on the virtio devices or the root.
+    /// RISC-V's devices are coherent unless the tree says
+    /// "dma-noncoherent"; and the CPU's Zicbom with its block size.
+    fn risc_v_tree(cpu: impl Fn(Builder) -> Builder, cpus: impl Fn(Builder) -> Builder, bridge: &str, virtio: Option<&str>) -> Vec<u8> {
+        let builder = Builder::new().begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]).begin("cpus");
+        let builder = cpus(builder.cells("#address-cells", &[1]).cells("#size-cells", &[0]).cells("timebase-frequency", &[10_000_000]));
+        let builder = builder.begin("cpu@0").text("device_type", &["cpu"]).text("compatible", &["riscv"]).cells("reg", &[0]);
+        let mut builder = cpu(builder).end().end().begin("soc").cells("#address-cells", &[2]).cells("#size-cells", &[2]).text("ranges", &[]);
+        builder = builder.begin("virtio_mmio@10001000").text("compatible", &["virtio,mmio"]).cells("reg", &[0, 0x1000_1000, 0, 0x1000]);
+        if let Some(property) = virtio {
+            builder = builder.bytes(property, &[]);
+        }
+        builder = builder.end().end().begin("pci@30000000").text("compatible", &["pci-host-ecam-generic"]);
+        builder = builder.cells("#address-cells", &[3]).cells("#size-cells", &[2]).cells("reg", &[0, 0x3000_0000, 0, 0x1000_0000]);
+        if !bridge.is_empty() {
+            builder = builder.bytes(bridge, &[]);
+        }
+        builder.end().end().blob()
+    }
+
+    #[test]
+    fn risc_v_devices_see_the_caches_unless_the_tree_says_not() {
+        let none = |builder: Builder| builder;
+        let machine_of = |bridge: &str, virtio: Option<&str>| {
+            let blob = risc_v_tree(none, none, bridge, virtio);
+            let machine = Machine::read(&Tree::new(&blob).unwrap());
+            (machine.virtio()[0].coherent, machine.pci.unwrap().coherent)
+        };
+        assert_eq!(machine_of("dma-coherent", None), (true, true), "QEMU's virt: the virtio device says nothing");
+        assert_eq!(machine_of("", None), (true, true), "nothing said anywhere: RISC-V's default");
+        assert_eq!(machine_of("dma-noncoherent", Some("dma-noncoherent")), (false, false), "the board says not (riscv64-pci-test's NONCOHERENT tree)");
+        assert_eq!(machine_of("dma-coherent", Some("dma-noncoherent")), (false, true));
+        // The same tree without a RISC-V CPU: AArch64's default, not coherent.
+        let blob = Builder::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("virtio_mmio@10001000")
+            .text("compatible", &["virtio,mmio"])
+            .cells("reg", &[0, 0x1000_1000, 0, 0x1000])
+            .end()
+            .end()
+            .blob();
+        assert!(!Machine::read(&Tree::new(&blob).unwrap()).virtio()[0].coherent);
+    }
+
+    #[test]
+    fn zicbom_is_used_only_with_a_block_size_the_tree_gives() {
+        let none = |builder: Builder| builder;
+        let block = |cpu: &dyn Fn(Builder) -> Builder, cpus: &dyn Fn(Builder) -> Builder| {
+            let blob = risc_v_tree(cpu, cpus, "dma-coherent", None);
+            Machine::read(&Tree::new(&blob).unwrap()).riscv.cbom_block
+        };
+        let extensions = |builder: Builder| builder.text("riscv,isa-extensions", &["i", "m", "a", "zicbom", "zicsr"]);
+        assert_eq!(block(&|b| extensions(b).cells("riscv,cbom-block-size", &[64]), &none), 64, "QEMU's virt");
+        assert_eq!(block(&extensions, &|b| b.cells("riscv,cbom-block-size", &[128])), 128, "the size on `cpus`, for all");
+        assert_eq!(block(&extensions, &none), 0, "Zicbom without a size");
+        assert_eq!(block(&|b| extensions(b).cells("riscv,cbom-block-size", &[48]), &none), 0, "a size that is not a power of two");
+        assert_eq!(block(&|b| b.cells("riscv,cbom-block-size", &[64]), &none), 0, "a size without Zicbom");
+        assert_eq!(block(&|b| b.text("riscv,isa", &["rv64imac_zicbom_zicsr"]).cells("riscv,cbom-block-size", &[64]), &none), 64, "the older riscv,isa string");
+        assert_eq!(block(&|b| b.text("riscv,isa", &["rv64imac_zicboz"]).cells("riscv,cbom-block-size", &[64]), &none), 0, "Zicboz is not Zicbom");
     }
 
     /// The same machine with `aia=aplic-imsic` (rv-aia-1): no PLIC; an

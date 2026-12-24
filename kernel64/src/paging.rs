@@ -199,6 +199,30 @@ pub fn set_riscv_memory_kinds(on: bool) {
     RV_MEMORY_KINDS.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a page may be mapped uncached (`Flags::WRITE_THROUGH` taken
+/// as "not cached"): everywhere but a RISC-V CPU without Svpbmt, where
+/// the entry cannot say it and the machine's address map decides
+/// (k206-1: `device.rs` then says what that means for a device that
+/// does not see the caches).
+pub fn uncached_possible() -> bool {
+    RV_MEMORY_KINDS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the kernel could do for DMA memory of a device that does not
+/// see the caches (k206-1), as the log says it: map it uncached (not on
+/// a RISC-V CPU without Svpbmt) and write the caches back (not on one
+/// without Zicbom). Only with both is every driver served; with Zicbom
+/// alone, the drivers that sync around each transfer (virtio's queues,
+/// K164) still are.
+pub fn noncoherent_how(uncached: bool, written_back: bool) -> &'static str {
+    match (uncached, written_back) {
+        (true, true) => "mapped uncached",
+        (true, false) => "mapped uncached, but what the CPU holds of it could not be written back first (no Zicbom): a dirty line may land on the device's data",
+        (false, true) => "NOT mapped uncached (this CPU has no Svpbmt): only drivers that sync around each transfer (virtio's) are served",
+        (false, false) => "neither mapped uncached (no Svpbmt) nor synced (no Zicbom): its driver may read stale data",
+    }
+}
+
 /// The bits of a RISC-V entry (the privileged manual's names, Sv39,
 /// Sv48 and Sv57 alike).
 mod rv {
@@ -1111,6 +1135,16 @@ impl PageTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// k206-1: AArch64's line (both answers yes) is what its tests look
+    /// for; the three RISC-V cases each say what is missing.
+    #[test]
+    fn a_non_coherent_device_is_told_what_the_cpu_could_do() {
+        assert_eq!(noncoherent_how(true, true), "mapped uncached");
+        assert!(noncoherent_how(true, false).contains("no Zicbom") && !noncoherent_how(true, false).contains("Svpbmt"));
+        assert!(noncoherent_how(false, true).contains("no Svpbmt") && !noncoherent_how(false, true).contains("Zicbom"));
+        assert!(noncoherent_how(false, false).contains("no Svpbmt") && noncoherent_how(false, false).contains("no Zicbom"));
+    }
 
     /// A few pages of "physical memory" for tests. Physical address p is
     /// at `base + p`, so the PageTables offset is simply `base`. Frame 0

@@ -62,6 +62,9 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     // Page-table entries may say what memory is a device's only with
     // Svpbmt; without it those bits must stay clear.
     kernel64::paging::set_riscv_memory_kinds(machine.riscv.svpbmt);
+    // Cache blocks written back for devices that do not see the caches
+    // (K206), only with Zicbom.
+    kernel64::riscv64::cbom::set_block(machine.riscv.cbom_block);
 
     // Memory, as on AArch64: the tree's ranges, reserved ones after.
     kprintln!();
@@ -326,9 +329,11 @@ fn report_machine(address: u64, tree: &Tree, machine: &Machine) {
         Some(hz) => kprintln!("[tree] timer       {hz} Hz{}", if machine.riscv.sstc { ", Sstc" } else { "" }),
         None => kprintln!("[tree] timer       rate not given"),
     }
-    kprintln!(
-        "[tree] extensions  Svpbmt {}; test device {}",
-        if machine.riscv.svpbmt { "yes" } else { "no" },
-        if machine.riscv.test_device.is_some() { "yes" } else { "no" }
-    );
+    // Before the heap: no format! here.
+    let svpbmt = if machine.riscv.svpbmt { "yes" } else { "no" };
+    let test_device = if machine.riscv.test_device.is_some() { "yes" } else { "no" };
+    match machine.riscv.cbom_block {
+        0 => kprintln!("[tree] extensions  Svpbmt {svpbmt}; Zicbom no; test device {test_device}"),
+        block => kprintln!("[tree] extensions  Svpbmt {svpbmt}; Zicbom, {block}-byte blocks; test device {test_device}"),
+    }
 }
