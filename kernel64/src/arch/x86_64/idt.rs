@@ -264,11 +264,25 @@ global_asm!(
     "    test r9, r9",
     "    jns 2f",
     "    mov r10, [r9 + {split}]",
-    "    mov r11, [r9 + {kernel_cr3}]",
+    "    mov r11, [r9 + {user_cr3}]",
     "2:",
     "    mov rdx, cr3",
     "    mov rcx, r10",
     "    mov r8, r11",
+    // Whether it came in the entry code: the interrupted RIP, above the
+    // 9 pushed here and the stub's 2 (nmi-tables-1, hwdebug::debug_entry).
+    "    mov r9, [rsp + 88]",
+    "    lea rax, [rip + __user_entry_start]",
+    "    cmp r9, rax",
+    "    jb 7f",
+    "    lea rax, [rip + __user_entry_end]",
+    "    cmp r9, rax",
+    "    jae 7f",
+    "    mov r9d, 1",
+    "    jmp 8f",
+    "7:",
+    "    xor r9d, r9d",
+    "8:",
     // 5 words from the CPU, 2 from the stub, 9 here: RSP is 16-byte
     // aligned for the call (an IST stack starts aligned).
     "    call {decide}",
@@ -392,11 +406,27 @@ global_asm!(
     "    test r9, r9",
     "    jns 2f",
     "    mov r10, [r9 + {split}]",
-    "    mov r11, [r9 + {kernel_cr3}]",
+    "    mov r11, [r9 + {user_cr3}]",
     "2:",
     "    mov rdx, cr3",
     "    mov rcx, r10",
     "    mov r8, r11",
+    // Whether it came in the entry code: the interrupted RIP, above the
+    // 15 pushed here and the stub's 2. Elsewhere a CR3 that is not
+    // `kernel_cr3` is the kernel's own, and `kernel_cr3` may be 0 or an
+    // ended process's: loading it reset the machine (nmi-tables-1).
+    "    mov r9, [rsp + 136]",
+    "    lea rax, [rip + __user_entry_start]",
+    "    cmp r9, rax",
+    "    jb 7f",
+    "    lea rax, [rip + __user_entry_end]",
+    "    cmp r9, rax",
+    "    jae 7f",
+    "    mov r9d, 1",
+    "    jmp 8f",
+    "7:",
+    "    xor r9d, r9d",
+    "8:",
     // 5 words from the CPU, 2 from the stub, 15 here: RSP is 16-byte
     // aligned for the calls, as in isr_common.
     "    call {decide}",
@@ -461,6 +491,7 @@ global_asm!(
     split = const super::percpu::SPLIT,
     scratch = const super::percpu::SCRATCH,
     kernel_cr3 = const super::percpu::KERNEL_CR3,
+    user_cr3 = const super::percpu::USER_CR3,
     kernel_rsp = const super::percpu::KERNEL_RSP,
 );
 
