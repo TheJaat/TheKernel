@@ -73,8 +73,9 @@ pub fn any_paged() -> bool {
 
 /// Frames to give back now: how far free frames are under the aim, once
 /// they are under the swap level (`memory::reclaim_level`). That level is
-/// 3 x reserve, not the pressure level 2 x reserve as it was: hole B, the
-/// user's choice of 2026-12-24 (a wider margin, swap-restart-1). A
+/// 3 x reserve, not 2 x reserve as it was: hole B, the user's choice of
+/// 2026-12-24 (a wider margin, swap-restart-1); the pressure signal is
+/// ready under the same level (swap-stall-1). A
 /// program swapping now waits with twice the reserve and 256 frames
 /// still above the reserve, the room a restarted file service has to
 /// start in.
@@ -183,6 +184,33 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> (usize, bool) {
         }
         let n = paged.hand.fetch_add(1, Ordering::Relaxed) % pages;
         let Some(frame) = paged.begin_eviction(n) else { continue };
+        // A swap page goes only if its STORE can: the pager's channel is
+        // looked at before the page is taken out of its mappings
+        // (swap-stall-1). Looked at only after, as it was, each reclaim
+        // while swapd was behind unmapped a page, copied it into a
+        // message the channel refused, and put it back - and reclaim
+        // runs after every system call while memory is short: in round
+        // 5's aarch64-swap-test it ran ~6000 times a second with swapd's
+        // channel full, each time a TLB invalidation and the toucher's
+        // fault again, while swapd, which was to empty the channel,
+        // waited for the CPU. Now the page is only marked and unmarked,
+        // still mapped.
+        //
+        // The look is after the hand has moved on to a page that is
+        // there, as the refused STORE was: the page is left for the
+        // hand's next round, so the order pages go in is as it was.
+        // Looked at before the hand moved, the hand waited at the page
+        // and evicted strictly in order - and a program reading its
+        // memory in order, as swapcheck does, found every page gone just
+        // before it got there: 48763 STOREs by the end of swapcheck
+        // 160's first run, not ~16000, and its read back three times
+        // slower (a boot of that version). (The channel can still fill
+        // between the look and the send: the page is then kept, below,
+        // as before.)
+        if paged.swap && !paged.can_store() {
+            paged.end_eviction(n, true);
+            return (given, true);
+        }
         // A mapping made since the look above may hold the page
         // (evict-race-1): looked at again.
         paged.mappings_since(&mut mappings);
