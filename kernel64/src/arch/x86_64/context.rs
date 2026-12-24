@@ -27,13 +27,17 @@
 //! never touches them (it is built for the soft-float target), so when a
 //! thread enters the kernel its program's values are still in them, and
 //! they would leak into the next thread run. So every switch also saves
-//! them, below the six on the old stack, and loads the new thread's:
+//! the leaving thread's (`fp_leave`) and loads the arriving one's
+//! (`fp_enter`), each in the thread's own block (`FpArea`, in its
+//! record):
 //!
-//!   with XSAVEC (sched-15) `xsavec64` writes XCR0's parts in the
-//!                         compacted form, and nothing for a part still
-//!                         in its initial state (most threads' AVX and
-//!                         AVX-512 registers) - `kernel64::xstate` says
-//!                         why it and not XSAVEOPT
+//!   with XSAVEOPT         `xsaveopt64` writes only the parts changed
+//!   (k254-fpu-1)          since the block was loaded, and none still in
+//!                         its initial state - `kernel64::xstate` says
+//!                         why that is right only for a block at one
+//!                         address for the thread's whole life
+//!   with XSAVEC (sched-15) `xsavec64`: the compacted form, nothing for a
+//!                         part in its initial state
 //!   with XSAVE (sched-6)  `xsave64` writes every part XCR0 turns on - a
 //!                         block whose size CPUID gives, 64-byte aligned
 //!   without it            `fxsave64`'s 512 bytes: x87 and SSE only, all
@@ -41,29 +45,36 @@
 //!
 //! `xrstor64` loads either XSAVE form (XCOMP_BV's bit 63 says which).
 //!
-//! The block's size is the CPU's, so it is found at boot, and the block
-//! is placed at the next 64 bytes down: the stack pointer from before
-//! it is kept in the word just above the block, and taken back from
-//! there. A new thread's block is the state the CPU has after a reset:
-//! nothing in the FPU, every exception masked, the vector registers 0.
+//! Until k254-fpu-1 the block was in the switch frame, on the leaving
+//! thread's stack; now it is the thread's own, made once
+//! (`FpArea::new`) with the state the CPU has after a reset: nothing in
+//! the FPU, every exception masked, the vector registers 0. A kernel
+//! thread has none (`FpArea::new(false)`): it never runs code that uses
+//! these registers, so neither its leaving nor its arriving saves or
+//! loads anything, and the CPU keeps the last program thread's, already
+//! saved (sched-16's rule, the same threads).
+//!
+//! **Every reader and writer of a thread's block** (the modified
+//! optimization trusts the block to hold what was last loaded from it,
+//! so this list is the proof; the journal, k254-fpu-1, has it at length):
+//!   - `FpArea::new` writes it once, before the thread can run.
+//!   - `fp_enter` reads it (xrstor64/fxrstor64) on the CPU the thread
+//!     arrives on - the load XSAVEOPT's tracking starts from.
+//!   - `fp_leave` writes it (the save) on the same CPU, when the thread
+//!     leaves it; nothing touches the block in between: the kernel has
+//!     no FP code, signals keep the FP registers in user memory (libc's
+//!     trampoline saves them), the debugger stub reads none, the
+//!     hibernation and S3 paths save the CPU's registers on their own
+//!     stacks (a load from another address only stops the optimization
+//!     for the next save).
+//!   - `Drop` frees it, after the thread's last switch (threads.rs,
+//!     rule 4: the record goes with it).
 
+use core::alloc::Layout;
 use core::arch::{asm, global_asm};
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-/// Offsets in the block, and the reset values: the x87 control word
-/// (every exception masked, 64-bit precision, round to nearest) and
-/// MXCSR (the same, for SSE). The first 512 bytes are the same in both
-/// forms.
-const FCW: usize = 0;
-const FCW_DEFAULT: u16 = 0x037F;
-const MXCSR: usize = 24;
-const MXCSR_DEFAULT: u32 = 0x1F80;
-/// XSAVE's header, after the 512: XSTATE_BV, which parts the block holds
-/// (the others are loaded as at reset); everything else in it 0.
-const XSTATE_BV: usize = 512;
-/// ... and XCOMP_BV: 0 for the standard form; bit 63 and XCR0's parts
-/// for the compacted one (sched-15).
-const XCOMP_BV: usize = 520;
 /// fxsave64's block.
 const LEGACY_AREA: u64 = 512;
 
@@ -75,8 +86,9 @@ const LEGACY_AREA: u64 = 512;
 /// the supervisor states): nothing here uses them.
 use kernel64::xstate::{How, AVX, AVX512, SSE, X87};
 
-/// How switches save (CR4.OSXSAVE is on for the two XSAVE forms): 0
-/// fxsave64, 1 xsave64, 2 xsavec64 - a byte, for switch_context's `cmp`.
+/// How switches save (CR4.OSXSAVE is on for the XSAVE forms): 0
+/// fxsave64, 1 xsave64, 2 xsavec64, 3 xsaveopt64 (k254-fpu-1) - a byte,
+/// for the `cmp` of hibernate_save, which saves in the same form.
 /// And XCR0: set on the boot CPU, copied to each CPU started later
 /// (`enable_fpu_here`).
 /// (pub(super): the hibernation image's save and restore, power-4, read it
@@ -84,9 +96,11 @@ use kernel64::xstate::{How, AVX, AVX512, SSE, X87};
 pub(super) static XSAVE: AtomicU8 = AtomicU8::new(0);
 const SAVE_XSAVE: u8 = 1;
 const SAVE_XSAVEC: u8 = 2;
+const SAVE_XSAVEOPT: u8 = 3;
 static XCR0: AtomicU64 = AtomicU64::new(X87 | SSE);
 /// The block's size, a multiple of 64: CPUID's for XCR0's parts, or
-/// fxsave64's 512. Read by switch_context.
+/// fxsave64's 512. The size of each thread's block, and of
+/// hibernate_save's.
 pub(super) static AREA: AtomicU64 = AtomicU64::new(LEGACY_AREA);
 
 const CR0_MP: u64 = 1 << 1;
@@ -133,7 +147,7 @@ pub unsafe fn enable_fpu() {
         return;
     }
     // The parts this CPU can save (leaf 13's EDX:EAX), of the ones
-    // wanted; and whether it has XSAVEC (sub-leaf 1).
+    // wanted; and whether it has XSAVEOPT or XSAVEC (sub-leaf 1).
     let leaf13 = core::arch::x86_64::__cpuid_count(13, 0);
     let cpuid = kernel64::xstate::Cpuid {
         leaf1_ecx: leaf1.ecx,
@@ -151,7 +165,12 @@ pub unsafe fn enable_fpu() {
     let size = kernel64::xstate::area(how, core::arch::x86_64::__cpuid_count(13, 0).ebx, core::arch::x86_64::__cpuid_count(13, 1).ebx);
     AREA.store(size, Ordering::Relaxed);
     XCR0.store(xcr0, Ordering::Relaxed);
-    XSAVE.store(if how == How::Xsavec { SAVE_XSAVEC } else { SAVE_XSAVE }, Ordering::Release);
+    let byte = match how {
+        How::Xsaveopt => SAVE_XSAVEOPT,
+        How::Xsavec => SAVE_XSAVEC,
+        _ => SAVE_XSAVE,
+    };
+    XSAVE.store(byte, Ordering::Release);
 }
 
 /// A CPU started after the boot CPU (its CR0 and CR4 already copied):
@@ -179,8 +198,8 @@ unsafe fn set_xcr0(value: u64) {
     }
 }
 
-/// What the switches save, for the log: "XSAVEC x87 SSE AVX (832
-/// bytes)", "XSAVE ...", or "FXSAVE x87 SSE (512 bytes)".
+/// What the switches save, for the log: "XSAVEOPT x87 SSE AVX (832
+/// bytes)", "XSAVEC ...", "XSAVE ...", or "FXSAVE x87 SSE (512 bytes)".
 pub fn saved_state() -> (&'static str, &'static str, u64) {
     let xcr0 = XCR0.load(Ordering::Relaxed);
     let parts = if xcr0 & AVX512 != 0 {
@@ -191,6 +210,7 @@ pub fn saved_state() -> (&'static str, &'static str, u64) {
         "x87 SSE"
     };
     let how = match XSAVE.load(Ordering::Relaxed) {
+        SAVE_XSAVEOPT => "XSAVEOPT",
         SAVE_XSAVEC => "XSAVEC",
         SAVE_XSAVE => "XSAVE",
         _ => "FXSAVE",
@@ -200,72 +220,19 @@ pub fn saved_state() -> (&'static str, &'static str, u64) {
 
 global_asm!(
     ".global switch_context",
-    "switch_context:", // (save: *mut u64 = rdi, load: u64 = rsi, skip: u64 = rdx)
+    "switch_context:", // (save: *mut u64 = rdi, load: u64 = rsi)
     "    push rbp",
     "    push rbx",
     "    push r12",
     "    push r13",
     "    push r14",
     "    push r15",
-    // The block: AREA bytes, 64-byte aligned, below; the stack pointer
-    // from before it in the word above it. (RAX, RCX and RDX are the
-    // caller's to lose: this is an ordinary call.)
-    "    mov rax, rsp",
-    "    mov rcx, [rip + {area}]",
-    "    sub rsp, rcx",
-    "    sub rsp, 64",
-    "    and rsp, -64",
-    "    mov [rsp + rcx], rax",
-    // `skip` kept in r8 (the caller's to lose): xsave64 takes edx. A
-    // kernel thread's vector registers are not saved (SKIP_SAVE): it
-    // never runs code that uses them, so the CPU holds the last program
-    // thread's, saved when it left. The block keeps its place either way.
-    "    mov r8, rdx",
-    "    test r8b, 1",
-    "    jnz 2f",
-    "    cmp byte ptr [rip + {xsave}], 0",
-    "    je 1f",
-    // The whole 64-byte header zeroed first: this block is stack, with
-    // whatever an earlier call left in it, and xsave64 does not clear
-    // it - it writes XSTATE_BV's bits only for the parts it saves,
-    // keeping the others (SDM vol. 1, 13.7), and leaves XCOMP_BV and
-    // the reserved bytes alone; xsavec64 writes XSTATE_BV and XCOMP_BV
-    // but not the reserved bytes either (a host test of
-    // kernel64::xstate died of the #GP without this). xrstor64 faults
-    // (#GP) on a bit in XSTATE_BV that XCR0 lacks, or on anything but 0
-    // in the reserved bytes.
-    "    xor eax, eax",
-    "    mov [rsp + 512], rax",
-    "    mov [rsp + 520], rax",
-    "    mov [rsp + 528], rax",
-    "    mov [rsp + 536], rax",
-    "    mov [rsp + 544], rax",
-    "    mov [rsp + 552], rax",
-    "    mov [rsp + 560], rax",
-    "    mov [rsp + 568], rax",
-    "    mov eax, -1", // every part XCR0 has
-    "    mov edx, -1",
-    "    cmp byte ptr [rip + {xsave}], 2",
-    "    je 5f",
-    "    xsave64 [rsp]",
-    "    jmp 2f",
-    "5:  xsavec64 [rsp]",
-    "    jmp 2f",
-    "1:  fxsave64 [rsp]",
-    "2:  mov [rdi], rsp",
+    // The vector registers are not in this frame (k254-fpu-1): the
+    // scheduler saved the leaving thread's into its own block
+    // (`fp_leave`) and loaded the arriving one's (`fp_enter`) just
+    // before. `skip` (rdx) is AArch64's, which still saves them here.
+    "    mov [rdi], rsp",
     "    mov rsp, rsi",
-    // Nor loaded for a kernel thread arriving (SKIP_LOAD).
-    "    test r8b, 2",
-    "    jnz 4f",
-    "    cmp byte ptr [rip + {xsave}], 0",
-    "    je 3f",
-    "    mov eax, -1",
-    "    mov edx, -1",
-    "    xrstor64 [rsp]",
-    "    jmp 4f",
-    "3:  fxrstor64 [rsp]",
-    "4:  mov rcx, [rip + {area}]",
-    "    mov rsp, [rsp + rcx]",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -284,74 +251,49 @@ global_asm!(
     "    call {entry}",
     "    ud2", // thread_entry never returns
     entry = sym crate::threads::thread_entry,
-    area = sym AREA,
-    xsave = sym XSAVE,
 );
 
 extern "C" {
-    fn switch_context(save: *mut u64, load: u64, skip: u64);
+    fn switch_context(save: *mut u64, load: u64);
     static thread_trampoline: u8;
 }
 
 /// Saves the current thread's stack pointer to `*save` and resumes the
 /// thread whose stack pointer is `load`. Returns when something switches
-/// back to this thread. `skip` (`crate::arch::SKIP_SAVE`,
-/// `crate::arch::SKIP_LOAD`) leaves out the vector registers of a
-/// leaving or an arriving kernel thread.
+/// back to this thread. `skip` is not used here: the vector registers
+/// are `fp_leave`'s and `fp_enter`'s, and a kernel thread has no block
+/// (`FpArea::new`) - the same rule as AArch64's SKIP_SAVE and SKIP_LOAD.
 ///
 /// # Safety
 /// Interrupts disabled; `save` valid for writing; `load` a stack pointer
 /// saved by this function or made by `initial_stack`, for a thread that
-/// is not running. SKIP_SAVE only for a thread that never runs in user
-/// mode, SKIP_LOAD only for one arriving that never does.
-pub unsafe fn switch(save: *mut u64, load: u64, skip: u64) {
-    switch_context(save, load, skip);
+/// is not running; `fp_leave` and `fp_enter` called for the two threads
+/// just before.
+pub unsafe fn switch(save: *mut u64, load: u64, _skip: u64) {
+    switch_context(save, load);
 }
 
 /// Prepares a fresh stack ending at `top` so that switching to it starts
 /// `thread_trampoline`. Returns the stack pointer to switch to.
 ///
 /// From the top down: the return address (where a real call would have
-/// left it, 8 below a multiple of 16), the six registers, and the block
-/// at a multiple of 64 with the stack pointer above it - exactly what
-/// switch_context leaves.
+/// left it, 8 below a multiple of 16) and the six registers - exactly
+/// what switch_context leaves. (The thread's vector registers are in its
+/// record since k254-fpu-1: `FpArea::new`.)
 ///
 /// # Safety
 /// `top` must be the 16-byte aligned end of a mapped, writable stack of
-/// more than a page; `enable_fpu` has run.
+/// more than a page.
 pub unsafe fn initial_stack(top: u64) -> u64 {
     let stack = top as *mut u64;
-    let area = AREA.load(Ordering::Relaxed);
-    // Where switch_context's six pushes leave the stack pointer.
-    let pushed = top - 8 * 7;
-    let block = (pushed - area - 64) & !63;
-    // SAFETY: everything written is within the top AREA + 192 bytes of
-    // the stack the caller vouches for (at most a few KiB: the stack is
-    // tens).
+    // SAFETY: the top 56 bytes of the stack the caller vouches for.
     unsafe {
         stack.sub(1).write(&raw const thread_trampoline as u64); // ret target
         for slot in 2..=7 {
             stack.sub(slot).write(0); // rbp, rbx, r12-r15
         }
-        core::ptr::write_bytes(block as *mut u8, 0, area as usize);
-        (block as *mut u8).add(FCW).cast::<u16>().write(FCW_DEFAULT);
-        (block as *mut u8).add(MXCSR).cast::<u32>().write(MXCSR_DEFAULT);
-        let how = match XSAVE.load(Ordering::Relaxed) {
-            SAVE_XSAVEC => How::Xsavec,
-            SAVE_XSAVE => How::Xsave,
-            _ => How::Fxsave,
-        };
-        if how != How::Fxsave {
-            // x87 and SSE as written above (registers 0, the control
-            // words at reset); every other part as at reset; in the
-            // compacted form, XCOMP_BV as xsavec64 writes it.
-            let (xstate_bv, xcomp_bv) = kernel64::xstate::initial_header(how, XCR0.load(Ordering::Relaxed));
-            (block as *mut u8).add(XSTATE_BV).cast::<u64>().write(xstate_bv);
-            (block as *mut u8).add(XCOMP_BV).cast::<u64>().write(xcomp_bv);
-        }
-        ((block + area) as *mut u64).write(pushed);
     }
-    block
+    top - 8 * 7
 }
 
 /// The MSR that holds FS's base: the thread pointer of the program
@@ -379,14 +321,116 @@ pub unsafe fn load_thread_pointer(value: u64) {
     super::mmu::write_msr(FS_BASE, value);
 }
 
-/// What a thread's record keeps of its FP registers: nothing on this
-/// CPU, whose switch saves them itself (FXSAVE/XSAVE in the switch frame). RISC-V keeps them in
-/// the record instead (arch/riscv64/context.rs).
-#[derive(Default)]
-pub struct FpArea;
+/// A thread's floating-point and vector registers while it is not
+/// running (k254-fpu-1): its own block, AREA bytes, 64-byte aligned (as
+/// XSAVE wants; FXSAVE 16), at one address for the thread's whole life -
+/// what XSAVEOPT's modified optimization needs (see the module's list of
+/// every reader and writer). None for a kernel thread, which never uses
+/// these registers: nothing saved or loaded at its switches.
+pub struct FpArea {
+    block: Option<NonNull<u8>>,
+}
 
-/// Nothing to do here: see `FpArea`.
-pub fn fp_leave(_area: &mut FpArea) {}
+// SAFETY: the block is the thread's alone; it is read and written only
+// by the CPU that switches the thread out or in (threads.rs: rule 1
+// orders a save on one CPU before the load on the next), like the
+// record's other fields.
+unsafe impl Send for FpArea {}
+// SAFETY: as above; `&FpArea` gives no access to the block but through
+// `fp_enter`, on the thread's one CPU.
+unsafe impl Sync for FpArea {}
 
-/// Nothing to do here: see `FpArea`.
-pub fn fp_enter(_area: &FpArea) {}
+/// The block's layout: AREA's size, fixed at boot before any thread is
+/// made (enable_fpu), so the same for every block, at its making and its
+/// freeing.
+fn layout() -> Layout {
+    // 64 is a power of two, and AREA is at most a few KiB.
+    Layout::from_size_align(AREA.load(Ordering::Relaxed) as usize, 64).expect("the FP block's layout")
+}
+
+/// The form the switch saves in, as `kernel64::xstate` names it.
+fn how() -> How {
+    match XSAVE.load(Ordering::Relaxed) {
+        SAVE_XSAVEOPT => How::Xsaveopt,
+        SAVE_XSAVEC => How::Xsavec,
+        SAVE_XSAVE => How::Xsave,
+        _ => How::Fxsave,
+    }
+}
+
+impl FpArea {
+    /// A thread's: with a block holding the reset state if it `uses`
+    /// the registers (a program's thread, or `spawn_fp`'s), else none.
+    /// `enable_fpu` has run (AREA, XSAVE and XCR0 are final).
+    pub fn new(uses: bool) -> FpArea {
+        if !uses {
+            return FpArea { block: None };
+        }
+        let layout = layout();
+        // SAFETY: the layout's size is at least 512.
+        let raw = unsafe { alloc::alloc::alloc(layout) };
+        let Some(block) = NonNull::new(raw) else { alloc::alloc::handle_alloc_error(layout) };
+        // SAFETY: just allocated, `layout.size()` bytes, nobody else's.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(block.as_ptr(), layout.size()) };
+        kernel64::xstate::init_block(bytes, how(), XCR0.load(Ordering::Relaxed));
+        FpArea { block: Some(block) }
+    }
+}
+
+impl Drop for FpArea {
+    fn drop(&mut self) {
+        if let Some(block) = self.block {
+            // SAFETY: allocated in `new` with the same layout (AREA never
+            // changes after boot); the thread has made its last switch
+            // (its record is dropped only then).
+            unsafe { alloc::alloc::dealloc(block.as_ptr(), layout()) };
+        }
+    }
+}
+
+/// The leaving thread's registers into its block, if it has one. Called
+/// by the scheduler with interrupts off, on the CPU the thread ran on,
+/// before switch_context and before `fp_enter` of the next.
+///
+/// With XSAVEOPT the parts not changed since `fp_enter` loaded this
+/// block on this CPU are not written: the block still holds them,
+/// because nothing else writes it (the module's list). If anything did
+/// load from another address meanwhile (hibernate_save's restore, the S3
+/// wake), or the CPU left and re-entered VMX operation, the CPU's
+/// tracking no longer matches and it writes every part in use.
+pub fn fp_leave(area: &mut FpArea) {
+    let Some(block) = area.block else { return };
+    let block = block.as_ptr();
+    // SAFETY: the block is this thread's, AREA bytes, 64-byte aligned;
+    // CR4.OSXSAVE is on for the XSAVE forms; EDX:EAX asks for every part
+    // XCR0 has. No other CPU touches it until this thread's flag clears.
+    unsafe {
+        match XSAVE.load(Ordering::Relaxed) {
+            SAVE_XSAVEOPT => asm!("xsaveopt64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags)),
+            SAVE_XSAVEC => asm!("xsavec64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags)),
+            SAVE_XSAVE => asm!("xsave64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags)),
+            _ => asm!("fxsave64 [{}]", in(reg) block, options(nostack, preserves_flags)),
+        }
+    }
+}
+
+/// The arriving thread's registers from its block, if it has one: every
+/// part, those in their initial state included (xrstor64 sets them as
+/// at reset), so nothing of the last thread's is left. Without a block
+/// (a kernel thread) the CPU keeps the last program thread's, which that
+/// thread's `fp_leave` saved already. Called on the CPU it arrives on,
+/// once its last CPU is done with it (rule 1), interrupts off.
+pub fn fp_enter(area: &FpArea) {
+    let Some(block) = area.block else { return };
+    let block = block.as_ptr();
+    // SAFETY: the block is this thread's, made by `new` or written by
+    // `fp_leave` in the same form; its header's reserved bytes are 0
+    // (init_block), and XSTATE_BV holds only XCR0's parts.
+    unsafe {
+        if XSAVE.load(Ordering::Relaxed) != 0 {
+            asm!("xrstor64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags, readonly));
+        } else {
+            asm!("fxrstor64 [{}]", in(reg) block, options(nostack, preserves_flags, readonly));
+        }
+    }
+}

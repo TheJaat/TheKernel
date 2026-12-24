@@ -16,6 +16,10 @@
 /// keeps the last program thread's registers, saved when it left.
 /// A kernel thread made by `threads::spawn_fp` (the FP self-test's) is
 /// not skipped: it uses them.
+/// AArch64's switch reads it. x86_64's (k254-fpu-1) keeps the registers
+/// in the thread's record instead (`context::fp_leave`, `fp_enter`), and
+/// a kernel thread there has no block at all (`FpArea::new(false)`) -
+/// the same threads left out, by the same rule (`keeps_fp`).
 pub const SKIP_SAVE: u64 = 1;
 pub const SKIP_LOAD: u64 = 2;
 

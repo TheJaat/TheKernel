@@ -185,6 +185,14 @@ impl Default for FpArea {
     }
 }
 
+impl FpArea {
+    /// A thread's (threads.rs): the same for every thread here - what it
+    /// keeps follows sstatus.FS, not the kind of thread.
+    pub fn new(_uses: bool) -> FpArea {
+        FpArea::default()
+    }
+}
+
 global_asm!(
     r#"
     .section .text

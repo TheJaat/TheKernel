@@ -91,7 +91,9 @@ struct Thread {
     signal_stack: (u64, u64),
     /// Its floating-point registers while it is not running, on a CPU
     /// that keeps them here rather than in the switch frame (RISC-V:
-    /// arch/riscv64/context.rs; empty on the others).
+    /// arch/riscv64/context.rs; x86_64 since k254-fpu-1, a block only
+    /// for a thread that `keeps_fp`, written and read only by its
+    /// switches - arch/x86_64/context.rs; empty on the others).
     fp: context::FpArea,
     /// SIGNALS_REFUSE: this thread takes none of its process's signals.
     refuses_signals: bool,
@@ -140,7 +142,9 @@ struct Thread {
 impl Thread {
     fn new(name: &'static str, rsp: u64, stack: Option<KernelStack>, process: Option<Arc<Process>>, entry: Option<Entry>, pointer: u64) -> Box<Thread> {
         let stack_top = stack.as_ref().map(KernelStack::top);
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp: context::FpArea::default(), refuses_signals: false, in_signal_entry: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
+        // A program's thread uses the vector registers: its block (x86_64).
+        let fp = context::FpArea::new(process.is_some());
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -959,6 +963,13 @@ fn spawn_thread(
     }
     let mut thread = Thread::new(name, rsp, Some(stack), process, Some(Box::new(f)), pointer);
     thread.own_fp = own_fp;
+    if own_fp && thread.process.is_none() {
+        // A kernel thread that uses the vector registers: a block of its
+        // own too, as `new` made for a program's (x86_64 keeps them in
+        // the record since k254-fpu-1). Before it is queued: its first
+        // arrival loads the reset state from it.
+        thread.fp = context::FpArea::new(true);
+    }
     let handle = thread.handle();
     let id = {
         let mut guard = THREADS.lock();
@@ -1650,7 +1661,9 @@ fn schedule_as(yielding: bool, held: Option<(&Waker, u8)>) -> bool {
                 // SAFETY: as above: not yet saved, so still this CPU's.
                 unsafe { (*leaving).pointer = value };
             }
-            // Its FP registers, where the CPU keeps them in the record.
+            // Its FP registers, where the CPU keeps them in the record
+            // (RISC-V; x86_64 since k254-fpu-1, by XSAVEOPT where it can:
+            // only the parts changed since `fp_enter` loaded them).
             // SAFETY: as above: not yet saved, so still this CPU's.
             context::fp_leave(unsafe { &mut (*leaving).fp });
             // SAFETY: as above; only an address is taken here, written
