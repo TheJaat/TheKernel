@@ -31,7 +31,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use alloc::sync::{Arc, Weak};
 
@@ -103,6 +103,24 @@ pub struct Paged {
     mapped_count: AtomicU64,
     /// Where the next eviction looks first.
     pub hand: AtomicU64,
+    /// A swap object's (K288): how many times each page was sent to the
+    /// pager in a STORE and dropped, wrapping - changed only by
+    /// `end_eviction`, under the pages' lock. A pager that counts the
+    /// STOREs it reads (in order, on one channel) knows from the same
+    /// count which bytes are the latest: `give_back` takes its copy only
+    /// if the counts agree. Empty for every other object.
+    stores: Vec<AtomicU16>,
+}
+
+/// What `give_back` did (K288).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GiveBack {
+    /// The page is the object's again, from the pager's bytes.
+    Taken,
+    /// Not taken, and nothing changed: the page is there already (or
+    /// Fresh, discarded), or a later STORE of it is on its way to the
+    /// pager - whose bytes, not these, are the latest.
+    Stale,
 }
 
 impl Paged {
@@ -221,6 +239,65 @@ impl Paged {
         }
         self.changed.wake_all();
         Ok(())
+    }
+
+    /// The pager gives page `n` back unasked (K288: swapd, which cannot
+    /// write it - the disk full): `bytes` are what it holds from the
+    /// `stores`-th STORE of the page it read. Taken only if that STORE is
+    /// the page's last (`Paged::stores`) and the page is not there: then
+    /// these are its latest bytes, whatever has happened since. A page
+    /// being evicted is waited out first - its STORE may be the very one
+    /// the pager read, sent before the page is marked missing - and then
+    /// looked at again. Nothing changes unless it is taken: over the
+    /// maker's limit, or with no frame, OutOfMemory, and the pager keeps
+    /// its copy (a toucher waiting for the page is answered as before,
+    /// by its FILL). Interrupted if the wait was cut short.
+    pub fn give_back(&self, n: u64, bytes: &[u8], account: Option<&Arc<Account>>, stores: u16) -> Result<GiveBack, abi::Error> {
+        if !self.swap || n >= self.pages() || bytes.len() != PAGE_SIZE as usize {
+            return Err(abi::Error::InvalidArgument);
+        }
+        if !self.changed.wait_while(|| matches!(self.page(n), Page::Evicting(_))) {
+            return Err(abi::Error::Interrupted);
+        }
+        // Looked at under the lock, now and again at the end: what was
+        // seen may change while the frame is made (a discard, a touch and
+        // a new eviction on another CPU), and the count with it.
+        let latest = |pages: &[Page]| {
+            let page = pages[n as usize];
+            let missing = matches!(page, Page::Missing | Page::Asked | Page::Refused | Page::Lost) || (page == Page::Fresh && !self.zero);
+            missing && self.stores[n as usize].load(Ordering::Relaxed) == stores
+        };
+        if !latest(&self.pages.lock()) {
+            return Ok(GiveBack::Stale);
+        }
+        if account.is_some_and(|account| !account.charge(1)) {
+            return Err(abi::Error::OutOfMemory);
+        }
+        let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
+            if let Some(account) = account {
+                account.uncharge(1);
+            }
+            return Err(abi::Error::OutOfMemory);
+        };
+        // SAFETY: a fresh frame, through the direct map.
+        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().copy_from_nonoverlapping(bytes.as_ptr(), PAGE_SIZE as usize) };
+        let taken = {
+            let mut pages = self.pages.lock();
+            let taken = latest(&pages);
+            if taken {
+                pages[n as usize] = Page::Present(frame);
+            }
+            taken
+        };
+        if !taken {
+            mm::with_frames(|frames| frames.free(frame));
+            if let Some(account) = account {
+                account.uncharge(1);
+            }
+            return Ok(GiveBack::Stale);
+        }
+        self.changed.wake_all();
+        Ok(GiveBack::Taken)
     }
 
     /// Notes a mapping of the object at `start` in `process`.
@@ -403,6 +480,13 @@ impl Paged {
             let mut pages = self.pages.lock();
             if let Some(Page::Evicting(frame)) = pages.get(n as usize).copied() {
                 pages[n as usize] = if kept { Page::Present(frame) } else { Page::Missing };
+                // Dropped after its STORE (K288): counted, under the lock
+                // `give_back` looks under.
+                if !kept {
+                    if let Some(count) = self.stores.get(n as usize) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
         self.changed.wake_all();
@@ -609,6 +693,12 @@ impl MemoryObject {
         let mut list = Vec::new();
         list.try_reserve_exact(pages as usize).ok()?;
         list.resize(pages as usize, if zero { Page::Fresh } else { Page::Missing });
+        // A swap object's STORE counts (K288): two bytes a page.
+        let mut stores = Vec::new();
+        if swap {
+            stores.try_reserve_exact(pages as usize).ok()?;
+            stores.resize_with(pages as usize, || AtomicU16::new(0));
+        }
         let paged = Paged {
             size: pages * PAGE_SIZE,
             pages: IrqLock::new(list),
@@ -620,6 +710,7 @@ impl MemoryObject {
             mapped: IrqLock::new(Vec::new()),
             mapped_count: AtomicU64::new(0),
             hand: AtomicU64::new(0),
+            stores,
         };
         Some(MemoryObject {
             frames: Vec::new(),

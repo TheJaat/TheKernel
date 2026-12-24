@@ -1208,6 +1208,18 @@ pub mod pager {
     pub const ZERO: u64 = 2;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
+    /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
+    /// gives back unasked (K288: it cannot keep it - the disk full):
+    /// the number of STOREs of that page the pager has read, wrapping
+    /// at 2^16, plus one. The kernel takes the bytes only if no later
+    /// STORE of the page was sent and the page is not there - they are
+    /// then its latest - and answers 0; else 1, and nothing changes (the
+    /// later STORE's bytes are on their way, or the page is there).
+    /// OutOfMemory: not taken (the maker's limit, no frame) - kept by
+    /// the pager. 0 in the fourth word: an answer to a FILL, as before.
+    pub fn give_back_word(stores: u16) -> u64 {
+        u64::from(stores) + 1
+    }
 
     /// (kind, key, offset) of a message, if it is one.
     pub fn decode(message: &[u8]) -> Option<(u8, u64, u64)> {
