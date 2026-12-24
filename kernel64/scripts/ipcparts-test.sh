@@ -43,7 +43,13 @@ disk() { # disk FROM TO PROGRAM
     cp "$1" "$2" && "$TFSTOOL" put "$2" ipcbench "$3" > /dev/null || fail "cannot make $2"
 }
 # ~~ waits up to 90 s for the line just entered.
-STEPS="$(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == untraced ==') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'with programs ipcbench ways') ret ~~ ~~ $(keys 'echo == replying ==') ret ~ $(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls replying') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
+# Each trace started on the line of the program it traces (ipcparts-line-1):
+# its 4 s span begins as the program does. Started on a line of its own,
+# the span ran while the next line was typed a key at a time and the
+# program read from the disk - on a busy host all 4 s of it: "trace: 3.99
+# s ... round trips by channel_call: 0 seen" and 2000 calls untraced after
+# it, every run of round 3's (MaK-WSL, 2026-12-24).
+STEPS="$(keys 'trace -s 4 -e 0 -c & with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == untraced ==') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'with programs ipcbench ways') ret ~~ ~~ $(keys 'echo == replying ==') ret ~ $(keys 'trace -s 4 -e 0 -c & with programs ipcbench calls replying') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 and AArch64 on 1 and 2 CPUs to take round trips apart (logs: $LOG.*)..."
 for cpus in 1 2; do
