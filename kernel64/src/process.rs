@@ -1146,6 +1146,13 @@ fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Resu
     let mut mappings = paged.mappings();
     let first = (start - at) / PAGE_SIZE;
     let mut freed = 0;
+    // The pager told which pages it may forget (K291): in runs, as the
+    // pages are dropped, never one message a page - and each page's
+    // STORE count, read as it was dropped, keeps a FORGET that comes
+    // after the page was stored again from costing those bytes
+    // (`Forgets`). Sent without waiting (`Paged::forget`).
+    let mut forgets = crate::memory_object::Forgets::new();
+    let mut send = |first: u64, counts: &[u16]| paged.forget(first, counts);
     for n in first..first + length / PAGE_SIZE {
         // A page on its way out (Evicting: it would end Missing, its
         // stored copy asked for again) is waited out first, as a toucher
@@ -1163,9 +1170,26 @@ fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Resu
             if let Some(account) = object.account() {
                 account.uncharge(freed);
             }
+            // The pages dropped before it, told all the same.
+            forgets.end_run(&mut send);
             return Some(Err(Error::Interrupted));
         }
-        let Some(frame) = paged.begin_discard(n) else { continue };
+        let frame = match paged.begin_discard(n) {
+            (crate::memory_object::Discard::Frame(frame), stores) => {
+                forgets.dropped(n, stores, &mut send);
+                frame
+            }
+            (crate::memory_object::Discard::Dropped { .. }, stores) => {
+                forgets.dropped(n, stores, &mut send);
+                continue;
+            }
+            // Not dropped: not told - a page touched again since the
+            // wait is its toucher's, and its STOREs the pager's to keep.
+            (crate::memory_object::Discard::Passed, _) => {
+                forgets.end_run(&mut send);
+                continue;
+            }
+        };
         // A mapping made since the look above may hold the page, as for
         // an eviction (evict-race-1): looked at again.
         paged.mappings_since(&mut mappings);
@@ -1176,6 +1200,7 @@ fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Resu
         mm::with_frames(|frames| frames.free(frame));
         freed += 1;
     }
+    forgets.end_run(&mut send);
     if let Some(account) = object.account() {
         account.uncharge(freed);
     }
