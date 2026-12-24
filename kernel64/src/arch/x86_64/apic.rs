@@ -282,6 +282,18 @@ pub fn pv_eoi_on_here() {
 /// `pv_eoi_on_here` (k245-user-1 and sched-28 merged, next-mak-1).
 /// Interrupts are off, so no end is owed.
 pub fn pv_eoi_off_here() {
+    pv_eoi_off_this_cpu();
+    // No CPU has a word now - the others gave theirs back as they were
+    // parked for the restore (`suspend::stop_for_restore`, k245-smp-1):
+    // `end_of_interrupt` writes the APIC until `pv_eoi_on_here` gives
+    // one again.
+    PV_EOI_ON.store(false, Ordering::Release);
+}
+
+/// This CPU's word taken back from KVM, the others' left as they are:
+/// each CPU parked for a restore gives back its own (k245-smp-1), the
+/// boot CPU last (`pv_eoi_off_here`). Interrupts off, no end owed.
+pub fn pv_eoi_off_this_cpu() {
     if !PV_EOI_ON.load(Ordering::Acquire) {
         return;
     }
@@ -289,9 +301,6 @@ pub fn pv_eoi_off_here() {
     // 0 turns it off.
     unsafe { super::mmu::write_msr(kernel64::hypervisor::MSR_KVM_PV_EOI_EN, 0) };
     PV_EOI[super::cpu()].store(0, Ordering::Release);
-    // No CPU has a word now (a restore runs on one): `end_of_interrupt`
-    // writes the APIC until `pv_eoi_on_here` gives one again.
-    PV_EOI_ON.store(false, Ordering::Release);
 }
 
 use kernel64::tscrate::{self, Source, Window};

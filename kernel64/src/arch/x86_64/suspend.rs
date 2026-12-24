@@ -27,7 +27,7 @@
 
 use alloc::vec::Vec;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::pci::Address;
 
@@ -203,6 +203,12 @@ static TSC_NOW: AtomicU64 = AtomicU64::new(0);
 static ANSWERED: AtomicUsize = AtomicUsize::new(0);
 /// How long each step may take before it is given up: 1 s.
 const PARK_WAIT_US: u64 = 1_000_000;
+/// The park is a hibernation restore's (k245-smp-1): this boot's memory
+/// is about to be replaced, and each CPU, before it stops, takes back
+/// from the machine what would go on writing to it or interrupt it -
+/// KVM's paravirtual EOI word and the NMI watchdog's counter - as the
+/// boot CPU does for itself in `hibernate::restore`.
+static FOR_RESTORE: AtomicBool = AtomicBool::new(false);
 
 global_asm!(
     ".global s3_ap_wake",
@@ -363,6 +369,15 @@ fn say_msrs(others: usize) {
 /// PARK_VECTOR's handler (platform.rs), on each CPU but the boot one.
 pub fn park_here() {
     let cpu = super::cpu();
+    if FOR_RESTORE.load(Ordering::Acquire) {
+        // Nothing of this kernel's may be written by KVM, or an NMI be
+        // raised here, once the image's pages are over it; and the
+        // restore's INIT does not wait for either (k245-smp-1). Should
+        // the park fail and this CPU be started again instead, its
+        // return below gives both back (`rearm_this_cpu`, `nmi_forget_cpu`).
+        super::apic::pv_eoi_off_this_cpu();
+        super::watchdog::nmi_off_here(cpu);
+    }
     note_msrs(cpu);
     // SAFETY: interrupts off (an interrupt handler); this CPU's context
     // is its own; `stop_here` does not return.
@@ -377,11 +392,23 @@ pub fn park_here() {
         super::delay_us(1);
         waited += 1;
     }
-    if ANSWERED.load(Ordering::Acquire) == cpu + 1 {
+    // Taken only by a counter behind the boot CPU's (k245-smp-1): after
+    // S3 every CPU's starts again from 0, but INIT - a hibernation's
+    // park, and the restoring boot's - leaves it running, in step with
+    // the boot CPU's since the power came on; taking the answer there
+    // would only set this one back by the handshake's own latency. A
+    // counter an emulator did reset with INIT is behind, and takes it.
+    let boot_tsc = TSC_NOW.load(Ordering::Acquire);
+    if ANSWERED.load(Ordering::Acquire) == cpu + 1 && super::tsc() < boot_tsc {
         // SAFETY: this CPU's TSC, set to the boot CPU's.
-        unsafe { super::mmu::write_msr(TSC, TSC_NOW.load(Ordering::Acquire)) };
+        unsafe { super::mmu::write_msr(TSC, boot_tsc) };
     }
     super::platform::rearm_this_cpu();
+    // Its NMI watchdog set again at its next tick (k245-smp-1): S3 and
+    // INIT both reset the local APIC, masking the counter's entry, while
+    // NMI_ARMED still says it is set - so `nmi_arm_here` passed it over
+    // for good, and this CPU went unwatched after its first park.
+    super::watchdog::nmi_forget_cpu(cpu);
     // Before this CPU returns to the thread it interrupted (s3-msrs-1).
     mend_msrs(cpu);
     BACK.fetch_add(1, Ordering::AcqRel);
@@ -456,6 +483,143 @@ fn unpark_others(stack: u64) {
     }
 }
 
+/// CR0, CR4 and XCR0 kept for `s3_wake` and `s3_ap_wake`: every CPU
+/// started again from the trampoline loads them first.
+fn note_control() {
+    let cr0: u64;
+    let cr4: u64;
+    // SAFETY: reading control registers.
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+    }
+    S3_CR0.store(cr0, Ordering::Relaxed);
+    S3_CR4.store(cr4, Ordering::Relaxed);
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    if cr4 & CR4_OSXSAVE != 0 {
+        let (lo, hi): (u32, u32);
+        // SAFETY: XGETBV 0 with OSXSAVE set.
+        unsafe { core::arch::asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+        S3_XCR0.store(u64::from(hi) << 32 | u64::from(lo), Ordering::Relaxed);
+        S3_XSAVE.store(1, Ordering::Relaxed);
+    }
+}
+
+/// The top of the stack the trampoline enters the kernel on.
+fn wake_stack() -> u64 {
+    (&raw const WAKE_STACK) as u64 + WAKE_STACK_BYTES as u64
+}
+
+// ---- Hibernation with more than one CPU (k245-smp-1, K245) --------------
+//
+// A snapshot is a copy of memory that nothing changes while it is made.
+// With one CPU, interrupts off on it were enough; with more, the others
+// are parked as for S3 (`park_others`): each saves its state into its
+// context - in memory, so in the copy - and halts with interrupts off,
+// holding no IrqLock. The boot CPU copies, then starts them again by
+// INIT-SIPI (`unpark_others`), as after S3's wake. When a later boot
+// restores the image, the image's kernel goes on from the same point:
+// its PARKED_SET says which CPUs it parked, and it starts each of them
+// the same way - each comes back in `park_here` and returns to the
+// thread it interrupted.
+//
+// The boot that restores may run several CPUs too, and they must be
+// out of the way before the trampoline copies the image over their
+// code, stacks and page tables. Halted with `hlt` is not enough: an
+// NMI or an SMI returns from the `hlt` into whatever the copy has put
+// there, and any TLB miss walks tables being overwritten. So each is
+// parked (FOR_RESTORE: it also hands back KVM's EOI word and stops its
+// NMI counter), then sent INIT: in INIT's wait-for-SIPI state a CPU runs
+// nothing, reads no memory and takes no interrupt - and the image's
+// kernel moves it from there with its own INIT-SIPI. Linux puts its
+// CPUs in INIT before a kexec for the same reason (2023: "x86/smp: Put
+// CPUs into INIT on shutdown if possible").
+
+/// What `park_for_snapshot` changed, for `unpark_after_snapshot`. Kept
+/// on the snapshot's stack, so in the image too: its resume puts back
+/// what the snapshot's boot had.
+pub struct Parked {
+    others: usize,
+    routes: Vec<Vec<(u32, u32)>>,
+}
+
+/// The other CPUs parked for a snapshot, if there are any: Err if one
+/// did not stop within PARK_WAIT_US (those that did are running again,
+/// and the interrupts go where they went).
+///
+/// # Safety
+/// On the boot CPU, interrupts off; the caller copies nothing that a
+/// parked CPU must change, and calls `unpark_after_snapshot` after.
+pub unsafe fn park_for_snapshot() -> Result<Parked, &'static str> {
+    if super::cpu() != 0 {
+        return Err("not on the boot CPU");
+    }
+    let others = crate::threads::cpus() - 1;
+    if others == 0 {
+        return Ok(Parked { others, routes: Vec::new() });
+    }
+    note_control();
+    FOR_RESTORE.store(false, Ordering::Release);
+    let routes = super::platform::save_for_sleep();
+    park_others(others, wake_stack(), &routes)?;
+    Ok(Parked { others, routes })
+}
+
+/// Every CPU `park_for_snapshot` parked started again, and the
+/// interrupts sent where they went: once the copy is made, and again
+/// when a later boot has restored the image. How many came back.
+///
+/// # Safety
+/// On the boot CPU, interrupts off, the frames' lock not held (a CPU
+/// started again may need it at once, and the trampoline's tables may
+/// be made here).
+pub unsafe fn unpark_after_snapshot(parked: &Parked) -> usize {
+    if parked.others == 0 {
+        return 0;
+    }
+    let before = BACK.load(Ordering::Acquire);
+    unpark_others(wake_stack());
+    super::platform::restore_routes(&parked.routes);
+    BACK.load(Ordering::Acquire) - before
+}
+
+/// Before a hibernation's restore replaces this boot's memory: every
+/// other CPU parked, then sent INIT, so that none runs, reads memory or
+/// takes an interrupt while the image is copied over this kernel. Err,
+/// with every CPU running again, if one did not stop.
+///
+/// # Safety
+/// On the boot CPU, interrupts off, with nothing left to do but the
+/// restore: after Ok no other CPU runs again in this boot.
+pub unsafe fn stop_for_restore() -> Result<(), &'static str> {
+    if super::cpu() != 0 {
+        return Err("not on the boot CPU");
+    }
+    let others = crate::threads::cpus() - 1;
+    if others == 0 {
+        return Ok(());
+    }
+    // Should the park fail, the CPUs that did stop are started again
+    // through the trampoline, which needs these as after S3.
+    note_control();
+    FOR_RESTORE.store(true, Ordering::Release);
+    let routes = super::platform::save_for_sleep();
+    let parked = park_others(others, wake_stack(), &routes);
+    FOR_RESTORE.store(false, Ordering::Release);
+    parked?;
+    let set = PARKED_SET.load(Ordering::Acquire);
+    for cpu in (1..MAX_CPUS.min(64)).filter(|&c| set & (1 << c) != 0) {
+        if let Some(id) = super::smp::apic_id_of(cpu) {
+            super::apic::send(id, kernel64::smp::init_message());
+        }
+    }
+    // INIT is taken at once; the wait is the one the Intel manual asks
+    // for after it, before anything else is sent - here, before the
+    // copy starts writing.
+    super::delay_us(10_000);
+    Ok(())
+}
+
 /// Puts the machine in S3 with PM1 control's sleep types `types` (a,
 /// b), and returns once it is back: the seconds slept. Err if it did
 /// not sleep (and then nothing was lost).
@@ -474,26 +638,12 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
         kernel64::acpi::sleep_control(unsafe { super::port::inw(port) }, typ)
     };
     let mut plan = Sleep { pm1a, pm1b, value_a: control(pm1a, types.0), value_b: if pm1b != 0 { control(pm1b, types.1) } else { 0 } };
-    let cr0: u64;
     let cr3: u64;
-    let cr4: u64;
-    // SAFETY: reading control registers.
-    unsafe {
-        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
-        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-    }
-    S3_CR0.store(cr0, Ordering::Relaxed);
-    S3_CR4.store(cr4, Ordering::Relaxed);
-    const CR4_OSXSAVE: u64 = 1 << 18;
-    if cr4 & CR4_OSXSAVE != 0 {
-        let (lo, hi): (u32, u32);
-        // SAFETY: XGETBV 0 with OSXSAVE set.
-        unsafe { core::arch::asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
-        S3_XCR0.store(u64::from(hi) << 32 | u64::from(lo), Ordering::Relaxed);
-        S3_XSAVE.store(1, Ordering::Relaxed);
-    }
-    let stack = (&raw const WAKE_STACK) as u64 + WAKE_STACK_BYTES as u64;
+    // SAFETY: reading a control register.
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+    note_control();
+    FOR_RESTORE.store(false, Ordering::Release);
+    let stack = wake_stack();
     let Some(page) = super::smp::wake_trampoline(&raw const s3_wake as u64, cr3, stack) else {
         return Err("no page below 1 MiB, or no memory, for the waking code");
     };

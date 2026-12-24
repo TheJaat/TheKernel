@@ -154,6 +154,12 @@ pub const DR6_STEP: u64 = 1 << 14;
 /// GS or loaded the kernel's tables (K94). A handler that trusts the
 /// saved CS then runs the kernel with the program's GS.
 ///
+/// The NMI's entry (`nmi_entry`, idt.rs) asks the same of an NMI that
+/// arrived in ring 0 (r2-test-1): nothing holds an NMI back, so it can
+/// land in those first instructions too, or in the last ones of the way
+/// out, after the program's tables are loaded. It loads what this says,
+/// for its handler, and puts the program's back before its `iretq`.
+///
 /// The answer is a few bits:
 /// - 0: the kernel's own GS and tables - the usual path (isr_common);
 /// - `HELD_BACK`: the exception came before the kernel's entry did its

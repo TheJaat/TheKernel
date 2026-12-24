@@ -463,13 +463,17 @@ pub mod call {
     /// on one port; a key goes to one of them. deadline: a tick count, or
     /// wait::FOREVER; TimedOut past it.
     pub const PORT_WAIT: u64 = 58;
-    /// clock_set(system, nanoseconds) - sets the time of day (the
+    /// clock_set(system, nanoseconds, how) - with `how` clock::SET (0),
+    /// sets the time of day (the
     /// REALTIME clock) to `nanoseconds` since 1970, UTC, and writes it to
     /// the machine's real-time clock, which keeps it while the machine
     /// is off (K156, TheTaaJ net-4: what network time found). `system`
     /// is a handle to the system with WRITE - init's, and what it gives
     /// on; a copy with no rights (what programs get, to look) is
-    /// AccessDenied. MONOTONIC does not move.
+    /// AccessDenied. MONOTONIC does not move. With clock::ADJUST, moves
+    /// it by a signed offset instead, slewing a small one so that it
+    /// never goes back (ntp-slew-1); the real-time clock is written as
+    /// for a set.
     pub const CLOCK_SET: u64 = 59;
     /// object_wait_for_ns(entries, count, deadline) - object_wait_for
     /// with the deadline in nanoseconds of the monotonic clock (CLOCK's),
@@ -520,6 +524,9 @@ pub mod call {
     /// page at `offset` of a paged object becomes a copy of the page at
     /// `page` in the caller's memory, and whoever waits for it runs on.
     /// Nothing if it is there already. Needs WRITE.
+    /// A `page` of 0 (K294): the pager cannot have that page - the one
+    /// waiting for it is ended, "a page lost", and it is asked for again
+    /// at its next touch. Nothing if nobody asked for it.
     pub const MEMORY_SUPPLY: u64 = 66;
     /// memory_compose(pieces, count) - a new memory object made of pages
     /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -
@@ -841,21 +848,23 @@ pub mod call {
     /// DEBUG** (init's "system.debug"; the "system" others get has not):
     /// a consistent copy of every used
     /// frame of memory, made with interrupts off, as a new memory object
-    /// (its layout: kernel64::hibernate) - for `hibernate`. Only with one
-    /// CPU running (AccessDenied otherwise: the other CPUs are not yet
-    /// stopped for it), on x86 (UnknownCall on AArch64), and with as
-    /// much memory free as is used (OutOfMemory). 76: claimed in the
-    /// mailbox with this branch.
+    /// (its layout: kernel64::hibernate) - for `hibernate`. Made on the
+    /// boot CPU, every other CPU parked for it (k245-smp-1): TimedOut
+    /// if one did not stop within a second (all run on, nothing made).
+    /// On x86 only (UnknownCall on AArch64), and with as much memory
+    /// free as is used (OutOfMemory). 76: claimed in the mailbox with
+    /// this branch.
     pub const HIBERNATE_SNAPSHOT: u64 = 76;
     /// HIBERNATE_RESTORE(system, memory) (K245's resume, power-4): on the
     /// system handle with DEBUG, the image of a snapshot (laid out as
     /// HIBERNATE_SNAPSHOT's object, by `hibernate resume`) replaces all
     /// of memory, and the kernel and every program in it go on from the
     /// snapshot - its HIBERNATE_SNAPSHOT returning hibernate::RESUMED.
-    /// Returns only if refused: AccessDenied with more than one CPU,
-    /// InvalidArgument for an image of another kernel (its text's hash)
-    /// or of a machine with other memory, OutOfMemory without room to
-    /// work. x86 only (UnknownCall elsewhere). 77: claimed in the
+    /// Returns only if refused: InvalidArgument for an image of another
+    /// kernel (its text's hash), of a machine with other memory, or made
+    /// with other CPUs than this boot runs (their count and APIC ids,
+    /// k245-smp-1); TimedOut if this boot's other CPUs did not all stop
+    /// for it; OutOfMemory without room to work. x86 only (UnknownCall elsewhere). 77: claimed in the
     /// mailbox with power-4.
     pub const HIBERNATE_RESTORE: u64 = 77;
     /// SUSPEND(system, types) (K18, suspend-1): on the system handle,
@@ -1191,6 +1200,12 @@ pub mod pager {
     pub const STORE: u8 = 2;
     /// MEMORY_PAGED's flag: a swap object.
     pub const SWAP: u64 = 1;
+    /// MEMORY_PAGED's flag, with SWAP only (K208): a page never sent to
+    /// the pager in a STORE is zero-filled by the kernel at its first
+    /// touch, counted against the object's maker - no FILL is sent for
+    /// it. MEMORY_DISCARD of a writable mapping of one drops its pages,
+    /// zero again at their next touch. A heap made of swap.
+    pub const ZERO: u64 = 2;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
 
@@ -2001,6 +2016,17 @@ pub mod clock {
     /// a moment in which a host stops a virtual CPU counts to the thread
     /// that was on it.
     pub const PROCESS_CPU: u64 = 2;
+
+    /// CLOCK_SET's third word (ntp-slew-1): the time of day set to the
+    /// second word, nanoseconds since 1970 - a jump (K156's, and what a
+    /// 0 there always meant).
+    pub const SET: u64 = 0;
+    /// The time of day moved by the second word, an i64's bits in
+    /// nanoseconds: slewed - taken in at 500 ppm, never going back - if
+    /// it is at most 128 ms, else stepped. Answers SLEWED or STEPPED.
+    pub const ADJUST: u64 = 1;
+    pub const STEPPED: u64 = 0;
+    pub const SLEWED: u64 = 1;
 }
 
 /// The most threads one process may have at once (THREAD_CREATE says
@@ -3228,6 +3254,27 @@ pub mod display {
     pub fn key_message(code: u16, down: bool) -> [u8; KEY_SIZE] {
         let code = code.to_le_bytes();
         [KEY, code[0], code[1], u8::from(down)]
+    }
+
+    /// KEY's last byte in `keys_up_message` (K285): not a key, but "a
+    /// keyboard's driver has just started - every key a driver said was
+    /// down is up". The display then lets go of each key it holds down,
+    /// as if each had come up: told to the window that heard its down,
+    /// its repeat stopped. A driver that ends (a crash, a kill) never
+    /// says its keys' ups; without this the display repeated the last
+    /// one for good after a restart (suspend64's "zJJJJ...") and took the
+    /// key's next press for one more repeat. The code bytes are 0.
+    ///
+    /// The display cannot tell which driver a key came from, so a USB
+    /// keyboard's driver starting lets go of a PS/2 key held at that
+    /// moment too - pressed again, it is down again. A display older
+    /// than this passes the message over (its last byte is not 0 or 1).
+    pub const KEYS_UP: u8 = 2;
+
+    /// The KEYS_UP message: sent by each keyboard driver once, as it
+    /// starts, before any key of its own.
+    pub fn keys_up_message() -> [u8; KEY_SIZE] {
+        [KEY, 0, 0, KEYS_UP]
     }
 
     /// Followed by a keyboard layout's name (ASCII, 1 to LAYOUT_NAME_MAX
@@ -5045,6 +5092,16 @@ pub mod nic {
     /// The card cuts a TCP segment longer than a frame into frames of
     /// a HINT's `segment` bytes of data (TSO).
     pub const OFFLOAD_SEGMENT: u8 = 4;
+    /// With OFFLOAD_SEGMENT (K228 step 2): a segment to cut up sent
+    /// through the rings (LISTEN_RING) may be SEGMENTED_LARGE bytes long,
+    /// not only SEGMENTED_MAX. Through messages it stays SEGMENTED_MAX.
+    pub const OFFLOAD_SEGMENT_LARGE: u8 = 8;
+    /// The card may hand over a TCP segment longer than a frame, joined
+    /// from many as they came in (K228 step 3: virtio's GUEST_TSO4, the
+    /// host's GRO) - up to JOINED_MAX bytes, and only
+    /// to a listener on the rings: through messages a frame stays
+    /// FRAME_MAX, and a joined one is dropped there.
+    pub const OFFLOAD_JOINED: u8 = 16;
     /// Bytes of a frame, with more to come.
     pub const PART: u8 = 2;
     /// The last bytes of a frame - or all of it.
@@ -5131,6 +5188,15 @@ pub mod nic {
     /// The longest frame a HINT with a segment may come with: a TCP
     /// segment of up to 16 KiB of data and its headers (K58's TSO).
     pub const SEGMENTED_MAX: usize = 16 * 1024 + FRAME_MAX - 1460;
+    /// The longest frame a HINT with a segment may come with through the
+    /// rings, to a card that says OFFLOAD_SEGMENT_LARGE (K228 step 2):
+    /// 64 KiB less one, headers and all: under Linux's GSO limit (65536),
+    /// and inside IPv4's 65535-byte packet.
+    pub const SEGMENTED_LARGE: usize = 64 * 1024 - 1;
+    /// The longest frame a card that says OFFLOAD_JOINED hands over: an
+    /// IPv4 packet's most (65535) and the Ethernet header. A listener on
+    /// the rings reads into this much room, or skips what is longer.
+    pub const JOINED_MAX: usize = FRAME_MAX - 1500 + 65535;
 
     /// Frames through shared rings (K54), in place of messages: `[
     /// LISTEN_RING, types as LISTEN's]` with two handles, the channel
@@ -7233,7 +7299,11 @@ mod tests {
             assert!(message[3] <= 1);
             assert_eq!(u16::from_le_bytes([message[1], message[2]]), code);
             assert_eq!(message[3] == 1, down);
+            // Never the drivers' start (K285).
+            assert_ne!(message, crate::display::keys_up_message());
         }
+        // KEYS_UP: a KEY of code 0 whose last byte no key has.
+        assert_eq!(crate::display::keys_up_message(), [KEY, 0, 0, crate::display::KEYS_UP]);
     }
 
     #[test]

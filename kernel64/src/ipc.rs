@@ -220,22 +220,22 @@ impl Shared {
         self.tell_ports(end, abi::wait::READY);
     }
 
-    /// `readable_now` for a message sent by a thread serving a call
-    /// (K199): most likely the answer its caller waits for, woken onto
-    /// this CPU (`WaitQueue::wake_all_answering`).
-    fn readable_answering(&self, end: usize) {
-        self.readable[end].wake_all_answering();
+    /// The wake-up a sent message makes, and the ports told.
+    fn readable_after_send(&self, end: usize, priority: Option<i8>, answering: bool) {
+        self.wake_readers(end, priority, answering);
         self.tell_ports(end, abi::wait::READY);
     }
 
-    /// The wake-up a sent message makes: lending for a call's request
-    /// (`priority`), as an answer if the sender serves a call and lends
-    /// nothing, else plain.
-    fn readable_after_send(&self, end: usize, priority: Option<i8>, answering: bool) {
+    /// The wake-up a sent message makes of whoever waits to receive at
+    /// `end`: lending for a call's request (`priority`); as an answer if
+    /// the sender serves a call and lends nothing (K199) - most likely
+    /// the answer its caller waits for, woken onto this CPU
+    /// (`WaitQueue::wake_all_answering`); else plain.
+    fn wake_readers(&self, end: usize, priority: Option<i8>, answering: bool) {
         if priority.is_none() && answering {
-            self.readable_answering(end);
+            self.readable[end].wake_all_answering();
         } else {
-            self.readable_lending(end, priority);
+            self.readable[end].wake_all_lending(priority);
         }
     }
 
@@ -558,19 +558,70 @@ pub fn create(out: u64) -> Result<u64, Error> {
 }
 
 pub fn send(handle: Handle, data: u64, length: u64, handles: u64, count: u64) -> Result<u64, Error> {
-    send_lending(handle, data, length, handles, count, None, None)
+    send_lending(handle, data, length, handles, count, None, None, false).map(|_| 0)
 }
 
 /// A channel end looked up once for a whole call (K251): the caller's
 /// process, and the end its handle names, its rights checked.
 type Known<'a> = Option<(&'a Arc<process::Process>, &'a Arc<ChannelEnd>)>;
 
+/// A message's wake-up of its receiver, not made yet (K251, the direct
+/// switch): `channel_call`'s request and `channel_reply_receive`'s answer
+/// leave it to their own wait that follows in the same system call,
+/// which makes it as it waits (`threads::wake_and_wait`) - and, when the
+/// receiver may run on this CPU, switches straight to it. Only a message
+/// that went straight into a waiting receiver (K62, K251's step 2) is
+/// deferred, and only by those two calls: a plain send wakes at once.
+/// The ports are told at once, as ever.
+///
+/// Made when dropped, if nothing took it: no way out of a call - an error
+/// on the way to its wait, a wait with a deadline - loses it.
+struct Deferred<'a> {
+    shared: &'a Shared,
+    end: usize,
+    priority: Option<i8>,
+    answering: bool,
+    pending: bool,
+}
+
+impl Deferred<'_> {
+    /// The wake-up made with the wait for a message at `queue`, while
+    /// `empty` (as `wait_while`): false if the wait was cut short.
+    /// `between`: as `wake_and_wait`'s.
+    fn wake_and_wait(mut self, queue: &crate::threads::WaitQueue, between: impl FnOnce(), empty: impl FnMut() -> bool) -> bool {
+        self.pending = false;
+        crate::threads::wake_and_wait(&self.shared.readable[self.end], self.priority, self.answering, queue, between, empty)
+    }
+}
+
+impl Drop for Deferred<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.shared.wake_readers(self.end, self.priority, self.answering);
+            crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
+        }
+    }
+}
+
 /// `send`, the message carrying `priority` to lend whoever takes it
 /// (K65): a call's request carries its caller's.
 ///
 /// `known`: the end, looked up already by `call` - the one copy is then
 /// made with no second look at the handle table.
-fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64, priority: Option<i8>, known: Known) -> Result<u64, Error> {
+///
+/// `defer` (with `known` only): a message that goes straight to a waiting
+/// receiver leaves its wake-up to the caller's own wait, returned (K251).
+#[allow(clippy::too_many_arguments)]
+fn send_lending<'k>(
+    handle: Handle,
+    data: u64,
+    length: u64,
+    handles: u64,
+    count: u64,
+    priority: Option<i8>,
+    known: Known<'k>,
+    defer: bool,
+) -> Result<Option<Deferred<'k>>, Error> {
     if length > abi::MESSAGE_MAX || count > abi::MESSAGE_HANDLES_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -599,12 +650,17 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
                 looked_up.as_ref()
             }
         };
+        let defer = defer && known.is_some();
         let sent = end.and_then(|end| match numbers.is_empty() {
-            true => send_direct(end, data, length, priority, client.clone(), answering),
-            false => send_carrying(end, numbers, data, length, priority, client.clone(), answering),
+            true => send_direct(end, data, length, priority, client.clone(), answering, defer),
+            false => send_carrying(end, numbers, data, length, priority, client.clone(), answering, defer),
         });
         if let Some(sent) = sent {
-            return sent;
+            // Deferred only with `known`: its end is the one sent on.
+            return Ok(match (sent?, known) {
+                (true, Some((_, end))) => Some(Deferred { shared: &end.shared, end: peer(end.end), priority, answering, pending: true }),
+                _ => None,
+            });
         }
     }
     // Copy everything in first: user memory is read once, so the process
@@ -638,13 +694,15 @@ fn send_lending(handle: Handle, data: u64, length: u64, handles: u64, count: u64
     crate::tracing::point(abi::trace::kind::SEND, length);
     end.shared.readable_after_send(peer(end.end), priority, answering);
     crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
-    Ok(0)
+    Ok(None)
 }
 
 /// `send`'s one copy (K62): Some(result) if the message went straight
 /// to a waiting receiver (or the end refused it), None to queue it.
 /// A call's request lends its `priority` here too (K65): to the receiver,
 /// as its wake-up comes, and again as it takes the copy.
+/// With `defer`, the receiver is not woken: Some(Ok(true)) says that its
+/// wake-up is the caller's to make (K251, `Deferred`).
 fn send_direct(
     end: &Arc<ChannelEnd>,
     data: u64,
@@ -652,7 +710,8 @@ fn send_direct(
     priority: Option<i8>,
     client: Option<Arc<kernel64::policy::SchedContext>>,
     answering: bool,
-) -> Option<Result<u64, Error>> {
+    defer: bool,
+) -> Option<Result<bool, Error>> {
     let to = peer(end.end);
     // The receiver, claimed: nobody else copies into it meanwhile.
     let (receiver, buffer) = {
@@ -681,9 +740,20 @@ fn send_direct(
     }
     copied.ok()?;
     crate::tracing::point(abi::trace::kind::SEND, length);
+    Some(Ok(woken_after_send(end, to, priority, answering, defer)))
+}
+
+/// A message delivered straight to the receiver at `to` (K62, K251):
+/// its wake-up made now - or, with `defer`, left to the caller (true),
+/// only the ports told.
+fn woken_after_send(end: &ChannelEnd, to: usize, priority: Option<i8>, answering: bool, defer: bool) -> bool {
+    if defer {
+        end.shared.tell_ports(to, abi::wait::READY);
+        return true;
+    }
     end.shared.readable_after_send(to, priority, answering);
     crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
-    Some(Ok(0))
+    false
 }
 
 /// `send_direct` for a message with handles (K251, step 2): its bytes
@@ -691,7 +761,8 @@ fn send_direct(
 /// handles moved from the sender's table into the receiver's, under both
 /// tables' locks, as the message goes. Some(Ok) if it went, None to
 /// queue it: the queued path makes every check again and gives any
-/// refusal, so a refusal is the same whichever way.
+/// refusal, so a refusal is the same whichever way. `defer`: as
+/// `send_direct`'s.
 ///
 /// Every check is made before the copy - the handles' rights, the
 /// cycle check (K66), the charge (K103), the receiver's room - and made
@@ -708,6 +779,7 @@ fn send_direct(
 /// send made the cycle; the receiver began to end) queues the message
 /// after its bytes were copied: the receiver's buffer then holds bytes
 /// it was not given, as after any receive that returned none.
+#[allow(clippy::too_many_arguments)]
 fn send_carrying(
     end: &Arc<ChannelEnd>,
     numbers: &[Handle],
@@ -716,7 +788,8 @@ fn send_carrying(
     priority: Option<i8>,
     client: Option<Arc<kernel64::policy::SchedContext>>,
     answering: bool,
-) -> Option<Result<u64, Error>> {
+    defer: bool,
+) -> Option<Result<bool, Error>> {
     let to = peer(end.end);
     let process = me().ok()?;
     let may_move = |o: &Object| !end.same_channel(o);
@@ -815,9 +888,7 @@ fn send_carrying(
     }
     drop(charge);
     crate::tracing::point(abi::trace::kind::SEND, length);
-    end.shared.readable_after_send(to, priority, answering);
-    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
-    Some(Ok(0))
+    Some(Ok(woken_after_send(end, to, priority, answering, defer)))
 }
 
 /// How often `send_carrying` tries for the receiver's table before it
@@ -845,11 +916,13 @@ pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     // program that then computes for an hour - and lends nothing. Read
     // here, before any lock is taken: the scheduler has locks of its own.
     let priority = crate::threads::running_priority();
-    send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)))?;
+    // The server's wake-up made with this thread's wait for the answer
+    // (K251): straight to it, where it may run here.
+    let deferred = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)), true)?;
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The answer is not a new request: whatever this thread was lent for
     // the one it is serving (a server calling another) it keeps.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)))
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)), deferred)
 }
 
 /// call::CHANNEL_CALL_REPLY (call-reply-1): a send on `handle`, then a
@@ -881,12 +954,12 @@ pub fn call_reply(handle: Handle, request: u64, reply: Handle) -> Result<u64, Er
     // A call's request lends its priority (K65), and so its server is
     // woken onto this CPU (K192), as `call`'s is.
     let priority = crate::threads::running_priority();
-    if let Err(error) = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end))) {
+    if let Err(error) = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)), false) {
         let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
         return Err(error);
     }
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
-    receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)))
+    receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)), None)
 }
 
 /// call::CHANNEL_REPLY_RECEIVE (K251): a server's answer sent on
@@ -906,30 +979,45 @@ pub fn reply_receive(handle: Handle, request: u64, reply_end: Handle) -> Result<
         let channel = |h: Handle, needed: u32| table.get(h, Rights(needed)).and_then(Object::channel).cloned();
         ((reply_end != 0).then(|| channel(reply_end, rights::SEND)), channel(handle, rights::RECEIVE))
     };
-    if let Some(answer_to) = answer_to {
-        // A plain send: it lends nothing, and as the answer of a thread
-        // serving a call it wakes its caller onto this CPU (K199).
-        let sent = answer_to.and_then(|end| send_lending(reply_end, words[0], words[1], words[2], words[3], None, Some((&process, &end))));
-        if let Err(error) = sent {
-            let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
-            return Err(error);
-        }
-    }
+    let refused = |error: Error| {
+        let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
+        Err(error)
+    };
+    let answer_to = match answer_to {
+        Some(Ok(end)) => Some(end),
+        Some(Err(error)) => return refused(error),
+        None => None,
+    };
+    // A plain send: it lends nothing, and as the answer of a thread
+    // serving a call it wakes its caller onto this CPU (K199) - made with
+    // the wait for the next request (K251), straight to the caller where
+    // it may run here.
+    let deferred = match &answer_to {
+        Some(end) => match send_lending(reply_end, words[0], words[1], words[2], words[3], None, Some((&process, end)), true) {
+            Ok(deferred) => deferred,
+            Err(error) => return refused(error),
+        },
+        None => None,
+    };
+    // A receive end refused: the answer's wake-up made as `deferred` goes.
     let end = receive_at?;
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The next request: served at its sender's priority (K65), as a
     // receive's.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, true, Some((&process, &end)))
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, true, Some((&process, &end)), deferred)
 }
 
 /// A receive that gives up with TimedOut at tick `deadline`, if any.
 fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
-    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None)
+    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None, None)
 }
 
 /// The receive; `serving`: the message taken is the next one this thread
 /// serves (K65) - false for a call's answer.
 /// `known`: the end, looked up already by `call` (K251).
+/// `deferred`: a message's wake-up this thread's send left to its wait
+/// (K251, the direct switch), made with the first wait.
+#[allow(clippy::too_many_arguments)]
 fn receive_serving(
     handle: Handle,
     buffer: u64,
@@ -939,6 +1027,7 @@ fn receive_serving(
     deadline: Option<u64>,
     serving: bool,
     known: Known,
+    mut deferred: Option<Deferred>,
 ) -> Result<u64, Error> {
     let looked_up;
     let (process, end) = match known {
@@ -1008,25 +1097,50 @@ fn receive_serving(
         let joined = serving && empty() && crate::threads::served();
         if joined {
             queue.join();
-            let state = end.shared.state.lock();
-            if matches!(state.peek(end.end), Ok(None)) && !state.waiting[end.end].as_ref().is_some_and(|w| w.delivered.is_some()) {
-                crate::threads::give_back();
-            }
         }
-        crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
-        let waited = match deadline {
-            None => {
-                if queue.wait_while(empty) {
+        // The loan given back - after a deferred wake-up (K251), with
+        // interrupts off (`wake_and_wait`'s `between`): given back with
+        // its caller still asleep, a server could lose its CPU to anything
+        // between the two priorities, and keep its caller waiting with it.
+        let ready_to_wait = || {
+            if joined {
+                let state = end.shared.state.lock();
+                if matches!(state.peek(end.end), Ok(None)) && !state.waiting[end.end].as_ref().is_some_and(|w| w.delivered.is_some()) {
+                    crate::threads::give_back();
+                }
+            }
+            crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
+        };
+        let waited = match (deadline, deferred.take()) {
+            (None, Some(deferred)) => {
+                let between = || {
+                    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
+                    ready_to_wait();
+                };
+                if deferred.wake_and_wait(queue, between, &empty) {
                     Ok(())
                 } else {
                     Err(Error::Interrupted)
                 }
             }
-            Some(_) => match wait_until(&[queue], deadline, empty) {
-                crate::threads::Waited::Done => Ok(()),
-                crate::threads::Waited::Interrupted => Err(Error::Interrupted),
-                crate::threads::Waited::TimedOut => Err(Error::TimedOut),
-            },
+            (None, None) => {
+                ready_to_wait();
+                if queue.wait_while(&empty) {
+                    Ok(())
+                } else {
+                    Err(Error::Interrupted)
+                }
+            }
+            // A wait with a deadline: the wake-up made first, as before.
+            (Some(_), deferred) => {
+                drop(deferred);
+                ready_to_wait();
+                match wait_until(&[queue], deadline, &empty) {
+                    crate::threads::Waited::Done => Ok(()),
+                    crate::threads::Waited::Interrupted => Err(Error::Interrupted),
+                    crate::threads::Waited::TimedOut => Err(Error::TimedOut),
+                }
+            }
         };
         if joined {
             queue.leave(); // a wait that found something at once never left it
@@ -1912,7 +2026,9 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
 pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
-    if size == 0 || size > abi::MEMORY_MAX || flags & !abi::pager::SWAP != 0 {
+    let known = abi::pager::SWAP | abi::pager::ZERO;
+    // ZERO only with SWAP (K208): a clean object's pages are its pager's.
+    if size == 0 || size > abi::MEMORY_MAX || flags & !known != 0 || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0) {
         return Err(Error::InvalidArgument);
     }
     let process = me()?;
@@ -1924,7 +2040,7 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0).ok_or(Error::OutOfMemory)?;
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0).ok_or(Error::OutOfMemory)?;
     // Its pages are counted against its maker as they arrive.
     object.charged_to(Arc::clone(&process.account));
     object.made_at(process.sched_priority());
@@ -1944,6 +2060,13 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64) -> Result<u64, Erro
     let size = kernel64::memory::addr::PAGE_SIZE;
     if offset % size != 0 {
         return Err(Error::InvalidArgument);
+    }
+    // No page: the pager cannot have it (K294) - its toucher is ended
+    // and told, not left waiting. (Before K294 a 0 was InvalidArgument,
+    // as any unreadable address: a pager may try it and fall back.)
+    if page == 0 {
+        paged.lose(offset / size)?;
+        return Ok(0);
     }
     let bytes = process::copy_from_user(page, size)?;
     // Room first, if memory is short: pages of other paged objects
@@ -2446,14 +2569,39 @@ pub fn require_power(handle: Handle) -> Result<(), Error> {
 }
 
 /// CLOCK_SET (K156): the time of day, by whoever holds the system with
-/// WRITE; written to the real-time clock too, and read back.
-pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
+/// WRITE - set, or moved by an offset (ADJUST, slewed when small,
+/// ntp-slew-1); written to the real-time clock too, and read back.
+pub fn clock_set(system: Handle, value: u64, how: u64) -> Result<u64, Error> {
+    if how != abi::clock::SET && how != abi::clock::ADJUST {
+        return Err(Error::InvalidArgument);
+    }
     match me()?.handles.lock().get(system, Rights(abi::rights::WRITE))? {
         Object::System => {}
         _ => return Err(Error::WrongType),
     }
     let was = crate::clock::realtime();
-    crate::clock::set_realtime(nanoseconds);
+    let (nanoseconds, answer) = if how == abi::clock::ADJUST {
+        let offset = value as i64;
+        let target = was.saturating_add_signed(offset);
+        match crate::clock::adjust_realtime(offset) {
+            // Slewed: the clock reaches `target` over the slew; said
+            // here, and the real-time clock written with it now (its
+            // whole seconds cannot tell the difference).
+            kernel64::slew::How::Slew => {
+                kprintln!(
+                    "[clock] slewing {} us by process {} (in {} s, never going back)",
+                    offset / 1000,
+                    crate::process::current().map_or(0, |p| p.pid),
+                    kernel64::slew::duration_ns(offset) / 1_000_000_000
+                );
+                (target, abi::clock::SLEWED)
+            }
+            kernel64::slew::How::Step => (target, abi::clock::STEPPED),
+        }
+    } else {
+        crate::clock::set_realtime(value);
+        (value, abi::clock::STEPPED)
+    };
     let seconds = nanoseconds / 1_000_000_000;
     #[cfg(target_arch = "x86_64")]
     let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
@@ -2472,7 +2620,7 @@ pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<u64, Error> {
         name,
         rtc.map_or(alloc::string::String::from("nothing"), |seconds| alloc::format!("{} UTC", kernel64::rtc::Date::from_unix_seconds(seconds)))
     );
-    Ok(0)
+    Ok(answer)
 }
 
 /// KERNEL_DUMP (K222): every CPU's and thread's state to the log -
@@ -2649,7 +2797,8 @@ fn require_system_debug(system: Handle) -> Result<(), Error> {
 }
 
 /// HIBERNATE_SNAPSHOT (K245): every used frame from 1 MiB up copied,
-/// with interrupts off on the only CPU running, into a new memory
+/// with interrupts off on the boot CPU and every other CPU parked
+/// (k245-smp-1), into a new memory
 /// object (kernel64::hibernate's layout), handed to the caller - or, when a later boot
 /// restores it, abi::hibernate::RESUMED (power-4). Not
 /// charged to it: it is the system's, asked on the system handle (with DEBUG), and
@@ -2657,7 +2806,7 @@ fn require_system_debug(system: Handle) -> Result<(), Error> {
 pub fn hibernate_snapshot(system: Handle) -> Result<u64, Error> {
     require_system_debug(system)?;
     #[cfg(target_arch = "x86_64")]
-    return hibernate::snapshot();
+    return hibernate::on_boot_cpu(hibernate::snapshot);
     #[cfg(not(target_arch = "x86_64"))]
     Err(Error::UnknownCall)
 }
@@ -2803,7 +2952,7 @@ pub fn throttle_states(system: Handle, table: u64, count: u64, limit: u64) -> Re
 pub fn hibernate_restore(system: Handle, memory: Handle) -> Result<u64, Error> {
     require_system_debug(system)?;
     #[cfg(target_arch = "x86_64")]
-    return hibernate::restore(memory);
+    return hibernate::on_boot_cpu(|| hibernate::restore(memory));
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = memory;
@@ -2826,6 +2975,41 @@ mod hibernate {
 
     /// What `copy` returns when more became used than the slack allowed.
     const NO_ROOM: u64 = u64::MAX;
+
+    /// Runs `f` on the boot CPU (k245-smp-1), as S3's SUSPEND does: the
+    /// image goes on as the CPU its snapshot was made on, so that must be
+    /// the one a restoring boot runs its restore on - the boot CPU in
+    /// both, the one the firmware starts and the kernel numbers 0, with
+    /// the same local APIC id (the header's `apic_ids`). This thread
+    /// moves there for the call, and back to its CPUs after - after a
+    /// resume too: its affinity is on its stack, in the image.
+    pub fn on_boot_cpu(f: impl FnOnce() -> Result<u64, Error>) -> Result<u64, Error> {
+        let me = crate::threads::current();
+        let affinity = crate::threads::scheduling(me).map_or(kernel64::sched::ANY_CPU, |(_, a)| a);
+        crate::threads::set_affinity(me, 1);
+        for _ in 0..100 {
+            if arch::cpu() == 0 {
+                break;
+            }
+            crate::threads::yield_now();
+        }
+        let result = if arch::cpu() == 0 {
+            f()
+        } else {
+            kprintln!("[hibernate] this thread did not get to the boot CPU: nothing done");
+            Err(Error::TimedOut)
+        };
+        crate::threads::set_affinity(me, affinity);
+        result
+    }
+
+    /// The CPUs this boot runs, as `Resume` holds them: how many, and
+    /// their local APIC ids in the kernel's order, hashed.
+    fn cpus_now() -> (u64, u64) {
+        let cpus = crate::threads::cpus();
+        let ids = (0..cpus).map(|cpu| arch::smp::apic_id_of(cpu).unwrap_or(u32::MAX));
+        (cpus as u64, layout::apic_ids_hash(ids))
+    }
 
     /// What the copy inside `arch::hibernate::save` works from: it is
     /// called through the assembly, so with one pointer.
@@ -2868,9 +3052,6 @@ mod hibernate {
     }
 
     pub fn snapshot() -> Result<u64, Error> {
-        if crate::threads::cpus() != 1 {
-            return Err(Error::AccessDenied);
-        }
         let process = me()?;
         if process.handles.lock().room() == 0 {
             return Err(Error::TooManyHandles);
@@ -2892,15 +3073,30 @@ mod hibernate {
         let text = arch::hibernate::text();
         let text_hash = layout::fnv(text);
         let clock_ns = crate::clock::monotonic();
-        // The copy: nothing else runs on this, the only CPU, while it
-        // is made - not the timer, not a device's interrupt. Inside the
-        // frames' lock (`is_free` is read throughout), so the image has
-        // it held - and when it is resumed, `save` returns RESUMED
-        // inside it, and leaving this closure lets it go as now.
+        let (cpus, apic_ids) = cpus_now();
+        // The copy: nothing else runs while it is made - not the timer,
+        // not a device's interrupt, not another CPU, each parked first
+        // (k245-smp-1): it saved its state, in memory and so in the
+        // copy, and halted with interrupts off, holding no IrqLock. One
+        // that does not stop in time (its interrupts off, waiting for
+        // this one, whose are off too) fails the snapshot, never hangs
+        // it. Inside the frames' lock (`is_free` is read throughout), so
+        // the image has it held - and when it is resumed, `save` returns
+        // RESUMED inside it, and leaving this closure lets it go as now.
         let were_enabled = arch::disable_interrupts();
+        // SAFETY: on the boot CPU (`on_boot_cpu`), interrupts off;
+        // `unpark_after_snapshot` follows on every path below.
+        let parked = match unsafe { arch::suspend::park_for_snapshot() } {
+            Ok(parked) => parked,
+            Err(why) => {
+                arch::restore_interrupts(were_enabled);
+                kprintln!("[hibernate] no snapshot: {why}");
+                return Err(Error::TimedOut);
+            }
+        };
         let copied = crate::mm::with_frames(|f| {
             let mut work = Copy { frames: f, own: &own, pages: object.frames(), total, count_most, index };
-            // SAFETY: interrupts off, one CPU (checked above); `copy`
+            // SAFETY: interrupts off, the other CPUs parked; `copy`
             // switches nothing and returns.
             unsafe { arch::hibernate::save(copy, (&raw mut work).cast()) }
         });
@@ -2922,12 +3118,27 @@ mod hibernate {
             // count stopped at the snapshot's (hibernate-user64,
             // k245-user-1).
             arch::platform::rearm_this_cpu();
+            // The CPUs the snapshot parked, started again by INIT-SIPI as
+            // after S3 (k245-smp-1): the restoring boot left each in
+            // INIT's wait (`suspend::stop_for_restore`), and each goes on
+            // from its own saved state, in the thread it was parked in.
+            // SAFETY: the boot CPU, interrupts off, the frames' lock let
+            // go when the closure above returned.
+            let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
             arch::restore_interrupts(were_enabled);
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
+            if cpus > 1 {
+                kprintln!("[hibernate] resumed: {back} of {} other CPUs started again", cpus - 1);
+            }
             drop(object);
             return Ok(abi::hibernate::RESUMED);
         }
+        // SAFETY: as for the resume above.
+        let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
         arch::restore_interrupts(were_enabled);
+        if cpus > 1 {
+            kprintln!("[hibernate] snapshot: {back} of {} other CPUs parked for the copy and started again", cpus - 1);
+        }
         if copied == NO_ROOM {
             return Err(Error::OutOfMemory);
         }
@@ -2939,6 +3150,8 @@ mod hibernate {
             text_hash,
             text_bytes: text.len() as u64,
             clock_ns,
+            cpus,
+            apic_ids,
         };
         // The header: the index as laid out (room for `count_most`
         // numbers), which may be more than `count` needs.
@@ -3034,9 +3247,6 @@ mod hibernate {
     }
 
     pub fn restore(memory: Handle) -> Result<u64, Error> {
-        if crate::threads::cpus() != 1 {
-            return Err(Error::AccessDenied);
-        }
         let object = match me()?.handles.lock().get(memory, Rights(abi::rights::READ))? {
             Object::Memory(object) => Arc::clone(object),
             _ => return Err(Error::WrongType),
@@ -3059,6 +3269,12 @@ mod hibernate {
         let same_kernel = same_place && header.resume.text_bytes == text.len() as u64 && header.resume.text_hash == layout::fnv(text);
         if header.page != PAGE_SIZE || header.frames != total || !same_kernel {
             kprintln!("[hibernate] not restored: the image is of another kernel, or of a machine with other memory");
+            return Err(Error::InvalidArgument);
+        }
+        let (cpus, apic_ids) = cpus_now();
+        if header.resume.cpus != cpus || header.resume.apic_ids != apic_ids {
+            let plural = if header.resume.cpus == 1 { "" } else { "s" };
+            kprintln!("[hibernate] not restored: the image was made with {} CPU{plural}, this boot runs {cpus} (or as many, numbered otherwise)", header.resume.cpus);
             return Err(Error::InvalidArgument);
         }
         let count = header.count;
@@ -3116,36 +3332,51 @@ mod hibernate {
             return Err(Error::OutOfMemory);
         };
 
+        // The endpoints, found now: the scan allocates, and from the
+        // park on below nothing should need more than an IrqLock.
+        let mut config = arch::pci::Config;
+        let endpoints: Vec<_> = kernel64::pci::scan(&mut config).into_iter().filter(|d| d.header_type & 0x7f == 0).map(|d| d.address).collect();
+        let were_enabled = arch::disable_interrupts();
+        // The other CPUs out of the way first (k245-smp-1): parked, then
+        // in INIT's wait, where nothing of theirs runs or reads memory
+        // while the image is copied over this kernel - and from where the
+        // image's kernel starts them again by INIT-SIPI. One that does not
+        // stop in time refuses the restore with everything still running
+        // here: interrupts on again, the frames given back, the image
+        // left for another try.
+        // SAFETY: on the boot CPU (`on_boot_cpu`), interrupts off, and
+        // after Ok nothing below but the restore.
+        if let Err(why) = unsafe { arch::suspend::stop_for_restore() } {
+            arch::restore_interrupts(were_enabled);
+            give_back(&safe, &passed);
+            kprintln!("[hibernate] not restored: {why}");
+            return Err(Error::TimedOut);
+        }
         // No device may write memory from here: the image's drivers
         // will find their devices stopped, not writing into memory
         // that is now someone else's (power-4's journal: restarting
         // them is the next step).
-        let mut config = arch::pci::Config;
-        for device in kernel64::pci::scan(&mut config) {
-            if device.header_type & 0x7f == 0 {
-                crate::devices::bus_master(device.address, false);
-            }
+        for address in endpoints {
+            crate::devices::bus_master(address, false);
         }
         kprintln!("[hibernate] restoring {count} pages: this boot ends here");
         // Sent before this boot goes, as at a power-off: what is still
         // queued sits in memory the image overwrites. It came out only
         // while the port's interrupt emptied the queue faster than the
-        // next lines ran (hibernate64-test, serial-share-1).
+        // next lines ran (hibernate64-test, serial-share-1). Polled, so
+        // with interrupts off as here.
         crate::console::drain();
-        arch::disable_interrupts();
         // KVM must not write this kernel's paravirtual EOI word once
-        // the image's pages are over it. Only this CPU has one: a
-        // restore runs on one CPU (`restore` refuses otherwise), and
-        // this says so where it matters, should that rule ever go
-        // (TheJat-WSL's point, mail 242).
-        debug_assert_eq!(crate::threads::cpus(), 1);
+        // the image's pages are over it: this CPU's word, the others'
+        // given back as they were parked (`stop_for_restore`).
         arch::pv_eoi_off_here();
         // Nor may the NMI watchdog's counter raise an NMI from here: the
         // restore's tables map neither this kernel's IDT nor its handler,
         // so an NMI during the copy would fault into a triple fault and
         // reset the machine, the hibernated session lost (nmi-watchdog-1's
         // review). The resumed kernel sets its own counter again
-        // (`nmi_forget` in `snapshot`).
+        // (`nmi_forget` in `snapshot`). The other CPUs stopped theirs as
+        // they were parked.
         arch::watchdog::nmi_off_here(arch::cpu());
         // SAFETY: `enter` switches to the restore's tables (which map
         // its own page as now) and jumps to the trampoline's code,

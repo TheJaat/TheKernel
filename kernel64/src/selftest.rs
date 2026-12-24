@@ -448,10 +448,14 @@ pub fn threads() {
     // come back to it: the second does not exist yet, and the boot
     // thread, still in `spawn`, may give the CPU back (the order
     // "aaabbb" then, with nothing wrong; about one AArch64 boot in 100).
-    // After it, one thread's three in a row would be a yield that kept
-    // the CPU while the other waited: the boot thread can come between
-    // them only once, before it blocks in `join`, and no other thread
-    // exists yet (this runs just after `threads::init`, on one CPU).
+    // After it, a yield that keeps the CPU while the other waits (entry
+    // 331's bug) gives one thread's every turn, then the other's: the
+    // turn changes hands once. A working yield may still let one run a
+    // few turns first - the fair scheduler's catch-up: the first spun
+    // at the start while the second was made, and the second is owed
+    // that time (bbbaaa, on one CPU too: m5-boot-1) - but then they
+    // alternate. So TURNS each, and at least four changes of hands.
+    const TURNS: usize = 20;
     let log = Arc::new(IrqLock::new(Vec::new()));
     let started = Arc::new(AtomicU64::new(0));
     let ids: Vec<_> = (*b"ab")
@@ -460,11 +464,17 @@ pub fn threads() {
             let log = Arc::clone(&log);
             let started = Arc::clone(&started);
             threads::spawn("turns", move || {
+                // Both on CPU 0 (m5-boot-1): on two CPUs the two run at
+                // once, and a yield there finds nobody waiting on its CPU
+                // and keeps it - no hand-over to check. What this checks
+                // is a yield between two threads on one CPU (K99, entry
+                // 331). A CPU no longer allowed is left at once.
+                threads::set_affinity(threads::current(), 1);
                 started.fetch_add(1, Ordering::SeqCst);
-                while started.load(Ordering::SeqCst) < 2 {
+                while started.load(Ordering::SeqCst) < 2 || arch::cpu() != 0 {
                     threads::yield_now();
                 }
-                for _ in 0..3 {
+                for _ in 0..TURNS {
                     log.lock().push(tag);
                     threads::yield_now();
                 }
@@ -475,9 +485,10 @@ pub fn threads() {
         threads::join(id);
     }
     let log = log.lock().clone();
-    assert_eq!(log.iter().filter(|&&b| b == b'a').count(), 3);
-    assert_eq!(log.iter().filter(|&&b| b == b'b').count(), 3);
-    assert!(log != b"aaabbb" && log != b"bbbaaa", "yield did not hand over the CPU: {log:?}");
+    assert_eq!(log.iter().filter(|&&b| b == b'a').count(), TURNS);
+    assert_eq!(log.iter().filter(|&&b| b == b'b').count(), TURNS);
+    let changes = log.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    assert!(changes >= 4, "yield did not hand over the CPU: {log:?}");
     kprintln!("[selftest] threads: two yielding threads ran as {:?}", core::str::from_utf8(&log).unwrap());
 
     // Rule 3 of threads.rs: waking does not take a waiter out of its

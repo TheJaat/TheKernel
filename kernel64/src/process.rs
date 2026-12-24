@@ -1085,6 +1085,9 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
 /// a chunk at a time, a fault in the range waiting meanwhile.
 pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
+    if let Some(done) = discard_paged(&process, start, length) {
+        return done;
+    }
     let range = {
         let mut mappings = begin_walk(&process, start, length)?;
         // A big page only partly given back is split first (K91).
@@ -1118,6 +1121,63 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     }
     end_walk(&process, start);
     Ok(0)
+}
+
+/// MEMORY_DISCARD in a writable mapping of a ZERO object (K208): each
+/// page there taken out of every mapping, as an eviction does, and its
+/// frame freed - Fresh again, zeroed at its next touch, its copy at the
+/// pager never asked for. None if the range is not in such a mapping.
+fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Result<u64, Error>> {
+    if !start.is_multiple_of(PAGE_SIZE) || !length.is_multiple_of(PAGE_SIZE) || length == 0 {
+        return None;
+    }
+    let (object, at) = {
+        let mappings = process.mappings.lock();
+        match mappings.find(start) {
+            Some((range, Mapping::Object(mapping)))
+                if mapping.writable && !mapping.private && mapping.object.pager().is_some_and(|paged| paged.zero) && start.checked_add(length).is_some_and(|end| end <= range.end) =>
+            {
+                (Arc::clone(&mapping.object), range.start)
+            }
+            _ => return None,
+        }
+    };
+    let paged = object.pager()?;
+    let mut mappings = paged.mappings();
+    let first = (start - at) / PAGE_SIZE;
+    let mut freed = 0;
+    for n in first..first + length / PAGE_SIZE {
+        // A page on its way out (Evicting: it would end Missing, its
+        // stored copy asked for again) is waited out first, as a toucher
+        // waits - an eviction always ends - then discarded (K291): zero
+        // at its next touch. One on its way in (Asked) is not waited for:
+        // its pager may be gone (the review of k291-1: a wait for ever,
+        // under the heap's lock) - `begin_discard` makes it Fresh, and
+        // the pager's answer, if it comes, is passed over. A wait cut
+        // short (a kill, a signal) ends the discard there, Interrupted:
+        // the pages before it are discarded, this one and those after
+        // are not.
+        if !paged.changed.wait_while(|| matches!(paged.page(n), crate::memory_object::Page::Evicting(_))) {
+            if let Some(account) = object.account() {
+                account.uncharge(freed);
+            }
+            return Some(Err(Error::Interrupted));
+        }
+        let Some(frame) = paged.begin_discard(n) else { continue };
+        // A mapping made since the look above may hold the page, as for
+        // an eviction (evict-race-1): looked at again.
+        paged.mappings_since(&mut mappings);
+        for (holder, mapped_at) in &mappings.0 {
+            unmap_paged(holder, &object, *mapped_at, n, frame);
+        }
+        paged.end_discard(n);
+        mm::with_frames(|frames| frames.free(frame));
+        freed += 1;
+    }
+    if let Some(account) = object.account() {
+        account.uncharge(freed);
+    }
+    Some(Ok(0))
 }
 
 /// Checks `start..start+length` (`reserved_range`) and marks it as being
@@ -1171,6 +1231,8 @@ pub enum Fault {
     OverLimit(u64, u64),
     /// Reserved, but the machine has no frame left.
     NoMemory,
+    /// Its pager said the page cannot be had (K294): ended, said so.
+    Lost,
 }
 
 /// A user-mode access to `address` (a write if `write`) found no page.
@@ -1350,6 +1412,7 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
     let paged = object.pager()?;
     let page = address & !(PAGE_SIZE - 1);
     let n = (page - start) / PAGE_SIZE;
+    let mut asked_before = false;
     loop {
         {
             let mappings = process.mappings.lock();
@@ -1385,11 +1448,125 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
                 None => {}
             }
         }
+        // Never stored (a ZERO object's, K208): zeroed here, counted
+        // against the object's maker, and mapped at the next look.
+        if paged.zero && paged.page(n) == crate::memory_object::Page::Fresh {
+            // Room first, if memory is short, as MEMORY_SUPPLY makes it
+            // (K89): a program touching its heap makes no system call,
+            // on whose way out reclaim would otherwise run - without
+            // this, 160 MiB touched on a 192 MiB machine ran it out of
+            // memory before a page was sent to swap. No lock is held.
+            crate::reclaim::make_room();
+            // Still short: the pages taken are on their way to their
+            // pager, whose channel takes only so many - a tick at a time
+            // for it, two seconds at most - a minute while the pager is
+            // behind, below - (then the frame is taken, or memory is
+            // out, as for reserved memory). Without the wait a
+            // program writing its heap outran swapd's writes: memd ended
+            // it with the machine out of memory, and the file service
+            // swapd writes through stood still for want of any.
+            //
+            // Only while reclaim gets somewhere (swapd-safe-1): short
+            // stays true when nothing more can be taken - every swap page
+            // already out, or the want made by reserved memory or the
+            // kernel - and then each first touch of every swapped heap
+            // waited its two seconds (a review of the M5 stack: a
+            // program touching 1 MiB, eight minutes). So it waits while
+            // pages are given back, gives up after IDLE_TICKS with none,
+            // and later touches do not wait at all until some are.
+            //
+            // But not while reclaim is only held up by its pager
+            // (m5-swap-1): pages are there to take, and the pager's
+            // channel is full of the last ones sent - swapd is writing
+            // them through the file service, which can take longer than
+            // IDLE_TICKS. Called stalled then, the toucher stopped
+            // waiting and took every frame down to the kernel's reserve
+            // in a few milliseconds; the file service and swapd, which
+            // were to make room, had none, and memd ended the toucher -
+            // swapcheck 160 on a 192 MiB machine, killed with 128 MiB in
+            // swap64-test once its memory became a ZERO piece (k289-1).
+            // So a pager that is behind is given HELD_UP_TICKS before
+            // reclaim is called stalled; one that never reads (deaf)
+            // costs that once, not at every touch.
+            //
+            // Not 2 s (WAIT_TICKS), as m5-swap-1 gave it (r2-test-1,
+            // bug 1): the file service swapd writes through can be gone
+            // for longer - killed and started again, as swap64-test's
+            // swapd-keep-1 step does - and swapd, which keeps only so
+            // many unwritten pages in its memory, then soon reads no
+            // more of its channel until fs answers. At 2 s the stall was
+            // called, swapcheck took the ~1400 frames between the
+            // pressure level and the reserve within a tick, waited for
+            // memory, and memd ended it with 127 MiB - the frames the
+            // file service coming back needed for its work, as before
+            // m5-swap-1. A pager is behind for as long as what it writes
+            // through is slow, and init lets a service go unanswering
+            // while memory is short for up to 60 s (K287's
+            // SHORT_PATIENCE) before it calls it hung: the same here.
+            const IDLE_TICKS: u32 = 10;
+            const WAIT_TICKS: u32 = 200;
+            const HELD_UP_TICKS: u32 = 60 * abi::TICKS_PER_SECOND as u32;
+            let patience = || if crate::reclaim::held_up() { HELD_UP_TICKS } else { IDLE_TICKS };
+            let most = || if crate::reclaim::held_up() { HELD_UP_TICKS } else { WAIT_TICKS };
+            let mut waited = 0;
+            let mut idle = 0;
+            let mut limit = patience();
+            let mut seen = crate::reclaim::given();
+            while waited < most() && idle < limit && crate::reclaim::short() && !crate::reclaim::stalled() {
+                if !crate::threads::sleep(1) {
+                    return Some(Fault::Filled); // a kill or a signal first
+                }
+                crate::reclaim::make_room();
+                waited += 1;
+                limit = patience();
+                let now = crate::reclaim::given();
+                if now == seen {
+                    idle += 1;
+                } else {
+                    idle = 0;
+                    seen = now;
+                }
+            }
+            if idle >= limit {
+                crate::reclaim::note_stalled(seen);
+            }
+            match paged.fill_zero(n, object.account()) {
+                Ok(()) => continue,
+                Err(crate::memory_object::ZeroRefused::OverLimit) => {
+                    let account = object.account();
+                    return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
+                }
+                Err(_) => return Some(Fault::NoMemory),
+            }
+        }
+        // The pager's answer refused at the maker's limit
+        // (supply-limit-1): ended, as for reserved memory; the page is
+        // Missing again for whoever touches it next.
+        if paged.take_refusal(n, object.account()) {
+            let account = object.account();
+            return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
+        }
+        // Its pager cannot give it back (K294): ended, and said why - not
+        // left waiting for an answer that will not come.
+        if paged.take_loss(n) {
+            return Some(Fault::Lost);
+        }
+        // Asked before in this fault, and Missing again: given back for
+        // want of a frame (supply). Asked again only after a tick and
+        // reclaim's turn while memory is short, so that toucher and
+        // pager do not trade FILLs and refusals as fast as they can. A
+        // first ask never waits: that is every swap-in's.
+        if asked_before && crate::reclaim::short() {
+            crate::reclaim::make_room();
+            if !crate::threads::sleep(1) {
+                return Some(Fault::Filled); // a kill or a signal first
+            }
+        }
         // Not there: the pager asked, and a wait until the page comes -
         // or an eviction ends, or the page goes missing again, when it
         // is asked for once more.
         match paged.ask(n) {
-            Ok(()) => {}
+            Ok(()) => asked_before = true,
             // Its channel full - of pages on their way to it, most often:
             // asked again in a moment, once the pager has read some.
             Err(Error::QueueFull) => {
@@ -1410,7 +1587,7 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
 }
 
 /// Kills the current process for a page it could not have - the fault
-/// handlers' answer to OverLimit and NoMemory.
+/// handlers' answer to OverLimit, NoMemory and Lost (K294).
 pub fn out_of_memory(fault: Fault) -> ! {
     match fault {
         Fault::OverLimit(used, limit) => {
@@ -1420,6 +1597,7 @@ pub fn out_of_memory(fault: Fault) -> ! {
                 format_args!("killed: out of memory - {} MiB used, its limit is {} MiB", mib(used), mib(limit)),
             )
         }
+        Fault::Lost => end_current(abi::KILLED, format_args!("killed: a page of its memory was lost - its pager could not give it back")),
         _ => end_current(abi::KILLED, format_args!("killed: out of memory - the machine has none left")),
     }
 }
@@ -3631,8 +3809,13 @@ fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl
     // the pager may have to be asked, and asking waits.
     if pager && crate::reclaim::any_paged() {
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
-            if let Some(Fault::NoMemory) = paged_fault(&process, page) {
-                return Err(Refused::NoFrame);
+            match paged_fault(&process, page) {
+                Some(Fault::NoMemory) => return Err(Refused::NoFrame),
+                // Its pager cannot give it back (K294): the call fails,
+                // as for an address that cannot be read - here, where it
+                // is known, not later by way of a page found missing.
+                Some(Fault::Lost) => return Err(Refused::Error(Error::BadAddress)),
+                _ => {}
             }
         }
     }
@@ -3693,6 +3876,10 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
                 return Err(Refused::Error(Error::OutOfMemory));
             }
             Fault::NoMemory => return Err(Refused::NoFrame),
+            // `fill` gives no Lost (a paged object's page is `paged_fault`'s,
+            // above in `user_pages`, which fails the call for it); here
+            // for the match's sake, failing the call as there.
+            Fault::Lost => return Err(Refused::Error(Error::BadAddress)),
         },
     };
     if !translation.flags.contains(needed) {

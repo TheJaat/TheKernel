@@ -327,6 +327,121 @@ global_asm!(
     "    add rsp, 16",
     "    iretq",
     "",
+    // The NMI's own way in (r2-test-1). An NMI is not held back by
+    // `cli`, so in ring 0 it can arrive anywhere - also in the few
+    // instructions of the kernel's way in and out where a program's GS
+    // or, with separate tables (K94), a program's tables are loaded:
+    // after `syscall` before `mov cr3`, and after the way out's
+    // `mov cr3` before `sysretq`/`iretq`. isr_common trusts the saved
+    // CS, so it called the Rust handler under the program's tables,
+    // which do not map it: a page fault in the NMI, whose handler is not
+    // mapped either, faulting again until the stack ran out, a double
+    // fault on the NMI's own stack, and round again - the CPU lost for
+    // good, its NMIs blocked (no `iretq` ever ran) and interrupts off.
+    // While an NMI was the end of the CPU that did not matter; since the
+    // state dump (K222) and the NMI watchdog it is answered and returned
+    // from: sysrq64-test lost CPU 3, running a program, to the dump's
+    // NMI (r2-test-1, bug 3). So, as `debug_entry` does, the CPU's real
+    // state is read (hwdebug::debug_entry decides), the kernel's GS and
+    // tables loaded for the handler, and the program's put back before
+    // `iretq`. From a program it is any interrupt's way (isr_common),
+    // which loads them itself. Its stack is its own (DOUBLE_FAULT_IST,
+    // mapped in a program's tables), so RSP does not matter either.
+    // r12 and r13 hold what was changed across the call: the handler
+    // keeps them (the ABI), and their own values are in the frame.
+    ".global nmi_entry",
+    "nmi_entry:",
+    "    push 0",
+    "    push 2",
+    "    test byte ptr [rsp + 24], 3",
+    "    jnz isr_common",
+    // The frame as isr_common builds it: InterruptFrame.
+    "    push rax",
+    "    push rbx",
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push rdi",
+    "    push rbp",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov ecx, 0xC0000101", // GS_BASE
+    "    rdmsr",
+    "    shl rdx, 32",
+    "    or rax, rdx",
+    "    mov rdi, rax",
+    "    mov ecx, 0xC0000102", // KERNEL_GS_BASE
+    "    rdmsr",
+    "    shl rdx, 32",
+    "    or rax, rdx",
+    "    mov rsi, rax",
+    // The CPU's block: whichever of the two is in the kernel's half.
+    "    mov r9, rdi",
+    "    test r9, r9",
+    "    js 1f",
+    "    mov r9, rsi",
+    "1:",
+    "    xor r10d, r10d",
+    "    xor r11d, r11d",
+    "    test r9, r9",
+    "    jns 2f",
+    "    mov r10, [r9 + {split}]",
+    "    mov r11, [r9 + {kernel_cr3}]",
+    "2:",
+    "    mov rdx, cr3",
+    "    mov rcx, r10",
+    "    mov r8, r11",
+    // 5 words from the CPU, 2 from the stub, 15 here: RSP is 16-byte
+    // aligned for the calls, as in isr_common.
+    "    call {decide}",
+    "    mov r12, rax",
+    "    xor r13d, r13d",
+    "    test r12, {swap_gs}",
+    "    jz 3f",
+    "    swapgs",
+    "3:",
+    "    test r12, {load_tables}",
+    "    jz 4f",
+    "    mov r13, cr3",
+    "    mov rax, gs:[{kernel_cr3}]",
+    "    mov cr3, rax",
+    "4:",
+    "    mov rdi, rsp", // &mut InterruptFrame
+    "    cld",
+    "    call {handler}",
+    // The tables and GS it came with, in the opposite order.
+    "    test r13, r13",
+    "    jz 5f",
+    "    mov cr3, r13",
+    "5:",
+    "    test r12, {swap_gs}",
+    "    jz 6f",
+    "    swapgs",
+    "6:",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rbp",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rbx",
+    "    pop rax",
+    "    add rsp, 16",
+    "    iretq",
+    "",
     // The stubs' addresses, for building the IDT. Global, because Rust
     // refers to it by name from code that may be compiled in a different
     // codegen unit (object file) than this assembly.
@@ -353,6 +468,7 @@ extern "C" {
     static isr_stub_table: [u64; 32];
     static irq_stubs: u8;
     static debug_entry: u8;
+    static nmi_entry: u8;
 }
 
 /// Debug exceptions that came in ring 0 before the kernel's entry had
@@ -441,7 +557,10 @@ pub unsafe fn init() {
         // arrive when the current stack is not one to push onto - the
         // first by definition, the second because nothing holds it back,
         // not even the instant after `syscall` when RSP is still the
-        // program's. They share one: each is the end of this CPU.
+        // program's. They share one. A double fault is the end of this
+        // CPU; an NMI (the dump's, the watchdog's) returns, and has a
+        // way in of its own (`nmi_entry`, above): in ring 0 it may have
+        // come with a program's GS and tables still loaded.
         // #DB has one too (K262), and a way in of its own: a debug
         // exception held back by `mov ss` arrives just after a
         // `syscall`, with RSP the program's (`debug_entry`, above). (The
@@ -452,7 +571,11 @@ pub unsafe fn init() {
             1 => DEBUG_IST,
             _ => 0,
         };
-        let stub = if vector == 1 { &raw const debug_entry as u64 } else { (*stubs)[vector] };
+        let stub = match vector {
+            1 => &raw const debug_entry as u64,
+            2 => &raw const nmi_entry as u64,
+            _ => (*stubs)[vector],
+        };
         (*idt).0[vector] = gate(stub, ist);
     }
     // A program may take the breakpoint (`int3`) itself - a debugger's

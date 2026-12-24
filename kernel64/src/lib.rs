@@ -55,6 +55,7 @@ pub mod protections;
 pub mod queue;
 pub mod regions;
 pub mod robust;
+pub mod slew;
 pub mod riscv64;
 pub mod loongarch64;
 pub mod rtc;

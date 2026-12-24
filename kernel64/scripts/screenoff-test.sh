@@ -6,7 +6,9 @@
 #   boot 1: nothing kept - the default (10 minutes) said; a kept value
 #           that is no number of minutes refused, the time left as it
 #           is; one that is, taken; then `display blank 3` - kept;
-#   boot 2: the same disk: the display starts with 3 minutes.
+#   boot 2: the same disk: the display starts with 3 minutes; then
+#           "4 lock" read, "4 later" refused, and `display blank 5`
+#           keeps the lock word (lock-blank-1).
 set -u
 ISO=$1
 DISK=$2
@@ -34,9 +36,14 @@ has "$LOG.1" '^display: the screen goes off after 3 minutes idle$' "display blan
 has "$LOG.1" '^\[settings\] desktop\.screen-off=3$' "the time display blank set was not kept in settingsd"
 
 echo "Booting again with the same disk: the time lasts (log: $LOG.2)..."
-STEPS="see~~:desktop.screen-off,says ~ $(keys 'poweroff') ret"
+STEPS="see~~:desktop.screen-off,says ~ $(keys 'setting set desktop.screen-off "4 lock"') ret see:says,4,lock ~ $(keys 'setting set desktop.screen-off "4 later"') ret see:refused ~ $(keys 'display blank 5') ret see:desktop.screen-off=5,lock ~ $(keys 'poweroff') ret"
 DISK=$DISK KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
 has "$LOG.2" '^\[display\] the screen-off time: desktop\.screen-off says 3$' "the time kept in boot 1 was not read at this start"
 has "$LOG.2" '^\[display\] the screen goes off after 3 minutes without a key or the pointer$' "the kept time was not set"
+# lock-blank-1: "MINUTES lock" read, a word that is not "lock" refused,
+# and `display blank` changing the minutes keeps the lock word.
+has "$LOG.2" '^\[display\] the screen-off time: desktop\.screen-off says 4 lock$' "desktop.screen-off=4 lock was not read"
+has "$LOG.2" '^\[display\] the screen-off time: "desktop\.screen-off=4 later" refused \(NotLock\): kept as it is$' "a word that is not lock was not refused"
+has "$LOG.2" '^\[settings\] desktop\.screen-off=5 lock$' "display blank 5 did not keep the lock word"
 
 echo "screenoff-test: the screen-off time read untrusted, watched, and kept across a boot"

@@ -30,6 +30,46 @@ static HZ: AtomicU64 = AtomicU64::new(0);
 /// the time since boot in January 1970, as it was before.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// A slew under way (K156, ntp-slew-1, `kernel64::slew`): SLEW_TOTAL
+/// nanoseconds (an i64's bits) taken in slowly from MONOTONIC's
+/// SLEW_START on. EPOCH, SLEW_TOTAL and SLEW_START change together,
+/// under TIME_SEQ - a sequence lock: odd while one is changing them, a
+/// reader reads again if it changed while it read - so a reading never
+/// mixes an old start with a new total, which could put the clock back.
+static SLEW_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SLEW_START: AtomicU64 = AtomicU64::new(0);
+static TIME_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// EPOCH, SLEW_TOTAL and SLEW_START changed together by `change` (given
+/// MONOTONIC now and the time of day now, slew and all), alone: other
+/// changers wait, and interrupts are off meanwhile, so no reader on this
+/// CPU waits for a change that cannot end.
+fn change_time(change: impl FnOnce(u64, u64) -> (u64, i64, u64)) {
+    let were_enabled = arch::disable_interrupts();
+    let seq = loop {
+        let seq = TIME_SEQ.load(Ordering::Relaxed);
+        if seq % 2 == 0 && TIME_SEQ.compare_exchange(seq, seq + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            break seq;
+        }
+        core::hint::spin_loop();
+    };
+    core::sync::atomic::fence(Ordering::Release);
+    let mono = monotonic();
+    let (epoch, total, start) = (EPOCH.load(Ordering::Relaxed), SLEW_TOTAL.load(Ordering::Relaxed) as i64, SLEW_START.load(Ordering::Relaxed));
+    let (epoch, total, start) = change(mono, day(epoch, total, start, mono));
+    EPOCH.store(epoch, Ordering::Relaxed);
+    SLEW_TOTAL.store(total as u64, Ordering::Relaxed);
+    SLEW_START.store(start, Ordering::Relaxed);
+    TIME_SEQ.store(seq + 2, Ordering::Release);
+    arch::restore_interrupts(were_enabled);
+}
+
+/// The time of day at MONOTONIC `mono`, from the three.
+fn day(epoch: u64, total: i64, start: u64, mono: u64) -> u64 {
+    let slewed = kernel64::slew::taken(total, mono.saturating_sub(start));
+    (i128::from(epoch) + i128::from(mono) + i128::from(slewed)).clamp(0, i128::from(u64::MAX)) as u64
+}
+
 /// Starts the clock: now is 0 since boot, and `rtc` - seconds since
 /// 1970, if the machine's real-time clock said - is the time of day.
 /// Called once on the boot CPU, just before its timer interrupts
@@ -138,11 +178,44 @@ pub fn refine_rate(hz: u64) -> bool {
 /// The time of day is `nanoseconds` since 1970 from now on (K156):
 /// MONOTONIC goes on as it was; REALTIME jumps.
 pub fn set_realtime(nanoseconds: u64) {
-    EPOCH.store(nanoseconds.saturating_sub(monotonic()), Ordering::Relaxed);
+    // Any slew under way ends: the time is this now.
+    change_time(|mono, _| (nanoseconds.saturating_sub(mono), 0, mono));
+}
+
+/// The time of day moved by `offset_ns` (K156, ntp-slew-1): slewed when
+/// small (`kernel64::slew::how`), so it never goes back, else stepped.
+/// A slew under way is replaced: the offset was measured against the
+/// clock as it is now, slew and all. Returns how it was taken in.
+pub fn adjust_realtime(offset_ns: i64) -> kernel64::slew::How {
+    let how = kernel64::slew::how(offset_ns);
+    change_time(|mono, now| {
+        // Now as it reads at this instant is the new slew's start; the
+        // rest of the old one is not taken (the offset includes it).
+        let epoch = now.saturating_sub(mono);
+        match how {
+            kernel64::slew::How::Slew => (epoch, offset_ns, mono),
+            kernel64::slew::How::Step => (now.saturating_add_signed(offset_ns).saturating_sub(mono), 0, mono),
+        }
+    });
+    how
 }
 
 pub fn realtime() -> u64 {
-    EPOCH.load(Ordering::Relaxed) + monotonic()
+    // A reading taken while nothing changed the three. Bounded: a reader
+    // that interrupted a change on its own CPU (an NMI's log line) would
+    // wait for ever - after many tries it takes what it read.
+    let mut tries = 0u32;
+    loop {
+        let seq = TIME_SEQ.load(Ordering::Acquire);
+        let (epoch, total, start) = (EPOCH.load(Ordering::Relaxed), SLEW_TOTAL.load(Ordering::Relaxed) as i64, SLEW_START.load(Ordering::Relaxed));
+        core::sync::atomic::fence(Ordering::Acquire);
+        let same = seq % 2 == 0 && TIME_SEQ.load(Ordering::Relaxed) == seq;
+        tries += 1;
+        if same || tries > 10_000 {
+            return day(epoch, total, start, monotonic());
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// The ticks (interrupts::HZ a second) the counter has counted since

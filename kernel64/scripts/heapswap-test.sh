@@ -9,15 +9,16 @@
 #                                  heapswap itself
 #   heapswap malloc N [reserve]    many blocks of many sizes made and
 #                                  given back, both ways, twice each
-#   TAAJ_HEAP=swap heapswapc 32   a C program's heap made of swap through
-#                                  libc's malloc, and without the
-#                                  variable not (swapd's log says)
-#   heapswap hostile               a message too big on a session and on
-#                                  a life channel, pieces of a page and
+#   heapswapc 32                  a C program's heap made of swap through
+#                                  libc's malloc by default, with
+#                                  TAAJ_HEAP=swap too, and with
+#                                  TAAJ_HEAP=reserved not (it says which)
+#   heapswap hostile               a message too big on a session,
+#                                  LiveMemory refused (K289), pieces of a page and
 #                                  too many, a STORE off a page's start,
 #                                  1100 answers nobody waits for, a
-#                                  request too big, sessions and swap
-#                                  memory to their limits: swapd keeps
+#                                  request too big, sessions to their
+#                                  limit: swapd keeps
 #                                  serving, and is never started again
 #   heapswap deaf                  a "swapd" that never answers: the
 #                                  heap waits 10 s, then takes reserved
@@ -69,10 +70,11 @@ for how in reserve swap reserve swap; do
     [ "$how" = swap ] && word=""
     KEYS="$KEYS $(keys "heapswap malloc 200000 $word") ret ~~"
 done
-# A C program, with TAAJ_HEAP=swap and without: swapd opens a heap's
-# session for the first only (each run marked in the log first).
-KEYS="$KEYS $(keys 'echo == c swap ==') ret ~ $(keys 'TAAJ_HEAP=swap heapswapc 32') ret ~~"
-KEYS="$KEYS $(keys 'echo == c reserve ==') ret ~ $(keys 'heapswapc 32') ret ~~ $(keys 'echo == c done ==') ret ~"
+# A C program: by default (swap-default-1), with TAAJ_HEAP=swap, and
+# with TAAJ_HEAP=reserved - it says its heap's regions of each kind.
+KEYS="$KEYS $(keys 'heapswapc 32') ret ~~"
+KEYS="$KEYS $(keys 'TAAJ_HEAP=swap heapswapc 32') ret ~~"
+KEYS="$KEYS $(keys 'TAAJ_HEAP=reserved heapswapc 32') ret ~~"
 # swapd asked what a hostile program might ask (k208-1's review): it
 # answers each, ends only that program's sessions, serves the others,
 # and is never ended for it.
@@ -80,6 +82,14 @@ KEYS="$KEYS $(keys 'heapswap hostile') ret see~~:heapswap:,hostile:"
 # A "swapd" that never answers: the heap waits 10 s, not for ever, and
 # takes reserved memory.
 KEYS="$KEYS $(keys 'heapswap deaf') ret see~~:heapswap:,deaf:"
+# A swap object made with ZERO (k208-zero-1): the kernel's zeros at a
+# first touch, never asked of the pager; MEMORY_DISCARD gives them back.
+KEYS="$KEYS $(keys 'heapswap zero') ret see~~:heapswap:,zero:"
+# A swap object's page touched past the program's limit (supply-limit-1):
+# the pager's answer refused, the toucher ended "out of memory" - not
+# left waiting (1136's hang). In the background: a kernel that hangs it
+# keeps the rest of the test going, and fails only this check.
+KEYS="$KEYS $(keys 'heapswap limit &') ret see~~:killed:,out,of,memory"
 # swapd ended while a heap made of it is in use: init starts it again,
 # and the heap's next piece comes from a new session.
 KEYS="$KEYS $(keys 'heapswap survive 8 &') ret see:heapswap:,survive:,the,first $(keys 'service kill swapd') ret ~"
@@ -102,34 +112,46 @@ has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
 grep -aE '^heapswapc?: .*WRONG' "$LOG.text" && fail "a heap's pages or blocks came back wrong"
-[ "$(grep -acE '^heapswap: touch \(reserve\): 8192 pages, [0-9]+ ns a page; .* 0 swap pieces, [1-9][0-9]* reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+# A `reserve` run's heap may hold one swap piece: swap is on by default
+# (swap-default-1), and the program's start grows its heap before
+# heapswap turns it off. Its block, made after, is reserved memory.
+[ "$(grep -acE '^heapswap: touch \(reserve\): 8192 pages, [0-9]+ ns a page; .* [01] swap pieces, [1-9][0-9]* reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
     || fail "reserved memory was not touched twice as asked"
 # The swapped heap's pages are counted against the program (its own swap
 # objects), not swapd: 32 MiB touched, 32 MiB more.
 [ "$(grep -acE '^heapswap: touch \(swap\): 8192 pages, [0-9]+ ns a page; 3[2-9] MiB more counted against heapswap; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
     || fail "the heap was not made of swap pieces counted against its program"
-[ "$(grep -acE '^heapswap: malloc \(reserve\): 200000 blocks made and given back, [0-9]+ ns each; 0 swap pieces, [1-9][0-9]* reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
+[ "$(grep -acE '^heapswap: malloc \(reserve\): 200000 blocks made and given back, [0-9]+ ns each; [01] swap pieces, [1-9][0-9]* reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
     || fail "the malloc runs on reserved memory did not end well"
 [ "$(grep -acE '^heapswap: malloc \(swap\): 200000 blocks made and given back, [0-9]+ ns each; [1-9][0-9]* swap pieces, [01] reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
     || fail "the malloc runs on swap pieces did not end well"
-# Between each marker and heapswapc's line: a session for the first run,
-# none for the second.
-sessions() { # sessions FROM TO - swapd's session lines between the two
-    awk -v from="$1" -v to="$2" '$0 ~ "^" from "$" { on = 1; next } $0 ~ "^" to "$" { on = 0 } on && /\[swapd\] a heap.s session/ { n++ } END { print n + 0 }' "$LOG.text"
-}
-[ "$(grep -ac '^heapswapc: 32 MiB of heap from malloc: every page as written$' "$LOG.text")" -eq 2 ] || fail "heapswapc's heap did not come back as written, both ways"
-[ "$(sessions '== c swap ==' '== c reserve ==')" -eq 1 ] || fail "TAAJ_HEAP=swap did not make a C program's heap of swap"
-[ "$(sessions '== c reserve ==' '== c done ==')" -eq 0 ] || fail "a C program's heap was made of swap without TAAJ_HEAP=swap"
-has '^heapswap: survive: a second block after the wait; 2 sessions; [2-9] swap pieces, [01] reserved regions; every page as written$' \
+# heapswapc's three runs, in order: by default and with TAAJ_HEAP=swap
+# its heap is swap pieces from a session of its own; with
+# TAAJ_HEAP=reserved, reserved regions and no session (swap-default-1).
+[ "$(grep -ac '^heapswapc: 32 MiB of heap from malloc: every page as written$' "$LOG.text")" -eq 3 ] || fail "heapswapc's heap did not come back as written, all three ways"
+REGIONS="$(grep -aE '^heapswapc: [0-9]+ swap pieces, [0-9]+ reserved regions, [0-9]+ sessions$' "$LOG.text" | tr '\n' '|')"
+echo "$REGIONS" | grep -qE '^heapswapc: [1-9][0-9]* swap pieces, [01] reserved regions, 1 sessions\|heapswapc: [1-9][0-9]* swap pieces, [01] reserved regions, 1 sessions\|heapswapc: 0 swap pieces, [1-9][0-9]* reserved regions, 0 sessions\|$' \
+    || fail "a C program's heap was not swap by default and with TAAJ_HEAP=swap, and reserved with TAAJ_HEAP=reserved: $REGIONS"
+# heapswap survive and limit run in the background (&): their lines may
+# follow the shell's prompt on one line, so they are found after it too.
+has '(^|> )heapswap: survive: a second block after the wait; 2 sessions; [2-9] swap pieces, [01] reserved regions; every page as written$' \
     "the heap did not go on, from a new session, after swapd was ended and started again"
 # At the boot, and after `service kill swapd`: never for what heapswap
 # hostile asked.
 [ "$(grep -ac '\[swapd\] ready: memory swapped' "$LOG.text")" -eq 2 ] || fail "swapd was not started again after it was ended, or it ended for a hostile request"
-has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answered, then [0-9]+; 0 swap pieces, [1-9][0-9]* reserved regions; every page as written$' \
+# Its swap pieces are its start's (swap-default-1: on by default); what
+# it made after the wait is reserved.
+has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answered, then [0-9]+; [0-9]+ swap pieces, [1-9][0-9]* reserved regions; every page as written$' \
     "the heap did not give up on a swapd that never answered"
-has '^heapswap: hostile: [0-9]+ more sessions then FULL, [0-9]+ swap memory objects then FULL; swapd answered every step and served the others$' \
+has '^heapswap: hostile: [0-9]+ more sessions then FULL, LiveMemory refused; swapd answered every step and served the others$' \
     "swapd did not stand up to a hostile program"
 has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
+has '^heapswap: zero: 256 pages touched, 0 asked of the pager, (25[6-9]|26[0-4]) counted; 128 of 128 discarded given back; ZERO alone refused; every page zeros at its first touch, as written, and zeros again once discarded$' \
+    "a ZERO object's pages were asked of the pager, not counted, not given back by a discard, or not zeros (k208-zero-1)"
+has '(^|> )heapswap: limit: [0-9]+ KiB, [0-9]+ KiB used; touching 256 pages of a swap object$' "heapswap limit did not start"
+has '"heapswap" killed: out of memory - [0-9]+ MiB used, its limit is [0-9]+ MiB' \
+    "a swap object's page touched past the limit did not end its toucher (supply-limit-1; 1136's hang)"
+grep -aqE '(^|> )heapswap: limit: WRONG' "$LOG.text" && fail "a swap object's pages were touched past the limit"
 has '^heapswap: pressure: 160 MiB of heap: 40960 pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' \
     "160 MiB of heap was not read back as written from swap pieces"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \

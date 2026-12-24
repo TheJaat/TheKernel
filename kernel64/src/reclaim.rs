@@ -96,6 +96,48 @@ pub fn make_room() {
     run();
 }
 
+/// Whether memory is still short of what reclaim aims for, with paged
+/// objects there to take pages of (K208): a zero-filled first touch
+/// then waits for the pages sent to their pager rather than take the
+/// last frames.
+pub fn short() -> bool {
+    any_paged() && wanted() > 0
+}
+
+/// Pages given back so far, in all: dropped clean ones and ones sent to
+/// their pager. Moving, reclaim is getting somewhere.
+pub fn given() -> u64 {
+    DROPPED.load(Ordering::Relaxed) + STORED.load(Ordering::Relaxed)
+}
+
+/// `given()` when a first touch last stopped waiting because nothing was
+/// given back (swapd-safe-1); u64::MAX before any.
+static STALLED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether reclaim has given nothing back since a first touch last found
+/// it stalled: then waiting for it again is for nothing.
+pub fn stalled() -> bool {
+    given() == STALLED_AT.load(Ordering::Relaxed)
+}
+
+/// Notes reclaim stalled at `given` pages given back.
+pub fn note_stalled(given: u64) {
+    STALLED_AT.store(given, Ordering::Relaxed);
+}
+
+/// Whether the last reclaim gave back less than it wanted because a
+/// pager's channel was full (m5-swap-1): swap pages are there to take,
+/// and are waiting only for their pager to read what it was sent - it
+/// is behind, not out of pages. A first touch then waits longer before
+/// it calls reclaim stalled.
+static HELD_UP: AtomicBool = AtomicBool::new(false);
+
+/// `HELD_UP`: reclaim is held up by a pager that has not read its
+/// STOREs yet.
+pub fn held_up() -> bool {
+    HELD_UP.load(Ordering::Relaxed)
+}
+
 /// Gives back up to `want` pages: clean ones first, then swap pages.
 fn reclaim(want: usize) {
     if RUNNING.swap(true, Ordering::Acquire) {
@@ -103,6 +145,7 @@ fn reclaim(want: usize) {
     }
     let objects: Vec<Arc<MemoryObject>> = PAGED.lock().iter().filter_map(Weak::upgrade).collect();
     let mut given = 0;
+    let mut full = false;
     for swap in [false, true] {
         for object in &objects {
             if given >= want {
@@ -115,18 +158,22 @@ fn reclaim(want: usize) {
             if paged.swap != swap || (!swap && !object.writable_mapped_now_none()) {
                 continue;
             }
-            given += take_pages(object, want - given);
+            let (taken, stopped) = take_pages(object, want - given);
+            given += taken;
+            full |= stopped;
         }
     }
+    HELD_UP.store(given < want && full, Ordering::Relaxed);
     RUNNING.store(false, Ordering::Release);
     say();
 }
 
-/// Up to `want` pages of `object`, from its hand on: how many went.
-fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
-    let Some(paged) = object.pager() else { return 0 };
+/// Up to `want` pages of `object`, from its hand on: how many went, and
+/// whether it stopped at its pager's full channel.
+fn take_pages(object: &Arc<MemoryObject>, want: usize) -> (usize, bool) {
+    let Some(paged) = object.pager() else { return (0, false) };
     let pages = paged.pages();
-    let mappings = paged.mappings();
+    let mut mappings = paged.mappings();
     let mut given = 0;
     for _ in 0..pages {
         if given >= want {
@@ -134,7 +181,10 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
         }
         let n = paged.hand.fetch_add(1, Ordering::Relaxed) % pages;
         let Some(frame) = paged.begin_eviction(n) else { continue };
-        for (process, start) in &mappings {
+        // A mapping made since the look above may hold the page
+        // (evict-race-1): looked at again.
+        paged.mappings_since(&mut mappings);
+        for (process, start) in &mappings.0 {
             process::unmap_paged(process, object, *start, n, frame);
         }
         // A swap page's bytes to its pager first; if its channel will
@@ -142,7 +192,7 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
         // touched).
         if paged.swap && !paged.store(n, frame) {
             paged.end_eviction(n, true);
-            break;
+            return (given, true);
         }
         paged.end_eviction(n, false);
         free(object, frame);
@@ -153,7 +203,7 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> usize {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
-    given
+    (given, false)
 }
 
 /// A page's frame given back, and its maker's count of it.

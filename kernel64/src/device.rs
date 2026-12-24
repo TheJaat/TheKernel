@@ -37,9 +37,11 @@ pub enum Bus {
     /// A PCI function (on AArch64 too, K167).
     Pci(kernel64::pci::Address),
     /// A place in memory the device tree describes: its registers, and
-    /// the interrupt the tree names for it, if any.
+    /// the interrupt the tree names for it, if any. `mapped`: where the
+    /// kernel sees its registers (mapped once, when the places were
+    /// looked at), for the reset at its driver's end (virtio-reset-1).
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    Mmio { start: u64, size: u64, interrupt: Option<u32>, edge: bool },
+    Mmio { start: u64, size: u64, interrupt: Option<u32>, edge: bool, mapped: u64 },
     /// A place in memory a firmware table describes, its registers and
     /// nothing else (tpmd-1: the TPM's TIS page, from ACPI's TPM2 -
     /// kernel64::tpm2 checks it is the PC's TPM range): one BAR, no
@@ -155,9 +157,23 @@ fn switch_bus_master(device: &Device, on: bool) {
     match device.bus {
         Bus::Pci(address) => crate::devices::bus_master(address, on),
         // A virtio place in memory has no such switch: its DMA is the
-        // driver's queues, which the next driver resets.
+        // driver's queues. On, nothing - the driver sets the device up.
+        // Off - its driver's last handle closed, whatever the way it
+        // ended - the device is reset (virtio-reset-1): it forgets its
+        // queues and reads and writes memory no more. Left running, it
+        // kept rings in memory that may be freed (the kernel's
+        // self-test's blk), and QEMU looks at a running device's queues
+        // when another device starts: the system disk read a ring that
+        // was no longer one (m5-boot-1 bug 11). Under the device's
+        // master lock (`BusMaster::drop`), so a new driver's claim waits
+        // for it - a reset never lands on a device a new driver has set
+        // up.
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        Bus::Mmio { .. } => {}
+        Bus::Mmio { mapped, .. } => {
+            if !on {
+                crate::mmio_devices::reset(mapped);
+            }
+        }
         Bus::Fixed { .. } => {}
     }
 }

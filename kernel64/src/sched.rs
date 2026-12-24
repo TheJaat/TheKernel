@@ -916,6 +916,18 @@ pub struct Switch {
     pub to: ThreadId,
 }
 
+/// What `hold_by` did with a waiter (K251, the direct switch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// It was not waiting: nothing done (`wake_by`'s false).
+    NotWaiting,
+    /// Woken as `wake_by_sync` wakes: it could not be held.
+    Woken,
+    /// Runnable, in no queue and on no CPU: the waker's, to switch to
+    /// (`hand_over`) or to queue (`release_held`).
+    Held,
+}
+
 impl Scheduler {
     /// A scheduler for one CPU whose only thread is `idle`, already
     /// running.
@@ -1467,12 +1479,33 @@ impl Scheduler {
     /// and is given back (`lend(id, None)`) only when `id` has none left.
     pub fn lend_more(&self, id: ThreadId, sender: Priority, cpu: usize) -> bool {
         let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
+        self.lend_more_rec(&rec, sender, cpu)
+    }
+
+    /// `lend_more`, by the thread's waker: no look-up in the directory,
+    /// as `wake_by` (K194). A call's request lends to the server it wakes
+    /// on every call; by number that was two look-ups under the lock
+    /// every CPU's look-ups share (K251, k251-switch-1). A waker kept
+    /// after its thread exited lends nothing, as its look-up found
+    /// nothing.
+    pub fn lend_more_by(&self, waker: &Waker, sender: Priority, cpu: usize) -> bool {
+        if waker.0.kind.load(SeqCst) == EXITED {
+            return false;
+        }
+        self.lend_more_rec(&waker.0, sender, cpu)
+    }
+
+    fn lend_more_rec(&self, rec: &Arc<Rec>, sender: Priority, cpu: usize) -> bool {
         let lent = rec.settings.lock().lent;
-        self.lend(id, Some(lent.map_or(sender, |lent| lent.min(sender))), cpu)
+        self.lend_rec(rec, Some(lent.map_or(sender, |lent| lent.min(sender))), cpu)
     }
 
     pub fn lend(&self, id: ThreadId, sender: Option<Priority>, cpu: usize) -> bool {
         let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
+        self.lend_rec(&rec, sender, cpu)
+    }
+
+    fn lend_rec(&self, rec: &Arc<Rec>, sender: Option<Priority>, cpu: usize) -> bool {
         let lent = {
             let settings = rec.settings.lock();
             let lent = sender.filter(|&sender| sender < settings.own);
@@ -1481,7 +1514,7 @@ impl Scheduler {
             }
             lent
         };
-        self.change(id, cpu, |settings| {
+        self.change_rec(rec, cpu, |settings| {
             settings.lent = lent.filter(|&lent| lent < settings.own);
             settings.priority = running(settings.own, settings.lent);
         })
@@ -1506,6 +1539,12 @@ impl Scheduler {
     /// should.
     fn change(&self, id: ThreadId, cpu: usize, f: impl FnOnce(&mut Settings)) -> bool {
         let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
+        self.change_rec(&rec, cpu, f)
+    }
+
+    /// `change`, the thread's record in hand.
+    fn change_rec(&self, rec: &Arc<Rec>, cpu: usize, f: impl FnOnce(&mut Settings)) -> bool {
+        let id = rec.id;
         let mut settings = rec.settings.lock();
         f(&mut settings);
         loop {
@@ -1518,7 +1557,7 @@ impl Scheduler {
                 continue; // it moved before the lock was had
             }
             let l = local(&mut guard);
-            if Arc::ptr_eq(&l.current, &rec) {
+            if Arc::ptr_eq(&l.current, rec) {
                 l.priority = settings.priority;
                 l.affinity = settings.affinity;
                 self.publish_current(on, l);
@@ -1531,8 +1570,8 @@ impl Scheduler {
                 drop(guard);
                 // Into the fair class from another, perhaps (K99): its
                 // virtual time brought to where the others' is.
-                self.place(&rec, settings.priority);
-                self.enqueue(&rec, &settings, cpu);
+                self.place(rec, settings.priority);
+                self.enqueue(rec, &settings, cpu);
             }
             return true;
         }
@@ -2107,6 +2146,126 @@ impl Scheduler {
         }
     }
 
+    /// `wake_by_sync` for a waker about to wait in the same system call
+    /// (K251, `threads::wake_and_wait`): the thread made runnable, but put
+    /// in no queue, so that when the waker waits this CPU switches
+    /// straight to it (`hand_over`) rather than queue it here and take it
+    /// from the queue a moment later. Held only if it has left its CPU
+    /// and may run on `cpu`, an online one; any other is woken as
+    /// `wake_by_sync` wakes it.
+    ///
+    /// A held thread is in no queue, so no other CPU can take it, and no
+    /// other waker can wake it - it is runnable already, and a priority
+    /// given to it meanwhile goes into its settings, as for any thread in
+    /// no queue (`change`). So the waker must hand it over or release it
+    /// (`release_held`) - with its own interrupts off from here until
+    /// then, so that it is held for a few microseconds at most and never
+    /// across a switch of the waker's.
+    pub fn hold_by(&self, waker: &Waker, cpu: usize) -> Hold {
+        #[cfg(test)]
+        WAKES_BY_RECORD.with(|n| n.set(n.get() + 1));
+        let rec = &waker.0;
+        let settings = rec.settings.lock();
+        let kind = rec.kind.load(SeqCst);
+        if kind != BLOCKED && kind != SLEEPING {
+            return Hold::NotWaiting;
+        }
+        // Off its CPU (`rq` NOWHERE) stays so: only a waker holding its
+        // settings, as this one does, puts a waiting thread anywhere.
+        let here = cpu < self.cpu_count() && settings.affinity.contains(cpu) && !self.cpus[cpu].offline.load(SeqCst);
+        if !here || rec.rq.load(SeqCst) != NOWHERE {
+            self.make_runnable(rec, &settings, cpu, true);
+            return Hold::Woken;
+        }
+        // As `make_runnable`, but no queue.
+        if kind == SLEEPING {
+            self.cpus[settings.asleep_on].sleepers.lock().remove(&(settings.until, rec.id));
+        }
+        rec.set_kind(RUNNABLE);
+        self.place(rec, settings.priority);
+        Hold::Held
+    }
+
+    /// The direct switch (K251): the thread on `cpu`, which has said it
+    /// will wait, gives the CPU straight to `held` (`hold_by`) - no look
+    /// through the queues, and the rest of its slice goes with it, as
+    /// L4's and seL4's IPC donate theirs: a client and its server take
+    /// one slice's turn between them, not a fresh one at every message.
+    ///
+    /// Only when it is the choice `pick_next` would make: nothing in this
+    /// CPU's queue that may run here, nor published at the head of
+    /// another's, as important as the held thread or more (by key, as
+    /// `choose` compares them - a queued equal joined first, and comes
+    /// first). And only while the leaving thread still waits (a wake-up
+    /// since it said so keeps it here, as `pick_next` would), the held
+    /// thread may still run here, and this CPU is online. Otherwise None,
+    /// with nothing changed: the caller then releases the held thread
+    /// (`release_held`) and chooses as ever.
+    ///
+    /// `ran`: as `pick_next_charging`'s, counted only if the switch is
+    /// made - the caller's choice that follows counts it otherwise.
+    pub fn hand_over(&self, cpu: usize, held: &Waker, ran: Option<u64>) -> Option<(Switch, usize, usize)> {
+        let to = &held.0;
+        // Its settings first, then this CPU's lock: the order of "Locks".
+        let settings = to.settings.lock();
+        let this = &self.cpus[cpu];
+        let mut guard = this.local.lock();
+        let l = local(&mut guard);
+        let from = l.current.clone();
+        let still_held = to.kind.load(SeqCst) == RUNNABLE && to.rq.load(SeqCst) == NOWHERE;
+        if !still_held
+            || !settings.affinity.contains(cpu)
+            || from.idle
+            || Arc::ptr_eq(&from, to)
+            || from.kind.load(SeqCst) == RUNNABLE
+            || this.offline.load(SeqCst)
+        {
+            return None;
+        }
+        let offered = self.offer_key(to, settings.priority);
+        if l.queue.best_for(cpu, offered).is_some() {
+            return None;
+        }
+        // Another queue's head is read as `choose` reads it, without its
+        // lock: whether it may run here is not known, so any earlier key
+        // sends this to the full choice, which looks.
+        let count = self.cpu_count();
+        if self.queued.get().iter().any(|c| c != cpu && c < count && self.cpus[c].head.load(SeqCst) < offered) {
+            return None;
+        }
+        if let Some(ns) = ran {
+            self.account_locked(cpu, l, ns);
+        }
+        // Chosen: what a request to choose asked for (`pick_next_as`).
+        this.reschedule.store(false, SeqCst);
+        this.spread.store(false, SeqCst);
+        let left = l.slice_left;
+        let switch = self.switch_to(cpu, l, to.clone(), settings.priority, settings.affinity);
+        l.slice_left = left.max(1);
+        from.rq.store(NOWHERE, SeqCst);
+        switch.map(|s| (s, from.handle, to.handle))
+    }
+
+    /// A held thread (`hold_by`) that its waker did not switch to - it
+    /// did not wait after all, or something more important was ready:
+    /// queued now as `wake_by_sync` would have queued it when it was
+    /// woken, on `cpu` if it may run there, offered to nobody (its
+    /// waker's system call releases it, `sync_release`, as it would
+    /// have), or else as any woken thread. False if it was not held.
+    pub fn release_held(&self, held: &Waker, cpu: usize) -> bool {
+        let rec = &held.0;
+        let settings = rec.settings.lock();
+        let still_held = rec.kind.load(SeqCst) == RUNNABLE && rec.rq.load(SeqCst) == NOWHERE;
+        debug_assert!(still_held, "a held thread was moved by somebody else");
+        if !still_held {
+            return false;
+        }
+        if !self.enqueue_sync(rec, &settings, cpu) {
+            self.enqueue(rec, &settings, cpu);
+        }
+        true
+    }
+
     fn current_rec(&self, cpu: usize) -> Arc<Rec> {
         local(&mut self.cpus[cpu].local.lock()).current.clone()
     }
@@ -2116,6 +2275,14 @@ impl Scheduler {
     /// then it is still there, and can still be woken. Called by that
     /// thread itself.
     pub fn suspend_current(&self, cpu: usize, state: State) {
+        self.suspend_current_waker(cpu, state);
+    }
+
+    /// `suspend_current`, and the thread's waker, for the wait queue it
+    /// waits in (K251, `threads::wake_and_wait`): one look at this CPU's
+    /// lock for both, where `current_waker` and `suspend_current` took it
+    /// once each.
+    pub fn suspend_current_waker(&self, cpu: usize, state: State) -> Waker {
         let rec = self.current_rec(cpu);
         // The idle thread is what runs when nothing else can, so it can
         // never wait for anything: pick_next would simply choose it again.
@@ -2139,6 +2306,8 @@ impl Scheduler {
             _ => panic!("suspend into {state:?}"),
         };
         rec.set_kind(kind);
+        drop(settings);
+        Waker(rec)
     }
 
     /// Takes back a `suspend_current` into Sleeping or Blocked: the
@@ -2649,6 +2818,11 @@ impl Scheduler {
         let l = local(&mut guard);
         self.push(cpu, l, rec, DEFAULT, ANY);
         l.queue.head()
+    }
+
+    #[cfg(test)]
+    fn slice_left_on(&self, cpu: usize) -> u64 {
+        local(&mut self.cpus[cpu].local.lock()).slice_left
     }
 
     #[cfg(test)]
@@ -3762,6 +3936,166 @@ mod tests {
         assert!(s.wake_by_sync(&waker, 0));
         assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 not told");
         assert!(s.queued_on(0).is_empty());
+    }
+
+    /// K251: one CPU, 1 running, and 2 waiting off the CPU, after a turn
+    /// of its own (its waker kept), in `state`.
+    fn hand_over_setup(state: State) -> (Scheduler, Waker) {
+        let s = Scheduler::new(IDLE);
+        s.add(1, 0);
+        s.add(2, 0);
+        assert_eq!(next(&s), 1);
+        assert_eq!(next(&s), 2);
+        let two = s.current_waker(0);
+        s.suspend_current(0, state);
+        assert_eq!(next(&s), 1);
+        s.take_reschedule(0);
+        (s, two)
+    }
+
+    #[test]
+    fn a_held_thread_is_switched_to_straight_with_the_rest_of_the_slice() {
+        let (s, two) = hand_over_setup(State::Blocked);
+        s.tick(1, 0);
+        assert_eq!(s.slice_left_on(0), SLICE - 1, "1 has used a tick of its slice");
+        let one = s.current_waker(0);
+        assert_eq!(s.hold_by(&one, 0), Hold::NotWaiting, "1 runs: nothing to hold");
+        assert_eq!(s.hold_by(&two, 0), Hold::Held);
+        assert_eq!(s.state(2), Some(State::Ready));
+        assert!(s.queued_on(0).is_empty(), "held: in no queue");
+        assert!(!s.wake_by(&two, 0), "held: runnable already, so no other waker queues it");
+        assert!(s.queued_on(0).is_empty());
+        s.suspend_current(0, State::Blocked);
+        let (switch, _, _) = s.hand_over(0, &two, None).expect("handed over");
+        assert_eq!(switch, Switch { from: 1, to: 2 });
+        assert_eq!(s.current(0), 2);
+        assert_eq!(s.state(1), Some(State::Blocked));
+        assert_eq!(s.slice_left_on(0), SLICE - 1, "the rest of the slice handed over, not a fresh one");
+        s.check_consistent();
+        // And it runs as any thread chosen: its waker woken, it gives
+        // way when the slice it was handed ends.
+        assert!(s.wake_by(&one, 0));
+        s.tick(2, 0);
+        assert!(s.take_reschedule(0), "the handed slice ran out with 1 waiting");
+        assert_eq!(next(&s), 1);
+    }
+
+    #[test]
+    fn a_sleeper_held_leaves_its_sleepers_set() {
+        let (s, two) = hand_over_setup(State::Sleeping(50));
+        assert_eq!(s.sleepers_on(0), [(50, 2)]);
+        assert_eq!(s.hold_by(&two, 0), Hold::Held);
+        assert!(s.sleepers_on(0).is_empty(), "its time would wake it again");
+        s.suspend_current(0, State::Blocked);
+        assert!(s.hand_over(0, &two, None).is_some());
+        assert_eq!(s.current(0), 2);
+        s.check_consistent();
+    }
+
+    #[test]
+    fn a_held_thread_waits_behind_a_more_important_one() {
+        let (s, two) = hand_over_setup(State::Blocked);
+        assert_eq!(s.hold_by(&two, 0), Hold::Held);
+        s.add_with(3, 0, -5, ANY_CPU);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(s.hand_over(0, &two, None), None);
+        assert_eq!(s.current(0), 1, "nothing changed");
+        assert!(s.release_held(&two, 0));
+        assert_eq!(s.queued_on(0), [3, 2]);
+        assert_eq!(next(&s), 3, "the choice pick_next makes");
+        assert_eq!(s.queued_on(0), [2]);
+        s.check_consistent();
+    }
+
+    #[test]
+    fn a_held_thread_waits_behind_an_equal_that_came_first() {
+        // Real-time threads of one priority: first come, first served.
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, -5, ANY_CPU);
+        s.add_with(2, 0, -5, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        assert_eq!(next(&s), 2);
+        let two = s.current_waker(0);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 1);
+        s.add_with(3, 0, -5, ANY_CPU);
+        assert_eq!(s.hold_by(&two, 0), Hold::Held);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(s.hand_over(0, &two, None), None, "3 was ready first");
+        assert!(s.release_held(&two, 0));
+        assert_eq!(next(&s), 3, "3 came first");
+        assert_eq!(s.queued_on(0), [2]);
+        s.check_consistent();
+    }
+
+    #[test]
+    fn a_waker_woken_before_its_switch_keeps_its_cpu_and_hands_nothing_over() {
+        let (s, two) = hand_over_setup(State::Blocked);
+        assert_eq!(s.hold_by(&two, 0), Hold::Held);
+        s.suspend_current(0, State::Blocked);
+        assert!(s.wake(1, 0), "its own wake-up came before the switch");
+        assert_eq!(s.hand_over(0, &two, None), None);
+        assert_eq!(s.current(0), 1);
+        assert!(s.release_held(&two, 0));
+        assert_eq!(s.queued_on(0), [2]);
+        s.check_consistent();
+    }
+
+    #[test]
+    fn a_thread_held_on_two_cpus_is_offered_to_nobody_and_run_here() {
+        let (s, a, b, waker) = sync_setup();
+        assert_eq!(s.hold_by(&waker, 0), Hold::Held);
+        assert_eq!(s.take_pokes().to_mask(), 0, "the idling CPU 1 was interrupted");
+        assert!(!s.take_reschedule(1));
+        assert!(s.queued_on(0).is_empty() && s.queued_on(1).is_empty());
+        s.suspend_current(0, State::Blocked);
+        assert!(s.hand_over(0, &waker, None).is_some());
+        assert_eq!(s.current(0), b);
+        assert_eq!(s.state(a), Some(State::Blocked));
+        assert_eq!(s.current(1), 100, "CPU 1 still idles");
+        s.check_consistent();
+    }
+
+    #[test]
+    fn a_thread_that_may_not_run_here_is_woken_not_held() {
+        let (s, _a, b, waker) = sync_setup();
+        assert!(s.set_affinity(b, 1 << 1, 0));
+        s.take_pokes();
+        assert_eq!(s.hold_by(&waker, 0), Hold::Woken);
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "CPU 1 not told");
+        assert_eq!(s.state(b), Some(State::Ready));
+        assert!(s.queued_on(0).is_empty());
+        s.check_consistent();
+    }
+
+    #[test]
+    fn a_thread_not_yet_off_its_cpu_is_woken_not_held() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add(1, 0);
+        s.add(2, 0);
+        s.pick_next(0);
+        s.pick_next(1);
+        let b = s.current(1);
+        let waker = s.current_waker(1);
+        s.suspend_current(1, State::Blocked);
+        // CPU 1 has not switched away from b yet.
+        assert_eq!(s.hold_by(&waker, 0), Hold::Woken);
+        assert_eq!(s.state(b), Some(State::Running));
+        assert_eq!(s.pick_next(1), None, "it stays, as any thread woken before it left");
+        s.check_consistent();
+    }
+
+    #[test]
+    fn lending_by_waker_needs_no_directory() {
+        let (s, two) = hand_over_setup(State::Blocked);
+        let lookups = || LOOKUPS.with(|n| n.get());
+        let before = lookups();
+        assert!(s.lend_more_by(&two, -3, 0));
+        assert!(s.lend_more_by(&two, -1, 0), "a loan only grows");
+        assert_eq!(lookups(), before, "a loan by waker looked a thread up");
+        assert_eq!(s.running_priority(2), Some(-3));
+        assert_eq!(s.priority(2), Some(DEFAULT));
     }
 
     #[test]
@@ -5342,7 +5676,33 @@ mod tests {
                             s.tick_slice(cpu);
                         }
                         let on_idle = s.current(cpu) == idle_of(cpu);
+                        // A switch, carried out as the mechanism does.
+                        let carry_out = |from: ThreadId, to: ThreadId| {
+                            if mine(from) {
+                                owner[from as usize].store(FREE, SeqCst); // its registers saved
+                            }
+                            if mine(to) {
+                                while owner[to as usize].load(SeqCst) != FREE {
+                                    core::hint::spin_loop(); // its last CPU still saving them
+                                }
+                                let claimed = owner[to as usize].compare_exchange(FREE, cpu, SeqCst, SeqCst);
+                                assert!(claimed.is_ok(), "step {step}: CPU {cpu} took thread {to}, which CPU {:?} has", claimed);
+                            }
+                        };
                         match random() % 16 {
+                            // K251's direct switch: any thread held for
+                            // the running one, which then waits and hands
+                            // its CPU over - or, refused, releases it.
+                            8 if !on_idle => {
+                                let held = Waker(s.rec(1 + random() % threads).expect("a thread"));
+                                if s.hold_by(&held, cpu) == Hold::Held {
+                                    s.suspend_current(cpu, State::Blocked);
+                                    match s.hand_over(cpu, &held, None) {
+                                        Some((Switch { from, to }, _, _)) => carry_out(from, to),
+                                        None => assert!(s.release_held(&held, cpu), "step {step}: a held thread was moved"),
+                                    }
+                                }
+                            }
                             0 if !on_idle => s.suspend_current(cpu, State::Sleeping(time + random() % 5)),
                             1 if !on_idle => s.suspend_current(cpu, State::Blocked),
                             2..=5 => {
@@ -5364,16 +5724,7 @@ mod tests {
                         let idling = s.current(cpu) == idle_of(cpu);
                         if s.take_reschedule(cpu) || (!idling && random() % 3 == 0) {
                             if let Some(Switch { from, to }) = s.pick_next(cpu) {
-                                if mine(from) {
-                                    owner[from as usize].store(FREE, SeqCst); // its registers saved
-                                }
-                                if mine(to) {
-                                    while owner[to as usize].load(SeqCst) != FREE {
-                                        core::hint::spin_loop(); // its last CPU still saving them
-                                    }
-                                    let claimed = owner[to as usize].compare_exchange(FREE, cpu, SeqCst, SeqCst);
-                                    assert!(claimed.is_ok(), "step {step}: CPU {cpu} took thread {to}, which CPU {:?} has", claimed);
-                                }
+                                carry_out(from, to);
                             }
                         }
                     }

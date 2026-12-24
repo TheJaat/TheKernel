@@ -24,6 +24,10 @@ LOG is the machine's serial output, read to know when to go on:
        wait until WORD is in the log after the last key was sent - ten
        seconds at most: for what that key makes happen, when the same
        words were said before (focus-check-1; as in qemu-boot.sh)
+  next~~:WORD
+       the same, ninety seconds at most (as qemu-boot.sh's). Unknown
+       here, it was taken for a key with no bytes, and nothing was typed
+       (swapd-keep-1's swap-test, on AArch64)
 
 One key at a time, with a pause: a person typing, not a burst. Before
 Ctrl+C the pause is longer: what it stops is given time to start.
@@ -81,7 +85,7 @@ def count_after(log, what, offset):
 def main():
     log, fifo, keys = sys.argv[1], sys.argv[2], sys.argv[3:]
     for key in keys:
-        if key not in ("/", "~", "~~") and not key.startswith(("see:", "see~~:", "next:")):
+        if key not in ("/", "~", "~~") and not key.startswith(("see:", "see~~:", "next:", "next~~:")):
             key_bytes(key)      # a key with no bytes: said before anything is typed
     # Counted before a key is sent, not when a wait begins: a driver that
     # crashes is back, and a line has run, within moments under KVM, and a
@@ -116,9 +120,10 @@ def main():
                 # far: one typed to a program that reads it is not the
                 # shell's, and that count is never reached.)
                 has_run(90 if key == "~~" else 10)
-            elif key.startswith("next:"):
-                word = key[5:].replace(",", " ").encode()
-                wait_until(lambda: count_after(log, word, mark) > 0, 10)
+            elif key.startswith(("next:", "next~~:")):
+                long_wait = key.startswith("next~~:")
+                word = key.split(":", 1)[1].replace(",", " ").encode()
+                wait_until(lambda: count_after(log, word, mark) > 0, 90 if long_wait else 10)
             elif key.startswith(("see:", "see~~:")):
                 long_wait = key.startswith("see~~:")
                 word = key.split(":", 1)[1].replace(",", " ").encode()

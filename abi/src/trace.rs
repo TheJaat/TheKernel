@@ -327,7 +327,10 @@ impl Trace {
 
 /// A round trip by `channel_call`, taken apart (K251): from the trace's
 /// events, the time each step took - the caller's call, the server's
-/// receive and send, and the switches between them.
+/// receive and send, and the switches between them. A server that
+/// answers with channel_reply_receive (K251) sends and receives in one
+/// call: its steps from the send's return to the next receive's entry
+/// are not there, and take no time (`Way::Replying`).
 pub mod round_trip {
     use super::{ipc, kind, Event};
     use crate::call;
@@ -430,6 +433,33 @@ pub mod round_trip {
 
     /// The step at which the server has the request.
     const RECEIVED: usize = 7;
+    /// The server back in its program with the request: the end of the
+    /// call it waited in, which says how it answers.
+    const BACK: usize = 8;
+    /// The steps a server answering with channel_reply_receive does not
+    /// have: its send's return and its receive's entry, one call there.
+    const NOT_REPLYING: [usize; 2] = [12, 13];
+
+    /// How the server answered.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Way {
+        /// A channel_send, then a channel_receive.
+        SendReceive,
+        /// One channel_reply_receive.
+        Replying,
+    }
+
+    /// Step `step`'s event for a server that answers `way`.
+    fn event(step: usize, way: Way) -> (Who, u16, u64) {
+        let (who, kind, value) = EVENTS[step];
+        match way {
+            Way::Replying if kind == super::kind::SYSCALL || kind == super::kind::SYSCALL_END => match who {
+                Who::Server => (who, kind, call::CHANNEL_REPLY_RECEIVE),
+                _ => (who, kind, value),
+            },
+            _ => (who, kind, value),
+        }
+    }
 
     /// Whether `event` starts a round trip: a channel_call entered.
     pub fn starts(event: &Event) -> bool {
@@ -447,6 +477,14 @@ pub mod round_trip {
     /// server's beyond it by as many events again (its last steps, on
     /// another CPU, may come after the caller has gone on).
     pub fn take_apart(events: &[Event], start: usize) -> Option<[u64; STEPS]> {
+        take_apart_as(events, start).map(|(times, _)| times)
+    }
+
+    /// `take_apart`, and how the server answered: told by the call its
+    /// thread came back from with the request - a channel_receive, or a
+    /// channel_reply_receive (then its steps `NOT_REPLYING` take no
+    /// time). Any other: not taken apart.
+    pub fn take_apart_as(events: &[Event], start: usize) -> Option<([u64; STEPS], Way)> {
         let first = events.get(start).filter(|e| starts(e))?;
         let caller = first.pid;
         let next = events[start + 1..].iter().position(|e| e.pid == caller && starts(e)).map_or(events.len(), |at| start + 1 + at);
@@ -463,12 +501,27 @@ pub mod round_trip {
             return None;
         }
         let mut at = [(0usize, 0u64); STEPS];
+        let mut way = Way::SendReceive;
         for step in 0..STEPS {
             let (from, since) = match AFTER[step] {
                 None => (start, first.time),
                 Some(before) => at[before],
             };
-            let (who, kind, value) = EVENTS[step];
+            if step == BACK {
+                // The server's first call to end after the request: the
+                // one it had it in.
+                let back = events.get(from + 1..beyond)?.iter().find(|e| e.pid == server && e.kind == super::kind::SYSCALL_END)?;
+                way = match back.value {
+                    call::CHANNEL_RECEIVE => Way::SendReceive,
+                    call::CHANNEL_REPLY_RECEIVE => Way::Replying,
+                    _ => return None,
+                };
+            }
+            if way == Way::Replying && NOT_REPLYING.contains(&step) {
+                at[step] = (from, since);
+                continue;
+            }
+            let (who, kind, value) = event(step, way);
             // The switches and the request's receive belong to this
             // round trip only before the caller's next call; the server's
             // steps after it may come later, but before it receives
@@ -514,7 +567,7 @@ pub mod round_trip {
             };
             times[step] = at[step].1.checked_sub(since)?;
         }
-        Some(times)
+        Some((times, way))
     }
 }
 
@@ -810,6 +863,57 @@ mod tests {
         assert_eq!((times[4], times[15]), (at(6) - 5 - at(5), at(15) - 5 - at(14)));
         assert_eq!(round_trip::whole(&times), 1000);
         assert_eq!(round_trip::NAMES.len(), round_trip::STEPS);
+    }
+
+    #[test]
+    fn a_round_trip_answered_by_reply_receive_is_taken_apart() {
+        use crate::call;
+        let mut plain = Vec::new();
+        one_trip(0, &mut plain);
+        one_trip(5000, &mut plain);
+        assert_eq!(round_trip::take_apart_as(&plain, 0).map(|(_, way)| way), Some(round_trip::Way::SendReceive));
+        // The same server answering with channel_reply_receive: back from
+        // it with the request, into it with the answer, and no send's
+        // return or receive's entry between the answer and the wait.
+        let replying_trip = |trip: &[Event]| {
+            let mut events: Vec<Event> = trip.to_vec();
+            events[8].value = call::CHANNEL_REPLY_RECEIVE;
+            events[9].value = call::CHANNEL_REPLY_RECEIVE;
+            events.drain(12..14);
+            events
+        };
+        let mut events = replying_trip(&plain[..18]);
+        events.extend(replying_trip(&plain[18..]));
+        let (times, way) = round_trip::take_apart_as(&events, 0).expect("taken apart");
+        assert_eq!(way, round_trip::Way::Replying);
+        let at = |n: u64| 10 * n + n * n;
+        assert_eq!(times[8], at(8) - at(7), "back in its program");
+        assert_eq!(times[9], at(9) - at(8), "its program, to the answer");
+        assert_eq!((times[10], times[11]), (at(10) - at(9), at(11) - at(10)));
+        assert_eq!((times[12], times[13]), (0, 0), "one call: nothing between");
+        assert_eq!(times[14], at(14) - at(11), "woken -> waiting");
+        assert_eq!(times[17], at(15) - at(11));
+        assert_eq!(round_trip::whole(&times), 1000);
+        assert_eq!(round_trip::take_apart(&events, 0), Some(times));
+        assert!(round_trip::take_apart_as(&events, 16).is_some_and(|(_, way)| way == round_trip::Way::Replying), "the second");
+        // Another program's call ending meanwhile, on another CPU, is
+        // not the server's.
+        let mut beside = events.clone();
+        beside.insert(8, Event { time: events[7].time + 1, cpu: 1, pid: 3, value: call::CHANNEL_SEND, ..events[8] });
+        assert_eq!(round_trip::take_apart_as(&beside, 0).map(|(_, way)| way), Some(round_trip::Way::Replying));
+        // Back from some other call: neither way.
+        let mut other = events.clone();
+        other[8].value = call::CHANNEL_SEND;
+        assert!(round_trip::take_apart(&other, 0).is_none());
+        // Back from a receive but answering by reply_receive: no send,
+        // so not taken apart as either.
+        let mut mixed = events.clone();
+        mixed[8].value = call::CHANNEL_RECEIVE;
+        assert!(round_trip::take_apart(&mixed, 0).is_none());
+        // Its answer lost: not taken from the next round trip.
+        let mut lost = events.clone();
+        lost.remove(10);
+        assert!(round_trip::take_apart(&lost, 0).is_none());
     }
 
     fn at(time: u64, cpu: u16, pid: u32, kind: u16, value: u64) -> Event {
