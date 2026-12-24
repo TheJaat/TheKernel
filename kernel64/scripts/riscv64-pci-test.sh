@@ -23,6 +23,18 @@
 # init, no driver may turn its bus mastering on - places its BAR, sets
 # it up, and leaves it out of its own translation.
 #
+# NONCOHERENT=1 (k206-1, K206): the same on a board whose PCI bridge's
+# devices do not see the caches - QEMU's tree with the bridge's
+# "dma-coherent" renamed "dma-noncoherent" (RISC-V's devices are
+# coherent unless the tree says not), and a CPU with Svpbmt, so that
+# the kernel maps NVMe's and the network card's DMA memory uncached, and
+# Zicbom (QEMU's default), so that it writes back what the CPU held of
+# it and the virtio card's syncs run `cbo.clean` and `cbo.flush`. QEMU's
+# devices see the caches whatever the tree says: this shows that the
+# kernel reads the tree and that the drivers work on uncached memory.
+# Without NONCOHERENT no `[dma]` line may be said: QEMU's virtio and
+# PCI devices are coherent.
+#
 # riscv64-test keeps the PLIC's machine (no `aia`), so both ways are
 # booted. Asked for by name (`make riscv64-pci-test`), as the RISC-V
 # disk is, until the RISC-V branches are merged.
@@ -31,14 +43,17 @@ set -eu
 IMAGE=$1
 DISK=$2
 OUT=$(dirname "$IMAGE")
-log=$OUT/pci.log
+# Each kind of run its own files: make test64 runs both.
+NAME=pci
+[ "${NONCOHERENT:-0}" = 1 ] && NAME=pci-noncoherent
+log=$OUT/$NAME.log
 # The last run's log must be gone before QEMU starts in the background:
 # the shell empties it only in the child, and a look before that read the
 # old run's last line, took this boot for finished and stopped it after a
 # second (riscv64-test's fault boots, the night test of 2026-12-12).
 rm -f "$log" "$log.text"
-keys=$OUT/pci.keys
-copy=$OUT/pci.img
+keys=$OUT/$NAME.keys
+copy=$OUT/$NAME.img
 cp "$DISK" "$copy"
 rm -f "$keys"
 mkfifo "$keys"
@@ -53,8 +68,20 @@ pci)
     IOMMU_DEVICE="-device riscv-iommu-pci"
     NET=$NET,disable-legacy=on,iommu_platform=on ;;
 esac
-# $IOMMU_DEVICE unquoted: empty, or two words.
-qemu-system-riscv64 -M virt,aia=aplic-imsic$IOMMU_MACHINE -cpu rv64,ssaia=true,smaia=true -m 512M -nographic -no-reboot -smp 2 -kernel "$IMAGE" \
+CPU=rv64,ssaia=true,smaia=true
+TREE=
+if [ "${NONCOHERENT:-0}" = 1 ]; then
+    CPU=$CPU,svpbmt=true,zicbom=true
+    # QEMU writes out the tree it would make for this same machine; the
+    # copy, with the bridge not coherent, is what the kernel is given.
+    qemu-system-riscv64 -M virt,aia=aplic-imsic$IOMMU_MACHINE -cpu $CPU -m 512M -smp 2 -display none $IOMMU_DEVICE -machine dumpdtb="$log.virt.dtb" > /dev/null 2>&1 \
+        || { echo "riscv64-pci-test: QEMU did not write out its device tree"; exit 1; }
+    python3 -I "$(dirname "$0")/dtb-rename.py" "$log.virt.dtb" "$log.noncoherent.dtb" pci@30000000 dma-coherent dma-noncoherent \
+        || { echo "riscv64-pci-test: the tree with the bridge not coherent could not be made"; exit 1; }
+    TREE="-dtb $log.noncoherent.dtb"
+fi
+# $IOMMU_DEVICE and $TREE unquoted: empty, or two words.
+qemu-system-riscv64 -M virt,aia=aplic-imsic$IOMMU_MACHINE -cpu $CPU $TREE -m 512M -nographic -no-reboot -smp 2 -kernel "$IMAGE" \
     $IOMMU_DEVICE \
     -device pcie-root-port,id=rp0,chassis=1 \
     -drive file="$copy",format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=rp0 \
@@ -73,11 +100,11 @@ sleep 2
 printf 'primes 50\r' >&3
 wait_for '"primes" exited with code' 60
 printf 'cat welcome\r' >&3
-wait_for "^Hello from the host" 30
+wait_for "Hello from the host" 30
 exec 3>&-
 kill $qemu 2>/dev/null || true
 wait $qemu 2>/dev/null || true
-rm -f "$keys" "$copy"
+rm -f "$keys" "$copy" "$log.virt.dtb"
 tr -d '\r' < "$log" > "$log.text"
 
 fail() {
@@ -107,6 +134,14 @@ if [ -n "$IOMMU_DEVICE" ]; then
     grep -qF "could not be let through" "$log.text" && fail "a device's messages were not let through"
     grep -qF "[iommu] 00:01.0: no domain left" "$log.text" && fail "the IOMMU was placed behind itself"
 fi
+if [ -n "$TREE" ]; then
+    grep -qF "[tree] extensions  Svpbmt yes; Zicbom, 64-byte blocks;" "$log.text" || fail "the kernel did not read Svpbmt and Zicbom from the tree"
+    grep -qF "devices do NOT see the caches: their DMA memory uncached" "$log.text" || fail "the kernel took the bridge for coherent"
+    grep -qE '\[dma\] [0-9]+ pages at 0x[0-9a-f]+ for a device that does not see the caches: mapped uncached \(K206\)' "$log.text" || fail "no driver's DMA memory was mapped uncached"
+else
+    grep -qF "[dma] " "$log.text" && fail "DMA memory mapped uncached for QEMU's devices, which see the caches"
+    grep -qF "device memory coherent with the caches" "$log.text" || fail "the bridge was not taken for coherent"
+fi
 grep -qE '\] .* at .*: address ..:..:..:..:..:.., link up' "$log.text" || fail "the network card's driver did not come up"
 for bad in "panicked" " in the kernel at " "unexpected interrupt" "has not answered for" \
     "handed to no line" "is not this domain's" "no answer - the controller was reset"; do
@@ -114,4 +149,5 @@ for bad in "panicked" " in the kernel at " "unexpected interrupt" "has not answe
 done
 [ -n "$IOMMU_MACHINE" ] && echo "riscv64-pci-test: passed behind the IOMMU (each device's DMA and messages translated)"
 [ -n "$IOMMU_DEVICE" ] && echo "riscv64-pci-test: passed behind the IOMMU as a PCI function (kept by the kernel; each other device's DMA and messages translated)"
+[ -n "$TREE" ] && echo "riscv64-pci-test: passed on a bridge whose devices do not see the caches (their DMA memory uncached, Zicbom's syncs)"
 echo "riscv64-pci-test: passed (the AIA: wired lines through the APLIC, NVMe's and the network card's messages to the IMSIC)"
