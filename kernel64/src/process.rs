@@ -1459,8 +1459,9 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             crate::reclaim::make_room();
             // Still short: the pages taken are on their way to their
             // pager, whose channel takes only so many - a tick at a time
-            // for it, two seconds at most (then the frame is taken, or
-            // memory is out, as for reserved memory). Without the wait a
+            // for it, two seconds at most - a minute while the pager is
+            // behind, below - (then the frame is taken, or memory is
+            // out, as for reserved memory). Without the wait a
             // program writing its heap outran swapd's writes: memd ended
             // it with the machine out of memory, and the file service
             // swapd writes through stood still for want of any.
@@ -1484,18 +1485,34 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             // were to make room, had none, and memd ended the toucher -
             // swapcheck 160 on a 192 MiB machine, killed with 128 MiB in
             // swap64-test once its memory became a ZERO piece (k289-1).
-            // So a pager that is behind is given the whole WAIT_TICKS
-            // before reclaim is called stalled; one that never reads
-            // (deaf) costs that once, as before swapd-safe-1, not at
-            // every touch.
+            // So a pager that is behind is given HELD_UP_TICKS before
+            // reclaim is called stalled; one that never reads (deaf)
+            // costs that once, not at every touch.
+            //
+            // Not 2 s (WAIT_TICKS), as m5-swap-1 gave it (r2-test-1,
+            // bug 1): the file service swapd writes through can be gone
+            // for longer - killed and started again, as swap64-test's
+            // swapd-keep-1 step does - and swapd, which keeps only so
+            // many unwritten pages in its memory, then soon reads no
+            // more of its channel until fs answers. At 2 s the stall was
+            // called, swapcheck took the ~1400 frames between the
+            // pressure level and the reserve within a tick, waited for
+            // memory, and memd ended it with 127 MiB - the frames the
+            // file service coming back needed for its work, as before
+            // m5-swap-1. A pager is behind for as long as what it writes
+            // through is slow, and init lets a service go unanswering
+            // while memory is short for up to 60 s (K287's
+            // SHORT_PATIENCE) before it calls it hung: the same here.
             const IDLE_TICKS: u32 = 10;
             const WAIT_TICKS: u32 = 200;
-            let patience = || if crate::reclaim::held_up() { WAIT_TICKS } else { IDLE_TICKS };
+            const HELD_UP_TICKS: u32 = 60 * abi::TICKS_PER_SECOND as u32;
+            let patience = || if crate::reclaim::held_up() { HELD_UP_TICKS } else { IDLE_TICKS };
+            let most = || if crate::reclaim::held_up() { HELD_UP_TICKS } else { WAIT_TICKS };
             let mut waited = 0;
             let mut idle = 0;
             let mut limit = patience();
             let mut seen = crate::reclaim::given();
-            while waited < WAIT_TICKS && idle < limit && crate::reclaim::short() && !crate::reclaim::stalled() {
+            while waited < most() && idle < limit && crate::reclaim::short() && !crate::reclaim::stalled() {
                 if !crate::threads::sleep(1) {
                     return Some(Fault::Filled); // a kill or a signal first
                 }
