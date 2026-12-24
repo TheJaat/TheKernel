@@ -3371,6 +3371,11 @@ struct Binding {
     armed: bool,
     /// In `queued` now.
     queued: bool,
+    /// The handle the binder named the end by (K251, k251-port-1): what
+    /// port_reply_receive takes the key's message through - if that
+    /// handle still names this end, with RECEIVE, in the table of the
+    /// process that waits. A number only: it holds nothing.
+    handle: Handle,
 }
 
 impl Port {
@@ -3389,6 +3394,68 @@ impl Port {
 
     fn has_pending(&self) -> bool {
         !self.state.lock().queued.is_empty()
+    }
+
+    /// `key` armed again, bound as it was (K251, port_reply_receive's
+    /// REARM): what port_bind of the same key to the same end, for the
+    /// same `what`, through the same handle, does - the end's note of the
+    /// port is there already, as that bind would leave it - and queued
+    /// now if ready. Only for a binder: the handle the key was bound with
+    /// must still name that end in `process`'s table, with the right
+    /// port_bind wants of it (RECEIVE for READY, SEND for WRITABLE) - so a
+    /// process the port was handed to, or one that has closed its handle
+    /// while the end lives on elsewhere, cannot keep a key it could not
+    /// bind armed (and so learn of that end's messages). NotFound for a
+    /// key not bound or bound since to another end; an end closed
+    /// everywhere: the binding goes, as `take` lets it go, and NotFound;
+    /// the handle's own refusal if it no longer names that end so.
+    fn rearm(&self, key: u64, process: &process::Process) -> Result<(), Error> {
+        let (weak, what, handle) = {
+            let state = self.state.lock();
+            let binding = state.bindings.get(&key).ok_or(Error::NotFound)?;
+            (binding.end.clone(), binding.what, binding.handle)
+        };
+        let end = weak.upgrade();
+        let needed = if what == abi::wait::WRITABLE { rights::SEND } else { rights::RECEIVE };
+        let held = || process.handles.lock().get(handle, Rights(needed)).and_then(Object::channel).map(Arc::as_ptr);
+        match kernel64::portreply::rearm(end.as_ref().map(Arc::as_ptr), held) {
+            kernel64::portreply::Rearm::Arm => {}
+            kernel64::portreply::Rearm::Refused(error) => return Err(error),
+            kernel64::portreply::Rearm::Gone => {
+                let mut state = self.state.lock();
+                if state.bindings.get(&key).is_some_and(|binding| binding.end.ptr_eq(&weak)) {
+                    state.bindings.remove(&key);
+                }
+                return Err(Error::NotFound);
+            }
+        }
+        let Some(end) = end else { return Err(Error::NotFound) };
+        self.arm_bound(key, end, what)
+    }
+
+    /// `key` armed, and queued if its end is ready - only if it is still
+    /// bound to `end` for `what`: a port_bind meanwhile (to another end,
+    /// or another `what`) armed it itself. NotFound otherwise.
+    fn arm_bound(&self, key: u64, end: Arc<ChannelEnd>, what: u64) -> Result<(), Error> {
+        {
+            let mut state = self.state.lock();
+            let still = |binding: &&mut Binding| core::ptr::eq(binding.end.as_ptr(), Arc::as_ptr(&end)) && binding.what == what;
+            let binding = state.bindings.get_mut(&key).filter(still).ok_or(Error::NotFound)?;
+            binding.armed = true;
+        }
+        let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
+        if ready {
+            self.post(key);
+        }
+        Ok(())
+    }
+
+    /// The end `key` is bound READY to and the handle it was bound with,
+    /// if it is (port_reply_receive's take).
+    fn bound_ready(&self, key: u64) -> Option<(Arc<ChannelEnd>, Handle)> {
+        let state = self.state.lock();
+        let binding = state.bindings.get(&key).filter(|binding| binding.what == abi::wait::READY)?;
+        Some((binding.end.upgrade()?, binding.handle))
     }
 
     /// Up to `capacity` keys whose channels are ready now, each disarmed.
@@ -3501,7 +3568,7 @@ pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u6
             return Err(Error::TooManyHandles);
         }
         let queued = state.bindings.get(&key).is_some_and(|b| b.queued);
-        let old = state.bindings.insert(key, Binding { end: Arc::downgrade(&end), what, armed: true, queued });
+        let old = state.bindings.insert(key, Binding { end: Arc::downgrade(&end), what, armed: true, queued, handle });
         old.and_then(|binding| binding.end.upgrade())
     };
     // The channels' notes: one per (port, key), on the end's channel only.
@@ -3551,6 +3618,128 @@ pub(crate) fn wait_until(queues: &[&crate::threads::WaitQueue], deadline: Option
 pub(crate) fn interrupted_now() -> bool {
     let Some(process) = process::current() else { return false };
     process.kill_requested() || process::signal_waiting() || process.take_interrupt(crate::threads::current())
+}
+
+/// call::PORT_REPLY_RECEIVE (K251, k251-port-1): `reply_receive` for a
+/// server that waits on a port - the answer sent, a key armed again, the
+/// wait for one key, and that key's message taken, each step what the
+/// call it stands for does (channel_send, port_bind, port_wait,
+/// channel_receive with no wait), by the same code, and the rights each
+/// needs looked at as each would. The take goes through the handle the
+/// key was bound with, looked up in this process's table now and
+/// required to be the same end with RECEIVE: a binding outlives its
+/// handle (it lasts while the end is open anywhere), and a port can be
+/// handed to another process, so the binding alone would let a waiter
+/// read an end it no longer holds, or never did. The arming is held to
+/// the same rule (`Port::rearm`).
+///
+/// Nothing a wait hands out is lost to a bad request: the request's words
+/// are checked writable (waited for, as port_wait checks its keys) before
+/// anything moves; the key and "key only" are written before the take,
+/// and "taken" before the message is - a message is never taken that the
+/// program is not told of.
+pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Result<u64, Error> {
+    use abi::port_request as word;
+    const BYTES: u64 = abi::PORT_REPLY_RECEIVE_REQUEST_WORDS as u64 * 8;
+    let words = words_from_user::<{ abi::PORT_REPLY_RECEIVE_REQUEST_WORDS }>(request)?;
+    let at = |index: usize| request + index as u64 * 8;
+    let flags = words[word::FLAGS];
+    if !kernel64::portreply::flags_known(flags) {
+        return Err(Error::InvalidArgument);
+    }
+    process::check_writable_waiting(request, BYTES)?;
+    let process = me()?;
+    // Every handle looked up before anything moves, as reply_receive
+    // looks up both of its own first.
+    let (answer_to, waits_on) = {
+        let table = process.handles.lock();
+        let answer_to = (reply_end != 0).then(|| table.get(reply_end, Rights(rights::SEND)).and_then(Object::channel).cloned());
+        let needed = rights::RECEIVE | if flags & word::REARM != 0 { rights::SEND } else { 0 };
+        let waits_on = match table.get(port, Rights(needed)) {
+            Ok(Object::Port(found)) => Ok(Arc::clone(found)),
+            Ok(_) => Err(Error::WrongType),
+            Err(error) => Err(error),
+        };
+        (answer_to, waits_on)
+    };
+    let refused = |error: Error| {
+        if reply_end != 0 {
+            let _ = process::copy_to_user(at(word::SENT), &0u64.to_le_bytes());
+        }
+        Err(error)
+    };
+    let answer_to = match answer_to {
+        Some(Ok(end)) => Some(end),
+        Some(Err(error)) => return refused(error),
+        None => None,
+    };
+    let waits_on = match waits_on {
+        Ok(found) => found,
+        Err(error) => return refused(error),
+    };
+    // The answer: a plain send, its wake-up made now (the wait that
+    // follows is on the port, not on a channel `wake_and_wait` could
+    // hand this CPU over in), as channel_send's.
+    if let Some(end) = &answer_to {
+        let [data, length, handles, count] = [0, 1, 2, 3].map(|n| words[word::ANSWER + n]);
+        if let Err(error) = send_lending(reply_end, data, length, handles, count, None, Some((&process, end)), false) {
+            return refused(error);
+        }
+    }
+    if flags & word::REARM != 0 {
+        waits_on.rearm(words[word::KEY], &process)?;
+    }
+    // The wait: port_wait's, for one key.
+    let deadline = (words[word::DEADLINE] != abi::wait::FOREVER).then_some(words[word::DEADLINE]);
+    let key = loop {
+        if let Some(&key) = waits_on.take(1).first() {
+            break key;
+        }
+        match wait_until(&[&waits_on.waiters], deadline, || !waits_on.has_pending()) {
+            crate::threads::Waited::Done => {}
+            crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
+            crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
+        }
+    };
+    // The key and "key only", together (KEY and FLAGS are neighbours).
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&key.to_le_bytes());
+    out[8..].copy_from_slice(&word::KEY_ONLY.to_le_bytes());
+    process::copy_to_user(at(word::KEY), &out)?;
+    // The take: only through the handle the key was bound with, if it is
+    // still that end here, with RECEIVE.
+    let Some((bound, handle)) = waits_on.bound_ready(key) else { return Ok(0) };
+    let held = |handle: Handle| process.handles.lock().get(handle, Rights(rights::RECEIVE)).and_then(Object::channel).ok().map(Arc::as_ptr);
+    if kernel64::portreply::take_through(Some((Arc::as_ptr(&bound), handle)), held).is_none() {
+        return Ok(0);
+    }
+    // `bound` is that end, alive: the table's handle named it just now.
+    let end = Arc::clone(&bound);
+    // "Taken" first: once the message is out of the channel nothing may
+    // fail between it and the program's knowing.
+    process::copy_to_user(at(word::FLAGS), &word::TAKEN.to_le_bytes())?;
+    let [buffer, capacity, handles, handle_capacity] = [0, 1, 2, 3].map(|n| words[word::RECEIVE + n]);
+    // No wait: the deadline is now. Whatever stops the take - nothing
+    // there after all, a closed peer, a buffer too small, too little room
+    // for its handles - leaves the message where it is (`receive_serving`
+    // takes nothing that it cannot hand over), for the program's own
+    // receive to meet and say why; the call says the key alone.
+    match kernel64::portreply::after_take(receive_serving(handle, buffer, capacity, handles, handle_capacity, Some(crate::interrupts::ticks()), true, Some((&process, &end)), None)) {
+        kernel64::portreply::AfterTake::Taken(received) => Ok(received),
+        // Asked to stop waiting (THREAD_INTERRUPT, taken by the receive's
+        // test: the message went to another thread meanwhile): said, as
+        // a wait says it - and the key armed again as it was before the
+        // wait took it, so that what the program never heard of is not
+        // lost with it.
+        kernel64::portreply::AfterTake::Interrupted => {
+            let _ = waits_on.arm_bound(key, bound, abi::wait::READY);
+            Err(Error::Interrupted)
+        }
+        kernel64::portreply::AfterTake::KeyOnly => {
+            process::copy_to_user(at(word::FLAGS), &word::KEY_ONLY.to_le_bytes())?;
+            Ok(0)
+        }
+    }
 }
 
 /// call::PORT_WAIT.
