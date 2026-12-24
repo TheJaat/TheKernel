@@ -420,12 +420,16 @@ said 'ld\.lld" "-pie" "-z" "now" "chello\.o" "/system/lib/libc_nonshared\.a" "-L
 said 'ld\.lld" "-shared" "-z" "now" "chello\.o" "/system/lib/library_note\.o" "-L/system/lib" "-lc" "-o" "libq\.so"' \
     "clang -shared does not link with library_note.o and libc.so from /system/lib, -z now"
 # The dynamic program: from the libc package, linked by imaged, run.
-said "^\\[packages\\] in use at /system: libc $LIBC_VERSION" "the libc package is not in use at /system"
+# packages' line anywhere in a line, as the next: since login-dummy-1 the
+# shell is ready sooner, typing starts while packages still says it, and
+# it came inside the echo of a typed line ("taaj:/> with re[packages] in
+# use ...", aarch64-clang-test, round 3, twice).
+said "\\[packages\\] in use at /system: libc $LIBC_VERSION" "the libc package is not in use at /system"
 said '\[imaged\] linked /?bin/dchello with libc\.so ahead of time' "imaged did not link dchello, made by clang on TheTaaJ, with libc.so"
 said '^dchello 0' "dchello, a dynamic program clang made on TheTaaJ, did not run and exit with 0"
 # libc-dev-1: the defaults of TheTaaJ's own triple. The compile job,
 # each part looked for on its own (the line is long):
-said "^\\[packages\\] in use at /system: .*libc-dev $LIBC_DEV_VERSION" "the libc-dev package is not in use at /system"
+said "\\[packages\\] in use at /system: .*libc-dev $LIBC_DEV_VERSION" "the libc-dev package is not in use at /system"
 said '"-triple" "'"$ARCH"'-unknown-taaj"' "clang with no flags did not compile for $ARCH-unknown-taaj"
 said '"-pic-level" "2" "-pic-is-pie"' "clang with no flags does not compile -fPIE"
 said '"-stack-protector" "2"' "clang with no flags does not compile with -fstack-protector-strong"
