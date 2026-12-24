@@ -153,8 +153,15 @@ free_port() {
 # yet and so nothing on the port - a fixed 120 s here made the downloads
 # run against nothing (bug 4). It waits for the line, or for that boot
 # to end.
+#
+# Not at the line's start: on the sixth PC httpd is in the background and
+# the next line is typed at once, so its echo can come first - on
+# AArch64's emulation "taaj:/> whttpd: serving ..." (k168-5): with '^' the
+# downloads waited for the boot's end and found no QEMU, and `wait` (for
+# httpd's two requests) ran out the time. The typed lines never have
+# "httpd: serving /".
 downloads() {
-    until grep -aq '^httpd: serving' "$1" 2>/dev/null; do
+    until grep -aq 'httpd: serving /' "$1" 2>/dev/null; do
         kill -0 "$3" 2>/dev/null || break
         sleep 0.1
     done
