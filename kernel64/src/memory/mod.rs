@@ -5,6 +5,7 @@ pub mod ahead;
 pub mod frame;
 pub mod layout;
 pub mod paged;
+pub mod reclaim_level;
 
 /// How many bytes a copy from a program's memory takes, once the range
 /// is known to be the program's (k249-usercopy-1, K249): `pointer..

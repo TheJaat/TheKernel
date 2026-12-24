@@ -85,7 +85,10 @@ pub mod call {
     pub const HANDLE_CLOSE: u64 = 9;
     /// handle_duplicate(handle, rights) - a second handle to the same
     /// object, with `rights`, which must be a subset of the original's.
-    /// Needs DUPLICATE.
+    /// Needs DUPLICATE. A swap object's copy without READ - its pager's -
+    /// does not keep the object alive (swap-restart-1): the object goes
+    /// with the last handle that can read it and its last mapping, and
+    /// the pager's calls on it then fail with PeerClosed.
     pub const HANDLE_DUPLICATE: u64 = 10;
     /// interrupt_wait(handle) - waits until the interrupt has fired;
     /// returns how many times it did since the last wait. Needs RECEIVE.
