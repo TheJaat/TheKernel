@@ -35,7 +35,8 @@ SUMMARY="$LOG.summary"
 # cost (K195).
 for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     rm -f "$DISK"
-    "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 4M "$DISK" || fail "cannot make the disk"
+    # 16 MiB: room for images' 6 MiB program (k212-images-2).
+    "$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
     "$TFSTOOL" put "$DISK" schedbench "$SCHEDBENCH" > /dev/null || fail "cannot put schedbench on the disk"
 
     # ~~ waits up to 90 s for the line just entered: the benchmark takes a
@@ -60,6 +61,10 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     # images-1: a kept program image is never started once its file has
     # changed (the check says the exit statuses it saw).
     grep -aE 'schedbench: images: failed' "$T" && fail "images-1: a rewritten program file did not run its new contents (or could not be checked)"
+    # k212-images-2: a program past one MAP, from the file service's image
+    # in pieces, every start; rewritten in place, its new contents.
+    grep -aqE 'schedbench: images: a program of [0-9]+ bytes, past one MAP, ran its new contents \(the file service.s image 3 of 3\)' "$T" ||
+        fail "k212-images-2: a program past one MAP was not started from the file service's image each time, or ran stale contents: $(grep -a 'images: big' "$T" | head -1)"
     # k212-shared-images-1: a second spawner is given the file service's
     # image of a program its parent started (the test disk is TaajFS,
     # whose service keeps them) - every one of the three, all four starts;

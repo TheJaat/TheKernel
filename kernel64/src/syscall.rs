@@ -79,7 +79,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::CPU_FEATURES => crate::hwcap::word(args[0]),
             call::DMA_SYNC => ipc::dma_sync(args[0], args[1], args[2], args[3]),
             call::MEMORY_PAGED => ipc::memory_paged(args[0], args[1], args[2], args[3]),
-            call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2]),
+            call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2], args[3]),
             call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
             call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
             call::MACHINE_INFO => ipc::machine_info(args[0], args[1], args[2]),
@@ -146,6 +146,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::HIBERNATE_SNAPSHOT => ipc::hibernate_snapshot(args[0]),
             call::IDLE_STATES => ipc::idle_states(args[0], args[1], args[2], args[3]),
             call::PERF_STATES => ipc::perf_states(args[0], args[1], args[2], args[3], args[4]),
+            call::THROTTLE_STATES => ipc::throttle_states(args[0], args[1], args[2], args[3]),
             call::HIBERNATE_RESTORE => ipc::hibernate_restore(args[0], args[1]),
             call::SUSPEND => crate::power::suspend(args[0], args[1], args[2]),
             call::KERNEL_DUMP => ipc::kernel_dump(args[0]),
@@ -168,6 +169,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::CHANNEL_CALL => ipc::call(args[0], args[1]),
             call::CHANNEL_CALL_REPLY => ipc::call_reply(args[0], args[1], args[2]),
             call::CHANNEL_REPLY_RECEIVE => ipc::reply_receive(args[0], args[1], args[2]),
+            call::PORT_REPLY_RECEIVE => ipc::port_reply_receive(args[0], args[1], args[2]),
             call::CONSOLE_HANDOVER => console_handover(args[0], args[1], args[2]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
             call::MEMORY_COMPOSE => ipc::memory_compose(args[0], args[1]),
@@ -264,6 +266,7 @@ fn allocates(number: u64) -> bool {
             | call::CHANNEL_CALL
             | call::CHANNEL_CALL_REPLY
             | call::CHANNEL_REPLY_RECEIVE
+            | call::PORT_REPLY_RECEIVE
             | call::PORT_CREATE
             | call::PORT_BIND
             | call::HANDLE_DUPLICATE
