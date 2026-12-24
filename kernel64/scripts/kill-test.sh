@@ -272,11 +272,12 @@ for driver in $DRIVERS; do
     # K77: each kill closed the driver's last bus-master handle, and the
     # kernel switched the device's DMA off; each new driver, on again.
     # At least so many: the network card's driver switches its own on
-    # too; only the disk's driver is killed.
+    # too; only the disk's driver is killed. A virtio place in memory
+    # (AArch64's blk, k168-5) has no bus mastering: the kernel resets it.
     if [ "$program" = "$driver" ]; then
-        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering off - its driver.s last handle for it closed$')" -ge $NSETS ] \
+        [ "$(count '(^|> )\[(pci\] [0-9a-f:.]+: bus mastering off|virtio\] 0x[0-9a-f]+: reset, its DMA stopped) - its driver.s last handle for it closed$')" -ge $NSETS ] \
             || fail "$driver: its device's DMA was not switched off after each kill (K77)"
-        [ "$(count '^\[pci\] [0-9a-f:.]+: bus mastering on, for its driver$')" -ge $((NSETS + 1)) ] \
+        [ "$(count '(^|> )\[(pci\] [0-9a-f:.]+: bus mastering on|virtio\] 0x[0-9a-f]+: its DMA allowed), for its driver$')" -ge $((NSETS + 1)) ] \
             || fail "$driver: its device's DMA was not switched on for each new driver (K77)"
     else
         # A class driver holds no handle of the controller's: the bus's

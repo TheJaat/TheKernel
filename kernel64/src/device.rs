@@ -169,9 +169,16 @@ fn switch_bus_master(device: &Device, on: bool) {
         // for it - a reset never lands on a device a new driver has set
         // up.
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        Bus::Mmio { mapped, .. } => {
-            if !on {
+        Bus::Mmio { start, mapped, .. } => {
+            if on {
+                // Nothing to switch: the new driver sets its queues up.
+                kprintln!("[virtio] {start:#x}: its DMA allowed, for its driver");
+            } else {
                 crate::mmio_devices::reset(mapped);
+                // Said as the PCI switch says it (K77), so a test sees each
+                // kill's DMA stopped on either kind (k168-5: AArch64's
+                // kill-test, whose blk is a virtio place, not a function).
+                kprintln!("[virtio] {start:#x}: reset, its DMA stopped - its driver's last handle for it closed");
             }
         }
         Bus::Fixed { .. } => {}

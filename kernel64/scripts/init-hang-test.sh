@@ -55,36 +55,36 @@ grep -aEq '(^|> )== end ==$' "$text" || fail "the steps did not all run"
 count() { # count NUMBER PATTERN WHY
     [ "$(grep -acE "$2" "$text")" = "$1" ] || fail "$3"
 }
-count 2 '^\[init\] asked to hang: doing nothing from now on$' "init did not hang twice"
-count 2 '^\[keeper\] init does not answer - stopping it$' "keeper did not stop a hung init, each time and only then"
-count 2 '^\[keeper\] init ended \(code -?[0-9]+\) - starting it again$' "keeper did not start init again"
-count 2 '^\[init\] adopted, still running:.* registry .*shell' "the next init did not adopt the services"
+count 2 '(^|> )\[init\] asked to hang: doing nothing from now on$' "init did not hang twice"
+count 2 '(^|> )\[keeper\] init does not answer - stopping it$' "keeper did not stop a hung init, each time and only then"
+count 2 '(^|> )\[keeper\] init ended \(code -?[0-9]+\) - starting it again$' "keeper did not start init again"
+count 2 '(^|> )\[init\] adopted, still running:.* registry .*shell' "the next init did not adopt the services"
 count 0 'could not (stop|start) init' "keeper said it could not"
 count 2 'ended with code' "a service ended with init"
 # A crash put in (service-kill-1): the service's, counted as one; never
 # the shell's. Not at the line's start: the shell's "dev killed" can come
 # on the serial line just before init's line, with no line between
 # (inithang64-test, test64 of 2026-12-22: "dev killed[init] dev ended ...").
-count 1 '(^|killed)\[init\] dev ended with code -1001 - restarting it$' "service kill dev did not end it, once"
-grep -aEq '^dev running, restarted once' "$text" || fail "a killed service was not started again, or not counted"
-grep -aq '^service: shell is not killed: the system runs on it' "$text" || fail "service kill shell was not refused"
-count 1 '^\[init\] registry ended with code 1 - restarting it$' "the registry was not crashed once and started again"
+count 1 '(^|killed|> )\[init\] dev ended with code -1001 - restarting it$' "service kill dev did not end it, once"
+grep -aEq '(^|> )dev running, restarted once' "$text" || fail "a killed service was not started again, or not counted"
+grep -aEq '(^|> )service: shell is not killed: the system runs on it' "$text" || fail "service kill shell was not refused"
+count 1 '(^|> )\[init\] registry ended with code 1 - restarting it$' "the registry was not crashed once and started again"
 # The registry: what it had given running programs, it gives again.
-count 1 '^\[registry\] namesurvive may not ask for a crash$' "a program was let crash the registry"
-grep -aEq '^\[registry\] started again: [2-9] programs. namespaces taken back$' "$text" || fail "the registry did not take back what it had given the running programs"
-grep -aq '^namesurvive: both namespaces answer as before$' "$text" || fail "a running program lost its services with the registry"
+count 1 '(^|> )\[registry\] namesurvive may not ask for a crash$' "a program was let crash the registry"
+grep -aEq '(^|> )\[registry\] started again: [2-9] programs. namespaces taken back$' "$text" || fail "the registry did not take back what it had given the running programs"
+grep -aEq '(^|> )namesurvive: both namespaces answer as before$' "$text" || fail "a running program lost its services with the registry"
 grep -aq 'could not be taken back' "$text" && fail "a namespace was lost"
 # Between the hang and the next init: the shell worked by itself.
 between=$(awk '/asked to hang/ { n++ } /init ended/ && n == 1 { exit } n == 1' "$text")
-echo "$between" | grep -aq '^still here$' || fail "the shell did not answer while init was hung"
-grep -aq '^kept$' "$text" || fail "a file written while init was hung was lost"
+echo "$between" | grep -aEq '(^|> )still here$' || fail "the shell did not answer while init was hung"
+grep -aEq '(^|> )kept$' "$text" || fail "a file written while init was hung was lost"
 # `ls`, asked of the hung init, was answered by the next one.
 grep -aEq '(^| )welcome( |$)' "$text" || fail "the program asked for while init was hung was not started"
 grep -aE '^ *[0-9]+ ' "$text" | grep -aq 'forever' || fail "the program in the background did not outlive init"
-grep -aEq '^dev stopped$' "$text" && grep -aEq '^dev started$' "$text" || fail "the next init did not supervise the services"
+grep -aEq '(^|> )dev stopped$' "$text" && grep -aEq '(^|> )dev started$' "$text" || fail "the next init did not supervise the services"
 # Switched off in order, by the third init.
-grep -aq '^\[init\] switching off: stopping the services$' "$text" || fail "poweroff did not begin"
-grep -aq '^\[init\] stopped registry' "$text" || fail "the services were not stopped in order"
+grep -aEq '(^|> )\[init\] switching off: stopping the services$' "$text" || fail "poweroff did not begin"
+grep -aEq '(^|> )\[init\] stopped registry' "$text" || fail "the services were not stopped in order"
 grep -aq 'could not finish' "$text" && fail "the machine was not switched off"
 rm -f "$text" "$LOG.err"
 echo "init hung twice on the only CPU, was stopped and started again by keeper within its limit, and nothing was lost: the services, a program, a file, and what was asked of init meanwhile; the registry crashed and a running program still found its services"
