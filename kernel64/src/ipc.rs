@@ -3435,6 +3435,9 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
             threads: p.thread_count() as u64,
             handles: p.handles.lock().len() as u64,
             wakeups: p.wakeups(),
+            // Which group it is in (K100): a number to show, never the
+            // group itself - a group is reached only by a handle to it.
+            group: p.sched_group().outer_id(),
         };
         words.extend_from_slice(&entry.to_words());
     }

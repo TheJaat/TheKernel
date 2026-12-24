@@ -3932,15 +3932,24 @@ pub struct ProcessEntry {
     /// wake-up costs power - a CPU brought out of its idle state -
     /// beyond its CPU time).
     pub wakeups: u64,
+    /// The scheduling group it is in (K100, k100-proc-group-1): the
+    /// number of the group its own share sits in - the job, or the
+    /// group its starter handed it (`startup::GROUP`) - so that the
+    /// processes sharing one share show the same number. 0: in none,
+    /// at the top among the sessions. A number to show only: a group is
+    /// reached through a handle, never through this. Added as the last
+    /// word (WORDS 9 -> 10), as `wakeups` was: every program that asks
+    /// for the list is built with the kernel.
+    pub group: u64,
 }
 
 impl ProcessEntry {
-    pub const WORDS: usize = 9;
+    pub const WORDS: usize = 10;
     const RUNNING: u64 = i64::MIN as u64;
 
     pub fn to_words(&self) -> [u64; Self::WORDS] {
         let name = |half: usize| u64::from_le_bytes(self.name[half * 8..half * 8 + 8].try_into().unwrap());
-        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles, self.wakeups]
+        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles, self.wakeups, self.group]
     }
 
     pub fn from_words(w: [u64; Self::WORDS]) -> ProcessEntry {
@@ -3956,6 +3965,7 @@ impl ProcessEntry {
             threads: w[6],
             handles: w[7],
             wakeups: w[8],
+            group: w[9],
         }
     }
 
@@ -6908,8 +6918,10 @@ mod tests {
         let mut name = [0u8; 16];
         name[..7].copy_from_slice(b"cprimes");
         for exit_code in [None, Some(0), Some(-1), Some(i64::MAX)] {
-            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9, wakeups: 77 };
+            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9, wakeups: 77, group: 31 };
             assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
+            // The group is the last word, after wakeups (added last).
+            assert_eq!(entry.to_words()[9], 31);
         }
         assert_eq!(super::ProcessEntry::default().name(), "");
     }

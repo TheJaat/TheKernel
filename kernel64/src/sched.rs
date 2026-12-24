@@ -501,23 +501,48 @@ fn virtual_slice(priority: Priority) -> u64 {
 /// by every count on the way out: three busy processes in one group,
 /// each of two busy threads, move as one thread does, beside a group
 /// of one process of one thread.
-#[derive(Default)]
 pub struct Group {
     runnable: AtomicUsize,
     /// The group this one is part of, if any: fixed when it is made, so
     /// that the chain is read with no lock.
     parent: Option<Arc<Group>>,
+    /// Its number (K100, k100-proc-group-1): for showing which group a
+    /// process is in (process_list's `group`, /proc/PID/status's
+    /// `Group:`), never for reaching it - a group is reached only
+    /// through a handle. Given once, from 1 up, never given again while
+    /// the machine runs (a u64 does not wrap), so two processes showing
+    /// the same number are in the same group.
+    id: u64,
 }
+
+/// The next group's number (`Group::id`); 0 is never given: it means
+/// "in no group" (`Group::outer_id`).
+static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Group {
     pub fn new() -> Arc<Group> {
-        Arc::new(Group::default())
+        Arc::new(Group { runnable: AtomicUsize::new(0), parent: None, id: NEXT_GROUP_ID.fetch_add(1, SeqCst) })
     }
 
     /// A group inside `parent`. Made with nothing runnable: the parent
     /// counts it from its first runnable thread on.
     pub fn within(parent: &Arc<Group>) -> Arc<Group> {
-        Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()) })
+        Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()), id: NEXT_GROUP_ID.fetch_add(1, SeqCst) })
+    }
+
+    /// Its number: unique among the groups made since the machine
+    /// started, never 0.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The number of the group this one is in - 0 for none (at the
+    /// top, among the sessions). What a process's group is shown as: a
+    /// process's own group is its alone (made for it at its start), so
+    /// "which group is it in" is the one around that - the job, or the
+    /// group libc's posix_spawn made for it - which its fellows share.
+    pub fn outer_id(&self) -> u64 {
+        self.parent.as_ref().map_or(0, |parent| parent.id)
     }
 
     /// A new group beside this one: in the same parent, or at the top
@@ -6094,6 +6119,30 @@ mod tests {
         assert_eq!(services.runnable(), 2, "both processes counted in the group");
         let init = Group::new();
         assert!(init.sibling().parent().is_none(), "beside a top-level process is the top");
+    }
+
+    /// K100 (k100-proc-group-1): every group has its own number, never
+    /// 0; a process's group shows the number of the one around it, so
+    /// the processes of one job show the same, and one at the top
+    /// shows 0.
+    #[test]
+    fn a_processs_group_is_shown_by_the_number_of_the_one_around_it() {
+        let services = Group::new();
+        let job = Group::within(&services);
+        let (a, b) = (Group::within(&job), Group::within(&job));
+        let ids = [services.id(), job.id(), a.id(), b.id()];
+        assert!(ids.iter().all(|&id| id != 0), "0 is kept for none");
+        let unique: BTreeSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "each group its own number");
+        assert_eq!((a.outer_id(), b.outer_id()), (job.id(), job.id()), "one job's processes show one group");
+        assert_eq!(job.outer_id(), services.id());
+        assert_eq!(services.outer_id(), 0, "a group at the top is in none");
+        // A child handed no group goes beside its starter: in the same
+        // group, with a number of its own.
+        let child = a.sibling();
+        assert_eq!(child.outer_id(), job.id());
+        assert!(child.id() != a.id());
+        assert_eq!(services.sibling().outer_id(), 0);
     }
 
     /// K100: threads of many processes going runnable and not at once
