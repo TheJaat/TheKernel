@@ -12,7 +12,10 @@
 # the same requests by channel_call and by a send and a receive, which
 # must get the same answers and the same refusals; then channel_calls to
 # another program, ten a tick, for two seconds; and once more when
-# trace is done, untraced; then, traced again, `ipcbench calls replying`:
+# trace is done, untraced, and `ipcbench ways` (K251's two ways compared,
+# untraced: its calls to a server answering with channel_reply_receive
+# must not fall in the first trace's span, which checks that none of its
+# round trips were answered that way); then, traced again, `ipcbench calls replying`:
 # the same calls, the server answering each with channel_reply_receive
 # (K251), whose round trips trace takes apart as their own. This checks that the
 # answers were the same, that the calls ran, that trace saw them and took most of them
@@ -40,7 +43,7 @@ disk() { # disk FROM TO PROGRAM
     cp "$1" "$2" && "$TFSTOOL" put "$2" ipcbench "$3" > /dev/null || fail "cannot make $2"
 }
 # ~~ waits up to 90 s for the line just entered.
-STEPS="$(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == untraced ==') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'echo == replying ==') ret ~ $(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls replying') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
+STEPS="$(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == untraced ==') ret ~ $(keys 'with programs ipcbench calls') ret ~~ ~~ $(keys 'with programs ipcbench ways') ret ~~ ~~ $(keys 'echo == replying ==') ret ~ $(keys 'trace -s 4 -e 0 -c &') ret ~ $(keys 'with programs ipcbench calls replying') ret ~~ ~~ $(keys 'wait') ret ~~ ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 and AArch64 on 1 and 2 CPUs to take round trips apart (logs: $LOG.*)..."
 for cpus in 1 2; do
@@ -73,7 +76,8 @@ for arch in x86_64 aarch64; do
             || fail "$T: $(grep -a 'ipcbench: a call and a send' "$T.text" | head -1) (the fast way and the general one, K251)"
         # K251's step 2 and reply-and-receive: a message with a handle
         # straight to a waiting receiver and queued, and an answer by
-        # channel_reply_receive and by a send and a receive, alike.
+        # channel_reply_receive and by a send and a receive, alike
+        # (`ipcbench ways`, after the untraced calls).
         grep -aq '^ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals, a cycle through another channel and a receiver that cannot take the handles among them$' "$T.text" \
             || fail "$T: $(grep -aE 'ipcbench: (a request with a handle|the two ways)' "$T.text" | head -1) (one copy with handles, and channel_reply_receive, K251)"
         # Twice: traced, then with tracing off (the second, after the line
@@ -99,7 +103,9 @@ for arch in x86_64 aarch64; do
         # waiting) or cut by the span's ends.
         [ $(($2 * 2)) -ge "$1" ] || fail "$T: only $2 of $1 round trips taken apart"
         [ "$(grep -acE '^trace:   .* median +[0-9]+ ns, 99% +[0-9]+ ns$' "$T.text")" -eq 21 ] || fail "$T: not every step had its median"
-        # That server answers with a send and a receive: none the other way.
+        # That server answers with a send and a receive: none the other way
+        # (`ipcbench ways`, whose calls do go to a server replying and
+        # receiving, runs after this trace's span).
         grep -aq '^trace: of those taken apart, answered by channel_reply_receive: 0$' "$T.text" || fail "$T: $(grep -a 'trace: of those taken apart' "$T.text" | head -1) (the server sends and receives)"
         machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg}), $cpus CPU" || echo "AArch64 (emulated), $cpus CPU")
         HEAD="$HEAD $machine |"
