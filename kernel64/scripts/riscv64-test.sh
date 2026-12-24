@@ -23,6 +23,11 @@
 #   smp4      four: OpenSBI's boot hart need not be hart 0 (its lottery),
 #             so the boot hart's PLIC context is found by its place in
 #             the tree
+#   sv39      two harts without Sv48 or Sv57 (`-cpu rv64,sv48=false,
+#             sv57=false`, as SiFive's U74 and T-Head's C906): entry.rs's
+#             probe finds Sv48 missing and turns on Sv39, three levels,
+#             the second hart in the same mode; the same layout, and every
+#             check of the other boots (k169-sv39-1)
 #   disk      two harts and a virtio disk: blk drives it from user mode,
 #             through its PLIC line, and blkcheck checks it, twice
 #   init      no `noinit` (which the boots above are given): init starts,
@@ -86,7 +91,13 @@ boot() {
         return
     fi
     tr -d '\r' < "$log" > "$log.text"
-    if ! python3 - "$log.text" "$EXPECT" <<'CHECK'
+    # The sv39 boot says Sv39 and three levels where the others say Sv48
+    # and four (k169-sv39-1): the rest is the same.
+    expect=$EXPECT
+    if [ "$name" = sv39 ]; then
+        expect=$(printf '%s\n' "$EXPECT" | sed 's/^\[cpu\] Sv48 on$/[cpu] Sv39 on (3 levels; the tree agrees)/; s/^\[memory\] page tables of 4 levels (Sv48)$/[memory] page tables of 3 levels (Sv39)/')
+    fi
+    if ! python3 - "$log.text" "$expect" <<'CHECK'
 import sys
 text = open(sys.argv[1], errors="replace").read()
 at = 0
@@ -144,8 +155,9 @@ CHECK
     case $name in
     sbi-timer) grep -q "compared by the firmware (SBI)" "$log.text" || { echo "riscv64-test: $name: the timer was not set through the firmware"; failed=1; return; } ;;
     plain) grep -q "compared by the hart itself (Sstc)" "$log.text" || { echo "riscv64-test: $name: the timer was not Sstc's"; failed=1; return; } ;;
-    smp2 | smp4)
+    smp2 | smp4 | sv39)
         harts=${name#smp}
+        [ "$name" = sv39 ] && harts=2
         for want in "[smp] $harts harts awake" \
             "[smp] counting together: $harts harts reached ${harts}00000 of ${harts}00000 with a lock" \
             "[smp] $harts harts run threads"; do
@@ -164,6 +176,7 @@ boot plain
 boot sbi-timer -cpu rv64,sstc=false
 boot smp2 -smp 2
 boot smp4 -smp 4
+boot sv39 -smp 2 -cpu rv64,sv48=false,sv57=false
 # A virtio disk (rv-devices-1): found in the tree's places, driven by
 # blk through its PLIC line, checked by blkcheck - twice - on an image
 # of a known pattern, which must then be as the test leaves it.

@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
 use kernel64::memory::frame::FrameAllocator;
 use kernel64::paging::{Flags, PageSize, PageTables};
-use kernel64::riscv64::{index, pte, satp, BLOCK_SIZE, DEVICE_SLOTS, DEVICE_WINDOW, KERNEL_WINDOW, TEXT_OFFSET};
+use kernel64::riscv64::{index, pte, satp, Mode, BLOCK_SIZE, DEVICE_SLOTS, DEVICE_WINDOW, KERNEL_WINDOW, TEXT_OFFSET};
 
 use crate::mm;
 
@@ -92,10 +92,38 @@ pub fn supports_no_execute() -> bool {
     true
 }
 
-/// Sv48: four levels. (Sv57 would be five; QEMU's CPU has it, and the
-/// kernel's layout does not need it.)
+/// Never five: Sv48 or Sv39 (`mode`). (Sv57 would be five; QEMU's CPU
+/// has it, and the kernel's layout does not need it.)
 pub fn five_levels() -> bool {
     false
+}
+
+/// The paging mode entry.rs found (k169-sv39-1): `satp::MODE_SV48` or
+/// `MODE_SV39`, for every `satp` written from here on. Sv48 until
+/// `take_boot_mode` reads what the boot chose.
+static MODE: AtomicU64 = AtomicU64::new(satp::MODE_SV48);
+
+/// Reads the mode the boot tables were turned on in - entry.rs's probe
+/// left `satp` in the deepest mode the hart has, Sv48 or Sv39 - and
+/// makes it the kernel's: every `satp` written after, and, for Sv39,
+/// every tree made (`Format::use_three_levels`). The boot hart, first
+/// thing, before any tree is made; the other harts take it from there.
+pub fn take_boot_mode() -> Mode {
+    let value: u64;
+    // SAFETY: reading a register.
+    unsafe { asm!("csrr {}, satp", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    // entry.rs never gets here without one of the two (it stops first).
+    let mode = Mode::of_satp(value).expect("satp in neither Sv39 nor Sv48 after entry.rs's probe");
+    MODE.store(mode.bits(), Ordering::Relaxed);
+    if mode == Mode::Sv39 {
+        kernel64::paging::Format::use_three_levels();
+    }
+    mode
+}
+
+/// The kernel's paging mode (`take_boot_mode`).
+pub fn mode() -> Mode {
+    Mode::of_satp(MODE.load(Ordering::Relaxed)).unwrap_or(Mode::Sv48)
 }
 
 pub fn map_early_devices(tables: &mut PageTables, frames: &mut FrameAllocator) {
@@ -136,7 +164,7 @@ pub unsafe fn low_half_off() {}
 pub unsafe fn activate(root: u64) {
     // SAFETY: the caller's promise; the tree maps the kernel's half as
     // every tree does.
-    unsafe { asm!("csrw satp, {}", "sfence.vma", in(reg) satp::sv48(root, 0), options(nostack)) };
+    unsafe { asm!("csrw satp, {}", "sfence.vma", in(reg) satp::make(MODE.load(Ordering::Relaxed), root, 0), options(nostack)) };
 }
 
 /// How many ASID bits every hart started so far has (rv-asid-1): the
@@ -231,7 +259,7 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64)
         if forget {
             asm!("sfence.vma zero, {}", in(reg) u64::from(tag), options(nostack, preserves_flags));
         }
-        asm!("csrw satp, {}", in(reg) satp::sv48(root, tag), options(nostack));
+        asm!("csrw satp, {}", in(reg) satp::make(MODE.load(Ordering::Relaxed), root, tag), options(nostack));
     }
 }
 
@@ -369,12 +397,14 @@ pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
     let satp: u64;
     // SAFETY: reading a register.
     unsafe { asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack, preserves_flags)) };
-    // Canonical: bits 63-48 copies of bit 47.
-    if ((virt as i64) << 16 >> 16) as u64 != virt {
+    // In the mode satp says (Sv48 or Sv39, k169-sv39-1): canonical - the
+    // bits above its top one copies of it - and walked from its root.
+    let mode = Mode::of_satp(satp)?;
+    if !mode.canonical(virt) {
         return None;
     }
     let mut table = (satp & ((1 << 44) - 1)) << 12;
-    for level in (0..4).rev() {
+    for level in (0..mode.levels()).rev() {
         let at = PhysAddr::new(table + 8 * index(virt, level) as u64);
         // SAFETY: a table of the tree the hart uses, read through the
         // direct map (or, before it, the low mapping: offset 0).
@@ -403,7 +433,7 @@ pub fn flush(virt: u64) {
 }
 
 /// An address nothing else uses (2 MiB above the one selftest.rs has).
-const TEST_PAGE: u64 = 0xFFFF_D000_0020_0000;
+const TEST_PAGE: u64 = kernel64::riscv64::half::SELFTEST_PAGE + (2 << 20);
 static READ_ONLY: u64 = 0x0063_6F6E_7374;
 
 /// AArch64's checks (mmu.rs there), with the walk above for the CPU's

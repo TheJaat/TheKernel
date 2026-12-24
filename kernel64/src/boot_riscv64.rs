@@ -20,6 +20,9 @@ use crate::{arch, interrupts, logtap, mm, selftest, threads};
 extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     arch::mmu::set_load_address(loaded_at);
     arch::smp::set_boot_hart(hart);
+    // The mode entry.rs's probe chose (k169-sv39-1), before any tree is
+    // made: every satp and every new tree from here on in it.
+    let mode = arch::mmu::take_boot_mode();
 
     // The tree first, and silently: it says where the console is.
     let tree = arch::device_tree(device_tree).map(Tree::new);
@@ -48,7 +51,24 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         cpu.architecture,
         cpu.implementation
     );
-    kprintln!("[cpu] Sv48 on, the kernel loaded at {loaded_at:#x} and running at {:#x}", KERNEL_WINDOW + TEXT_OFFSET);
+    // The tree's mmu-type beside what the probe found: said, not obeyed
+    // (the probe is what the hart does; a tree can be wrong).
+    // (No heap yet: no format!, a word chosen from three.)
+    let (tree_says, said) = match machine.riscv.mmu {
+        Some(said) if said == mode => ("the tree agrees", None),
+        Some(said) => ("the probe decides; the tree says", Some(said)),
+        None => ("the tree names no mmu-type", None),
+    };
+    kprintln!(
+        "[cpu] {mode:?} on ({} levels; {tree_says}{}), the kernel loaded at {loaded_at:#x} and running at {:#x}",
+        mode.levels(),
+        match said {
+            Some(kernel64::riscv64::Mode::Sv39) => " Sv39",
+            Some(kernel64::riscv64::Mode::Sv48) => " Sv48",
+            None => "",
+        },
+        KERNEL_WINDOW + TEXT_OFFSET
+    );
 
     kprintln!();
     match &tree {
@@ -70,7 +90,18 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     kprintln!();
     let mut regions = [MemoryRegion::new(0, 0, MEMORY_RESERVED); Machine::MEMORY_MAX + Machine::RESERVED_MAX];
     let mut count = 0;
-    let usable = machine.memory().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_USABLE));
+    // Only memory the direct map holds (k169-sv39-1: RISC-V's half has
+    // 128 GiB of it, kernel64::riscv64::half): the rest is left out, and
+    // said.
+    const DIRECT: u64 = kernel64::riscv64::half::DIRECT_MAP_SIZE;
+    for range in machine.memory().iter().filter(|range| range.start.saturating_add(range.size) > DIRECT) {
+        kprintln!("[memory] {:#x}..{:#x}: past the {} GiB the direct map holds - not used", range.start.max(DIRECT), range.start + range.size, DIRECT >> 30);
+    }
+    let usable = machine
+        .memory()
+        .iter()
+        .filter(|range| range.start < DIRECT)
+        .map(|range| MemoryRegion::new(range.start, range.size.min(DIRECT - range.start), MEMORY_USABLE));
     let reserved = machine.reserved().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_RESERVED));
     for region in usable.chain(reserved) {
         regions[count] = region;
@@ -80,6 +111,8 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         Some(Ok(tree)) => device_tree..device_tree + u64::from(tree.header.total_size),
         _ => 0..0,
     };
+    // The tree is read again through the direct map, below.
+    assert!(tree_range.end <= DIRECT, "the device tree at {device_tree:#x} is past the {} GiB the direct map holds", DIRECT >> 30);
     let nodes = machine.nodes;
     // The firmware's random bytes in /chosen (boot-rng-1): taken, and
     // zeroed in the tree, now - `tree` and `machine` are read no more.

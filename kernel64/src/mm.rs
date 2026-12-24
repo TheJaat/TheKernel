@@ -18,6 +18,10 @@
 //!        0xFFFF_C000_0000_0000  the kernel heap, growing upward
 //!        0xFFFF_D800_0000_0000  kernel thread stacks, each with a guard
 //!        0xFFFF_E000_0000_0000  device registers (MMIO), uncached
+//!                               (RISC-V's four regions are smaller, in
+//!                               Sv39's upper half from
+//!                               0xFFFF_FFC0_0000_0000: riscv64::half,
+//!                               k169-sv39-1)
 //!        0xFFFF_FFFF_8000_0000  the kernel image: code read+execute,
 //!                               rodata read-only, data read/write -
 //!                               and an unmapped guard page below the
@@ -62,16 +66,44 @@ const GIB: u64 = 1024 * MIB;
 
 /// Where the kernel is linked to run (linker.ld, linker-aarch64.ld).
 pub const KERNEL_WINDOW: u64 = 0xFFFF_FFFF_8000_0000;
-pub const DIRECT_MAP: u64 = 0xFFFF_8000_0000_0000;
-pub const HEAP_START: u64 = 0xFFFF_C000_0000_0000;
-/// Kernel thread stacks, one slot each (see KernelStack).
-pub const STACKS_START: u64 = 0xFFFF_D800_0000_0000;
-/// Device registers, mapped uncached, one after another.
-pub const MMIO_START: u64 = 0xFFFF_E000_0000_0000;
+pub use half::{DIRECT_MAP, HEAP_START, MMIO_START, STACKS_START};
+
+/// The kernel's half on the PC, AArch64 and LoongArch: 48-bit addresses.
+#[cfg(not(target_arch = "riscv64"))]
+mod half {
+    pub const DIRECT_MAP: u64 = 0xFFFF_8000_0000_0000;
+    pub const HEAP_START: u64 = 0xFFFF_C000_0000_0000;
+    /// Kernel thread stacks, one slot each (see KernelStack).
+    pub const STACKS_START: u64 = 0xFFFF_D800_0000_0000;
+    /// Device registers, mapped uncached, one after another.
+    pub const MMIO_START: u64 = 0xFFFF_E000_0000_0000;
+    /// Where each region's room ends: the next one's start.
+    pub const HEAP_ROOM: u64 = STACKS_START - HEAP_START;
+    pub const STACKS_ROOM: u64 = MMIO_START - STACKS_START;
+    pub const MMIO_ROOM: u64 = super::KERNEL_WINDOW - MMIO_START;
+}
+
+/// RISC-V 64's (k169-sv39-1): Sv39's 256 GiB upper half, the same under
+/// Sv48 - the user's choice of one layout for every RISC-V machine
+/// (kernel64::riscv64::half says where each region is, and tests it).
+#[cfg(target_arch = "riscv64")]
+mod half {
+    pub use kernel64::riscv64::half::{DIRECT_MAP, HEAP_START, MMIO_START, STACKS_START};
+    pub const HEAP_ROOM: u64 = kernel64::riscv64::half::HEAP_SIZE;
+    pub const STACKS_ROOM: u64 = kernel64::riscv64::half::STACKS_SIZE;
+    pub const MMIO_ROOM: u64 = kernel64::riscv64::half::MMIO_SIZE;
+}
+
 const MMIO_SIZE: u64 = GIB;
 const HEAP_INITIAL: u64 = MIB;
 const HEAP_GROWTH: u64 = MIB;
 const HEAP_MAX: u64 = 256 * MIB;
+
+// What each region uses fits the room its CPU's half gives it - RISC-V's
+// is far smaller than the PC's (k169-sv39-1).
+const _: () = assert!(HEAP_MAX <= half::HEAP_ROOM);
+const _: () = assert!(STACK_SLOTS * STACK_SLOT <= half::STACKS_ROOM);
+const _: () = assert!(MMIO_SIZE <= half::MMIO_ROOM);
 
 pub static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
 pub static TABLES: IrqLock<Option<PageTables>> = IrqLock::new(None);

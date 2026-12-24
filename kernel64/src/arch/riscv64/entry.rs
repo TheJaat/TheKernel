@@ -13,7 +13,8 @@
 //!   1. zeroes `.bss`;
 //!   2. builds page tables that put the image where it was linked to
 //!      be, wherever it was loaded;
-//!   3. turns the MMU on (`satp`), jumps to the high addresses, sets a
+//!   3. turns the MMU on (`satp`) - Sv48 if the hart has it, else Sv39
+//!      (k169-sv39-1, below) - jumps to the high addresses, sets a
 //!      stack;
 //!   4. calls `kernel_main(device_tree, hart, loaded_at)`.
 //!
@@ -38,6 +39,11 @@
 //!           boot_gib_high[510] -> boot_mib_kernel: 2 MiB pages, the
 //!                                  image (from entry 1: TEXT_OFFSET)
 //!           boot_gib_high[511] -> boot_mib_device: empty; see mmu.rs
+//!
+//!   Sv39 (a hart without Sv48): three levels, one table fewer
+//!   satp  boot_gib_low        the same 1 GiB pages, and
+//!           boot_gib_low[510] -> boot_mib_kernel  (copied in)
+//!           boot_gib_low[511] -> boot_mib_device  (copied in)
 //! ```
 //!
 //! The low mapping is there for the instruction after `satp` is written,
@@ -45,6 +51,29 @@
 //! read the device tree and write its first real tables where they are.
 //! The kernel's own tables (mm.rs) have no low half: once they are in
 //! place, address 0 faults.
+//!
+//! # Sv48 or Sv39 (k169-sv39-1)
+//!
+//! Not every hart has Sv48: SiFive's U74 and T-Head's C906 and C910
+//! have Sv39 only, three levels. A `satp` write with a mode the hart
+//! lacks changes nothing (the privileged manual), and before this the
+//! MMU then stayed off and the jump to the high addresses faulted with
+//! no word said. So the mode is probed, as Linux does: `satp` is written
+//! with Sv48 and read back; if it did not stick, with Sv39; if that did
+//! not either, the hart has no MMU the kernel can use, and it says so
+//! through the firmware's console and stops.
+//!
+//! The same tables serve Sv39, one level up. Sv39's root entries are
+//! 1 GiB each - `boot_gib_low`'s shape - and the kernel's window and the
+//! device window are its entries 510 and 511, which in Sv48 are
+//! `boot_gib_high`'s. So the Sv39 root is `boot_gib_low` with those two
+//! entries copied in (only then: under Sv48 they would map the low
+//! GiBs 510 and 511 to the kernel). The image's GiB and the tree's must
+//! then be below 510 GiB physical; every board's memory is far lower.
+//!
+//! The value that stuck is kept in `boot_satp`, for the other harts,
+//! and mmu.rs reads the mode from `satp` (`take_boot_mode`). The layout
+//! is the same in both modes (kernel64::riscv64::half, abi::user_space).
 //!
 //! No break-before-make here, as AArch64 needs: RISC-V lets a mapping
 //! change straight to another, and `sfence.vma` makes the CPU forget the
@@ -54,7 +83,7 @@ use core::arch::global_asm;
 
 use crate::mm::STACK_SLOT;
 use kernel64::memory::addr::PAGE_SIZE;
-use kernel64::riscv64::{pte, satp, BLOCK_SIZE, KERNEL_REACH, KERNEL_WINDOW, TEXT_OFFSET};
+use kernel64::riscv64::{pte, satp, sbi, BLOCK_SIZE, KERNEL_REACH, KERNEL_WINDOW, TEXT_OFFSET};
 
 /// The boot stack: the slot less its guard page, which mm.rs leaves out
 /// of the kernel's tables (`__boot_stack_guard`), as on the other CPUs.
@@ -167,15 +196,55 @@ _start:
     addi    t3, t3, -1
     bnez    t3, 4b
 
-    // 3. The MMU on. The next instruction is fetched through the new
-    // tables already: the low mapping has it where it is.
+    // 3. The MMU on, in Sv48 if the hart has it. The next instruction
+    // is fetched through the new tables already: the low mapping has it
+    // where it is. A hart without Sv48 ignores the write (the manual:
+    // satp is WARL, and a mode it lacks leaves it unchanged - 0 here),
+    // and reads back something else.
     lla     t0, boot_root
     srli    t0, t0, 12
     li      t1, {sv48}
     or      t0, t0, t1
     sfence.vma
     csrw    satp, t0
+    csrr    t1, satp
+    beq     t1, t0, 5f
+
+    // No Sv48: Sv39, rooted at boot_gib_low. The image's GiB and the
+    // tree's must not be entries 510 or 511, which become the windows.
+    li      t2, 510
+    srli    t1, s3, 30
+    bgeu    t1, t2, .Lno_room
+    srli    t1, s2, 30
+    li      t3, 512
+    bgeu    t1, t3, 6f              // not mapped at all (as above)
+    bgeu    t1, t2, .Lno_room
+6:
+    // boot_gib_low[510], [511] = boot_gib_high[510], [511].
+    lla     t0, boot_gib_low
+    lla     t1, boot_gib_high
+    li      t2, 510 * 8
+    add     t0, t0, t2
+    add     t1, t1, t2
+    ld      t3, 0(t1)
+    sd      t3, 0(t0)
+    ld      t3, 8(t1)
+    sd      t3, 8(t0)
+    lla     t0, boot_gib_low
+    srli    t0, t0, 12
+    li      t1, {sv39}
+    or      t0, t0, t1
     sfence.vma
+    csrw    satp, t0
+    csrr    t1, satp
+    bne     t1, t0, .Lno_mmu
+5:
+    sfence.vma
+    // For the other harts (secondary_start): the mode and root that
+    // stuck. Written through the low mapping, read by them with their
+    // MMU still off: the same bytes.
+    lla     t1, boot_satp
+    sd      t0, 0(t1)
 
     // To the high addresses: the link address of `.Lhigh`, as data,
     // read relative to here.
@@ -204,6 +273,42 @@ _start:
     wfi
     j       .Lhang
 
+    // ---- no MMU the kernel can use: said, then stop ---------------------
+.Lno_mmu:
+    lla     a0, .Lno_mmu_text
+    j       .Lsay
+.Lno_room:
+    lla     a0, .Lno_room_text
+    // Through the firmware - there is no console yet. The SBI's debug
+    // console (DBCN, SBI 2.0: one call, the MMU off so the address is
+    // physical) if it has one, else the legacy console a byte at a time.
+.Lsay:
+    mv      s4, a0
+    mv      t0, a0
+7:  lbu     t1, 0(t0)
+    beqz    t1, 8f
+    addi    t0, t0, 1
+    j       7b
+8:  sub     a0, t0, s4
+    mv      a1, s4
+    li      a2, 0
+    li      a6, {dbcn_write}
+    li      a7, {dbcn}
+    ecall
+    beqz    a0, .Lhang
+9:  lbu     a0, 0(s4)
+    beqz    a0, .Lhang
+    li      a7, {legacy_putchar}
+    ecall
+    addi    s4, s4, 1
+    j       9b
+
+.Lno_mmu_text:
+    .asciz  "\r\nTheTaaJ: this hart has neither Sv48 nor Sv39 paging (satp kept neither): no MMU the kernel can use - stopped\r\n"
+.Lno_room_text:
+    .asciz  "\r\nTheTaaJ: Sv39 only, and the kernel or its device tree is at 510 GiB or above, where Sv39's boot tables put the kernel - stopped\r\n"
+    .balign 4
+
     // ---- another hart (smp.rs) ---------------------------------------
     // Started by the firmware (the SBI's HSM) at this physical address,
     // MMU off, its id in a0, the number smp.rs passed (unused) in a1.
@@ -214,10 +319,10 @@ _start:
 secondary_start:
     csrw    sie, zero
     csrci   sstatus, 2
-    lla     t0, boot_root
-    srli    t0, t0, 12
-    li      t1, {sv48}
-    or      t0, t0, t1
+    // The boot hart's satp - Sv48 or Sv39, whichever stuck on it: the
+    // harts of one machine have the same MMU.
+    lla     t0, boot_satp
+    ld      t0, 0(t0)
     sfence.vma
     csrw    satp, t0
     sfence.vma
@@ -253,6 +358,8 @@ boot_gib_low:       .skip {page_size}
 boot_gib_high:      .skip {page_size}
 boot_mib_kernel:    .skip {page_size}
 boot_mib_device:    .skip {page_size}
+    .balign 8
+boot_satp:          .skip 8
 
     .section .bss.boot_stack, "aw", @nobits
     .balign {stack_slot}
@@ -274,6 +381,10 @@ overflow_stack_top:
     valid = const pte::VALID,
     leaf = const pte::KERNEL_LEAF,
     sv48 = const satp::MODE_SV48,
+    sv39 = const satp::MODE_SV39,
+    dbcn = const sbi::DEBUG_CONSOLE,
+    dbcn_write = const sbi::DEBUG_CONSOLE_WRITE,
+    legacy_putchar = const sbi::LEGACY_PUTCHAR,
     page_size = const PAGE_SIZE,
     stack_slot = const STACK_SLOT,
     stack_size = const BOOT_STACK_SIZE,

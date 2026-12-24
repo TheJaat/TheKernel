@@ -1544,7 +1544,10 @@ pub const SIGNAL_STACK_MIN: u64 = 4096;
 /// is `DEFAULT` bytes, or what the program's PT_GNU_STACK header asks
 /// for - at least `MIN` and at most `MAX`, rounded up to whole pages.
 pub mod stack {
-    pub const TOP: u64 = 0x0000_7FFF_FFFF_0000;
+    /// `user_space::NATIVE.stack_top`: 128 TiB less 64 KiB on the PC,
+    /// AArch64 and LoongArch; 256 GiB less 64 KiB on RISC-V 64
+    /// (k169-sv39-1).
+    pub const TOP: u64 = crate::user_space::NATIVE.stack_top;
     /// The least stack a program gets when it asks for one: 64 KiB.
     pub const MIN: u64 = 64 << 10;
     /// The stack a program gets when it does not ask: 8 MiB, as on Linux.
@@ -3143,8 +3146,85 @@ pub fn decode(raw: u64) -> Result<u64, Error> {
 /// Most bytes one debug_write may carry.
 pub const DEBUG_WRITE_MAX: u64 = 4096;
 
-/// The highest user address + 1: the lower half of the address space.
-pub const USER_END: u64 = 0x0000_8000_0000_0000;
+/// The highest user address + 1: the lower half of the address space -
+/// `user_space::WIDE`'s on x86-64, AArch64 and LoongArch, and
+/// `user_space::SV39`'s on RISC-V 64 (k169-sv39-1).
+pub const USER_END: u64 = user_space::NATIVE.end;
+
+/// The shape of a program's half of the address space, per CPU (K169,
+/// k169-sv39-1). Both are here, whatever the build is for, so that the
+/// host's tests check the RISC-V numbers too.
+pub mod user_space {
+    /// Where a program's half ends and where its main stack ends.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Shape {
+        /// The highest user address + 1.
+        pub end: u64,
+        /// The main stack ends just below this (`stack::TOP`).
+        pub stack_top: u64,
+    }
+
+    /// 47 bits, 128 TiB: the lower half of four-level tables - x86-64's,
+    /// AArch64's (TTBR0, 48-bit), LoongArch's.
+    pub const WIDE: Shape = Shape { end: 0x0000_8000_0000_0000, stack_top: 0x0000_7FFF_FFFF_0000 };
+
+    /// 38 bits, 256 GiB: the lower half of Sv39, the one paging mode
+    /// every RV64 hart with an MMU has. The user's choice (2026-12-24,
+    /// k169-2's journal, option (a)): one layout for every RISC-V 64
+    /// machine, so a program sees the same addresses whether the kernel
+    /// found Sv39 or Sv48 at boot. Under Sv48 the root's entry 0 alone
+    /// holds it; boards whose cores lack Sv48 (SiFive's U74, T-Head's
+    /// C906 and C910) run the same programs unchanged.
+    pub const SV39: Shape = Shape { end: 0x0000_0040_0000_0000, stack_top: 0x0000_003F_FFFF_0000 };
+
+    /// The shape of the CPU this is built for.
+    pub const NATIVE: Shape = if cfg!(target_arch = "riscv64") { SV39 } else { WIDE };
+
+    // Checked in every build, for whatever CPU (the host's tests run on a
+    // PC only): RISC-V 64 has the 256 GiB half, every other CPU the
+    // numbers it had before k169-sv39-1.
+    const _: () = assert!(if cfg!(target_arch = "riscv64") {
+        crate::USER_END == 0x0000_0040_0000_0000 && crate::stack::TOP == 0x0000_003F_FFFF_0000
+    } else {
+        crate::USER_END == 0x0000_8000_0000_0000 && crate::stack::TOP == 0x0000_7FFF_FFFF_0000
+    });
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_wide_shape_is_what_it_always_was() {
+            // x86-64, AArch64 and LoongArch must not move (k169-sv39-1
+            // changes RISC-V only): the numbers before it, written out.
+            assert_eq!(WIDE.end, 0x0000_8000_0000_0000);
+            assert_eq!(WIDE.stack_top, 0x0000_7FFF_FFFF_0000);
+            if !cfg!(target_arch = "riscv64") {
+                assert_eq!(crate::USER_END, 0x0000_8000_0000_0000);
+                assert_eq!(crate::stack::TOP, 0x0000_7FFF_FFFF_0000);
+            }
+        }
+
+        #[test]
+        fn every_riscv_user_address_fits_sv39s_lower_half() {
+            // Sv39: bits 63-39 copy bit 38; the lower half is bit 38 clear.
+            assert_eq!(SV39.end, 1 << 38);
+            assert!(SV39.stack_top < SV39.end && (SV39.end - 1) >> 38 == 0);
+        }
+
+        #[test]
+        fn each_stack_ends_one_unmapped_page_group_below_the_end() {
+            // 64 KiB below the end, as on the PC: room for the largest
+            // page size (AArch64's 64 KiB, K205) between the stack and
+            // the end.
+            for shape in [WIDE, SV39] {
+                assert_eq!(shape.end - shape.stack_top, 64 << 10, "{shape:?}");
+                assert_eq!(shape.stack_top % (64 << 10), 0, "{shape:?}");
+                assert!(shape.stack_top - super::super::stack::MAX > 0, "{shape:?}");
+            }
+        }
+    }
+}
 
 /// Exit code the kernel records for a process it killed for a fault.
 pub const KILLED: i64 = -1000;

@@ -153,8 +153,9 @@ fn top_of_memory() {
     kprintln!("[selftest] top of memory: the highest free frame, at {:#x}, written and read back", frame.as_u64());
 }
 
-/// An address nothing else uses.
-const TEST_PAGE: u64 = 0xFFFF_D000_0000_0000;
+/// An address nothing else uses: between the heap and the stacks; on
+/// RISC-V in its smaller half's heap room (k169-sv39-1).
+const TEST_PAGE: u64 = if cfg!(target_arch = "riscv64") { kernel64::riscv64::half::SELFTEST_PAGE } else { 0xFFFF_D000_0000_0000 };
 
 fn paging() {
     mm::with_memory(|tables, frames| {
