@@ -17,11 +17,17 @@ impl InterruptController for LocalApic {
         "local APIC"
     }
 
-    /// None: every device on the PC TheTaaJ drives interrupts with a
-    /// message. The I/O APIC's inputs carry only the PS/2 keyboard and
-    /// mouse, which `platform` routes to their own vectors.
-    fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {
-        None
+    /// An I/O APIC input, `number` its global system interrupt (k165-1):
+    /// signalled as the MADT says where it says (an ISA override), else
+    /// an edge active high or a level active low (`platform::
+    /// wire_described`). A GSI already wired gives the line it has.
+    /// None for the kernel's own inputs (the PS/2 keyboard and mouse,
+    /// COM1), one no I/O APIC has, or no line left. PCI pins, whose
+    /// polarity the firmware's routing gives, still come through
+    /// `arch::wire_pci`, and the SCI through `platform::wire_isa` - all
+    /// three end in `platform::wire_gsi`.
+    fn wired(&self, number: u32, edge: bool) -> Option<&'static InterruptLine> {
+        platform::wire_described(number, edge)
     }
 
     /// A device line, its vector, and the message that raises it on
@@ -52,7 +58,7 @@ impl InterruptController for LocalApic {
     }
 
     /// A message is one event, and needs no switching off: nothing. A
-    /// wired line (`platform::wire_isa`, source = its GSI + 1) is
+    /// wired line (`platform::wire_gsi`, source = its GSI + 1) is
     /// switched on again at the I/O APIC.
     fn rearm(&self, source: u32) {
         if source != 0 {
