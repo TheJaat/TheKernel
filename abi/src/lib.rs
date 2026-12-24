@@ -803,6 +803,21 @@ pub mod call {
     /// what that wait returns; the wait also ends, Interrupted, as soon
     /// as a signal of `set` is held pending, so the caller takes again.
     pub const SIGNAL_TAKE: u64 = 105;
+    /// SCHED_GROUP_WEIGHT(group, weight) -> the weight it had (K100,
+    /// k100-weight-1): a group's weight, as Linux's cgroup `cpu.weight`:
+    /// the groups in one parent share its share in proportion to their
+    /// weights, sched::WEIGHT_DEFAULT (100) each unless set.
+    /// `weight` sched::WEIGHT_MIN to WEIGHT_MAX sets it, and needs WRITE
+    /// on the group's handle; 0 only reads it (no right needed).
+    /// InvalidArgument past WEIGHT_MAX, WrongType for a handle that is
+    /// not a group. WRITE is given only to the maker of a group inside a
+    /// group it holds (SCHED_GROUP_CREATE with a parent): it only shares
+    /// out a share it already holds the handle of. Never to a group
+    /// made beside its maker, nor to one handed over at a start
+    /// (startup::GROUP): a program cannot weigh itself up against its
+    /// fellows. 108: 106 (THROTTLE_STATES) and 107 (PORT_REPLY_RECEIVE)
+    /// are taken by other branches, not yet merged.
+    pub const SCHED_GROUP_WEIGHT: u64 = 108;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -925,7 +940,8 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = SIGNAL_TAKE;
+    /// (SCHED_GROUP_WEIGHT, 108: when 106 and 107 are merged, still 108.)
+    pub const LAST: u64 = SCHED_GROUP_WEIGHT;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -973,6 +989,34 @@ mod last_call_test {
         assert!(numbers.len() > 90, "only {} calls read: the parse is wrong", numbers.len());
         let highest = numbers.iter().copied().max().unwrap();
         assert_eq!(super::call::LAST, highest, "a call numbered {highest} exists: raise call::LAST to it");
+    }
+
+    /// k100-weight-1: no two calls share a number - SCHED_GROUP_WEIGHT
+    /// took 108 beside two branches' 106 and 107, so this catches a
+    /// merge that numbers two alike - and a group's weight
+    /// range is Linux's cpu.weight's, its default inside it, and its
+    /// widest fits the 32 bits above a group's count in the kernel.
+    #[test]
+    fn calls_have_numbers_of_their_own_and_weights_their_range() {
+        let source = include_str!("lib.rs");
+        let start = source.find("\npub mod call {").expect("the call module");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("the call module's end")];
+        extern crate std;
+        let mut seen = std::collections::BTreeMap::new();
+        for line in body.lines() {
+            let Some(rest) = line.trim().strip_prefix("pub const ") else { continue };
+            let Some((name, value)) = rest.split_once(": u64 = ") else { continue };
+            if let Ok(n) = value.trim_end_matches(';').parse::<u64>() {
+                if let Some(other) = seen.insert(n, name) {
+                    panic!("calls {other} and {name} are both {n}");
+                }
+            }
+        }
+        assert_eq!(seen.get(&108), Some(&"SCHED_GROUP_WEIGHT"));
+        use super::sched::{WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN};
+        assert_eq!((WEIGHT_MIN, WEIGHT_DEFAULT, WEIGHT_MAX), (1, 100, 10000));
+        const { assert!(WEIGHT_MAX < 1 << 31) };
     }
 }
 
@@ -1317,6 +1361,13 @@ pub mod sched {
     /// The most bytes call::SCHED_AFFINITY reads or writes: one bit for
     /// each CPU the kernel can have (256).
     pub const AFFINITY_BYTES: u64 = 32;
+
+    /// A group's weight (call::SCHED_GROUP_WEIGHT, K100): Linux's cgroup
+    /// `cpu.weight`'s default and range. Two groups of weight 200 and 100
+    /// in one parent get two thirds and one third of its share.
+    pub const WEIGHT_DEFAULT: u64 = 100;
+    pub const WEIGHT_MIN: u64 = 1;
+    pub const WEIGHT_MAX: u64 = 10000;
 
     pub const HIGHEST: i64 = -20;
     pub const LOWEST: i64 = 19;
