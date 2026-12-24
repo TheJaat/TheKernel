@@ -146,6 +146,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::HIBERNATE_SNAPSHOT => ipc::hibernate_snapshot(args[0]),
             call::IDLE_STATES => ipc::idle_states(args[0], args[1], args[2], args[3]),
             call::PERF_STATES => ipc::perf_states(args[0], args[1], args[2], args[3], args[4]),
+            call::THROTTLE_STATES => ipc::throttle_states(args[0], args[1], args[2], args[3]),
             call::HIBERNATE_RESTORE => ipc::hibernate_restore(args[0], args[1]),
             call::SUSPEND => crate::power::suspend(args[0], args[1], args[2]),
             call::KERNEL_DUMP => ipc::kernel_dump(args[0]),

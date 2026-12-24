@@ -63,6 +63,9 @@ has '^  running +[0-9]+ processes, [0-9]+ threads$' "sysinfo did not count the p
 # are no energy counters - a virtual machine on a PC, not read yet on
 # AArch64.
 has '^Power +profile balanced; no energy counters \((a virtual machine|not read on this architecture yet)\)$' "sysinfo did not show the power profile and the energy counters"
+# Temperature (K243, sysinfo-temp-1): the CPU's own sensors, as the
+# kernel reads them (THERMAL_INFO) - none in QEMU's CPUs, on either.
+has 'Temperature +no CPU sensor this system can read \(an emulator.s CPU, AMD.s, or AArch64.s\)$' "sysinfo did not show the CPU's temperature, or why there is none"
 has '^ADDRESS  ID         WHAT +DRIVER$' "lsdev did not show its columns"
 has '^[0-9]+ PCI functions, [0-9]+ with a driver running$' "lsdev did not count the functions"
 case "$ARCH:$OVMF" in

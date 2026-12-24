@@ -79,6 +79,7 @@ pub mod tscrate;
 pub mod energy;
 pub mod idle;
 pub mod perf;
+pub mod throttle;
 pub mod hibernate;
 pub mod thermal;
 pub mod hangs;
