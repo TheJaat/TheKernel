@@ -821,6 +821,36 @@ pub mod call {
     /// was ever taken; otherwise the MSR is left as the firmware set
     /// it). x86 only (UnknownCall elsewhere). 106.
     pub const THROTTLE_STATES: u64 = 106;
+    /// port_reply_receive(port, request, reply_end) - a server's answer,
+    /// and its wait on a port (K251, k251-port-1): channel_reply_receive
+    /// for a server that waits on many channels at once. In order, as
+    /// these calls would one after another: the answer sent on
+    /// `reply_end` (SEND; 0: none) as channel_send; the key the request
+    /// names armed again (`port_request::REARM`; the port's SEND), as
+    /// port_bind of that key once more to the same end would; the wait
+    /// on `port` (RECEIVE) for one ready key, as port_wait with room for
+    /// one; then, if the key was bound READY and the handle it was bound
+    /// with is still that same end in this process, with RECEIVE, its
+    /// message taken into the request's buffers as a channel_receive
+    /// with no wait would take it. `request` points at
+    /// PORT_REPLY_RECEIVE_REQUEST_WORDS u64s (`port_request` says each).
+    /// A send that fails writes 0 in the "sent" word and returns its
+    /// error, as channel_reply_receive's; an arming refused (no such
+    /// key: NotFound) returns its error after the answer went. Returns
+    /// as channel_receive when the message was taken (`port_request::
+    /// TAKEN` in the request's status word), else 0 with the key alone
+    /// (`port_request::KEY`): what the program then does is what it did
+    /// after port_wait - a receive of its own, which says why there was
+    /// no message to take (a closed peer, a buffer too small, another
+    /// thread was first). The answer wakes its caller as a send's does;
+    /// the message taken lends its sender's priority (K65), as a
+    /// receive's. Only through the handle the key was bound with, still
+    /// naming that end in this process (RECEIVE to take, the right
+    /// port_bind wanted to arm again); otherwise the key alone, or the
+    /// arming refused. Interrupted after the take's own test: the key
+    /// armed again, nothing taken. (107: 106 is THROTTLE_STATES, on
+    /// tstates-apply-1, K157.)
+    pub const PORT_REPLY_RECEIVE: u64 = 107;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -943,7 +973,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = THROTTLE_STATES;
+    pub const LAST: u64 = PORT_REPLY_RECEIVE;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -2925,6 +2955,35 @@ pub const CALL_REPLY_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 /// channel_call's, and the word the kernel writes 0 to if the answer was
 /// not sent.
 pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
+/// The u64s port_reply_receive's request is made of (K251,
+/// k251-port-1): `port_request` names them.
+pub const PORT_REPLY_RECEIVE_REQUEST_WORDS: usize = 12;
+/// port_reply_receive's request, word by word.
+pub mod port_request {
+    /// The answer: its data, length, handles' numbers and count, as
+    /// channel_call's request's first four.
+    pub const ANSWER: usize = 0;
+    /// The buffer for the next request, its capacity, and where its
+    /// handles' numbers go and how many may, as channel_call's next four.
+    pub const RECEIVE: usize = 4;
+    /// The port wait's deadline: a tick count, or wait::FOREVER.
+    pub const DEADLINE: usize = 8;
+    /// 1 from the program; 0 from the kernel if the answer was not sent
+    /// (its handles still the program's). As channel_reply_receive's.
+    pub const SENT: usize = 9;
+    /// In: the key to arm again, with REARM in FLAGS. Out: the key the
+    /// wait handed out.
+    pub const KEY: usize = 10;
+    /// In: REARM or 0. Out: TAKEN or KEY_ONLY.
+    pub const FLAGS: usize = 11;
+    /// In FLAGS: arm the key in KEY again before the wait.
+    pub const REARM: u64 = 1;
+    /// Out in FLAGS: the key's message was taken into the buffers; the
+    /// call returned as channel_receive does.
+    pub const TAKEN: u64 = 0;
+    /// Out in FLAGS: the key alone, nothing taken; the call returned 0.
+    pub const KEY_ONLY: u64 = 1;
+}
 /// Most handles in one message.
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
