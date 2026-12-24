@@ -5,10 +5,22 @@
 //!
 //!   reserve            the kernel's (K85, `mm::kernel_reserve`): programs
 //!                      never take it
-//!   2 x reserve        memory pressure (K86): caches give back
-//!   swap level         reclaim runs, and a swap page's first touch waits
-//!                      for it rather than take a frame
+//!   swap level         memory is short (`short`): the pressure signal
+//!                      (K86) is ready, so caches give back and stop
+//!                      growing; reclaim runs; and a swap page's first
+//!                      touch waits for it rather than take a frame
 //!   aim                what reclaim frees up to: the swap level + ABOVE
+//!
+//! **One level for all three (swap-stall-1).** swap-restart-1 raised
+//! reclaim's level to 3 x reserve and left the pressure signal at
+//! 2 x reserve. Between the two, reclaim took a swapping program's pages
+//! while the file service's block cache, which stops only on the signal,
+//! grew by the same pages: swapd's writes of them. Free frames never
+//! reached the aim, so reclaim ran after every system call, for good,
+//! and round 5's aarch64-swap-test crawled (40 pages a second to swap,
+//! fs's cache 45 MiB). So the signal is ready under the swap level too:
+//! caches give back where programs start to swap, as they did when both
+//! were 2 x reserve.
 //!
 //! The room between the swap level and the reserve is kept for what
 //! swap itself runs through. A program swapping waits at the swap level,
@@ -29,14 +41,15 @@
 //! reserve (3064 on 192 MiB), at a cost of about 5.5 MiB that programs
 //! there can use before they swap.
 //!
-//! **How it scales.** The margin above the pressure level is the reserve
+//! **How it scales.** The margin above 2 x reserve is the reserve
 //! again: a 32nd of what was free at boot, from 1 MiB up to 64 MiB. A
 //! bigger machine runs a bigger file service, with more open files and a
 //! bigger cache, and more programs whose pages wait. Its share stays
 //! 1/32. On small machines the margin has a floor, RESTART_FLOOR (4 MiB).
 //! Below about 128 MiB free, a 32nd is less than a restarted fs needs
 //! without its cache. fs-mount-mem-1 stops the cache growing at the
-//! pressure level, which leaves fs's image (about 360 frames), its heap,
+//! pressure signal (the swap level, swap-stall-1), which leaves fs's
+//! image (about 360 frames), its heap,
 //! and a write's whole-file block lists (about 240 frames at the peak)
 //! - rounded up to 4 MiB. At 192 MiB, where the user chose it, the floor
 //! does not apply: 3 x reserve exactly.
@@ -46,21 +59,29 @@ use crate::memory::addr::PAGE_SIZE;
 /// Frames above the swap level that a reclaim aims for.
 pub const ABOVE: usize = 256;
 
-/// The least margin between the pressure level and the swap level: 4 MiB
-/// of frames (above).
+/// The least margin between 2 x reserve and the swap level: 4 MiB of
+/// frames (above).
 pub const RESTART_FLOOR: usize = ((4u64 << 20) / PAGE_SIZE) as usize;
 
-/// The margin above the pressure level: the reserve again, at least
+/// The margin above 2 x reserve: the reserve again, at least
 /// RESTART_FLOOR.
 pub fn margin(reserve: usize) -> usize {
     reserve.max(RESTART_FLOOR)
 }
 
-/// Under this many free frames reclaim runs, and a swap page's first
-/// touch waits: 2 x reserve + the margin (3 x reserve when the reserve
-/// is the margin).
+/// Under this many free frames memory is short: the pressure signal is
+/// ready, reclaim runs, and a swap page's first touch waits. 2 x reserve
+/// + the margin (3 x reserve when the reserve is the margin).
 pub fn swap_level(reserve: usize) -> usize {
     reserve.saturating_mul(2).saturating_add(margin(reserve))
+}
+
+/// Whether `free` frames are short: under the swap level. The pressure
+/// signal's level (`pressure::low`) and reclaim's (`wanted`) both, so
+/// that no cache grows into frames reclaim is taking programs' pages to
+/// free (swap-stall-1).
+pub fn short(free: usize, reserve: usize) -> bool {
+    free < swap_level(reserve)
 }
 
 /// What reclaim frees up to: the swap level + ABOVE.
@@ -71,7 +92,7 @@ pub fn aim(reserve: usize) -> usize {
 /// Frames reclaim is to give back now: how far `free` is under the aim,
 /// once it is under the swap level; none above it.
 pub fn wanted(free: usize, reserve: usize) -> usize {
-    if free < swap_level(reserve) { aim(reserve) - free } else { 0 }
+    if short(free, reserve) { aim(reserve) - free } else { 0 }
 }
 
 #[cfg(test)]
@@ -93,15 +114,15 @@ mod tests {
         assert_eq!(aim(1404) - 1404, 3064);
     }
 
-    /// The pressure level, 2 x reserve, stays below the swap level by
-    /// at least the floor, and the aim is above the swap level: reclaim
+    /// 2 x reserve (the old level) stays below the swap level by at
+    /// least the floor, and the aim is above the swap level: reclaim
     /// that ran ends with free frames back above the level that starts it.
     #[test]
     fn the_levels_are_in_order_at_every_size() {
         for reserve in [0, 1, 255, 256, 1023, 1024, 1025, 1404, 4096, 16384, usize::MAX / 4] {
-            let pressure = reserve * 2;
-            assert!(swap_level(reserve) >= pressure + RESTART_FLOOR, "reserve {reserve}");
-            assert!(swap_level(reserve) >= pressure + reserve, "reserve {reserve}");
+            let old = reserve * 2;
+            assert!(swap_level(reserve) >= old + RESTART_FLOOR, "reserve {reserve}");
+            assert!(swap_level(reserve) >= old + reserve, "reserve {reserve}");
             assert_eq!(aim(reserve), swap_level(reserve) + ABOVE);
         }
         // No overflow at the top: saturates.
@@ -133,8 +154,25 @@ mod tests {
         // Under the old level (2 x reserve) too, and down to nothing free.
         assert_eq!(wanted(2 * reserve - 1, reserve), aim(reserve) - (2 * reserve - 1));
         assert_eq!(wanted(0, reserve), aim(reserve));
-        // Between the pressure level and the swap level: wanted now (hole
-        // B's room), where it was not before.
+        // Between 2 x reserve and the swap level: wanted now (hole B's
+        // room), where it was not before swap-restart-1.
         assert!(wanted(2 * reserve + 10, reserve) > 0);
+    }
+
+    /// swap-stall-1: memory is short - the pressure signal ready, caches
+    /// giving back - exactly where reclaim wants pages, at every size and
+    /// on both sides of the level. Apart (the signal at 2 x reserve, as
+    /// swap-restart-1 left it), fs's cache grew by every page reclaim
+    /// sent to swap, and reclaim never got to its aim.
+    #[test]
+    fn the_pressure_signal_and_reclaim_start_at_one_level() {
+        for reserve in [0, 1, 255, 1024, 1404, 1424, 4096, 16384] {
+            let level = swap_level(reserve);
+            for free in [0, reserve, 2 * reserve, 2 * reserve + 10, level.saturating_sub(1), level, level + 1, aim(reserve)] {
+                assert_eq!(short(free, reserve), wanted(free, reserve) > 0, "reserve {reserve}, free {free}");
+            }
+            assert!(short(2 * reserve, reserve), "reserve {reserve}: short at 2 x reserve");
+            assert!(!short(level, reserve), "reserve {reserve}: not short at the level");
+        }
     }
 }

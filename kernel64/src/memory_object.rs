@@ -476,6 +476,12 @@ impl Paged {
         self.changed.wake_all();
     }
 
+    /// Whether the pager's channel would take a STORE now (swap-stall-1):
+    /// looked at before a page is taken out of its mappings for one.
+    pub fn can_store(&self) -> bool {
+        crate::ipc::kernel_can_send(&self.pager)
+    }
+
     /// Sends the pager page `n`'s bytes, read from `frame`, before it is
     /// dropped (E5). False if the channel would not take them.
     pub fn store(&self, n: u64, frame: PhysAddr) -> bool {
