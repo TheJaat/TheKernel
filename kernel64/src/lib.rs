@@ -68,6 +68,7 @@ pub mod topology;
 pub mod vtd;
 pub mod xstate;
 pub mod waits;
+pub mod portreply;
 pub mod amdvi;
 pub mod iotables;
 pub mod irqtime;
