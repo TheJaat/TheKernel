@@ -12,11 +12,14 @@
 //!
 //! r21 is not saved: the LoongArch ABI reserves it, and nothing the
 //! kernel is built with uses it. The floating-point registers are not in
-//! the frame: the kernel is built soft-float, and no program runs here
-//! yet (the port contract's step 6) - so no thread has FP registers to
-//! keep, and `FpArea` holds nothing.
+//! the frame: the kernel is built soft-float, so only a program's are
+//! kept - in the thread's record, by `fp_leave` and `fp_enter`, as
+//! kernel64::loongarch64::fp decides (K170).
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
+
+use kernel64::loongarch64::csr;
+use kernel64::loongarch64::fp::{self, euen, Kept};
 
 /// The frame: eleven registers, and a word to keep it 16-aligned.
 const FRAME: u64 = 12 * 8;
@@ -163,18 +166,136 @@ pub fn save_thread_pointer() -> Option<u64> {
 /// None needed: it does nothing.
 pub unsafe fn load_thread_pointer(_value: u64) {}
 
-/// A thread's FP registers while it is not running: none yet (see
-/// above).
-#[derive(Default)]
-pub struct FpArea;
+// ---- the floating-point registers ----------------------------------------
 
-/// Nothing to keep: no thread here uses the FP registers.
-pub fn fp_leave(_area: &mut FpArea) {}
+/// A thread's FP registers while it is not running: f0-f31, the
+/// condition flags (one word) and fcsr0 (`fp::WORDS`), and whether they
+/// are kept at all. In the thread's record (threads.rs); never read
+/// until written.
+#[repr(C)]
+pub struct FpArea {
+    registers: [u64; fp::WORDS],
+    kept: Kept,
+}
 
-pub fn fp_enter(_area: &FpArea) {}
+impl Default for FpArea {
+    fn default() -> FpArea {
+        FpArea { registers: [0; fp::WORDS], kept: Kept::Nothing }
+    }
+}
 
-/// Never a first use to answer: the FPU is never turned on (EUEN.FPE
-/// stays 0), and a program's FP instruction is not run yet.
+global_asm!(
+    r#"
+    .section .text
+    // The only FP instructions in the kernel. Each runs with EUEN.FPE
+    // on (the callers see to it), or it would trap.
+    .global fp_save
+fp_save:                            // (area: *mut [u64; 34] = a0)
+    .irp        n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fst.d       $f\n, $a0, \n * 8
+    .endr
+    move        $t1, $zero
+    .irp        n, 7,6,5,4,3,2,1,0
+    slli.d      $t1, $t1, 8
+    movcf2gr    $t0, $fcc\n
+    or          $t1, $t1, $t0
+    .endr
+    st.d        $t1, $a0, {fcc}
+    movfcsr2gr  $t0, $fcsr0
+    st.d        $t0, $a0, {fcsr}
+    jr          $ra
+
+    .global fp_restore
+fp_restore:                         // (area: *const [u64; 34] = a0)
+    .irp        n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fld.d       $f\n, $a0, \n * 8
+    .endr
+    ld.d        $t1, $a0, {fcc}
+    .irp        n, 0,1,2,3,4,5,6,7
+    movgr2cf    $fcc\n, $t1
+    srli.d      $t1, $t1, 8
+    .endr
+    ld.d        $t0, $a0, {fcsr}
+    movgr2fcsr  $fcsr0, $t0
+    jr          $ra
+
+    .global fp_zero
+fp_zero:
+    .irp        n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    movgr2fr.d  $f\n, $zero
+    .endr
+    .irp        n, 0,1,2,3,4,5,6,7
+    movgr2cf    $fcc\n, $zero
+    .endr
+    movgr2fcsr  $fcsr0, $zero
+    jr          $ra
+"#,
+    fcc = const fp::FCC_WORD * 8,
+    fcsr = const fp::FCSR_WORD * 8,
+);
+
+extern "C" {
+    fn fp_save(area: *mut [u64; fp::WORDS]);
+    fn fp_restore(area: *const [u64; fp::WORDS]);
+    fn fp_zero();
+}
+
+/// Whether this CPU's FPU is on now (EUEN.FPE).
+fn fpu_on() -> bool {
+    let value: u64;
+    // SAFETY: reading a CSR changes nothing.
+    unsafe { asm!("csrrd {}, {euen}", out(reg) value, euen = const csr::EUEN, options(nomem, nostack, preserves_flags)) };
+    euen::fpu_on(value)
+}
+
+/// Turns this CPU's FPU on or off; the vector units stay off. Off makes
+/// every FP instruction trap; the kernel itself has none outside this
+/// file.
+pub fn set_fpu(on: bool) {
+    let value = if on { euen::FPE } else { 0 };
+    // SAFETY: only EUEN changes, which the kernel's code does not depend
+    // on (it has no FP instructions but the ones above).
+    unsafe { asm!("csrwr {}, {euen}", inout(reg) value => _, euen = const csr::EUEN, options(nomem, nostack)) };
+}
+
+/// The leaving thread's FP registers into its record if its FPU is on,
+/// then the FPU off. Called by the switch.
+pub fn fp_leave(area: &mut FpArea) {
+    let (save, kept) = fp::leave(fpu_on(), area.kept);
+    if save {
+        // SAFETY: the FPU is on, so the FP instructions run; the area
+        // is the leaving thread's, which this CPU still owns.
+        unsafe { fp_save(&raw mut area.registers) };
+    }
+    area.kept = kept;
+    set_fpu(false);
+}
+
+/// The arriving thread's FP registers back, with the FPU on, if it kept
+/// any; otherwise the FPU off, so that it cannot read what the last
+/// thread left.
+pub fn fp_enter(area: &FpArea) {
+    let (restore, on) = fp::arrive(area.kept);
+    if restore {
+        set_fpu(true);
+        // SAFETY: the FPU is on; the area is the arriving thread's,
+        // which this CPU now owns (threads.rs, rule 1).
+        unsafe { fp_restore(&raw const area.registers) };
+    }
+    set_fpu(on);
+}
+
+/// A program's FPD trap ("floating point disabled"): if the FPU is off,
+/// its first use of the FP registers - all zeroed, the flags and fcsr0
+/// too, the FPU on, and true: run the instruction again. False: not a
+/// use the kernel can answer.
 pub fn fp_first_use() -> bool {
-    false
+    if !fp::first_use(fpu_on()) {
+        return false;
+    }
+    set_fpu(true);
+    // SAFETY: the FPU is on; the registers zeroed are this CPU's, which
+    // nothing else uses while this thread runs.
+    unsafe { fp_zero() };
+    true
 }
