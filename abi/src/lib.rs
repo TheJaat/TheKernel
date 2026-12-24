@@ -5988,7 +5988,14 @@ pub mod audio {
     /// taken before is dropped. A sixth byte, as START's, asks for 24
     /// or 32 bits (sound-7), each sample in four bytes at their top -
     /// UNSUPPORTED if the card's input does not take it (ask for 16).
+    /// A seventh byte (K242, k242-voice-1) holds flags: `RECORD_ECHO`.
+    /// Five or six bytes mean no flags, as before; a flag the driver
+    /// does not know, or a driver from before them, is BAD_REQUEST.
     pub const RECORD: u8 = 6;
+    /// RECORD's seventh byte: what the card plays is taken out of what
+    /// it records - the echo of the speakers in the microphone
+    /// (`hda::echo`). Only the `audio` driver (HD Audio) does it.
+    pub const RECORD_ECHO: u8 = 1;
     /// Reply payload: what has been recorded since the last TAKE, as
     /// much as a message holds - nothing, if nothing new has come. A
     /// program takes at least once every third of a second (the ring),
