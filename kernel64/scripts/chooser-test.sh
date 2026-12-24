@@ -32,6 +32,9 @@
 #      the chooser told ABANDONED, a new one refused. A second session's
 #      chooser ending while it lives: its open choice Cancelled, the next
 #      refused, never the machine's chooser (TheJat-WSL's point 3).
+#      Then that chooser started again as the log-in does after a crash
+#      (k279-restart-1): SESSION_CHOOSER on the hold is taken for session
+#      2, and the window's next Ctrl+O reaches the new chooser.
 #   Then ann (the first user: an administrator) and bob are made, for
 #   the second boot's log-ins.
 #
@@ -186,6 +189,10 @@ logged '\[display\] session 2: its file chooser ended' "the display did not see 
 logged '\[choosecheck\] its chooser ended: the open choice cancelled' "the open choice was not cancelled when its chooser ended"
 logged '\[display\] window [0-9]+ asks for a file: refused, its session.s file chooser ended' "a choice after the chooser's end was not refused"
 logged '\[choosecheck\] its chooser ended: the next refused' "the window was not told its choice was refused"
+logged '\[display\] session 2: its file chooser started again: its windows choose through it' "the display did not take the session's chooser started again"
+logged '\[choosecheck\] its chooser started again: taken for session 2' "the log-in's new chooser was not answered with its session"
+logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 2' "a choice after the chooser was started again was not routed to it"
+logged '\[choosecheck\] the new chooser was given window [0-9]+.s choice' "the new chooser did not get the window's choice"
 logged '^useradd: ann is user 1000, an administrator' "ann was not made (an administrator) for the second boot"
 logged '^useradd: bob is user 1001' "bob was not made for the second boot"
 
