@@ -135,12 +135,12 @@ has "$LOG.3" '^\[power\] P-states: not handed over - the kernel cannot set this 
 # (THROTTLE_STATES), which checks it against the CPU and refuses it in
 # QEMU (a hypervisor; no clock modulation) - so power keeps _TPC's 75 %
 # as the speed cap (energy-cap-1's), and nothing is modulated.
-has "$LOG.3" '^\[power\] T-states of \\_SB_\.CPX0: 100% 4000 mW, 75% 3000 mW, 50% 2000 mW, 25% 1000 mW \(5 us\); control the CPU.s MSRs; _TPC 1: at most 75%$' "the processor's _TSS was not read"
-has "$LOG.3" '^\[power\] T-states: [0-9]+ of [0-9]+ processors have no _TSS$' "QEMU's processors (no _TSS) were not counted"
-has "$LOG.3" '^\[throttle\] a table refused: this CPU.s clock is not modulated through IA32_CLOCK_MODULATION here' "the kernel did not check the T-state table against the CPU"
-has "$LOG.3" '^\[power\] T-states: not handed over - the kernel cannot modulate this CPU.s clock .*; _TPC kept as the CPU.s speed cap$' "power did not hand the T-states to the kernel, or did not say the answer"
-has "$LOG.3" '^\[power\] thermal: the CPU capped at 75 % \(the firmware.s throttling limit \(_TPC\)\)$' "_TPC did not stay the speed cap when the kernel refused the T-states"
-text "$LOG.3" | grep -aq '^\[throttle\] every CPU' && fail "the kernel modulated the clock in a virtual machine"
+has "$LOG.3" '\[power\] T-states of \\_SB_\.CPX0: 100% 4000 mW, 75% 3000 mW, 50% 2000 mW, 25% 1000 mW \(5 us\); control the CPU.s MSRs; _TPC 1: at most 75%$' "the processor's _TSS was not read"
+has "$LOG.3" '\[power\] T-states: [0-9]+ of [0-9]+ processors have no _TSS$' "QEMU's processors (no _TSS) were not counted"
+has "$LOG.3" '\[throttle\] a table refused: this CPU.s clock is not modulated through IA32_CLOCK_MODULATION here' "the kernel did not check the T-state table against the CPU"
+has "$LOG.3" '\[power\] T-states: not handed over - the kernel cannot modulate this CPU.s clock .*; _TPC kept as the CPU.s speed cap$' "power did not hand the T-states to the kernel, or did not say the answer"
+has "$LOG.3" '\[power\] thermal: the CPU capped at 75 % \(the firmware.s throttling limit \(_TPC\)\)$' "_TPC did not stay the speed cap when the kernel refused the T-states"
+text "$LOG.3" | grep -aq '\[throttle\] every CPU' && fail "the kernel modulated the clock in a virtual machine"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
 has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"
@@ -238,13 +238,13 @@ STEPS="see~~:notify,at,24750 ~ $(keys 'poweroff') ret"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
 # Each read drains 1000: the first says 29000 (64 %), and the trip is
 # set where the reading next moves - under 60 %.
-has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 64%, 29000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the notifying battery was not read"
-has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 27000 mWh \(_BTP: the next step, 60%\)$' "power did not set the battery's trip (_BTP)"
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: FAKE1 at 64%, 29000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the notifying battery was not read"
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 27000 mWh \(_BTP: the next step, 60%\)$' "power did not set the battery's trip (_BTP)"
 # Under it (26000): the table's _BST notified - which it does only when
 # a trip was stored, so _BTP really was run - and power took it.
-has "$LOG.9" '^\[power\] battery: the firmware notifies a battery.s or an adapter.s change - read at once' "power did not take the battery's Notify"
-has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 57%, 26000 of 45000 mWh' "the battery under its trip was not read"
-has "$LOG.9" '^\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 24750 mWh \(_BTP: the next step, 55%\)$' "power did not set the next trip"
+has "$LOG.9" '\[power\] battery: the firmware notifies a battery.s or an adapter.s change - read at once' "power did not take the battery's Notify"
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: FAKE1 at 57%, 26000 of 45000 mWh' "the battery under its trip was not read"
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 24750 mWh \(_BTP: the next step, 55%\)$' "power did not set the next trip"
 set_at=$(grep -an 'notify at 27000 mWh' "$LOG.9" | head -1 | cut -d: -f1)
 told_at=$(grep -an 'the firmware notifies a battery' "$LOG.9" | head -1 | cut -d: -f1)
 [ -n "$set_at" ] && [ -n "$told_at" ] && [ "$set_at" -lt "$told_at" ] || fail "the battery notified before its trip was set"

@@ -135,10 +135,11 @@ for machine in pc q35; do
     # The power profile's disk choices reach the driver (device-idle-2,
     # init's half on device-idle-init-1): power sends the profile in
     # force on power.profile, init passes it to nvme as `options` - or,
-    # if nvme is not running yet, keeps it for its next start.
-    logged $machine '^\[power\] disks: the balanced profile.s choices \(nvme\.apst=100000 ahci\.lpm=med_power_with_dipm\) sent to init$' \
+    # if nvme is not running yet, keeps it for its next start. Matched
+    # anywhere in a line: it may come on a typed echo's line.
+    logged $machine '\[power\] disks: the balanced profile.s choices \(nvme\.apst=100000 ahci\.lpm=med_power_with_dipm\) sent to init$' \
         "power did not send the profile on power.profile"
-    logged $machine "^\\[init\\] power profile balanced: (the disk's driver \\(nvme\\) told nvme\\.apst=100000 ahci\\.lpm=med_power_with_dipm|kept for the disk drivers' next start)$" \
+    logged $machine "\\[init\\] power profile balanced: (the disk's driver \\(nvme\\) told nvme\\.apst=100000 ahci\\.lpm=med_power_with_dipm|kept for the disk drivers' next start)$" \
         "init did not take power's profile for the disk's driver"
     grep -aq 'no power.profile channel from init' "$LOG.$machine.text" && fail "$machine: power was not granted power.profile"
     # Not at the start of a line: the shell may echo the first key typed
