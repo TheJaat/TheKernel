@@ -5943,6 +5943,119 @@ pub mod audio {
     pub const VOLUME_GET: u8 = 11;
     pub const VOLUME_ALL: u8 = 0;
     pub const VOLUME_STREAM: u8 = 1;
+    /// The delay from a sample's arrival to its being heard (K239,
+    /// k239-lead-1): reply payload a `Latency`, `Latency::BYTES` long -
+    /// of the sound playing now, else of the last one. Answered by the
+    /// driver; the audio service passes it on. (Drivers from before it:
+    /// BAD_REQUEST.) Said by the `soundlag` command.
+    pub const LATENCY: u8 = 12;
+
+    /// LATENCY's answer. Times in microseconds.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Latency {
+        /// A sound is playing now: the numbers are of it; else of the
+        /// last one (all zero if there was none).
+        pub playing: bool,
+        /// How far ahead of the card the driver keeps the sound now.
+        pub lead: u32,
+        /// The longest that lead was in the sound (it grows after an
+        /// underrun, and steps back after steady playing).
+        pub lead_most: u32,
+        /// Underruns in the sound: the card caught up with what was fed.
+        pub underruns: u32,
+        /// How far ahead of the card the sound was as each piece of it
+        /// was taken: the least, the most and the average, and of how
+        /// many pieces (`ahead_count`, 0: none measured).
+        pub ahead_least: u32,
+        pub ahead_most: u32,
+        pub ahead_average: u32,
+        pub ahead_count: u32,
+    }
+
+    impl Latency {
+        pub const BYTES: usize = 29;
+
+        pub fn encode(&self) -> [u8; Latency::BYTES] {
+            let mut out = [0u8; Latency::BYTES];
+            out[0] = u8::from(self.playing);
+            let words = [self.lead, self.lead_most, self.underruns, self.ahead_least, self.ahead_most, self.ahead_average, self.ahead_count];
+            for (n, word) in words.iter().enumerate() {
+                out[1 + 4 * n..5 + 4 * n].copy_from_slice(&word.to_le_bytes());
+            }
+            out
+        }
+
+        /// Read untrusted (the answer is the driver's): exactly
+        /// `BYTES`, the first 0 or 1, the least not past the average nor
+        /// the average past the most when any were measured, all zero
+        /// when none were, and the lead not past its longest.
+        pub fn decode(bytes: &[u8]) -> Option<Latency> {
+            if bytes.len() != Latency::BYTES || bytes[0] > 1 {
+                return None;
+            }
+            let word = |n: usize| u32::from_le_bytes([bytes[1 + 4 * n], bytes[2 + 4 * n], bytes[3 + 4 * n], bytes[4 + 4 * n]]);
+            let l = Latency {
+                playing: bytes[0] == 1,
+                lead: word(0),
+                lead_most: word(1),
+                underruns: word(2),
+                ahead_least: word(3),
+                ahead_most: word(4),
+                ahead_average: word(5),
+                ahead_count: word(6),
+            };
+            let measured = if l.ahead_count == 0 {
+                l.ahead_least == 0 && l.ahead_most == 0 && l.ahead_average == 0
+            } else {
+                l.ahead_least <= l.ahead_average && l.ahead_average <= l.ahead_most
+            };
+            (measured && l.lead <= l.lead_most).then_some(l)
+        }
+    }
+
+    #[cfg(test)]
+    mod latency_tests {
+        use super::Latency;
+
+        fn some() -> Latency {
+            Latency { playing: true, lead: 10_000, lead_most: 30_000, underruns: 2, ahead_least: 4_000, ahead_most: 11_000, ahead_average: 8_000, ahead_count: 97 }
+        }
+
+        #[test]
+        fn a_latency_is_read_back_as_written() {
+            for l in [some(), Latency::default(), Latency { playing: false, ..some() }, Latency { lead: u32::MAX, lead_most: u32::MAX, ..some() }] {
+                let bytes = l.encode();
+                assert_eq!(Latency::decode(&bytes), Some(l));
+            }
+            let bytes = some().encode();
+            assert_eq!(bytes[0], 1);
+            assert_eq!(&bytes[1..5], &10_000u32.to_le_bytes());
+            assert_eq!(&bytes[25..29], &97u32.to_le_bytes());
+        }
+
+        #[test]
+        fn what_is_not_a_latency_is_refused() {
+            let bytes = some().encode();
+            assert_eq!(Latency::decode(&bytes[..28]), None, "short");
+            let mut long = [0u8; 30];
+            long[..29].copy_from_slice(&bytes);
+            assert_eq!(Latency::decode(&long), None, "long");
+            let mut flag = bytes;
+            flag[0] = 2;
+            assert_eq!(Latency::decode(&flag), None, "playing is 0 or 1");
+            for bad in [
+                Latency { lead: 30_001, ..some() },
+                Latency { ahead_least: 8_001, ..some() },
+                Latency { ahead_average: 11_001, ..some() },
+                Latency { ahead_count: 0, ..some() },
+                Latency { ahead_count: 0, ahead_least: 0, ahead_average: 0, ..some() },
+            ] {
+                assert_eq!(Latency::decode(&bad.encode()), None, "{bad:?}");
+            }
+            let none = Latency { ahead_count: 0, ahead_least: 0, ahead_average: 0, ahead_most: 0, ..some() };
+            assert_eq!(Latency::decode(&none.encode()), Some(none), "nothing measured");
+        }
+    }
 
     /// The setting the whole sound's volume is kept in (K237,
     /// volume-kept-1): settingsd's `audio.volume`, `LEVEL` or `LEVEL
