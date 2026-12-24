@@ -1815,6 +1815,20 @@ pub mod signal {
 
     pub const CONTEXT_SIZE: usize = 36 * 8;
     const _: () = assert!(core::mem::size_of::<Context>() == CONTEXT_SIZE && CONTEXT_SIZE % 16 == 0);
+    // The same place for every field on 32 bits as on 64 (K175): checked
+    // by every build, so building abi for i686, whose u64 is aligned to
+    // 4, proves it (`make check-i686`). Only the size and the places are
+    // the ABI; the alignment differs (4 on i686) and the kernel puts the
+    // context at a 16-byte boundary anyway.
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(offset_of!(Context, registers) == 0);
+        assert!(offset_of!(Context, sp) == 31 * 8);
+        assert!(offset_of!(Context, pc) == 32 * 8);
+        assert!(offset_of!(Context, flags) == 33 * 8);
+        assert!(offset_of!(Context, signal) == 34 * 8);
+        assert!(offset_of!(Context, reserved) == 35 * 8);
+    };
 
     /// How far below the interrupted stack pointer the context goes:
     /// x86_64's "red zone", 128 bytes a function may use below its stack
@@ -1869,6 +1883,19 @@ pub mod signal {
 
     pub const INFO_SIZE: usize = 32;
     const _: () = assert!(core::mem::size_of::<Info>() == INFO_SIZE && INFO_SIZE % 16 == 0);
+    // As Context's (K175). `status` follows four 4-byte fields, so it is
+    // at 16 whether an i64 is aligned to 8 or, on i686, to 4; a field
+    // added before it that is not a multiple of 8 would move it on one
+    // and not the other, and stop this build.
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(offset_of!(Info, signal) == 0);
+        assert!(offset_of!(Info, code) == 4);
+        assert!(offset_of!(Info, pid) == 8);
+        assert!(offset_of!(Info, uid) == 12);
+        assert!(offset_of!(Info, status) == 16);
+        assert!(offset_of!(Info, value) == 24);
+    };
 
     /// si_code's values, Linux's numbers.
     pub mod code {
@@ -2023,6 +2050,31 @@ pub mod signal {
             // The layout C sees: sp right after the 31 registers, then pc.
             assert_eq!(&bytes[31 * 8..32 * 8], &0x7fff_0000u64.to_le_bytes());
             assert_eq!(&bytes[32 * 8..33 * 8], &0x40_1234u64.to_le_bytes());
+        }
+
+        /// K175: the structures as they lie in memory are their encodings,
+        /// byte for byte - so a 32-bit program, whose layouts the build's
+        /// offset assertions pin to these, reads what the kernel wrote.
+        #[test]
+        fn the_memory_image_is_the_encoding() {
+            extern crate std;
+            let mut context = Context::zeroed();
+            for (n, register) in context.registers.iter_mut().enumerate() {
+                *register = 0x0101_0101_0101_0101 * (n as u64 + 1);
+            }
+            (context.sp, context.pc, context.flags, context.signal, context.reserved) = (32, 33, 34, 35, 36);
+            // SAFETY: Context is repr(C), all u64s: no padding to read.
+            let image = unsafe { core::slice::from_raw_parts((&raw const context).cast::<u8>(), CONTEXT_SIZE) };
+            assert_eq!(image, &context.to_bytes()[..]);
+
+            let info = Info { signal: 17, code: -6, pid: 0x0102_0304, uid: 5, status: -1, value: 0x1122_3344_5566_7788 };
+            // SAFETY: Info is repr(C) with no padding (the offsets above).
+            let image = unsafe { core::slice::from_raw_parts((&raw const info).cast::<u8>(), INFO_SIZE) };
+            let mut expected = std::vec::Vec::new();
+            for field in [&17u32.to_le_bytes()[..], &(-6i32).to_le_bytes(), &0x0102_0304u32.to_le_bytes(), &5u32.to_le_bytes(), &(-1i64).to_le_bytes(), &0x1122_3344_5566_7788u64.to_le_bytes()] {
+                expected.extend_from_slice(field);
+            }
+            assert_eq!(image, &expected[..]);
         }
 
         #[test]
@@ -3240,7 +3292,29 @@ pub fn encode(result: Result<u64, Error>) -> u64 {
     }
 }
 
-/// Unpacks RAX.
+/// How many arguments a system call has, after its number.
+pub const ARGUMENTS: usize = 6;
+
+/// A system call's arguments as a block in memory: how a 32-bit CPU
+/// passes them (K175), having too few registers for six u64s and a
+/// number. The number goes in one register, the block's address in
+/// another, and the answer - the same u64 as on a 64-bit CPU - comes
+/// back in a pair:
+///
+/// ```text
+///              instruction   number   the block's address   answer
+///   i686       int 0x80      eax      ebx                   edx:eax
+///   ARMv7      svc #0        r7       r0                    r1:r0
+///   RV32       ecall         a7       a0                    a1:a0
+/// ```
+///
+/// The kernel copies the block in and calls the same dispatch as the
+/// 64-bit CPUs, which take the six in registers. One ABI for both
+/// widths: every argument is a u64 either way, a pointer zero-extended.
+pub type Arguments = [u64; ARGUMENTS];
+const _: () = assert!(core::mem::size_of::<Arguments>() == 48);
+
+/// Unpacks RAX (on a 32-bit CPU, the register pair as one u64).
 pub fn decode(raw: u64) -> Result<u64, Error> {
     let signed = raw as i64;
     if signed < 0 {
