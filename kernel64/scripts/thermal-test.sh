@@ -7,7 +7,8 @@
 # the temperatures it chooses:
 #   boot 1: 70 °C - over the fan's trip (40) and passive cooling's (60),
 #           under critical (100): the fan switched on through its power
-#           resource, the CPU held at the saver profile (`profile` says);
+#           resource, the CPU held at the saver profile (`profile` says),
+#           and `sysinfo` shows the zone (sysinfo-thermal-1);
 #           with two empty SSDTs more, three in all - one handle for all
 #           of them (a handle each made 9, over a message's 8: no power
 #           service at all on such a machine);
@@ -28,7 +29,8 @@
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
 #           nothing answers there (0xFF), says so, does not hang, and
-#           the zone is unreadable; the shell still answers. (An EC
+#           the zone is unreadable; the shell still answers, and
+#           `sysinfo` says the zone cannot be read (sysinfo-thermal-1). (An EC
 #           that answers is host-tested: devices' acpi_ec, a simulated
 #           one.)
 #   boot 5: a GPE by the SCI (gpe-1). QEMU's q35 raises GPE 2 when a CPU
@@ -94,7 +96,7 @@ python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 
 python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
-STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
+STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.warm.aml -acpitable file=$LOG.empty.aml -acpitable file=$LOG.empty.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 180 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^\[acpi\] power: .*, 3 SSDTs' "the kernel did not hand the three SSDTs to power"
 [ "$(text "$LOG.1" | grep -ac '^\[power\] ACPI: SSDT loaded')" = 3 ] || fail "power did not load the three SSDTs from their one object"
@@ -103,6 +105,10 @@ has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C, critical 100\.0 °C
 has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - fan \\_SB_\.FAN0 on \(\\_SB_\.PFAN\._ON_\)$' "the fan was not switched on through its power resource"
 has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - passive cooling on: the CPU held at the saver profile$' "passive cooling did not start"
 has "$LOG.1" '^profile: saver \(held at the saver: a thermal zone asks for passive cooling\)' "the profile was not held at the saver"
+# sysinfo-thermal-1 (K243): `sysinfo` asks power (THERMAL, through
+# power.watch), which reads the zone then: its temperature and trips in
+# whole degrees, the trips the table gives (no _HOT in it).
+has "$LOG.1" '^  zone +\\_TZ_\.TZ00 70 °C; critical 100 °C, passive 60 °C$' "sysinfo did not show the thermal zone"
 
 echo "Booting with a zone over its critical trip (log: $LOG.2)..."
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.hot.aml" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
@@ -166,12 +172,15 @@ has "$LOG.3" 'powerwatch: power: on battery \(source 2\)$' "powerwatch was not t
 has "$LOG.3" 'powerwatch: battery: 66% \(battery 66\)$' "powerwatch was not told the charge"
 
 echo "Booting with an EC declared and none there (log: $LOG.4)..."
-STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~"
+STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.ec.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 180 > /dev/null 2> "$LOG.4.err"
 has "$LOG.4" '^\[acpi\] power: .*, EC 0x62/0x66 \(a PNP0C09 device: the PC.s ports\)' "the kernel did not hand the EC's ports"
 has "$LOG.4" '^\[power\] EC \\_SB_\.EC0_ at 0x62/0x66: nothing answers \(status 0xff\) - its regions are not read$' "power did not find the EC missing"
 has "$LOG.4" '^\[power\] thermal: \\_TZ_\.TZ00: its temperature cannot be read \(_TMP\)$' "the zone's EC-read temperature was not refused cleanly"
 has "$LOG.4" '^profile: ' "the shell did not answer after power's EC was found missing"
+# sysinfo-thermal-1: the zone whose _TMP reads the missing EC is said
+# unreadable, its trips all the same - and sysinfo is answered, not held.
+has "$LOG.4" '^  zone +\\_TZ_\.TZ00 not readable \(_TMP\); critical 100 °C, passive 60 °C$' "sysinfo did not say the zone's temperature cannot be read"
 
 echo "Booting for a GPE by the SCI: a CPU plugged in (log: $LOG.5)..."
 CPU_TYPE="${TAAJ_CPU:-qemu64}-x86_64-cpu"

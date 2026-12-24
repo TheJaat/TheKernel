@@ -4605,6 +4605,15 @@ pub mod power {
     /// descriptor register, GPIO pin and the controller's SCL counts; a
     /// count of 0 where there are none (or no ACPI).
     pub const I2C_HID: u8 = 14;
+    /// To power, number 15 (sysinfo-thermal-1, K243): "what do the
+    /// ACPI thermal zones say?" - THERMAL alone, with one handle, the
+    /// channel the answer goes on (power closes it after). Sent on
+    /// "power.watch", passed on by init as I2C_HID is. power reads each
+    /// zone's `_TMP`, `_CRT`, `_HOT` and `_PSV` when asked (no poll for
+    /// it); the answer is `devices::acpi_thermal::encode_zones`'s bytes
+    /// (protocols::power::ThermalZones), a count of 0 where there are
+    /// none (or no ACPI). For `sysinfo`.
+    pub const THERMAL: u8 = 15;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
