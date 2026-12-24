@@ -4475,6 +4475,15 @@ pub mod power {
     /// root ports; with none on the way, exactly ROUTE's answer after
     /// device::PIN_AT_ROOT.
     pub const ROUTE_PATH: u8 = 13;
+    /// To power, number 14 (i2c-hid-1, K220): "which HID-over-I2C
+    /// devices does the firmware describe?" - I2C_HID alone, with one
+    /// handle: the channel the answer goes on (power closes it after).
+    /// Sent on "power.watch", which init passes on as it passes WATCH.
+    /// The answer: `devices::i2c_hid::encode`'s bytes - each touchpad's
+    /// controller (PCI device and function), address, speed, HID
+    /// descriptor register, GPIO pin and the controller's SCL counts; a
+    /// count of 0 where there are none (or no ACPI).
+    pub const I2C_HID: u8 = 14;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -

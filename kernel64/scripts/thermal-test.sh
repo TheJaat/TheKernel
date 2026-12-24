@@ -91,6 +91,7 @@ python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fa
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
 python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
+python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
@@ -235,7 +236,7 @@ off=$(grep -n 'battery critical: 3% - switching off' "$LOG.8" | head -1 | cut -d
 
 echo "Booting on a battery that notifies at its trip (log: $LOG.9)..."
 STEPS="see~~:notify,at,24750 ~ $(keys 'poweroff') ret"
-DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml -acpitable file=$LOG.touchpad.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
 # Each read drains 1000: the first says 29000 (64 %), and the trip is
 # set where the reading next moves - under 60 %.
 has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: FAKE1 at 64%, 29000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the notifying battery was not read"
@@ -250,6 +251,14 @@ told_at=$(grep -an 'the firmware notifies a battery' "$LOG.9" | head -1 | cut -d
 [ -n "$set_at" ] && [ -n "$told_at" ] && [ "$set_at" -lt "$told_at" ] || fail "the battery notified before its trip was set"
 [ "$(text "$LOG.9" | grep -ac 'notify at 27000 mWh')" = 1 ] || fail "the same trip was set more than once"
 text "$LOG.9" | grep -aq '_BTP) failed' && fail "the battery's _BTP failed"
+# The same boot, a second SSDT (i2c-hid-1, K220): a touchpad on an I2C
+# controller at 00:15.1, as a laptop's firmware says it - found by power
+# with its address, speed, HID descriptor register, GPIO pin and the
+# controller's counts; the one switched off (TPD1) not. QEMU has no
+# such controller, so init starts no i2chid. Matched anywhere in a line.
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0 at 0x15, 400 kHz, on PCI 00:15\.1; HID descriptor at 0x20; GPIO pin 0x55; the firmware.s SCL counts$' "power did not find the firmware's touchpad"
+text "$LOG.9" | grep -aq 'I2C-HID: .*TPD1' && fail "power took the touchpad that is switched off"
+text "$LOG.9" | grep -aq '\[i2chid\]' && fail "i2chid ran on a machine with no I2C controller"
 
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
