@@ -84,6 +84,16 @@ has "$LOG.1" '^\[power\] suspend: ACPI mode, the button, [0-9]+ GPEs and the EC 
 # $disk` - blk for QEMU's virtio disk), never the word "disk" itself.
 has "$LOG.1" '^\[init\] woke from S3: restarted after the resume:.* (blk|ahci|nvme|disk)( |$)' "init did not restart the disk's driver"
 has "$LOG.1" 'suspend: slept [0-9]+ s, and back$' "the shell's suspend got no answer"
+# suspend-screen-1: the services restarted after the wake are init's
+# again, not given up - so the poweroff at the end stops them: the file
+# service (told to finish first) and the disk's driver, after the wake.
+woke_line=$(text "$LOG.1" | grep -aEn '\[init\] woke from S3: restarted after the resume:' | head -1 | cut -d: -f1)
+[ -n "$woke_line" ] || fail "init did not say what it restarted after the wake"
+for restarted in fs blk; do
+    stopped_line=$(text "$LOG.1" | grep -an "^\[init\] stopped $restarted\( \|$\)" | tail -1 | cut -d: -f1)
+    [ -n "$stopped_line" ] && [ "$stopped_line" -gt "$woke_line" ] \
+        || fail "init did not stop $restarted at the poweroff after the wake (left given up by the restart)"
+done
 # The screen after the wake (screen-after-wake-1, K158): QEMU's standard
 # VGA (bochs, qemu-boot.sh's -vga std) forgets its mode at the wake, a
 # reset. init asks the started-again bochs for the screen it had, bochs
