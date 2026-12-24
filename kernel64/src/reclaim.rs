@@ -2,9 +2,10 @@
 //!
 //! The kernel keeps a list of the paged objects (K88): their pages can
 //! always be asked of their pagers again, so they are what can be given
-//! back. When free frames fall under the pressure level (K86, twice the
-//! kernel's reserve), pages are taken from them until free frames are a
-//! little above it again:
+//! back. When free frames fall under the swap level (three times the
+//! kernel's reserve since swap-restart-1; it was the pressure level, K86,
+//! twice the reserve - `memory::reclaim_level` says why), pages are taken
+//! from them until free frames are a little above it again:
 //!
 //!   1. clean pages first: those of objects nothing maps writable (a
 //!      file's pages, say), which the pager can fill again as they were;
@@ -56,8 +57,6 @@ static STORED_SAID: AtomicBool = AtomicBool::new(false);
 /// Pages taken at most in one go: a system call's return is not held up
 /// for long.
 const BATCH: usize = 64;
-/// Frames above the pressure level a reclaim aims for.
-const ABOVE: usize = 256;
 
 /// A paged object is made (MEMORY_PAGED).
 pub fn paged_made(object: &Arc<MemoryObject>) {
@@ -72,12 +71,15 @@ pub fn any_paged() -> bool {
     PAGED_COUNT.load(Ordering::Relaxed) > 0
 }
 
-/// Frames to give back now: how far free frames are under the aim.
+/// Frames to give back now: how far free frames are under the aim, once
+/// they are under the swap level (`memory::reclaim_level`). That level is
+/// 3 x reserve, not the pressure level 2 x reserve as it was: hole B, the
+/// user's choice of 2026-12-24 (a wider margin, swap-restart-1). A
+/// program swapping now waits with twice the reserve and 256 frames
+/// still above the reserve, the room a restarted file service has to
+/// start in.
 fn wanted() -> usize {
-    mm::with_frames(|frames| {
-        let aim = frames.reserve().saturating_mul(2) + ABOVE;
-        if crate::pressure::low(frames.free_frames(), frames.reserve()) { aim.saturating_sub(frames.free_frames()) } else { 0 }
-    })
+    mm::with_frames(|frames| kernel64::memory::reclaim_level::wanted(frames.free_frames(), frames.reserve()))
 }
 
 /// After a system call: a batch given back, if memory is short.
