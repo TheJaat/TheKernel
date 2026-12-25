@@ -2,10 +2,12 @@
 # i686-test.sh - boots the 32-bit kernel (K175) in QEMU's PC, and checks
 # what it says.
 #
-#   usage: i686-test.sh KERNEL OUT
+#   usage: i686-test.sh KERNEL OUT [DISK]
 #
 # KERNEL is the ELF `make kernel-i686` makes, booted by QEMU's own
-# multiboot loader (`-kernel`); OUT a directory for the logs.
+# multiboot loader (`-kernel`); OUT a directory for the logs; DISK the
+# i686 disk (`make i686-disk`), booted from a copy - no disk boot
+# without it.
 #
 # The boots:
 #   checks  one CPU, `noinit`: the kernel's checks - memory, interrupts,
@@ -16,10 +18,16 @@
 #   init    no `noinit`: keeper and init start, with COM1's driver and
 #           the shell; a command is typed at the prompt, through QEMU's
 #           serial line, and its answer must come back
+#   disk    (k175-7) the i686 disk on a virtio disk and a virtio network
+#           card, both PCI functions the kernel hands to init: fs on the
+#           disk, an address from QEMU's DHCP, the power service's ACPI;
+#           `ls`, `cat welcome` and `primes 50` (a program from the disk)
+#           typed and answered, then `poweroff`, which must end QEMU
 set -eu
 
 KERNEL=$1
 OUT=$2
+DISK=${3:-}
 mkdir -p "$OUT"
 
 # The checks boot must say these, in this order.
@@ -121,8 +129,93 @@ init_boot() {
     echo "i686-test: init passed"
 }
 
+# Types `$1` at the prompt, then waits up to $3 seconds for a line
+# matching the regular expression $2 in the log.
+type_and_wait() {
+    printf '%s\r' "$1" >&3 2>/dev/null || true
+    waited=0
+    until grep -aq "$2" "$log" 2>/dev/null || [ $waited -ge "$3" ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+disk_boot() {
+    log=$OUT/disk.log
+    rm -f "$log" "$log.text"
+    keys=$OUT/disk.keys
+    copy=$OUT/disk-boot.img
+    cp "$DISK" "$copy"
+    rm -f "$keys"
+    mkfifo "$keys"
+    trap '' PIPE
+    qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel "$KERNEL" \
+        -drive file="$copy",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
+        -netdev user,id=n0 -device virtio-net-pci,netdev=n0 < "$keys" > "$log" 2>&1 &
+    qemu=$!
+    exec 3> "$keys"
+    waited=0
+    until grep -aq "taaj:/> \|KERNEL PANIC" "$log" 2>/dev/null || [ $waited -ge 300 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    # The address before the commands: net's line comes a little after
+    # the prompt.
+    waited=0
+    until grep -aq "^\[net\] this machine is " "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    type_and_wait 'ls' '^ *[0-9][0-9]*  welcome' 30
+    type_and_wait 'cat welcome' '^Hello from the host' 30
+    type_and_wait 'primes 50' '"primes" exited with code' 60
+    # The power service switches the machine off: QEMU ends by itself.
+    printf 'poweroff\r' >&3 2>/dev/null || true
+    waited=0
+    while kill -0 $qemu 2>/dev/null && [ $waited -lt 60 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    off=yes
+    if kill -0 $qemu 2>/dev/null; then
+        off=no
+        kill $qemu 2>/dev/null || true
+    fi
+    exec 3>&-
+    trap - PIPE
+    wait $qemu 2>/dev/null || true
+    rm -f "$keys" "$copy"
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "[pci] 00:03.0 1af4:1001 class 01.00.00" \
+        "functions handed to init, each with a handle" \
+        "[acpi] power: PM1a control 0x604" \
+        "[blk] virtio disk at 00:03.0" \
+        "[fs] ready: TaajFS on the disk" \
+        "[nic] virtio network card at 00:04.0" \
+        "[net] this machine is 10.0.2.15/24" \
+        "[power] ACPI: off is sleep type 0/0 (\\_S5)" \
+        "Hello from the host" \
+        "primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47" \
+        '"primes" exited with code 0' \
+        "[power] switching off: sleep type 0/0 into PM1 control (ACPI S5)"; do
+        grep -qF "$want" "$log.text" || { echo "i686-test: disk: missing: $want - see $log"; failed=1; return; }
+    done
+    grep -q '^ *[0-9][0-9]*  welcome$' "$log.text" || { echo "i686-test: disk: ls did not list welcome - see $log"; failed=1; return; }
+    if [ $off = no ]; then
+        echo "i686-test: disk: poweroff did not switch the machine off - see $log"
+        failed=1
+        return
+    fi
+    check_bad "$log.text" disk || { failed=1; return; }
+    echo "i686-test: disk passed (ls, cat, primes from the disk; DHCP; poweroff)"
+}
+
 checks_boot
 init_boot
+if [ -n "$DISK" ]; then
+    disk_boot
+fi
 
 if [ $failed -ne 0 ]; then
     exit 1

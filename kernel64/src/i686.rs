@@ -346,6 +346,34 @@ pub mod user {
     }
 }
 
+/// DMA on the 32-bit PC (k175-7): a PAE frame may be above 4 GiB, and
+/// a device that takes 32-bit addresses (most PCI devices, and every
+/// legacy virtio queue's 32-bit page number) cannot reach it. The frame
+/// allocator hands out only low memory (`W32.low_memory`, 1.25 GiB), so
+/// every frame it gives is reachable today; `reachable` is the check
+/// device.rs makes of each DMA run all the same, so that the day high
+/// memory is handed out (k175-8) a run above 4 GiB is refused, never
+/// given to a device to write somewhere else.
+pub mod dma {
+    use crate::memory::windows::W32;
+
+    /// The first address a 32-bit device cannot reach.
+    pub const LIMIT: u64 = 1 << 32;
+    const PAGE: u64 = 4096;
+
+    /// Whether every byte of `pages` pages from physical `start` is
+    /// below LIMIT (none at all is not a run: false).
+    pub fn reachable(start: u64, pages: u64) -> bool {
+        pages != 0 && pages.checked_mul(PAGE).and_then(|bytes| start.checked_add(bytes)).is_some_and(|end| end <= LIMIT)
+    }
+
+    // What the frame allocator may hand out is below the limit.
+    const _: () = assert!(match W32.low_memory {
+        Some(low) => low <= LIMIT,
+        None => false,
+    });
+}
+
 pub use user::{arguments, context_to_registers, entry_words, fault_signal, registers_to_context, ARGUMENTS_SIZE};
 
 #[cfg(test)]
@@ -354,6 +382,21 @@ mod tests {
     use super::*;
     use crate::memory::addr::{PhysAddr, VirtAddr};
     use crate::paging::{Format, PageSize, PageTables};
+
+    #[test]
+    fn dma_runs_must_end_at_4_gib_at_most() {
+        use super::dma::{reachable, LIMIT};
+        assert!(reachable(0x10_0000, 1));
+        assert!(reachable(LIMIT - 4096, 1), "the last page below 4 GiB");
+        assert!(reachable(0, LIMIT / 4096), "all of the first 4 GiB");
+        assert!(!reachable(LIMIT - 4096, 2), "a run across 4 GiB");
+        assert!(!reachable(LIMIT, 1), "the first page above");
+        assert!(!reachable(0x1_2345_6000, 1));
+        assert!(!reachable(0x1000, 0), "no pages is no run");
+        assert!(!reachable(u64::MAX - 4095, 1), "an end that overflows");
+        assert!(!reachable(0, u64::MAX / 2), "a size that overflows");
+        assert!(reachable(crate::memory::windows::LOW_MEMORY_32 - 4096, 1), "low memory's last page");
+    }
 
     #[test]
     fn the_argument_block_is_six_little_endian_words() {

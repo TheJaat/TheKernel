@@ -32,23 +32,37 @@ use crate::ipc::{self, Object};
 /// The PC's reset control register: writing 0x06 to it resets the
 /// whole machine ("hard reset", CPU and chipset). Every PC chipset
 /// since the 1990s has it.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const RESET_CONTROL: (u16, u8) = (0xCF9, 0x06);
 
 /// Reads the FADT and the DSDT, and sends init a "power" message with
 /// their ports and memory. Says why not, if it cannot.
 #[cfg(target_arch = "x86_64")]
 pub fn offer(to_init: &Object, rsdp: u64) {
+    offer_acpi(to_init, rsdp, &crate::mm::DirectMap);
+}
+
+/// The same on the 32-bit PC (k175-7), the firmware's tables read
+/// through `memory`: boot_i686.rs's reader, the direct map where it
+/// reaches and mappings of their own above low memory (with more than
+/// 1.25 GiB the tables are above it). S3 is x86_64's only, so no
+/// "sleep" message.
+#[cfg(target_arch = "x86")]
+pub fn offer(to_init: &Object, rsdp: u64, memory: &impl kernel64::acpi::PhysicalMemory) {
+    offer_acpi(to_init, rsdp, memory);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn offer_acpi(to_init: &Object, rsdp: u64, memory: &impl kernel64::acpi::PhysicalMemory) {
     use alloc::sync::Arc;
     use kernel64::acpi::{read_table, Acpi, Fadt};
 
     use crate::memory_object::MemoryObject;
 
-    let memory = crate::mm::DirectMap;
-    let found = Acpi::new(&memory, rsdp)
-        .and_then(|acpi| acpi.find(&memory, b"FACP"))
+    let found = Acpi::new(memory, rsdp)
+        .and_then(|acpi| acpi.find(memory, b"FACP"))
         .and_then(|table| Fadt::parse(&table))
-        .and_then(|fadt| Ok((fadt, read_table(&memory, fadt.dsdt)?)));
+        .and_then(|fadt| Ok((fadt, read_table(memory, fadt.dsdt)?)));
     let (fadt, dsdt) = match found {
         Ok((fadt, dsdt)) if &dsdt.signature() == b"DSDT" => (fadt, dsdt),
         Ok(_) => return kprintln!("[acpi] power: the FADT's DSDT is not a DSDT - no power control"),
@@ -56,6 +70,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     };
     let (reset_port, reset_value) = fadt.reset.unwrap_or(RESET_CONTROL);
     // For SUSPEND (suspend-1): the PM1 control ports and the FACS.
+    #[cfg(target_arch = "x86_64")]
     {
         use core::sync::atomic::Ordering;
         SLEEP_PM1A.store(fadt.pm1a_control, Ordering::Relaxed);
@@ -101,7 +116,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     // overflowed it on any laptop (5 to 15 SSDTs). The handle carries
     // READ and not WRITE (init's copy for `power` keeps no more).
     let read = Rights(abi::rights::READ | abi::rights::DUPLICATE | abi::rights::TRANSFER);
-    let ssdts: alloc::vec::Vec<_> = Acpi::new(&memory, rsdp).map(|acpi| acpi.find_all(&memory, b"SSDT")).unwrap_or_default();
+    let ssdts: alloc::vec::Vec<_> = Acpi::new(memory, rsdp).map(|acpi| acpi.find_all(memory, b"SSDT")).unwrap_or_default();
     let ssdts = &ssdts[..ssdts.len().min(PowerInfo::SSDTS_MAX)];
     let total: usize = dsdt.bytes.len() + ssdts.iter().map(|t| t.bytes.len()).sum::<usize>();
     let page = kernel64::memory::addr::PAGE_SIZE as usize;
@@ -132,7 +147,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     // blocks (gpe-1: the EC's and the firmware's events, by the SCI;
     // without them, polled). A typical laptop has room for all (8).
     let fits = |i: &PowerInfo| i.handles() <= abi::MESSAGE_HANDLES_MAX as usize;
-    let (ec_data, ec_command, ec_from) = embedded_controller(&memory, rsdp, &dsdt.bytes, ssdts);
+    let (ec_data, ec_command, ec_from) = embedded_controller(memory, rsdp, &dsdt.bytes, ssdts);
     let info = match ec_from {
         Some(_) if fits(&PowerInfo { ec_data, ec_command, ..info }) => PowerInfo { ec_data, ec_command, ..info },
         Some(_) => {
@@ -202,7 +217,9 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     }
     // S3 (suspend-1): a power handle, for SUSPEND, in a message of its
     // own - the description's 8 handles are full on a laptop (gpe-1).
-    // Only with a FACS: without one there is no waking vector.
+    // Only with a FACS: without one there is no waking vector. Not on
+    // the 32-bit PC (k175-7): its SUSPEND is not written.
+    #[cfg(target_arch = "x86_64")]
     if fadt.facs != 0 {
         match ipc::kernel_send(to_init, b"sleep", alloc::vec![(Object::Power, Rights::ALL)]) {
             Ok(()) => kprintln!("[acpi] power: S3 through the FACS at {:#x} - handed to init", fadt.facs),
@@ -217,8 +234,8 @@ pub fn offer(to_init: &Object, rsdp: u64) {
 /// no ECDT - the PC's 0x62 and 0x66, which `power` checks against the
 /// device's `_CRS` before it uses them (the kernel runs no AML).
 /// `(0, 0, None)` if there is no EC.
-#[cfg(target_arch = "x86_64")]
-fn embedded_controller(memory: &crate::mm::DirectMap, rsdp: u64, dsdt: &[u8], ssdts: &[kernel64::acpi::Table]) -> (u16, u16, Option<&'static str>) {
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn embedded_controller(memory: &impl kernel64::acpi::PhysicalMemory, rsdp: u64, dsdt: &[u8], ssdts: &[kernel64::acpi::Table]) -> (u16, u16, Option<&'static str>) {
     use kernel64::acpi::Acpi;
     if let Ok(ecdt) = Acpi::new(memory, rsdp).and_then(|acpi| acpi.find(memory, b"ECDT")) {
         // EC_CONTROL and EC_DATA: generic addresses at 36 and 48; space

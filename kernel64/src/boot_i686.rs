@@ -16,8 +16,10 @@
 //! init, with COM1 as the terminal (`start_init`): the services and the
 //! shell. With `noinit` on the command line the machine is switched off
 //! after the checks instead, through the FADT's PM1 registers; with
-//! `stay`, the boot thread ends and the idle thread keeps the CPU. The
-//! other CPUs are still to come.
+//! `stay`, the boot thread ends and the idle thread keeps the CPU.
+//! k175-7: the PCI functions handed to init (`devices::offer`, as on
+//! x86_64: the disk, the network card), and the power service's ACPI
+//! controls (`power::offer`).
 
 use core::arch::asm;
 use core::cell::RefCell;
@@ -152,7 +154,7 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
         threads::exit()
     }
     // The system (k175-5b-2): keeper and init, as on every machine.
-    if !start_init(loader.command_line()) {
+    if !start_init(loader.command_line(), &firmware, rsdp.unwrap_or(0)) {
         kprintln!("[kernel] switching the machine off");
         power_off()
     }
@@ -167,10 +169,14 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
 ///   2  COM1's interrupt line (ISA IRQ 4, the driver's: the kernel
 ///      writes its log polling, platform.rs)
 ///   3  COM1's eight ports, 0x3F8-0x3FF
-///   4  the channel of devices: the command line only, so far
+///   4  the channel of devices: the command line, then every PCI
+///      function (k175-7: `devices::offer`, as on x86_64 - the disk,
+///      the network card, the display), the power service's ACPI
+///      controls (`power::offer`, the FADT's ports and the AML), the
+///      log, the trace rings and the linker handle
 ///   5  the system handle
 /// False, and a line saying why, if IRQ 4 has no line.
-fn start_init(command_line: &str) -> bool {
+fn start_init(command_line: &str, firmware: &Firmware, rsdp: u64) -> bool {
     use alloc::sync::Arc;
     use alloc::vec;
 
@@ -192,6 +198,15 @@ fn start_init(command_line: &str) -> bool {
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
     }
+    // Every PCI function (k175-7), as on x86_64: init picks the
+    // drivers. No IOMMU on i686, so `enable` only opens the gate for
+    // bus mastering. DMA memory is the frame allocator's, all of it in
+    // low memory (below 1.25 GiB), so every device can reach it.
+    crate::devices::offer(&to_init);
+    if crate::iommu::enable() {
+        kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+    }
+    crate::power::offer(&to_init, rsdp, firmware);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
