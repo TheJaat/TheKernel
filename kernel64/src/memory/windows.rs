@@ -33,6 +33,14 @@
 //! keeps every frame (the page tables' root included, which PAE's CR3
 //! takes in 32 bits) below 4 GiB and below any CPU's MAXPHYADDR. On
 //! 64 bits `low_memory` is None and `low_part` changes nothing.
+//!
+//! **The RAM's base (K175, k175-rv32-1).** The direct map holds
+//! physical `ram_base..`, not `0..`: 0 on the PC and on ARMv7 (whose RAM
+//! at 1 GiB is low memory's last quarter), but RV32's `virt` has its RAM
+//! at 2 GiB, wholly above 1.25 GiB - none of it would be low memory.
+//! `WRV32` is W32 with the direct map starting at physical 0x8000_0000:
+//! the RAM is at the same virtual address as its physical one, and
+//! the physical offset (mm.rs's DIRECT_MAP) is 0.
 
 use core::ops::Range;
 
@@ -50,12 +58,15 @@ pub const BIG: u64 = 2 * MIB;
 pub struct Windows {
     /// Where the kernel's image is linked (linker.ld and the others).
     pub kernel_window: u64,
-    /// The direct map: physical address p at `direct_map + p`.
+    /// The direct map: physical address p at `direct_map + (p - ram_base)`.
     pub direct_map: u64,
+    /// The physical address the direct map starts at (K175): 0, but RV32's
+    /// 0x8000_0000, where `virt`'s RAM is.
+    pub ram_base: u64,
     /// The address space the direct map has, from `direct_map`.
     pub direct_map_size: u64,
-    /// Physical memory the frame allocator may be given: below this, or
-    /// all of it (None). Some only where the direct map cannot hold all
+    /// Physical memory the frame allocator may be given: from `ram_base`
+    /// to below this, or all of it (None). Some only where the direct map cannot hold all
     /// the memory a machine can have (32 bits).
     pub low_memory: Option<u64>,
     pub heap: u64,
@@ -77,6 +88,7 @@ pub struct Windows {
 pub const W64: Windows = Windows {
     kernel_window: 0xFFFF_FFFF_8000_0000,
     direct_map: 0xFFFF_8000_0000_0000,
+    ram_base: 0,
     // Up to the heap: 64 TiB.
     direct_map_size: 0xFFFF_C000_0000_0000 - 0xFFFF_8000_0000_0000,
     low_memory: None,
@@ -99,6 +111,7 @@ pub const W32: Windows = Windows {
     // The image is in the direct map, as Linux's PAGE_OFFSET.
     kernel_window: 0x8000_0000,
     direct_map: 0x8000_0000,
+    ram_base: 0,
     direct_map_size: LOW_MEMORY_32,
     low_memory: Some(LOW_MEMORY_32),
     heap: 0xD000_0000,
@@ -112,10 +125,18 @@ pub const W32: Windows = Windows {
     end: 0xFFC0_0000,
 };
 
+/// RV32's (K175, k175-rv32-1): W32 over QEMU `virt`'s RAM, at 2 GiB -
+/// low memory is physical 0x8000_0000..0xD000_0000, at the same virtual
+/// addresses. The kernel image, loaded at 0x8040_0000, is linked there.
+pub const RAM_BASE_RV32: u64 = 0x8000_0000;
+pub const WRV32: Windows = Windows { ram_base: RAM_BASE_RV32, low_memory: Some(RAM_BASE_RV32 + LOW_MEMORY_32), ..W32 };
+
 #[cfg(target_pointer_width = "64")]
 pub const NATIVE: Windows = W64;
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(target_pointer_width = "32", not(target_arch = "riscv32")))]
 pub const NATIVE: Windows = W32;
+#[cfg(target_arch = "riscv32")]
+pub const NATIVE: Windows = WRV32;
 
 impl Windows {
     /// The windows by name, low to high (the image's own window last
@@ -133,22 +154,31 @@ impl Windows {
     /// The part of physical `range` the frame allocator may have and the
     /// direct map holds: all of it where there is no low-memory limit
     /// (64 bits: the range given back as it is, empty or not), else the
-    /// part below `low_memory`, None if nothing is.
+    /// part from `ram_base` to below `low_memory`, None if nothing is.
     pub fn low_part(&self, range: Range<u64>) -> Option<Range<u64>> {
         match self.low_memory {
             None => Some(range),
             Some(limit) => {
+                let start = range.start.max(self.ram_base);
                 let end = range.end.min(limit);
-                (range.start < end).then_some(range.start..end)
+                (start < end).then_some(start..end)
             }
         }
     }
 
-    /// How many bytes of `ranges` are above low memory: what mm.rs
-    /// leaves out, and says so.
+    /// The physical offset: physical p is at virtual p plus this
+    /// (mm.rs's DIRECT_MAP; wrapping: 0 for RV32, whose RAM is where it
+    /// is).
+    pub const fn offset(&self) -> u64 {
+        self.direct_map.wrapping_sub(self.ram_base)
+    }
+
+    /// How many bytes of `ranges` are above low memory (or below the
+    /// RAM's base): what mm.rs leaves out, and says so.
     pub fn above_low_memory(&self, ranges: impl Iterator<Item = Range<u64>>) -> u64 {
         let Some(limit) = self.low_memory else { return 0 };
-        ranges.map(|r| r.end.saturating_sub(r.start.max(limit))).sum()
+        let base = self.ram_base;
+        ranges.map(|r| r.end.saturating_sub(r.start.max(limit)) + r.end.min(base).saturating_sub(r.start)).sum()
     }
 
     /// Whether the windows are sound on a CPU whose kernel half is
@@ -175,7 +205,7 @@ impl Windows {
         }
         let low_fits = match self.low_memory {
             None => true,
-            Some(low) => low <= self.direct_map_size && low % BIG == 0,
+            Some(low) => low > self.ram_base && low - self.ram_base <= self.direct_map_size && low % BIG == 0 && self.ram_base % BIG == 0,
         };
         low_fits && self.kernel_window >= half && self.heap_size > 0 && self.stacks_size > 0 && self.mmio_size > 0
     }
@@ -216,11 +246,12 @@ impl Windows {
     pub fn map_direct(&self, tables: &mut PageTables, frames: &mut impl FrameSource, range: Range<u64>, flags: Flags, skip: u64) {
         const STEP: u64 = 2 * 1024 * 1024;
         let Some(range) = self.low_part(range) else { return };
-        let big = PageSize::Size2M.bytes();
+        // The tree's big page: 4 MiB with Sv32 (K175).
+        let big = tables.format().covers(2);
         let end = align_up(range.end, STEP);
         let mut physical = align_down(range.start, STEP);
         while physical < end {
-            let virt = VirtAddr::new(self.direct_map + physical);
+            let virt = VirtAddr::new(physical.wrapping_add(self.offset()));
             if physical % big == 0 && physical + big <= end {
                 match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
                     Ok(()) => {
@@ -241,7 +272,7 @@ impl Windows {
             // Pages, to the next big page's boundary or the end.
             let stop = align_up(physical + 1, big).min(end);
             while physical < stop {
-                let virt = VirtAddr::new(self.direct_map + physical);
+                let virt = VirtAddr::new(physical.wrapping_add(self.offset()));
                 if virt.as_u64() != align_down(skip, PAGE_SIZE) {
                     match tables.map(virt, PhysAddr::new(physical), PageSize::Size4K, flags, frames) {
                         Ok(()) | Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => {}
@@ -256,6 +287,7 @@ impl Windows {
 
 const _: () = assert!(W64.sound(0xFFFF_8000_0000_0000));
 const _: () = assert!(W32.sound(0x8000_0000));
+const _: () = assert!(WRV32.sound(0x8000_0000));
 
 #[cfg(test)]
 mod tests {
@@ -351,6 +383,50 @@ mod tests {
                 assert!(low.end.next_multiple_of(BIG) <= W32.direct_map_size);
             }
         }
+    }
+
+    #[test]
+    fn rv32s_direct_map_starts_at_its_ram() {
+        // W32 but for where the direct map's memory starts.
+        assert_eq!(Windows { ram_base: 0, low_memory: Some(LOW_MEMORY_32), ..WRV32 }, W32);
+        assert_eq!((W32.offset(), WRV32.offset(), W64.offset()), (0x8000_0000, 0, 0xFFFF_8000_0000_0000));
+        // virt's -m 1G: all of it low memory; below the RAM, nothing.
+        assert_eq!(WRV32.low_part(0x8000_0000..0xC000_0000), Some(0x8000_0000..0xC000_0000));
+        assert_eq!(WRV32.low_part(0x8000_0000..0x1_8000_0000), Some(0x8000_0000..0xD000_0000), "cut at 1.25 GiB of RAM");
+        assert_eq!(WRV32.low_part(0x1000..0x8000_0000), None, "below the RAM");
+        assert_eq!(WRV32.low_part(0x7FFF_F000..0x8000_1000), Some(0x8000_0000..0x8000_1000));
+        assert_eq!(WRV32.above_low_memory([0x8000_0000..0x1_0000_0000].into_iter()), 0x1_0000_0000 - 0xD000_0000);
+        assert_eq!(WRV32.above_low_memory([0x7000_0000..0x8000_1000].into_iter()), 0x1000_0000, "below the base");
+        assert!(!Windows { ram_base: 0x8010_0000, ..WRV32 }.sound(0x8000_0000), "the base off a big page");
+        assert!(!Windows { low_memory: Some(0x8000_0000), ..WRV32 }.sound(0x8000_0000), "no low memory");
+        assert!(!Windows { low_memory: Some(0xD040_0000), ..WRV32 }.sound(0x8000_0000), "more than the direct map holds");
+    }
+
+    #[test]
+    fn rv32s_direct_map_is_its_ram_where_it_is() {
+        use crate::paging::Format;
+        let mut frames = Frames { pages: (0..32).map(|_| Page([0; 512])).collect(), next: 1 };
+        let base = frames.pages.as_ptr() as u64;
+        // SAFETY: every table in `frames`, at its base.
+        let mut tables = unsafe { PageTables::new_in(&mut frames, base, Format::Sv32) }.unwrap();
+        // The image's pages first, at 0x8040_0000 (as mm.rs does), then
+        // virt's 1 GiB with OpenSBI's 256 KiB at its start.
+        let image = 0x8040_0000u64;
+        for virt in (image..image + 0x2_0000).step_by(4096) {
+            tables.map(VirtAddr::new(virt), PhysAddr::new(virt), PageSize::Size4K, Flags::GLOBAL, &mut frames).unwrap();
+        }
+        let flags = Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE;
+        WRV32.map_direct(&mut tables, &mut frames, 0x8000_0000..0xC000_0000, flags, 0);
+        WRV32.map_direct(&mut tables, &mut frames, 0x1000_0000..0x1000_1000, flags, 0);
+        let at = |virt: u64| tables.translate(VirtAddr::new(virt));
+        assert_eq!(at(0x8000_0000).map(|t| (t.physical.as_u64(), t.page_size)), Some((0x8000_0000, 4 << 20)), "a megapage");
+        assert_eq!(at(0xBFFF_FFF8).map(|t| t.physical.as_u64()), Some(0xBFFF_FFF8));
+        let code = at(image + 0x1000).unwrap();
+        assert!(!code.flags.contains(Flags::WRITABLE) && code.page_size == 4096, "the image's page kept");
+        assert_eq!(at(image + 0x2_0000).map(|t| (t.physical.as_u64(), t.page_size)), Some((image + 0x2_0000, 4096)), "around the image");
+        assert_eq!(at(0xC000_0000), None, "past the RAM");
+        assert_eq!(at(0x1000_0000), None, "a device below the RAM is not in the direct map");
+        assert_eq!(at(0x9000_0000), Some(crate::paging::Translation { physical: PhysAddr::new(0x9000_0000), flags: flags | Flags::PRESENT | Flags::HUGE, page_size: 4 << 20 }));
     }
 
     // ---- the direct map with the image inside it (k175-5b-1) ----------

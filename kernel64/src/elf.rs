@@ -426,6 +426,16 @@ pub const EM_SPARCV9: u16 = 43;
 pub const EM_386: u16 = 3;
 /// ARMv7-A (K175, k175-armv7-1): an ELF32 file too.
 pub const EM_ARM: u16 = 40;
+/// RV32's programs (K175, k175-rv32-1): not an ELF number but the
+/// kernel's name for an ELF32 file of EM_RISCV - RISC-V's two widths
+/// share the one number, and the class says which. What a loader asks
+/// for; the file says EM_RISCV (`file_machine`).
+pub const EM_RISCV32: u16 = 0x8000 | EM_RISCV;
+
+/// The number a file for `machine` has in its header.
+const fn file_machine(machine: u16) -> u16 {
+    if machine == EM_RISCV32 { EM_RISCV } else { machine }
+}
 /// RISC-V's e_flags say the float ABI the file was built for (bits 1-2)
 /// and whether it is RV64E, with 16 registers (bit 3). TheTaaJ's
 /// programs are lp64d (hardfloat-1, K169): doubles passed in the FP
@@ -465,6 +475,8 @@ pub const NATIVE_MACHINE: u16 = EM_LOONGARCH;
 pub const NATIVE_MACHINE: u16 = EM_386;
 #[cfg(target_arch = "arm")]
 pub const NATIVE_MACHINE: u16 = EM_ARM;
+#[cfg(target_arch = "riscv32")]
+pub const NATIVE_MACHINE: u16 = EM_RISCV32;
 /// The size of one program header as the kernel keeps a program's
 /// (`Image::headers`, the file's own): ELF64's 56 bytes, or ELF32's 32
 /// on a 32-bit kernel (K175: its one machine is EM_386).
@@ -653,6 +665,9 @@ impl Machine {
             EM_386 => return Some(Machine { order: ByteOrder::Little, class: Class::Elf32, relocations: Relocations::Rel { relative: 8 } }),
             // R_ARM_RELATIVE (k175-armv7-1): REL entries as i386's.
             EM_ARM => return Some(Machine { order: ByteOrder::Little, class: Class::Elf32, relocations: Relocations::Rel { relative: 23 } }),
+            // RV32 (k175-rv32-1): RELA as RV64's, 12-byte entries, r_info's
+            // low 8 bits the type - R_RISCV_RELATIVE 3, symbol 0.
+            EM_RISCV32 => return Some(Machine { order: ByteOrder::Little, class: Class::Elf32, relocations: Relocations::Rela { relative: 3 } }),
             EM_X86_64 => (ByteOrder::Little, Relocations::Rela { relative: 8 }),
             EM_AARCH64 => (ByteOrder::Little, Relocations::Rela { relative: 1027 }),
             // R_RISCV_RELATIVE (K169), R_LARCH_RELATIVE (K170).
@@ -733,7 +748,7 @@ fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late
     // The machine asked for, which this file must be for, in that
     // machine's byte order.
     let described = Machine::of(machine);
-    let Some(described) = described.filter(|_| order.u16(&file, 18) == machine) else {
+    let Some(described) = described.filter(|_| order.u16(&file, 18) == file_machine(machine)) else {
         return Err(ElfError::WrongMachine);
     };
     if class != described.class {
@@ -745,7 +760,8 @@ fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late
     // Nothing of a 32-bit program past 4 GiB, whatever the caller's end.
     let user_end = user_end.min(class.address_end());
     let flags = order.u32(&file, layout.flags);
-    if machine == EM_RISCV && (flags & EF_RISCV_FLOAT_ABI != EF_RISCV_FLOAT_ABI_DOUBLE || flags & EF_RISCV_RVE != 0) {
+    // RV32's programs are ilp32d (K166's target): the same bits.
+    if file_machine(machine) == EM_RISCV && (flags & EF_RISCV_FLOAT_ABI != EF_RISCV_FLOAT_ABI_DOUBLE || flags & EF_RISCV_RVE != 0) {
         return Err(ElfError::WrongMachine);
     }
     if machine == EM_MIPS && flags & (EF_MIPS_ABI2 | EF_MIPS_ABI) != 0 {
@@ -2236,6 +2252,71 @@ mod tests {
         let mut f = MIPS64EL.to_vec();
         f[18..20].copy_from_slice(&EM_ARM.to_le_bytes());
         assert_eq!(parse_for(&*f, END, EM_ARM), Err(ElfError::WrongClass));
+    }
+
+    // RV32's (k175-rv32-1): TheTaaJ's own `hello`, built by `make
+    // user-riscv32` (targets/riscv32gc-unknown-none-elf.json: ilp32d,
+    // a static PIE linked at 4 MiB with user.ld), stripped as built. Its
+    // .rela.dyn is 42 R_RISCV_RELATIVE entries of 12 bytes.
+    const RV32: &[u8] = include_bytes!("testdata/hello-riscv32");
+    const RV32_RELA: usize = 0x660c;
+
+    #[test]
+    fn an_rv32_program_parses_with_rv32s_numbers() {
+        let image = parse_for(RV32, END, EM_RISCV32).unwrap();
+        assert_eq!((image.entry, image.byte_order, image.class, image.movable), (0x40_0330, ByteOrder::Little, Class::Elf32, true));
+        let ranges: Vec<_> = image.segments.iter().map(|s| (s.virtual_range.clone(), s.writable, s.executable)).collect();
+        assert_eq!(
+            ranges,
+            [(0x40_0000..0x40_411e, false, true), (0x40_5000..0x40_5804, false, false), (0x40_6000..0x40_656c, true, false)]
+        );
+        // The 42 RELATIVE words (llvm-readelf -r), the first two as the
+        // file has them; each an addend, not the word in the file (RELA).
+        assert_eq!(image.relocations.len(), 42);
+        assert_eq!(image.relocations[..2], [Relocation { address: 0x40_6000, value: 0x40_52c5 }, Relocation { address: 0x40_6010, value: 0x40_517a }]);
+        assert_eq!(image.headers.len(), 7 * 32);
+        // What the file says is EM_RISCV: the pseudo number is the
+        // kernel's own, for "RISC-V, ELF32".
+        assert_eq!(u16::from_le_bytes([RV32[18], RV32[19]]), EM_RISCV);
+        assert_eq!(file_machine(EM_RISCV32), EM_RISCV);
+        assert_eq!(file_machine(EM_RISCV), EM_RISCV);
+        assert_eq!(file_machine(EM_386), EM_386);
+    }
+
+    #[test]
+    fn an_rv32_program_is_moved_by_its_addends() {
+        let mut image = parse_for(RV32, END, EM_RISCV32).unwrap();
+        image.place(BASE32, END).unwrap();
+        assert_eq!(image.entry, BASE32 + 0x330);
+        let memory = load(&image, RV32);
+        assert_eq!(word(&image, &memory, BASE32 + 0x6000), 0x40_52c5 + DELTA32, "4 bytes, little-endian, moved");
+        assert_eq!(word(&image, &memory, BASE32 + 0x6010), 0x40_517a + DELTA32);
+    }
+
+    #[test]
+    fn an_rv32_program_is_not_an_rv64_one_nor_another_cpus() {
+        // An RV64 kernel's machine wants ELF64; RV32's ELF32.
+        assert_eq!(parse_for(RV32, END, EM_RISCV), Err(ElfError::WrongClass));
+        assert_eq!(parse_for(I686, END, EM_RISCV32), Err(ElfError::WrongMachine));
+        let mut f = MIPS64EL.to_vec();
+        f[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+        assert_eq!(parse_for(&*f, END, EM_RISCV32), Err(ElfError::WrongClass));
+        // The float ABI: double (with or without RVC), as RV64's; no RVE.
+        let flagged = |flags: u32| {
+            let mut f = RV32.to_vec();
+            f[36..40].copy_from_slice(&flags.to_le_bytes());
+            parse_for(&*f, END, EM_RISCV32).map(|_| ())
+        };
+        assert_eq!(flagged(0x5), Ok(()));
+        assert_eq!(flagged(0x4), Ok(()));
+        for soft in [0x0, 0x1, 0x3, 0x7, 0xD] {
+            assert_eq!(flagged(soft), Err(ElfError::WrongMachine), "{soft:#x}");
+        }
+        // Only RELATIVE (3): R_RISCV_32 (1) of symbol 1 is a symbol's
+        // address, which the kernel does not look up.
+        let mut f = RV32.to_vec();
+        f[RV32_RELA + 4..RV32_RELA + 8].copy_from_slice(&(1u32 << 8 | 1).to_le_bytes());
+        assert_eq!(parse_for(&*f, END, EM_RISCV32), Err(ElfError::BadRelocations));
     }
 
     #[test]
