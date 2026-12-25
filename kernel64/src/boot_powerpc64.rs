@@ -80,6 +80,10 @@ extern "C" fn kernel_main(client_interface: u64) -> ! {
     kprintln!("[irq] {}", arch::interrupt_controller().name());
     kprintln!("[timer] the timebase: counts at {} Hz; the decrementer, {} ticks a second", found.timer_hz, interrupts::HZ);
     crate::report_irq();
+    // The clock from RTAS's date (k171-2: before, never started, so the
+    // monotonic clock and the time of day read 0 - a program timing a
+    // loop by them waits for ever, as s390x's did).
+    crate::start_clock(arch::rtas::unix_seconds(), "RTAS's get-time-of-day", &mut kernel64::bootseed::Seed::new());
     arch::enable_interrupts();
     selftest::timer();
     arch::selftest_interrupts();

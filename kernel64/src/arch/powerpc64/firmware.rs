@@ -81,6 +81,7 @@ pub struct Firmware {
     pub int_on: u32,
     pub start_cpu: u32,
     pub query_cpu_stopped: u32,
+    pub get_time_of_day: u32,
     /// Each CPU's id (`reg`, what start-cpu takes) and interrupt server,
     /// in the order the firmware lists them; the first is the boot CPU's.
     pub cpu_ids: [u32; CPUS_NAMED],
@@ -113,6 +114,7 @@ impl Firmware {
         int_on: 0,
         start_cpu: 0,
         query_cpu_stopped: 0,
+        get_time_of_day: 0,
         cpu_ids: [0; CPUS_NAMED],
         cpu_servers: [0; CPUS_NAMED],
         bridge: None,
@@ -326,6 +328,7 @@ pub unsafe fn gather(entry: u64) -> &'static Firmware {
         said.int_on = property_u32(rtas, b"ibm,int-on\0").unwrap_or(0);
         said.start_cpu = property_u32(rtas, b"start-cpu\0").unwrap_or(0);
         said.query_cpu_stopped = property_u32(rtas, b"query-cpu-stopped-state\0").unwrap_or(0);
+        said.get_time_of_day = property_u32(rtas, b"get-time-of-day\0").unwrap_or(0);
         if size != 0 && size <= RTAS_ROOM {
             if let Some(handle) = open(b"/rtas\0") {
                 let base = physical(RTAS.0.get() as *const u8);

@@ -558,9 +558,10 @@ impl crate::signals::UserFrame for Frame {
     /// bytes below the context: the frame header it may store its
     /// return address into is not the context's.
     fn enter(&mut self, entry: u64, stack: u64, signal: u64, context: u64) {
+        let (sp, r12) = kernel64::ppc64::elfv2::handler(entry, stack);
         self.srr0 = entry;
-        self.r[12] = entry;
-        self.r[1] = stack - HEADER as u64;
+        self.r[12] = r12;
+        self.r[1] = sp;
         self.r[3] = signal;
         self.r[4] = context;
     }

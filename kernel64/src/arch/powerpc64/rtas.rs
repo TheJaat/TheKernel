@@ -30,6 +30,7 @@ pub fn token(name: Token) -> u32 {
         Token::IntOn => said.int_on,
         Token::StartCpu => said.start_cpu,
         Token::QueryCpuStoppedState => said.query_cpu_stopped,
+        Token::GetTimeOfDay => said.get_time_of_day,
     }
 }
 
@@ -41,6 +42,19 @@ pub enum Token {
     IntOn,
     StartCpu,
     QueryCpuStoppedState,
+    GetTimeOfDay,
+}
+
+/// The date RTAS's `get-time-of-day` gives (the partition's clock, which
+/// QEMU keeps as the host's), in seconds since 1970; None if there is no
+/// such call or it fails.
+pub fn unix_seconds() -> Option<u64> {
+    let mut out = [0u32; 8];
+    if call(Token::GetTimeOfDay, &[], &mut out)? != 0 {
+        return None;
+    }
+    let date = kernel64::rtc::Date { year: out[1], month: out[2], day: out[3], hour: out[4], minute: out[5], second: out[6] };
+    date.unix_seconds()
 }
 
 /// Calls RTAS's `name` with `inputs`; its outputs into `outputs`, whose

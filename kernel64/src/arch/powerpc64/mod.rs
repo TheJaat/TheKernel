@@ -260,7 +260,7 @@ pub mod syscall {
     /// program's `_start`, or a new thread's first function, gets 32
     /// bytes below the top of its stack, as from a caller. A multiple
     /// of 16.
-    pub const ENTRY_STACK_GAP: u64 = 32;
+    pub const ENTRY_STACK_GAP: u64 = kernel64::ppc64::elfv2::FRAME_HEADER;
 
     pub fn set_kernel_stack(top: u64) {
         super::traps::set_kernel_stack(top);

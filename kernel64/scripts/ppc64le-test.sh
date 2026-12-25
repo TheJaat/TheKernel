@@ -27,9 +27,11 @@
 #             With DISK, a TaajFS image on a virtio-blk-pci disk behind
 #             the PCI host bridge - configuration through RTAS, DMA
 #             through the bridge's TCE table: blk drives it, fs mounts
-#             it, and `ls`, `cat welcome` and `diskhello` (a program only
-#             the disk has, exiting 42) run from it. Then QEMU is
-#             stopped: nothing in the system switches it off.
+#             it, and `ls`, `cat welcome` ("Hello from the host"),
+#             `diskhello` (hello, exiting 42) and `chello ppc64le` (a C
+#             program on PowerPC64's libc) run from it, and `cmem`, the C
+#             library's strings and memory checks. Then QEMU is stopped:
+#             nothing in the system switches it off.
 set -eu
 
 ELF=$1
@@ -155,8 +157,10 @@ init_boot() {
     type_and_wait 'echo power says hello' '^power says hello' 30
     if [ -n "$DISK" ]; then
         type_and_wait 'ls' 'welcome' 30
-        type_and_wait 'cat welcome' '^Hello from the disk' 30
+        type_and_wait 'cat welcome' '^Hello from the host' 30
         type_and_wait 'diskhello' 'diskhello"? exited with code 42' 60
+        type_and_wait 'chello ppc64le' '"chello" exited with code 0' 60
+        type_and_wait 'cmem' '"cmem" exited with code' 60
     fi
     exec 3>&-
     kill $qemu 2>/dev/null || true
@@ -177,8 +181,11 @@ init_boot() {
             grep -qF "$want" "$log.text" || { echo "ppc64le-test: init: missing: $want - see $log"; failed=1; return; }
         done
         grep -q "^\[blk\] virtio disk at 00:0[0-9a-f].0, the modern interface" "$log.text" || { echo "ppc64le-test: init: blk did not take the PCI disk - see $log"; failed=1; return; }
-        grep -q "^Hello from the disk" "$log.text" || { echo "ppc64le-test: init: cat welcome did not show the disk's file - see $log"; failed=1; return; }
+        grep -q "^Hello from the host" "$log.text" || { echo "ppc64le-test: init: cat welcome did not show the disk's file - see $log"; failed=1; return; }
         grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "ppc64le-test: init: diskhello, the disk's program, did not run - see $log"; failed=1; return; }
+        for want in "Hello from C" "argc 2" "argv[1] ppc64le" "strings: 28 checks, all passed" "memory: 20 checks, all passed"; do
+            grep -qxF "$want" "$log.text" || { echo "ppc64le-test: init: the C programs: missing: $want - see $log"; failed=1; return; }
+        done
     fi
     for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do
         if grep -qF "$bad" "$log.text"; then

@@ -651,9 +651,62 @@ pub mod phb {
     }
 }
 
+/// ELFv2's stack at a function's entry (K171, k171-2): what the kernel
+/// keeps to when it starts a program (`_start`) and a signal's handler.
+pub mod elfv2 {
+    /// Below a function's stack pointer, 288 bytes are its own (the red
+    /// zone, which a leaf function uses with no frame): a signal's
+    /// context goes below them.
+    pub const RED_ZONE: u64 = 288;
+    /// A caller's frame header, back chain, CR save, LR save and the
+    /// TOC's save word: the callee may store into it, so the kernel
+    /// leaves one free at the stack pointer it gives - ENTRY_STACK_GAP.
+    pub const FRAME_HEADER: u64 = 32;
+
+    /// Where a signal's context and info go: below the red zone of the
+    /// stack the program was on (or the top of its signal stack), 16
+    /// aligned; None if the stack has no room.
+    pub const fn signal_frame(top: u64, bytes: u64) -> Option<u64> {
+        match top.checked_sub(RED_ZONE + bytes) {
+            Some(at) => Some(at & !15),
+            None => None,
+        }
+    }
+
+    /// A signal handler's registers: (r1, r12) - its stack pointer a
+    /// frame header below the context, and r12 the entry, which the
+    /// global entry makes its TOC from.
+    pub const fn handler(entry: u64, context: u64) -> (u64, u64) {
+        (context - FRAME_HEADER, entry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elfv2_stacks_at_entry() {
+        use elfv2::*;
+        // The red zone of the interrupted function is left as it was,
+        // and the context is 16-aligned.
+        let sp = 0x7fff_f000 - 8;
+        // (sp - 288 - 1008 is 8 from a multiple of 16: it is aligned down.)
+        let at = signal_frame(sp, 1008).unwrap();
+        assert_eq!(at % 16, 0);
+        assert_eq!(at, sp - RED_ZONE - 1008 - 8);
+        assert!(at + 1008 <= sp - RED_ZONE);
+        assert_eq!(signal_frame(0x7fff_f000, 0x100), Some(0x7fff_f000 - 288 - 0x100));
+        assert_eq!(signal_frame(100, 1000), None);
+        assert_eq!(signal_frame(RED_ZONE + 16, 16), Some(0));
+        // The handler's frame header is below the context, not in it;
+        // its stack pointer stays 16-aligned; r12 is the entry.
+        let (r1, r12) = handler(0x1234_5678, at);
+        assert_eq!(r12, 0x1234_5678);
+        assert_eq!(r1 + FRAME_HEADER, at);
+        assert_eq!(r1 % 16, 0);
+        assert_eq!(FRAME_HEADER % 16, 0);
+    }
 
     #[test]
     fn the_layout_is_quadrant_three() {
