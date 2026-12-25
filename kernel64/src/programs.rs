@@ -102,6 +102,15 @@ macro_rules! program {
     };
 }
 
+/// SPARC64 (K173): none yet - programs are k173-5's - so each is empty,
+/// as on LoongArch, and nothing is started (boot_sparc64.rs).
+#[cfg(target_arch = "sparc64")]
+macro_rules! program {
+    ($name:literal) => {
+        &[]
+    };
+}
+
 pub static HELLO: &[u8] = program!("hello");
 pub static PEEK: &[u8] = program!("peek");
 pub static CLI: &[u8] = program!("cli");
@@ -333,6 +342,10 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 
 /// LoongArch64 (K170): none yet.
 #[cfg(target_arch = "loongarch64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+
+/// SPARC64 (K173): none yet (k173-5).
+#[cfg(target_arch = "sparc64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
 
 /// MIPS64's first programs (K173): AArch64's checks.

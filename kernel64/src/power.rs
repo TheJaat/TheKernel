@@ -383,7 +383,7 @@ pub fn offer(to_init: &Object) {
 /// Only returns if nothing switched the machine off: `system_power`
 /// halts this hart then. LoongArch (K170) the same, though nothing
 /// hands out a power handle there yet.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "s390x"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x"))]
 fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
     kprintln!("[sbi] {}", if reset { "reset" } else { "off" });
     crate::console::drain(); // as above

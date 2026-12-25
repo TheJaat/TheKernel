@@ -125,8 +125,14 @@ pub const WMIPS: Windows = Windows {
     ..W64
 };
 
-#[cfg(all(target_pointer_width = "64", not(target_arch = "mips64")))]
+/// SPARC64 (K173): `W64`, but the image's window below 4 GiB, in the
+/// kernel's own context (kernel64::sparc64 says why).
+pub const WSPARC: Windows = Windows { kernel_window: crate::sparc64::KERNEL_WINDOW, ..W64 };
+
+#[cfg(all(target_pointer_width = "64", not(any(target_arch = "mips64", target_arch = "sparc64"))))]
 pub const NATIVE: Windows = W64;
+#[cfg(target_arch = "sparc64")]
+pub const NATIVE: Windows = WSPARC;
 #[cfg(target_arch = "mips64")]
 pub const NATIVE: Windows = WMIPS;
 #[cfg(target_pointer_width = "32")]

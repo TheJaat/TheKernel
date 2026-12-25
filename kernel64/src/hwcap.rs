@@ -60,7 +60,7 @@ fn words() -> [u64; 2] {
 
 /// MIPS64 (K173): Linux gives MIPS programs no AT_HWCAP bits a
 /// release-2 core has (they name release 6, MSA, CRC and the like).
-#[cfg(target_arch = "mips64")]
+#[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
 fn words() -> [u64; 2] {
     [0, 0]
 }

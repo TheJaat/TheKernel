@@ -24,7 +24,7 @@ use crate::{interrupts, mm, threads};
 // so there is nothing for this check to keep.
 // (MIPS64 likewise, K173.) i686 keeps them since k175-5b-2 (FXSAVE in
 // the switch).
-#[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x")))]
 mod fpu;
 mod system;
 mod user;
@@ -591,6 +591,6 @@ pub fn threads() {
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
 
     // 5. The FP and vector registers, each thread's own (hardfloat-1).
-    #[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "s390x")))]
+    #[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x")))]
     fpu::fpu();
 }

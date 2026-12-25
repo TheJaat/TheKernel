@@ -35,6 +35,8 @@
 // MIPS64 (K173) likewise; and MIPS's `asm!` is not stable yet.
 #![cfg_attr(target_arch = "mips64", allow(dead_code, unused_imports, unused_variables))]
 #![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+#![cfg_attr(target_arch = "sparc64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(target_arch = "sparc64", feature(asm_experimental_arch))]
 // i686 (K175) is at its first slice (k175-5a): the CPU's tables and the
 // console, no memory manager yet - most of the shared modules unused.
 #![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
@@ -88,6 +90,8 @@ mod boot_riscv64;
 mod boot_loongarch64;
 #[cfg(target_arch = "mips64")]
 mod boot_mips64;
+#[cfg(target_arch = "sparc64")]
+mod boot_sparc64;
 #[cfg(target_arch = "x86")]
 mod boot_i686;
 #[cfg(target_arch = "s390x")]
@@ -1656,6 +1660,8 @@ const _: &[u8] = include_bytes!("../linker-riscv64.ld");
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 #[cfg(target_arch = "mips64")]
 const _: &[u8] = include_bytes!("../linker-mips64el.ld");
+#[cfg(target_arch = "sparc64")]
+const _: &[u8] = include_bytes!("../linker-sparc64.ld");
 #[cfg(target_arch = "x86")]
 const _: &[u8] = include_bytes!("../linker-i686.ld");
 #[cfg(target_arch = "s390x")]

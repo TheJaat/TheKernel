@@ -453,6 +453,8 @@ pub const NATIVE_MACHINE: u16 = EM_X86_64;
 pub const NATIVE_MACHINE: u16 = EM_LOONGARCH;
 #[cfg(target_arch = "mips64")]
 pub const NATIVE_MACHINE: u16 = EM_MIPS;
+#[cfg(target_arch = "sparc64")]
+pub const NATIVE_MACHINE: u16 = EM_SPARCV9;
 #[cfg(target_arch = "x86")]
 pub const NATIVE_MACHINE: u16 = EM_386;
 /// The size of one program header as the kernel keeps a program's

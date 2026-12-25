@@ -1,0 +1,383 @@
+//! The MMU on SPARC64 (K173): what the memory manager (mm.rs) asks of
+//! this CPU.
+//!
+//! The sun4u MMU is a TLB the kernel fills (entry.rs's miss handler)
+//! from windows it computes - the image's, the direct map, the boot
+//! identity window - and from two roots: `TLB_ROOTS[0]` a process's tree
+//! for the low half, `TLB_ROOTS[1]` the kernel's for the high. So a
+//! change to a table needs only the TLB told: a demap of the page.
+//!
+//! Before the kernel's tables the identity window is open (`TLB_ROOTS[2]`
+//! its end): mm::init writes its first tables and its frame bitmap at
+//! their physical addresses (`early_reach`), as on MIPS with ERL.
+//! `install_kernel_tables` closes it and forgets every TTE the handler
+//! made, keeping the locked ones (the image's, entry.rs).
+//!
+//! One context (0) for everything yet: every switch forgets the TLB's
+//! unlocked TTEs, as MIPS's first step without ASIDs.
+
+use core::arch::asm;
+use core::ops::Range;
+use core::sync::atomic::Ordering;
+
+use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
+use kernel64::memory::frame::FrameAllocator;
+use kernel64::paging::{Flags, PageSize, PageTables};
+use kernel64::sparc64::{asi, index, leaf, tte, tte_of_big, tte_of_leaf, window_of, window_physical, Window, IDENTITY_SIZE, KERNEL_WINDOW, LEVELS, TLB_ENTRIES};
+
+use super::entry::TLB_ROOTS;
+use crate::mm;
+
+pub fn init() {
+    forget_all();
+}
+
+pub fn tlb_entries() -> u64 {
+    TLB_ENTRIES
+}
+
+/// Every TTE of both TLBs this CPU holds forgotten, but the locked ones:
+/// each entry read through the TLB's data access register, and an
+/// unlocked one written invalid (its tag from the tag access register,
+/// set to 0 first).
+fn forget_all() {
+    let were_enabled = super::disable_interrupts();
+    for entry in 0..TLB_ENTRIES {
+        let at = entry << 3;
+        let (data, instruction): (u64, u64);
+        // SAFETY: reads of the TLBs' diagnostic registers.
+        unsafe {
+            asm!(
+                "ldxa [{at}] {dtlb}, {d}",
+                "ldxa [{at}] {itlb}, {i}",
+                at = in(reg) at,
+                d = out(reg) data,
+                i = out(reg) instruction,
+                dtlb = const asi::DTLB_DATA_ACCESS,
+                itlb = const asi::ITLB_DATA_ACCESS,
+                options(nostack, preserves_flags),
+            )
+        };
+        // SAFETY: an unlocked entry made invalid: the handler fills it
+        // again if it is wanted. Nothing here touches memory.
+        unsafe {
+            if data & tte::LOCKED == 0 {
+                asm!(
+                    "stxa %g0, [{tag}] {dmmu}",
+                    "stxa %g0, [{at}] {dtlb}",
+                    "membar #Sync",
+                    tag = in(reg) kernel64::sparc64::mmu_register::TAG_ACCESS,
+                    at = in(reg) at,
+                    dmmu = const asi::DMMU,
+                    dtlb = const asi::DTLB_DATA_ACCESS,
+                    options(nostack, preserves_flags),
+                );
+            }
+            if instruction & tte::LOCKED == 0 {
+                asm!(
+                    "stxa %g0, [{tag}] {immu}",
+                    "stxa %g0, [{at}] {itlb}",
+                    "flush {here}",
+                    tag = in(reg) kernel64::sparc64::mmu_register::TAG_ACCESS,
+                    at = in(reg) at,
+                    here = in(reg) forget_all as *const () as u64,
+                    immu = const asi::IMMU,
+                    itlb = const asi::ITLB_DATA_ACCESS,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+    }
+    super::restore_interrupts(were_enabled);
+}
+
+/// How many TLB entries are locked now (the image's), for the report.
+pub fn locked_entries() -> (u64, u64) {
+    let (mut data, mut instruction) = (0, 0);
+    for entry in 0..TLB_ENTRIES {
+        let (d, i): (u64, u64);
+        // SAFETY: reads of the TLBs' diagnostic registers.
+        unsafe {
+            asm!(
+                "ldxa [{at}] {dtlb}, {d}",
+                "ldxa [{at}] {itlb}, {i}",
+                at = in(reg) entry << 3,
+                d = out(reg) d,
+                i = out(reg) i,
+                dtlb = const asi::DTLB_DATA_ACCESS,
+                itlb = const asi::ITLB_DATA_ACCESS,
+                options(nostack, preserves_flags),
+            )
+        };
+        data += u64::from(d & (tte::VALID | tte::LOCKED) == tte::VALID | tte::LOCKED);
+        instruction += u64::from(i & (tte::VALID | tte::LOCKED) == tte::VALID | tte::LOCKED);
+    }
+    (data, instruction)
+}
+
+pub fn set_load_address(_loaded_at: u64) {}
+
+/// How far the loader moved the image's addresses from where they are
+/// linked (K135): never here.
+pub fn image_slide() -> u64 {
+    0
+}
+
+/// The image's window: the physical address is the offset into it.
+pub fn kernel_physical(virt: u64) -> u64 {
+    virt.wrapping_sub(KERNEL_WINDOW)
+}
+
+/// What the boot identity window reaches.
+pub fn early_reach() -> Range<u64> {
+    0..IDENTITY_SIZE
+}
+
+/// Opens the boot identity window, for `mm::init`'s first half.
+///
+/// # Safety
+/// The low half must not be used for anything else until
+/// `install_kernel_tables`.
+pub unsafe fn low_window_on() {
+    TLB_ROOTS[2].store(IDENTITY_SIZE, Ordering::Relaxed);
+}
+
+/// No execute permission in the sun4u MMU: the tables keep the bit, the
+/// TLB does not get it.
+pub fn supports_no_execute() -> bool {
+    false
+}
+
+pub fn five_levels() -> bool {
+    false
+}
+
+/// Nothing to map again: the console is reached physically (ASI 0x15).
+pub fn map_early_devices(_tables: &mut PageTables, _frames: &mut FrameAllocator) {}
+
+/// Makes the tree at physical `root` the kernel's half, closes the boot
+/// identity window, forgets every unlocked TTE.
+///
+/// # Safety
+/// The tree must map everything the kernel uses in its half outside the
+/// windows from here on. Nothing may use a low address any more.
+pub unsafe fn install_kernel_tables(root: u64, _no_execute: bool) {
+    TLB_ROOTS[0].store(0, Ordering::Relaxed);
+    TLB_ROOTS[1].store(root, Ordering::Relaxed);
+    TLB_ROOTS[2].store(0, Ordering::Relaxed);
+    forget_all();
+}
+
+/// Nothing to do: `install_kernel_tables` closed the low window.
+///
+/// # Safety
+/// None needed.
+pub unsafe fn low_half_off() {}
+
+/// Switches to the kernel's own tree for its half.
+///
+/// # Safety
+/// The tree must map what the kernel uses there.
+pub unsafe fn activate(root: u64) {
+    TLB_ROOTS[1].store(root, Ordering::Relaxed);
+    forget_all();
+}
+
+/// No contexts used yet: every switch forgets everything.
+pub fn tags_on() -> bool {
+    false
+}
+
+/// A process's tree, for the low half; the kernel's half stays.
+///
+/// # Safety
+/// The tree must be a process's.
+pub unsafe fn activate_space(root: u64, _tag: u16, _forget: bool, _user_root: u64) {
+    TLB_ROOTS[0].store(root, Ordering::Relaxed);
+    forget_all();
+}
+
+pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
+    Ok(0)
+}
+
+pub fn forget_tag(_tag: u16) {
+    forget_all();
+}
+
+pub fn flush_pages(pages: &[u64]) {
+    pages.iter().for_each(|&page| flush(page));
+}
+
+/// Instructions were written to memory: the UltraSPARC's instruction
+/// cache is kept coherent with stores by `flush`, a doubleword at a
+/// time (the IIi's I-cache snoops stores; the flush also empties the
+/// pipeline).
+pub fn code_written(start: *const u8, length: usize) {
+    let start = start as u64 & !7;
+    let end = start + length as u64;
+    let mut at = start;
+    while at < end {
+        // SAFETY: an instruction-cache synchronisation; touches nothing.
+        unsafe { asm!("flush {}", in(reg) at, options(nostack, preserves_flags)) };
+        at += 32;
+    }
+}
+
+/// A page added where there was none: the TLB never holds "nothing
+/// here" (a miss is not remembered), so nothing to forget - but a
+/// page's TTE may be stale if it was mapped before: forgotten anyway.
+pub fn user_page_added(page: u64) {
+    flush(page);
+}
+
+/// Mappings were added: nothing is remembered of an unmapped address.
+pub fn commit_mappings() {}
+
+/// Beyond this many pages a range is forgotten whole.
+const PAGE_BY_PAGE: u64 = 64;
+
+/// This CPU forgets what it remembered of `start..end` (the only CPU).
+pub fn forget_everywhere(start: u64, end: u64) {
+    if end.saturating_sub(start) / PAGE_SIZE > PAGE_BY_PAGE {
+        forget_all();
+        return;
+    }
+    let mut page = start & !(PAGE_SIZE - 1);
+    while page < end {
+        flush(page);
+        page += PAGE_SIZE;
+    }
+}
+
+/// Makes both TLBs forget `virt`'s page: a demap of the page in the
+/// primary context (which a global TTE matches too) and in the nucleus.
+pub fn flush(virt: u64) {
+    let page = virt & !(PAGE_SIZE - 1);
+    // SAFETY: only discards remembered translations.
+    unsafe {
+        asm!(
+            "stxa %g0, [{primary}] {ddemap}",
+            "stxa %g0, [{nucleus}] {ddemap}",
+            "membar #Sync",
+            "stxa %g0, [{primary}] {idemap}",
+            "stxa %g0, [{nucleus}] {idemap}",
+            "flush {here}",
+            primary = in(reg) page,
+            nucleus = in(reg) page | 0x20,
+            here = in(reg) flush as *const () as u64,
+            ddemap = const asi::DMMU_DEMAP,
+            idemap = const asi::IMMU_DEMAP,
+            options(nostack, preserves_flags),
+        )
+    };
+}
+
+/// What `virt` translates to for the kernel, reading or writing, by the
+/// miss handler's rules in context 0 (the kernel's): a window, or the walk of the root its half
+/// picks, then the leaf's W for a write.
+pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
+    let identity = TLB_ROOTS[2].load(Ordering::Relaxed) != 0;
+    let window = window_of(virt, 0, identity);
+    if let Some(physical) = window_physical(virt, window) {
+        return Some(physical);
+    }
+    let root = TLB_ROOTS[if window == Window::KernelTree { 1 } else { 0 }].load(Ordering::Relaxed);
+    if root == 0 {
+        return None;
+    }
+    let mut table = root;
+    for level in (1..=LEVELS).rev() {
+        // SAFETY: a table of the tree the handler walks, read through
+        // the direct map, as the handler reads it physically.
+        let entry = unsafe { phys_to_virt(PhysAddr::new(table + 8 * index(virt, level))).as_ptr::<u64>().read_volatile() };
+        if entry & leaf::PRESENT == 0 {
+            return None;
+        }
+        let tte = match level {
+            1 => tte_of_leaf(entry, window == Window::KernelTree)?,
+            2 if entry & leaf::BIG != 0 => tte_of_big(entry, virt, window == Window::KernelTree)?,
+            _ => {
+                table = entry & leaf::ADDRESS_MASK;
+                continue;
+            }
+        };
+        if write && tte & tte::WRITABLE == 0 {
+            return None;
+        }
+        let span = if tte & tte::SIZE_4M != 0 { kernel64::sparc64::WINDOW_PAGE } else { PAGE_SIZE };
+        return Some(tte & tte::ADDRESS_MASK & !(span - 1) | virt & (span - 1));
+    }
+    None
+}
+
+/// An address nothing else uses (2 MiB above the one selftest.rs has).
+const TEST_PAGE: u64 = 0xFFFF_D000_0020_0000;
+static READ_ONLY: u64 = 0x0063_6F6E_7374;
+
+/// MIPS's checks (mmu.rs there), for what the miss handler translates:
+/// the heap and a thread stack's guard, by paging.rs and by the
+/// handler's rules; the direct map; one address mapped to one page then
+/// another.
+pub fn selftest() {
+    let boxed = alloc::boxed::Box::new(0x6865_6170u64);
+    let constant = &raw const READ_ONLY as u64;
+    let heap = &raw const *boxed as u64;
+    let direct = mm::DIRECT_MAP + kernel_physical(constant);
+    let stack = mm::allocate_stack().expect("no stack for the MMU test");
+    let guard = stack.top() - mm::STACK_SLOT;
+
+    let addresses = [heap, guard, guard + PAGE_SIZE, TEST_PAGE];
+    mm::with_memory(|tables, _| {
+        for address in addresses {
+            let ours = tables.translate(VirtAddr::new(address)).map(|found| found.physical.as_u64());
+            assert_eq!(ours, cpu_translate(address, false), "the tables read differently by the miss handler's walk at {address:#x}");
+        }
+    });
+    assert_eq!(cpu_translate(guard, false), None, "a stack's guard page is mapped");
+    assert!(cpu_translate(heap, true).is_some(), "the kernel's heap is not writable");
+    assert_eq!(cpu_translate(direct, false), Some(kernel_physical(constant)), "the direct map is not direct");
+    // SAFETY: the direct map shows the image too.
+    assert_eq!(unsafe { (direct as *const u64).read_volatile() }, READ_ONLY);
+    drop(stack);
+    kprintln!("[paging] the kernel's tables, read by paging.rs and by the miss handler's rules: {} lookups, all the same", addresses.len());
+    kprintln!("[paging] the image's window and the direct map: 4 MiB TTEs made by the miss handler, no tables");
+    assert_eq!(cpu_translate(0, false), None, "address 0 is mapped");
+
+    let (first, second) = mm::with_memory(|tables, frames| {
+        let first = frames.allocate().expect("no free frame");
+        let second = frames.allocate().expect("no free frame");
+        let flags = Flags::GLOBAL | Flags::NO_EXECUTE;
+        // SAFETY: both frames are fresh; written through the direct map
+        // and read at TEST_PAGE, mapped to one of them each time.
+        unsafe {
+            phys_to_virt(first).as_mut_ptr::<u64>().write_volatile(0x0066_6972_7374);
+            phys_to_virt(second).as_mut_ptr::<u64>().write_volatile(0x7365_636F_6E64);
+            tables.map(VirtAddr::new(TEST_PAGE), first, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            commit_mappings();
+            assert_eq!((TEST_PAGE as *const u64).read_volatile(), 0x0066_6972_7374);
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(first));
+            flush(TEST_PAGE);
+            tables.map(VirtAddr::new(TEST_PAGE), second, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            user_page_added(TEST_PAGE);
+            let read = (TEST_PAGE as *const u64).read_volatile();
+            assert_eq!(read, 0x7365_636F_6E64, "after being mapped to another page, the address still reads the old one");
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(second));
+            flush(TEST_PAGE);
+        }
+        frames.free(first);
+        frames.free(second);
+        (first, second)
+    });
+    kprintln!(
+        "[paging] one address mapped to the page at {:#x}, then to the one at {:#x}: the CPU reads the new page there",
+        first.as_u64(),
+        second.as_u64()
+    );
+}
+
+/// No PAN on SPARC: the kernel touches programs' memory only through its
+/// copies (process.rs).
+pub fn pan_on() -> bool {
+    false
+}

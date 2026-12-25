@@ -82,8 +82,9 @@ const HEAP_MAX: u64 = WINDOWS.heap_size;
 
 // The 64-bit kernels' places, as they were before the windows were made
 // per width: a change to any of them is a change to every 64-bit boot.
-// (MIPS64's, K173, are `windows::WMIPS`: the same low 48 bits.)
-#[cfg(all(target_pointer_width = "64", not(target_arch = "mips64")))]
+// (MIPS64's, K173, are `windows::WMIPS`: the same low 48 bits; SPARC64's
+// `windows::WSPARC`, the image's window below 4 GiB.)
+#[cfg(all(target_pointer_width = "64", not(any(target_arch = "mips64", target_arch = "sparc64"))))]
 const _: () = assert!(
     KERNEL_WINDOW == 0xFFFF_FFFF_8000_0000
         && DIRECT_MAP == 0xFFFF_8000_0000_0000
@@ -408,7 +409,9 @@ fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range
     // translates - and its address's low 48 bits are the physical
     // address, so entries for it would land in the tree's low half,
     // where address 0 and programs' addresses are walked.
-    if cfg!(target_arch = "mips64") {
+    // SPARC64 (K173): the miss handler makes the direct map's TTEs from
+    // the address alone (arch/sparc64/entry.rs), no tables.
+    if cfg!(any(target_arch = "mips64", target_arch = "sparc64")) {
         return;
     }
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();

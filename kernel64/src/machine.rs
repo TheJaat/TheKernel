@@ -115,6 +115,8 @@ pub fn text() -> String {
         "loongarch64"
     } else if cfg!(target_arch = "mips64") {
         "mips64el"
+    } else if cfg!(target_arch = "sparc64") {
+        "sparc64"
     } else if cfg!(target_arch = "s390x") {
         "s390x"
     } else {
@@ -231,7 +233,7 @@ fn size(bytes: u64) -> String {
 /// and the count (RISC-V's ID registers are machine mode's; LoongArch's
 /// CPUCFG is for the port's next step; i686's CPUID is k175-5b-2's).
 /// (s390x the same, K172.)
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x"))]
 fn cpu(_text: &mut String) {}
 
 /// The AArch64 CPU, from MIDR_EL1: who made it and which part.

@@ -114,6 +114,20 @@ rustflags = [
     "-C", "link-arg=-Tlinker-mips64el.ld",
 ]
 
+# SPARC64 (K173): `cargo build --target sparc64-unknown-none.json` with
+# build-std (no ready-built bare-metal SPARC target; TheTaaJ's Makefile,
+# `kernel-sparc64`). Static, the "small" code model (32-bit symbols,
+# `sethi %hi` and `or %lo`): the image is linked below 4 GiB, in the
+# kernel's own context (src/sparc64.rs says why not the top 2 GiB). Not
+# soft-float: Rust's SPARC64 targets have the FPU (the kernel has no FP
+# instructions of its own). No frame pointer to force: SPARC's %fp is
+# the register window's.
+[target.sparc64-unknown-none]
+rustflags = [
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-sparc64.ld",
+]
+
 # i686 (K175, k175-5): `cargo build --target ../../targets/i686-unknown-none.json`
 # (TheTaaJ's own target - Rust has no bare-metal i686 one ready-built -
 # so core and alloc are built from rust-src: the Makefile's kernel-i686).
