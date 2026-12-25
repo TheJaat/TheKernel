@@ -50,6 +50,28 @@
 #                                          joins TheTaaJ-sim3 by itself
 #   wifi forget TheTaaJ-sim3               no longer kept: 0 written
 #
+# k218-wifi-2: 802.11w, joining again, open networks, the watchdog:
+#
+#   wifi sim forge-deauth TheTaaJ-sim3     a deauthentication forged in
+#                                          the WPA3 network's name: wlan
+#                                          asks the access point (SA
+#                                          Query), ignores it, stays
+#   wifi status, ping                      still connected, protected
+#   wifi sim drop TheTaaJ-sim3 6           the access point gone 6 s: the
+#                                          link lost (beacon loss), joined
+#                                          again with backoff, DHCP again
+#   wifi join TheTaaJ-sim < /right.psk     WPA2, no 802.11w: there a
+#   wifi sim forge-deauth TheTaaJ-sim      forged deauthentication is
+#                                          obeyed - and the network
+#                                          joined again
+#   wifi join TheTaaJ-open < /right.psk    refused: it is open
+#   wifi join TheTaaJ-sim open             refused: it is encrypted
+#   wifi join TheTaaJ-open open            joined, said NOT ENCRYPTED;
+#                                          DHCP, ping in the clear
+#   niccheck stall nic.wlan                wlan made to hang: init's
+#                                          watchdog stops it, another
+#                                          answers
+#
 # Then: neither passphrase is anywhere in the serial log or the system
 # log on the disk, nor in the clear in /var/wifi/networks.
 
@@ -129,17 +151,32 @@ $(step 'wifi status')\
 $(step 'wifi forget TheTaaJ-sim3')\
 see~~:[wlan],0,networks,kept,in \
 $(step 'wifi kept')\
+$(keys 'wifi sim forge-deauth TheTaaJ-sim3') ret next~~:management,frame,ignored \
+$(step 'wifi status')\
+$(step 'ping 192.168.51.1 2')\
+$(keys 'wifi sim drop TheTaaJ-sim3 6') ret next~~:TheTaaJ-sim3,joined,again next~~:is,192.168.51.20 \
+$(step 'ping 192.168.51.1 2')\
+$(keys 'wifi join TheTaaJ-sim < /right.psk') ret ~~ next~~:is,192.168.50.20 \
+$(keys 'wifi sim forge-deauth TheTaaJ-sim') ret next~~:TheTaaJ-sim,joined,again next~~:is,192.168.50.20 \
+$(step 'wifi status')\
+$(keys 'wifi join TheTaaJ-open < /right.psk') ret ~~ \
+$(keys 'wifi join TheTaaJ-sim open') ret ~~ \
+$(keys 'wifi join TheTaaJ-open open') ret ~~ next~~:is,192.168.52.20 \
+$(step 'ping 192.168.52.1 2')\
+$(step 'wifi status')\
+$(keys 'niccheck stall nic.wlan') ret next~~:another,answers ~ \
 $(step 'rm /right.psk')$(step 'rm /wrong.psk')"
 
 echo "Booting with wifisim (log: $LOG)..."
 rm -f "$LOG" "$LOG.text"
-DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 240
+DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 360
 tr -d '\r' < "$LOG" > "$LOG.text"
 
-said "^\[wlan\] a simulated Wi-Fi card $CARD \(wifisim\): its access points \"TheTaaJ-sim\" 02:54:61:61:4a:a0 on channel 6, WPA2-Personal, and \"TheTaaJ-sim3\" 02:54:61:61:4a:a3 on channel 11, WPA3-Personal" "wlan did not say its simulated card and access points"
+said "^\[wlan\] a simulated Wi-Fi card $CARD \(wifisim\): its access points \"TheTaaJ-sim\" 02:54:61:61:4a:a0 on channel 6, WPA2-Personal, and \"TheTaaJ-sim3\" 02:54:61:61:4a:a3 on channel 11, WPA3-Personal, 802\.11w required; and \"TheTaaJ-open\" 02:54:61:61:4a:a1 on channel 1, open \(not encrypted\)" "wlan did not say its simulated card and access points"
 said "^\[net\] a Wi-Fi station $CARD - its link is down" "the network service did not take the Wi-Fi station as a card"
 said '^not connected' "wifi status did not say not connected before a join"
-said '^2 networks found' "the scan did not find two networks"
+said '^3 networks found' "the scan did not find three networks"
+said '^TheTaaJ-open +02:54:61:61:4a:a1  channel  1   -54 dBm  open  NOT ENCRYPTED: anyone nearby can read what is sent' "the scan did not show TheTaaJ-open as open and not encrypted"
 said '^TheTaaJ-sim +02:54:61:61:4a:a0  channel  6   -42 dBm  WPA2-Personal' "the scan did not show TheTaaJ-sim on channel 6, WPA2-Personal"
 said '^TheTaaJ-sim3 +02:54:61:61:4a:a3  channel 11   -48 dBm  WPA3-Personal' "the scan did not show TheTaaJ-sim3 on channel 11, WPA3-Personal"
 said "^wifi: typed here, the passphrase would be shown" "wifi join took a passphrase from the keyboard without being told it is shown"
@@ -180,6 +217,36 @@ said '\[wlan\] joining TheTaaJ-sim3, a network kept$' "the restarted wlan did no
 said '^TheTaaJ-sim3 no longer kept' "wifi forget did not forget"
 said '\[wlan\] 0 networks kept in /var/wifi/networks' "wlan did not write the table without it"
 said '^0 networks kept$' "wifi kept still listed a network"
+# k218-wifi-2. 802.11w on the WPA3 network: the forged deauthentication
+# checked with the access point, ignored; the connection kept.
+said '\[wlan\] simulated: a deauthentication forged in TheTaaJ-sim3.s name' "wifi sim did not forge a deauthentication"
+said '\[wlan\] an unprotected deauthentication: the access point asked under the keys \(SA Query\)' "wlan did not check the forged deauthentication with an SA Query"
+said '\[wlan\] 1 management frame ignored: unprotected, replayed or forged on a connection with 802\.11w' "wlan did not ignore the forged deauthentication"
+said '^management frames protected \(802\.11w\)' "wifi status did not say the WPA3 connection is protected"
+said '^management frames: 1 forged or replayed dropped, 1 SA queries$' "wifi status did not count the forged frame and the SA Query"
+[ "$(grep -ac '^2 sent to 192\.168\.51\.1, 2 answered' "$LOG.text")" -ge 2 ] || fail "pings through WPA3 after the forged deauthentication and after joining again were not all answered"
+# The link dropped: lost, joined again, DHCP again.
+said '\[wlan\] simulated: TheTaaJ-sim3 out of the air for 6 s' "wifi sim did not drop the access point"
+said '\[wlan\] the access point was not heard for 2 s: the link was lost' "wlan did not notice the beacons stop"
+said '\[wlan\] TheTaaJ-sim3 will be joined again: the first try in 1 s' "wlan did not start joining again"
+said '\[wlan\] joining TheTaaJ-sim3 again' "wlan did not try the network lost"
+said '\[wlan\] TheTaaJ-sim3 joined again' "wlan did not join the network lost again"
+[ "$(grep -ac "^\[net\] the Wi-Fi station $CARD is 192\.168\.51\.20/24" "$LOG.text")" -ge 3 ] || fail "the network service did not ask DHCP again after the link came back"
+# WPA2 without 802.11w: the forged deauthentication obeyed, the network
+# joined again.
+said '\[wlan\] the access point ended the connection \(reason 7\)' "a forged deauthentication was not obeyed on WPA2 without 802.11w"
+said '\[wlan\] TheTaaJ-sim joined again' "wlan did not join TheTaaJ-sim again after the deauthentication"
+said '^management frames not protected: the network does not offer 802\.11w' "wifi status did not say the WPA2 connection is unprotected"
+# Open networks: only as open, and said so.
+said '^wifi: the network is open - not encrypted: joined only when asked for as open' "a passphrase join of an open network was not refused"
+said '^wifi: the network is encrypted: a passphrase is needed' "an open join of an encrypted network was not refused"
+said '^connected: TheTaaJ-open .*NOT ENCRYPTED' "the open network was not joined, or not said to be unencrypted"
+said '^an open network: nothing is encrypted' "wifi status or join did not warn of the open network"
+said "^\[net\] the Wi-Fi station $CARD is 192\.168\.52\.20/24" "DHCP over the open network gave no address"
+said '^2 sent to 192\.168\.52\.1, 2 answered' "pings through the open network were not answered"
+# Init's watchdog: wlan made to hang is stopped and started again.
+said '\[niccheck\] stall: the driver was stopped, and another answers' "init's watchdog did not replace a hung wlan"
+[ "$(grep -ac '^\[wlan\] a simulated Wi-Fi card' "$LOG.text")" -ge 3 ] || fail "wlan was not started again after it hung"
 # The e1000 card's network is as it was.
 said '^\[net\] this machine is 10\.0\.2\.15/24' "the wired card lost its address"
 
@@ -198,5 +265,5 @@ grep -aq -e "$RIGHT" -e "TWN" -e "TheTaaJ-sim3" "$WORK/networks" && fail "/var/w
 "$TFSTOOL" get "$DISK" var/wifi/networks.new > /dev/null 2>&1 && fail "/var/wifi/networks.new was left"
 rm -rf "$WORK"
 
-grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^3 sent\|^tcpsend: |' "$LOG.text"
-echo "wifi-test: scanned two networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; no passphrase in any log or in the clear on the disk"
+grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^[23] sent\|^tcpsend: |\|^management\|^\[niccheck\]' "$LOG.text"
+echo "wifi-test: scanned three networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
