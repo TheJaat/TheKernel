@@ -3549,6 +3549,14 @@ pub mod display {
     /// keyboard itself: Shift+Alt+NumLock.
     pub const MOUSE_KEYS: u8 = 31;
 
+    /// One byte follows, 0, 1 or 2 (K231, m8-small-1): text in grey, or
+    /// for an LCD with RGB or BGR stripes (`gui::subpixel`) - the
+    /// display's own and every window's program told
+    /// (`gui::protocol::Event::Subpixel`); kept by settingsd as
+    /// `desktop.text`. From the settings window, or the shell (`display
+    /// text grey|rgb|bgr`).
+    pub const SUBPIXEL: u8 = 32;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
