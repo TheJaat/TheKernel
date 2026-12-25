@@ -278,6 +278,18 @@ pub mod cr6 {
     pub const fn subclass(n: u32) -> u64 {
         1 << (63 - 32 - n)
     }
+
+    /// The eight subclass masks; the rest of the register is reserved.
+    pub const SUBCLASSES: u64 = 0xFF << (63 - 39);
+
+    /// Control register 6 from `current` with only `wanted`'s subclasses
+    /// let in (k172-5: every CPU the same - an I/O interruption is
+    /// floating, and taken by any CPU that lets its subclass in - or one
+    /// CPU's masked, for the check that another takes it). Bits outside
+    /// the masks are kept as they are.
+    pub const fn with_subclasses(current: u64, wanted: u64) -> u64 {
+        (current & !SUBCLASSES) | (wanted & SUBCLASSES)
+    }
 }
 
 /// External interruption codes (lowcore 0x86).
@@ -773,6 +785,22 @@ mod tests {
         let boot = cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::CLOCK_COMPARATOR | cr0::SERVICE_SIGNAL | 0xE0;
         assert_eq!(sigp::secondary_control0(boot), cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::EMERGENCY_SIGNAL | 0xE0);
         assert_eq!((sigp::SET_PREFIX, sigp::RESTART, sigp::INITIAL_CPU_RESET, sigp::EMERGENCY_SIGNAL), (0x0D, 6, 0x0B, 3));
+    }
+
+    #[test]
+    fn io_subclasses_in_control_register_6() {
+        assert_eq!(cr6::subclass(0), 0x8000_0000);
+        assert_eq!(cr6::subclass(3), 0x1000_0000);
+        assert_eq!(cr6::subclass(7), 0x0100_0000);
+        assert_eq!(cr6::SUBCLASSES, 0xFF00_0000);
+        // Let in on a CPU whose register was 0, and the rest kept.
+        assert_eq!(cr6::with_subclasses(0, cr6::subclass(3)), 0x1000_0000);
+        assert_eq!(cr6::with_subclasses(0xFFFF_FFFF_00FF_FFFF, cr6::subclass(3)), 0xFFFF_FFFF_10FF_FFFF);
+        // Masked again: only that subclass's bit goes.
+        assert_eq!(cr6::with_subclasses(0x1000_0001, 0), 1);
+        assert_eq!(cr6::with_subclasses(0x9000_0000, cr6::subclass(0)), 0x8000_0000);
+        // A wanted bit outside the masks is not set.
+        assert_eq!(cr6::with_subclasses(0, 0x1_0000_0000 | 1), 0);
     }
 
     #[test]

@@ -105,6 +105,7 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
     // a driver in user mode (blk over virtio-ccw) with the device found.
     kprintln!();
     let found = arch::css::find();
+    arch::css::selftest_io_on_other_cpus(&found);
     let handed = arch::css::hand_out(&found);
     selftest::disk(handed.iter().find(|(info, _)| info.device == VIRTIO_BLOCK));
 

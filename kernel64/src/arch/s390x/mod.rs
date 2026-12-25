@@ -110,6 +110,22 @@ pub fn control_set(n: u32, bits: u64) {
     }
 }
 
+/// Control register 6, the I/O interruption subclass masks (k172-5).
+pub fn control6() -> u64 {
+    let mut value = 0u64;
+    // SAFETY: stores control register 6.
+    unsafe { asm!("stctg %c6, %c6, 0({})", in(reg_addr) &raw mut value, options(nostack)) };
+    value
+}
+
+/// Loads control register 6: which I/O interruption subclasses this CPU
+/// takes (k172-5: let in on every CPU, `css::io_here`).
+pub fn control6_put(value: u64) {
+    // SAFETY: loads control register 6 from `value`; only its subclass
+    // masks mean anything to the CPU.
+    unsafe { asm!("lctlg %c6, %c6, 0({})", in(reg_addr) &raw const value, options(nostack)) };
+}
+
 /// The facility list (`stfle`), read once.
 static FACILITIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 

@@ -25,10 +25,11 @@
 //! every CPU's and, once released, its clock comparator and the idle
 //! loop.
 //!
-//! The I/O interruptions stay the boot CPU's (control register 6 is only
-//! set there, css.rs); the service signal is the console's input's CPU
-//! (sclp.rs). A poke is an emergency signal (`sigp`), an external
-//! interruption on the CPU poked.
+//! The I/O interruptions are every CPU's (k172-5): each lets their
+//! subclass in (css.rs's `io_here`) as it starts, and from a poke once
+//! the channel subsystem is set up. The service signal is the console's
+//! input's CPU (sclp.rs). A poke is an emergency signal (`sigp`), an
+//! external interruption on the CPU poked.
 
 use alloc::string::String;
 use core::arch::{asm, global_asm};
@@ -291,6 +292,11 @@ pub fn started() -> CpuSet {
     CpuSet::first(OTHERS.load(Ordering::Acquire) + 1)
 }
 
+/// How many CPUs were started: the boot CPU and the others.
+pub fn running() -> usize {
+    OTHERS.load(Ordering::Acquire) + 1
+}
+
 /// Whether any CPU but the boot CPU runs (mmu.rs: a purge must then
 /// reach them all).
 pub fn others_running() -> bool {
@@ -316,6 +322,9 @@ pub fn emergency_signal() {
     if stopping() {
         super::halt_forever();
     }
+    // The I/O subclasses, if they changed since this CPU loaded them
+    // (css.rs's `io_everywhere` pokes every CPU for that).
+    super::css::io_here();
     crate::interrupts::poked();
 }
 
@@ -336,6 +345,7 @@ extern "C" fn s390x_secondary_main() -> ! {
     }
     // SAFETY: once, here, interrupts off.
     unsafe { timer::start_here() };
+    super::css::io_here();
     IDLING.fetch_add(1, Ordering::Release);
     crate::threads::run_idle()
 }

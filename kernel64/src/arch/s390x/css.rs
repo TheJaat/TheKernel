@@ -31,6 +31,14 @@
 //! the reset it gives when a driver ends (`reset`, as the status
 //! register's 0 is on virtio-mmio, virtio-reset-1).
 //!
+//! Every CPU takes I/O interruptions (k172-5): an I/O interruption is
+//! floating - pending for the whole machine, taken by the first CPU that
+//! lets its subclass in (control register 6) and its PSW's I/O bit. The
+//! subclass is let in on each CPU once `find` is done (`io_here`, on the
+//! others from an emergency signal, and as a CPU starts or is started
+//! again). The handler is any CPU's: the table is locked, and the status
+//! is taken (`tsch`) by the one CPU the interruption went to.
+//!
 //! What this does not protect against: virtio's queues hold physical
 //! addresses the driver writes, and the device reads and writes them,
 //! as on every machine without an IOMMU here (mmio_devices.rs says the
@@ -44,6 +52,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use abi::{Error, MmioDeviceInfo};
 use kernel64::cap::Rights;
 use kernel64::s390x::css::{self, SenseId, Status, IRB_SIZE, ORB_SIZE, SCHIB_SIZE};
+use kernel64::s390x::cr6;
+use kernel64::smp::{CpuSet, MAX_CPUS};
 
 use crate::device::{Bus, Device};
 use crate::interrupts::InterruptLine;
@@ -101,6 +111,48 @@ static UNSOLICITED: AtomicU64 = AtomicU64::new(0);
 
 pub fn interrupts_taken() -> u64 {
     INTERRUPTS.load(Ordering::Relaxed)
+}
+
+/// The I/O interruption subclasses every CPU lets in: none until `find`
+/// is done, then `css::SUBCLASS`'s (k172-5).
+static IO_WANTED: AtomicU64 = AtomicU64::new(0);
+/// What each CPU last loaded of them, `IO_SET` added so that a CPU that
+/// has loaded none (0) is told from one that has loaded "none wanted".
+static IO_LOADED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+const IO_SET: u64 = 1;
+/// I/O interruptions taken, by CPU.
+static IO_BY_CPU: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Lets this CPU take the I/O interruptions every CPU takes (control
+/// register 6). On each CPU: as `find` ends (the boot CPU), from an
+/// emergency signal (the others, then), as a CPU starts and as it is
+/// started again (smp.rs). Interrupts off, or as good as: an
+/// interruption handler's, or a CPU's start.
+pub fn io_here() {
+    let wanted = IO_WANTED.load(Ordering::Acquire);
+    let cpu = super::cpu();
+    if IO_LOADED[cpu].load(Ordering::Relaxed) == wanted | IO_SET {
+        return;
+    }
+    super::control6_put(cr6::with_subclasses(super::control6(), wanted));
+    IO_LOADED[cpu].store(wanted | IO_SET, Ordering::Release);
+}
+
+/// Lets subclass `css::SUBCLASS` in on every running CPU: here, and on
+/// the others by an emergency signal (`smp::poke`, whose handler calls
+/// `io_here`). How many CPUs have it within a second.
+fn io_everywhere() -> usize {
+    IO_WANTED.store(cr6::subclass(u32::from(css::SUBCLASS)), Ordering::Release);
+    io_here();
+    let wanted = IO_WANTED.load(Ordering::Relaxed) | IO_SET;
+    let running = super::smp::running();
+    super::smp::poke(CpuSet::ALL);
+    let have = || (0..running).filter(|&cpu| IO_LOADED[cpu].load(Ordering::Acquire) == wanted).count();
+    let start = super::timer::counter();
+    while have() < running && super::timer::milliseconds_since(start) < 1000 {
+        core::hint::spin_loop();
+    }
+    have()
 }
 
 macro_rules! subchannel_instruction {
@@ -255,9 +307,62 @@ pub fn find() -> Vec<Found> {
         kprintln!("[css] subchannel {number:#06x}: device 0.0.{:04x}, {kind}", schib.device);
         found.push(Found { id, device: schib.device, sense });
     }
-    super::control_set(6, kernel64::s390x::cr6::subclass(u32::from(css::SUBCLASS)));
-    kprintln!("[css] {} subchannel(s) with a device, each enabled in interruption subclass {}", found.len(), css::SUBCLASS);
+    let cpus = io_everywhere();
+    kprintln!(
+        "[css] {} subchannel(s) with a device, each enabled in interruption subclass {}, let in on {cpus} of {} CPU(s)",
+        found.len(),
+        css::SUBCLASS,
+        super::smp::running()
+    );
     found
+}
+
+/// k172-5's check that the I/O interruptions are every CPU's: with this
+/// CPU's interruptions masked (its PSW), a command of the kernel's is
+/// started on the first subchannel found - Sense ID, which a device
+/// answers at any time - and its end must be taken by another CPU,
+/// within a second. Wherever another CPU runs and a subchannel was
+/// found; before any driver has its device.
+pub fn selftest_io_on_other_cpus(found: &[Found]) {
+    let running = super::smp::running();
+    let Some(first) = found.first() else { return };
+    if running < 2 {
+        return;
+    }
+    let were_enabled = super::disable_interrupts();
+    let me = super::cpu();
+    let before: [u64; MAX_CPUS] = core::array::from_fn(|cpu| IO_BY_CPU[cpu].load(Ordering::Relaxed));
+    let started = {
+        let mut table = TABLE.lock();
+        let index = index_of(&table, first.id).expect("the subchannel found is in the table");
+        let slot = table[index].as_mut().expect("its slot");
+        assert!(!slot.running && !slot.kernel, "a command under way on subchannel {:#x} before the check", first.id);
+        let sense_address = super::mmu::kernel_physical(&raw const SENSE as u64) as u32;
+        let cc = start(first.id, index, css::ccw(css::command::SENSE_ID, css::flags::SLI, 32, sense_address));
+        slot.kernel = cc == 0;
+        cc == 0
+    };
+    assert!(started, "Sense ID would not start on subchannel {:#x}", first.id);
+    let pending = || {
+        let table = TABLE.lock();
+        index_of(&table, first.id).and_then(|index| table[index].as_ref()).is_some_and(|slot| slot.kernel)
+    };
+    let start_time = super::timer::counter();
+    while pending() && super::timer::milliseconds_since(start_time) < 1000 {
+        core::hint::spin_loop();
+    }
+    let late = pending();
+    let took: alloc::vec::Vec<usize> =
+        (0..running).filter(|&cpu| IO_BY_CPU[cpu].load(Ordering::Relaxed) != before[cpu]).collect();
+    super::restore_interrupts(were_enabled);
+    assert!(!late, "with CPU {me}'s interruptions masked, no other CPU took subchannel {:#x}'s I/O interruption within a second", first.id);
+    assert!(!took.contains(&me), "CPU {me} took an I/O interruption with its interruptions masked");
+    assert!(!took.is_empty(), "the command ended, but no CPU counted its interruption");
+    kprintln!(
+        "[selftest] I/O interruptions on every CPU: with CPU {me}'s masked, subchannel {:#x}'s was taken by CPU {}",
+        first.id,
+        took[0]
+    );
 }
 
 /// Every device found, as handed to init: virtio devices only (no
@@ -291,6 +396,7 @@ fn index_of(table: &[Option<Slot>; SUBCHANNELS_MAX], id: u32) -> Option<usize> {
 /// started command's end kept, the device's line fired.
 pub fn interrupt(id: u32) {
     INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    IO_BY_CPU[super::cpu()].fetch_add(1, Ordering::Relaxed);
     let mut irb = Block::<IRB_SIZE>([0; IRB_SIZE]);
     // SAFETY: the IRB on this stack, aligned, 96 bytes.
     if unsafe { tsch(id, &raw mut irb.0 as u64) } != 0 {
