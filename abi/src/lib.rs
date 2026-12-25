@@ -1193,10 +1193,16 @@ pub mod energy {
 /// warns; then one reading a CPU.
 pub mod thermal {
     pub const HEADER_WORDS: usize = 4;
-    /// No sensor the kernel can read: an emulator, KVM, AMD, AArch64.
+    /// No sensor the kernel can read: an emulator, KVM, an AMD CPU
+    /// before family 10h, AArch64.
     pub const SENSOR_NONE: u64 = 0;
     /// Intel's digital thermal sensors (IA32_THERM_STATUS).
     pub const SENSOR_INTEL: u64 = 1;
+    /// AMD's (m7-power-1, K243): the package's temperature only (Tctl
+    /// less the brand's offset, the header's third word), no per-core
+    /// readings; the second word is AMD's limit for the family (95 °C
+    /// on Zen), not a TjMax register's.
+    pub const SENSOR_AMD: u64 = 2;
     pub const CPUS_MAX: usize = 256;
 }
 
