@@ -577,6 +577,41 @@ pub fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vector: u8
     u16::try_from(index).ok()
 }
 
+/// Every entry given out moved where `plan` says (k256-offline-1): its
+/// destination only - the low word, with the present bit, in one
+/// 64-bit store, so the unit reads the old entry or the new one - then
+/// the interrupt entry cache invalidated and a wait descriptor waited
+/// for (`submit`). When the wait's word is written the unit uses the
+/// new entries, and every interrupt it remapped with an old one has
+/// been delivered (VT-d 3.x, 6.5.2.7 and its interrupt draining: an
+/// IEC invalidation completes only once such requests are drained). How
+/// many moved; Err if a unit did not confirm - then it may still send
+/// some to the old CPU, which must not be switched off.
+pub fn retarget(plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> Vec<(usize, u8)>) -> Result<usize, &'static str> {
+    use kernel64::irqmove::{self, Found};
+    let mut remaps = REMAP.lock();
+    let mut moved = 0;
+    for remap in remaps.iter_mut().filter(|r| r.table != 0) {
+        let found: Vec<Found> = remap.entries.iter().map(|e| Found { vector: irqmove::vtd::vector(e[0]), apic: irqmove::vtd::destination(e[0]) }).collect();
+        let moves = plan(&found);
+        if moves.is_empty() {
+            continue;
+        }
+        for &(index, apic) in &moves {
+            let low = irqmove::vtd::with_destination(remap.entries[index][0], apic);
+            // SAFETY: entry `index` of the table's page, given out.
+            unsafe { words(remap.table).add(2 * index).write_volatile(low) };
+            remap.entries[index][0] = low;
+        }
+        if !remap.submit(&[vtd::queue::interrupt_entries()]) {
+            kprintln!("[iommu] the unit at {:#x} did not confirm its interrupt entries moved", remap.base);
+            return Err("an IOMMU unit did not confirm its interrupt entries moved");
+        }
+        moved += moves.len();
+    }
+    Ok(moved)
+}
+
 /// Interrupt remapping on (IRE) on every unit, compatibility-format
 /// interrupts left blocked (CFI clear). After `prepare_remapping`, and
 /// every source's entry given; the caller rewrites the sources at once.

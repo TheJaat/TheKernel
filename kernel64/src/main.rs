@@ -38,6 +38,8 @@ extern crate alloc;
 
 #[macro_use]
 mod console; // first, so its macros are visible in every later module
+#[cfg(target_arch = "x86_64")]
+mod cpuoff;
 
 mod alarms;
 mod arch;
@@ -311,6 +313,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     thermals::init();
     energies::init();
 
+    cpuoff::start();
     start_init(info);
 
     // Only in a build with one of the `fault-*` features: proves each
@@ -1263,6 +1266,17 @@ fn options(line: &str) {
     #[cfg(target_arch = "x86_64")]
     if line.split_ascii_whitespace().any(|word| word == "intremap=off") {
         iommu::intremap_off();
+    }
+    // A CPU switched off and on under load (k256-offline-1's test).
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "cpuoff=cycle") {
+        cpuoff::ask();
+        kprintln!("  cpuoff=cycle: CPU 1 is switched off and started again three times once its devices' interrupts flow (K256)");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "cpuoff=sleep") {
+        cpuoff::ask_sleep();
+        kprintln!("  cpuoff=sleep: CPU 1 is switched off before the next suspend to RAM, and started again after it (K256)");
     }
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);

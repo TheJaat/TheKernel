@@ -170,8 +170,10 @@ fn offline_and_back(cpus: usize) {
     let spinners: Vec<_> = (0..cpus).map(|_| spin(&seen)).collect();
     threads::sleep(5);
     let gone = threads::cpu_offline(last).expect("the last CPU taken offline");
-    // Where the firmware can (PSCI on AArch64), switched off; else idling.
+    // Where it can be (PSCI on AArch64, INIT on the PC), switched off;
+    // else idling.
     let how = match gone {
+        kernel64::hotplug::State::Off if cfg!(target_arch = "x86_64") => "switched off (INIT: waiting for a SIPI) and started again (INIT, STARTUP)",
         kernel64::hotplug::State::Off => "switched off by the firmware (PSCI CPU_OFF) and started again",
         kernel64::hotplug::State::Idling => "idling offline (not switched off here)",
         other => panic!("CPU {last} offline, but {other:?}"),

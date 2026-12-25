@@ -650,7 +650,7 @@ pub fn cpu_back(cpu: usize) {
 
 /// Whether a CPU taken offline can be switched off (K256): a firmware
 /// (PSCI) to ask.
-pub fn can_power_off() -> bool {
+pub fn can_power_off(_cpu: usize) -> bool {
     smp::can_power_off()
 }
 

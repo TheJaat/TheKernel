@@ -416,6 +416,17 @@ pub fn to_ask(candidates: kernel64::smp::CpuSet, me: usize) -> kernel64::smp::Cp
     HOTPLUG.to_ask(candidates, me)
 }
 
+/// The CPUs 1 to `others` a suspend or hibernation parks, and how many
+/// are switched off (`hotplug::Cpus::to_park`).
+pub fn to_park(others: usize) -> Result<(kernel64::smp::CpuSet, usize), kernel64::hotplug::State> {
+    HOTPLUG.to_park(others)
+}
+
+/// Whether `cpu` still answers interrupts (K256): not switched off.
+pub fn answers(cpu: usize) -> bool {
+    HOTPLUG.state(cpu) != kernel64::hotplug::State::Off
+}
+
 /// This CPU, offline and drained, switches itself off (K256): masked,
 /// its timer and its side of the interrupt controller off, said to be
 /// off (from then on nobody waits for it), then the firmware's CPU_OFF.
@@ -1330,7 +1341,7 @@ pub fn cpu_offline(cpu: usize) -> Result<kernel64::hotplug::State, kernel64::sch
         sleep(1);
     }
     arch::cpu_leaving(cpu);
-    if !arch::can_power_off() {
+    if !arch::can_power_off(cpu) {
         let _ = HOTPLUG.keep_idling(cpu);
         return Ok(State::Idling);
     }
