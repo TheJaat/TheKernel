@@ -937,6 +937,12 @@ pub struct Scheduler {
     saving: AtomicBool,
     /// Wake-ups packed onto a busy CPU (K257, `pack_onto`).
     packed: AtomicU64,
+    /// Whether any CPU has said it sleeps in a state with an exit
+    /// latency (`set_idle_exit` above 0: an MWAIT table, K157). Until
+    /// then every CPU's is 0 and `offer`'s scan of the idle CPUs for the
+    /// shallowest would find them all alike: it is skipped (K258, at 128
+    /// CPUs a load of every CPU's state at every wake-up).
+    depths: AtomicBool,
 }
 
 /// A thread, as a wait queue keeps it to wake it later: its record,
@@ -1011,6 +1017,7 @@ impl Scheduler {
             tiers: AtomicU8::new(1 << Tier::Prime as u8),
             saving: AtomicBool::new(false),
             packed: AtomicU64::new(0),
+            depths: AtomicBool::new(false),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
         s.threads.lock().insert(idle, idle_rec.clone());
@@ -1341,6 +1348,11 @@ impl Scheduler {
     pub fn set_idle_exit(&self, cpu: usize, exit_us: u32) {
         if cpu < MAX_CPUS {
             self.cpus[cpu].idle_exit_us.store(exit_us, SeqCst);
+            // Once, and read-only after: the shared line is not written
+            // at every sleep.
+            if exit_us > 0 && !self.depths.load(SeqCst) {
+                self.depths.store(true, SeqCst);
+            }
         }
     }
 
@@ -2160,11 +2172,16 @@ impl Scheduler {
                 // (K157, idle-depth-1): the woken thread starts sooner, and a
                 // CPU deep asleep stays so. The least exit latency among
                 // them is found first; if all are alike (no table, as in
-                // QEMU), one pass in the old order.
-                let (shallow, deep) = rest()
-                    .filter(|&c| !passed(c) && allowed(c) && self.cpus[c].idling.load(SeqCst))
-                    .map(exit)
-                    .fold((u32::MAX, 0), |(low, high), e| (low.min(e), high.max(e)));
+                // QEMU), one pass in the old order. No CPU has ever said a
+                // depth (`depths`): all alike, without looking (K258).
+                let (shallow, deep) = if self.depths.load(SeqCst) {
+                    rest()
+                        .filter(|&c| !passed(c) && allowed(c) && self.cpus[c].idling.load(SeqCst))
+                        .map(exit)
+                        .fold((u32::MAX, 0), |(low, high), e| (low.min(e), high.max(e)))
+                } else {
+                    (u32::MAX, 0)
+                };
                 let bounds: &[u32] = if shallow < deep { &[shallow, u32::MAX] } else { &[u32::MAX] };
                 let order = [cpu, last]
                     .into_iter()
@@ -5303,6 +5320,22 @@ mod tests {
         s.add_with(2, 0, DEFAULT, ANY_CPU);
         assert_eq!(s.queued_on(1), [2]);
         assert_eq!(s.take_pokes().to_mask(), 1 << 1);
+    }
+
+    /// K258: until a CPU says a depth, no scan for the shallowest; the
+    /// first depth said turns it on for good, and a CPU back at 0 (awake)
+    /// does not turn it off.
+    #[test]
+    fn idle_depths_are_looked_at_only_once_a_cpu_has_one() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        assert!(!s.depths.load(SeqCst));
+        s.set_idle_exit(1, 0);
+        assert!(!s.depths.load(SeqCst), "0 is awake, not a depth");
+        s.set_idle_exit(1, 3);
+        assert!(s.depths.load(SeqCst));
+        s.set_idle_exit(1, 0);
+        assert!(s.depths.load(SeqCst));
     }
 
     /// K255: on a hybrid CPU a woken thread goes to an idle core of its
