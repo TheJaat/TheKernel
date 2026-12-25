@@ -2,6 +2,8 @@
 
 use super::*;
 use std::vec::Vec;
+use std::string::String;
+use std::format;
 
 const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
 const HOST_MAC: [u8; 6] = [0x52, 0x55, 10, 0, 2, 2];
@@ -271,4 +273,58 @@ fn checksums_are_the_internets() {
     assert_eq!(finish(add(0, &[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7])), 0x220d);
     // An odd length counts its last byte as the high one.
     assert_eq!(finish(add(0, &[0x01])), !0x0100);
+}
+
+#[test]
+fn the_boots_first_lines_go_first_marked_and_once() {
+    let mut link = new_link();
+    let mut early = Box::new(early::Boot::new());
+    early.keep(b"\nHello from TheTaaJ!\n[cpu] GDT loaded\n");
+    early.close();
+    link.late(early);
+    let mut wire = Wire::default();
+    // Said once the card was up, before the host answered: the backlog.
+    link.log(b"[netdebug] kept by the kernel\n", 0, &mut wire.send());
+    wire.frames.clear();
+    link.received(&host_arp(2, MAC, MAC), &mut wire.send());
+    let text: Vec<u8> = wire.frames.iter().flat_map(|frame| host_reads(frame).2).collect();
+    assert_eq!(String::from_utf8(text).unwrap(), "[late] \n[late] Hello from TheTaaJ!\n[late] [cpu] GDT loaded\n[netdebug] kept by the kernel\n");
+    // The host answering again (it asks for ours, or answers a second
+    // question) sends nothing again.
+    wire.frames.clear();
+    link.received(&host_arp(1, [0; 6], BROADCAST), &mut wire.send());
+    link.received(&host_arp(2, MAC, MAC), &mut wire.send());
+    assert!(wire.frames.iter().all(|frame| &frame[12..14] == &[8, 6]), "only ARP: the late lines were sent once");
+}
+
+#[test]
+fn many_late_lines_fill_whole_datagrams() {
+    let mut link = new_link();
+    let mut early = Box::new(early::Boot::new());
+    let mut said = String::new();
+    for n in 0..300 {
+        said.push_str(&format!("[boot] line {n}\n"));
+    }
+    early.keep(said.as_bytes());
+    early.close();
+    link.late(early);
+    let mut wire = Wire::default();
+    learnt_with(&mut link, &mut wire);
+    let sizes: Vec<usize> = wire.frames.iter().map(|frame| host_reads(frame).2.len()).collect();
+    assert!(sizes.len() > 2);
+    assert!(sizes[..sizes.len() - 1].iter().all(|&size| size == PAYLOAD_MAX), "{sizes:?}");
+    let text = String::from_utf8(wire.frames.iter().flat_map(|frame| host_reads(frame).2).collect()).unwrap();
+    let back: String = text.lines().map(|line| format!("{}\n", line.strip_prefix("[late] ").unwrap())).collect();
+    assert_eq!(back, said);
+}
+
+#[test]
+fn an_empty_start_sends_nothing() {
+    let mut link = new_link();
+    let mut early = Box::new(early::Boot::new());
+    early.close();
+    link.late(early);
+    let mut wire = Wire::default();
+    learnt_with(&mut link, &mut wire);
+    assert!(wire.frames.is_empty());
 }

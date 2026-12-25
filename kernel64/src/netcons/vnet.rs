@@ -1,0 +1,286 @@
+//! A virtio network card for netdebug (K225, k225-netdebug-1): polled,
+//! one receive queue and one transmit queue, as little as sending the log
+//! and answering ARP needs. The queues are the `virtio` crate's, as init's
+//! driver (`user/src/bin/nic.rs`) uses them, host-tested there.
+//!
+//! Either interface a PCI card speaks:
+//! - modern (virtio 1.x): its registers in a memory BAR its capabilities
+//!   name - QEMU's `virtio-net-pci` on any machine, `-non-transitional`,
+//!   and the only kind on AArch64 here;
+//! - legacy (virtio 0.9.5): I/O ports in BAR 0 - QEMU's transitional
+//!   card with `disable-modern=on`, older hypervisors. A PC's only: other
+//!   machines reach ports through a window this module does not map.
+//! The modern one is taken where the card offers both.
+//!
+//! No features but the MAC (and VERSION_1, modern): no merged buffers, no
+//! checksums, so each frame is one buffer after a fixed note (10 bytes
+//! legacy, 12 modern), which is all zeroes going out. No interrupts: the
+//! pin is off (devices::keep), no MSI-X is set up, and both queues ask the
+//! card for none.
+
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use kernel64::pci::{Bar, ConfigSpace, Device};
+use virtio::modern::{self, Given, Mapped, Registers as _, Wanted};
+use virtio::net::{self, HEADER_SIZE_MODERN, QUEUE_RECEIVE, QUEUE_TRANSMIT};
+use virtio::{Buffer, Layout, Queue};
+
+/// Each queue's room: a legacy card fixes its queue's size (QEMU's: 256
+/// entries, 12 KiB of rings); a modern one is given the most that fit.
+const QUEUE_AREA: usize = 16 * 1024;
+/// Receive buffers: the host's ARP and gdb's packets only.
+const RECEIVE_BUFFERS: usize = 8;
+/// Transmit buffers: the log comes in bursts of small pieces (each a
+/// datagram), and QEMU returns sent buffers from its own thread, not as
+/// they are given - with 8, k225-netdebug-1's first card boots lost 10
+/// to 209 bytes on a loaded host even with `give`'s 1 ms wait (said, as
+/// designed, but lost).
+const TRANSMIT_BUFFERS: usize = 32;
+const BUFFER: usize = 2048;
+const RECEIVE_AREA: usize = 2 * QUEUE_AREA;
+const TRANSMIT_AREA: usize = RECEIVE_AREA + RECEIVE_BUFFERS * BUFFER;
+/// The DMA memory the card needs: both queues, then the buffers.
+pub const NEEDED: usize = TRANSMIT_AREA + TRANSMIT_BUFFERS * BUFFER;
+/// The shortest frame on the wire, without the CRC.
+const FRAME_MIN: usize = 60;
+const _: () = assert!(HEADER_SIZE_MODERN + 1514 <= BUFFER);
+
+pub fn is(device: &Device) -> bool {
+    device.vendor == virtio::PCI_VENDOR && (device.device == modern::PCI_DEVICE_NETWORK || device.device == virtio::PCI_DEVICE_NETWORK)
+}
+
+/// How the card is told about new buffers.
+enum Notify {
+    /// The legacy card's notify port.
+    #[cfg(target_arch = "x86_64")]
+    Port(u16),
+    /// Each queue's notify register, in the mapped BAR.
+    Modern([*mut u16; 2]),
+}
+
+pub struct Card {
+    notify: Notify,
+    receive: Box<Queue>,
+    transmit: Box<Queue>,
+    /// Which buffer each descriptor chain carries, by its head.
+    received_in: Vec<u8>,
+    sent_in: Vec<u8>,
+    /// The transmit buffers not the card's.
+    free: [bool; TRANSMIT_BUFFERS],
+    memory: *mut u8,
+    physical: u64,
+    /// The note before each frame.
+    header: usize,
+    pub address: [u8; 6],
+}
+
+impl Card {
+    /// The card set up: modern if it has the capabilities, else legacy
+    /// (a PC's). Which, as said in the boot log.
+    ///
+    /// # Safety
+    /// `memory` must be NEEDED bytes at `physical`, zeroed, the card's
+    /// and this module's alone; `bars` the device's, as kept.
+    pub unsafe fn start(device: &Device, bars: &[Option<Bar>; 6], memory: *mut u8, physical: u64) -> Result<(Card, &'static str), &'static str> {
+        let address = device.address;
+        match modern::structures(|at| crate::arch::pci::Config.read8(address, at)) {
+            // SAFETY: the caller's promise, passed on.
+            Ok(structures) => unsafe { Card::start_modern(&structures, bars, memory, physical) }.map(|card| (card, "virtio-net (modern)")),
+            #[cfg(target_arch = "x86_64")]
+            Err(_) if device.device == virtio::PCI_DEVICE_NETWORK => match bars[0] {
+                // SAFETY: the caller's promise, passed on; the ports are
+                // the card's BAR 0.
+                Some(Bar::Io { base, size }) if size >= 0x20 => unsafe { Card::start_legacy(base as u16, memory, physical) }.map(|card| (card, "virtio-net (legacy)")),
+                _ => Err("its BAR 0 is not its ports"),
+            },
+            Err(_) => Err("no modern interface (and a legacy one is a PC's only)"),
+        }
+    }
+
+    /// The legacy sequence over ports (virtio 0.9.5, 2.2.1): reset, say
+    /// hello, agree on features, give it the queues, say ready.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn start_legacy(ports: u16, memory: *mut u8, physical: u64) -> Result<Card, &'static str> {
+        use crate::arch::port::{inb, inl, inw, outb, outl, outw};
+        use virtio::{legacy, net::HEADER_SIZE};
+        // SAFETY: (each port access below) the card's own registers, in
+        // its BAR 0, which the kernel keeps; as the spec says.
+        unsafe {
+            outb(ports + legacy::STATUS, 0);
+            outb(ports + legacy::STATUS, legacy::ACKNOWLEDGE);
+            outb(ports + legacy::STATUS, legacy::ACKNOWLEDGE | legacy::DRIVER);
+            let accepted = inl(ports + legacy::HOST_FEATURES) & net::FEATURE_MAC;
+            outl(ports + legacy::GUEST_FEATURES, accepted);
+            let queue = |index: u16, at: usize| -> Result<Box<Queue>, &'static str> {
+                outw(ports + legacy::QUEUE_SELECT, index);
+                let size = inw(ports + legacy::QUEUE_SIZE);
+                let layout = Layout::legacy(size);
+                if size == 0 || usize::from(size) > virtio::QUEUE_MAX || layout.total > QUEUE_AREA {
+                    return Err("a queue is missing, or bigger than its memory");
+                }
+                // SAFETY: QUEUE_AREA bytes of the DMA memory, page-aligned,
+                // for nothing else.
+                let queue = Box::new(Queue::new(memory.add(at), layout));
+                outl(ports + legacy::QUEUE_PFN, ((physical + at as u64) / 4096) as u32);
+                Ok(queue)
+            };
+            let queues = queue(QUEUE_RECEIVE, 0).and_then(|receive| Ok((receive, queue(QUEUE_TRANSMIT, QUEUE_AREA)?)));
+            let (receive, transmit) = match queues {
+                Ok(queues) => queues,
+                Err(why) => {
+                    outb(ports + legacy::STATUS, legacy::FAILED);
+                    return Err(why);
+                }
+            };
+            outb(ports + legacy::STATUS, legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
+            // No MSI-X set up: the card's own configuration right after
+            // the common registers.
+            let config = ports + legacy::device_config(false);
+            let mut address = [0u8; 6];
+            if accepted & net::FEATURE_MAC != 0 {
+                for (n, byte) in address.iter_mut().enumerate() {
+                    *byte = inb(config + net::CONFIG_MAC as u16 + n as u16);
+                }
+            }
+            Ok(Card::finish(Notify::Port(ports + legacy::QUEUE_NOTIFY), receive, transmit, memory, physical, HEADER_SIZE, address))
+        }
+    }
+
+    /// The modern sequence (virtio 1.x, 3.1.1; `virtio::modern::start`),
+    /// its structures all in one memory BAR.
+    unsafe fn start_modern(structures: &modern::Structures, bars: &[Option<Bar>; 6], memory: *mut u8, physical: u64) -> Result<Card, &'static str> {
+        let bar = structures.main_bar().ok_or("its structures are in more than one BAR")?;
+        let (base, bar_size) = super::mapped(bars[usize::from(bar)]).ok_or("the BAR of its structures is not memory")?;
+        let bar_size = bar_size as u64;
+        let inside = |r: modern::Region, needed: u64| u64::from(r.offset) + u64::from(r.length) <= bar_size && u64::from(r.length) >= needed && r.offset.is_multiple_of(8);
+        let device = structures.device.filter(|&r| inside(r, u64::from(net::CONFIG_MAC) + 6));
+        let (true, Some(device)) = (inside(structures.common, 0x38), device) else {
+            return Err("its structures are not inside its BAR");
+        };
+        // SAFETY: inside the mapping (just checked), 8-aligned.
+        let common = unsafe { Mapped::new(base.add(structures.common.offset as usize), structures.common.length) };
+        let mut pci = modern::Pci(common);
+        let queues = [
+            Wanted { index: QUEUE_RECEIVE, physical, room: QUEUE_AREA, vector: None },
+            Wanted { index: QUEUE_TRANSMIT, physical: physical + QUEUE_AREA as u64, room: QUEUE_AREA, vector: None },
+        ];
+        let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
+        let accepted = modern::start(&mut pci, u64::from(net::FEATURE_MAC), &queues, &mut given)?;
+        if given.iter().any(|given| usize::from(given.layout.size) > virtio::QUEUE_MAX) {
+            return Err("a queue bigger than the crate keeps track of");
+        }
+        // SAFETY: each in its own QUEUE_AREA of the DMA memory, zeroed.
+        let (receive, transmit) = unsafe { (Box::new(Queue::modern(memory, given[0].layout)), Box::new(Queue::modern(memory.add(QUEUE_AREA), given[1].layout))) };
+        let mut notify = [core::ptr::null_mut(); 2];
+        for (given, slot) in given.iter().zip(notify.iter_mut()) {
+            let at = u64::from(given.notify_off) * u64::from(structures.notify_multiplier);
+            if at + 2 > u64::from(structures.notify.length) || u64::from(structures.notify.offset) + at + 2 > bar_size {
+                return Err("a queue's notify register is outside the notify area");
+            }
+            // SAFETY: inside the BAR (just checked), 2-aligned.
+            *slot = unsafe { base.add((u64::from(structures.notify.offset) + at) as usize).cast::<u16>() };
+        }
+        let mut address = [0u8; 6];
+        if accepted & u64::from(net::FEATURE_MAC) != 0 {
+            // SAFETY: inside the device structure (checked above).
+            let mut config = unsafe { Mapped::new(base.add(device.offset as usize), device.length) };
+            for (n, byte) in address.iter_mut().enumerate() {
+                *byte = config.read8(net::CONFIG_MAC + n as u32);
+            }
+        }
+        Ok(Card::finish(Notify::Modern(notify), receive, transmit, memory, physical, HEADER_SIZE_MODERN, address))
+    }
+
+    /// Either kind, its queues made: every receive buffer offered, no
+    /// interrupts asked for.
+    fn finish(notify: Notify, receive: Box<Queue>, transmit: Box<Queue>, memory: *mut u8, physical: u64, header: usize, address: [u8; 6]) -> Card {
+        let (r, t) = (usize::from(receive.size()), usize::from(transmit.size()));
+        let mut card = Card { notify, receive, transmit, received_in: vec![0; r], sent_in: vec![0; t], free: [true; TRANSMIT_BUFFERS], memory, physical, header, address };
+        card.receive.quiet(true);
+        card.transmit.quiet(true);
+        for buffer in 0..RECEIVE_BUFFERS {
+            card.offer(buffer);
+        }
+        card.kick(QUEUE_RECEIVE);
+        card
+    }
+
+    fn kick(&mut self, queue: u16) {
+        match self.notify {
+            // SAFETY: the card's notify port.
+            #[cfg(target_arch = "x86_64")]
+            Notify::Port(port) => unsafe { crate::arch::port::outw(port, queue) },
+            // SAFETY: the queue's notify register, inside the BAR
+            // (`start_modern` checked it).
+            Notify::Modern(notify) => unsafe { notify[usize::from(queue) & 1].write_volatile(queue.to_le()) },
+        }
+    }
+
+    /// Receive buffer `buffer` given to the card, empty.
+    fn offer(&mut self, buffer: usize) {
+        let offered = Buffer { physical: self.physical + (RECEIVE_AREA + buffer * BUFFER) as u64, length: BUFFER as u32, device_writes: true };
+        if let Some(head) = self.receive.submit(&[offered]) {
+            self.received_in[usize::from(head)] = buffer as u8;
+        }
+    }
+
+    /// The transmit buffers the card has finished with, back.
+    fn take_sent(&mut self) {
+        while let Some((head, _)) = self.transmit.take_used() {
+            if let Some(&buffer) = self.sent_in.get(usize::from(head)) {
+                self.free[usize::from(buffer)] = true;
+            }
+        }
+    }
+}
+
+impl super::Wire for Card {
+    fn receive(&mut self, pass: &mut dyn FnMut(&[u8])) {
+        let mut offered = false;
+        while let Some((head, length)) = self.receive.take_used() {
+            let buffer = usize::from(self.received_in[usize::from(head)]);
+            let length = (length as usize).min(BUFFER);
+            if length > self.header {
+                // SAFETY: a receive buffer inside the DMA memory, handed
+                // back by the card, which does not touch it until it is
+                // offered again (below).
+                let filled = unsafe { core::slice::from_raw_parts(self.memory.add(RECEIVE_AREA + buffer * BUFFER), length) };
+                pass(&filled[self.header..]);
+            }
+            self.offer(buffer);
+            offered = true;
+        }
+        if offered {
+            self.kick(QUEUE_RECEIVE);
+        }
+    }
+
+    fn send(&mut self, frame: &[u8]) -> bool {
+        self.take_sent();
+        let length = self.header + frame.len().max(FRAME_MIN);
+        let Some(buffer) = self.free.iter().position(|&free| free) else { return false };
+        if length > BUFFER {
+            return false;
+        }
+        // SAFETY: transmit buffer `buffer`, inside the DMA memory, not the
+        // card's (free). The card reads it only after the kick below.
+        unsafe {
+            let at = self.memory.add(TRANSMIT_AREA + buffer * BUFFER);
+            at.write_bytes(0, length);
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), at.add(self.header), frame.len());
+        }
+        let given = Buffer { physical: self.physical + (TRANSMIT_AREA + buffer * BUFFER) as u64, length: length as u32, device_writes: false };
+        let Some(head) = self.transmit.submit(&[given]) else { return false };
+        self.sent_in[usize::from(head)] = buffer as u8;
+        self.free[buffer] = false;
+        self.kick(QUEUE_TRANSMIT);
+        true
+    }
+
+    fn transmit_full(&mut self) -> bool {
+        self.take_sent();
+        !self.free.iter().any(|&free| free)
+    }
+}

@@ -88,6 +88,11 @@ pub use self::x86_64::pv_eoi_off_here;
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::under_kvm;
 
+// I/O ports, for netdebug's legacy virtio card (k225-netdebug-1): a
+// line of its own, as above.
+#[cfg(target_arch = "x86_64")]
+pub use self::x86_64::port;
+
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;
 
