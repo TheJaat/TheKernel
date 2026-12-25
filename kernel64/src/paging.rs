@@ -1214,6 +1214,32 @@ impl PageTables {
         Ok(())
     }
 
+    /// The physical address of the table of 4 KiB entries that holds
+    /// `virt`'s entry, made - with the tables above it - if it is not
+    /// there (k175-8): for a window whose entries the kernel writes
+    /// itself, page by page, without a walk (memory::windows's temporary
+    /// mappings). Kernel addresses only; a big page there is in the way.
+    pub fn leaf_table(&mut self, virt: VirtAddr, frames: &mut impl FrameSource) -> Result<PhysAddr, MapError> {
+        if !self.format.holds(virt) {
+            return Err(MapError::OutOfRange);
+        }
+        let top = self.format.levels();
+        // (k175-rv32-2's merge: tables are `Table`s since k175-rv32-1.)
+        let mut root = self.table(self.root);
+        let mut next = self.next_table(&mut root, self.index(virt, top), top, false, frames)?;
+        for level in (2..top).rev() {
+            let mut table = self.table(next);
+            next = self.next_table(&mut table, self.index(virt, level), level, false, frames)?;
+        }
+        Ok(next)
+    }
+
+    /// The entry `map` writes for a 4 KiB page of `phys` with `flags`
+    /// (k175-8: what a temporary mapping's slot is given).
+    pub fn page_entry(&self, phys: PhysAddr, flags: Flags) -> u64 {
+        self.format.leaf_entry(phys, PageSize::Size4K, flags)
+    }
+
     /// Removes the 4 KiB mapping at `virt` and returns the frame it
     /// pointed to - or None if there was none. The tables themselves are
     /// kept (they are cheap and likely to be used again).
@@ -1450,6 +1476,38 @@ mod tests {
         // which `base` maps.
         let tables = unsafe { PageTables::new(&mut memory, base) }.unwrap();
         (memory, tables)
+    }
+
+    /// k175-8: an entry written by hand into `leaf_table`'s table is the
+    /// mapping `map` would have made - PAE's (i686) and x86_64's - and the
+    /// table is made once, the next page of the same 2 MiB finding it.
+    #[test]
+    fn a_leaf_tables_entries_written_by_hand_are_mappings() {
+        for format in [Format::X86Pae, Format::X86_64] {
+            let (mut memory, mut tables) = setup_in(16, format);
+            let virt = if format == Format::X86Pae { 0xF800_0000u64 } else { 0xFFFF_9000_0000_0000 };
+            let table = tables.leaf_table(VirtAddr::new(virt), &mut memory).unwrap();
+            let used = memory.used();
+            assert_eq!(tables.leaf_table(VirtAddr::new(virt + 511 * PAGE_SIZE), &mut memory), Ok(table), "{format:?}: the same table");
+            assert_eq!(memory.used(), used, "{format:?}: a second table made");
+            assert_ne!(tables.leaf_table(VirtAddr::new(virt + BIG), &mut memory), Ok(table), "{format:?}: the next 2 MiB's table");
+            let flags = Flags::WRITABLE | Flags::NO_EXECUTE;
+            let entries = (memory.base + table.as_u64()) as *mut u64;
+            // SAFETY: the table is a page of the fake memory, 512 entries.
+            unsafe { entries.add(3).write(tables.page_entry(PhysAddr::new(0x1_2345_6000), flags)) };
+            let found = tables.translate(VirtAddr::new(virt + 3 * PAGE_SIZE + 0x10)).unwrap();
+            assert_eq!((found.physical, found.page_size), (PhysAddr::new(0x1_2345_6010), PAGE_SIZE), "{format:?}");
+            assert!(found.flags.contains(flags) && !found.flags.contains(Flags::USER), "{format:?}");
+            // SAFETY: as above.
+            unsafe { entries.add(3).write(0) };
+            assert_eq!(tables.translate(VirtAddr::new(virt + 3 * PAGE_SIZE)), None);
+            // A big page in the way, and an address the format cannot hold.
+            let big = virt + 4 * BIG;
+            tables.map(VirtAddr::new(big), PhysAddr::new(0x40_0000), PageSize::Size2M, flags, &mut memory).unwrap();
+            assert_eq!(tables.leaf_table(VirtAddr::new(big), &mut memory), Err(MapError::HugePageInTheWay));
+        }
+        let (mut memory, mut tables) = setup_in(4, Format::X86Pae);
+        assert_eq!(tables.leaf_table(VirtAddr::new(1 << 32), &mut memory), Err(MapError::OutOfRange));
     }
 
     /// The same, writing AArch64 entries.

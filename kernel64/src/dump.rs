@@ -72,8 +72,9 @@ fn record(cpu: usize, rip: u64, rsp: u64, frame: u64, ring: u64) {
             FRAMES,
             // SAFETY: `walk` reads only what may_read_stack allowed: a word
             // of the stack the walk started on, or of the kernel's data.
-            |address| unsafe { (address as *const u64).read_volatile() },
-            |from, to| crate::mm::may_read_stack(from, to) && crate::mm::may_read_stack(from, to + 8),
+            // A word is the pointer's width (8 bytes, 4 on i686).
+            |address| unsafe { (address as *const usize).read_volatile() as u64 },
+            |from, to| crate::mm::may_read_stack(from, to) && crate::mm::may_read_stack(from, to + kernel64::symbols::WORD),
             |returned_to| {
                 if n < FRAMES {
                     slot.frames[n].store(returned_to, Ordering::Relaxed);

@@ -111,6 +111,9 @@ pub static MNT: &[u8] = program!("mnt");
 pub static FSCHECK: &[u8] = program!("fscheck");
 pub static MEMRO: &[u8] = program!("memro");
 pub static HEAPCHECK: &[u8] = program!("heapcheck");
+/// High memory's check (K175, k175-8): run by i686's boot with `hmem`.
+#[cfg(target_arch = "x86")]
+pub static HMEMCHECK: &[u8] = program!("hmemcheck");
 /// The debugger's CPU-level checks (K262): `stepcheck` debugs `stepee`,
 /// which it starts by the launcher - so `stepee` is in `PROGRAMS`.
 pub static STEPCHECK: &[u8] = program!("stepcheck");

@@ -279,6 +279,11 @@ impl Device {
             self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
             Error::OutOfMemory
         })?;
+        #[cfg(target_arch = "x86")]
+        if !runs.iter().all(|&(physical, run)| kernel64::i686::dma::reachable(physical, run)) {
+            self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
+            return Err(Error::OutOfMemory);
+        }
         if !self.coherent {
             // (Every frame of it, whatever the run.)
             uncached_for_device(&mut memory, runs[0].0, pages);
@@ -335,6 +340,13 @@ impl Device {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             Error::OutOfMemory
         })?;
+        // The 32-bit PC (k175-7): a run a device's 32-bit address cannot
+        // reach is refused, not handed out (kernel64::i686::dma).
+        #[cfg(target_arch = "x86")]
+        if !kernel64::i686::dma::reachable(physical, pages) {
+            self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
+            return Err(Error::OutOfMemory);
+        }
         if !self.coherent {
             uncached_for_device(&mut memory, physical, pages);
         }

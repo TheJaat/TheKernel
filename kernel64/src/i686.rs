@@ -346,6 +346,123 @@ pub mod user {
     }
 }
 
+/// DMA on the 32-bit PC (k175-7): a PAE frame may be above 4 GiB, and
+/// a device that takes 32-bit addresses (most PCI devices, and every
+/// legacy virtio queue's 32-bit page number) cannot reach it. DMA memory
+/// is a memory object's contiguous run or pieces, which the frame
+/// allocator takes from low memory only (`W32.low_memory`, 1.25 GiB) -
+/// high memory (k175-8) goes to programs' own pages, never to an object
+/// - so every DMA run is reachable; `reachable` is the check device.rs
+/// makes of each all the same, so that a run above 4 GiB is refused,
+/// never given to a device to write somewhere else.
+pub mod dma {
+    use crate::memory::windows::W32;
+
+    /// The first address a 32-bit device cannot reach.
+    pub const LIMIT: u64 = 1 << 32;
+    const PAGE: u64 = 4096;
+
+    /// Whether every byte of `pages` pages from physical `start` is
+    /// below LIMIT (none at all is not a run: false).
+    pub fn reachable(start: u64, pages: u64) -> bool {
+        pages != 0 && pages.checked_mul(PAGE).and_then(|bytes| start.checked_add(bytes)).is_some_and(|end| end <= LIMIT)
+    }
+
+    // What the frame allocator may hand out is below the limit.
+    const _: () = assert!(match W32.low_memory {
+        Some(low) => low <= LIMIT,
+        None => false,
+    });
+}
+
+/// The other CPUs (k175-7): what the 32-bit trampoline (arch/x86/
+/// smp.rs) loads on the way from real mode to paging, and the hand-shake
+/// between the boot CPU and the one it starts - as values, so the host
+/// tests them.
+pub mod smp {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// CR4.PAE: the one bit the climb sets in CR4 - a bit for a
+    /// feature not yet set up (OSFXSR before the CPU's FP state is) is
+    /// left for the kernel: OSFXSR and OSXMMEXCPT are the CPU's own
+    /// `enable_fpu`'s.
+    pub const CR4_PAE: u32 = 1 << 5;
+    /// EFER.NXE, and EFER's MSR number.
+    pub const EFER_NXE: u32 = 1 << 11;
+    pub const EFER: u32 = 0xC000_0080;
+    /// CR0's bits the climb sets: PE first (alone, in real mode), then
+    /// PG and WP together - write protection for the kernel as on the
+    /// boot CPU (`_start`).
+    pub const CR0_PE: u32 = 1;
+    pub const CR0_PAGING: u32 = 1 << 31 | 1 << 16;
+
+    /// EFER for the climb: NXE if the boot CPU has it on - then its
+    /// tables have NX bits, which without NXE are reserved bits and a
+    /// page fault at the first kernel page that has one.
+    pub const fn climb_efer(boot_nx: bool) -> u32 {
+        if boot_nx { EFER_NXE } else { 0 }
+    }
+
+    /// The new CPU's stack pointer at its `call` into the kernel, from
+    /// its stack's top: room for the one argument (the `Start`'s
+    /// address) pushed after it, so that the stack is 16-byte aligned at
+    /// the call (the i386 psABI as Rust's target has it) - and the top
+    /// itself rounded down to 16 first.
+    pub const fn entry_esp(top: u32) -> u32 {
+        (top & !15) - 12
+    }
+
+    /// A CPU being started: STARTING until it says ARRIVED (its first
+    /// act, before it touches anything shared) or the boot CPU, tired of
+    /// waiting, says ABANDONED; then ARRIVED until the CPU, set up, says
+    /// AWAKE, or the boot CPU says ABANDONED. Whoever changes it first
+    /// wins, so the two always agree on whether the CPU is in use - and
+    /// one that comes too late does nothing at all (x86_64's smp.rs has
+    /// the same states).
+    pub struct Start(AtomicUsize);
+
+    pub const STARTING: usize = 0;
+    pub const AWAKE: usize = 1;
+    pub const ABANDONED: usize = 2;
+    pub const ARRIVED: usize = 3;
+
+    impl Start {
+        pub const fn new() -> Start {
+            Start(AtomicUsize::new(STARTING))
+        }
+
+        pub fn state(&self) -> usize {
+            self.0.load(Ordering::Acquire)
+        }
+
+        /// The new CPU's first act: false if it was given up on (it
+        /// must then stop, touching nothing).
+        pub fn arrive(&self) -> bool {
+            self.0.compare_exchange(STARTING, ARRIVED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        }
+
+        /// The new CPU, set up: false if the boot CPU stopped waiting
+        /// meanwhile (and went on without it).
+        pub fn wake(&self) -> bool {
+            self.0.compare_exchange(ARRIVED, AWAKE, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        }
+
+        /// The boot CPU, done waiting for the CPU to leave `from`: true
+        /// if it did (it arrived, or is awake), false if it is given up
+        /// on now - a compare-and-exchange, so a CPU answering in this
+        /// very moment is not lost.
+        pub fn moved_on(&self, from: usize) -> bool {
+            self.0.compare_exchange(from, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err()
+        }
+    }
+
+    impl Default for Start {
+        fn default() -> Start {
+            Start::new()
+        }
+    }
+}
+
 pub use user::{arguments, context_to_registers, entry_words, fault_signal, registers_to_context, ARGUMENTS_SIZE};
 
 #[cfg(test)]
@@ -354,6 +471,79 @@ mod tests {
     use super::*;
     use crate::memory::addr::{PhysAddr, VirtAddr};
     use crate::paging::{Format, PageSize, PageTables};
+
+    #[test]
+    fn the_climb_sets_pae_nx_as_the_boot_cpu_and_paging_with_write_protection() {
+        use super::smp::*;
+        assert_eq!(CR4_PAE, 0x20);
+        assert_eq!(climb_efer(true), 0x800);
+        assert_eq!(climb_efer(false), 0);
+        assert_eq!(EFER, 0xC000_0080);
+        assert_eq!(CR0_PE, 1);
+        assert_eq!(CR0_PAGING, 0x8001_0000, "PG and WP");
+    }
+
+    #[test]
+    fn a_started_cpu_calls_the_kernel_with_the_stack_aligned() {
+        use super::smp::entry_esp;
+        for top in [0xE000_4000u32, 0xE000_4008, 0xE000_400F, 0xE000_4010] {
+            let esp = entry_esp(top);
+            // One word pushed (the argument), then the call: 16-byte
+            // aligned before the return address goes on.
+            assert_eq!((esp - 4) % 16, 0, "top {top:#x}");
+            assert!(esp <= top && top - esp < 12 + 16, "top {top:#x}: esp {esp:#x}");
+        }
+        assert_eq!(entry_esp(0xE000_4000), 0xE000_3FF4);
+    }
+
+    #[test]
+    fn a_started_cpu_and_the_boot_cpu_agree_who_won() {
+        use super::smp::*;
+        // The usual way: arrives, wakes; the boot CPU sees both.
+        let start = Start::new();
+        assert_eq!(start.state(), STARTING);
+        assert!(start.arrive());
+        assert!(start.moved_on(STARTING), "arrived is moved on from STARTING");
+        assert_eq!(start.state(), ARRIVED);
+        assert!(start.wake());
+        assert!(start.moved_on(ARRIVED));
+        assert_eq!(start.state(), AWAKE);
+        // Given up on before it came: it stops at its first act.
+        let late = Start::new();
+        assert!(!late.moved_on(STARTING));
+        assert_eq!(late.state(), ABANDONED);
+        assert!(!late.arrive(), "a CPU given up on must not go on");
+        assert!(!late.wake());
+        assert_eq!(late.state(), ABANDONED);
+        // Given up on while it set itself up: it may not say awake.
+        let slow = Start::new();
+        assert!(slow.arrive());
+        assert!(!slow.moved_on(ARRIVED));
+        assert!(!slow.wake(), "too late");
+        assert_eq!(slow.state(), ABANDONED);
+        // Waking twice, or without arriving, is refused.
+        let odd = Start::new();
+        assert!(!odd.wake(), "awake before it arrived");
+        assert!(odd.arrive());
+        assert!(!odd.arrive(), "arrived twice");
+        assert!(odd.wake());
+        assert!(!odd.wake(), "awake twice");
+    }
+
+    #[test]
+    fn dma_runs_must_end_at_4_gib_at_most() {
+        use super::dma::{reachable, LIMIT};
+        assert!(reachable(0x10_0000, 1));
+        assert!(reachable(LIMIT - 4096, 1), "the last page below 4 GiB");
+        assert!(reachable(0, LIMIT / 4096), "all of the first 4 GiB");
+        assert!(!reachable(LIMIT - 4096, 2), "a run across 4 GiB");
+        assert!(!reachable(LIMIT, 1), "the first page above");
+        assert!(!reachable(0x1_2345_6000, 1));
+        assert!(!reachable(0x1000, 0), "no pages is no run");
+        assert!(!reachable(u64::MAX - 4095, 1), "an end that overflows");
+        assert!(!reachable(0, u64::MAX / 2), "a size that overflows");
+        assert!(reachable(crate::memory::windows::LOW_MEMORY_32 - 4096, 1), "low memory's last page");
+    }
 
     #[test]
     fn the_argument_block_is_six_little_endian_words() {

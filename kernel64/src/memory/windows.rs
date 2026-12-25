@@ -20,7 +20,8 @@
 //!     0xD000_0000  the heap, 256 MiB
 //!     0xE000_0000  kernel stacks, 128 MiB: 2048 slots of 64 KiB
 //!     0xE800_0000  MMIO, 256 MiB
-//!     0xF800_0000  temporary mappings (`kmap`, k175-8), 124 MiB
+//!     0xF800_0000  temporary mappings (k175-8), 124 MiB: 16 slots
+//!                  for each of 32 CPUs in its first 2 MiB
 //!     0xFFC0_0000  a guard, 4 MiB, to the end of the address space
 //! ```
 //!
@@ -41,6 +42,18 @@
 //! `WRV32` is W32 with the direct map starting at physical 0x8000_0000:
 //! the RAM is at the same virtual address as its physical one, and
 //! the physical offset (mm.rs's DIRECT_MAP) is 0.
+//!
+//! **High memory (k175-8).** The RAM above low memory goes to the frame
+//! allocator too, as high memory (memory::frame's `set_low_limit`):
+//! programs' own pages, never the kernel's heap, page tables or DMA.
+//! The kernel reaches a high frame's contents through `with_frame`: a
+//! short-lived mapping in one of this CPU's slots of the temporary
+//! window (`Temporary`), its TLB entry forgotten on this CPU when the
+//! mapping goes - a slot is only ever one CPU's, so no other CPU is told
+//! (Linux's kmap_local). A low frame is reached through the direct map
+//! as before, with no mapping at all, and on 64 bits every frame is.
+//! What decides is `reaches`; a 32-bit port whose RAM does not start at
+//! 0 (ARMv7) changes that and `low_part`, nothing else here.
 
 use core::ops::Range;
 
@@ -285,6 +298,137 @@ impl Windows {
     }
 }
 
+// ---- temporary mappings of high memory (k175-8) --------------------------
+
+/// Pages one CPU may have mapped at once in the temporary window. They
+/// nest, last taken first given back: a copy between two high frames
+/// takes two; nothing takes more than a few.
+pub const SLOTS_PER_CPU: usize = 16;
+
+/// The temporary window's slots: CPU `c`'s slot `s` is the page at
+/// `base + (c * slots + s) * PAGE_SIZE`. Each slot belongs to one CPU,
+/// so its translation is only ever in that CPU's TLB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Temporary {
+    pub base: u64,
+    pub cpus: usize,
+    pub slots: usize,
+}
+
+/// Entries in one table of 4 KiB pages under a big page: PAE's and
+/// LPAE's 8-byte entries, 512 to a table.
+pub const ENTRIES: usize = (BIG / PAGE_SIZE) as usize;
+
+impl Temporary {
+    /// `cpus` CPUs' slots, `slots` each, from the start of `windows`'s
+    /// temporary window.
+    pub const fn of(windows: &Windows, cpus: usize, slots: usize) -> Temporary {
+        Temporary { base: windows.temporary, cpus, slots }
+    }
+
+    pub const fn pages(&self) -> u64 {
+        (self.cpus * self.slots) as u64
+    }
+
+    /// The addresses all the slots take.
+    pub const fn span(&self) -> Range<u64> {
+        self.base..self.base + self.pages() * PAGE_SIZE
+    }
+
+    /// How many tables of 4 KiB pages the slots need (one per big page).
+    pub const fn tables(&self) -> usize {
+        (self.pages() as usize).div_ceil(ENTRIES)
+    }
+
+    /// Whether the slots lie inside `windows`'s temporary window, from a
+    /// big page's start (so `table_and_entry` counts tables from it).
+    pub const fn fits(&self, windows: &Windows) -> bool {
+        windows.temporary_size > 0
+            && self.base == windows.temporary
+            && self.base % BIG == 0
+            && self.cpus > 0
+            && self.slots > 0
+            && self.pages() * PAGE_SIZE <= windows.temporary_size
+    }
+
+    /// CPU `cpu`'s slot `slot`.
+    pub const fn address(&self, cpu: usize, slot: usize) -> u64 {
+        assert!(cpu < self.cpus && slot < self.slots, "no such slot");
+        self.base + ((cpu * self.slots + slot) as u64) * PAGE_SIZE
+    }
+
+    /// Which of the slots' tables holds the entry for the slot at `virt`,
+    /// and which entry of it.
+    pub const fn table_and_entry(&self, virt: u64) -> (usize, usize) {
+        let page = ((virt - self.base) / PAGE_SIZE) as usize;
+        (page / ENTRIES, page % ENTRIES)
+    }
+}
+
+/// What `Windows::with_frame` needs from the kernel: which CPU this is,
+/// that CPU's count of slots in use, the slot's entry and this CPU's TLB.
+/// The kernel calls `with_frame` with interrupts off (mm.rs's
+/// `with_page`): no thread switch moves the caller to another CPU, and
+/// no interrupt handler takes a slot, between taking one and giving it
+/// back.
+pub trait SlotMmu {
+    fn cpu(&self) -> usize;
+    /// The slots CPU `cpu` has in use now.
+    fn depth(&self, cpu: usize) -> &core::sync::atomic::AtomicUsize;
+    /// Writes the entry for the page at `virt`: `frame` mapped writable
+    /// and never executable, or nothing (None).
+    fn set_entry(&self, virt: u64, frame: Option<u64>);
+    /// Forgets `virt`'s translation in this CPU's TLB.
+    fn forget_local(&self, virt: u64);
+}
+
+impl Windows {
+    /// Whether the direct map holds physical address `physical`: all of
+    /// memory on 64 bits, low memory on 32.
+    pub const fn reaches(&self, physical: u64) -> bool {
+        match self.low_memory {
+            None => true,
+            Some(limit) => physical < limit,
+        }
+    }
+
+    /// Runs `work` with the virtual address of physical `physical`: in
+    /// the direct map where it reaches; else in this CPU's next slot of
+    /// `temporary`, mapped to `physical`'s page for `work` alone, then
+    /// unmapped and forgotten in this CPU's TLB (so the slot's next use
+    /// cannot see this frame). The address is `physical`'s own, in-page
+    /// offset kept, and good for that page only.
+    pub fn with_frame<M: SlotMmu, R>(&self, temporary: &Temporary, mmu: &M, physical: u64, work: impl FnOnce(u64) -> R) -> R {
+        use core::sync::atomic::Ordering::Relaxed;
+        if self.reaches(physical) {
+            return work(self.direct_map + physical);
+        }
+        let cpu = mmu.cpu();
+        let depth = mmu.depth(cpu);
+        let slot = depth.load(Relaxed);
+        assert!(slot < temporary.slots, "temporary mappings nested deeper than {} on CPU {cpu}", temporary.slots);
+        depth.store(slot + 1, Relaxed);
+        let virt = temporary.address(cpu, slot);
+        mmu.set_entry(virt, Some(align_down(physical, PAGE_SIZE)));
+        // Nothing to forget before: no CPU keeps a translation of a page
+        // that was not mapped (x86, ARM), and the last use of the slot
+        // forgot its own.
+        let result = work(virt + physical % PAGE_SIZE);
+        mmu.set_entry(virt, None);
+        mmu.forget_local(virt);
+        depth.store(slot, Relaxed);
+        result
+    }
+}
+
+/// The kernel's slots on 32 bits: 32 CPUs' (smp.rs's MAX_CPUS there;
+/// mm.rs checks the two agree), from the temporary window's start.
+pub const TEMPORARY_32: Temporary = Temporary::of(&W32, 32, SLOTS_PER_CPU);
+
+const _: () = assert!(TEMPORARY_32.fits(&W32));
+// The selftest's own page (selftest.rs): the window's last, past every slot.
+const _: () = assert!(TEMPORARY_32.span().end <= W32.temporary + W32.temporary_size - PAGE_SIZE);
+
 const _: () = assert!(W64.sound(0xFFFF_8000_0000_0000));
 const _: () = assert!(W32.sound(0x8000_0000));
 const _: () = assert!(WRV32.sound(0x8000_0000));
@@ -499,5 +643,264 @@ mod tests {
         W32.map_direct(&mut tables, &mut frames, 0..0x40_0000, flags, guard);
         assert_eq!(frames.next, before, "a new table for what was mapped");
         assert_eq!(tables.translate(VirtAddr::new(guard)), None, "the guard mapped the second time");
+    }
+}
+
+#[cfg(test)]
+mod temporary_tests {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::collections::BTreeMap;
+
+    const CPUS: usize = 4;
+    const T: Temporary = Temporary::of(&W32, CPUS, SLOTS_PER_CPU);
+    /// Two frames above low memory (one above 4 GiB) and one in it.
+    const HIGH_A: u64 = LOW_MEMORY_32 + 0x1234_5000;
+    const HIGH_B: u64 = 0x1_8000_0000;
+    const HIGH_C: u64 = 0xF_FFFF_F000;
+    const LOW: u64 = 0x20_0000;
+
+    /// A CPU model: the entries the kernel writes, each CPU's TLB (which
+    /// keeps a translation until told to forget it, as a real one may),
+    /// and the frames' bytes.
+    struct Fake {
+        cpu: Cell<usize>,
+        depths: [AtomicUsize; CPUS],
+        entries: RefCell<BTreeMap<u64, u64>>,
+        tlbs: RefCell<Vec<BTreeMap<u64, u64>>>,
+        memory: RefCell<BTreeMap<u64, Vec<u8>>>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake {
+                cpu: Cell::new(0),
+                depths: Default::default(),
+                entries: RefCell::new(BTreeMap::new()),
+                tlbs: RefCell::new(vec![BTreeMap::new(); CPUS]),
+                memory: RefCell::new(BTreeMap::new()),
+            }
+        }
+
+        /// The frame and offset this CPU's access at `virt` reaches.
+        fn frame_of(&self, virt: u64) -> (u64, usize) {
+            let page = align_down(virt, PAGE_SIZE);
+            let offset = (virt % PAGE_SIZE) as usize;
+            if (W32.direct_map..W32.direct_map + W32.direct_map_size).contains(&virt) {
+                return (page - W32.direct_map, offset);
+            }
+            let cpu = self.cpu.get();
+            if let Some(&frame) = self.tlbs.borrow()[cpu].get(&page) {
+                return (frame, offset);
+            }
+            let frame = *self.entries.borrow().get(&page).unwrap_or_else(|| panic!("{virt:#x} is not mapped"));
+            self.tlbs.borrow_mut()[cpu].insert(page, frame);
+            (frame, offset)
+        }
+
+        fn write(&self, virt: u64, bytes: &[u8]) {
+            let (frame, offset) = self.frame_of(virt);
+            let mut memory = self.memory.borrow_mut();
+            let page = memory.entry(frame).or_insert_with(|| vec![0; PAGE_SIZE as usize]);
+            page[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+
+        fn read(&self, virt: u64, length: usize) -> Vec<u8> {
+            let (frame, offset) = self.frame_of(virt);
+            let memory = self.memory.borrow();
+            memory.get(&frame).map_or(vec![0; length], |page| page[offset..offset + length].to_vec())
+        }
+
+        /// A frame's bytes, as they are in memory.
+        fn frame(&self, frame: u64) -> Vec<u8> {
+            self.memory.borrow().get(&frame).cloned().unwrap_or(vec![0; PAGE_SIZE as usize])
+        }
+
+        fn set_frame(&self, frame: u64, byte: u8) {
+            self.memory.borrow_mut().insert(frame, vec![byte; PAGE_SIZE as usize]);
+        }
+
+        /// Nothing mapped and nothing remembered in any slot, no slot in use.
+        fn quiet(&self) -> bool {
+            let span = T.span();
+            self.entries.borrow().keys().all(|v| !span.contains(v))
+                && self.tlbs.borrow().iter().all(|tlb| tlb.keys().all(|v| !span.contains(v)))
+                && self.depths.iter().all(|d| d.load(Ordering::Relaxed) == 0)
+        }
+    }
+
+    impl SlotMmu for Fake {
+        fn cpu(&self) -> usize {
+            self.cpu.get()
+        }
+        fn depth(&self, cpu: usize) -> &AtomicUsize {
+            &self.depths[cpu]
+        }
+        fn set_entry(&self, virt: u64, frame: Option<u64>) {
+            assert!(T.span().contains(&virt) && virt % PAGE_SIZE == 0, "an entry outside the slots: {virt:#x}");
+            match frame {
+                Some(frame) => {
+                    assert!(frame % PAGE_SIZE == 0);
+                    self.entries.borrow_mut().insert(virt, frame);
+                }
+                None => {
+                    self.entries.borrow_mut().remove(&virt);
+                }
+            }
+        }
+        fn forget_local(&self, virt: u64) {
+            self.tlbs.borrow_mut()[self.cpu.get()].remove(&virt);
+        }
+    }
+
+    #[test]
+    fn the_slots_fit_the_window_one_table_for_32_cpus() {
+        assert!(TEMPORARY_32.fits(&W32) && T.fits(&W32));
+        assert!(!TEMPORARY_32.fits(&W64), "no temporary window on 64 bits");
+        assert_eq!(TEMPORARY_32.span(), 0xF800_0000..0xF820_0000);
+        assert_eq!(TEMPORARY_32.tables(), 1);
+        assert_eq!(TEMPORARY_32.address(0, 0), 0xF800_0000);
+        assert_eq!(TEMPORARY_32.address(1, 0), 0xF800_0000 + 16 * 4096, "CPU 1 after CPU 0's 16");
+        assert_eq!(TEMPORARY_32.address(31, 15), 0xF81F_F000, "the last slot, the span's last page");
+        assert_eq!(TEMPORARY_32.table_and_entry(0xF81F_F000), (0, 511));
+        assert_eq!(Temporary { cpus: 33, ..TEMPORARY_32 }.table_and_entry(TEMPORARY_32.span().end), (1, 0));
+        assert_eq!(Temporary { cpus: 33, ..TEMPORARY_32 }.tables(), 2);
+        assert!(!Temporary { base: W32.temporary + 4096, ..TEMPORARY_32 }.fits(&W32), "off the window's start");
+        assert!(Temporary { cpus: 32 * 62, ..TEMPORARY_32 }.fits(&W32), "the whole window");
+        assert!(!Temporary { cpus: 32 * 62 + 1, ..TEMPORARY_32 }.fits(&W32), "past the window");
+        // Every slot its own page.
+        let mut all: Vec<u64> = (0..32).flat_map(|c| (0..SLOTS_PER_CPU).map(move |s| TEMPORARY_32.address(c, s))).collect();
+        all.dedup();
+        assert_eq!(all.len(), 512);
+    }
+
+    #[test]
+    #[should_panic(expected = "no such slot")]
+    fn a_cpu_past_the_last_has_no_slot() {
+        TEMPORARY_32.address(32, 0);
+    }
+
+    #[test]
+    fn low_memory_needs_no_mapping_64_bits_never_does() {
+        let fake = Fake::new();
+        assert!(W32.reaches(LOW) && W32.reaches(LOW_MEMORY_32 - 1) && !W32.reaches(LOW_MEMORY_32) && !W32.reaches(HIGH_C));
+        assert!(W64.reaches(HIGH_C) && W64.reaches(u64::MAX));
+        let virt = W32.with_frame(&T, &fake, LOW + 8, |virt| {
+            assert_eq!(fake.depths[0].load(Ordering::Relaxed), 0, "a slot taken for low memory");
+            virt
+        });
+        assert_eq!(virt, W32.direct_map + LOW + 8);
+        assert!(fake.entries.borrow().is_empty());
+        assert_eq!(W64.with_frame(&T, &fake, HIGH_C, |virt| virt), W64.direct_map + HIGH_C);
+        assert!(fake.quiet());
+    }
+
+    #[test]
+    fn a_high_frame_is_reached_in_a_slot_and_left_unmapped() {
+        let fake = Fake::new();
+        fake.set_frame(HIGH_A, 0x5A);
+        let got = W32.with_frame(&T, &fake, HIGH_A + 0x10, |virt| {
+            assert_eq!(virt, T.address(0, 0) + 0x10, "CPU 0's first slot, the offset kept");
+            fake.write(virt, &[1, 2, 3]);
+            fake.read(virt - 0x10, 0x14)
+        });
+        assert_eq!(&got[..0x10], &[0x5A; 0x10]);
+        assert_eq!(&got[0x10..], &[1, 2, 3, 0x5A]);
+        assert_eq!(&fake.frame(HIGH_A)[0x10..0x13], &[1, 2, 3], "written to the frame itself");
+        assert!(fake.quiet(), "the slot left mapped or remembered");
+    }
+
+    #[test]
+    fn a_slot_used_again_never_shows_the_last_frame() {
+        let fake = Fake::new();
+        fake.set_frame(HIGH_A, 0xAA);
+        fake.set_frame(HIGH_B, 0xBB);
+        // Touched, so this CPU's TLB has the slot's translation.
+        assert_eq!(W32.with_frame(&T, &fake, HIGH_A, |v| fake.read(v, 1)), [0xAA]);
+        assert_eq!(W32.with_frame(&T, &fake, HIGH_B, |v| fake.read(v, 1)), [0xBB], "the slot still showed the frame before");
+        // Zeroing through a window: that frame only.
+        fake.set_frame(HIGH_C, 0xCC);
+        W32.with_frame(&T, &fake, HIGH_B, |v| fake.write(v, &[0; PAGE_SIZE as usize]));
+        assert_eq!(fake.frame(HIGH_B), vec![0; PAGE_SIZE as usize]);
+        assert_eq!(fake.frame(HIGH_A), vec![0xAA; PAGE_SIZE as usize]);
+        assert_eq!(fake.frame(HIGH_C), vec![0xCC; PAGE_SIZE as usize]);
+        assert!(fake.quiet());
+    }
+
+    #[test]
+    fn windows_nest_a_copy_between_two_high_frames() {
+        let fake = Fake::new();
+        fake.set_frame(HIGH_A, 0x11);
+        fake.set_frame(HIGH_B, 0x22);
+        W32.with_frame(&T, &fake, HIGH_A, |from| {
+            W32.with_frame(&T, &fake, HIGH_B + 0x800, |to| {
+                assert_eq!((from, to), (T.address(0, 0), T.address(0, 1) + 0x800), "the next slot");
+                let bytes = fake.read(from, 0x800);
+                fake.write(to, &bytes);
+            });
+            // The inner one gone, the outer one still there.
+            assert_eq!(fake.depths[0].load(Ordering::Relaxed), 1);
+            assert_eq!(fake.read(from, 1), [0x11]);
+            // And the next one takes the slot the inner one gave back.
+            W32.with_frame(&T, &fake, HIGH_C, |v| assert_eq!(v, T.address(0, 1)));
+        });
+        let b = fake.frame(HIGH_B);
+        assert!(b[..0x800].iter().all(|&x| x == 0x22) && b[0x800..].iter().all(|&x| x == 0x11));
+        assert!(fake.quiet());
+    }
+
+    #[test]
+    fn each_cpu_has_its_own_slots() {
+        // CPU 0 holds a window when CPU 2 takes one (an interleaving on two
+        // CPUs): different slots, each its own frame, and neither CPU's
+        // TLB is touched by the other's.
+        let fake = Fake::new();
+        fake.set_frame(HIGH_A, 0xA0);
+        fake.set_frame(HIGH_B, 0xB0);
+        W32.with_frame(&T, &fake, HIGH_A, |on_0| {
+            assert_eq!(fake.read(on_0, 1), [0xA0]);
+            fake.cpu.set(2);
+            W32.with_frame(&T, &fake, HIGH_B, |on_2| {
+                assert_eq!(on_2, T.address(2, 0), "CPU 2's first slot");
+                assert_eq!(fake.read(on_2, 1), [0xB0]);
+                fake.write(on_2, &[0xB1]);
+            });
+            assert_eq!(fake.depths[2].load(Ordering::Relaxed), 0);
+            fake.cpu.set(0);
+            assert_eq!(fake.read(on_0, 1), [0xA0], "CPU 0's window lost its frame");
+            assert_eq!(fake.depths[0].load(Ordering::Relaxed), 1);
+        });
+        assert_eq!(fake.frame(HIGH_B)[0], 0xB1);
+        assert!(fake.quiet());
+    }
+
+    #[test]
+    #[should_panic(expected = "nested deeper")]
+    fn too_deep_a_nest_is_caught() {
+        let fake = Fake::new();
+        fn nest(fake: &Fake, n: usize) {
+            if n > 0 {
+                W32.with_frame(&T, fake, HIGH_A, |_| nest(fake, n - 1));
+            }
+        }
+        nest(&fake, SLOTS_PER_CPU + 1);
+    }
+
+    #[test]
+    fn as_deep_as_the_slots_go() {
+        let fake = Fake::new();
+        fn nest(fake: &Fake, n: usize, seen: &mut Vec<u64>) {
+            if n > 0 {
+                W32.with_frame(&T, fake, HIGH_A + (n as u64) * PAGE_SIZE, |v| {
+                    seen.push(v);
+                    nest(fake, n - 1, seen)
+                });
+            }
+        }
+        let mut seen = Vec::new();
+        nest(&fake, SLOTS_PER_CPU, &mut seen);
+        assert_eq!(seen, (0..SLOTS_PER_CPU).map(|s| T.address(0, s)).collect::<Vec<_>>());
+        assert!(fake.quiet());
     }
 }

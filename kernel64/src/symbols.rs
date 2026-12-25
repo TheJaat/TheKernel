@@ -18,7 +18,8 @@
 //! **The walk.** With frame pointers (`-C force-frame-pointers`), every
 //! function's frame starts with a record of two words: the caller's frame
 //! pointer, then the address to return to in the caller. On x86_64 `rbp`
-//! points at the record; on AArch64 `x29` does. Following the first word
+//! points at the record; on AArch64 `x29` does; on i686 `ebp` does, its
+//! two words 4 bytes each (k175-7: `WORD`). Following the first word
 //! from record to record goes from callee to caller, up the stack. A
 //! panic must never fault while it does this - a fault in a panic loses
 //! the report - so the kernel says, for each step, whether the next
@@ -37,16 +38,26 @@ pub use abi::symbols::{Table, BLOCK_SIZE, MAGIC};
 /// return address of 0, at a record `may_follow` refuses, or after `max`.
 /// Records only go up: a caller's frame is above its callee's, so a link
 /// that does not climb ends the walk too - a loop cannot.
-pub fn walk(frame: u64, max: usize, read: impl Fn(u64) -> u64, may_follow: impl Fn(u64, u64) -> bool, mut each: impl FnMut(u64)) {
+pub fn walk(frame: u64, max: usize, read: impl Fn(u64) -> u64, may_follow: impl Fn(u64, u64) -> bool, each: impl FnMut(u64)) {
+    walk_words(frame, max, WORD, read, may_follow, each);
+}
+
+/// The width of a frame record's words, and of what `read` reads: the
+/// pointer's - 8 bytes, or 4 on i686 (k175-7).
+pub const WORD: u64 = core::mem::size_of::<usize>() as u64;
+
+/// `walk` with records of `word`-byte words (8 or 4): the host tests
+/// both widths through it.
+pub fn walk_words(frame: u64, max: usize, word: u64, read: impl Fn(u64) -> u64, may_follow: impl Fn(u64, u64) -> bool, mut each: impl FnMut(u64)) {
     let Some(first) = frame.checked_sub(RECORD_BELOW) else {
         return;
     };
-    if first % 8 != 0 || !may_follow(first, first) {
+    if first % word != 0 || !may_follow(first, first) {
         return;
     }
     let mut at = first;
     for _ in 0..max {
-        let (caller, returns_to) = (read(at), read(at + 8));
+        let (caller, returns_to) = (read(at), read(at + word));
         if returns_to == 0 {
             return;
         }
@@ -54,7 +65,7 @@ pub fn walk(frame: u64, max: usize, read: impl Fn(u64) -> u64, may_follow: impl 
         let Some(next) = caller.checked_sub(RECORD_BELOW) else {
             return;
         };
-        if next <= at || next % 8 != 0 || !may_follow(at, next) {
+        if next <= at || next % word != 0 || !may_follow(at, next) {
             return;
         }
         at = next;
@@ -113,5 +124,38 @@ mod tests {
         walk(0x100, 32, &read, |_, _| false, |r| seen.push(r));
         walk(0x104, 32, &read, |_, _| true, |r| seen.push(r));
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn i686s_records_are_two_4_byte_words() {
+        // 0x100 -> 0x124 -> 0x150 -> 0: each record's return address 4
+        // bytes above its link, the links 4-byte (not 8-byte) aligned.
+        let read = memory(&[(0x100, 0x124), (0x104, 0xaaa), (0x124, 0x150), (0x128, 0xbbb), (0x150, 0), (0x154, 0xccc)]);
+        let mut seen = Vec::new();
+        walk_words(0x100, 32, 4, &read, |_, _| true, |r| seen.push(r));
+        assert_eq!(seen, [0xaaa, 0xbbb, 0xccc]);
+        // A first record 4-byte aligned and not 8: as good as any.
+        seen.clear();
+        walk_words(0x104, 32, 4, &memory(&[(0x104, 0x12c), (0x108, 0xddd), (0x12c, 0), (0x130, 0xeee)]), |_, _| true, |r| seen.push(r));
+        assert_eq!(seen, [0xddd, 0xeee]);
+        // Read as 8-byte records the same stack says nothing: the word 8
+        // above 0x100 is no return address (k175-5b-2's frame_pointer
+        // answered 0 for that reason).
+        seen.clear();
+        walk_words(0x100, 32, 8, &read, |_, _| true, |r| seen.push(r));
+        assert!(seen.is_empty());
+        // Misaligned, a link that does not climb, a record it may not
+        // read: as with 8-byte words.
+        seen.clear();
+        walk_words(0x102, 32, 4, &read, |_, _| true, |r| seen.push(r));
+        assert!(seen.is_empty());
+        let looping = memory(&[(0x100, 0x100), (0x104, 0xaaa)]);
+        walk_words(0x100, 32, 4, &looping, |_, _| true, |r| seen.push(r));
+        assert_eq!(seen, [0xaaa]);
+        seen.clear();
+        walk_words(0x100, 32, 4, &read, |_, to| to < 0x140, |r| seen.push(r));
+        assert_eq!(seen, [0xaaa, 0xbbb]);
+        // The host's own width is 8.
+        assert_eq!(WORD, 8);
     }
 }
