@@ -10,11 +10,14 @@
 //! frame allocator over low memory, the heap) and its self-tests; ACPI's
 //! tables found where the BIOS leaves them; the 8259s masked, the local
 //! APIC and I/O APIC set up from the MADT, the TSC timed by the PIT, the
-//! APIC timer ticking; the clock; threads, the idle loop halting. Then
-//! the machine is switched off through the FADT's PM1 registers - or,
-//! with `stay` on the command line, the boot thread ends and the idle
-//! thread keeps the CPU. The other CPUs, system calls and programs are
-//! k175-5b-2's.
+//! APIC timer ticking; the clock; threads, the idle loop halting.
+//! k175-5b-2: programs - the checks every machine runs (user mode, ctls
+//! for the C library's thread-locals, IPC, files, kill), then keeper and
+//! init, with COM1 as the terminal (`start_init`): the services and the
+//! shell. With `noinit` on the command line the machine is switched off
+//! after the checks instead, through the FADT's PM1 registers; with
+//! `stay`, the boot thread ends and the idle thread keeps the CPU. The
+//! other CPUs are still to come.
 
 use core::arch::asm;
 use core::cell::RefCell;
@@ -127,15 +130,86 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     selftest::wakeups();
     idle_a_second();
 
+    // The first programs (k175-5b-2): user mode's checks, the same as
+    // every CPU's (`programs::USER_CHECK`); IPC, files and kill, as
+    // RISC-V's boot runs them.
     kprintln!();
-    if loader.command_line().split(' ').any(|word| word == "stay") {
-        kprintln!("[kernel] i686: k175-5b-1's checks done; `stay`: the boot thread ends, the idle thread keeps the CPU");
+    selftest::user();
+    selftest::ipc();
+    selftest::files();
+    selftest::kill();
+
+    kprintln!();
+    let words = || loader.command_line().split(' ');
+    if words().any(|word| word == "noinit") {
+        kprintln!("[kernel] i686: the checks done; no init (the command line says noinit)");
+        kprintln!("[kernel] switching the machine off");
+        power_off()
+    }
+    if words().any(|word| word == "stay") {
+        kprintln!("[kernel] i686: the checks done; `stay`: the boot thread ends, the idle thread keeps the CPU");
         kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
         threads::exit()
     }
-    kprintln!("[kernel] i686: k175-5b-1's checks done; the other CPUs, system calls and programs are k175-5b-2's");
-    kprintln!("[kernel] switching the machine off");
-    power_off()
+    // The system (k175-5b-2): keeper and init, as on every machine.
+    if !start_init(loader.command_line()) {
+        kprintln!("[kernel] switching the machine off");
+        power_off()
+    }
+    kprintln!("[kernel] boot done; running: {}", threads::names().join(", "));
+    threads::exit()
+}
+
+/// The first process (k175-5b-2): keeper, which starts init, with init's
+/// handles as on AArch64 and RISC-V - the terminal is the serial port,
+/// COM1 (a multiboot loader gives no screen):
+///   1  the launcher
+///   2  COM1's interrupt line (ISA IRQ 4, the driver's: the kernel
+///      writes its log polling, platform.rs)
+///   3  COM1's eight ports, 0x3F8-0x3FF
+///   4  the channel of devices: the command line only, so far
+///   5  the system handle
+/// False, and a line saying why, if IRQ 4 has no line.
+fn start_init(command_line: &str) -> bool {
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    use kernel64::cap::Rights;
+
+    use crate::ipc::{self, Object};
+    use crate::{alarms, process, programs, tracing, watchdog};
+
+    let Some(line) = arch::platform::wire_isa(4) else {
+        kprintln!("[kernel] COM1's IRQ 4 has no line: no terminal, and so no init");
+        return false;
+    };
+    kprintln!("[kernel] COM1 at port 0x3f8, ISA IRQ 4: handed to init, for a driver");
+    let (from_kernel, to_init) = ipc::boot_channel();
+    if !command_line.is_empty() {
+        let mut message = b"cmdline".to_vec();
+        message.extend_from_slice(command_line.as_bytes());
+        if let Err(error) = ipc::kernel_send(&to_init, &message, vec![]) {
+            kprintln!("[kernel] the command line could not be handed to init: {error:?}");
+        }
+    }
+    logtap::offer(&to_init);
+    tracing::offer(&to_init);
+    ipc::offer_linker(&to_init);
+    drop(to_init); // what was sent stays readable; the kernel keeps nothing
+
+    let handles = vec![
+        (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
+        (Object::Interrupt(line.hold().expect("a new line has room for a holder")), Rights::ALL),
+        (Object::IoPorts(0x3F8..0x400), Rights::ALL),
+        (from_kernel, Rights(abi::rights::RECEIVE)),
+        (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
+    ];
+    alarms::start();
+    watchdog::start();
+    let (keeper, _) = process::spawn_system("keeper", programs::KEEPER, handles).expect("starting keeper");
+    process::set_essential(&keeper);
+    let _ = Arc::clone(&keeper);
+    true
 }
 
 /// What `_start` turned on, read back from the CPU.

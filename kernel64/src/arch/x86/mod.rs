@@ -1,15 +1,19 @@
-//! i686 (K175): the 32-bit PC - k175-5a's first slice, and k175-5b-1's
-//! early kernel.
+//! i686 (K175): the 32-bit PC - k175-5a's first slice, k175-5b-1's
+//! early kernel, and k175-5b-2's programs.
 //!
 //! What the kernel asks of a CPU (docs/port-contract.md), as far as it
 //! goes: the first instructions after a multiboot-1 loader, with
 //! boot-time page tables in PAE format (entry.rs), the kernel's own GDT
-//! with a TSS (gdt.rs), an IDT whose exception stubs say what happened
-//! and stop and whose other vectors go to the interrupt controller
-//! (idt.rs), the console on COM1, the kernel's own page tables (mmu.rs,
-//! built by mm.rs), and the context switch between kernel threads
-//! (context.rs). The kernel's half is k175-4's layout
-//! (`memory::windows::W32`): 0x8000_0000 up, the image in the direct map.
+//! with a TSS, its I/O permission bitmap, the thread pointer's
+//! descriptor and the double fault's TSS (gdt.rs), an IDT whose kernel
+//! exceptions say what happened and stop, whose program exceptions are
+//! the program's, whose interrupts go to the interrupt controller, and
+//! whose vector 0x80 is the system call (idt.rs, with `enter_user`),
+//! the console on COM1, the kernel's own page tables (mmu.rs, built by
+//! mm.rs), and the context switch with the FP state by FXSAVE and the
+//! thread pointer through GS (context.rs). The kernel's half is k175-4's
+//! layout (`memory::windows::W32`): 0x8000_0000 up, the image in the
+//! direct map.
 //!
 //! The PC's drivers are x86_64's, by path, where they are nothing but
 //! ports, memory-mapped registers and CPUID (k175-5b-1): COM1, PCI's
@@ -19,14 +23,15 @@
 //! up from the MADT and is the first stop of every interrupt, with the
 //! controller and timer `arch::irq` asks for.
 //!
-//! Not yet - k175-5b-2's, and each one says so where it is reached, with
-//! a panic naming it rather than a silent wrong answer: `int 0x80` and
-//! system calls, entering user mode, the thread pointer through GS (and
-//! the per-CPU block), the FP state in the switch, the other CPUs,
-//! RDRAND, programs.
+//! Not yet, and each one says so where it is reached: the other CPUs
+//! (smp.rs), the per-CPU block (`cpu` answers 0), the backtrace's walk
+//! (`frame_pointer` answers 0).
 //!
-//! Registers with a meaning of the kernel's choosing: none yet. GS will
-//! hold the CPU's block (k175-5b-2), as it does on x86_64.
+//! Registers with a meaning of the kernel's choosing: GS holds the
+//! running program's thread pointer (k175-6b's contract: a ring-3 data
+//! descriptor whose base is the thread pointer, rewritten at every
+//! switch); the kernel never uses it, nor FS. DS and ES are loaded with
+//! the kernel's data segment at every entry (idt.rs).
 
 /// The local APIC and the I/O APICs: x86_64's (CPUID by core::arch::x86
 /// there, the rest registers and MSRs).
@@ -78,15 +83,6 @@ pub use gdt::set_io_bitmap;
 pub use entry::{multiboot_magic, multiboot_info, no_execute};
 
 use core::arch::asm;
-
-/// What is not written for i686 yet: a panic that names the step that
-/// will write it, so that a boot reaching it says so in its last line.
-macro_rules! k175_5b {
-    ($what:literal) => {
-        panic!(concat!("i686: ", $what, " - not written yet (k175-5b-2)"))
-    };
-}
-pub(crate) use k175_5b;
 
 /// Sets up the earliest output there is: the COM1 serial port.
 pub fn init_early_console() {
@@ -145,6 +141,7 @@ pub fn init_cpu() {
     unsafe {
         gdt::init();
         idt::init();
+        context::enable_fpu();
     }
 }
 
@@ -160,13 +157,15 @@ pub fn breakpoint() {
 /// The frame pointer, for a backtrace - which reads 8-byte frame
 /// records (symbols::walk). i686's are two 4-byte words, so a walk here
 /// would read nonsense: 0, which ends it at once, until the walk takes
-/// the width (k175-5b-2).
+/// the width (still to come).
 #[inline(always)]
 pub fn frame_pointer() -> u64 {
     0
 }
 
-/// This CPU's number. One CPU so far; GS will say (k175-5b-2).
+/// This CPU's number. One CPU so far: the other CPUs, and a per-CPU
+/// block to say which (GS is the programs' thread pointer, k175-6b's
+/// contract, so not GS), are still to come.
 pub fn cpu() -> usize {
     0
 }
@@ -289,35 +288,78 @@ pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
     Err(kernel64::psci::Refusal::NotSupported)
 }
 
-/// RDRAND and RDSEED: x86_64's use of them, k175-5b-2's here (with
-/// CPUID's answer read in 32-bit mode). None until then: the generator
-/// is seeded from what else it has.
-pub fn hardware_random() -> Option<u64> {
+/// Which of RDSEED and RDRAND this CPU has (CPUID leaf 1's ECX bit 30,
+/// leaf 7's EBX bit 18 where leaf 7 exists - qemu32's highest is 4).
+fn random_instructions() -> (bool, bool) {
+    use core::arch::x86::{__cpuid, __cpuid_count};
+    // Leaves 0 and 1 exist on every CPU with PAE; leaf 7 is asked only
+    // when leaf 0 says it exists.
+    let (highest, leaf1) = (__cpuid(0).eax, __cpuid(1));
+    let rdseed = highest >= 7 && __cpuid_count(7, 0).ebx & (1 << 18) != 0;
+    (rdseed, leaf1.ecx & (1 << 30) != 0)
+}
+
+/// One 32-bit word from RDSEED (or RDRAND without it), ten tries.
+fn random_word(rdseed: bool) -> Option<u32> {
+    for _ in 0..10 {
+        let (value, ok): (u32, u8);
+        if rdseed {
+            // SAFETY: the CPU said it has RDSEED; it writes the register and CF.
+            unsafe { asm!("rdseed {0}", "setc {1}", out(reg) value, out(reg_byte) ok, options(nomem, nostack)) };
+        } else {
+            // SAFETY: as above, for RDRAND.
+            unsafe { asm!("rdrand {0}", "setc {1}", out(reg) value, out(reg_byte) ok, options(nomem, nostack)) };
+        }
+        if ok != 0 {
+            return Some(value);
+        }
+    }
     None
 }
 
-pub fn hardware_random_name() -> &'static str {
-    "none yet (k175-5b-2)"
+/// RDSEED or RDRAND, as x86_64's - two 32-bit draws for the u64 (the
+/// 32-bit forms of the instructions). None on a CPU with neither
+/// (qemu32): the generator is seeded from what else it has.
+pub fn hardware_random() -> Option<u64> {
+    let (rdseed, rdrand) = random_instructions();
+    if !rdseed && !rdrand {
+        return None;
+    }
+    Some(u64::from(random_word(rdseed)?) << 32 | u64::from(random_word(rdseed)?))
 }
 
-/// Programs: k175-5b-2's `int 0x80` with the argument block (abi's
-/// 32-bit convention). Nothing enters user mode yet.
+/// The name of the instruction `hardware_random` uses, for the log.
+pub fn hardware_random_name() -> &'static str {
+    match random_instructions() {
+        (true, _) => "RDSEED",
+        (false, true) => "RDRAND",
+        _ => "none",
+    }
+}
+
+/// Programs (k175-5b-2): `int 0x80` with the argument block (abi's
+/// 32-bit convention, idt.rs), entered by `enter_user`.
 pub mod syscall {
-    /// What the entry pushes under a thread's kernel stack top: the
-    /// CPU's interrupt frame from ring 3 (ss, esp, eflags, cs, eip) and
-    /// the error code's place, five words and one - kept a multiple of 16.
-    pub const ENTRY_STACK_GAP: u64 = 32;
+    /// How far below the top of its stack a program's stack pointer
+    /// starts (k175-6b's convention): as if `_start` had been called with
+    /// two u64 arguments - the return address at esp, the two at esp + 4
+    /// and esp + 12 - so that esp + 4 is 16-byte aligned, as the i386
+    /// psABI has a function's entry. libc's `ENTRY_GAP` is the same.
+    pub const ENTRY_STACK_GAP: u64 = 20;
 
     pub fn set_kernel_stack(top: u64) {
         super::gdt::set_kernel_stack(top);
     }
 
-    /// Drops to ring 3 at `entry`: k175-5b-2's.
+    /// Drops to ring 3 at `entry` (idt.rs's `enter_user`).
     ///
     /// # Safety
-    /// As on the other CPUs.
-    pub unsafe fn enter_user(_entry: u64, _stack: u64, _first: u64, _second: u64, _step: bool) -> ! {
-        super::k175_5b!("entering user mode (int 0x80's return path)")
+    /// The current address space must map `entry` and the stack for
+    /// programs, and `set_kernel_stack` must name this thread's kernel
+    /// stack.
+    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
+        // SAFETY: the caller's promise.
+        unsafe { super::idt::enter_user(entry, stack, first, second, step) }
     }
 }
 

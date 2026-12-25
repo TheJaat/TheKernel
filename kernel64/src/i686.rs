@@ -283,12 +283,128 @@ pub mod power {
     }
 }
 
+/// Programs on i686 (k175-5b-2): the system call's argument block, the
+/// first stack words, a fault's signal and a signal's context - the
+/// rules arch/x86's `int 0x80` and `enter_user` follow, as values.
+pub mod user {
+    use abi::signal::Context;
+
+    /// The argument block `int 0x80` finds at ebx: six u64s
+    /// (abi::Arguments), little-endian.
+    pub const ARGUMENTS_SIZE: u64 = (abi::ARGUMENTS * 8) as u64;
+
+    /// The six arguments from the block's bytes (ARGUMENTS_SIZE of them).
+    pub fn arguments(bytes: &[u8]) -> abi::Arguments {
+        let mut args = [0u64; abi::ARGUMENTS];
+        for (arg, word) in args.iter_mut().zip(bytes.chunks_exact(8)) {
+            *arg = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+        }
+        args
+    }
+
+    /// What the kernel writes at a program's or thread's first stack
+    /// pointer (k175-6b's convention, ENTRY_STACK_GAP's 20 bytes): as if
+    /// it had been called with two u64 arguments - the return address 0,
+    /// then `first` at +4 and `second` at +12.
+    pub fn entry_words(first: u64, second: u64) -> [u8; 20] {
+        let mut words = [0u8; 20];
+        words[4..12].copy_from_slice(&first.to_le_bytes());
+        words[12..20].copy_from_slice(&second.to_le_bytes());
+        words
+    }
+
+    /// The signal a CPU exception from ring 3 means, if it means one:
+    /// x86_64's table (the vectors are the same).
+    pub fn fault_signal(vector: u32) -> Option<u64> {
+        use abi::signal::*;
+        match vector {
+            0 | 16 | 19 => Some(SIGFPE),         // divide error, x87 and SIMD errors
+            6 => Some(SIGILL),                   // invalid opcode
+            17 => Some(SIGBUS),                  // alignment check
+            11 | 12 | 13 | 14 => Some(SIGSEGV), // not present, stack, protection, page
+            _ => None,
+        }
+    }
+
+    /// A program's registers into a signal's context (k175-6a's places,
+    /// which libc and debug read): eax, ebx, ecx, edx, esi, edi and ebp
+    /// in x86_64's first seven slots, zero-extended, the others 0.
+    pub fn registers_to_context(context: &mut Context, registers: [u32; 7], esp: u32, eip: u32, eflags: u32) {
+        for (slot, value) in context.registers.iter_mut().zip(registers) {
+            *slot = u64::from(value);
+        }
+        context.sp = u64::from(esp);
+        context.pc = u64::from(eip);
+        context.flags = u64::from(eflags);
+    }
+
+    /// The other way: the seven registers, esp, eip and eflags - each the
+    /// slot's low 32 bits (a handler may have written anything above).
+    pub fn context_to_registers(context: &Context) -> ([u32; 7], u32, u32, u32) {
+        let registers = core::array::from_fn(|n| context.registers[n] as u32);
+        (registers, context.sp as u32, context.pc as u32, context.flags as u32)
+    }
+}
+
+pub use user::{arguments, context_to_registers, entry_words, fault_signal, registers_to_context, ARGUMENTS_SIZE};
+
 #[cfg(test)]
 mod tests {
     use super::multiboot::{self, info, Info, Region};
     use super::*;
     use crate::memory::addr::{PhysAddr, VirtAddr};
     use crate::paging::{Format, PageSize, PageTables};
+
+    #[test]
+    fn the_argument_block_is_six_little_endian_words() {
+        assert_eq!(ARGUMENTS_SIZE, 48);
+        let mut bytes = [0u8; 48];
+        for n in 0..6u64 {
+            bytes[n as usize * 8..][..8].copy_from_slice(&(0x1111_2222_0000_0000 * (n + 1) + n).to_le_bytes());
+        }
+        let args = arguments(&bytes);
+        for n in 0..6u64 {
+            assert_eq!(args[n as usize], 0x1111_2222_0000_0000 * (n + 1) + n);
+        }
+    }
+
+    #[test]
+    fn a_program_starts_as_if_called_with_two_u64s() {
+        let words = entry_words(0x0102_0304_0506_0708, 0x1112_1314_1516_1718);
+        assert_eq!(&words[0..4], &[0, 0, 0, 0], "the return address");
+        assert_eq!(u64::from_le_bytes(words[4..12].try_into().unwrap()), 0x0102_0304_0506_0708, "first at esp + 4");
+        assert_eq!(u64::from_le_bytes(words[12..20].try_into().unwrap()), 0x1112_1314_1516_1718, "second at esp + 12");
+        // k175-6b: esp = top - 20, so esp + 4 is 16-byte aligned at the
+        // first instruction, as a function's entry has it.
+        let top = 0x7FFF_0000u64;
+        assert_eq!((top - words.len() as u64 + 4) % 16, 0);
+    }
+
+    #[test]
+    fn faults_mean_x86_64s_signals() {
+        use abi::signal::*;
+        let expect = [(0, Some(SIGFPE)), (6, Some(SIGILL)), (13, Some(SIGSEGV)), (14, Some(SIGSEGV)), (16, Some(SIGFPE)), (17, Some(SIGBUS)), (19, Some(SIGFPE)), (1, None), (3, None), (7, None), (8, None)];
+        for (vector, signal) in expect {
+            assert_eq!(fault_signal(vector), signal, "vector {vector}");
+        }
+        for vector in [11, 12] {
+            assert_eq!(fault_signal(vector), Some(SIGSEGV));
+        }
+    }
+
+    #[test]
+    fn a_context_holds_the_seven_registers_where_debug_reads_them() {
+        let mut context = abi::signal::Context::zeroed();
+        context.registers[7] = 0xdead;
+        registers_to_context(&mut context, [1, 2, 3, 4, 5, 6, 0xFFFF_FFFF], 0x7000_0000, 0x40_1000, 0x246);
+        assert_eq!(&context.registers[..7], &[1, 2, 3, 4, 5, 6, 0xFFFF_FFFF], "eax ebx ecx edx esi edi ebp, zero-extended");
+        assert_eq!((context.sp, context.pc, context.flags), (0x7000_0000, 0x40_1000, 0x246));
+        context.registers[0] = 0xFFFF_FFFF_0000_0009;
+        context.pc = 0x1_0040_2000;
+        let (registers, esp, eip, eflags) = context_to_registers(&context);
+        assert_eq!(registers, [9, 2, 3, 4, 5, 6, 0xFFFF_FFFF], "the low 32 bits of each");
+        assert_eq!((esp, eip, eflags), (0x7000_0000, 0x40_2000, 0x246));
+    }
 
     #[test]
     fn the_image_is_linked_in_the_direct_map_at_1_mib() {

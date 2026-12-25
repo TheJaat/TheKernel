@@ -3598,7 +3598,8 @@ fn news_id(id: u64, pid: u64) -> u64 {
 pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
     let n = (process.headers.len() as u64).min(length) as usize;
-    let n = n - n % 56;
+    // Whole headers only: 56 bytes each, or ELF32's 32 on i686 (K175).
+    let n = n - n % elf::NATIVE_PROGRAM_HEADER;
     if n > 0 {
         copy_to_user(buffer, &process.headers[..n])?;
     }

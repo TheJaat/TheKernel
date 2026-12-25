@@ -63,6 +63,9 @@ pub unsafe fn install_kernel_tables(root: u64, no_execute: bool) {
     assert!(!no_execute || super::no_execute(), "NX asked for, and EFER.NXE is off");
     // SAFETY: the caller's promise.
     unsafe { activate(root) };
+    // The double fault's task loads these too: they map the heap and
+    // every stack, which the boot tables do not.
+    super::gdt::set_double_fault_root(root as u32);
 }
 
 /// Nothing to do: `install_kernel_tables` left the boot tables, and

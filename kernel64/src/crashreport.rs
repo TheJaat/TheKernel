@@ -79,10 +79,16 @@ pub fn format(report: &Report) -> String {
     out
 }
 
-/// A program's loadable segments, from its ELF program headers (56
-/// bytes each, as the kernel keeps them): each range, page-rounded, and
-/// what it allows.
+/// A program's loadable segments, from its ELF program headers (as the
+/// kernel keeps them: 56 bytes each, or 32 on a 32-bit kernel): each
+/// range, page-rounded, and what it allows.
 pub fn segments(headers: &[u8]) -> Vec<(Range<u64>, &'static str)> {
+    segments_of(headers, crate::elf::NATIVE_PROGRAM_HEADER)
+}
+
+/// The same for headers of `size` bytes each: ELF64's 56, or ELF32's 32
+/// (K175) - p_flags after p_memsz there, the words 4 bytes.
+pub fn segments_of(headers: &[u8], size: usize) -> Vec<(Range<u64>, &'static str)> {
     const PT_LOAD: u32 = 1;
     let u32_at = |h: &[u8], at: usize| u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
     let u64_at = |h: &[u8], at: usize| {
@@ -91,10 +97,14 @@ pub fn segments(headers: &[u8]) -> Vec<(Range<u64>, &'static str)> {
         u64::from_le_bytes(b)
     };
     headers
-        .chunks_exact(56)
+        .chunks_exact(size)
         .filter(|h| u32_at(h, 0) == PT_LOAD)
         .map(|h| {
-            let (flags, start, size) = (u32_at(h, 4), u64_at(h, 16), u64_at(h, 40));
+            let (flags, start, size) = if size == 32 {
+                (u32_at(h, 24), u64::from(u32_at(h, 8)), u64::from(u32_at(h, 20)))
+            } else {
+                (u32_at(h, 4), u64_at(h, 16), u64_at(h, 40))
+            };
             let end = start.saturating_add(size).saturating_add(4095) & !4095;
             let allows = match (flags & 4 != 0, flags & 2 != 0, flags & 1 != 0) {
                 (true, false, true) => "r-x",
@@ -141,6 +151,27 @@ mod tests {
                 (0x405000..0x406000, "---")
             ]
         );
+    }
+
+    #[test]
+    fn elf32s_segments_are_read_from_their_own_places() {
+        // An ELF32 header (K175): p_vaddr at 8, p_memsz at 20, p_flags at
+        // 24 - p_offset, p_paddr and p_filesz set to what would mislead
+        // a reader of the wrong places.
+        let header = |kind: u32, flags: u32, start: u32, size: u32| {
+            let mut h = [0xEEu8; 32];
+            h[0..4].copy_from_slice(&kind.to_le_bytes());
+            h[8..12].copy_from_slice(&start.to_le_bytes());
+            h[20..24].copy_from_slice(&size.to_le_bytes());
+            h[24..28].copy_from_slice(&flags.to_le_bytes());
+            h
+        };
+        let mut headers = Vec::new();
+        headers.extend_from_slice(&header(1, 5, 0x40_0000, 0x1234));
+        headers.extend_from_slice(&header(7, 4, 0x40_3000, 0x40)); // TLS: not loaded
+        headers.extend_from_slice(&header(1, 6, 0x40_2234, 0x10));
+        headers.extend_from_slice(&[0u8; 20]);
+        assert_eq!(segments_of(&headers, 32), [(0x40_0000..0x40_2000, "r-x"), (0x40_2000..0x40_3000, "rw-")]);
     }
 
     #[test]

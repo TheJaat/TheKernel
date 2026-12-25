@@ -1338,8 +1338,9 @@ pub fn ioports_enable(handle: Handle) -> Result<u64, Error> {
     drop(map);
     // Where ports are memory (AArch64, K207), the pages of these mapped:
     // the answer is where port 0 would be, for the program's `port`
-    // functions. On a PC, 0: the bitmap is all.
-    if cfg!(target_arch = "x86_64") {
+    // functions. On a PC, 0: the bitmap is all - the 32-bit PC's too
+    // (K175, k175-5b-2: its TSS's bitmap, arch/x86/gdt.rs).
+    if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
         Ok(0)
     } else {
         process::map_ports(ports)

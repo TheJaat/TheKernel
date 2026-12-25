@@ -9,13 +9,21 @@
 //!   - the TSS: the stack (SS0:ESP0) the CPU switches to when an
 //!     interrupt comes from ring 3 - the thread's kernel stack, set at
 //!     each switch (`set_kernel_stack`) - and the I/O permission bitmap
-//!     after it, which the kernel's TSS has none of yet (offset past the
-//!     limit: every port refused to ring 3);
-//!   - the thread pointer: a segment whose base is the thread's TLS
-//!     block, loaded into GS (k175-5b-2, the slot is reserved here).
+//!     after it (k175-5b-2): the running process's ports, as x86_64's
+//!     (`set_io_bitmap`), every other port refused to ring 3;
+//!   - the thread pointer (k175-5b-2, k175-6b's contract): a ring-3 data
+//!     segment whose base is the running thread's pointer and whose limit
+//!     is 4 GiB (so variant II's negative offsets wrap to base - N),
+//!     always present, at the same index on every CPU (`USER_TLS`);
+//!     rewritten and GS loaded from it at every switch to a program
+//!     thread (`set_thread_pointer`);
+//!   - a double fault's own task (`DOUBLE_FAULT_TSS`): the IDT's vector 8
+//!     is a task gate, so a double fault from a stack that ran out runs
+//!     on a stack of its own and says so, rather than resetting the
+//!     machine.
 //!
-//! One CPU in this slice, so one table; per-CPU tables, as x86_64's, come
-//! with the other CPUs (k175-5b-2).
+//! One CPU, so one table; per-CPU tables, as x86_64's, come with the
+//! other CPUs.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -29,10 +37,18 @@ pub const USER_DATA: u16 = 0x18 | 3;
 pub const USER_CODE: u16 = 0x20 | 3;
 pub const TSS: u16 = 0x28;
 /// The thread pointer's segment (k175-5b-2): its base is written at each
-/// switch, and programs load it into GS.
+/// switch, and GS holds it whenever a program runs.
 pub const USER_TLS: u16 = 0x30 | 3;
+/// The double fault's task (k175-5b-2): the IDT's task gate names it.
+pub const DOUBLE_FAULT_TSS: u16 = 0x38;
 
-const ENTRIES: usize = 7;
+const ENTRIES: usize = 8;
+
+/// The thread pointer's descriptor for `base`: ring 3 data, writable,
+/// present, 32-bit, limit 0xFFFFF in 4 KiB units (k175-6b's contract).
+pub const fn thread_pointer_descriptor(base: u32) -> u64 {
+    descriptor(base, 0xF_FFFF, USER_DATA_ACCESS, 0xC)
+}
 
 /// A flat descriptor: base 0, limit 0xFFFFF in 4 KiB units (4 GiB),
 /// 32-bit (D/B), the access byte given.
@@ -67,10 +83,66 @@ struct TaskStateSegment {
 }
 
 const _: () = assert!(size_of::<TaskStateSegment>() == 104);
+// The bitmap must follow the TSS at once: its offset is the TSS's size.
+const _: () = assert!(core::mem::offset_of!(Tables, io_bitmap) == core::mem::offset_of!(Tables, tss) + size_of::<TaskStateSegment>());
+const _: () = assert!(core::mem::offset_of!(Tables, terminator) == core::mem::offset_of!(Tables, io_bitmap) + kernel64::ioports::BYTES);
 
+/// The fields of a 32-bit TSS a task switch loads, for the double
+/// fault's task: the whole 104 bytes, named (SDM vol. 3, figure 8-2).
+#[repr(C)]
+struct TaskState {
+    link: u32,
+    esp0: u32,
+    ss0: u32,
+    esp1: u32,
+    ss1: u32,
+    esp2: u32,
+    ss2: u32,
+    cr3: u32,
+    eip: u32,
+    eflags: u32,
+    eax: u32,
+    ecx: u32,
+    edx: u32,
+    ebx: u32,
+    esp: u32,
+    ebp: u32,
+    esi: u32,
+    edi: u32,
+    es: u32,
+    cs: u32,
+    ss: u32,
+    ds: u32,
+    fs: u32,
+    gs: u32,
+    ldt: u32,
+    trap: u16,
+    io_bitmap: u16,
+}
+
+const _: () = assert!(size_of::<TaskState>() == 104);
+
+/// The double fault task's stack.
+const DOUBLE_FAULT_STACK: usize = 16 * 1024;
+
+#[repr(C, align(16))]
+struct FaultStack([u8; DOUBLE_FAULT_STACK]);
+
+static mut DOUBLE_FAULT_STACK_AREA: FaultStack = FaultStack([0; DOUBLE_FAULT_STACK]);
+
+#[repr(C)]
 struct Tables {
     gdt: [u64; ENTRIES],
     tss: TaskStateSegment,
+    /// The I/O permission bitmap, right after the TSS (its offset 104):
+    /// a bit set refuses its port. The CPU reads it two bytes at a time,
+    /// so a byte of all ones ends it.
+    io_bitmap: [u8; kernel64::ioports::BYTES],
+    terminator: u8,
+    /// How much of the bitmap the last process's ports took (the rest is
+    /// all ones already).
+    loaded: usize,
+    double_fault: TaskState,
 }
 
 /// The tables, written once by `init` and then by the CPU (the TSS's
@@ -84,6 +156,13 @@ unsafe impl Sync for Shared {}
 static TABLES: Shared = Shared(UnsafeCell::new(Tables {
     gdt: [0; ENTRIES],
     tss: TaskStateSegment { link: 0, esp0: 0, ss0: 0, unused: [0; 22], trap: 0, io_bitmap: 0 },
+    io_bitmap: [0xFF; kernel64::ioports::BYTES],
+    terminator: 0xFF,
+    loaded: 0,
+    double_fault: TaskState {
+        link: 0, esp0: 0, ss0: 0, esp1: 0, ss1: 0, esp2: 0, ss2: 0, cr3: 0, eip: 0, eflags: 0, eax: 0, ecx: 0, edx: 0, ebx: 0,
+        esp: 0, ebp: 0, esi: 0, edi: 0, es: 0, cs: 0, ss: 0, ds: 0, fs: 0, gs: 0, ldt: 0, trap: 0, io_bitmap: 0,
+    },
 }));
 
 #[repr(C, packed)]
@@ -102,17 +181,35 @@ pub unsafe fn init() {
     let tables = unsafe { &mut *TABLES.0.get() };
     let tss_base = &raw const tables.tss as u32;
     tables.tss.ss0 = u32::from(KERNEL_DATA);
-    // No bitmap: its offset past the TSS's limit.
+    // The bitmap right after the TSS, the descriptor's limit past its
+    // terminator: a port the bitmap does not allow is refused.
     tables.tss.io_bitmap = size_of::<TaskStateSegment>() as u16;
+    let tss_limit = (&raw const tables.terminator as u32) - tss_base;
+    // The double fault's task: the kernel's segments, its own stack, the
+    // handler (idt.rs), interrupts off; CR3 the tables loaded now, and
+    // the kernel's own once mm.rs loads them (`set_double_fault_root`).
+    let df = &mut tables.double_fault;
+    let cr3: u32;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    df.cr3 = cr3;
+    df.eip = super::idt::double_fault_task() as u32;
+    df.eflags = 0x2;
+    df.esp = (&raw const DOUBLE_FAULT_STACK_AREA as u32) + DOUBLE_FAULT_STACK as u32;
+    df.cs = u32::from(KERNEL_CODE);
+    (df.ss, df.ds, df.es, df.fs, df.gs) = (u32::from(KERNEL_DATA), u32::from(KERNEL_DATA), u32::from(KERNEL_DATA), u32::from(KERNEL_DATA), u32::from(KERNEL_DATA));
+    df.io_bitmap = size_of::<TaskState>() as u16;
+    let df_base = &raw const tables.double_fault as u32;
     tables.gdt = [
         0,
         flat(KERNEL_CODE_ACCESS),
         flat(KERNEL_DATA_ACCESS),
         flat(USER_DATA_ACCESS),
         flat(USER_CODE_ACCESS),
-        descriptor(tss_base, size_of::<TaskStateSegment>() as u32 - 1, TSS_ACCESS, 0),
-        // The thread pointer's: not present until k175-5b-2 writes it.
-        0,
+        descriptor(tss_base, tss_limit, TSS_ACCESS, 0),
+        // The thread pointer's: base 0 until a thread sets one.
+        thread_pointer_descriptor(0),
+        descriptor(df_base, size_of::<TaskState>() as u32 - 1, TSS_ACCESS, 0),
     ];
     let pointer = Pointer { limit: (size_of::<[u64; ENTRIES]>() - 1) as u16, base: &raw const tables.gdt as u32 };
     // SAFETY: the table is static and well-formed; the far return
@@ -149,9 +246,74 @@ pub fn set_kernel_stack(top: u64) {
     unsafe { (&raw mut (*TABLES.0.get()).tss.esp0).write_volatile(top) };
 }
 
-/// Which I/O ports a program may use (K75): no TSS bitmap yet (k175-5b-2),
-/// so none.
-pub fn set_io_bitmap(_ports: &kernel64::ioports::PortBitmap) {}
+/// The top `set_kernel_stack` named last: where `enter_user` builds a
+/// program's first frame.
+pub fn kernel_stack() -> u64 {
+    // SAFETY: one aligned word, written only by `set_kernel_stack` on
+    // this CPU.
+    u64::from(unsafe { (&raw const (*TABLES.0.get()).tss.esp0).read_volatile() })
+}
+
+/// The running thread's pointer as GS's base (k175-6b's contract): the
+/// descriptor rewritten, GS loaded from it - the CPU keeps the base it
+/// loaded until GS is loaded again. The kernel itself never uses GS.
+///
+/// # Safety
+/// Interrupts off (one CPU's table, written while nothing else does).
+pub unsafe fn set_thread_pointer(base: u32) {
+    // SAFETY: the caller's promise; the descriptor is always a present
+    // ring-3 data segment, so loading GS from it cannot fault.
+    unsafe {
+        (&raw mut (*TABLES.0.get()).gdt[usize::from(USER_TLS >> 3)]).write_volatile(thread_pointer_descriptor(base));
+        asm!("mov gs, {0:x}", in(reg) u32::from(USER_TLS), options(nostack, preserves_flags));
+    }
+}
+
+/// GS's base as the CPU has it now, through the descriptor it was loaded
+/// from: what the self-test compares.
+pub fn thread_pointer_base() -> u32 {
+    // SAFETY: an aligned read of the table's own entry.
+    let entry = unsafe { (&raw const (*TABLES.0.get()).gdt[usize::from(USER_TLS >> 3)]).read_volatile() };
+    ((entry >> 16) & 0xFF_FFFF | (entry >> 56) << 24) as u32
+}
+
+/// Where the task the double fault interrupted was: its eip and esp, as
+/// the task switch wrote them into the kernel's TSS (offsets 0x20 and
+/// 0x38).
+pub fn interrupted_task() -> (u32, u32) {
+    // SAFETY: aligned words of the TSS; the CPU wrote them at the switch
+    // into the double fault's task, and this CPU now runs that task.
+    unsafe {
+        let words = &raw const (*TABLES.0.get()).tss.unused;
+        ((*words)[(0x20 - 12) / 4], (*words)[(0x38 - 12) / 4])
+    }
+}
+
+/// The double fault task's CR3: the kernel's own tables, once loaded
+/// (mmu.rs), so that the task maps the heap and the stacks too.
+pub fn set_double_fault_root(root: u32) {
+    // SAFETY: one aligned word of the task's TSS, read by the CPU only
+    // at a double fault.
+    unsafe { (&raw mut (*TABLES.0.get()).double_fault.cr3).write_volatile(root) };
+}
+
+/// Which I/O ports the running program may use (K75): its bitmap into
+/// the TSS's, the rest of what the last one had set back to all ones -
+/// as x86_64's.
+pub fn set_io_bitmap(map: &kernel64::ioports::PortBitmap) {
+    let bytes = map.bytes();
+    // SAFETY: written only with interrupts off, on this CPU (one table);
+    // the CPU reads the bitmap only at an `in` or `out` in ring 3.
+    unsafe {
+        let tables = &mut *TABLES.0.get();
+        let loaded = tables.loaded;
+        tables.io_bitmap[..bytes.len()].copy_from_slice(bytes);
+        if loaded > bytes.len() {
+            tables.io_bitmap[bytes.len()..loaded].fill(0xFF);
+        }
+        tables.loaded = bytes.len();
+    }
+}
 
 /// The descriptors, checked at compile time against the SDM's encodings
 /// (the values every flat-model kernel writes).
@@ -161,4 +323,7 @@ const _: () = {
     assert!(flat(USER_CODE_ACCESS) == 0x00CF_FA00_0000_FFFF);
     assert!(flat(USER_DATA_ACCESS) == 0x00CF_F200_0000_FFFF);
     assert!(descriptor(0x8012_3456, 103, TSS_ACCESS, 0) == 0x8000_8912_3456_0067);
+    // The thread pointer's: the flat user data descriptor with a base.
+    assert!(thread_pointer_descriptor(0) == flat(USER_DATA_ACCESS));
+    assert!(thread_pointer_descriptor(0x1234_5678) == 0x12CF_F234_5678_FFFF);
 };

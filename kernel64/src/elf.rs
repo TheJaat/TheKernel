@@ -453,6 +453,13 @@ pub const NATIVE_MACHINE: u16 = EM_X86_64;
 pub const NATIVE_MACHINE: u16 = EM_LOONGARCH;
 #[cfg(target_arch = "x86")]
 pub const NATIVE_MACHINE: u16 = EM_386;
+/// The size of one program header as the kernel keeps a program's
+/// (`Image::headers`, the file's own): ELF64's 56 bytes, or ELF32's 32
+/// on a 32-bit kernel (K175: its one machine is EM_386).
+#[cfg(target_pointer_width = "64")]
+pub const NATIVE_PROGRAM_HEADER: usize = 56;
+#[cfg(target_pointer_width = "32")]
+pub const NATIVE_PROGRAM_HEADER: usize = 32;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
