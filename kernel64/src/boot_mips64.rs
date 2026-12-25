@@ -152,9 +152,12 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64, argc: u64, argumen
     // through the PIIX4 yet). The description is only for start_init,
     // which offers the bus's functions when there is one.
     kprintln!();
-    // loongson3-virt's PCI Express: the next step.
-    if !loongson && arch::pci::init() {
-        machine.pci = Some(kernel64::devicetree::PciHost { ecam: Range { start: kernel64::mips64::gt64120::REGISTERS, size: 0x1000 }, coherent: true, ..Default::default() });
+    if arch::pci::init() {
+        machine.pci = Some(if loongson {
+            arch::pci::host()
+        } else {
+            kernel64::devicetree::PciHost { ecam: Range { start: kernel64::mips64::gt64120::REGISTERS, size: 0x1000 }, coherent: true, ..Default::default() }
+        });
     }
 
     // Then init, and what it starts - the serial port's driver for a

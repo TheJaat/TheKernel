@@ -258,5 +258,6 @@ init_boot() {
     echo "mips64el-test: $name passed"
 }
 init_boot init malta "-M malta -cpu Loongson-3A1000 -m 256M"
+init_boot loongson-init loongson "$LOONGSON" -smp 2
 
 exit $failed

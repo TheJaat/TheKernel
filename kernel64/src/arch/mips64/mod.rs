@@ -35,8 +35,13 @@ mod i8259;
 /// loongson3-virt's devices (k173-8).
 pub mod loongson;
 pub mod mmu;
-/// Malta's PCI bus, behind the GT-64120 (k173-5).
+/// Malta's PCI bus, behind the GT-64120 (k173-5); loongson3-virt's
+/// through `ecam` (k173-8).
 pub mod pci;
+/// PCI Express through ECAM: AArch64's code, as RISC-V and LoongArch use
+/// it - loongson3-virt's host is QEMU's generic one (k173-8).
+#[path = "../aarch64/pci.rs"]
+mod ecam;
 pub mod smp;
 pub mod spec;
 pub mod thermal;

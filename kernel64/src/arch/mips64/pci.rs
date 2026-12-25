@@ -21,6 +21,12 @@
 //! all coherent with the bus - Linux maps their DMA uncached - and a
 //! real GT-64120's PCI-to-memory windows would need setting; neither
 //! is done.)
+//!
+//! loongson3-virt (k173-8) has a generic PCI Express host instead: its
+//! configuration space through ECAM, as QEMU's `virt` boards' - so
+//! AArch64's code (`super::ecam`) does it, given the host as LEFI's
+//! board has it (`host`); each function here hands over to it on that
+//! board. Its pins are the LIOINTC's inputs 2-5 (`route`).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -44,9 +50,26 @@ static IO: SpinLock<Option<Window>> = SpinLock::new(None);
 /// for a driver.
 pub const FIRST_PORT: u64 = gt::FIRST_PORT;
 
+/// loongson3-virt's PCI Express host (k173-8): 32 buses of ECAM, the
+/// memory window (the bus's addresses the CPU's), 64 KiB of ports.
+/// Devices coherent: QEMU caches nothing.
+pub fn host() -> kernel64::devicetree::PciHost {
+    use kernel64::devicetree::{PciHost, PciSpace, PciWindow, Range};
+    use kernel64::mips64::loongson as board;
+    let mut host = PciHost { ecam: Range { start: board::ECAM, size: board::ECAM_SIZE }, first_bus: 0, last_bus: (board::ECAM_SIZE >> 20) as u8 - 1, coherent: true, ..Default::default() };
+    host.windows[0] = PciWindow { space: PciSpace::Memory32, prefetchable: false, pci: board::MEMORY, cpu: board::MEMORY, size: board::MEMORY_SIZE };
+    host.windows[1] = PciWindow { space: PciSpace::Io, prefetchable: false, pci: 0, cpu: board::PORTS, size: board::PORTS_SIZE };
+    host.window_count = 2;
+    host
+}
+
 /// Opens the controller's memory window and starts using its
-/// configuration registers. Always true: Malta always has the bus.
+/// configuration registers. Always true: Malta always has the bus. On
+/// loongson3-virt: the ECAM host's start (`super::ecam::init`).
 pub fn init() -> bool {
+    if super::loongson::on() {
+        return super::ecam::init(&host());
+    }
     let registers = super::mmu::map_early_device(gt::REGISTERS) as u64;
     let (low, high) = gt::decode(gt::MEMORY_START, gt::MEMORY_SIZE);
     // SAFETY: the controller's decode registers, through ckseg1; the
@@ -103,6 +126,17 @@ fn route_pins() {
 /// says it): its slot's PIRQ's IRQ, level-triggered, active low. None
 /// for a function with no pin.
 pub fn route(config: &mut Config, address: Address) -> Option<(u32, bool, bool)> {
+    if super::loongson::on() {
+        // GPEX's swizzle over the LIOINTC's inputs 2-5 (k173-8): by the
+        // slot on the first bus; behind a bridge, by the bridge's slot
+        // and the pin swizzled through it - not met on QEMU's board
+        // without a bridge, so None there.
+        if address.bus != 0 {
+            return None;
+        }
+        let pin = config.read8(address, pci::INTERRUPT_PIN);
+        return kernel64::mips64::loongson::pci_line(address.device, pin).map(|line| (line, true, true));
+    }
     if address.bus != 0 {
         return None;
     }
@@ -110,7 +144,8 @@ pub fn route(config: &mut Config, address: Address) -> Option<(u32, bool, bool)>
     piix4::irq(address.device, pin).map(|irq| (u32::from(irq), true, true))
 }
 
-/// Whether the bus's devices see the CPU's caches: QEMU's do.
+/// Whether the bus's devices see the CPU's caches: QEMU's do, on both
+/// boards.
 pub fn coherent() -> bool {
     true
 }
@@ -130,6 +165,9 @@ impl Config {
 
 impl ConfigSpace for Config {
     fn read32(&mut self, address: Address, offset: u8) -> u32 {
+        if super::loongson::on() {
+            return super::ecam::Config.read32(address, offset);
+        }
         let registers = REGISTERS.load(Ordering::Acquire);
         if registers == 0 || address.bus != 0 {
             return u32::MAX;
@@ -140,6 +178,9 @@ impl ConfigSpace for Config {
     }
 
     fn write32(&mut self, address: Address, offset: u8, value: u32) {
+        if super::loongson::on() {
+            return super::ecam::Config.write32(address, offset, value);
+        }
         let registers = REGISTERS.load(Ordering::Acquire);
         if registers == 0 || address.bus != 0 {
             return;
@@ -159,6 +200,9 @@ impl ConfigSpace for Config {
     // Linux's Malta. Under one hold of the lock, so that nothing comes
     // between the read and the write.
     fn write8(&mut self, address: Address, offset: u8, value: u8) {
+        if super::loongson::on() {
+            return super::ecam::Config.write8(address, offset, value);
+        }
         let registers = REGISTERS.load(Ordering::Acquire);
         if registers == 0 || address.bus != 0 {
             return;
@@ -170,6 +214,9 @@ impl ConfigSpace for Config {
     }
 
     fn write16(&mut self, address: Address, offset: u8, value: u16) {
+        if super::loongson::on() {
+            return super::ecam::Config.write16(address, offset, value);
+        }
         let registers = REGISTERS.load(Ordering::Acquire);
         if registers == 0 || address.bus != 0 {
             return;
@@ -183,6 +230,9 @@ impl ConfigSpace for Config {
 
 /// The functions on bus 0, but the board's own.
 pub fn scan(config: &mut Config) -> Vec<Device> {
+    if super::loongson::on() {
+        return super::ecam::scan(&mut super::ecam::Config);
+    }
     if REGISTERS.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
@@ -193,13 +243,19 @@ pub fn scan(config: &mut Config) -> Vec<Device> {
 
 /// The CPU's address for a BAR at `pci` on the bus, if the window has it.
 pub fn to_cpu(pci: u64) -> Option<u64> {
+    if super::loongson::on() {
+        return super::ecam::to_cpu(pci);
+    }
     MEMORY.lock().as_ref().and_then(|window| window.to_cpu(pci))
 }
 
 /// The port an I/O BAR is to have: a page of ports of its own, always -
 /// its driver is given its ports by the page (`ports_page`). None if
 /// there is no room, or it wants more than a page.
-pub fn place_io_bar(_bus: u8, _base: u64, size: u32) -> Option<u64> {
+pub fn place_io_bar(bus: u8, base: u64, size: u32) -> Option<u64> {
+    if super::loongson::on() {
+        return super::ecam::place_io_bar(bus, base, size);
+    }
     if u64::from(size) > pci::IO_SLOT {
         return None;
     }
@@ -209,6 +265,9 @@ pub fn place_io_bar(_bus: u8, _base: u64, size: u32) -> Option<u64> {
 /// The CPU's address of the page of ports holding `port`: what a process
 /// given that port maps. Only the ports BARs are given.
 pub fn ports_page(port: u32) -> Option<u64> {
+    if super::loongson::on() {
+        return super::ecam::ports_page(port);
+    }
     let page = u64::from(port) & !(kernel64::memory::addr::PAGE_SIZE - 1);
     (page >= gt::FIRST_PORT && page < gt::LAST_PORT && REGISTERS.load(Ordering::Acquire) != 0).then_some(gt::PORT_ZERO + page)
 }
@@ -216,7 +275,10 @@ pub fn ports_page(port: u32) -> Option<u64> {
 /// A place for a memory BAR of `size` bytes, at least a page of its own:
 /// (bus, CPU) addresses, the same here. No 64-bit window: a 64-bit BAR
 /// goes below 4 GiB too.
-pub fn place_bar(size: u64, _wide: bool) -> Option<(u64, u64)> {
+pub fn place_bar(size: u64, wide: bool) -> Option<(u64, u64)> {
+    if super::loongson::on() {
+        return super::ecam::place_bar(size, wide);
+    }
     let size = size.max(kernel64::memory::addr::PAGE_SIZE);
     let mut memory = MEMORY.lock();
     let window = memory.as_mut()?;
