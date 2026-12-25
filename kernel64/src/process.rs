@@ -55,8 +55,9 @@ const USER_STACK_TOP: u64 = abi::stack::TOP;
 /// Where memory objects are mapped, and reserved memory is put: far from
 /// the program (which sits low, near 4 MiB) and the stack (at the very
 /// top). The page below it is never a program's (`load`), so the first
-/// region has an unmapped page under it like every other.
-const MAPPING_AREA: core::ops::Range<u64> = 0x0000_1000_0000_0000..0x0000_7000_0000_0000;
+/// region has an unmapped page under it like every other. Per address
+/// width, from abi (K175, k175-4).
+const MAPPING_AREA: core::ops::Range<u64> = abi::MAPPING_AREA;
 
 /// What a region of the mapping area holds.
 enum Mapping {
@@ -2642,8 +2643,10 @@ fn ready_pages(process: &Process, image: &elf::Image, object: &Arc<MemoryObject>
 }
 
 /// Where position-independent programs go (K25): 1 TiB from 4 GiB,
-/// below the mapping area and far from a fixed program's 4 MiB.
-const PROGRAM_AREA: core::ops::Range<u64> = 0x1_0000_0000..0x101_0000_0000;
+/// below the mapping area and far from a fixed program's 4 MiB. Per
+/// address width, from abi (K175, k175-4): on 32 bits 4 MiB to just
+/// under 1 GiB.
+const PROGRAM_AREA: core::ops::Range<u64> = abi::PROGRAM_AREA;
 
 /// ASLR (K25), on unless the kernel's command line says "aslr=off":
 /// then each program is where it was linked, and its stack and memory
@@ -2666,9 +2669,11 @@ fn program_base(image: &elf::Image) -> u64 {
     if !aslr() {
         return if span.start >= elf::LOWEST_ADDRESS { span.start } else { PROGRAM_AREA.start };
     }
-    // At most elf::MEMORY_MAX, so there is room.
+    // At most elf::MEMORY_MAX, so there is room on 64 bits. The 32-bit
+    // area is smaller than that (K175): a program bigger than it goes at
+    // its start, and `place` refuses it there, past the area's end.
     let size = (span.end - span.start).next_multiple_of(image.align);
-    let places = (PROGRAM_AREA.end - PROGRAM_AREA.start - size) / image.align + 1;
+    let places = (PROGRAM_AREA.end - PROGRAM_AREA.start).saturating_sub(size) / image.align + 1;
     PROGRAM_AREA.start + crate::random::number() % places * image.align
 }
 
@@ -2676,7 +2681,7 @@ fn program_base(image: &elf::Image) -> u64 {
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
 /// when it works out the top from its own frame.
 fn randomized_layout() -> (u64, Regions<Mapping>) {
-    const STACK_PAGES: u64 = (64 << 20) / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
+    const STACK_PAGES: u64 = abi::stack::SHIFT_MAX / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
     let quarter = (MAPPING_AREA.end - MAPPING_AREA.start) / 4 / PAGE_SIZE;
     let (a, b) = (crate::random::number(), crate::random::number());
     let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;

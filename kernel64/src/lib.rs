@@ -45,6 +45,7 @@ pub mod ioports;
 pub mod logmerge;
 pub mod logring;
 pub mod memory;
+pub mod muldiv;
 pub mod nospec;
 pub mod paging;
 pub mod pl011;
