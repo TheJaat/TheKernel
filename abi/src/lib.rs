@@ -4345,8 +4345,10 @@ pub mod device {
     /// NotFound for a device that is not an Intel display controller
     /// (vendor 0x8086, class 3) or whose ASLS is 0 or all ones;
     /// AccessDenied for a region overlapping usable memory. `argument`
-    /// and `out` are not used. 15, after CONFIG_WRITE.
-    pub const OPREGION: u64 = 15;
+    /// and `out` are not used. 19, not 15: TheJat-WSL's k172-3 (s390x)
+    /// took 15-18 for CHANNEL_START, CHANNEL_STATUS, CHANNEL_NOTIFY and
+    /// CONSOLE_READ first, so both stack without a clash (mail 565).
+    pub const OPREGION: u64 = 19;
     /// The IGD OpRegion's size: 8 KiB (its header's own size field and
     /// the ACPI tables' `OperationRegion` say so on every machine).
     pub const OPREGION_SIZE: u64 = 0x2000;
