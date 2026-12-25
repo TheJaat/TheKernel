@@ -229,16 +229,25 @@ pub fn noncoherent_how(uncached: bool, written_back: bool) -> &'static str {
     }
 }
 
-/// Whether x86's entries can say "not executable" (EFER.NXE: the CPU
-/// has NX). On unless the kernel finds its CPU lacks it - then every
-/// page a program may read it may also run, and no entry can be held to
-/// W^X (`Format::user_writable_and_executable`).
-static X86_NO_EXECUTE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Whether the CPU's entries can say "not executable" - x86's NX
+/// (EFER.NXE), s390x's instruction-execution protection; on MIPS64 and
+/// SPARC64 (ports-64-jit-1) whether the kernel writes its own
+/// NO_EXECUTE bit into programs' entries at all, which it does only
+/// where the TLB is given it (`mm::no_execute`: neither the cores QEMU
+/// models nor sun4u have such a bit). On unless the kernel finds its CPU
+/// lacks it - then every page a program may read it may also run, and
+/// no entry can be held to W^X (`Format::user_writable_and_executable`).
+static CPU_NO_EXECUTE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-/// Says whether this PC's CPU has NX. Once, before any program's tables
-/// are made.
-pub fn set_x86_no_execute(on: bool) {
-    X86_NO_EXECUTE.store(on, core::sync::atomic::Ordering::Relaxed);
+/// Says whether this CPU can keep a page from running
+/// (`mmu::supports_no_execute`). Once, before any program's tables are
+/// made.
+pub fn set_cpu_no_execute(on: bool) {
+    CPU_NO_EXECUTE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn cpu_no_execute() -> bool {
+    CPU_NO_EXECUTE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The bits of a RISC-V entry (the privileged manual's names, Sv39,
@@ -825,10 +834,10 @@ impl Format {
         match self {
             // PAE's entries are x86_64's bit for bit, NX at bit 63 (only
             // with EFER.NXE, which the i686 kernel turns on when its CPU
-            // has NX - X86_NO_EXECUTE says it).
+            // has NX - CPU_NO_EXECUTE says it).
             Format::X86_64 | Format::X86_64La57 | Format::X86Pae => {
                 // Without NX no entry can say "not executable".
-                let nx = X86_NO_EXECUTE.load(core::sync::atomic::Ordering::Relaxed);
+                let nx = cpu_no_execute();
                 let user_writable = Flags::USER.bits() | Flags::WRITABLE.bits();
                 nx && entry & user_writable == user_writable && entry & Flags::NO_EXECUTE.bits() == 0
             }
@@ -844,6 +853,34 @@ impl Format {
                 entry & all == all
             }
             Format::LoongArch => entry & la::USER == la::USER && entry & la::WRITABLE != 0 && entry & la::NO_EXECUTE == 0,
+            // MIPS64 (ports-64-jit-1): EntryLo's D (writes allowed) is
+            // the CPU's; USER and NO_EXECUTE are the kernel's own bits -
+            // MIPS has no per-page privilege (user mode reaches xuseg
+            // only), and NO_EXECUTE would go to EntryLo's XI on a core
+            // with RXI. On the cores here (Config3.RXI clear) nothing is
+            // asked, as on a PC without NX: no entry can keep a page
+            // from running, and programs' data pages carry no NO_EXECUTE.
+            Format::Mips => cpu_no_execute() && entry & mips::USER != 0 && entry & mips::DIRTY != 0 && entry & mips::NO_EXECUTE == 0,
+            // SPARC64: the TTE's W and P are the CPU's (P set: the
+            // kernel's only); the sun4u MMU has no execute bit, so
+            // NO_EXECUTE is the kernel's software bit, read as MIPS's -
+            // and, as there, asked only where the kernel writes it.
+            Format::Sparc => cpu_no_execute() && entry & sparc::USER != 0 && entry & sparc::PRIVILEGED == 0 && entry & sparc::WRITABLE != 0 && entry & sparc::NO_EXECUTE == 0,
+            // s390x: no user bit in the CPU's entries (a program's tree
+            // is its own), so USER is the kernel's; DAT protection [P]
+            // keeps a page from being written, IEP's bit from being run.
+            // Only with IEP (facility 130) can a page be kept from
+            // running; the kernel's own copy of the bit
+            // (NO_EXECUTE_ASKED, written whatever the switch) counts too.
+            Format::S390x => {
+                cpu_no_execute() && entry & s390::USER != 0 && entry & s390::PROTECT == 0 && entry & (s390::NO_EXECUTE | s390::NO_EXECUTE_ASKED) == 0
+            }
+            // PowerPC64 radix (big-endian in the table): EAA's
+            // privileged bit clear (a program's), read-write, execute.
+            Format::Radix => {
+                let entry = u64::from_be(entry);
+                entry & radix::PRIVILEGED == 0 && entry & radix::READ_WRITE != 0 && entry & radix::EXECUTE != 0
+            }
         }
     }
 
@@ -4252,8 +4289,10 @@ mod tests {
     // ---- jit-1: W^X in every format ------------------------------------
 
     /// Every format W^X is held in: SHAPES and Sv32 (ports-32-jit-1; not
-    /// in SHAPES, whose tests take a big page to be 2 MiB).
-    const W_XOR_X_SHAPES: [Format; 10] = [
+    /// in SHAPES, whose tests take a big page to be 2 MiB), s390x (a big
+    /// page of 1 MiB) and PowerPC64's radix tree (ports-64-jit-1). The
+    /// tests that loop over it hold s390x's switches with big pages on.
+    const W_XOR_X_SHAPES: [Format; 14] = [
         Format::X86_64,
         Format::X86_64La57,
         Format::AArch64,
@@ -4264,6 +4303,10 @@ mod tests {
         Format::X86Pae,
         Format::ArmLpae,
         Format::Sv32,
+        Format::Mips,
+        Format::Sparc,
+        Format::S390x,
+        Format::Radix,
     ];
 
     /// No format maps a page a program may both write and run: refused
@@ -4274,6 +4317,7 @@ mod tests {
         let data = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED;
         let code = Flags::USER | Flags::OWNED;
         let both = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        let _switches = s390_switches(true);
         for format in W_XOR_X_SHAPES {
             let (mut memory, mut tables) = setup_in(64, format);
             let used = memory.used();
@@ -4338,9 +4382,44 @@ mod tests {
         for bit in [1 << 2, 1 << 3, 1 << 4] {
             assert!(!Format::Sv32.user_writable_and_executable(sv32 & !bit), "Sv32 without {bit:#x}");
         }
+        // The 64-bit ports (ports-64-jit-1). MIPS64: EntryLo's D (bit 8
+        // here) and the kernel's USER and NO_EXECUTE (bits 3 and 4).
+        let mips = mips::PRESENT | mips::VALID | mips::CACHED | mips::USER | mips::DIRTY;
+        assert!(Format::Mips.user_writable_and_executable(mips));
+        assert!(!Format::Mips.user_writable_and_executable(mips | mips::NO_EXECUTE), "MIPS64 NO_EXECUTE");
+        assert!(!Format::Mips.user_writable_and_executable(mips & !mips::DIRTY), "MIPS64 D clear: read-only");
+        assert!(!Format::Mips.user_writable_and_executable(mips & !mips::USER), "MIPS64: the kernel's");
+        assert_eq!((mips::USER, mips::NO_EXECUTE, mips::DIRTY), (1 << 3, 1 << 4, 1 << 8));
+        // SPARC64: the TTE's W and P, the kernel's USER and NO_EXECUTE.
+        let sparc = sparc::PRESENT | sparc::CP | sparc::CV | sparc::USER | sparc::WRITABLE;
+        assert!(Format::Sparc.user_writable_and_executable(sparc));
+        assert!(!Format::Sparc.user_writable_and_executable(sparc | sparc::NO_EXECUTE), "SPARC64 NO_EXECUTE");
+        assert!(!Format::Sparc.user_writable_and_executable(sparc & !sparc::WRITABLE), "SPARC64 W clear");
+        assert!(!Format::Sparc.user_writable_and_executable(sparc & !sparc::USER), "SPARC64: not a program's");
+        assert!(!Format::Sparc.user_writable_and_executable(sparc | sparc::PRIVILEGED), "SPARC64 P: the kernel's only");
+        // s390x: the kernel's USER (0x01), DAT protection (0x200), IEP's
+        // bit (0x100) or the kernel's copy of it (0x40) - in a page entry
+        // and a 1 MiB segment entry alike.
+        for large in [0, s390::LARGE] {
+            let s390 = 0x12_0000 | large | s390::USER;
+            assert!(Format::S390x.user_writable_and_executable(s390), "s390x {large:#x}");
+            for bit in [0x200, 0x100, 0x40] {
+                assert!(!Format::S390x.user_writable_and_executable(s390 | bit), "s390x {large:#x} with {bit:#x}");
+            }
+            assert!(!Format::S390x.user_writable_and_executable(s390 & !0x01), "s390x {large:#x}: the kernel's");
+        }
+        // PowerPC64 radix: EAA's privileged (bit 3), read-write (1) and
+        // execute (0), in a big-endian entry.
+        let radix = radix::VALID | radix::LEAF | radix::REFERENCED | radix::CHANGED | radix::READ | 0b011;
+        assert!(Format::Radix.user_writable_and_executable(radix.to_be()));
+        assert!(!Format::Radix.user_writable_and_executable(radix), "radix: read in the table's byte order");
+        for bit in [1 << 0, 1 << 1] {
+            assert!(!Format::Radix.user_writable_and_executable((radix & !bit).to_be()), "radix without {bit:#x}");
+        }
+        assert!(!Format::Radix.user_writable_and_executable((radix | 1 << 3).to_be()), "radix privileged");
         // What leaf_entry writes for a program's data and code, read
         // back by each port's own bits.
-        for format in [Format::X86Pae, Format::ArmLpae, Format::Sv32] {
+        for format in [Format::X86Pae, Format::ArmLpae, Format::Sv32, Format::Mips, Format::Sparc, Format::S390x, Format::Radix] {
             let leaf = |flags| format.leaf_entry(PhysAddr::new(0x7000), PageSize::Size4K, flags);
             assert!(!format.user_writable_and_executable(leaf(Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE)), "{format:?}: data");
             assert!(!format.user_writable_and_executable(leaf(Flags::USER)), "{format:?}: code");
@@ -4358,6 +4437,7 @@ mod tests {
     /// makes a page a program may write and run.
     #[test]
     fn a_split_keeps_w_xor_x() {
+        let _switches = s390_switches(true);
         for format in W_XOR_X_SHAPES {
             let (mut memory, mut tables) = setup_in(64, format);
             let virt = VirtAddr::new(0x4000_0000);
