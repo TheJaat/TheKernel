@@ -6025,8 +6025,278 @@ pub mod audio {
     /// driver; the audio service passes it on. (Drivers from before it:
     /// BAD_REQUEST.) Said by the `soundlag` command.
     pub const LATENCY: u8 = 12;
+    /// Is there a device to play on now (K240, k240-switch-1)? Asked by
+    /// the audio service, about once a second, of a card whose device
+    /// comes and goes: a USB speaker's `usbaudio`, a Bluetooth headset's
+    /// "bluetooth.audio". Reply payload: one byte, 1 if there is, 0 if
+    /// not. A driver from before it answers BAD_REQUEST, which the
+    /// service takes as "there" - its START then says if it is not.
+    pub const PRESENT: u8 = 13;
+    /// The audio service's cards (K240, k240-switch-1; the service's
+    /// alone, a driver answers BAD_REQUEST): reply payload a `Cards` -
+    /// every card it was given, whether each is there, which one the
+    /// sound goes to, and the choice (`CHOOSE`).
+    pub const CARDS: u8 = 14;
+    /// The card the sound goes to (K240, k240-switch-1; the service's
+    /// alone): `[CHOOSE, follow, NAME...]` - NAME a card's name
+    /// (`card_name_ok`), or none for automatic (the first card there,
+    /// in the order init gave them: the built-in ones first). `follow`
+    /// 1: a card plugged in later takes the sound over; 0, it does not
+    /// unless it is the one chosen. What is playing moves to the card at
+    /// once, with a gap of a few milliseconds; a chosen card that is not
+    /// there is still chosen, and takes the sound once it comes. The
+    /// choice is kept by `volumed` from settingsd's `audio.output`
+    /// (`KEPT_OUTPUT`), not by the service.
+    pub const CHOOSE: u8 = 15;
 
-    /// LATENCY's answer. Times in microseconds.
+    /// What init sends on the audio service's cards channel (K240,
+    /// k240-switch-1), one message a card: `[kind, NAME...]` and one
+    /// handle, the card's requests (abi::audio, a driver's). `kind`
+    /// CARD_BUILT_IN (a PCI or memory-mapped card: there while the
+    /// machine is) or CARD_REMOVABLE (asked PRESENT).
+    pub const CARD_BUILT_IN: u8 = 0;
+    pub const CARD_REMOVABLE: u8 = 1;
+
+    /// A card's flags in a `Cards`: there now; the sound goes to it;
+    /// it can come and go.
+    pub const CARD_PRESENT: u8 = 1;
+    pub const CARD_PLAYING: u8 = 2;
+    pub const CARD_IS_REMOVABLE: u8 = 4;
+    /// The longest card name, and the most cards a `Cards` holds.
+    pub const CARD_NAME_MAX: usize = 24;
+    pub const CARDS_MAX: usize = 8;
+
+    /// A card's name as the service, the setting and `sound` take it:
+    /// 1 to CARD_NAME_MAX bytes of a-z, 0-9, '.', '-' and '_', and not
+    /// "auto" (the setting's word for no choice).
+    pub fn card_name_ok(name: &[u8]) -> bool {
+        (1..=CARD_NAME_MAX).contains(&name.len())
+            && name != b"auto"
+            && name.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+    }
+
+    /// CARDS's answer, read: `[follow, n, CHOSEN (n bytes)]` and then a
+    /// card at a time `[flags, n, NAME (n bytes)]` - at most CARDS_MAX,
+    /// to the end of the payload. CHOSEN empty: automatic.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Cards<'a> {
+        pub follow: bool,
+        pub chosen: &'a str,
+        entries: &'a [u8],
+    }
+
+    impl<'a> Cards<'a> {
+        /// Read untrusted (the service is another program): the flag 0
+        /// or 1, CHOSEN empty or a card name, every card a card name
+        /// with only the three flags, at most one playing, at most
+        /// CARDS_MAX, and nothing left over.
+        pub fn decode(bytes: &'a [u8]) -> Option<Cards<'a>> {
+            let (&follow, rest) = bytes.split_first()?;
+            let (&n, rest) = rest.split_first()?;
+            if follow > 1 || rest.len() < usize::from(n) {
+                return None;
+            }
+            let (chosen, entries) = rest.split_at(usize::from(n));
+            if !chosen.is_empty() && !card_name_ok(chosen) {
+                return None;
+            }
+            let cards = Cards { follow: follow == 1, chosen: core::str::from_utf8(chosen).ok()?, entries };
+            let (mut count, mut playing, mut at) = (0, 0, 0);
+            while at < entries.len() {
+                let (flags, name, next) = Cards::entry(entries, at)?;
+                if flags & !(CARD_PRESENT | CARD_PLAYING | CARD_IS_REMOVABLE) != 0 || !card_name_ok(name.as_bytes()) {
+                    return None;
+                }
+                count += 1;
+                playing += usize::from(flags & CARD_PLAYING != 0);
+                at = next;
+            }
+            (count <= CARDS_MAX && playing <= 1).then_some(cards)
+        }
+
+        /// The card at `at`: its flags, its name, and where the next is.
+        fn entry(entries: &'a [u8], at: usize) -> Option<(u8, &'a str, usize)> {
+            let flags = *entries.get(at)?;
+            let n = usize::from(*entries.get(at + 1)?);
+            let name = entries.get(at + 2..at + 2 + n)?;
+            Some((flags, core::str::from_utf8(name).ok()?, at + 2 + n))
+        }
+
+        /// The cards, in the service's order: (flags, name).
+        pub fn iter(&self) -> impl Iterator<Item = (u8, &'a str)> + 'a {
+            let entries = self.entries;
+            let mut at = 0;
+            core::iter::from_fn(move || {
+                let (flags, name, next) = Cards::entry(entries, at)?;
+                at = next;
+                Some((flags, name))
+            })
+        }
+
+        /// Writes the start of an answer (`follow`, `chosen`) into
+        /// `out`; its length, or None if it does not fit or `chosen` is
+        /// not empty nor a name.
+        pub fn encode_head(follow: bool, chosen: &str, out: &mut [u8]) -> Option<usize> {
+            if !chosen.is_empty() && !card_name_ok(chosen.as_bytes()) {
+                return None;
+            }
+            let length = 2 + chosen.len();
+            let out = out.get_mut(..length)?;
+            out[0] = u8::from(follow);
+            out[1] = chosen.len() as u8;
+            out[2..].copy_from_slice(chosen.as_bytes());
+            Some(length)
+        }
+
+        /// Writes one card into `out`; its length, or None.
+        pub fn encode_card(flags: u8, name: &str, out: &mut [u8]) -> Option<usize> {
+            if !card_name_ok(name.as_bytes()) {
+                return None;
+            }
+            let length = 2 + name.len();
+            let out = out.get_mut(..length)?;
+            out[0] = flags;
+            out[1] = name.len() as u8;
+            out[2..].copy_from_slice(name.as_bytes());
+            Some(length)
+        }
+    }
+
+    /// The setting the card the sound goes to is kept in (K240,
+    /// k240-switch-1): settingsd's `audio.output` - `auto` or a card's
+    /// name, and ` follow` after it if a card plugged in later takes the
+    /// sound over. Written by `sound`, read and watched by `volumed`,
+    /// which puts it on the audio service (CHOOSE).
+    pub const KEPT_OUTPUT: &str = "audio.output";
+
+    /// `audio.output`'s value read: `(card, follow)`, the card None for
+    /// `auto`. Read untrusted, as `parse_kept_volume`: a name
+    /// (`card_name_ok`) or `auto`, alone or with ` follow` after one
+    /// space, nothing else.
+    pub fn parse_kept_output(text: &str) -> Option<(Option<&str>, bool)> {
+        let (card, follow) = match text.split_once(' ') {
+            Some((card, "follow")) => (card, true),
+            Some(_) => return None,
+            None => (text, false),
+        };
+        match card {
+            "auto" => Some((None, follow)),
+            _ if card_name_ok(card.as_bytes()) => Some((Some(card), follow)),
+            _ => None,
+        }
+    }
+
+    /// The value written for `(card, follow)`: `parse_kept_output` reads
+    /// it back. None if the card is not a name.
+    pub fn kept_output<'a>(card: Option<&str>, follow: bool, out: &'a mut [u8; CARD_NAME_MAX + 7]) -> Option<&'a str> {
+        let card = card.unwrap_or("auto");
+        if card != "auto" && !card_name_ok(card.as_bytes()) {
+            return None;
+        }
+        let mut n = card.len();
+        out[..n].copy_from_slice(card.as_bytes());
+        if follow {
+            out[n..n + 7].copy_from_slice(b" follow");
+            n += 7;
+        }
+        core::str::from_utf8(&out[..n]).ok()
+    }
+
+    #[cfg(test)]
+    mod cards_tests {
+        use super::*;
+
+        fn answer(follow: bool, chosen: &str, cards: &[(u8, &str)], out: &mut [u8; 512]) -> usize {
+            let mut n = Cards::encode_head(follow, chosen, out).unwrap();
+            for &(flags, name) in cards {
+                n += Cards::encode_card(flags, name, &mut out[n..]).unwrap();
+            }
+            n
+        }
+
+        #[test]
+        fn cards_are_read_back_as_written() {
+            let mut out = [0u8; 512];
+            let list = [(CARD_PRESENT | CARD_PLAYING, "hda"), (CARD_IS_REMOVABLE, "usbaudio"), (CARD_PRESENT | CARD_IS_REMOVABLE, "bluetooth.audio")];
+            let n = answer(true, "usbaudio", &list, &mut out);
+            let cards = Cards::decode(&out[..n]).unwrap();
+            assert!(cards.follow);
+            assert_eq!(cards.chosen, "usbaudio");
+            assert!(cards.iter().eq(list.iter().copied()));
+            assert_eq!(&out[..6], &[1, 8, b'u', b's', b'b', b'a']);
+            let n = answer(false, "", &[], &mut out);
+            let none = Cards::decode(&out[..n]).unwrap();
+            assert_eq!((none.follow, none.chosen, none.iter().count()), (false, "", 0));
+        }
+
+        #[test]
+        fn what_is_not_cards_is_refused() {
+            let mut out = [0u8; 512];
+            let n = answer(false, "hda", &[(CARD_PRESENT | CARD_PLAYING, "hda"), (CARD_PRESENT, "usbaudio")], &mut out);
+            let good = &out[..n];
+            assert!(Cards::decode(good).is_some());
+            assert_eq!(Cards::decode(&[]), None, "empty");
+            assert_eq!(Cards::decode(&good[..1]), None, "no chosen length");
+            assert_eq!(Cards::decode(&good[..n - 1]), None, "a name cut short");
+            let mut bad = good.to_vec();
+            bad[0] = 2;
+            assert_eq!(Cards::decode(&bad), None, "follow is 0 or 1");
+            let mut bad = good.to_vec();
+            bad[5] = 0x10;
+            assert_eq!(Cards::decode(&bad), None, "an unknown flag");
+            let mut bad = good.to_vec();
+            bad[5] |= CARD_PLAYING;
+            bad[10] |= CARD_PLAYING;
+            assert_eq!(Cards::decode(&bad), None, "two playing");
+            let mut bad = good.to_vec();
+            bad[2] = b'H';
+            assert_eq!(Cards::decode(&bad), None, "a chosen that is not a name");
+            let mut bad = good.to_vec();
+            bad[7] = b' ';
+            assert_eq!(Cards::decode(&bad), None, "a card that is not a name");
+            let nine: [(u8, &str); 9] = [(0, "a"), (0, "b"), (0, "c"), (0, "d"), (0, "e"), (0, "f"), (0, "g"), (0, "h"), (0, "i")];
+            let n = answer(false, "", &nine, &mut out);
+            assert_eq!(Cards::decode(&out[..n]), None, "more than CARDS_MAX");
+            let n = answer(false, "", &nine[..8], &mut out);
+            assert!(Cards::decode(&out[..n]).is_some(), "CARDS_MAX");
+            assert_eq!(Cards::encode_head(false, "auto", &mut out), None);
+            assert_eq!(Cards::encode_card(0, "", &mut out), None);
+            assert_eq!(Cards::encode_card(0, "hda", &mut out[..4]), None, "no room");
+        }
+
+        #[test]
+        fn card_names() {
+            for good in ["hda", "usbaudio", "bluetooth.audio", "virtio-sound", "a", "x_1", "abcdefghijklmnopqrstuvwx"] {
+                assert!(card_name_ok(good.as_bytes()), "{good}");
+            }
+            for bad in ["", "auto", "HDA", "usb audio", "a/b", "abcdefghijklmnopqrstuvwxy", "é"] {
+                assert!(!card_name_ok(bad.as_bytes()), "{bad}");
+            }
+        }
+
+        #[test]
+        fn a_kept_output_is_read_back_as_written() {
+            let mut out = [0u8; CARD_NAME_MAX + 7];
+            for card in [None, Some("hda"), Some("bluetooth.audio"), Some("abcdefghijklmnopqrstuvwx")] {
+                for follow in [false, true] {
+                    let text = kept_output(card, follow, &mut out).unwrap();
+                    assert_eq!(parse_kept_output(text), Some((card, follow)), "{text}");
+                }
+            }
+            assert_eq!(kept_output(None, true, &mut out), Some("auto follow"));
+            assert_eq!(kept_output(Some("usbaudio"), false, &mut out), Some("usbaudio"));
+            assert_eq!(kept_output(Some("Bad"), false, &mut out), None);
+        }
+
+        #[test]
+        fn anything_else_is_not_an_output() {
+            for text in ["", " ", "auto ", " auto", "hda  follow", "hda Follow", "hda follow x", "HDA", "a b", "auto auto"] {
+                assert_eq!(parse_kept_output(text), None, "{text:?}");
+            }
+            assert_eq!(parse_kept_output("auto"), Some((None, false)));
+            assert_eq!(parse_kept_output("hda follow"), Some((Some("hda"), true)));
+        }
+    }
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Latency {
         /// A sound is playing now: the numbers are of it; else of the
