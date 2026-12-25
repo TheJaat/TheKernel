@@ -169,9 +169,16 @@ fn switch_bus_master(device: &Device, on: bool) {
         // for it - a reset never lands on a device a new driver has set
         // up.
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        Bus::Mmio { mapped, .. } => {
-            if !on {
+        Bus::Mmio { start, mapped, .. } => {
+            if on {
+                // Nothing to switch: the new driver sets its queues up.
+                kprintln!("[virtio] {start:#x}: its DMA allowed, for its driver");
+            } else {
                 crate::mmio_devices::reset(mapped);
+                // Said as the PCI switch says it (K77), so a test sees each
+                // kill's DMA stopped on either kind (k168-5: AArch64's
+                // kill-test, whose blk is a virtio place, not a function).
+                kprintln!("[virtio] {start:#x}: reset, its DMA stopped - its driver's last handle for it closed");
             }
         }
         Bus::Fixed { .. } => {}
@@ -386,9 +393,23 @@ fn uncached_for_device(memory: &mut MemoryObject, physical: u64, pages: u64) {
         crate::arch::dma_sync(virt, page, false);
     }
     if DMA_UNCACHED.fetch_add(1, Ordering::Relaxed) == 0 {
-        kprintln!("[dma] {pages} pages at {physical:#x} for a device that does not see the caches: mapped uncached (K206)");
+        let how = kernel64::paging::noncoherent_how(kernel64::paging::uncached_possible(), caches_written_back());
+        kprintln!("[dma] {pages} pages at {physical:#x} for a device that does not see the caches: {how} (K206)");
     }
 }
+
+/// Whether `arch::dma_sync` writes the caches back - not only orders:
+/// a RISC-V CPU does with Zicbom only (k206-1). AArch64's always does;
+/// the PC never gets here.
+#[cfg(target_arch = "riscv64")]
+fn caches_written_back() -> bool {
+    kernel64::riscv64::cbom::block() != 0
+}
+#[cfg(not(target_arch = "riscv64"))]
+fn caches_written_back() -> bool {
+    true
+}
+
 
 /// DMA memories mapped uncached for devices that do not see the caches
 /// (K206); the first is told in the log.
@@ -437,6 +458,15 @@ fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64, write: bool) -
         #[allow(unreachable_patterns)] // the PC has no other kind
         _ => return Err(Error::NotFound),
     };
+    // A device that does not see the caches (k206-1): the program's
+    // memory is mapped cached in the program, and the kernel cannot
+    // make that mapping uncached as `uncached_for_device` does for DMA
+    // memory it hands out. Answered as for no IOMMU, which every driver
+    // already takes as "use the device's DMA memory" (or copy) - so a
+    // driver that forgot to ask `COHERENT` first is still right.
+    if !device.coherent {
+        return Err(Error::NotFound);
+    }
     if write && !memory.writable_mapped() {
         return Err(Error::AccessDenied); // sealed
     }

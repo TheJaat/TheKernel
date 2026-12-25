@@ -4314,7 +4314,10 @@ pub mod device {
     ///
     /// Only through an IOMMU (K27), which confines the device to what is
     /// mapped: NotFound without one - a driver then copies through the
-    /// device's DMA memory, as before.
+    /// device's DMA memory, as before. NotFound too for a device that
+    /// does not see the CPUs' caches (`COHERENT` 0, k206-1): the
+    /// driver's memory is cached, and only the device's DMA memory is
+    /// mapped uncached for it.
     pub const DMA_MAP: u64 = 7;
     /// `argument` pages for a display controller's screens (K232): one
     /// memory object made of runs of contiguous pages, each at most

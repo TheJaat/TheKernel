@@ -515,13 +515,20 @@ pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
         return None;
     }
     let route = *ISA_ROUTES.lock().get(usize::from(irq))?;
-    let io_apics = IO_APICS.lock();
-    let io = io_apics.iter().find(|io| io.handles(route.gsi))?;
-    let (n, line) = interrupts::allocate_wired_line(route.gsi + 1)?;
-    let (vector, cpu) = device_vector(n);
-    io.route(route.gsi, vector, route.polarity, route.trigger, cpu);
-    io.set_masked(route.gsi, true);
-    Some(line)
+    // One way to wire a GSI (k165-1): a GSI already wired - a PCI pin's
+    // on the same input - gives the line it has, as `wire_gsi` does.
+    wire_gsi(route.gsi, route.trigger == kernel64::acpi::Trigger::Level, route.polarity == kernel64::acpi::Polarity::ActiveLow)
+}
+
+/// A line for global system interrupt `gsi` asked for by number alone
+/// (`InterruptController::wired`, K165, k165-1): signalled as the MADT
+/// says where an ISA IRQ was overridden to it, else as `edge` says,
+/// with the polarity that goes with it (`acpi::wired_signal`). Then as
+/// `wire_gsi`.
+pub fn wire_described(gsi: u32, edge: bool) -> Option<&'static interrupts::InterruptLine> {
+    use kernel64::acpi::{Polarity, Trigger};
+    let (trigger, polarity) = kernel64::acpi::wired_signal(&ISA_ROUTES.lock(), gsi, edge);
+    wire_gsi(gsi, trigger == Trigger::Level, polarity == Polarity::ActiveLow)
 }
 
 /// Interrupt remapping (K27), at boot: every input routed so far given
