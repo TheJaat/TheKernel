@@ -987,19 +987,10 @@ pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
     start.ok_or(Error::OutOfMemory)
 }
 
-/// The flags of a touched page of reserved memory with `access`. A
-/// page with no access keeps its frame, mapped for the kernel only:
-/// without USER the CPU refuses the program any access, and every
-/// system call refuses it too (`user_pages` asks for USER) - and its
-/// bytes are still there when access comes back.
+/// The flags of a touched page of reserved memory with `access`
+/// (protections.rs, `Access::page_flags`).
 fn reserved_flags(access: Access) -> Flags {
-    let mut flags = Flags::OWNED | mm::no_execute();
-    match access {
-        Access::None => {}
-        Access::Read => flags |= Flags::USER,
-        Access::ReadWrite => flags |= Flags::USER | Flags::WRITABLE,
-    }
-    flags
+    access.page_flags(mm::no_execute())
 }
 
 /// The pages `start..start+length` of the current process, checked:
@@ -1020,10 +1011,24 @@ fn reserved_range(mappings: &Regions<Mapping>, start: u64, length: u64) -> Resul
 /// pages already touched get new flags at once, keeping their frames.
 /// Then every CPU forgets the old ones (tlb.rs), since a thread on
 /// another CPU may still have a page's old access cached.
-pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error> {
+///
+/// Code (jit-1, READ_EXECUTE): only with `jit`, the jit handle, and as
+/// the record allows (`Protections::check`: from read or read and write,
+/// and never out of code again). Writable pages are made read-only
+/// first and every CPU told - from then on no thread can write them -
+/// then the instruction caches are made right for what was written, and
+/// only then are the pages mapped to be run, and every CPU told again.
+/// No page is ever writable and runnable at once, on any CPU: not even
+/// through an old translation another CPU still holds. The range is
+/// marked as walked through both steps, so a fault there, another
+/// MEMORY_PROTECT of it or its unmapping waits for the end.
+pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<u64, Error> {
     let access = Access::from_abi(access).ok_or(Error::InvalidArgument)?;
+    if access == Access::ReadExecute && !crate::ipc::holds_jit(jit) {
+        return Err(Error::AccessDenied);
+    }
     let process = current().ok_or(Error::InvalidArgument)?;
-    let range = {
+    let (range, writable) = {
         let mut mappings = begin_walk(&process, start, length)?;
         // Every big page in the range in pages of 4 KiB first (K91), before
         // anything changes: the walk below changes pages one by one.
@@ -1039,20 +1044,52 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
             protections.end_walk();
             return Err(error);
         }
-        protections.set(start..start + length, access);
-        start..start + length
+        let range = start..start + length;
+        // Code stays code; code only from what could be read (jit-1).
+        if protections.check(range.clone(), access).is_err() {
+            protections.end_walk();
+            return Err(Error::AccessDenied);
+        }
+        let writable = protections.any_in(range.clone(), |was| was == Access::ReadWrite);
+        protections.set(range.clone(), access);
+        (range, writable)
     };
-    // The pages already touched get the new flags - a chunk at a time,
-    // the locks let go between (K?-long-unmap); a fault in the range
-    // waits meanwhile. Only the pages that are there (`next_page`), and
-    // without the frame allocator's lock: no frame is taken here
-    // (K?-oom-stall). Both were held for the whole walk - every page of
-    // a 64 GiB `mmap(PROT_NONE)`, seconds under emulation with
-    // interrupts off.
+    if access == Access::ReadExecute {
+        // Step 1: no CPU may write them any more.
+        if writable {
+            retag(&process, range.clone(), Access::Read);
+        }
+        // Step 2: the caches, then runnable. AArch64 cleans each page's
+        // data cache lines to where instructions are fetched from, page
+        // by page below, and drops every instruction cache (`ic
+        // ialluis`, all CPUs); RISC-V's `fence.i`, here and on every
+        // other hart, and LoongArch's `ibar` need no address: once,
+        // before any page can be run.
+        #[cfg(not(target_arch = "aarch64"))]
+        mmu::code_written(core::ptr::null(), 0);
+    }
+    retag(&process, range, access);
+    end_walk(&process, start);
+    Ok(0)
+}
+
+/// The pages of `range` already touched get the flags of `access` - a
+/// chunk at a time, the locks let go between (K?-long-unmap); a fault in
+/// the range waits meanwhile, as the caller marked it walked. Only the
+/// pages that are there (`next_page`), and without the frame allocator's
+/// lock: no frame is taken here (K?-oom-stall). Both were held for the
+/// whole walk - every page of a 64 GiB `mmap(PROT_NONE)`, seconds under
+/// emulation with interrupts off. Every CPU has forgotten the old flags
+/// when this returns.
+///
+/// Made code (jit-1): each page's frame is first given to `code_page`,
+/// AArch64's cache maintenance. The shared zero page (K92) - a page read
+/// but never written - is never run: it stays read-only, not runnable.
+fn retag(process: &Arc<Process>, range: core::ops::Range<u64>, access: Access) {
     let flags = reserved_flags(access);
     let mut changed = false;
     // `changed` is set with each page told, so it is what in_chunks says.
-    let _ = in_chunks(&process, range.clone(), |tables, at, forget| {
+    let _ = in_chunks(process, range.clone(), |tables, at, forget| {
         if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
             // Forgotten when the chunk ends (AArch64, `Forget`) or by the
             // shootdown below (elsewhere, `in_chunks`): the same frame
@@ -1061,8 +1098,16 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
             // the old access, as it may until any change is forgotten.
             forget.page(at);
             // The zero page (K92) stays read-only and not owned,
-            // whatever the access: a write still gets its own frame.
-            let flags = if frame == mm::zero_frame() { flags.without(Flags::OWNED).without(Flags::WRITABLE) } else { flags };
+            // whatever the access: a write still gets its own frame. And
+            // never code: nothing was written there.
+            let flags = if frame == mm::zero_frame() {
+                flags.without(Flags::OWNED).without(Flags::WRITABLE) | mm::no_execute()
+            } else {
+                if access == Access::ReadExecute {
+                    code_page(frame);
+                }
+                flags
+            };
             // The tables for this page are there (it was mapped), so
             // mapping it again takes no frame and cannot fail.
             let _ = tables.map(VirtAddr::new(at), frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
@@ -1072,10 +1117,20 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
         at + PAGE_SIZE
     });
     if changed {
-        crate::tlb::shootdown(&process, range);
+        crate::tlb::shootdown(process, range);
     }
-    end_walk(&process, start);
-    Ok(0)
+}
+
+/// A page about to be run (jit-1), written as data: on AArch64 its data
+/// cache lines go to where instructions are fetched from and every CPU's
+/// instruction cache forgets what it held (`mmu::code_written`). Through
+/// the direct map: the caches are physically tagged. Elsewhere nothing
+/// per page (`protect_memory` fenced once).
+fn code_page(frame: PhysAddr) {
+    #[cfg(target_arch = "aarch64")]
+    mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = frame;
 }
 
 /// MEMORY_DISCARD: gives back the frames of the pages

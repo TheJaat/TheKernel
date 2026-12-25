@@ -73,6 +73,10 @@ pub enum Object {
     /// MEMORY_MARK_LINKED), which PROCESS_MAP_IMAGE asks of what it maps.
     /// Offered to init ("linker"), which gives it to imaged only.
     Linker,
+    /// The authority to make code at run time (jit-1): MEMORY_PROTECT's
+    /// READ_EXECUTE asks for it. Offered to init ("jit"), which serves it
+    /// only to programs whose manifest says `uses jit`.
+    Jit,
     /// A process: lets its holder wait for it to end. A process holding
     /// a handle to itself would be a cycle - but a process's handles
     /// are all closed the moment it ends, which breaks it.
@@ -2215,6 +2219,24 @@ pub fn offer_linker(to_init: &Object) {
     if let Err(error) = kernel_send(to_init, b"linker", alloc::vec![(Object::Linker, rights)]) {
         kprintln!("[kernel] could not hand the linker handle to init: {error:?}");
     }
+}
+
+/// Offers init the jit handle (jit-1): a message "jit" with it. init
+/// serves it under that name; the shell gives it to the programs whose
+/// manifest says `uses jit`.
+pub fn offer_jit(to_init: &Object) {
+    let rights = Rights(rights::DUPLICATE | rights::TRANSFER);
+    if let Err(error) = kernel_send(to_init, b"jit", alloc::vec![(Object::Jit, rights)]) {
+        kprintln!("[kernel] could not hand the jit handle to init: {error:?}");
+    }
+}
+
+/// Whether `handle` is the current process's jit handle (jit-1). No
+/// right is asked: holding it is the authority.
+pub fn holds_jit(handle: u64) -> bool {
+    let Ok(process) = me() else { return false };
+    let table = process.handles.lock();
+    matches!(table.get(handle, Rights(0)), Ok(Object::Jit))
 }
 
 /// call::MEMORY_MARK_LINKED (shlib-8): `image`, a sealed memory object,

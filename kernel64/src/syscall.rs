@@ -152,7 +152,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::KERNEL_DUMP => ipc::kernel_dump(args[0]),
             call::PROCESS_NOTIFY => ipc::notify(args[0], args[1], args[2]),
             call::SIGNAL_NOCLDSTOP => process::signal_nocldstop(args[0]),
-            call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2]),
+            call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2], args[3]),
             call::MEMORY_DISCARD => process::discard_memory(args[0], args[1]),
             call::SCHED_SET => ipc::sched_set(args[0], args[1], args[2], args[3]),
             call::SCHED_GET => ipc::sched_get(args[0], args[1], args[2]),
