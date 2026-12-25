@@ -1457,8 +1457,6 @@ pub fn give_back() {
     with(|policy, cpu| policy.lend(policy.current(cpu), None, cpu));
 }
 
-/// Gives thread `id` the CPUs it may run on; one on a CPU no longer
-/// allowed leaves it.
 /// Makes `id` SCHED_FIFO or SCHED_RR in the real-time class (K253,
 /// k45-k253-1): sched.rs's `set_fifo`.
 pub fn set_fifo(id: ThreadId, fifo: bool) -> bool {
@@ -1470,6 +1468,8 @@ pub fn fifo(id: ThreadId) -> Option<bool> {
     with(|policy, _| policy.fifo(id))
 }
 
+/// Gives thread `id` the CPUs it may run on; one on a CPU no longer
+/// allowed leaves it.
 pub fn set_affinity(id: ThreadId, affinity: u64) -> bool {
     with(|policy, cpu| policy.set_affinity(id, affinity, cpu))
 }

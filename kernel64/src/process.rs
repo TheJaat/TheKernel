@@ -160,8 +160,11 @@ pub struct Process {
     sched_priority: AtomicI64,
     /// Its new threads' SCHED_FIFO flag (K253, k45-k253-1).
     sched_fifo: AtomicBool,
-    /// abi::job_terminal's word, which its shell sets (K45's SIGTTOU).
-    job_terminal: AtomicU64,
+    /// The job groups whose terminal word this process set (K45's
+    /// SIGTTOU, k45-2: a shell's jobs): orphaned at its end, and those
+    /// with a stopped member sent SIGHUP and SIGCONT (`orphan_jobs`).
+    /// Weak: a job's group lives as long as its members, not its shell.
+    terminal_groups: IrqLock<Vec<alloc::sync::Weak<kernel64::sched::Group>>>,
     /// The CPUs its new threads may run on: a set, which may name CPUs
     /// past the first 64 (K258).
     sched_affinity: IrqLock<kernel64::smp::CpuSet>,
@@ -539,14 +542,14 @@ impl Process {
         self.sched_fifo.store(fifo, Ordering::Relaxed);
     }
 
-    /// Its place at its terminal, as its shell set it (K45's SIGTTOU,
-    /// k45-k253-1): abi::job_terminal's BACKGROUND and TOSTOP bits.
+    /// Its place at its terminal (K45's SIGTTOU): the words of the job
+    /// groups around it, together (`kernel64::job::terminal_word`) -
+    /// abi::job_terminal's BACKGROUND and TOSTOP bits. Kept on its
+    /// groups since k45-2, so a program started by a job's program has
+    /// its job's word too.
     pub fn job_terminal(&self) -> u64 {
-        self.job_terminal.load(Ordering::Acquire)
-    }
-
-    pub fn set_job_terminal(&self, word: u64) {
-        self.job_terminal.store(word & abi::job_terminal::ALL, Ordering::Release);
+        let levels: Vec<kernel64::job::Level> = self.sched_group().terminal_levels().into_iter().map(|(_, level)| level).collect();
+        kernel64::job::terminal_word(&levels)
     }
 
     /// The CPUs its new threads may run on, as the 64-bit mask
@@ -2484,7 +2487,7 @@ fn load_from(
         counts: kernel64::smp::Padded::new(Counts { cpu_ns: AtomicU64::new(0), wakeups: AtomicU64::new(0) }),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
         sched_fifo: AtomicBool::new(false),
-        job_terminal: AtomicU64::new(0),
+        terminal_groups: IrqLock::new(Vec::new()),
         sched_affinity: IrqLock::new(kernel64::smp::CpuSet::ALL),
         // The first program, the one the kernel loads itself, is init:
         // it may give any priority. Every other starts at the default,
@@ -3134,9 +3137,13 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     // POSIX's exec keeps the policy (k45-k253-1): SCHED_FIFO too.
     new.set_sched_fifo(old.sched_fifo());
     threads::set_fifo(prepared.thread, old.sched_fifo());
-    // Still the same job at the same terminal (K45's SIGTTOU): its shell
-    // set the old record's word, and reaches the new one through it.
-    new.set_job_terminal(old.job_terminal());
+    // Still the same job at the same terminal (K45's SIGTTOU): its word
+    // is its group's, and the new record's group is beside the old one,
+    // inside the same job (`prepare`'s sibling). And a shell that execs
+    // still has the jobs it set: they are orphaned at the new program's
+    // end, not at this swap (k45-2).
+    let jobs = core::mem::take(&mut *old.terminal_groups.lock());
+    new.terminal_groups.lock().extend(jobs);
     *new.started_by.lock() = old.started_by.lock().take();
     // Never more than the old program had (the log right, K-may-log).
     new.may_log.store(new.may_log() && old.may_log(), Ordering::Relaxed);
@@ -3444,6 +3451,8 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
             // Then the wake-up: a waker changes what the condition reads
             // first.
             EXITS.wake_all();
+            // Its jobs, if it was a shell (K45, k45-2): orphaned.
+            orphan_jobs(&process);
         }
     }
     threads::exit()
@@ -3730,24 +3739,118 @@ pub fn send_signal(target: &Arc<Process>, info: abi::signal::Info) -> Result<(),
     result
 }
 
-/// JOB_TERMINAL's CHECK (K45's SIGTTOU, k45-k253-1) for `me`, about to
-/// do `what` at its terminal: SIGTTOU sent to it as
-/// `kernel64::job::terminal_check` says (by what it would do now - its
-/// handlers, its ignored set, its defaults), and the answer. Sent to
-/// stop it, it is held on its way back from this call (`stop_job`) and
-/// asks again once continued. A record an exec replaced meanwhile
-/// decides again (`send_signal`).
+/// JOB_TERMINAL's CHECK (K45's SIGTTOU, k45-k253-1, k45-2) for `me`,
+/// about to do `what` at its terminal: SIGTTOU sent as
+/// `kernel64::job::terminal_check` says - by the words of the job groups
+/// around it and what the signal would do to it now (its handlers, its
+/// ignored set, its defaults, the kernel's hold) - to every process of
+/// the job (`signal_group`, POSIX's process group: a pipeline's other
+/// programs, and the programs they started), and the answer. Stopped by
+/// it, `me` is held here, in the call, and asks again once continued. A
+/// record an exec replaced meanwhile decides again (`send_signal`).
 pub fn job_terminal_check(me: &Arc<Process>, what: u64) -> Result<u64, Error> {
+    loop {
+        if let Some(answer) = job_terminal_look(me, what)? {
+            return Ok(answer);
+        }
+    }
+}
+
+/// One look of `job_terminal_check`: the answer, or None to look again -
+/// the job SIGTTOU was sent to was orphaned meanwhile.
+fn job_terminal_look(me: &Arc<Process>, what: u64) -> Result<Option<u64>, Error> {
     use abi::signal::{bit, Info, SIGTTOU};
     let caught = me.signals_caught.load(Ordering::Acquire);
     let ignored = me.signals_ignored.load(Ordering::Acquire);
+    let held = me.held_now();
     let (by_default, stopping) = me.signal_defaults();
-    let decision = kernel64::exec::decide(bit(SIGTTOU), caught, ignored, me.held_now(), by_default, stopping);
-    let (answer, send) = kernel64::job::terminal_check(me.job_terminal(), what, decision).ok_or(Error::InvalidArgument)?;
-    if send {
-        send_signal(me, Info::kernel(SIGTTOU))?;
+    let decision = kernel64::exec::decide(bit(SIGTTOU), caught, ignored, held, by_default, stopping);
+    let group = me.sched_group();
+    let levels = group.terminal_levels();
+    let words: Vec<kernel64::job::Level> = levels.iter().map(|&(_, level)| level).collect();
+    let (answer, to) = kernel64::job::terminal_check(&words, what, decision, held & bit(SIGTTOU) != 0).ok_or(Error::InvalidArgument)?;
+    let Some(job) = to.and_then(|n| group.nth_out(levels[n].0)) else {
+        return Ok(Some(answer));
+    };
+    signal_group(&job, Info::kernel(SIGTTOU));
+    // Its shell may have ended between the look above and that send
+    // (k45-2, jobcheck64-test's check 12): `orphan_jobs` marks the word,
+    // then continues the job if a member is stopped - a SIGTTOU sent
+    // after that stopped it again, for ever, with nobody left to continue
+    // it. So the word is looked at again after the send: orphaned now,
+    // the job is continued here and decided again (ORPHANED, or another
+    // level). The fences (here and in `orphan_jobs`): each side's write -
+    // the stop, the mark - before its look at the other's.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if job.terminal.level().is_some_and(|level| level.orphaned) {
+        signal_group(&job, Info::kernel(abi::signal::SIGCONT));
+        return Ok(None);
     }
-    Ok(answer)
+    // Stopped by its own call: held here, before the call returns. The
+    // way back from a system call (sysret, not an interrupt's) holds a
+    // stopped process only at its next interrupt, so it went on and
+    // asked again, and again - up to a tick, each ask another SIGTTOU to
+    // the job (k45-2: 18 asks seen in one stop).
+    while job_checkpoint() {}
+    Ok(Some(answer))
+}
+
+/// JOB_TERMINAL's SET (k45-2): `group`'s word at its terminal, set by
+/// `setter` - who is then the one whose end orphans it (`orphan_jobs`).
+pub fn job_terminal_set(setter: &Process, group: &Arc<kernel64::sched::Group>, word: u64) {
+    group.terminal.set(word, setter.pid);
+    let mut mine = setter.terminal_groups.lock();
+    // The list holds each job once, and none that is gone: a shell sets
+    // its jobs' words again and again, and runs for long.
+    mine.retain(|held| held.strong_count() > 0);
+    if !mine.iter().any(|held| core::ptr::eq(held.as_ptr(), Arc::as_ptr(group))) {
+        mine.push(Arc::downgrade(group));
+    }
+}
+
+/// `info`'s signal to every process of `group` - those whose group is
+/// it or inside it (k45-2: a job's programs, and the programs they
+/// started) - as POSIX's killpg. The list is read once: a process
+/// started into the group meanwhile is not sent it, as a fork after a
+/// killpg is not. Each send as `send_signal` (an exec's newest record).
+pub fn signal_group(group: &kernel64::sched::Group, info: abi::signal::Info) {
+    for process in all().iter().filter(|process| process.sched_group().is_in(group)) {
+        let _ = send_signal(process, info);
+    }
+}
+
+/// The end of `process` (K45, k45-2): every job group whose word it set
+/// - a shell's jobs - is orphaned: nobody is left to bring it in front
+/// or continue it, so a write or a change of settings from behind fails
+/// (`terminal_check`'s ORPHANED) instead of stopping for ever. And one
+/// with a member stopped is sent SIGHUP, then SIGCONT, as POSIX does to
+/// a process group orphaned with a stopped member: ended by default, or
+/// continued to find its terminal refused. Not for a group another
+/// process has set since (`job::Terminal::orphan`).
+fn orphan_jobs(process: &Process) {
+    use abi::signal::{Info, SIGCONT, SIGHUP};
+    let jobs: Vec<Arc<kernel64::sched::Group>> = core::mem::take(&mut *process.terminal_groups.lock()).into_iter().filter_map(|job| job.upgrade()).collect();
+    let jobs: Vec<Arc<kernel64::sched::Group>> = jobs.into_iter().filter(|job| job.terminal.orphan(process.pid)).collect();
+    if jobs.is_empty() {
+        return;
+    }
+    // The marks before the look at who is stopped: a CHECK that stopped
+    // a member after this look sees the mark (`job_terminal_look`'s
+    // fence) and continues the job itself.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let all = all();
+    for job in &jobs {
+        let members: Vec<&Arc<Process>> = all.iter().filter(|member| member.sched_group().is_in(job)).collect();
+        if members.iter().any(|member| member.job.stopped()) {
+            kprintln!("[process] {} {:?}: its job of {} processes, stopped, is orphaned: SIGHUP and SIGCONT (K45)", process.pid, process.name, members.len());
+            for member in &members {
+                let _ = send_signal(member, Info::kernel(SIGHUP));
+            }
+            for member in &members {
+                let _ = send_signal(member, Info::kernel(SIGCONT));
+            }
+        }
+    }
 }
 
 // ---- job control (K45) ----------------------------------------------
