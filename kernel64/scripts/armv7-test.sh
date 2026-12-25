@@ -25,8 +25,13 @@
 #           PL011's driver and the shell; a command is typed at the
 #           prompt, through QEMU's serial line, and its answer must come
 #           back
+#   memory-3G  (k175-9) `-m 3G`, two CPUs, `noinit hmem=3`: all the RAM
+#           `virt` holds below 4 GiB with highmem=off, the 1792 MiB above
+#           the direct map high memory (k175-8's scheme): the top frame
+#           and 64 frames reached through temporary mappings, and three
+#           hmemcheck programs of 640 MiB holding more than the direct map
 #
-# Every boot has 1 GiB of RAM, all of it in the direct map since
+# Every other boot has 1 GiB of RAM, all of it in the direct map since
 # k175-armv7-2 (its base at the RAM's, 1 GiB).
 set -eu
 
@@ -191,6 +196,47 @@ init_boot() {
     echo "armv7-test: init passed"
 }
 
+# memory_boot: `-m 3G`, `noinit hmem=3` (k175-9).
+memory_boot() {
+    log=$OUT/memory-3G.log
+    rm -f "$log" "$log.text"
+    if ! timeout -k 10 900 qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 3G -smp 2 -nographic -no-reboot \
+        -append "noinit hmem=3" -kernel "$KERNEL" < /dev/null > "$log" 2>&1; then
+        echo "armv7-test: memory-3G: QEMU did not end by itself - see $log"
+        failed=1
+        return
+    fi
+    tr -d '\r' < "$log" > "$log.text"
+    check_bad "$log.text" memory-3G || { failed=1; return; }
+    if ! python3 - "$log.text" <<'CHECK'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+m = re.search(r"\[memory\] (\d+) MiB above low memory \(1280 MiB\): high memory", text)
+if not m or int(m.group(1)) < 3072 - 1280 - 2:
+    print(f"  high memory not all there: {m and m.group(0)}"); sys.exit(1)
+if "left out" in text:
+    print("  memory left out"); sys.exit(1)
+m = re.search(r"top of memory: the highest free frame, at (0x[0-9a-f]+), written and read back, through temporary mappings", text)
+if not m or int(m.group(1), 16) < 0xFFFFF000 - (64 << 20):
+    print(f"  the top of memory not reached through temporary mappings: {m and m.group(0)}"); sys.exit(1)
+for want in ["[selftest] high memory: 64 frames above the direct map",
+             "[smp] 2 CPUs run threads",
+             "[selftest] user: hello exited 42",
+             "[kernel] switching the machine off"]:
+    if want not in text:
+        print(f"  missing: {want!r}"); sys.exit(1)
+m = re.search(r"\[selftest\] high memory: (\d+) hmemcheck processes of 640 MiB at once, .*all exited 0; (\d+) MiB in use at the most \(the direct map holds 1280 MiB\)", text)
+if not m or int(m.group(2)) <= 1280:
+    print(f"  programs did not fill more than the direct map: {m and m.group(0)}"); sys.exit(1)
+CHECK
+    then
+        echo "armv7-test: memory-3G: FAILED - see $log"
+        failed=1
+        return
+    fi
+    echo "armv7-test: memory-3G passed: $(grep -o 'high memory: [0-9]* hmemcheck.*at the most' "$log.text")"
+}
+
 boot checks
 boot checks-smp2 -smp 2
 "$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
@@ -198,6 +244,7 @@ boot disk -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-bl
 "$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
 boot disk-smp4 -smp 4 -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
 init_boot
+memory_boot
 
 if [ $failed -ne 0 ]; then
     exit 1

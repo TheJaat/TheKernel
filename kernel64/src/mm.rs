@@ -354,9 +354,14 @@ fn prepare_temporary(tables: &mut PageTables, frames: &mut FrameAllocator) {
         let frame = tables.leaf_table(virt, frames).unwrap_or_else(|error| panic!("the temporary mappings' table at {virt:?}: {error:?}"));
         table.store(frame.as_u64(), Ordering::Relaxed);
     }
-    // Not global (the PC's i686 has no global pages; an ARMv7 kernel's
-    // would be), writable, never executable.
+    // Writable, never executable; not global on the PC (its i686 has no
+    // global pages), global on ARMv7 as its other kernel pages (k175-9):
+    // either way a slot's translation is forgotten on its CPU when the
+    // mapping goes (TLBIMVAA forgets a global one too).
+    #[cfg(not(target_arch = "arm"))]
     let flags = Flags::WRITABLE | no_execute();
+    #[cfg(target_arch = "arm")]
+    let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
     let entry = tables.page_entry(PhysAddr::new(0), flags);
     let sample = PhysAddr::new(0xF_FFFF_F000);
     assert_eq!(tables.page_entry(sample, flags), entry | sample.as_u64(), "a slot's entry is not its frame's address added in");
@@ -384,9 +389,20 @@ impl SlotMmu for KernelSlots {
         // entry.
         let entry = unsafe { &*(phys_to_virt(PhysAddr::new(table)).as_mut_ptr::<u64>().add(index) as *const AtomicU64) };
         entry.store(value, Ordering::Release);
+        // ARMv7 (k175-9): the walk sees the entry only after a barrier
+        // (the PC's walk sees the store as it is).
+        #[cfg(target_arch = "arm")]
+        if frame.is_some() {
+            mmu::commit_mappings();
+        }
     }
     fn forget_local(&self, virt: u64) {
+        // This CPU's TLB alone: invlpg on the PC; on ARMv7 TLBIMVAA, not
+        // `flush`'s TLBIMVAAIS to every CPU (k175-9).
+        #[cfg(not(target_arch = "arm"))]
         mmu::flush(virt);
+        #[cfg(target_arch = "arm")]
+        mmu::flush_here(virt);
     }
 }
 

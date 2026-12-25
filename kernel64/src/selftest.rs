@@ -214,8 +214,8 @@ fn high_memory(top: PhysAddr, fill: &dyn Fn(*mut u8, u64), check: &dyn Fn(*mut u
     );
 }
 
-/// High memory with programs in it (K175, k175-8; i686's boot with
-/// `hmem`): copies of `hmemcheck` started together, 640 MiB each, as many
+/// High memory with programs in it (K175, k175-8; i686's and, k175-9,
+/// ARMv7's boot with `hmem`): copies of `hmemcheck` started together, 640 MiB each, as many
 /// as the free memory holds with 384 MiB to spare (at least one, at most
 /// 16; `wanted` caps it) - more than the direct map's 1.25 GiB on a
 /// machine with 3 GiB.
@@ -223,7 +223,7 @@ fn high_memory(top: PhysAddr, fill: &dyn Fn(*mut u8, u64), check: &dyn Fn(*mut u
 /// twice; every one must exit 0, and nothing may be leaked after. How
 /// much was in use at once is the measure: free memory looked at every
 /// 50 ms while they run.
-#[cfg(target_arch = "x86")]
+#[cfg(any(target_arch = "x86", target_arch = "arm"))]
 pub fn high_memory_programs(wanted: Option<usize>) {
     use crate::{interrupts, process, programs, threads};
     use alloc::vec::Vec;
@@ -255,7 +255,9 @@ pub fn high_memory_programs(wanted: Option<usize>) {
     threads::yield_now();
     assert_eq!(mm::unused_frames(), unused, "hmemcheck's processes leaked frames");
     let peak = (free - lowest) as u64 * page / MIB;
-    let low = kernel64::memory::windows::NATIVE.low_memory.unwrap_or(0) / MIB;
+    // The direct map's low memory: from the RAM's base (ARMv7's 1 GiB).
+    let windows = kernel64::memory::windows::NATIVE;
+    let low = windows.low_memory.map_or(0, |limit| limit - windows.ram_base) / MIB;
     kprintln!(
         "[selftest] high memory: {count} hmemcheck processes of {} MiB at once, every page written and checked twice: all exited 0; {peak} MiB in use at the most (the direct map holds {low} MiB); {} temporary mappings so far; nothing leaked",
         EACH / MIB,
@@ -266,10 +268,10 @@ pub fn high_memory_programs(wanted: Option<usize>) {
 /// An address nothing else uses.
 #[cfg(target_pointer_width = "64")]
 const TEST_PAGE: u64 = 0xFFFF_D000_0000_0000;
-/// On 32 bits (K175, k175-5b-1): the temporary window's last page,
-/// past every CPU's slots (k175-8; memory::windows checks it is).
+/// On 32 bits (K175, k175-5b-1): the first page past every CPU's slots
+/// in the temporary window (memory::windows::TEST_PAGES_32, k175-9).
 #[cfg(target_pointer_width = "32")]
-const TEST_PAGE: u64 = kernel64::memory::windows::W32.temporary + kernel64::memory::windows::W32.temporary_size - 4096;
+const TEST_PAGE: u64 = kernel64::memory::windows::TEST_PAGES_32;
 
 fn paging() {
     mm::with_memory(|tables, frames| {

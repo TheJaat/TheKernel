@@ -147,6 +147,13 @@ pub extern "C" fn kernel_main(r2: u32) -> ! {
                 selftest::ipc();
                 selftest::files();
                 selftest::kill();
+                // High memory with programs in it (k175-9, as i686's
+                // k175-8): armv7-test's 3 GiB boot. `hmem`: as many as
+                // fit; `hmem=N`: N at most.
+                let hmem = machine.command_line.get().and_then(|line| line.split_ascii_whitespace().find(|word| *word == "hmem" || word.starts_with("hmem=")));
+                if let Some(word) = hmem {
+                    selftest::high_memory_programs(word.strip_prefix("hmem=").and_then(|n| n.parse().ok()));
+                }
                 kprintln!();
                 selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
                 true

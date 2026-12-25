@@ -187,9 +187,10 @@ pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
     (!write || found.writable).then_some(found.physical)
 }
 
-/// An address nothing else uses: the temporary window's second page
-/// (selftest.rs has the first), until k175-8 maps there.
-const TEST_PAGE: u64 = kernel64::memory::windows::W32.temporary + PAGE_SIZE;
+/// An address nothing else uses: the second page past the temporary
+/// mappings' slots (selftest.rs has the first; memory::windows's
+/// TEST_PAGES_32, k175-9).
+const TEST_PAGE: u64 = kernel64::memory::windows::TEST_PAGES_32 + PAGE_SIZE;
 static READ_ONLY: u64 = 0x0063_6F6E_7374;
 static VARIABLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 

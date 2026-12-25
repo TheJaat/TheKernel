@@ -345,9 +345,10 @@ pub(super) extern "C" fn secondary_main(index: u32) -> ! {
 // must read the new frame. A flush of this CPU's TLB alone (TLBIMVAA)
 // would leave CPU 1 the old one.
 
-/// The address: the temporary window's third page (selftest.rs has the
-/// first, mmu.rs's self-test the second), until k175-8 maps there.
-const TLB_PAGE: u64 = kernel64::memory::windows::W32.temporary + 2 * kernel64::memory::addr::PAGE_SIZE;
+/// The address: the third page past the temporary mappings' slots
+/// (selftest.rs has the first, mmu.rs's self-test the second;
+/// memory::windows's TEST_PAGES_32, k175-9).
+const TLB_PAGE: u64 = kernel64::memory::windows::TEST_PAGES_32 + 2 * kernel64::memory::addr::PAGE_SIZE;
 /// 1: read the page; 2: read; 3: read again; 4: read.
 static TLB_STEP: AtomicU32 = AtomicU32::new(0);
 static TLB_SEEN: AtomicU64 = AtomicU64::new(0);

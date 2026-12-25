@@ -425,8 +425,15 @@ impl Windows {
 pub const TEMPORARY_32: Temporary = Temporary::of(&W32, 32, SLOTS_PER_CPU);
 
 const _: () = assert!(TEMPORARY_32.fits(&W32));
-// The selftest's own page (selftest.rs): the window's last, past every slot.
-const _: () = assert!(TEMPORARY_32.span().end <= W32.temporary + W32.temporary_size - PAGE_SIZE);
+
+/// The boot checks' own pages on 32 bits (k175-9): the three pages just
+/// past every CPU's slots - selftest.rs's paging check the first, the
+/// i686 and ARMv7 mmu.rs checks the second, ARMv7's TLB check (smp.rs)
+/// the third. Never a slot (a check mapping one would map over a frame
+/// a CPU reaches there), and below ARMv7's early device window
+/// (0xFF80_0000), where the window's last page was.
+pub const TEST_PAGES_32: u64 = TEMPORARY_32.span().end;
+const _: () = assert!(TEST_PAGES_32 + 3 * PAGE_SIZE <= 0xFF80_0000 && TEST_PAGES_32 + 3 * PAGE_SIZE <= W32.temporary + W32.temporary_size);
 
 const _: () = assert!(W64.sound(0xFFFF_8000_0000_0000));
 const _: () = assert!(W32.sound(0x8000_0000));
@@ -758,6 +765,10 @@ mod temporary_tests {
         assert!(TEMPORARY_32.fits(&W32) && T.fits(&W32));
         assert!(!TEMPORARY_32.fits(&W64), "no temporary window on 64 bits");
         assert_eq!(TEMPORARY_32.span(), 0xF800_0000..0xF820_0000);
+        // The boot checks' pages (k175-9): past the slots, below ARMv7's
+        // early device window.
+        assert_eq!(TEST_PAGES_32, 0xF820_0000);
+        assert!((0..3).all(|n| !TEMPORARY_32.span().contains(&(TEST_PAGES_32 + n * PAGE_SIZE))));
         assert_eq!(TEMPORARY_32.tables(), 1);
         assert_eq!(TEMPORARY_32.address(0, 0), 0xF800_0000);
         assert_eq!(TEMPORARY_32.address(1, 0), 0xF800_0000 + 16 * 4096, "CPU 1 after CPU 0's 16");

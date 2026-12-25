@@ -236,6 +236,15 @@ pub fn flush(virt: u64) {
     unsafe { asm!("dsb ishst", "mcr p15, 0, {}, c8, c3, 3", "dsb ish", "isb", in(reg) virt & !0xFFF, options(nostack, preserves_flags)) };
 }
 
+/// Forgets one page's translation, any ASID, on this CPU alone
+/// (TLBIMVAA): a temporary mapping's slot (k175-9), which only this CPU
+/// ever maps (memory::windows::with_frame).
+pub fn flush_here(virt: u64) {
+    let Ok(virt) = u32::try_from(virt) else { return };
+    // SAFETY: drops a TLB entry only; `dsb nsh` waits for this CPU's.
+    unsafe { asm!("dsb ishst", "mcr p15, 0, {}, c8, c7, 3", "dsb nsh", "isb", in(reg) virt & !0xFFF, options(nostack, preserves_flags)) };
+}
+
 pub fn flush_pages(pages: &[u64]) {
     pages.iter().for_each(|&page| flush(page));
 }
@@ -303,9 +312,10 @@ pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
     (par & 1 == 0).then(|| (par & 0xFF_FFFF_F000) | u64::from(virt & 0xFFF))
 }
 
-/// An address nothing else uses: the temporary window's second page
-/// (selftest.rs has the first), until k175-8 maps there.
-const TEST_PAGE: u64 = kernel64::memory::windows::W32.temporary + PAGE_SIZE;
+/// An address nothing else uses: the second page past the temporary
+/// mappings' slots (selftest.rs has the first; memory::windows's
+/// TEST_PAGES_32, k175-9).
+const TEST_PAGE: u64 = kernel64::memory::windows::TEST_PAGES_32 + PAGE_SIZE;
 static READ_ONLY: u64 = 0x0063_6F6E_7374;
 static VARIABLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -322,8 +332,9 @@ pub fn selftest() {
     let layout = mm::kernel_layout();
     let guard = layout.stack_guard;
     let below_image = KERNEL_WINDOW + PAGE_SIZE; // the direct map's own page (RAM_START's second)
-    // The last page the frame allocator has: the direct map reaches it.
-    let top = mm::with_frames(|frames| frames.total_frames() as u64) * PAGE_SIZE;
+    // The last page of low memory the frame allocator has: the direct
+    // map reaches it (above it, with -m 3G, is high memory: k175-9).
+    let top = mm::with_frames(|frames| frames.total_frames().min(frames.low_limit()) as u64) * PAGE_SIZE;
     let last_low = phys_to_virt(PhysAddr::new(top - PAGE_SIZE)).as_u64();
     let stack = mm::allocate_stack().expect("no stack for the MMU's test");
     let thread_stack = stack.top() - 8;
