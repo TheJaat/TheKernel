@@ -51,7 +51,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use alloc::sync::{Arc, Weak};
 
@@ -65,7 +65,7 @@ use crate::threads::WaitQueue;
 
 // A paged object's pages, and the decisions made under their lock: in
 // the library, host-tested (k92-objects-1).
-pub use kernel64::memory::paged::{Fill, Page};
+pub use kernel64::memory::paged::{Clean, Fill, Page};
 use kernel64::memory::paged::Pages;
 
 /// Why a Fresh page could not be filled (K208).
@@ -91,6 +91,16 @@ pub struct Paged {
     /// A clean object (J29 part 2, `abi::pager::CLEAN`): a file's bytes,
     /// sealed from the start, counted against nobody.
     pub clean: bool,
+    /// A file's shared object (j79-shared-1, `abi::pager::FILE`): its
+    /// pages' writes tracked (`Pages`' dirty marks), a clean page dropped
+    /// with a DROP rather than a STORE, and every pager call needing
+    /// `rights::PAGER`.
+    pub file: bool,
+    /// A FILE object's STOREs and DROPs sent so far, all pages together,
+    /// wrapping - changed only by `end_eviction`, under the pages' lock:
+    /// what SUPPLY_TAKE_DIRTY tells its pager, which counts those it read,
+    /// so that it knows whether a page's bytes are still on their way.
+    sent: AtomicU32,
     /// Woken when a page arrives or an eviction ends.
     pub changed: WaitQueue,
     /// Where it is mapped: (process, start), for an eviction to take a
@@ -539,47 +549,80 @@ impl Paged {
             if let Some(Page::Evicting(frame)) = pages.get(n as usize).copied() {
                 pages[n as usize] = if kept { Page::Present(frame) } else { Page::Missing };
                 // Dropped after its STORE (K288): counted, under the lock
-                // `give_back` looks under.
+                // `give_back` looks under. A FILE object's page is clean
+                // now - its bytes the pager's (j79-shared-1) - and the
+                // object's count moves too.
                 if !kept {
                     if let Some(count) = self.stores.get(n as usize) {
                         count.fetch_add(1, Ordering::Relaxed);
                     }
+                    pages.evicted(n);
+                    self.sent.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
         self.changed.wake_all();
     }
 
-    /// The pager reads (`write` false) or writes `bytes` of page `n` from
+    /// The pager of a FILE object writes `bytes` into page `n` from
     /// `within` on, in place, if the page is there (j79-shared-1,
-    /// MEMORY_PAGED_ACCESS): the file service keeping a file's shared
-    /// writable mapping and the file the same - a write() put into the
-    /// pages every mapping shows, a read() seeing what the mappings
-    /// wrote. Under the pages' lock, so an eviction cannot take the frame
-    /// meanwhile; a page on its way out or in is left alone (`Moving`),
-    /// and the pager asks again. With what it found, the number of STOREs
-    /// of the page sent so far (K288's count, wrapping): a pager that
-    /// counts the STOREs it has read knows from it whether one is still
-    /// on its way - its bytes older than this write. Only for a SWAP
-    /// object without ZERO.
-    pub fn in_place(&self, n: u64, within: usize, bytes: &mut [u8], write: bool) -> (kernel64::memory::paged::InPlace, u16) {
+    /// MEMORY_SUPPLY's SUPPLY_WRITE): a write() to the file put into the
+    /// pages every mapping shows. The page's dirty mark is left as it
+    /// was: these are the file's bytes, not a mapping's. Under the pages'
+    /// lock, so an eviction cannot take the frame meanwhile; a page on
+    /// its way out or in is left alone (`Moving`), and the pager asks
+    /// again. With what it found, the number of STOREs and DROPs of the
+    /// page sent so far (K288's count, wrapping): a pager that counts
+    /// those it has read knows from it whether one is still on its way -
+    /// its bytes older than this write.
+    pub fn write_in_place(&self, n: u64, within: usize, bytes: &[u8]) -> (kernel64::memory::paged::InPlace, u16) {
         use kernel64::memory::paged::InPlace;
         let pages = self.pages.lock();
         let found = pages.get(n as usize).copied().map(InPlace::of).unwrap_or(InPlace::NotThere);
         if let InPlace::There(frame) = found {
             // SAFETY: the page's frame, through the direct map; the
-            // pages' lock keeps it the page's while it is used, and the
-            // caller keeps `within + bytes.len()` inside one page.
+            // pages' lock keeps it the page's while it is written, and
+            // the caller keeps `within + bytes.len()` inside one page.
             let page = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize) };
-            let place = &mut page[within..within + bytes.len()];
-            if write {
-                place.copy_from_slice(bytes);
-            } else {
-                bytes.copy_from_slice(place);
-            }
+            page[within..within + bytes.len()].copy_from_slice(bytes);
         }
         let stores = self.stores.get(n as usize).map_or(0, |count| count.load(Ordering::Relaxed));
         (found, stores)
+    }
+
+    /// SUPPLY_TAKE_DIRTY's first step (j79-shared-1): the first dirty
+    /// page at or after `from`, and what `Pages::begin_clean` did with
+    /// it - (page, Taken(frame) or Moving) - with the object's count of
+    /// STOREs and DROPs sent, read under the same lock. None for the page
+    /// when no page from `from` on is dirty.
+    pub fn begin_clean(&self, from: u64) -> (Option<(u64, Clean)>, u32) {
+        let mut pages = self.pages.lock();
+        let mut at = from;
+        let found = loop {
+            match pages.next_dirty(at) {
+                Some(n) => match pages.begin_clean(n) {
+                    Clean::NotDirty => at = n + 1,
+                    clean => break Some((n, clean)),
+                },
+                None => break None,
+            }
+        };
+        (found, self.sent.load(Ordering::Relaxed))
+    }
+
+    /// Page `n` marked dirty again (j79-shared-1): a take whose bytes
+    /// never reached the pager (its buffer failed) - the page's bytes
+    /// are still not the file's.
+    pub fn mark_dirty(&self, n: u64) {
+        self.pages.lock().mark_dirty(n);
+    }
+
+    /// Ends a take (`begin_clean`'s Taken): page `n` Present again, its
+    /// touchers woken. Only once every mapping has lost its entry for
+    /// it and its bytes were copied.
+    pub fn end_clean(&self, n: u64) {
+        self.pages.lock().end_clean(n);
+        self.changed.wake_all();
     }
 
     /// Whether the pager's channel would take a STORE now (swap-stall-1):
@@ -591,6 +634,14 @@ impl Paged {
     /// Sends the pager page `n`'s bytes, read from `frame`, before it is
     /// dropped (E5). False if the channel would not take them.
     pub fn store(&self, n: u64, frame: PhysAddr) -> bool {
+        // A FILE object's clean page (j79-shared-1): its bytes are the
+        // file's already - a DROP, no bytes, so the pager counts it. The
+        // mark is final here: the page is Evicting, and a clean page had
+        // no writable entry to change it through.
+        if self.file && !self.pages.lock().is_dirty(n) {
+            let message = abi::pager::encode(abi::pager::DROP, self.key, n * PAGE_SIZE);
+            return crate::ipc::kernel_send(&self.pager, &message, Vec::new()).is_ok();
+        }
         let mut message = Vec::new();
         if message.try_reserve_exact(abi::pager::HEADER + PAGE_SIZE as usize).is_err() {
             return false;
@@ -810,7 +861,10 @@ impl MemoryObject {
     /// the pager through `pager` as they are touched. None if the list
     /// of its pages has no room. A `clean` one (J29 part 2) is sealed
     /// from the start.
-    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool, clean: bool) -> Option<MemoryObject> {
+    /// A `file` one (j79-shared-1) is SWAP without ZERO, its writes
+    /// tracked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool, clean: bool, file: bool) -> Option<MemoryObject> {
         // A swap object's STORE counts (K288): two bytes a page.
         let mut stores = Vec::new();
         if swap {
@@ -819,12 +873,14 @@ impl MemoryObject {
         }
         let paged = Paged {
             size: pages * PAGE_SIZE,
-            pages: IrqLock::new(Pages::new(pages, zero)?),
+            pages: IrqLock::new(Pages::new_tracked(pages, zero, file)?),
             pager,
             key,
             swap,
             zero,
             clean,
+            file,
+            sent: AtomicU32::new(0),
             changed: WaitQueue::new(),
             mapped: IrqLock::new(Vec::new()),
             mapped_count: AtomicU64::new(0),

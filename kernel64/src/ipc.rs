@@ -1317,6 +1317,23 @@ fn pager_side(object: &Object) -> Result<Arc<MemoryObject>, Error> {
     }
 }
 
+/// The paged object behind `handle` for its pager's calls
+/// (MEMORY_SUPPLY): WRITE needed, and for a FILE object (j79-shared-1)
+/// `rights::PAGER` too - which only the handle MEMORY_PAGED returned has,
+/// and whatever copies of it its maker made with it. A program given a
+/// handle to map a file's shared object (with READ, maybe WRITE, never
+/// PAGER) cannot answer its pages, lose them for other programs' touches,
+/// or write or take them: AccessDenied.
+fn pager_of(handle: Handle) -> Result<Arc<MemoryObject>, Error> {
+    let process = me()?;
+    let handles = process.handles.lock();
+    let object = pager_side(handles.get(handle, Rights(rights::WRITE))?)?;
+    if object.pager().is_some_and(|paged| paged.file) && handles.get(handle, Rights(rights::PAGER)).is_err() {
+        return Err(Error::AccessDenied);
+    }
+    Ok(object)
+}
+
 pub fn interrupt_wait(handle: Handle) -> Result<u64, Error> {
     let hold = match process::current().ok_or(Error::InvalidHandle)?.handles.lock().get(handle, Rights(rights::RECEIVE))? {
         Object::Interrupt(hold) => Arc::clone(hold),
@@ -2081,15 +2098,17 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
 pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
-    let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN;
+    let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN | abi::pager::FILE;
     // ZERO only with SWAP (K208): a clean object's pages are its pager's.
-    // CLEAN alone (J29 part 2).
+    // CLEAN alone (J29 part 2). FILE with SWAP alone (j79-shared-1).
     let clean = flags & abi::pager::CLEAN != 0;
+    let file = flags & abi::pager::FILE != 0;
     if size == 0
         || size > abi::MEMORY_MAX
         || flags & !known != 0
         || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0)
         || (clean && flags != abi::pager::CLEAN)
+        || (file && flags != abi::pager::FILE | abi::pager::SWAP)
     {
         return Err(Error::InvalidArgument);
     }
@@ -2102,7 +2121,7 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0, clean).ok_or(Error::OutOfMemory)?;
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0, clean, file).ok_or(Error::OutOfMemory)?;
     // Its pages are counted against its maker as they arrive - but a
     // clean object's against nobody (J29 part 2): sealed, every page is
     // as its pager gave it, and reclaim gives those back first (K89),
@@ -2114,14 +2133,24 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
     object.made_at(process.sched_priority());
     let object = Arc::new(object);
     crate::reclaim::paged_made(&object);
-    let handle = process.handles.lock().insert(Object::Memory(object), Rights::ALL);
+    // A FILE object's pager right (j79-shared-1) on this handle alone.
+    let rights = if file { Rights(abi::rights::ALL | abi::rights::PAGER) } else { Rights::ALL };
+    let handle = process.handles.lock().insert(Object::Memory(object), rights);
     handle
 }
 
-/// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory.
-pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) -> Result<u64, Error> {
-    let object = pager_side(me()?.handles.lock().get(handle, Rights(rights::WRITE))?)?;
+/// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory - or,
+/// with an op in the fourth word's top byte, a FILE object's pager's
+/// other work (j79-shared-1): `supply_write`, `supply_take_dirty`.
+pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, length: u64) -> Result<u64, Error> {
+    let object = pager_of(handle)?;
     let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    match given_back >> abi::pager::SUPPLY_OP_SHIFT {
+        0 => {}
+        abi::pager::SUPPLY_WRITE if paged.file => return supply_write(paged, offset, page, length),
+        abi::pager::SUPPLY_TAKE_DIRTY if paged.file => return supply_take_dirty(&object, offset, page),
+        _ => return Err(Error::InvalidArgument),
+    }
     let size = kernel64::memory::addr::PAGE_SIZE;
     if offset % size != 0 {
         return Err(Error::InvalidArgument);
@@ -2151,30 +2180,42 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) ->
     Ok(0)
 }
 
-/// MEMORY_PAGED_ACCESS (j79-shared-1): the pager of a SWAP object
-/// without ZERO reads or writes `length` bytes at `offset`, within one
-/// page, in place if the page is there (`Paged::in_place`). The answer:
-/// abi::pager::IN_PLACE_* in the low byte, the page's STORE count from
-/// bit IN_PLACE_STORES_SHIFT.
-pub fn memory_paged_access(handle: Handle, offset: u64, buffer: u64, length: u64, write: u64) -> Result<u64, Error> {
-    let object = pager_side(me()?.handles.lock().get(handle, Rights(rights::WRITE))?)?;
-    let paged = object.pager().ok_or(Error::InvalidArgument)?;
-    // A file's shared mapping only: a clean object is never written, and
-    // a ZERO object's pages were never anyone's file.
-    if !paged.swap || paged.zero || paged.clean || write > 1 {
-        return Err(Error::InvalidArgument);
-    }
+/// MEMORY_SUPPLY's SUPPLY_WRITE (j79-shared-1): the pager of a FILE
+/// object writes `length` bytes from `buffer` at `offset`, within one
+/// page, in place if the page is there (`Paged::write_in_place`), its
+/// dirty mark left alone. The answer: abi::pager::IN_PLACE_* in the low
+/// byte, the page's STORE count from bit IN_PLACE_STORES_SHIFT.
+fn supply_write(paged: &crate::memory_object::Paged, offset: u64, buffer: u64, length: u64) -> Result<u64, Error> {
     let size = kernel64::memory::addr::PAGE_SIZE;
     let within = offset % size;
     if length == 0 || length > size - within || offset / size >= paged.pages() {
         return Err(Error::InvalidArgument);
     }
-    let mut bytes = if write == 1 { process::copy_from_user(buffer, length)? } else { alloc::vec![0u8; length as usize] };
-    let (found, stores) = paged.in_place(offset / size, within as usize, &mut bytes, write == 1);
-    if write == 0 && matches!(found, kernel64::memory::paged::InPlace::There(_)) {
-        process::copy_to_user(buffer, &bytes)?;
-    }
+    let bytes = process::copy_from_user(buffer, length)?;
+    let (found, stores) = paged.write_in_place(offset / size, within as usize, &bytes);
     Ok(found.code() | (u64::from(stores) << abi::pager::IN_PLACE_STORES_SHIFT))
+}
+
+/// MEMORY_SUPPLY's SUPPLY_TAKE_DIRTY (j79-shared-1): the first dirty page
+/// of a FILE object at or after `offset` (a page's start) taken, its
+/// bytes copied to `buffer` (a page) - `process::take_dirty`. The buffer
+/// is checked writable first, waiting for its pages, so a bad one fails
+/// before a page is taken; taken, a copy that still fails puts the mark
+/// back, so nothing is lost.
+fn supply_take_dirty(object: &Arc<MemoryObject>, offset: u64, buffer: u64) -> Result<u64, Error> {
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    if !offset.is_multiple_of(size) || offset / size > paged.pages() {
+        return Err(Error::InvalidArgument);
+    }
+    process::check_writable_waiting(buffer, size)?;
+    let mut bytes = alloc::vec![0u8; size as usize];
+    let (what, n, sent) = process::take_dirty(object, offset / size, &mut bytes);
+    if what == abi::pager::TAKEN && process::copy_to_user(buffer, &bytes).is_err() {
+        paged.mark_dirty(n);
+        return Err(Error::BadAddress);
+    }
+    Ok(abi::pager::take_encode(what, n, sent))
 }
 
 pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {

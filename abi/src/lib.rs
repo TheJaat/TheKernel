@@ -523,7 +523,8 @@ pub mod call {
     /// written by programs, and under pressure each goes to the pager
     /// (`pager::STORE`) before it is dropped (E5); without it, pages are
     /// dropped only while nothing maps the object writable, and asked for
-    /// again when next touched (K89). Returns a handle with all rights.
+    /// again when next touched (K89). Returns a handle with all rights
+    /// (and, for `pager::FILE`, `rights::PAGER` too).
     pub const MEMORY_PAGED: u64 = 65;
     /// memory_supply(handle, offset, page) - the pager's answer: the
     /// page at `offset` of a paged object becomes a copy of the page at
@@ -532,6 +533,14 @@ pub mod call {
     /// A `page` of 0 (K294): the pager cannot have that page - the one
     /// waiting for it is ended, "a page lost", and it is asked for again
     /// at its next touch. Nothing if nobody asked for it.
+    /// memory_supply(handle, offset, buffer, word, length): the fourth
+    /// word's top byte (`pager::SUPPLY_OP_SHIFT`) names an op of a
+    /// `pager::FILE` object's pager (j79-shared-1): `pager::SUPPLY_WRITE`
+    /// (bytes written in place, the page left clean) or
+    /// `pager::SUPPLY_TAKE_DIRTY` (the next written page's bytes, the
+    /// page clean again and write-protected everywhere). 0 there: an
+    /// answer or a give-back, as before. A FILE object's pager calls,
+    /// every one of them, need `rights::PAGER` on the handle.
     pub const MEMORY_SUPPLY: u64 = 66;
     /// memory_compose(pieces, count) - a new memory object made of pages
     /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -
@@ -856,23 +865,6 @@ pub mod call {
     /// armed again, nothing taken. (107: 106 is THROTTLE_STATES, on
     /// tstates-apply-1, K157.)
     pub const PORT_REPLY_RECEIVE: u64 = 107;
-    /// memory_paged_access(memory, offset, buffer, length, write)
-    /// (j79-shared-1, J79) - the pager of a SWAP object without ZERO (a
-    /// file's shared mapping, kept by the file service) reads (`write`
-    /// 0) or writes (1) `length` bytes of the object at `offset` from or
-    /// to `buffer`, in place, if that page is there: so a write() to the
-    /// file reaches every mapping at once, and a read() sees what the
-    /// mappings wrote. The bytes lie in one page (1 to a page). Needs
-    /// WRITE (the pager's handle is enough). Returns `pager::IN_PLACE_*`
-    /// in its low byte - done, not there (nothing done: the page's bytes
-    /// are the pager's, or on their way to it), or moving (on its way out
-    /// or in: ask again in a moment) - and, from bit 16, how many STOREs
-    /// of the page have been sent so far, wrapping at 2^16 (K288's
-    /// count): a pager that counts the STOREs it read knows whether one
-    /// older than this write is still on its way. InvalidArgument for
-    /// any other object or a range not in one page. (114: 108 to 113
-    /// are taken on branches not merged yet.)
-    pub const MEMORY_PAGED_ACCESS: u64 = 114;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -995,7 +987,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = MEMORY_PAGED_ACCESS;
+    pub const LAST: u64 = PORT_REPLY_RECEIVE;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1268,15 +1260,73 @@ pub mod pager {
     /// reclaim (K89) can always give them back, and the pager fill them
     /// again. Never with SWAP or ZERO.
     pub const CLEAN: u64 = 4;
-    /// MEMORY_PAGED_ACCESS's answers (j79-shared-1), the low byte: the
-    /// bytes read or written in place;
+    /// MEMORY_PAGED's flag, with SWAP alone (j79-shared-1, J79): a
+    /// file's shared object, kept by the file service. The kernel tracks
+    /// which pages were written: a page is mapped read-only until a
+    /// mapping writes it, and that first write marks it dirty and maps
+    /// it writable. Its pager writes only dirty pages to the file
+    /// (MEMORY_SUPPLY's `SUPPLY_TAKE_DIRTY`), so a page that was never
+    /// written - stale against the file - is never written back. A clean
+    /// page is dropped under pressure with a `DROP` (no bytes), a dirty
+    /// one sent in a STORE. Every pager call on it needs `rights::PAGER`,
+    /// which only the handle MEMORY_PAGED returns has: a handle given to
+    /// a program that maps the file never does.
+    pub const FILE: u64 = 8;
+    /// A `FILE` object's clean page dropped (no bytes follow): counted
+    /// with the STOREs (the page's count, and the object's).
+    pub const DROP: u8 = 3;
+    /// MEMORY_SUPPLY's fourth word: where its op is (the top byte).
+    pub const SUPPLY_OP_SHIFT: u32 = 56;
+    /// MEMORY_SUPPLY's op (j79-shared-1): `length` (the fifth word)
+    /// bytes from `buffer` written at `offset` of a FILE object, in one
+    /// page, in place if the page is there - the page's dirty mark left
+    /// as it was: a write() put into what every mapping shows. Answers
+    /// `IN_PLACE_*` in the low byte and the page's STORE count (STOREs
+    /// and DROPs sent, wrapping at 2^16) from `IN_PLACE_STORES_SHIFT`.
+    pub const SUPPLY_WRITE: u64 = 1;
+    /// MEMORY_SUPPLY's op (j79-shared-1): the first dirty page of a FILE
+    /// object at or after `offset`: its dirty mark cleared, the page taken
+    /// out of every mapping (every CPU told) so that the next write
+    /// faults and marks it again, and only then its bytes copied to
+    /// `buffer` (a page) - nothing written before the copy is missed,
+    /// nothing after it is unmarked. Answers `TAKEN`, `NONE` or `MOVING`
+    /// in the low byte, the page's number from `TAKE_PAGE_SHIFT` (24
+    /// bits), and the object's count of STOREs and DROPs sent so far
+    /// (wrapping at 2^32) from `TAKE_SENT_SHIFT`: a pager that counts
+    /// those it read knows whether one is still on its way.
+    pub const SUPPLY_TAKE_DIRTY: u64 = 2;
+    /// MEMORY_SUPPLY's word for op `op`.
+    pub fn supply_word(op: u64) -> u64 {
+        op << SUPPLY_OP_SHIFT
+    }
+    /// SUPPLY_WRITE's answers, the low byte: the bytes written in place;
     pub const IN_PLACE_DONE: u64 = 0;
     /// the page not there - nothing done;
     pub const IN_PLACE_NOT_THERE: u64 = 1;
     /// the page on its way out or in - nothing done, ask again.
     pub const IN_PLACE_MOVING: u64 = 2;
-    /// Where MEMORY_PAGED_ACCESS's answer has the page's STORE count.
+    /// Where SUPPLY_WRITE's answer has the page's STORE count.
     pub const IN_PLACE_STORES_SHIFT: u32 = 16;
+    /// SUPPLY_TAKE_DIRTY's answers, the low byte: a page taken;
+    pub const TAKEN: u64 = 0;
+    /// no dirty page at or after `offset`;
+    pub const NONE: u64 = 1;
+    /// a dirty page on its way out (its STORE being made) or in: ask
+    /// again from it once that STORE is read.
+    pub const MOVING: u64 = 2;
+    /// Where SUPPLY_TAKE_DIRTY's answer has the page's number (24 bits).
+    pub const TAKE_PAGE_SHIFT: u32 = 8;
+    /// Where SUPPLY_TAKE_DIRTY's answer has the object's count of STOREs
+    /// and DROPs sent.
+    pub const TAKE_SENT_SHIFT: u32 = 32;
+    /// (what, page, sent) of a SUPPLY_TAKE_DIRTY answer.
+    pub fn take_decode(answer: u64) -> (u64, u64, u32) {
+        (answer & 0xFF, (answer >> TAKE_PAGE_SHIFT) & 0xFF_FFFF, (answer >> TAKE_SENT_SHIFT) as u32)
+    }
+    /// The answer for (what, page, sent).
+    pub fn take_encode(what: u64, page: u64, sent: u32) -> u64 {
+        (what & 0xFF) | ((page & 0xFF_FFFF) << TAKE_PAGE_SHIFT) | (u64::from(sent) << TAKE_SENT_SHIFT)
+    }
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
     /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
@@ -2974,8 +3024,15 @@ pub mod rights {
     /// init's own copy for "system.power", which only the power service
     /// is granted.
     pub const POWER: u32 = 1 << 8;
+    /// A `pager::FILE` object's pager (j79-shared-1): MEMORY_SUPPLY on
+    /// it, every op. **Not in ALL**: only the handle MEMORY_PAGED returns
+    /// for such an object has it, and a copy keeps it only if asked
+    /// for - so a program given a handle to map the file (without it)
+    /// can never answer, lose, read or write the object's pages as its
+    /// pager. Meaningless on any other object.
+    pub const PAGER: u32 = 1 << 9;
     /// Every right there is: what a duplicate may ask for.
-    pub const KNOWN: u32 = ALL | POWER;
+    pub const KNOWN: u32 = ALL | POWER | PAGER;
 }
 
 /// Most bytes in one message: 16 KiB (K63, TheTaaJ ipc-3; 1 KiB before).

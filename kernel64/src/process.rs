@@ -865,6 +865,9 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
                 for (n, page) in pages.iter().enumerate() {
                     if let crate::memory_object::Page::Present(frame) = *page {
                         let at = VirtAddr::new(start + n as u64 * PAGE_SIZE);
+                        // A FILE object's clean page read-only (j79-shared-1):
+                        // its first write must fault, to mark it dirty.
+                        let flags = if pages.writable_now(n as u64) { flags } else { flags.without(Flags::WRITABLE) };
                         tables.map(at, frame, PageSize::Size4K, flags, frames).map_err(|_| n)?;
                     }
                 }
@@ -1512,6 +1515,43 @@ fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64
     }
 }
 
+/// MEMORY_SUPPLY's SUPPLY_TAKE_DIRTY (j79-shared-1): the first dirty page
+/// of the FILE object `object` at or after page `from`, taken - its mark
+/// cleared and the page Evicting, under the pages' lock
+/// (`Paged::begin_clean`), so touchers wait; then taken out of every
+/// mapping of it, each process's CPUs told before `unmap_paged` returns,
+/// so no CPU can write it any more; only then its bytes copied into
+/// `out` (a page) and the page Present again. A write before the copy is
+/// in the copy; a write after it faults (no entry is left), finds the
+/// page clean and marks it. The mappings are looked at after the page
+/// became Evicting: one made since did not map it (it was Evicting), and
+/// one made before was noted before it mapped anything (`mapped_at`).
+/// Answers abi::pager's (what, page, sent): TAKEN, NONE or MOVING, the
+/// page's number, and the object's count of STOREs and DROPs sent.
+pub fn take_dirty(object: &Arc<MemoryObject>, from: u64, out: &mut [u8]) -> (u64, u64, u32) {
+    let Some(paged) = object.pager() else { return (abi::pager::NONE, 0, 0) };
+    let (found, sent) = paged.begin_clean(from);
+    match found {
+        Some((n, crate::memory_object::Clean::Taken(frame))) => {
+            let (mappings, _) = paged.mappings();
+            for (holder, start) in &mappings {
+                unmap_paged(holder, object, *start, n, frame);
+            }
+            // SAFETY: the page's frame, through the direct map: Evicting,
+            // so neither reclaim nor anyone else frees or maps it until
+            // `end_clean`, and no entry for it is left in any mapping, so
+            // nothing writes it while it is read. `object` holds it.
+            let bytes = unsafe { core::slice::from_raw_parts(phys_to_virt(frame).as_ptr::<u8>(), PAGE_SIZE as usize) };
+            let length = out.len().min(bytes.len());
+            out[..length].copy_from_slice(&bytes[..length]);
+            paged.end_clean(n);
+            (abi::pager::TAKEN, n, sent)
+        }
+        Some((n, crate::memory_object::Clean::Moving)) => (abi::pager::MOVING, n, sent),
+        _ => (abi::pager::NONE, 0, sent),
+    }
+}
+
 /// A fill's step 2 and 3 (K92, k92-objects-1; `kernel64::memory::paged`
 /// says why, in this order): page `n` of `object` is Filling, its frame
 /// not shown to anyone; the shared zero page is taken out of every
@@ -1611,6 +1651,25 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
                 let touch = pages.touch(n, writes, Entry::of(found, zero));
                 let done = match touch {
                     Touch::Map(frame) => mm::with_frames(|frames| tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames)).is_ok(),
+                    // A FILE object's clean page (j79-shared-1): read-only,
+                    // so its first write faults and marks it.
+                    Touch::MapClean(frame) => {
+                        let flags = flags.without(Flags::WRITABLE);
+                        mm::with_frames(|frames| tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames)).is_ok()
+                    }
+                    // Its first write: marked dirty (under the lock, in
+                    // `touch`), and the read-only entry made writable.
+                    // The same frame with more rights: a CPU that still
+                    // remembers it read-only faults once more and comes
+                    // back here, so no other CPU is told.
+                    Touch::Upgrade(frame) => {
+                        tables.unmap(VirtAddr::new(page));
+                        mmu::flush(page);
+                        // Its tables are there: this takes no frame.
+                        let _ = mm::with_frames(|frames| tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames));
+                        mmu::commit_mappings();
+                        true
+                    }
                     // Never WRITABLE, never OWNED (`flags` has no OWNED):
                     // a write faults, and nothing frees it (K92).
                     Touch::MapZero => {
@@ -1635,7 +1694,7 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
             if !done {
                 return Some(Fault::NoMemory); // no frame for a page table
             }
-            if matches!(touch, Touch::Map(_) | Touch::MapZero) {
+            if matches!(touch, Touch::Map(_) | Touch::MapZero | Touch::MapClean(_)) {
                 // A page where there was none: on RISC-V only this hart
                 // is fenced; another that remembered it missing takes
                 // one spurious fault (rv-fill-fence-1).
@@ -1645,7 +1704,7 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
         };
         // The locks let go.
         match touch {
-            Touch::Map(_) | Touch::Done => return Some(Fault::Filled),
+            Touch::Map(_) | Touch::MapClean(_) | Touch::Upgrade(_) | Touch::Done => return Some(Fault::Filled),
             Touch::MapZero => {
                 zero_page_said(ZERO_PAGE_READS.fetch_add(1, Ordering::Relaxed) + 1);
                 return Some(Fault::Filled);
@@ -4363,6 +4422,27 @@ impl From<Error> for Refused {
 /// `pager` false: a page of a paged object not in memory is refused
 /// (`Refused::Paged`) rather than its pager asked, which waits.
 fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Refused> {
+    // A write to a FILE object's page its pager took back after the fault
+    // below marked it (j79-shared-1): `user_page` says Paged, and the
+    // fault runs again - `work` only runs once, on success.
+    let mut work = Some(work);
+    let mut tries = 0;
+    loop {
+        let result = user_pages_once(pointer, length, write, pager, &mut work);
+        match result {
+            Err(Refused::Paged) if pager && write && tries < FILE_PAGE_TRIES => {
+                tries += 1;
+                crate::threads::yield_now();
+            }
+            Err(Refused::Paged) if pager => return Err(Refused::Error(Error::BadAddress)),
+            result => return result,
+        }
+    }
+}
+
+/// One go of `user_pages`: `work` taken and run only if every page was
+/// found.
+fn user_pages_once<R>(pointer: u64, length: u64, write: bool, pager: bool, work: &mut Option<impl FnOnce(&[(u64, usize)]) -> R>) -> Result<R, Refused> {
     let end = pointer.checked_add(length).ok_or(Error::BadAddress)?;
     if end > abi::USER_END {
         return Err(Refused::Error(Error::BadAddress));
@@ -4404,13 +4484,20 @@ fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl
         }
     }
     let mut shoot = false;
-    let result = user_pages_locked(&process, pointer, end, write, &mut shoot, work);
+    let result = user_pages_locked(&process, pointer, end, write, &mut shoot, |pieces| work.take().map(|work| work(pieces)));
     // A zero page written (K92): every CPU forgets it, after the locks.
     if shoot {
         crate::tlb::shootdown(&process, pointer..end);
     }
-    result
+    // `work` runs once: taken only on a whole success.
+    result.and_then(|done| done.ok_or(Refused::Error(Error::BadAddress)))
 }
+
+/// How many times `user_pages` brings a FILE object's pages in again
+/// when its pager took one back between the fault and the look
+/// (j79-shared-1): each time needs the pager to have run in between, so
+/// a few are plenty; past them the call fails (BadAddress), as before.
+const FILE_PAGE_TRIES: u32 = 64;
 
 /// `with_user_pages`' work, with the process's locks held.
 fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: bool, shoot: &mut bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Refused> {
@@ -4470,9 +4557,24 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
         },
     };
     if !translation.flags.contains(needed) {
+        // A FILE object's clean page, read-only in a mapping that may
+        // write it (j79-shared-1): not the caller's to write through the
+        // direct map unmarked. Its fault marks it first - `user_pages`
+        // brings it in so before it looks, and looks again if its pager
+        // took it back meanwhile; a caller that does not wait
+        // (`writable_now`, `copy_between`) is told to.
+        if write && writable_file_page(mappings, address) {
+            return Err(Refused::Paged);
+        }
         return Err(Refused::Error(Error::BadAddress));
     }
     Ok(translation.physical.as_u64())
+}
+
+/// Whether `address` is in a writable shared mapping of a FILE object
+/// (j79-shared-1), whose pages are mapped read-only until written.
+fn writable_file_page(mappings: &Regions<Mapping>, address: u64) -> bool {
+    matches!(mappings.find(address), Some((_, Mapping::Object(mapping))) if mapping.writable && !mapping.private && mapping.object.pager().is_some_and(|paged| paged.file))
 }
 
 /// Whether `address` is in a mapping of a paged object (K88), whose

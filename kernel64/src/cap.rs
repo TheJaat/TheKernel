@@ -342,10 +342,30 @@ mod tests {
         let powered = t.insert("system", Rights(ALL | POWER)).unwrap();
         assert_eq!(t.get(powered, Rights(POWER)), Ok(&"system"));
         // Its holder may pass it on, or a copy without it.
-        let passed = t.duplicate(powered, Rights(KNOWN)).unwrap();
+        let passed = t.duplicate(powered, Rights(ALL | POWER)).unwrap();
         assert_eq!(t.get(passed, Rights(POWER)), Ok(&"system"));
         let narrowed = t.duplicate(powered, Rights(ALL)).unwrap();
         assert_eq!(t.get(narrowed, Rights(POWER)), Err(Error::AccessDenied));
+    }
+
+    #[test]
+    fn the_pager_right_is_not_in_all_and_a_mapping_handle_never_gets_it() {
+        // j79-shared-1: a FILE object's maker holds ALL | PAGER; the
+        // handles it hands to programs that map the file are copies
+        // without PAGER, and nothing they do makes one with it.
+        let mut t = table();
+        assert_eq!(ALL & PAGER, 0);
+        assert_eq!(KNOWN & PAGER, PAGER, "a duplicate may keep it");
+        let maker = t.insert("file object", Rights(ALL | PAGER)).unwrap();
+        let pager = t.duplicate(maker, Rights(WRITE | PAGER)).unwrap();
+        assert_eq!(t.get(pager, Rights(WRITE | PAGER)), Ok(&"file object"));
+        let mapping = t.duplicate(maker, Rights(READ | WRITE | DUPLICATE | TRANSFER)).unwrap();
+        assert_eq!(t.get(mapping, Rights(PAGER)), Err(Error::AccessDenied));
+        for asked in [PAGER, READ | PAGER, KNOWN, ALL | PAGER] {
+            assert_eq!(t.duplicate(mapping, Rights(asked)), Err(Error::AccessDenied), "{asked:#x}");
+        }
+        let all = t.insert("file object", Rights::ALL).unwrap();
+        assert_eq!(t.get(all, Rights(PAGER)), Err(Error::AccessDenied), "ALL carries PAGER");
     }
 
     #[test]
