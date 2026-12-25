@@ -69,7 +69,11 @@ has '^pagecheck: memory short after [0-9]+ MiB taken; [1-9][0-9]* pages given ba
 # after it (evict-race-1): read through, every byte is the pager's.
 has '^pagecheck: [1-9][0-9]* mappings made and read whole while memory was short; every byte as the pager gave it$' \
     "a mapping made during an eviction read a page the kernel had freed"
-has '^swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0-9]+ ticks; every page as written$' "swap memory was not read back as written"
+# The pages are the machine's: 40960 of 4 KiB, 10240 of 16, 2560 of 64
+# (PAGE_KIB, given by the Makefile's A64_PAGES; k161-pagesize-2).
+PAGE_KIB=${PAGE_KIB:-4}
+SWAP_PAGES=$((160 * 1024 / PAGE_KIB))
+has "^swapcheck: 160 MiB of swap memory: $SWAP_PAGES pages written and read back in [0-9]+ ticks; every page as written\$" "swap memory was not read back as written"
 # The second, in the background: its line may follow the prompt. Ended
 # by memd instead, it is said so, with whom memd ended it for (its line
 # names who waited, swap-restart-1): not the same failure as pages read
@@ -77,7 +81,7 @@ has '^swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0
 if grep -aq '"swapcheck" killed: out of memory' "$LOG.text"; then
     fail "a swapcheck was ended for want of memory, across the file service's restart (swapd-keep-1): $(grep -a '\[memd\] no memory left' "$LOG.text" | head -1)"
 fi
-[ "$(grep -acE '(^|> )swapcheck: 160 MiB of swap memory: 40960 pages written and read back in [0-9]+ ticks; every page as written$' "$LOG.text")" -eq 2 ] \
+[ "$(grep -acE "(^|> )swapcheck: 160 MiB of swap memory: $SWAP_PAGES pages written and read back in [0-9]+ ticks; every page as written\$" "$LOG.text")" -eq 2 ] \
     || fail "swap memory was not read back as written across the file service's restart (swapd-keep-1)"
 has '\[init\] fs ended with code -?[0-9]+ - restarting it' "the file service was not restarted during the second swapcheck"
 grep -aq '\[swapd\] .*pages not kept\|could not be read back: zeros' "$LOG.text" && fail "swapd forgot pages, or gave zeros for one it had kept"
@@ -91,7 +95,7 @@ has '\[swapd\] ready: .*each page encrypted with a key made at boot' "swapd did 
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 "$TFSTOOL" get "$DISK" var/swap > "$LOG.swap" 2>/dev/null || fail "no /var/swap on the disk after the boot"
-pages=$(($(wc -c < "$LOG.swap") / 4096))
+pages=$(($(wc -c < "$LOG.swap") / (PAGE_KIB * 1024)))
 [ "$pages" -gt 0 ] || fail "/var/swap is empty: no page was written, so nothing showed whether they are encrypted"
 plain=$(python3 -I -c 'import sys; print(open(sys.argv[1], "rb").read().count(b"WSPAWS"))' "$LOG.swap")
 [ "$plain" -eq 0 ] || fail "/var/swap holds $plain of swapcheck's markers as they were written: its pages are not encrypted"

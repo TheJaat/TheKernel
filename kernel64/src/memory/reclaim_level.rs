@@ -56,8 +56,11 @@
 
 use crate::memory::addr::PAGE_SIZE;
 
-/// Frames above the swap level that a reclaim aims for.
-pub const ABOVE: usize = 256;
+/// Frames above the swap level that a reclaim aims for: 1 MiB, in the
+/// kernel's pages - 256 of 4 KiB, as the user's choice was measured at.
+/// It was 256 pages whatever their size, 16 MiB with 64 KiB pages
+/// (k161-pagesize-2; joined here with swap-stall-1's move of ABOVE).
+pub const ABOVE: usize = ((1u64 << 20) / PAGE_SIZE) as usize;
 
 /// The least margin between 2 x reserve and the swap level: 4 MiB of
 /// frames (above).

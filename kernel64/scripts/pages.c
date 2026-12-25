@@ -38,7 +38,10 @@
 
 extern char **environ;
 
-#define P 4096L
+/* The machine's page: sysconf's, set first thing in main
+ * (k161-pagesize-2). It was 4096: with 16 or 64 KiB pages every
+ * mprotect and madvise below was off a page's start (EINVAL). */
+static long P = 4096;
 #define MIB (1024L * 1024)
 
 uint64_t __taaj_memory_used(void);
@@ -108,7 +111,7 @@ static void protect_checks(void)
     check(mprotect(p + 3 * P, P, PROT_NONE) == 0, "a page out of reach");
     check(faults(p + 3 * P, 0), "reading it faults");
     check(faults(p + 3 * P + 100, 1), "writing it faults");
-    check(!faults(p + 2 * P + 4095, 0) && !faults(p + 4 * P, 1), "its neighbours do not");
+    check(!faults(p + 3 * P - 1, 0) && !faults(p + 4 * P, 1), "its neighbours do not");
     char buffer[16];
     errno = 0;
     check(getrandom(p + 3 * P, 16, 0) == -1 && errno == EFAULT, "a system call refuses it (EFAULT)");
@@ -211,7 +214,10 @@ static void zero_checks(void)
     long before = used();
     check(all(m, size, 0), "read before written: zeros");
     long looked = used();
-    check(looked - before < 64 * 1024, "reading 16 MiB took no frames, only page tables");
+    /* The page tables for 16 MiB: 8 or 9 of 4 KiB, 2 of 16 KiB, 2 of 64
+     * KiB - under 16 pages at any size (k161-pagesize-2: 64 KiB at 4 KiB
+     * pages, as before). */
+    check(looked - before < 16 * P, "reading 16 MiB took no frames, only page tables");
     m[5 * P + 7] = 'z';
     check(used() - looked == P && m[5 * P + 7] == 'z' && all(m + 4 * P, P, 0) && all(m + 6 * P, P, 0),
           "a write gives its page alone a frame; its neighbours still read zeros");
@@ -549,20 +555,25 @@ static int map_copy(void)
 }
 
 /* Initialised data over three pages, which a program started from a
- * sealed file shares with it until it writes them (K87). */
-static char cow_data[3 * 4096] = {'c', 'o', 'w'};
+ * sealed file shares with it until it writes them (K87). Three of the
+ * largest page, on a boundary of one (k161-pagesize-2): the loader
+ * shares only pages wholly the file's, and three 4 KiB pages lay inside
+ * one or two 16 or 64 KiB pages shared with other data and .bss - every
+ * one copied at the start, and the first write cost nothing. */
+#define COW_PAGE 65536
+static char cow_data[3 * COW_PAGE] __attribute__((aligned(COW_PAGE))) = {'c', 'o', 'w'};
 
 /* The child of K87's check: writes the data, a page at a time; then
  * read()s a file into it. Exits 0 if all held. */
 static int cow(void)
 {
     long before = used();
-    int right = cow_data[0] == 'c' && cow_data[2] == 'w' && cow_data[4096] == 0;
+    int right = cow_data[0] == 'c' && cow_data[2] == 'w' && cow_data[P] == 0;
     cow_data[0] = 'C';
     long after_one = used();
-    cow_data[4096] = 'D';
-    cow_data[2 * 4096 + 5] = 'E';
-    right = right && cow_data[0] == 'C' && cow_data[1] == 'o' && cow_data[4096] == 'D' && cow_data[2 * 4096 + 5] == 'E';
+    cow_data[P] = 'D';
+    cow_data[2 * P + 5] = 'E';
+    right = right && cow_data[0] == 'C' && cow_data[1] == 'o' && cow_data[P] == 'D' && cow_data[2 * P + 5] == 'E';
     int fd = open("p.cow", O_RDONLY);
     right = right && fd >= 0 && read(fd, cow_data + 100, 5) == 5 && memcmp(cow_data + 100, "fresh", 5) == 0;
     if (fd >= 0)
@@ -603,10 +614,16 @@ static int count_segments(struct dl_phdr_info *info, size_t size, void *unused)
  * read - has the file's pages as its code and constants, not copies. The
  * shell seals too now, so this one is no unshared copy to compare with;
  * the child is measured against its own program headers instead. What it
- * holds at the start of main is within 16 pages of its writable pages
+ * holds at the start of main is within 64 KiB (SHARE_SLACK) of its writable pages
  * (they are counted when it starts, so the comparison means something;
  * not every last one - night-c1: 1616 KiB held, 1620 writable), and at
- * least 16 pages under what a copy of every segment would hold. */
+ * least 64 KiB under what a copy of every segment would hold. */
+/* The slack of those comparisons: 16 pages of 4 KiB. In bytes, not
+ * pages (k161-pagesize-2): with 64 KiB pages 16 pages were 1 MiB, more
+ * than the program's whole code (7 pages, 448 KiB), and the check said
+ * "nothing to measure sharing by". */
+#define SHARE_SLACK (16 * 4096L)
+
 static void sharing_checks(void)
 {
     unlink("p.used");
@@ -629,21 +646,25 @@ static void sharing_checks(void)
            " the program's segments: %lu KiB writable, %lu KiB code and constants\n",
            (unsigned long)(used_at_start / 1024), child_used / 1024, writable_pages * P / 1024,
            readonly_pages * P / 1024);
-    unsigned long writable = writable_pages * P;
+    /* Less cow_data: initialised and never written by this child, it is
+     * the file's pages, shared and not counted (K87) - 192 KiB since it
+     * is three of the largest page (k161-pagesize-2). */
+    unsigned long writable = writable_pages * P - sizeof cow_data;
     if (!ran || child_used == 0)
         printf("pages: the child started by posix_spawn did not run or did not say what it held\n");
-    else if (readonly_pages < 16)
+    else if (readonly_pages * P < SHARE_SLACK)
         printf("pages: only %lu pages of code and constants in the program headers: nothing to measure sharing by\n",
                readonly_pages);
-    else if (child_used + 16 * P < writable)
-        printf("pages: the child held %lu KiB, more than 16 pages under its %lu KiB writable (by %lu KiB):"
+    else if (child_used + SHARE_SLACK < writable)
+        printf("pages: the child held %lu KiB, more than 64 KiB under its %lu KiB writable (by %lu KiB):"
                " its data is not counted at the start, so the sharing cannot be measured\n",
                child_used / 1024, writable / 1024, (writable - child_used) / 1024);
-    else if (child_used + 16 * P > copy)
-        printf("pages: the child held %lu KiB, not 16 pages under a copy of every segment, %lu KiB (%lu KiB too many):"
+    else if (child_used + SHARE_SLACK > copy)
+        printf("pages: the child held %lu KiB, not 64 KiB under a copy of every segment, %lu KiB (%lu KiB too many):"
                " its code is not shared\n",
-               child_used / 1024, copy / 1024, (child_used + 16 * P - copy) / 1024);
-    check(ran && child_used > 0 && readonly_pages >= 16 && child_used + 16 * P >= writable && child_used + 16 * P <= copy,
+               child_used / 1024, copy / 1024, (child_used + SHARE_SLACK - copy) / 1024);
+    check(ran && child_used > 0 && readonly_pages * P >= SHARE_SLACK && child_used + SHARE_SLACK >= writable
+              && child_used + SHARE_SLACK <= copy,
           "a child from a sealed file has its code shared with it");
     unlink("p.used");
 
@@ -685,6 +706,7 @@ static int exit_shared(void)
 int main(int argc, char **argv)
 {
     used_at_start = __taaj_memory_used();
+    P = sysconf(_SC_PAGESIZE);
     if (argc > 1 && strcmp(argv[1], "exit-shared") == 0)
         return exit_shared();
     if (argc > 1 && strcmp(argv[1], "used") == 0)

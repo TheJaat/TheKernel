@@ -1659,7 +1659,9 @@ pub const SIGNAL_STACK_MIN: u64 = 4096;
 /// A program's main stack (the kernel's elf.rs and process.rs; libc's
 /// pthread_getattr_np reads it from here): it ends just below `TOP`, and
 /// is `DEFAULT` bytes, or what the program's PT_GNU_STACK header asks
-/// for - at least `MIN` and at most `MAX`, rounded up to whole pages.
+/// for - at least `MIN` and at most `MAX`, rounded up to whole pages:
+/// `size` rounds to the smallest page; the kernel and libc then round
+/// that up to the machine's page (k161-pagesize-2).
 pub mod stack {
     /// `user_space::NATIVE.stack_top`: 128 TiB less 64 KiB on the PC,
     /// AArch64 and LoongArch; 256 GiB less 64 KiB on RISC-V 64
@@ -3197,6 +3199,45 @@ pub const RESERVE_MAX: u64 = 64 << 30;
 /// run time (`call::PAGE_SIZE`, K161): it may be bigger (AArch64's 16
 /// and 64 KiB pages).
 pub const PAGE_SIZE_MIN: u64 = 4096;
+/// The largest page of any CPU TheTaaJ runs on: AArch64's 64 KiB
+/// granule (K161, K205). What is laid out so that no two things share a
+/// page of any size (imaged's libraries) is this far apart.
+pub const PAGE_SIZE_MAX: u64 = 64 << 10;
+
+/// The page size a program takes from `call::PAGE_SIZE`'s raw answer
+/// (K161): the kernel's, if it is one a page can be - a power of two
+/// from PAGE_SIZE_MIN to PAGE_SIZE_MAX; PAGE_SIZE_MIN for a kernel older
+/// than the call (UnknownCall) or any other answer. The one place a
+/// program's runtime reads it (`taaj::page_size`), so that libc's
+/// sysconf, getpagesize and AT_PAGESZ and every rounding to a page
+/// agree, and none is ever 0 or not a power of two (a mask of `size -
+/// 1` would then be wrong).
+pub fn page_size_from(raw: u64) -> u64 {
+    match decode(raw) {
+        Ok(size) if size.is_power_of_two() && (PAGE_SIZE_MIN..=PAGE_SIZE_MAX).contains(&size) => size,
+        _ => PAGE_SIZE_MIN,
+    }
+}
+
+#[cfg(test)]
+mod page_size_tests {
+    use super::{encode, page_size_from, Error, PAGE_SIZE_MAX, PAGE_SIZE_MIN};
+
+    /// Each page size a kernel may run with is taken as it is; an older
+    /// kernel, an error or a size no page can be is PAGE_SIZE_MIN.
+    #[test]
+    fn the_kernels_answer_or_the_smallest() {
+        for size in [4096, 16 << 10, 64 << 10] {
+            assert_eq!(page_size_from(encode(Ok(size))), size, "{size}");
+        }
+        assert_eq!(PAGE_SIZE_MAX, 64 << 10);
+        assert_eq!(page_size_from(encode(Err(Error::UnknownCall))), PAGE_SIZE_MIN, "a kernel without the call");
+        assert_eq!(page_size_from(encode(Err(Error::InvalidArgument))), PAGE_SIZE_MIN);
+        for nonsense in [0, 1, 2048, 4097, 12 << 10, 128 << 10, 1 << 40, i64::MAX as u64] {
+            assert_eq!(page_size_from(encode(Ok(nonsense))), PAGE_SIZE_MIN, "{nonsense}");
+        }
+    }
+}
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
@@ -4946,7 +4987,7 @@ pub struct MmioDeviceInfo {
     pub version: u32,
     /// Where the registers are in physical memory, and how many bytes.
     /// The registers handle maps whole pages, so in the mapping they
-    /// begin `registers % 4096` bytes in.
+    /// begin `offset_in_page(page_size)` bytes in.
     pub registers: u64,
     pub registers_size: u32,
     /// As in `PciDeviceInfo`.
@@ -4960,9 +5001,16 @@ pub struct MmioDeviceInfo {
 impl MmioDeviceInfo {
     pub const SIZE: usize = 37;
 
-    /// Where the registers begin in a mapping of the registers handle.
-    pub const fn offset_in_page(&self) -> usize {
-        (self.registers % 4096) as usize
+    /// Where the registers begin in a mapping of the registers handle:
+    /// the kernel maps the machine's page they are in, so the offset is
+    /// in that page - `page_size` is the program's `taaj::page_size()`.
+    /// It was `% 4096`: with 16 KiB pages QEMU's virt places at
+    /// 0xa003e00 are 0x3e00 into their page, not 0xe00, and blk read
+    /// another place's registers (k161-pagesize-2). A `page_size` that
+    /// is no power of two is the smallest page's (`page_size_from`'s rule).
+    pub const fn offset_in_page(&self, page_size: u64) -> usize {
+        let page = if page_size.is_power_of_two() { page_size } else { PAGE_SIZE_MIN };
+        (self.registers & (page - 1)) as usize
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -7804,7 +7852,16 @@ mod tests {
         };
         let bytes = info.to_bytes();
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes), Some(info));
-        assert_eq!(info.offset_in_page(), 0xe00);
+        assert_eq!(info.offset_in_page(4096), 0xe00);
+        // In the machine's page: 16 and 64 KiB (k161-pagesize-2).
+        assert_eq!(info.offset_in_page(16384), 0x3e00);
+        assert_eq!(info.offset_in_page(65536), 0x3e00);
+        let high = MmioDeviceInfo { registers: 0x0a01_7200, ..info };
+        assert_eq!(high.offset_in_page(4096), 0x200);
+        assert_eq!(high.offset_in_page(16384), 0x3200);
+        assert_eq!(high.offset_in_page(65536), 0x7200);
+        assert_eq!(high.offset_in_page(0), 0x200);
+        assert_eq!(high.offset_in_page(12288), 0x200);
         // A wrong length is no description at all - and a PCI one is a
         // wrong length, which is how a driver tells the two apart.
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes[..36]), None);
