@@ -190,6 +190,7 @@ pub const fn instruction_length(low: u16) -> u64 {
 
 pub mod aia;
 pub mod asid;
+pub mod cbom;
 pub mod fp;
 pub mod harts;
 pub mod spurious;

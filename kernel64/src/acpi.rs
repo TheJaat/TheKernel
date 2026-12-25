@@ -315,6 +315,25 @@ impl Madt {
     }
 }
 
+/// How a wired input of the PC's I/O APICs signals, for a line asked
+/// for by its global system interrupt alone (`InterruptController::
+/// wired`, K165, k165-1): what the MADT says of that GSI where one of
+/// `routes` (the sixteen ISA IRQs' routes, `Madt::isa_route`) was
+/// overridden to it - the firmware's word beats the caller's - and
+/// otherwise the caller's `edge` with the polarity that goes with it on
+/// a PC: an edge active high (ISA's way), a level active low (PCI's,
+/// PCI-to-PCI interrupt pins are level and active low). A route left as
+/// the default (IRQ n at GSI n, edge, active high) says nothing more
+/// than the caller would, and is not taken over its `edge`.
+pub fn wired_signal(routes: &[IsaRoute], gsi: u32, edge: bool) -> (Trigger, Polarity) {
+    let default = |route: &IsaRoute| route.gsi == u32::from(route.irq) && route.polarity == Polarity::ActiveHigh && route.trigger == Trigger::Edge;
+    match routes.iter().find(|route| route.gsi == gsi && !default(route)) {
+        Some(route) => (route.trigger, route.polarity),
+        None if edge => (Trigger::Edge, Polarity::ActiveHigh),
+        None => (Trigger::Level, Polarity::ActiveLow),
+    }
+}
+
 // ---- the FADT ---------------------------------------------------------
 
 /// What the FADT (signature "FACP", the "fixed ACPI description table")
@@ -525,6 +544,28 @@ impl Fadt {
 
 #[cfg(test)]
 mod tests {
+    /// k165-1: the MADT's word on a GSI beats the caller's; elsewhere
+    /// an edge is ISA's (high), a level PCI's (low).
+    #[test]
+    fn a_wired_gsi_signals_as_the_madt_says_or_as_asked() {
+        use super::{wired_signal, IsaRoute, Polarity, Trigger};
+        let route = |irq: u8, gsi: u32, polarity, trigger| IsaRoute { irq, gsi, polarity, trigger };
+        let routes = [
+            route(0, 2, Polarity::ActiveHigh, Trigger::Edge),  // the timer moved: an override
+            route(4, 4, Polarity::ActiveHigh, Trigger::Edge),  // left as it was
+            route(9, 9, Polarity::ActiveLow, Trigger::Level),  // the SCI, a real PC's
+            route(10, 10, Polarity::ActiveHigh, Trigger::Level), // QEMU's PCI links
+        ];
+        assert_eq!(wired_signal(&routes, 9, true), (Trigger::Level, Polarity::ActiveLow), "the MADT's override, not the caller's edge");
+        assert_eq!(wired_signal(&routes, 10, false), (Trigger::Level, Polarity::ActiveHigh), "an override's polarity kept");
+        assert_eq!(wired_signal(&routes, 2, false), (Trigger::Edge, Polarity::ActiveHigh), "moved to GSI 2: its route's");
+        assert_eq!(wired_signal(&routes, 4, false), (Trigger::Level, Polarity::ActiveLow), "a default route says nothing");
+        assert_eq!(wired_signal(&routes, 4, true), (Trigger::Edge, Polarity::ActiveHigh));
+        assert_eq!(wired_signal(&routes, 16, false), (Trigger::Level, Polarity::ActiveLow), "a PCI pin's GSI");
+        assert_eq!(wired_signal(&routes, 16, true), (Trigger::Edge, Polarity::ActiveHigh));
+        assert_eq!(wired_signal(&[], 0, true), (Trigger::Edge, Polarity::ActiveHigh), "no MADT routes");
+    }
+
     use super::*;
 
     /// Fake physical memory: a buffer, with physical address = offset.

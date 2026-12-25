@@ -317,13 +317,36 @@ pub struct Interrupts {
     pub sstc: bool,
 }
 
-/// Caches and devices: QEMU's `virt` devices see the caches (the tree
-/// says `dma-coherent`), so a fence that orders memory before the
-/// device is told is enough. A machine whose devices do not would need
-/// Zicbom's cache-block instructions here.
-pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {
+/// Makes `length` bytes at `virt` (the direct map) agree between the
+/// caches and memory, for a device that does not see the caches (K164,
+/// K206): with Zicbom (`kernel64::riscv64::cbom`), each block written
+/// back (`cbo.clean`) before the device reads, written back and
+/// forgotten (`cbo.flush`) around its writing. A fence before, so that
+/// the CPU's stores come first, and one after - devices' accesses
+/// included - so that the device's access comes after.
+///
+/// Without Zicbom (or before boot has read the tree) the fences alone:
+/// right for a device that sees the caches, which every device of
+/// QEMU's `virt` does; a board whose devices do not and whose harts
+/// lack Zicbom cannot be served correctly, and `device.rs` says so.
+pub fn dma_sync(virt: u64, length: u64, to_device: bool) {
     // SAFETY: a fence only.
     unsafe { asm!("fence rw, rw", options(nostack, preserves_flags)) };
+    let block = kernel64::riscv64::cbom::block();
+    for at in kernel64::riscv64::cbom::blocks(virt, length, block) {
+        // SAFETY: cache maintenance by address on memory the kernel
+        // maps (the direct map); it changes no data. Only run when the
+        // tree said this hart has Zicbom (`cbom::set_block`).
+        unsafe {
+            if to_device {
+                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::CLEAN_A0, in("a0") at, options(nostack, preserves_flags));
+            } else {
+                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::FLUSH_A0, in("a0") at, options(nostack, preserves_flags));
+            }
+        }
+    }
+    // SAFETY: a fence only.
+    unsafe { asm!("fence iorw, iorw", options(nostack, preserves_flags)) };
 }
 
 /// Sets up the PLIC (or the AIA, rv-aia-1) and the timer the tree describes; also the test

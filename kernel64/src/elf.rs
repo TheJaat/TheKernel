@@ -1,5 +1,5 @@
-//! Reading user programs: ELF64 executables, at a fixed address or
-//! position-independent.
+//! Reading user programs: ELF64 executables (and ELF32 ones for i686,
+//! k175-3), at a fixed address or position-independent.
 //!
 //! A program file is untrusted input, possibly broken, possibly hostile,
 //! so every number in it is checked before it is used: offsets stay
@@ -33,6 +33,26 @@
 //! no shared libraries. As the kernel writes them, even pointers in a
 //! read-only segment (`.init_array`, vtables) are fixed and stay
 //! read-only.
+//!
+//! The file is read in its own byte order (EI_DATA), which must be its
+//! machine's: s390x and SPARC V9 are big-endian, the others
+//! little-endian (K172, K173). Each machine is described once
+//! (`Machine`): its byte order and how its relocations are written -
+//! RELA with one RELATIVE type, or MIPS64's REL (the addend in the
+//! word) with its local GOT. The machine asked for is a parameter
+//! (`parse_for`); a kernel asks for its own (NATIVE_MACHINE), so it
+//! refuses another CPU's program, whatever its byte order.
+//!
+//! A machine also has its class (EI_CLASS): ELF64 for the 64-bit CPUs,
+//! ELF32 for i686 (K175, k175-3). The two share the format and differ
+//! in where the header's fields are and how wide an address is: a
+//! 52-byte file header, 32-byte program headers, 8-byte .dynamic
+//! entries, and i386's REL relocations - 8-byte entries, one RELATIVE
+//! type (8), the addend in the 4-byte word written over. Everything
+//! read is widened to u64 and checked as before; a 32-bit program must
+//! also end at or below 4 GiB, and its relocations write 4 bytes. A
+//! 32-bit relocation type has 8 bits, so R_TAAJ_IMAGE_BASE has no
+//! ELF32 form: a late image (shlib-8) is 64-bit only for now.
 //!
 //! This only parses and validates; the kernel does the copying and
 //! mapping (process.rs). The file is read through `Source`, so that it
@@ -99,7 +119,8 @@ pub struct Image {
     pub segments: Vec<Segment>,
     /// The stack's size in bytes: a whole number of pages.
     pub stack: u64,
-    /// The program headers, as in the file (56 bytes each): the program
+    /// The program headers, as in the file (56 bytes each; 32 in an ELF32
+    /// file): the program
     /// may ask for them (PROGRAM_HEADERS), to find its thread-local
     /// storage template (PT_TLS) and to answer dl_iterate_phdr. Once
     /// placed, their addresses are where things are, not where they
@@ -126,6 +147,14 @@ pub struct Image {
     /// base of the process's image k, plus this", written once `resolve`
     /// knows the bases. Always empty in a program to start.
     pub foreign: Vec<Foreign>,
+    /// The file's byte order, its machine's: how the headers above are
+    /// read and moved, and how a relocation's bytes are written
+    /// (`ByteOrder::put`).
+    pub byte_order: ByteOrder,
+    /// The file's class, its machine's (k175-3): how wide an address is,
+    /// so how many bytes a relocation writes (`ByteOrder::put`), and how
+    /// the headers above are laid out.
+    pub class: Class,
 }
 
 /// One "base of image k" relocation (R_TAAJ_IMAGE_BASE, shlib-8): 8
@@ -158,6 +187,7 @@ impl Image {
     pub fn place(&mut self, base: u64, user_end: u64) -> Result<(), ElfError> {
         debug_assert!(self.movable && base.is_multiple_of(self.align));
         let span = self.span();
+        let user_end = user_end.min(self.class.address_end());
         if base < LOWEST_ADDRESS || base.checked_add(span.end - span.start).is_none_or(|end| end > user_end) {
             return Err(ElfError::SegmentOutsideUserSpace);
         }
@@ -169,12 +199,15 @@ impl Image {
         for range in &mut self.relro {
             *range = range.start.wrapping_add(delta)..range.end.wrapping_add(delta);
         }
-        for h in self.headers.as_chunks_mut::<56>().0 {
-            // All but the stack's, whose "address" is none.
-            if u32_at(h, 0) != PT_GNU_STACK {
-                for at in [16, 24] {
-                    let moved = u64_at(h, at).wrapping_add(delta);
-                    h[at..at + 8].copy_from_slice(&moved.to_le_bytes());
+        let (order, class) = (self.byte_order, self.class);
+        let layout = class.layout();
+        for h in self.headers.chunks_exact_mut(layout.program_header) {
+            // All but the stack's, whose "address" is none: p_vaddr and
+            // p_paddr.
+            if order.u32(h, 0) != PT_GNU_STACK {
+                for at in [layout.p_vaddr, layout.p_paddr] {
+                    let moved = order.word(class, h, at).wrapping_add(delta);
+                    order.put(class, &mut h[at..], moved);
                 }
             }
         }
@@ -295,7 +328,14 @@ pub enum Page {
 pub enum ElfError {
     TooShort,
     NotElf,
-    Not64BitLittleEndian,
+    /// Not its machine's class (EI_CLASS: ELF64, or ELF32 for i686,
+    /// k175-3), or a class or byte order that is neither (EI_CLASS,
+    /// EI_DATA). Was Not64Bit, when every machine was ELF64.
+    WrongClass,
+    /// Little- or big-endian, but not the order of its machine (K172):
+    /// a file for a little-endian CPU said to be big-endian, or the
+    /// other way round.
+    WrongByteOrder,
     NotExecutable,
     WrongMachine,
     BadProgramHeaders,
@@ -330,41 +370,60 @@ const PT_INTERP: u32 = 3;
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
 const DT_PLTRELSZ: u64 = 2;
+const DT_PLTGOT: u64 = 3;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
+const DT_REL: u64 = 17;
 const DT_RELSZ: u64 = 18;
+const DT_RELENT: u64 = 19;
 const DT_RELRSZ: u64 = 35;
+/// MIPS's: how many GOT entries are local (the module's own addresses,
+/// moved with it, with no relocation of their own), the first GOT
+/// entry that is a symbol's, and how many symbols the table has.
+const DT_MIPS_LOCAL_GOTNO: u64 = 0x7000_000a;
+const DT_MIPS_SYMTABNO: u64 = 0x7000_0011;
+const DT_MIPS_GOTSYM: u64 = 0x7000_0013;
+/// The MIPS GOT's first two entries are the lazy resolver's and the
+/// module pointer: never addresses of the program's own.
+const MIPS_GOT_RESERVED: u64 = 2;
 /// The most .dynamic a program may have: real ones have a few dozen
 /// entries of 16 bytes.
 const DYNAMIC_MAX: u64 = 64 << 10;
-/// "Write the image's address plus the addend": the one relocation a
-/// static PIE needs.
 /// "The base of the process's image k, plus the addend" (shlib-8): k
 /// in the symbol field. TheTaaJ's own, the same on every machine, and
 /// only in a late image (`parse_late`) - imaged writes it where a
 /// library loaded later points into the program or an earlier library.
 pub const R_TAAJ_IMAGE_BASE: u32 = abi::image::R_TAAJ_IMAGE_BASE;
-#[cfg(target_arch = "aarch64")]
-const R_RELATIVE: u32 = 1027;
-/// RISC-V's (K169): R_RISCV_RELATIVE.
-#[cfg(target_arch = "riscv64")]
-const R_RELATIVE: u32 = 3;
-#[cfg(target_arch = "x86_64")]
-const R_RELATIVE: u32 = 8;
-/// LoongArch's (K170): R_LARCH_RELATIVE.
-#[cfg(target_arch = "loongarch64")]
-const R_RELATIVE: u32 = 3;
+/// MIPS64's three types in one entry (n64): REL32 then 64, then none -
+/// "add the load bias to the 64-bit word" - in the entry's last three
+/// bytes, r_type first (byte 15).
+const R_MIPS_NONE: u8 = 0;
+const R_MIPS_REL32: u8 = 3;
+const R_MIPS_64: u8 = 18;
+/// "Write the image's address plus the addend": the one relocation a
+/// static PIE needs, this kernel's.
+#[cfg(test)]
+const R_RELATIVE: u32 = match Machine::of(NATIVE_MACHINE) {
+    Some(Machine { relocations: Relocations::Rela { relative }, .. }) => relative,
+    _ => 0,
+};
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
-/// The "machine" numbers of the CPUs the kernel runs on: which
-/// instructions the file holds.
+/// The "machine" numbers of the CPUs the kernel runs on, or whose
+/// programs it can read (K172, K173): which instructions the file
+/// holds.
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
 pub const EM_RISCV: u16 = 243;
 pub const EM_LOONGARCH: u16 = 258;
+pub const EM_S390: u16 = 22;
+pub const EM_MIPS: u16 = 8;
+pub const EM_SPARCV9: u16 = 43;
+/// i686 (K175): an ELF32 file.
+pub const EM_386: u16 = 3;
 /// RISC-V's e_flags say the float ABI the file was built for (bits 1-2)
 /// and whether it is RV64E, with 16 registers (bit 3). TheTaaJ's
 /// programs are lp64d (hardfloat-1, K169): doubles passed in the FP
@@ -374,6 +433,12 @@ pub const EM_LOONGARCH: u16 = 258;
 const EF_RISCV_FLOAT_ABI: u32 = 0x6;
 const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 0x4;
 const EF_RISCV_RVE: u32 = 0x8;
+/// MIPS's e_flags say the ABI: n64 is an ELF64 file with neither
+/// EF_MIPS_ABI2 (n32) nor an EF_MIPS_ABI value (o32, o64, the EABIs).
+/// TheTaaJ's MIPS programs are n64 (K173); the others pass arguments
+/// and keep pointers differently: refused, as a program for another CPU.
+const EF_MIPS_ABI2: u32 = 0x20;
+const EF_MIPS_ABI: u32 = 0xF000;
 
 /// The machine this kernel was built for. A program for the other one
 /// is a perfectly good ELF file whose first instruction would be
@@ -386,17 +451,203 @@ pub const NATIVE_MACHINE: u16 = EM_RISCV;
 pub const NATIVE_MACHINE: u16 = EM_X86_64;
 #[cfg(target_arch = "loongarch64")]
 pub const NATIVE_MACHINE: u16 = EM_LOONGARCH;
+#[cfg(target_arch = "x86")]
+pub const NATIVE_MACHINE: u16 = EM_386;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
+/// The order of a file's numbers (EI_DATA: 1 little-endian, 2 big).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteOrder {
+    Little,
+    Big,
 }
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+
+impl ByteOrder {
+    fn u16(self, b: &[u8], o: usize) -> u16 {
+        let bytes = [b[o], b[o + 1]];
+        match self {
+            ByteOrder::Little => u16::from_le_bytes(bytes),
+            ByteOrder::Big => u16::from_be_bytes(bytes),
+        }
+    }
+    fn u32(self, b: &[u8], o: usize) -> u32 {
+        let bytes = b[o..o + 4].try_into().unwrap();
+        match self {
+            ByteOrder::Little => u32::from_le_bytes(bytes),
+            ByteOrder::Big => u32::from_be_bytes(bytes),
+        }
+    }
+    fn u64(self, b: &[u8], o: usize) -> u64 {
+        let bytes = b[o..o + 8].try_into().unwrap();
+        match self {
+            ByteOrder::Little => u64::from_le_bytes(bytes),
+            ByteOrder::Big => u64::from_be_bytes(bytes),
+        }
+    }
+    /// `value` as a 64-bit program reads it: 8 bytes.
+    pub fn bytes(self, value: u64) -> [u8; 8] {
+        match self {
+            ByteOrder::Little => value.to_le_bytes(),
+            ByteOrder::Big => value.to_be_bytes(),
+        }
+    }
+    /// An address-wide field at `o`: 4 bytes in an ELF32 file, widened,
+    /// or 8.
+    fn word(self, class: Class, b: &[u8], o: usize) -> u64 {
+        match class {
+            Class::Elf32 => u64::from(self.u32(b, o)),
+            Class::Elf64 => self.u64(b, o),
+        }
+    }
+    /// Writes `value` as a program of `class` reads an address: into the
+    /// first 4 bytes of `out` (the low 32 bits: an ELF32 address is
+    /// counted modulo 4 GiB, as its CPU adds) or the first 8. What a
+    /// relocation writes, and `place` into the headers.
+    pub fn put(self, class: Class, out: &mut [u8], value: u64) {
+        match class {
+            Class::Elf32 => {
+                let value = value as u32;
+                out[..4].copy_from_slice(&match self {
+                    ByteOrder::Little => value.to_le_bytes(),
+                    ByteOrder::Big => value.to_be_bytes(),
+                });
+            }
+            Class::Elf64 => out[..8].copy_from_slice(&self.bytes(value)),
+        }
+    }
 }
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+
+/// A file's class (EI_CLASS: 1 ELF32, 2 ELF64): its machine's, as its
+/// byte order is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Elf32,
+    Elf64,
+}
+
+/// Where a class's fields are: the file header's, a program header's,
+/// and the sizes of a program header and a .dynamic entry.
+struct Layout {
+    /// The file header's least size.
+    header: u64,
+    entry: usize,
+    program_headers_at: usize,
+    flags: usize,
+    program_header_size: usize,
+    program_header_count: usize,
+    program_header: usize,
+    p_flags: usize,
+    p_offset: usize,
+    p_vaddr: usize,
+    p_paddr: usize,
+    p_filesz: usize,
+    p_memsz: usize,
+    p_align: usize,
+    dynamic_entry: usize,
+}
+
+impl Class {
+    /// How many bytes an address takes: 4 or 8.
+    pub const fn word(self) -> u64 {
+        match self {
+            Class::Elf32 => 4,
+            Class::Elf64 => 8,
+        }
+    }
+    /// The end of what a program of this class can address: 4 GiB, or
+    /// all of u64 (the caller's user end is the real limit).
+    pub const fn address_end(self) -> u64 {
+        match self {
+            Class::Elf32 => 1 << 32,
+            Class::Elf64 => u64::MAX,
+        }
+    }
+    const fn layout(self) -> Layout {
+        match self {
+            Class::Elf32 => Layout {
+                header: 52,
+                entry: 24,
+                program_headers_at: 28,
+                flags: 36,
+                program_header_size: 42,
+                program_header_count: 44,
+                program_header: 32,
+                p_offset: 4,
+                p_vaddr: 8,
+                p_paddr: 12,
+                p_filesz: 16,
+                p_memsz: 20,
+                p_flags: 24,
+                p_align: 28,
+                dynamic_entry: 8,
+            },
+            Class::Elf64 => Layout {
+                header: 64,
+                entry: 24,
+                program_headers_at: 32,
+                flags: 48,
+                program_header_size: 54,
+                program_header_count: 56,
+                program_header: 56,
+                p_flags: 4,
+                p_offset: 8,
+                p_vaddr: 16,
+                p_paddr: 24,
+                p_filesz: 32,
+                p_memsz: 40,
+                p_align: 48,
+                dynamic_entry: 16,
+            },
+        }
+    }
+}
+
+/// What the loader must know of a machine's programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Machine {
+    order: ByteOrder,
+    class: Class,
+    relocations: Relocations,
+}
+
+/// How a machine's static PIEs say what to move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relocations {
+    /// DT_RELA, 24-byte entries: RELATIVE ones of this type, the addend
+    /// in the entry. Every CPU's but MIPS's.
+    Rela { relative: u32 },
+    /// MIPS64's (K173): DT_REL, 16-byte entries of REL32/64/NONE, the
+    /// addend in the word itself; and the local GOT, which has no
+    /// relocations, moved all the same.
+    MipsRel,
+    /// DT_REL, entries of two words: RELATIVE ones of this type, the
+    /// addend in the word written over. i386's (k175-3): 8-byte entries,
+    /// r_info's low 8 bits the type and the rest the symbol (none).
+    Rel { relative: u32 },
+}
+
+impl Machine {
+    const fn of(number: u16) -> Option<Machine> {
+        let (order, relocations) = match number {
+            // R_386_RELATIVE (k175-3); the one ELF32 machine.
+            EM_386 => return Some(Machine { order: ByteOrder::Little, class: Class::Elf32, relocations: Relocations::Rel { relative: 8 } }),
+            EM_X86_64 => (ByteOrder::Little, Relocations::Rela { relative: 8 }),
+            EM_AARCH64 => (ByteOrder::Little, Relocations::Rela { relative: 1027 }),
+            // R_RISCV_RELATIVE (K169), R_LARCH_RELATIVE (K170).
+            EM_RISCV | EM_LOONGARCH => (ByteOrder::Little, Relocations::Rela { relative: 3 }),
+            // R_390_RELATIVE (K172).
+            EM_S390 => (ByteOrder::Big, Relocations::Rela { relative: 12 }),
+            // R_SPARC_RELATIVE (K173). lld writes none: its SPARC
+            // programs are fixed-address, with nothing to relocate.
+            EM_SPARCV9 => (ByteOrder::Big, Relocations::Rela { relative: 22 }),
+            // mips64el's (K173). A big-endian MIPS64 has the same number
+            // and is refused for its byte order.
+            EM_MIPS => (ByteOrder::Little, Relocations::MipsRel),
+            _ => return None,
+        };
+        Some(Machine { order, class: Class::Elf64, relocations })
+    }
 }
 
 /// Checks `file` and describes what to load where. Segments must end at
@@ -428,39 +679,65 @@ pub fn parse_late(source: &(impl Source + ?Sized), user_end: u64, images: usize)
 
 fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late: Option<usize>) -> Result<Image, ElfError> {
     let length = source.file_size();
-    if length < 64 {
+    // An ELF32 file header's 52 bytes, at least; an ELF64 one's 64.
+    if length < Class::Elf32.layout().header {
         return Err(ElfError::TooShort);
     }
     // Only the headers are read here, each once, into the kernel's own
     // memory: what is checked is then what is used.
     let mut file = [0u8; 64];
-    source.read(0, &mut file);
+    source.read(0, &mut file[..length.min(64) as usize]);
     if &file[0..4] != b"\x7FELF" {
         return Err(ElfError::NotElf);
     }
-    if file[4] != 2 || file[5] != 1 {
-        return Err(ElfError::Not64BitLittleEndian);
+    let class = match file[4] {
+        1 => Class::Elf32,
+        2 => Class::Elf64,
+        _ => return Err(ElfError::WrongClass),
+    };
+    let order = match file[5] {
+        1 => ByteOrder::Little,
+        2 => ByteOrder::Big,
+        _ => return Err(ElfError::WrongClass),
+    };
+    let layout = class.layout();
+    if length < layout.header {
+        return Err(ElfError::TooShort);
     }
-    let movable = match u16_at(&file, 16) {
+    let movable = match order.u16(&file, 16) {
         ET_EXEC => false,
         ET_DYN => true,
         _ => return Err(ElfError::NotExecutable),
     };
-    if u16_at(&file, 18) != machine {
+    // The machine asked for, which this file must be for, in that
+    // machine's byte order.
+    let described = Machine::of(machine);
+    let Some(described) = described.filter(|_| order.u16(&file, 18) == machine) else {
+        return Err(ElfError::WrongMachine);
+    };
+    if class != described.class {
+        return Err(ElfError::WrongClass);
+    }
+    if order != described.order {
+        return Err(ElfError::WrongByteOrder);
+    }
+    // Nothing of a 32-bit program past 4 GiB, whatever the caller's end.
+    let user_end = user_end.min(class.address_end());
+    let flags = order.u32(&file, layout.flags);
+    if machine == EM_RISCV && (flags & EF_RISCV_FLOAT_ABI != EF_RISCV_FLOAT_ABI_DOUBLE || flags & EF_RISCV_RVE != 0) {
         return Err(ElfError::WrongMachine);
     }
-    let flags = u32_at(&file, 48);
-    if machine == EM_RISCV && (flags & EF_RISCV_FLOAT_ABI != EF_RISCV_FLOAT_ABI_DOUBLE || flags & EF_RISCV_RVE != 0) {
+    if machine == EM_MIPS && flags & (EF_MIPS_ABI2 | EF_MIPS_ABI) != 0 {
         return Err(ElfError::WrongMachine);
     }
     if late.is_some() && !movable {
         return Err(ElfError::NotMovable);
     }
-    let entry = u64_at(&file, 24);
-    let header_offset = u64_at(&file, 32);
-    let header_size = u16_at(&file, 54) as u64;
-    let header_count = u16_at(&file, 56) as u64;
-    if header_size != 56
+    let entry = order.word(class, &file, layout.entry);
+    let header_offset = order.word(class, &file, layout.program_headers_at);
+    let header_size = order.u16(&file, layout.program_header_size) as u64;
+    let header_count = order.u16(&file, layout.program_header_count) as u64;
+    if header_size != layout.program_header as u64
         || header_count > HEADERS_MAX
         || header_offset.checked_add(header_size * header_count).is_none_or(|end| end > length)
     {
@@ -476,33 +753,35 @@ fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late
     // PT_DYNAMIC's place in the file, read once the segments are known.
     let mut dynamic = None;
     let mut relro = Vec::new();
-    for h in headers.as_chunks::<56>().0 {
-        if u32_at(h, 0) == PT_INTERP {
+    let field = |h: &[u8], at: usize| order.word(class, h, at);
+    for h in headers.chunks_exact(layout.program_header) {
+        let kind = order.u32(h, 0);
+        if kind == PT_INTERP {
             return Err(ElfError::NeedsDynamicLinking);
         }
-        if u32_at(h, 0) == PT_DYNAMIC {
-            dynamic = Some((u64_at(h, 8), u64_at(h, 32)));
+        if kind == PT_DYNAMIC {
+            dynamic = Some((field(h, layout.p_offset), field(h, layout.p_filesz)));
             continue;
         }
-        if u32_at(h, 0) == PT_GNU_RELRO {
-            relro.extend(relro_pages(u64_at(h, 16), u64_at(h, 40))?);
+        if kind == PT_GNU_RELRO {
+            relro.extend(relro_pages(field(h, layout.p_vaddr), field(h, layout.p_memsz))?);
             continue;
         }
-        if u32_at(h, 0) == PT_GNU_STACK {
+        if kind == PT_GNU_STACK {
             // Its size, if it has one, is the stack the program wants.
             // abi rounds it to 4 KiB; the kernel maps whole pages of
             // its own size (16 or 64 KiB on some AArch64 builds: K205).
-            stack = abi::stack::size(u64_at(h, 40)).ok_or(ElfError::TooBig)?.next_multiple_of(PAGE);
+            stack = abi::stack::size(field(h, layout.p_memsz)).ok_or(ElfError::TooBig)?.next_multiple_of(PAGE);
             continue;
         }
-        if u32_at(h, 0) != PT_LOAD {
+        if kind != PT_LOAD {
             continue;
         }
-        let flags = u32_at(h, 4);
-        let offset = u64_at(h, 8);
-        let address = u64_at(h, 16);
-        let file_size = u64_at(h, 32);
-        let memory_size = u64_at(h, 40);
+        let flags = order.u32(h, layout.p_flags);
+        let offset = field(h, layout.p_offset);
+        let address = field(h, layout.p_vaddr);
+        let file_size = field(h, layout.p_filesz);
+        let memory_size = field(h, layout.p_memsz);
         if memory_size == 0 {
             continue;
         }
@@ -517,7 +796,7 @@ fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late
         if (!movable && address < LOWEST_ADDRESS) || end > user_end {
             return Err(ElfError::SegmentOutsideUserSpace);
         }
-        let segment_align = u64_at(h, 48).max(1);
+        let segment_align = field(h, layout.p_align).max(1);
         if !segment_align.is_power_of_two() || segment_align > ALIGN_MAX {
             return Err(ElfError::BadAlignment);
         }
@@ -557,10 +836,13 @@ fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late
     // A fixed program's .dynamic, if it has one, is not the kernel's
     // business: it runs where it was linked.
     let (relocations, foreign) = match dynamic {
-        Some((offset, size)) if movable => relocations(source, length, offset, size, &segments, late)?,
+        Some((offset, size)) if movable => {
+            let file = File { source, length, segments: &segments, order, class };
+            relocations(&file, offset, size, late, described.relocations)?
+        }
         _ => (Vec::new(), Vec::new()),
     };
-    Ok(Image { entry, segments, stack, headers, movable, relocations, align, relro, foreign })
+    Ok(Image { entry, segments, stack, headers, movable, relocations, align, relro, foreign, byte_order: order, class })
 }
 
 /// The whole pages of a PT_GNU_RELRO at `address`, `size` bytes: rounded
@@ -571,92 +853,214 @@ fn relro_pages(address: u64, size: u64) -> Result<Option<core::ops::Range<u64>>,
     Ok((start < end).then_some(start..end))
 }
 
+/// A program file being read, its segments known: what reading its
+/// relocations needs.
+struct File<'a, S: Source + ?Sized> {
+    source: &'a S,
+    length: u64,
+    segments: &'a [Segment],
+    order: ByteOrder,
+    class: Class,
+}
+
+impl<S: Source + ?Sized> File<'_, S> {
+    /// Where `size` bytes at `address` are in the file: wholly inside the
+    /// file's part of one segment, or None.
+    fn offset_of(&self, address: u64, size: u64) -> Option<u64> {
+        self.segments
+            .iter()
+            .find(|s| {
+                s.virtual_range.start <= address
+                    && address.checked_add(size).is_some_and(|end| end <= s.virtual_range.start + s.file_range.len() as u64)
+            })
+            .map(|s| s.file_range.start as u64 + (address - s.virtual_range.start))
+    }
+
+    /// The address-wide word at `address` (8 bytes, or 4 in an ELF32
+    /// file), as the file has it - REL addends, MIPS's GOT entries: None
+    /// if the file has no such bytes.
+    fn word(&self, address: u64) -> Option<u64> {
+        let size = self.class.word();
+        let at = self.offset_of(address, size)?;
+        let mut bytes = [0u8; 8];
+        self.source.read(at, &mut bytes[..size as usize]);
+        Some(self.order.word(self.class, &bytes, 0))
+    }
+
+    /// Whether the loader may write a word (8 bytes, or 4 in an ELF32
+    /// file) at `address`: aligned, and
+    /// inside a segment, so never across a page and never outside what
+    /// it maps. In a late image, only in a writable segment: what a
+    /// library loaded later has written in it is data, never its code
+    /// or constants.
+    fn may_write(&self, address: u64, late: bool) -> bool {
+        let size = self.class.word();
+        address.is_multiple_of(size)
+            && self.segments.iter().any(|s| {
+                (!late || s.writable)
+                    && s.virtual_range.start <= address
+                    && address.checked_add(size).is_some_and(|end| end <= s.virtual_range.end)
+            })
+    }
+}
+
 /// The RELATIVE relocations of a movable program, sorted, from its
 /// .dynamic at `offset` (`size` bytes) in the file - and, in a late
 /// image (`late`: the process's image count), its "base of image k"
-/// ones (`parse_late`).
-fn relocations(
-    source: &(impl Source + ?Sized),
-    length: u64,
+/// ones (`parse_late`). On MIPS, its local GOT entries too, each made
+/// a RELATIVE relocation of the value the file has there.
+fn relocations<S: Source + ?Sized>(
+    file: &File<'_, S>,
     offset: u64,
     size: u64,
-    segments: &[Segment],
     late: Option<usize>,
+    kind: Relocations,
 ) -> Result<(Vec<Relocation>, Vec<Foreign>), ElfError> {
-    if size > DYNAMIC_MAX || offset.checked_add(size).is_none_or(|end| end > length) {
+    let (order, class) = (file.order, file.class);
+    if size > DYNAMIC_MAX || offset.checked_add(size).is_none_or(|end| end > file.length) {
         return Err(ElfError::BadRelocations);
     }
     let mut dynamic = alloc::vec![0u8; size as usize];
-    source.read(offset, &mut dynamic);
-    let (mut table, mut table_size, mut entry_size) = (None, 0, 24);
-    for d in dynamic.as_chunks::<16>().0 {
-        let (tag, value) = (u64_at(d, 0), u64_at(d, 8));
+    file.source.read(offset, &mut dynamic);
+    let mips = kind == Relocations::MipsRel;
+    // REL (the addend in the word) or RELA (in the entry).
+    let rel = !matches!(kind, Relocations::Rela { .. });
+    // The table this machine's programs use, and the size of its entries.
+    let entry_wanted = match kind {
+        Relocations::Rela { .. } => 3 * class.word(),
+        Relocations::MipsRel => 16,
+        Relocations::Rel { .. } => 2 * class.word(),
+    };
+    let (mut table, mut table_size, mut entry_size) = (None, 0, entry_wanted);
+    // MIPS's GOT: its address, its local entries, and its symbols.
+    let (mut got, mut local_got, mut got_symbol, mut symbols) = (None, 0, 0, 0);
+    let word = class.word() as usize;
+    for d in dynamic.chunks_exact(class.layout().dynamic_entry) {
+        let (tag, value) = (order.word(class, d, 0), order.word(class, d, word));
         match tag {
             DT_NULL => break,
             DT_NEEDED => return Err(ElfError::NeedsDynamicLinking),
-            DT_RELA => table = Some(value),
-            DT_RELASZ => table_size = value,
-            DT_RELAENT => entry_size = value,
-            // Relocations of the other forms (REL, RELR, the PLT's):
-            // a static PIE linked by lld has only RELA. Refused rather
-            // than left undone.
-            DT_RELSZ | DT_RELRSZ | DT_PLTRELSZ if value != 0 => return Err(ElfError::BadRelocations),
+            DT_RELA if !rel => table = Some(value),
+            DT_RELASZ if !rel => table_size = value,
+            DT_RELAENT if !rel => entry_size = value,
+            DT_REL if rel => table = Some(value),
+            DT_RELSZ if rel => table_size = value,
+            DT_RELENT if rel => entry_size = value,
+            DT_PLTGOT if mips => got = Some(value),
+            DT_MIPS_LOCAL_GOTNO if mips => local_got = value,
+            DT_MIPS_GOTSYM if mips => got_symbol = value,
+            DT_MIPS_SYMTABNO if mips => symbols = value,
+            // Relocations of the other forms (REL or RELA, whichever
+            // the machine does not use; RELR, the PLT's): a static PIE
+            // linked by lld has none. Refused rather than left undone.
+            DT_RELASZ | DT_RELSZ | DT_RELRSZ | DT_PLTRELSZ if value != 0 => return Err(ElfError::BadRelocations),
             _ => {}
         }
     }
-    let Some(table) = table else { return Ok((Vec::new(), Vec::new())) };
-    let count = table_size / 24;
-    if entry_size != 24 || table_size % 24 != 0 || count > RELOCATIONS_MAX {
-        return Err(ElfError::BadRelocations);
-    }
-    // The table is named by its address: find it in the file.
-    let at = segments
-        .iter()
-        .find(|s| {
-            s.virtual_range.start <= table
-                && table.checked_add(table_size).is_some_and(|end| end <= s.virtual_range.start + s.file_range.len() as u64)
-        })
-        .map(|s| s.file_range.start as u64 + (table - s.virtual_range.start))
-        .ok_or(ElfError::BadRelocations)?;
-    let mut bytes = alloc::vec![0u8; table_size as usize];
-    source.read(at, &mut bytes);
-    let mut found = Vec::with_capacity(count as usize);
+    let mut found = Vec::new();
     let mut foreign = Vec::new();
-    for r in bytes.as_chunks::<24>().0 {
-        let (address, info, addend) = (u64_at(r, 0), u64_at(r, 8), u64_at(r, 16));
-        // Of another image (shlib-8): only in a late image, and only of
-        // one the process has.
-        let image = match (info as u32, late) {
-            (0, _) => continue, // R_*_NONE
-            (R_RELATIVE, _) => None,
-            (R_TAAJ_IMAGE_BASE, Some(images)) if ((info >> 32) as usize) < images => Some((info >> 32) as u32),
-            _ => return Err(ElfError::BadRelocations),
-        };
-        // Whole, and inside a segment: 8 bytes the loader fills, never
-        // across a page, never outside what it maps. In a late image,
-        // only in a writable segment: what a library loaded later has
-        // written in it is data, never its code or constants.
-        if !address.is_multiple_of(8)
-            || !segments.iter().any(|s| {
-                (late.is_none() || s.writable)
-                    && s.virtual_range.start <= address
-                    && address.checked_add(8).is_some_and(|end| end <= s.virtual_range.end)
-            })
-        {
+    if let Some(table) = table {
+        let count = table_size / entry_wanted;
+        if entry_size != entry_wanted || table_size % entry_wanted != 0 || count > RELOCATIONS_MAX {
             return Err(ElfError::BadRelocations);
         }
-        match image {
-            None => found.push(Relocation { address, value: addend }),
-            Some(image) => foreign.push(Foreign { address, addend, image }),
+        // The table is named by its address: find it in the file.
+        let at = file.offset_of(table, table_size).ok_or(ElfError::BadRelocations)?;
+        let mut bytes = alloc::vec![0u8; table_size as usize];
+        file.source.read(at, &mut bytes);
+        found.reserve_exact(count as usize);
+        for r in bytes.chunks_exact(entry_wanted as usize) {
+            let address = order.word(class, r, 0);
+            // What is written, and of which image (shlib-8: another
+            // image's only in a late image, and only of one the process
+            // has).
+            let (value, image) = match kind {
+                Relocations::Rela { relative } => {
+                    let (info, addend) = (order.word(class, r, word), order.word(class, r, 2 * word));
+                    let image = match (info as u32, late) {
+                        (0, _) => continue, // R_*_NONE
+                        (kind, _) if kind == relative => None,
+                        (R_TAAJ_IMAGE_BASE, Some(images)) if ((info >> 32) as usize) < images => Some((info >> 32) as u32),
+                        _ => return Err(ElfError::BadRelocations),
+                    };
+                    (addend, image)
+                }
+                Relocations::MipsRel => {
+                    // r_sym (4 bytes, the file's order), r_ssym, then
+                    // r_type3, r_type2, r_type: one byte each.
+                    let (symbol, special, types) = (order.u32(r, 8), r[12], [r[13], r[14], r[15]]);
+                    match (symbol, special, types) {
+                        (0, 0, [R_MIPS_NONE, R_MIPS_NONE, R_MIPS_NONE]) => continue,
+                        (0, 0, [R_MIPS_NONE, R_MIPS_64, R_MIPS_REL32]) => {}
+                        _ => return Err(ElfError::BadRelocations),
+                    }
+                    // The addend is the word itself: the address as
+                    // linked, which the file must hold.
+                    (file.word(address).ok_or(ElfError::BadRelocations)?, None)
+                }
+                Relocations::Rel { relative } => {
+                    // r_info: the type in its low 8 bits (ELF32) or 32
+                    // (ELF64), the symbol above - none for RELATIVE.
+                    let info = order.word(class, r, word);
+                    let (kind, symbol) = match class {
+                        Class::Elf32 => (info & 0xFF, info >> 8),
+                        Class::Elf64 => (info & 0xFFFF_FFFF, info >> 32),
+                    };
+                    match (kind, symbol) {
+                        (0, _) => continue, // R_*_NONE
+                        (kind, 0) if kind == u64::from(relative) => {}
+                        _ => return Err(ElfError::BadRelocations),
+                    }
+                    // The addend is the word itself, as linked.
+                    (file.word(address).ok_or(ElfError::BadRelocations)?, None)
+                }
+            };
+            if !file.may_write(address, late.is_some()) {
+                return Err(ElfError::BadRelocations);
+            }
+            match image {
+                None => found.push(Relocation { address, value }),
+                Some(image) => foreign.push(Foreign { address, addend: value, image }),
+            }
+        }
+    }
+    if mips {
+        // Global GOT entries are symbols' values, looked up: none in a
+        // static PIE (lld: GOTSYM = SYMTABNO).
+        if symbols > got_symbol {
+            return Err(ElfError::BadRelocations);
+        }
+        if local_got > MIPS_GOT_RESERVED {
+            let got = got.ok_or(ElfError::BadRelocations)?;
+            if (found.len() as u64).saturating_add(local_got - MIPS_GOT_RESERVED) > RELOCATIONS_MAX {
+                return Err(ElfError::BadRelocations);
+            }
+            for n in MIPS_GOT_RESERVED..local_got {
+                let address = got.checked_add(class.word() * n).ok_or(ElfError::BadRelocations)?;
+                let value = file.word(address).ok_or(ElfError::BadRelocations)?;
+                if !file.may_write(address, late.is_some()) {
+                    return Err(ElfError::BadRelocations);
+                }
+                found.push(Relocation { address, value });
+            }
         }
     }
     found.sort_unstable();
+    // One word moved twice (a REL entry on a local GOT entry) would be
+    // moved by twice the bias: refused.
+    if mips && found.windows(2).any(|pair| pair[0].address == pair[1].address) {
+        return Err(ElfError::BadRelocations);
+    }
     Ok((found, foreign))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn u64_at(b: &[u8], o: usize) -> u64 {
+        ByteOrder::Little.u64(b, o)
+    }
 
     const END: u64 = 0x0000_8000_0000_0000;
 
@@ -724,7 +1128,10 @@ mod tests {
         assert_eq!(parse(&*f, END), Err(ElfError::NotElf));
         let mut f = typical();
         f[4] = 1;
-        assert_eq!(parse(&*f, END), Err(ElfError::Not64BitLittleEndian));
+        assert_eq!(parse(&*f, END), Err(ElfError::WrongClass));
+        let mut f = typical();
+        f[5] = 3; // neither byte order
+        assert_eq!(parse(&*f, END), Err(ElfError::WrongClass));
         let mut f = typical();
         f[18] = 0xB7; // AArch64
         assert_eq!(parse(&*f, END), Err(ElfError::WrongMachine));
@@ -1090,7 +1497,7 @@ mod tests {
 
     /// An image of one segment, for `Image::page`.
     fn one(segment: Segment, relocations: Vec<Relocation>) -> Image {
-        Image { entry: 0, segments: vec![segment], stack: STACK_DEFAULT, headers: Vec::new(), movable: true, relocations, align: PAGE, relro: Vec::new(), foreign: Vec::new() }
+        Image { entry: 0, segments: vec![segment], stack: STACK_DEFAULT, headers: Vec::new(), movable: true, relocations, align: PAGE, relro: Vec::new(), foreign: Vec::new(), byte_order: ByteOrder::Little, class: Class::Elf64 }
     }
 
     #[test]
@@ -1183,7 +1590,8 @@ mod tests {
         let names = std::env::var("TAAJ_ELF_FILES").unwrap_or_default();
         for name in names.split_whitespace() {
             let file = std::fs::read(name).unwrap();
-            let machine = u16::from_le_bytes([file[18], file[19]]);
+            let order = if file[5] == 2 { ByteOrder::Big } else { ByteOrder::Little };
+            let machine = order.u16(&file, 18);
             let mut image = match parse_for(&*file, END, machine) {
                 Ok(image) => image,
                 Err(error) => {
@@ -1243,5 +1651,639 @@ mod tests {
         assert!(!image.charge_later(&short));
         assert_eq!(short.used(), 2);
     }
-}
 
+    // Real programs for the CPUs whose kernels do not exist yet (K172,
+    // K173): `hello`, built by `make user-s390x`, `user-mips64el` and
+    // `user-sparc64` (k173-2), stripped. Each is linked at 4 MiB.
+    const S390X: &[u8] = include_bytes!("testdata/hello-s390x");
+    const MIPS64EL: &[u8] = include_bytes!("testdata/hello-mips64el");
+    const SPARC64: &[u8] = include_bytes!("testdata/hello-sparc64");
+    const PROGRAMS: [(&[u8], u16); 3] = [(S390X, EM_S390), (MIPS64EL, EM_MIPS), (SPARC64, EM_SPARCV9)];
+    // i686's (k175-3): a freestanding static PIE from the pinned clang
+    // and ld.lld (`-m elf_i386 -static -pie -z separate-code -z relro -z
+    // now --image-base=0x400000`), stripped: a table of pointers in .data
+    // and one in .data.rel.ro, so six R_386_RELATIVE entries. Its source
+    // is in the journal (k175-3). TheTaaJ's own i686 programs link from
+    // k175-6 on.
+    const I686: &[u8] = include_bytes!("testdata/hello-i686");
+    /// Where its .rel.dyn and .dynamic are in the file (llvm-readelf).
+    const I686_REL: usize = 0x170;
+    const I686_DYNAMIC: core::ops::Range<usize> = 0x2008..0x2008 + 0x70;
+    /// Where the tests put it: below 4 GiB.
+    const BASE32: u64 = 0x1000_0000;
+    const DELTA32: u64 = BASE32 - 0x40_0000;
+    /// Where the tests below put a movable program.
+    const BASE: u64 = 0x7_0000_0000;
+    const DT_DEBUG: u64 = 21;
+    const DELTA: u64 = BASE - 0x40_0000;
+
+    /// The image's pages filled as process.rs fills them - the file's
+    /// bytes, then the relocations in the image's byte order - into one
+    /// buffer from its first page.
+    fn load(image: &Image, file: &[u8]) -> Vec<u8> {
+        let span = image.span();
+        let mut memory = vec![0u8; (span.end - span.start) as usize];
+        for segment in &image.segments {
+            let first = segment.virtual_range.start & !(PAGE - 1);
+            for page in (first..segment.virtual_range.end).step_by(PAGE as usize) {
+                let contents = &mut memory[(page - span.start) as usize..][..PAGE as usize];
+                match image.page(segment, page) {
+                    Page::File { at, from, bytes, .. } | Page::Copy { at, from, bytes } => {
+                        contents[at..at + bytes].copy_from_slice(&file[from as usize..][..bytes]);
+                    }
+                    Page::Zero => {}
+                }
+                for fix in image.relocations_in(page) {
+                    let at = (fix.address - page) as usize;
+                    image.byte_order.put(image.class, &mut contents[at..], fix.value);
+                }
+            }
+        }
+        memory
+    }
+
+    /// The word at `address` of a loaded image (`load`), in its order.
+    fn word(image: &Image, memory: &[u8], address: u64) -> u64 {
+        image.byte_order.word(image.class, memory, (address - image.span().start) as usize)
+    }
+
+    /// The word at `address` as the file has it, before any loading.
+    fn file_word(image: &Image, file: &[u8], address: u64) -> u64 {
+        let s = image.segments.iter().find(|s| s.virtual_range.contains(&address)).unwrap();
+        image.byte_order.word(image.class, file, s.file_range.start + (address - s.virtual_range.start) as usize)
+    }
+
+    #[test]
+    fn the_new_cpus_programs_parse() {
+        let ranges = |image: &Image| -> Vec<(Range<u64>, bool, bool)> {
+            image.segments.iter().map(|s| (s.virtual_range.clone(), s.writable, s.executable)).collect()
+        };
+        // s390x: big-endian, a static PIE (llvm-readelf -l).
+        let image = parse_for(S390X, END, EM_S390).unwrap();
+        assert_eq!((image.entry, image.byte_order, image.movable), (0x40_0386, ByteOrder::Big, true));
+        assert_eq!(
+            ranges(&image),
+            [(0x40_0000..0x40_22fa, false, true), (0x41_0300..0x41_0908, false, false), (0x42_0908..0x42_0b41, true, false)]
+        );
+        assert_eq!(image.segments[2].file_range, 0x3908..0x3b30);
+        assert_eq!(image.relocations.len(), 15);
+        // MIPS64 little-endian: a static PIE, REL and a local GOT.
+        let image = parse_for(MIPS64EL, END, EM_MIPS).unwrap();
+        assert_eq!((image.entry, image.byte_order, image.movable), (0x40_0468, ByteOrder::Little, true));
+        assert_eq!(
+            ranges(&image),
+            [(0x40_0000..0x40_3230, false, true), (0x41_0230..0x41_06a9, false, false), (0x42_06b0..0x42_0af1, true, false)]
+        );
+        // 15 REL entries, and GOT entries 2 to 13.
+        assert_eq!(image.relocations.len(), 15 + 12);
+        // SPARC V9: big-endian, fixed at 4 MiB, nothing to relocate; its
+        // .bss has no bytes in the file.
+        let image = parse_for(SPARC64, END, EM_SPARCV9).unwrap();
+        assert_eq!((image.entry, image.byte_order, image.movable), (0x40_0668, ByteOrder::Big, false));
+        assert_eq!(
+            ranges(&image),
+            [(0x40_0000..0x40_2b68, false, true), (0x41_0b68..0x41_1050, false, false), (0x42_0050..0x42_0061, true, false)]
+        );
+        assert!(image.relocations.is_empty() && image.segments[2].file_range.is_empty());
+        // The program headers, as the program reads them: in its order,
+        // and moved with it.
+        let mut image = parse_for(S390X, END, EM_S390).unwrap();
+        assert_eq!(ByteOrder::Big.u64(&image.headers, 16), 0x40_0000);
+        image.place(BASE, END).unwrap();
+        assert_eq!(ByteOrder::Big.u64(&image.headers, 16), BASE);
+        assert_eq!(ByteOrder::Big.u64(&image.headers, 56 + 16), BASE + 0x1_0300);
+    }
+
+    #[test]
+    fn an_s390x_program_is_moved_by_its_rela() {
+        // The first R_390_RELATIVE (llvm-readelf -r): 0x420920, 0x4003a2.
+        // The file has 0 there; the loader writes the addend, plus the
+        // bias once moved, big-endian.
+        let mut image = parse_for(S390X, END, EM_S390).unwrap();
+        assert_eq!(image.relocations[0], Relocation { address: 0x42_0920, value: 0x40_03a2 });
+        assert_eq!(file_word(&image, S390X, 0x42_0920), 0);
+        assert_eq!(word(&image, &load(&image, S390X), 0x42_0920), 0x40_03a2, "where it was linked");
+        image.place(BASE, END).unwrap();
+        let memory = load(&image, S390X);
+        assert_eq!(word(&image, &memory, BASE + 0x2_0920), 0x40_03a2 + DELTA);
+        assert_eq!(&memory[0x2_0920..0x2_0928], &(0x40_03a2 + DELTA).to_be_bytes());
+        assert_eq!(word(&image, &memory, BASE + 0x2_0950), 0x41_0388 + DELTA);
+        assert_eq!(image.entry, BASE + 0x386);
+    }
+
+    #[test]
+    fn a_mips_program_moves_its_rel_words_and_its_local_got() {
+        // .got at 0x4206b0: entries 0 and 1 reserved (0 and the module
+        // pointer, 1 << 63), 2 to 13 local - 0x410000 first. The first
+        // REL entry: 0x420738, whose word is 0x4004b0.
+        let mut image = parse_for(MIPS64EL, END, EM_MIPS).unwrap();
+        for (address, linked) in [(0x42_06b0, 0), (0x42_06b8, 1 << 63), (0x42_06c0, 0x41_0000), (0x42_0718, 0x40_30d8), (0x42_0738, 0x40_04b0)] {
+            assert_eq!(file_word(&image, MIPS64EL, address), linked, "{address:#x} in the file");
+        }
+        let memory = load(&image, MIPS64EL);
+        assert_eq!(word(&image, &memory, 0x42_06c0), 0x41_0000, "where it was linked: as the file has it");
+        image.place(BASE, END).unwrap();
+        let memory = load(&image, MIPS64EL);
+        let at = |linked: u64| word(&image, &memory, linked + DELTA);
+        assert_eq!(at(0x42_06b0), 0, "reserved: not moved");
+        assert_eq!(at(0x42_06b8), 1 << 63, "reserved: not moved");
+        assert_eq!(at(0x42_06c0), 0x41_0000 + DELTA, "the first local GOT entry");
+        assert_eq!(at(0x42_0718), 0x40_30d8 + DELTA, "the last local GOT entry");
+        assert_eq!(at(0x42_0720), file_word(&parse_for(MIPS64EL, END, EM_MIPS).unwrap(), MIPS64EL, 0x42_0720), "past the GOT, no REL: not moved");
+        assert_eq!(at(0x42_0738), 0x40_04b0 + DELTA, "a REL word");
+        assert_eq!(&memory[0x2_0738..0x2_0740], &(0x40_04b0 + DELTA).to_le_bytes());
+    }
+
+    #[test]
+    fn a_sparc_program_runs_where_it_was_linked() {
+        let image = parse_for(SPARC64, END, EM_SPARCV9).unwrap();
+        // Its empty .dynamic (at 0, no size) is not read: a fixed program.
+        let memory = load(&image, SPARC64);
+        assert_eq!(word(&image, &memory, 0x40_0000), file_word(&image, SPARC64, 0x40_0000));
+        assert_eq!(&memory[0x1_0b68..0x1_0b70], &SPARC64[0x3b68..0x3b70]);
+    }
+
+    #[test]
+    fn another_cpus_program_is_refused() {
+        for (file, machine) in PROGRAMS {
+            for asked in [EM_X86_64, EM_AARCH64, EM_RISCV, EM_LOONGARCH, EM_S390, EM_MIPS, EM_SPARCV9, EM_386] {
+                let result = parse_for(file, END, asked);
+                if asked == machine {
+                    assert!(result.is_ok(), "{machine} for {asked}");
+                } else {
+                    assert_eq!(result, Err(ElfError::WrongMachine), "{machine} for {asked}");
+                }
+            }
+            // This kernel's own: x86_64's (or AArch64's...) refuses them.
+            assert_eq!(parse(file, END), Err(ElfError::WrongMachine));
+            assert_eq!(parse_late(file, END, 1), Err(ElfError::WrongMachine));
+        }
+        // The right machine in the wrong byte order: each header field
+        // swapped to match, so only EI_DATA is wrong.
+        let swapped = |file: &[u8], data: u8| {
+            let mut f = file.to_vec();
+            f[5] = data;
+            f.swap(16, 17);
+            f.swap(18, 19);
+            f
+        };
+        assert_eq!(parse_for(&*swapped(MIPS64EL, 2), END, EM_MIPS), Err(ElfError::WrongByteOrder));
+        assert_eq!(parse_for(&*swapped(S390X, 1), END, EM_S390), Err(ElfError::WrongByteOrder));
+        assert_eq!(parse_for(&*swapped(SPARC64, 1), END, EM_SPARCV9), Err(ElfError::WrongByteOrder));
+        let mut f = typical();
+        f[5] = 2;
+        f.swap(16, 17);
+        f.swap(18, 19);
+        assert_eq!(parse_for(&*f, END, EM_X86_64), Err(ElfError::WrongByteOrder));
+        // Only EI_DATA changed: its type reads as nonsense.
+        let mut f = S390X.to_vec();
+        f[5] = 1;
+        assert_eq!(parse_for(&*f, END, EM_S390), Err(ElfError::NotExecutable));
+    }
+
+    #[test]
+    fn a_mips_program_must_be_n64() {
+        // e_flags: noreorder, pic, cpic, mips64r2 (0x80000007), with n32's
+        // ABI2 bit, or o32's, o64's or an EABI's ABI field.
+        for (flags, good) in [(0x8000_0007u32, true), (0x8000_0027, false), (0x8000_1007, false), (0x8000_2007, false), (0x8000_3007, false), (0x8000_4007, false)] {
+            let mut f = MIPS64EL.to_vec();
+            f[48..52].copy_from_slice(&flags.to_le_bytes());
+            let result = parse_for(&*f, END, EM_MIPS);
+            if good {
+                assert!(result.is_ok(), "{flags:#x}");
+            } else {
+                assert_eq!(result, Err(ElfError::WrongMachine), "{flags:#x}");
+            }
+        }
+    }
+
+    /// Where `file`'s .dynamic is, and its byte order.
+    fn dynamic_of(file: &[u8]) -> (usize, usize, ByteOrder) {
+        let order = if file[5] == 2 { ByteOrder::Big } else { ByteOrder::Little };
+        let count = order.u16(file, 56) as usize;
+        let h = (0..count).map(|n| &file[64 + 56 * n..][..56]).find(|h| order.u32(h, 0) == PT_DYNAMIC).unwrap();
+        (order.u64(h, 8) as usize, order.u64(h, 32) as usize, order)
+    }
+
+    /// `file` with its .dynamic entry `tag` made `(new_tag, value)`.
+    fn with_dynamic(file: &[u8], tag: u64, new_tag: u64, value: u64) -> Vec<u8> {
+        let (offset, size, order) = dynamic_of(file);
+        let mut f = file.to_vec();
+        let at = (offset..offset + size).step_by(16).find(|&at| order.u64(&f, at) == tag).unwrap();
+        f[at..at + 8].copy_from_slice(&order.bytes(new_tag));
+        f[at + 8..at + 16].copy_from_slice(&order.bytes(value));
+        f
+    }
+
+    /// `file` with its first relocation's bytes 8.. (info, and a RELA's
+    /// addend) replaced.
+    fn with_first_relocation(file: &[u8], table_offset: usize, at: u64, info: [u8; 8]) -> Vec<u8> {
+        let mut f = file.to_vec();
+        let order = if file[5] == 2 { ByteOrder::Big } else { ByteOrder::Little };
+        f[table_offset..table_offset + 8].copy_from_slice(&order.bytes(at));
+        f[table_offset + 8..table_offset + 16].copy_from_slice(&info);
+        f
+    }
+
+    #[test]
+    fn a_mips_program_needs_only_what_the_kernel_does() {
+        let refused = |f: Vec<u8>, why: &str| assert_eq!(parse_for(&*f, END, EM_MIPS), Err(ElfError::BadRelocations), "{why}");
+        const REL_TABLE: usize = 0x49f0; // .rel.dyn's offset in the file
+        // A global GOT entry: a symbol to look up.
+        refused(with_dynamic(MIPS64EL, DT_MIPS_SYMTABNO, DT_MIPS_SYMTABNO, 2), "SYMTABNO > GOTSYM");
+        // More local entries than the file has, or than the limit.
+        refused(with_dynamic(MIPS64EL, DT_MIPS_LOCAL_GOTNO, DT_MIPS_LOCAL_GOTNO, 0x100), "local GOT past the file");
+        refused(with_dynamic(MIPS64EL, DT_MIPS_LOCAL_GOTNO, DT_MIPS_LOCAL_GOTNO, u64::MAX / 4), "local GOT wraps");
+        refused(with_dynamic(MIPS64EL, DT_MIPS_LOCAL_GOTNO, DT_MIPS_LOCAL_GOTNO, RELOCATIONS_MAX + 1), "over the limit");
+        // The GOT not where the file is, not aligned, or not named.
+        refused(with_dynamic(MIPS64EL, DT_PLTGOT, DT_PLTGOT, 0x50_0000), "GOT outside");
+        refused(with_dynamic(MIPS64EL, DT_PLTGOT, DT_PLTGOT, 0x42_06b4), "GOT across lines");
+        refused(with_dynamic(MIPS64EL, DT_PLTGOT, DT_DEBUG, 0), "no GOT address");
+        // In the code: a start may have its words written there, as the
+        // other CPUs' RELATIVE ones in constants (a late image may not).
+        assert!(parse_for(&*with_dynamic(MIPS64EL, DT_PLTGOT, DT_PLTGOT, 0x40_0000), END, EM_MIPS).is_ok());
+        // RELA instead of REL, RELR, the PLT's.
+        refused(with_dynamic(MIPS64EL, DT_DEBUG, DT_RELASZ, 24), "RELA");
+        refused(with_dynamic(MIPS64EL, DT_DEBUG, DT_RELRSZ, 8), "RELR");
+        refused(with_dynamic(MIPS64EL, DT_RELENT, DT_RELENT, 24), "RELA-sized entries");
+        refused(with_dynamic(MIPS64EL, DT_RELSZ, DT_RELSZ, 241), "a partial entry");
+        refused(with_dynamic(MIPS64EL, DT_REL, DT_REL, 0x42_0a00), "the table past the file");
+        // Entries of another kind: a symbol, REL32 alone, 64 alone, the
+        // special symbol byte, a type3.
+        for (info, why) in [
+            ([1, 0, 0, 0, 0, 0, 0x12, 3], "a symbol"),
+            ([0, 0, 0, 0, 0, 0, 0, 3], "REL32 alone"),
+            ([0, 0, 0, 0, 0, 0, 0x12, 0], "64 alone"),
+            ([0, 0, 0, 0, 1, 0, 0x12, 3], "r_ssym"),
+            ([0, 0, 0, 0, 0, 1, 0x12, 3], "a type3"),
+            ([0, 0, 0, 0, 0, 0, 3, 0x12], "the types the other way round"),
+        ] {
+            refused(with_first_relocation(MIPS64EL, REL_TABLE, 0x42_0738, info), why);
+        }
+        // A REL word the file does not have (in .bss), across lines,
+        // outside every segment; one on a local GOT entry (moved twice).
+        let rel = rel_entry();
+        for (at, why) in [(0x42_0ae8, "in .bss"), (0x42_073c, "across lines"), (0x60_0000, "outside"), (0x42_06c0, "on the GOT")] {
+            refused(with_first_relocation(MIPS64EL, REL_TABLE, at, rel), why);
+        }
+        // A local GOT entry in .bss: the file has no word to move.
+        let f = with_dynamic(MIPS64EL, DT_PLTGOT, DT_PLTGOT, 0x42_0ad0);
+        refused(with_dynamic(&f, DT_MIPS_LOCAL_GOTNO, DT_MIPS_LOCAL_GOTNO, 3), "GOT entry in .bss");
+        // A REL word half in the file's bytes: the data segment's file
+        // part cut to end at 0x420adc (and the table's last entry, which
+        // was there, dropped).
+        let mut f = with_dynamic(MIPS64EL, DT_RELSZ, DT_RELSZ, 224);
+        f[64 + 56 * 2 + 32..][..8].copy_from_slice(&0x42cu64.to_le_bytes());
+        assert!(parse_for(&*with_first_relocation(&f, REL_TABLE, 0x42_0ad0, rel_entry()), END, EM_MIPS).is_ok(), "whole: taken");
+        refused(with_first_relocation(&f, REL_TABLE, 0x42_0ad8, rel_entry()), "half in the file");
+        // A NONE entry is fine, and skipped.
+        let image = parse_for(&*with_first_relocation(MIPS64EL, REL_TABLE, 0, [0; 8]), END, EM_MIPS).unwrap();
+        assert_eq!(image.relocations.len(), 14 + 12);
+        // No local entries past the reserved ones: none moved.
+        let image = parse_for(&*with_dynamic(MIPS64EL, DT_MIPS_LOCAL_GOTNO, DT_MIPS_LOCAL_GOTNO, 2), END, EM_MIPS).unwrap();
+        assert_eq!(image.relocations.len(), 15);
+        let image = parse_for(&*with_dynamic(MIPS64EL, DT_MIPS_LOCAL_GOTNO, DT_MIPS_LOCAL_GOTNO, 3), END, EM_MIPS).unwrap();
+        assert_eq!(image.relocations.len(), 16);
+    }
+
+    /// A MIPS REL entry's info bytes: symbol 0, REL32/64/NONE.
+    fn rel_entry() -> [u8; 8] {
+        [0, 0, 0, 0, 0, 0, R_MIPS_64, R_MIPS_REL32]
+    }
+
+    #[test]
+    fn a_mips_got_needs_its_address() {
+        // `pie`'s program, linked at 0, said to be MIPS's (n64 flags: 0),
+        // with no relocations and four local GOT entries: the GOT's
+        // address must be given - at 0 its entries would be code.
+        let mips = |more: &[(u64, u64)]| {
+            let mut f = pie(&[], more);
+            f[18..20].copy_from_slice(&EM_MIPS.to_le_bytes());
+            f[0x3010..0x3018].copy_from_slice(&0x2040u64.to_le_bytes());
+            parse_for(&*f, END, EM_MIPS)
+        };
+        assert_eq!(mips(&[(DT_MIPS_LOCAL_GOTNO, 4)]), Err(ElfError::BadRelocations));
+        // At the data (0x2000): entries 2 and 3, the words the file has.
+        let image = mips(&[(DT_MIPS_LOCAL_GOTNO, 4), (DT_PLTGOT, 0x2000)]).unwrap();
+        assert_eq!(image.relocations, [Relocation { address: 0x2010, value: 0x2040 }, Relocation { address: 0x2018, value: 0 }]);
+    }
+
+    /// A file as big as `size` says, its bytes past `bytes` zero: a big
+    /// program without the memory it would take.
+    struct Padded<'a> {
+        bytes: &'a [u8],
+        size: u64,
+    }
+
+    impl Source for Padded<'_> {
+        fn file_size(&self) -> u64 {
+            self.size
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) {
+            for (n, byte) in out.iter_mut().enumerate() {
+                *byte = self.bytes.get(offset as usize + n).copied().unwrap_or(0);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "a million GOT entries: minutes under Miri")]
+    fn a_mips_got_counts_towards_the_relocation_limit() {
+        // The data segment grown to 9 MiB of file, the GOT moved past the
+        // REL table: room for RELOCATIONS_MAX entries. With the 15 REL
+        // entries, exactly the limit is taken; one more is refused.
+        let mut f = with_dynamic(MIPS64EL, DT_PLTGOT, DT_PLTGOT, 0x42_0ae0);
+        for field in [32, 40] {
+            f[64 + 56 * 2 + field..][..8].copy_from_slice(&(9u64 << 20).to_le_bytes());
+        }
+        let local = |count: u64| {
+            let f = with_dynamic(&f, DT_MIPS_LOCAL_GOTNO, DT_MIPS_LOCAL_GOTNO, MIPS_GOT_RESERVED + count);
+            parse_for(&Padded { bytes: &f, size: 16 << 20 }, END, EM_MIPS).map(|image| image.relocations.len() as u64)
+        };
+        assert_eq!(local(RELOCATIONS_MAX - 15), Ok(RELOCATIONS_MAX));
+        assert_eq!(local(RELOCATIONS_MAX - 14), Err(ElfError::BadRelocations));
+    }
+
+    #[test]
+    fn an_s390x_program_needs_only_what_the_kernel_does() {
+        let refused = |f: Vec<u8>, why: &str| assert_eq!(parse_for(&*f, END, EM_S390), Err(ElfError::BadRelocations), "{why}");
+        const RELA_TABLE: usize = 0x37a0;
+        // R_390_64 (22): a symbol's address. And x86_64's RELATIVE (8),
+        // which is not s390x's.
+        refused(with_first_relocation(S390X, RELA_TABLE, 0x42_0920, 22u64.to_be_bytes()), "R_390_64");
+        refused(with_first_relocation(S390X, RELA_TABLE, 0x42_0920, 8u64.to_be_bytes()), "type 8");
+        refused(with_first_relocation(S390X, RELA_TABLE, 0x42_0924, 12u64.to_be_bytes()), "across lines");
+        refused(with_dynamic(S390X, DT_DEBUG, DT_RELSZ, 16), "REL");
+        refused(with_dynamic(S390X, DT_RELAENT, DT_RELAENT, 16), "REL-sized entries");
+        // MIPS's tags mean nothing here.
+        assert!(parse_for(&*with_dynamic(S390X, DT_DEBUG, DT_MIPS_SYMTABNO, 5), END, EM_S390).is_ok());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "every truncation of three real programs: minutes under Miri, and no unsafe here")]
+    fn no_damaged_new_cpu_program_panics() {
+        // Every truncation, and bytes flipped in the headers, in .dynamic
+        // and in the relocations and the GOT: an error or a sound image.
+        let check = |f: &[u8], machine: u16| {
+            if let Ok(mut image) = parse_for(f, END, machine) {
+                for s in &image.segments {
+                    assert!(s.file_range.end <= f.len() && s.file_range.len() as u64 <= s.virtual_range.end - s.virtual_range.start);
+                }
+                for r in &image.relocations {
+                    assert!(r.address.is_multiple_of(8));
+                    assert!(image.segments.iter().any(|s| s.virtual_range.start <= r.address && r.address + 8 <= s.virtual_range.end));
+                }
+                // (Loaded only if small: a damaged one may span terabytes.)
+                if image.movable && image.place(BASE, END).is_ok() && image.span().end - image.span().start <= 16 << 20 {
+                    let _ = load(&image, f);
+                }
+            }
+        };
+        for (file, machine) in PROGRAMS {
+            for length in 0..file.len() {
+                check(&file[..length], machine);
+            }
+            let (dynamic, size, _) = dynamic_of(file);
+            let tables: &[core::ops::Range<usize>] = match machine {
+                EM_S390 => &[0x37a0..0x37a0 + 360],
+                EM_MIPS => &[0x46b0..0x46b0 + 0x70, 0x49f0..0x49f0 + 240],
+                _ => &[],
+            };
+            let places = (0..64 + 8 * 56).chain(dynamic..dynamic + size).chain(tables.iter().flat_map(|r| r.clone()));
+            for position in places {
+                for flip in [0x01, 0x80, 0xFF] {
+                    let mut f = file.to_vec();
+                    f[position] ^= flip;
+                    check(&f, machine);
+                }
+            }
+        }
+    }
+    /// i686's `file` with its .dynamic entry `tag` made `(new_tag,
+    /// value)`: 8-byte entries.
+    fn with_dynamic32(file: &[u8], tag: u32, new_tag: u32, value: u32) -> Vec<u8> {
+        let mut f = file.to_vec();
+        let at = I686_DYNAMIC.step_by(8).find(|&at| ByteOrder::Little.u32(&f, at) == tag).unwrap();
+        f[at..at + 4].copy_from_slice(&new_tag.to_le_bytes());
+        f[at + 4..at + 8].copy_from_slice(&value.to_le_bytes());
+        f
+    }
+
+    /// i686's `file` with REL entry `n` made `(offset, info)`.
+    fn with_rel32(file: &[u8], n: usize, offset: u32, info: u32) -> Vec<u8> {
+        let mut f = file.to_vec();
+        let at = I686_REL + 8 * n;
+        f[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+        f[at + 4..at + 8].copy_from_slice(&info.to_le_bytes());
+        f
+    }
+
+    /// i686's `file` with program header `n`'s field at `at` (in the
+    /// 32-byte header) made `value`.
+    fn with_header32(file: &[u8], n: usize, at: usize, value: u32) -> Vec<u8> {
+        let mut f = file.to_vec();
+        let o = 52 + 32 * n + at;
+        f[o..o + 4].copy_from_slice(&value.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn an_i686_program_parses() {
+        let image = parse_for(I686, END, EM_386).unwrap();
+        assert_eq!((image.entry, image.byte_order, image.class, image.movable), (0x40_1000, ByteOrder::Little, Class::Elf32, true));
+        let ranges: Vec<_> = image.segments.iter().map(|s| (s.virtual_range.clone(), s.file_range.clone(), s.writable, s.executable)).collect();
+        assert_eq!(
+            ranges,
+            [
+                (0x40_0000..0x40_01bf, 0..0x1bf, false, false),
+                (0x40_1000..0x40_1066, 0x1000..0x1066, false, true),
+                (0x40_2000..0x40_3000, 0x2000..0x2084, true, false),
+                (0x40_3084..0x40_3098, 0x2084..0x2094, true, false),
+            ]
+        );
+        assert_eq!((image.stack, image.align), (STACK_DEFAULT, PAGE));
+        assert_eq!(image.relro, [0x40_2000..0x40_3000]);
+        // The six R_386_RELATIVE (llvm-readelf -r): each the word the
+        // file has there - .data.rel.ro's two, .data's four (the last
+        // `counted`, into .bss).
+        let words = [(0x40_2000, 0x40_01b0), (0x40_2004, 0x40_01a0), (0x40_3084, 0x40_01a0), (0x40_3088, 0x40_01b0), (0x40_308c, 0x40_01a6), (0x40_3090, 0x40_3094)];
+        let wanted: Vec<_> = words.iter().map(|&(address, value)| Relocation { address, value }).collect();
+        assert_eq!(image.relocations, wanted);
+        for (address, value) in words {
+            assert_eq!(file_word(&image, I686, address), value, "{address:#x} as linked");
+        }
+        // The program headers as the program reads them: 32 bytes each.
+        assert_eq!(image.headers.len(), 8 * 32);
+        assert_eq!(&image.headers[..], &I686[52..52 + 8 * 32]);
+    }
+
+    #[test]
+    fn an_i686_program_is_moved_by_its_rel_words() {
+        let mut image = parse_for(I686, END, EM_386).unwrap();
+        let memory = load(&image, I686);
+        assert_eq!(word(&image, &memory, 0x40_3084), 0x40_01a0, "where it was linked: as the file has it");
+        image.place(BASE32, END).unwrap();
+        assert_eq!(image.entry, BASE32 + 0x1000);
+        assert_eq!(image.relro, [BASE32 + 0x2000..BASE32 + 0x3000]);
+        let memory = load(&image, I686);
+        // Each word moved, 4 bytes little-endian, and nothing beside it:
+        // .data is four words in a row, then .bss.
+        let data = 0x3084;
+        let moved: Vec<u8> = [0x40_01a0u32, 0x40_01b0, 0x40_01a6, 0x40_3094].iter().flat_map(|w| (w + DELTA32 as u32).to_le_bytes()).collect();
+        assert_eq!(&memory[data..data + 16], &moved[..]);
+        assert_eq!(&memory[data + 16..data + 20], &[0; 4], ".bss untouched");
+        assert_eq!(&memory[0x2000..0x2008], &[(0x40_01b0 + DELTA32 as u32).to_le_bytes(), (0x40_01a0 + DELTA32 as u32).to_le_bytes()].concat()[..]);
+        assert_eq!(&memory[0x2008..0x2010], &I686[0x2008..0x2010], ".dynamic after .data.rel.ro: not written");
+        // The headers moved too, p_vaddr and p_paddr in 4 bytes each; the
+        // stack's (GNU_STACK, the last) stays at 0.
+        let h = |n: usize, at: usize| ByteOrder::Little.u32(&image.headers, 32 * n + at);
+        assert_eq!((h(1, 8), h(1, 12)), (BASE32 as u32, BASE32 as u32), "the first LOAD");
+        assert_eq!(h(1, 16), 0x1bf, "its size: not moved");
+        assert_eq!((h(7, 8), h(7, 12)), (0, 0), "GNU_STACK");
+    }
+
+    #[test]
+    fn an_i686_program_stays_below_4_gib() {
+        // Placed so that its end passes 4 GiB, whatever the caller's end.
+        let mut image = parse_for(I686, END, EM_386).unwrap();
+        let span = image.span().end - image.span().start;
+        assert_eq!(image.place((1 << 32) - span + PAGE, END), Err(ElfError::SegmentOutsideUserSpace));
+        let mut image = parse_for(I686, END, EM_386).unwrap();
+        assert_eq!(image.place((1 << 32) - span, END), Ok(()), "ending at 4 GiB exactly");
+        // A segment whose end passes 4 GiB (address and size are 32-bit
+        // each, their sum is not).
+        let f = with_header32(I686, 4, 8, 0xFFFF_FFF0);
+        assert_eq!(parse_for(&*f, END, EM_386), Err(ElfError::SegmentOutsideUserSpace));
+        // The caller's end still counts below 4 GiB.
+        assert_eq!(parse_for(I686, 0x40_3000, EM_386), Err(ElfError::SegmentOutsideUserSpace));
+        assert!(parse_for(I686, 0x40_3098, EM_386).is_ok());
+    }
+
+    #[test]
+    fn an_i686_program_needs_only_what_the_kernel_does() {
+        let refused = |f: Vec<u8>, why: &str| assert_eq!(parse_for(&*f, END, EM_386), Err(ElfError::BadRelocations), "{why}");
+        // R_386_32 (1) of symbol 1: a symbol's address.
+        refused(with_rel32(I686, 0, 0x40_2000, 1 << 8 | 1), "R_386_32");
+        // RELATIVE, but naming a symbol.
+        refused(with_rel32(I686, 0, 0x40_2000, 1 << 8 | 8), "RELATIVE with a symbol");
+        // x86_64's RELATIVE number is i386's too; AArch64's is not (and
+        // does not fit 8 bits: its low byte, 3, is R_386_GOT32).
+        refused(with_rel32(I686, 0, 0x40_2000, 1027), "type 1027");
+        // Not aligned to 4, across a segment's end, between segments,
+        // past the image.
+        refused(with_rel32(I686, 0, 0x40_2002, 8), "unaligned");
+        refused(with_rel32(I686, 0, 0x40_01bc, 8), "across the first segment's end");
+        refused(with_rel32(I686, 0, 0x40_0ffc, 8), "between segments");
+        refused(with_rel32(I686, 0, 0x40_3098, 8), "past the image");
+        // Its word must be in the file: .bss's has none.
+        refused(with_rel32(I686, 0, 0x40_3094, 8), "a word with no bytes in the file");
+        // RELA tables, and RELA-sized entries: not i386's.
+        refused(with_dynamic32(I686, 21, 8, 12), "DT_RELASZ");
+        refused(with_dynamic32(I686, 19, 19, 12), "DT_RELENT 12");
+        refused(with_dynamic32(I686, 18, 18, 47), "a part entry");
+        // R_386_NONE is skipped: five left.
+        let image = parse_for(&*with_rel32(I686, 0, 0, 0), END, EM_386).unwrap();
+        assert_eq!(image.relocations.len(), 5);
+        // Its type is r_info's low 8 bits alone: NONE naming a symbol is
+        // still NONE, as RELA's is.
+        let image = parse_for(&*with_rel32(I686, 0, 0, 1 << 8), END, EM_386).unwrap();
+        assert_eq!(image.relocations.len(), 5);
+        // A code word, at a fixed program (ET_EXEC): .dynamic not read.
+        let mut f = with_rel32(I686, 0, 0x40_1000, 8);
+        f[16] = 2;
+        let image = parse_for(&*f, END, EM_386).unwrap();
+        assert!(!image.movable && image.relocations.is_empty());
+        // A late image (shlib-8): R_TAAJ_IMAGE_BASE has no ELF32 form,
+        // so its low byte (1) is R_386_32 of image 0x54614A: refused.
+        refused(with_rel32(I686, 0, 0x40_2000, R_TAAJ_IMAGE_BASE), "R_TAAJ_IMAGE_BASE");
+        // DT_NEEDED: a shared library.
+        assert_eq!(parse_for(&*with_dynamic32(I686, 21, 1, 1), END, EM_386), Err(ElfError::NeedsDynamicLinking));
+    }
+
+    #[test]
+    fn a_program_of_the_other_class_is_refused() {
+        // i686's file asked as x86_64's: another machine's number.
+        assert_eq!(parse_for(I686, END, EM_X86_64), Err(ElfError::WrongMachine));
+        assert_eq!(parse(I686, END), Err(ElfError::WrongMachine));
+        // Its machine number made x86_64's: an ELF32 file, x86_64's is 64.
+        let mut f = I686.to_vec();
+        f[18] = EM_X86_64 as u8;
+        assert_eq!(parse_for(&*f, END, EM_X86_64), Err(ElfError::WrongClass));
+        // An ELF64 file saying EM_386.
+        let mut f = typical();
+        f[18..20].copy_from_slice(&EM_386.to_le_bytes());
+        assert_eq!(parse_for(&*f, END, EM_386), Err(ElfError::WrongClass));
+        // Neither class.
+        let mut f = I686.to_vec();
+        f[4] = 3;
+        assert_eq!(parse_for(&*f, END, EM_386), Err(ElfError::WrongClass));
+        // i686 big-endian: its type and machine swapped to match.
+        let mut f = I686.to_vec();
+        f[5] = 2;
+        f.swap(16, 17);
+        f.swap(18, 19);
+        assert_eq!(parse_for(&*f, END, EM_386), Err(ElfError::WrongByteOrder));
+        // ELF64's program header size in an ELF32 file.
+        let mut f = I686.to_vec();
+        f[42..44].copy_from_slice(&56u16.to_le_bytes());
+        assert_eq!(parse_for(&*f, END, EM_386), Err(ElfError::BadProgramHeaders));
+    }
+
+    #[test]
+    fn an_elf32_header_is_52_bytes() {
+        // Between 52 and 64 bytes: an ELF32 header with its program
+        // headers cut off; an ELF64 one too short.
+        for length in 52..64 {
+            assert_eq!(parse_for(&I686[..length], END, EM_386), Err(ElfError::BadProgramHeaders), "{length}");
+            assert_eq!(parse_for(&typical()[..length], END, EM_X86_64), Err(ElfError::TooShort), "{length}");
+        }
+        assert_eq!(parse_for(&I686[..51], END, EM_386), Err(ElfError::TooShort));
+    }
+
+    #[test]
+    fn a_word_is_written_as_its_class_reads_it() {
+        let mut out = [0xEEu8; 9];
+        ByteOrder::Little.put(Class::Elf32, &mut out, 0x1_2345_6789);
+        assert_eq!(out, [0x89, 0x67, 0x45, 0x23, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE], "the low 32 bits, nothing past them");
+        ByteOrder::Big.put(Class::Elf32, &mut out, 0x1_2345_6789);
+        assert_eq!(&out[..5], &[0x23, 0x45, 0x67, 0x89, 0xEE]);
+        ByteOrder::Big.put(Class::Elf64, &mut out, 0x1_2345_6789);
+        assert_eq!(out, [0, 0, 0, 1, 0x23, 0x45, 0x67, 0x89, 0xEE]);
+        ByteOrder::Little.put(Class::Elf64, &mut out, 0x1_2345_6789);
+        assert_eq!(out, [0x89, 0x67, 0x45, 0x23, 1, 0, 0, 0, 0xEE]);
+        assert_eq!((Class::Elf32.word(), Class::Elf64.word()), (4, 8));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "every truncation of a real program: minutes under Miri, and no unsafe here")]
+    fn no_damaged_i686_program_panics() {
+        let check = |f: &[u8]| {
+            if let Ok(mut image) = parse_for(f, END, EM_386) {
+                assert_eq!(image.class, Class::Elf32);
+                for s in &image.segments {
+                    assert!(s.file_range.end <= f.len() && s.file_range.len() as u64 <= s.virtual_range.end - s.virtual_range.start);
+                    assert!(s.virtual_range.end <= 1 << 32);
+                }
+                for r in &image.relocations {
+                    assert!(r.address.is_multiple_of(4));
+                    assert!(image.segments.iter().any(|s| s.virtual_range.start <= r.address && r.address + 4 <= s.virtual_range.end));
+                }
+                if image.movable && image.place(BASE32, END).is_ok() && image.span().end - image.span().start <= 16 << 20 {
+                    assert!(image.span().end <= 1 << 32);
+                    let _ = load(&image, f);
+                }
+            }
+        };
+        for length in 0..I686.len() {
+            check(&I686[..length]);
+        }
+        let places = (0..52 + 8 * 32).chain(I686_DYNAMIC).chain(I686_REL..I686_REL + 48);
+        for position in places {
+            for flip in [0x01, 0x80, 0xFF] {
+                let mut f = I686.to_vec();
+                f[position] ^= flip;
+                check(&f);
+            }
+        }
+    }
+}

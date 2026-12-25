@@ -33,6 +33,9 @@ pub const DEVICE_SLOTS: usize = 512;
 /// How much of the image the boot tables map: 32 MiB, as RISC-V's.
 pub const KERNEL_REACH: u64 = 32 << 20;
 
+/// A program's FP registers: when they are saved, restored, cleared.
+pub mod fp;
+
 /// The CSRs by number (`csrrd`, `csrwr`, `csrxchg`).
 pub mod csr {
     /// Current mode: privilege, interrupts, direct or paged addresses.
