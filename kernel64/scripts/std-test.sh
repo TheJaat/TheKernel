@@ -27,8 +27,19 @@
 #                             image imaged kept
 #   ... TAAJ_SPAWN_TIMES      both started twice, timed, for the journal
 #
+# With LATE_PROGRAM too (k261-macros-1), rustlate goes on as
+# /bin/rustlate - std inside, libc.so and libunwind.so shared, the shape
+# of rustc - and loads liblatea.so and liblateb.so (the rust-late
+# package), Rust libraries built against STD_SO, as rustc loads
+# proc-macros:
+#
+#   with programs sh -c rustlate
+#                             each library's thread-locals, std's and
+#                             latea's named from lateb's later image, a
+#                             panic caught inside each, from three threads
+#
 # The disk must have the libc, libunwind and rust-std packages in use
-# (the Makefile puts them there).
+# (the Makefile puts them there), and rust-late for LATE_PROGRAM.
 
 set -u
 ARCH=$1
@@ -59,7 +70,15 @@ if [ -n "${DYN_PROGRAM:-}" ]; then
     DYN="$DYN $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; rusthello child a; drusthello child a; rusthello child a; drusthello child a'") ret ~"
 fi
 
-KEYS="see:[shell],ready $(keys 'with programs rusthello') ret see~~:[rusthello] $DYN $(keys 'echo == end ==') ret ~"
+LATE=""
+if [ -n "${LATE_PROGRAM:-}" ]; then
+    [ -n "$DYN" ] || fail "LATE_PROGRAM, and no DYN_PROGRAM"
+    [ -f "$LATE_PROGRAM" ] || fail "no program at $LATE_PROGRAM"
+    "$TFSTOOL" put "$DISK" bin/rustlate "$LATE_PROGRAM" > /dev/null || fail "cannot put rustlate on the disk"
+    LATE="$(keys 'echo == late ==') ret ~ $(keys "with programs sh -c 'rustlate; echo rustlate \$?'") ret ~~"
+fi
+
+KEYS="see:[shell],ready $(keys 'with programs rusthello') ret see~~:[rusthello] $DYN $LATE $(keys 'echo == end ==') ret ~"
 echo "Booting $ARCH: Rust's std, from a program (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
@@ -103,5 +122,18 @@ else
     grep -a '\[imaged\] linked /bin/drusthello' "$LOG.dynamic" | sed 's/^/std-test: /'
     awk '/== timed ==$/ { on = 1 } on' "$LOG.dynamic" | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/std-test: /'
     echo "$ARCH: rusthello with Rust's std as a shared library ($STD_SO), linked ahead of time by imaged: $DYNAMIC"
+fi
+if [ -n "$LATE" ]; then
+    awk '/== late ==$/ { on = 1 } on' "$LOG.text" > "$LOG.late"
+    grep -a '^\[rustlate\] \|\[imaged\] linked liblate' "$LOG.late" | sed 's/^/std-test: /'
+    grep -aq '^\[rustlate\] FAILED' "$LOG.late" && fail "rustlate: $(grep -a '^\[rustlate\] FAILED' "$LOG.late" | head -3)"
+    grep -aEq "\[imaged\] linked liblatea\.so for a running process, .*with \[$STD_SO\]" "$LOG.late" ||
+        fail "imaged did not link liblatea.so with $STD_SO for rustlate: $(grep -a 'imaged' "$LOG.late" | head -3)"
+    grep -aEq '\[imaged\] linked liblateb\.so for a running process, .*with \[\]' "$LOG.late" ||
+        fail "imaged did not link liblateb.so against the images before it: $(grep -a 'imaged\|liblateb' "$LOG.late" | head -3)"
+    LATE_DONE=$(grep -aE '^\[rustlate\] [0-9]+ checks, all passed$' "$LOG.late" | head -1)
+    [ -n "$LATE_DONE" ] || fail "rustlate's checks did not all pass"
+    grep -aq '^rustlate 0$' "$LOG.late" || fail "rustlate did not exit with 0"
+    echo "$ARCH: Rust libraries loaded later into a program with std inside (the shape of rustc and its proc-macros): $LATE_DONE"
 fi
 echo "$ARCH: a Rust program with std - files, the environment, threads, time, a child process - on TheTaaJ"
