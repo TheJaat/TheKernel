@@ -532,12 +532,26 @@ pub fn selftest() {
     let direct = mm::DIRECT_MAP + kernel_physical(constant);
     let guard = mm::kernel_layout().stack_guard;
 
+    #[cfg(target_arch = "riscv64")]
     let addresses = [code, constant, variable, heap, direct, guard, BELOW_KERNEL];
+    // RV32: also an address deep in one of the direct map's 4 MiB
+    // megapages (RAM 18 MiB in, past the image), where the walk must
+    // keep the low 22 bits of the address.
+    #[cfg(target_arch = "riscv32")]
+    let inside_megapage = mm::DIRECT_MAP + kernel64::riscv32::RAM_START + 0x0123_4568;
+    #[cfg(target_arch = "riscv32")]
+    let addresses = [code, constant, variable, heap, direct, guard, BELOW_KERNEL, inside_megapage];
     mm::with_memory(|tables, _| {
         for address in addresses {
             let ours = tables.translate(VirtAddr::new(address)).map(|found| found.physical.as_u64());
             assert_eq!(ours, cpu_translate(address, false), "the tables read differently by the walk at {address:#x}");
         }
+        #[cfg(target_arch = "riscv32")]
+        assert_eq!(
+            tables.translate(VirtAddr::new(inside_megapage)).map(|found| found.page_size),
+            Some(kernel64::riscv32::MEGAPAGE),
+            "the direct map is not in megapages at {inside_megapage:#x}"
+        );
     });
     assert_eq!(cpu_translate(direct, false), Some(kernel_physical(constant)), "the direct map is not direct");
     assert_eq!(cpu_translate(guard, false), None, "the page under the boot stack is mapped");

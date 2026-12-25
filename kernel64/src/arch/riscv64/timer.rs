@@ -43,22 +43,24 @@ pub fn counter() -> u64 {
 /// low one's read, as the manual's example does.
 #[cfg(target_arch = "riscv32")]
 pub fn counter() -> u64 {
-    let (high, low): (u32, u32);
-    // SAFETY: reading the counter changes nothing.
-    unsafe {
-        asm!(
-            "1:",
-            "csrr {high}, 0xc81",
-            "csrr {low}, 0xc01",
-            "csrr {again}, 0xc81",
-            "bne {high}, {again}, 1b",
-            high = out(reg) high,
-            low = out(reg) low,
-            again = out(reg) _,
-            options(nomem, nostack, preserves_flags),
-        )
-    };
-    u64::from(high) << 32 | u64::from(low)
+    loop {
+        let (high, low, again): (u32, u32, u32);
+        // SAFETY: reading the counter changes nothing.
+        unsafe {
+            asm!(
+                "csrr {high}, 0xc81",
+                "csrr {low}, 0xc01",
+                "csrr {again}, 0xc81",
+                high = out(reg) high,
+                low = out(reg) low,
+                again = out(reg) again,
+                options(nomem, nostack, preserves_flags),
+            )
+        };
+        if let Some(value) = kernel64::riscv32::counter(high, low, again) {
+            return value;
+        }
+    }
 }
 
 pub fn frequency() -> u64 {
@@ -123,13 +125,14 @@ fn set_compare(at: u64) {
         // SAFETY: as above.
         #[cfg(target_arch = "riscv32")]
         unsafe {
+            let [ones, high, low] = kernel64::riscv32::compare_writes(at);
             asm!(
                 "csrw 0x14d, {ones}",
                 "csrw 0x15d, {high}",
                 "csrw 0x14d, {low}",
-                ones = in(reg) u32::MAX,
-                high = in(reg) (at >> 32) as u32,
-                low = in(reg) at as u32,
+                ones = in(reg) ones,
+                high = in(reg) high,
+                low = in(reg) low,
                 options(nomem, nostack),
             )
         };

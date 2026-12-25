@@ -132,6 +132,21 @@ pub const fn cause64(scause: u32) -> u64 {
     if scause & 0x8000_0000 != 0 { crate::riscv64::cause::INTERRUPT | code } else { code }
 }
 
+/// The 64-bit counter from RV32's two reads of `timeh` around one of
+/// `time` (timer.rs): the value, or None if the high half changed in
+/// between (the low one wrapped), when the three are read again.
+pub const fn counter(high: u32, low: u32, high_again: u32) -> Option<u64> {
+    if high == high_again { Some((high as u64) << 32 | low as u64) } else { None }
+}
+
+/// The three words that set a 64-bit compare register (`stimecmp` and
+/// `stimecmph`) without a moment where it is earlier than both the old
+/// and the new value: all ones in the low half, the high half, then the
+/// low half - the manual's order.
+pub const fn compare_writes(at: u64) -> [u32; 3] {
+    [u32::MAX, (at >> 32) as u32, at as u32]
+}
+
 /// Programs on RV32: the system call's convention (k175-1's: `ecall`,
 /// the number in a7, the six u64 arguments as a block at a0, the answer
 /// in a1:a0), a program's first registers - the rules arch/riscv64
@@ -241,6 +256,15 @@ mod tests {
             None
         }
         fn free_frame(&mut self, _frame: PhysAddr) {}
+    }
+
+    #[test]
+    fn the_counter_is_one_moment_of_both_halves() {
+        assert_eq!(counter(0, 5, 0), Some(5));
+        assert_eq!(counter(1, 0xFFFF_FFF0, 1), Some(0x1_FFFF_FFF0), "the high half counts");
+        assert_eq!(counter(0x1234, 0, 0x1234), Some(0x1234_0000_0000));
+        assert_eq!(counter(1, 0x10, 2), None, "the low half wrapped between: read again");
+        assert_eq!(compare_writes(0x0000_0002_8000_0001), [u32::MAX, 2, 0x8000_0001]);
     }
 
     #[test]
