@@ -250,16 +250,23 @@ pub fn flush_pages(pages: &[u64]) {
 }
 
 /// Code was written at `start`: the data cache cleaned to where the
-/// instruction fetches see it (DCCMVAU, by 32-byte lines - the smallest
-/// any ARMv7 has), then the instruction cache and the branch predictor
-/// forgotten (ICIALLUIS, BPIALLIS).
+/// instruction fetches see it (DCCMVAU, line by line - the smallest
+/// data cache line of this CPU's caches, CTR's DminLine: a stride of a
+/// fixed 32 bytes would skip lines on a CPU with 16-byte ones), then
+/// the instruction cache and the branch predictor forgotten
+/// (ICIALLUIS, BPIALLIS).
 pub fn code_written(start: *const u8, length: usize) {
-    let mut line = start as usize & !31;
+    let kind: u32;
+    // SAFETY: reading the register that describes the caches (CTR).
+    unsafe { asm!("mrc p15, 0, {}, c0, c0, 1", out(reg) kind, options(nomem, nostack, preserves_flags)) };
+    // Bits 16-19: the smallest data cache line, as log2 of its words.
+    let stride = 4usize << ((kind >> 16) & 0xF);
+    let mut line = start as usize & !(stride - 1);
     let end = start as usize + length;
     while line < end {
         // SAFETY: a cache clean by address changes no data.
         unsafe { asm!("mcr p15, 0, {}, c7, c11, 1", in(reg) line, options(nostack, preserves_flags)) };
-        line += 32;
+        line += stride;
     }
     // SAFETY: as above, then invalidations of the instruction side.
     unsafe { asm!("dsb ish", "mcr p15, 0, {0}, c7, c1, 0", "mcr p15, 0, {0}, c7, c1, 6", "dsb ish", "isb", in(reg) 0u32, options(nostack, preserves_flags)) };
