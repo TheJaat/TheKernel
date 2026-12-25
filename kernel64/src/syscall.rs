@@ -277,6 +277,10 @@ fn allocates(number: u64) -> bool {
             | call::PROCESS_IMAGE
             | call::THREAD_CREATE
             | call::MEMORY_CREATE
+            // A paged object's lists and a composed object's frames are
+            // the kernel's heap too (k85-half-1): left out before.
+            | call::MEMORY_PAGED
+            | call::MEMORY_COMPOSE
             | call::MEMORY_MAP
             | call::MEMORY_RESERVE
             | call::DEVICE
