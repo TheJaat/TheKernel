@@ -1318,6 +1318,11 @@ pub enum Fault {
     NoMemory,
     /// Its pager said the page cannot be had (K294): ended, said so.
     Lost,
+    /// Its pager is gone, and no new one was attached in time - or none
+    /// will come (k88-restart-1, MEMORY_ATTACH): a SIGBUS, as a touch of
+    /// a file's page past its end is on Unix (`signals::bus_error`). A
+    /// system call's touch fails with BadAddress.
+    PagerGone,
 }
 
 /// A user-mode access to `address` (a write if `write`) found no page.
@@ -1803,11 +1808,24 @@ fn wait_for_page(object: &MemoryObject, paged: &crate::memory_object::Paged, n: 
             }
             return None;
         }
-        // No pager to ask: the touch is a fault.
+        // Its pager gone (k88-restart-1): a new one waited for, up to
+        // abi::pager::ORPHAN_WAIT_NS since it was found gone; then, or
+        // once told none will come, the touch fails - not a wait until
+        // the program is killed, as before for a FILL never answered.
+        Err(Error::PeerClosed) => {
+            return match paged.wait_for_pager() {
+                Ok(()) => None,
+                // A kill or a signal: the instruction runs again after it.
+                Err(Error::Interrupted) => Some(Fault::Filled),
+                Err(_) => Some(Fault::PagerGone),
+            };
+        }
         Err(_) => return Some(Fault::NotOurs),
     }
-    // Asked, Evicting, or Filling (K92): each ends, and wakes.
-    if !paged.changed.wait_while(|| paged.page(n).waited()) {
+    // Asked, Evicting, or Filling (K92): each ends, and wakes - and an
+    // ask, also the pager's end closing (k88-restart-1), its page then
+    // Missing again: asked of a new pager, or given up, at the next look.
+    if !paged.wait_while_waited(n) {
         // A kill or a signal: the instruction runs again after it.
         return Some(Fault::Filled);
     }
@@ -1910,6 +1928,12 @@ pub fn out_of_memory(fault: Fault) -> ! {
             )
         }
         Fault::Lost => end_current(abi::KILLED, format_args!("killed: a page of its memory was lost - its pager could not give it back")),
+        // Not caught (`signals::bus_error` delivers it when it is): ended
+        // by SIGBUS, as a waiter sees it.
+        Fault::PagerGone => end_current(
+            abi::signal::exit_code(abi::signal::SIGBUS),
+            format_args!("ended by SIGBUS: a page of a paged object it maps could not be had - its pager is gone (K88)"),
+        ),
         _ => end_current(abi::KILLED, format_args!("killed: out of memory - the machine has none left")),
     }
 }
@@ -4386,7 +4410,7 @@ fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl
                 // Its pager cannot give it back (K294): the call fails,
                 // as for an address that cannot be read - here, where it
                 // is known, not later by way of a page found missing.
-                Some(Fault::Lost) => return Err(Refused::Error(Error::BadAddress)),
+                Some(Fault::Lost | Fault::PagerGone) => return Err(Refused::Error(Error::BadAddress)),
                 _ => {}
             }
         }
@@ -4398,7 +4422,7 @@ fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
             match file_fault(&process, page, false) {
                 Some(Fault::NoMemory) => return Err(Refused::NoFrame),
-                Some(Fault::Lost | Fault::NotOurs | Fault::OverLimit(..)) => return Err(Refused::Error(Error::BadAddress)),
+                Some(Fault::Lost | Fault::PagerGone | Fault::NotOurs | Fault::OverLimit(..)) => return Err(Refused::Error(Error::BadAddress)),
                 _ => {}
             }
         }
@@ -4466,7 +4490,7 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
             // `fill` gives no Lost (a paged object's page is `paged_fault`'s,
             // above in `user_pages`, which fails the call for it); here
             // for the match's sake, failing the call as there.
-            Fault::Lost => return Err(Refused::Error(Error::BadAddress)),
+            Fault::Lost | Fault::PagerGone => return Err(Refused::Error(Error::BadAddress)),
         },
     };
     if !translation.flags.contains(needed) {

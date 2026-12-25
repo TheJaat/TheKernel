@@ -603,6 +603,11 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
                         return;
                     }
                     crate::process::Fault::NotOurs => {}
+                    // Its pager gone, none attached in time (k88-restart-1).
+                    crate::process::Fault::PagerGone => {
+                        crate::signals::bus_error(frame);
+                        return;
+                    }
                     fault => {
                         kprintln!("[process] {abort} at {:#x}, for {:#x}", frame.elr, fault_address());
                         crate::process::out_of_memory(fault);
