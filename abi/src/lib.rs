@@ -4331,6 +4331,25 @@ pub mod device {
     /// window, and on a device handle: a device's own handle writes no
     /// configuration space (its driver's registers are its BARs). 14.
     pub const CONFIG_WRITE: u64 = 14;
+    /// Intel's built-in graphics only (k217-kms-1): its IGD OpRegion -
+    /// the memory through which the firmware tells the graphics driver
+    /// its outputs (the VBT, at 0x400) and asks it for the backlight -
+    /// as a memory object: the whole pages holding the
+    /// `OPREGION_SIZE` bytes at the physical address the firmware wrote
+    /// in the function's ASLS register (configuration 0xFC), mapped
+    /// cached (it is firmware memory, not registers). The driver reads
+    /// ASLS itself (CONFIG_READ) for where in the first page the region
+    /// starts. Only if every byte of those pages is memory the
+    /// firmware's map does not call usable - so an ASLS pointing into
+    /// RAM gives nobody the kernel's or another program's pages.
+    /// NotFound for a device that is not an Intel display controller
+    /// (vendor 0x8086, class 3) or whose ASLS is 0 or all ones;
+    /// AccessDenied for a region overlapping usable memory. `argument`
+    /// and `out` are not used. 15, after CONFIG_WRITE.
+    pub const OPREGION: u64 = 15;
+    /// The IGD OpRegion's size: 8 KiB (its header's own size field and
+    /// the ACPI tables' `OperationRegion` say so on every machine).
+    pub const OPREGION_SIZE: u64 = 0x2000;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
