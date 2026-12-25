@@ -166,6 +166,7 @@ fn top_of_memory() {
     let high = !kernel64::memory::windows::NATIVE.reaches(frame.as_u64());
     if high {
         high_memory(frame, &fill, &check);
+        low_memory_pressure();
     }
     mm::with_frames(|frames| frames.free(frame));
     let how = if high { ", through temporary mappings (high memory)" } else { "" };
@@ -211,6 +212,62 @@ fn high_memory(top: PhysAddr, fill: &dyn Fn(*mut u8, u64), check: &dyn Fn(*mut u
     kprintln!(
         "[selftest] high memory: {N} frames above the direct map written, read back, copied in pairs and zeroed through temporary mappings ({} so far); programs' pages come from it",
         mm::temporary_uses()
+    );
+}
+
+/// Low memory filled while high memory is free (k175-9): the frames the
+/// kernel's own objects take - memory objects, page tables, the heap,
+/// all low memory - taken until low memory is under the pressure level,
+/// with all of high memory free. The signal must turn on as the frame
+/// that crosses it is taken (`pressure::note`, low memory's count), and
+/// the tick's look (`pressure::check`) must agree; given back, it must
+/// turn off. Before k175-9 the signal counted all free memory and
+/// stayed off here. The frames are held in a list through themselves
+/// (low memory, through the direct map), so the heap takes nothing.
+fn low_memory_pressure() {
+    use kernel64::memory::reclaim_level::{short, swap_level};
+    assert!(!crate::pressure::ready(), "memory was short before the low-memory check");
+    let (high_free, level) = mm::with_frames(|frames| (frames.free_frames() - frames.free_low_frames(), swap_level(frames.reserve())));
+    let mut head = 0u64;
+    let mut taken = 0usize;
+    let mut turned_at = None;
+    loop {
+        let (low, total, reserve) = mm::with_frames(|frames| (frames.free_low_frames(), frames.free_frames(), frames.reserve()));
+        if crate::pressure::ready() {
+            turned_at = Some((low, total, reserve));
+            break;
+        }
+        assert!(low >= level, "low memory at {low} frames, under the level {level}, and no pressure");
+        let frame = mm::with_frames(|frames| frames.allocate()).expect("low memory ran out before the level");
+        assert!(kernel64::memory::windows::NATIVE.reaches(frame.as_u64()), "the kernel was given high memory");
+        // SAFETY: a low frame just taken, through the direct map; the
+        // list's link in its first word.
+        unsafe { phys_to_virt(frame).as_mut_ptr::<u64>().write(head) };
+        head = frame.as_u64();
+        taken += 1;
+    }
+    let (low, total, reserve) = turned_at.expect("the loop ends with pressure");
+    assert!(low < level, "pressure with low memory above the level");
+    assert!(!short(total, reserve), "all free memory was short too: high memory was not free");
+    assert!(crate::pressure::check(), "the tick's look found no pressure with low memory under the level");
+    assert!(crate::pressure::ready());
+    let mut given = 0usize;
+    mm::with_frames(|frames| {
+        while head != 0 {
+            let frame = PhysAddr::new(head);
+            // SAFETY: as above: the link written there.
+            head = unsafe { phys_to_virt(frame).as_ptr::<u64>().read() };
+            frames.free(frame);
+            given += 1;
+        }
+    });
+    assert_eq!(given, taken);
+    assert!(!crate::pressure::check(), "the tick's look found pressure after low memory came back");
+    assert!(!crate::pressure::ready(), "the pressure stayed after low memory came back");
+    let mib = |frames: usize| frames as u64 * kernel64::memory::addr::PAGE_SIZE / (1 << 20);
+    kprintln!(
+        "[selftest] low memory: {taken} frames of it taken by the kernel, {low} left (the level {level}) with {} MiB of high memory free: the pressure signal turned on; given back, off",
+        mib(high_free)
     );
 }
 

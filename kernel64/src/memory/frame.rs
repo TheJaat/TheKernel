@@ -797,6 +797,39 @@ mod tests {
         assert!(is_high(&a, f));
     }
 
+    /// k175-9: the kernel's own frames (objects, tables, the heap) run
+    /// low memory under the pressure level while high memory is free:
+    /// the allocator's counts, as mm.rs gives them to `pressure::note`,
+    /// say memory is short; all free memory alone would not. Programs'
+    /// pages from high memory do not turn it on.
+    #[test]
+    fn the_kernel_filling_low_memory_is_pressure() {
+        use crate::memory::reclaim_level::{memory_short, short, swap_level};
+        let (_storage, mut a) = split_allocator();
+        a.set_reserve(BLOCK / 8);
+        let level = swap_level(a.reserve());
+        assert!(level < 3 * BLOCK);
+        let pressure = |a: &FrameAllocator| memory_short(a.free_frames(), a.free_low_frames(), a.reserve());
+        // Programs' pages: all of high memory but one frame, no pressure.
+        let mut programs = Vec::new();
+        for _ in 0..2 * BLOCK - 1 {
+            programs.push(a.allocate_anywhere_for_program().unwrap());
+            assert!(!pressure(&a));
+        }
+        programs.into_iter().for_each(|f| a.free(f));
+        // The kernel's frames, down to the level: then pressure.
+        let mut kernel = Vec::new();
+        while a.free_low_frames() >= level {
+            assert!(!pressure(&a), "pressure with {} low frames free", a.free_low_frames());
+            kernel.push(a.allocate().unwrap());
+        }
+        assert!(pressure(&a), "low memory under the level, and no pressure");
+        assert!(!short(a.free_frames(), a.reserve()), "all free memory is above the level");
+        assert_eq!(a.free_frames() - a.free_low_frames(), 2 * BLOCK, "high memory all free");
+        a.free(kernel.pop().unwrap());
+        assert!(!pressure(&a), "back at the level");
+    }
+
     #[test]
     fn a_programs_pages_come_from_high_memory_first() {
         let (_storage, mut a) = split_allocator();

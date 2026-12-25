@@ -33,7 +33,9 @@
 #           every MiB of the RAM counted, what the direct map does not hold
 #           as high memory; the kernel's checks of it (frames written,
 #           copied and zeroed through temporary mappings, the highest
-#           frame - above 4 GiB with 8 - written and read back); then
+#           frame - above 4 GiB with 8 - written and read back; k175-9:
+#           low memory filled by the kernel's frames turning the pressure
+#           signal on while high memory is free, off once given back); then
 #           copies of hmemcheck filling more than the direct map holds,
 #           every page checked. With KVM where /dev/kvm can be opened
 #           (I686_KVM=no for QEMU's own CPU); `-m 8G` asks the host for
@@ -329,6 +331,8 @@ if not m or int(m.group(1), 16) < top - (64 << 20):
     print(f"  the top of memory not reached through temporary mappings: {m and m.group(0)}"); sys.exit(1)
 if "[selftest] high memory: 64 frames above the direct map" not in text:
     print("  no high memory self-test"); sys.exit(1)
+if not re.search(r"\[selftest\] low memory: \d+ frames of it taken by the kernel, .* MiB of high memory free: the pressure signal turned on; given back, off", text):
+    print("  low memory filled, and no pressure (k175-9)"); sys.exit(1)
 m = re.search(r"\[selftest\] high memory: (\d+) hmemcheck processes of 640 MiB at once, .*all exited 0; (\d+) MiB in use at the most", text)
 if not m or int(m.group(2)) <= 1280:
     print(f"  programs did not fill more than the direct map: {m and m.group(0)}"); sys.exit(1)

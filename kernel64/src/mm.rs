@@ -148,8 +148,9 @@ pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
     let frames = frames.as_mut().expect("memory not initialised");
     let result = f(frames);
     // Under the level now: said at once, not at the next tick (K50).
-    // Programs' frames are all taken through here.
-    crate::pressure::note(frames.free_frames(), frames.reserve());
+    // Programs' frames are all taken through here. Low memory's count
+    // too: on 32 bits it runs out on its own (k175-9).
+    crate::pressure::note(frames.free_frames(), frames.free_low_frames(), frames.reserve());
     result
 }
 

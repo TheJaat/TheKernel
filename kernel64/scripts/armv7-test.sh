@@ -28,8 +28,10 @@
 #   memory-3G  (k175-9) `-m 3G`, two CPUs, `noinit hmem=3`: all the RAM
 #           `virt` holds below 4 GiB with highmem=off, the 1792 MiB above
 #           the direct map high memory (k175-8's scheme): the top frame
-#           and 64 frames reached through temporary mappings, and three
-#           hmemcheck programs of 640 MiB holding more than the direct map
+#           and 64 frames reached through temporary mappings, low memory
+#           filled by the kernel turning the pressure signal on with high
+#           memory free, and three hmemcheck programs of 640 MiB holding
+#           more than the direct map
 #
 # Every other boot has 1 GiB of RAM, all of it in the direct map since
 # k175-armv7-2 (its base at the RAM's, 1 GiB).
@@ -220,6 +222,7 @@ m = re.search(r"top of memory: the highest free frame, at (0x[0-9a-f]+), written
 if not m or int(m.group(1), 16) < 0xFFFFF000 - (64 << 20):
     print(f"  the top of memory not reached through temporary mappings: {m and m.group(0)}"); sys.exit(1)
 for want in ["[selftest] high memory: 64 frames above the direct map",
+             "the pressure signal turned on; given back, off",
              "[smp] 2 CPUs run threads",
              "[selftest] user: hello exited 42",
              "[kernel] switching the machine off"]:
