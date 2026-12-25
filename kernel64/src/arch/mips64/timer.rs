@@ -7,8 +7,8 @@
 //! is still set half a turn ahead, so that a long idle cannot lose a
 //! wrap.
 //!
-//! No register says Count's rate: it is measured against Malta's i8254
-//! at boot (`rate_from_cpu`), 50 ms of it.
+//! No register says Count's rate: it is measured at boot against Malta's
+//! i8254, or loongson3-virt's Goldfish clock (`rate_from_cpu`), 50 ms.
 //!
 //! The ticking itself - a tick every 1/HZ, late ones counted, a
 //! sleeper's time sooner, no ticks while idle (K24, K72) - is AArch64's,
@@ -19,7 +19,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel64::gic::{after_interrupt, milliseconds, tick_interval};
-use kernel64::mips64::{compare_after, count_hz, extend_count, interrupt, status, ISA_IO, PIT_CHANNEL0, PIT_COMMAND, UNCACHED_WINDOW};
+use kernel64::mips64::{compare_after, compare_passed, count_hz, extend_count, interrupt, status, ISA_IO, PIT_CHANNEL0, PIT_COMMAND, UNCACHED_WINDOW};
 use kernel64::smp::MAX_CPUS;
 
 use crate::interrupts::HZ;
@@ -65,9 +65,14 @@ fn pit_count() -> u16 {
     }
 }
 
-/// Count's rate, measured: channel 0 counting down from 65535 (mode 2,
-/// which reloads), Count read as 59659 of its ticks pass - 50 ms.
+/// Count's rate, measured: on Malta against its i8254 - channel 0
+/// counting down from 65535 (mode 2, which reloads), Count read as 59659
+/// of its ticks pass, 50 ms; on loongson3-virt (k173-8), which has no
+/// i8254, against the Goldfish clock's nanoseconds, 50 ms of them.
 pub fn rate_from_cpu() -> u64 {
+    if super::loongson::on() {
+        return super::loongson::count_rate(count);
+    }
     const PIT_TICKS: u64 = 59_659;
     let were_enabled = super::disable_interrupts();
     // SAFETY: channel 0, low then high byte, mode 2, binary; the count
@@ -140,13 +145,33 @@ pub unsafe fn start_here() {
 /// or - for `NO_TICK` - half a turn of Count from now, so that the
 /// counter is still read before Count wraps. Writing Compare clears a
 /// pending interrupt.
+///
+/// If Count has already passed the value written - the CPU was held
+/// between the read and the write - the interrupt would wait a whole
+/// turn of Count (10.7 s at 400 MHz), so it is written again, nearer
+/// (k173-8: QEMU runs loongson3-virt's CPUs one at a time, and a CPU
+/// can be held for another's whole slice; CPU 0 then went 10.7 s
+/// without a tick, and the threads' preemption check failed).
 fn set_compare(at: u64) {
     let now = counter();
-    let ticks = if at == NO_TICK { u64::MAX } else { at.saturating_sub(now) };
-    let compare = compare_after(now, ticks);
-    // SAFETY: this CPU's own timer.
-    unsafe { asm!(".set push", ".set noat", "mtc0 {}, $11", "ehb", ".set pop", in(reg) compare as u64, options(nomem, nostack, preserves_flags)) };
+    let mut ticks = if at == NO_TICK { u64::MAX } else { at.saturating_sub(now) };
+    let mut base = now;
+    loop {
+        let compare = compare_after(base, ticks);
+        // SAFETY: this CPU's own timer.
+        unsafe { asm!(".set push", ".set noat", "mtc0 {}, $11", "ehb", ".set pop", in(reg) compare as u64, options(nomem, nostack, preserves_flags)) };
+        if !compare_passed(compare, count()) {
+            return;
+        }
+        // Passed: due now - as soon as can be.
+        MISSED.fetch_add(1, Ordering::Relaxed);
+        base = counter();
+        ticks = 0;
+    }
 }
+
+/// Compares written again because Count had passed them (`set_compare`).
+pub static MISSED: AtomicU64 = AtomicU64::new(0);
 
 pub fn on_interrupt() {
     let cpu = super::cpu();
