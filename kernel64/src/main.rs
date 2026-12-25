@@ -883,6 +883,7 @@ pub(crate) fn start_init(
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it
@@ -1402,6 +1403,7 @@ fn start_init(info: &BootInfo) {
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it

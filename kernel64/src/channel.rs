@@ -103,6 +103,19 @@ impl<H> Channel<H> {
         self.inbox[end].pop_front()
     }
 
+    /// Puts `message` back first in `end`'s inbox, as though it had never
+    /// left it (K251: a message delivered into a receiver's registers'
+    /// words that its buffer could not take), past the inbox's capacity
+    /// if need be - it was in it a moment ago. If `end` is closed it
+    /// comes back, for the caller to drop outside its locks.
+    pub fn put_back(&mut self, end: usize, message: Message<H>) -> Option<Message<H>> {
+        if !self.open[end] {
+            return Some(message);
+        }
+        self.inbox[end].push_front(message);
+        None
+    }
+
     /// Closes `end`. Returns the messages that were waiting for it, for
     /// the caller to drop (outside any lock).
     pub fn close(&mut self, end: usize) -> VecDeque<Message<H>> {
@@ -162,6 +175,23 @@ mod tests {
         assert_eq!(c.peek(0), Ok(Some((5, 0))));
         c.receive(0);
         assert_eq!(c.peek(0), Err(Error::PeerClosed));
+    }
+
+    #[test]
+    fn a_message_put_back_is_the_next_received_even_in_a_full_inbox() {
+        let mut ch: Channel<u32> = Channel::new(2);
+        ch.send(0, msg("a")).ok().unwrap();
+        ch.send(0, msg("b")).ok().unwrap();
+        let first = ch.receive(1).unwrap();
+        ch.send(0, msg("c")).ok().unwrap();
+        // Full again: put back past its capacity, first in line.
+        assert!(ch.put_back(1, first).is_none());
+        assert_eq!(text(ch.receive(1).unwrap()), "a");
+        assert_eq!(text(ch.receive(1).unwrap()), "b");
+        assert_eq!(text(ch.receive(1).unwrap()), "c");
+        // A closed end takes nothing back: the message is the caller's.
+        ch.close(1);
+        assert_eq!(ch.put_back(1, msg("d")).map(text), Some("d".into()));
     }
 
     #[test]

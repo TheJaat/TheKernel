@@ -634,9 +634,15 @@ fn from_program(frame: &mut Frame) {
             crate::signals::on_return(frame);
             return;
         }
-        let args = [10, 11, 12, 13, 14, 15].map(|n| frame.x[n] as u64);
+        let mut args = [10, 11, 12, 13, 14, 15].map(|n| frame.x[n] as u64);
         let number = frame.x[17] as u64;
-        frame.x[10] = crate::syscall::dispatch(number, args) as Reg;
+        frame.x[10] = crate::syscall::dispatch_returning_args(number, &mut args) as Reg;
+        // A register message's answer (K251, abi::regs): back in a1 to a5.
+        if crate::syscall::returns_args(number) {
+            for (n, &word) in (11..16).zip(&args[1..6]) {
+                frame.x[n] = word as Reg;
+            }
+        }
         // THREAD_POINTER: on RISC-V the thread pointer is the program's
         // own `tp`, restored from this frame on the way back - so the
         // frame is where it is set (context.rs). The call has checked
@@ -735,8 +741,9 @@ fn from_program(frame: &mut Frame) {
 
 /// RV32's system call (K175, k175-1's convention): `ecall`, the number
 /// in a7, the six u64 arguments in a block at a0 (abi::Arguments), the
-/// answer in a1:a0. Every other register comes back as it was. As
-/// ARMv7's (arch/arm/vectors.rs).
+/// answer in a1:a0 - and a register message's (K251) in the block's
+/// words 1 to 5. Every other register comes back as it was. As ARMv7's
+/// (arch/arm/vectors.rs).
 #[cfg(target_arch = "riscv32")]
 fn system_call(frame: &mut Frame) {
     use kernel64::riscv32::user;
@@ -744,7 +751,8 @@ fn system_call(frame: &mut Frame) {
     // wait for a page.
     super::enable_interrupts();
     let number = frame.x[17] as u64;
-    let args = match crate::process::copy_from_user(frame.x[10] as u64, (abi::ARGUMENTS * 8) as u64) {
+    let block = frame.x[10] as u64;
+    let mut args = match crate::process::copy_from_user(block, (abi::ARGUMENTS * 8) as u64) {
         Ok(bytes) => user::arguments(&bytes),
         Err(error) => {
             set_answer(frame, abi::encode(Err(error)));
@@ -757,7 +765,8 @@ fn system_call(frame: &mut Frame) {
         crate::signals::on_return(frame);
         return;
     }
-    let answer = crate::syscall::dispatch(number, args);
+    // A register message's answer (K251) goes back into the block.
+    let answer = crate::syscall::dispatch_block(number, block, &mut args);
     set_answer(frame, answer);
     // THREAD_POINTER: the program's own `tp`, restored from this frame
     // (as RV64's, below).

@@ -382,7 +382,8 @@ fn from_program(user: &mut UserTrapFrame, vector: u32) {
 }
 
 /// `int 0x80`: the number in eax, in ebx the address of the six
-/// arguments (u64s, abi::Arguments), the answer in edx:eax. Every other
+/// arguments (u64s, abi::Arguments), the answer in edx:eax - and a
+/// register message's (K251) in the block's words 1 to 5. Every other
 /// register goes back as it came. A block that is not the program's
 /// memory is the call's BadAddress, as a bad pointer argument is.
 fn system_call(user: &mut UserTrapFrame) {
@@ -390,7 +391,8 @@ fn system_call(user: &mut UserTrapFrame) {
     // wait for a page.
     crate::arch::enable_interrupts();
     let number = u64::from(user.frame.eax);
-    let args = match crate::process::copy_from_user(u64::from(user.frame.ebx), kernel64::i686::ARGUMENTS_SIZE) {
+    let block = u64::from(user.frame.ebx);
+    let mut args = match crate::process::copy_from_user(block, kernel64::i686::ARGUMENTS_SIZE) {
         Ok(bytes) => kernel64::i686::arguments(&bytes),
         Err(error) => {
             set_answer(user, abi::encode(Err(error)));
@@ -405,7 +407,8 @@ fn system_call(user: &mut UserTrapFrame) {
         crate::signals::on_return(user);
         return;
     }
-    let answer = crate::syscall::dispatch(number, args);
+    // A register message's answer (K251) goes back into the block.
+    let answer = crate::syscall::dispatch_block(number, block, &mut args);
     set_answer(user, answer);
     crate::signals::deliver_pending(user);
 }

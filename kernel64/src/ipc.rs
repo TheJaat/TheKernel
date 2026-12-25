@@ -73,6 +73,10 @@ pub enum Object {
     /// MEMORY_MARK_LINKED), which PROCESS_MAP_IMAGE asks of what it maps.
     /// Offered to init ("linker"), which gives it to imaged only.
     Linker,
+    /// The authority to make code at run time (jit-1): MEMORY_PROTECT's
+    /// READ_EXECUTE asks for it. Offered to init ("jit"), which serves it
+    /// only to programs whose manifest says `uses jit`.
+    Jit,
     /// A process: lets its holder wait for it to end. A process holding
     /// a handle to itself would be a cycle - but a process's handles
     /// are all closed the moment it ends, which breaks it.
@@ -155,6 +159,17 @@ struct Waiting {
     /// buffer. Boxed: a channel's state holds two `Waiting`s, and a
     /// channel must stay a small block of the kernel's heap.
     installed: Option<alloc::boxed::Box<Installed>>,
+    /// It waits in channel_call_regs or channel_reply_receive_regs (K251,
+    /// register messages): its message goes into `words`, never into its
+    /// memory (`buffer` is 0, `capacity` regs::MAX, no handles).
+    into_regs: bool,
+    /// The message was delivered into `words`, not into `buffer` (K251):
+    /// sent from registers, or read from its sender's memory for a
+    /// receiver in registers. A receiver in memory writes it to its
+    /// buffer itself, as it wakes - in its own address space, with no
+    /// second process's pages locked.
+    inline: bool,
+    words: [u64; abi::regs::WORDS],
 }
 
 /// The handles of a message sent straight to a waiting receiver (K251):
@@ -726,16 +741,27 @@ fn send_direct(
 ) -> Option<Result<bool, Error>> {
     let to = peer(end.end);
     // The receiver, claimed: nobody else copies into it meanwhile.
-    let (receiver, buffer) = {
+    let (receiver, buffer, into_regs) = {
         let mut state = end.shared.state.lock();
         if state.can_send(end.end).is_err() || state.peek(to) != Ok(None) {
             return None;
         }
         let waiting = state.waiting[to].as_mut().filter(|w| !w.busy && w.delivered.is_none() && length <= w.capacity)?;
         waiting.busy = true;
-        (Arc::clone(&waiting.process), waiting.buffer)
+        (Arc::clone(&waiting.process), waiting.buffer, waiting.into_regs)
     };
-    let copied = process::copy_between(&receiver, buffer, data, length);
+    // A receiver in registers (K251): the bytes read from this process's
+    // own memory onto the stack, for its registers - no second process's
+    // pages. (`length` is at most its capacity, regs::MAX.)
+    let mut words = [0u64; abi::regs::WORDS];
+    let copied = if into_regs {
+        let mut bytes = [0u8; abi::regs::MAX as usize];
+        let length = (length as usize).min(bytes.len());
+        // SAFETY: `bytes` is this frame's, and `length` at most its size.
+        unsafe { process::copy_from_user_to(data, bytes.as_mut_ptr(), length) }.map(|()| words = abi::regs::pack(&bytes[..length]))
+    } else {
+        process::copy_between(&receiver, buffer, data, length)
+    };
     if copied.is_ok() {
         crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::COPIED);
     }
@@ -747,6 +773,8 @@ fn send_direct(
                 waiting.delivered = Some(length);
                 waiting.priority = priority;
                 waiting.client = client;
+                waiting.inline = into_regs;
+                waiting.words = words;
             }
         }
     }
@@ -934,7 +962,7 @@ pub fn call(handle: Handle, request: u64) -> Result<u64, Error> {
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The answer is not a new request: whatever this thread was lent for
     // the one it is serving (a server calling another) it keeps.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)), deferred)
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &end)), deferred, None)
 }
 
 /// call::CHANNEL_CALL_REPLY (call-reply-1): a send on `handle`, then a
@@ -971,7 +999,7 @@ pub fn call_reply(handle: Handle, request: u64, reply: Handle) -> Result<u64, Er
         return Err(error);
     }
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
-    receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)), None)
+    receive_serving(reply, words[4], words[5], words[6], words[7], deadline, false, Some((&process, &answers)), None, None)
 }
 
 /// call::CHANNEL_REPLY_RECEIVE (K251): a server's answer sent on
@@ -1016,12 +1044,139 @@ pub fn reply_receive(handle: Handle, request: u64, reply_end: Handle) -> Result<
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
     // The next request: served at its sender's priority (K65), as a
     // receive's.
-    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, true, Some((&process, &end)), deferred)
+    receive_serving(handle, words[4], words[5], words[6], words[7], deadline, true, Some((&process, &end)), deferred, None)
+}
+
+/// call::CHANNEL_CALL_REGS (K251, register messages): `call` with its
+/// request in `args[1..6]` - its length, then its bytes in four words
+/// (abi::regs) - and its answer written back there, for the CPU's code
+/// to return in the same registers. `args[1]` says whether the request
+/// went (regs::SENT), as channel_call_reply's word does: an error after
+/// it is the wait's. No memory of the program's read or written.
+pub fn call_regs(args: &mut [u64; 6]) -> Result<u64, Error> {
+    let (handle, length) = (args[0], args[1]);
+    let request = [args[2], args[3], args[4], args[5]];
+    args[1] = abi::regs::NOT_SENT;
+    if length > abi::regs::MAX {
+        return Err(Error::InvalidArgument);
+    }
+    // As `call`: looked up once, SEND and RECEIVE checked.
+    let process = me()?;
+    let end = Arc::clone(process.handles.lock().get(handle, Rights(rights::SEND | rights::RECEIVE))?.channel()?);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::LOOKED_UP);
+    // The caller's priority lent (K65), read before any lock.
+    let priority = crate::threads::running_priority();
+    let deferred = send_regs(&process, &end, length, &request, priority)?;
+    args[1] = abi::regs::SENT;
+    let mut answer = [0u64; abi::regs::WORDS];
+    let got = receive_serving(handle, 0, 0, 0, 0, None, false, Some((&process, &end)), deferred, Some(&mut answer))?;
+    args[2..6].copy_from_slice(&answer);
+    Ok(got)
+}
+
+/// call::CHANNEL_REPLY_RECEIVE_REGS (K251, register messages):
+/// `reply_receive` with the answer sent on the same end the next request
+/// is taken from (`serve_calls`'s shape: channel_call's server), both in
+/// registers - `args` as `call_regs`'s. A length of regs::NO_ANSWER
+/// sends none. An answer refused: regs::NOT_SENT, its error, no wait.
+pub fn reply_receive_regs(args: &mut [u64; 6]) -> Result<u64, Error> {
+    let (handle, length) = (args[0], args[1]);
+    let answer = [args[2], args[3], args[4], args[5]];
+    let answering = length != abi::regs::NO_ANSWER;
+    args[1] = abi::regs::NOT_SENT;
+    if answering && length > abi::regs::MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let process = me()?;
+    let needed = if answering { rights::SEND | rights::RECEIVE } else { rights::RECEIVE };
+    let end = Arc::clone(process.handles.lock().get(handle, Rights(needed))?.channel()?);
+    // A plain send, as reply_receive's answer: it lends nothing, and wakes
+    // its caller with this thread's wait (K199, the direct switch).
+    let deferred = if answering { send_regs(&process, &end, length, &answer, None)? } else { None };
+    args[1] = abi::regs::SENT;
+    let mut request = [0u64; abi::regs::WORDS];
+    // The next request, served at its sender's priority (K65).
+    let got = receive_serving(handle, 0, 0, 0, 0, None, true, Some((&process, &end)), deferred, Some(&mut request))?;
+    args[2..6].copy_from_slice(&request);
+    Ok(got)
+}
+
+/// A message of `length` bytes in `words` sent on `end` (K251, register
+/// messages): straight into a receiver waiting at the other end - into
+/// its `words`, under the channel's lock, with no copy of anyone's memory
+/// - or else queued as `send_lending` queues a message with no handles,
+/// its bytes charged to the sender (K103). Its wake-up, when it went
+/// straight there, left to the caller's own wait (`Deferred`), as `call`'s
+/// and `reply_receive`'s; the ports told at once. Every refusal is the
+/// queued path's: a closed peer, a full inbox, the account's limit.
+fn send_regs<'k>(process: &Arc<process::Process>, end: &'k Arc<ChannelEnd>, length: u64, words: &[u64; abi::regs::WORDS], priority: Option<i8>) -> Result<Option<Deferred<'k>>, Error> {
+    let answering = crate::threads::answering();
+    let client = priority.and_then(|_| crate::threads::current_context());
+    let to = peer(end.end);
+    // Nothing past the message travels: the receiver sees only its bytes.
+    let mut bytes = [0u8; abi::regs::MAX as usize];
+    let length_bytes = abi::regs::unpack(words, length, &mut bytes);
+    {
+        let mut state = end.shared.state.lock();
+        state.can_send(end.end)?;
+        // Straight in, if nothing is queued before it (order) and its
+        // receiver waits with room, nobody copying into it.
+        if state.peek(to) == Ok(None) {
+            if let Some(waiting) = state.waiting[to].as_mut().filter(|w| !w.busy && w.delivered.is_none() && length <= w.capacity) {
+                waiting.words = abi::regs::pack(&bytes[..length_bytes]);
+                waiting.inline = true;
+                waiting.delivered = Some(length);
+                waiting.priority = priority;
+                waiting.client = client;
+                drop(state);
+                crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::COPIED);
+                crate::tracing::point(abi::trace::kind::SEND, length);
+                end.shared.tell_ports(to, abi::wait::READY);
+                return Ok(Some(Deferred { shared: &end.shared, end: to, priority, answering, pending: true }));
+            }
+        }
+    }
+    // Queued: its bytes in the kernel's heap until taken, counted against
+    // the sender while they wait (K103).
+    let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length).ok_or(Error::OutOfMemory)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(length_bytes).map_err(|_| Error::OutOfMemory)?;
+    data.extend_from_slice(&bytes[..length_bytes]);
+    {
+        let mut state = end.shared.state.lock();
+        if let Err((error, message)) = state.send(end.end, Message { data, handles: Vec::new(), charge: Some(charge), priority, client }) {
+            drop(state);
+            drop(message);
+            return Err(error);
+        }
+    }
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::QUEUED);
+    crate::tracing::point(abi::trace::kind::SEND, length);
+    end.shared.readable_after_send(to, priority, answering);
+    crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
+    Ok(None)
+}
+
+/// A message delivered into a receiver's `words` that its buffer could
+/// not take (K251): put back first in its inbox, as though it had stayed
+/// queued - the next receive gets it, lending as it would have - and
+/// charged to the receiver, whose buffer it was. Dropped if its account
+/// is at its limit or the kernel is out of memory: the receiver has
+/// already been told why it got nothing.
+fn put_back(process: &Arc<process::Process>, end: &ChannelEnd, bytes: &[u8], priority: Option<i8>, client: Option<Arc<kernel64::policy::SchedContext>>) {
+    let Some(charge) = account::Charge::take(&process.account, account::Object::MessageBytes, bytes.len() as u64) else { return };
+    let mut data = Vec::new();
+    if data.try_reserve_exact(bytes.len()).is_err() {
+        return;
+    }
+    data.extend_from_slice(bytes);
+    let refused = end.shared.state.lock().put_back(end.end, Message { data, handles: Vec::new(), charge: Some(charge), priority, client });
+    drop(refused);
 }
 
 /// A receive that gives up with TimedOut at tick `deadline`, if any.
 fn receive_until(handle: Handle, buffer: u64, capacity: u64, handles: u64, handle_capacity: u64, deadline: Option<u64>) -> Result<u64, Error> {
-    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None, None)
+    receive_serving(handle, buffer, capacity, handles, handle_capacity, deadline, true, None, None, None)
 }
 
 /// The receive; `serving`: the message taken is the next one this thread
@@ -1040,7 +1195,10 @@ fn receive_serving(
     serving: bool,
     known: Known,
     mut deferred: Option<Deferred>,
+    mut regs: Option<&mut [u64; abi::regs::WORDS]>,
 ) -> Result<u64, Error> {
+    // Into registers (K251): no buffer, no handles, regs::MAX bytes.
+    let (buffer, capacity, handles, handle_capacity) = if regs.is_some() { (0, abi::regs::MAX, 0, 0) } else { (buffer, capacity, handles, handle_capacity) };
     let looked_up;
     let (process, end) = match known {
         Some(known) => known,
@@ -1080,6 +1238,9 @@ fn receive_serving(
                     client: None,
                     handle_capacity: handle_capacity_here,
                     installed: None,
+                    into_regs: regs.is_some(),
+                    inline: false,
+                    words: [0; abi::regs::WORDS],
                 });
             }
             free
@@ -1168,9 +1329,32 @@ fn receive_serving(
                         crate::threads::yield_now();
                     }
                     Some(w) if w.delivered.is_some() => {
-                        let Some(Waiting { delivered, priority: sender, client, installed, .. }) = state.waiting[end.end].take() else { unreachable!("just seen") };
+                        let Some(Waiting { delivered, priority: sender, client, installed, inline, words, .. }) = state.waiting[end.end].take() else { unreachable!("just seen") };
                         drop(state);
                         let length = delivered.unwrap_or(0);
+                        // A message delivered into words (K251): into the
+                        // registers, or written to the buffer here, in this
+                        // process's own memory. A buffer that cannot take
+                        // it even after a wait for its page gives the
+                        // error, and the message is put back first in the
+                        // inbox for the next receive - as a queued one
+                        // stays - charged to this receiver.
+                        if inline {
+                            if let Some(out) = regs.as_deref_mut() {
+                                *out = words;
+                            } else {
+                                let mut bytes = [0u8; abi::regs::MAX as usize];
+                                let n = abi::regs::unpack(&words, length, &mut bytes);
+                                let written = process::copy_to_user(buffer, &bytes[..n]).or_else(|_| {
+                                    process::check_writable_waiting(buffer, n as u64)?;
+                                    process::copy_to_user(buffer, &bytes[..n])
+                                });
+                                if let Err(error) = written {
+                                    put_back(process, end, &bytes[..n], sender, client);
+                                    return Err(error);
+                                }
+                            }
+                        }
                         // Served at its sender's priority, as a queued
                         // message is (K65) - with no lock held.
                         if serving {
@@ -1232,7 +1416,8 @@ fn receive_serving(
         // page that needs one - no frame left on the machine (K86), or
         // its pager asked (K88) - is waited for with the locks let go,
         // and the message looked at again. Nothing is taken until then.
-        if !process::writable_now(buffer, length as u64)? || !process::writable_now(handles, count as u64 * 8)? {
+        // (Into registers, K251: no memory to wait for.)
+        if regs.is_none() && (!process::writable_now(buffer, length as u64)? || !process::writable_now(handles, count as u64 * 8)?) {
             drop(state);
             drop(table);
             process::check_writable_waiting(buffer, length as u64)?;
@@ -1260,6 +1445,11 @@ fn receive_serving(
         // than this thread's own (K65) - with no lock held.
         if serving {
             crate::threads::serve_at(sender, client);
+        }
+        if let Some(out) = regs {
+            *out = abi::regs::pack(&message.data);
+            crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
+            return Ok(length as u64);
         }
         process::copy_to_user(buffer, &message.data)?;
         process::copy_to_user(handles, &numbers[..count * 8])?;
@@ -2220,6 +2410,24 @@ pub fn offer_linker(to_init: &Object) {
     if let Err(error) = kernel_send(to_init, b"linker", alloc::vec![(Object::Linker, rights)]) {
         kprintln!("[kernel] could not hand the linker handle to init: {error:?}");
     }
+}
+
+/// Offers init the jit handle (jit-1): a message "jit" with it. init
+/// serves it under that name; the shell gives it to the programs whose
+/// manifest says `uses jit`.
+pub fn offer_jit(to_init: &Object) {
+    let rights = Rights(rights::DUPLICATE | rights::TRANSFER);
+    if let Err(error) = kernel_send(to_init, b"jit", alloc::vec![(Object::Jit, rights)]) {
+        kprintln!("[kernel] could not hand the jit handle to init: {error:?}");
+    }
+}
+
+/// Whether `handle` is the current process's jit handle (jit-1). No
+/// right is asked: holding it is the authority.
+pub fn holds_jit(handle: u64) -> bool {
+    let Ok(process) = me() else { return false };
+    let table = process.handles.lock();
+    matches!(table.get(handle, Rights(0)), Ok(Object::Jit))
 }
 
 /// call::MEMORY_MARK_LINKED (shlib-8): `image`, a sealed memory object,
@@ -3942,7 +4150,7 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
     // for its handles - leaves the message where it is (`receive_serving`
     // takes nothing that it cannot hand over), for the program's own
     // receive to meet and say why; the call says the key alone.
-    match kernel64::portreply::after_take(receive_serving(handle, buffer, capacity, handles, handle_capacity, Some(crate::interrupts::ticks()), true, Some((&process, &end)), None)) {
+    match kernel64::portreply::after_take(receive_serving(handle, buffer, capacity, handles, handle_capacity, Some(crate::interrupts::ticks()), true, Some((&process, &end)), None, None)) {
         kernel64::portreply::AfterTake::Taken(received) => Ok(received),
         // Asked to stop waiting (THREAD_INTERRUPT, taken by the receive's
         // test: the message went to another thread meanwhile): said, as

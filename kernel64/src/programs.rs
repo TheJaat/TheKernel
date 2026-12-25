@@ -339,6 +339,16 @@ pub use pc::*;
 #[cfg(target_arch = "x86")]
 pub static GS: &[u8] = program!("gs");
 
+/// Code made at run time behind the jit handle (jit-1), checked by the
+/// kernel's own self-test where the boots have no disk of C programs
+/// for jitcheck (ports-32-jit-1: selftest's `jit`).
+#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+pub static JITRUN: &[u8] = program!("jitrun");
+/// K251's register messages through the 32-bit CPUs' argument block
+/// (ports-32-jit-1): in their user check, where no ipcbench runs.
+#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+pub static REGSCHECK: &[u8] = program!("regscheck");
+
 /// AArch64 and RISC-V: it checks registers by name.
 #[cfg(not(target_arch = "x86_64"))]
 pub static REGS: &[u8] = program!("regs");
@@ -475,6 +485,7 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("heapcheck", HEAPCHECK, 0),
     ("gs", GS, 0),
     ("ctls", CTLS, 0),
+    ("regscheck", REGSCHECK, 0),
 ];
 
 /// ARMv7-A's first programs (K175, k175-armv7-1): AArch64's checks but
@@ -489,6 +500,7 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
     ("ctls", CTLS, 0),
+    ("regscheck", REGSCHECK, 0),
 ];
 
 /// RV32's first programs (K175, k175-rv32-1): AArch64's checks but
@@ -503,6 +515,7 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
     ("ctls", CTLS, 0),
+    ("regscheck", REGSCHECK, 0),
 ];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.

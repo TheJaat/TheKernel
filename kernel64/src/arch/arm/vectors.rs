@@ -408,14 +408,16 @@ fn from_program(frame: &mut Frame) {
 }
 
 /// `svc #0`: the number in r7, the six u64 arguments in a block at r0
-/// (abi::Arguments, k175-1's convention), the answer in r1:r0. Every
-/// other register comes back as it was.
+/// (abi::Arguments, k175-1's convention), the answer in r1:r0 - and a
+/// register message's (K251) in the block's words 1 to 5. Every other
+/// register comes back as it was.
 fn system_call(frame: &mut Frame) {
     // Interrupts in from here, as `dispatch` lets them in: the copy may
     // wait for a page.
     crate::arch::enable_interrupts();
     let number = u64::from(frame.r[7]);
-    let args = match crate::process::copy_from_user(u64::from(frame.r[0]), user::ARGUMENTS_SIZE) {
+    let block = u64::from(frame.r[0]);
+    let mut args = match crate::process::copy_from_user(block, user::ARGUMENTS_SIZE) {
         Ok(bytes) => user::arguments(&bytes),
         Err(error) => {
             set_answer(frame, abi::encode(Err(error)));
@@ -428,7 +430,8 @@ fn system_call(frame: &mut Frame) {
         crate::signals::on_return(frame);
         return;
     }
-    let answer = crate::syscall::dispatch(number, args);
+    // A register message's answer (K251) goes back into the block.
+    let answer = crate::syscall::dispatch_block(number, block, &mut args);
     set_answer(frame, answer);
     crate::signals::deliver_pending(frame);
 }
