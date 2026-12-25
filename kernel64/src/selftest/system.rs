@@ -138,6 +138,8 @@ pub fn smp() {
 /// each CPU reads again and must see the new frame, not the old one it
 /// remembered. Where a CPU's own fence reaches no other (RISC-V's
 /// `sfence.vma`), only the remote fence (the SBI's RFENCE) makes it so.
+/// Only RV32's boot runs it so far: built for every CPU.
+#[cfg_attr(not(target_arch = "riscv32"), allow(dead_code))]
 pub fn shootdown() {
     use core::sync::atomic::{AtomicU32, AtomicUsize};
     use kernel64::memory::addr::{phys_to_virt, VirtAddr, PAGE_SIZE};
