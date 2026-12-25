@@ -3940,6 +3940,16 @@ pub mod display {
     /// keyboard itself: Shift+Alt+NumLock.
     pub const MOUSE_KEYS: u8 = 31;
 
+    /// Two bytes follow (K232, desktop-k232-1): an output (0 to 3, the
+    /// GPU's scanout order; 0 the one monitor of any other screen) and
+    /// its scale - 1 to 3 chosen by hand, or 0, automatic: the one its
+    /// size calls for (`gui::screen::scale`). The desktop is laid out
+    /// again, each window drawing at its monitor's new scale if its
+    /// program can. From the shell: `display scale N|auto [OUTPUT]`.
+    /// 32: every number below is taken on every branch (checked
+    /// 2026-12-25).
+    pub const SCALE: u8 = 32;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
