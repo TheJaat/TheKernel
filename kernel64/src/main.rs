@@ -35,6 +35,8 @@
 // i686 (K175) is at its first slice (k175-5a): the CPU's tables and the
 // console, no memory manager yet - most of the shared modules unused.
 #![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
+// ARMv7-A (K175, k175-armv7-1): one CPU, the checks' boots.
+#![cfg_attr(target_arch = "arm", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -75,7 +77,7 @@ mod pressure;
 mod reclaim;
 mod process;
 mod signals;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "arm"))]
 mod mmio_devices;
 #[cfg(target_arch = "riscv64")]
 mod boot_riscv64;
@@ -83,6 +85,8 @@ mod boot_riscv64;
 mod boot_loongarch64;
 #[cfg(target_arch = "x86")]
 mod boot_i686;
+#[cfg(target_arch = "arm")]
+mod boot_armv7;
 mod programs;
 mod random;
 mod selftest;
@@ -775,7 +779,7 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 /// The same on RISC-V (K169, rv-devices-2), whose `virt` has a 16550
 /// where AArch64's has a PL011 (`serial` drives either); its screen is
 /// ramfb too (rv-screen-1), and its power the SBI's.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "arm"))]
 pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
@@ -854,6 +858,8 @@ pub(crate) fn start_init(
     power::offer(&to_init, machine.firmware_call);
     #[cfg(target_arch = "riscv64")]
     power::offer(&to_init);
+    #[cfg(target_arch = "arm")]
+    power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
@@ -1135,7 +1141,7 @@ pub(crate) fn read_madt(memory: &impl kernel64::acpi::PhysicalMemory, rsdp: u64)
 /// through a pointer of its own, and every reference to the tree made
 /// before is dead by then. The tree is read again afterwards, through
 /// the direct map, and finds zeroes in those properties.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "arm"))]
 pub(crate) fn take_tree_seed(device_tree: u64) -> kernel64::bootseed::Seed {
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};
     let mut seed = kernel64::bootseed::Seed::new();
@@ -1645,3 +1651,5 @@ const _: &[u8] = include_bytes!("../linker-riscv64.ld");
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 #[cfg(target_arch = "x86")]
 const _: &[u8] = include_bytes!("../linker-i686.ld");
+#[cfg(target_arch = "arm")]
+const _: &[u8] = include_bytes!("../linker-armv7.ld");

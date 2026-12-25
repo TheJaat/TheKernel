@@ -344,10 +344,12 @@ pub enum Format {
     /// 32-bit virtual addresses over three levels of 8-byte entries, the
     /// tree PAE's shape - a first level of 4 (bits 31-30), then 512 and
     /// 512, a level-2 block of 2 MiB. The entries are AArch64's
-    /// VMSAv8-64 descriptors bit for bit (the long-descriptor format is
-    /// their origin): VALID and TABLE_OR_PAGE, AttrIndx into MAIR0, AP[2:1],
-    /// SH, AF, nG, PXN and XN at 53 and 54, the OS's bits from 55; the
-    /// output address is 40 bits (12-39).
+    /// VMSAv8-64 descriptors (the long-descriptor format is their
+    /// origin): VALID and TABLE_OR_PAGE, AttrIndx into MAIR0, AP[2:1],
+    /// SH, AF, nG, PXN at 53, the OS's bits from 55; the output address is
+    /// 40 bits (12-39). One difference: bit 54 is XN, execute-never for
+    /// everyone, where AArch64's (with two privilege levels) is UXN, for
+    /// programs only - so the kernel's code has neither bit, not UXN.
     ///
     /// Two roots, as AArch64's (`shares_kernel_root` false): with the
     /// 2/2 split TTBCR's T0SZ and T1SZ are both 1, so TTBR0 translates
@@ -603,10 +605,14 @@ impl Format {
                 // Execution is allowed to at most one side: a page the
                 // kernel may run is never runnable by programs, and the
                 // kernel never runs a program's page.
+                // (ARMv7's bit 54 is XN, for the kernel too: its code
+                // goes without it - programs cannot reach a kernel page.)
                 entry |= if flags.contains(Flags::NO_EXECUTE) {
                     a64::NO_KERNEL_EXECUTE | a64::NO_USER_EXECUTE
                 } else if user {
                     a64::NO_KERNEL_EXECUTE
+                } else if self == Format::ArmLpae {
+                    0
                 } else {
                     a64::NO_USER_EXECUTE
                 };
@@ -2316,10 +2322,10 @@ mod tests {
 
     #[test]
     fn lpae_entries_are_aarch64s_descriptors() {
+        // The same bits as AArch64's for everything but the kernel's code
+        // (below): every page programs may run or nobody may.
         let flag_sets = [
             Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE,
-            Flags::GLOBAL,
-            Flags::NONE,
             Flags::USER | Flags::WRITABLE | Flags::OWNED,
             Flags::USER | Flags::NO_EXECUTE,
             Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
@@ -2343,9 +2349,14 @@ mod tests {
         let at = |n: u64| VirtAddr::new(0x8000_0000 + n * PAGE_SIZE);
         tables.map(at(0), PhysAddr::new(0x7000), PageSize::Size4K, RW | Flags::GLOBAL, &mut memory).unwrap();
         assert_eq!(leaf_bits(&tables, at(0)), 3 << 53 | 0x7000 | 0x703);
-        // Kernel code: executable by the kernel only (XN, not PXN), read-only (AP[2]).
+        // Kernel code: neither XN nor PXN - ARMv7's XN (bit 54) is
+        // everyone's, not AArch64's UXN - and read-only (AP[2]).
         tables.map(at(1), PhysAddr::new(0x8000), PageSize::Size4K, Flags::GLOBAL, &mut memory).unwrap();
-        assert_eq!(leaf_bits(&tables, at(1)), 1 << 54 | 0x8000 | 0x783);
+        assert_eq!(leaf_bits(&tables, at(1)), 0x8000 | 0x783);
+        let (mut memory64, mut tables64) = setup_in(16, Format::AArch64);
+        tables64.map(at(1), PhysAddr::new(0x8000), PageSize::Size4K, Flags::GLOBAL, &mut memory64).unwrap();
+        assert_eq!(leaf_bits(&tables64, at(1)), 1 << 54 | 0x8000 | 0x783, "AArch64's kernel code has UXN");
+        assert!(!tables.translate(at(1)).unwrap().flags.contains(Flags::NO_EXECUTE), "kernel code reads back executable");
         // A program's code: AP[1] (user), not global, PXN only.
         tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(0x9000), PageSize::Size4K, Flags::USER, &mut memory).unwrap();
         assert_eq!(leaf_bits(&tables, VirtAddr::new(0x40_0000)), 1 << 53 | 0x9000 | 0xFC3);

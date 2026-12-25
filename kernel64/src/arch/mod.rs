@@ -129,6 +129,19 @@ pub use self::x86::{
     set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
     multiboot_info, multiboot_magic, no_execute,
 };
+#[cfg(target_arch = "arm")]
+mod arm;
+
+// ARMv7-A (K175, k175-armv7-1): one CPU, the GICv2 and the generic
+// timer, programs by `svc`. AArch64's list but its debug registers, ID
+// registers, PCI wiring and the PL031 setter's partners.
+#[cfg(target_arch = "arm")]
+pub use self::arm::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, pl031_seconds, pl031_set, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
+};
+
 // k175-5b-1: the PC's drivers by path (platform.rs and the CMOS clock),
 // the checks of interrupts and switches, and the TSC by x86_64's names.
 #[cfg(target_arch = "x86")]

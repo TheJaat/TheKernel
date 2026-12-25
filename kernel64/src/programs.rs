@@ -60,7 +60,8 @@ macro_rules! program {
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
-#[cfg(target_arch = "loongarch64")]
+/// ARMv7-A's (K175, k175-armv7-1) likewise, until its programs are built.
+#[cfg(any(target_arch = "loongarch64", target_arch = "arm"))]
 macro_rules! program {
     ($name:literal) => {
         &[]
@@ -296,8 +297,8 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("regs", REGS, 0),
 ];
 
-/// LoongArch64 (K170): none yet.
-#[cfg(target_arch = "loongarch64")]
+/// LoongArch64 (K170) and ARMv7-A (k175-armv7-1): none yet.
+#[cfg(any(target_arch = "loongarch64", target_arch = "arm"))]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
 
 /// i686 (K175, k175-5b-2): AArch64's checks but `regs` (not written for

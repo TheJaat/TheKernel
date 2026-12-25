@@ -50,6 +50,10 @@ const VECTORS: usize = 32;
 /// RISC-V (K169): f0-f31, 64 bits each - the second word of each stays 0.
 #[cfg(target_arch = "riscv64")]
 const VECTORS: usize = 32;
+/// ARMv7-A (K175, k175-armv7-1): d0-d31 as 16 pairs (q0-q15). A VFP
+/// with 16 d registers only would keep half: the Cortex-A15 has 32.
+#[cfg(target_arch = "arm")]
+const VECTORS: usize = 16;
 
 /// What a thread starts with: the reset state.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
@@ -59,6 +63,9 @@ const RESET: [u64; 2] = [0, 0];
 /// RISC-V: fcsr 0 (round to nearest, no flag), as the kernel sets it
 /// when a thread first uses the registers.
 #[cfg(target_arch = "riscv64")]
+const RESET: [u64; 2] = [0, 0];
+/// ARMv7-A: FPSCR 0, as context.rs's first frame has it.
+#[cfg(target_arch = "arm")]
 const RESET: [u64; 2] = [0, 0];
 
 /// Thread `seed`'s values: each register different, and different from
@@ -79,6 +86,14 @@ fn values(seed: u64) -> State {
     // down) and a flag of its own in bits 0-4; one register only.
     #[cfg(target_arch = "riscv64")]
     let control = [(seed << 5) | seed, 0];
+    // ARMv7-A: FPSCR - the rounding mode in bits 22-23, as AArch64's
+    // FPCR, and the cumulative flags in bits 0-4, as its FPSR.
+    #[cfg(target_arch = "arm")]
+    let control = [(seed << 22) | seed, 0];
+    #[cfg(target_arch = "arm")]
+    for r in v.iter_mut().skip(VECTORS) {
+        *r = [0, 0];
+    }
     #[cfg(target_arch = "riscv64")]
     for r in v.iter_mut() {
         r[1] = 0;
@@ -233,6 +248,46 @@ selftest_fpu_store:
     mrs x1, fpsr
     str x1, [x0, #520]
     ret
+"#
+);
+
+// ARMv7-A (K175): d0-d31 and FPSCR, assembled with the VFP allowed here
+// only (the kernel is soft float), d16-d31 only where the CPU has them
+// (context.rs's VFP_D32).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .arm
+    .fpu    vfpv3
+    .global selftest_fpu_load
+selftest_fpu_load:
+    vldmia  r0, {{d0-d15}}
+    ldr     r1, =VFP_D32
+    ldr     r1, [r1]
+    add     r2, r0, #128
+    cmp     r1, #0
+    vldmiane r2, {{d16-d31}}
+    ldr     r1, [r0, #512]
+    vmsr    fpscr, r1
+    bx      lr
+
+    .global selftest_fpu_store
+selftest_fpu_store:
+    vstmia  r0, {{d0-d15}}
+    ldr     r1, =VFP_D32
+    ldr     r1, [r1]
+    add     r2, r0, #128
+    cmp     r1, #0
+    vstmiane r2, {{d16-d31}}
+    vmrs    r1, fpscr
+    mov     r2, #0
+    str     r1, [r0, #512]
+    str     r2, [r0, #516]
+    str     r2, [r0, #520]
+    str     r2, [r0, #524]
+    bx      lr
+    .ltorg
 "#
 );
 

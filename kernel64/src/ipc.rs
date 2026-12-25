@@ -2666,7 +2666,7 @@ pub fn clock_set(system: Handle, value: u64, how: u64) -> Result<u64, Error> {
     let seconds = nanoseconds / 1_000_000_000;
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let (rtc, name) = (crate::arch::pl031_set(seconds), "the PL031");
     // RISC-V (K169): the Goldfish clock is read at boot, not set yet.
     // LoongArch (K170): its `virt`'s clock (LS7A's RTC) is not read yet.

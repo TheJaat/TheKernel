@@ -267,6 +267,31 @@ pub fn offer(to_init: &Object, call: Option<kernel64::devicetree::FirmwareCall>)
     }
 }
 
+/// ARMv7-A (K175, k175-armv7-1): AArch64's power handle - PSCI's
+/// SYSTEM_OFF and SYSTEM_RESET, by the conduit the tree names (kept by
+/// arch/arm/smp.rs) - if the tree names one.
+#[cfg(target_arch = "arm")]
+pub fn offer(to_init: &Object, call: Option<kernel64::devicetree::FirmwareCall>) {
+    if call.is_none() {
+        return kprintln!("[psci] power: the device tree names no firmware calls - no power control");
+    }
+    let info = PowerInfo { kind: power::PSCI, ..PowerInfo::default() };
+    let mut message = b"power".to_vec();
+    message.extend_from_slice(&info.to_bytes());
+    match ipc::kernel_send(to_init, &message, alloc::vec![(Object::Power, Rights::ALL)]) {
+        Ok(()) => kprintln!("[psci] power: SYSTEM_OFF and SYSTEM_RESET - handed to init"),
+        Err(error) => kprintln!("[psci] power: could not hand it to init: {error:?}"),
+    }
+}
+
+/// Only returns if PSCI is not there: `system_power` halts then.
+#[cfg(target_arch = "arm")]
+fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
+    kprintln!("[psci] {}", if reset { "SYSTEM_RESET" } else { "SYSTEM_OFF" });
+    crate::console::drain();
+    crate::arch::smp::system_power(reset)
+}
+
 /// What S3 needs from the FADT (suspend-1), kept by `offer`.
 #[cfg(target_arch = "x86_64")]
 static SLEEP_PM1A: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);

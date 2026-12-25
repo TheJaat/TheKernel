@@ -64,3 +64,14 @@ fn words() -> [u64; 2] {
 fn words() -> [u64; 2] {
     [0, 0]
 }
+
+/// ARMv7-A (K175, k175-armv7-1): Linux's ARM bits for what every
+/// ARMv7-A with a VFPv3 has and the kernel keeps - HALF (1), THUMB (2),
+/// FAST_MULT (4), VFP (6), EDSP (7), VFPv3 (13), TLS (15, TPIDRURO),
+/// LPAE (20) - and VFPD32 (19) where the switch keeps d16-d31. Not NEON
+/// or IDIV, which the kernel has not asked the CPU about yet.
+#[cfg(target_arch = "arm")]
+fn words() -> [u64; 2] {
+    let bits = [1, 2, 4, 6, 7, 13, 15, 20].iter().fold(0u64, |word, bit| word | 1 << bit);
+    [bits | u64::from(crate::arch::context::d32()) << 19, 0]
+}

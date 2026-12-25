@@ -995,7 +995,9 @@ impl<'a> Machine<'a> {
                 }
             }
 
-            if node.is_compatible("arm,armv8-timer") {
+            // ARMv7-A's generic timer (k175-armv7-1) is the same four
+            // interrupts under its own name.
+            if node.is_compatible("arm,armv8-timer") || node.is_compatible("arm,armv7-timer") {
                 let mut numbers = node.numbers("interrupts");
                 for slot in &mut machine.timer_interrupts {
                     let (Some(kind), Some(number), Some(flags)) = (numbers.next(), numbers.next(), numbers.next()) else {
