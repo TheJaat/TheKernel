@@ -13,7 +13,8 @@
 #
 # One boot: the kernel's trap table and its register windows' spill and
 # fill, the TLB miss handler over its own page tables (8 KiB pages),
-# %tick as the timer, threads, on one CPU; programs (k173-5: the user
+# %tick as the timer, threads, on one CPU; the TSB (k173-6: checked and
+# measured against the walk); programs (k173-5: the user
 # checks' seven, IPC, files, kill) - then off,
 # through OpenBIOS's `power-off`, which ends QEMU. `-append` gives the
 # kernel a command line (OpenBIOS's /chosen bootargs), which it says.
@@ -40,6 +41,8 @@ EXPECT='Hello from TheTaaJ!
 [selftest] memory: all passed
 [paging] the kernel'"'"'s tables, read by paging.rs and by the miss handler'"'"'s rules: 4 lookups, all the same
 [paging] one address mapped to the page at
+[paging] the TSB (1024 entries): 3072 TLB misses over 192 pages took 
+192 pages'"'"' TTEs kept there; a page flushed is forgotten there
 [sun4u] command line: noinit sparc says hello
 [timer] %tick, the CPU'"'"'s clock-frequency: 100000000 Hz, 100 ticks a second
 [selftest] timer: 10 interrupts
@@ -51,7 +54,6 @@ EXPECT='Hello from TheTaaJ!
 [selftest] threads: a thread that never yields was preempted
 [selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
 [hello] hello from user mode! I am process 1, running in user mode
-[cpu] a program'"'"'s first FP instruction: the FPU on for its thread, registers zeroed (said once)
 [regs] SPARC64: 32 FP registers (%f0-%f62) through 5 sleeps, the FPU turned on by the first: none changed
 [selftest] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
 [selftest] ipc: echo service and client
@@ -87,6 +89,12 @@ for bad in ("panicked", "KERNEL PANIC", " in the kernel at ", "unexpected interr
 CHECK
 then
     echo "sparc64-test: plain: FAILED - see $log"
+    exit 1
+fi
+# Said once, when the first program's first FP instruction traps: the
+# user checks run side by side, so before or after hello's first line.
+if ! grep -qF "[cpu] a program's first FP instruction: the FPU on for its thread, registers zeroed (said once)" "$log.text"; then
+    echo "sparc64-test: plain: the lazy FPU's line is missing - see $log"
     exit 1
 fi
 echo "sparc64-test: plain passed"

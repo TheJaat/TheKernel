@@ -94,10 +94,11 @@ pub const MOST_LOCKED: u64 = 8;
 
 /// What the miss handler reads, physically: [the process's root, the
 /// kernel's root, the boot identity window's end (0 once closed), the
-/// last unanswered miss's tag (address | context), and the trap type
-/// of the last fault inside a program's spill or fill (`sparc_nested`)].
+/// last unanswered miss's tag (address | context), the trap type of the
+/// last fault inside a program's spill or fill (`sparc_nested`), and
+/// the TSB's physical address (k173-6; 0: no TSB, every miss walks)].
 #[no_mangle]
-pub static TLB_ROOTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub static TLB_ROOTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The top of the running thread's kernel stack (`set_kernel_stack`, at
 /// every switch): where a program's trap makes its frame, below the
@@ -413,14 +414,38 @@ sparc_miss:
     mov     %g2, %g6                        ! (%g7 is 0: not global)
     ba,a,pt %xcc, .Lunanswered
 .Lprocess_tree:
-    ldxa    [%g5] {phys}, %g3               ! the process's root
-    ba,pt   %xcc, .Lwalk
     mov     0, %g7
+    ba,pt   %xcc, .Ltsb
+    mov     0, %g3                          ! the process's root: TLB_ROOTS[0]
 .Lkernel_tree:
+    mov     8, %g3                          ! the kernel's: TLB_ROOTS[1]
+.Ltsb:
+    ! The TSB first (k173-6), before the root is even read: the entry
+    ! for the address's page, its tag the tag access register's
+    ! (address | context) when it holds the TTE. From here %g5 is the
+    ! entry's physical address (0: no TSB), for the walk's answer to be
+    ! kept there (.Lfill).
+    add     %g5, 40, %g6
+    ldxa    [%g6] {phys}, %g6               ! the TSB, physical (0: none)
+    brz,pn  %g6, .Lno_tsb
+    add     %g5, %g3, %g3                   ! the root's place in TLB_ROOTS
+    srlx    %g2, 13, %g5
+    and     %g5, {tsb_mask}, %g5
+    sllx    %g5, 4, %g5
+    add     %g6, %g5, %g5                   ! the entry: (address >> 13) mod entries
+    ldxa    [%g5] {phys}, %g6               ! its tag
+    cmp     %g6, %g1
+    bne,pn  %xcc, .Lroot
     add     %g5, 8, %g6
-    ldxa    [%g6] {phys}, %g3               ! the kernel's root
+    ba,pt   %xcc, .Lload
+    ldxa    [%g6] {phys}, %g3               ! a hit: its TTE
+.Lno_tsb:
+    mov     0, %g5
+.Lroot:
+    ldxa    [%g3] {phys}, %g3               ! the root
 .Lwalk:
     brz,pn  %g3, .Lunanswered
+    nop
     srlx    %g2, 43, %g6                    ! level 4: bits 47-43
     and     %g6, 0x1f, %g6
     sllx    %g6, 3, %g6
@@ -467,6 +492,14 @@ sparc_miss:
     sllx    %g6, 63, %g6
     or      %g3, %g6, %g3
     or      %g3, %g7, %g3
+.Lfill:
+    ! The walk's answer kept in the TSB's entry, if there is a TSB: the
+    ! TTE, then its tag (one CPU, interrupts off at TL 1: no one reads
+    ! the entry in between).
+    brz,pn  %g5, .Lload
+    add     %g5, 8, %g6
+    stxa    %g3, [%g6] {phys}
+    stxa    %g1, [%g5] {phys}
 .Lload:
     brnz,pn %g4, 4f
     nop
@@ -478,21 +511,22 @@ sparc_miss:
 .Lbig:
     ! A big page's leaf, its table's address bits shifted away: the
     ! 4 MiB TTE of the half the address is in (tte_of_big). %g3 holds
-    ! the leaf << 23 here.
+    ! the leaf << 23 here. %g5 is the TSB's entry: %g7 (the global bit)
+    ! takes the TTE's bits as they are made.
     srlx    %g3, 23, %g3                    ! the leaf again
+    and     %g3, 0x3e, %g6
+    or      %g7, %g6, %g7                   ! W, P, E, CV, CP; global
     sllx    %g3, 23, %g6
     srlx    %g6, 46, %g6
     sllx    %g6, 23, %g6                    ! bits 40-23
-    srlx    %g2, 22, %g5
-    and     %g5, 1, %g5
-    sllx    %g5, 22, %g5
-    or      %g6, %g5, %g6
-    and     %g3, 0x3e, %g3
-    or      %g3, %g6, %g3
-    mov     7, %g6
-    sllx    %g6, 61, %g6                    ! valid, 4 MiB
-    or      %g3, %g6, %g3
-    ba,pt   %xcc, .Lload
+    or      %g7, %g6, %g7
+    srlx    %g2, 22, %g3
+    and     %g3, 1, %g3
+    sllx    %g3, 22, %g3
+    or      %g7, %g3, %g7                   ! bit 22: the address's half
+    mov     7, %g3
+    sllx    %g3, 61, %g3                    ! valid, 4 MiB
+    ba,pt   %xcc, .Lfill
     or      %g3, %g7, %g3
 
 .Lwindow:
@@ -839,6 +873,7 @@ boot_stack_top:
     itlb_data_in = const kernel64::sparc64::asi::ITLB_DATA_IN,
     phys = const kernel64::sparc64::asi::PHYS_USE_EC,
     big = const kernel64::sparc64::leaf::BIG,
+    tsb_mask = const kernel64::sparc64::tsb::ENTRIES - 1,
     window_flags = const kernel64::sparc64::tte::WINDOW_FLAGS,
     bias = const STACK_BIAS,
     frame = const MINIMUM_FRAME,

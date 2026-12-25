@@ -374,6 +374,25 @@ pub mod sabre {
     }
 }
 
+/// The TSB (k173-6): the miss handler's table of the walk's answers
+/// (arch/sparc64/mmu.rs), looked in before it walks. Direct-mapped by
+/// page: entry `entry(address)` holds (tag, TTE), the tag the MMU's tag
+/// access register's value for the miss - the page's address and the
+/// context - so one page in two contexts, or two pages ENTRIES apart,
+/// take turns in one entry. The kernel computes the entry itself rather
+/// than through the MMU's TSB pointer registers: the handler reads the
+/// table physically, and the same code serves both TLBs.
+pub mod tsb {
+    /// Entries: 16 KiB of them. A power of two, its mask an immediate
+    /// (13 bits signed) in the handler's `and`.
+    pub const ENTRIES: u64 = 1024;
+
+    /// The entry `address`'s page has (8 KiB pages).
+    pub const fn entry(address: u64) -> u64 {
+        (address >> 13) & (ENTRIES - 1)
+    }
+}
+
 /// The MMU context (13 bits) a program's address-space tag runs under
 /// (k173-5): the tag itself (spaces.rs's 1-255); a space without a tag
 /// one context kept for all of them, forgotten at every switch. Never
@@ -958,6 +977,20 @@ mod tests {
         assert_eq!(sabre::mapping_value(false), 0);
         assert_eq!(sabre::ino_of((0x1F << 6) | 0x2B), 0x2B, "QEMU's IGN 0x1F");
         assert_eq!(sabre::ino_of(0xFFFF_FFC0), 0);
+    }
+
+    #[test]
+    fn the_tsb_is_found_by_page() {
+        assert!(tsb::ENTRIES.is_power_of_two());
+        assert!(tsb::ENTRIES - 1 < 4096, "the mask fits the handler's 13-bit immediate");
+        assert_eq!(tsb::entry(0), 0);
+        assert_eq!(tsb::entry(0x1FFF), 0, "an 8 KiB page: one entry");
+        assert_eq!(tsb::entry(0x2000), 1);
+        assert_eq!(tsb::entry(0x40_0000), 0x200);
+        assert_eq!(tsb::entry(tsb::ENTRIES << 13), 0, "ENTRIES pages apart: the same entry");
+        assert_eq!(tsb::entry(((tsb::ENTRIES - 1) << 13) | 0x1234), tsb::ENTRIES - 1);
+        assert_eq!(tsb::entry(0xFFFF_D000_0020_0000), (0xFFFF_D000_0020_0000u64 >> 13) & 1023, "the kernel's half by its bits too");
+        assert_eq!(tsb::entry(0xFFFF_FFFF_FFFF_E000), tsb::ENTRIES - 1);
     }
 
     #[test]
