@@ -84,6 +84,10 @@
 #   wifi sim signal ...:a3 -40, ...:a4 -82 back to a3 with the PMK cached
 #                                          (PMKSA): no SAE
 #   ping, wifi status                      answered; roamed 2 times
+#   wifi sim forge-beacon TheTaaJ-sim3     a beacon in its name under a
+#                                          made-up key: counted, ignored
+#                                          (beacon protection, BIGTK)
+#   wifi status                            beacons protected, 1 forged
 #
 #   niccheck stall nic.wlan                wlan made to hang: init's
 #                                          watchdog stops it, another
@@ -190,6 +194,8 @@ $(step 'wifi sim signal 02:54:61:61:4a:a3 -40')\
 $(keys 'wifi sim signal 02:54:61:61:4a:a4 -82') ret next~~:roamed,to,TheTaaJ-sim3 \
 $(step 'ping 192.168.51.1 2')\
 $(step 'wifi status')\
+$(keys 'wifi sim forge-beacon TheTaaJ-sim3') ret next~~:did,not,check,under,the,BIGTK \
+$(step 'wifi status')\
 $(keys 'niccheck stall nic.wlan') ret next~~:another,answers ~ \
 $(step 'rm /right.psk')$(step 'rm /wrong.psk')"
 
@@ -286,6 +292,12 @@ said '\[wlan\] roamed to TheTaaJ-sim3 \(02:54:61:61:4a:a3\) on channel 11, WPA3-
 said '^signal -[0-9]+ dBm \(averaged\); roamed 2 times within the network' "wifi status did not count two roams"
 [ "$(grep -ac '^2 sent to 192\.168\.51\.1, 2 answered' "$LOG.text")" -ge 4 ] || fail "pings after roaming were not all answered"
 grep -aq '\[wlan\] roaming failed' "$LOG.text" && fail "a roam failed"
+# Beacon protection: the forged beacon counted and ignored, the only one.
+said "\[wlan\] simulated: a beacon forged in TheTaaJ-sim3.s name" "wifi sim did not forge a beacon"
+said "\[wlan\] 1 beacon in the access point.s name ignored: it did not check under the BIGTK \(beacon protection\)" "wlan did not ignore the forged beacon"
+[ "$(grep -ac 'beacons\? in the access point.s name ignored' "$LOG.text")" -eq 1 ] || fail "a real beacon was taken for a forged one"
+said '^beacons protected \(BIGTK\)' "wifi status did not say the beacons are protected"
+said '^beacons: 1 forged or replayed dropped' "wifi status did not count the forged beacon"
 # Init's watchdog: wlan made to hang is stopped and started again.
 said '\[niccheck\] stall: the driver was stopped, and another answers' "init's watchdog did not replace a hung wlan"
 [ "$(grep -ac '^\[wlan\] a simulated Wi-Fi card' "$LOG.text")" -ge 3 ] || fail "wlan was not started again after it hung"
@@ -308,4 +320,4 @@ grep -aq -e "$RIGHT" -e "TWN" -e "TheTaaJ-sim3" "$WORK/networks" && fail "/var/w
 rm -rf "$WORK"
 
 grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^[23] sent\|^tcpsend: |\|^management\|^\[niccheck\]' "$LOG.text"
-echo "wifi-test: scanned three networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
+echo "wifi-test: scanned three networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
