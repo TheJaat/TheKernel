@@ -2246,8 +2246,9 @@ fn load_from(
         // Or, if `shared` is given, that frame of the sealed object's.
         // And `fixes`, a movable program's relocations in it (K25),
         // written over what the file had there.
-        // In the program's own byte order (K172): its machine's.
-        let byte_order = image.byte_order;
+        // In the program's own byte order (K172) and width (k175-3): its
+        // machine's.
+        let (byte_order, class) = (image.byte_order, image.class);
         let mut map_page = |virt: u64,
                             flags: Flags,
                             at: usize,
@@ -2292,10 +2293,11 @@ fn load_from(
             if bytes > 0 {
                 file.read(from, &mut contents[at..at + bytes]);
             }
-            // elf.rs checked each lies whole inside one page of the image.
+            // elf.rs checked each lies whole inside one page of the image:
+            // a word of the program's class (8 bytes, 4 for ELF32).
             for fix in fixes {
                 let at = (fix.address - virt) as usize;
-                contents[at..at + 8].copy_from_slice(&byte_order.bytes(fix.value));
+                byte_order.put(class, &mut contents[at..], fix.value);
             }
             // Instructions, written as data: some CPUs must be told
             // before they will run what was written.
@@ -2622,7 +2624,7 @@ fn ready_pages(process: &Process, image: &elf::Image, object: &Arc<MemoryObject>
                 // writable segment of this image.
                 for fix in image.relocations_in(page) {
                     let at = (fix.address - page) as usize;
-                    contents[at..at + 8].copy_from_slice(&image.byte_order.bytes(fix.value));
+                    image.byte_order.put(image.class, &mut contents[at..], fix.value);
                 }
                 if !flags.contains(Flags::NO_EXECUTE) {
                     mmu::code_written(contents.as_mut_ptr(), PAGE_SIZE as usize);
