@@ -28,6 +28,17 @@ pub const DEVICE_SLOTS: usize = 512;
 /// this stops at once rather than run unmapped.
 pub const KERNEL_REACH: u64 = 32 << 20;
 
+/// How many low GiBs Sv39's boot root can map to themselves: 256, its
+/// lower half (k169-sv39-2). entry.rs maps the image's GiB and the
+/// tree's at their own addresses, as root entries of 1 GiB; in Sv39 a
+/// GiB n of 256 or more would be entry n all right, but the address
+/// n GiB is not canonical there (bit 38 set, the bits above clear), so
+/// the next instruction fetched, or the tree's first byte read, faults.
+/// So the Sv39 path stops, saying why, past this - not past 510, where
+/// the windows' entries begin, as k169-sv39-1 had it. Under Sv48 every
+/// GiB below 512 is in the root's entry 0, canonical.
+pub const SV39_SELF_MAPPED_GIBS: u64 = 256;
+
 /// `satp`: the root of the page tables, and how to read them.
 pub mod satp {
     /// Sv39: three levels, 39-bit addresses - every RV64 hart with an
@@ -158,6 +169,36 @@ pub mod half {
     /// heap's room, of which mm.rs uses 256 MiB. (The PC's,
     /// 0xFFFF_D000_0000_0000, is not an Sv39 address.)
     pub const SELFTEST_PAGE: u64 = HEAP_START + HEAP_SIZE / 2;
+
+    /// Where the device tree should be read from for good (k169-sv39-2):
+    /// `Ok(None)` where it is (below `DIRECT_MAP_SIZE`, so the direct map
+    /// holds it), `Ok(Some(at))` a page-aligned place to copy it to
+    /// first, `Err(())` no such place.
+    ///
+    /// Why: QEMU's `virt` puts the tree at the top of memory (it was at
+    /// 0x20_FFE0_0000 with 130 GiB), and the kernel keeps reading it
+    /// after the boot tables' low mapping is gone - `Machine` borrows its
+    /// strings - through the direct map, which ends at 128 GiB. So a
+    /// tree past it is copied down while the low mapping still reaches
+    /// both: into `usable` memory inside `reach` (the image's GiB,
+    /// entry.rs's), below 128 GiB, clear of everything `occupied` lists
+    /// (the reserved ranges and the kernel's image - what mm::init
+    /// keeps the frame bitmap off too). `usable` and `occupied` are
+    /// functions, as `find_free_space_avoiding` takes them: no heap yet.
+    pub fn tree_home<U, R, I>(tree: core::ops::Range<u64>, usable: U, occupied: R, reach: core::ops::Range<u64>) -> Result<Option<u64>, ()>
+    where
+        U: IntoIterator<Item = core::ops::Range<u64>>,
+        R: Fn() -> I,
+        I: IntoIterator<Item = core::ops::Range<u64>>,
+    {
+        use crate::memory::{addr::PAGE_SIZE, layout};
+        if tree.end <= DIRECT_MAP_SIZE {
+            return Ok(None);
+        }
+        let below = 0..DIRECT_MAP_SIZE;
+        let room = usable.into_iter().filter_map(|range| layout::inside(&range, &reach)).filter_map(|range| layout::inside(&range, &below));
+        layout::find_free_space_avoiding(room, occupied, tree.end - tree.start, PAGE_SIZE, DIRECT_MAP_SIZE).map(Some).ok_or(())
+    }
 }
 
 /// Page-table entries, as the boot tables need them (paging.rs makes
@@ -418,9 +459,73 @@ mod tests {
         assert_eq!(index(KERNEL_WINDOW, 2), 510);
         assert_eq!(index(DEVICE_WINDOW, 2), 511);
         assert!(Mode::Sv39.canonical(KERNEL_WINDOW) && Mode::Sv39.canonical(DEVICE_WINDOW));
-        // The low GiBs mapped to themselves stay below 510: a GiB n < 510
-        // is its own entry n in the same table.
-        assert_eq!(index(509 << 30, 2), 509);
+        // A low GiB n mapped to itself is its own entry n in the same
+        // table - but only below SV39_SELF_MAPPED_GIBS is that address
+        // canonical (sv39_maps_only_its_lower_half_to_itself).
+        assert_eq!(index(255 << 30, 2), 255);
+    }
+
+    #[test]
+    fn sv39_maps_only_its_lower_half_to_itself() {
+        // k169-sv39-2: entry.rs's Sv39 path stops for an image or a tree
+        // at SV39_SELF_MAPPED_GIBS or above. Every GiB below it is a
+        // canonical Sv39 address, first byte and last, and its own root
+        // entry; the next one is not canonical, though still below 510.
+        const GIB: u64 = 1 << 30;
+        for n in 0..SV39_SELF_MAPPED_GIBS {
+            let (first, last) = (n * GIB, n * GIB + GIB - 1);
+            assert!(Mode::Sv39.canonical(first) && Mode::Sv39.canonical(last), "GiB {n}");
+            assert_eq!(index(first, 2), n as usize);
+        }
+        assert!(!Mode::Sv39.canonical(SV39_SELF_MAPPED_GIBS * GIB), "GiB 256 is not an Sv39 address");
+        assert!(!Mode::Sv39.canonical(509 * GIB), "k169-sv39-1's limit of 510 let GiB 509 through");
+        // And it stays below the windows' entries, which the Sv39 root
+        // takes from boot_gib_high.
+        assert!(SV39_SELF_MAPPED_GIBS <= index(KERNEL_WINDOW, 2) as u64);
+        // Under Sv48 the low mapping is the root's entry 0: all 512 GiBs.
+        assert!(Mode::Sv48.canonical(511 * GIB + GIB - 1) && index(511 * GIB, 3) == 0);
+    }
+
+    #[test]
+    fn a_tree_past_the_direct_map_finds_a_home_below_it() {
+        // k169-sv39-2: QEMU's `virt` with 130 GiB put the tree at
+        // 0x20_FFE0_0000; the kernel stopped at "the device tree ... is
+        // past the 128 GiB the direct map holds". Now it is copied down.
+        use half::{tree_home, DIRECT_MAP_SIZE};
+        const GIB: u64 = 1 << 30;
+        let reach = 2 * GIB..3 * GIB; // the image's GiB: loaded at 0x8020_0000
+        let usable = || [0x8000_0000..DIRECT_MAP_SIZE];
+        let firmware = 0x8000_0000..0x8006_0000; // OpenSBI, reserved
+        let kernel = 0x8020_0000..0x80E0_0000;
+        let occupied = || [firmware.clone(), kernel.clone()];
+        let tree = 0x20_FFE0_0000..0x20_FFE0_2454; // 9300 bytes
+
+        // Below the direct map's end: stays, wherever it is.
+        assert_eq!(tree_home(0x9FE0_0000..0x9FE0_2454, usable(), occupied, reach.clone()), Ok(None));
+        assert_eq!(tree_home(DIRECT_MAP_SIZE - 0x2454..DIRECT_MAP_SIZE, usable(), occupied, reach.clone()), Ok(None));
+        // Past it: the first free page in the image's GiB, clear of the
+        // firmware and of the kernel.
+        assert_eq!(tree_home(tree.clone(), usable(), occupied, reach.clone()), Ok(Some(0x8006_0000)));
+        // One byte over the end is enough to move it.
+        assert!(matches!(tree_home(DIRECT_MAP_SIZE - 0x2454..DIRECT_MAP_SIZE + 1, usable(), occupied, reach.clone()), Ok(Some(_))));
+        // A gap too small for it is skipped: after the kernel, then.
+        let crowded = || [0x8000_0000..0x801F_E000, kernel.clone()];
+        let small = 0x20_FFE0_0000..0x20_FFE0_3000; // three pages; two free before the kernel
+        let at = tree_home(small.clone(), usable(), crowded, reach.clone()).unwrap().unwrap();
+        assert_eq!(at, kernel.end);
+        // Never into memory the direct map does not hold, nor outside
+        // the low mapping: a GiB with no usable memory gives no home.
+        assert_eq!(tree_home(tree.clone(), [DIRECT_MAP_SIZE..DIRECT_MAP_SIZE + GIB], occupied, DIRECT_MAP_SIZE..DIRECT_MAP_SIZE + GIB), Err(()));
+        assert_eq!(tree_home(tree.clone(), [4 * GIB..5 * GIB], occupied, reach.clone()), Err(()));
+        // Whatever it picks is usable, in reach, page-aligned, and clear
+        // of everything occupied.
+        for gaps in [&[0x8000_0000..0x8006_0000][..], &[0x8000_0000..0x8006_0000, 0x8006_1000..0x8008_0000], &[0x8000_0000..0x80FF_F000]] {
+            let occupied = || gaps.iter().cloned().chain([kernel.clone()]);
+            let at = tree_home(tree.clone(), usable(), occupied, reach.clone()).unwrap().unwrap();
+            let home = at..at + (tree.end - tree.start);
+            assert!(at % 4096 == 0 && reach.start <= home.start && home.end <= reach.end, "{home:x?}");
+            assert!(occupied().into_iter().all(|o| home.end <= o.start || o.end <= home.start), "{home:x?} over {gaps:x?}");
+        }
     }
 
     #[test]

@@ -28,6 +28,14 @@
 #             probe finds Sv48 missing and turns on Sv39, three levels,
 #             the second hart in the same mode; the same layout, and every
 #             check of the other boots (k169-sv39-1)
+#   bigmem    sv39's two harts with 130 GiB of memory (k169-sv39-2): QEMU
+#             puts the device tree at its top, 0x20_FFE0_0000, past the
+#             128 GiB the direct map holds - the kernel copies it down
+#             before the low mapping goes, and leaves the 2 GiB past
+#             128 GiB out. The memory is not reserved on the host
+#             (reserve=off): only what the guest touches is taken
+#   nommu     a hart with no paging mode at all (sv39=false too): entry.rs
+#             must say so through the firmware and stop (k169-sv39-2)
 #   disk      two harts and a virtio disk: blk drives it from user mode,
 #             through its PLIC line, and blkcheck checks it, twice
 #   init      no `noinit` (which the boots above are given): init starts,
@@ -94,7 +102,7 @@ boot() {
     # The sv39 boot says Sv39 and three levels where the others say Sv48
     # and four (k169-sv39-1): the rest is the same.
     expect=$EXPECT
-    if [ "$name" = sv39 ]; then
+    if [ "$name" = sv39 ] || [ "$name" = bigmem ]; then
         expect=$(printf '%s\n' "$EXPECT" | sed 's/^\[cpu\] Sv48 on$/[cpu] Sv39 on (3 levels; the tree agrees)/; s/^\[memory\] page tables of 4 levels (Sv48)$/[memory] page tables of 3 levels (Sv39)/')
     fi
     if ! python3 - "$log.text" "$expect" <<'CHECK'
@@ -155,9 +163,19 @@ CHECK
     case $name in
     sbi-timer) grep -q "compared by the firmware (SBI)" "$log.text" || { echo "riscv64-test: $name: the timer was not set through the firmware"; failed=1; return; } ;;
     plain) grep -q "compared by the hart itself (Sstc)" "$log.text" || { echo "riscv64-test: $name: the timer was not Sstc's"; failed=1; return; } ;;
-    smp2 | smp4 | sv39)
+    bigmem)
+        # The tree moved below the direct map's end, and the memory past
+        # it left out - said, not silently dropped (k169-sv39-2).
+        for want in "[memory] 0x2000000000..0x2100000000: past the 128 GiB the direct map holds - not used" \
+            "[tree] moved from 0x20ffe00000 to 0x" \
+            "[tree] read again through the direct map: the same"; do
+            grep -qF "$want" "$log.text" || { echo "riscv64-test: $name: missing: $want"; failed=1; return; }
+        done ;;
+    esac
+    case $name in
+    smp2 | smp4 | sv39 | bigmem)
         harts=${name#smp}
-        [ "$name" = sv39 ] && harts=2
+        case $name in sv39 | bigmem) harts=2 ;; esac
         for want in "[smp] $harts harts awake" \
             "[smp] counting together: $harts harts reached ${harts}00000 of ${harts}00000 with a lock" \
             "[smp] $harts harts run threads"; do
@@ -177,6 +195,35 @@ boot sbi-timer -cpu rv64,sstc=false
 boot smp2 -smp 2
 boot smp4 -smp 4
 boot sv39 -smp 2 -cpu rv64,sv48=false,sv57=false
+boot bigmem -smp 2 -cpu rv64,sv48=false,sv57=false -m 130G \
+    -object memory-backend-ram,id=big,size=130G,reserve=off -machine memory-backend=big
+
+# A hart with no paging mode (k169-sv39-2): the kernel cannot run, and
+# must say why through the firmware before it stops (entry.rs's probe).
+# It then waits forever, so QEMU is stopped here once the line is out.
+nommu_boot() {
+    log=$OUT/nommu.log
+    rm -f "$log" "$log.text"
+    qemu-system-riscv64 -M virt -m 512M -nographic -no-reboot -append noinit -cpu rv64,sv39=false,sv48=false,sv57=false \
+        -kernel "$IMAGE" > "$log" 2>&1 &
+    qemu=$!
+    waited=0
+    while [ $waited -lt 60 ] && ! grep -q "no MMU the kernel can use - stopped" "$log" 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    tr -d '\r' < "$log" > "$log.text"
+    if ! grep -qF "TheTaaJ: this hart has neither Sv48 nor Sv39 paging (satp kept neither): no MMU the kernel can use - stopped" "$log.text" \
+        || grep -q "Hello from TheTaaJ" "$log.text"; then
+        echo "riscv64-test: nommu: FAILED - the stop was not said, or the kernel ran on - see $log"
+        failed=1
+        return
+    fi
+    echo "riscv64-test: nommu passed"
+}
+nommu_boot
 # A virtio disk (rv-devices-1): found in the tree's places, driven by
 # blk through its PLIC line, checked by blkcheck - twice - on an image
 # of a known pattern, which must then be as the test leaves it.

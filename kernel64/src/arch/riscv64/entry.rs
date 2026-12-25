@@ -69,7 +69,9 @@
 //! `boot_gib_high`'s. So the Sv39 root is `boot_gib_low` with those two
 //! entries copied in (only then: under Sv48 they would map the low
 //! GiBs 510 and 511 to the kernel). The image's GiB and the tree's must
-//! then be below 510 GiB physical; every board's memory is far lower.
+//! then be below 256 GiB physical - Sv39's lower half, the only GiBs
+//! whose own addresses are canonical there (k169-sv39-2); every board's
+//! memory is far lower.
 //!
 //! The value that stuck is kept in `boot_satp`, for the other harts,
 //! and mmu.rs reads the mode from `satp` (`take_boot_mode`). The layout
@@ -83,7 +85,7 @@ use core::arch::global_asm;
 
 use crate::mm::STACK_SLOT;
 use kernel64::memory::addr::PAGE_SIZE;
-use kernel64::riscv64::{pte, satp, sbi, BLOCK_SIZE, KERNEL_REACH, KERNEL_WINDOW, TEXT_OFFSET};
+use kernel64::riscv64::{pte, satp, sbi, BLOCK_SIZE, KERNEL_REACH, KERNEL_WINDOW, SV39_SELF_MAPPED_GIBS, TEXT_OFFSET};
 
 /// The boot stack: the slot less its guard page, which mm.rs leaves out
 /// of the kernel's tables (`__boot_stack_guard`), as on the other CPUs.
@@ -211,8 +213,13 @@ _start:
     beq     t1, t0, 5f
 
     // No Sv48: Sv39, rooted at boot_gib_low. The image's GiB and the
-    // tree's must not be entries 510 or 511, which become the windows.
-    li      t2, 510
+    // tree's must be in Sv39's lower half, below 256 GiB: a GiB n past
+    // it is still entry n, but the address n GiB is not canonical in
+    // Sv39, so the next fetch (or the tree's first read) would fault.
+    // (k169-sv39-1 checked against 510, the windows' entries, and let
+    // GiBs 256-509 through: k169-sv39-2, riscv64.rs's
+    // SV39_SELF_MAPPED_GIBS.)
+    li      t2, {sv39_low_gibs}
     srli    t1, s3, 30
     bgeu    t1, t2, .Lno_room
     srli    t1, s2, 30
@@ -306,7 +313,7 @@ _start:
 .Lno_mmu_text:
     .asciz  "\r\nTheTaaJ: this hart has neither Sv48 nor Sv39 paging (satp kept neither): no MMU the kernel can use - stopped\r\n"
 .Lno_room_text:
-    .asciz  "\r\nTheTaaJ: Sv39 only, and the kernel or its device tree is at 510 GiB or above, where Sv39's boot tables put the kernel - stopped\r\n"
+    .asciz  "\r\nTheTaaJ: Sv39 only, and the kernel or its device tree is at 256 GiB or above, which Sv39's boot tables cannot map to itself - stopped\r\n"
     .balign 4
 
     // ---- another hart (smp.rs) ---------------------------------------
@@ -382,6 +389,7 @@ overflow_stack_top:
     leaf = const pte::KERNEL_LEAF,
     sv48 = const satp::MODE_SV48,
     sv39 = const satp::MODE_SV39,
+    sv39_low_gibs = const SV39_SELF_MAPPED_GIBS,
     dbcn = const sbi::DEBUG_CONSOLE,
     dbcn_write = const sbi::DEBUG_CONSOLE_WRITE,
     legacy_putchar = const sbi::LEGACY_PUTCHAR,

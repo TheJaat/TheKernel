@@ -11,7 +11,7 @@
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
 use kernel64::devicetree::{Machine, Tree};
-use kernel64::memory::addr::PhysAddr;
+use kernel64::memory::addr::{phys_to_virt, PhysAddr};
 use kernel64::riscv64::{KERNEL_WINDOW, TEXT_OFFSET};
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
@@ -107,16 +107,54 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         regions[count] = region;
         count += 1;
     }
-    let tree_range = match &tree {
+    let mut tree_range = match &tree {
         Some(Ok(tree)) => device_tree..device_tree + u64::from(tree.header.total_size),
         _ => 0..0,
     };
-    // The tree is read again through the direct map, below.
-    assert!(tree_range.end <= DIRECT, "the device tree at {device_tree:#x} is past the {} GiB the direct map holds", DIRECT >> 30);
     let nodes = machine.nodes;
     // The firmware's random bytes in /chosen (boot-rng-1): taken, and
     // zeroed in the tree, now - `tree` and `machine` are read no more.
+    // From the tree where the firmware left it, so that a copy made
+    // below has the zeroes too and the original keeps no seed.
     let mut seed = crate::take_tree_seed(device_tree);
+    // The tree is read again through the direct map, below, and for good
+    // (`machine` borrows its strings) - and the direct map ends at
+    // 128 GiB. QEMU's `virt` puts the tree at the top of memory: with
+    // 130 GiB at 0x20_FFE0_0000, where k169-sv39-1 stopped every boot
+    // with "past the 128 GiB the direct map holds" (k169-sv39-2). So a
+    // tree past it is copied down now, while entry.rs's low mapping
+    // still reaches both its GiB and the image's.
+    let device_tree = {
+        let regions = &regions[..count];
+        let usable = regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
+        let layout = mm::kernel_layout();
+        let kernel = arch::mmu::kernel_physical(layout.text.start)..arch::mmu::kernel_physical(layout.data.end);
+        // What mm::init keeps the frame bitmap off: the reserved ranges
+        // and the image (the bitmap then keeps off the copy, `taken`).
+        let occupied = || regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length).chain(core::iter::once(kernel.clone()));
+        match kernel64::riscv64::half::tree_home(tree_range.clone(), usable, occupied, arch::mmu::early_reach()) {
+            Ok(None) => device_tree,
+            Ok(Some(home)) => {
+                let size = tree_range.end - tree_range.start;
+                // SAFETY: both ranges are mapped to themselves by the boot
+                // tables (the tree's GiB and the image's, entry.rs) and
+                // do not overlap (one is past 128 GiB, the other below);
+                // the new one is usable memory nothing uses (tree_home
+                // checked), and nothing reads the old one from here on.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        phys_to_virt(PhysAddr::new(device_tree)).as_mut_ptr::<u8>().cast_const(),
+                        phys_to_virt(PhysAddr::new(home)).as_mut_ptr::<u8>(),
+                        size as usize,
+                    );
+                }
+                kprintln!("[tree] moved from {device_tree:#x} to {home:#x}: below the {} GiB the direct map holds", DIRECT >> 30);
+                tree_range = home..home + size;
+                home
+            }
+            Err(()) => panic!("the device tree at {device_tree:#x} is past the {} GiB the direct map holds, and there is no room below for it", DIRECT >> 30),
+        }
+    };
     mm::init(&mm::BootMemory { regions: &regions[..count], taken: [tree_range, 0..0, 0..0, 0..0], also_mapped: [0..0, 0..0] });
 
     // The low mapping is gone: read the tree again, through the direct map.
