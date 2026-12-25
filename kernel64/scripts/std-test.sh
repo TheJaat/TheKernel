@@ -13,6 +13,22 @@
 #   usage: std-test.sh ARCH IMAGE DISK LOG PROGRAM
 #
 # DISK is a test disk; PROGRAM is put on it as /bin/rusthello.
+#
+# With DYN_PROGRAM (K216 step 7, k216-shared-7: `make std64-test` sets
+# it), rusthello built -C prefer-dynamic against Rust's std as a shared
+# library goes on too, as /bin/drusthello, and runs the same checks:
+#
+#   with programs sh -c drusthello
+#                             started by sh, whose posix_spawn asks
+#                             imaged: linked ahead of time with
+#                             /system/lib's STD_SO (libstd-HASH.so, the
+#                             rust-std package), libc.so and libunwind.so;
+#                             its child (Command, itself) too, from the
+#                             image imaged kept
+#   ... TAAJ_SPAWN_TIMES      both started twice, timed, for the journal
+#
+# The disk must have the libc, libunwind and rust-std packages in use
+# (the Makefile puts them there).
 
 set -u
 ARCH=$1
@@ -34,8 +50,16 @@ keys() {
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 [ -f "$PROGRAM" ] || fail "no program at $PROGRAM"
 "$TFSTOOL" put "$DISK" bin/rusthello "$PROGRAM" > /dev/null || fail "cannot put rusthello on the disk"
+DYN=""
+if [ -n "${DYN_PROGRAM:-}" ]; then
+    [ -f "$DYN_PROGRAM" ] || fail "no program at $DYN_PROGRAM"
+    [ -n "${STD_SO:-}" ] || fail "DYN_PROGRAM, and no STD_SO (the shared std's name)"
+    "$TFSTOOL" put "$DISK" bin/drusthello "$DYN_PROGRAM" > /dev/null || fail "cannot put drusthello on the disk"
+    DYN="$(keys 'echo == dynamic ==') ret ~ $(keys "with programs sh -c 'drusthello; echo drusthello \$?'") ret ~~"
+    DYN="$DYN $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; rusthello child a; drusthello child a; rusthello child a; drusthello child a'") ret ~"
+fi
 
-KEYS="see:[shell],ready $(keys 'with programs rusthello') ret see~~:[rusthello] $(keys 'echo == end ==') ret ~"
+KEYS="see:[shell],ready $(keys 'with programs rusthello') ret see~~:[rusthello] $DYN $(keys 'echo == end ==') ret ~"
 echo "Booting $ARCH: Rust's std, from a program (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
@@ -50,7 +74,34 @@ has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 grep -aq '^\[rusthello\] FAILED' "$LOG.text" && fail "$(grep -a '^\[rusthello\] FAILED' "$LOG.text" | head -1)"
 grep -aq 'panicked at' "$LOG.text" && fail "a Rust program panicked: $(grep -a -A1 'panicked at' "$LOG.text" | tail -1)"
-has '"/bin/rusthello" exited with code 7' "the child Command started did not end with its code"
-has '^\[rusthello\] [0-9]+ checks, all passed$' "rusthello's checks did not all pass"
-grep -a '^\[rusthello\] ' "$LOG.text"
+if [ -z "$DYN" ]; then
+    has '"/bin/rusthello" exited with code 7' "the child Command started did not end with its code"
+    has '^\[rusthello\] [0-9]+ checks, all passed$' "rusthello's checks did not all pass"
+    grep -a '^\[rusthello\] ' "$LOG.text"
+else
+    # The static program's lines are those before the dynamic part.
+    awk '/== dynamic ==$/ { exit } { print }' "$LOG.text" > "$LOG.static"
+    awk '/== dynamic ==$/ { on = 1 } on' "$LOG.text" > "$LOG.dynamic"
+    grep -aq '"/bin/rusthello" exited with code 7' "$LOG.static" || fail "the child Command started did not end with its code"
+    STATIC=$(grep -aE '^\[rusthello\] [0-9]+ checks, all passed$' "$LOG.static" | head -1)
+    [ -n "$STATIC" ] || fail "rusthello's checks did not all pass"
+    grep -a '^\[rusthello\] ' "$LOG.static"
+    USED=$(grep -ao '\[packages\] in use at /system: .*' "$LOG.text" | tail -1)
+    for package in libc libunwind rust-std; do
+        echo "$USED" | grep -q "[:,] $package [0-9]" || fail "the package $package is not in use (${USED:-no line})"
+    done
+    grep -aEq "\[imaged\] linked /bin/drusthello with $STD_SO, libc\.so, libunwind\.so ahead of time" "$LOG.dynamic" ||
+        fail "imaged did not link drusthello with $STD_SO, libc.so and libunwind.so: $(grep -a 'imaged' "$LOG.dynamic" | head -3)"
+    # The same checks, all passed, from the shared std.
+    DYNAMIC=$(grep -aE '^\[rusthello\] [0-9]+ checks, all passed$' "$LOG.dynamic" | head -1)
+    [ -n "$DYNAMIC" ] || fail "drusthello's checks did not all pass: $(grep -a '^\[rusthello\] FAILED' "$LOG.dynamic" | head -3)"
+    [ "$DYNAMIC" = "$STATIC" ] || fail "drusthello said \"$DYNAMIC\", rusthello \"$STATIC\""
+    grep -aq '^drusthello 0$' "$LOG.dynamic" || fail "drusthello did not exit with 0"
+    grep -aq '"/bin/drusthello" exited with code 7' "$LOG.dynamic" || fail "drusthello's child (itself, through Command) did not end with its code"
+    grep -aq '\[imaged\] /bin/drusthello from its kept image' "$LOG.dynamic" || fail "imaged did not start drusthello from its kept image"
+    # For the journal: the image's pages and the starts.
+    grep -a '\[imaged\] linked /bin/drusthello' "$LOG.dynamic" | sed 's/^/std-test: /'
+    awk '/== timed ==$/ { on = 1 } on' "$LOG.dynamic" | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/std-test: /'
+    echo "$ARCH: rusthello with Rust's std as a shared library ($STD_SO), linked ahead of time by imaged: $DYNAMIC"
+fi
 echo "$ARCH: a Rust program with std - files, the environment, threads, time, a child process - on TheTaaJ"
