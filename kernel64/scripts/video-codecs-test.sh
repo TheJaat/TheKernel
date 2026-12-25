@@ -21,7 +21,8 @@
 #   test-clip.avi     tools/make-test-avi.py's: 160x120 Motion JPEG (4:4:4,
 #                     full range), 3 s, PCM 22050 Hz mono, 440 Hz - what
 #                     `video` plays (video64-test), played by vplay too
-#   seek.webm         320x180 VP9, 30 s, a keyframe a second, Opus, 550 Hz
+#   seek.webm         320x180 VP9, 30 s, a keyframe a second, Opus, 550 Hz,
+#                     and seek.srt beside it (k236-video-3): three cues
 #   pause.mp4         320x180 H.264 Main, 4 s, AAC 48 kHz stereo, 1000 Hz
 #                     (k236-video-3)
 # The host's FFmpeg says each film's frames' MD5s (`-f framemd5`, its own
@@ -52,7 +53,10 @@
 # recording must have each film's tone for most of its length
 # (wav-tones.py). seek.webm plays, Right goes on ten
 # seconds (to the keyframe at or before: between 1 s before and the
-# target), Left back, space pauses and plays again, Escape stops.
+# target), Left back, space pauses and plays again, Escape stops; its
+# subtitles (seek.srt, found by the film's name) are shown at their
+# times, the first and, after Right, the one at ten seconds, and the
+# progress bar shows after the key (k236-video-3).
 #
 # Pausing keeps the sound (k236-video-3): pause.mp4 is paused once its
 # sound's clock is measured, and played again: the sound the audio
@@ -138,6 +142,9 @@ sound_film() { # sound_film NAME SECONDS SIZE HZ RATE VIDEO-AND-SOUND-OPTIONS...
     sound_film seek.webm 30 320x180 550 48000 $VP9 -c:a opus -strict -2 -b:a 64k
     sound_film pause.mp4 4 320x180 1000 48000 -c:v libx264 -profile:v main -g 25 -x264-params threads=1 -c:a aac -b:a 128k
 }
+# seek.webm's subtitles: SubRip, CR LF, a tag, two lines in one cue.
+printf '1\r\n00:00:00,000 --> 00:00:03,000\r\nFirst words\r\n\r\n2\r\n00:00:09,500 --> 00:00:13,000\r\n<i>After the seek</i>\r\nsecond line\r\n\r\n3\r\n00:00:20,000 --> 00:00:22,000\r\nNot reached\r\n' \
+    > "$WORK/seek.srt"
 "$FFMPEG" -nostdin -hide_banner -loglevel error -i "$WORK/pause.mp4" -map 0:a:0 -f s16le - > "$WORK/pause.mp4.pcm" \
     || fail "the host's FFmpeg could not decode pause.mp4's sound"
 host_md5_count=$("$FFMPEG" -nostdin -hide_banner -loglevel error -i "$WORK/pause.mp4" -map 0:v:0 -fps_mode passthrough -f framemd5 - | grep -vc '^#')
@@ -184,7 +191,7 @@ rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 8192 > /dev/null && truncate -s 32M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
 put bin/vplay "$VPLAY"
-for film in h264-high.mp4 vp9.webm h264-main.mkv speed.mp4 speed.webm screen.webm $SOUND_FILMS seek.webm pause.mp4; do
+for film in h264-high.mp4 vp9.webm h264-main.mkv speed.mp4 speed.webm screen.webm $SOUND_FILMS seek.webm seek.srt pause.mp4; do
     put "$film" "$WORK/$film"
 done
 
@@ -413,6 +420,17 @@ PY
     said '\[vplay\] seek\.webm: playing again' "vplay did not play seek.webm again"
     said '\[vplay\] seek\.webm: stopped: ' "Escape did not stop seek.webm"
     echo "video-codecs: seek.webm: Right to $right ms (from the keyframe at $right_at ms), Left to $left ms (from $left_at ms), paused, played again, stopped"
+
+    # Its subtitles and the bar (k236-video-3).
+    said '\[vplay\] seek\.webm: subtitles: 3 cue\(s\) from seek\.srt' "vplay did not read seek.srt's 3 cues"
+    said '\[vplay\] seek\.webm: subtitle 1 shown at [0-9]+ ms: First words$' "vplay did not show seek.srt's first cue"
+    line=$(grep -aoE '\[vplay\] seek\.webm: subtitle 2 shown at [0-9]+ ms: .*' "$LOG.text" | head -1)
+    shown_at=$(echo "$line" | sed -E 's/.* at ([0-9]+) ms: .*/\1/')
+    [ -n "$line" ] && [ "$shown_at" -ge 9500 ] && [ "$shown_at" -lt 13000 ] || fail "vplay did not show seek.srt's second cue in its time after Right ($line)"
+    echo "$line" | grep -q ': After the seek$' || fail "the second cue's tags were not left out ($line)"
+    grep -aq '\[vplay\] seek\.webm: subtitle 3 shown' "$LOG.text" && fail "vplay showed a cue whose time never came"
+    said '\[vplay\] seek\.webm: the bar shown at 0:1[0-3] of 0:30 \([0-9]+ of [0-9]+ pixels\)' "the bar did not show ten seconds in after Right"
+    echo "video-codecs: seek.webm: subtitles 1 and 2 shown at their times (2 at $shown_at ms, after Right), the bar after the key"
 
     # Pausing with the sound kept.
     frames=$host_md5_count
