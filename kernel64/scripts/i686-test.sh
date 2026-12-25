@@ -2,12 +2,14 @@
 # i686-test.sh - boots the 32-bit kernel (K175) in QEMU's PC, and checks
 # what it says.
 #
-#   usage: i686-test.sh KERNEL OUT [DISK]
+#   usage: i686-test.sh KERNEL OUT [DISK [IPCBENCH]]
 #
 # KERNEL is the ELF `make kernel-i686` makes, booted by QEMU's own
 # multiboot loader (`-kernel`); OUT a directory for the logs; DISK the
 # i686 disk (`make i686-disk`), booted from a copy - no disk boot
-# without it.
+# without it; IPCBENCH ipcbench built for i686, put in the jit boot's
+# copy's /bin (`make i686-disk` signed it for that; TFSTOOL, or the
+# tree's).
 #
 # The boots:
 #   checks  two CPUs (k175-7: the second started through the 32-bit
@@ -49,6 +51,8 @@ set -eu
 KERNEL=$1
 OUT=$2
 DISK=${3:-}
+IPCBENCH=${4:-}
+TFSTOOL=${TFSTOOL:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/tfstool-rs/target/release/tfstool}
 mkdir -p "$OUT"
 
 # The checks boot must say these, in this order.
@@ -253,6 +257,12 @@ jit_boot() {
     keys=$OUT/jit.keys
     copy=$OUT/jit-boot.img
     cp "$DISK" "$copy"
+    if [ -z "$IPCBENCH" ] || ! "$TFSTOOL" put "$copy" bin/ipcbench "$IPCBENCH" > /dev/null; then
+        echo "i686-test: jit: no ipcbench put on the disk (IPCBENCH: ${IPCBENCH:-not given})"
+        failed=1
+        rm -f "$copy"
+        return
+    fi
     rm -f "$keys"
     mkfifo "$keys"
     trap '' PIPE
