@@ -25,6 +25,10 @@
 #           disk, an address from QEMU's DHCP, the power service's ACPI;
 #           `ls`, `cat welcome` and `primes 50` (a program from the disk)
 #           typed and answered, then `poweroff`, which must end QEMU
+#   panic   (k175-7) two CPUs, `panic`: the kernel panics on purpose
+#           after the checks of several CPUs (the other CPU sent its
+#           stopping NMI) - the panic's line and a backtrace through ebp's 4-byte
+#           records naming the function that panicked and kernel_main
 set -eu
 
 KERNEL=$1
@@ -219,8 +223,51 @@ disk_boot() {
     echo "i686-test: disk passed (ls, cat, primes from the disk; DHCP; poweroff)"
 }
 
+panic_boot() {
+    log=$OUT/panic.log
+    rm -f "$log" "$log.text"
+    # A panic halts: QEMU is stopped once the backtrace is out.
+    qemu-system-i386 -m 1G -smp 2 -display none -serial stdio -no-reboot \
+        -append panic -kernel "$KERNEL" < /dev/null > "$log" 2>&1 &
+    qemu=$!
+    waited=0
+    # The backtrace's line for kernel_main (not the early line that
+    # says where kernel_main is).
+    until grep -aq "^    #[0-9].*kernel_main+" "$log" 2>/dev/null || [ $waited -ge 180 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    tr -d '\r' < "$log" > "$log.text"
+    if ! python3 - "$log.text" <<'CHECK'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+at = text.find("[kernel] i686: a panic on purpose")
+if at < 0 or "[selftest] smp: threads ran on all 2 CPUs" not in text[:at]:
+    print("  no panic on purpose after the checks of two CPUs"); sys.exit(1)
+rest = text[at:]
+if "*** KERNEL PANIC: " not in rest or "on purpose, as the command line asked" not in rest:
+    print("  no panic line"); sys.exit(1)
+frames = re.findall(r"^    #\d+\s+0x[0-9a-f]+  (\S+)\+0x", rest, re.M)
+if not any(f.endswith("panic_on_purpose") for f in frames) or not any(f.endswith("kernel_main") for f in frames):
+    print(f"  the backtrace does not name panic_on_purpose and kernel_main: {frames}"); sys.exit(1)
+CHECK
+    then
+        echo "i686-test: panic: FAILED - see $log"
+        failed=1
+        return
+    fi
+    for bad in " in the kernel at " "double fault" "unexpected interrupt"; do
+        grep -qF "$bad" "$log.text" && { echo "i686-test: panic: the kernel says \"$bad\" - see $log"; failed=1; return; }
+    done
+    echo "i686-test: panic passed (the backtrace names panic_on_purpose and kernel_main)"
+}
+
 checks_boot
 init_boot
+panic_boot
 if [ -n "$DISK" ]; then
     disk_boot
 fi

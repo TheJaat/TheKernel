@@ -160,13 +160,15 @@ pub fn breakpoint() {
     assert_eq!(idt::breakpoints(), before + 1, "the breakpoint's handler did not run");
 }
 
-/// The frame pointer, for a backtrace - which reads 8-byte frame
-/// records (symbols::walk). i686's are two 4-byte words, so a walk here
-/// would read nonsense: 0, which ends it at once, until the walk takes
-/// the width (still to come).
+/// The frame pointer, for a backtrace (k175-7): ebp, which points at
+/// the record of two 4-byte words symbols::walk reads on i686 (its
+/// `WORD`) - the caller's ebp, then the address to return to.
 #[inline(always)]
 pub fn frame_pointer() -> u64 {
-    0
+    let frame: u32;
+    // SAFETY: reads a register; touches no memory.
+    unsafe { asm!("mov {}, ebp", out(reg) frame, options(nomem, nostack, preserves_flags)) };
+    u64::from(frame)
 }
 
 /// This CPU's number (k175-7): its block's, read through FS

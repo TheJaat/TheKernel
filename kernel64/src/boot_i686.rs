@@ -141,6 +141,12 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     selftest::smp();
     selftest::wakeups();
     idle_a_second();
+    // i686-test's panic boot (k175-7): the panic path with every CPU
+    // running - the others stopped by their NMI, the backtrace walked
+    // through ebp's 4-byte records.
+    if loader.command_line().split(' ').any(|word| word == "panic") {
+        panic_on_purpose();
+    }
 
     // The first programs (k175-5b-2): user mode's checks, the same as
     // every CPU's (`programs::USER_CHECK`); IPC, files and kill, as
@@ -235,6 +241,14 @@ fn start_init(command_line: &str, firmware: &Firmware, rsdp: u64) -> bool {
     process::set_essential(&keeper);
     let _ = Arc::clone(&keeper);
     true
+}
+
+/// A panic, asked for on the command line: a function of its own, so the
+/// backtrace has a caller to name above it (kernel_main).
+#[inline(never)]
+fn panic_on_purpose() -> ! {
+    kprintln!("[kernel] i686: a panic on purpose (the command line says panic)");
+    panic!("on purpose, as the command line asked")
 }
 
 /// What `_start` turned on, read back from the CPU.
