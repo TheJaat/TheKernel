@@ -57,6 +57,11 @@ has '^pagedcheck: /pagedrun \([0-9]+ bytes\) written while a program runs from i
 has '^pagedprog: marker 1, [0-9]+ of its [0-9]+ table pages read, 0 words wrong$' "the running program did not keep its file as it was"
 has '^pagedprog: marker 2, [0-9]+ of its [0-9]+ table pages read, 0 words wrong$' "the next start did not have the new file"
 has '^pagedcheck: a program kept its file as it was when it started' "pagedcheck did not pass"
+# The first run's object let go when it ended - before pagedcheck closed
+# the ended process's handle, two seconds later.
+gone=$(grep -anE '\[fs\] /pagedrun: its paged object let go' "$text" | head -1 | cut -d: -f1)
+ended=$(grep -anE '^pagedcheck: the first run ended, its process still held$' "$text" | head -1 | cut -d: -f1)
+[ -n "$gone" ] && [ -n "$ended" ] && [ "$gone" -lt "$ended" ] || fail "the first run's paged object was not let go when the program ended"
 # Each paged object of /pagedrun: fewer pages asked for, with those read
 # ahead, than it has.
 lines=$(grep -aE '\[fs\] /pagedrun: its paged object let go: [0-9]+ of its [0-9]+ pages asked for, [0-9]+ more read ahead' "$text")
