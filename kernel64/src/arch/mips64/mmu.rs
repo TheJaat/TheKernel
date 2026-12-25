@@ -427,8 +427,14 @@ const PAGE_BY_PAGE: u64 = 64;
 /// Every CPU forgets what it remembered of `start..end`, under every
 /// ASID; returns when they have (k173-8: the others by request).
 pub fn forget_everywhere(start: u64, end: u64) {
+    // Interrupts off across both halves (ports-64-jit-1, from review):
+    // "the others" are those other than the CPU asking, so a thread moved
+    // between the two would leave the CPU it forgot on first, or the one
+    // it moved to, unforgotten.
+    let were_enabled = super::disable_interrupts();
     forget_here(start, end, None);
     super::smp::forget_on(CpuSet::ALL, start, end, None);
+    super::restore_interrupts(were_enabled);
 }
 
 /// The CPUs in `cpus` but this one forget `start..end` - under `asid`,
