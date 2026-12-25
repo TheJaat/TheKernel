@@ -110,6 +110,22 @@ pub fn control_set(n: u32, bits: u64) {
     }
 }
 
+/// Control register 0, whole.
+pub fn control0() -> u64 {
+    let mut value = 0u64;
+    // SAFETY: stores control register 0.
+    unsafe { asm!("stctg %c0, %c0, 0({})", in(reg_addr) &raw mut value, options(nostack)) };
+    value
+}
+
+/// Loads control register 0 whole: `value` must be one `control0` read,
+/// with only bits the caller has checked changed.
+pub fn control0_put(value: u64) {
+    // SAFETY: the caller's promise: the CPU's protections, subclasses
+    // and facilities as they were, but for bits it checked.
+    unsafe { asm!("lctlg %c0, %c0, 0({})", in(reg_addr) &raw const value, options(nostack)) };
+}
+
 /// Control register 6, the I/O interruption subclass masks (k172-5).
 pub fn control6() -> u64 {
     let mut value = 0u64;
@@ -154,6 +170,10 @@ pub fn init_cpu() {
         control_set(0, kernel64::s390x::cr0::EDAT);
         kernel64::paging::set_s390_big_pages(true);
     }
+    // The vector registers where the machine has them (k172-6): on in
+    // control register 0 before the other CPUs copy it, and kept for
+    // programs from the first switch.
+    context::vectors_init(has_facility(kernel64::s390x::facilities::VECTOR));
     traps::lowcore_write(lowcore::CPU, 0);
     // SAFETY: once, from kernel_main, on the only CPU running, with the
     // lowcore at 0 (the boot tables) and every interruption masked.

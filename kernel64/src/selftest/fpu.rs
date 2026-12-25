@@ -51,6 +51,23 @@ const VECTORS: usize = 32;
 #[cfg(target_arch = "riscv64")]
 const VECTORS: usize = 32;
 
+#[cfg(not(target_arch = "s390x"))]
+fn vectors() -> usize {
+    VECTORS
+}
+
+/// s390x (K172, k172-6): v0-v31 where the kernel turned the vector
+/// facility on; else f0-f15, v0-v15's left halves - the second word of
+/// each stays 0, as on RISC-V.
+#[cfg(target_arch = "s390x")]
+fn vectors() -> usize {
+    if arch::context::vectors_on() {
+        32
+    } else {
+        16
+    }
+}
+
 /// What a thread starts with: the reset state.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const RESET: [u64; 2] = [0x1F80, 0x037F];
@@ -60,6 +77,9 @@ const RESET: [u64; 2] = [0, 0];
 /// when a thread first uses the registers.
 #[cfg(target_arch = "riscv64")]
 const RESET: [u64; 2] = [0, 0];
+/// s390x: an FPC of 0, as a thread's record starts.
+#[cfg(target_arch = "s390x")]
+const RESET: [u64; 2] = [0, 0];
 
 /// Thread `seed`'s values: each register different, and different from
 /// the other thread's; its own rounding mode (round down for 1, up for
@@ -67,7 +87,7 @@ const RESET: [u64; 2] = [0, 0];
 /// FPSR's cumulative flags.
 fn values(seed: u64) -> State {
     let mut v = [[0; 2]; 32];
-    for (i, r) in v.iter_mut().enumerate().take(VECTORS) {
+    for (i, r) in v.iter_mut().enumerate().take(vectors()) {
         let x = (seed << 56) | (0x5EED_0000 + i as u64) | (seed << 32);
         *r = [x, !x];
     }
@@ -82,6 +102,17 @@ fn values(seed: u64) -> State {
     #[cfg(target_arch = "riscv64")]
     for r in v.iter_mut() {
         r[1] = 0;
+    }
+    // s390x: the FPC, stored as its word (the first 4 bytes of the
+    // first control word) - the rounding mode in its last bits (1 toward
+    // zero, 2 up) and a flag of its own (inexact, underflow).
+    #[cfg(target_arch = "s390x")]
+    let control = [(seed | seed << 19) << 32, 0];
+    #[cfg(target_arch = "s390x")]
+    if !arch::context::vectors_on() {
+        for r in v.iter_mut() {
+            r[1] = 0;
+        }
     }
     State { v, control }
 }
@@ -324,9 +355,86 @@ selftest_fpu_store:
 "#
 );
 
+// s390x (K172, k172-6): the State's layout is the switch's own area
+// (kernel64::s390x::fp_area): v_n at 16 * n, the FPC at 512. The kernel
+// is built soft-float without vectors, so these are assembled for z13
+// here only; the `_fp` pair is for a machine without the facility.
+#[cfg(target_arch = "s390x")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .machine push
+    .machine z13
+    .global selftest_fpu_load_vector
+selftest_fpu_load_vector:
+    lfpc    512(%r2)
+    vlm     %v0, %v15, 0(%r2)
+    vlm     %v16, %v31, 256(%r2)
+    br      %r14
+
+    .global selftest_fpu_store_vector
+selftest_fpu_store_vector:
+    vstm    %v0, %v15, 0(%r2)
+    vstm    %v16, %v31, 256(%r2)
+    stfpc   512(%r2)
+    br      %r14
+    .machine pop
+
+    .global selftest_fpu_load_fp
+selftest_fpu_load_fp:
+    lfpc    512(%r2)
+    .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    ld      %f\n, \n * 16(%r2)
+    .endr
+    br      %r14
+
+    .global selftest_fpu_store_fp
+selftest_fpu_store_fp:
+    .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    std     %f\n, \n * 16(%r2)
+    .endr
+    stfpc   512(%r2)
+    br      %r14
+"#
+);
+
+#[cfg(not(target_arch = "s390x"))]
 extern "C" {
     fn selftest_fpu_load(state: *const State);
     fn selftest_fpu_store(state: *mut State);
+}
+
+#[cfg(target_arch = "s390x")]
+extern "C" {
+    fn selftest_fpu_load_vector(state: *const State);
+    fn selftest_fpu_store_vector(state: *mut State);
+    fn selftest_fpu_load_fp(state: *const State);
+    fn selftest_fpu_store_fp(state: *mut State);
+}
+
+/// s390x: the vector pair where the vectors are on, else the FP pair.
+#[cfg(target_arch = "s390x")]
+unsafe fn selftest_fpu_load(state: *const State) {
+    // SAFETY: the caller's promise; the vectors only where they are on.
+    unsafe {
+        if arch::context::vectors_on() {
+            selftest_fpu_load_vector(state)
+        } else {
+            selftest_fpu_load_fp(state)
+        }
+    }
+}
+
+#[cfg(target_arch = "s390x")]
+unsafe fn selftest_fpu_store(state: *mut State) {
+    // SAFETY: as in `selftest_fpu_load`.
+    unsafe {
+        if arch::context::vectors_on() {
+            selftest_fpu_store_vector(state)
+        } else {
+            selftest_fpu_store_fp(state)
+        }
+    }
 }
 
 fn load(state: &State) {
@@ -411,7 +519,8 @@ pub fn fpu() {
     threads::join(first);
     threads::join(second);
     kprintln!(
-        "[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their {VECTORS} vector registers and rounding modes across {} and {} switches",
+        "[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their {} vector registers and rounding modes across {} and {} switches",
+        vectors(),
         seen[0].load(Ordering::SeqCst),
         seen[1].load(Ordering::SeqCst)
     );

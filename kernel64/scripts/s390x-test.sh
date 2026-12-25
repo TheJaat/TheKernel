@@ -32,6 +32,11 @@
 #             second taken offline - stopped by sigp stop - and started
 #             again (K256), and an I/O interruption taken by it with the
 #             boot CPU's masked: they are every CPU's (k172-5)
+#             The vector facility (k172-6): "max" has it, and the
+#             kernel turns it on and keeps v0-v31 at every switch - the
+#             FP self-test checks 32 vector registers in two threads.
+#   novx      "max" without the vector facility (vx=off): f0-f15 and
+#             the FPC kept instead, the self-test checking 16
 #   disk      a virtio-blk-ccw disk (disk-pattern.py's image): blk and
 #             blkcheck on it, and the image read back from outside
 #   init      the checks, then keeper and init with the serial driver on
@@ -49,7 +54,9 @@
 #             address, and `ping 10.0.2.2 3` is answered by QEMU's
 #             gateway. On two CPUs (k172-5), and then clib, the C
 #             library's big check, run from /bin: all its checks pass
-#             (about 4 minutes under TCG). The other boots say
+#             (about 4 minutes under TCG), its vector checks among them
+#             (k172-6: v0-v31 each thread's own, on one CPU and on two,
+#             and kept across a signal handler). The other boots say
 #             `loadparm=NOINIT`, read from the SCLP (no command line
 #             reaches an ELF loaded at 1 MiB): they end after the
 #             checks.
@@ -82,6 +89,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts: 5 taken with a known value in each of 13 registers, none changed
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] threads: sleep(5) took
+[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their
 [selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli and memro were killed
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
@@ -100,7 +108,7 @@ boot() {
     rm -f "$log" "$log.text"
     # The kernel switches the machine off itself; the timeout is for a
     # kernel that does not get that far.
-    if ! timeout -k 10 120 "$QEMU" -M s390-ccw-virtio,loadparm=NOINIT -cpu max -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < /dev/null > "$log" 2>&1; then
+    if ! timeout -k 10 120 "$QEMU" -M s390-ccw-virtio,loadparm=NOINIT -cpu "${CPU:-max}" -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < /dev/null > "$log" 2>&1; then
         echo "s390x-test: $name: QEMU did not end by itself (the kernel never switched it off) - see $log"
         failed=1
         return
@@ -126,6 +134,21 @@ CHECK
         failed=1
         return
     fi
+    # The vectors (k172-6): on where the CPU has them, kept by every
+    # switch; f0-f15 alone where it has not.
+    if [ "$name" = novx ]; then
+        vectors="vectors no|kept their 16 vector registers"
+    else
+        vectors="vectors yes, v0-v31 on and kept at every switch|[cpu] a switch's save and load: f0-f15|kept their 32 vector registers"
+    fi
+    old_ifs=$IFS
+    IFS='|'
+    set -f
+    for want in $vectors; do
+        grep -qF "$want" "$log.text" || { IFS=$old_ifs; set +f; echo "s390x-test: $name: missing: $want"; failed=1; return; }
+    done
+    set +f
+    IFS=$old_ifs
     case $name in
     smp2)
         for want in "[smp] CPU 1 awake: CPU address 1" \
@@ -242,6 +265,11 @@ init_boot() {
             grep -qF "$want" "$log.text" || { echo "s390x-test: init: the network: missing: $want - see $log"; failed=1; return; }
         done
         grep -qF "[smp] 2 CPUs run threads" "$log.text" || { echo "s390x-test: init: not on two CPUs - see $log"; failed=1; return; }
+        grep -q "^library: vectors: v0-v31 kept across [0-9]* switches on CPU 0" "$log.text" || {
+            echo "s390x-test: init: clib: the vector registers were not kept - see $log"
+            failed=1
+            return
+        }
         grep -q "^library: [0-9]* checks, all passed" "$log.text" || {
             echo "s390x-test: init: clib: $(grep -a "^library: [0-9]* of\|^clib: \|FAILED" "$log.text" | head -5 | tr '\n' ' ')- see $log"
             failed=1
@@ -260,6 +288,7 @@ init_boot() {
 
 boot plain
 boot smp2 -smp 2
+CPU=max,vx=off boot novx
 "$HERE/disk-pattern.py" make "$OUT/disk.img" 6143
 boot disk -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-ccw,drive=d0
 rm -f "$OUT/disk.img"

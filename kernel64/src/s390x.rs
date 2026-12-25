@@ -274,6 +274,10 @@ pub mod cr0 {
     /// The additional floating-point registers (f1, f3, f5, f7-f15) and
     /// the FPC's own instructions.
     pub const AFP: u64 = 1 << (63 - 45);
+    /// The vector registers (v0-v31) and the vector instructions, where
+    /// the machine has the vector facility (k172-6). Off, a vector
+    /// instruction is a data exception (DXC 0xFE).
+    pub const VECTOR: u64 = 1 << (63 - 46);
     /// External interruption subclasses.
     pub const EMERGENCY_SIGNAL: u64 = 1 << (63 - 49);
     pub const EXTERNAL_CALL: u64 = 1 << (63 - 50);
@@ -477,6 +481,55 @@ pub mod facilities {
     pub const EXECUTE_PROTECTION: usize = 130;
     /// The vector facility (z13).
     pub const VECTOR: usize = 129;
+}
+
+/// Linux's AT_HWCAP bits on s390x (arch/s390/include/asm/elf.h) for
+/// what programs here may use: ZARCH (2), STFLE (4), LDISP (16), EIMM
+/// (32) and HIGH_GPRS (512) on every machine (z10, k172-1); VXRS (2048)
+/// where the kernel keeps v0-v31 for them (k172-6: the vector facility
+/// found, control register 0's bit set, the registers saved at every
+/// switch). libc's signal entry reads it to keep the vectors too.
+pub mod hwcap {
+    pub const ZARCH: u64 = 2;
+    pub const STFLE: u64 = 4;
+    pub const LDISP: u64 = 16;
+    pub const EIMM: u64 = 32;
+    pub const HIGH_GPRS: u64 = 512;
+    pub const VXRS: u64 = 2048;
+
+    pub const fn word(vectors: bool) -> u64 {
+        let base = ZARCH | STFLE | LDISP | EIMM | HIGH_GPRS;
+        if vectors {
+            base | VXRS
+        } else {
+            base
+        }
+    }
+}
+
+/// A thread's floating-point and vector registers while it is not
+/// running (k172-6): v0-v31, 16 bytes each, in register order, then the
+/// FPC. f0-f15 are v0-v15's leftmost 8 bytes, so a machine without the
+/// vector facility keeps f`n` where v`n`'s first half would be, and the
+/// area is laid out the same on both: `vstm` stores v0-v15 at 0 and
+/// v16-v31 at 256, `std` f`n` at `16 * n`, `stfpc` the FPC at 512.
+pub mod fp_area {
+    /// Doublewords: 64 for the vectors, one for the FPC (its 4 bytes
+    /// first, as `stfpc` stores them; the rest 0).
+    pub const WORDS: usize = 65;
+    /// Byte offsets.
+    pub const HIGH_VECTORS: usize = 256;
+    pub const FPC: usize = 512;
+
+    /// Where f`n` (v`n`'s leftmost half) is, in bytes.
+    pub const fn fp(n: usize) -> usize {
+        16 * n
+    }
+
+    /// Where v`n` is, in bytes.
+    pub const fn vector(n: usize) -> usize {
+        16 * n
+    }
 }
 
 /// The service-call logical processor (SCLP): the machine's own
@@ -794,6 +847,8 @@ mod tests {
         assert!(!sigp::prefix_ok(0) && !sigp::prefix_ok(0x1000) && !sigp::prefix_ok(1 << 31));
         let boot = cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::CLOCK_COMPARATOR | cr0::SERVICE_SIGNAL | 0xE0;
         assert_eq!(sigp::secondary_control0(boot), cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::EMERGENCY_SIGNAL | 0xE0);
+        // k172-6: the vectors, where the boot CPU has them on, on every CPU.
+        assert_eq!(sigp::secondary_control0(boot | cr0::VECTOR), cr0::AFP | cr0::VECTOR | cr0::LOW_ADDRESS_PROTECTION | cr0::EMERGENCY_SIGNAL | 0xE0);
         assert_eq!((sigp::SET_PREFIX, sigp::RESTART, sigp::INITIAL_CPU_RESET, sigp::EMERGENCY_SIGNAL), (0x0D, 6, 0x0B, 3));
     }
 
@@ -879,6 +934,27 @@ mod tests {
         assert!(facility(&list, 130));
         assert!(!facility(&list, 129));
         assert!(!facility(&list, 500));
+    }
+
+    #[test]
+    fn the_vector_registers_bits_and_area() {
+        // Control register 0's bit 46, right of AFP's 45 (Principles of
+        // Operation, "Vector Enablement Control").
+        assert_eq!(cr0::VECTOR, 0x0002_0000);
+        assert_eq!(cr0::AFP, cr0::VECTOR << 1);
+        // The facility's bit: 129, doubleword 2's second from the left.
+        assert!(facility(&[0, 0, 0x4000_0000_0000_0000], facilities::VECTOR));
+        assert!(!facility(&[0, 0, 0x8000_0000_0000_0000], facilities::VECTOR));
+        // AT_HWCAP: VXRS only where the kernel keeps the vectors.
+        assert_eq!(hwcap::word(false), 2 | 4 | 16 | 32 | 512);
+        assert_eq!(hwcap::word(true), hwcap::word(false) | 2048);
+        assert_eq!(hwcap::VXRS, 1 << 11);
+        // The area: f_n in v_n's first half, v16 where `vstm`'s second
+        // store begins, the FPC after the last vector, all in WORDS.
+        assert_eq!((fp_area::fp(0), fp_area::fp(1), fp_area::fp(15)), (0, 16, 240));
+        assert_eq!(fp_area::vector(16), fp_area::HIGH_VECTORS);
+        assert_eq!(fp_area::vector(31) + 16, fp_area::FPC);
+        assert_eq!(fp_area::FPC / 8 + 1, fp_area::WORDS);
     }
 
     #[test]

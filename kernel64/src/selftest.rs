@@ -22,8 +22,9 @@ use crate::{interrupts, mm, threads};
 // LoongArch (K170) runs no thread with FP registers yet - the kernel is
 // soft-float and the FPU stays off until programs (context.rs there) -
 // so there is nothing for this check to keep. i686 keeps them since
-// k175-5b-2 (FXSAVE in the switch). s390x (K172) likewise has none yet.
-#[cfg(not(any(target_arch = "loongarch64", target_arch = "s390x")))]
+// k175-5b-2 (FXSAVE in the switch). s390x (K172) since k172-6: f0-f15,
+// or v0-v31 where the machine has the vector facility.
+#[cfg(not(target_arch = "loongarch64"))]
 mod fpu;
 mod system;
 mod user;
@@ -589,6 +590,6 @@ pub fn threads() {
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
 
     // 5. The FP and vector registers, each thread's own (hardfloat-1).
-    #[cfg(not(any(target_arch = "loongarch64", target_arch = "s390x")))]
+    #[cfg(not(target_arch = "loongarch64"))]
     fpu::fpu();
 }

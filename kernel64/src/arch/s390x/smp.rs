@@ -174,13 +174,6 @@ fn delay_us(us: u64) {
     }
 }
 
-fn control0() -> u64 {
-    let mut value = 0u64;
-    // SAFETY: stores control register 0.
-    unsafe { asm!("stctg %c0, %c0, 0({})", in(reg_addr) &raw mut value, options(nostack)) };
-    value
-}
-
 /// Starts the other `cpus - 1` CPUs the SCLP counted, one after another,
 /// and reports. Returns once each has either arrived or been given up
 /// on.
@@ -200,7 +193,7 @@ pub unsafe fn start(cpus: u16) {
     ADDRESSES[0].store(u64::from(boot), Ordering::Relaxed);
     // The boot CPU takes pokes from here.
     super::control_set(0, kernel64::s390x::cr0::EMERGENCY_SIGNAL);
-    let control = sigp::secondary_control0(control0());
+    let control = sigp::secondary_control0(super::control0());
     let asce = mmu::kernel_asce();
     let entry = mmu::kernel_physical(secondary_start as *const () as u64);
 

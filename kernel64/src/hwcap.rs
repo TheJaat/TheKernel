@@ -60,10 +60,11 @@ fn words() -> [u64; 2] {
 
 /// s390x: Linux's HWCAP_S390 bits for what every program here is built
 /// for (z10, k172-1): ZARCH (2), STFLE (4), LDISP (16), EIMM (32), and
-/// HIGH_GPRS (512) - the 64-bit registers are whole. No vectors.
+/// HIGH_GPRS (512) - the 64-bit registers are whole; and VXRS (2048)
+/// where the kernel keeps v0-v31 (k172-6: the vector facility, on).
 #[cfg(target_arch = "s390x")]
 fn words() -> [u64; 2] {
-    [2 | 4 | 16 | 32 | 512, 0]
+    [kernel64::s390x::hwcap::word(crate::arch::context::vectors_on()), 0]
 }
 
 /// i686 (K175): nothing said yet - Linux's i386 AT_HWCAP is CPUID 1's
