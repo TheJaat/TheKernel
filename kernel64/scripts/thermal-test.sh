@@ -91,7 +91,7 @@ python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fa
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
 python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
-python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
+python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 --pins 1 || fail "the touchpad's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
@@ -277,6 +277,19 @@ text "$LOG.9" | grep -aq '_BTP) failed' && fail "the battery's _BTP failed"
 has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0 at 0x15, 400 kHz, on PCI 00:15\.1; HID descriptor at 0x20; GPIO pin 0x55; the firmware.s SCL counts$' "power did not find the firmware's touchpad"
 text "$LOG.9" | grep -aq 'I2C-HID: .*TPD1' && fail "power took the touchpad that is switched off"
 text "$LOG.9" | grep -aq '\[i2chid\]' && fail "i2chid ran on a machine with no I2C controller"
+# The controllers only ACPI describes (k220-k245-1, `--pins 1` in the
+# same SSDT): AMD's I2C controller with a touchpad on it, AMD's and
+# Intel's GPIO controllers, each with its registers and interrupt, and
+# each touchpad's interrupt pin with its trigger; the GPIO controller
+# switched off (GPO2) not said. Nothing is at those addresses: power
+# only reads the namespace, and no driver is given them.
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO0 \(INT344B\): Intel.s GPIO controller \(Sunrise Point-LP\) at 0xfdaf0000 \(0x10000 bytes\), 0xfdae0000 \(0x10000 bytes\), 0xfdac0000 \(0x10000 bytes\); GSI 14 \(level, active low\) - no driver can be given it yet$' "power did not say Intel's GPIO controller"
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO1 \(AMDI0030\): AMD.s GPIO controller at 0xfed81500 \(0x400 bytes\); GSI 7 \(level, active low\)' "power did not say AMD's GPIO controller"
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.I2CA \(AMDI0010\): AMD.s I2C controller, 150 MHz at 0xfedc2000 \(0x1000 bytes\); GSI 10 \(level, active high\)' "power did not say AMD's I2C controller"
+text "$LOG.9" | grep -aq 'ACPI-only: .*GPO2' && fail "power said the GPIO controller that is switched off"
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.I2CA\.TPD2 at 0x2c, 1000 kHz, on a controller not on PCI; HID descriptor at 0x1; GPIO pin 0x9; SCL counts from the clock$' "power did not find the touchpad on AMD's controller"
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0.s interrupt: pin 0x55 of \\_SB_\.GPO0 \(Intel.s GPIO controller \(Sunrise Point-LP\)\), level, active low$' "power did not say the touchpad's interrupt pin"
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.I2CA\.TPD2.s interrupt: pin 0x9 of \\_SB_\.GPO1 \(AMD.s GPIO controller\), edge, both edges$' "power did not say the AMD touchpad's interrupt pin"
 
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
