@@ -1595,7 +1595,16 @@ fn spawn_from(
     let mut table = process.handles.lock();
     let handles: Vec<Handle> = pairs.iter().map(|&(h, _)| h).collect();
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
-    let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
+    let mut given: Vec<(Object, Rights)> = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
+    // The group it is put in (startup::GROUP, the last handle) is kept
+    // without WRITE (k100-weight-1): a program is never handed the power
+    // to weigh up the group it runs in against its fellows, whatever
+    // its starter asked for.
+    if argument & abi::startup::GROUP != 0 {
+        if let Some((_, held)) = given.last_mut() {
+            *held = Rights(held.0 & !rights::WRITE);
+        }
+    }
     // J57: made ready, parked, and handed to init to send back. TRANSFER
     // only: init passes it on; only the requester can use it. An exec is
     // never started stopped: its stopping is the debugger's at the old
@@ -1876,13 +1885,20 @@ pub fn sched_context_create(level: u64, capacity: u64, period: u64) -> Result<u6
 /// group. A group gives no more CPU than its parent's share: making one
 /// only splits what its maker could already have, so it needs no right
 /// but holding the parent.
+///
+/// WRITE (k100-weight-1: setting its weight, SCHED_GROUP_WEIGHT) only
+/// with a parent named: weighing the new group up takes only from its
+/// fellows in a group its maker holds, whose share the maker could
+/// already split as it liked (by starting more programs in it). Made
+/// beside its maker (`parent` 0), in a group the maker does not hold,
+/// it gets no WRITE: a weight there would take from the maker's fellows.
 pub fn sched_group_create(parent: Handle) -> Result<u64, Error> {
     let process = me()?;
-    let group = if parent == 0 {
-        process.sched_group().sibling()
+    let (group, weighable) = if parent == 0 {
+        (process.sched_group().sibling(), 0)
     } else {
         match process.handles.lock().get(parent, Rights(0))? {
-            Object::SchedGroup(parent) => kernel64::sched::Group::within(parent),
+            Object::SchedGroup(parent) => (kernel64::sched::Group::within(parent), rights::WRITE),
             _ => return Err(Error::WrongType),
         }
     };
@@ -1892,8 +1908,29 @@ pub fn sched_group_create(parent: Handle) -> Result<u64, Error> {
     // `duplicate` may drop rights), or holds a group around that program
     // and its own children only (taaj's and libc's start: a group made
     // for that one start).
-    let handle = process.handles.lock().insert(Object::SchedGroup(group), Rights(rights::DUPLICATE | rights::TRANSFER | rights::KILL))?;
+    let handle = process.handles.lock().insert(Object::SchedGroup(group), Rights(rights::DUPLICATE | rights::TRANSFER | rights::KILL | weighable))?;
     Ok(handle as u64)
+}
+
+/// call::SCHED_GROUP_WEIGHT (K100, k100-weight-1): the weight of the
+/// group `group` names - set (WRITE on the handle) or, with `weight` 0,
+/// read. Returns the weight it had.
+pub fn sched_group_weight(group: Handle, weight: u64) -> Result<u64, Error> {
+    if weight > abi::sched::WEIGHT_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let process = me()?;
+    let table = process.handles.lock();
+    let Object::SchedGroup(found) = table.get(group, Rights(0))? else { return Err(Error::WrongType) };
+    if weight == 0 {
+        return Ok(found.weight());
+    }
+    // The type first, then the right: a handle that is no group is
+    // WrongType, a group's without WRITE AccessDenied.
+    if !table.rights(group)?.contains(Rights(rights::WRITE)) {
+        return Err(Error::AccessDenied);
+    }
+    Ok(found.set_weight(weight))
 }
 
 /// call::SCHED_CONTEXT_BIND (K97): the calling thread takes on the
@@ -3625,6 +3662,9 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
             threads: p.thread_count() as u64,
             handles: p.handles.lock().len() as u64,
             wakeups: p.wakeups(),
+            // Which group it is in (K100): a number to show, never the
+            // group itself - a group is reached only by a handle to it.
+            group: p.sched_group().outer_id(),
         };
         words.extend_from_slice(&entry.to_words());
     }

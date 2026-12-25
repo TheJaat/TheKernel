@@ -512,9 +512,27 @@ fn virtual_slice(priority: Priority) -> u64 {
 /// by every count on the way out: three busy processes in one group,
 /// each of two busy threads, move as one thread does, beside a group
 /// of one process of one thread.
-#[derive(Default)]
+///
+/// Each group has a weight (K100, k100-weight-1; Linux's cgroup
+/// `cpu.weight`): abi::sched::WEIGHT_DEFAULT (100) unless set, from
+/// WEIGHT_MIN to WEIGHT_MAX. Groups in one parent share its share in
+/// proportion to their weights; at the default the counts above are
+/// all there is (`share`).
 pub struct Group {
-    runnable: AtomicUsize,
+    /// Its runnable count and its weight, in one word: the count in the
+    /// low 32 bits (read as signed - a moment's race takes it below
+    /// zero, see `up`), the weight above, `weight << 32 + count` with
+    /// wrapping arithmetic. One word so that a change of count and a
+    /// change of weight are ordered: each carries out to the parent
+    /// exactly the weight it changed there (`up`, `down`, `set_weight`),
+    /// and since the parent only adds those up, its sum is exact
+    /// whatever order they reach it in - as its count is.
+    state: AtomicU64,
+    /// For a group of groups: the sum of the weights of its members that
+    /// have a runnable thread (wrapping, like the count: a moment's race
+    /// can leave it off, `share` then weighs that level as 1). Unused in
+    /// a process's own group, whose members are threads.
+    weights: AtomicU64,
     /// The group this one is part of, if any: fixed when it is made, so
     /// that the chain is read with no lock.
     parent: Option<Arc<Group>>,
@@ -523,17 +541,63 @@ pub struct Group {
     /// one SET covers every member - those started later, and those its
     /// programs start in groups inside it (`within`, `sibling`).
     pub terminal: crate::job::Terminal,
+    /// Its number (K100, k100-proc-group-1): for showing which group a
+    /// process is in (process_list's `group`, /proc/PID/status's
+    /// `Group:`), never for reaching it - a group is reached only
+    /// through a handle. Given once, from 1 up, never given again while
+    /// the machine runs (a u64 does not wrap), so two processes showing
+    /// the same number are in the same group.
+    id: u64,
 }
+
+/// The next group's number (`Group::id`); 0 is never given: it means
+/// "in no group" (`Group::outer_id`).
+static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A group's weight, from its `state`: the bits above the count, the
+/// count read as signed (so that a count a moment below zero, which
+/// borrowed from them, gives the weight back unchanged).
+fn weight_of(state: u64) -> u64 {
+    state.wrapping_add(1 << 31) >> 32
+}
+
+/// A group's runnable count, from its `state`: the low 32 bits.
+fn count_of(state: u64) -> u32 {
+    state as u32
+}
+
+/// The fixed point `Group::share`'s weighing is in: 1.0.
+pub const WEIGHING_ONE: u64 = 1 << 32;
 
 impl Group {
     pub fn new() -> Arc<Group> {
-        Arc::new(Group::default())
+        Group::made(None)
     }
 
     /// A group inside `parent`. Made with nothing runnable: the parent
     /// counts it from its first runnable thread on.
     pub fn within(parent: &Arc<Group>) -> Arc<Group> {
-        Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()), terminal: Default::default() })
+        Group::made(Some(parent.clone()))
+    }
+
+    fn made(parent: Option<Arc<Group>>) -> Arc<Group> {
+        let state = AtomicU64::new(abi::sched::WEIGHT_DEFAULT << 32);
+        Arc::new(Group { state, weights: AtomicU64::new(0), parent, terminal: Default::default(), id: NEXT_GROUP_ID.fetch_add(1, SeqCst) })
+    }
+
+    /// Its number: unique among the groups made since the machine
+    /// started, never 0.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The number of the group this one is in - 0 for none (at the
+    /// top, among the sessions). What a process's group is shown as: a
+    /// process's own group is its alone (made for it at its start), so
+    /// "which group is it in" is the one around that - the job, or the
+    /// group libc's posix_spawn made for it - which its fellows share.
+    pub fn outer_id(&self) -> u64 {
+        self.parent.as_ref().map_or(0, |parent| parent.id)
     }
 
     /// A new group beside this one: in the same parent, or at the top
@@ -595,35 +659,83 @@ impl Group {
     /// How many of its threads are runnable - or, for a group of
     /// groups, how many of its groups have one.
     pub fn runnable(&self) -> usize {
-        self.runnable.load(SeqCst)
+        count_of(self.state.load(SeqCst)) as usize
+    }
+
+    /// Its weight (k100-weight-1): abi::sched::WEIGHT_DEFAULT unless
+    /// set.
+    pub fn weight(&self) -> u64 {
+        weight_of(self.state.load(SeqCst))
+    }
+
+    /// Gives it the weight `weight`, abi::sched::WEIGHT_MIN to
+    /// WEIGHT_MAX (the caller checks: call::SCHED_GROUP_WEIGHT), and
+    /// returns the one it had. Counted in its parent now, the parent's
+    /// sum changes by the difference - decided from the same word as
+    /// the count, so a thread going runnable or not at the same moment
+    /// carries the old weight or the new one, never a mix (`state`).
+    pub fn set_weight(&self, weight: u64) -> u64 {
+        let mut old = self.state.load(SeqCst);
+        loop {
+            let difference = weight.wrapping_sub(weight_of(old));
+            let new = old.wrapping_add(difference << 32);
+            match self.state.compare_exchange(old, new, SeqCst, SeqCst) {
+                Ok(_) => {
+                    if (count_of(old) as i32) > 0 {
+                        if let Some(parent) = &self.parent {
+                            parent.weights.fetch_add(difference, SeqCst);
+                        }
+                    }
+                    return weight_of(old);
+                }
+                Err(now) => old = now,
+            }
+        }
     }
 
     /// One more runnable: from none to one, it takes part in its
-    /// parent's share, and its parent counts it. Each step out is taken
-    /// only on that change, so a parent's count is exactly its members
-    /// with a count above zero - once the changes racing with it are
-    /// done. Between, a parent can be a moment behind, or even below
-    /// zero (a member's 1 to 0 carried out before the 0 to 1 that came
-    /// first): the count wraps and comes back, and `scale` takes the
-    /// wrapped value as MOST_IN_GROUP - one tick's time scaled wrongly,
-    /// no more. The wrapped value never goes further out: only a change
-    /// from exactly 0 or 1 does.
+    /// parent's share, and its parent counts it - and adds its weight to
+    /// the members' sum. Each step out is taken only on that change, so
+    /// a parent's count is exactly its members with a count above
+    /// zero, once the changes racing with it are done. Between, a parent can
+    /// be a moment behind, or even below zero (a member's 1 to 0 carried
+    /// out before the 0 to 1 that came first): the count wraps and comes
+    /// back, and `scale` takes the wrapped value as MOST_IN_GROUP - one
+    /// tick's time scaled wrongly, no more. The wrapped value never goes
+    /// further out: only a change from exactly 0 or 1 does. The weights'
+    /// sum is carried the same way, the weight read from the same word
+    /// the count changed in.
     fn up(&self) {
         let mut group = self;
-        while group.runnable.fetch_add(1, SeqCst) == 0 {
+        loop {
+            let old = group.state.fetch_add(1, SeqCst);
+            if count_of(old) != 0 {
+                break;
+            }
             match &group.parent {
-                Some(parent) => group = parent,
+                Some(parent) => {
+                    parent.weights.fetch_add(weight_of(old), SeqCst);
+                    group = parent;
+                }
                 None => break,
             }
         }
     }
 
-    /// One fewer runnable: down to none, its parent counts it no more.
+    /// One fewer runnable: down to none, its parent counts it no more,
+    /// nor its weight.
     fn down(&self) {
         let mut group = self;
-        while group.runnable.fetch_sub(1, SeqCst) == 1 {
+        loop {
+            let old = group.state.fetch_sub(1, SeqCst);
+            if count_of(old) != 1 {
+                break;
+            }
             match &group.parent {
-                Some(parent) => group = parent,
+                Some(parent) => {
+                    parent.weights.fetch_sub(weight_of(old), SeqCst);
+                    group = parent;
+                }
                 None => break,
             }
         }
@@ -632,20 +744,59 @@ impl Group {
     /// How many times over a thread of this group has its time counted:
     /// the product of the counts out to the outermost group, each taken
     /// as at least 1 and at most MOST_IN_GROUP, and the product too.
+    #[cfg(test)]
     fn scale(&self) -> u64 {
+        self.share().0
+    }
+
+    /// What `account` scales a thread of this group's time by: the
+    /// count's product (`scale`) and the weighing (k100-weight-1), a
+    /// fixed-point number (WEIGHING_ONE is 1).
+    ///
+    /// The weighing is, at each level out, the mean weight of the
+    /// parent's runnable members over this group's own: the parent's
+    /// share goes to its members in proportion to their weights, and the
+    /// parent as a whole still moves as one thread does (the members'
+    /// rates, `count × mean / weight` each, add up to the count's). At
+    /// the default weights the mean is the default and every factor
+    /// exactly 1: nothing changes. A level whose parent's sum is out of
+    /// its possible range (a moment's race, `up`) is weighed as 1. A
+    /// group at the top is not weighed: no parent shares among it.
+    /// Kept within 1/WEIGHING_RANGE to WEIGHING_RANGE.
+    fn share(&self) -> (u64, u64) {
         let mut many = 1u64;
+        let mut weighing = WEIGHING_ONE;
         let mut group = Some(self);
         while let Some(g) = group {
-            many = many.saturating_mul(g.runnable().clamp(1, MOST_IN_GROUP) as u64);
+            let state = g.state.load(SeqCst);
+            many = many.saturating_mul((count_of(state) as usize).clamp(1, MOST_IN_GROUP) as u64);
+            if let Some(parent) = &g.parent {
+                let own = weight_of(state).clamp(abi::sched::WEIGHT_MIN, abi::sched::WEIGHT_MAX);
+                let members = u64::from(count_of(parent.state.load(SeqCst)));
+                let sum = parent.weights.load(SeqCst);
+                let possible = members >= 1 && members <= u64::from(u32::MAX >> 1) && sum >= members * abi::sched::WEIGHT_MIN && sum <= members * abi::sched::WEIGHT_MAX;
+                // Skipped when exactly 1 (every default level): the
+                // weighing then stays exactly WEIGHING_ONE.
+                if possible && sum != members * own {
+                    let weighed = u128::from(weighing) * u128::from(sum) / (u128::from(members) * u128::from(own));
+                    weighing = (weighed.min(u128::from(u64::MAX)) as u64).clamp(WEIGHING_ONE / WEIGHING_RANGE, WEIGHING_ONE * WEIGHING_RANGE);
+                }
+            }
             group = g.parent.as_deref();
         }
-        many.min(MOST_IN_GROUP as u64)
+        (many.min(MOST_IN_GROUP as u64), weighing)
     }
 }
 
 /// The most a group's count scales a thread's virtual time by: past it,
 /// a process of very many threads gets a little more than one share.
 const MOST_IN_GROUP: usize = 64;
+
+/// The most the weighing (`Group::share`) scales a thread's virtual time
+/// by, either way: a group's share is in proportion to its weight while
+/// the ratios out to the top stay within it. WEIGHT_MAX over WEIGHT_MIN
+/// is 10000, so one level of the widest weights fits.
+const WEIGHING_RANGE: u64 = 1 << 14;
 
 
 /// What one CPU's lock covers.
@@ -1485,9 +1636,12 @@ impl Scheduler {
         if l.current.idle || level(l.priority) != FAIR {
             return;
         }
-        let many = l.current.group.as_ref().map_or(1, |g| g.scale());
+        let (many, weighing) = l.current.group.as_ref().map_or((1, WEIGHING_ONE), |g| g.share());
         let weight = u64::from(crate::policy::weight(l.priority));
         let more = ns.saturating_mul(u64::from(crate::policy::NICE_0)).saturating_mul(many) / (weight * 1000);
+        // Its group's weight (k100-weight-1): at the default weighing,
+        // WEIGHING_ONE, `more` is exactly as it was before weights.
+        let more = ((u128::from(more) * u128::from(weighing)) >> 32).min(u128::from(u64::MAX)) as u64;
         let v = l.current.vruntime.fetch_add(more, SeqCst) + more;
         let this = &self.cpus[cpu];
         this.floor_running.store(v, SeqCst);
@@ -6539,6 +6693,30 @@ mod tests {
         assert!(init.sibling().parent().is_none(), "beside a top-level process is the top");
     }
 
+    /// K100 (k100-proc-group-1): every group has its own number, never
+    /// 0; a process's group shows the number of the one around it, so
+    /// the processes of one job show the same, and one at the top
+    /// shows 0.
+    #[test]
+    fn a_processs_group_is_shown_by_the_number_of_the_one_around_it() {
+        let services = Group::new();
+        let job = Group::within(&services);
+        let (a, b) = (Group::within(&job), Group::within(&job));
+        let ids = [services.id(), job.id(), a.id(), b.id()];
+        assert!(ids.iter().all(|&id| id != 0), "0 is kept for none");
+        let unique: BTreeSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "each group its own number");
+        assert_eq!((a.outer_id(), b.outer_id()), (job.id(), job.id()), "one job's processes show one group");
+        assert_eq!(job.outer_id(), services.id());
+        assert_eq!(services.outer_id(), 0, "a group at the top is in none");
+        // A child handed no group goes beside its starter: in the same
+        // group, with a number of its own.
+        let child = a.sibling();
+        assert_eq!(child.outer_id(), job.id());
+        assert!(child.id() != a.id());
+        assert_eq!(services.sibling().outer_id(), 0);
+    }
+
     /// K100: threads of many processes going runnable and not at once
     /// leave each parent counting exactly its members with a runnable
     /// thread - whatever order the changes reached it in.
@@ -6562,6 +6740,155 @@ mod tests {
         });
         assert_eq!(processes.iter().map(|p| p.runnable()).collect::<Vec<_>>(), [1, 1, 0, 0]);
         assert_eq!(user.runnable(), 2);
+    }
+
+    /// The groups' share of `ticks` ticks on one CPU, `groups[i]` given
+    /// weight `weights[i]` (0: left at the default) and `threads[i]`
+    /// busy threads, all in `parent` - beside `alone`, one busy thread
+    /// at the top, if given. Thread ids: 100 × (i + 1) + n; the lone
+    /// one is 1.
+    fn weighed_run(parent: &Arc<Group>, weights: &[u64], threads: &[u64], alone: bool, ticks: u64) -> (Vec<u64>, u64) {
+        let s = Scheduler::new(IDLE);
+        let groups: Vec<Arc<Group>> = weights.iter().map(|_| Group::within(parent)).collect();
+        for (i, (group, &weight)) in groups.iter().zip(weights).enumerate() {
+            if weight != 0 {
+                group.set_weight(weight);
+            }
+            // A process's group inside it, as the kernel makes one.
+            let process = Group::within(group);
+            for n in 0..threads[i] {
+                s.add_in_group(100 * (i as u64 + 1) + n, 0, 0, ANY_CPU, 0, Some(process.clone()));
+            }
+        }
+        if alone {
+            s.add_in_group(1, 0, 0, ANY_CPU, 0, Some(Group::new()));
+        }
+        s.pick_next(0);
+        let had = run_ticks(&s, ticks);
+        let of = |i: usize| (0..threads[i]).map(|n| had.get(&(100 * (i as u64 + 1) + n)).copied().unwrap_or(0)).sum();
+        ((0..weights.len()).map(of).collect(), had.get(&1).copied().unwrap_or(0))
+    }
+
+    /// K100 (k100-weight-1): groups in one parent share it in proportion
+    /// to their weights - 300 to 100 about 3 to 1, 200 to 100 to 100
+    /// about 2 to 1 to 1 - however many threads each has.
+    #[test]
+    fn groups_share_their_parent_in_proportion_to_their_weights() {
+        let (had, _) = weighed_run(&Group::new(), &[300, 100], &[1, 1], false, 8000);
+        let ratio = had[0] as f64 / had[1] as f64;
+        assert!((2.7..=3.3).contains(&ratio), "weights 300 and 100 had {had:?}: {ratio:.2} to 1");
+        // Three of them, the heavy one of three threads, a light one of
+        // two: threads do not change a group's share.
+        let (had, _) = weighed_run(&Group::new(), &[200, 100, 0], &[3, 2, 1], false, 12000);
+        let total: u64 = had.iter().sum();
+        for (i, wanted) in [0.5, 0.25, 0.25].into_iter().enumerate() {
+            let share = had[i] as f64 / total as f64;
+            assert!((share - wanted).abs() < 0.04, "group {i} had {share:.3} of the time, not {wanted}: {had:?}");
+        }
+        // The light end of the range: 10000 to 1 leaves the light one
+        // next to nothing, but not nothing (WEIGHING_RANGE).
+        let (had, _) = weighed_run(&Group::new(), &[10000, 1], &[1, 1], false, 20000);
+        assert!(had[1] * 1000 < had[0], "weights 10000 and 1 had {had:?}");
+    }
+
+    /// k100-weight-1: weights share out the parent's share, never more -
+    /// a parent of weights 300 and 100 still gets what a lone thread
+    /// beside it gets, its heavy member three quarters of it.
+    #[test]
+    fn a_weighed_parent_still_gets_one_share() {
+        let (had, alone) = weighed_run(&Group::new(), &[300, 100], &[1, 2], true, 16000);
+        let group = had[0] + had[1];
+        let ratio = group as f64 / alone as f64;
+        assert!((0.85..=1.18).contains(&ratio), "the weighed parent had {group}, a lone thread {alone}: {ratio:.2} to 1");
+        let heavy = had[0] as f64 / group as f64;
+        assert!((0.70..=0.80).contains(&heavy), "the heavy member had {heavy:.3} of the parent's time: {had:?}");
+    }
+
+    /// k100-weight-1: at the default weights nothing changes - the
+    /// weighing is exactly 1 at every level, wrapped counts too, and a
+    /// run with every weight set to 100 by hand ticks exactly as one
+    /// with none set.
+    #[test]
+    fn default_weights_change_nothing() {
+        let outer = Group::new();
+        let middle = Group::within(&outer);
+        let inner = [Group::within(&middle), Group::within(&middle)];
+        assert_eq!(inner[0].weight(), abi::sched::WEIGHT_DEFAULT);
+        for _ in 0..3 {
+            inner[0].up();
+        }
+        inner[1].up();
+        assert_eq!(inner[0].share(), (6, WEIGHING_ONE));
+        assert_eq!(outer.share(), (1, WEIGHING_ONE), "nothing runnable: 1");
+        // A member's count a moment below zero: still weighed as 1.
+        let wrapped = Group::within(&middle);
+        wrapped.down();
+        assert_eq!(wrapped.weight(), abi::sched::WEIGHT_DEFAULT, "a count below zero borrowed from the weight");
+        assert_eq!(wrapped.share().1, WEIGHING_ONE);
+        wrapped.up();
+        assert_eq!((wrapped.runnable(), wrapped.weight(), middle.runnable()), (0, 100, 2));
+        // The whole scheduler, deterministic: the same ticks to each
+        // thread, set or not.
+        let left = weighed_run(&Group::new(), &[0, 0, 0], &[1, 2, 3], true, 3000);
+        let set = weighed_run(&Group::new(), &[100, 100, 100], &[1, 2, 3], true, 3000);
+        assert_eq!(left, set);
+    }
+
+    /// k100-weight-1: a weight set while the group is counted changes
+    /// its parent's sum by the difference; set while it is not, nothing
+    /// until it is; and it stays through its threads going and coming.
+    #[test]
+    fn a_weight_reaches_the_parents_sum_once() {
+        let parent = Group::new();
+        let (a, b) = (Group::within(&parent), Group::within(&parent));
+        assert_eq!(a.set_weight(400), 100, "the weight it had");
+        assert_eq!(parent.weights.load(SeqCst), 0, "not counted: not in the sum");
+        a.up();
+        b.up();
+        assert_eq!(parent.weights.load(SeqCst), 500);
+        // 500 / 2 = 250 mean: a at 250/400 = 0.625, b at 2.5.
+        assert_eq!(a.share(), (2, WEIGHING_ONE * 5 / 8));
+        assert_eq!(b.share(), (2, WEIGHING_ONE * 5 / 2));
+        assert_eq!(b.set_weight(50), 100);
+        assert_eq!(parent.weights.load(SeqCst), 450);
+        a.up();
+        a.down();
+        assert_eq!((a.weight(), parent.weights.load(SeqCst)), (400, 450), "a second thread changes neither");
+        a.down();
+        b.down();
+        assert_eq!((parent.runnable(), parent.weights.load(SeqCst)), (0, 0));
+        assert_eq!((a.weight(), b.weight()), (400, 50));
+    }
+
+    /// k100-weight-1: weights set while threads go runnable and not, all
+    /// at once, leave the parent's sum exactly the weights of its
+    /// members with a runnable thread.
+    #[test]
+    fn a_parents_weights_are_exact_after_racing_changes() {
+        let user = Group::new();
+        let members: Vec<Arc<Group>> = (0..4).map(|_| Group::within(&user)).collect();
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let member = members[t % 4].clone();
+                scope.spawn(move || {
+                    for n in 0..20000u64 {
+                        member.up();
+                        if t >= 4 {
+                            member.set_weight(1 + (n * 37 + t as u64) % abi::sched::WEIGHT_MAX);
+                        }
+                        member.down();
+                    }
+                    if t < 2 {
+                        member.up(); // members 0 and 1 stay runnable
+                    }
+                });
+            }
+        });
+        let weights: Vec<u64> = members.iter().map(|m| m.weight()).collect();
+        assert!(weights.iter().all(|&w| (1..=abi::sched::WEIGHT_MAX).contains(&w)), "{weights:?}");
+        assert_eq!(members.iter().map(|m| m.runnable()).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!(user.runnable(), 2);
+        assert_eq!(user.weights.load(SeqCst), weights[0] + weights[1]);
     }
 
     /// K99: a fair thread woken after a long sleep is placed where the
