@@ -464,7 +464,11 @@ import re, sys
 m = re.search(r"([0-9.]+) ms from it on average, ([0-9.]+) ms at most \((\d+) frames\); the sound ended (-?[0-9.]+) ms", sys.stdin.read())
 sys.exit(0 if m and float(m.group(1)) < 40 and float(m.group(2)) < 40 and -40 < float(m.group(4)) < 40 + 60 else 1)
 ' || fail "pause.mp4 did not keep in step with its sound after the pause ($step)"
-    heard=$(python3 -I - "$LOG.tones" <<'PY'
+    # Cut where the pitch changes (wav-tones.py's `apart`): QEMU records
+    # only while a stream runs, so seek.webm's last sound, stopped by
+    # Escape, and pause.mp4's first can join into one run of mixed pitch.
+    python3 -I "$HERE/wav-tones.py" "$LOG.wav" apart > "$LOG.tones-apart" 2>&1 || fail "the recording could not be read"
+    heard=$(python3 -I - "$LOG.tones-apart" <<'PY'
 import re, sys
 tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
 print(sum(ms for ms, hz in tones if abs(hz - 1000) <= 50))
