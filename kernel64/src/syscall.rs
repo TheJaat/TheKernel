@@ -58,7 +58,12 @@ pub fn dispatch_block(number: u64, block: u64, args: &mut [u64; 6]) -> u64 {
     }
     let answer = dispatch_returning_args(number, args);
     if returns_args(number) {
-        let _ = crate::process::copy_to_user(block.wrapping_add(out), &abi::regs::block_out(args));
+        // Waiting for its pages (ports-64-jit-1, from review): the block
+        // was writable before the call, but a page of it may have been
+        // taken away meanwhile (swapped, discarded) - a plain copy would
+        // fail and lose a message already taken. No lock is held here.
+        // Only a block the thread unmapped during its own call fails.
+        let _ = crate::process::copy_to_user_waiting(block.wrapping_add(out), &abi::regs::block_out(args));
     }
     answer
 }
