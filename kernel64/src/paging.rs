@@ -199,6 +199,18 @@ pub fn set_riscv_memory_kinds(on: bool) {
     RV_MEMORY_KINDS.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether x86's entries can say "not executable" (EFER.NXE: the CPU
+/// has NX). On unless the kernel finds its CPU lacks it - then every
+/// page a program may read it may also run, and no entry can be held to
+/// W^X (`Format::user_writable_and_executable`).
+static X86_NO_EXECUTE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Says whether this PC's CPU has NX. Once, before any program's tables
+/// are made.
+pub fn set_x86_no_execute(on: bool) {
+    X86_NO_EXECUTE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The bits of a RISC-V entry (the privileged manual's names, Sv39,
 /// Sv48 and Sv57 alike).
 mod rv {
@@ -469,6 +481,28 @@ impl Format {
         }
     }
 
+    /// Whether the leaf `entry` lets a program both write and run its
+    /// page (jit-1): W^X, which no map path may produce (`map`, `split`
+    /// refuse it). Read from the CPU's own bits for each format, not from
+    /// `Flags`. The kernel's own pages are not asked about: a program
+    /// can reach none of them.
+    pub fn user_writable_and_executable(self, entry: u64) -> bool {
+        match self {
+            Format::X86_64 | Format::X86_64La57 => {
+                // Without NX no entry can say "not executable".
+                let nx = X86_NO_EXECUTE.load(core::sync::atomic::Ordering::Relaxed);
+                let user_writable = Flags::USER.bits() | Flags::WRITABLE.bits();
+                nx && entry & user_writable == user_writable && entry & Flags::NO_EXECUTE.bits() == 0
+            }
+            Format::AArch64 => entry & a64::USER != 0 && entry & a64::READ_ONLY == 0 && entry & a64::NO_USER_EXECUTE == 0,
+            Format::Sv39 | Format::Sv48 | Format::Sv57 => {
+                let all = rv::USER | rv::WRITE | rv::EXECUTE;
+                entry & all == all
+            }
+            Format::LoongArch => entry & la::USER == la::USER && entry & la::WRITABLE != 0 && entry & la::NO_EXECUTE == 0,
+        }
+    }
+
     /// An existing table entry, changed so that a user mapping below it
     /// works. x86 needs USER at every level, not just the leaf; AArch64
     /// and RISC-V look only at the leaf.
@@ -714,6 +748,9 @@ pub enum MapError {
     /// A page of a size this CPU, or this tree, cannot have: a 1 GiB one
     /// where `Format::giant_pages` says no, or one at the root's level.
     Unsupported,
+    /// The page would be both writable and executable by a program
+    /// (jit-1: W^X, refused for every format).
+    WritableAndExecutable,
 }
 
 /// Where page-table frames come from. A trait rather than the frame
@@ -973,6 +1010,12 @@ impl PageTables {
         if !virt.is_aligned(size.bytes()) || !phys.is_aligned(size.bytes()) {
             return Err(MapError::Misaligned);
         }
+        // W^X (jit-1): checked on the entry itself, before any table is
+        // made for it.
+        let entry = self.format.leaf_entry(phys, size, flags);
+        if self.format.user_writable_and_executable(entry) {
+            return Err(MapError::WritableAndExecutable);
+        }
         let user = flags.contains(Flags::USER);
         // The level the page's entry is at.
         let target = size.level();
@@ -1000,7 +1043,7 @@ impl PageTables {
         if self.format.is_present(leaf[i]) {
             return Err(MapError::AlreadyMapped);
         }
-        leaf[i] = self.format.leaf_entry(phys, size, flags);
+        leaf[i] = entry;
         Ok(())
     }
 
@@ -1062,6 +1105,11 @@ impl PageTables {
         }
         let flags = format.flags(entry, true).without(Flags::HUGE);
         let first = format.address(entry) & !(BIG - 1);
+        // W^X (jit-1): the small pages are what the big one was - and
+        // never a page a program may write and run.
+        if format.user_writable_and_executable(format.leaf_entry(PhysAddr::new(first), PageSize::Size4K, flags)) {
+            return Err(MapError::WritableAndExecutable);
+        }
         let frame = frames.allocate_frame().ok_or(MapError::OutOfFrames)?;
         let small = self.table(frame);
         for (n, slot) in small.iter_mut().enumerate() {
@@ -1388,14 +1436,14 @@ mod tests {
         let kernel_tables_added = 2;
 
         // A process maps its own pages, and one it does not own.
-        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        let owned = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED;
         for n in 0..20 {
             let frame = memory.allocate_frame().unwrap();
             let virt = VirtAddr::new(0x40_0000 + n * PAGE_SIZE * 300); // spread over several PTs
             user.map(virt, frame, PageSize::Size4K, owned, &mut memory).unwrap();
         }
         let device = PhysAddr::new(0xFEE0_0000);
-        user.map(VirtAddr::new(0x7000_0000), device, PageSize::Size4K, Flags::USER | Flags::WRITABLE, &mut memory)
+        user.map(VirtAddr::new(0x7000_0000), device, PageSize::Size4K, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE, &mut memory)
             .unwrap();
         assert!(memory.used() > before + 20);
 
@@ -1421,7 +1469,7 @@ mod tests {
         part.map(entry, PhysAddr::new(0x20_0000), PageSize::Size4K, Flags::NONE, &mut memory).unwrap();
         // SAFETY: as in setup.
         let mut user = unsafe { PageTables::new_user(&mut memory, base, &kernel) }.unwrap();
-        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        let owned = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED;
         let early = VirtAddr::new(0x40_0000);
         let frame = memory.allocate_frame().unwrap();
         user.map(early, frame, PageSize::Size4K, owned, &mut memory).unwrap();
@@ -1591,14 +1639,14 @@ mod tests {
         let mut user = unsafe { PageTables::new_user(&mut memory, base, &kernel) }.unwrap();
         assert_eq!(user.translate(kernel_page), None, "the kernel is in the other root register");
 
-        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        let owned = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED;
         for n in 0..20 {
             let frame = memory.allocate_frame().unwrap();
             let virt = VirtAddr::new(0x40_0000 + n * PAGE_SIZE * 300);
             user.map(virt, frame, PageSize::Size4K, owned, &mut memory).unwrap();
         }
         let device = PhysAddr::new(0x0900_0000);
-        user.map(VirtAddr::new(0x7000_0000), device, PageSize::Size4K, Flags::USER | Flags::WRITABLE, &mut memory)
+        user.map(VirtAddr::new(0x7000_0000), device, PageSize::Size4K, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE, &mut memory)
             .unwrap();
 
         user.destroy(&mut memory);
@@ -1630,7 +1678,7 @@ mod tests {
     /// K91: a program's 2 MiB page, split where a part of it changes,
     /// taken out whole, and its 512 frames given back with the tables.
     fn big_pages_split_and_go(mut memory: FakeMemory, mut tables: PageTables) {
-        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        let owned = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED;
         let big = PhysAddr::new(0x4000_0000);
         let virt = VirtAddr::new(0x60_0000);
         assert!(tables.window_is_empty(virt));
@@ -1724,7 +1772,7 @@ mod tests {
             // SAFETY: as in setup.
             let mut user = unsafe { PageTables::new_user(&mut memory, base, &kernel) }.unwrap();
             assert!(user.translate(kernel_page).is_some(), "{format:?}: the kernel's half");
-            let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+            let owned = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED;
             for n in 0..10 {
                 let frame = memory.allocate_frame().unwrap();
                 user.map(VirtAddr::new(0x40_0000 + n * PAGE_SIZE * 600), frame, PageSize::Size4K, owned, &mut memory).unwrap();
@@ -2030,6 +2078,94 @@ mod tests {
         tables.destroy(&mut counted);
         assert_eq!(counted.next, 0x1_4000_0000 + (1 << 30));
         assert_eq!(counted.memory.used(), 0, "the tables freed too");
+    }
+
+    // ---- jit-1: W^X in every format ------------------------------------
+
+    /// No format maps a page a program may both write and run: refused
+    /// before any table is made for it, for 4 KiB and 2 MiB pages alike.
+    /// Writable data, code, and the kernel's own pages still map.
+    #[test]
+    fn no_format_maps_a_page_writable_and_executable() {
+        let data = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED;
+        let code = Flags::USER | Flags::OWNED;
+        let both = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        for format in SHAPES {
+            let (mut memory, mut tables) = setup_in(64, format);
+            let used = memory.used();
+            for (n, size) in [PageSize::Size4K, PageSize::Size2M].into_iter().enumerate() {
+                let virt = VirtAddr::new(0x4000_0000 + n as u64 * BIG);
+                assert_eq!(tables.map(virt, PhysAddr::new(0x20_0000), size, both, &mut memory), Err(MapError::WritableAndExecutable), "{format:?} {size:?}");
+                assert_eq!(tables.translate(virt), None, "{format:?} {size:?}: nothing mapped");
+            }
+            assert_eq!(memory.used(), used, "{format:?}: no table made for a refused page");
+            let at = |n: u64| VirtAddr::new(0x4000_0000 + n * PAGE_SIZE);
+            tables.map(at(0), PhysAddr::new(0x7000), PageSize::Size4K, data, &mut memory).unwrap();
+            tables.map(at(1), PhysAddr::new(0x8000), PageSize::Size4K, code, &mut memory).unwrap();
+            // The kernel's own page, writable and runnable by it: not a
+            // program's, never asked about here.
+            tables.map(at(2), PhysAddr::new(0x9000), PageSize::Size4K, Flags::WRITABLE, &mut memory).unwrap();
+            let read = |n: u64| tables.translate(at(n)).unwrap().flags;
+            assert!(read(0).contains(Flags::WRITABLE | Flags::NO_EXECUTE), "{format:?}: data");
+            assert!(!read(1).contains(Flags::WRITABLE) && !read(1).contains(Flags::NO_EXECUTE), "{format:?}: code");
+        }
+    }
+
+    /// The check reads each CPU's own bits: hand-made entries, W and X
+    /// for a program in each format's words, are found; take any one of
+    /// the three away and they are not.
+    #[test]
+    fn the_check_reads_each_formats_bits() {
+        let x86 = Flags::PRESENT.bits() | Flags::USER.bits() | Flags::WRITABLE.bits();
+        assert!(Format::X86_64.user_writable_and_executable(x86));
+        assert!(Format::X86_64La57.user_writable_and_executable(x86));
+        assert!(!Format::X86_64.user_writable_and_executable(x86 | Flags::NO_EXECUTE.bits()));
+        assert!(!Format::X86_64.user_writable_and_executable(x86 & !Flags::WRITABLE.bits()));
+        assert!(!Format::X86_64.user_writable_and_executable(x86 & !Flags::USER.bits()));
+        let a64 = a64::VALID | a64::TABLE_OR_PAGE | a64::USER | a64::NO_KERNEL_EXECUTE;
+        assert!(Format::AArch64.user_writable_and_executable(a64));
+        assert!(!Format::AArch64.user_writable_and_executable(a64 | a64::NO_USER_EXECUTE));
+        assert!(!Format::AArch64.user_writable_and_executable(a64 | a64::READ_ONLY));
+        assert!(!Format::AArch64.user_writable_and_executable(a64 & !a64::USER));
+        let rv = rv::VALID | rv::READ | rv::WRITE | rv::EXECUTE | rv::USER;
+        for format in [Format::Sv39, Format::Sv48, Format::Sv57] {
+            assert!(format.user_writable_and_executable(rv), "{format:?}");
+            for bit in [rv::WRITE, rv::EXECUTE, rv::USER] {
+                assert!(!format.user_writable_and_executable(rv & !bit), "{format:?} without {bit:#x}");
+            }
+        }
+        let la = la::VALID | la::USER | la::WRITABLE;
+        assert!(Format::LoongArch.user_writable_and_executable(la));
+        assert!(!Format::LoongArch.user_writable_and_executable(la | la::NO_EXECUTE));
+        assert!(!Format::LoongArch.user_writable_and_executable(la & !la::WRITABLE));
+        assert!(!Format::LoongArch.user_writable_and_executable(la & !la::USER), "the kernel's (PLV 0)");
+        assert!(!Format::LoongArch.user_writable_and_executable(la::VALID | (1 << 2) | la::WRITABLE), "PLV 1: not a program's");
+    }
+
+    /// A 2 MiB page is split into what it was (K91) - and a split never
+    /// makes a page a program may write and run.
+    #[test]
+    fn a_split_keeps_w_xor_x() {
+        for format in SHAPES {
+            let (mut memory, mut tables) = setup_in(64, format);
+            let virt = VirtAddr::new(0x4000_0000);
+            let code = Flags::USER | Flags::OWNED;
+            tables.map(virt, PhysAddr::new(0x20_0000), PageSize::Size2M, code, &mut memory).unwrap();
+            assert_eq!(tables.split(virt, &mut memory), Ok(true), "{format:?}");
+            let t = tables.translate(virt.add(5 * PAGE_SIZE)).unwrap();
+            assert!(!t.flags.contains(Flags::WRITABLE) && !t.flags.contains(Flags::NO_EXECUTE), "{format:?}: still code, still not writable");
+            // A big entry a program could write and run, put there by
+            // hand (no map path makes one): its split is refused, and
+            // it is left as it was.
+            let other = VirtAddr::new(0x8000_0000);
+            tables.map(other, PhysAddr::new(0x40_0000), PageSize::Size2M, code, &mut memory).unwrap();
+            let planted = format.leaf_entry(PhysAddr::new(0x40_0000), PageSize::Size2M, code | Flags::WRITABLE);
+            assert!(format.user_writable_and_executable(planted), "{format:?}");
+            let (table, i) = tables.window(other).unwrap();
+            table[i] = planted;
+            assert_eq!(tables.split(other, &mut memory), Err(MapError::WritableAndExecutable), "{format:?}: split");
+            assert_eq!(tables.window(other).map(|(table, i)| table[i]), Some(planted), "{format:?}: left as it was");
+        }
     }
 }
 

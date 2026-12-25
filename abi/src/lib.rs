@@ -324,10 +324,16 @@ pub mod call {
     /// an `id` of 0, the process's pid. InvalidArgument for an `id`
     /// above 2^31 - 1 (C's pid_t).
     pub const PROCESS_NOTIFY: u64 = 42;
-    /// memory_protect(start, length, access) - what this process may do
-    /// with the pages of `start..start+length` in its reserved memory
-    /// (MEMORY_RESERVE): one of `access`'s values - nothing, read, or
-    /// read and write; never run. Pages already touched keep their bytes
+    /// memory_protect(start, length, access, jit) - what this process may
+    /// do with the pages of `start..start+length` in its reserved memory
+    /// (MEMORY_RESERVE): one of `access`'s values - nothing, read, read
+    /// and write, or read and run (READ_EXECUTE, code made at run time:
+    /// jit-1). Never written and run at once. READ_EXECUTE needs `jit`,
+    /// the kernel's jit handle (`access::READ_EXECUTE` says who has it;
+    /// AccessDenied without it); `jit` is read for nothing else. A page
+    /// that became code stays code: any other access asked for it is
+    /// AccessDenied, as is READ_EXECUTE for a page with no access. Pages
+    /// already touched keep their bytes
     /// whatever the access: a page with no access is still the
     /// program's, only out of its reach (and of every system call's)
     /// until it is given access again. `start` and `length` whole pages,
@@ -1696,6 +1702,21 @@ pub mod access {
     pub const READ: u64 = 1;
     /// Read and write.
     pub const READ_WRITE: u64 = 2;
+    /// Read and run, never written (jit-1, the user's option A for code
+    /// made at run time - a JIT's: LLVM's for llvmpipe and lavapipe, a
+    /// browser's JavaScript). Only with the jit handle, which the kernel
+    /// offers init ("jit") and init serves only to programs whose
+    /// manifest says `uses jit`; libc finds it by that name. Only for
+    /// reserved memory - never a memory object, a file's mapping, a late
+    /// image - and only from read or read and write: a writable page is
+    /// made read-only on every CPU first, then code, its instruction
+    /// cache made right (AArch64, RISC-V, LoongArch). One way: the page
+    /// never becomes writable, read-only or out of reach again - only
+    /// unmapping the reservation ends it. A page not yet touched when it
+    /// is made code is zeros, and stays out of the CPU's reach for
+    /// running (a fetch there faults): only what the program wrote
+    /// before is code.
+    pub const READ_EXECUTE: u64 = 3;
 }
 
 /// The most RANDOM gives in one call.
