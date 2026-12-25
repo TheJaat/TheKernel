@@ -220,13 +220,13 @@ steps="$steps $(keys 'counter attention 2') spc shift-7 ret next:[counter],windo
 go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
 steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase x ctrl-j x ctrl-j see:too,soon"
-steps="$steps next~~:wait,after,a,wrong,one,is,over a b c ctrl-j see:unlocked"
+steps="$steps next:wait,after,a,wrong,one,is,over a b c ctrl-j see:unlocked"
 # Super+L (k125-lock-1): locked again at once (the passphrase is chosen);
 # a line typed then is the lock's guess - not the passphrase, and never
 # the shell's; after the wait a wrong guess earns, it opens. The display
 # says when a wait is over: a pause made by holding Shift (the first
 # runs) left the printf below typed half shifted - wait for the line.
-steps="$steps meta_l-l next:screen,is,locked $(keys 'echo z') ctrl-j next:not,the,passphrase next~~:wait,after,a,wrong,one,is,over a b c ctrl-j next:unlocked"
+steps="$steps meta_l-l next:screen,is,locked $(keys 'echo z') ctrl-j next:not,the,passphrase next:wait,after,a,wrong,one,is,over a b c ctrl-j next:unlocked"
 # The windows' programs are told too (K127): the picture waits for the
 # counter and the terminal to have drawn in it.
 # The terminal's colours (K269): three cells on xterm's red (SGR 41,
