@@ -52,6 +52,15 @@
 #                  liblatetlsuse.so uses the program's and liblatetls.so's
 #                  thread-locals - images loaded before it - in three
 #                  threads (k261-macros-1)
+#   codeload, codecheck, libunsigned.so
+#                  build-code (k261-macros-2, the user's option A for
+#                  Rust proc-macros): libunsigned.so is in no package -
+#                  at /target, as a proc-macro cargo built. codeload
+#                  (static, in /bin, signed, its manifest says `uses
+#                  build-code` - as cargo for rustc) starts codecheck
+#                  (linked with libc.so), which loads it by its path;
+#                  liblate.so's copy at /target is refused (a signed
+#                  library's name)
 #
 # and MAPLATE, in the environment (a Rust program): PROCESS_MAP_IMAGE
 # refuses every image imaged did not mark - its own start image, a
@@ -77,6 +86,12 @@
 #                  "dlopentest: loaded later right"
 #   with programs maplate
 #                  "maplate: every try refused"
+#   codeload, with programs codeload deny, codecheck deny
+#                  an unsigned library loaded by codecheck with
+#                  build-code; refused (EPERM) without it - and
+#                  imagedask's LoadFile on "imaged" refused by imaged;
+#                  and codecheck typed by name: the shell starts a
+#                  dynamic program from imaged's image (no names)
 #   with programs sh -c dynnice
 #                  dynnice (linked with libc.so) at nice 7 and under 64
 #                  MiB starts itself linked again: the child runs at nice
@@ -116,7 +131,7 @@ LIBC_VERSION=${LIBC_VERSION#libc-}
 C_DIR=$(cd "$C_DIR" && pwd) || { echo "imaged-test: no C build directory" >&2; exit 1; }
 [ -f "$LIBC_PKG" ] || fail "no $LIBC_PKG (make libc-package64 or libc-package-aarch64)"
 [ -f "$BUILD_PUB" ] || fail "no $BUILD_PUB"
-for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/dynnice dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so dynamic/liblatetlsuse.so; do
+for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/dynnice dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so dynamic/liblatetlsuse.so dynamic/codecheck dynamic/libunsigned.so codeload; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
 case $ARCH in
@@ -211,7 +226,10 @@ rm -f "$DISK"
 # unsigned it was refused its own.
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make bin on the disk"
 put bin/sh "$SH"
-"$PKGTOOL" sign-bin "$WORK/signed" --key "$WORK/trusted.seed" "$SH" > /dev/null || fail "cannot sign sh"
+# codeload too (k261-macros-2): its manifest's build-code is given only
+# to a signed program in /bin.
+put bin/codeload "$C_DIR/codeload"
+"$PKGTOOL" sign-bin "$WORK/signed" --key "$WORK/trusted.seed" "$SH" "$C_DIR/codeload" > /dev/null || fail "cannot sign sh and codeload"
 put bin/signed "$WORK/signed"
 put imagedask "$IMAGEDASK"
 put chello "$CHELLO"
@@ -225,6 +243,12 @@ put dyntls "$C_DIR/dynamic/dyntls"
 put dlopentest "$C_DIR/dynamic/dlopentest"
 put dynnice "$C_DIR/dynamic/dynnice"
 put maplate "$MAPLATE"
+# Libraries in no package (k261-macros-2), where cargo would build one:
+# libunsigned.so, and a copy of liblate.so - a signed library's name.
+"$TFSTOOL" mkdir "$DISK" target > /dev/null || fail "cannot make target on the disk"
+put codecheck "$C_DIR/dynamic/codecheck"
+put target/libunsigned.so "$C_DIR/dynamic/libunsigned.so"
+put target/liblate.so "$C_DIR/dynamic/liblate.so"
 # What clib's file checks read: `welcome`, 20 bytes, and a `docs/`.
 printf 'Hello from the host\n' > "$WORK/welcome"
 put welcome "$WORK/welcome"
@@ -246,6 +270,7 @@ steps="$steps $(keys 'echo == dyntls ==') ret ~ $(keys 'with programs sh -c dynt
 steps="$steps $(keys 'echo == dlopen ==') ret ~ $(keys 'with programs sh -c dlopentest') ret ~~"
 steps="$steps $(keys 'echo == maplate ==') ret ~ $(keys 'with programs maplate') ret ~~"
 steps="$steps $(keys 'echo == nice ==') ret ~ $(keys 'with programs sh -c dynnice') ret ~~"
+steps="$steps $(keys 'echo == code ==') ret ~ $(keys 'codeload') ret ~~ $(keys 'with programs codeload deny') ret ~~ $(keys 'codecheck deny') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
 steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
@@ -288,7 +313,8 @@ GOT=$(part asked | sed -n 's/^imagedask: chello-interp: an image of \([0-9]*\) b
 [ -n "$GOT" ] && [ "$GOT" -ge "$SIZE" ] && [ "$GOT" -lt $((SIZE + 65536)) ] ||
     fail "imaged did not prepare a sealed image of chello-interp of $SIZE bytes, rounded up to a page (got: ${GOT:-none})"
 has asked '^imagedask: dynmissing: refused: its library libmissing.so is not in /system/lib' "imaged did not refuse dynmissing, and say why"
-has asked '^imagedask: imaged speaks version 3$' "imaged did not say its version (3 since shlib-9)"
+has asked '^imagedask: imaged speaks version 4$' "imaged did not say its version (4 since k261-macros-2)"
+has asked '^imagedask: LoadFile on imaged: refused: only a program given build-code' "imaged did not refuse LoadFile asked on \"imaged\" (k261-macros-2)"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
 [ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"
@@ -337,6 +363,20 @@ has dlopen 'liblate: its destructor ran' "liblate.so's destructor did not run at
 [ "$(part dlopen | grep -ac 'linked liblate.so for a running process')" -eq 1 ] || fail "liblate.so was linked more than once"
 has maplate '^maplate: a sealed copy it made itself: refused \(AccessDenied\)' "PROCESS_MAP_IMAGE did not refuse a sealed image the process made itself"
 has maplate '^maplate: every try refused' "maplate: $(part maplate | grep -a 'MAPPED\|FAILED' | head -3)"
+# k261-macros-2: build-code. An unsigned library loaded by the program
+# whose manifest says `uses build-code`, its needs from /system/lib; a
+# signed library's name refused; without build-code, EPERM.
+has code '\[imaged\] linked the unsigned file libunsigned.so for a running process, against its 1 images, with \[liblatedep.so\]' "imaged did not link the unsigned libunsigned.so (with liblatedep.so) for codecheck: $(part code | grep -a 'imaged\|code' | head -3)"
+has code '^codecheck: an unsigned library loaded with build-code: 42 from it$' "codecheck did not load the unsigned library with build-code: $(part code | grep -a '^code' | head -3)"
+has code 'refused loading the unsigned liblate.so later: an unsigned library may not take the name of a library in /system/lib' "imaged did not refuse an unsigned file named as a signed library"
+has code '^codecheck: deny: .*build-code' "codecheck without build-code was not told why"
+has code '^codecheck: without build-code an unsigned library is refused$' "an unsigned library was not refused without build-code: $(part code | grep -a '^code' | head -3)"
+# And codecheck typed by name: the shell starts a dynamic program from
+# imaged's image too (k261-macros-2), as posix_spawn does - unsigned, it
+# has no names, so no build-code.
+has code '^\[init\] started codecheck for the shell' "the shell did not start codecheck, a dynamic program, by name: $(part code | grep -a 'codecheck' | tail -3)"
+[ "$(part code | grep -ac '^codecheck: [0-9]* checks, all passed$')" -eq 3 ] || fail "codecheck did not pass its three runs: $(part code | grep -a 'WRONG\|codeload' | head -3)"
+part code | grep -aq 'linked the unsigned file libunsigned.so.*' && [ "$(part code | grep -ac 'linked the unsigned file')" -eq 1 ] || fail "the unsigned library was linked more than once (or never)"
 # A linked program's child, through imaged's image made the spawner's
 # own (libc's `mine`): the spawner's nice and limit, not imaged's.
 has nice '^dynnice: child at nice 7 under 64 MiB$' "a linked program's child did not run at its spawner's nice 7 under its 64 MiB: $(part nice | grep -a '^dynnice' | head -2)"
@@ -356,7 +396,7 @@ part timed | grep -aq '\[imaged\] linked /dchello' && fail "imaged linked dchell
 # The timings are for the journal: printed, not judged.
 part timed | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/imaged-test: /'
 part spawned | grep -aq '\[imaged\] prepared /chello$' && fail "posix_spawn asked imaged about a static program"
-grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate|dynnice)" killed' "$WORK/log" && fail "a program was killed"
+grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate|dynnice|codeload|codecheck)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -a '\] sh is not signed' "$WORK/log" && fail "sh, in /bin and signed, was refused its manifest (K106)"
 
