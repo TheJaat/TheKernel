@@ -409,6 +409,10 @@ pub fn handle_interrupt(vector: u8) {
     // timed until just before `interrupt_done`, in every arm - and given
     // to the vector's kind (irq-time-3).
     interrupts::handler_entered_for(source_of(vector));
+    // An idle CPU polling before its halt stops (k252-wake-1): this
+    // interrupt's end may switch it to another thread, which must not
+    // look polling to a CPU asking it to choose.
+    crate::threads::end_poll();
     crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(vector));
     match vector {
         // EOI before `interrupt_done`, which may switch threads: the

@@ -294,6 +294,58 @@ struct IdleHere {
     /// watched again just before the sleep, after this CPU's own stores.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     watch: usize,
+    /// When this idle began, in ns, where idle CPUs poll before halting
+    /// (k252-wake-1): for the next window's size, once the idle is over
+    /// (`learn`). 0: not polling, or learnt from already.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    idle_start: u64,
+}
+
+/// Whether idle CPUs poll before halting (K252, k252-wake-1): decided
+/// once at boot (`decide_halt_poll`, `kernel64::idle::halt_poll_wanted`).
+static HALT_POLL: AtomicBool = AtomicBool::new(false);
+/// `idlepoll=` on the command line: 0 not given, 1 on, 2 off.
+static HALT_POLL_ASKED: AtomicU8 = AtomicU8::new(0);
+/// Each CPU's poll window, in ns (`kernel64::idle::next_poll_limit`):
+/// only its own CPU reads and writes it.
+static POLL_LIMIT_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// `idlepoll=on` (true) or `idlepoll=off` (false) on the kernel's
+/// command line (k252-wake-1): read before `decide_halt_poll`.
+pub fn ask_for_halt_poll(on: bool) {
+    HALT_POLL_ASKED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// Whether idle CPUs poll before halting (K252, k252-wake-1), decided
+/// once on the boot CPU before the others idle, and said in the log.
+/// x86 only: AArch64's, RISC-V's and LoongArch's idle loops halt as
+/// before (`poll_window_ns` gives them no window).
+pub fn decide_halt_poll() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (kvm, dedicated) = arch::under_kvm();
+        let asked = match HALT_POLL_ASKED.load(Ordering::Relaxed) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+        let on = kernel64::idle::halt_poll_wanted(asked, kvm, dedicated);
+        HALT_POLL.store(on, Ordering::Relaxed);
+        let why = match (asked, dedicated) {
+            (Some(true), _) => "idlepoll=on",
+            (Some(false), _) => "idlepoll=off",
+            (None, true) => "KVM says each vCPU has a CPU of its own",
+            (None, false) => "KVM shares the host's CPUs; idlepoll=on to poll",
+        };
+        if on {
+            kprintln!(
+                "[sched] idle CPUs poll up to {} us before halting ({why}): one woken in the poll needs no interrupt (K252)",
+                kernel64::idle::POLL_MAX_NS / 1000
+            );
+        } else if kvm || asked.is_some() {
+            kprintln!("[sched] idle CPUs halt without polling ({why})");
+        }
+    }
 }
 
 impl kernel64::sched::IdleCpu for IdleHere {
@@ -335,13 +387,55 @@ impl kernel64::sched::IdleCpu for IdleHere {
         IDLE_TIMERS_AT[cpu].store(timer_interrupts_on(cpu), Ordering::Relaxed);
         self.sleep();
         IDLE_LAST_NS[cpu].store(now_ns().saturating_sub(start), Ordering::Relaxed);
+        #[cfg(target_arch = "x86_64")]
+        self.learn();
     }
     fn preempt(&mut self) {
+        // The idle is over without a halt (the poll, or the look before
+        // the halt, found a request): its length sizes the next window.
+        #[cfg(target_arch = "x86_64")]
+        self.learn();
         preempt_if_needed();
+    }
+    /// The window, and the idle's start noted - even with no window, so
+    /// that a short idle can grow one (k252-wake-1).
+    #[cfg(target_arch = "x86_64")]
+    fn poll_window_ns(&mut self) -> u64 {
+        // One CPU: nobody else can ask it, and a poll could only end in
+        // an interrupt it would have taken as fast halted.
+        if !HALT_POLL.load(Ordering::Relaxed) || policy().cpu_count() < 2 {
+            return 0;
+        }
+        self.idle_start = now_ns();
+        POLL_LIMIT_NS[arch::cpu()].load(Ordering::Relaxed)
+    }
+    /// `pause` between looks: kinder to a hyper-thread beside it, and
+    /// under KVM a long run of them may let the host run another vCPU
+    /// (pause-loop exiting) - which is what a vCPU with nothing to do
+    /// should allow. The clock read is the TSC's (kvmclock: no exit).
+    #[cfg(target_arch = "x86_64")]
+    fn spin(&mut self, window_ns: u64, done: &dyn Fn() -> bool) {
+        let end = self.idle_start.saturating_add(window_ns);
+        while !done() && now_ns() < end {
+            core::hint::spin_loop();
+        }
     }
 }
 
 impl IdleHere {
+    /// The idle is over: its length, poll and halt together, sizes this
+    /// CPU's next poll window (k252-wake-1, Linux's haltpoll rule).
+    #[cfg(target_arch = "x86_64")]
+    fn learn(&mut self) {
+        if self.idle_start == 0 {
+            return;
+        }
+        let idle = now_ns().saturating_sub(self.idle_start);
+        self.idle_start = 0;
+        let limit = &POLL_LIMIT_NS[arch::cpu()];
+        limit.store(kernel64::idle::next_poll_limit(limit.load(Ordering::Relaxed), idle), Ordering::Relaxed);
+    }
+
     /// The sleep itself: the deepest state that pays (idle-loop-1), or a
     /// halt.
     fn sleep(&mut self) {
@@ -816,6 +910,15 @@ fn mark_sync(cpu: usize, release: u8) {
 fn release_held(policy: &Scheduler, cpu: usize, held: &Waker, release: u8) {
     if policy.release_held(held, cpu) {
         mark_sync(cpu, release);
+    }
+}
+
+/// An interrupt entered on this CPU (K252, k252-wake-1): a poll before
+/// the halt is over (`Scheduler::end_poll`, which says why). x86's
+/// handler calls it first; only x86 polls so.
+pub fn end_poll() {
+    if let Some(policy) = try_policy() {
+        policy.end_poll(arch::cpu());
     }
 }
 

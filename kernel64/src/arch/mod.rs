@@ -45,6 +45,9 @@ pub use self::x86_64::{monitor, mwait_masked, time_to_timer_us, tsc};
 // around a hibernated image's restore (sched-28).
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::pv_eoi_off_here;
+// Whether to poll before halting (k252-wake-1).
+#[cfg(target_arch = "x86_64")]
+pub use self::x86_64::under_kvm;
 
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;

@@ -92,6 +92,34 @@ pub fn has_pv_eoi(leaf1_ecx: u32, top: Answer, features: Answer) -> bool {
     leaf1_ecx & HYPERVISOR_PRESENT != 0 && &vendor(top) == KVM_VENDOR && top.eax >= KVM_FEATURES_LEAF && features.eax & KVM_FEATURE_PV_EOI != 0
 }
 
+/// Whether the hypervisor is KVM (K252, k252-wake-1): a hypervisor
+/// present, and its name KVM's. Under KVM a halted vCPU is woken by the
+/// host - a VM exit for whoever sends the interrupt and a wake-up of the
+/// vCPU's thread, 30-47 us on this PC's nested KVM - so an idle CPU may
+/// poll a while before it halts (`kvm_dedicated` says when). TCG names
+/// itself apart ("TCGTCGTCGTCG") and is left out: its vCPUs share the
+/// host's CPUs with the emulation, and a spinning one only slows the
+/// others.
+pub fn is_kvm(leaf1_ecx: u32, top: Answer) -> bool {
+    leaf1_ecx & HYPERVISOR_PRESENT != 0 && &vendor(top) == KVM_VENDOR
+}
+
+/// KVM's hint that each vCPU has a host CPU of its own (K252,
+/// k252-wake-1): EDX bit 0 of its leaf of features, KVM_HINTS_REALTIME
+/// (QEMU's `kvm-hint-dedicated=on`, or `-overcommit cpu-pm=on`). Only
+/// then is a guest's poll before the halt worth it - Linux's guest
+/// haltpoll asks for the same hint. On a host whose CPUs are shared, a
+/// vCPU that spins competes with the host's other work, and may wait for
+/// the host's scheduler when its wake-up comes, where a halted vCPU is
+/// woken at once.
+pub const KVM_HINTS_REALTIME: u32 = 1 << 0;
+
+/// Whether KVM says each vCPU has a host CPU of its own: KVM, and its
+/// leaf of features has the hint.
+pub fn kvm_dedicated(leaf1_ecx: u32, top: Answer, features: Answer) -> bool {
+    is_kvm(leaf1_ecx, top) && top.eax >= KVM_FEATURES_LEAF && features.edx & KVM_HINTS_REALTIME != 0
+}
+
 /// Whether KVM offers kvmclock: a hypervisor present, it is KVM, and its
 /// leaf of features has the new clock source.
 pub fn has_kvmclock(leaf1_ecx: u32, top: Answer, features: Answer) -> bool {
@@ -159,6 +187,27 @@ mod tests {
         assert_eq!(timing(leaf(3_000_000, 3_000_000)), None); // bus = TSC
         assert_eq!(timing(leaf(2_000_000, 1_000_000)), Some((2_000_000_000, 1_000_000_000)));
     }
+    #[test]
+    fn kvm_only_by_its_name_with_the_hypervisor_bit() {
+        assert!(is_kvm(HYPERVISOR_PRESENT, named(b"KVMKVMKVM\0\0\0", 0x4000_0001)));
+        assert!(!is_kvm(0, named(b"KVMKVMKVM\0\0\0", 0x4000_0001)), "no hypervisor bit");
+        assert!(!is_kvm(HYPERVISOR_PRESENT, named(b"TCGTCGTCGTCG", 0x4000_0001)), "QEMU's emulator");
+        assert!(!is_kvm(HYPERVISOR_PRESENT, named(b"VMwareVMware", 0x4000_0010)));
+        assert!(!is_kvm(HYPERVISOR_PRESENT, named(b"Microsoft Hv", 0x4000_000b)));
+    }
+
+    #[test]
+    fn dedicated_vcpus_only_by_kvms_hint() {
+        let kvm = named(b"KVMKVMKVM\0\0\0", 0x4000_0001);
+        let hint = Answer { eax: 0, ebx: 0, ecx: 0, edx: KVM_HINTS_REALTIME };
+        let none = Answer { eax: 0x7fff, ebx: 0, ecx: 0, edx: 0 };
+        assert!(kvm_dedicated(HYPERVISOR_PRESENT, kvm, hint));
+        assert!(!kvm_dedicated(HYPERVISOR_PRESENT, kvm, none), "KVM without the hint: shared host CPUs");
+        assert!(!kvm_dedicated(HYPERVISOR_PRESENT, named(b"KVMKVMKVM\0\0\0", 0x4000_0000), hint), "no leaf of features");
+        assert!(!kvm_dedicated(HYPERVISOR_PRESENT, named(b"TCGTCGTCGTCG", 0x4000_0001), hint), "another hypervisor's same bit");
+        assert!(!kvm_dedicated(0, kvm, hint), "no hypervisor bit");
+    }
+
     #[test]
     fn kvm_pv_eoi_only_where_kvm_offers_it() {
         let features = |eax| Answer { eax, ebx: 0, ecx: 0, edx: 0 };
