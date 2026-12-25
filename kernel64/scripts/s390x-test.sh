@@ -31,7 +31,9 @@
 #             running threads (selftest smp) and poking each other; the
 #             second taken offline - stopped by sigp stop - and started
 #             again (K256), and an I/O interruption taken by it with the
-#             boot CPU's masked: they are every CPU's (k172-5)
+#             boot CPU's masked: they are every CPU's (k172-5); and the
+#             SCLP's service signal (the console's input) likewise taken
+#             by CPU 1 with CPU 0's masked (k172-6)
 #             The vector facility (k172-6): "max" has it, and the
 #             kernel turns it on and keeps v0-v31 at every switch - the
 #             FP self-test checks 32 vector registers in two threads.
@@ -157,9 +159,15 @@ CHECK
             "[smp] 2 CPUs run threads" \
             "[selftest] smp: threads ran on all 2 CPUs at once" \
             "[selftest] CPU 1 taken offline and back (K256): stopped (sigp stop to itself) and started again by sigp restart" \
-            "[css] 1 subchannel(s) with a device, each enabled in interruption subclass 3, let in on 2 of 2 CPU(s)" \
-            "[selftest] I/O interruptions on every CPU: with CPU 0's masked, subchannel 0x10000's was taken by CPU 1"; do
+            "[css] 1 subchannel(s) with a device, each enabled in interruption subclass 3, let in on 2 of 2 CPU(s)"; do
             grep -qF "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
+        done
+        # The masked CPU is the one the boot thread is on: CPU 0 most
+        # often, CPU 1 if the scheduler moved it there (k172-6: seen
+        # once). Either way the other CPU must take the interruption.
+        for want in "\[selftest\] I/O interruptions on every CPU: with CPU (0's masked, subchannel 0x10000's was taken by CPU 1|1's masked, subchannel 0x10000's was taken by CPU 0)$" \
+            "\[selftest\] service signals on every CPU: with CPU (0's masked, the SCLP's answer was taken by CPU 1|1's masked, the SCLP's answer was taken by CPU 0)$"; do
+            grep -qE "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
         done ;;
     esac
     # The disk check: only the disk boot has a disk.
@@ -242,6 +250,7 @@ init_boot() {
     rm -f "$keys" "$OUT/init.img"
     tr -d '\r' < "$log" > "$log.text"
     for want in "[kernel] the SCLP's VT220 console: its input handed to init, for a driver" \
+        "[sclp] the console's input: service signals let in on 2 of 2 CPU(s)" \
         "[serial] serial port ready: keys in, text out" \
         "[init] started: registry" \
         "[shell] ready" \

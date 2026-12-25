@@ -26,6 +26,18 @@
 //! driver's, in user mode, which reads them through its device handle
 //! (abi::device::CONSOLE_READ). A request of the kernel's own under way
 //! (a write) when the signal comes: the read waits for its end (`call`).
+//!
+//! The service signal is floating (k172-6): pending for the machine, it
+//! is taken by the first CPU that lets the subclass in (control register
+//! 0's bit 54) with its PSW's external bit on - QEMU's flic keeps it so
+//! (hw/intc/s390_flic.c, `qemu_s390_inject_service`), as a real machine
+//! does. Only the CPU that ran `start_input` let it in, so input waited
+//! for that CPU, however busy (interrupts masked) it was. Now every CPU
+//! does (`service_here`), as the I/O subclass (css.rs's `io_here`): the
+//! one asking as it starts the input, the others from an emergency
+//! signal, as they start and as they are started again. Which CPU takes
+//! it changes nothing here: BUSY and PENDING are the machine's, not a
+//! CPU's.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +45,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::irqlock::IrqLock;
 
 use kernel64::s390x::sclp;
+use kernel64::smp::{CpuSet, MAX_CPUS};
 
 #[repr(C, align(4096))]
 struct Block([u8; sclp::SCCB_MAX]);
@@ -70,8 +83,13 @@ fn call(command: u32) -> Option<u16> {
     // SAFETY: only the response code's address is taken.
     let response = unsafe { &raw const BLOCK.0[sclp::RESPONSE] };
     let code = call_with(block_physical(), response, command);
-    BUSY.store(false, Ordering::Release);
-    if PENDING.load(Ordering::Acquire) {
+    // SeqCst, both here and in `service_signal`, which stores PENDING
+    // and then loads BUSY (k172-6: the signal may be another CPU's now):
+    // either this load sees PENDING, or that CPU sees BUSY clear and
+    // reads the input itself. Release and Acquire alone would let both
+    // miss the other.
+    BUSY.store(false, Ordering::SeqCst);
+    if PENDING.load(Ordering::SeqCst) {
         read_input();
     }
     code
@@ -203,13 +221,100 @@ static LINE_HELD: IrqLock<Option<&'static crate::interrupts::InterruptLine>> = I
 /// low bit says an event is waiting; the rest is the block of the
 /// request just answered, which `call` waits for itself.
 pub fn service_signal(parameter: u32) {
+    SERVICE_BY_CPU[super::cpu()].fetch_add(1, Ordering::Relaxed);
     if parameter & 1 == 0 || LINE.load(Ordering::Relaxed) == 0 {
         return;
     }
-    PENDING.store(true, Ordering::Release);
-    if !BUSY.load(Ordering::Acquire) {
+    PENDING.store(true, Ordering::SeqCst);
+    if !BUSY.load(Ordering::SeqCst) {
         read_input();
     }
+}
+
+/// Whether every CPU is to let the service signal in (k172-6), and
+/// whether each has; service signals taken, by CPU.
+static SERVICE_WANTED: AtomicBool = AtomicBool::new(false);
+static SERVICE_LOADED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static SERVICE_BY_CPU: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Lets this CPU take the service signal, once it is wanted: on each
+/// CPU, as css.rs's `io_here` (smp.rs calls both). Interrupts off, or as
+/// good as.
+pub fn service_here() {
+    let cpu = super::cpu();
+    if !SERVICE_WANTED.load(Ordering::Acquire) || SERVICE_LOADED[cpu].load(Ordering::Relaxed) {
+        return;
+    }
+    super::control_set(0, kernel64::s390x::cr0::SERVICE_SIGNAL);
+    SERVICE_LOADED[cpu].store(true, Ordering::Release);
+}
+
+/// Forgets that CPU `cpu` let it in: stopped (K256), its start again
+/// resets its control registers.
+pub fn service_forget(cpu: usize) {
+    SERVICE_LOADED[cpu].store(false, Ordering::Release);
+}
+
+/// Lets the service signal in on every running CPU: here, and on the
+/// others by an emergency signal (whose handler calls `service_here`).
+/// How many CPUs have it within a second.
+fn service_everywhere() -> usize {
+    SERVICE_WANTED.store(true, Ordering::Release);
+    service_here();
+    let running = super::smp::running();
+    super::smp::poke(CpuSet::ALL);
+    let have = || (0..running).filter(|&cpu| SERVICE_LOADED[cpu].load(Ordering::Acquire)).count();
+    let start = super::timer::counter();
+    while have() < running && super::timer::milliseconds_since(start) < 1000 {
+        core::hint::spin_loop();
+    }
+    have()
+}
+
+/// A block of the self-test's own, so that its request needs neither
+/// the console's lock nor the input's block.
+static mut CHECK_BLOCK: Block = Block([0; sclp::SCCB_MAX]);
+
+/// The check (k172-6), wherever two CPUs run: the service signal is any
+/// CPU's. This CPU masks its own interruptions and asks the SCLP
+/// something (the event mask again, in a block of its own, BUSY held as
+/// `read_input` holds it); the answer's service signal must be taken by
+/// another CPU within a second, and never by this one. Before, only the
+/// CPU that let the subclass in took it, and it stayed pending until
+/// that CPU let interruptions in again.
+pub fn selftest_service_on_other_cpus() {
+    let running = super::smp::running();
+    if running < 2 || !CONSOLE.load(Ordering::Relaxed) {
+        return;
+    }
+    let have = service_everywhere();
+    assert!(have == running, "the service signal let in on {have} of {running} CPUs");
+    let were = super::disable_interrupts();
+    let me = super::cpu();
+    while BUSY.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let before: [u64; MAX_CPUS] = core::array::from_fn(|cpu| SERVICE_BY_CPU[cpu].load(Ordering::Relaxed));
+    #[allow(static_mut_refs)]
+    // SAFETY: the check's block, used only here, once at a time (BUSY).
+    let block = unsafe { &mut CHECK_BLOCK.0 };
+    let vt220 = sclp::mask_bit(sclp::EVENT_VT220);
+    sclp::event_mask(block, vt220, vt220);
+    let address = super::mmu::kernel_physical(block.as_ptr() as u64);
+    let answer = call_with(address, &raw const block[sclp::RESPONSE], sclp::WRITE_EVENT_MASK);
+    let others = || (0..running).filter(|&cpu| cpu != me && SERVICE_BY_CPU[cpu].load(Ordering::Relaxed) != before[cpu]).collect::<alloc::vec::Vec<_>>();
+    let start = super::timer::counter();
+    while others().is_empty() && super::timer::milliseconds_since(start) < 1000 {
+        core::hint::spin_loop();
+    }
+    let took = others();
+    let mine = SERVICE_BY_CPU[me].load(Ordering::Relaxed) != before[me];
+    BUSY.store(false, Ordering::SeqCst);
+    super::restore_interrupts(were);
+    assert!(answer == Some(sclp::NORMAL_COMPLETION), "the SCLP did not answer the check's request: {answer:?}");
+    assert!(!mine, "CPU {me} took a service signal with its interruptions masked");
+    assert!(!took.is_empty(), "with CPU {me}'s interruptions masked, no other CPU took the SCLP's service signal within a second");
+    kprintln!("[selftest] service signals on every CPU: with CPU {me}'s masked, the SCLP's answer was taken by CPU {}", took[0]);
 }
 
 /// Reads every event waiting, keeping the VT220 console's bytes, and
@@ -262,7 +367,9 @@ pub fn start_input() -> Option<&'static crate::interrupts::InterruptLine> {
     let (n, line) = crate::interrupts::allocate_device_line()?;
     *LINE_HELD.lock() = Some(line);
     LINE.store(n + 1, Ordering::Release);
-    super::control_set(0, kernel64::s390x::cr0::SERVICE_SIGNAL);
+    // On every CPU (k172-6): a key is taken by whichever CPU is free.
+    let have = service_everywhere();
+    kprintln!("[sclp] the console's input: service signals let in on {have} of {} CPU(s)", super::smp::running());
     // Anything typed before now waits already.
     PENDING.store(true, Ordering::Release);
     read_input();

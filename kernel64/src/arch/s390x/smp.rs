@@ -27,8 +27,9 @@
 //!
 //! The I/O interruptions are every CPU's (k172-5): each lets their
 //! subclass in (css.rs's `io_here`) as it starts, and from a poke once
-//! the channel subsystem is set up. The service signal is the console's
-//! input's CPU (sclp.rs). A poke is an emergency signal (`sigp`), an
+//! the channel subsystem is set up. So is the SCLP's service signal,
+//! the console's input (k172-6: sclp.rs's `service_here`, once the input
+//! is wanted). A poke is an emergency signal (`sigp`), an
 //! external interruption on the CPU poked.
 //!
 //! Offline (K256, k172-5), a CPU stops itself (`sigp` stop to its own
@@ -338,6 +339,8 @@ pub fn emergency_signal() {
     // The I/O subclasses, if they changed since this CPU loaded them
     // (css.rs's `io_everywhere` pokes every CPU for that).
     super::css::io_here();
+    // The service signal, likewise (k172-6, sclp.rs).
+    super::sclp::service_here();
     crate::interrupts::poked();
 }
 
@@ -363,6 +366,7 @@ extern "C" fn s390x_secondary_main() -> ! {
     // SAFETY: once, here, interrupts off.
     unsafe { timer::start_here() };
     super::css::io_here();
+    super::sclp::service_here();
     IDLING.fetch_add(1, Ordering::Release);
     crate::threads::run_idle()
 }
@@ -375,6 +379,7 @@ fn come_back(cpu: usize) -> ! {
     // SAFETY: as at the first start: interrupts off, this CPU's.
     unsafe { timer::start_here() };
     super::css::io_here();
+    super::sclp::service_here();
     BACK[cpu].store(true, Ordering::Release);
     crate::threads::run_idle()
 }
@@ -392,6 +397,7 @@ pub fn can_power_off() -> bool {
 pub fn power_off() -> kernel64::psci::Refusal {
     let cpu = super::cpu();
     super::css::io_forget(cpu);
+    super::sclp::service_forget(cpu);
     let answer = signal_patiently(own_address(), sigp::STOP, 0);
     if answer != Answer::Done {
         return kernel64::psci::Refusal::Denied;
@@ -444,6 +450,7 @@ pub fn power_on(cpu: usize) -> Result<(), kernel64::psci::Refusal> {
         put(lowcore::RESTART_NEW + 8, entry);
     }
     super::css::io_forget(cpu);
+    super::sclp::service_forget(cpu);
     BACK[cpu].store(false, Ordering::Release);
     let reset = signal_patiently(address, sigp::INITIAL_CPU_RESET, 0);
     let prefixed = signal_patiently(address, sigp::SET_PREFIX, prefix);

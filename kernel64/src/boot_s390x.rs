@@ -118,6 +118,7 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
     kprintln!();
     let found = arch::css::find();
     arch::css::selftest_io_on_other_cpus(&found);
+    arch::sclp::selftest_service_on_other_cpus();
     let handed = arch::css::hand_out(&found);
     selftest::disk(handed.iter().find(|(info, _)| info.device == VIRTIO_BLOCK));
 

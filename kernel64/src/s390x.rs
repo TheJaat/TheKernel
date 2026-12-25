@@ -243,9 +243,10 @@ pub mod sigp {
 
     /// Control register 0 for a CPU being started, from the boot CPU's:
     /// the same protections and facilities, and the emergency signal let
-    /// in (the pokes); the service signal left to the CPU that asked for
-    /// the console's input (sclp.rs), the clock comparator to the CPU's
-    /// own timer, once released.
+    /// in (the pokes); the service signal let in later, on every CPU
+    /// once the console's input is wanted (k172-6, sclp.rs's
+    /// `service_here`), the clock comparator to the CPU's own timer,
+    /// once released.
     pub fn secondary_control0(boot: u64) -> u64 {
         (boot | cr0::EMERGENCY_SIGNAL) & !(cr0::SERVICE_SIGNAL | cr0::CLOCK_COMPARATOR | cr0::EXTERNAL_CALL)
     }
