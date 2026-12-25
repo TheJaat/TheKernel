@@ -33,10 +33,12 @@
 #             the SCLP's console (its input kept by the kernel, read
 #             through the console's device handle) and the shell; a
 #             command typed at the prompt through QEMU's console, and
-#             its answer. With DISK (a TaajFS image whose `welcome` says
-#             "echo Hello from the disk", as `make s390x-test` makes it)
+#             its answer. With DISK (the test disk, `make s390x-disk`:
+#             every program and the C programs built for s390x, k172-4)
 #             on a virtio-blk-ccw disk: init's blk drives it, fs mounts
-#             it, and the shell's `source welcome` runs that line. The other boots say `loadparm=NOINIT`, read
+#             it, and the shell runs programs from /bin - ls, cat (the
+#             disk's `welcome`, "Hello from the host") and chello, a C
+#             program on s390x's libc. The other boots say `loadparm=NOINIT`, read
 #             from the SCLP (no command line reaches an ELF loaded at
 #             1 MiB): they end after the checks.
 set -eu
@@ -169,11 +171,15 @@ init_boot() {
         waited=$((waited + 1))
     done
     if [ -n "$DISK" ]; then
-        printf 'source welcome\r' >&3 2>/dev/null || true
-        waited=0
-        until grep -aq "^Hello from the disk" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
-            sleep 1
-            waited=$((waited + 1))
+        # Each typed once the one before has answered: /bin's ls, cat and
+        # a C program, chello (k172-4).
+        for typed in "ls|^ *[0-9][0-9]*  welcome" "cat welcome|^Hello from the host" "chello s390x|^argv\[1\] s390x"; do
+            printf '%s\r' "${typed%%|*}" >&3 2>/dev/null || true
+            waited=0
+            until grep -aq "${typed#*|}" "$log" 2>/dev/null || [ $waited -ge 60 ]; do
+                sleep 1
+                waited=$((waited + 1))
+            done
         done
     fi
     exec 3>&-
@@ -195,7 +201,11 @@ init_boot() {
             "[fs] ready: TaajFS on the disk"; do
             grep -qF "$want" "$log.text" || { echo "s390x-test: init: missing: $want - see $log"; failed=1; return; }
         done
-        grep -q "^Hello from the disk" "$log.text" || { echo "s390x-test: init: source welcome did not run the disk's line - see $log"; failed=1; return; }
+        grep -q "^ *[0-9][0-9]*  welcome$" "$log.text" || { echo "s390x-test: init: ls did not list the disk - see $log"; failed=1; return; }
+        grep -q "^Hello from the host" "$log.text" || { echo "s390x-test: init: cat welcome did not print the file - see $log"; failed=1; return; }
+        for want in "Hello from C" "argc 2" "argv[1] s390x"; do
+            grep -qxF "$want" "$log.text" || { echo "s390x-test: init: chello: missing: $want - see $log"; failed=1; return; }
+        done
     fi
     for bad in "KERNEL PANIC" "panicked" "kernel stack overflow" "unexpected external" "unexpected I/O" "Guest crashed"; do
         if grep -qF "$bad" "$log.text"; then

@@ -1798,7 +1798,10 @@ pub mod signal {
     /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30;
     /// on RISC-V: x1 to x31 (x2, the stack pointer, also in `sp`).
     /// `flags` is RFLAGS or SPSR; 0 on RISC-V, which has none a program
-    /// may set.
+    /// may set. On s390x r0 to r15, and the PSW's mask in `flags`. The
+    /// bytes are in the CPU's order (k172-4): the kernel writes them,
+    /// libc's C reads them as a C structure - on a big-endian CPU,
+    /// little-endian bytes would be every word swapped.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Context {
@@ -1822,7 +1825,7 @@ pub mod signal {
             let rest = [self.sp, self.pc, self.flags, self.signal, self.reserved];
             let words = self.registers.iter().chain(&rest);
             for (slot, word) in bytes.chunks_exact_mut(8).zip(words) {
-                slot.copy_from_slice(&word.to_le_bytes());
+                slot.copy_from_slice(&word.to_ne_bytes());
             }
             bytes
         }
@@ -1831,7 +1834,7 @@ pub mod signal {
             if bytes.len() != CONTEXT_SIZE {
                 return None;
             }
-            let mut words = bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
+            let mut words = bytes.chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap_or([0; 8])));
             let mut context = Context::zeroed();
             for register in &mut context.registers {
                 *register = words.next()?;
@@ -1897,6 +1900,8 @@ pub mod signal {
     /// sender's, filled by the kernel for a signal from another process
     /// (SIGNAL_QUEUE): a sender cannot choose them. 0 for the kernel's
     /// own. `uid` is 0 while processes have no users of their own.
+    /// In the CPU's byte order, as the `Context` below it (k172-4): libc's
+    /// C reads both as C structures.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Info {
@@ -2003,12 +2008,12 @@ pub mod signal {
 
         pub fn to_bytes(&self) -> [u8; INFO_SIZE] {
             let mut bytes = [0u8; INFO_SIZE];
-            bytes[0..4].copy_from_slice(&self.signal.to_le_bytes());
-            bytes[4..8].copy_from_slice(&self.code.to_le_bytes());
-            bytes[8..12].copy_from_slice(&self.pid.to_le_bytes());
-            bytes[12..16].copy_from_slice(&self.uid.to_le_bytes());
-            bytes[16..24].copy_from_slice(&self.status.to_le_bytes());
-            bytes[24..32].copy_from_slice(&self.value.to_le_bytes());
+            bytes[0..4].copy_from_slice(&self.signal.to_ne_bytes());
+            bytes[4..8].copy_from_slice(&self.code.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&self.pid.to_ne_bytes());
+            bytes[12..16].copy_from_slice(&self.uid.to_ne_bytes());
+            bytes[16..24].copy_from_slice(&self.status.to_ne_bytes());
+            bytes[24..32].copy_from_slice(&self.value.to_ne_bytes());
             bytes
         }
 
@@ -2016,8 +2021,8 @@ pub mod signal {
             if bytes.len() != INFO_SIZE {
                 return None;
             }
-            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
-            let half = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]));
+            let word = |at: usize| u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
+            let half = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]));
             Some(Info { signal: half(0), code: half(4) as i32, pid: half(8), uid: half(12), status: word(16) as i64, value: word(24) })
         }
     }
