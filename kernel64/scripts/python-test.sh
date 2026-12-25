@@ -149,6 +149,28 @@ try:
 except FileNotFoundError as error:
     say("not there", type(error).__name__, error.errno)
 
+# multiprocessing's Pool (k264-6): its workers share the task pipe and
+# take a lock before each read; libc's pipe read lost the tasks to them
+# (Pool.map hung after the first task). A script of its own, which
+# spawn's workers import (they do not run this one again); a time
+# limit, so that a hang is a line that differs, not a boot that waits.
+pool_script = os.path.join(here, "pool.py")
+with open(pool_script, "w") as f:
+    f.write("import multiprocessing\n"
+            "def square(x):\n"
+            "    return x * x\n"
+            "if __name__ == '__main__':\n"
+            "    multiprocessing.set_start_method('spawn')\n"
+            "    for n in (2, 4):\n"
+            "        with multiprocessing.Pool(n) as pool:\n"
+            "            print(n, pool.apply(square, (3,)), pool.map(square, range(7)))\n")
+try:
+    pool = subprocess.run([sys.executable, pool_script], capture_output=True, text=True, timeout=120)
+    say("pool", pool.stdout.split("\n"), pool.returncode)
+except subprocess.TimeoutExpired:
+    say("pool", "hung")
+os.remove(pool_script)
+
 say("sys", sys.version_info[:3], sys.maxsize == 2 ** 63 - 1, sys.byteorder)
 say("done")
 EOF
