@@ -64,7 +64,10 @@
 #   wifi sim forge-deauth TheTaaJ-sim      forged deauthentication is
 #                                          obeyed - and the network
 #                                          joined again
-#   wifi join TheTaaJ-open < /right.psk    refused: it is open
+#   wifi join TheTaaJ-open < /right.psk    refused: it is open - and
+#                                          TheTaaJ-sim, the network it
+#                                          left, joined again by itself
+#                                          (k218-wifi-3)
 #   wifi join TheTaaJ-sim open             refused: it is encrypted
 #   wifi join TheTaaJ-open open            joined, said NOT ENCRYPTED;
 #                                          DHCP, ping in the clear
@@ -88,6 +91,11 @@
 #                                          made-up key: counted, ignored
 #                                          (beacon protection, BIGTK)
 #   wifi status                            beacons protected, 1 forged
+#
+# Counters are each connection's (k218-wifi-3): the forged
+# deauthentication of the first WPA3 connection is not shown on later
+# ones; `since wlan started` keeps them. The access point's SA Queries
+# under the keys of the connection lost are said unreadable, not forged.
 #
 #   niccheck stall nic.wlan                wlan made to hang: init's
 #                                          watchdog stops it, another
@@ -298,6 +306,13 @@ said "\[wlan\] 1 beacon in the access point.s name ignored: it did not check und
 [ "$(grep -ac 'beacons\? in the access point.s name ignored' "$LOG.text")" -eq 1 ] || fail "a real beacon was taken for a forged one"
 said '^beacons protected \(BIGTK\)' "wifi status did not say the beacons are protected"
 said '^beacons: 1 forged or replayed dropped' "wifi status did not count the forged beacon"
+# Counters per connection; the access point's SA Query to the old
+# association unreadable, not forged; a failed hand join goes back to the
+# network it left.
+[ "$(grep -ac '^management frames: 1 forged or replayed dropped, 1 SA queries$' "$LOG.text")" -eq 1 ] || fail "a later connection showed an earlier one's forged frame"
+said '^since wlan started: [0-9]+ frames sent and [0-9]+ received under CCMP, [0-9]+ dropped; 1 management frames and 0 beacons forged or replayed dropped, 1 SA queries' "wifi status did not keep the totals since wlan started"
+said '\[wlan\] [0-9]+ protected management frames? from the access point could not be read: no keys with it yet' "wlan did not say the access point's SA Queries under the old keys were unreadable"
+said '\[wlan\] the join asked failed: TheTaaJ-sim, the network left, will be joined again' "a failed hand join did not go back to the network it left"
 # Init's watchdog: wlan made to hang is stopped and started again.
 said '\[niccheck\] stall: the driver was stopped, and another answers' "init's watchdog did not replace a hung wlan"
 [ "$(grep -ac '^\[wlan\] a simulated Wi-Fi card' "$LOG.text")" -ge 3 ] || fail "wlan was not started again after it hung"
@@ -320,4 +335,4 @@ grep -aq -e "$RIGHT" -e "TWN" -e "TheTaaJ-sim3" "$WORK/networks" && fail "/var/w
 rm -rf "$WORK"
 
 grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^[23] sent\|^tcpsend: |\|^management\|^\[niccheck\]' "$LOG.text"
-echo "wifi-test: scanned three networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
+echo "wifi-test: scanned three networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; counters per connection; a failed hand join back to the network left; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
