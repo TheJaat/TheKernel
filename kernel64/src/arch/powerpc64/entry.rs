@@ -144,6 +144,40 @@ _start:
 3:  b       3b
 
     .section .text
+    // A started CPU's first instruction (k171-3, smp.rs): RTAS's
+    // start-cpu leaves it in real mode, big-endian, 64-bit, the kernel's
+    // number for it in r3. Little-endian first; then its own PID in
+    // PIDR (1 + its number: quadrant 0's process table entry on this
+    // CPU, which the boot CPU gave the empty tree) and, at the linked
+    // address, the kernel's MSR - translation on through the partition's
+    // radix tree - by one rfid; then its stack (smp.rs's START_STACK),
+    // the TOC, and secondary_main.
+    .global secondary_start
+secondary_start:
+    FIXUP_ENDIAN
+    mr      31, 3
+    addi    11, 31, 1
+    mtspr   48, 11
+    isync
+    LOAD_ADDRESS 11, .Lsecondary_high
+    mtsrr0  11
+    li      12, {kernel_msr_low}
+    li      11, 1
+    rldicr  11, 11, 63, 0           // MSR[SF]
+    or      12, 12, 11
+    mtsrr1  12
+    rfid
+.Lsecondary_high:
+    LOAD_ADDRESS 2, .TOC.
+    LOAD_ADDRESS 11, {start_stack}
+    ld      1, 0(11)
+    li      0, 0
+    stdu    0, -32(1)               // a frame with a zero back chain: the last
+    mr      3, 31
+    bl      {secondary_main}
+    nop
+4:  b       4b
+
     // i64 of_call(u64 cells /* r3, physical */, u64 entry /* r4 */)
     .global of_call
 of_call:
@@ -268,6 +302,9 @@ __boot_stack_guard:
 boot_stack_top:
 "#,
     boot_msr_low = const msr::ME | msr::RI | msr::LE,
+    kernel_msr_low = const msr::KERNEL & !msr::SF,
+    start_stack = sym super::smp::START_STACK,
+    secondary_main = sym super::smp::secondary_main,
     le = const msr::LE,
     ee = const msr::EE,
     to_rtas_low = const msr::LE | msr::IR | msr::DR | msr::RI,
@@ -277,7 +314,14 @@ boot_stack_top:
     stack_size = const BOOT_STACK_SIZE,
 );
 
+/// Where a started CPU begins (smp.rs gives its physical address to
+/// RTAS's start-cpu).
+pub fn secondary_start_address() -> u64 {
+    secondary_start as *const () as u64
+}
+
 extern "C" {
+    fn secondary_start();
     pub fn of_call(cells: u64, entry: u64) -> i64;
     pub fn rtas_call(args: u64, entry: u64, base: u64, stack: u64) -> i64;
     pub static vector_block: u8;
@@ -286,6 +330,7 @@ extern "C" {
 
 // The MSR bits fit `li` (EE, bit 15, goes in with `ori`); the vectors fit it too, and leave
 // room for their five instructions before the next.
+const _: () = assert!(msr::KERNEL & !msr::SF < 0x8000 && msr::KERNEL & msr::SF == msr::SF);
 const _: () = assert!(msr::ME | msr::RI | msr::LE < 0x8000 && msr::LE | msr::IR | msr::DR | msr::RI < 0x8000 && msr::EE <= 0xFFFF);
 const _: () = {
     let mut n = 0;

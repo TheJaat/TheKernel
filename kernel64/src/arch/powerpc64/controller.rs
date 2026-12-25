@@ -2,10 +2,13 @@
 //! The interrupt controller is the partition's XICS, reached through
 //! hcalls (H_CPPR, H_XIRR, H_EOI, H_IPI: mod.rs's `external`) - `cas`
 //! asked for no XIVE. A CPU's IPI is taken (the boot's self-test sends
-//! one to itself), and since k171-2 the vty's source, turned on through
-//! RTAS (vty.rs) for the console's input. A PCI pin or message is not
-//! routed yet - its drivers poll - so `wired` and `message` refuse, and
-//! the name says so.
+//! one to itself; since k171-3 one CPU pokes another), and since k171-2
+//! the vty's source, turned on through
+//! RTAS (vty.rs) for the console's input; since k171-3 a PCI function's
+//! MSI-X messages, which the hypervisor writes (pci.rs, through
+//! devices.rs's PAPR path) - not `message`, whose address and data the
+//! kernel would write itself, so it refuses. A pin is not routed yet,
+//! so `wired` refuses too.
 
 use super::timer;
 use crate::arch::irq::{CrossCpu, InterruptController, Timer};
@@ -19,7 +22,7 @@ pub static TIMER: Decrementer = Decrementer;
 
 impl InterruptController for Xics {
     fn name(&self) -> &'static str {
-        "XICS through the hypervisor (the vty's source; no PCI lines yet)"
+        "XICS through the hypervisor (the vty's source; PCI functions' MSI-X, given by RTAS)"
     }
 
     fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {
@@ -32,8 +35,14 @@ impl InterruptController for Xics {
 
     fn rearm(&self, _source: u32) {}
 
-    /// One CPU only, for now: nobody to send to.
-    fn send(&self, _cpus: kernel64::smp::CpuSet, _what: CrossCpu) {}
+    /// A poke is an IPI (H_IPI, smp.rs). A translation to forget needs
+    /// none: `tlbie` already reached every CPU (mmu.rs).
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
+        match what {
+            CrossCpu::Reschedule => super::smp::poke(cpus),
+            CrossCpu::FlushTlb => {}
+        }
+    }
 }
 
 impl Timer for Decrementer {

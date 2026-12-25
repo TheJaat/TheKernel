@@ -1,6 +1,8 @@
 //! RTAS's run-time calls (k171-2), beyond switching off (smp.rs): PCI
 //! configuration space (pci.rs), interrupt sources (`ibm,set-xive`,
-//! `ibm,int-on`: vty.rs), and starting a CPU. Each call is a block of
+//! `ibm,int-on`: vty.rs, pci.rs), a PCI function's messages
+//! (`ibm,change-msi`, `ibm,query-interrupt-source-number`: pci.rs), and
+//! starting a CPU (smp.rs). Each call is a block of
 //! big-endian cells (kernel64::ppc64::rtas_block), made in real mode and
 //! big-endian by entry.rs's `rtas_call`, with interrupts off: RTAS is
 //! not reentrant, and one block and stack serve every caller, under one
@@ -31,6 +33,8 @@ pub fn token(name: Token) -> u32 {
         Token::StartCpu => said.start_cpu,
         Token::QueryCpuStoppedState => said.query_cpu_stopped,
         Token::GetTimeOfDay => said.get_time_of_day,
+        Token::ChangeMsi => said.change_msi,
+        Token::QueryInterruptSource => said.query_interrupt_source,
     }
 }
 
@@ -43,6 +47,8 @@ pub enum Token {
     StartCpu,
     QueryCpuStoppedState,
     GetTimeOfDay,
+    ChangeMsi,
+    QueryInterruptSource,
 }
 
 /// The date RTAS's `get-time-of-day` gives (the partition's clock, which

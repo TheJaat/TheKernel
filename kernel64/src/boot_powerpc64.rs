@@ -97,6 +97,7 @@ extern "C" fn kernel_main(client_interface: u64) -> ! {
     threads::init();
     selftest::threads();
     arch::smp::release();
+    selftest::smp();
     selftest::wakeups();
     selftest::pressure();
 
