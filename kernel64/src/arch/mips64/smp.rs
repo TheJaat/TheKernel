@@ -404,15 +404,17 @@ extern "C" fn secondary_main(_index: u64) -> ! {
     // registers, as the first CPU's.
     super::init_cpu();
     let ipi_ok = loongson::ipi_init_here();
+    // A CPU no IPI reaches would never answer a request, and each asker
+    // would wait for it for ever (ports-64-jit-1, from review): it halts
+    // before it says it is awake, and the boot CPU leaves it out.
+    if !ipi_ok {
+        kprintln!("[smp] CPU {} (CPUNum {}): its IPIs do NOT raise its IP6 - halted, left out", super::cpu(), loongson::cpunum());
+        super::halt_forever();
+    }
     // SAFETY: IP6 is the IPIs', handled by `on_ipi`; the timer's is let
     // in by `start_here`. The LIOINTC's inputs all go to the boot CPU.
     unsafe { super::let_in(kernel64::mips64::interrupt::IPI << kernel64::mips64::status::IM_SHIFT) };
-    kprintln!(
-        "[smp] CPU {} awake: CPUNum {}, its IPIs {}",
-        super::cpu(),
-        loongson::cpunum(),
-        if ipi_ok { "raise its IP6" } else { "do NOT raise its IP6" }
-    );
+    kprintln!("[smp] CPU {} awake: CPUNum {}, its IPIs raise its IP6", super::cpu(), loongson::cpunum());
     if !SHAKE.awake() {
         kprintln!("[smp] ...too late: the boot CPU had stopped waiting. Halted.");
         super::halt_forever();
