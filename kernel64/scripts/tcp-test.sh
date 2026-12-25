@@ -23,10 +23,14 @@
 #   cnet serve 7 1                  refused: a port below 1024, and cnet
 #                                   has "net", not "net.admin" (K56)
 #   cnet serve 8000 2               two connections from the host, in C
-#   cnet self                       this machine to itself, from C (K33,
+#   cnet self 10.0.2.2 CLOSED       this machine to itself, from C (K33,
 #                                   K49, K55): UDP and TCP to 127.0.0.1,
 #                                   non-blocking calls, poll, 24 sockets
-#                                   and 12 connections at once
+#                                   and 12 connections at once; connect
+#                                   without waiting and one a signal
+#                                   ends (k203-threads-2), refused by
+#                                   the host's closed port - a refusal
+#                                   from this machine would count below
 #   cnet resolve NAME 10.0.2.2:DNS  names looked up by getaddrinfo (K31),
 #                                   of dns-host.py's name server: two
 #                                   addresses, an alias, no such name;
@@ -135,7 +139,7 @@ tlsd=$!
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
 $(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'tcpecho 7 1') ret ~ $(keys 'cnet serve 7 1') ret ~ \
-$(keys 'cnet serve 8000 2') ret ~~ $(keys 'cnet self') ret ~~ \
+$(keys 'cnet serve 8000 2') ret ~~ $(keys "cnet self 10.0.2.2 $closed_port") ret ~~ \
 $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
 $(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
 $(keys "cnet resolve hostsonly.test $dns") ret ~ $(python3 -I "$HERE/key-names.py" 'append /etc/hosts 127.0.0.1 hostsonly.test') ret ~ \
