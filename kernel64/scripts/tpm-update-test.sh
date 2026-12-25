@@ -17,10 +17,21 @@
 #               host computes, SHA-256(zeros, SHA-256(kernel2.elf))
 #   next        the loader tries kernel B: PCR 9 is the one predicted, and
 #               keyd unlocks the ring at its start from the next start's
-#               copy, no passphrase; `kernels` marks B good
-#   unforeseen  the control: the host puts a third kernel in A's place, to
-#               be tried, with no `kernels try` - PCR 9 is one nobody
-#               sealed for, and the TPM refuses both copies at keyd's
+#               copy, no passphrase; `kernels` marks B good. Then
+#               `kernels back` (j102-kernel-1): kernel A, the one before,
+#               put up again - keyd seals for A's PCR 9, and kernels
+#               checks it against its own computation
+#   back        the loader tries A: unlocked from the copy for it; A marked
+#               good; `kernels try boot/kernel2.elf` once more (B)
+#   cut         QEMU quit as soon as the loader says it tries B: B never
+#               comes up (its try taken off before it ran)
+#   fallback    the loader goes back to A; at "up", `kernels good a` finds
+#               \kernel\tried naming B - which boot.state no longer
+#               says, the loader wrote try=- - and has keyd let go of the
+#               copy sealed for B's start
+#   unforeseen  the control: the host puts B up to be tried by hand, with
+#               no `kernels try` - B's copy was let go, so PCR 9 is one
+#               no copy is sealed for, and the TPM refuses at keyd's
 #               start; the passphrase unlocks the ring
 #
 # Then, from the host: the passphrase is in no log. Without swtpm it says
@@ -73,10 +84,9 @@ fi
 rm -rf "$WORK"
 mkdir -p "$WORK/state" || fail "cannot make $WORK"
 
-# The kernels: the build's, and two more with other bytes after its end
+# The kernels: the build's, and one more with other bytes after its end
 # (a file the loader loads as it loads the build's, measured as another).
 cp "$KERNEL" "$WORK/kernel2.elf" && printf 'j102-reseal-1: the kernel of an update' >> "$WORK/kernel2.elf" || fail "cannot make kernel2.elf"
-cp "$KERNEL" "$WORK/kernel3.elf" && printf 'j102-reseal-1: a kernel no update put in place' >> "$WORK/kernel3.elf" || fail "cannot make kernel3.elf"
 printf '%s\n' "$PASSPHRASE" > "$WORK/pass"
 "$TFSTOOL" put "$DISK" pass "$WORK/pass" > /dev/null || fail "cannot put the passphrase's file on the disk"
 rm -f "$WORK/pass"
@@ -128,13 +138,16 @@ stopped() {
     grep -aq "$PASSPHRASE" "$1.text" && fail "the passphrase is in the log ($1)"
     return 0
 }
-pcr9() { # the PCR 9 the loader said it measured
-    grep -a '^  measured the kernel into the TPM: PCR 9 is ' "$1.text" | head -1 | sed 's/.* is //'
+pcr9() { # the PCR 9 the loader said it measured: the first whole value -
+    # the firmware's console and COM1 both reach the log, and their copies
+    # of the loader's line can interleave ("   measured ... PCR 9 is
+    # measured ... PCR 9 is 3342..."), which a check anchored at the
+    # line's start missed (j102-kernel-1's final run)
+    grep -aoE 'PCR 9 is [0-9a-f]{64}' "$1.text" | head -1 | sed 's/.* is //'
 }
 
 A=$(sha "$KERNEL")
 B=$(sha "$WORK/kernel2.elf")
-C=$(sha "$WORK/kernel3.elf")
 
 echo "tpm-update-test: first boot - sealed, then an update's kernel put in place (log: $LOG.seal)..."
 boot "$LOG.seal" "see:[shell],ready \
@@ -148,38 +161,89 @@ has "$LOG.seal" '^keyring: the master key sealed to the TPM \(PCRs 0, 7, 9\)' "k
 has "$LOG.seal" '^kernels: kernel B is now boot/kernel2\.elf ' "kernels try did not put kernel2.elf in B's place"
 has "$LOG.seal" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again for this start, and for the next: PCR 9 will be '"$B"'$' \
     "keyd did not seal a copy for the next start's PCR 9 ($B): $(grep -a '\[keyd\] the TPM' "$LOG.seal.text" | tail -1)"
-has "$LOG.seal" '^kernels: the keyring.s TPM copy sealed for it too: its first start unlocks the ring without the passphrase$' "kernels try did not say the TPM copy was sealed for the new kernel"
+has "$LOG.seal" '^kernels: the keyring.s TPM copy sealed for it too \(PCR 9 '"$B"', as computed here from the bytes on the EFI system partition\): its first start unlocks the ring without the passphrase$' \
+    "kernels try did not say the TPM copy was sealed for the new kernel's PCR 9 ($B): $(grep -a '^kernels: the keyring' "$LOG.seal.text" | head -1)"
+mtype -i "$ESP" ::/kernel/tried 2>/dev/null | grep -qx b || fail "seal: \\kernel\\tried does not name B"
 mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null | grep -q '^good=a try=b left=1' || fail "seal: boot.state is not good=a try=b left=1"
 echo "  sealed; kernel2.elf put in B's place, the copy sealed for PCR 9 = ${B%"${B#????????}"}..."
 
 echo "tpm-update-test: second boot - the update's kernel, unlocked by the TPM (log: $LOG.next)..."
 boot "$LOG.next" "see:[shell],ready see~~:[kernels],kernel,B,came,up \
-$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+$(keys 'keyring state') ret ~ $(keys 'kernels back') ret see~~:kernels:,kernel,A ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.next"
 has "$LOG.next" '^== end ==$' "the second boot's steps did not all run"
-has "$LOG.next" '^  trying kernel B ' "next: the loader did not try kernel B"
+has "$LOG.next" 'trying kernel B ' "next: the loader did not try kernel B"
 [ "$(pcr9 "$LOG.next")" = "$B" ] || fail "next: the loader's PCR 9 is \"$(pcr9 "$LOG.next")\", not the one predicted ($B)"
 has "$LOG.next" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs 0, 7, 9 as predicted\)$' \
     "keyd did not unlock the ring at the update's first start: $(grep -a '\[keyd\]' "$LOG.next.text" | grep -a TPM | head -2 | tr '\n' ' ')"
 has "$LOG.next" '^keyring: unlocked$' "keyring state did not say unlocked at the update's first start"
 has "$LOG.next" '^\[kernels\] kernel B came up: it is the good one now$' "next: kernel B was not marked good"
-echo "  the update's kernel measured as predicted; unlocked at its start with no passphrase"
+has "$LOG.next" '^kernels: kernel A \([0-9]+ KiB\), the kernel before kernel B, is tried again at the next start' "kernels back did not put A up again: $(grep -a '^kernels' "$LOG.next.text" | tail -2 | tr '\n' ' ')"
+has "$LOG.next" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again for this start, and for the next: PCR 9 will be '"$A"'$' \
+    "kernels back: keyd did not seal a copy for A's PCR 9 ($A)"
+has "$LOG.next" '^kernels: the keyring.s TPM copy sealed for it too \(PCR 9 '"$A"', ' "kernels back did not check the copy sealed for A"
+mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null | grep -q '^good=b try=a left=1' || fail "next: boot.state is not good=b try=a left=1 after kernels back"
+echo "  the update's kernel measured as predicted; unlocked at its start with no passphrase; kernel A put up again"
 
-echo "tpm-update-test: third boot - a kernel no update sealed for (log: $LOG.unforeseen)..."
-mcopy -o -i "$ESP" "$WORK/kernel3.elf" ::/kernel/kernel.elf || fail "cannot put kernel3.elf in A's place"
-printf 'good=b try=a left=1            \n' > "$WORK/state.txt"
+echo "tpm-update-test: third boot - back to the kernel before, unlocked by the TPM (log: $LOG.back)..."
+boot "$LOG.back" "see:[shell],ready see~~:[kernels],kernel,A,came,up \
+$(keys 'kernels try boot/kernel2.elf') ret see~~:the,next,start,tries ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.back"
+has "$LOG.back" '^== end ==$' "the third boot's steps did not all run"
+has "$LOG.back" 'trying kernel A ' "back: the loader did not try kernel A"
+[ "$(pcr9 "$LOG.back")" = "$A" ] || fail "back: the loader's PCR 9 is \"$(pcr9 "$LOG.back")\", not A's ($A)"
+has "$LOG.back" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs 0, 7, 9 as predicted\)$' \
+    "keyd did not unlock the ring at kernel A's start again: $(grep -a '\[keyd\]' "$LOG.back.text" | grep -a TPM | head -2 | tr '\n' ' ')"
+has "$LOG.back" '^\[kernels\] kernel A came up: it is the good one now$' "back: kernel A was not marked good"
+has "$LOG.back" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again for this start, and for the next: PCR 9 will be '"$B"'$' "back: keyd did not seal for B again"
+mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null | grep -q '^good=a try=b left=1' || fail "back: boot.state is not good=a try=b left=1"
+echo "  kernel A came back with no passphrase; kernel B put up once more"
+
+echo "tpm-update-test: fourth boot - cut off as soon as the loader tries B (log: $LOG.cut)..."
+rm -f "$LOG.cut"
+( boot "$LOG.cut" "see~~:[shell],ready" ) &
+cutting=$!
+ticks=0
+until grep -aq 'trying kernel B ' "$LOG.cut" 2>/dev/null || [ $ticks -ge 1200 ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+done
+echo quit | nc -U -N "$LOG.cut.monitor" > /dev/null 2>&1
+wait $cutting
+tr -d '\r' < "$LOG.cut" > "$LOG.cut.text"
+has "$LOG.cut" 'trying kernel B ' "cut: the loader did not try kernel B"
+lacks "$LOG.cut" '\[kernels\]' "cut: the boot was not cut off before init said it came up"
+mtype -i "$ESP" ::/kernel/boot.state 2>/dev/null | grep -q '^good=a try=b left=0' || fail "cut: boot.state is not good=a try=b left=0"
+echo "  kernel B's start cut off: it never came up"
+
+echo "tpm-update-test: fifth boot - the loader falls back to A; B's copy let go (log: $LOG.fallback)..."
+boot "$LOG.fallback" "see:[shell],ready see~~:[kernels],kernel,B,was,tried \
+$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.fallback"
+has "$LOG.fallback" '^== end ==$' "the fifth boot's steps did not all run"
+has "$LOG.fallback" 'kernel B was tried and not marked good' "fallback: the loader did not go back to A"
+[ "$(pcr9 "$LOG.fallback")" = "$A" ] || fail "fallback: the loader's PCR 9 is \"$(pcr9 "$LOG.fallback")\", not A's ($A)"
+has "$LOG.fallback" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs 0, 7, 9 as when it was sealed\)$' "fallback: keyd did not unlock with A's own copy"
+has "$LOG.fallback" '^\[kernels\] kernel B was tried and did not come up: kernel A stays the good one$' "fallback: kernels good did not tell the try failed"
+has "$LOG.fallback" '^'"$PROMPT"'\[keyd\] the next start.s PCRs are this start.s: the copy sealed for another kernel.s start let go$' "fallback: keyd did not let go of B's copy"
+has "$LOG.fallback" '^\[kernels\] the keyring keeps no TPM copy for kernel B.s start: it does not unlock the ring$' "fallback: kernels did not say B's copy is gone"
+mtype -i "$ESP" ::/kernel/tried > /dev/null 2>&1 && fail "fallback: \\kernel\\tried is still there"
+echo "  back to A with no passphrase; the copy for B, which never came up, let go"
+
+echo "tpm-update-test: sixth boot - B put up by hand, no copy sealed for it any more (log: $LOG.unforeseen)..."
+printf 'good=a try=b left=1            \n' > "$WORK/state.txt"
 mcopy -o -i "$ESP" "$WORK/state.txt" ::/kernel/boot.state || fail "cannot write boot.state"
 boot "$LOG.unforeseen" "see:[shell],ready see~~:[keyd],the,TPM ~ \
 $(keys 'keyring state') ret ~ $(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked ~ $(keys 'rm pass') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.unforeseen"
-has "$LOG.unforeseen" '^== end ==$' "the third boot's steps did not all run"
-[ "$(pcr9 "$LOG.unforeseen")" = "$C" ] || fail "unforeseen: the loader's PCR 9 is \"$(pcr9 "$LOG.unforeseen")\", not kernel3's ($C)"
-lacks "$LOG.unforeseen" '\[keyd\] unlocked by the TPM' "keyd unlocked with a kernel nobody sealed for"
+has "$LOG.unforeseen" '^== end ==$' "the sixth boot's steps did not all run"
+[ "$(pcr9 "$LOG.unforeseen")" = "$B" ] || fail "unforeseen: the loader's PCR 9 is \"$(pcr9 "$LOG.unforeseen")\", not B's ($B)"
+lacks "$LOG.unforeseen" '\[keyd\] unlocked by the TPM' "keyd unlocked with the kernel whose copy was let go"
 has "$LOG.unforeseen" '^'"$PROMPT"'\[keyd\] the TPM would not unseal the ring.s copy \(at the start: ' "keyd did not say the TPM refused at the start"
 has "$LOG.unforeseen" '^keyring: locked$' "keyring state did not say locked with a kernel nobody sealed for"
 has "$LOG.unforeseen" '^keyring: unlocked' "the passphrase did not unlock the ring"
-for f in "$LOG.seal.err" "$LOG.next.err" "$LOG.unforeseen.err"; do
+for f in "$LOG.seal.err" "$LOG.next.err" "$LOG.back.err" "$LOG.cut.err" "$LOG.fallback.err" "$LOG.unforeseen.err"; do
     grep -aq "$PASSPHRASE" "$f" && fail "the passphrase is in $f"
 done
 rm -rf "$WORK"
-echo "tpm-update-test: an update's kernel put in place by kernels try had the TPM's copy sealed for its PCR 9, as predicted; its first start unlocked the ring with no passphrase; a kernel nobody sealed for was refused"
+echo "tpm-update-test: an update's kernel put in place by kernels try had the TPM's copy sealed for its PCR 9, as predicted and checked; its first start unlocked the ring with no passphrase; kernels back did the same for the kernel before; a start that fell back let go of the failed kernel's copy, and that kernel was then refused"
