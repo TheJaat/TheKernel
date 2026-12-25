@@ -30,12 +30,19 @@ use virtio::{Buffer, Layout, Queue};
 /// Each queue's room: a legacy card fixes its queue's size (QEMU's: 256
 /// entries, 12 KiB of rings); a modern one is given the most that fit.
 const QUEUE_AREA: usize = 16 * 1024;
-const BUFFERS: usize = 8;
+/// Receive buffers: the host's ARP and gdb's packets only.
+const RECEIVE_BUFFERS: usize = 8;
+/// Transmit buffers: the log comes in bursts of small pieces (each a
+/// datagram), and QEMU returns sent buffers from its own thread, not as
+/// they are given - with 8, k225-netdebug-1's first card boots lost 10
+/// to 209 bytes on a loaded host even with `give`'s 1 ms wait (said, as
+/// designed, but lost).
+const TRANSMIT_BUFFERS: usize = 32;
 const BUFFER: usize = 2048;
 const RECEIVE_AREA: usize = 2 * QUEUE_AREA;
-const TRANSMIT_AREA: usize = RECEIVE_AREA + BUFFERS * BUFFER;
+const TRANSMIT_AREA: usize = RECEIVE_AREA + RECEIVE_BUFFERS * BUFFER;
 /// The DMA memory the card needs: both queues, then the buffers.
-pub const NEEDED: usize = TRANSMIT_AREA + BUFFERS * BUFFER;
+pub const NEEDED: usize = TRANSMIT_AREA + TRANSMIT_BUFFERS * BUFFER;
 /// The shortest frame on the wire, without the CRC.
 const FRAME_MIN: usize = 60;
 const _: () = assert!(HEADER_SIZE_MODERN + 1514 <= BUFFER);
@@ -61,7 +68,7 @@ pub struct Card {
     received_in: Vec<u8>,
     sent_in: Vec<u8>,
     /// The transmit buffers not the card's.
-    free: [bool; BUFFERS],
+    free: [bool; TRANSMIT_BUFFERS],
     memory: *mut u8,
     physical: u64,
     /// The note before each frame.
@@ -190,10 +197,10 @@ impl Card {
     /// interrupts asked for.
     fn finish(notify: Notify, receive: Box<Queue>, transmit: Box<Queue>, memory: *mut u8, physical: u64, header: usize, address: [u8; 6]) -> Card {
         let (r, t) = (usize::from(receive.size()), usize::from(transmit.size()));
-        let mut card = Card { notify, receive, transmit, received_in: vec![0; r], sent_in: vec![0; t], free: [true; BUFFERS], memory, physical, header, address };
+        let mut card = Card { notify, receive, transmit, received_in: vec![0; r], sent_in: vec![0; t], free: [true; TRANSMIT_BUFFERS], memory, physical, header, address };
         card.receive.quiet(true);
         card.transmit.quiet(true);
-        for buffer in 0..BUFFERS {
+        for buffer in 0..RECEIVE_BUFFERS {
             card.offer(buffer);
         }
         card.kick(QUEUE_RECEIVE);

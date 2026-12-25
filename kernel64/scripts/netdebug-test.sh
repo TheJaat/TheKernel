@@ -78,7 +78,8 @@ iso() {
 # run NAME UNTIL [QEMU options]: one boot, the host listening, until the
 # serial log has UNTIL; then the host's end gets two seconds more - or,
 # with HOST_UNTIL, up to 30 until what it received has that. The card
-# kept is DEBUG_CARD (QEMU's device; an e1000 if not given).
+# kept is DEBUG_CARD (QEMU's device; an e1000 if not given); the CD is
+# NAME's, or ISO's if given.
 run() {
     name=$1
     until=$2
@@ -96,7 +97,7 @@ run() {
     "$HERE/boot-slots.sh" 1 qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -machine q35 \
         -drive if=pflash,format=raw,unit=0,readonly=on,file=$CODE \
         -drive if=pflash,format=raw,unit=1,file=$OUT/vars.fd \
-        -cdrom "$OUT/$name.iso" -boot d -m 512M -smp 2 -display none -no-reboot \
+        -cdrom "$OUT/${ISO:-$name}.iso" -boot d -m 512M -smp 2 -display none -no-reboot \
         -netdev "user,id=debug${DEBUG_NET:+,$DEBUG_NET}" -device "${DEBUG_CARD:-e1000},netdev=debug" "$@" \
         -serial "file:$log" -monitor "unix:$monitor,server,nowait" > "$OUT/$name.qemu" 2>&1 &
     qemu=$!
@@ -133,7 +134,7 @@ if [ "$MODE" = cards ]; then
     # card NAME QEMU_DEVICE MODEL: the machine's only card, kept by the
     # kernel; the host has its line, and the boot's start before it.
     card() {
-        DEBUG_CARD=$2 HOST_UNTIL='^\[netdebug\] .* kept by the kernel' \
+        ISO=boot DEBUG_CARD=$2 HOST_UNTIL='^\[netdebug\] .* kept by the kernel' \
             run "$1" '\[netdebug\] .* kept by the kernel|\[netdebug\] .* not used|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
         grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/$1.log.text" && fail "$1: the kernel stopped"
         serial "$1" '\[netdebug\] [0-9a-f:.]+ '"$3"' kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the $3 ($(grep -a '\[netdebug\]' "$OUT/$1.log.text" | head -1))"
