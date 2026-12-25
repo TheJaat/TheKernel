@@ -65,6 +65,7 @@ wait
 
 # The exact half, on the host.
 (cd "$ROOT/fileserver" && cargo run --release --quiet --example blocks) > "$LOG.blocks" 2>&1 || fail "fileserver's blocks example failed: $(tail -3 "$LOG.blocks")"
+: > "$LOG.rings"
 
 SUMMARY=$LOG.summary
 {
@@ -89,10 +90,19 @@ for arch in x86_64 aarch64; do
             "small files, 1 KiB, 200 of them from 4 threads at once: made and written [0-9.]+ us each, [0-9]+ ms in all" \
             "one big file, 8 MiB: written [0-9]+ MB/s, read [0-9]+ MB/s into memory, [0-9]+ MB/s by messages" \
             "a directory of 2000 names: made [0-9.]+ us, looked up [0-9.]+ us each, listed in [0-9]+ ms, removed [0-9.]+ us each" \
+            "looked up by a call each [0-9., ]+ us, through a ring [0-9., ]+ us each \(4 rounds of 2000, in turn\)" \
+            "1000 names made by a call each [0-9.]+ us, through a ring [0-9.]+ us; removed [0-9.]+ us, [0-9.]+ us" \
+            "the ring's [0-9]+ requests cost [0-9]+ doorbells and [0-9]+ waits for an answer" \
             "the block check by (PCLMULQDQ|crc32x|tables): the tables' sum at every length to 600 bytes and alignment to 15" \
             "done in [0-9]+ ms" "filled: [0-9]+ files of 1 MiB in [0-9]+ ms, and the volume is full"; do
             grep -aEq "fsbench: $what" "$T.text" || fail "$T: no \"fsbench: $what\""
         done
+        # A ring's answer found only after a second's wait: its wake-up was
+        # lost (K251 step 3). Only under KVM, where no request takes a
+        # second; an emulated CPU on a busy host may.
+        if [ "$arch" = x86_64 ] && [ "${TAAJ_ACCEL:-tcg}" = kvm ]; then
+            grep -aq "fsbench: the ring's waits for an answer that ran out and found it there: 0" "$T.text" || fail "$T: a ring's wake-up was lost: $(grep -a "fsbench: the ring's waits" "$T.text")"
+        fi
         # QEMU's AArch64 CPU (cortex-a72) has the CRC32 instructions: the
         # block check must have found them (crc32x-1), not fallen back.
         if [ "$arch" = aarch64 ]; then
@@ -108,6 +118,8 @@ for arch in x86_64 aarch64; do
         names=$(sed -n 's/.*fsbench: a directory of 2000 names: made \([0-9.]*\) us, looked up \([0-9.]*\) us each, listed in \([0-9]*\) ms, removed \([0-9.]*\) us each.*/\1, \2, \4; \3/p' "$T.text")
         machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg})" || echo "AArch64 (emulated)")
         echo "| $machine | $cpus | $small | $together | $big | $names | $empty, $full |" >> "$SUMMARY"
+        # K251 step 3 (k251-rings-1): calls against a ring, in turn.
+        grep -ahoE "fsbench: (looked up by a call each|1000 names made by a call each|the ring's [0-9]+ requests cost).*" "$T.text" | sed "s/^/    $machine, $cpus CPUs: /" >> "$LOG.rings"
     done
 done
 {
@@ -115,6 +127,10 @@ done
     echo "On the host, the blocks each request costs (exact):"
     echo
     cat "$LOG.blocks"
+    echo
+    echo "Through a ring for files and by a call each (K251 step 3):"
+    echo
+    cat "$LOG.rings"
 } >> "$SUMMARY"
 cat "$SUMMARY"
 echo "the file-system benchmark: every measurement, on 1 and 2 CPUs, on both machines, and the blocks per request"
