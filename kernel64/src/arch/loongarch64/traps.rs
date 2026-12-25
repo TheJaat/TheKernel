@@ -18,7 +18,9 @@
 //! it is. From a program, SAVE1 - this CPU's block (`CpuBlock`), set
 //! once by `init` and never changed - gives the thread's kernel stack
 //! and the CPU's number for tp. No program runs yet on LoongArch (the
-//! port contract's step 6): that half is written, not yet run.
+//! port contract's step 6): that half is written and wired
+//! (`syscall::enter_user`, the FP registers kept), not yet run - no
+//! program is built for LoongArch.
 //!
 //! # A stack that has run out
 //!
@@ -419,7 +421,7 @@ extern "C" fn trap(frame: &mut Frame) {
 }
 
 /// A program's exception, as RISC-V's (traps.rs there), case by case.
-/// Not run yet: no program runs on LoongArch before step 6.
+/// Not run yet: no program is built for LoongArch (step 6's other half).
 fn from_program(frame: &mut Frame) {
     let which = estat::code(frame.estat);
     // `syscall 0`: the number in a7, the arguments in a0 to a5, the
@@ -440,6 +442,14 @@ fn from_program(frame: &mut Frame) {
             frame.r[2] = args[0];
         }
         crate::signals::deliver_pending(frame);
+        return;
+    }
+    // Its first floating-point instruction, with the FPU off: the FP
+    // registers cleared and turned on, and the instruction run again
+    // (context.rs). With the FPU on, it is not ours to answer: SIGILL
+    // below.
+    if which == code::FPU_DISABLED && super::context::fp_first_use() {
+        crate::signals::on_return(frame);
         return;
     }
     if which == code::BREAK && crate::debug::breakpoint(frame.era) {
