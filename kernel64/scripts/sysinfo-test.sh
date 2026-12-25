@@ -66,6 +66,10 @@ has '^Power +profile balanced; no energy counters \((a virtual machine|not read 
 # Temperature (K243, sysinfo-temp-1): the CPU's own sensors, as the
 # kernel reads them (THERMAL_INFO) - none in QEMU's CPUs, on either.
 has 'Temperature +no CPU sensor this system can read \(an emulator.s CPU, AMD.s, or AArch64.s\)$' "sysinfo did not show the CPU's temperature, or why there is none"
+# The ACPI thermal zones (K243, sysinfo-thermal-1): power asked
+# (THERMAL, through power.watch) - QEMU's tables have none, and AArch64's
+# machine has no ACPI; a zone's line is thermal-test.sh's (boot 1).
+has '^  zones +no ACPI thermal zone$' "sysinfo did not ask power for the thermal zones, or did not say there are none"
 has '^ADDRESS  ID         WHAT +DRIVER$' "lsdev did not show its columns"
 has '^[0-9]+ PCI functions, [0-9]+ with a driver running$' "lsdev did not count the functions"
 case "$ARCH:$OVMF" in
