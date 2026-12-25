@@ -18,7 +18,32 @@ const MAX_SLEEP: u64 = 10 * 60 * interrupts::HZ;
 /// `tools/nospec-check.py` fails the build's check if a call reaches it.
 pub const CALLS_LIMIT: u64 = 128;
 
+/// Plain dispatch, for a CPU whose code does not return the argument
+/// registers (none on this branch: i686, ARMv7, s390x and the others
+/// being ported call it until they do, and get UnknownCall for K251's
+/// register messages meanwhile).
+#[allow(dead_code)]
 pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
+    let mut args = args;
+    dispatch_inner(number, &mut args, false)
+}
+
+/// `dispatch`, for a CPU whose code returns `args[1..6]` to the
+/// registers they came from after a call `returns_args` names (K251,
+/// register messages: abi::regs's table). The calls that answer there
+/// are refused (UnknownCall) by plain `dispatch`, so a CPU whose code
+/// does not yet return them never loses an answer.
+pub fn dispatch_returning_args(number: u64, args: &mut [u64; 6]) -> u64 {
+    dispatch_inner(number, args, true)
+}
+
+/// Whether call `number` answers in `args[1..6]` too (K251): the CPU's
+/// code writes them back to the argument registers only after these.
+pub fn returns_args(number: u64) -> bool {
+    matches!(number, call::CHANNEL_CALL_REGS | call::CHANNEL_REPLY_RECEIVE_REGS)
+}
+
+fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64 {
     // The entry stub runs with interrupts off. A system call may take a
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
@@ -170,6 +195,8 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::CHANNEL_CALL_REPLY => ipc::call_reply(args[0], args[1], args[2]),
             call::CHANNEL_REPLY_RECEIVE => ipc::reply_receive(args[0], args[1], args[2]),
             call::PORT_REPLY_RECEIVE => ipc::port_reply_receive(args[0], args[1], args[2]),
+            call::CHANNEL_CALL_REGS if returning_args => ipc::call_regs(args),
+            call::CHANNEL_REPLY_RECEIVE_REGS if returning_args => ipc::reply_receive_regs(args),
             call::CONSOLE_HANDOVER => console_handover(args[0], args[1], args[2]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
             call::MEMORY_COMPOSE => ipc::memory_compose(args[0], args[1]),
@@ -267,6 +294,8 @@ fn allocates(number: u64) -> bool {
             | call::CHANNEL_CALL_REPLY
             | call::CHANNEL_REPLY_RECEIVE
             | call::PORT_REPLY_RECEIVE
+            | call::CHANNEL_CALL_REGS
+            | call::CHANNEL_REPLY_RECEIVE_REGS
             | call::PORT_CREATE
             | call::PORT_BIND
             | call::HANDLE_DUPLICATE

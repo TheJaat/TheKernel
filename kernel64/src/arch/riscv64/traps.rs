@@ -634,9 +634,15 @@ fn from_program(frame: &mut Frame) {
             crate::signals::on_return(frame);
             return;
         }
-        let args = [10, 11, 12, 13, 14, 15].map(|n| frame.x[n] as u64);
+        let mut args = [10, 11, 12, 13, 14, 15].map(|n| frame.x[n] as u64);
         let number = frame.x[17] as u64;
-        frame.x[10] = crate::syscall::dispatch(number, args) as Reg;
+        frame.x[10] = crate::syscall::dispatch_returning_args(number, &mut args) as Reg;
+        // A register message's answer (K251, abi::regs): back in a1 to a5.
+        if crate::syscall::returns_args(number) {
+            for (n, &word) in (11..16).zip(&args[1..6]) {
+                frame.x[n] = word as Reg;
+            }
+        }
         // THREAD_POINTER: on RISC-V the thread pointer is the program's
         // own `tp`, restored from this frame on the way back - so the
         // frame is where it is set (context.rs). The call has checked

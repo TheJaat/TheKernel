@@ -259,8 +259,15 @@ extern "C" fn syscall_handler(frame: &mut SyscallFrame) -> u32 {
         crate::signals::on_return(frame);
         Exit::Iret
     } else {
-        let args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
-        frame.rax = crate::syscall::dispatch(frame.rax, args);
+        let number = frame.rax;
+        let mut args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
+        frame.rax = crate::syscall::dispatch_returning_args(number, &mut args);
+        // A register message's answer (K251, abi::regs): back in the
+        // registers its request came in - before a signal's entry is
+        // made, so that the context it saves holds them.
+        if crate::syscall::returns_args(number) {
+            (frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9) = (args[1], args[2], args[3], args[4], args[5]);
+        }
         crate::signals::deliver_pending(frame);
         // A debugger's step over this `syscall`: it stops here (K262).
         crate::debug::after_syscall(frame);

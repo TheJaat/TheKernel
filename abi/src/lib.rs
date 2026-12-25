@@ -860,6 +860,46 @@ pub mod call {
     /// armed again, nothing taken. (107: 106 is THROTTLE_STATES, on
     /// tstates-apply-1, K157.)
     pub const PORT_REPLY_RECEIVE: u64 = 107;
+    /// channel_call_regs(handle, length, w0, w1, w2, w3) - channel_call
+    /// with its request and its answer in registers (K251, register
+    /// messages; k251-regs-1): no memory of the program's read or
+    /// written. The request is `length` bytes (at most regs::MAX), the
+    /// first in the low byte of w0, as regs::pack puts them; no handles,
+    /// no deadline. Sent on `handle` (SEND and RECEIVE, as channel_call),
+    /// then the answer waited for at the same end. Returns the answer's
+    /// length, its bytes in the registers w0 to w3 came in (regs::unpack),
+    /// and in `length`'s register regs::SENT or regs::NOT_SENT: whether
+    /// the request went (an error after it went is the wait's; the answer
+    /// still comes, for a receive). An answer longer than regs::MAX, or
+    /// carrying handles, is left at the end with BufferTooSmall, for a
+    /// channel_receive to take. Every other rule is channel_call's: the
+    /// request lends the caller's priority (K65) and the server is
+    /// switched to straight (K251's direct switch); a request a receiver
+    /// already waits for goes straight to it, in its registers or into its
+    /// buffer, with nothing queued; else it is queued, charged to the
+    /// caller (K103), as any message. A signal: Interrupted. The registers
+    /// (`regs` says which, per CPU) are only written back by a kernel whose
+    /// CPU's code returns them: elsewhere UnknownCall, nothing done.
+    /// (112: 108 to 111 are taken on unmerged branches - k100-weight-1's
+    /// SCHED_GROUP_WEIGHT, k45-k253-1's JOB_TERMINAL, k88-restart-1's
+    /// MEMORY_ATTACH, and one kept for jit-1.)
+    pub const CHANNEL_CALL_REGS: u64 = 112;
+    /// channel_reply_receive_regs(handle, length, w0, w1, w2, w3) - a
+    /// server's answer in registers and its wait for the next request in
+    /// registers, in one call (K251, register messages; k251-regs-1): the
+    /// answer of `length` bytes (w0-w3, as channel_call_regs's request)
+    /// sent on `handle` (SEND) - a `length` of regs::NO_ANSWER sends none
+    /// (a server's first wait) - then the next message at the same end
+    /// waited for (RECEIVE), as channel_reply_receive with `reply_end` the
+    /// same end: the shape of a server answering channel_call. Returns as
+    /// channel_call_regs: the request's length, its bytes in w0-w3,
+    /// regs::SENT in `length`'s register if the answer went or there was
+    /// none, regs::NOT_SENT if it was refused (its error returned, nothing
+    /// waited for). A request longer than regs::MAX or with handles: left
+    /// at the end, BufferTooSmall, for a channel_receive. The answer wakes
+    /// its caller as channel_reply_receive's does (K199, the direct
+    /// switch); the request taken lends its sender's priority (K65).
+    pub const CHANNEL_REPLY_RECEIVE_REGS: u64 = 113;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -982,7 +1022,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = PORT_REPLY_RECEIVE;
+    pub const LAST: u64 = CHANNEL_REPLY_RECEIVE_REGS;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -3046,6 +3086,97 @@ pub const CALL_REPLY_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 /// channel_call's, and the word the kernel writes 0 to if the answer was
 /// not sent.
 pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
+/// Register messages (K251, k251-regs-1): channel_call_regs and
+/// channel_reply_receive_regs carry a message of at most MAX bytes in
+/// WORDS registers, both ways, with no memory read or written. The
+/// registers are the system call's arguments 2 to 6 (argument 1 is the
+/// handle) - written back by the kernel on the way out:
+///
+/// ```text
+///              length   w0    w1    w2    w3     (in and out)
+///   x86_64     RSI      RDX   R10   R8    R9
+///   AArch64    x1       x2    x3    x4    x5
+///   RISC-V 64  a1       a2    a3    a4    a5
+///   LoongArch  a1       a2    a3    a4    a5
+/// ```
+///
+/// Byte i of a message is byte i % 8 (the lowest first) of word i / 8:
+/// the same bytes a little-endian CPU has in memory, so a message sent in
+/// registers and received into a buffer (or the other way) is the same
+/// message.
+pub mod regs {
+    /// Registers of message.
+    pub const WORDS: usize = 4;
+    /// The longest message in them, in bytes.
+    pub const MAX: u64 = WORDS as u64 * 8;
+    /// channel_reply_receive_regs's length for no answer: only the wait.
+    pub const NO_ANSWER: u64 = u64::MAX;
+    /// In the length's register on the way out: the message went (or,
+    /// for channel_reply_receive_regs, there was none to send).
+    pub const SENT: u64 = 1;
+    /// In the length's register on the way out: it did not; its error is
+    /// the call's, and nothing was waited for.
+    pub const NOT_SENT: u64 = 0;
+
+    /// `bytes` (at most MAX of them; any more are not taken) as the
+    /// registers carry them; the bytes past the message are 0.
+    pub fn pack(bytes: &[u8]) -> [u64; WORDS] {
+        let mut words = [0u64; WORDS];
+        for (i, &byte) in bytes.iter().take(MAX as usize).enumerate() {
+            words[i / 8] |= u64::from(byte) << (8 * (i % 8));
+        }
+        words
+    }
+
+    /// The first `length` bytes the registers carry, into `out`; how
+    /// many were written (`length`, at most MAX and `out`'s length).
+    pub fn unpack(words: &[u64; WORDS], length: u64, out: &mut [u8]) -> usize {
+        let n = (length.min(MAX) as usize).min(out.len());
+        for (i, byte) in out[..n].iter_mut().enumerate() {
+            *byte = (words[i / 8] >> (8 * (i % 8))) as u8;
+        }
+        n
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bytes_go_in_as_a_little_endian_cpu_has_them_in_memory() {
+            let bytes: [u8; 32] = core::array::from_fn(|i| i as u8 + 1);
+            let words = pack(&bytes);
+            for (n, word) in words.iter().enumerate() {
+                assert_eq!(word.to_le_bytes(), bytes[n * 8..n * 8 + 8]);
+            }
+            assert_eq!(pack(&[0xab]), [0xab, 0, 0, 0]);
+            assert_eq!(pack(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), [0x0807_0605_0403_0201, 9, 0, 0]);
+        }
+
+        #[test]
+        fn a_message_comes_out_as_it_went_in_and_no_further() {
+            for length in 0..=MAX as usize {
+                let bytes: [u8; 32] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+                let words = pack(&bytes[..length]);
+                // Nothing past the message.
+                let mut all = [0u8; 32];
+                unpack(&words, MAX, &mut all);
+                assert_eq!(&all[..length], &bytes[..length]);
+                assert!(all[length..].iter().all(|&b| b == 0), "length {length}");
+                let mut out = [0xeeu8; 40];
+                assert_eq!(unpack(&words, length as u64, &mut out), length);
+                assert_eq!(&out[..length], &bytes[..length]);
+                assert!(out[length..].iter().all(|&b| b == 0xee), "written past {length}");
+            }
+            // Never more than MAX, nor than `out` holds.
+            let mut short = [0u8; 3];
+            assert_eq!(unpack(&[u64::MAX; WORDS], 100, &mut short), 3);
+            let mut long = [0u8; 64];
+            assert_eq!(unpack(&[u64::MAX; WORDS], 100, &mut long), 32);
+            assert_eq!(pack(&[0xff; 40]), [u64::MAX; WORDS]);
+        }
+    }
+}
 /// The u64s port_reply_receive's request is made of (K251,
 /// k251-port-1): `port_request` names them.
 pub const PORT_REPLY_RECEIVE_REQUEST_WORDS: usize = 12;
