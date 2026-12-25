@@ -4331,6 +4331,102 @@ pub mod device {
     /// window, and on a device handle: a device's own handle writes no
     /// configuration space (its driver's registers are its BARs). 14.
     pub const CONFIG_WRITE: u64 = 14;
+    /// A platform device (platform-dev-1, K220/K76; MaK-WSL's 589): a
+    /// device the firmware names but no bus can be asked about - an
+    /// AMD laptop's GPIO and I2C controllers, which only the AML
+    /// describes, or a device-tree board's own devices (a PL061). Asked
+    /// only of a **platform handle** (`Object::Platform`, offered to init
+    /// as "platform"; init gives a copy to power alone, and keeps its own
+    /// for the device table's `dt` rows), never of a device handle: a
+    /// driver gets only the device that results, never the ask.
+    ///
+    /// `argument`:
+    /// - on a machine with a device tree, the node's number from its
+    ///   "dtnode" message (`DtNodeInfo::node`): the kernel takes the
+    ///   range and the interrupt from its own reading of the tree, so the
+    ///   asker names a node, never an address. `PLATFORM_ACPI` there is
+    ///   AccessDenied.
+    /// - on a PC, `PLATFORM_ACPI`, and `out` holds a `PlatformAsk`: the
+    ///   range and the interrupt power read from the AML's `_CRS`. A node
+    ///   number there is NotFound (a PC sends no "dtnode").
+    ///
+    /// Refused with AccessDenied (each said in the log):
+    /// - a range not page-aligned (power rounds a controller's range out
+    ///   to whole pages before asking; its driver adds the offset);
+    /// - any page the firmware's map calls usable memory (or ACPI's
+    ///   reclaimable and NVS memory, which the kernel maps as memory),
+    ///   and the kernel's own pages;
+    /// - a page overlapping a PCI BAR, another platform grant, the TPM's
+    ///   page, an Intel display's OpRegion, the interrupt controllers'
+    ///   own frames (LAPIC, I/O APIC; GIC, ITS, v2m; PLIC, APLIC,
+    ///   IMSIC), or a device the kernel drives itself (its serial port,
+    ///   clock, fw_cfg, IOMMU, a PCI host's windows);
+    /// - an interrupt another holder has (a line already routed, a PCI
+    ///   function's route, another grant's, a virtio place's), or one
+    ///   of the kernel's: the timer's, the IPIs', the GIC's maintenance
+    ///   and every private line (0-31 on a GIC); the PC's ISA 0, 1, 4,
+    ///   12 and 2;
+    /// InvalidArgument for a malformed ask (no size, wrapping, more than
+    /// PLATFORM_SIZE_MAX, an interrupt no controller has).
+    ///
+    /// Asked again with the same node, or the very same range and
+    /// interrupt: the same device (a restarted init or power). The answer
+    /// is a device handle shaped like a PCI one's: BAR 0 its registers
+    /// (mapped uncached, whole pages; `Bar::base` the first page),
+    /// INTERRUPT(WIRED, 0) its line with the trigger and polarity asked
+    /// (through the same wiring as ROUTE's, on the PC), COHERENT 1. No
+    /// DMA, DMA_MAP, DMA_PIECES or BUS_MASTER (NotFound): a platform
+    /// device has no PCI requester ID, so no IOMMU domain could confine
+    /// it - K221's journal lists the drivers that never DMA, and these
+    /// are among them. 20: main ends at 14, TheJat-WSL's k172 took 15-18
+    /// and MaK-WSL's k217 OPREGION 19 (mail 589).
+    pub const PLATFORM: u64 = 20;
+    /// PLATFORM's argument on a PC: the ask is a `PlatformAsk` at `out`.
+    pub const PLATFORM_ACPI: u64 = u64::MAX;
+    /// The largest platform range: 16 MiB. A GPIO or I2C controller has
+    /// a page or a few; anything bigger is not a controller's registers.
+    pub const PLATFORM_SIZE_MAX: u64 = 16 << 20;
+
+    /// PLATFORM's ask on a PC: the registers, whole pages, and the
+    /// interrupt (`route(gsi, level, active_low)`, or `NO_ROUTE`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct PlatformAsk {
+        pub start: u64,
+        pub size: u64,
+        pub route: u64,
+    }
+
+    /// A `PlatformAsk` without an interrupt: its driver polls.
+    pub const NO_ROUTE: u64 = u64::MAX;
+
+    impl PlatformAsk {
+        pub const SIZE: usize = 24;
+
+        pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+            let mut b = [0; Self::SIZE];
+            b[0..8].copy_from_slice(&self.start.to_le_bytes());
+            b[8..16].copy_from_slice(&self.size.to_le_bytes());
+            b[16..24].copy_from_slice(&self.route.to_le_bytes());
+            b
+        }
+
+        pub fn from_bytes(b: &[u8]) -> Option<PlatformAsk> {
+            if b.len() != Self::SIZE {
+                return None;
+            }
+            let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
+            Some(PlatformAsk { start: u64_at(0), size: u64_at(8), route: u64_at(16) })
+        }
+
+        /// The interrupt asked for: (gsi, level, active_low), None for
+        /// none, Err for bits `route_of` does not read.
+        pub fn interrupt(&self) -> Result<Option<(u32, bool, bool)>, ()> {
+            match self.route {
+                NO_ROUTE => Ok(None),
+                route => route_of(route).map(Some).ok_or(()),
+            }
+        }
+    }
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -4607,6 +4703,16 @@ pub mod power {
     /// descriptor register, GPIO pin and the controller's SCL counts; a
     /// count of 0 where there are none (or no ACPI).
     pub const I2C_HID: u8 = 14;
+    /// To power, number 17 (platform-dev-1): "which controllers only the
+    /// AML describes were you granted?" - PLATFORM_DEVICES alone, with
+    /// one handle, the answer's channel (on "power.watch", as I2C_HID).
+    /// The answer: a message per controller power asked the kernel for
+    /// and was given (device::PLATFORM) - `devices::acpi_pins::Granted`'s
+    /// bytes in idl/power.idl's PlatformDevice - each with a copy of its
+    /// device handle; then the channel is closed. For the gpio driver
+    /// (GPIO controllers) and i2chid (AMD's I2C controllers). 17: 15 and
+    /// 16 are m7-power-1's THERMAL and SAVINGS.
+    pub const PLATFORM_DEVICES: u8 = 17;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
@@ -4819,6 +4925,71 @@ impl PowerInfo {
 /// the memory its registers are in, DMA memory and, if `interrupt`,
 /// its interrupt.
 ///
+/// One device-tree node that is not virtio's (platform-dev-1): what the
+/// kernel sends init as a "dtnode" message, this then the node's
+/// `compatible` bytes as the tree holds them (NUL-ended strings, the
+/// most particular first; whole strings only, at most
+/// DT_COMPATIBLE_MAX). No handle comes with it: init asks the platform
+/// handle (abi::device::PLATFORM) for node `node`, if a `dt` row of the
+/// device table names it. A message kind of its own, not a wider "mmio":
+/// old inits keep reading "mmio" unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DtNodeInfo {
+    /// Its number, for PLATFORM: its place among the nodes sent.
+    pub node: u32,
+    /// DT_* flags.
+    pub flags: u32,
+    /// Its interrupt, in the controller's numbering (a GIC's INTID, a
+    /// PLIC's source), if DT_INTERRUPT.
+    pub interrupt: u32,
+    /// Its first `reg` range, as the tree says it (not rounded).
+    pub registers: u64,
+    pub registers_size: u64,
+}
+
+/// The node names an interrupt.
+pub const DT_INTERRUPT: u32 = 1;
+/// ... signalled by an edge (else a level).
+pub const DT_EDGE: u32 = 2;
+/// ... active low, or a falling edge (else high, or rising).
+pub const DT_ACTIVE_LOW: u32 = 4;
+/// The kernel drives it itself, or its range or line is one PLATFORM
+/// refuses (its serial port, its clock, an interrupt controller's
+/// frame): listed, never granted.
+pub const DT_KERNELS: u32 = 8;
+/// The most `compatible` bytes a "dtnode" carries: what fits init's
+/// message buffer (8 + COMMAND_LINE_MAX) after "dtnode" and the header.
+pub const DT_COMPATIBLE_MAX: usize = 96;
+
+impl DtNodeInfo {
+    pub const SIZE: usize = 28;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0; Self::SIZE];
+        b[0..4].copy_from_slice(&self.node.to_le_bytes());
+        b[4..8].copy_from_slice(&self.flags.to_le_bytes());
+        b[8..12].copy_from_slice(&self.interrupt.to_le_bytes());
+        b[12..20].copy_from_slice(&self.registers.to_le_bytes());
+        b[20..28].copy_from_slice(&self.registers_size.to_le_bytes());
+        b
+    }
+
+    /// The description and the compatible bytes after it; None if
+    /// shorter than the header or the compatible part is longer than
+    /// DT_COMPATIBLE_MAX.
+    pub fn from_bytes(b: &[u8]) -> Option<(DtNodeInfo, &[u8])> {
+        if b.len() < Self::SIZE || b.len() - Self::SIZE > DT_COMPATIBLE_MAX {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or([0; 4]));
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
+        let info = DtNodeInfo { node: u32_at(0), flags: u32_at(4), interrupt: u32_at(8), registers: u64_at(12), registers_size: u64_at(20) };
+        Some((info, &b[Self::SIZE..]))
+    }
+}
+
+const _: () = assert!(6 + DtNodeInfo::SIZE + DT_COMPATIBLE_MAX <= 8 + COMMAND_LINE_MAX);
+
 /// A different length from `PciDeviceInfo`, on purpose: a driver that
 /// can be given either tells them apart by that alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7091,6 +7262,27 @@ mod tests {
         assert_eq!(config_write_of(config_write(0x60, 1, 0x100)), None, "a value wider than a byte");
         assert_eq!(config_write_of(config_write(0x60, 3, 0)), None, "width 3");
         assert_eq!(config_write_of(config_write(0x60, 1, 0) | 1 << 24), None, "bits 24-31");
+    }
+
+    #[test]
+    fn a_platform_ask_and_a_device_tree_node_go_and_come_back() {
+        use crate::device::{route, PlatformAsk, NO_ROUTE, PLATFORM};
+        use crate::{DtNodeInfo, DT_COMPATIBLE_MAX, DT_INTERRUPT};
+        assert_eq!(PLATFORM, 20, "15-18 are k172's, 19 OPREGION's (mail 589)");
+        let ask = PlatformAsk { start: 0xFED8_1000, size: 0x1000, route: route(7, true, true) };
+        assert_eq!(PlatformAsk::from_bytes(&ask.to_bytes()), Some(ask));
+        assert_eq!(ask.interrupt(), Ok(Some((7, true, true))));
+        assert_eq!(PlatformAsk { route: NO_ROUTE, ..ask }.interrupt(), Ok(None));
+        assert_eq!(PlatformAsk { route: 1 << 40, ..ask }.interrupt(), Err(()), "bits route_of does not read");
+        assert_eq!(PlatformAsk::from_bytes(&[0; 23]), None);
+        let node = DtNodeInfo { node: 3, flags: DT_INTERRUPT, interrupt: 39, registers: 0x903_0000, registers_size: 0x1000 };
+        let mut bytes = node.to_bytes().to_vec();
+        bytes.extend_from_slice(b"arm,pl061\0arm,primecell\0");
+        assert_eq!(DtNodeInfo::from_bytes(&bytes), Some((node, &b"arm,pl061\0arm,primecell\0"[..])));
+        assert_eq!(DtNodeInfo::from_bytes(&bytes[..27]), None, "short of the header");
+        let mut long = node.to_bytes().to_vec();
+        long.extend_from_slice(&[b'a'; DT_COMPATIBLE_MAX + 1]);
+        assert_eq!(DtNodeInfo::from_bytes(&long), None, "more compatible bytes than init's buffer holds");
     }
 
     #[test]

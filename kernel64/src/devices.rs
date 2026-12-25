@@ -282,6 +282,46 @@ fn size_bars(config: &mut Config, device: &pci::Device) -> [Option<Bar>; 6] {
 }
 
 /// A PCI device's address on the bus; None for any other device.
+/// Every memory BAR of every function handed out (platform-dev-1: a
+/// platform device's pages may overlap none).
+pub fn bar_ranges() -> Vec<core::ops::Range<u64>> {
+    BARS.lock()
+        .iter()
+        .flat_map(|(_, bars)| bars.iter().filter_map(|bar| match *bar {
+            Some(Bar::Memory { base, size, .. }) if size > 0 => Some(base..base.saturating_add(size)),
+            _ => None,
+        }))
+        .collect()
+}
+
+/// Each Intel display controller's OpRegion, the whole pages its ASLS
+/// (configuration 0xFC) points at - its driver's, never a platform
+/// device's (platform-dev-1; MaK-WSL's k217 OPREGION hands them out).
+/// None for an ASLS of 0 or all ones.
+pub fn opregions() -> Vec<core::ops::Range<u64>> {
+    const ASLS: u64 = 0xFC;
+    const SIZE: u64 = 0x2000;
+    let page = kernel64::memory::addr::PAGE_SIZE;
+    OFFERED
+        .lock()
+        .iter()
+        .filter(|(info, _)| info.vendor_id == kernel64::display::INTEL && info.class == 3)
+        .filter_map(|(info, _)| {
+            let address = Address { bus: info.bus, device: info.device, function: info.function };
+            match config_read(address, ASLS, 4) {
+                Ok(asls) if asls != 0 && asls != 0xFFFF_FFFF => Some((asls & !(page - 1))..(asls + SIZE).next_multiple_of(page)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether a function's pin was told to arrive at GSI `gsi` (ROUTE):
+/// that line is its, even before its driver asks (platform-dev-1).
+pub fn routed_to(gsi: u32) -> bool {
+    OFFERED.lock().iter().any(|(_, device)| device.route().is_some_and(|(at, _, _)| at == gsi))
+}
+
 fn pci_address(device: &Device) -> Option<Address> {
     #[allow(unreachable_patterns)] // a PC has no other kind
     match device.bus {
@@ -509,6 +549,11 @@ pub fn interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static inte
         op::WIRED if index == 0 => {
             let pin = config.read8(address, pci::INTERRUPT_PIN);
             match (device.route(), pin) {
+                // A platform device's line (platform-dev-1) is its alone.
+                (Some((gsi, _, _)), _) if crate::platform_devices::holds_line(gsi) => {
+                    kprintln!("[pci] {address}: GSI {gsi} is a platform device's - not wired");
+                    None
+                }
                 (Some((gsi, level, active_low)), 1..=4) => {
                     let line = crate::arch::wire_pci(gsi, level, active_low);
                     if line.is_some() {

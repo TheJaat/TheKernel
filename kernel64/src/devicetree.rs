@@ -1304,6 +1304,129 @@ impl<'a> Machine<'a> {
     }
 }
 
+/// A device-tree node that is not virtio's, with registers
+/// (platform-dev-1): what the kernel sends init as a "dtnode", and what
+/// abi::device::PLATFORM grants by its number - the range and the line
+/// are this reading of the tree, never the asker's word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformNode {
+    /// Its `compatible` bytes as the tree holds them, whole strings
+    /// only, up to abi::DT_COMPATIBLE_MAX.
+    pub compatible: [u8; abi::DT_COMPATIBLE_MAX],
+    pub compatible_len: usize,
+    /// Its first `reg` range (a second, as a flash's second bank, is
+    /// not offered).
+    pub registers: Range,
+    /// Its first interrupt: the controller's number, whether an edge,
+    /// whether active low (or falling). None if it names none, or names
+    /// one of another interrupt parent than the machine's controller (a
+    /// GPIO controller's pin: not a line the kernel wires).
+    pub interrupt: Option<(u32, bool, bool)>,
+    /// A device the kernel drives itself or an interrupt controller's
+    /// part, by its compatible names (`KERNELS_COMPATIBLE`): listed, never
+    /// granted.
+    pub kernels: bool,
+}
+
+impl PlatformNode {
+    pub fn compatible(&self) -> &[u8] {
+        &self.compatible[..self.compatible_len]
+    }
+
+    /// Its most particular name, for the log.
+    pub fn name(&self) -> &str {
+        self.compatible().split(|&b| b == 0).next().and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("?")
+    }
+}
+
+/// What the kernel drives itself, or is an interrupt controller's or an
+/// IOMMU's, or a bus's: never a platform device's. The range checks
+/// (`platform_check`) catch the same through the machine's own record;
+/// these names catch them in the list init is sent, before it asks.
+pub const KERNELS_COMPATIBLE: &[&str] = &[
+    "arm,pl011",
+    "ns16550a",
+    "ns16550",
+    "ns16450",
+    "snps,dw-apb-uart",
+    "arm,pl031",
+    "google,goldfish-rtc",
+    "qemu,fw-cfg-mmio",
+    "sifive,test0",
+    "arm,cortex-a15-gic",
+    "arm,gic-400",
+    "arm,gic-v3",
+    "arm,gic-v2m-frame",
+    "arm,gic-v3-its",
+    "arm,smmu-v3",
+    "riscv,iommu",
+    "riscv,plic0",
+    "sifive,plic-1.0.0",
+    "riscv,imsics",
+    "riscv,aplic",
+    "riscv,clint0",
+    "sifive,clint0",
+    "pci-host-ecam-generic",
+    "arm,armv8-timer",
+    "arm,armv7-timer",
+    "syscon",
+];
+
+/// A node's first interrupt with its polarity (platform-dev-1): as
+/// `node_interrupt`, and whether it is active low or a falling edge -
+/// a GIC's and an APLIC's flags 2 and 8 (Linux's IRQ_TYPE_EDGE_FALLING,
+/// IRQ_TYPE_LEVEL_LOW). A PLIC's single cell is a level, high.
+fn node_line(node: &Node<'_>) -> Option<(u32, bool, bool)> {
+    let (number, edge) = node_interrupt(node)?;
+    let mut numbers = node.numbers("interrupts");
+    let flags = match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(_), Some(_), Some(flags)) => flags,
+        (Some(_), Some(flags), None) => flags,
+        _ => 0,
+    };
+    Some((number, edge, flags & (2 | 8) != 0))
+}
+
+impl<'a> Tree<'a> {
+    /// Every enabled node with a `compatible` and a `reg` the CPU can
+    /// use as it stands, that is not virtio's ("virtio,mmio": the `mmio`
+    /// messages) nor memory, in the tree's order (platform-dev-1).
+    pub fn platform_nodes(&self) -> impl Iterator<Item = PlatformNode> + 'a {
+        // The machine's interrupt parent, from the root: a node naming
+        // another (a GPIO controller's pins, as gpio-keys does) has no
+        // line this kernel wires.
+        let parent = self.root().and_then(|root| root.number("interrupt-parent"));
+        self.nodes().filter_map(move |node| {
+            if node.depth == 0 || !node.direct || !node.enabled() || node.base_name() == "memory" {
+                return None;
+            }
+            let compatible = node.property("compatible")?;
+            if node.is_compatible("virtio,mmio") {
+                return None;
+            }
+            let registers = node.reg().next().filter(|range| range.size > 0)?;
+            // Whole strings that fit: a cut one could name another device.
+            let mut kept = [0u8; abi::DT_COMPATIBLE_MAX];
+            let mut len = 0;
+            for name in compatible.split_inclusive(|&b| b == 0) {
+                if len + name.len() > kept.len() || name.last() != Some(&0) {
+                    break;
+                }
+                kept[len..len + name.len()].copy_from_slice(name);
+                len += name.len();
+            }
+            let own_parent = node.number("interrupt-parent");
+            let interrupt = match (own_parent, parent) {
+                (Some(own), Some(machine)) if own != machine => None,
+                (Some(_), None) => None,
+                _ => node_line(&node),
+            };
+            let kernels = KERNELS_COMPATIBLE.iter().any(|name| node.is_compatible(name));
+            Some(PlatformNode { compatible: kept, compatible_len: len, registers, interrupt, kernels })
+        })
+    }
+}
+
 #[cfg(test)]
 /// Crate-visible for its `Builder`: bootseed.rs's tests make trees too.
 pub(crate) mod tests {
@@ -1549,6 +1672,88 @@ pub(crate) mod tests {
             .end()
             .end()
             .blob()
+    }
+
+    /// QEMU virt's own devices, as its tree has them (platform-dev-1):
+    /// the PL061 is offered with its line, the PL031 and PL011 are the
+    /// kernel's, a virtio place and gpio-keys (no reg) are not listed,
+    /// a disabled node neither, a node under a GPIO controller has no
+    /// line, a too-long compatible keeps its whole strings.
+    #[test]
+    fn the_platform_nodes_are_listed_with_their_lines() {
+        let long = ["a,first-name-that-is-quite-long-indeed-0123456789", "b,second-name-that-does-not-fit-anymore-012345"];
+        let blob = Builder::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .cells("interrupt-parent", &[0x8002])
+            .begin("memory@40000000")
+            .text("device_type", &["memory"])
+            .text("compatible", &["memory"])
+            .cells("reg", &[0, 0x4000_0000, 0, 0x1000_0000])
+            .end()
+            .begin("pl011@9000000")
+            .text("compatible", &["arm,pl011", "arm,primecell"])
+            .cells("reg", &[0, 0x900_0000, 0, 0x1000])
+            .cells("interrupts", &[0, 1, 4])
+            .end()
+            .begin("pl031@9010000")
+            .text("compatible", &["arm,pl031", "arm,primecell"])
+            .cells("reg", &[0, 0x901_0000, 0, 0x1000])
+            .cells("interrupts", &[0, 2, 4])
+            .end()
+            .begin("pl061@9030000")
+            .cells("phandle", &[0x8004])
+            .text("compatible", &["arm,pl061", "arm,primecell"])
+            .cells("reg", &[0, 0x903_0000, 0, 0x1000])
+            .cells("interrupts", &[0, 7, 4])
+            .end()
+            .begin("gpio-keys")
+            .text("compatible", &["gpio-keys"])
+            .end()
+            .begin("low@a000000")
+            .text("compatible", &["test,low"])
+            .cells("reg", &[0, 0xA00_0000, 0, 0x200])
+            .cells("interrupts", &[0, 9, 8])
+            .end()
+            .begin("pinned@b000000")
+            .text("compatible", &["test,pinned"])
+            .cells("reg", &[0, 0xB00_0000, 0, 0x1000])
+            .cells("interrupt-parent", &[0x8004])
+            .cells("interrupts", &[3, 1])
+            .end()
+            .begin("off@c000000")
+            .text("compatible", &["test,off"])
+            .text("status", &["disabled"])
+            .cells("reg", &[0, 0xC00_0000, 0, 0x1000])
+            .end()
+            .begin("long@d000000")
+            .text("compatible", &long)
+            .cells("reg", &[0, 0xD00_0000, 0, 0x1000])
+            .end()
+            .begin("virtio_mmio@a003e00")
+            .text("compatible", &["virtio,mmio"])
+            .cells("reg", &[0, 0xA00_3E00, 0, 0x200])
+            .cells("interrupts", &[0, 47, 1])
+            .end()
+            .end()
+            .blob();
+        let tree = Tree::new(&blob).unwrap();
+        let nodes: Vec<PlatformNode> = tree.platform_nodes().collect();
+        let seen: Vec<(&str, u64, Option<(u32, bool, bool)>, bool)> = nodes.iter().map(|n| (n.name(), n.registers.start, n.interrupt, n.kernels)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("arm,pl011", 0x900_0000, Some((33, false, false)), true),
+                ("arm,pl031", 0x901_0000, Some((34, false, false)), true),
+                ("arm,pl061", 0x903_0000, Some((39, false, false)), false),
+                ("test,low", 0xA00_0000, Some((41, false, true)), false),
+                ("test,pinned", 0xB00_0000, None, false),
+                ("a,first-name-that-is-quite-long-indeed-0123456789", 0xD00_0000, None, false),
+            ]
+        );
+        assert_eq!(nodes[2].compatible(), b"arm,pl061\0arm,primecell\0");
+        assert_eq!(nodes[5].compatible(), alloc::format!("{}\0", long[0]).as_bytes(), "whole strings that fit, no cut one");
     }
 
     #[test]

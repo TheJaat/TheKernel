@@ -45,8 +45,12 @@ pub enum Bus {
     /// A place in memory a firmware table describes, its registers and
     /// nothing else (tpmd-1: the TPM's TIS page, from ACPI's TPM2 -
     /// kernel64::tpm2 checks it is the PC's TPM range): one BAR, no
-    /// interrupt, no DMA, no bus mastering, no configuration space.
-    Fixed { start: u64, size: u64 },
+    /// DMA, no bus mastering, no configuration space. A platform device
+    /// (abi::device::PLATFORM, platform-dev-1: an ACPI-only controller,
+    /// a tree's node; platform_devices.rs) is one too, with the wired
+    /// line it was granted with, if any: INTERRUPT(WIRED, 0) gives it.
+    /// The TPM's has none (its driver polls).
+    Fixed { start: u64, size: u64, interrupt: Option<kernel64::platform_check::Line> },
 }
 
 /// One device, as handed out.
@@ -499,6 +503,8 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             let window = Arc::clone(window);
             return window_call(&process, &window, which, argument);
         }
+        // The platform handle (platform-dev-1): PLATFORM alone.
+        Object::Platform => return crate::platform_devices::call(&process, which, argument, out),
         _ => return Err(Error::WrongType),
     };
     if process.handles.lock().room() == 0
@@ -594,6 +600,9 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         // A device's own handle writes no configuration space: only a
         // window does.
         op::CONFIG_WRITE => Err(Error::AccessDenied),
+        // Only a platform handle asks for platform devices: a device's
+        // own handle never does (platform-dev-1).
+        op::PLATFORM => Err(Error::AccessDenied),
         op::ROUTE => match device.bus {
             Bus::Pci(_) => device.set_route(argument).map(|()| 0),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -620,7 +629,7 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::bar(device, n),
         // Its registers, uncached: BAR 0 only.
-        Bus::Fixed { start, size } if n == 0 => {
+        Bus::Fixed { start, size, .. } if n == 0 => {
             let registers = MemoryObject::device(start, size, kernel64::paging::Flags::NO_CACHE | kernel64::paging::Flags::WRITE_THROUGH);
             Ok((Object::Memory(Arc::new(registers)), Bar { base: start, size, io: false }))
         }
@@ -633,7 +642,8 @@ fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static Inte
         Bus::Pci(_) => crate::devices::interrupt(device, kind, index),
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
-        // No interrupt: its driver polls (tpm2::tis).
-        Bus::Fixed { .. } => Err(Error::NotFound),
+        // A platform device's line; none for the TPM, whose driver
+        // polls (tpm2::tis).
+        Bus::Fixed { .. } => crate::platform_devices::interrupt(device, kind, index),
     }
 }

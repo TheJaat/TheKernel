@@ -489,6 +489,9 @@ pub fn init(memory: &BootMemory) {
 
     let layout = kernel_layout();
     let kernel = mmu::kernel_physical(layout.text.start)..mmu::kernel_physical(layout.data.end);
+    // Memory and the kernel's image: never a platform device's
+    // (platform-dev-1).
+    crate::platform_devices::note_memory(regions, kernel.clone());
     // Everything that is not free, whatever kind of region it is in:
     // what the caller listed, the kernel, and whatever the map calls
     // by any name but "usable".

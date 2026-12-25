@@ -137,6 +137,8 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
     pic::disable();
 
     let local = mm::map_mmio(madt.local_apic_address, 4096);
+    // Never a platform device's (platform-dev-1): the controllers' frames.
+    crate::platform_devices::note_controller(madt.local_apic_address & !0xFFF, 4096);
     // One mode for every CPU (`kernel64::smp::apic_mode`): the x2APIC
     // wherever the CPU has one (sched-27), with the ways back.
     use kernel64::smp::{ApicAsked, ApicMode, ApicWhy};
@@ -194,6 +196,7 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         let mut io_apics = IO_APICS.lock();
         for io in &madt.io_apics {
             let base = mm::map_mmio(io.address, 4096);
+            crate::platform_devices::note_controller(io.address & !0xFFF, 4096);
             let apic = apic::IoApic::new(base, io.id, io.gsi_base);
             report.io_apics.push((io.id, io.address, io.gsi_base, apic.inputs));
             io_apics.push(apic);
@@ -627,6 +630,18 @@ pub fn wire_gsi(gsi: u32, level: bool, active_low: bool) -> Option<&'static inte
     io.route(gsi, vector, polarity, trigger, cpu);
     io.set_masked(gsi, true);
     Some(line)
+}
+
+/// Whether an I/O APIC has input `gsi` (platform-dev-1: a platform
+/// device's line must be one).
+pub fn gsi_exists(gsi: u32) -> bool {
+    IO_APICS.lock().iter().any(|io| io.handles(gsi))
+}
+
+/// Where the MADT routes ISA IRQ `irq` (platform-dev-1: the timer's,
+/// the keyboard's, COM1's and the mouse's GSIs are the kernel's).
+pub fn isa_gsi(irq: u8) -> Option<u32> {
+    ISA_ROUTES.lock().get(usize::from(irq)).map(|route| route.gsi)
 }
 
 /// Switches I/O APIC input `gsi` off or on.

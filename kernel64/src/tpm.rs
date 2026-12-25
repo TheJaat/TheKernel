@@ -25,7 +25,9 @@ pub fn offer(to_init: &Object, rsdp: u64) {
             let mut message = b"tpm".to_vec();
             message.extend_from_slice(&info.to_bytes());
             // Coherent: it does no DMA, so nothing is to be kept coherent.
-            let device = Arc::new(Device::new(Bus::Fixed { start: base, size }, true));
+            let device = Arc::new(Device::new(Bus::Fixed { start: base, size, interrupt: None }, true));
+            // Never a platform device's too (platform-dev-1).
+            crate::platform_devices::note_tpm(base, size);
             match ipc::kernel_send(to_init, &message, alloc::vec![(Object::Device(device), Rights::ALL)]) {
                 Ok(()) => kprintln!("[tpm] a TPM 2.0 with the FIFO interface at {base:#x} (locality 0, {size:#x} bytes): handed to init"),
                 Err(error) => kprintln!("[tpm] could not hand it to init: {error:?}"),

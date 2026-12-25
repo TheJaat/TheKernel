@@ -74,6 +74,7 @@ mod process;
 mod signals;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 mod mmio_devices;
+mod platform_devices;
 #[cfg(target_arch = "riscv64")]
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
@@ -583,6 +584,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     kprintln!();
     let devices = mmio_devices::find(&machine);
     let handed = mmio_devices::hand_out(&devices);
+    // The tree's other devices and what the kernel keeps of it, for
+    // platform devices (platform-dev-1).
+    crate::platform_devices::note_tree(&machine, tree.as_ref().and_then(|tree| tree.as_ref().ok()));
     // A PCI Express bus, if the tree has one (K167): its functions go
     // to init as a PC's do.
     if let Some(host) = &machine.pci {
@@ -827,6 +831,9 @@ pub(crate) fn start_init(
             kprintln!("[iommu] translation on: each device reaches only the memory given to it");
         }
     }
+    // The tree's other nodes and the platform handle (platform-dev-1),
+    // once the BARs are known.
+    platform_devices::offer(&to_init);
     // The command line (K133's menu on AArch64), as the PC's kernel
     // gives it: init reads "recovery" from it.
     if let Some(line) = machine.command_line.get() {
@@ -1367,6 +1374,9 @@ fn start_init(info: &BootInfo) {
     power::offer(&to_init, info.acpi_rsdp);
     // The TPM, if ACPI's TPM2 says one is at the PC's place (tpmd-1).
     tpm::offer(&to_init, info.acpi_rsdp);
+    // The platform handle (platform-dev-1), after every fact it checks
+    // against - the BARs, the TPM - is known.
+    platform_devices::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);

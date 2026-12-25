@@ -73,6 +73,11 @@ pub enum Object {
     /// MEMORY_MARK_LINKED), which PROCESS_MAP_IMAGE asks of what it maps.
     /// Offered to init ("linker"), which gives it to imaged only.
     Linker,
+    /// The authority to ask for platform devices (abi::device::PLATFORM,
+    /// platform-dev-1): offered to init ("platform"), which gives a copy
+    /// to power alone and keeps its own for the device table's `dt`
+    /// rows. Asked through call::DEVICE; nothing else of it.
+    Platform,
     /// A process: lets its holder wait for it to end. A process holding
     /// a handle to itself would be a cycle - but a process's handles
     /// are all closed the moment it ends, which breaks it.

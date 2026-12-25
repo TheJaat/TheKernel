@@ -111,6 +111,9 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     kprintln!();
     let devices = crate::mmio_devices::find(&machine);
     let handed = crate::mmio_devices::hand_out(&devices);
+    // The tree's other devices and what the kernel keeps of it, for
+    // platform devices (platform-dev-1).
+    crate::platform_devices::note_tree(&machine, tree.as_ref().and_then(|tree| tree.as_ref().ok()));
     if let Some(host) = &machine.pci {
         kprintln!();
         arch::pci::init(host);
