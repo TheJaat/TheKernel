@@ -29,6 +29,15 @@
 #           after the checks of several CPUs (the other CPU sent its
 #           stopping NMI) - the panic's line and a backtrace through ebp's 4-byte
 #           records naming the function that panicked and kernel_main
+#   memory  (k175-8) two boots, `noinit hmem`, with 3 GiB and with 8 GiB:
+#           every MiB of the RAM counted, what the direct map does not hold
+#           as high memory; the kernel's checks of it (frames written,
+#           copied and zeroed through temporary mappings, the highest
+#           frame - above 4 GiB with 8 - written and read back); then
+#           copies of hmemcheck filling more than the direct map holds,
+#           every page checked. With KVM where /dev/kvm can be opened
+#           (I686_KVM=no for QEMU's own CPU); `-m 8G` asks the host for
+#           up to 5 GiB, so `hmem=7` caps the programs there
 set -eu
 
 KERNEL=$1
@@ -265,12 +274,83 @@ CHECK
     echo "i686-test: panic passed (the backtrace names panic_on_purpose and kernel_main)"
 }
 
+# memory_boot SIZE WANT: `-m SIZE`, `noinit hmem` (or `hmem=N`, WANT).
+memory_boot() {
+    size=$1
+    log=$OUT/memory-$size.log
+    rm -f "$log" "$log.text"
+    accel="-cpu qemu32"
+    if [ "${I686_KVM:-yes}" = yes ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        accel="-accel kvm -cpu host"
+    fi
+    # shellcheck disable=SC2086
+    qemu-system-i386 $accel -m "$size" -smp 2 -display none -serial stdio -no-reboot \
+        -append "noinit $2" -kernel "$KERNEL" < /dev/null > "$log" 2>&1 &
+    qemu=$!
+    # The machine switches itself off; a panic halts it, and is not
+    # waited out.
+    waited=0
+    while kill -0 $qemu 2>/dev/null && [ $waited -lt 900 ]; do
+        if grep -aq "KERNEL PANIC" "$log" 2>/dev/null; then
+            sleep 2
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    ended=yes
+    if kill -0 $qemu 2>/dev/null; then
+        ended=no
+        kill $qemu 2>/dev/null || true
+    fi
+    wait $qemu 2>/dev/null || true
+    tr -d '\r' < "$log" > "$log.text"
+    check_bad "$log.text" "memory $size" || { failed=1; return; }
+    if [ $ended = no ]; then
+        echo "i686-test: memory $size: QEMU did not end by itself - see $log"
+        failed=1
+        return
+    fi
+    if ! python3 - "$log.text" "$size" <<'CHECK'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+size = {"3G": 3072, "8G": 8192}[sys.argv[2]]
+m = re.search(r"\[boot\] (\d+) MiB usable", text)
+if not m or int(m.group(1)) < size - 2:
+    print(f"  not all {size} MiB counted: {m and m.group(0)}"); sys.exit(1)
+m = re.search(r"\[memory\] (\d+) MiB above low memory \(1280 MiB\): high memory", text)
+if not m or int(m.group(1)) < size - 1280 - 2:
+    print(f"  high memory not all there: {m and m.group(0)}"); sys.exit(1)
+if "left out" in text:
+    print("  memory left out"); sys.exit(1)
+m = re.search(r"top of memory: the highest free frame, at (0x[0-9a-f]+), written and read back, through temporary mappings", text)
+top = {"3G": 0xBFFFF000, "8G": 0x23FFFF000}[sys.argv[2]]
+if not m or int(m.group(1), 16) < top - (64 << 20):
+    print(f"  the top of memory not reached through temporary mappings: {m and m.group(0)}"); sys.exit(1)
+if "[selftest] high memory: 64 frames above the direct map" not in text:
+    print("  no high memory self-test"); sys.exit(1)
+m = re.search(r"\[selftest\] high memory: (\d+) hmemcheck processes of 640 MiB at once, .*all exited 0; (\d+) MiB in use at the most", text)
+if not m or int(m.group(2)) <= 1280:
+    print(f"  programs did not fill more than the direct map: {m and m.group(0)}"); sys.exit(1)
+if "[kernel] switching the machine off" not in text:
+    print("  not switched off"); sys.exit(1)
+CHECK
+    then
+        echo "i686-test: memory $size: FAILED - see $log"
+        failed=1
+        return
+    fi
+    echo "i686-test: memory $size passed ($accel): $(grep -o 'high memory: [0-9]* hmemcheck.*at the most' "$log.text")"
+}
+
 checks_boot
 init_boot
 panic_boot
 if [ -n "$DISK" ]; then
     disk_boot
 fi
+memory_boot 3G hmem
+memory_boot 8G hmem=7
 
 if [ $failed -ne 0 ]; then
     exit 1

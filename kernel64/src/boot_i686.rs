@@ -156,6 +156,12 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     selftest::ipc();
     selftest::files();
     selftest::kill();
+    // High memory with programs in it (k175-8): i686-test's memory
+    // boots, with 3 and 8 GiB.
+    // `hmem`: as many as fit; `hmem=N`: N at most.
+    if let Some(word) = loader.command_line().split(' ').find(|word| *word == "hmem" || word.starts_with("hmem=")) {
+        selftest::high_memory_programs(word.strip_prefix("hmem=").and_then(|n| n.parse().ok()));
+    }
 
     kprintln!();
     let words = || loader.command_line().split(' ');
@@ -216,8 +222,9 @@ fn start_init(command_line: &str, firmware: &Firmware, rsdp: u64) -> bool {
     }
     // Every PCI function (k175-7), as on x86_64: init picks the
     // drivers. No IOMMU on i686, so `enable` only opens the gate for
-    // bus mastering. DMA memory is the frame allocator's, all of it in
-    // low memory (below 1.25 GiB), so every device can reach it.
+    // bus mastering. DMA memory is the frame allocator's low memory
+    // (below 1.25 GiB; high memory is programs' pages only, k175-8), so
+    // every device can reach it.
     crate::devices::offer(&to_init);
     if crate::iommu::enable() {
         kprintln!("[iommu] translation on: each device reaches only the memory given to it");
@@ -358,7 +365,7 @@ fn read_loader(address: u32) -> Option<Loader> {
     }
     let low = W32.low_memory.unwrap_or(0);
     kprintln!(
-        "[boot] {} MiB usable; {} MiB of it in low memory (below {} MiB, k175-4), {} MiB above it, left out",
+        "[boot] {} MiB usable; {} MiB of it in low memory (below {} MiB, k175-4), {} MiB above it, high memory (k175-8)",
         usable / MIB,
         kept / MIB,
         low / MIB,

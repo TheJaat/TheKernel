@@ -388,16 +388,16 @@ impl Process {
                 physical = PhysAddr::new(frame.as_u64() + at % PAGE_SIZE);
                 copied = true;
             }
-            let there = phys_to_virt(physical).as_mut_ptr::<u8>();
-            // SAFETY: `chunk` bytes of one of the process's pages,
-            // through the direct map; the tables' lock keeps it mapped.
-            unsafe {
+            // SAFETY: `chunk` bytes of one of the process's pages, through
+            // the direct map or a temporary mapping (high memory, k175-8);
+            // the tables' lock keeps it mapped.
+            mm::with_page(physical, |there| unsafe {
                 if write {
                     core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), there, chunk);
                 } else {
                     core::ptr::copy_nonoverlapping(there, bytes[done..].as_mut_ptr(), chunk);
                 }
-            }
+            });
             at += chunk as u64;
         }
         drop(guard);
@@ -442,8 +442,8 @@ impl Process {
             uncharge();
             return Err(Error::OutOfMemory);
         };
-        // SAFETY: a fresh frame, through the direct map.
-        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        // A fresh frame, perhaps high memory (k175-8).
+        mm::zero_page(frame);
         let flags = Flags::USER | Flags::OWNED | Flags::WRITABLE | mm::no_execute();
         if tables.map(VirtAddr::new(at & !(PAGE_SIZE - 1)), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
             mm::with_frames(|frames| frames.free(frame));
@@ -463,14 +463,10 @@ impl Process {
         }
         let page = VirtAddr::new(at & !(PAGE_SIZE - 1));
         let copied = mm::with_frames(|frames| {
-            let frame = frames.allocate_for_program()?;
-            // SAFETY: a fresh frame and the shared one, through the direct
-            // map; nothing else refers to the fresh one yet.
-            unsafe {
-                phys_to_virt(frame)
-                    .as_mut_ptr::<u8>()
-                    .copy_from_nonoverlapping(phys_to_virt(shared.align_down(PAGE_SIZE)).as_ptr::<u8>(), PAGE_SIZE as usize)
-            };
+            let frame = frames.allocate_anywhere_for_program()?;
+            // A fresh frame and the shared one, either of them perhaps
+            // high memory (k175-8); nothing else refers to the fresh one.
+            mm::copy_page(shared.align_down(PAGE_SIZE), frame);
             tables.unmap(page);
             mmu::flush(page.as_u64());
             // The page's tables are there (it was mapped): this takes no
@@ -1727,16 +1723,21 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     if !tables.window_is_empty(VirtAddr::new(window)) || !process.charge_own(BIG / PAGE_SIZE) {
         return false;
     }
+    // High memory first (k175-8), as a program's single pages.
     let block = mm::with_frames(|frames| {
-        if frames.program_can_take(BIG_PAGE_FRAMES) { frames.allocate_block(BIG_PAGE_ORDER) } else { None }
+        frames.allocate_high_block(BIG_PAGE_ORDER).or_else(|| {
+            if frames.program_can_take(BIG_PAGE_FRAMES) { frames.allocate_block(BIG_PAGE_ORDER) } else { None }
+        })
     });
     let Some(block) = block else {
         process.uncharge_own(BIG / PAGE_SIZE);
         return false;
     };
-    // SAFETY: a fresh block, through the direct map. Zeroed, as every
-    // page a program is given.
-    unsafe { phys_to_virt(block).as_mut_ptr::<u8>().write_bytes(0, BIG as usize) };
+    // Zeroed, as every page a program is given - page by page, each
+    // through a temporary mapping where the block is high memory.
+    for page in 0..BIG_PAGE_FRAMES as u64 {
+        mm::zero_page(PhysAddr::new(block.as_u64() + page * PAGE_SIZE));
+    }
     if tables.map(VirtAddr::new(window), block, PageSize::Size2M, flags, &mut mm::LockedFrames).is_err() {
         mm::with_frames(|frames| frames.free_block(block, BIG_PAGE_ORDER));
         process.uncharge_own(BIG / PAGE_SIZE);
@@ -4072,15 +4073,17 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
                     let (s_phys, s_len) = sources[s];
                     let (t_phys, t_len) = targets[t];
                     let n = (s_len - s_off).min(t_len - t_off);
-                    let source = phys_to_virt(PhysAddr::new(s_phys + s_off as u64)).as_ptr::<u8>();
-                    let target = phys_to_virt(PhysAddr::new(t_phys + t_off as u64)).as_mut_ptr::<u8>();
                     // SAFETY: both pages are user memory of their processes
                     // (checked, never the kernel's), mapped while both
                     // processes' locks are held; read and written through
-                    // the direct map; different processes, so different
-                    // frames written than read unless they share memory,
-                    // which `copy` allows.
-                    unsafe { core::ptr::copy(source, target, n) };
+                    // the direct map or temporary mappings (k175-8: two
+                    // slots, two pointers); different processes, so
+                    // different frames written than read unless they share
+                    // memory, which `copy` allows (one frame in two slots
+                    // is still one frame).
+                    mm::with_page(PhysAddr::new(s_phys + s_off as u64), |source| {
+                        mm::with_page(PhysAddr::new(t_phys + t_off as u64), |target| unsafe { core::ptr::copy(source, target, n) })
+                    });
                     s_off += n;
                     t_off += n;
                     if s_off == s_len {
@@ -4117,10 +4120,11 @@ pub fn copy_from_user(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
     bytes.try_reserve_exact(length).map_err(|_| Error::OutOfMemory)?;
     with_user_pages(pointer, length as u64, false, |pieces| {
         for &(physical, length) in pieces {
-            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
             // SAFETY: the page is mapped (checked) and stays so while
-            // the locks are held; read through the direct map.
-            bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(source, length) });
+            // the locks are held; read through the direct map or a
+            // temporary mapping (k175-8). The room was reserved: nothing
+            // is allocated with the mapping held.
+            mm::with_page(PhysAddr::new(physical), |source| bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(source, length) }));
         }
     })?;
     Ok(bytes)
@@ -4139,11 +4143,10 @@ pub unsafe fn copy_from_user_to(pointer: u64, target: *mut u8, length: usize) ->
     with_user_pages(pointer, length as u64, false, |pieces| {
         let mut offset = 0;
         for &(physical, n) in pieces {
-            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
             // SAFETY: the source page is mapped for the program (checked)
             // and stays so while the locks are held; the target is the
             // caller's promise. `copy`: the two may be the same frame.
-            unsafe { core::ptr::copy(source, target.add(offset), n) };
+            mm::with_page(PhysAddr::new(physical), |source| unsafe { core::ptr::copy(source, target.add(offset), n) });
             offset += n;
         }
     })
@@ -4202,10 +4205,9 @@ pub fn copy_to_user(pointer: u64, bytes: &[u8]) -> Result<(), Error> {
     with_user_pages(pointer, bytes.len() as u64, true, |pieces| {
         let mut offset = 0;
         for &(physical, length) in pieces {
-            let target = phys_to_virt(PhysAddr::new(physical)).as_mut_ptr::<u8>();
             // SAFETY: as above, and the page is user memory - never the
             // kernel's own - so writing it cannot corrupt the kernel.
-            unsafe { target.copy_from_nonoverlapping(bytes[offset..].as_ptr(), length) };
+            mm::with_page(PhysAddr::new(physical), |target| unsafe { target.copy_from_nonoverlapping(bytes[offset..].as_ptr(), length) });
             offset += length;
         }
     })
@@ -4223,9 +4225,10 @@ fn with_user_word<R>(pointer: u64, write: bool, work: impl FnOnce(&core::sync::a
     }
     with_user_pages(pointer, 4, write, |pieces| {
         // SAFETY: an aligned u32 of user memory, mapped for this process
-        // - never the kernel's own - reached through the direct map, and
-        // kept mapped by the locks while `work` runs.
-        pieces.first().map(|&(physical, _)| work(unsafe { &*phys_to_virt(PhysAddr::new(physical)).as_ptr() }))
+        // - never the kernel's own - reached through the direct map or a
+        // temporary mapping (k175-8), and kept mapped by the locks while
+        // `work` runs.
+        pieces.first().map(|&(physical, _)| mm::with_page(PhysAddr::new(physical), |word| work(unsafe { &*word.cast() })))
     })?
     .ok_or(Error::BadAddress)
 }

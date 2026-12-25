@@ -118,7 +118,14 @@ pub fn physical_offset() -> u64 {
 }
 
 /// The virtual address at which the kernel can reach physical `address`.
+///
+/// On 32 bits only low memory has one (K175, k175-8): a frame of high
+/// memory is reached through `memory::windows`'s temporary mappings
+/// (the kernel's `mm::with_page`), and asking here for one is a bug - an
+/// address that would read some other memory - so it stops the kernel.
 pub fn phys_to_virt(address: PhysAddr) -> VirtAddr {
+    #[cfg(target_pointer_width = "32")]
+    assert!(super::windows::NATIVE.reaches(address.as_u64()), "phys_to_virt({:#x}): high memory has no direct mapping", address.as_u64());
     VirtAddr::new(address.as_u64().wrapping_add(physical_offset()))
 }
 

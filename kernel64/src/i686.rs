@@ -348,12 +348,13 @@ pub mod user {
 
 /// DMA on the 32-bit PC (k175-7): a PAE frame may be above 4 GiB, and
 /// a device that takes 32-bit addresses (most PCI devices, and every
-/// legacy virtio queue's 32-bit page number) cannot reach it. The frame
-/// allocator hands out only low memory (`W32.low_memory`, 1.25 GiB), so
-/// every frame it gives is reachable today; `reachable` is the check
-/// device.rs makes of each DMA run all the same, so that the day high
-/// memory is handed out (k175-8) a run above 4 GiB is refused, never
-/// given to a device to write somewhere else.
+/// legacy virtio queue's 32-bit page number) cannot reach it. DMA memory
+/// is a memory object's contiguous run or pieces, which the frame
+/// allocator takes from low memory only (`W32.low_memory`, 1.25 GiB) -
+/// high memory (k175-8) goes to programs' own pages, never to an object
+/// - so every DMA run is reachable; `reachable` is the check device.rs
+/// makes of each all the same, so that a run above 4 GiB is refused,
+/// never given to a device to write somewhere else.
 pub mod dma {
     use crate::memory::windows::W32;
 
