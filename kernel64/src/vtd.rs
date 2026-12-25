@@ -489,6 +489,74 @@ impl Fault {
     }
 }
 
+/// A device's own DMA memory, freed, kept out of its window for a while
+/// (k221-rest-2): [start, end) runs, each with the count of its driver
+/// ends (bus mastering switched off) at which it may go back.
+///
+/// Why: the memory was mapped one to one, so its device addresses are
+/// its physical ones, and the window is in the same addresses. The
+/// device itself may still hold them - an old ring's place - until a
+/// driver resets it. Bus mastering is off between drivers, but the next
+/// driver switches it on before it resets the device; had the window
+/// handed those addresses out meanwhile (a client's page, DMA_MAP), the
+/// device's stale writes would land in that page. Kept out until a whole
+/// driver has run after the free (it reset the device, and ended), the
+/// addresses can reach no client's page while the device remembers them.
+pub struct Held {
+    runs: Vec<(u64, u64, u64)>,
+}
+
+impl Held {
+    pub const fn new() -> Held {
+        Held { runs: Vec::new() }
+    }
+
+    /// Keeps [start, end) out until the driver-end count is `until`.
+    pub fn hold(&mut self, start: u64, end: u64, until: u64) {
+        if start < end {
+            self.runs.push((start, end, until));
+        }
+    }
+
+    /// [start, end) mapped one to one again (new DMA memory on the same
+    /// frames): no longer held, whatever part of it was - given back
+    /// later, it would put addresses in use into the window.
+    pub fn take_out(&mut self, start: u64, end: u64) {
+        let mut kept = Vec::with_capacity(self.runs.len() + 1);
+        for &(s, e, until) in &self.runs {
+            if e <= start || s >= end {
+                kept.push((s, e, until));
+                continue;
+            }
+            if s < start {
+                kept.push((s, start, until));
+            }
+            if e > end {
+                kept.push((end, e, until));
+            }
+        }
+        self.runs = kept;
+    }
+
+    /// The runs whose time has come at driver-end count `ends`, no
+    /// longer held: for the window.
+    pub fn release(&mut self, ends: u64) -> Vec<(u64, u64)> {
+        let free = self.runs.iter().filter(|r| r.2 <= ends).map(|r| (r.0, r.1)).collect();
+        self.runs.retain(|r| r.2 > ends);
+        free
+    }
+
+    pub fn held_bytes(&self) -> u64 {
+        self.runs.iter().map(|&(s, e, _)| e - s).sum()
+    }
+}
+
+impl Default for Held {
+    fn default() -> Held {
+        Held::new()
+    }
+}
+
 /// Where a device's own addresses for programs' memory go (K80): free
 /// runs, of pages, in a window. Taken first-fit, below the limit the
 /// device can reach; given back and merged.
@@ -1037,6 +1105,32 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), count, "no address handed out twice");
         assert_eq!(count as u64, (end - start) / 4096);
+    }
+
+    #[test]
+    fn freed_memory_is_held_until_a_whole_driver_has_run() {
+        let mut held = Held::new();
+        // Freed during driver 1 (no end yet): back at the second end.
+        held.hold(0x200_0000, 0x201_0000, 2);
+        held.hold(0x300_0000, 0x300_0000, 2);
+        assert_eq!(held.held_bytes(), 0x1_0000, "an empty run is not kept");
+        assert!(held.release(0).is_empty());
+        assert!(held.release(1).is_empty(), "the next driver has not ended yet");
+        assert_eq!(held.release(2), [(0x200_0000, 0x201_0000)]);
+        assert!(held.release(3).is_empty(), "released once");
+        // Mapped one to one again, in part: that part never comes back.
+        held.hold(0x400_0000, 0x404_0000, 5);
+        held.take_out(0x401_0000, 0x402_0000);
+        assert_eq!(held.release(5), [(0x400_0000, 0x401_0000), (0x402_0000, 0x404_0000)]);
+        held.hold(0x500_0000, 0x501_0000, 7);
+        held.take_out(0x4FF_0000, 0x502_0000);
+        assert_eq!(held.held_bytes(), 0);
+        assert!(held.release(u64::MAX).is_empty());
+        // Each its own time.
+        held.hold(0x600_0000, 0x601_0000, 8);
+        held.hold(0x700_0000, 0x701_0000, 9);
+        assert_eq!(held.release(8), [(0x600_0000, 0x601_0000)]);
+        assert_eq!(held.release(9), [(0x700_0000, 0x701_0000)]);
     }
 
     #[test]

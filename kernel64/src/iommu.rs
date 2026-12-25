@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use kernel64::iotables::{self, Format, Tables};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr};
 use kernel64::pci::Address;
-use kernel64::vtd::Window;
+use kernel64::vtd::{Held, Window};
 
 use crate::irqlock::IrqLock;
 use crate::mm;
@@ -224,6 +224,9 @@ struct Domain {
     id: u16,
     tables: Tables,
     window: Window,
+    /// Its own DMA memory freed, kept out of `window` until a whole
+    /// driver has run after (k221-rest-2, `Held`).
+    held: Held,
 }
 
 struct State {
@@ -420,7 +423,7 @@ pub fn attach(address: Address) -> bool {
     let coherent = state.units[unit].coherent();
     let Some(top) = table_pages(state.units[unit].top_pages(), coherent) else { return false };
     let tables = Tables { format: state.units[unit].format(), top, levels: state.units[unit].levels() };
-    let mut domain = Domain { address, unit, id: id as u16, tables, window: Window::new(WINDOW.0, WINDOW.1) };
+    let mut domain = Domain { address, unit, id: id as u16, tables, window: Window::new(WINDOW.0, WINDOW.1), held: Held::new() };
     let mut frames = Frames { coherent };
     let mut one_to_one = state.units[unit].reserved(address);
     one_to_one.extend(state.everyone.iter().map(|&page| (page, page + PAGE)));
@@ -482,26 +485,44 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
     if domain.tables.any_mapped(&Frames { coherent }, physical, pages) {
         return Own::Refused;
     }
-    domain.window.remove(physical, physical + pages * PAGE);
+    let end = physical + pages * PAGE;
+    domain.window.remove(physical, end);
+    // Frames freed earlier and held out of the window (k221-rest-2) are
+    // in use again: never given back from there.
+    domain.held.take_out(physical, end);
     if state.map_one_to_one(address, physical, pages) {
         return Own::Mapped;
     }
     // Some of it mapped before the unit's table memory ran out: taken
     // back whole (none of it was mapped before, checked above), so that
     // a refusal leaves nothing behind for the memory's grant to miss.
-    take_back_own(state, address, physical, pages);
+    take_back_own(state, address, physical, pages, None);
     Own::Refused
 }
 
-/// Takes back what `map_own` gave, as the memory goes (k221-rest-1:
-/// `Device::dma`'s and the screens' grants - only for memory `map_own`
-/// said `Own::Mapped` for): the device reaches those frames no more once this
-/// returns (flushed as `unmap` is), and the part of them inside the
-/// window is the window's again.
-pub fn unmap_own(address: Address, physical: u64, pages: u64) {
+/// Takes back what `map_own` mapped (`Own::Mapped`), as the memory goes
+/// (k221-rest-1: `Device::dma`'s and the screens' grants): the device
+/// reaches those frames no more once this returns (flushed as `unmap`
+/// is). The part of them inside the window goes back to it at once if
+/// `until` is None (the device never could reach them: bus mastering
+/// never on while they were mapped), else once the driver-end count is
+/// `until` (`release_held`, k221-rest-2).
+pub fn unmap_own(address: Address, physical: u64, pages: u64, until: Option<u64>) {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return };
-    take_back_own(state, address, physical, pages);
+    take_back_own(state, address, physical, pages, until);
+}
+
+/// Function `address`'s driver ended for the `ends`-th time (its bus
+/// mastering switched off): its freed DMA memory whose time has come
+/// goes back to its window (k221-rest-2).
+pub fn release_held(address: Address, ends: u64) {
+    let mut held = STATE.lock();
+    let Some(state) = held.as_mut() else { return };
+    let Some(domain) = state.domain(address) else { return };
+    for (start, end) in domain.held.release(ends) {
+        domain.window.give_own(start, end);
+    }
 }
 
 /// Where function `address`'s DMA to `at` goes, and whether it may write
@@ -517,13 +538,26 @@ pub fn translate(address: Address, at: u64) -> Option<Option<(u64, bool)>> {
     Some(domain.tables.translate(&Frames { coherent }, at))
 }
 
-fn take_back_own(state: &mut State, address: Address, physical: u64, pages: u64) {
+/// Bytes of function `address`'s freed DMA memory held out of its
+/// window now (k221-rest-2), and its window's free bytes. None if
+/// nothing translates it. For the selftests.
+pub fn held_and_free(address: Address) -> Option<(u64, u64)> {
+    let mut held = STATE.lock();
+    let domain = held.as_mut()?.domain(address)?;
+    Some((domain.held.held_bytes(), domain.window.free_bytes()))
+}
+
+fn take_back_own(state: &mut State, address: Address, physical: u64, pages: u64, until: Option<u64>) {
     let Some(domain) = state.domain(address) else { return };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, physical, pages);
     state.units[unit].flush(address, id);
     if let Some(domain) = state.domain(address) {
-        domain.window.give_own(physical, physical + pages * PAGE);
+        let end = physical + pages * PAGE;
+        match until {
+            None => domain.window.give_own(physical, end),
+            Some(until) => domain.held.hold(physical, end, until),
+        }
     }
 }
 

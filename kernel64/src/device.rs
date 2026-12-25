@@ -82,6 +82,8 @@ pub struct Device {
     /// Where its wired interrupt arrives, once told (K14, abi::device::
     /// ROUTE): the argument as given, with bit 63 set; 0 until then.
     route: AtomicU64,
+    /// Its drivers, counted by bus mastering on and off (k221-rest-2).
+    sessions: Arc<Sessions>,
 }
 
 /// A display controller's screens' hold on its device (K232): the
@@ -94,6 +96,8 @@ struct ScreensGrant {
     pages: u64,
     address: kernel64::pci::Address,
     runs: Vec<(u64, u64)>,
+    /// The device's drivers when it was made (k221-rest-2).
+    made: (Arc<Sessions>, (u64, u64)),
 }
 
 impl Drop for ScreensGrant {
@@ -102,8 +106,9 @@ impl Drop for ScreensGrant {
         // this returns), then the budget. On every architecture with an
         // IOMMU (k221-rest-1: this was the PC's only, from before the
         // SMMU and RISC-V's units shared `iommu`).
+        let until = self.made.0.held_until(self.made.1);
         for &(physical, run) in &self.runs {
-            crate::iommu::unmap_own(self.address, physical, run);
+            crate::iommu::unmap_own(self.address, physical, run, until);
         }
         self.budget.fetch_sub(self.pages, Ordering::AcqRel);
     }
@@ -127,6 +132,34 @@ struct DmaGrant {
     /// k221-rest-2: not when nothing translated it).
     address: Option<kernel64::pci::Address>,
     physical: u64,
+    /// The device's drivers when it was made (k221-rest-2).
+    made: (Arc<Sessions>, (u64, u64)),
+}
+
+/// How many times a device's bus mastering was switched on and off
+/// (k221-rest-2): its drivers, counted, for `iommu::Held` - how long its
+/// freed DMA memory's addresses stay out of its window.
+pub struct Sessions {
+    on: AtomicU64,
+    off: AtomicU64,
+}
+
+impl Sessions {
+    fn now(&self) -> (u64, u64) {
+        (self.on.load(Ordering::Acquire), self.off.load(Ordering::Acquire))
+    }
+
+    /// For memory made when the counts were `made`, freed now: None if
+    /// the device could never reach it (bus mastering off when it was
+    /// made and not switched on since) - its addresses go back to the
+    /// window at once; else the count of driver ends at which they may:
+    /// the one after next. The driver running now (or the next one, if
+    /// none runs) may still have the device hold them until it resets
+    /// it; the one after that has reset it, and ended.
+    fn held_until(&self, made: (u64, u64)) -> Option<u64> {
+        let now = self.now();
+        (made.0 != made.1 || now != made).then_some(now.1 + 2)
+    }
 }
 
 impl Drop for DmaGrant {
@@ -135,7 +168,7 @@ impl Drop for DmaGrant {
         // returns (the unit's cached translations flushed) it reaches
         // the frames no more, and only then are they freed.
         if let Some(address) = self.address {
-            crate::iommu::unmap_own(address, self.physical, self.pages);
+            crate::iommu::unmap_own(address, self.physical, self.pages, self.made.0.held_until(self.made.1));
         }
         self.budget.fetch_sub(self.pages, Ordering::AcqRel);
     }
@@ -160,6 +193,12 @@ impl Drop for BusMaster {
         let held = self.device.master.lock();
         if held.strong_count() == 0 {
             switch_bus_master(&self.device, false);
+            // A driver ended (k221-rest-2): freed DMA memory held for
+            // this long goes back to the window.
+            let ends = self.device.sessions.off.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Bus::Pci(address) = self.device.bus {
+                crate::iommu::release_held(address, ends);
+            }
         }
     }
 }
@@ -183,6 +222,7 @@ fn bus_master(device: &Arc<Device>) -> Result<Arc<BusMaster>, Error> {
     }
     let made = Arc::new(BusMaster { device: Arc::clone(device) });
     *held = Arc::downgrade(&made);
+    device.sessions.on.fetch_add(1, Ordering::AcqRel);
     switch_bus_master(device, true);
     Ok(made)
 }
@@ -224,6 +264,7 @@ impl Device {
             master: SpinLock::new(Weak::new()),
             driver: SpinLock::new(None),
             route: AtomicU64::new(0),
+            sessions: Arc::new(Sessions { on: AtomicU64::new(0), off: AtomicU64::new(0) }),
         }
     }
 
@@ -346,6 +387,7 @@ impl Device {
         // the budget given back by the grant, as the memory goes here.
         // (Only runs mapped for real are kept: with nothing translating
         // the device there is nothing to take back, k221-rest-2.)
+        let made = (Arc::clone(&self.sessions), self.sessions.now());
         let mut refused = false;
         for &(physical, run) in &runs {
             match if refused { crate::iommu::Own::Refused } else { map(address, physical, run) } {
@@ -354,7 +396,7 @@ impl Device {
                 crate::iommu::Own::Refused => refused = true,
             }
         }
-        memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held }));
+        memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held, made }));
         if refused {
             drop(memory);
             return Err(Error::OutOfMemory);
@@ -365,8 +407,9 @@ impl Device {
     /// A device's DMA memory in its IOMMU domain (k221-rest-2): mapped
     /// for it one to one, writable, while the memory lives; out of the
     /// domain, and its pages back in the budget, once freed
-    /// (`DmaGrant`); and a refused mapping gives no memory and keeps no
-    /// budget. Run once per PCI function a unit translates, before its
+    /// (`DmaGrant`); a refused mapping gives no memory and keeps no
+    /// budget; and its addresses held out of the window as long as the
+    /// device may remember them (`held_selftest`). Run once per PCI function a unit translates, before its
     /// driver has anything. Ok(false) if nothing translates it.
     pub fn dma_selftest(&self) -> Result<bool, &'static str> {
         let Bus::Pci(address) = self.bus else { return Ok(false) };
@@ -394,7 +437,46 @@ impl Device {
         if self.dma_pages.load(Ordering::Acquire) != before {
             return Err("a refused mapping's page was still counted");
         }
+        self.held_selftest(address)?;
         Ok(true)
+    }
+
+    /// Freed DMA memory's addresses kept out of the window while the
+    /// device may remember them (k221-rest-2, `iommu::Held`): back at
+    /// once if no driver ever ran while it was mapped; else only at the
+    /// second driver end after the free. A driver's run is pretended by
+    /// the counts alone - the device is not yet handed out, so nothing
+    /// else reads or moves them.
+    fn held_selftest(&self, address: kernel64::pci::Address) -> Result<(), &'static str> {
+        let at_start = crate::iommu::held_and_free(address).ok_or("its domain went")?;
+        let (memory, _) = self.dma(1).map_err(|_| "a page could not be had")?;
+        drop(memory);
+        if crate::iommu::held_and_free(address) != Some(at_start) {
+            return Err("memory no driver could reach was not given back to the window at once");
+        }
+        // A driver running (bus mastering on) when it is made and freed.
+        let (_, ends) = self.sessions.now();
+        self.sessions.on.fetch_add(1, Ordering::AcqRel);
+        let memory = self.dma(1);
+        let result = (|| {
+            let (memory, _) = memory.map_err(|_| "a page could not be had")?;
+            drop(memory);
+            let held = crate::iommu::held_and_free(address).ok_or("its domain went")?;
+            if held.0 != at_start.0 + 4096 {
+                return Err("memory a driver's device could reach was not held out of the window");
+            }
+            crate::iommu::release_held(address, ends + 1);
+            if crate::iommu::held_and_free(address) != Some(held) {
+                return Err("held memory went back at the next driver end, before a whole driver had run");
+            }
+            crate::iommu::release_held(address, ends + 2);
+            if crate::iommu::held_and_free(address) != Some(at_start) {
+                return Err("held memory did not go back to the window at the second driver end");
+            }
+            Ok(())
+        })();
+        self.sessions.on.fetch_sub(1, Ordering::AcqRel);
+        result
     }
 
     /// Asks for a quarter of the screens' budget nine times, freeing
@@ -486,10 +568,11 @@ impl Device {
         // `map_own` left nothing of its own in the domain.
         // Kept for taking back only if mapped for real (k221-rest-2: not
         // when nothing translates the device).
+        let made = (Arc::clone(&self.sessions), self.sessions.now());
         let own = function.map(|address| (address, map(address, physical, pages)));
         let refused = own.filter(|o| o.1 == crate::iommu::Own::Refused);
         let mapped = own.filter(|o| o.1 == crate::iommu::Own::Mapped).map(|o| o.0);
-        memory.hold_until_freed(alloc::boxed::Box::new(DmaGrant { budget: Arc::clone(&self.dma_pages), pages, address: mapped, physical }));
+        memory.hold_until_freed(alloc::boxed::Box::new(DmaGrant { budget: Arc::clone(&self.dma_pages), pages, address: mapped, physical, made }));
         // Refused, the memory is not given (k221-rest-2): the device's
         // addresses `physical..` are then another mapping's - a client's
         // page lent there by DMA_MAP, whose window is in physical
