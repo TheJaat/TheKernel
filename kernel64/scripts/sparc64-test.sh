@@ -7,9 +7,13 @@
 # IMAGE is the flat image `make kernel-sparc64` makes of the kernel's
 # ELF file: QEMU's `-kernel` for sun4u loads a raw image at physical
 # 0x404000 and OpenBIOS jumps to its first byte. OUT is where the logs
-# go. DISK, if given, is a TaajFS image (k173-6: `make sparc64-test`
-# makes one, a line in `welcome` and a program in bin/) for the init
-# boot, on a virtio-blk-pci disk in the bridge's bus B, slot 0.
+# go. DISK, if given, is a TaajFS image for the init boot, on a
+# virtio-blk-pci disk in the bridge's bus B, slot 0: since k173-7 the
+# test disk (`make sparc64-disk`: every program and the C programs built
+# for SPARC64, and bin/diskhello). The init boot runs programs from it:
+# cat (the disk's `welcome`, "Hello from the host"), chello and cprint -
+# C programs on SPARC64's libc - and `diskhello`, a program only this
+# disk has.
 #
 # One boot: the kernel's trap table and its register windows' spill and
 # fill, the TLB miss handler over its own page tables (8 KiB pages),
@@ -134,8 +138,8 @@ until grep -aq "^sparc says hello" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
     sleep 1
     waited=$((waited + 1))
 done
-# With DISK (k173-6): a line the disk holds, and a program only it has.
-# Typed a key at a time, as above.
+# With DISK (k173-6, k173-7): programs from the disk's /bin, each typed
+# once the one before has answered, a key at a time, as above.
 type_line() {
     printf '%s\n' "$1" | fold -w1 | while IFS= read -r key; do
         printf '%s' "${key:- }" >&3
@@ -144,17 +148,14 @@ type_line() {
     printf '\r' >&3
 }
 if [ -n "$DISK" ]; then
-    type_line "source welcome"
-    waited=0
-    until grep -aq "^Hello from the disk" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
-        sleep 1
-        waited=$((waited + 1))
-    done
-    type_line "diskhello"
-    waited=0
-    until grep -aEq 'diskhello"? exited with code 42' "$log" 2>/dev/null || [ $waited -ge 60 ]; do
-        sleep 1
-        waited=$((waited + 1))
+    for typed in "cat welcome|^Hello from the host" "chello sparc64|^argv\[1\] sparc64" \
+        "cprint|^cprint: 7 lines went to standard output" 'diskhello|diskhello"? exited with code 42'; do
+        type_line "${typed%%|*}"
+        waited=0
+        until grep -aEq "${typed#*|}" "$log" 2>/dev/null || [ $waited -ge 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
     done
 fi
 exec 3>&-
@@ -177,7 +178,11 @@ if [ -n "$DISK" ]; then
         grep -qF "$want" "$log.text" || { echo "sparc64-test: init: missing: $want - see $log"; exit 1; }
     done
     grep -q "^\[blk\] virtio disk at 02:00.0, the modern interface" "$log.text" || { echo "sparc64-test: init: blk did not take the PCI disk - see $log"; exit 1; }
-    grep -q "^Hello from the disk" "$log.text" || { echo "sparc64-test: init: source welcome did not run the disk's line - see $log"; exit 1; }
+    grep -q "^Hello from the host" "$log.text" || { echo "sparc64-test: init: cat welcome did not print the file - see $log"; exit 1; }
+    for want in "Hello from C" "argc 2" "argv[1] sparc64" "printf: 42 -7 ff 0X2A [   hi] [hi   ] [00042] x 100%" \
+        "sizes: 18446744073709551615 -9223372036854775808" "cprint: 7 lines went to standard output"; do
+        grep -qF "$want" "$log.text" || { echo "sparc64-test: init: a C program: missing: $want - see $log"; exit 1; }
+    done
     grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "sparc64-test: init: diskhello, the disk's program, did not run - see $log"; exit 1; }
 fi
 for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do

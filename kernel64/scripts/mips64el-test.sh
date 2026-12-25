@@ -8,8 +8,9 @@
 # loads an ELF file itself, at its segments' physical addresses, and its
 # boot code jumps to the entry (hw/mips/malta.c) - no firmware, no flat
 # image. OUT is where the logs go. DISK, if given, is a TaajFS image
-# (k173-5: `make mips64el-test` makes one, a line in `welcome` and a
-# program in bin/) for the init boot, on a virtio-blk-pci disk.
+# for the init boot, on a virtio-blk-pci disk: since k173-7 the test
+# disk (`make mips64el-disk`: every program and the C programs built for
+# MIPS64, and bin/diskhello).
 #
 # The core is a Loongson-3A1000: MIPS64 release 2 with 48 bits of
 # virtual address (QEMU's generic MIPS64 cores have 42, which would not
@@ -29,9 +30,10 @@
 #          With DISK (k173-5): the disk on Malta's PCI bus, behind the
 #          GT-64120, its registers in the memory window the kernel
 #          opens - blk drives it on its pin (k173-6: INTA# through the
-#          PIIX4's PIRQB to IRQ 10, level), fs mounts it, `source
-#          welcome` runs its line and `diskhello`, a program only the
-#          disk has, runs from it.
+#          PIIX4's PIRQB to IRQ 10, level), fs mounts it, and the shell
+#          runs programs from /bin (k173-7): cat (the disk's `welcome`,
+#          "Hello from the host"), chello and cprint - C programs on
+#          MIPS64's libc - and `diskhello`, a program only this disk has.
 set -eu
 
 ELF=$1
@@ -135,17 +137,15 @@ init_boot() {
         waited=$((waited + 1))
     done
     if [ -n "$DISK" ]; then
-        printf 'source welcome\r' >&3
-        waited=0
-        until grep -aq "^Hello from the disk" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
-            sleep 1
-            waited=$((waited + 1))
-        done
-        printf 'diskhello\r' >&3
-        waited=0
-        until grep -aEq 'diskhello"? exited with code 42' "$log" 2>/dev/null || [ $waited -ge 60 ]; do
-            sleep 1
-            waited=$((waited + 1))
+        # Each typed once the one before has answered (k173-7).
+        for typed in "cat welcome|^Hello from the host" "chello mips64el|^argv\[1\] mips64el" \
+            "cprint|^cprint: 7 lines went to standard output" 'diskhello|diskhello"? exited with code 42'; do
+            printf '%s\r' "${typed%%|*}" >&3
+            waited=0
+            until grep -aEq "${typed#*|}" "$log" 2>/dev/null || [ $waited -ge 60 ]; do
+                sleep 1
+                waited=$((waited + 1))
+            done
         done
     fi
     exec 3>&-
@@ -169,7 +169,11 @@ init_boot() {
             grep -qF "$want" "$log.text" || { echo "mips64el-test: init: missing: $want - see $log"; failed=1; return; }
         done
         grep -q "^\[blk\] virtio disk at 00:13.0, the modern interface" "$log.text" || { echo "mips64el-test: init: blk did not take the PCI disk - see $log"; failed=1; return; }
-        grep -q "^Hello from the disk" "$log.text" || { echo "mips64el-test: init: source welcome did not run the disk's line - see $log"; failed=1; return; }
+        grep -q "^Hello from the host" "$log.text" || { echo "mips64el-test: init: cat welcome did not print the file - see $log"; failed=1; return; }
+        for want in "Hello from C" "argc 2" "argv[1] mips64el" "printf: 42 -7 ff 0X2A [   hi] [hi   ] [00042] x 100%" \
+            "sizes: 18446744073709551615 -9223372036854775808" "cprint: 7 lines went to standard output"; do
+            grep -qF "$want" "$log.text" || { echo "mips64el-test: init: a C program: missing: $want - see $log"; failed=1; return; }
+        done
         grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "mips64el-test: init: diskhello, the disk's program, did not run - see $log"; failed=1; return; }
     fi
     for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do

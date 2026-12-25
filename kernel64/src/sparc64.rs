@@ -382,6 +382,42 @@ pub mod sabre {
 /// take turns in one entry. The kernel computes the entry itself rather
 /// than through the MMU's TSB pointer registers: the handler reads the
 /// table physically, and the same code serves both TLBs.
+/// The board's clock (k173-7): an M48T59 - 8 KiB of NVRAM whose last
+/// eight bytes are a clock, in BCD - on the EBus. OpenBIOS's tree says
+/// where (`/pci/pci@1,1/ebus@1/eeprom`, model "mk48t59"): `reg` 0x14
+/// 0x2000 0x2000, 8 KiB at 0x2000 of the EBus's port BAR, which is at 0
+/// of the bus's ports (`sabre::PORTS`, where the 16550's 0x3f8 is too) -
+/// each byte at its own address, read as memory. The year is two digits
+/// from 1968, Sun's base (Solaris and Linux read it so).
+pub mod m48t59 {
+    use crate::rtc::{from_bcd, Date};
+
+    /// The NVRAM's first byte, in the bus's ports.
+    pub const PORT: u64 = 0x2000;
+    /// The clock's eight bytes, from here: control, seconds, minutes,
+    /// hours, the day of the week, the day, the month, the year.
+    pub const CLOCK: u16 = 0x1FF8;
+    /// The year that is 00.
+    pub const BASE_YEAR: u32 = 1968;
+
+    /// The date the clock's eight bytes say, or None if they are not
+    /// one. The seconds' top bit is the oscillator's stop bit, and the
+    /// day of the week's and the hours' top bits are flags: masked.
+    pub fn date(clock: &[u8; 8]) -> Option<Date> {
+        let bcd = |byte: u8| (byte >> 4 <= 9 && byte & 0xF <= 9).then(|| u32::from(from_bcd(byte)));
+        let date = Date {
+            second: bcd(clock[1] & 0x7F)?,
+            minute: bcd(clock[2] & 0x7F)?,
+            hour: bcd(clock[3] & 0x3F)?,
+            day: bcd(clock[5] & 0x3F)?,
+            month: bcd(clock[6] & 0x1F)?,
+            year: BASE_YEAR + bcd(clock[7])?,
+        };
+        let valid = (1..=12).contains(&date.month) && date.day >= 1 && date.day <= crate::rtc::days_in_month(date.year, date.month) && date.hour < 24 && date.minute < 60 && date.second < 60;
+        valid.then_some(date)
+    }
+}
+
 pub mod tsb {
     /// Entries: 16 KiB of them. A power of two, its mask an immediate
     /// (13 bits signed) in the handler's `and`.
@@ -758,6 +794,32 @@ pub fn available_ranges(cells: &[u64], page: u64) -> impl Iterator<Item = core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_m48t59s_clock_is_read_from_1968() {
+        // 2026-12-25 11:29:50, a Friday (5), the stop bit clear.
+        let clock = [0x40, 0x50, 0x29, 0x11, 0x05, 0x25, 0x12, 0x58];
+        let date = m48t59::date(&clock).unwrap();
+        assert_eq!((date.year, date.month, date.day, date.hour, date.minute, date.second), (2026, 12, 25, 11, 29, 50));
+        assert_eq!(date.unix_seconds(), Some(1_798_198_190));
+        // The flags in the top bits are not the number.
+        let flagged = [0x00, 0xD0, 0x29, 0xD1, 0x45, 0xE5, 0x12, 0x58];
+        let date = m48t59::date(&flagged).unwrap();
+        assert_eq!((date.day, date.hour, date.second), (25, 11, 50));
+        // 1968 and 2067, the two ends.
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x01, 0x01, 0x00]).unwrap().year, 1968);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x31, 0x12, 0x99]).unwrap().year, 2067);
+        // The month's top three bits are not the number either.
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x25, 0x32, 0x58]).unwrap().month, 12);
+        // Not BCD (0x1A would be 20 taken as BCD), or not a date: none.
+        assert_eq!(m48t59::date(&[0, 0, 0x1A, 0, 1, 0x01, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0x60, 0, 0, 1, 0x01, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0x24, 1, 0x01, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x00, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x31, 0x11, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x01, 0x13, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0x60, 0, 1, 0x01, 0x01, 0x58]), None);
+    }
 
     #[test]
     fn trap_table_entries_are_where_the_cpu_looks() {

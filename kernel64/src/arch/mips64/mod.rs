@@ -19,6 +19,7 @@
 //! number is EBase.CPUNum, read when wanted; k0 and k1 are the
 //! architecture's, for the refill and the trap entry.
 
+pub mod cmos;
 pub mod context;
 pub mod energy;
 mod controller;

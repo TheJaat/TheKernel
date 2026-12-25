@@ -66,6 +66,36 @@ fn uart_write(register: u64, value: u8) {
     unsafe { asm!("stba {v}, [{a}] {asi}", a = in(reg) UART + register, v = in(reg) value, asi = const asi::PHYS_BYPASS_EC_E, options(nostack, preserves_flags)) };
 }
 
+// ---- the date: the M48T59's clock, through the EBus's ports (k173-7) ----
+
+/// A byte of the M48T59's NVRAM (kernel64::sparc64::m48t59): at its
+/// address from the chip's place in the bus's ports, physical and
+/// uncached, as the 16550 is.
+fn nvram_read(address: u16) -> u8 {
+    use kernel64::sparc64::{m48t59, sabre};
+    let value: u8;
+    // SAFETY: a byte of the NVRAM, physical; reading it changes nothing.
+    // Called once at boot, on the only CPU.
+    unsafe { asm!("lduba [{a}] {asi}, {v}", a = in(reg) sabre::PORTS + m48t59::PORT + u64::from(address), v = out(reg) value, asi = const asi::PHYS_BYPASS_EC_E, options(nostack, preserves_flags)) };
+    value
+}
+
+/// Seconds since 1970 the board's clock says, or None if what it says
+/// is not a date: its eight registers read until two reads agree.
+pub fn rtc_seconds() -> Option<u64> {
+    use kernel64::sparc64::m48t59;
+    let read_all = || core::array::from_fn::<u8, 8, _>(|n| nvram_read(m48t59::CLOCK + n as u16));
+    let mut last = read_all();
+    for _ in 0..10 {
+        let now = read_all();
+        if now == last {
+            return m48t59::date(&now)?.unix_seconds();
+        }
+        last = now;
+    }
+    None
+}
+
 /// The console: the 16550 OpenBIOS has set up already (its own console
 /// is the same port); FIFOs on, no interrupts. No device tree: false,
 /// "not named by a tree".

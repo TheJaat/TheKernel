@@ -108,6 +108,11 @@ extern "C" fn kernel_main(cif: u64) -> ! {
             arch::enable_interrupts();
             selftest::timer();
             arch::selftest_interrupts();
+            // The clock (k173-7): from the EBus's M48T59. Without it
+            // CLOCK_MONOTONIC and CLOCK_REALTIME read 0 for ever, which no
+            // kernel check sees (they count ticks) but clib's waits did,
+            // as on s390x.
+            crate::start_clock(arch::rtc_seconds(), "the M48T59", &mut kernel64::bootseed::Seed::new());
 
             kprintln!();
             // SAFETY: once, on the boot CPU, the timer set up.

@@ -129,6 +129,9 @@ pub use self::mips64::{
 
 #[cfg(all(target_arch = "mips64", feature = "fault-tests"))]
 pub use self::mips64::fault_tests;
+// k173-7: Malta's MC146818, for the date at boot.
+#[cfg(target_arch = "mips64")]
+pub use self::mips64::cmos;
 
 #[cfg(target_arch = "sparc64")]
 mod sparc64;
@@ -140,7 +143,7 @@ pub use self::sparc64::{
     breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts, device_tree,
     disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
-    cpu_node, find_device, firmware_set, locked_ttes, property, property_u32, set_tick_hz, trap_table_address,
+    cpu_node, find_device, firmware_set, locked_ttes, property, property_u32, rtc_seconds, set_tick_hz, trap_table_address,
 };
 
 #[cfg(all(target_arch = "sparc64", feature = "fault-tests"))]
