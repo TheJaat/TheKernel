@@ -114,22 +114,40 @@ pub use self::loongarch64::{
 #[cfg(all(target_arch = "loongarch64", feature = "fault-tests"))]
 pub use self::loongarch64::fault_tests;
 
-#[cfg(target_arch = "s390x")]
-mod s390x;
+#[cfg(target_arch = "mips64")]
+mod mips64;
 
-// s390x (K172): the console, interruptions, its own tables, the clock
-// comparator, threads and programs, on one CPU; the channel subsystem's
-// devices (css, k172-3). No device tree: the SCLP describes the machine
-// (`machine_info`).
-#[cfg(target_arch = "s390x")]
-pub use self::s390x::{
-    breakpoint, clock, css, sclp, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts,
-    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, machine_info, mmu, pci, report, restore_interrupts,
+// MIPS64 (K173): its first step - one CPU, the timer, threads; programs'
+// half written. LoongArch's list, but the device tree's address (Malta
+// has no tree).
+#[cfg(target_arch = "mips64")]
+pub use self::mips64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
 };
 
-#[cfg(all(target_arch = "s390x", feature = "fault-tests"))]
-pub use self::s390x::fault_tests;
+#[cfg(all(target_arch = "mips64", feature = "fault-tests"))]
+pub use self::mips64::fault_tests;
+// k173-7: Malta's MC146818, for the date at boot.
+#[cfg(target_arch = "mips64")]
+pub use self::mips64::cmos;
+
+#[cfg(target_arch = "sparc64")]
+mod sparc64;
+
+// SPARC64 (K173): its first step - one CPU, the timer, threads. MIPS's
+// list, and what only OpenBIOS's client interface says, asked at boot.
+#[cfg(target_arch = "sparc64")]
+pub use self::sparc64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
+    cpu_node, find_device, firmware_set, locked_ttes, property, property_u32, rtc_seconds, set_tick_hz, trap_table_address,
+};
+
+#[cfg(all(target_arch = "sparc64", feature = "fault-tests"))]
+pub use self::sparc64::fault_tests;
 #[cfg(target_arch = "x86")]
 mod x86;
 
@@ -149,3 +167,19 @@ pub use self::x86::{
 // the checks of interrupts and switches, and the TSC by x86_64's names.
 #[cfg(target_arch = "x86")]
 pub use self::x86::{cmos, platform, selftest_interrupts, time_to_timer_us, tsc};
+#[cfg(target_arch = "s390x")]
+mod s390x;
+
+// s390x (K172): the console, interruptions, its own tables, the clock
+// comparator, threads and programs, on one CPU; the channel subsystem's
+// devices (css, k172-3). No device tree: the SCLP describes the machine
+// (`machine_info`).
+#[cfg(target_arch = "s390x")]
+pub use self::s390x::{
+    breakpoint, clock, css, sclp, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, machine_info, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
+};
+
+#[cfg(all(target_arch = "s390x", feature = "fault-tests"))]
+pub use self::s390x::fault_tests;

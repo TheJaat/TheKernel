@@ -112,8 +112,29 @@ pub const W32: Windows = Windows {
     end: 0xFFC0_0000,
 };
 
-#[cfg(target_pointer_width = "64")]
+/// MIPS64 (K173): the architecture fixes the kernel's half - addresses
+/// above 2^47 with the top bits set are no addresses there. The direct
+/// map is xkphys's cached window (no TLB, no tables: `map_direct` is
+/// never asked on MIPS), the rest xkseg at the same low 48 bits as
+/// `W64`'s (kernel64::mips64's layout); the image in ckseg0, as `W64`.
+pub const WMIPS: Windows = Windows {
+    direct_map: crate::mips64::CACHED_PHYSICAL,
+    heap: crate::mips64::KERNEL_MAPPED | 0xC000_0000_0000,
+    stacks: crate::mips64::KERNEL_MAPPED | 0xD800_0000_0000,
+    mmio: crate::mips64::KERNEL_MAPPED | 0xE000_0000_0000,
+    ..W64
+};
+
+/// SPARC64 (K173): `W64`, but the image's window below 4 GiB, in the
+/// kernel's own context (kernel64::sparc64 says why).
+pub const WSPARC: Windows = Windows { kernel_window: crate::sparc64::KERNEL_WINDOW, ..W64 };
+
+#[cfg(all(target_pointer_width = "64", not(any(target_arch = "mips64", target_arch = "sparc64"))))]
 pub const NATIVE: Windows = W64;
+#[cfg(target_arch = "sparc64")]
+pub const NATIVE: Windows = WSPARC;
+#[cfg(target_arch = "mips64")]
+pub const NATIVE: Windows = WMIPS;
 #[cfg(target_pointer_width = "32")]
 pub const NATIVE: Windows = W32;
 

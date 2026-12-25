@@ -233,8 +233,9 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// are fenced through the firmware (the SBI's RFENCE, which returns once
 /// they have). Every running hart: the kernel's pages are in every
 /// address space. LoongArch (K170) the same: `invtlb` is this CPU's
-/// alone, and its `forget_everywhere` says how far it reaches.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "s390x", target_arch = "x86"))]
+/// alone, and its `forget_everywhere` says how far it reaches. MIPS64
+/// (K173) too: `tlbwi` is this CPU's alone.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
@@ -291,11 +292,29 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
 }
 
 /// LoongArch (K170): no address-space tags yet - every running CPU
-/// forgets the pages (its `forget_everywhere`). i686 (K175) the same,
-/// on its one CPU until k175-5b-2.
+/// forgets the pages (its `forget_everywhere`). i686 (K175) the same, on
+/// its one CPU until k175-5b-2.
 #[cfg(any(target_arch = "loongarch64", target_arch = "x86"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+}
+
+/// SPARC64 and MIPS64 (k173-5): one CPU, with contexts (MIPS's ASIDs) -
+/// a switch keeps what the TLB holds of a process. Running the process's tables, this CPU
+/// forgets the pages (under its context); not running them, it may
+/// still hold them under the process's context, so the process moves to
+/// a new generation (spaces.rs), and the switch back to it forgets the
+/// whole context first. Interrupts off: with one CPU, no switch comes
+/// between the look and what it decides.
+#[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
+pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    let were_enabled = crate::arch::disable_interrupts();
+    if crate::threads::cpus_running(process.root()).contains(crate::arch::cpu()) {
+        crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+    } else {
+        process.space().moved_on();
+    }
+    crate::arch::restore_interrupts(were_enabled);
 }
 
 /// s390x (K172): one CPU so far - this one forgets (its

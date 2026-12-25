@@ -8,6 +8,7 @@
 //! how many bits of the address each takes (`index_bits`). x86_64 with
 //! LA57 has five; RISC-V's Sv39, Sv48 and Sv57 three, four and five;
 //! LoongArch64's four (K170), walked by the kernel's own TLB refill;
+//! MIPS64's four (K173), walked by its XTLB refill.
 //! i686 with PAE three (K175), the root only four entries.
 //! Callers ask for what they want in the kernel's own terms (`Flags`:
 //! writable, user, no-execute...) and never see a CPU's bits, nor walk
@@ -289,6 +290,13 @@ mod la {
     pub const NO_EXECUTE: u64 = 1 << 62;
 }
 
+/// A MIPS64 entry (K173): `crate::mips64::leaf` - the physical address,
+/// EntryLo's own bits six places up (G, V, D, C), and the kernel's in
+/// the six bits below, so that the XTLB refill (arch/mips64/entry.rs)
+/// makes EntryLo with one shift. Table entries are the next table's
+/// address and PRESENT; a 2 MiB page above the last level has BIG.
+use crate::mips64::leaf as mips;
+use crate::sparc64::leaf as sparc;
 /// The bits of an s390x entry (K172), the z/Architecture Principles of
 /// Operation's names in brackets. Unlike every other CPU here, an empty
 /// entry is not 0 - 0 is a valid entry pointing at address 0 - but has
@@ -374,12 +382,10 @@ pub enum Format {
     /// LoongArch64 (K170): four levels of 512, with a second root
     /// register (PGDH) for the kernel's half, as AArch64's TTBR1.
     LoongArch,
-    /// s390x (K172): five levels - a region-first table at the top, so
-    /// every 64-bit address translates - of 2048 entries, but the last,
-    /// of 256; 1 MiB pages above it. The kernel's tree is the home
-    /// space's (control register 13), a program's the primary space's
-    /// (control register 1): two roots, as AArch64's TTBR0 and TTBR1.
-    S390x,
+    /// MIPS64 (K173): four levels of 512 over 48 bits, walked by the
+    /// kernel's XTLB refill - xuseg's from a process's root, xkseg's
+    /// from the kernel's, so two roots, as LoongArch's.
+    Mips,
     /// i686 with PAE (K175): 32-bit virtual addresses, three levels of
     /// 8-byte entries. The root, the PDPT, has 4 entries (bits 31-30 of
     /// the address), each a page directory of 512 (bits 29-21) - a PD
@@ -408,6 +414,22 @@ pub enum Format {
     /// With the 2/2 split (K175's decision) the kernel's half is root
     /// entries 2 and 3, from 0x8000_0000.
     X86Pae,
+    /// s390x (K172): five levels - a region-first table at the top, so
+    /// every 64-bit address translates - of 2048 entries, but the last,
+    /// of 256; 1 MiB pages above it. The kernel's tree is the home
+    /// space's (control register 13), a program's the primary space's
+    /// (control register 1): two roots, as AArch64's TTBR0 and TTBR1.
+    S390x,
+    /// SPARC64 (K173): the sun4u MMU walks nothing - the kernel's miss
+    /// handler does (arch/sparc64/traps.rs), from two roots as MIPS's:
+    /// a process's for the low half, the kernel's for the high. Pages of
+    /// the kernel's size (8 KiB on SPARC64, the MMU's least), tables of
+    /// a page each: four levels of 1024 over 48 bits, the root's 32 used.
+    /// A leaf is the TTE's own bits where the TLB takes them, the
+    /// kernel's in its software bits (kernel64::sparc64::leaf). A big
+    /// page (8 MiB with 8 KiB pages) is loaded as the 4 MiB TTE of the
+    /// half the address is in (`sparc64::tte_of_big`).
+    Sparc,
 }
 
 impl Format {
@@ -420,10 +442,14 @@ impl Format {
         Format::Sv48
     } else if cfg!(target_arch = "loongarch64") {
         Format::LoongArch
-    } else if cfg!(target_arch = "s390x") {
-        Format::S390x
+    } else if cfg!(target_arch = "mips64") {
+        Format::Mips
     } else if cfg!(target_arch = "x86") {
         Format::X86Pae
+    } else if cfg!(target_arch = "s390x") {
+        Format::S390x
+    } else if cfg!(target_arch = "sparc64") {
+        Format::Sparc
     } else {
         Format::X86_64
     };
@@ -465,7 +491,7 @@ impl Format {
         match self {
             Format::X86Pae => 32,
             Format::Sv39 => 39,
-            Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch => 48,
+            Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch | Format::Mips | Format::Sparc => 48,
             Format::X86_64La57 | Format::Sv57 => 57,
             Format::S390x => 64,
         }
@@ -476,7 +502,7 @@ impl Format {
     /// CPU here - and on AArch64 11 with 16 KiB, 13 with 64 KiB (K205).
     pub const fn index_bits(self) -> u32 {
         match self {
-            Format::AArch64 => PAGE_SIZE.trailing_zeros() - 3,
+            Format::AArch64 | Format::Sparc => PAGE_SIZE.trailing_zeros() - 3,
             Format::S390x => 11,
             _ => 9,
         }
@@ -587,7 +613,7 @@ impl Format {
     /// root. Not on AArch64, LoongArch nor s390x: a second root register
     /// holds the kernel's (TTBR1, PGDH, control register 13).
     fn shares_kernel_root(self) -> bool {
-        !matches!(self, Format::AArch64 | Format::LoongArch | Format::S390x)
+        !matches!(self, Format::AArch64 | Format::LoongArch | Format::Mips | Format::S390x | Format::Sparc)
     }
 
     /// What an empty entry at `level` holds: 0, but on s390x, where 0 is
@@ -626,6 +652,8 @@ impl Format {
             Format::AArch64 => entry & a64::TABLE_OR_PAGE != 0,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => entry & (rv::READ | rv::WRITE | rv::EXECUTE) == 0,
             Format::LoongArch => entry & la::BIG == 0,
+            Format::Mips => entry & mips::BIG == 0,
+            Format::Sparc => entry & sparc::BIG == 0,
             Format::S390x => entry & s390::LARGE == 0,
         }
     }
@@ -638,6 +666,8 @@ impl Format {
             Format::AArch64 => entry & a64::ADDRESS_MASK,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => ((entry >> rv::PPN_SHIFT) & rv::PPN_MASK) << 12,
             Format::LoongArch => entry & la::ADDRESS_MASK,
+            Format::Mips => entry & mips::ADDRESS_MASK,
+            Format::Sparc => entry & sparc::ADDRESS_MASK,
             // A 1 MiB page's address is whole MiB (its low bits hold the
             // kernel's own); everything else's whole pages. A present
             // page entry never has bit 0x400 (`PAGE_INVALID`).
@@ -669,6 +699,10 @@ impl Format {
             Format::Sv39 | Format::Sv48 | Format::Sv57 => (frame.as_u64() >> 12) << rv::PPN_SHIFT | rv::VALID,
             // The kernel's refill reads it: the address, and VALID.
             Format::LoongArch => frame.as_u64() | la::VALID,
+            // The same for MIPS's refill.
+            Format::Mips => frame.as_u64() | mips::PRESENT,
+            // And for SPARC's miss handler.
+            Format::Sparc => frame.as_u64() | sparc::PRESENT,
             // A segment entry: the page table's address alone. A region
             // entry: the table's type, and all of the next table.
             Format::S390x => match level {
@@ -803,6 +837,64 @@ impl Format {
                 };
                 entry
             }
+            Format::Mips => {
+                // PRESENT for the kernel, V for the TLB: a leaf is both.
+                let mut entry = phys.as_u64() | mips::PRESENT | mips::VALID;
+                if size == PageSize::Size2M {
+                    entry |= mips::BIG;
+                }
+                for (flag, bit) in [
+                    (Flags::WRITABLE, mips::DIRTY),
+                    (Flags::USER, mips::USER),
+                    (Flags::GLOBAL, mips::GLOBAL),
+                    (Flags::NO_EXECUTE, mips::NO_EXECUTE),
+                    (Flags::OWNED, mips::OWNED),
+                ] {
+                    if flags.contains(flag) {
+                        entry |= bit;
+                    }
+                }
+                entry |= if flags.contains(Flags::NO_CACHE) {
+                    mips::UNCACHED
+                } else if flags.contains(Flags::WRITE_THROUGH) {
+                    mips::ACCELERATED
+                } else {
+                    mips::CACHED
+                };
+                entry
+            }
+            Format::Sparc => {
+                // The TTE's P for a kernel page (programs may not touch
+                // it), W for writable; cacheable both ways for memory,
+                // physically only for write-through (a framebuffer),
+                // side effects and neither for a device.
+                let mut entry = phys.as_u64() | sparc::PRESENT;
+                if size == PageSize::Size2M {
+                    entry |= sparc::BIG;
+                }
+                if !flags.contains(Flags::USER) {
+                    entry |= sparc::PRIVILEGED;
+                }
+                for (flag, bit) in [
+                    (Flags::WRITABLE, sparc::WRITABLE),
+                    (Flags::USER, sparc::USER),
+                    (Flags::GLOBAL, sparc::GLOBAL),
+                    (Flags::NO_EXECUTE, sparc::NO_EXECUTE),
+                    (Flags::OWNED, sparc::OWNED),
+                ] {
+                    if flags.contains(flag) {
+                        entry |= bit;
+                    }
+                }
+                entry |= if flags.contains(Flags::NO_CACHE) {
+                    sparc::SIDE_EFFECT
+                } else if flags.contains(Flags::WRITE_THROUGH) {
+                    sparc::CP
+                } else {
+                    sparc::CP | sparc::CV
+                };
+                entry
+            }
             Format::S390x => {
                 // No user bit: a program's tree is not the kernel's, so
                 // what the program may touch is what its tree maps. No
@@ -909,6 +1001,52 @@ impl Format {
                     la::KIND_DEVICE => flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH,
                     la::KIND_UNCACHED => flags |= Flags::WRITE_THROUGH,
                     _ => {}
+                }
+                flags
+            }
+            Format::Mips => {
+                let mut flags = Flags::PRESENT;
+                for (bit, flag) in [
+                    (mips::DIRTY, Flags::WRITABLE),
+                    (mips::USER, Flags::USER),
+                    (mips::GLOBAL, Flags::GLOBAL),
+                    (mips::NO_EXECUTE, Flags::NO_EXECUTE),
+                    (mips::OWNED, Flags::OWNED),
+                ] {
+                    if entry & bit != 0 {
+                        flags |= flag;
+                    }
+                }
+                if big {
+                    flags |= Flags::HUGE;
+                }
+                match entry & mips::CACHE_MASK {
+                    mips::UNCACHED => flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH,
+                    mips::ACCELERATED => flags |= Flags::WRITE_THROUGH,
+                    _ => {}
+                }
+                flags
+            }
+            Format::Sparc => {
+                let mut flags = Flags::PRESENT;
+                for (bit, flag) in [
+                    (sparc::WRITABLE, Flags::WRITABLE),
+                    (sparc::USER, Flags::USER),
+                    (sparc::GLOBAL, Flags::GLOBAL),
+                    (sparc::NO_EXECUTE, Flags::NO_EXECUTE),
+                    (sparc::OWNED, Flags::OWNED),
+                ] {
+                    if entry & bit != 0 {
+                        flags |= flag;
+                    }
+                }
+                if big {
+                    flags |= Flags::HUGE;
+                }
+                if entry & sparc::SIDE_EFFECT != 0 {
+                    flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH;
+                } else if entry & sparc::CV == 0 {
+                    flags |= Flags::WRITE_THROUGH;
                 }
                 flags
             }
@@ -2024,7 +2162,7 @@ mod tests {
 
     // ---- K162: trees of other shapes ---------------------------------
 
-    const SHAPES: [Format; 8] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::X86Pae];
+    const SHAPES: [Format; 10] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::Mips, Format::X86Pae, Format::Sparc];
 
     /// An address every 64-bit shape can hold: under 2^38, so below
     /// Sv39's top.
@@ -2137,7 +2275,7 @@ mod tests {
 
     #[test]
     fn big_pages_split_and_go_in_every_shape() {
-        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::X86Pae] {
+        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::Mips, Format::X86Pae, Format::Sparc] {
             let (memory, tables) = setup_in(64, format);
             big_pages_split_and_go(memory, tables);
         }
@@ -2187,6 +2325,182 @@ mod tests {
             assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
             assert_eq!(read.physical, PhysAddr::new(0x9000));
         }
+    }
+
+    #[test]
+    fn mips_entries_shift_to_entry_lo() {
+        let (mut memory, mut tables) = setup_in(32, Format::Mips);
+        let at = |n: u64| VirtAddr::new(0x40_0000 + n * PAGE_SIZE);
+        let mut bits = |n: u64, flags: Flags| {
+            tables.map(at(n), PhysAddr::new(0x0820_3000), PageSize::Size4K, flags, &mut memory).unwrap();
+            leaf_bits(&tables, at(n))
+        };
+        // Kernel code: PRESENT; G, V, C 3 (cached); D clear (read-only).
+        assert_eq!(bits(0, Flags::GLOBAL), 0x0820_3000 | 0x6C1);
+        assert_eq!(crate::mips64::leaf::entry_lo(0x0820_3000 | 0x6C1), 0x8203 << 6 | 3 << 3 | 0b011, "EntryLo: the frame, C 3, V, G");
+        // A program's data: V, D, C 3; USER, OWNED, NO_EXECUTE the kernel's.
+        assert_eq!(bits(1, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED), 0x0820_3000 | 0x79D);
+        assert_eq!(crate::mips64::leaf::entry_lo(0x0820_3000 | 0x79D), 0x8203 << 6 | 3 << 3 | 0b110, "the kernel's bits dropped");
+        // A device: C 2, uncached.
+        assert_eq!(bits(2, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH), 0x0820_3000 | 0x591);
+        // Write-through alone: C 7, uncached accelerated.
+        assert_eq!(bits(3, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH), 0x0820_3000 | 0xF91);
+        // A table entry: the next table's address, and PRESENT.
+        let root = tables.table(tables.root);
+        assert_eq!(root[0] & 0xFFF, mips::PRESENT);
+        // A 2 MiB page: BIG, the refill's mark.
+        tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, VirtAddr::new(0x80_0000)), 0x4000_0000 | 0x793);
+    }
+
+    #[test]
+    fn mips_flags_read_back_as_they_were_asked_for() {
+        let (mut memory, mut tables) = setup_in(64, Format::Mips);
+        let sets = [
+            Flags::NONE,
+            Flags::WRITABLE,
+            Flags::NO_EXECUTE,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::GLOBAL,
+            Flags::USER,
+            Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH,
+        ];
+        for (n, &asked) in sets.iter().enumerate() {
+            let virt = VirtAddr::new(0x1000_0000 + n as u64 * PAGE_SIZE);
+            tables.map(virt, PhysAddr::new(0x9000), PageSize::Size4K, asked, &mut memory).unwrap();
+            let read = tables.translate(virt).unwrap();
+            assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
+            assert_eq!(read.physical, PhysAddr::new(0x9000));
+        }
+    }
+
+    /// The XTLB refill's walk (arch/mips64/entry.rs), in Rust: from the
+    /// root, four levels by `mips64::index`, a BIG leaf at level 2 filled
+    /// a pair at a time; what EntryLo0 and EntryLo1 get. An empty entry
+    /// at any level: an invalid pair (0, 0).
+    fn mips_refill(tables: &PageTables, address: u64) -> (u64, u64) {
+        let mut table = tables.root.as_u64();
+        for level in (2..=4u32).rev() {
+            let entry = tables.table(PhysAddr::new(table))[crate::mips64::index(address, level) as usize];
+            if entry & mips::PRESENT == 0 {
+                return (0, 0);
+            }
+            if level == 2 && entry & mips::BIG != 0 {
+                return mips::big_pair(entry, address);
+            }
+            table = entry & mips::ADDRESS_MASK;
+        }
+        let pair = (crate::mips64::index(address, 1) & !1) as usize;
+        let last = tables.table(PhysAddr::new(table));
+        (mips::entry_lo(last[pair]), mips::entry_lo(last[pair + 1]))
+    }
+
+    #[test]
+    fn the_mips_refill_finds_what_was_mapped() {
+        let (mut memory, mut tables) = setup_in(64, Format::Mips);
+        // The kernel's heap, at its xkseg address: two pages of a pair,
+        // the second not mapped.
+        let heap = 0xC000_C000_0000_0000u64;
+        tables.map(VirtAddr::new(heap), PhysAddr::new(0x0123_4000), PageSize::Size4K, Flags::WRITABLE | Flags::GLOBAL, &mut memory).unwrap();
+        let (even, odd) = mips_refill(&tables, heap + 0xFFF);
+        assert_eq!(even, 0x1234 << 6 | 3 << 3 | 0b111, "valid, dirty, global, cached");
+        assert_eq!(odd, 0, "the pair's other page: not mapped, not valid");
+        // A program's page, odd in its pair.
+        let user = 0x40_1000u64;
+        tables.map(VirtAddr::new(user), PhysAddr::new(0x0200_0000), PageSize::Size4K, Flags::USER, &mut memory).unwrap();
+        assert_eq!(mips_refill(&tables, user), (0, 0x2000 << 6 | 3 << 3 | 0b010), "read-only: V without D");
+        // A 2 MiB page.
+        tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW, &mut memory).unwrap();
+        assert_eq!(mips_refill(&tables, 0x80_3000), (0x40002 << 6 | 3 << 3 | 0b110, 0x40003 << 6 | 3 << 3 | 0b110));
+        // Nothing there at all.
+        assert_eq!(mips_refill(&tables, 0x7FFF_0000_0000), (0, 0));
+        // Unmapped again: invalid again.
+        assert_eq!(tables.unmap(VirtAddr::new(heap)), Some(PhysAddr::new(0x0123_4000)));
+        assert_eq!(mips_refill(&tables, heap), (0, 0));
+    }
+
+    #[test]
+    fn sparc_leaves_keep_the_ttes_bits() {
+        let (mut memory, mut tables) = setup_in(32, Format::Sparc);
+        let at = |n: u64| VirtAddr::new(0x40_0000 + n * PAGE_SIZE);
+        let mut bits = |n: u64, flags: Flags| {
+            tables.map(at(n), PhysAddr::new(0x0820_4000), PageSize::Size4K, flags, &mut memory).unwrap();
+            leaf_bits(&tables, at(n))
+        };
+        // Kernel code: PRESENT, P, CP and CV; the kernel's GLOBAL; no W.
+        assert_eq!(bits(0, Flags::GLOBAL), 0x0820_4000 | 0x835);
+        // A program's data: W, CP, CV, no P; USER, OWNED, NO_EXECUTE.
+        assert_eq!(bits(1, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED), 0x0820_4000 | 0x733);
+        // A device: side effects, not cacheable.
+        assert_eq!(bits(2, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH), 0x0820_4000 | 0x20F);
+        // Write-through alone: CP only.
+        assert_eq!(bits(3, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH), 0x0820_4000 | 0x227);
+        // A table entry: the next table's address, and PRESENT.
+        let root = tables.table(tables.root);
+        assert_eq!(root[0] & 0xFFF, sparc::PRESENT);
+        // A big page: BIG, the miss handler's mark.
+        tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, VirtAddr::new(0x80_0000)), 0x4000_0000 | 0x2B7);
+    }
+
+    #[test]
+    fn sparc_flags_read_back_as_they_were_asked_for() {
+        let (mut memory, mut tables) = setup_in(64, Format::Sparc);
+        let sets = [
+            Flags::NONE,
+            Flags::WRITABLE,
+            Flags::NO_EXECUTE,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::GLOBAL,
+            Flags::USER,
+            Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH,
+        ];
+        for (n, &asked) in sets.iter().enumerate() {
+            let virt = VirtAddr::new(0x1000_0000 + n as u64 * PAGE_SIZE);
+            tables.map(virt, PhysAddr::new(0x9000), PageSize::Size4K, asked, &mut memory).unwrap();
+            let read = tables.translate(virt).unwrap();
+            assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
+            assert_eq!(read.physical, PhysAddr::new(0x9000));
+        }
+    }
+
+    /// The SPARC miss handler's walk (arch/sparc64/traps.rs), in Rust:
+    /// from the root, by the format's indexes, a BIG leaf above the last
+    /// level loaded as the 4 MiB TTE of its half; the TTE it loads, or
+    /// None (a fault).
+    fn sparc_miss(tables: &PageTables, address: u64, kernel_half: bool) -> Option<u64> {
+        let format = Format::Sparc;
+        let mut table = tables.root.as_u64();
+        for level in (2..=4u32).rev() {
+            let entry = tables.table(PhysAddr::new(table))[format.index(VirtAddr::new(address), level)];
+            if entry & sparc::PRESENT == 0 {
+                return None;
+            }
+            if level == 2 && entry & sparc::BIG != 0 {
+                return crate::sparc64::tte_of_big(entry, address, kernel_half);
+            }
+            table = entry & sparc::ADDRESS_MASK;
+        }
+        let last = tables.table(PhysAddr::new(table));
+        crate::sparc64::tte_of_leaf(last[format.index(VirtAddr::new(address), 1)], kernel_half)
+    }
+
+    #[test]
+    fn the_sparc_miss_handler_finds_what_was_mapped() {
+        use crate::sparc64::tte;
+        let (mut memory, mut tables) = setup_in(64, Format::Sparc);
+        let heap = 0xFFFF_C000_0000_0000u64;
+        tables.map(VirtAddr::new(heap), PhysAddr::new(0x0123_4000), PageSize::Size4K, Flags::WRITABLE | Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(sparc_miss(&tables, heap + 0xFFF, true), Some(tte::VALID | 0x0123_4000 | 0x37), "valid, cacheable, privileged, writable, global");
+        assert_eq!(sparc_miss(&tables, heap + PAGE_SIZE, true), None, "the next page: not mapped");
+        let user = 0x40_1000u64;
+        tables.map(VirtAddr::new(user), PhysAddr::new(0x0200_0000), PageSize::Size4K, Flags::USER, &mut memory).unwrap();
+        assert_eq!(sparc_miss(&tables, user, false), Some(tte::VALID | 0x0200_0000 | 0x30), "a program's, read-only: no P, no W, not global");
+        assert_eq!(sparc_miss(&tables, 0x7FFF_0000_0000, false), None);
+        assert_eq!(tables.unmap(VirtAddr::new(heap)), Some(PhysAddr::new(0x0123_4000)));
+        assert_eq!(sparc_miss(&tables, heap, true), None);
     }
 
     #[test]

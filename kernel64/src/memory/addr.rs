@@ -19,7 +19,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub const PAGE_SIZE: u64 = 64 * 1024;
 #[cfg(all(target_arch = "aarch64", feature = "pages-16k", not(feature = "pages-64k")))]
 pub const PAGE_SIZE: u64 = 16 * 1024;
-#[cfg(not(all(target_arch = "aarch64", any(feature = "pages-16k", feature = "pages-64k"))))]
+/// 8 KiB on SPARC64 (K173): the sun4u MMU's smallest page.
+#[cfg(target_arch = "sparc64")]
+pub const PAGE_SIZE: u64 = 8192;
+#[cfg(not(any(target_arch = "sparc64", all(target_arch = "aarch64", any(feature = "pages-16k", feature = "pages-64k")))))]
 pub const PAGE_SIZE: u64 = 4096;
 #[cfg(all(feature = "pages-16k", feature = "pages-64k"))]
 compile_error!("one page size: pages-16k or pages-64k, not both");
@@ -149,7 +152,7 @@ mod tests {
     }
 }
 
-// KERNEL_PAGE for the linker scripts of AArch64, RISC-V 64, LoongArch64 and i686
+// KERNEL_PAGE for the linker scripts of AArch64, RISC-V 64, LoongArch64, MIPS64 and i686
 // (`. = ALIGN(KERNEL_PAGE)` between the image's parts, which mm.rs maps
 // page by page with their own permissions): PAGE_SIZE itself, an absolute
 // symbol the linker reads - one value, chosen once, by the features above.
@@ -157,5 +160,5 @@ mod tests {
 // chose it again from the features and passed it as --defsym; a build
 // script is gone because cargo hashes the builder's `rustc -vV` host line
 // into the kernel's crate hashes (TheTaaJ's buildrs-1 journal entry).
-#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "s390x", target_arch = "x86")))]
+#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x")))]
 core::arch::global_asm!(".globl KERNEL_PAGE", ".set KERNEL_PAGE, {page}", page = const PAGE_SIZE);

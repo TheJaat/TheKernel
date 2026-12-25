@@ -994,7 +994,7 @@ pub fn set_pointer(value: u64) {
 /// which the kernel puts in a program's first frame rather than load
 /// at every switch (arch/riscv64/mod.rs, `enter_user`; LoongArch's `tp`
 /// the same, K170).
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64"))]
 pub fn pointer() -> u64 {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: the running thread's own field; only this CPU touches it.
