@@ -47,9 +47,12 @@
 #             (virtio-net-ccw, user networking) is driven by nic over
 #             virtio-ccw (k172-4): the network service takes DHCP's
 #             address, and `ping 10.0.2.2 3` is answered by QEMU's
-#             gateway. The other boots say `loadparm=NOINIT`, read
-#             from the SCLP (no command line reaches an ELF loaded at
-#             1 MiB): they end after the checks.
+#             gateway. On two CPUs (k172-5), and then clib, the C
+#             library's big check, run from /bin: all its checks pass
+#             (about 4 minutes under TCG). The other boots say
+#             `loadparm=NOINIT`, read from the SCLP (no command line
+#             reaches an ELF loaded at 1 MiB): they end after the
+#             checks.
 set -eu
 
 ELF=$1
@@ -173,7 +176,7 @@ init_boot() {
         cp "$DISK" "$OUT/init.img"
         set -- -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-ccw,drive=d0
     fi
-    "$QEMU" -M s390-ccw-virtio -cpu max -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    "$QEMU" -M s390-ccw-virtio -cpu max -smp 2 -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
     qemu=$!
     exec 3> "$keys"
     waited=0
@@ -199,6 +202,14 @@ init_boot() {
                 sleep 1
                 waited=$((waited + 1))
             done
+        done
+        # clib, the C library's big check, on both CPUs (k172-5): minutes
+        # under TCG (4 here; 40 allowed); its last line says how it went.
+        printf 'with programs clib\r' >&3 2>/dev/null || true
+        waited=0
+        until grep -aq "^library: [0-9]* \(checks, all passed\|of [0-9]* checks failed\)" "$log" 2>/dev/null || grep -aq "KERNEL PANIC" "$log" 2>/dev/null || [ $waited -ge 2400 ]; do
+            sleep 1
+            waited=$((waited + 1))
         done
     fi
     exec 3>&-
@@ -230,6 +241,12 @@ init_boot() {
             "56 bytes from 10.0.2.2: seq=1" "56 bytes from 10.0.2.2: seq=3"; do
             grep -qF "$want" "$log.text" || { echo "s390x-test: init: the network: missing: $want - see $log"; failed=1; return; }
         done
+        grep -qF "[smp] 2 CPUs run threads" "$log.text" || { echo "s390x-test: init: not on two CPUs - see $log"; failed=1; return; }
+        grep -q "^library: [0-9]* checks, all passed" "$log.text" || {
+            echo "s390x-test: init: clib: $(grep -a "^library: [0-9]* of\|^clib: \|FAILED" "$log.text" | head -5 | tr '\n' ' ')- see $log"
+            failed=1
+            return
+        }
     fi
     for bad in "KERNEL PANIC" "panicked" "kernel stack overflow" "unexpected external" "unexpected I/O" "Guest crashed"; do
         if grep -qF "$bad" "$log.text"; then
