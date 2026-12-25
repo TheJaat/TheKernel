@@ -200,8 +200,10 @@ steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,clo
 # program mapping itself is gone through by the click above, nothing
 # typed). Each line looked for is one not seen before: a `see` takes any
 # earlier line.
-steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:settings,-,chosen,terminal"
-steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:settings,-,chosen,counter esc see:menu,closed"
+# The disk has a package with a menu entry (put-menu-package, j99-system-1):
+# "Package counter", after the system's five.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:Package,counter,-,chosen,terminal"
+steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:Package,counter,-,chosen,counter esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -329,10 +331,21 @@ steps="$steps alt-tab next:focus:,window,6 shift-equal next:[counter],key,+"
 # started nowhere before in this boot, so its lines here are new ones (a
 # `see` takes any earlier line; there is no wait for only the next).
 steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret see:menu:,start,calc see:[calc],window"
+# A package's program from the menu (j99-system-1, J99 with K275): the
+# package pcounter (put-menu-package) carries bin/pcounter, a copy of
+# counter, and its menu entry "Package counter". Ctrl+Escape, "pack",
+# Enter: the terminal's shell starts pcounter from /system/bin - not in
+# / or /bin - its bytes checked against its package's signed hash, and
+# given "windows" by its package's manifest, so its window opens. After
+# calc, and before view: view runs in the foreground, and the shell takes
+# the panel's request only when it is back at its prompt (the first run
+# waited for ever behind it). Alt+Tab below still goes round from the
+# highest window, now pcounter's, to counter (6) and the terminal (7).
+steps="$steps ctrl-esc see:menu,opened $(keys 'pack') see:chosen,Package,counter ret see:menu:,start,pcounter next:[counter],window"
 # A wallpaper (K231, desktop-13), after that - it changes every desktop
 # pixel the checks above count on. x86_64 only: the picture is the web
 # site's (put-site), which only that disk has. Alt+Tab goes to the next
-# window by number, round from calc (8, the highest) to counter (6),
+# window by number, round from the highest (pcounter's, 9) to counter (6),
 # then the terminal - 7 since the display's crash above, not 1 (night-b8:
 # one Alt+Tab had `view ...` typed into counter).
 # view's `w` gives the display its picture, `W` takes it away. Each wait
@@ -554,9 +567,18 @@ said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "th
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
-said '\[display\] menu search "": terminal, counter, calc, fileman, settings - chosen counter' "Down did not choose the next program in the menu (K233)"
+said '\[display\] menu search "": terminal, counter, calc, fileman, settings, Package counter - chosen counter' "Down did not choose the next program in the menu (K233), or the package's entry was not after the system's (K275)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
+# A package's program from the menu (j99-system-1): its entry read from
+# /system/apps, the program started from /system/bin, signed by its
+# package, and given the windows its package's manifest names.
+said '\[display\] menu: 6 entries, 1 from /system/apps' "the menu did not read the package's entry from /system/apps (K275)"
+said '\[display\] menu search "pack": Package counter - chosen Package counter' "the menu's search did not find the package's entry"
+said '\[display\] menu: start pcounter, asked of the terminal' "Enter on the package's entry did not ask for pcounter"
+said '\[shell\] pcounter: /system/bin/pcounter, signed by its package' "the shell did not start pcounter from /system/bin, signed by its package (J99)"
+grep -aq '\[shell\] pcounter is not signed' "$LOG" && fail "pcounter was started with no names: $(grep -a '\[shell\] pcounter is not signed' "$LOG" | head -1)"
+sed -n '/menu: start pcounter/,$p' "$LOG" | grep -aqE '\[counter\] window [0-9]+ open' || fail "pcounter's window did not open: its package's manifest's windows were not given (J99)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 # The pictures: the clock in the band (navy digits on amber), the
