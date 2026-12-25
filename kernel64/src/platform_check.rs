@@ -313,5 +313,9 @@ mod tests {
         assert!(pc_kernels(20, route) && pc_kernels(2, route) && pc_kernels(1, route) && pc_kernels(12, route));
         assert!(!pc_kernels(4, route), "COM1 is at 20 here, so GSI 4 is free");
         assert!(!pc_kernels(7, route) && !pc_kernels(9, route));
+        // No override at all: ISA 0 at GSI 0, and GSI 2 - the old
+        // cascade - still nobody's to be given.
+        let identity = |irq: u8| u32::from(irq);
+        assert!(pc_kernels(0, identity) && pc_kernels(2, identity));
     }
 }

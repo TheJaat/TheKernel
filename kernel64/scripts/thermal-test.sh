@@ -273,17 +273,22 @@ text "$LOG.9" | grep -aq '_BTP) failed' && fail "the battery's _BTP failed"
 # controller at 00:15.1, as a laptop's firmware says it - found by power
 # with its address, speed, HID descriptor register, GPIO pin and the
 # controller's counts; the one switched off (TPD1) not. QEMU has no
-# such controller, so init starts no i2chid. Matched anywhere in a line.
+# such controller on PCI; i2chid (started on any ACPI PC since
+# platform-dev-1) must find no working controller. Matched anywhere in
+# a line.
 has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0 at 0x15, 400 kHz, on PCI 00:15\.1; HID descriptor at 0x20; GPIO pin 0x55; the firmware.s SCL counts$' "power did not find the firmware's touchpad"
 text "$LOG.9" | grep -aq 'I2C-HID: .*TPD1' && fail "power took the touchpad that is switched off"
-text "$LOG.9" | grep -aq '\[i2chid\]' && fail "i2chid ran on a machine with no I2C controller"
+text "$LOG.9" | grep -aq '\[i2chid\] .*a DesignWare controller' && fail "i2chid found an I2C controller on a machine with none"
 # The controllers only ACPI describes (k220-k245-1, `--pins 1` in the
 # same SSDT): AMD's I2C controller with a touchpad on it, AMD's and
 # Intel's GPIO controllers, each with its registers and interrupt, and
 # each touchpad's interrupt pin with its trigger; the GPIO controller
-# switched off (GPO2) not said. Nothing is at those addresses: power
-# only reads the namespace, and no driver is given them.
-has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO0 \(INT344B\): Intel.s GPIO controller \(Sunrise Point-LP\) at 0xfdaf0000 \(0x10000 bytes\), 0xfdae0000 \(0x10000 bytes\), 0xfdac0000 \(0x10000 bytes\); GSI 14 \(level, active low\) - no driver can be given it yet$' "power did not say Intel's GPIO controller"
+# switched off (GPO2) not said. Nothing is at those addresses; since
+# platform-dev-1 power asks the kernel for each (abi::device::PLATFORM),
+# and what the kernel answers depends on the machine (Intel's pages
+# overlap QEMU's display BAR; a line may be a PCI link's): either is
+# said, and platform64-test checks the answers.
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO0 \(INT344B\): Intel.s GPIO controller \(Sunrise Point-LP\) at 0xfdaf0000 \(0x10000 bytes\), 0xfdae0000 \(0x10000 bytes\), 0xfdac0000 \(0x10000 bytes\); GSI 14 \(level, active low\) - (granted by the kernel|the kernel refused it)' "power did not say Intel's GPIO controller"
 has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO1 \(AMDI0030\): AMD.s GPIO controller at 0xfed81500 \(0x400 bytes\); GSI 7 \(level, active low\)' "power did not say AMD's GPIO controller"
 has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.I2CA \(AMDI0010\): AMD.s I2C controller, 150 MHz at 0xfedc2000 \(0x1000 bytes\); GSI 10 \(level, active high\)' "power did not say AMD's I2C controller"
 text "$LOG.9" | grep -aq 'ACPI-only: .*GPO2' && fail "power said the GPIO controller that is switched off"

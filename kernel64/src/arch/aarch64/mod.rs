@@ -248,6 +248,12 @@ pub fn cpu() -> usize {
     number as usize
 }
 
+/// Whether `id` is a shared interrupt the GIC really has (platform-dev-1:
+/// a platform device's line asked for by its device-tree node).
+pub fn shared_line_exists(id: u32) -> bool {
+    gic::has_shared(id)
+}
+
 /// The interrupt controller and the timer, as `arch::irq` has them
 /// (K165): the GIC; the generic timer.
 pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {

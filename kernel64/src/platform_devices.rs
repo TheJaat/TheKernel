@@ -170,7 +170,7 @@ fn line_held(gsi: u32) -> bool {
 
 #[cfg(target_arch = "aarch64")]
 fn line_exists(intid: u32) -> bool {
-    intid < 32 || kernel64::gic::has_shared(intid)
+    intid < 32 || crate::arch::shared_line_exists(intid)
 }
 #[cfg(target_arch = "aarch64")]
 fn line_kernels(intid: u32) -> bool {
@@ -447,9 +447,11 @@ fn selftest() -> Result<String, String> {
     let before = grants.len();
     let mut g = gather(&grants);
     drop(grants);
-    // A free page: above every fact, below 2^39 (every machine here has
-    // that much address), and not inside a PCI host window.
-    let high = g
+    // A free stretch of 16 pages, below 2^39 (every machine here has
+    // that much address): the lowest after the end of some fact that
+    // touches none - a gap, not above everything (AArch64's virt has a
+    // PCI window up to 1 TiB).
+    let facts: Vec<Range<u64>> = g
         .usable
         .iter()
         .chain(&g.kernel)
@@ -459,14 +461,15 @@ fn selftest() -> Result<String, String> {
         .chain(&g.opregion)
         .chain(&g.controllers)
         .chain(&g.kernel_devices)
-        .filter(|r| r.end != u64::MAX)
-        .map(|r| r.end)
-        .max()
-        .unwrap_or(0);
-    let free = (high + 16 * PAGE).next_multiple_of(PAGE << 8);
-    if free >= 1 << 39 {
-        return Err(alloc::format!("no free page below 2^39 to test with (facts reach {high:#x})"));
-    }
+        .cloned()
+        .collect();
+    let stretch = 16 * PAGE;
+    let mut candidates: Vec<u64> = facts.iter().filter_map(|r| r.end.checked_add(PAGE << 8)).map(|end| end.next_multiple_of(PAGE << 8)).collect();
+    candidates.push(PAGE << 16);
+    candidates.sort_unstable();
+    let Some(free) = candidates.into_iter().find(|&at| at + stretch <= 1 << 39 && !facts.iter().any(|r| r.start < at + stretch && at < r.end)) else {
+        return Err(String::from("no free 16 pages below 2^39 to test with"));
+    };
     let mut stand_ins = 0;
     let mut stand_in = |list: &mut Vec<Range<u64>>, at: u64| -> u64 {
         if list.is_empty() {

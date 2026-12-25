@@ -497,15 +497,23 @@ fn window_call(process: &crate::process::Process, window: &ConfigWindow, which: 
 /// call::DEVICE.
 pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Error> {
     let process = crate::process::current().ok_or(Error::InvalidHandle)?;
-    let device = match process.handles.lock().get(handle, Rights(0))? {
-        Object::Device(device) => Arc::clone(device),
-        Object::ConfigWindow(window) => {
-            let window = Arc::clone(window);
-            return window_call(&process, &window, which, argument);
+    // The handle table's lock is let go of before any call below takes
+    // it again (a platform grant inserts the new handle): held through
+    // the match, it would wait on itself.
+    let target = {
+        let handles = process.handles.lock();
+        match handles.get(handle, Rights(0))? {
+            Object::Device(device) => Ok(Arc::clone(device)),
+            Object::ConfigWindow(window) => Err(Some(Arc::clone(window))),
+            // The platform handle (platform-dev-1): PLATFORM alone.
+            Object::Platform => Err(None),
+            _ => return Err(Error::WrongType),
         }
-        // The platform handle (platform-dev-1): PLATFORM alone.
-        Object::Platform => return crate::platform_devices::call(&process, which, argument, out),
-        _ => return Err(Error::WrongType),
+    };
+    let device = match target {
+        Ok(device) => device,
+        Err(Some(window)) => return window_call(&process, &window, which, argument),
+        Err(None) => return crate::platform_devices::call(&process, which, argument, out),
     };
     if process.handles.lock().room() == 0
         && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW)
