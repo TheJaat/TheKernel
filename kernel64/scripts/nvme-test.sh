@@ -139,7 +139,10 @@ for machine in pc q35; do
     # anywhere in a line: it may come on a typed echo's line.
     logged $machine '\[power\] disks: the balanced profile.s choices \(nvme\.apst=100000 ahci\.lpm=med_power_with_dipm\) sent to init$' \
         "power did not send the profile on power.profile"
-    logged $machine "\\[init\\] power profile balanced: (the disk's driver \\(nvme\\) told nvme\\.apst=100000 ahci\\.lpm=med_power_with_dipm|kept for the disk drivers' next start)$" \
+    # The line main's init prints (K246, device-idle-2): device-idle-init-1's
+    # own init half, whose words this checked, was dropped in m7-1 as a
+    # duplicate of main's (TheJat-WSL, mail 413); round 4 found the check left.
+    logged $machine "\\[init\\] the balanced profile.s disk choices sent to nvme$" \
         "init did not take power's profile for the disk's driver"
     grep -aq 'no power.profile channel from init' "$LOG.$machine.text" && fail "$machine: power was not granted power.profile"
     # Not at the start of a line: the shell may echo the first key typed
