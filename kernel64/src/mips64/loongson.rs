@@ -93,6 +93,16 @@ pub struct Lefi {
     pub processor_id: u32,
 }
 
+/// The most CPUs LEFI is believed for (ports-64-jit-1, from review):
+/// QEMU's loongson3-virt takes 16, as a Loongson-3 board of four nodes
+/// of four. More, and the tables are refused - the IPI registers'
+/// layout is worked out from the count (`ipi::interrupt_registers`).
+pub const MOST_CPUS: u32 = 16;
+
+/// Where the first 256 MiB of RAM appear a second time (the map above):
+/// a LEFI region there would be the same bytes twice.
+pub const ALIAS: core::ops::Range<u64> = 0x8000_0000..0x9000_0000;
+
 /// LEFI's memory types the kernel takes: the low and the high RAM.
 pub const SYSTEM_RAM_LOW: u32 = 1;
 pub const SYSTEM_RAM_HIGH: u32 = 2;
@@ -132,7 +142,7 @@ pub fn parse(params: &[u8]) -> Option<Lefi> {
     let boot_core = read(params, cpu + 14, 2)? as u16;
     let cpu_hz = read(params, cpu + 18, 4)? as u32;
     let cpus = read(params, cpu + 22, 4)? as u32;
-    if cpus == 0 || u32::from(boot_core) >= cpus {
+    if cpus == 0 || cpus > MOST_CPUS || u32::from(boot_core) >= cpus {
         return None;
     }
 
@@ -149,7 +159,22 @@ pub fn parse(params: &[u8]) -> Option<Lefi> {
         let start = read(params, entry + 8, 8)?;
         let size = read(params, entry + 16, 4)? << 20;
         if (kind == SYSTEM_RAM_LOW || kind == SYSTEM_RAM_HIGH) && size != 0 && found.regions < found.memory.len() {
-            found.memory[found.regions] = (start, size);
+            // A region past the end of the address space is refused, and
+            // what lies in the alias is cut off (ports-64-jit-1, from
+            // review): the same frames twice would be handed out twice.
+            let Some(end) = start.checked_add(size) else { continue };
+            let (start, end) = if start < ALIAS.end && end > ALIAS.start {
+                if end <= ALIAS.end && start >= ALIAS.start {
+                    continue; // all of it the alias
+                } else if start < ALIAS.start {
+                    (start, ALIAS.start) // what lies below it
+                } else {
+                    (ALIAS.end, end) // what lies past it
+                }
+            } else {
+                (start, end)
+            };
+            found.memory[found.regions] = (start, end - start);
             found.regions += 1;
         }
     }
@@ -352,6 +377,33 @@ mod tests {
         bytes[memory + 34 + 4] = 4;
         assert_eq!(parse(&bytes), None, "no RAM among the regions");
         assert_eq!(parse(&bytes[..40]), None, "cut short");
+        let mut bytes = qemus_tables(2, 1 << 30);
+        bytes[cpu + 22..cpu + 26].copy_from_slice(&(MOST_CPUS + 1).to_le_bytes());
+        assert_eq!(parse(&bytes), None, "more CPUs than a board has");
+    }
+
+    /// ports-64-jit-1 (from review): a region past the end of the
+    /// address space is skipped; one reaching into the alias of the
+    /// first 256 MiB is cut to what lies outside it.
+    #[test]
+    fn lefi_regions_outside_the_alias_and_the_address_space() {
+        let memory_at = |bytes: &[u8]| PARAMS + read(bytes, PARAMS + MEMORY_OFFSET, 8).unwrap() as usize;
+        let with_second = |start: u64, mib: u64| {
+            let mut bytes = qemus_tables(2, 1 << 30);
+            let memory = memory_at(&bytes);
+            bytes[memory + 34 + 8..memory + 34 + 16].copy_from_slice(&start.to_le_bytes());
+            bytes[memory + 34 + 16..memory + 34 + 20].copy_from_slice(&(mib as u32).to_le_bytes());
+            parse(&bytes).unwrap()
+        };
+        let past_the_end = with_second(u64::MAX - (1 << 20), 2);
+        assert_eq!(past_the_end.regions, 1, "a region wrapping past the end");
+        let inside = with_second(0x8000_0000, 256);
+        assert_eq!(inside.regions, 1, "a region that is all alias");
+        let reaching_past = with_second(0x8000_0000, 1024);
+        assert_eq!(reaching_past.memory[1], (0x9000_0000, 768 << 20), "cut to what lies past the alias");
+        let reaching_in = with_second(0x7000_0000, 512);
+        assert_eq!(reaching_in.memory[1], (0x7000_0000, 256 << 20), "cut to what lies below the alias");
+        assert_eq!(with_second(0x9000_0000, 768).memory[1], (0x9000_0000, 768 << 20), "QEMU's own, unchanged");
     }
 
     #[test]

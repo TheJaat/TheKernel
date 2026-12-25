@@ -209,13 +209,27 @@ fn interrupt_registers(number: u32) -> u64 {
 /// started (the wrong candidate is another CPU's, which then waits in
 /// the boot ROM with its interrupts off).
 pub unsafe fn ipi_find_layout(cpus: u32) -> Option<ipi::Layout> {
-    CPUS.store(cpus.max(1), Ordering::Relaxed);
     let number = cpunum();
+    // The count is LEFI's (at most MOST_CPUS: `parse`); a boot CPU whose
+    // number is not below it would make QEMU's layout's register number
+    // `cpus - 1 - number` underflow (ports-64-jit-1, from review).
+    if number >= cpus.max(1) {
+        kprintln!("[smp] this CPU's CPUNum {number} is not among LEFI's {cpus} CPU(s): the tables are not believed");
+        return None;
+    }
+    CPUS.store(cpus.max(1), Ordering::Relaxed);
     NUMBERS[0].store(number, Ordering::Relaxed);
     for (n, candidate) in [ipi::Layout::ByCore, ipi::Layout::Reversed].into_iter().enumerate() {
         let registers = ipi::interrupt_registers(candidate, number, cpus.max(1));
+        // Clear first - a bit left from the boot ROM would raise IP6
+        // whichever candidate it is - then the writes seen by the
+        // controller (read back, `sync`) before Cause is read.
+        write32(registers + ipi::CLEAR, ipi::ALL);
         write32(registers + ipi::ENABLE, ipi::ALL);
         write32(registers + ipi::SET, ipi::WAKE);
+        let _ = read32(registers + ipi::STATUS);
+        // SAFETY: a barrier only.
+        unsafe { asm!("sync", options(nostack, preserves_flags)) };
         let raised = cause() & (kernel64::mips64::interrupt::IPI << 8) != 0;
         write32(registers + ipi::CLEAR, ipi::ALL);
         if raised {
@@ -245,6 +259,9 @@ pub fn ipi_init_here() -> bool {
     write32(registers + ipi::CLEAR, ipi::ALL);
     write32(registers + ipi::ENABLE, ipi::ALL);
     write32(registers + ipi::SET, ipi::WAKE);
+    let _ = read32(registers + ipi::STATUS);
+    // SAFETY: a barrier only.
+    unsafe { asm!("sync", options(nostack, preserves_flags)) };
     let raised = cause() & (kernel64::mips64::interrupt::IPI << 8) != 0;
     write32(registers + ipi::CLEAR, ipi::ALL);
     raised
