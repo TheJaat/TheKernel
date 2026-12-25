@@ -9,7 +9,8 @@
 //! Malta's FPGA reset. Programs' half is written in traps.rs (user mode,
 //! `syscall`, faults, `rdhwr` for the thread pointer, the FPU on first
 //! use). Device interrupts through Malta's i8259 pair (k173-4: the serial
-//! port's, for init's terminal). Not yet: PCI.
+//! port's, for init's terminal). PCI behind the GT-64120 (k173-5: a
+//! virtio disk, polled).
 //!
 //! The kernel runs in kernel mode with no firmware under it: QEMU's
 //! boot code jumps to the kernel and is done.
@@ -24,10 +25,7 @@ mod controller;
 mod entry;
 mod i8259;
 pub mod mmu;
-/// PCI Express through ECAM: AArch64's code, as LoongArch uses it. Malta
-/// has no ECAM (its GT-64120 is configured through its own registers),
-/// so nothing here starts it yet: the boot has no PCI host to give.
-#[path = "../aarch64/pci.rs"]
+/// Malta's PCI bus, behind the GT-64120 (k173-5).
 pub mod pci;
 pub mod smp;
 pub mod spec;

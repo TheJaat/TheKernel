@@ -463,6 +463,62 @@ pub mod i8259 {
     }
 }
 
+/// Malta's PCI bus (k173-5): the GT-64120 system controller is its host
+/// bridge. Configuration cycles through its two registers, as a PC's
+/// 0xCF8/0xCFC; its windows put the bus's ports and memory in the CPU's
+/// physical addresses. QEMU's boot code (`write_bootloader`, as YAMON
+/// would) moves its registers to 0x1BE0_0000 and opens the port window
+/// at ISA_IO - the PIIX4's ISA ports are the bus's - but leaves the
+/// memory window shut: the kernel opens it (`MEMORY_DECODE`).
+pub mod gt64120 {
+    use crate::pci::Address;
+
+    /// The registers, where the boot code left them (physical).
+    pub const REGISTERS: u64 = 0x1BE0_0000;
+    /// The configuration address and data registers.
+    pub const CONFIG_ADDRESS: u64 = 0xCF8;
+    pub const CONFIG_DATA: u64 = 0xCFC;
+    /// PCI_0 Memory 0's low and high decode registers: the window's first
+    /// and last 2 MiB, as CPU address bits 35-21.
+    pub const MEMORY_LOW: u64 = 0x058;
+    pub const MEMORY_HIGH: u64 = 0x060;
+    /// The memory window: 128 MiB at 0x1000_0000, the bus's addresses the
+    /// CPU's (YAMON's choice, and Linux's for Malta).
+    pub const MEMORY_START: u64 = 0x1000_0000;
+    pub const MEMORY_SIZE: u64 = 0x0800_0000;
+    /// The ports: the bus's port 0 at the CPU's ISA_IO, 64 KiB of them.
+    pub const PORT_ZERO: u64 = super::ISA_IO;
+    pub const PORTS_END: u64 = 0x1_0000;
+    /// The ports given to BARs: from 0x2000, a page of them each - below
+    /// are the PC's legacy ones and the PIIX4's SMBus (0x1100); from
+    /// 0xA000 its ACPI events (0xAFE0), both where QEMU's PIIX4 puts
+    /// them.
+    pub const FIRST_PORT: u64 = 0x2000;
+    pub const LAST_PORT: u64 = 0xA000;
+    /// The devices on the bus that are the board's own: the GT-64120
+    /// itself (0) and the PIIX4 (10, its ISA bridge, IDE, USB and power
+    /// functions) - the kernel's, behind init's back: the serial port,
+    /// the interrupt controller and the timer are the PIIX4's.
+    pub const BOARD_DEVICES: [u8; 2] = [0, 10];
+
+    /// The configuration address register's value for `offset` of
+    /// `address`'s space: enable, bus, device, function, the word.
+    pub const fn config_address(address: Address, offset: u8) -> u32 {
+        0x8000_0000 | (address.bus as u32) << 16 | ((address.device & 0x1F) as u32) << 11 | ((address.function & 7) as u32) << 8 | (offset & 0xFC) as u32
+    }
+
+    /// The decode registers' values for a window `start..start + size`:
+    /// its first and last 2 MiB.
+    pub const fn decode(start: u64, size: u64) -> (u32, u32) {
+        ((start >> 21) as u32, ((start + size - 1) >> 21) as u32)
+    }
+
+    /// Whether `device` on bus 0 is the board's own.
+    pub fn is_board_device(device: u8) -> bool {
+        BOARD_DEVICES.contains(&device)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +688,21 @@ mod tests {
         assert_eq!(end_of(8), [Some(SLAVE_COMMAND), Some(MASTER_COMMAND)]);
         assert!(is_device_line(4) && is_device_line(1) && is_device_line(15) && is_device_line(3));
         assert!(!is_device_line(0) && !is_device_line(2) && !is_device_line(16));
+    }
+
+    #[test]
+    fn the_pci_bus_is_reached_through_the_gt64120() {
+        use super::gt64120::*;
+        use crate::pci::Address;
+        let piix4_ide = Address { bus: 0, device: 10, function: 1 };
+        assert_eq!(config_address(piix4_ide, 0x10), 0x8000_5110);
+        assert_eq!(config_address(piix4_ide, 0x13), 0x8000_5110, "the word, not the byte");
+        assert_eq!(config_address(Address { bus: 2, device: 31, function: 7 }, 0xFC), 0x8002_FFFC);
+        assert_eq!(config_address(Address { bus: 0, device: 0x2A, function: 0 }, 0), 0x8000_5000, "a device number is five bits: 0x2a is 10");
+        assert_eq!(decode(MEMORY_START, MEMORY_SIZE), (0x80, 0xBF), "YAMON's window: 0x1000_0000 to 0x17FF_FFFF");
+        assert_eq!(decode(0x1800_0000, 0x20_0000), (0xC0, 0xC0), "one 2 MiB step");
+        assert!(MEMORY_START + MEMORY_SIZE <= PORT_ZERO, "the memory window ends where the ports begin");
+        assert!(FIRST_PORT > 0x1100 && LAST_PORT <= 0xAFE0 && FIRST_PORT.is_multiple_of(0x1000) && LAST_PORT.is_multiple_of(0x1000));
+        assert!(is_board_device(0) && is_board_device(10) && !is_board_device(11) && !is_board_device(19));
     }
 }
