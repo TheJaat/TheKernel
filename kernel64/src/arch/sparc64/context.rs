@@ -343,6 +343,11 @@ pub fn fp_disabled() -> bool {
         // thread's from now on.
         unsafe { sparc_fp_zero(&ZEROS) };
         set_fpu(true);
+        // Said once, so that a boot shows the lazy FPU at work.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            kprintln!("[cpu] a program's first FP instruction: the FPU on for its thread, registers zeroed (said once)");
+        }
     } else {
         // SAFETY: FPRS.FEF on; nothing else changes.
         unsafe { sparc_fp_enable() };

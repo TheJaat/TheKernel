@@ -48,6 +48,8 @@ EXPECT='Hello from TheTaaJ!
 [selftest] threads: a thread that never yields was preempted
 [selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
 [hello] hello from user mode! I am process 1, running in user mode
+[cpu] a program'"'"'s first FP instruction: the FPU on for its thread, registers zeroed (said once)
+[regs] SPARC64: 32 FP registers (%f0-%f62) through 5 sleeps, the FPU turned on by the first: none changed
 [selftest] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
