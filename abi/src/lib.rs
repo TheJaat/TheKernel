@@ -978,7 +978,99 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = PORT_REPLY_RECEIVE;
+    pub const LAST: u64 = JOB_TERMINAL;
+    /// job_terminal(process, op, value) (K45, k45-k253-1): a job's place
+    /// at its terminal, which its shell keeps - `job_terminal`'s module
+    /// says each op. SET on a handle with KILL (the shell's on the
+    /// programs it started; never on signal::SELF: a program does not
+    /// bring itself to the front); GET on SELF or such a handle; CHECK
+    /// on SELF only, before the program writes to its terminal or
+    /// changes its settings: SIGTTOU as POSIX's terminal driver sends
+    /// it. 109: 108 is SCHED_GROUP_WEIGHT on `k100-weight-1`, not yet
+    /// merged.
+    pub const JOB_TERMINAL: u64 = 109;
+}
+
+/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1). TheTaaJ has no
+/// process groups and no terminal driver that knows a foreground group
+/// (k45-ttin-1's decision: the job is the group, and the shell, which
+/// holds a handle to each of its programs, is the one who knows which
+/// job is in front). So the shell writes each of its programs a word:
+/// BACKGROUND while the job is not in front, TOSTOP while `stty tostop`
+/// is on. The program's own library asks (CHECK) before it writes to
+/// the terminal or changes its settings, and the kernel sends SIGTTOU
+/// to it as POSIX's driver would to its process group: for a write only
+/// with TOSTOP, for a change of settings always - unless the program
+/// ignores SIGTTOU, or (libc's to say, which keeps the mask) blocks it,
+/// when the write or the change goes ahead and nothing is sent.
+pub mod job_terminal {
+    /// The ops.
+    pub const SET: u64 = 0;
+    pub const GET: u64 = 1;
+    pub const CHECK: u64 = 2;
+    /// The word's bits.
+    pub const BACKGROUND: u64 = 1;
+    pub const TOSTOP: u64 = 2;
+    pub const ALL: u64 = BACKGROUND | TOSTOP;
+    /// CHECK's `value`: what the program is about to do.
+    pub const OUTPUT: u64 = 0;
+    pub const SETTINGS: u64 = 1;
+    /// CHECK's answers.
+    /// Go ahead: in front, or a write with TOSTOP off, or SIGTTOU ignored.
+    pub const GO: u64 = 0;
+    /// It was stopped by SIGTTOU and has been continued since: ask
+    /// again (POSIX's write is tried again, and stops again while the
+    /// job is still behind).
+    pub const STOPPED: u64 = 1;
+    /// SIGTTOU was sent and is caught (a handler, or libc keeping it
+    /// for a mask): the handler runs on the way back. Nothing stopped.
+    pub const CAUGHT: u64 = 2;
+
+    /// Whether a program whose word is `word` must be sent SIGTTOU for
+    /// `what` (OUTPUT or SETTINGS): POSIX's rule - a background job's
+    /// write only under `tostop`, its change of the terminal's settings
+    /// always. None for a `what` that is neither.
+    pub fn must_stop(word: u64, what: u64) -> Option<bool> {
+        let behind = word & BACKGROUND != 0;
+        match what {
+            OUTPUT => Some(behind && word & TOSTOP != 0),
+            SETTINGS => Some(behind),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn posix_rule_for_sigttou() {
+            assert_eq!(must_stop(0, OUTPUT), Some(false), "in front: writes");
+            assert_eq!(must_stop(TOSTOP, OUTPUT), Some(false), "in front with tostop: writes");
+            assert_eq!(must_stop(BACKGROUND, OUTPUT), Some(false), "behind, tostop off: writes (POSIX's default)");
+            assert_eq!(must_stop(BACKGROUND | TOSTOP, OUTPUT), Some(true), "behind with tostop: stopped");
+            assert_eq!(must_stop(BACKGROUND, SETTINGS), Some(true), "behind: a change of settings stops, tostop or not");
+            assert_eq!(must_stop(TOSTOP, SETTINGS), Some(false), "in front: changes them");
+            assert_eq!(must_stop(BACKGROUND, 7), None);
+        }
+
+        #[test]
+        fn the_startup_flags_give_the_word() {
+            use crate::startup;
+            assert_eq!(startup::job_terminal(0), 0);
+            assert_eq!(startup::job_terminal(startup::BACKGROUND | startup::SCREEN), BACKGROUND);
+            assert_eq!(startup::job_terminal(startup::TOSTOP | startup::KEYBOARD), TOSTOP);
+            assert_eq!(startup::job_terminal(startup::BACKGROUND | startup::TOSTOP), BACKGROUND | TOSTOP);
+            // Clear of every other startup flag, and inside init's two bytes.
+            let others = startup::STDOUT | startup::ARGUMENTS | startup::SERVICES | startup::DIRECTORY | startup::STDIN
+                | startup::STDERR | startup::KEYBOARD | startup::SCREEN | startup::DESCRIPTORS | startup::LOG | startup::GROUP | startup::EXEC;
+            assert_eq!(others & (startup::BACKGROUND | startup::TOSTOP), 0);
+            assert!(startup::TOSTOP < 1 << 15, "below init::SHELL, in Run's u16");
+            // Bit 11 is j82-shell-1's ERROR_ELSEWHERE (found in review):
+            // never one of these two.
+            assert_eq!((startup::BACKGROUND | startup::TOSTOP) & 1 << 11, 0, "bit 11 is ERROR_ELSEWHERE's");
+        }
+    }
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1427,6 +1519,15 @@ pub mod sched {
     pub const CEILING: u64 = 2;
     /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
     pub const THREAD_ID: u64 = 3;
+    /// Whether a real-time thread runs first-in first-out (1) or round
+    /// robin (0, the default) among the threads of its priority (K253,
+    /// k45-k253-1): SCHED_FIFO's thread keeps its CPU at the end of a
+    /// slice when only its equals wait, SCHED_RR's gives it to the one
+    /// that waited longest. Set for a thread, or a process (every thread
+    /// of it and those it makes), by whoever may set its priority; no
+    /// ceiling to it - it orders a thread only among its equals. Nothing
+    /// to a thread outside the real-time class. Read back as set.
+    pub const FIFO: u64 = 4;
 
     /// call::SCHED_AFFINITY's `op` (K258).
     pub const AFFINITY_GET: u64 = 0;
@@ -1506,11 +1607,32 @@ pub mod sched {
         }
     }
 
-    /// The policy a kernel priority reads back as: the real-time class
-    /// is SCHED_RR (its threads take turns each slice, K253), the rest
-    /// SCHED_OTHER.
-    pub fn policy_of(priority: i64) -> i32 {
-        if posix(priority).is_some() { SCHED_RR } else { SCHED_OTHER }
+    /// The policy a kernel priority and FIFO flag read back as: the
+    /// real-time class is SCHED_FIFO with the flag (no turns among
+    /// equals), SCHED_RR without it (they take turns each slice, K253);
+    /// the rest SCHED_OTHER, whatever the flag. So what
+    /// sched_setscheduler set is what sched_getscheduler says
+    /// (k45-k253-1; until then SCHED_FIFO read back as SCHED_RR).
+    pub fn policy_of(priority: i64, fifo: bool) -> i32 {
+        match posix(priority) {
+            Some(_) if fifo => SCHED_FIFO,
+            Some(_) => SCHED_RR,
+            None => SCHED_OTHER,
+        }
+    }
+
+    /// The FIFO flag `policy` gives (SCHED_SET of FIFO): set for
+    /// SCHED_FIFO only.
+    pub fn fifo_of(policy: i32) -> bool {
+        policy == SCHED_FIFO
+    }
+
+    /// What a started program is given before its first instruction:
+    /// a priority, and the FIFO flag with it.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    pub struct Given {
+        pub priority: i64,
+        pub fifo: bool,
     }
 
     /// Whether a process whose ceiling is `ceiling` may give `priority`
@@ -1521,18 +1643,32 @@ pub mod sched {
         priority >= ceiling
     }
 
-    /// The priority a program posix_spawn starts must be given before
-    /// its first instruction, from the attributes' flags
-    /// (POSIX_SPAWN_SETSCHEDULER `scheduler`, POSIX_SPAWN_SETSCHEDPARAM
-    /// `param`), its policy and `sched_priority` (`posix`), and the
-    /// caller's own priority (`caller`). POSIX: SETSCHEDULER gives the
-    /// attributes' policy and priority; SETSCHEDPARAM alone the
-    /// attributes' priority in the caller's policy. A new process starts
-    /// at DEFAULT (the kernel's `Process`), so that is `current` for
-    /// SETSCHEDULER - and Ok(None) when the answer is DEFAULT too:
-    /// nothing to give, the start as without the flags.
-    /// Err(InvalidArgument) for a policy or priority that is no use
-    /// (posix_spawn's EINVAL).
+    /// The priority (and FIFO flag) a program posix_spawn starts must
+    /// be given before its first instruction, from the attributes'
+    /// flags (POSIX_SPAWN_SETSCHEDULER `scheduler`,
+    /// POSIX_SPAWN_SETSCHEDPARAM `param`), its policy and
+    /// `sched_priority` (`posix`), and the caller's own priority and
+    /// flag (`caller`, `caller_fifo`: its process's). POSIX:
+    /// SETSCHEDULER gives the attributes' policy and priority;
+    /// SETSCHEDPARAM alone the attributes' priority in the caller's
+    /// policy; neither flag, the caller's policy and priority - the
+    /// child inherits them. A new process starts at DEFAULT (the
+    /// kernel's `Process`), so that is `current` for SETSCHEDULER - and
+    /// Ok(None) when the answer is DEFAULT too: nothing to give, the
+    /// start as without the flags. Err(InvalidArgument) for a policy or
+    /// priority that is no use (posix_spawn's EINVAL).
+    ///
+    /// Neither flag (k45-k253-1): a fair caller's priority, its nice,
+    /// the kernel gives the child already (it takes the priority of
+    /// whoever made its image, K190 - libc does, at its priority now),
+    /// so Ok(None) - no stopped start for it. A real-time caller's the
+    /// kernel does not: it clamps the inherited priority to the child's
+    /// ceiling, DEFAULT, so that the shell, which init runs at -5, does
+    /// not start everything in real time (its programs are not started
+    /// by posix_spawn). A C program that is in real time and starts one
+    /// is another matter: POSIX's child inherits, so it is given the
+    /// caller's priority and FIFO flag - within the caller's ceiling,
+    /// as any priority it gives (libc asks it, `spawn_level`).
     ///
     /// SETSCHEDPARAM alone from a SCHED_OTHER caller (spawn-sched-2):
     /// the child keeps the caller's nice, as on Linux - glibc's child
@@ -1542,13 +1678,16 @@ pub mod sched {
     /// and a niced caller's child is given that nice (`for_policy`'s
     /// "keeps a nice"); a real-time caller's priority is not a nice and
     /// `for_policy` ignores it for the real-time policies.
-    pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64) -> Result<Option<i64>, super::Error> {
+    pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64, caller_fifo: bool) -> Result<Option<Given>, super::Error> {
         if !scheduler && !param {
-            return Ok(None);
+            let realtime = self::posix(caller).is_some();
+            return Ok(realtime.then_some(Given { priority: caller, fifo: caller_fifo }));
         }
-        let (policy, current) = if scheduler { (policy, DEFAULT) } else { (policy_of(caller), caller) };
+        let (policy, current) = if scheduler { (policy, DEFAULT) } else { (policy_of(caller, caller_fifo), caller) };
         let priority = for_policy(policy, posix, current).ok_or(super::Error::InvalidArgument)?;
-        Ok((priority != DEFAULT).then_some(priority))
+        // The flag only where it means something: in the real-time class.
+        let fifo = fifo_of(policy) && self::posix(priority).is_some();
+        Ok((priority != DEFAULT || fifo).then_some(Given { priority, fifo }))
     }
 
     #[cfg(test)]
@@ -1565,41 +1704,71 @@ pub mod sched {
             assert_eq!(for_policy(SCHED_FIFO, 0, 0), None);
             assert_eq!(for_policy(SCHED_RR, 100, 0), None);
             assert_eq!(for_policy(3, 0, 0), None, "SCHED_BATCH and the rest are unknown here");
-            assert_eq!(policy_of(-1), SCHED_RR);
-            assert_eq!(policy_of(0), SCHED_OTHER);
-            assert_eq!(policy_of(LOWEST), SCHED_OTHER);
+            assert_eq!(policy_of(-1, false), SCHED_RR);
+            assert_eq!(policy_of(0, false), SCHED_OTHER);
+            assert_eq!(policy_of(LOWEST, false), SCHED_OTHER);
+            // k45-k253-1: SCHED_FIFO reads back as itself.
+            assert_eq!(policy_of(-1, true), SCHED_FIFO, "SCHED_FIFO reads back as set");
+            assert_eq!(policy_of(HIGHEST, true), SCHED_FIFO);
+            assert_eq!(policy_of(0, true), SCHED_OTHER, "the flag means nothing outside real time");
+            assert!(fifo_of(SCHED_FIFO) && !fifo_of(SCHED_RR) && !fifo_of(SCHED_OTHER));
+        }
+
+        fn given(priority: i64) -> Option<Given> {
+            Some(Given { priority, fifo: false })
         }
 
         #[test]
         fn posix_spawn_scheduling_attributes() {
-            // Neither flag: nothing given, whatever the attributes hold.
-            assert_eq!(spawned(false, false, 77, 500, -10), Ok(None));
             // SETSCHEDULER: the attributes' policy and priority.
-            assert_eq!(spawned(true, false, SCHED_RR, 50, DEFAULT), Ok(realtime(50)));
-            assert_eq!(spawned(true, true, SCHED_FIFO, 1, DEFAULT), Ok(Some(REALTIME_LEAST)));
+            assert_eq!(spawned(true, false, SCHED_RR, 50, DEFAULT, false), Ok(realtime(50).and_then(given)));
+            assert_eq!(spawned(true, true, SCHED_FIFO, 1, DEFAULT, false), Ok(Some(Given { priority: REALTIME_LEAST, fifo: true })));
             // SCHED_OTHER 0 is what a new process has anyway: no stop.
-            assert_eq!(spawned(true, false, SCHED_OTHER, 0, -10), Ok(None));
+            assert_eq!(spawned(true, false, SCHED_OTHER, 0, -10, true), Ok(None));
             // From a real-time caller too: SETSCHEDULER is the attributes' policy, not the caller's.
-            assert_eq!(spawned(true, true, SCHED_OTHER, 0, HIGHEST), Ok(None));
-            assert_eq!(spawned(true, false, SCHED_OTHER, 5, DEFAULT), Err(crate::Error::InvalidArgument));
-            assert_eq!(spawned(true, false, 9, 0, DEFAULT), Err(crate::Error::InvalidArgument));
-            assert_eq!(spawned(true, false, SCHED_RR, 0, DEFAULT), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, HIGHEST, false), Ok(None));
+            assert_eq!(spawned(true, false, SCHED_OTHER, 5, DEFAULT, false), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, 9, 0, DEFAULT, false), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, SCHED_RR, 0, DEFAULT, false), Err(crate::Error::InvalidArgument));
             // SETSCHEDPARAM alone: the caller's policy, the attributes' priority
             // (the attributes' policy is not looked at).
-            assert_eq!(spawned(false, true, SCHED_RR, 0, DEFAULT), Ok(None), "a SCHED_OTHER caller: 0 is right");
-            assert_eq!(spawned(false, true, SCHED_RR, 50, 10), Err(crate::Error::InvalidArgument), "and 50 is not");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3), Ok(realtime(50)), "a real-time caller: 50 is");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3), Err(crate::Error::InvalidArgument), "and 0 is not");
+            assert_eq!(spawned(false, true, SCHED_RR, 0, DEFAULT, false), Ok(None), "a SCHED_OTHER caller: 0 is right");
+            assert_eq!(spawned(false, true, SCHED_RR, 50, 10, false), Err(crate::Error::InvalidArgument), "and 50 is not");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3, false), Ok(realtime(50).and_then(given)), "a real-time caller: 50 is");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3, false), Err(crate::Error::InvalidArgument), "and 0 is not");
+            // k45-k253-1: a SCHED_FIFO caller's policy is SCHED_FIFO.
+            assert_eq!(
+                spawned(false, true, SCHED_RR, 50, -3, true),
+                Ok(Some(Given { priority: realtime(50).unwrap(), fifo: true })),
+                "SETSCHEDPARAM alone from a SCHED_FIFO caller: SCHED_FIFO"
+            );
             // spawn-sched-2: SETSCHEDPARAM 0 alone from a niced SCHED_OTHER
             // caller keeps its nice, as Linux's sched_setparam in the child;
             // a non-zero priority stays EINVAL. SETSCHEDULER is unchanged:
-            // the attributes' SCHED_OTHER 0 is the default, whatever the
-            // caller's nice (Linux keeps the nice there too, as for a start
-            // with no flag: the inheriting item, spawn-sched-2's journal).
-            assert_eq!(spawned(false, true, SCHED_OTHER, 0, 5), Ok(Some(5)), "a niced caller's child keeps nice 5");
-            assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST), Ok(Some(LOWEST)), "the attributes' policy is not looked at");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
-            assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
+            // the attributes' SCHED_OTHER 0 is the default, and the kernel
+            // gives the child its starter's nice (K190), as Linux keeps it.
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, 5, false), Ok(given(5)), "a niced caller's child keeps nice 5");
+            assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST, false), Ok(given(LOWEST)), "the attributes' policy is not looked at");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5, false), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5, false), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
+        }
+
+        #[test]
+        fn a_started_program_inherits_its_starters_policy() {
+            // k45-k253-1: neither flag, whatever the attributes hold - the
+            // caller's policy and priority (POSIX's inheritance).
+            assert_eq!(spawned(false, false, 77, 500, -10, false), Ok(given(-10)), "a SCHED_RR caller's child is SCHED_RR at its priority");
+            assert_eq!(
+                spawned(false, false, SCHED_OTHER, 0, REALTIME_LEAST, true),
+                Ok(Some(Given { priority: REALTIME_LEAST, fifo: true })),
+                "a SCHED_FIFO caller's child is SCHED_FIFO"
+            );
+            assert_eq!(spawned(false, false, SCHED_RR, 50, HIGHEST, true), Ok(Some(Given { priority: HIGHEST, fifo: true })));
+            // A fair caller's priority the kernel gives already (K190):
+            // nothing to give, no stopped start.
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, DEFAULT, false), Ok(None));
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, 7, false), Ok(None), "a niced caller: the kernel's inheritance");
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, LOWEST, true), Ok(None), "the flag outside real time is nothing to give");
         }
 
         #[test]
@@ -2228,6 +2397,23 @@ pub mod startup {
     /// does not copy it to the kernel's log, and it is not a terminal.
     /// Without the flag standard error is the screen, as it always was.
     pub const ERROR_ELSEWHERE: u64 = 1 << 11;
+    /// Its place at its terminal from its first instruction (K45's
+    /// SIGTTOU, k45-k253-1): the kernel sets the program's
+    /// abi::job_terminal word from these two at its start - BACKGROUND
+    /// for a job the shell starts with `&`, TOSTOP while `stty tostop` is
+    /// on - so that it cannot write a line before its shell could set
+    /// the word. No handle. In init's start request's flags too (bits 8
+    /// to 15 are for such bits, `init::Run`), passed on as they are.
+    /// Bits 12 and 13, not 11: bit 11 is ERROR_ELSEWHERE (above), standard
+    /// error not the screen (J82, j82-shell-1).
+    pub const BACKGROUND: u64 = 1 << 12;
+    pub const TOSTOP: u64 = 1 << 13;
+
+    /// The abi::job_terminal word the startup flags `argument` give.
+    pub fn job_terminal(argument: u64) -> u64 {
+        (if argument & BACKGROUND != 0 { super::job_terminal::BACKGROUND } else { 0 })
+            | (if argument & TOSTOP != 0 { super::job_terminal::TOSTOP } else { 0 })
+    }
     /// The program was started by an exec (J57, PROCESS_EXEC): it took
     /// the place of the program before, with the same pid. Two words of
     /// that program's are at the top of its stack, `EXEC_WORDS` bytes

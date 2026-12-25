@@ -113,6 +113,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::CLOCK_SET => ipc::clock_set(args[0], args[1], args[2]),
             call::SIGNAL_SETUP => process::signal_setup(args[0], args[1], args[2], args[3]),
             call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
+            call::JOB_TERMINAL => ipc::job_terminal(args[0], args[1], args[2]),
             call::SIGNAL_QUEUE => ipc::signal_queue(args[0], args[1]),
             call::SIGNAL_HOLD => process::signal_hold(args[0]),
             call::SIGNAL_TAKE => process::signal_take(args[0], args[1], args[2], args[3], args[4]),

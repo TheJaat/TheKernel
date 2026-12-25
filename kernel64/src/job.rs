@@ -132,6 +132,33 @@ pub fn defaults(system: bool) -> (u64, u64) {
     }
 }
 
+/// JOB_TERMINAL's CHECK (K45's SIGTTOU, k45-k253-1): for a program
+/// whose word is `word`, about to do `what` (abi::job_terminal's OUTPUT
+/// or SETTINGS), with `decision` what a SIGTTOU sent to it now would do
+/// (`exec::decide`, by its handlers, ignored set and defaults) - the
+/// answer, and whether SIGTTOU is sent. None for a `what` that is no
+/// op. POSIX: not sent, and the write or change goes ahead, if the
+/// program ignores SIGTTOU (a system process, which nothing stops,
+/// ignores it by default: `defaults`); sent otherwise - to stop it by
+/// default (STOPPED: its thread is held on the way back until SIGCONT,
+/// then it asks again), or to its handler (CAUGHT; libc's too when it
+/// keeps SIGTTOU for a mask - libc does not ask at all while it blocks
+/// SIGTTOU, as POSIX lets a blocked one write).
+pub fn terminal_check(word: u64, what: u64, decision: crate::exec::Decision) -> Option<(u64, bool)> {
+    use crate::exec::Decision;
+    use abi::job_terminal::{must_stop, CAUGHT, GO, STOPPED};
+    if !must_stop(word, what)? {
+        return Some((GO, false));
+    }
+    Some(match decision {
+        Decision::Stop => (STOPPED, true),
+        Decision::Pending => (CAUGHT, true),
+        // Ignored. (End cannot be: SIGTTOU stops or is ignored by
+        // default - not sent, rather than end a program for a write.)
+        Decision::Nothing | Decision::End => (GO, false),
+    })
+}
+
 /// What process_wait_events does after one look at the processes it
 /// watches (`look`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,5 +442,34 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(job.take(OPTIONS), Some(Event::Continued));
+    }
+
+    #[test]
+    fn sigttou_by_the_terminal_rule() {
+        // K45's SIGTTOU (k45-k253-1).
+        use crate::exec::Decision::{End, Nothing, Pending, Stop};
+        use abi::job_terminal::{BACKGROUND, CAUGHT, GO, OUTPUT, SETTINGS, STOPPED, TOSTOP};
+        // In front, or behind without tostop: the write goes, nothing sent.
+        assert_eq!(terminal_check(0, OUTPUT, Stop), Some((GO, false)));
+        assert_eq!(terminal_check(TOSTOP, OUTPUT, Stop), Some((GO, false)));
+        assert_eq!(terminal_check(BACKGROUND, OUTPUT, Stop), Some((GO, false)));
+        // Behind with tostop: stopped by default, its handler run if caught,
+        // nothing (the write goes) if ignored.
+        assert_eq!(terminal_check(BACKGROUND | TOSTOP, OUTPUT, Stop), Some((STOPPED, true)));
+        assert_eq!(terminal_check(BACKGROUND | TOSTOP, OUTPUT, Pending), Some((CAUGHT, true)));
+        assert_eq!(terminal_check(BACKGROUND | TOSTOP, OUTPUT, Nothing), Some((GO, false)));
+        assert_eq!(terminal_check(BACKGROUND | TOSTOP, OUTPUT, End), Some((GO, false)));
+        // A change of the settings behind: always, tostop or not.
+        assert_eq!(terminal_check(BACKGROUND, SETTINGS, Stop), Some((STOPPED, true)));
+        assert_eq!(terminal_check(TOSTOP, SETTINGS, Stop), Some((GO, false)));
+        assert_eq!(terminal_check(BACKGROUND, 9, Stop), None);
+        // A system process ignores the stop signals by default: SIGTTOU
+        // stops it never (the decision its defaults give).
+        let (by_default, stopping) = defaults(true);
+        let decision = crate::exec::decide(abi::signal::bit(abi::signal::SIGTTOU), 0, 0, 0, by_default, stopping);
+        assert_eq!(terminal_check(BACKGROUND | TOSTOP, OUTPUT, decision), Some((GO, false)));
+        let (by_default, stopping) = defaults(false);
+        let decision = crate::exec::decide(abi::signal::bit(abi::signal::SIGTTOU), 0, 0, 0, by_default, stopping);
+        assert_eq!(terminal_check(BACKGROUND | TOSTOP, OUTPUT, decision), Some((STOPPED, true)));
     }
 }

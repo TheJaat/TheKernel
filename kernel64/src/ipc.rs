@@ -1601,6 +1601,10 @@ fn spawn_from(
     if stopped {
         crate::debug::stop_at_entry(&loaded, loaded.entry());
     }
+    // Its place at its terminal from its first instruction (K45's
+    // SIGTTOU): a job started behind with `stty tostop` on cannot write a
+    // line before its shell could have said so.
+    loaded.set_job_terminal(abi::startup::job_terminal(argument));
     process::start(&loaded, given, argument);
     // The handle lets its holder wait for the process, end it, and debug
     // it (K142); and pass it on (the shell's `run` relies on it), so that
@@ -1732,9 +1736,50 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
             let (process, ceiling) = (sched_process(id, true)?, priority(value)?);
             process.set_sched_ceiling(ceiling);
         }
+        // SCHED_FIFO or SCHED_RR (K253, k45-k253-1): 1 or 0, nothing else.
+        // No ceiling to it: it orders a thread only among the threads of
+        // its own priority, which the ceiling already let it have.
+        (sched::THREAD, sched::FIFO) if value <= 1 => {
+            crate::threads::set_fifo(sched_thread(id)?, value == 1);
+        }
+        (sched::PROCESS, sched::FIFO) if value <= 1 => {
+            let process = sched_process(id, true)?;
+            process.set_sched_fifo(value == 1);
+            for thread in process.thread_ids() {
+                crate::threads::set_fifo(thread, value == 1);
+            }
+        }
         _ => return Err(Error::InvalidArgument),
     }
     Ok(0)
+}
+
+/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1): a job's word at its
+/// terminal (abi::job_terminal). SET by whoever holds the process with
+/// KILL - its shell, which also stops and continues it - on the record
+/// it is now (an exec's, as a signal is: `exec::deliver`); never on
+/// SELF. GET on SELF, or such a handle. CHECK on SELF: SIGTTOU sent as
+/// `kernel64::job::terminal_check` says, and its answer.
+pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
+    use abi::job_terminal::{CHECK, GET, SET};
+    let me = me()?;
+    let target = |handle: u64| -> Result<Arc<process::Process>, Error> {
+        match me.handles.lock().get(handle as Handle, Rights(rights::KILL))? {
+            Object::Process(target) => Ok(Arc::clone(target)),
+            _ => Err(Error::WrongType),
+        }
+    };
+    let own = handle == abi::signal::SELF;
+    match op {
+        SET if !own && value & !abi::job_terminal::ALL == 0 => {
+            kernel64::exec::deliver(&target(handle)?, |at| at.set_job_terminal(value));
+            Ok(0)
+        }
+        GET if own => Ok(me.job_terminal()),
+        GET => Ok(target(handle)?.job_terminal()),
+        CHECK if own => process::job_terminal_check(&me, value),
+        _ => Err(Error::InvalidArgument),
+    }
 }
 
 /// call::SCHED_AFFINITY (K258): a thread's or a process's CPUs as a
@@ -1859,6 +1904,8 @@ pub fn sched_get(target: u64, id: u64, what: u64) -> Result<u64, Error> {
         (sched::PROCESS, sched::PRIORITY) => Ok(sched::level(sched_process(id, false)?.sched_priority())),
         (sched::PROCESS, sched::AFFINITY) => Ok(sched_process(id, false)?.sched_affinity() & cpus_there()),
         (sched::PROCESS, sched::CEILING) => Ok(sched::level(sched_process(id, false)?.sched_ceiling())),
+        (sched::THREAD, sched::FIFO) => Ok(u64::from(crate::threads::fifo(sched_thread(id)?).ok_or(Error::NotFound)?)),
+        (sched::PROCESS, sched::FIFO) => Ok(u64::from(sched_process(id, false)?.sched_fifo())),
         _ => Err(Error::InvalidArgument),
     }
 }

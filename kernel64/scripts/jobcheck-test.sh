@@ -2,7 +2,8 @@
 # jobcheck-test.sh - job control's kernel half in a running system (K45):
 # `jobcheck` (user/src/bin/jobcheck.rs: a stop held until a kill, stop and
 # continue told once each, Ctrl+C ending a stopped job, spawn_system
-# refused, NOHANG) and `chldstop` (chldstop.c, next to this script:
+# refused, NOHANG; k45-k253-1: SIGTTOU from JOB_TERMINAL under tostop and
+# for a change of settings, its rules, SCHED_FIFO read back) and `chldstop` (chldstop.c, next to this script:
 # SIGCHLD to the parent at a child's stop and continue, SIGNAL_NOCLDSTOP).
 #
 #   usage: jobcheck-test.sh ARCH IMAGE DISK LOG CHLDSTOP
@@ -61,9 +62,12 @@ tr -d '\r' < "$LOG" > "$LOG.text"
 T="$LOG.text"
 grep -aq '^== end ==$' "$T" || fail "the steps did not all run"
 grep -aE '(jobcheck|chldstop): .*FAILED' "$T" && fail "a check failed (above)"
-for n in 1 2 3 4 5; do
+for n in 1 2 3 4 5 6 7 8 9; do
     grep -aEq "^jobcheck: $n passed" "$T" || fail "jobcheck's check $n did not pass"
 done
+# k45-k253-1: the kernel said the SIGTTOU stops (checks 6 and 7).
+grep -aEq '"jobcheck": stopped by SIGTTOU \(K45\)' "$T" || fail "the kernel never said a program was stopped by SIGTTOU"
+
 grep -aq '^jobcheck: all passed' "$T" || fail "jobcheck did not say all passed"
 for n in 1 2 3 4 5 6; do
     grep -aEq "^chldstop: $n passed" "$T" || fail "chldstop's check $n did not pass"
@@ -72,4 +76,4 @@ grep -aq '^chldstop: all passed' "$T" || fail "chldstop did not say all passed"
 grep -aq '"jobcheck" exited with code 0' "$T" || fail "jobcheck did not exit with code 0"
 grep -aq '"chldstop" exited with code 0' "$T" || fail "chldstop did not exit with code 0"
 grep -aiE 'panicked at|kernel panic|page fault in kernel' "$T" && fail "the kernel failed"
-echo "job control's kernel half: jobcheck's 5 checks and chldstop's 6 passed on $ARCH"
+echo "job control's kernel half: jobcheck's 9 checks and chldstop's 6 passed on $ARCH"
