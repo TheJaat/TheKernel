@@ -93,7 +93,10 @@ echo "aarch64-netdebug-test: the boot's start: $early"
 # 2. A bridge that does not see the caches: the card left alone.
 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2> /dev/null \
     || fail "QEMU did not write out its device tree"
-python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent \
+# Both the bridge's dma-coherent and the root's, which QEMU writes too and
+# a device inherits since dt-coherent-1 (as net-test.sh's NONCOHERENT):
+# without the root's, the bus was still coherent (k225-netdebug-1's bug 4).
+python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent / dma-coherent \
     || fail "the tree without the bridge's dma-coherent could not be made"
 echo "Booting it again, its PCI bridge not dma-coherent: the card must be left alone (log: $LOG.noncoherent)..."
 boot noncoherent -dtb "$LOG.noncoherent.dtb"
