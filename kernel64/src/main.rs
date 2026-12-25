@@ -868,9 +868,19 @@ pub(crate) fn start_init(
         (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
     ];
     alarms::start();
+    // ARM's SBSA generic watchdog, if the tree has one (k223-arm-1).
+    #[cfg(target_arch = "aarch64")]
+    arch::watchdog::find(machine);
     // Every CPU is up and the clock runs: from now, a CPU that hangs is
     // found, and the hardware watchdog is fed (K223).
     watchdog::start();
+    // The test of K223 on AArch64 (k223-arm-1, `fault-hang`): a CPU other
+    // than 0 hangs at its next tick, its interrupts off - found by CPU
+    // 0's beat, where it was told by the dump's pseudo-NMI; or, with
+    // `fault-hang-all`, every CPU at once - found by the timer's
+    // pseudo-NMI. There is no reset on `virt`: the machine stays stopped.
+    #[cfg(all(target_arch = "aarch64", feature = "fault-hang"))]
+    watchdog::hang_soon();
     // A system process (K45): never stopped by job control, and the
     // one that may start init as one.
     let (keeper, _) = process::spawn_system("keeper", programs::KEEPER, handles).expect("starting keeper");
@@ -1265,6 +1275,15 @@ fn options(line: &str) {
     if line.split_ascii_whitespace().any(|word| word == "nmi_watchdog=0") {
         watchdog::nmi_off();
         kprintln!("  nmi_watchdog=0: no performance-counter NMI watches for a hang of every CPU at once (K223)");
+    }
+    // Pseudo-NMIs off (k223-arm-1): AArch64 masks interrupts by PSTATE.I
+    // again, as on a GICv2 - for a GIC whose priorities misbehave. The
+    // NMI watchdog, the stop and the dump then reach no CPU stuck with
+    // its interrupts off.
+    #[cfg(target_arch = "aarch64")]
+    if line.split_ascii_whitespace().any(|word| word == "pseudo_nmi=0") {
+        arch::pnmi::turn_off();
+        kprintln!("  pseudo_nmi=0: interrupts masked by PSTATE.I; no NMI reaches a CPU with its interrupts off (K223)");
     }
     if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
         selftest::set_quick();

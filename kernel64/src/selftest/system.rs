@@ -423,6 +423,12 @@ pub fn console_cost() {
     let behind = micros(arch::clock() - start);
     arch::restore_interrupts(were_enabled);
     // And the polled path every last word takes, straight to the port.
+    // The queue is written out first: the polled line goes straight to
+    // the port, and in the middle of whatever line the transmit
+    // interrupt had got to - once, the serial self-test's own, which
+    // aarch64-test checks (k223-arm-1, its bug 5; netdebug-2 saw it
+    // too). Full self-tests only, so no ordinary boot waits for it.
+    crate::console::drain();
     let start = arch::clock();
     crate::console::write_polled("[selftest] console: a line of 72 bytes, written polled as a panic writes\n");
     let polled = micros(arch::clock() - start);

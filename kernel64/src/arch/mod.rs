@@ -111,7 +111,13 @@ pub use self::aarch64::{
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::halt_masked;
 
+// Pseudo-NMIs (K223, k223-arm-1): `pseudo_nmi=0` reaches it. A line of
+// its own, as `id_registers` below.
+#[cfg(target_arch = "aarch64")]
+pub use self::aarch64::pnmi;
+
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]
+#[allow(unused_imports)] // `fault-hang` (k223-arm-1) is a fault test that uses none of them
 pub use self::aarch64::fault_tests;
 
 // The ID registers as programs see them (K181), for CPU_FEATURES too

@@ -200,13 +200,17 @@ pub fn is_redistributor_of(type_register: u64, mpidr: u64) -> bool {
 
 /// Interrupts 0 to 15 are "software generated": no device raises
 /// them, a CPU does, by writing a register, to interrupt another CPU.
-/// The kernel uses two.
+/// The kernel uses three (the third only with pseudo-NMIs).
 ///
 /// "Look at the queue": a thread was made ready that the CPU could
 /// run, and it sits halted (sched.rs calls this a poke).
 pub const SOFTWARE_RESCHEDULE: u32 = 0;
 /// "Stop": the kernel is halting, on every CPU.
 pub const SOFTWARE_STOP: u32 = 1;
+/// "Dump": write down where you are (K222's state dump, the watchdog's
+/// report). Sent only with pseudo-NMIs on (`pnmi`, K223): it then
+/// reaches a CPU stuck with its interrupts off, as x86's NMI does.
+pub const SOFTWARE_DUMP: u32 = 2;
 
 /// Version 2: what to write to the distributor's SOFTWARE register to
 /// send software interrupt `id` to the CPUs in `targets` - a bit for
