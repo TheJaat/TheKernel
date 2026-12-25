@@ -247,7 +247,7 @@ printf "bob's own\n" > "$LOG.mine"
 "$TFSTOOL" put "$DISK" home/bob/mine.txt "$LOG.mine" > /dev/null || fail "cannot put bob's file"
 ASK='next~~:[login],ready'
 steps="$ASK $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal"
-steps="$steps meta_l-l next:screen,is,locked $(keys 'not-his') ctrl-j next~~:password:,wrong !sendkey,shift,1500 $(keys "$BOB") ctrl-j next~~:unlocked"
+steps="$steps meta_l-l next:screen,is,locked $(keys 'not-his') ctrl-j next~~:password:,wrong next~~:wait,after,a,wrong,one,is,over $(keys "$BOB") ctrl-j next~~:unlocked"
 steps="$steps $(keys 'edit &') ret see:[edit],window ctrl-o see:[chooser],choice,1,for,window"
 steps="$steps backspace ~ $(keys 'ann') ret ~ $(keys 'secret.txt') ret ~ esc see:[chooser],choice,1:,cancelled"
 steps="$steps ctrl-o see:[chooser],choice,2,for,window $(keys 'mine.txt') ret see:[edit],opened,mine.txt"
