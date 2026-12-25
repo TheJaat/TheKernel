@@ -116,6 +116,14 @@ def lines(keys):
             # The shell's search back through its history (J83): what
             # the line comes to is the line found, not the keys.
             plain = False
+        elif key == "ctrl-esc":
+            # The desktop's menu (K119): the letters after it search the
+            # menu and its Enter starts the program found, through the
+            # shell as "NAME &" - not the line the keys spell. Taken for
+            # one, gui-test's `calc` (Ctrl+Esc, calc, Enter) waited for
+            # `[shell] ran "calc"`, which never comes (gui64-stall-1).
+            # Not plain: the Enter is waited for by the count of lines run.
+            text, plain = b"", False
         elif key.startswith("ctrl-") and key not in NAMED:
             # (Ctrl with an arrow, NAMED, moves in the line: not plain.)
             # Ctrl+C abandons the line; Ctrl+D ends a program's input. Either

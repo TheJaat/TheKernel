@@ -66,7 +66,7 @@
 #                              closed by key (K127)
 #   Ctrl+Escape, Escape        the menu opened and closed by key
 #   notify hello from the panel   a notification (K126)
-#   counter attention 2 &      a counter that, two seconds after it opens,
+#   counter attention 4 &      a counter that, four seconds after it opens,
 #                              asks for attention; the terminal clicked
 #                              first, so it has not the focus (K126)
 #   Ctrl+Alt+Delete, l         the system's own screen (K125), the lock:
@@ -192,7 +192,12 @@ steps="$steps $(python3 -I "$HERE/key-names.py" "trap 'notify bye from the trap'
 steps="$steps $(keys 'exit') ret see:bye,from,the,trap see:its,shell,has,ended $(keys 'echo three') ret ~"
 # The panel, the keys, notifications, the lock (K119, K125-K127).
 go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
-go 40 90; steps="$steps $MOVES $(click) see:the,panel,asked,for,counter next:[counter],window"
+# The menu starts its program at the press, not the release
+# (desktop.rs's `pointer`): counter's window can open in the 0.2 s
+# before the release is sent - under KVM it did, nearly every run - so
+# the wait is for a window after the press, and the release comes after
+# it (gui64-stall-1: `next:` after the release never saw the line).
+go 40 90; steps="$steps $MOVES $(press) see:the,panel,asked,for,counter next:[counter],window $(release)"
 steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,close,box"
 # The menu's search (K233, desktop-12): letters narrow the programs,
 # Backspace widens them again, Down chooses the next; nothing is started
@@ -210,8 +215,15 @@ steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(551 
 steps="$steps alt-f7 left left kp_enter $(keys 'echo k') ret ~ alt-f7 down esc $(keys 'echo k') ret ~"
 steps="$steps alt-f8 right down kp_enter $(keys 'echo k') ret ~ alt-f8 left up kp_enter $(keys 'echo k') ret ~"
 steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
-steps="$steps $(keys 'counter attention 2') spc shift-7 ret next:[counter],window"
-go 600 500; steps="$steps $MOVES $(click) see:asks,for,attention"
+# counter asks only while it has not the focus, so the click that
+# takes the focus must come within the seconds it waits. The pointer is
+# moved to the terminal first, so that after the window opens only the
+# click is left (five moves of 0.2 s each were made after it, and with a
+# dozen boots on the host one run's click came after the 2 s it had:
+# "never saw asks for attention", gui64-stall-1); and it waits 4 s.
+go 600 500; steps="$steps $MOVES"
+steps="$steps $(keys 'counter attention 4') spc shift-7 ret next:[counter],window"
+steps="$steps $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
 steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
 # The windows' programs are told too (K127): the picture waits for the
@@ -342,6 +354,12 @@ if [ "$ARCH" = x86_64 ]; then
     steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7 $(keys 'view /www/look/tile.png') ret see:[view],/www/look/tile.png: !screendump,$LOG.wall-0.ppm !screendump,$LOG.wall-0b.ppm"
     steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
     steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
+    # view ran in the terminal's foreground, the last line typed: q
+    # ends it, so the shell runs that line and the boot ends with it
+    # run. Left open, the typer took the machine for stuck - "the last
+    # line typed did not run", a stall report and Ctrl+Alt+SysRq at
+    # every boot (gui64-stall-1).
+    steps="$steps q next:[shell],ran,\"view"
 fi
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
@@ -351,7 +369,18 @@ if [ "$ARCH" = aarch64 ]; then
         "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 90
 else
     DISK="$DISK" SMP=1 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
-fi
+fi 2> "$LOG.waits"
+# What the typer said (its waits that ran out), kept and shown. Every
+# wait here is for a line the step must bring: one that runs out is a
+# failure, not a warning - "never saw [counter] window" and a stall
+# report came with nearly every boot, and the test still passed
+# (gui64-stall-1).
+# The one exception: on AArch64 the shell's own lines ("stty: reading
+# N keys", "raw: ...") go to its window, not to the log, and those
+# waits run out on purpose as the keys' pauses (shell_said below).
+cat "$LOG.waits" >&2
+grep -a 'never saw\|did not run\|stall' "$LOG.waits" | grep -av "never saw 'reading [12] keys'\|never saw 'raw: " > "$LOG.waits.bad"
+[ -s "$LOG.waits.bad" ] && fail "a wait of the typer ran out: $(head -1 "$LOG.waits.bad") ($(wc -l < "$LOG.waits.bad") in all, in $LOG.waits)"
 
 said '\[display\] window 1 "terminal" opened, [0-9]+x[0-9]+ at \(19, 80\)' "the terminal is not where the test expects it"
 said '\[display\] window 2 "counter" opened, 240x110 at \(200, 150\)' "counter's window did not open where expected"
