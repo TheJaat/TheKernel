@@ -233,25 +233,33 @@ pub fn cpu_leaving(_cpu: usize) {}
 /// CPU `cpu` is back (K256). Nothing to move back.
 pub fn cpu_back(_cpu: usize) {}
 
-/// The PC's answers (K256): no CPU is switched off when offline.
+/// K256 on s390x (k172-5): a CPU taken offline stops itself (`sigp`
+/// stop) and is started again from the beginning by the boot CPU's
+/// orders (smp.rs) - wherever another CPU was started by sigp.
 pub fn can_power_off() -> bool {
-    false
+    smp::can_power_off()
 }
 
+/// Nothing to quiet: the stop masks everything, and the start again
+/// resets the CPU (control registers, clock comparator, pending
+/// interruptions).
 pub fn cpu_quiet() {}
 
 pub fn cpu_unquiet() {}
 
+/// This CPU stops itself. Returns only if it did not stop: why.
 pub fn power_off() -> kernel64::psci::Refusal {
-    kernel64::psci::Refusal::NotSupported
+    smp::power_off()
 }
 
-pub fn wait_until_off(_cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
-    Err(kernel64::psci::Refusal::NotSupported)
+/// Whether CPU `cpu` has stopped, by `sigp` sense.
+pub fn wait_until_off(cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    smp::wait_until_off(cpu)
 }
 
-pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
-    Err(kernel64::psci::Refusal::NotSupported)
+/// CPU `cpu`, stopped, started again from the beginning.
+pub fn power_on(cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    smp::power_on(cpu)
 }
 
 pub fn timer_stop_ticks() {

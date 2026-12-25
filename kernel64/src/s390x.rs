@@ -202,6 +202,9 @@ pub mod sigp {
     pub const STATUS_INVALID_ORDER: u32 = 0x0000_0002;
     pub const STATUS_INCORRECT_STATE: u32 = 0x0000_0200;
     pub const STATUS_INVALID_PARAMETER: u32 = 0x0000_0100;
+    /// SENSE's status bit for a CPU in the stopped state (k172-5: a CPU
+    /// taken offline stops itself, and is waited for by this).
+    pub const STATUS_STOPPED: u32 = 0x0000_0040;
 
     /// What came of an order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +226,13 @@ pub mod sigp {
             2 => Answer::Busy,
             _ => Answer::NoCpu,
         }
+    }
+
+    /// Whether SENSE's answer says the CPU is stopped: refused, with the
+    /// stopped bit in its status. A running CPU accepts SENSE with no
+    /// status (condition code 0); a busy one is asked again.
+    pub fn stopped(sense: Answer) -> bool {
+        matches!(sense, Answer::Refused(status) if status & STATUS_STOPPED != 0)
     }
 
     /// Where a prefix area may be: 8 KiB aligned, in the first 2 GiB
@@ -785,6 +795,19 @@ mod tests {
         let boot = cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::CLOCK_COMPARATOR | cr0::SERVICE_SIGNAL | 0xE0;
         assert_eq!(sigp::secondary_control0(boot), cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::EMERGENCY_SIGNAL | 0xE0);
         assert_eq!((sigp::SET_PREFIX, sigp::RESTART, sigp::INITIAL_CPU_RESET, sigp::EMERGENCY_SIGNAL), (0x0D, 6, 0x0B, 3));
+    }
+
+    #[test]
+    fn a_stopped_cpu_by_sense() {
+        assert_eq!(sigp::STOP, 5);
+        // Stopped: refused, the stopped bit stored - alone, or with others.
+        assert!(sigp::stopped(sigp::answer(1, 0x40)));
+        assert!(sigp::stopped(sigp::answer(1, 0x40 | sigp::STATUS_INCORRECT_STATE)));
+        // Running, busy, refused for another reason, or no CPU: not stopped.
+        assert!(!sigp::stopped(sigp::answer(0, 0x40)));
+        assert!(!sigp::stopped(sigp::answer(2, 0x40)));
+        assert!(!sigp::stopped(sigp::answer(1, sigp::STATUS_INCORRECT_STATE | 0x80)));
+        assert!(!sigp::stopped(sigp::answer(3, 0x40)));
     }
 
     #[test]

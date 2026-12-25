@@ -138,6 +138,12 @@ pub fn io_here() {
     IO_LOADED[cpu].store(wanted | IO_SET, Ordering::Release);
 }
 
+/// Forgets what CPU `cpu` loaded: it was stopped (K256), and its start
+/// again reset its control registers.
+pub fn io_forget(cpu: usize) {
+    IO_LOADED[cpu].store(0, Ordering::Release);
+}
+
 /// Lets subclass `css::SUBCLASS` in on every running CPU: here, and on
 /// the others by an emergency signal (`smp::poke`, whose handler calls
 /// `io_here`). How many CPUs have it within a second.

@@ -30,6 +30,14 @@
 //! the channel subsystem is set up. The service signal is the console's
 //! input's CPU (sclp.rs). A poke is an emergency signal (`sigp`), an
 //! external interruption on the CPU poked.
+//!
+//! Offline (K256, k172-5), a CPU stops itself (`sigp` stop to its own
+//! address) and the CPU taking it offline waits until `sigp` sense says
+//! it is stopped. Brought back, it is started as the first time - reset,
+//! prefix, restart, its restart new PSW pointing at `secondary_start`
+//! again - and comes back (`come_back`): no counting, no waiting for the
+//! release, its timer and I/O subclass set up again, its idle thread
+//! from the top of the same stack.
 
 use alloc::string::String;
 use core::arch::{asm, global_asm};
@@ -55,6 +63,17 @@ static ARRIVED: AtomicUsize = AtomicUsize::new(0);
 static RELEASED: AtomicBool = AtomicBool::new(false);
 /// How many of them have started their timers and begun to idle.
 static IDLING: AtomicUsize = AtomicUsize::new(0);
+/// Each CPU's prefix area (its lowcore's real address), by the kernel's
+/// number for it: where its start again is written (k172-5).
+static PREFIXES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Whether each CPU has arrived once: a second arrival is a start again.
+static STARTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Set by a CPU started again once it is about to idle.
+static BACK: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// One start again at a time (each writes one CPU's lowcore and waits).
+static STARTING_ONE: SpinLock<()> = SpinLock::new(());
+/// How long a stopping CPU is waited for.
+const STOP_TIMEOUT_US: u64 = 1_000_000;
 
 /// How long a CPU is given to arrive: as RISC-V's, long, since a busy
 /// host can stop a virtual CPU for a second or more.
@@ -223,6 +242,7 @@ pub unsafe fn start(cpus: u16) {
             core::ptr::copy_nonoverlapping(lowcore::RESTART_NEW as *const u8, area.add(lowcore::START_RESTART as usize), 16);
         }
         ADDRESSES[awake].store(u64::from(address), Ordering::Relaxed);
+        PREFIXES[awake].store(prefix, Ordering::Relaxed);
         ARRIVED.store(0, Ordering::Release);
 
         let reset = signal_patiently(address, sigp::INITIAL_CPU_RESET, 0);
@@ -336,6 +356,10 @@ extern "C" fn s390x_secondary_main() -> ! {
     // (`secondary_start`): `traps::init` could not write them now, under
     // low-address protection.
     let cpu = super::cpu();
+    if STARTED[cpu].load(Ordering::Acquire) {
+        come_back(cpu);
+    }
+    STARTED[cpu].store(true, Ordering::Release);
     kprintln!("[smp] CPU {cpu} awake: CPU address {}, prefix {:#x}", own_address(), prefix());
     ARRIVED.store(cpu, Ordering::Release);
 
@@ -348,6 +372,99 @@ extern "C" fn s390x_secondary_main() -> ! {
     super::css::io_here();
     IDLING.fetch_add(1, Ordering::Release);
     crate::threads::run_idle()
+}
+
+/// A CPU started again (K256), set up as at its first start: it counts
+/// nothing and waits for no one, but its timer and its I/O subclass are
+/// set again (the reset cleared its control registers), and it is its
+/// idle thread again, from the top of the same stack.
+fn come_back(cpu: usize) -> ! {
+    // SAFETY: as at the first start: interrupts off, this CPU's.
+    unsafe { timer::start_here() };
+    super::css::io_here();
+    BACK[cpu].store(true, Ordering::Release);
+    crate::threads::run_idle()
+}
+
+/// Whether a CPU can be stopped and started again: wherever another was
+/// started by sigp (the boot CPU, 0, never goes offline).
+pub fn can_power_off() -> bool {
+    OTHERS.load(Ordering::Acquire) > 0
+}
+
+/// This CPU stops itself (`sigp` stop to its own address): the CPU stops
+/// as the instruction ends, interrupts masked (the caller's), and never
+/// goes on - a start again begins at `secondary_start`. Returns only if
+/// it did not stop within a second: why.
+pub fn power_off() -> kernel64::psci::Refusal {
+    let cpu = super::cpu();
+    super::css::io_forget(cpu);
+    let answer = signal_patiently(own_address(), sigp::STOP, 0);
+    if answer != Answer::Done {
+        return kernel64::psci::Refusal::Denied;
+    }
+    delay_us(STOP_TIMEOUT_US);
+    kernel64::psci::Refusal::InternalFailure
+}
+
+/// Waits, up to a second, for CPU `cpu` to be stopped, asking with
+/// `sigp` sense: Off once it is, else On.
+pub fn wait_until_off(cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    let address = ADDRESSES[cpu].load(Ordering::Relaxed) as u16;
+    let mut waited = 0;
+    loop {
+        if sigp::stopped(signal_patiently(address, sigp::SENSE, 0)) {
+            return Ok(kernel64::psci::Power::Off);
+        }
+        if waited >= STOP_TIMEOUT_US {
+            return Ok(kernel64::psci::Power::On);
+        }
+        delay_us(100);
+        waited += 100;
+    }
+}
+
+/// Starts CPU `cpu`, which stopped itself, again: its restart new PSW
+/// pointed at `secondary_start` once more (the first start had put the
+/// kernel's in its place), then the first start's orders - initial CPU
+/// reset, set prefix, restart. Returns once it is about to idle, or why
+/// it is not.
+pub fn power_on(cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    use kernel64::psci::Refusal;
+    if cpu == 0 || cpu > OTHERS.load(Ordering::Acquire) {
+        return Err(Refusal::InvalidParameters);
+    }
+    let _one = STARTING_ONE.lock();
+    let address = ADDRESSES[cpu].load(Ordering::Relaxed) as u16;
+    if !sigp::stopped(signal_patiently(address, sigp::SENSE, 0)) {
+        return Err(Refusal::AlreadyOn);
+    }
+    let prefix = PREFIXES[cpu].load(Ordering::Relaxed);
+    let entry = mmu::kernel_physical(secondary_start as *const () as u64);
+    let area = phys_to_virt(PhysAddr::new(prefix)).as_mut_ptr::<u8>();
+    // SAFETY: that CPU's lowcore, which it set up once and is stopped
+    // with: nobody reads it until the restart below. Its other START_*
+    // words are as its first start left them.
+    unsafe {
+        let put = |place: u64, value: u64| area.add(place as usize).cast::<u64>().write_volatile(value);
+        put(lowcore::RESTART_NEW, psw::ADDRESSING_64);
+        put(lowcore::RESTART_NEW + 8, entry);
+    }
+    super::css::io_forget(cpu);
+    BACK[cpu].store(false, Ordering::Release);
+    let reset = signal_patiently(address, sigp::INITIAL_CPU_RESET, 0);
+    let prefixed = signal_patiently(address, sigp::SET_PREFIX, prefix);
+    let restarted = if prefixed == Answer::Done { signal_patiently(address, sigp::RESTART, 0) } else { prefixed };
+    if restarted != Answer::Done {
+        kprintln!("[smp] CPU {cpu} would not start again (reset {reset:?}, prefix {prefixed:?}, restart {restarted:?})");
+        return Err(Refusal::Denied);
+    }
+    let mut waited = 0;
+    while !BACK[cpu].load(Ordering::Acquire) && waited < START_TIMEOUT_US {
+        delay_us(50);
+        waited += 50;
+    }
+    if BACK[cpu].load(Ordering::Acquire) { Ok(()) } else { Err(Refusal::InternalFailure) }
 }
 
 /// This CPU's prefix register (`stpx`).

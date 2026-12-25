@@ -28,9 +28,10 @@
 #             card on subchannel 0, no disk)
 #   smp2      two CPUs: the second started by sigp with a prefix area of
 #             its own (k172-4), counting together with the first, both
-#             running threads (selftest smp) and poking each other, and
-#             an I/O interruption taken by the second with the boot
-#             CPU's masked: they are every CPU's (k172-5)
+#             running threads (selftest smp) and poking each other; the
+#             second taken offline - stopped by sigp stop - and started
+#             again (K256), and an I/O interruption taken by it with the
+#             boot CPU's masked: they are every CPU's (k172-5)
 #   disk      a virtio-blk-ccw disk (disk-pattern.py's image): blk and
 #             blkcheck on it, and the image read back from outside
 #   init      the checks, then keeper and init with the serial driver on
@@ -129,6 +130,7 @@ CHECK
             "[smp] counting together: 2 CPUs reached 200000 of 200000 with a lock" \
             "[smp] 2 CPUs run threads" \
             "[selftest] smp: threads ran on all 2 CPUs at once" \
+            "[selftest] CPU 1 taken offline and back (K256): stopped (sigp stop to itself) and started again by sigp restart" \
             "[css] 1 subchannel(s) with a device, each enabled in interruption subclass 3, let in on 2 of 2 CPU(s)" \
             "[selftest] I/O interruptions on every CPU: with CPU 0's masked, subchannel 0x10000's was taken by CPU 1"; do
             grep -qF "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }

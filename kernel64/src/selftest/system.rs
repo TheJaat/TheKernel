@@ -172,6 +172,7 @@ fn offline_and_back(cpus: usize) {
     let gone = threads::cpu_offline(last).expect("the last CPU taken offline");
     // Where the firmware can (PSCI on AArch64), switched off; else idling.
     let how = match gone {
+        kernel64::hotplug::State::Off if cfg!(target_arch = "s390x") => "stopped (sigp stop to itself) and started again by sigp restart",
         kernel64::hotplug::State::Off => "switched off by the firmware (PSCI CPU_OFF) and started again",
         kernel64::hotplug::State::Idling => "idling offline (not switched off here)",
         other => panic!("CPU {last} offline, but {other:?}"),
