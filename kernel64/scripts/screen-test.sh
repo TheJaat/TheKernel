@@ -102,6 +102,9 @@ if [ "$ARCH" = x86_64 ]; then
     LOG=$BIG
     said 'framebuffer +2560x1600, 32 bpp' "the loader did not take the screen's own size, 2560x1600"
     said '\[display\] a screen of many pixels: the desktop is 1280x800, each of its pixels 2x2' "the 2560x1600 screen was not scaled twice"
+    # Its EDID's size, QEMU's 100 dpi, said and not used (k234-k232-rest-1):
+    # the standard VGA is only an emulator's, the size rule stays.
+    said '\[bochs\] its size, [0-9]+x[0-9]+ mm, is an emulator.s: the display keeps the size rule' "bochs did not say its EDID's size and the rule kept for it"
     said '\[display\] window 1 "terminal" opened, [0-9]+x[0-9]+ at \(21, 82\)' "the terminal is not where a 1280x800 desktop puts it"
     said '\[display\] left button at \(740, 450\)' "the click was not at (740, 450) of the desktop"
     [ -s "$BIG.ppm" ] || fail "no picture of the 2560x1600 screen"
@@ -197,6 +200,13 @@ for y in range(0, height, 2):
     said "\\[gpu\\] output 0's monitor is 650x365 mm" "the GPU's driver did not read the monitor's size in its EDID"
     said '\[display\] output 0: 2560x1440, 650x365 mm, 100 dpi: scale 1' "the 2560x1440 monitor of QEMU's 100 dpi was not at scale 1"
     said '\[display\] output 0: scale 2' "display scale 2 0 was not taken"
+    # The terminal's window follows the monitor's scale (k234-k232-rest-1):
+    # placed for the whole 2560x1440 at QEMU's 100 dpi - the terminal
+    # itself sized it by the size rule, for 1280x720 - and for 1280x720
+    # again once doubled by hand; the terminal answers each as a resize.
+    said "\[display\] the terminal's window fitted to a 2560x1440 desktop: " "the terminal's window was not fitted to the 2560x1440 desktop of a monitor at scale 1"
+    said "\[display\] the terminal's window fitted to a 1280x720 desktop: " "the terminal's window was not fitted again when the monitor was doubled by hand"
+    [ "$(grep -ac '\[term\] window [0-9]*: now [0-9]*x[0-9]*, its text wrapped again' "$LOG")" -ge 2 ] || fail "the terminal did not take the two sizes the display asked of it"
     said '\[gpu\] the screen laid out again: 2 output\(s\), 2560x1440 1024x768, 3584x1440 in all' "Ctrl+Alt+P did not lay the GPU's screen out on two outputs"
     # Two outputs, memory for both from the start (desktop-7): the
     # second's turned-on size, 1024x768, beside the first - 3584x1440x4,

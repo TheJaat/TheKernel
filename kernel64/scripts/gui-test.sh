@@ -36,6 +36,8 @@
 #   display layout dvorak      then the keys d i j s spc h . s o a v: the
 #                              shell gets "echo dvorak" (K116); and back,
 #                              typed on Dvorak's keys: "display layout us"
+#   display layout de          then echo AltGr+Q AltGr+E: "echo @€"; and
+#                              back, its y on the Z key (k234-k232-rest-1)
 #   display crash wm           the window manager crashes (K?-window-manager):
 #                              init starts it again, and the display tells
 #                              the new one its two windows - so the drag and
@@ -173,6 +175,9 @@ steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
 # spaces, and "." and ";" are QEMU's "dot" and "semicolon".
 steps="$steps $(keys 'display layout dvorak') ret ~ $(python3 -I "$HERE/key-names.py" 'dijs h.soav') ret ~"
 steps="$steps $(python3 -I "$HERE/key-names.py" 'hg;rpat patsfk f;') ret ~"
+# German's AltGr (k234-k232-rest-1, xkb's whole third level): Q is @
+# and E is EUR, as on Linux; and back to US - its y is the Z key there.
+steps="$steps $(keys 'display layout de') ret ~ $(keys 'echo ') alt_r-q alt_r-e ret ~ $(python3 -I "$HERE/key-names.py" 'displaz lazout us') ret ~"
 steps="$steps $(keys 'display crash wm') ret see:told,it,2,windows"
 go 100 90; steps="$steps $MOVES $(press)"
 go 600 340; steps="$steps $MOVES $(release) see:moved,to"
@@ -403,6 +408,9 @@ grep -aq '\[shell\] line: ".*[+a]echo back' "$LOG" && fail "keys typed into coun
 said '\[display\] keyboard layout: dvorak' "the display did not take the Dvorak layout (K116)"
 said '\[shell\] line: "echo dvorak"' "keys typed on Dvorak did not make \"echo dvorak\" (K116)"
 said '\[display\] keyboard layout: us' "\"display layout us\", typed on Dvorak's keys, did not bring US back (K116)"
+said '\[display\] keyboard layout: de' "the display did not take the German layout"
+grep -aqF '[shell] line: "echo @€"' "$LOG" || fail "AltGr+Q and AltGr+E on the German layout did not make \"@€\" (k234-k232-rest-1)"
+[ "$(grep -ac '\[display\] keyboard layout: us' "$LOG")" -ge 2 ] || fail "\"display layout us\", typed on German keys, did not bring US back"
 said '\[wm\] asked to crash' "the window manager was not asked to crash"
 said '\[init\] wm ended with code -?[0-9]+ - restarting it' "init did not start the window manager again"
 said '\[display\] a window manager said hello: told it 2 windows' "the new window manager was not told the two windows"
@@ -711,7 +719,7 @@ fi
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed $(keys 'zhuai') spc see:[ime],committed,\"拽\" ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'gldemo scene 60') ret see~~:[gldemo],scene:,60,frames $(keys 'gldemo text 20') ret see~~:[gldemo],text: $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न $(keys 'kill 1') ret $(keys 'ime hangul kana tamil') spc shift-7 ret see:hangul,in,window $(keys 'echo') spc ctrl-spc $(keys 'wnd') f9 4 see:[ime],committed,\"衆\" $(keys 'gksrnr') see:[ime],committed,\"한\" $(keys 'rk') f8 see:[ime],kana,now $(keys 'ka') spc see:[ime],committed,\"か\" $(keys 'nihon') 1 see:[ime],committed,\"日本\" $(keys 'watashiha') 1 see:[ime],committed,\"私\" spc see:[ime],committed,\"は\" $(keys 'chuu') 1 see:[ime],committed,\"中\" f8 see:[ime],tamil,now $(keys 'vaNakkam') spc see:[ime],committed,\"வணக்கம்,\" ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,衆한국가か日本私は中வண ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed $(keys 'zhuai') spc see:[ime],committed,\"拽\" ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'gldemo scene 60') ret see~~:[gldemo],scene:,60,frames $(keys 'gldemo text 20') ret see~~:[gldemo],text: $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न $(keys 'kill 1') ret $(keys 'ime hangul kana tamil oriya') spc shift-7 ret see:hangul,in,window $(keys 'echo') spc ctrl-spc $(keys 'wnd') f9 4 see:[ime],committed,\"衆\" $(keys 'gksrnr') see:[ime],committed,\"한\" $(keys 'rk') f8 see:[ime],kana,now $(keys 'ka') ret see:[ime],committed,\"か\" $(keys 'nihon') 1 see:[ime],committed,\"日本\" $(keys 'watashihagakkouniikimasu') 1 see:[ime],committed,\"私は\" spc see:[ime],committed,\"学校に行きます\" $(keys 'chuu') 5 see:[ime],committed,\"中\" f8 see:[ime],tamil,now $(keys 'vaNakkam') spc see:[ime],committed,\"வணக்கம்,\" f8 see:[ime],oriya,now $(keys 'oRiA') spc see:[ime],committed,\"ଓଡ଼ିଆ,\" ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,衆한국가か日本私は学校に行きます中வண ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -735,7 +743,8 @@ if [ "$ARCH" = x86_64 ]; then
     grep -aqF '[shell] line: "echo नमस\u{94d}त\u{947} "' "$LOG" || fail "the shell did not get \"echo नमस्ते\" from the Devanagari input method"
     # Several methods in one ime (ime-5): devanagari's ended by `kill 1`,
     # `ime hangul kana &` the input method, Korean in use; "rk" composes
-    # 가, F8 commits it and turns to kana, "ka" and space commit か;
+    # 가, F8 commits it and turns to kana, "ka" and Enter commit か
+    # (space would convert it since k234-k232-rest-1);
     # then (ime-6) "nihon" offers 1.日本 and the digit commits it;
     # Ctrl+Space off and Enter runs "echo 衆가か日本中" (衆 and 中 from the
     # big dictionary, k234-2) - since k234-ime-2 with 한국, 私は and,
@@ -750,19 +759,19 @@ if [ "$ARCH" = x86_64 ]; then
     grep -aqF '[1] ime devanagari' "$LOG" || fail "ime devanagari was not job 1: kill 1 would not end it"
     grep -aqF '[1] killed  ime devanagari' "$LOG" || fail "kill 1 did not end ime devanagari"
     grep -aqF 'kill: no job' "$LOG" && fail "a kill found no such job"
-    grep -aqF '[1] ime hangul kana tamil' "$LOG" || fail "ime hangul kana tamil did not start as job 1, devanagari's ended"
-    said '\[ime\] hangul in window [0-9]+: Ctrl\+Space to turn it on, F8 for kana tamil' "ime hangul kana tamil did not start with its three methods"
+    grep -aqF '[1] ime hangul kana tamil oriya' "$LOG" || fail "ime hangul kana tamil oriya did not start as job 1, devanagari's ended"
+    said '\[ime\] hangul in window [0-9]+: Ctrl\+Space to turn it on, F8 for kana tamil oriya' "ime hangul kana tamil oriya did not start with its four methods"
     [ "$(grep -ac '\[display\] window [0-9]* is the input method' "$LOG")" -ge 3 ] || fail "ime hangul kana did not become the display's input method after devanagari's ended"
     grep -aqF '[ime] committed "가" before turning to kana' "$LOG" || fail "F8 did not commit the Hangul composed before turning to kana"
     said '\[ime\] kana now' "F8 did not turn ime to kana"
-    grep -aqF '[ime] committed "か"' "$LOG" || fail "kana, after F8, did not commit か"
+    grep -aqF '[ime] committed "か"' "$LOG" || fail "kana, after F8, did not commit か (Enter: the kana as typed)"
     grep -aqF '[ime] committed "日本"' "$LOG" || fail "kana's 1 did not commit the dictionary's 日本 for \"nihon\""
     # The big dictionary from the disk (k234-2): read at the first key,
     # then pinyin past the built-in syllables, F9's hanja, single kanji.
     grep -aqE '\[ime\] dictionary: [0-9]+ pinyin, [0-9]+ kana, [0-9]+ hangul readings' "$LOG" || fail "ime did not read the dictionary (/fonts/ime/unihan.imedict)"
     grep -aqF '[ime] committed "拽"' "$LOG" || fail "pinyin did not offer the dictionary's 拽 for \"zhuai\""
     grep -aqF '[ime] committed "衆"' "$LOG" || fail "Hangul's F9 did not offer the hanja of 중 (4: 衆)"
-    grep -aqF '[ime] committed "中"' "$LOG" || fail "kana did not offer the dictionary's 中 for \"chuu\""
+    grep -aqF '[ime] committed "中"' "$LOG" || fail "kana did not offer 中 fifth for \"chuu\" (k234-k232-rest-1: 宙 駐 注 忠 first)"
     # k234-ime-2: a Korean word, 한국 ("gksrnr": 한 committed as the
     # ㄱ of the next syllable is typed, 국 by the ㄱ of "rk"); a phrase a
     # word at a time ("watashiha": 1 commits 私 and leaves "ha", which
@@ -771,11 +780,19 @@ if [ "$ARCH" = x86_64 ]; then
     # its doubled k joined) - the shell logs the virama (U+0BCD) escaped.
     grep -aqF '[ime] committed "한"' "$LOG" || fail "Hangul did not commit 한 as the next syllable began (\"gksrnr\")"
     grep -aqF '[ime] committed "국"' "$LOG" || fail "Hangul did not commit 국 as the next syllable began"
-    grep -aqF '[ime] committed "私"' "$LOG" || fail "kana's 1 did not commit 私, the first word of \"watashiha\" (k234-ime-2)"
-    grep -aqF '[ime] committed "は"' "$LOG" || fail "kana's space did not commit は, the rest of \"watashiha\""
+    # k234-k232-rest-1: the kana method's words (IPAdic's, from the
+    # disk) cut "watashihagakkouniikimasu" into 私は 学校に 行きます: 1
+    # commits the first phrase, space the rest converted. Oriya by F8
+    # after Tamil: "oRiA" is ଓଡ଼ିଆ (the nukta decomposed, escaped in the
+    # shell's line as the virama is).
+    grep -aqE '\[ime\] words: [0-9]+ readings' "$LOG" || fail "ime did not read the kana method's words (/fonts/ime/ipadic.imewords)"
+    grep -aqF '[ime] committed "私は"' "$LOG" || fail "kana's 1 did not commit 私は, the first phrase of \"watashihagakkouniikimasu\" (k234-k232-rest-1)"
+    grep -aqF '[ime] committed "学校に行きます"' "$LOG" || fail "kana's space did not commit 学校に行きます, the rest converted"
     said '\[ime\] tamil now' "F8 did not turn ime from kana to tamil"
     grep -aqF '[ime] committed "வணக்கம் "' "$LOG" || fail "the Tamil input method did not make வணக்கம் of \"vaNakkam\""
-    grep -aqF '[shell] line: "echo 衆한국가か日本私は中வணக\u{bcd}கம\u{bcd} "' "$LOG" || fail "the shell did not get \"echo 衆한국가か日本私は中வணக்கம் \" from the three methods, one after the other"
+    said '\[ime\] oriya now' "F8 did not turn ime from tamil to oriya"
+    grep -aqF '[ime] committed "ଓଡ଼ିଆ "' "$LOG" || fail "the Oriya input method did not make ଓଡ଼ିଆ of \"oRiA\""
+    grep -aqF '[shell] line: "echo 衆한국가か日本私は学校に行きます中வணக\u{bcd}கம\u{bcd} ଓଡ\u{b3c}\u{b3f}ଆ "' "$LOG" || fail "the shell did not get \"echo 衆한국가か日本私は学校に行きます中வணக்கம் ଓଡ଼ିଆ \" from the four methods, one after the other"
     # The software rasteriser (K230) in a window: gldemo's turning cube,
     # 120 frames - twelve triangles each; in perspective one to three
     # faces show, so how many are culled varies (gl-1's bug 3). Its speed
