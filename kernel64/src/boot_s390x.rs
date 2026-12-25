@@ -68,6 +68,12 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
     kprintln!("[irq] {}", arch::interrupt_controller().name());
     kprintln!("[timer] the TOD clock: counts at {} Hz; the clock comparator, {} ticks a second", found.timer_hz, interrupts::HZ);
     crate::report_irq();
+    // The clock from the TOD clock's date, as the other CPUs' boots from
+    // their real-time clocks (k172-4: never started before, so MONOTONIC
+    // and REALTIME read 0 - a program timing a loop by them waited for
+    // ever, clib's first). No random bytes from the firmware.
+    let tod = kernel64::s390x::tod_unix_seconds(arch::clock());
+    crate::start_clock(tod, "the TOD clock", &mut kernel64::bootseed::Seed::new());
     arch::enable_interrupts();
     selftest::timer();
     arch::selftest_interrupts();
@@ -81,6 +87,7 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
     threads::init();
     selftest::threads();
     arch::smp::release();
+    selftest::smp();
     selftest::wakeups();
     selftest::pressure();
 

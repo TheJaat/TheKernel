@@ -241,7 +241,8 @@ impl Windows {
     /// registers, as ordinary cached memory, which the CPU may read ahead
     /// at any time. So the range is still rounded to 2 MiB, as it always
     /// was, and inside it a big page goes wherever one fits whole, pages
-    /// everywhere else.
+    /// everywhere else - and pages only where the tables take no big
+    /// pages (s390x without EDAT-1, K172).
     ///
     /// Only what the direct map has room for (K175): on 32 bits low memory
     /// alone, and a range above it is not mapped at all - a device's
