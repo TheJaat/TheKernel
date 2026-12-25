@@ -171,6 +171,13 @@ pub fn offer(to_init: &Object) {
             kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
+        // A bus with no firmware tables to say where a pin arrives
+        // (sun4u's; k173-6): the kernel knows the board's wiring, and
+        // routes the pin itself, as the power service does from ACPI.
+        #[cfg(target_arch = "sparc64")]
+        if let Some((gsi, level, active_low)) = bus::route(&mut config, d.address) {
+            let _ = device.set_route(abi::device::route(gsi, level, active_low));
+        }
         // A display controller's screens' budget comes back when their
         // memory is freed (K232): checked here, before its driver asks.
         if d.class == 3 {

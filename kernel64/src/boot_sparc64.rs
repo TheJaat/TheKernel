@@ -136,9 +136,19 @@ extern "C" fn kernel_main(cif: u64) -> ! {
         }
     };
 
+    // The cards on the bridge's bus B (k173-6): handed to init as a PC's
+    // functions are - a virtio disk among them, on its slot's line. The
+    // description is only for start_init, which offers the bus's
+    // functions when there is one.
+    kprintln!();
+    if threads_run && arch::pci::init() {
+        machine.pci = Some(kernel64::devicetree::PciHost { ecam: Range { start: kernel64::sparc64::sabre::CONFIG, size: 0x100_0000 }, coherent: true, ..Default::default() });
+    }
+
     // Then init, and what it starts - the serial port's driver for a
-    // terminal, the file service from memory, the shell - as on MIPS64
-    // (k173-5). With `noinit` on the command line, the machine off.
+    // terminal, the file service on the disk if there is one (else from
+    // memory), the shell - as on MIPS64 (k173-5). With `noinit` on the
+    // command line, the machine off.
     let noinit = machine.command_line.get().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
     if threads_run && !noinit && crate::start_init(&machine, None, alloc::vec::Vec::new(), None) {
         crate::idle()

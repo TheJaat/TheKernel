@@ -11,7 +11,8 @@
 //! OpenBIOS (firmware.rs); programs (k173-5: user mode, a program's
 //! register windows, system calls, a context per process, its FPU).
 //! Device interrupts: interrupt vectors from the PCI bridge (k173-5,
-//! controller.rs). Not yet: PCI's own devices.
+//! controller.rs); PCI's cards on the bridge's bus B, their pins on
+//! its lines (k173-6, pci.rs).
 //!
 //! Registers with a meaning of the kernel's choosing: in the alternate
 //! globals, %g6 and %g7 are the window spills' scratch (entry.rs). %g7
@@ -23,10 +24,7 @@ mod controller;
 mod entry;
 mod firmware;
 pub mod mmu;
-/// PCI Express through ECAM: AArch64's code, as LoongArch and MIPS use
-/// it. sun4u has no ECAM (its Sabre bridge is configured through its own
-/// registers), so nothing here starts it yet.
-#[path = "../aarch64/pci.rs"]
+/// The Sabre bridge's PCI bus (k173-6): the cards on bus B.
 pub mod pci;
 pub mod smp;
 pub mod spec;
@@ -525,7 +523,10 @@ pub mod fault_tests {
     }
 }
 
-/// A line for a PCI pin wired to `gsi` (K14): not here.
-pub fn wire_pci(_gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
-    None
+/// A line for a PCI pin wired to `gsi` (K14; k173-6): `gsi` is Sabre's
+/// line (INO), the route pci.rs gave. Level or edge is the same here: the
+/// line is off from its vector until its driver waits.
+pub fn wire_pci(gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    use crate::arch::irq::InterruptController;
+    controller::CONTROLLER.wired(gsi, false)
 }

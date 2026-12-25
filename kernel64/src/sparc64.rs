@@ -328,6 +328,50 @@ pub mod sabre {
     pub const ASI_DATA: u8 = 0x7F;
     pub const DATA_0: u64 = 0x40;
     pub const BUSY: u64 = 1 << 5;
+
+    // ---- the bridge's PCI bus (k173-6) ----
+
+    /// Configuration space, physical: 16 MiB, a function's 256 bytes at
+    /// `config_offset`. Little-endian, as PCI is: read and written
+    /// through the little-endian physical ASI.
+    pub const CONFIG: u64 = 0x1FE_0100_0000;
+    /// The bus's ports, physical: port `p` at PORTS + p.
+    pub const PORTS: u64 = 0x1FE_0200_0000;
+    /// The bus's 32-bit memory space, physical: bus address `a` at
+    /// MEMORY + a (4 GiB).
+    pub const MEMORY: u64 = 0x1FF_0000_0000;
+    pub const MEMORY_SIZE: u64 = 0x1_0000_0000;
+    /// The IOMMU's control register (from REGISTERS): bit 0 turns
+    /// translation on. Off, a device's address is the physical one.
+    pub const IOMMU_CONTROL: u64 = 0x200;
+    pub const IOMMU_ENABLE: u64 = 1;
+    /// The physical little-endian ASI (ASI_PHYS_BYPASS_EC_E_LITTLE).
+    pub const ASI_PHYS_LITTLE: u8 = 0x1D;
+    /// The Simba bridges on bus 0: device 1, function 0 is bus B's (the
+    /// slots left for cards: QEMU's `bus=pciB`), function 1 bus A's (the
+    /// board's own: the EBus with the console, the NIC, the IDE, VGA).
+    pub const SIMBA_DEVICE: u8 = 1;
+    pub const SIMBA_B: u8 = 0;
+    pub const SIMBA_A: u8 = 1;
+    pub const SIMBA_IDS: u32 = 0x5000_108E;
+    /// A bridge's secondary bus number, in its configuration space.
+    pub const SECONDARY_BUS: u8 = 0x19;
+
+    /// A function's configuration register `offset`, from CONFIG: the
+    /// bus, device and function as a PCI configuration address.
+    pub const fn config_offset(address: crate::pci::Address, offset: u8) -> u64 {
+        (address.bus as u64) << 16 | ((address.device & 0x1F) as u64) << 11 | ((address.function & 7) as u64) << 8 | offset as u64
+    }
+
+    /// The line (INO) a card's pin (1-4: INTA#-INTD#) on bus B arrives
+    /// on: each of bus B's slots has four, from 0x10. None for no pin or
+    /// a slot past the four the bus has.
+    pub const fn bus_b_line(slot: u8, pin: u8) -> Option<u32> {
+        if pin == 0 || pin > 4 || slot > 3 {
+            return None;
+        }
+        Some(0x10 + ((slot as u32) << 2) + (pin as u32 - 1))
+    }
 }
 
 /// The MMU context (13 bits) a program's address-space tag runs under
@@ -914,5 +958,30 @@ mod tests {
         assert_eq!(sabre::mapping_value(false), 0);
         assert_eq!(sabre::ino_of((0x1F << 6) | 0x2B), 0x2B, "QEMU's IGN 0x1F");
         assert_eq!(sabre::ino_of(0xFFFF_FFC0), 0);
+    }
+
+    #[test]
+    fn the_bridges_pci_bus_is_found() {
+        use crate::pci::Address;
+        assert_eq!(sabre::config_offset(Address { bus: 0, device: 0, function: 0 }, 0), 0);
+        assert_eq!(sabre::config_offset(Address { bus: 2, device: 0, function: 0 }, 0x10), 0x2_0010);
+        assert_eq!(sabre::config_offset(Address { bus: 0, device: 1, function: 1 }, 0x19), 0x919);
+        assert_eq!(sabre::config_offset(Address { bus: 0xFF, device: 31, function: 7 }, 0xFF), 0xFF_FFFF);
+        assert_eq!(sabre::config_offset(Address { bus: 0, device: 0x3F, function: 0xF }, 0), 0xFF00, "the device and function masked");
+        assert_eq!(sabre::bus_b_line(0, 1), Some(0x10), "slot 0's INTA#: OpenBIOS's interrupt-map says 0x10 too");
+        assert_eq!(sabre::bus_b_line(0, 4), Some(0x13));
+        assert_eq!(sabre::bus_b_line(1, 1), Some(0x14));
+        assert_eq!(sabre::bus_b_line(3, 4), Some(0x1F));
+        assert_eq!(sabre::bus_b_line(4, 1), None);
+        assert_eq!(sabre::bus_b_line(0, 0), None);
+        assert_eq!(sabre::bus_b_line(0, 5), None);
+        for slot in 0..4 {
+            for pin in 1..=4 {
+                let line = sabre::bus_b_line(slot, pin).unwrap();
+                assert!(sabre::is_line(line) && line >= 0x10 && line < sabre::PCI_END);
+                assert_eq!(sabre::mapping(line), Some(0xC00 + 8 * (4 + u64::from(slot))), "a slot's own mapping register");
+            }
+        }
+        assert_eq!(sabre::MEMORY + sabre::MEMORY_SIZE, 0x200_0000_0000, "the 41-bit physical space's top");
     }
 }
