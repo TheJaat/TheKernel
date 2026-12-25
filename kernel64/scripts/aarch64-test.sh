@@ -456,9 +456,12 @@ overflow() {
 }
 
 # ---- the ordinary boots ----------------------------------------------
-# 512 MiB at 1 GiB holds no whole GiB: no 1 GiB page (K91), the
-# kernel's image in 2 MiB pages where whole ones fit.
-ALSO="\[memory\] big pages for the kernel \(K91\): 0 of 1024 MiB in the direct map \(the CPU has them\), [1-9][0-9]* of 2048 KiB in its image
+# QEMU puts random bytes in /chosen when it starts a kernel itself
+# (rng-seed, kaslr-seed): the kernel's generator takes them (boot-rng-1,
+# K25). And 512 MiB at 1 GiB holds no whole GiB: no 1 GiB page (K91),
+# the kernel's image in 2 MiB pages where whole ones fit.
+ALSO="\[random\] [0-9]+ random bytes from the firmware
+\[memory\] big pages for the kernel \(K91\): 0 of 1024 MiB in the direct map \(the CPU has them\), [1-9][0-9]* of 2048 KiB in its image
 \[selftest\] heap: [1-9][0-9]* big pages of 2048 KiB mapped since boot; 4 MiB of it in pages up to 2048 KiB" job plain boot plain 1 512 1 2 hvc
 MACHINE=,virtualization=on job el2 boot el2 2 512 1 2 smc
 MACHINE=,virtualization=on,gic-version=3 job el2v3 boot el2v3 2 512 1 3 smc

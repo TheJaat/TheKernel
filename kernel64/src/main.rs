@@ -1131,7 +1131,7 @@ fn read_madt(rsdp: u64) -> Madt {
 /// through a pointer of its own, and every reference to the tree made
 /// before is dead by then. The tree is read again afterwards, through
 /// the direct map, and finds zeroes in those properties.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) fn take_tree_seed(device_tree: u64) -> kernel64::bootseed::Seed {
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};
     let mut seed = kernel64::bootseed::Seed::new();
