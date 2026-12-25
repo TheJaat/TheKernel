@@ -270,6 +270,61 @@ pub fn takes_out(found: PhysAddr, owned: bool, zero: PhysAddr) -> bool {
     found == zero && !owned
 }
 
+/// What the pager finds when it reads or writes a page of its own object
+/// in place (j79-shared-1, MEMORY_PAGED_ACCESS): a file's shared
+/// writable mapping, whose pages are the file's newest bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InPlace {
+    /// There: its frame read or written, under the pages' lock.
+    There(PhysAddr),
+    /// Not there - its bytes are the pager's (the file), or on their way
+    /// to it in a STORE: nothing done.
+    NotThere,
+    /// On its way out (a STORE being made of it) or in (a fill's zero
+    /// pages going): nothing done; the pager asks again in a moment.
+    Moving,
+}
+
+impl InPlace {
+    /// The pager's view of a page in state `page`.
+    pub fn of(page: Page) -> InPlace {
+        match page {
+            Page::Present(frame) => InPlace::There(frame),
+            Page::Evicting(_) | Page::Filling(_) => InPlace::Moving,
+            Page::Fresh | Page::Missing | Page::Asked | Page::Refused | Page::Lost => InPlace::NotThere,
+        }
+    }
+
+    /// MEMORY_PAGED_ACCESS's answer's low byte: 0 done, 1 not there, 2
+    /// moving (abi::pager::IN_PLACE_*).
+    pub fn code(self) -> u64 {
+        match self {
+            InPlace::There(_) => 0,
+            InPlace::NotThere => 1,
+            InPlace::Moving => 2,
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_page_there_is_read_or_written_in_place() {
+        let frame = PhysAddr::new(0x5000);
+        assert_eq!(InPlace::of(Page::Present(frame)), InPlace::There(frame));
+        assert_eq!(InPlace::of(Page::Evicting(frame)), InPlace::Moving, "its STORE is being made");
+        assert_eq!(InPlace::of(Page::Filling(frame)), InPlace::Moving, "not shown to anyone yet");
+        for page in [Page::Fresh, Page::Missing, Page::Asked, Page::Refused, Page::Lost] {
+            assert_eq!(InPlace::of(page), InPlace::NotThere, "{page:?}");
+        }
+        assert_eq!(InPlace::There(frame).code(), 0);
+        assert_eq!(InPlace::NotThere.code(), 1);
+        assert_eq!(InPlace::Moving.code(), 2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! A model of one ZERO object, its mappings in several processes, the

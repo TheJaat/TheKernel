@@ -550,6 +550,38 @@ impl Paged {
         self.changed.wake_all();
     }
 
+    /// The pager reads (`write` false) or writes `bytes` of page `n` from
+    /// `within` on, in place, if the page is there (j79-shared-1,
+    /// MEMORY_PAGED_ACCESS): the file service keeping a file's shared
+    /// writable mapping and the file the same - a write() put into the
+    /// pages every mapping shows, a read() seeing what the mappings
+    /// wrote. Under the pages' lock, so an eviction cannot take the frame
+    /// meanwhile; a page on its way out or in is left alone (`Moving`),
+    /// and the pager asks again. With what it found, the number of STOREs
+    /// of the page sent so far (K288's count, wrapping): a pager that
+    /// counts the STOREs it has read knows from it whether one is still
+    /// on its way - its bytes older than this write. Only for a SWAP
+    /// object without ZERO.
+    pub fn in_place(&self, n: u64, within: usize, bytes: &mut [u8], write: bool) -> (kernel64::memory::paged::InPlace, u16) {
+        use kernel64::memory::paged::InPlace;
+        let pages = self.pages.lock();
+        let found = pages.get(n as usize).copied().map(InPlace::of).unwrap_or(InPlace::NotThere);
+        if let InPlace::There(frame) = found {
+            // SAFETY: the page's frame, through the direct map; the
+            // pages' lock keeps it the page's while it is used, and the
+            // caller keeps `within + bytes.len()` inside one page.
+            let page = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize) };
+            let place = &mut page[within..within + bytes.len()];
+            if write {
+                place.copy_from_slice(bytes);
+            } else {
+                bytes.copy_from_slice(place);
+            }
+        }
+        let stores = self.stores.get(n as usize).map_or(0, |count| count.load(Ordering::Relaxed));
+        (found, stores)
+    }
+
     /// Whether the pager's channel would take a STORE now (swap-stall-1):
     /// looked at before a page is taken out of its mappings for one.
     pub fn can_store(&self) -> bool {

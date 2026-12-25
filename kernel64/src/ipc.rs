@@ -2151,6 +2151,32 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) ->
     Ok(0)
 }
 
+/// MEMORY_PAGED_ACCESS (j79-shared-1): the pager of a SWAP object
+/// without ZERO reads or writes `length` bytes at `offset`, within one
+/// page, in place if the page is there (`Paged::in_place`). The answer:
+/// abi::pager::IN_PLACE_* in the low byte, the page's STORE count from
+/// bit IN_PLACE_STORES_SHIFT.
+pub fn memory_paged_access(handle: Handle, offset: u64, buffer: u64, length: u64, write: u64) -> Result<u64, Error> {
+    let object = pager_side(me()?.handles.lock().get(handle, Rights(rights::WRITE))?)?;
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    // A file's shared mapping only: a clean object is never written, and
+    // a ZERO object's pages were never anyone's file.
+    if !paged.swap || paged.zero || paged.clean || write > 1 {
+        return Err(Error::InvalidArgument);
+    }
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    let within = offset % size;
+    if length == 0 || length > size - within || offset / size >= paged.pages() {
+        return Err(Error::InvalidArgument);
+    }
+    let mut bytes = if write == 1 { process::copy_from_user(buffer, length)? } else { alloc::vec![0u8; length as usize] };
+    let (found, stores) = paged.in_place(offset / size, within as usize, &mut bytes, write == 1);
+    if write == 0 && matches!(found, kernel64::memory::paged::InPlace::There(_)) {
+        process::copy_to_user(buffer, &bytes)?;
+    }
+    Ok(found.code() | (u64::from(stores) << abi::pager::IN_PLACE_STORES_SHIFT))
+}
+
 pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     let (writable, private) = match mode {
         abi::memory_map::READ_ONLY => (false, false),

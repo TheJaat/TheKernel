@@ -856,6 +856,23 @@ pub mod call {
     /// armed again, nothing taken. (107: 106 is THROTTLE_STATES, on
     /// tstates-apply-1, K157.)
     pub const PORT_REPLY_RECEIVE: u64 = 107;
+    /// memory_paged_access(memory, offset, buffer, length, write)
+    /// (j79-shared-1, J79) - the pager of a SWAP object without ZERO (a
+    /// file's shared mapping, kept by the file service) reads (`write`
+    /// 0) or writes (1) `length` bytes of the object at `offset` from or
+    /// to `buffer`, in place, if that page is there: so a write() to the
+    /// file reaches every mapping at once, and a read() sees what the
+    /// mappings wrote. The bytes lie in one page (1 to a page). Needs
+    /// WRITE (the pager's handle is enough). Returns `pager::IN_PLACE_*`
+    /// in its low byte - done, not there (nothing done: the page's bytes
+    /// are the pager's, or on their way to it), or moving (on its way out
+    /// or in: ask again in a moment) - and, from bit 16, how many STOREs
+    /// of the page have been sent so far, wrapping at 2^16 (K288's
+    /// count): a pager that counts the STOREs it read knows whether one
+    /// older than this write is still on its way. InvalidArgument for
+    /// any other object or a range not in one page. (114: 108 to 113
+    /// are taken on branches not merged yet.)
+    pub const MEMORY_PAGED_ACCESS: u64 = 114;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -978,7 +995,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = PORT_REPLY_RECEIVE;
+    pub const LAST: u64 = MEMORY_PAGED_ACCESS;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1251,6 +1268,15 @@ pub mod pager {
     /// reclaim (K89) can always give them back, and the pager fill them
     /// again. Never with SWAP or ZERO.
     pub const CLEAN: u64 = 4;
+    /// MEMORY_PAGED_ACCESS's answers (j79-shared-1), the low byte: the
+    /// bytes read or written in place;
+    pub const IN_PLACE_DONE: u64 = 0;
+    /// the page not there - nothing done;
+    pub const IN_PLACE_NOT_THERE: u64 = 1;
+    /// the page on its way out or in - nothing done, ask again.
+    pub const IN_PLACE_MOVING: u64 = 2;
+    /// Where MEMORY_PAGED_ACCESS's answer has the page's STORE count.
+    pub const IN_PLACE_STORES_SHIFT: u32 = 16;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
     /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
