@@ -449,39 +449,53 @@ pub fn allow_message(address: Address, at: u64) -> bool {
     state.units[unit].allow_message(address, id, at & !(PAGE - 1))
 }
 
+/// What `map_own` did (k221-rest-2: "mapped" and "nothing translates
+/// it" were one `true`, so a grant took back - and gave the window -
+/// memory that was never taken out of it, had a domain come later).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Own {
+    /// Mapped one to one in the function's domain: `unmap_own` it.
+    Mapped,
+    /// Nothing translates the function: its DMA reaches the memory as it
+    /// is, and there is nothing to take back.
+    Untranslated,
+    /// Not mapped, and nothing of it left in the domain.
+    Refused,
+}
+
 /// Function `address`'s own DMA memory (`Device::dma`): mapped one to
-/// one, until it goes (`unmap_own`). True if nothing translates it.
+/// one, until it goes (`unmap_own`).
 ///
-/// False, and nothing mapped, if any of its pages is mapped for the
+/// Refused, nothing mapped, if any of its pages is mapped for the
 /// device already (k221-rest-1): a program's memory given out there
 /// (`map`, whose window is in physical memory's addresses) would be
 /// written over, the device then reaching these frames where its driver
 /// lent others - and `unmap_own` would give back addresses still in use.
 /// Nothing does this today (init asks a device's DMA memory before its
 /// driver maps anything), so this is a check, not a path.
-pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
+pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
     let mut held = STATE.lock();
-    let Some(state) = held.as_mut() else { return true };
-    let Some(unit) = state.domain(address).map(|domain| domain.unit) else { return true };
+    let Some(state) = held.as_mut() else { return Own::Untranslated };
+    let Some(unit) = state.domain(address).map(|domain| domain.unit) else { return Own::Untranslated };
     let coherent = state.units[unit].coherent();
-    let Some(domain) = state.domain(address) else { return true };
+    let Some(domain) = state.domain(address) else { return Own::Untranslated };
     if domain.tables.any_mapped(&Frames { coherent }, physical, pages) {
-        return false;
+        return Own::Refused;
     }
     domain.window.remove(physical, physical + pages * PAGE);
     if state.map_one_to_one(address, physical, pages) {
-        return true;
+        return Own::Mapped;
     }
     // Some of it mapped before the unit's table memory ran out: taken
     // back whole (none of it was mapped before, checked above), so that
     // a refusal leaves nothing behind for the memory's grant to miss.
     take_back_own(state, address, physical, pages);
-    false
+    Own::Refused
 }
 
 /// Takes back what `map_own` gave, as the memory goes (k221-rest-1:
 /// `Device::dma`'s and the screens' grants - only for memory `map_own`
-/// said true for): the device reaches those frames no more once this
+/// said `Own::Mapped` for): the device reaches those frames no more once this
 /// returns (flushed as `unmap` is), and the part of them inside the
 /// window is the window's again.
 pub fn unmap_own(address: Address, physical: u64, pages: u64) {

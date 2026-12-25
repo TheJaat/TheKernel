@@ -560,9 +560,16 @@ impl Window {
     /// which is mapped, and a page given out is mapped). The rest was
     /// never the window's: given back, it would hand out addresses past
     /// its ends, or below 16 MiB.
+    ///
+    /// Any part already free is not given twice (k221-rest-2): a run
+    /// inserted over a free one made two runs that overlap, and `take`
+    /// then handed the same addresses out twice. Nothing does that now
+    /// (`iommu::map_own` says whether it mapped for real, and only that
+    /// is given back), so this is a guard, not a path.
     pub fn give_own(&mut self, start: u64, end: u64) {
         let (start, end) = (start.max(self.bounds.0), end.min(self.bounds.1));
         if start < end {
+            self.remove(start, end);
             self.give(start, (end - start) / 4096);
         }
     }
@@ -1007,6 +1014,29 @@ mod tests {
         window.give_own(0x200_0000, 0x210_0000);
         assert_eq!(window.free_bytes(), all - 0x10_0000);
         assert_eq!(window.free, [(start, 0x210_0000), (0x220_0000, end)]);
+    }
+
+    #[test]
+    fn memory_given_back_twice_is_free_once() {
+        // k221-rest-2: given back over runs already free (memory never
+        // taken out, as a function with no domain then had), the window
+        // still hands each address out once.
+        let (start, end) = (0x100_0000, 0x200_0000);
+        let mut window = Window::new(start, end);
+        window.give_own(0x140_0000, 0x180_0000);
+        assert_eq!(window.free, [(start, end)], "nothing taken out: nothing added");
+        window.remove(0x140_0000, 0x150_0000);
+        window.give_own(0x140_0000, 0x180_0000);
+        assert_eq!(window.free, [(start, end)], "half taken out: that half back, once");
+        assert_eq!(window.free_bytes(), end - start);
+        let mut seen = alloc::vec::Vec::new();
+        while let Some(at) = window.take(1, u64::MAX) {
+            seen.push(at);
+        }
+        let count = seen.len();
+        seen.dedup();
+        assert_eq!(seen.len(), count, "no address handed out twice");
+        assert_eq!(count as u64, (end - start) / 4096);
     }
 
     #[test]

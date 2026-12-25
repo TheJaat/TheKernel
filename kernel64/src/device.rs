@@ -123,6 +123,8 @@ impl Drop for ScreensGrant {
 struct DmaGrant {
     budget: Arc<AtomicU64>,
     pages: u64,
+    /// Its function, if `map_own` mapped it there (`Own::Mapped` only,
+    /// k221-rest-2: not when nothing translated it).
     address: Option<kernel64::pci::Address>,
     physical: u64,
 }
@@ -324,11 +326,13 @@ impl Device {
         // before, a GPU behind them could not reach its screens).
         // Only the runs mapped are taken back when the memory goes: one
         // `map_own` refused (k221-rest-1) left nothing of its own there.
+        // (Only runs mapped for real are kept: with nothing translating
+        // the device there is nothing to take back, k221-rest-2.)
         for &(physical, run) in &runs {
-            if crate::iommu::map_own(address, physical, run) {
-                held.push((physical, run));
-            } else {
-                kprintln!("[iommu] {address}: its screens' memory could not be mapped for it");
+            match crate::iommu::map_own(address, physical, run) {
+                crate::iommu::Own::Mapped => held.push((physical, run)),
+                crate::iommu::Own::Untranslated => {}
+                crate::iommu::Own::Refused => kprintln!("[iommu] {address}: its screens' memory could not be mapped for it"),
             }
         }
         memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held }));
@@ -386,12 +390,15 @@ impl Device {
         };
         // Taken back as it goes only if mapped (k221-rest-1): a refused
         // `map_own` left nothing of its own in the domain.
-        let mapped = function.filter(|&address| {
-            let mapped = crate::iommu::map_own(address, physical, pages);
-            if !mapped {
+        // Kept for taking back only if mapped for real (k221-rest-2: not
+        // when nothing translates the device).
+        let mapped = function.filter(|&address| match crate::iommu::map_own(address, physical, pages) {
+            crate::iommu::Own::Mapped => true,
+            crate::iommu::Own::Untranslated => false,
+            crate::iommu::Own::Refused => {
                 kprintln!("[iommu] {address}: its DMA memory could not be mapped for it");
+                false
             }
-            mapped
         });
         memory.hold_until_freed(alloc::boxed::Box::new(DmaGrant { budget: Arc::clone(&self.dma_pages), pages, address: mapped, physical }));
         Ok((memory, physical))
