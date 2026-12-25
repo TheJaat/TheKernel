@@ -245,6 +245,15 @@ struct Rec {
     /// The group whose share it is part of (K100): its process's. None
     /// for the kernel's own threads, and in most host tests.
     group: Option<Arc<Group>>,
+    /// SCHED_FIFO (K253, k45-k253-1): in the real-time class, it keeps
+    /// its CPU at the end of a slice when only threads of its own
+    /// priority wait (`bound`); a more important one still takes it at
+    /// once, and a yield still puts it behind its equals. Without it a
+    /// real-time thread is SCHED_RR: its equals take turns each slice.
+    /// Nothing outside the real-time class. An atomic, not a setting:
+    /// `bound` reads it under the CPU's lock, which comes after the
+    /// settings' (see "Locks").
+    fifo: AtomicBool,
 }
 
 impl Rec {
@@ -262,6 +271,7 @@ impl Rec {
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
             group,
+            fifo: AtomicBool::new(false),
         })
     }
 
@@ -289,6 +299,7 @@ impl Rec {
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
             group: None,
+            fifo: AtomicBool::new(false),
         })
     }
 }
@@ -1331,8 +1342,17 @@ impl Scheduler {
     /// `add_in_group` with its CPUs as a set, which may name CPUs past
     /// the first 64 (K258): a process's own, for its new threads.
     pub fn add_on(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: CpuSet, handle: usize, group: Option<Arc<Group>>) {
+        self.add_on_fifo(id, cpu, priority, false, affinity, handle, group);
+    }
+
+    /// `add_on`, SCHED_FIFO or not (k45-k253-1): a program's new thread
+    /// takes its process's flag, set before it is first queued - so it
+    /// never runs a slice as SCHED_RR.
+    #[allow(clippy::too_many_arguments)] // add_on's, and the flag
+    pub fn add_on_fifo(&self, id: ThreadId, cpu: usize, priority: Priority, fifo: bool, affinity: CpuSet, handle: usize, group: Option<Arc<Group>>) {
         let priority = priority.clamp(HIGHEST, LOWEST);
         let rec = Rec::new(id, priority, affinity, cpu, handle, group);
+        rec.fifo.store(fifo, SeqCst);
         // A new thread starts where the fair threads are now: neither
         // owed time nor owing it.
         rec.vruntime.store(self.reference(), SeqCst);
@@ -1415,6 +1435,11 @@ impl Scheduler {
         }
         match level(l.priority) {
             FAIR => key(FAIR, self.deadline(&l.current, l.priority)),
+            // SCHED_FIFO (k45-k253-1): only a more important level - the
+            // key just before its own level's first. Level 0 (-20) has
+            // none before it: 0, which no queued thread's key is (each
+            // `joined` is at least 1), so nobody.
+            level if level < FAIR && l.current.fifo.load(SeqCst) => key(level, 0).saturating_sub(1),
             level => key(level, PLACE),
         }
     }
@@ -1439,6 +1464,32 @@ impl Scheduler {
     /// The priority `id` runs at now: its own, or one lent to it.
     pub fn running_priority(&self, id: ThreadId) -> Option<Priority> {
         self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().priority)
+    }
+
+    /// Whether `id` is SCHED_FIFO (k45-k253-1); None for an idle thread
+    /// or one not known.
+    pub fn fifo(&self, id: ThreadId) -> Option<bool> {
+        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.fifo.load(SeqCst))
+    }
+
+    /// Makes `id` SCHED_FIFO or not (k45-k253-1). Running, its CPU is
+    /// asked to choose again if someone now may take it (SCHED_RR again
+    /// with an equal waiting), as `change` does for a new priority;
+    /// queued, nothing moves - its place among its equals is the same
+    /// either way, and the flag is read only while it runs (`bound`).
+    /// False as for set_priority.
+    pub fn set_fifo(&self, id: ThreadId, fifo: bool, cpu: usize) -> bool {
+        let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
+        rec.fifo.store(fifo, SeqCst);
+        let on = rec.rq.load(SeqCst);
+        if on != NOWHERE {
+            let mut guard = self.cpus[on].local.lock();
+            let l = local(&mut guard);
+            if Arc::ptr_eq(&l.current, &rec) && self.someone_waiting_for(on, l) {
+                self.ask(on, cpu);
+            }
+        }
+        true
     }
 
     /// The CPUs `id` may run on, as the 64-bit mask (`CpuSet::to_mask`).
@@ -3303,6 +3354,79 @@ mod tests {
         assert_ne!(s.current(0), IDLE, "an idle CPU takes work from a busy one's queue");
         assert!(s.queued().is_empty());
         sleepers_match(&s);
+    }
+
+    #[test]
+    fn a_fifo_thread_keeps_its_cpu_from_its_equals_but_not_from_a_more_important_one() {
+        // K253, k45-k253-1: SCHED_FIFO among equals. One CPU, two threads
+        // of one real-time priority.
+        let s = Scheduler::new(IDLE);
+        s.add_on_fifo(1, 0, -3, true, ANY, 0, None);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 1);
+        assert_eq!(s.fifo(1), Some(true));
+        s.add_with(2, 0, -3, ANY_CPU);
+        assert_eq!(s.fifo(2), Some(false), "SCHED_RR unless asked");
+        // Slice after slice, the FIFO thread keeps the CPU: its equal waits.
+        for _ in 0..5 {
+            end_slice(&s, 0);
+            assert_eq!(s.current(0), 1, "a SCHED_FIFO thread is not turned over at its slice's end");
+        }
+        // A yield puts it behind its equals, as POSIX's sched_yield.
+        s.pick_next_yielding(0);
+        assert_eq!(s.current(0), 2, "a yield gives its equal the CPU");
+        // Thread 2 is SCHED_RR: at its slice's end, its equal (1) waiting
+        // takes the CPU - round robin.
+        end_slice(&s, 0);
+        assert_eq!(s.current(0), 1, "a SCHED_RR thread gives way to an equal at its slice's end");
+        // A more important thread takes the CPU from a FIFO one at once.
+        s.add_with(3, 0, -10, ANY_CPU);
+        if s.take_reschedule(0) {
+            s.pick_next(0);
+        }
+        assert_eq!(s.current(0), 3, "a more important thread takes a SCHED_FIFO thread's CPU");
+        // Made SCHED_RR again (set_fifo), it takes turns again.
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        let (running, waiting) = (s.current(0), if s.current(0) == 1 { 2 } else { 1 });
+        assert!(s.set_fifo(1, false, 0));
+        assert_eq!(s.fifo(1), Some(false));
+        end_slice(&s, 0);
+        assert_eq!(s.current(0), waiting, "SCHED_RR: turns again (was {running})");
+        assert!(!s.set_fifo(99, true, 0), "no such thread");
+        sleepers_match(&s);
+    }
+
+    #[test]
+    fn a_fifo_thread_of_the_highest_priority_is_never_turned_over() {
+        // Level 0 has no level before it (`bound`'s saturating 0).
+        let s = Scheduler::new(IDLE);
+        s.add_on_fifo(1, 0, HIGHEST, true, ANY, 0, None);
+        s.pick_next(0);
+        s.add_with(2, 0, HIGHEST, ANY_CPU);
+        s.add_with(3, 0, -1, ANY_CPU);
+        for _ in 0..3 {
+            end_slice(&s, 0);
+            assert_eq!(s.current(0), 1);
+        }
+        // SCHED_FIFO means nothing in the fair class: a fair thread with the
+        // flag takes turns by its deadline as ever.
+        // The same turns with the flag as without.
+        let turns = |fifo: bool| {
+            let f = Scheduler::new(IDLE);
+            f.add_on_fifo(1, 0, DEFAULT, fifo, ANY, 0, None);
+            f.pick_next(0);
+            f.add_with(2, 0, DEFAULT, ANY_CPU);
+            (0..6)
+                .map(|_| {
+                    end_slice(&f, 0);
+                    f.current(0)
+                })
+                .collect::<Vec<_>>()
+        };
+        let fair = turns(false);
+        assert!(fair.contains(&2), "fair threads take turns: {fair:?}");
+        assert_eq!(turns(true), fair, "the flag is nothing to a fair thread");
     }
 
     #[test]

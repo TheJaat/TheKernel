@@ -142,6 +142,10 @@ pub struct Process {
     /// the CPUs they may run on, and its ceiling - the most important
     /// priority it may give itself, its threads or a process it started.
     sched_priority: AtomicI64,
+    /// Its new threads' SCHED_FIFO flag (K253, k45-k253-1).
+    sched_fifo: AtomicBool,
+    /// abi::job_terminal's word, which its shell sets (K45's SIGTTOU).
+    job_terminal: AtomicU64,
     /// The CPUs its new threads may run on: a set, which may name CPUs
     /// past the first 64 (K258).
     sched_affinity: IrqLock<kernel64::smp::CpuSet>,
@@ -502,6 +506,26 @@ impl Process {
 
     pub fn set_sched_priority(&self, priority: i64) {
         self.sched_priority.store(priority, Ordering::Relaxed);
+    }
+
+    /// Whether its new threads start SCHED_FIFO (K253, k45-k253-1):
+    /// SCHED_SET of FIFO on the process sets it, with every thread's.
+    pub fn sched_fifo(&self) -> bool {
+        self.sched_fifo.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sched_fifo(&self, fifo: bool) {
+        self.sched_fifo.store(fifo, Ordering::Relaxed);
+    }
+
+    /// Its place at its terminal, as its shell set it (K45's SIGTTOU,
+    /// k45-k253-1): abi::job_terminal's BACKGROUND and TOSTOP bits.
+    pub fn job_terminal(&self) -> u64 {
+        self.job_terminal.load(Ordering::Acquire)
+    }
+
+    pub fn set_job_terminal(&self, word: u64) {
+        self.job_terminal.store(word & abi::job_terminal::ALL, Ordering::Release);
     }
 
     /// The CPUs its new threads may run on, as the 64-bit mask
@@ -2388,6 +2412,8 @@ fn load_from(
         cpu_ns: AtomicU64::new(0),
         wakeups: AtomicU64::new(0),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
+        sched_fifo: AtomicBool::new(false),
+        job_terminal: AtomicU64::new(0),
         sched_affinity: IrqLock::new(kernel64::smp::CpuSet::ALL),
         // The first program, the one the kernel loads itself, is init:
         // it may give any priority. Every other starts at the default,
@@ -3032,6 +3058,12 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     new.set_sched_affinity(old.sched_affinity());
     threads::set_priority(prepared.thread, old.sched_priority());
     threads::set_affinity(prepared.thread, old.sched_affinity());
+    // POSIX's exec keeps the policy (k45-k253-1): SCHED_FIFO too.
+    new.set_sched_fifo(old.sched_fifo());
+    threads::set_fifo(prepared.thread, old.sched_fifo());
+    // Still the same job at the same terminal (K45's SIGTTOU): its shell
+    // set the old record's word, and reaches the new one through it.
+    new.set_job_terminal(old.job_terminal());
     *new.started_by.lock() = old.started_by.lock().take();
     // Never more than the old program had (the log right, K-may-log).
     new.may_log.store(new.may_log() && old.may_log(), Ordering::Relaxed);
@@ -3613,6 +3645,26 @@ pub fn send_signal(target: &Arc<Process>, info: abi::signal::Info) -> Result<(),
     let mut result = Ok(());
     kernel64::exec::deliver(target, |at| result = decide_signal(at, info));
     result
+}
+
+/// JOB_TERMINAL's CHECK (K45's SIGTTOU, k45-k253-1) for `me`, about to
+/// do `what` at its terminal: SIGTTOU sent to it as
+/// `kernel64::job::terminal_check` says (by what it would do now - its
+/// handlers, its ignored set, its defaults), and the answer. Sent to
+/// stop it, it is held on its way back from this call (`stop_job`) and
+/// asks again once continued. A record an exec replaced meanwhile
+/// decides again (`send_signal`).
+pub fn job_terminal_check(me: &Arc<Process>, what: u64) -> Result<u64, Error> {
+    use abi::signal::{bit, Info, SIGTTOU};
+    let caught = me.signals_caught.load(Ordering::Acquire);
+    let ignored = me.signals_ignored.load(Ordering::Acquire);
+    let (by_default, stopping) = me.signal_defaults();
+    let decision = kernel64::exec::decide(bit(SIGTTOU), caught, ignored, me.held_now(), by_default, stopping);
+    let (answer, send) = kernel64::job::terminal_check(me.job_terminal(), what, decision).ok_or(Error::InvalidArgument)?;
+    if send {
+        send_signal(me, Info::kernel(SIGTTOU))?;
+    }
+    Ok(answer)
 }
 
 // ---- job control (K45) ----------------------------------------------

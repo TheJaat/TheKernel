@@ -948,9 +948,11 @@ fn spawn_thread(
     // SAFETY: a freshly mapped stack, nobody else's.
     let rsp = unsafe { context::initial_stack(stack.top()) };
     // A program's new thread gets its process's priority and CPUs.
-    let (priority, affinity) = process
+    // And its SCHED_FIFO flag (K253, k45-k253-1): set before it is first
+    // queued, so it never runs a slice as SCHED_RR.
+    let (priority, fifo, affinity) = process
         .as_ref()
-        .map_or((kernel64::sched::DEFAULT, kernel64::smp::CpuSet::ALL), |p| (p.sched_priority() as i8, p.sched_affinity_set()));
+        .map_or((kernel64::sched::DEFAULT, false, kernel64::smp::CpuSet::ALL), |p| (p.sched_priority() as i8, p.sched_fifo(), p.sched_affinity_set()));
     let process_group = process.as_ref().map(|p| p.sched_group());
     // Counted until it is reaped, off every CPU (J57: what an exec's old
     // record waits for before its tables and tag go).
@@ -972,7 +974,7 @@ fn spawn_thread(
     // One of its process's group (K100): the process gets one fair
     // share, however many threads it has.
     let group = process_group;
-    with(|policy, cpu| policy.add_on(id, cpu, priority, affinity, handle, group));
+    with(|policy, cpu| policy.add_on_fifo(id, cpu, priority, fifo, affinity, handle, group));
     Some(id)
 }
 
@@ -1282,6 +1284,17 @@ pub fn give_back() {
 
 /// Gives thread `id` the CPUs it may run on; one on a CPU no longer
 /// allowed leaves it.
+/// Makes `id` SCHED_FIFO or SCHED_RR in the real-time class (K253,
+/// k45-k253-1): sched.rs's `set_fifo`.
+pub fn set_fifo(id: ThreadId, fifo: bool) -> bool {
+    with(|policy, cpu| policy.set_fifo(id, fifo, cpu))
+}
+
+/// Whether `id` is SCHED_FIFO; None if it is not a thread here.
+pub fn fifo(id: ThreadId) -> Option<bool> {
+    with(|policy, _| policy.fifo(id))
+}
+
 pub fn set_affinity(id: ThreadId, affinity: u64) -> bool {
     with(|policy, cpu| policy.set_affinity(id, affinity, cpu))
 }
