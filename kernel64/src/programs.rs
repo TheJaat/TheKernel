@@ -71,6 +71,20 @@ macro_rules! program {
     };
 }
 
+/// RV32 (K175, k175-rv32-1): every program, from the RV32 build's
+/// target directory, built by `make user-riscv32` (which
+/// `kernel-riscv32` runs first) for targets/riscv32gc-unknown-none-elf.json.
+#[cfg(target_arch = "riscv32")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/riscv32gc-unknown-none-elf/release/",
+            $name
+        ))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
@@ -333,6 +347,19 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 /// ARMv7-A's first programs (K175, k175-armv7-1): AArch64's checks but
 /// `regs` (not written for ARMv7 yet).
 #[cfg(target_arch = "arm")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+];
+
+/// RV32's first programs (K175, k175-rv32-1): AArch64's checks but
+/// `regs` (not written for RV32 yet) and ctls (no C library for RV32
+/// yet), as ARMv7's.
+#[cfg(target_arch = "riscv32")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("hello", HELLO, 42),
     ("peek", PEEK, abi::KILLED),

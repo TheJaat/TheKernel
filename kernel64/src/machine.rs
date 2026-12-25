@@ -109,7 +109,7 @@ pub fn text() -> String {
     let mut text = String::new();
     let arch = if cfg!(target_arch = "aarch64") {
         "aarch64"
-    } else if cfg!(target_arch = "riscv64") {
+    } else if cfg!(any(target_arch = "riscv64", target_arch = "riscv32")) {
         "riscv64"
     } else if cfg!(target_arch = "loongarch64") {
         "loongarch64"
@@ -228,7 +228,7 @@ fn size(bytes: u64) -> String {
 /// RISC-V, LoongArch and i686: nothing said of the CPU yet beyond `arch`
 /// and the count (RISC-V's ID registers are machine mode's; LoongArch's
 /// CPUCFG is for the port's next step; i686's CPUID is k175-5b-2's).
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "x86", target_arch = "arm"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "x86", target_arch = "arm"))]
 fn cpu(_text: &mut String) {}
 
 /// The AArch64 CPU, from MIDR_EL1: who made it and which part.

@@ -8,10 +8,14 @@
 //! mode, IPC, files, kill, a disk driver). Then init, which starts the
 //! serial port's driver and the shell - or, with `noinit` on the command
 //! line (the checks' boots), the machine is switched off.
+//!
+//! RV32 (K175, k175-rv32-1) starts here too, from entry32.rs (the three
+//! u64s in a0:a1, a2:a3 and a4:a5): only what it says of itself differs.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
 use kernel64::devicetree::{Machine, Tree};
 use kernel64::memory::addr::PhysAddr;
+#[cfg(target_arch = "riscv64")]
 use kernel64::riscv64::{KERNEL_WINDOW, TEXT_OFFSET};
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
@@ -31,7 +35,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
 
     kprintln!();
     kprintln!("Hello from TheTaaJ!");
+    #[cfg(target_arch = "riscv64")]
     kprintln!("64-bit kernel on RISC-V, kernel_main at {:p}", kernel_main as *const ());
+    #[cfg(target_arch = "riscv32")]
+    kprintln!("32-bit kernel on RISC-V, kernel_main at {:p}", kernel_main as *const ());
 
     arch::init_cpu();
     kprintln!("[cpu] trap entry loaded");
@@ -48,7 +55,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         cpu.architecture,
         cpu.implementation
     );
+    #[cfg(target_arch = "riscv64")]
     kprintln!("[cpu] Sv48 on, the kernel loaded at {loaded_at:#x} and running at {:#x}", KERNEL_WINDOW + TEXT_OFFSET);
+    #[cfg(target_arch = "riscv32")]
+    kprintln!("[cpu] Sv32 on (the 2/2 split), the kernel loaded and running at {loaded_at:#x}");
 
     kprintln!();
     match &tree {
@@ -257,7 +267,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     }
     kprintln!();
     if noinit {
+        #[cfg(target_arch = "riscv64")]
         kprintln!("[kernel] RISC-V: the checks done; no init (the command line says noinit)");
+        #[cfg(target_arch = "riscv32")]
+        kprintln!("[kernel] RISC-V 32: the checks done; no init (the command line says noinit)");
     } else {
         kprintln!("[kernel] RISC-V: no programs can run on this machine");
     }

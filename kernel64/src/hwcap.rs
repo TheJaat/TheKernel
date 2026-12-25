@@ -44,7 +44,7 @@ fn words() -> [u64; 2] {
 /// (bit 0 'a', bit 25 'z'). Programs are built for rv64gc and the kernel
 /// keeps their F and D registers (context.rs): I, M, A, F, D and C.
 /// Linux gives no AT_HWCAP2 here.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn words() -> [u64; 2] {
     let letter = |c: u8| 1u64 << (c - b'a');
     [b"imafdc".iter().fold(0, |word, &c| word | letter(c)), 0]

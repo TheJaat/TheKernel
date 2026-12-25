@@ -404,6 +404,14 @@ pub fn init_tree(iommu: Option<u64>, map: &[(u32, u32, u32)], files: Option<kern
     settle(found, Vec::new())
 }
 
+/// RV32 (K175, k175-rv32-1): no IOMMU driver yet - its 64-bit
+/// registers and tables are RV64's (iommu/riscv.rs); the RV32 `virt` the
+/// port boots has none. Devices use physical addresses, as with none.
+#[cfg(target_arch = "riscv32")]
+pub fn init_tree(_iommu: Option<u64>, _map: &[(u32, u32, u32)], _files: Option<kernel64::riscviommu::Files>, _own: Option<Address>) -> Found {
+    settle(None, Vec::new())
+}
+
 type Units = (Vec<Box<dyn Unit>>, Vec<String>);
 
 fn settle(found: Option<Result<Units, &'static str>>, everyone: Vec<u64>) -> Found {

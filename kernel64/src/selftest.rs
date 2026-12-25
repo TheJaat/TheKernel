@@ -29,7 +29,7 @@ mod system;
 mod user;
 pub use system::{console_cost, pressure, serial, smp, wakeups};
 pub use user::{debugger, files, ipc, kill, user};
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "arm"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
 pub use user::disk;
 
 /// `selftest=quick` on the kernel's command line (K259): a boot for use,

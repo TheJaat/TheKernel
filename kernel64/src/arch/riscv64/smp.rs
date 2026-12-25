@@ -134,6 +134,12 @@ pub unsafe fn start(machine: &Machine) {
         kprintln!("[smp] 1 hart: no others to start");
         return;
     }
+    // RV32 (K175, k175-rv32-1): no secondary entry yet (entry32.rs's
+    // `secondary_start` only stops), so the others are left asleep.
+    if cfg!(target_arch = "riscv32") {
+        kprintln!("[smp] RV32: {} other hart(s) left asleep - one hart for now", plan.start.len());
+        return;
+    }
     // Without HSM no hart can be started; without IPI and RFENCE a
     // started one could not be poked or told of a changed mapping.
     let missing: Vec<&str> = [(sbi::HSM, "HSM"), (sbi::IPI, "IPI"), (sbi::RFENCE, "RFENCE")]
@@ -161,10 +167,10 @@ pub unsafe fn start(machine: &Machine) {
     // Where a started hart begins: a physical address in the image,
     // which the boot tables map where it is.
     let entry = mmu::kernel_physical(secondary_start as *const () as u64);
-    let tables: u64;
+    let tables: usize;
     // SAFETY: reading this hart's satp changes nothing.
     unsafe { core::arch::asm!("csrr {}, satp", out(reg) tables, options(nomem, nostack, preserves_flags)) };
-    START.tables.store(tables, Ordering::Relaxed);
+    START.tables.store(tables as u64, Ordering::Relaxed);
 
     // The kernel's numbers of the harts that woke, in order: CPU n is
     // the nth to answer, so the numbers have no holes even if a hart
@@ -194,7 +200,7 @@ pub unsafe fn start(machine: &Machine) {
             kprintln!("[smp] no memory for CPU {awake}'s stacks: not started");
             continue;
         };
-        traps::OVERFLOW_TOPS[awake].store(overflow.top(), Ordering::Relaxed);
+        traps::OVERFLOW_TOPS[awake].store(overflow.top() as usize, Ordering::Relaxed);
         START.stack_top.store(stack.top(), Ordering::Relaxed);
         START.index.store(awake as u64, Ordering::Relaxed);
         HART_IDS[awake].store(hart, Ordering::Relaxed);
@@ -366,7 +372,7 @@ extern "C" fn secondary_main(index: u64) -> ! {
         // firmware need not have left it so (its reset value is not
         // the specification's to give), and with it on, a kernel
         // pointer bug could read or write a program's pages unnoticed.
-        core::arch::asm!("csrc sstatus, {}", in(reg) kernel64::riscv64::sstatus::SUM, options(nomem, nostack));
+        core::arch::asm!("csrc sstatus, {}", in(reg) kernel64::riscv64::sstatus::SUM as usize, options(nomem, nostack));
         // FP off, as on the boot hart (`init_cpu`).
         super::context::set_fs(kernel64::riscv64::fp::fs::OFF);
     }
@@ -391,7 +397,7 @@ extern "C" fn secondary_main(index: u64) -> ! {
         // the timer's own bit is set by `timer::start_here`.
         core::arch::asm!(
             "csrs sie, {}",
-            in(reg) kernel64::riscv64::interrupt::EXTERNAL | kernel64::riscv64::interrupt::SOFTWARE,
+            in(reg) (kernel64::riscv64::interrupt::EXTERNAL | kernel64::riscv64::interrupt::SOFTWARE) as usize,
             options(nomem, nostack),
         );
     }

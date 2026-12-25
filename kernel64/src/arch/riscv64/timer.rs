@@ -30,11 +30,35 @@ static NEXT_TICK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS
 static ARMED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// The counter, now (`rdtime`: the `time` register, 0xC01).
+#[cfg(target_arch = "riscv64")]
 pub fn counter() -> u64 {
     let value: u64;
     // SAFETY: reading the counter changes nothing.
     unsafe { asm!("csrr {}, 0xc01", out(reg) value, options(nomem, nostack, preserves_flags)) };
     value
+}
+
+/// On RV32 (K175) the counter is two registers, `time` and `timeh`
+/// (0xC81): the high half read again until it did not change across the
+/// low one's read, as the manual's example does.
+#[cfg(target_arch = "riscv32")]
+pub fn counter() -> u64 {
+    let (high, low): (u32, u32);
+    // SAFETY: reading the counter changes nothing.
+    unsafe {
+        asm!(
+            "1:",
+            "csrr {high}, 0xc81",
+            "csrr {low}, 0xc01",
+            "csrr {again}, 0xc81",
+            "bne {high}, {again}, 1b",
+            high = out(reg) high,
+            low = out(reg) low,
+            again = out(reg) _,
+            options(nomem, nostack, preserves_flags),
+        )
+    };
+    u64::from(high) << 32 | u64::from(low)
 }
 
 pub fn frequency() -> u64 {
@@ -81,7 +105,7 @@ pub unsafe fn start_here() {
     set_compare(first);
     // SAFETY: only lets the timer's interrupt in; sstatus.SIE still
     // decides whether any is taken.
-    unsafe { asm!("csrs sie, {}", in(reg) interrupt::TIMER, options(nomem, nostack)) };
+    unsafe { asm!("csrs sie, {}", in(reg) interrupt::TIMER as usize, options(nomem, nostack)) };
 }
 
 /// The timer interrupts when the counter reaches `at`, and stops asking
@@ -89,7 +113,26 @@ pub unsafe fn start_here() {
 fn set_compare(at: u64) {
     if SSTC.load(Ordering::Relaxed) {
         // SAFETY: this hart's own compare register (stimecmp, 0x14D).
-        unsafe { asm!("csrw 0x14d, {}", in(reg) at, options(nomem, nostack)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            asm!("csrw 0x14d, {}", in(reg) at, options(nomem, nostack))
+        };
+        // On RV32 two halves (stimecmph, 0x15D): the low one all ones
+        // first, so that no moment has a compare value below both the
+        // old and the new one (the manual's way for mtimecmp).
+        // SAFETY: as above.
+        #[cfg(target_arch = "riscv32")]
+        unsafe {
+            asm!(
+                "csrw 0x14d, {ones}",
+                "csrw 0x15d, {high}",
+                "csrw 0x14d, {low}",
+                ones = in(reg) u32::MAX,
+                high = in(reg) (at >> 32) as u32,
+                low = in(reg) at as u32,
+                options(nomem, nostack),
+            )
+        };
     } else {
         super::sbi::set_timer(at);
     }

@@ -14,11 +14,27 @@
 //! Two registers have a meaning of the kernel's choosing: `tp` holds the
 //! CPU's number (`cpu`), set by entry.rs and never touched by compiled
 //! code; `sscratch` is free for the trap entry.
+//!
+//! RV32 (K175, k175-rv32-1) is built from these same files: what differs
+//! with the register's width is cfg'd on it - the first instructions
+//! (entry32.rs), Sv32's `satp` and walk (mmu.rs), the trap frame's and
+//! the switch's stores (`sx`/`lx`, traps.rs), the counter's and the
+//! compare's two halves (timer.rs), the SBI's u64 timer argument
+//! (sbi.rs), the system call's argument block (traps.rs) - and RV32's
+//! 64-bit atomics are calls to the lock-backed ones (atomic64.rs).
 
 pub mod context;
 pub mod energy;
 mod controller;
+#[cfg(target_arch = "riscv64")]
 mod entry;
+/// RV32's first instructions (K175, k175-rv32-1): Sv32, the image where
+/// it was loaded.
+#[cfg(target_arch = "riscv32")]
+mod entry32;
+/// RV32's 64-bit atomics, through locks (K175: "RV32 with locks").
+#[cfg(target_arch = "riscv32")]
+mod atomic64;
 pub mod mmu;
 /// PCI Express through ECAM: AArch64's code, which has nothing of
 /// AArch64 in it - the host bridge is the same generic one on QEMU's
@@ -117,7 +133,7 @@ pub fn init_cpu() {
     // SAFETY: once, from kernel_main, on the only CPU running.
     unsafe {
         traps::init();
-        asm!("csrc sstatus, {}", in(reg) sstatus::SUM, options(nomem, nostack));
+        asm!("csrc sstatus, {}", in(reg) sstatus::SUM as usize, options(nomem, nostack));
     }
     // FP registers off until a thread's first FP instruction (context.rs):
     // the firmware may have left them on, with its own values.
@@ -135,17 +151,17 @@ pub fn breakpoint() {
 }
 
 pub fn interrupts_enabled() -> bool {
-    let value: u64;
+    let value: usize;
     // SAFETY: reading a register.
     unsafe { asm!("csrr {}, sstatus", out(reg) value, options(nomem, nostack, preserves_flags)) };
-    value & sstatus::SIE != 0
+    value as u64 & sstatus::SIE != 0
 }
 
 pub fn disable_interrupts() -> bool {
-    let value: u64;
+    let value: usize;
     // SAFETY: clears SIE and returns the old sstatus.
     unsafe { asm!("csrrci {}, sstatus, 2", out(reg) value, options(nomem, nostack, preserves_flags)) };
-    value & sstatus::SIE != 0
+    value as u64 & sstatus::SIE != 0
 }
 
 pub fn restore_interrupts(were_enabled: bool) {
@@ -161,18 +177,18 @@ pub fn enable_interrupts() {
 
 #[inline(always)]
 pub fn frame_pointer() -> u64 {
-    let frame: u64;
+    let frame: usize;
     // SAFETY: reads a register.
     unsafe { asm!("mv {}, s0", out(reg) frame, options(nomem, nostack, preserves_flags)) };
-    frame
+    frame as u64
 }
 
 /// This CPU's number: `tp` (entry.rs).
 pub fn cpu() -> usize {
-    let number: u64;
+    let number: usize;
     // SAFETY: reads a register the kernel keeps for this.
     unsafe { asm!("mv {}, tp", out(reg) number, options(nomem, nostack, preserves_flags)) };
-    number as usize
+    number
 }
 
 pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
@@ -285,7 +301,7 @@ pub mod syscall {
         assert!(top != 0, "a program started on a thread without a kernel stack of its own");
         // SAFETY: the caller's promise; `top` is the top of the stack
         // this very code runs on, which the thread never needs again.
-        unsafe { super::traps::enter_user_frame(top, entry, stack, first, second, crate::threads::pointer()) }
+        unsafe { super::traps::enter_user(top, entry, stack, first, second, crate::threads::pointer()) }
     }
 }
 
@@ -339,9 +355,9 @@ pub fn dma_sync(virt: u64, length: u64, to_device: bool) {
         // tree said this hart has Zicbom (`cbom::set_block`).
         unsafe {
             if to_device {
-                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::CLEAN_A0, in("a0") at, options(nostack, preserves_flags));
+                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::CLEAN_A0, in("a0") at as usize, options(nostack, preserves_flags));
             } else {
-                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::FLUSH_A0, in("a0") at, options(nostack, preserves_flags));
+                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::FLUSH_A0, in("a0") at as usize, options(nostack, preserves_flags));
             }
         }
     }
@@ -375,7 +391,7 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
             }
             _ => plic::init(machine.riscv.plic.as_ref()?, smp::boot_place(machine))?,
         };
-        asm!("csrs sie, {}", in(reg) interrupt_bit::EXTERNAL | interrupt_bit::SOFTWARE, options(nomem, nostack));
+        asm!("csrs sie, {}", in(reg) (interrupt_bit::EXTERNAL | interrupt_bit::SOFTWARE) as usize, options(nomem, nostack));
         timer::init(hz, machine.riscv.sstc);
         Some(Interrupts { lines, timer_hz: hz, sstc: machine.riscv.sstc })
     }
@@ -409,7 +425,7 @@ fn interrupt(code: u64) {
         cause::TIMER => timer::on_interrupt(),
         cause::SOFTWARE => {
             // SAFETY: clears this hart's software interrupt (SSIP).
-            unsafe { asm!("csrc sip, {}", in(reg) interrupt_bit::SOFTWARE, options(nomem, nostack)) };
+            unsafe { asm!("csrc sip, {}", in(reg) interrupt_bit::SOFTWARE as usize, options(nomem, nostack)) };
             // One software interrupt for two meanings: after
             // `stop_others`, it means halt.
             if smp::stopping() {

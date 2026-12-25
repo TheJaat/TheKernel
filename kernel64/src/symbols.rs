@@ -67,7 +67,7 @@ pub fn walk(frame: u64, max: usize, read: impl Fn(u64) -> u64, may_follow: impl 
 /// address" - with the return address in the word below and the
 /// caller's frame pointer below that: the same two words, in the same
 /// order, sixteen bytes down. LoongArch's (K170) is RISC-V's.
-const RECORD_BELOW: u64 = if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) { 16 } else { 0 };
+const RECORD_BELOW: u64 = if cfg!(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64")) { 16 } else { 0 };
 
 #[cfg(test)]
 mod tests {
