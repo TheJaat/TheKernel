@@ -62,7 +62,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] threads: sleep(5) took
 [selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their 32 vector registers
-[selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli and memro were killed; 12 processes, nothing leaked
+[selftest] user: hello exited 42, spin, heapcheck and ctls exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
 [selftest] aslr: one program loaded 8 times:
 [selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
 [selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left

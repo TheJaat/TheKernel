@@ -282,6 +282,11 @@ pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..
 /// build/c-i686.
 #[cfg(target_arch = "x86")]
 pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-i686/ctls"));
+/// RV32's first C program (k175-rv32-2): the same check, with its tp
+/// read and checked too. Built by the Makefile's `cprogs-riscv32`
+/// (which `kernel-riscv32` runs first) into build/c-riscv32.
+#[cfg(target_arch = "riscv32")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv32/ctls"));
 /// AArch64 and RISC-V, so far: the disk driver's test. (The PC's disk
 /// holds the system's files, and is tested by using them.)
 #[cfg(not(target_arch = "x86_64"))]
@@ -361,8 +366,8 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 ];
 
 /// RV32's first programs (K175, k175-rv32-1): AArch64's checks but
-/// `regs` (not written for RV32 yet) and ctls (no C library for RV32
-/// yet), as ARMv7's.
+/// `regs` (not written for RV32 yet); ctls since k175-rv32-2, RV32's
+/// C library being built.
 #[cfg(target_arch = "riscv32")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("hello", HELLO, 42),
@@ -371,6 +376,7 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("memro", MEMRO, abi::KILLED),
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
+    ("ctls", CTLS, 0),
 ];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.
