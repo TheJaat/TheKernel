@@ -30,6 +30,9 @@
 #           processors, which only it names) said as a software domain
 #           whose count disagrees - the table offered for one shared
 #           speed, still refused by the kernel here (no EIST in QEMU);
+#           and (m7-power-1, K247) `energy` says what each item saves:
+#           nothing by idle states or T-states (both refused here), the
+#           75 % cap, and the battery's 10000 mW drawn;
 #   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
@@ -130,7 +133,7 @@ has "$LOG.2" '^\[power\] thermal: \\_TZ_\.TZ00 at 105\.0 °C, at or over its cri
 has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off cleanly"
 
 echo "Booting on a fake battery (log: $LOG.3)..."
-STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~ $(keys 'top -n 2') ret ~~"
+STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~ $(keys 'top -n 2') ret ~~ $(keys 'energy') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml -acpitable file=$LOG.cst.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
 # cst-1 (K157): the fake processor's _CST read and said, QEMU's own
 # processors counted as having none.
@@ -190,6 +193,15 @@ has "$LOG.3" '^battery: 66%, discharging at 10000 mW, 3:00 left; on battery$' "t
 # typed can come first.)
 has "$LOG.3" 'powerwatch: power: on battery \(source 2\)$' "powerwatch was not told the source"
 has "$LOG.3" 'powerwatch: battery: 66% \(battery 66\)$' "powerwatch was not told the charge"
+# K247 (m7-power-1): `energy`'s savings, power's answer to SAVINGS -
+# the kernel took no idle states and no T-states here (no mwait or
+# clock modulation under QEMU), said so; _TPC's 75 % kept as the cap;
+# the battery's 10000 mW drawn, measured.
+has "$LOG.3" '^savings \(the power service.s\):$' "energy did not ask power what each item saves"
+has "$LOG.3" '^  idle states: none taken by the kernel \(halt only\) - nothing to save by them$' "energy's savings did not say the idle states saved nothing"
+has "$LOG.3" '^  throttling: not done by the kernel \(it refused the T-states\); _TPC.s 75 % kept as the speed cap$' "energy's savings did not say why nothing is throttled"
+has "$LOG.3" '^  speed cap: 75 % of the fastest - its saving not worked out' "energy's savings did not say the speed cap"
+has "$LOG.3" '^  drawn: 10000 mW from the battery now \(the firmware.s _BST\) - all items together$' "energy's savings did not say what is drawn from the battery"
 
 echo "Booting with an EC declared and none there (log: $LOG.4)..."
 STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"

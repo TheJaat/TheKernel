@@ -4630,6 +4630,13 @@ pub mod power {
     /// (protocols::power::ThermalZones), a count of 0 where there are
     /// none (or no ACPI). For `sysinfo`.
     pub const THERMAL: u8 = 15;
+    /// To power, number 16 (m7-power-1, K247): "what does each power
+    /// item save?" - SAVINGS alone, with one handle, the channel the
+    /// answer goes on (power closes it after). Sent on "power.watch",
+    /// passed on by init as THERMAL is. The answer: lines of text
+    /// (protocols::power::SavingsLines, `devices::savings`'s), worked
+    /// out when asked. For `energy`.
+    pub const SAVINGS: u8 = 16;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
