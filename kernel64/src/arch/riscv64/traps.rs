@@ -568,9 +568,15 @@ fn from_program(frame: &mut Frame) {
     // A read or write that found no page, or a write to a page still
     // shared with its file: filled (or copied), and run again. RISC-V
     // says only "page fault", not which kind: `fault_in` decides.
-    // Not for fetching instructions, as on AArch64.
-    if !real && matches!(frame.scause, cause::LOAD_PAGE_FAULT | cause::STORE_PAGE_FAULT) {
-        match crate::process::fault_in(frame.stval, frame.scause == cause::STORE_PAGE_FAULT) {
+    // A fetch only for a program's code not read from its file yet (J29
+    // part 2, `fetch_in`), as on AArch64.
+    if !real && matches!(frame.scause, cause::LOAD_PAGE_FAULT | cause::STORE_PAGE_FAULT | cause::INSTRUCTION_PAGE_FAULT) {
+        let fault = if frame.scause == cause::INSTRUCTION_PAGE_FAULT {
+            crate::process::fetch_in(frame.stval)
+        } else {
+            crate::process::fault_in(frame.stval, frame.scause == cause::STORE_PAGE_FAULT)
+        };
+        match fault {
             crate::process::Fault::Filled => {
                 crate::signals::on_return(frame);
                 return;

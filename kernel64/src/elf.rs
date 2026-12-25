@@ -73,6 +73,13 @@ pub trait Source {
     /// Fills `out` with the bytes from `offset` on. The caller keeps
     /// `offset + out.len()` within `file_size()`.
     fn read(&self, offset: u64, out: &mut [u8]);
+    /// Whether a read so far could not be had, and was zeros instead (J29
+    /// part 2: a page of a paged file its pager could not give): the
+    /// loader then refuses the program, with this error. Never, for a
+    /// source in memory.
+    fn failed(&self) -> Option<abi::Error> {
+        None
+    }
 }
 
 impl Source for [u8] {
