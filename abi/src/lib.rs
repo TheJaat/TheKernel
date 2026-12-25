@@ -2135,7 +2135,8 @@ pub mod startup {
     /// file is not there, how it should have been called. It is a
     /// second output so that it can go somewhere else: when the result
     /// is sent to a file or to another program, the complaint still
-    /// reaches whoever is watching. For now it is always the screen.
+    /// reaches whoever is watching. It is the screen unless
+    /// ERROR_ELSEWHERE says otherwise.
     pub const STDERR: u64 = 1 << 5;
     /// Not a handle: standard input is the keyboard - a person, typing.
     /// The program gets a channel for its input as always (STDIN), but
@@ -2180,6 +2181,14 @@ pub mod startup {
     /// whose grants are plain handles (no flags) finds them where they
     /// always were, and the group after them.
     pub const GROUP: u64 = 1 << 10;
+    /// No handle: standard error (STDERR) is not the screen but a file
+    /// or another program - the shell's `2> FILE`, or `2>&1` with the
+    /// output so sent (J82, j82-shell-1). The runtime then writes it as
+    /// it writes any output that is not the screen: it waits for room
+    /// and never drops what is written (a file must not have holes), it
+    /// does not copy it to the kernel's log, and it is not a terminal.
+    /// Without the flag standard error is the screen, as it always was.
+    pub const ERROR_ELSEWHERE: u64 = 1 << 11;
     /// The program was started by an exec (J57, PROCESS_EXEC): it took
     /// the place of the program before, with the same pid. Two words of
     /// that program's are at the top of its stack, `EXEC_WORDS` bytes
