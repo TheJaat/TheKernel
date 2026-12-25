@@ -344,6 +344,28 @@ pub fn kernel_stack() -> u64 {
 /// (k173-8), forgotten and run again.
 pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
+/// Each CPU's last spurious kernel fault: its address, EPC and tick
+/// (ports-64-jit-1, from review). The same again within a tick is a
+/// pair `flush` cannot forget - the access would fault for ever, many
+/// times a tick - and is fatal instead. A real repeat needs another CPU
+/// to take the page away and map it again between the two, and this one
+/// to refill it invalid meanwhile: not within a tick.
+static LAST_SPURIOUS: [[AtomicU64; 3]; MAX_CPUS] = [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; MAX_CPUS];
+
+/// Whether this spurious fault repeats this CPU's last one within a
+/// tick; notes it.
+fn spurious_again(badvaddr: u64, epc: u64) -> bool {
+    let [address, at, tick] = &LAST_SPURIOUS[super::cpu()];
+    let now = crate::interrupts::ticks();
+    let again = address.load(Ordering::Relaxed) == badvaddr
+        && at.load(Ordering::Relaxed) == epc
+        && now.wrapping_sub(tick.load(Ordering::Relaxed)) <= 1;
+    address.store(badvaddr, Ordering::Relaxed);
+    at.store(epc, Ordering::Relaxed);
+    tick.store(now, Ordering::Relaxed);
+    again
+}
+
 /// Breakpoints taken (`break`), for the round-trip check.
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
@@ -409,7 +431,8 @@ extern "C" fn trap(frame: &mut Frame) {
         // forgotten and the access runs again.
         _ if code::is_page_fault(which)
             && kernel64::mips64::is_kernel_mapped(frame.badvaddr)
-            && super::mmu::cpu_translate(frame.badvaddr, code::is_write(which)).is_some() =>
+            && super::mmu::cpu_translate(frame.badvaddr, code::is_write(which)).is_some()
+            && !spurious_again(frame.badvaddr, frame.epc) =>
         {
             SPURIOUS.fetch_add(1, Ordering::Relaxed);
             super::mmu::flush(frame.badvaddr);
