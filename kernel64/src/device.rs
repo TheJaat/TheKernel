@@ -525,7 +525,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         _ => return Err(Error::WrongType),
     };
     if process.handles.lock().room() == 0
-        && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW)
+        && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW | op::OPREGION)
     {
         return Err(Error::TooManyHandles);
     }
@@ -617,6 +617,15 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         // A device's own handle writes no configuration space: only a
         // window does.
         op::CONFIG_WRITE => Err(Error::AccessDenied),
+        // Intel's built-in graphics' OpRegion (k217-kms-1): the firmware's
+        // memory its driver reads the VBT from - given with the device,
+        // as its BARs are, and nothing else of the firmware's.
+        op::OPREGION => match device.bus {
+            Bus::Pci(_) => insert(crate::devices::opregion(&device)?),
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            Bus::Mmio { .. } => Err(Error::NotFound),
+            Bus::Fixed { .. } => Err(Error::NotFound),
+        },
         op::ROUTE => match device.bus {
             Bus::Pci(_) => device.set_route(argument).map(|()| 0),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]

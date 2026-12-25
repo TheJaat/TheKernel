@@ -112,6 +112,23 @@ static NO_EXECUTE: AtomicBool = AtomicBool::new(false);
 /// threads run in.
 static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The firmware's memory map as the loader gave it - (start, end,
+/// usable) - kept for `firmware_owns` (k217-kms-1: the IGD OpRegion is
+/// handed to its driver only if the map says the firmware keeps it).
+/// The first FIRMWARE_MAP_MAX regions; one past them is never trusted.
+const FIRMWARE_MAP_MAX: usize = 256;
+static FIRMWARE_MAP: IrqLock<([(u64, u64, bool); FIRMWARE_MAP_MAX], usize)> = IrqLock::new(([(0, 0, false); FIRMWARE_MAP_MAX], 0));
+
+/// Whether every byte of `range` is memory the firmware's map does not
+/// call usable (kernel64::display::firmware_owns): never RAM the
+/// allocator could hand out. False before `init`, and for a map longer
+/// than was kept.
+pub fn firmware_owns(range: Range<u64>) -> bool {
+    let map = FIRMWARE_MAP.lock();
+    let (regions, count) = (&map.0, map.1);
+    count > 0 && kernel64::display::firmware_owns(range, regions[..count].iter().copied())
+}
+
 /// A page of ordinary memory below 1 MiB that nothing uses, or 0 if
 /// there is none: where another CPU can be started (arch::smp). Found
 /// here because here is where it is known what the loader left in low
@@ -506,6 +523,17 @@ pub fn pick_low_page(regions: &[MemoryRegion], still_read: &[Range<u64>]) {
 /// direct map and no other way.
 pub fn init(memory: &BootMemory) {
     let regions = memory.regions;
+    {
+        // Kept whole or not at all: a usable region left out could make
+        // RAM look like the firmware's.
+        let mut map = FIRMWARE_MAP.lock();
+        if regions.len() <= FIRMWARE_MAP_MAX {
+            for (slot, region) in map.0.iter_mut().zip(regions) {
+                *slot = (region.base, region.base.saturating_add(region.length), region.is_usable());
+            }
+            map.1 = regions.len();
+        }
+    }
     let usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
     let unusable = || regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length);
     // What can be read and written before the switch, at its physical
