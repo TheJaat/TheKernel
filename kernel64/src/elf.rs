@@ -424,6 +424,8 @@ pub const EM_MIPS: u16 = 8;
 pub const EM_SPARCV9: u16 = 43;
 /// i686 (K175): an ELF32 file.
 pub const EM_386: u16 = 3;
+/// ARMv7-A (K175, k175-armv7-1): an ELF32 file too.
+pub const EM_ARM: u16 = 40;
 /// RISC-V's e_flags say the float ABI the file was built for (bits 1-2)
 /// and whether it is RV64E, with 16 registers (bit 3). TheTaaJ's
 /// programs are lp64d (hardfloat-1, K169): doubles passed in the FP
@@ -439,6 +441,14 @@ const EF_RISCV_RVE: u32 = 0x8;
 /// and keep pointers differently: refused, as a program for another CPU.
 const EF_MIPS_ABI2: u32 = 0x20;
 const EF_MIPS_ABI: u32 = 0xF000;
+/// ARM's e_flags say the EABI version (bits 24-31) and the float ABI
+/// (bit 9 soft, bit 10 hard). TheTaaJ's ARMv7 programs are EABI 5, hard
+/// float (armv7a-none-eabihf, K166): a soft-float program passes
+/// doubles in r0-r3 where the C library reads d0, so it is refused, as
+/// a program for another CPU; so is an older EABI's.
+const EF_ARM_EABI_MASK: u32 = 0xFF00_0000;
+const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
+const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x200;
 
 /// The machine this kernel was built for. A program for the other one
 /// is a perfectly good ELF file whose first instruction would be
@@ -453,6 +463,8 @@ pub const NATIVE_MACHINE: u16 = EM_X86_64;
 pub const NATIVE_MACHINE: u16 = EM_LOONGARCH;
 #[cfg(target_arch = "x86")]
 pub const NATIVE_MACHINE: u16 = EM_386;
+#[cfg(target_arch = "arm")]
+pub const NATIVE_MACHINE: u16 = EM_ARM;
 /// The size of one program header as the kernel keeps a program's
 /// (`Image::headers`, the file's own): ELF64's 56 bytes, or ELF32's 32
 /// on a 32-bit kernel (K175: its one machine is EM_386).
@@ -639,6 +651,8 @@ impl Machine {
         let (order, relocations) = match number {
             // R_386_RELATIVE (k175-3); the one ELF32 machine.
             EM_386 => return Some(Machine { order: ByteOrder::Little, class: Class::Elf32, relocations: Relocations::Rel { relative: 8 } }),
+            // R_ARM_RELATIVE (k175-armv7-1): REL entries as i386's.
+            EM_ARM => return Some(Machine { order: ByteOrder::Little, class: Class::Elf32, relocations: Relocations::Rel { relative: 23 } }),
             EM_X86_64 => (ByteOrder::Little, Relocations::Rela { relative: 8 }),
             EM_AARCH64 => (ByteOrder::Little, Relocations::Rela { relative: 1027 }),
             // R_RISCV_RELATIVE (K169), R_LARCH_RELATIVE (K170).
@@ -735,6 +749,9 @@ fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late
         return Err(ElfError::WrongMachine);
     }
     if machine == EM_MIPS && flags & (EF_MIPS_ABI2 | EF_MIPS_ABI) != 0 {
+        return Err(ElfError::WrongMachine);
+    }
+    if machine == EM_ARM && (flags & EF_ARM_EABI_MASK != EF_ARM_EABI_VER5 || flags & EF_ARM_ABI_FLOAT_SOFT != 0) {
         return Err(ElfError::WrongMachine);
     }
     if late.is_some() && !movable {
@@ -1813,7 +1830,7 @@ mod tests {
     #[test]
     fn another_cpus_program_is_refused() {
         for (file, machine) in PROGRAMS {
-            for asked in [EM_X86_64, EM_AARCH64, EM_RISCV, EM_LOONGARCH, EM_S390, EM_MIPS, EM_SPARCV9, EM_386] {
+            for asked in [EM_X86_64, EM_AARCH64, EM_RISCV, EM_LOONGARCH, EM_S390, EM_MIPS, EM_SPARCV9, EM_386, EM_ARM] {
                 let result = parse_for(file, END, asked);
                 if asked == machine {
                     assert!(result.is_ok(), "{machine} for {asked}");
@@ -2164,6 +2181,61 @@ mod tests {
         // The caller's end still counts below 4 GiB.
         assert_eq!(parse_for(I686, 0x40_3000, EM_386), Err(ElfError::SegmentOutsideUserSpace));
         assert!(parse_for(I686, 0x40_3098, EM_386).is_ok());
+    }
+
+    /// i686's program made an ARMv7 one (k175-armv7-1): the same ELF32
+    /// layout and REL table, e_machine EM_ARM, e_flags EABI 5 hard float
+    /// (what lld writes for armv7a-none-eabihf), and each R_386_RELATIVE
+    /// (8) made R_ARM_RELATIVE (23).
+    fn as_arm(file: &[u8]) -> Vec<u8> {
+        let mut f = file.to_vec();
+        f[18..20].copy_from_slice(&EM_ARM.to_le_bytes());
+        f[36..40].copy_from_slice(&0x0500_0400u32.to_le_bytes());
+        for n in 0..6 {
+            let at = I686_REL + 8 * n + 4;
+            if f[at] == 8 {
+                f[at] = 23;
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn an_arm_program_parses_with_arms_numbers() {
+        let arm = as_arm(I686);
+        let image = parse_for(&*arm, END, EM_ARM).unwrap();
+        let i686 = parse_for(I686, END, EM_386).unwrap();
+        assert_eq!((image.entry, image.class, image.movable), (i686.entry, Class::Elf32, true));
+        assert_eq!(image.segments.len(), i686.segments.len());
+        assert_eq!(image.relocations, i686.relocations, "R_ARM_RELATIVE read as i386's RELATIVE is");
+        assert_eq!(image.headers.len(), 8 * 32);
+        // An ARM program is not an i686 one, nor the other way round.
+        assert_eq!(parse_for(&*arm, END, EM_386), Err(ElfError::WrongMachine));
+        assert_eq!(parse_for(I686, END, EM_ARM), Err(ElfError::WrongMachine));
+        // i386's RELATIVE number is not ARM's (8 is R_ARM_ABS8).
+        let refused = |f: Vec<u8>, why: &str| assert_eq!(parse_for(&*f, END, EM_ARM), Err(ElfError::BadRelocations), "{why}");
+        let mut f = arm.clone();
+        f[I686_REL + 4] = 8;
+        refused(f, "type 8");
+        // R_ARM_ABS32 (2) of symbol 1.
+        let mut f = arm.clone();
+        f[I686_REL + 4..I686_REL + 8].copy_from_slice(&(1u32 << 8 | 2).to_le_bytes());
+        refused(f, "R_ARM_ABS32");
+        // The flags: EABI 5 and not soft float.
+        let flagged = |flags: u32| {
+            let mut f = arm.clone();
+            f[36..40].copy_from_slice(&flags.to_le_bytes());
+            parse_for(&*f, END, EM_ARM).map(|_| ())
+        };
+        assert_eq!(flagged(0x0500_0400), Ok(()));
+        assert_eq!(flagged(0x0500_0000), Ok(()), "no float ABI said: an integer-only program");
+        assert_eq!(flagged(0x0500_0200), Err(ElfError::WrongMachine), "soft float");
+        assert_eq!(flagged(0x0400_0400), Err(ElfError::WrongMachine), "EABI 4");
+        assert_eq!(flagged(0), Err(ElfError::WrongMachine), "no EABI");
+        // An ELF64 file saying EM_ARM.
+        let mut f = MIPS64EL.to_vec();
+        f[18..20].copy_from_slice(&EM_ARM.to_le_bytes());
+        assert_eq!(parse_for(&*f, END, EM_ARM), Err(ElfError::WrongClass));
     }
 
     #[test]

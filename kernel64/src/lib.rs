@@ -60,6 +60,7 @@ pub mod slew;
 pub mod riscv64;
 pub mod loongarch64;
 pub mod i686;
+pub mod armv7;
 pub mod rtc;
 pub mod sched;
 pub mod sigqueue;
