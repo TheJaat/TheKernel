@@ -1336,8 +1336,9 @@ pub fn ioports_enable(handle: Handle) -> Result<u64, Error> {
     drop(map);
     // Where ports are memory (AArch64, K207), the pages of these mapped:
     // the answer is where port 0 would be, for the program's `port`
-    // functions. On a PC, 0: the bitmap is all.
-    if cfg!(target_arch = "x86_64") {
+    // functions. On a PC, 0: the bitmap is all - the 32-bit PC's too
+    // (K175, k175-5b-2: its TSS's bitmap, arch/x86/gdt.rs).
+    if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
         Ok(0)
     } else {
         process::map_ports(ports)
@@ -1742,7 +1743,13 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
 pub fn sched_affinity_call(target: u64, id: u64, op: u64, buffer: u64, length: u64) -> Result<u64, Error> {
     use abi::sched;
     use kernel64::smp::{affinity_from_program, CpuSet, SET_BYTES};
+    // On 32 bits (K175) the kernel has 32 CPUs at most, a program's
+    // buffer room for 256: the set is read from its first SET_BYTES, and
+    // written with zeros past them (CpuSet's bytes).
+    #[cfg(target_pointer_width = "64")]
     const _: () = assert!(SET_BYTES as u64 == sched::AFFINITY_BYTES);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!((SET_BYTES as u64) < sched::AFFINITY_BYTES);
     // A length, not an index: nothing is looked up by it (K278).
     let used = length.min(sched::AFFINITY_BYTES) as usize;
     let cpus = crate::threads::cpus();
@@ -2655,7 +2662,7 @@ pub fn clock_set(system: Handle, value: u64, how: u64) -> Result<u64, Error> {
         (value, abi::clock::STEPPED)
     };
     let seconds = nanoseconds / 1_000_000_000;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
     #[cfg(target_arch = "aarch64")]
     let (rtc, name) = (crate::arch::pl031_set(seconds), "the PL031");

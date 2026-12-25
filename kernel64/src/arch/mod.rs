@@ -130,3 +130,22 @@ pub use self::s390x::{
 
 #[cfg(all(target_arch = "s390x", feature = "fault-tests"))]
 pub use self::s390x::fault_tests;
+#[cfg(target_arch = "x86")]
+mod x86;
+
+// i686 (K175, k175-5a): its first slice - the multiboot entry, the boot
+// tables, the GDT, TSS and IDT, COM1; k175-5b-1's memory, interrupts,
+// timer and threads. The same list as LoongArch's but
+// the device tree's (a PC has ACPI), and the multiboot loader's words;
+// what is not written yet panics naming k175-5b-2 where it is reached.
+#[cfg(target_arch = "x86")]
+pub use self::x86::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, interrupt_controller, mmu, pci, restore_interrupts,
+    set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
+    multiboot_info, multiboot_magic, no_execute,
+};
+// k175-5b-1: the PC's drivers by path (platform.rs and the CMOS clock),
+// the checks of interrupts and switches, and the TSC by x86_64's names.
+#[cfg(target_arch = "x86")]
+pub use self::x86::{cmos, platform, selftest_interrupts, time_to_timer_us, tsc};

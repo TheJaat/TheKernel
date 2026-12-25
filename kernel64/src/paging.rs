@@ -7,7 +7,8 @@
 //! back, and the tree's shape (K162): how many levels (`levels`) and
 //! how many bits of the address each takes (`index_bits`). x86_64 with
 //! LA57 has five; RISC-V's Sv39, Sv48 and Sv57 three, four and five;
-//! LoongArch64's four (K170), walked by the kernel's own TLB refill.
+//! LoongArch64's four (K170), walked by the kernel's own TLB refill;
+//! i686 with PAE three (K175), the root only four entries.
 //! Callers ask for what they want in the kernel's own terms (`Flags`:
 //! writable, user, no-execute...) and never see a CPU's bits, nor walk
 //! a table themselves: everything else in the kernel goes through
@@ -379,6 +380,34 @@ pub enum Format {
     /// space's (control register 13), a program's the primary space's
     /// (control register 1): two roots, as AArch64's TTBR0 and TTBR1.
     S390x,
+    /// i686 with PAE (K175): 32-bit virtual addresses, three levels of
+    /// 8-byte entries. The root, the PDPT, has 4 entries (bits 31-30 of
+    /// the address), each a page directory of 512 (bits 29-21) - a PD
+    /// entry with HUGE is a 2 MiB page - over page tables of 512 (bits
+    /// 20-12). The entries below the root are x86_64's bit for bit,
+    /// NO_EXECUTE at bit 63 included; that bit is only valid with
+    /// EFER.NXE set (else it is reserved and every access through the
+    /// entry faults), so the i686 kernel turns NXE on before loading a
+    /// tree that uses it. The root's entries are not: they take P, PWT
+    /// and PCD only, and RW, US, the accessed bit and NX are reserved
+    /// there - a #GP at `mov cr3` on real CPUs - so `table_entry` writes
+    /// P alone at the root.
+    ///
+    /// The address field is x86_64's (bits 12-51), but a PAE CPU gives at
+    /// most MAXPHYADDR bits of it (36 on most, 52 at most): the frame
+    /// allocator, not this code, keeps frames below that. CR3 holds 32
+    /// bits, so the root must be a frame below 4 GiB (it is a whole page
+    /// here, more than the 32-byte alignment the PDPT needs). The CPU
+    /// reads the four PDPT entries into registers at `mov cr3`: a root
+    /// entry made later is not seen until CR3 is loaded again - which is
+    /// why the kernel's two are made at once (`fill_kernel_slots`). A
+    /// program's two (entries 0 and 1) are made by the first `map` below
+    /// each: the i686 kernel reloads CR3 after that, or makes both when
+    /// the address space is made.
+    ///
+    /// With the 2/2 split (K175's decision) the kernel's half is root
+    /// entries 2 and 3, from 0x8000_0000.
+    X86Pae,
 }
 
 impl Format {
@@ -393,6 +422,8 @@ impl Format {
         Format::LoongArch
     } else if cfg!(target_arch = "s390x") {
         Format::S390x
+    } else if cfg!(target_arch = "x86") {
+        Format::X86Pae
     } else {
         Format::X86_64
     };
@@ -429,9 +460,10 @@ impl Format {
 
     /// How many bits of virtual address the tree translates: 48 on
     /// x86_64 and AArch64, 57 with LA57, 39, 48 and 57 for RISC-V's Sv39,
-    /// Sv48, Sv57.
+    /// Sv48, Sv57; 32 with PAE.
     pub const fn va_bits(self) -> u32 {
         match self {
+            Format::X86Pae => 32,
             Format::Sv39 => 39,
             Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch => 48,
             Format::X86_64La57 | Format::Sv57 => 57,
@@ -488,6 +520,35 @@ impl Format {
         }
     }
 
+    /// The entries the root has: a table's, or fewer when the levels do
+    /// not divide the address evenly - PAE's 4, AArch64's 2 and 64 with
+    /// 16 and 64 KiB pages. (The root is still a whole page.)
+    pub const fn root_entries(self) -> usize {
+        let top = self.levels();
+        let shift = self.shift(top);
+        let left = self.va_bits() - shift;
+        if left < self.level_bits(top) { 1 << left } else { self.table_entries(top) }
+    }
+
+    /// Where the address space ends, for a format whose addresses are
+    /// not sign-extended (K175): 4 GiB with PAE, whose addresses are all
+    /// 32 bits. None for the 64-bit formats, whose bits above `va_bits`
+    /// are the sign - the upper half - and not out of range.
+    pub const fn limit(self) -> Option<u64> {
+        match self {
+            Format::X86Pae => Some(1 << self.va_bits()),
+            _ => None,
+        }
+    }
+
+    /// Whether `virt` is an address the tree can hold: below `limit`.
+    pub const fn holds(self, virt: VirtAddr) -> bool {
+        match self.limit() {
+            Some(limit) => virt.as_u64() < limit,
+            None => true,
+        }
+    }
+
     /// The bytes one entry at `level` covers: a page at level 1, 2 MiB
     /// at level 2, 1 GiB at level 3 ... (1 MiB, 2 GiB ... on s390x).
     pub const fn covers(self, level: u32) -> u64 {
@@ -512,9 +573,14 @@ impl Format {
         ((virt.as_u64() >> shift) as usize) & ((1usize << bits) - 1)
     }
 
-    /// The root's entries for the kernel's half: its upper half.
+    /// The root's entries for the kernel's half: its upper half - with
+    /// PAE's root of 4, entries 2 and 3, from 0x8000_0000 (the 2/2
+    /// split). A format with a second root register for the kernel
+    /// (`shares_kernel_root` false) has a lower root that is all
+    /// programs'; there the bound stays a full table's half, as it was.
     fn kernel_slots(self) -> core::ops::Range<usize> {
-        self.entries() / 2..self.entries()
+        let n = if self.shares_kernel_root() { self.root_entries() } else { self.entries() };
+        n / 2..n
     }
 
     /// Whether every address space has the kernel's half in its own
@@ -540,7 +606,7 @@ impl Format {
     }
 
     fn is_x86(self) -> bool {
-        matches!(self, Format::X86_64 | Format::X86_64La57)
+        matches!(self, Format::X86_64 | Format::X86_64La57 | Format::X86Pae)
     }
 
     /// Whether the entry is in use. Bit 0 on all, but s390x, whose
@@ -556,7 +622,7 @@ impl Format {
     /// (rather than being a big page itself).
     fn is_table(self, entry: u64) -> bool {
         match self {
-            Format::X86_64 | Format::X86_64La57 => entry & Flags::HUGE.bits() == 0,
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => entry & Flags::HUGE.bits() == 0,
             Format::AArch64 => entry & a64::TABLE_OR_PAGE != 0,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => entry & (rv::READ | rv::WRITE | rv::EXECUTE) == 0,
             Format::LoongArch => entry & la::BIG == 0,
@@ -568,7 +634,7 @@ impl Format {
     /// 4 KiB page.
     fn address(self, entry: u64) -> u64 {
         match self {
-            Format::X86_64 | Format::X86_64La57 => entry & ADDRESS_MASK,
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => entry & ADDRESS_MASK,
             Format::AArch64 => entry & a64::ADDRESS_MASK,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => ((entry >> rv::PPN_SHIFT) & rv::PPN_MASK) << 12,
             Format::LoongArch => entry & la::ADDRESS_MASK,
@@ -580,14 +646,16 @@ impl Format {
         }
     }
 
-    /// An entry that points at the table in `frame`.
+    /// An entry at `level` that points at the table in `frame`.
     ///
     /// Intermediate entries are permissive - writable, executable - and
     /// the leaf decides. The CPU takes the most restrictive combination
     /// along the walk, so this restricts nothing.
     fn table_entry(self, frame: PhysAddr, user: bool, level: u32) -> u64 {
         match self {
-            Format::X86_64 | Format::X86_64La57 => {
+            // PAE's root: P and the address only (see `Format::X86Pae`).
+            Format::X86Pae if level == self.levels() => frame.as_u64() | Flags::PRESENT.bits(),
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => {
                 let mut flags = Flags::PRESENT | Flags::WRITABLE;
                 if user {
                     flags |= Flags::USER;
@@ -612,17 +680,19 @@ impl Format {
         }
     }
 
-    /// An existing table entry, changed so that a user mapping below it
-    /// works. x86 needs USER at every level, not just the leaf; AArch64
-    /// and RISC-V look only at the leaf.
-    fn table_entry_for_user(self, entry: u64) -> u64 {
-        if self.is_x86() { entry | Flags::USER.bits() } else { entry }
+    /// An existing table entry at `level`, changed so that a user
+    /// mapping below it works. x86 needs USER at every level, not just
+    /// the leaf - but for PAE's root, where it is reserved (a PDPT entry
+    /// carries no permissions); AArch64 and RISC-V look only at the leaf.
+    fn table_entry_for_user(self, entry: u64, level: u32) -> u64 {
+        let pae_root = self == Format::X86Pae && level == self.levels();
+        if self.is_x86() && !pae_root { entry | Flags::USER.bits() } else { entry }
     }
 
     /// The entry that maps a page of `size` at `phys` with `flags`.
     fn leaf_entry(self, phys: PhysAddr, size: PageSize, flags: Flags) -> u64 {
         match self {
-            Format::X86_64 | Format::X86_64La57 => {
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => {
                 let huge = match size {
                     PageSize::Size2M => Flags::HUGE,
                     PageSize::Size4K => Flags::NONE,
@@ -771,7 +841,7 @@ impl Format {
     /// the last level.
     fn flags(self, entry: u64, big: bool) -> Flags {
         match self {
-            Format::X86_64 | Format::X86_64La57 => Flags(entry & FLAG_MASK),
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => Flags(entry & FLAG_MASK),
             Format::AArch64 => {
                 let user = entry & a64::USER != 0;
                 let mut flags = Flags::PRESENT;
@@ -901,6 +971,9 @@ pub enum MapError {
     /// A big page was asked for where the CPU has none (s390x without
     /// EDAT-1: `PageTables::big_pages`).
     NoBigPages,
+    /// The virtual address is past the format's `limit` (K175: 4 GiB
+    /// with PAE).
+    OutOfRange,
 }
 
 /// Where page-table frames come from. A trait rather than the frame
@@ -1064,7 +1137,7 @@ impl PageTables {
         let top = self.format.levels();
         let root = self.table_at(self.root, top);
         for slot in self.format.kernel_slots() {
-            self.next_table(root, slot, false, top, frames)?;
+            self.next_table(root, slot, self.format.levels(), false, frames)?;
         }
         Ok(())
     }
@@ -1155,8 +1228,8 @@ impl PageTables {
         &self,
         table: &mut Table,
         i: usize,
-        user: bool,
         level: u32,
+        user: bool,
         frames: &mut impl FrameSource,
     ) -> Result<PhysAddr, MapError> {
         let entry = table[i];
@@ -1165,7 +1238,7 @@ impl PageTables {
                 return Err(MapError::HugePageInTheWay);
             }
             if user {
-                table[i] = self.format.table_entry_for_user(entry);
+                table[i] = self.format.table_entry_for_user(entry, level);
             }
             return Ok(PhysAddr::new(self.format.address(entry)));
         }
@@ -1203,6 +1276,9 @@ impl PageTables {
         if !virt.is_aligned(bytes) || !phys.is_aligned(bytes) {
             return Err(MapError::Misaligned);
         }
+        if !self.format.holds(virt) {
+            return Err(MapError::OutOfRange);
+        }
         let user = flags.contains(Flags::USER);
         // The level the page's entry is at.
         let target = match size {
@@ -1213,7 +1289,7 @@ impl PageTables {
         let top = self.format.levels();
         let root = self.table_at(self.root, top);
         let i = self.index(virt, top);
-        let mut next = self.next_table(root, i, user, top, frames)?;
+        let mut next = self.next_table(root, i, top, user, frames)?;
         // The root for user mode sees the same lower half (K94).
         if let Some(shadow) = self.shadow {
             if i < self.format.kernel_slots().start {
@@ -1223,7 +1299,7 @@ impl PageTables {
         // Down to the table that holds the page's entry.
         for level in (target + 1..top).rev() {
             let table = self.table_at(next, level);
-            next = self.next_table(table, self.index(virt, level), user, level, frames)?;
+            next = self.next_table(table, self.index(virt, level), level, user, frames)?;
         }
         let leaf = self.table_at(next, target);
         let i = self.index(virt, target);
@@ -1241,6 +1317,9 @@ impl PageTables {
     /// The caller must flush the TLB entry for `virt`: until then the
     /// CPU may still use the old translation.
     pub fn unmap(&mut self, virt: VirtAddr) -> Option<PhysAddr> {
+        if !self.format.holds(virt) {
+            return None;
+        }
         let mut table = self.table_at(self.root, self.format.levels());
         for level in (2..=self.format.levels()).rev() {
             let entry = table[self.index(virt, level)];
@@ -1261,6 +1340,9 @@ impl PageTables {
     /// The page directory's entry for the 2 MiB window `virt` is in, and
     /// the table it is in - None if the tables above it are not there.
     fn window(&mut self, virt: VirtAddr) -> Option<(&mut Table, usize)> {
+        if !self.format.holds(virt) {
+            return None;
+        }
         let mut table = self.table_at(self.root, self.format.levels());
         for level in (3..=self.format.levels()).rev() {
             let entry = table[self.index(virt, level)];
@@ -1331,6 +1413,11 @@ impl PageTables {
     /// 64 GiB reservation made inaccessible (`mmap(PROT_NONE)`), seconds
     /// under emulation, inside locks that keep interrupts off.
     pub fn next_present(&self, virt: VirtAddr, end: VirtAddr) -> Option<VirtAddr> {
+        // Past a 32-bit tree's top the indices would wrap round to 0.
+        let end = match self.format.limit() {
+            Some(limit) if end.as_u64() > limit => VirtAddr::new(limit),
+            _ => end,
+        };
         let top = self.format.levels();
         let mut at = virt.as_u64() & !(PAGE_SIZE - 1);
         'look: while at < end.as_u64() {
@@ -1359,6 +1446,9 @@ impl PageTables {
 
     /// Walks the tables the way the CPU would.
     pub fn translate(&self, virt: VirtAddr) -> Option<Translation> {
+        if !self.format.holds(virt) {
+            return None;
+        }
         let top = self.format.levels();
         let mut table = self.table_at(self.root, top);
         for level in (1..=top).rev() {
@@ -1934,16 +2024,23 @@ mod tests {
 
     // ---- K162: trees of other shapes ---------------------------------
 
-    const SHAPES: [Format; 7] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch];
+    const SHAPES: [Format; 8] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::X86Pae];
 
-    /// An address every shape can hold: under 2^38, so below Sv39's top.
+    /// An address every 64-bit shape can hold: under 2^38, so below
+    /// Sv39's top.
     const LOW: u64 = 0x12_3456_7000;
+
+    /// `LOW`, or for a 32-bit shape an address under 4 GiB with nonzero
+    /// indices at every level.
+    fn low(format: Format) -> u64 {
+        if format.limit().is_some() { 0x5234_5000 } else { LOW }
+    }
 
     #[test]
     fn each_shape_takes_a_table_a_level() {
         for format in SHAPES {
             let (mut memory, mut tables) = setup_in(16, format);
-            let virt = VirtAddr::new(LOW);
+            let virt = VirtAddr::new(low(format));
             tables.map(virt, PhysAddr::new(0x7000), PageSize::Size4K, RW, &mut memory).unwrap();
             assert_eq!(memory.used(), u64::from(format.levels()), "{format:?}: the root and a table a level below it");
             let t = tables.translate(virt.add(0x45)).unwrap();
@@ -2040,7 +2137,7 @@ mod tests {
 
     #[test]
     fn big_pages_split_and_go_in_every_shape() {
-        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch] {
+        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::X86Pae] {
             let (memory, tables) = setup_in(64, format);
             big_pages_split_and_go(memory, tables);
         }
@@ -2119,10 +2216,12 @@ mod tests {
     }
 
     /// Pages here and there - one alone, a stretch of 600 across a 2 MiB
-    /// line, a big page, one each side of a 512 GiB line, the range's
-    /// first and last - in a range that crosses that line.
+    /// line, a big page, one each side of a root entry's line, the
+    /// range's first and last - in a range that crosses that line.
     fn sparse_and_dense(memory: &mut FakeMemory, tables: &mut PageTables) -> core::ops::Range<u64> {
-        let line = 512u64 << 30; // a root entry's span with 4 KiB pages
+        // A root entry's span with 4 KiB pages: 512 GiB; with PAE 1 GiB,
+        // and the line at 2 GiB that of the 2/2 split.
+        let line = if tables.format.limit().is_some() { 2u64 << 30 } else { 512u64 << 30 };
         let range = line - (512 << 20)..line + (512 << 20);
         let mut pages = vec![range.start, range.end - PAGE_SIZE, line - PAGE_SIZE, line, line - (300 << 20) + 0x5000];
         pages.extend((0..600).map(|n| line + (64 << 20) - 300 * PAGE_SIZE + n * PAGE_SIZE));
@@ -2144,7 +2243,7 @@ mod tests {
         // per absent stretch.
         assert!(asked < 8 * 512 + 100, "asked {asked} times");
         // An empty range: one look, whatever its width.
-        let empty = 64u64 << 30..128u64 << 30;
+        let empty = if tables.format.limit().is_some() { 3u64 << 30..4u64 << 30 } else { 64u64 << 30..128u64 << 30 };
         assert_eq!(mapped_skipping(&tables, empty), (Vec::new(), 1));
     }
 
@@ -2156,7 +2255,7 @@ mod tests {
 
     #[test]
     fn skipping_finds_what_page_by_page_finds_in_every_shape() {
-        for format in [Format::AArch64, Format::X86_64La57, Format::Sv48, Format::Sv57] {
+        for format in [Format::AArch64, Format::X86_64La57, Format::Sv48, Format::Sv57, Format::X86Pae] {
             let (memory, tables) = setup_in(64, format);
             skipping_finds_what_page_by_page_finds(memory, tables);
         }
@@ -2477,5 +2576,249 @@ mod tests {
             assert!(memory.freed.contains(&frame));
         }
         assert!(memory.freed.contains(&PhysAddr::new(big.as_u64() + 255 * PAGE_SIZE)));
+    }
+
+    // ---- K175: i686 with PAE -----------------------------------------
+
+    const PAE: Format = Format::X86Pae;
+
+    #[test]
+    fn pae_is_three_levels_under_a_root_of_four() {
+        assert_eq!((PAE.va_bits(), PAE.levels(), PAE.index_bits()), (32, 3, 9));
+        assert_eq!((PAE.root_entries(), PAE.entries()), (4, 512));
+        assert_eq!((PAE.covers(1), PAE.covers(2), PAE.covers(3)), (PAGE_SIZE, 2 << 20, 1 << 30));
+        assert_eq!(PAE.limit(), Some(1 << 32));
+        // 0xC060_3000: bits 31-30 = 3, 29-21 = 3, 20-12 = 3.
+        let virt = VirtAddr::new(0xC060_3000);
+        assert_eq!((PAE.index(virt, 3), PAE.index(virt, 2), PAE.index(virt, 1)), (3, 3, 3));
+        let virt = VirtAddr::new(0x7FFF_F000);
+        assert_eq!((PAE.index(virt, 3), PAE.index(virt, 2), PAE.index(virt, 1)), (1, 511, 511));
+        // The top level takes two bits: nothing past entry 3 exists.
+        for top in [0u64, 1, 2, 3] {
+            assert_eq!(PAE.index(VirtAddr::new(top << 30 | 0x3FFF_F000), 3), top as usize);
+        }
+        assert!(PAE.holds(VirtAddr::new(0xFFFF_FFFF)) && !PAE.holds(VirtAddr::new(1 << 32)));
+        // The 2/2 split: the kernel's half is entries 2 and 3.
+        assert_eq!(PAE.kernel_slots(), 2..4);
+        // The 64-bit shapes: a root of 512 (with 4 KiB pages), no limit,
+        // the kernel's slots the upper 256, as before.
+        for format in SHAPES.into_iter().filter(|&f| f != PAE) {
+            assert_eq!((format.root_entries(), format.limit()), (512, None), "{format:?}");
+            assert!(format.holds(VirtAddr::new(u64::MAX)));
+            assert_eq!(format.kernel_slots(), 256..512, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn pae_root_entries_are_present_and_an_address_only() {
+        let (mut memory, mut tables) = setup_in(32, PAE);
+        let user = Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE;
+        // A kernel page first, then a program's under the same root entry:
+        // the second walk passes a root entry that exists.
+        tables.map(VirtAddr::new(0x0010_0000), PhysAddr::new(0x7000), PageSize::Size4K, RW, &mut memory).unwrap();
+        tables.map(VirtAddr::new(0x0040_0000), PhysAddr::new(0x8000), PageSize::Size4K, user, &mut memory).unwrap();
+        // And one under a new root entry, made for a program.
+        tables.map(VirtAddr::new(0x4000_0000), PhysAddr::new(0x9000), PageSize::Size4K, user, &mut memory).unwrap();
+        tables.fill_kernel_slots(&mut memory).unwrap();
+        let root = tables.table(tables.root);
+        for (n, &entry) in root[..4].iter().enumerate() {
+            assert_eq!(entry & FLAG_MASK, Flags::PRESENT.bits(), "root entry {n}: {entry:#x}");
+            assert_ne!(entry & ADDRESS_MASK, 0);
+        }
+        assert!(root[4..].iter().all(|&e| e == 0), "only four root entries");
+        // Below the root, x86's table entries: present, writable, and
+        // USER where a program's page is below.
+        let pd = tables.table(PhysAddr::new(root[0] & ADDRESS_MASK));
+        assert_eq!(pd[2] & 0xFFF, 0x007);
+        let pd = tables.table(PhysAddr::new(root[2] & ADDRESS_MASK));
+        assert!(pd.iter().all(|&e| e == 0), "a kernel slot's table, empty");
+    }
+
+    #[test]
+    fn pae_leaves_are_x86_64s_bit_for_bit() {
+        let flag_sets = [
+            Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE,
+            Flags::NONE,
+            Flags::USER | Flags::WRITABLE | Flags::OWNED,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
+        ];
+        for flags in flag_sets {
+            let mut bits = Vec::new();
+            for format in [Format::X86_64, PAE] {
+                let (mut memory, mut tables) = setup_in(16, format);
+                let small = VirtAddr::new(0x1234_5000);
+                let big = VirtAddr::new(0x4000_0000);
+                tables.map(small, PhysAddr::new(0x7000), PageSize::Size4K, flags, &mut memory).unwrap();
+                tables.map(big, PhysAddr::new(0x4000_0000), PageSize::Size2M, flags, &mut memory).unwrap();
+                bits.push((leaf_bits(&tables, small), leaf_bits(&tables, big)));
+            }
+            assert_eq!(bits[0], bits[1], "{flags:?}");
+        }
+        // NX is bit 63, and only where asked for.
+        let (mut memory, mut tables) = setup_in(16, PAE);
+        let at = |n: u64| VirtAddr::new(0x40_0000 + n * PAGE_SIZE);
+        tables.map(at(0), PhysAddr::new(0x7000), PageSize::Size4K, Flags::WRITABLE | Flags::NO_EXECUTE, &mut memory).unwrap();
+        tables.map(at(1), PhysAddr::new(0x7000), PageSize::Size4K, Flags::WRITABLE, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, at(0)), 1 << 63 | 0x7003);
+        assert_eq!(leaf_bits(&tables, at(1)), 0x7003);
+        assert!(tables.translate(at(0)).unwrap().flags.contains(Flags::NO_EXECUTE));
+        assert!(!tables.translate(at(1)).unwrap().flags.contains(Flags::NO_EXECUTE));
+        // A frame above 4 GiB (PAE's reason to be): its address kept whole.
+        tables.map(at(2), PhysAddr::new(0x9_8765_4000), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, at(2)), 1 << 63 | 0x9_8765_4003);
+        assert_eq!(tables.translate(at(2).add(0x12)).unwrap().physical, PhysAddr::new(0x9_8765_4012));
+    }
+
+    #[test]
+    fn pae_maps_a_2_mib_page_in_a_page_directory() {
+        let (mut memory, mut tables) = setup_in(16, PAE);
+        let virt = VirtAddr::new(0x8040_0000);
+        tables.map(virt, PhysAddr::new(0x1_4000_0000), PageSize::Size2M, RW | Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(memory.used(), 2, "the root and one page directory: no page table");
+        let t = tables.translate(virt.add(0x1_2345)).unwrap();
+        assert_eq!((t.physical, t.page_size), (PhysAddr::new(0x1_4001_2345), 2 << 20));
+        assert!(t.flags.contains(Flags::HUGE | Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE));
+        assert_eq!(leaf_bits(&tables, virt), 1 << 63 | 0x1_4000_0000 | 0x183);
+        // In root entry 2, PD entry 2.
+        let root = tables.table(tables.root);
+        let pd = tables.table(PhysAddr::new(root[2] & ADDRESS_MASK));
+        assert_eq!(pd[2] & 0xFFF, 0x183);
+        assert_eq!(tables.map(virt.add(PAGE_SIZE), PhysAddr::new(0x7000), PageSize::Size4K, RW, &mut memory), Err(MapError::HugePageInTheWay));
+        assert_eq!(tables.unmap_big(virt), Some(PhysAddr::new(0x1_4000_0000)));
+        assert_eq!(tables.translate(virt), None);
+    }
+
+    #[test]
+    fn pae_addresses_end_at_4_gib() {
+        let (mut memory, mut tables) = setup_in(16, PAE);
+        let last = VirtAddr::new(0xFFFF_F000);
+        tables.map(last, PhysAddr::new(0x7000), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(tables.translate(last.add(0xFFF)).map(|t| t.physical), Some(PhysAddr::new(0x7FFF)));
+        // Past 4 GiB nothing is mapped, nor can be: no alias of the last
+        // page through indices taken from the low 32 bits.
+        for alias in [1u64 << 32, 0x1_FFFF_F000, 0xFFFF_FFFF_FFFF_F000] {
+            let alias = VirtAddr::new(alias);
+            assert_eq!(tables.translate(alias), None, "{alias:?}");
+            assert_eq!(tables.map(alias, PhysAddr::new(0x8000), PageSize::Size4K, RW, &mut memory), Err(MapError::OutOfRange));
+            assert_eq!(tables.unmap(alias), None);
+            assert!(tables.window_is_empty(alias));
+            assert_eq!(tables.split(alias, &mut memory), Ok(false));
+        }
+        let big = VirtAddr::new(0x1_0020_0000);
+        assert_eq!(tables.map(big, PhysAddr::new(0x20_0000), PageSize::Size2M, RW, &mut memory), Err(MapError::OutOfRange));
+        assert_eq!(tables.unmap_big(big), None);
+        // A walk stops at the top rather than wrapping round.
+        assert_eq!(tables.next_present(VirtAddr::new(0), VirtAddr::new(u64::MAX)), Some(last));
+        assert_eq!(tables.next_present(last.add(PAGE_SIZE), VirtAddr::new(u64::MAX)), None);
+        assert_eq!(tables.next_present(VirtAddr::new(0x1_0000_0000), VirtAddr::new(0x2_0000_0000)), None);
+        assert_eq!(tables.unmap(last), Some(PhysAddr::new(0x7000)));
+    }
+
+    #[test]
+    fn pae_processes_share_the_kernel_half_from_2_gib() {
+        let (mut memory, mut kernel) = setup_in(64, PAE);
+        kernel.fill_kernel_slots(&mut memory).unwrap();
+        assert_eq!(memory.used(), 1 + 2, "the root and a page directory for each of entries 2 and 3");
+        let low_kernel = VirtAddr::new(0x8000_0000);
+        let kernel_page = VirtAddr::new(0xC010_0000);
+        kernel.map(low_kernel, PhysAddr::new(0x10_0000), PageSize::Size4K, RW, &mut memory).unwrap();
+        let base = memory.base;
+        let kernel_only = memory.used();
+        // SAFETY: as in setup.
+        let mut user = unsafe { PageTables::new_user(&mut memory, base, &kernel) }.unwrap();
+        // A mapping the kernel makes later shows through the shared PDs.
+        // It takes one page table: the kernel's.
+        kernel.map(kernel_page, PhysAddr::new(0x20_0000), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert!(user.translate(low_kernel).is_some() && user.translate(kernel_page).is_some());
+        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        // A program's pages up to the last below 2 GiB.
+        for virt in [0x40_0000u64, 0x4000_0000, 0x7FFF_F000] {
+            let frame = memory.allocate_frame().unwrap();
+            user.map(VirtAddr::new(virt), frame, PageSize::Size4K, owned, &mut memory).unwrap();
+        }
+        // The kernel's root entries are the kernel's own, unchanged: no
+        // USER added at the root, whatever a program maps.
+        let root = user.table(user.root);
+        assert_eq!(root[2..4], kernel.table(kernel.root)[2..4]);
+        assert!(root[..4].iter().all(|&e| e & FLAG_MASK == Flags::PRESENT.bits()));
+        // A shadow root for user mode: the lower half, and the part's.
+        let before_part = memory.used();
+        // SAFETY: as in setup.
+        let mut part = unsafe { PageTables::new_in(&mut memory, base, PAE) }.unwrap();
+        let entry = VirtAddr::new(0xFFE0_0000);
+        part.map(entry, PhysAddr::new(0x30_0000), PageSize::Size4K, Flags::NONE, &mut memory).unwrap();
+        let part_tables = memory.used() - before_part;
+        assert!(user.add_shadow(&part, &mut memory));
+        // SAFETY: as in setup; only read.
+        let shadow = unsafe { PageTables::adopt(user.shadow().unwrap(), base, PAE) };
+        assert!(shadow.translate(VirtAddr::new(0x7FFF_F000)).is_some() && shadow.translate(entry).is_some());
+        assert!(shadow.translate(kernel_page).is_none());
+        user.destroy(&mut memory);
+        assert_eq!(memory.used(), kernel_only + 1 + part_tables, "all the program's back; the kernel's and the part's kept");
+        assert!(kernel.translate(kernel_page).is_some() && kernel.translate(low_kernel).is_some());
+    }
+
+    #[test]
+    fn pae_flags_read_back_as_they_were_asked_for() {
+        let (mut memory, mut tables) = setup_in(64, PAE);
+        let sets = [
+            Flags::NONE,
+            Flags::WRITABLE,
+            Flags::NO_EXECUTE,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::GLOBAL,
+            Flags::USER,
+            Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
+        ];
+        for (n, &asked) in sets.iter().enumerate() {
+            let virt = VirtAddr::new(0x1000_0000 + n as u64 * PAGE_SIZE);
+            tables.map(virt, PhysAddr::new(0x9000), PageSize::Size4K, asked, &mut memory).unwrap();
+            let read = tables.translate(virt).unwrap();
+            assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
+            assert_eq!(read.physical, PhysAddr::new(0x9000));
+        }
+    }
+
+    #[test]
+    fn pae_user_mappings_set_user_below_the_root_only() {
+        let (mut memory, mut tables) = setup_in(16, PAE);
+        // A kernel page first: its tables made without USER.
+        let kernel = VirtAddr::new(0x0010_0000);
+        tables.map(kernel, PhysAddr::new(0x7000), PageSize::Size4K, RW, &mut memory).unwrap();
+        let root = tables.table(tables.root);
+        let pd = tables.table(PhysAddr::new(root[0] & ADDRESS_MASK));
+        assert_eq!(pd[0] & 0xFFF, 0x003);
+        // A program's page in the same 2 MiB: the existing PD entry gains
+        // USER, the root entry does not (reserved there).
+        let user = VirtAddr::new(0x0010_1000);
+        tables.map(user, PhysAddr::new(0x8000), PageSize::Size4K, Flags::USER | Flags::WRITABLE, &mut memory).unwrap();
+        let root = tables.table(tables.root);
+        let pd = tables.table(PhysAddr::new(root[0] & ADDRESS_MASK));
+        assert_eq!(pd[0] & 0xFFF, 0x007);
+        assert_eq!(root[0] & FLAG_MASK, Flags::PRESENT.bits());
+        assert!(!tables.translate(kernel).unwrap().flags.contains(Flags::USER));
+        assert!(tables.translate(user).unwrap().flags.contains(Flags::USER));
+    }
+
+    #[test]
+    fn pae_a_split_big_page_gets_a_page_directorys_table_entry() {
+        let (mut memory, mut tables) = setup_in(16, PAE);
+        let virt = VirtAddr::new(0x0060_0000);
+        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        tables.map(virt, PhysAddr::new(0x4000_0000), PageSize::Size2M, owned, &mut memory).unwrap();
+        assert_eq!(tables.split(virt, &mut memory), Ok(true));
+        let root = tables.table(tables.root);
+        let pd = tables.table(PhysAddr::new(root[0] & ADDRESS_MASK));
+        // Present, writable, user: an x86 table entry, not a root's.
+        assert_eq!(pd[3] & 0xFFF, 0x007);
+        assert_eq!(root[0] & FLAG_MASK, Flags::PRESENT.bits());
+    }
+
+    #[test]
+    fn pae_the_root_never_holds_a_page() {
+        let (_memory, tables) = setup_in(4, PAE);
+        // HUGE in a PDPT entry is reserved: not a walk the CPU would make.
+        tables.table(tables.root)[1] = 0x4000_0000 | (Flags::PRESENT | Flags::HUGE).bits();
+        assert_eq!(tables.translate(VirtAddr::new(1 << 30)), None);
     }
 }

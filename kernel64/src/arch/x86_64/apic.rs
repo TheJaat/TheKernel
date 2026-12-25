@@ -19,6 +19,14 @@ use kernel64::acpi::{Polarity, Trigger};
 
 use super::pit;
 
+// CPUID's intrinsics by the name of the CPU this is built for: this file
+// serves i686 too (K175, k175-5b-1, by path from arch/x86), where they
+// are core::arch::x86's - the same instruction.
+#[cfg(target_arch = "x86")]
+use core::arch::x86 as cpuid_arch;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64 as cpuid_arch;
+
 // Local APIC register offsets.
 const ID: u64 = 0x020;
 const TASK_PRIORITY: u64 = 0x080;
@@ -60,7 +68,7 @@ fn msr(register: u64) -> u32 {
 
 /// Whether this CPU has an x2APIC (CPUID 1, ECX bit 21).
 pub fn x2apic_supported() -> bool {
-    core::arch::x86_64::__cpuid(1).ecx & (1 << 21) != 0
+    cpuid_arch::__cpuid(1).ecx & (1 << 21) != 0
 }
 
 /// Whether the firmware left this CPU's APIC in x2APIC mode - as it
@@ -242,7 +250,7 @@ static PV_EOI_ON: AtomicBool = AtomicBool::new(false);
 /// Whether KVM offers its paravirtual end of interrupt: asked at each
 /// `pv_eoi_on_here` (a few CPUID instructions, only as a CPU starts).
 fn kvm_has_pv_eoi() -> bool {
-    use core::arch::x86_64::__cpuid;
+    use cpuid_arch::__cpuid;
     use kernel64::hypervisor::{self, Answer};
     let ask = |leaf| {
         let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU
@@ -545,7 +553,7 @@ pub fn kvmclock_stable() -> bool {
 /// the TSC stable (KVM's flag, logged), kvmclock is the TSC times this
 /// scale, so the two keep the same time.
 fn kvmclock_tsc() -> Option<u64> {
-    use core::arch::x86_64::__cpuid;
+    use cpuid_arch::__cpuid;
     use kernel64::hypervisor::{self, Answer};
     let ask = |leaf| {
         let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU
@@ -591,7 +599,7 @@ fn kvmclock_tsc() -> Option<u64> {
 /// (`kernel64::tscrate::cpuid_15`). None on CPUs without the leaves
 /// (AMD's; Intel's before Skylake) or when they are zeros.
 pub fn stated_tsc() -> Option<u64> {
-    use core::arch::x86_64::__cpuid;
+    use cpuid_arch::__cpuid;
     let highest = __cpuid(0).eax; // CPUID exists on every x86_64 CPU
     if highest < 0x15 {
         return None;
@@ -612,7 +620,7 @@ pub fn stated_tsc() -> Option<u64> {
 /// measured the TSC at 3075 and at 11122 MHz. The hypervisor's number
 /// is the one its virtual clocks actually run at.
 pub fn stated_frequencies() -> Option<(u64, u64)> {
-    use core::arch::x86_64::__cpuid;
+    use cpuid_arch::__cpuid;
     use kernel64::hypervisor::{self, Answer};
     let ask = |leaf| {
         let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU

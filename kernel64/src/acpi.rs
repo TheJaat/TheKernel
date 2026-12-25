@@ -110,6 +110,28 @@ pub fn read_table(memory: &impl PhysicalMemory, address: u64) -> Result<Table, A
     Ok(Table { address, bytes })
 }
 
+/// Where a PC's BIOS leaves the RSDP, for a loader that does not hand
+/// its address over (multiboot 1: the i686 kernel, k175-5b-1). ACPI 6.5,
+/// 5.2.5.1: on a 16-byte boundary in the first KiB of the extended BIOS
+/// data area - whose segment is the BIOS data area's word at 0x40E - or
+/// in the BIOS's read-only area, 0xE0000 to 0xFFFFF.
+pub const EBDA_SEGMENT_AT: u64 = 0x40E;
+pub const EBDA_SEARCHED: u64 = 1024;
+pub const BIOS_AREA: core::ops::Range<u64> = 0xE_0000..0x10_0000;
+
+/// The physical address of the first RSDP in `area` (whose first byte
+/// is at physical `base`): "RSD PTR " on a 16-byte boundary, its first
+/// 20 bytes adding up to 0 (`Acpi::new` checks the rest). A signature
+/// whose checksum is wrong is passed over - the BIOS's code may hold the
+/// string too.
+pub fn find_rsdp(area: &[u8], base: u64) -> Option<u64> {
+    let skip = (base.wrapping_neg() % 16) as usize; // to the first boundary
+    (skip..area.len())
+        .step_by(16)
+        .find(|&at| area.get(at..at + 20).is_some_and(|bytes| &bytes[..8] == b"RSD PTR " && checksum_ok(bytes)))
+        .map(|at| base + at as u64)
+}
+
 /// The root of the tables: every table's address, from the XSDT or RSDT.
 pub struct Acpi {
     pub revision: u8,
@@ -544,6 +566,44 @@ impl Fadt {
 
 #[cfg(test)]
 mod tests {
+    /// k175-5b-1: the RSDP found where a BIOS leaves it - on a 16-byte
+    /// boundary, adding up; a bad checksum or an odd place passed over.
+    #[test]
+    fn the_rsdp_is_found_on_a_boundary_where_it_adds_up() {
+        use super::find_rsdp;
+        fn rsdp() -> [u8; 20] {
+            let mut bytes = [0u8; 20];
+            bytes[..8].copy_from_slice(b"RSD PTR ");
+            bytes[9..15].copy_from_slice(b"BOCHS ");
+            bytes[16..20].copy_from_slice(&0x3FFE_1234u32.to_le_bytes());
+            let sum = bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            bytes[8] = 0u8.wrapping_sub(sum);
+            bytes
+        }
+        let base = 0xE_0000;
+        let mut area = vec![0u8; 0x2_0000];
+        // QEMU's SeaBIOS puts it at 0xF5xx0; first a bad copy, then one
+        // off the boundary, then the real one.
+        let mut bad = rsdp();
+        bad[8] ^= 1;
+        area[0x100..0x114].copy_from_slice(&bad);
+        area[0x208..0x21C].copy_from_slice(&rsdp());
+        area[0x1_5AE0..0x1_5AF4].copy_from_slice(&rsdp());
+        assert_eq!(find_rsdp(&area, base), Some(0xF_5AE0));
+        // Nothing there.
+        assert_eq!(find_rsdp(&[0u8; 4096], base), None);
+        // One cut off at the end of the area: not read past it.
+        let mut short = vec![0u8; 0x110];
+        short[0x100..0x110].copy_from_slice(&rsdp()[..16]);
+        assert_eq!(find_rsdp(&short, base), None);
+        // An area not starting on a boundary (the EBDA's segment is any
+        // 16 bytes - but say 0x9FC08): the boundaries are physical.
+        let mut odd = vec![0u8; 64];
+        odd[8..28].copy_from_slice(&rsdp());
+        assert_eq!(find_rsdp(&odd, 0x9_FC08), Some(0x9_FC10));
+        assert_eq!(find_rsdp(&odd[..27], 0x9_FC08), None);
+    }
+
     /// k165-1: the MADT's word on a GSI beats the caller's; elsewhere
     /// an edge is ISA's (high), a level PCI's (low).
     #[test]

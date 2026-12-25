@@ -21,7 +21,8 @@ use crate::{interrupts, mm, threads};
 
 // LoongArch (K170) runs no thread with FP registers yet - the kernel is
 // soft-float and the FPU stays off until programs (context.rs there) -
-// so there is nothing for this check to keep.
+// so there is nothing for this check to keep. i686 keeps them since
+// k175-5b-2 (FXSAVE in the switch). s390x (K172) likewise has none yet.
 #[cfg(not(any(target_arch = "loongarch64", target_arch = "s390x")))]
 mod fpu;
 mod system;
@@ -154,7 +155,12 @@ fn top_of_memory() {
 }
 
 /// An address nothing else uses.
+#[cfg(target_pointer_width = "64")]
 const TEST_PAGE: u64 = 0xFFFF_D000_0000_0000;
+/// On 32 bits (K175, k175-5b-1): the temporary mappings' first page,
+/// which nothing maps until they exist (k175-8).
+#[cfg(target_pointer_width = "32")]
+const TEST_PAGE: u64 = kernel64::memory::windows::W32.temporary;
 
 fn paging() {
     mm::with_memory(|tables, frames| {

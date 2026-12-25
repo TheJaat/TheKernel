@@ -42,6 +42,9 @@ struct State {
 
 #[cfg(target_arch = "x86_64")]
 const VECTORS: usize = 16;
+/// i686 (K175): xmm0-xmm7, all 32-bit mode has.
+#[cfg(target_arch = "x86")]
+const VECTORS: usize = 8;
 #[cfg(target_arch = "aarch64")]
 const VECTORS: usize = 32;
 /// RISC-V (K169): f0-f31, 64 bits each - the second word of each stays 0.
@@ -49,7 +52,7 @@ const VECTORS: usize = 32;
 const VECTORS: usize = 32;
 
 /// What a thread starts with: the reset state.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const RESET: [u64; 2] = [0x1F80, 0x037F];
 #[cfg(target_arch = "aarch64")]
 const RESET: [u64; 2] = [0, 0];
@@ -68,7 +71,7 @@ fn values(seed: u64) -> State {
         let x = (seed << 56) | (0x5EED_0000 + i as u64) | (seed << 32);
         *r = [x, !x];
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let control = [0x1F80 | (seed << 13), 0x037F | (seed << 10)];
     #[cfg(target_arch = "aarch64")]
     let control = [seed << 22, seed];
@@ -131,6 +134,48 @@ selftest_fpu_store:
     mov qword ptr [rdi + 520], 0
     stmxcsr [rdi + 512]
     fnstcw [rdi + 520]
+    ret
+"#
+);
+
+// i686 (K175): x86_64's, for xmm0-xmm7, the State's address the cdecl
+// argument at [esp + 4].
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .global selftest_fpu_load
+selftest_fpu_load:
+    mov eax, [esp + 4]
+    movdqu xmm0, [eax]
+    movdqu xmm1, [eax + 16]
+    movdqu xmm2, [eax + 32]
+    movdqu xmm3, [eax + 48]
+    movdqu xmm4, [eax + 64]
+    movdqu xmm5, [eax + 80]
+    movdqu xmm6, [eax + 96]
+    movdqu xmm7, [eax + 112]
+    ldmxcsr [eax + 512]
+    fldcw [eax + 520]
+    ret
+
+    .global selftest_fpu_store
+selftest_fpu_store:
+    mov eax, [esp + 4]
+    movdqu [eax], xmm0
+    movdqu [eax + 16], xmm1
+    movdqu [eax + 32], xmm2
+    movdqu [eax + 48], xmm3
+    movdqu [eax + 64], xmm4
+    movdqu [eax + 80], xmm5
+    movdqu [eax + 96], xmm6
+    movdqu [eax + 112], xmm7
+    mov dword ptr [eax + 512], 0
+    mov dword ptr [eax + 516], 0
+    mov dword ptr [eax + 520], 0
+    mov dword ptr [eax + 524], 0
+    stmxcsr [eax + 512]
+    fnstcw [eax + 520]
     ret
 "#
 );
