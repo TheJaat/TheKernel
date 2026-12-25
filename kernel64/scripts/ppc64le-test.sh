@@ -131,7 +131,7 @@ CHECK
             "started by RTAS's start-cpu, each with its own stack and PID" \
             "[smp] counting together: $cpus CPUs reached ${cpus}00000 of ${cpus}00000 with a lock" \
             "[smp] remap: $others other CPU(s) read" \
-            "[smp] $cpus CPUs run threads: each has its own decrementer and idle thread" \
+            "[smp] $cpus CPUs run threads: each has its own decrementer (its first tick came due) and idle thread" \
             "[selftest] smp: threads ran on all $cpus CPUs at once" \
             "[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one"; do
             grep -qF "$want" "$log.text" || { echo "ppc64le-test: $name: missing: $want"; failed=1; return; }

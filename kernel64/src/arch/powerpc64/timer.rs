@@ -83,6 +83,26 @@ pub unsafe fn start_here() {
     set_compare(first);
 }
 
+/// Whether this CPU's decrementer comes due - its top bit set, an
+/// interrupt wanted - within `ticks` ticks from now: spun for, with
+/// interrupts off, so it stays due for the idle loop to take. A started
+/// CPU's proof that `start_here` armed it (a decrementer left as
+/// `quiet` set it is 4 s off).
+pub fn comes_due(ticks: u64) -> bool {
+    let start = counter();
+    let limit = INTERVAL.load(Ordering::Relaxed).saturating_mul(ticks);
+    while counter().wrapping_sub(start) < limit {
+        let value: u64;
+        // SAFETY: reads this CPU's decrementer.
+        unsafe { asm!("mfdec {}", out(reg) value, options(nomem, nostack, preserves_flags)) };
+        if (value as u32 as i32) < 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 fn set_decrementer(value: u32) {
     // SAFETY: this CPU's own decrementer.
     unsafe { asm!("mtdec {}", in(reg) u64::from(value), options(nomem, nostack, preserves_flags)) };

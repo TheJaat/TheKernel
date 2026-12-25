@@ -64,6 +64,8 @@ static ARRIVED: AtomicUsize = AtomicUsize::new(0);
 static RELEASED: AtomicBool = AtomicBool::new(false);
 /// How many of them have started their decrementers and begun to idle.
 static IDLING: AtomicUsize = AtomicUsize::new(0);
+/// How many of them found their decrementer never came due.
+static NOT_DUE: AtomicUsize = AtomicUsize::new(0);
 
 /// The started CPU's stack top, read by its first instructions
 /// (entry.rs's `secondary_start`, with translation on). One CPU is
@@ -194,10 +196,13 @@ pub fn release() {
         waited += 50;
     }
     let idling = IDLING.load(Ordering::Acquire);
-    if idling == others {
-        kprintln!("[smp] {} CPUs run threads: each has its own decrementer and idle thread, and all take from one queue", others + 1);
-    } else {
+    let not_due = NOT_DUE.load(Ordering::Acquire);
+    if idling != others {
         kprintln!("[smp] FAILED - only {idling} of {others} started CPUs joined the scheduler");
+    } else if not_due != 0 {
+        kprintln!("[smp] FAILED - {not_due} of {others} started CPUs found their decrementer never came due");
+    } else {
+        kprintln!("[smp] {} CPUs run threads: each has its own decrementer (its first tick came due) and idle thread, and all take from one queue", others + 1);
     }
 }
 
@@ -247,6 +252,10 @@ pub extern "C" fn secondary_main(cpu: u64) -> ! {
     }
     // SAFETY: once, here, interrupts off.
     unsafe { timer::start_here() };
+    // Its first tick is one tick off: due within a few (a busy host).
+    if !timer::comes_due(20) {
+        NOT_DUE.fetch_add(1, Ordering::Release);
+    }
     IDLING.fetch_add(1, Ordering::Release);
     crate::threads::run_idle()
 }
