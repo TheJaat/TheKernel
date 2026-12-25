@@ -2384,6 +2384,9 @@ mod tests {
         assert_eq!([f.index(kernel, 5), f.index(kernel, 4), f.index(kernel, 3), f.index(kernel, 2), f.index(kernel, 1)], [2047, 2047, 2047, 1, 0x23]);
         let user = VirtAddr::new(0x0000_7FFF_FFFF_F000);
         assert_eq!([f.index(user, 5), f.index(user, 4), f.index(user, 3), f.index(user, 2), f.index(user, 1)], [0, 31, 2047, 2047, 255]);
+        // The root is a whole region-first table (k172-4: root_entries by
+        // the per-level shape), and every 64-bit address is held.
+        assert_eq!((f.root_entries(), f.limit(), f.holds(VirtAddr::new(u64::MAX))), (2048, None, true));
         // Every other format's shape is as it was.
         for other in SHAPES {
             assert_eq!(other.shift(2), 21, "{other:?}");
@@ -2547,6 +2550,22 @@ mod tests {
         assert_eq!(off & 0x100, 0);
         assert_eq!((on & 0x100, big & 0x100, runnable & 0x100), (0x100, 0x100, 0));
         assert!(f.flags(off, false).contains(Flags::NO_EXECUTE) && f.flags(on, false).contains(Flags::NO_EXECUTE));
+    }
+
+    /// The direct map (memory::windows, where k175-5b-1 moved mm.rs's
+    /// map_direct) on s390x without EDAT-1 (k172-4): pages of 4 KiB all
+    /// the way, never a big page asked for and refused.
+    #[test]
+    fn without_edat_the_s390x_direct_map_is_pages() {
+        let _switches = s390_switches(false);
+        let (mut memory, mut tables) = setup_in(600, Format::S390x);
+        let windows = crate::memory::windows::W64;
+        let flags = RW | Flags::GLOBAL;
+        windows.map_direct(&mut tables, &mut memory, 0x10_0000..0x50_0000, flags, 0);
+        for physical in (0x10_0000u64..0x50_0000).step_by(4096) {
+            let found = tables.translate(VirtAddr::new(windows.direct_map + physical)).unwrap_or_else(|| panic!("{physical:#x} not mapped"));
+            assert_eq!((found.physical.as_u64(), found.page_size), (physical, 4096), "{physical:#x}");
+        }
     }
 
     #[test]
