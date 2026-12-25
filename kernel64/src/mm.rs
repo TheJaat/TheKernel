@@ -315,6 +315,13 @@ impl FrameSource for LockedFrames {
     fn free_frame(&mut self, frame: PhysAddr) {
         with_frames(|frames| frames.free(frame));
     }
+    // A table of several frames (s390x's, K172).
+    fn allocate_block_of(&mut self, order: u32) -> Option<PhysAddr> {
+        with_frames(|frames| frames.allocate_block(order as usize))
+    }
+    fn free_block_of(&mut self, first: PhysAddr, order: u32) {
+        with_frames(|frames| frames.free_block(first, order as usize));
+    }
 }
 
 extern "C" {
@@ -386,7 +393,7 @@ fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range
     let mut physical = align_down(range.start, STEP);
     while physical < end {
         let virt = VirtAddr::new(DIRECT_MAP + physical);
-        if physical % big == 0 && physical + big <= end {
+        if tables.big_pages() && physical % big == 0 && physical + big <= end {
             match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
                 Ok(()) => {
                     physical += big;
