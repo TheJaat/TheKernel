@@ -13,7 +13,8 @@
 #   mv copy moved                     a move keeps them (the same file)
 #   attr rm mail MAIL:subject         taken away: get says there is none
 #   attr set -t int32 mail bad x      not a number
-#   attr set docs a b                 a directory has none
+#   attr set docs a b; attr docs      a directory keeps them too (TaajFS
+#                                     version 23, taajfs-attrs-2)
 #   attr set dev/null a b             /dev keeps none
 #   attr set -t double moved score 2.5; attr moved
 #
@@ -54,7 +55,7 @@ line() { echo "$(keys "$1") ret ~"; }
 KEYS="$(line 'attr mail') $(line 'attr set -t int32 mail rating 7') $(line 'attr set mail MAIL:subject lunch')"
 KEYS="$KEYS $(line 'cp mail copy') $(line 'attr copy') $(line 'cp mail tmp/m') $(line 'attr tmp/m') $(line 'mv copy moved')"
 KEYS="$KEYS $(line 'attr rm mail MAIL:subject') $(line 'attr get mail MAIL:subject') $(line 'attr set -t int32 mail bad x')"
-KEYS="$KEYS $(line 'attr set docs a b') $(line 'attr set dev/null a b') $(line 'attr set -t double moved score 2.5')"
+KEYS="$KEYS $(line 'attr set docs a b') $(line 'attr docs') $(line 'attr set dev/null a b') $(line 'attr set -t double moved score 2.5')"
 KEYS="$KEYS $(line 'attr moved') $(line 'echo == end ==')"
 
 echo "Booting x86_64 and AArch64 to check attributes (logs: $LOG.*)..."
@@ -72,7 +73,7 @@ tmp/m: 6 bytes
 MAIL:subject  string  lunch
 attr: mail: MAIL:subject: no such attribute
 attr: x: not a number
-attr: docs: a: is a directory
+a  string  b
 attr: dev/null: a: this file system keeps no attributes
 score  double  2.5
 == end =='
@@ -92,6 +93,8 @@ for arch in x86_64 aarch64; do
     "$TFSTOOL" fsck "$image" > "$log.fsck" 2>&1 || fail "$arch: the disk does not check clean (see $log.fsck)"
     "$TFSTOOL" attrs "$image" mail > "$log.mail" 2>&1 || fail "$arch: cannot read mail's attributes"
     "$TFSTOOL" attrs "$image" moved > "$log.moved" 2>&1 || fail "$arch: cannot read moved's attributes"
+    "$TFSTOOL" attrs "$image" docs > "$log.docs" 2>&1 || fail "$arch: cannot read docs's attributes"
+    [ "$(cat "$log.docs")" = 'a  CSTR  1  b' ] || fail "$arch: docs's attributes on the disk: $(cat "$log.docs")"
     want_mail='MAIL:from  CSTR  5  alice
 rating  LONG  4  07000000'
     [ "$(cat "$log.mail")" = "$want_mail" ] || fail "$arch: mail's attributes on the disk: $(cat "$log.mail")"
