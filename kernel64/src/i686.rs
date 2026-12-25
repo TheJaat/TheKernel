@@ -158,7 +158,7 @@ pub mod early {
     pub const ROOT_ENTRY: u64 = Flags::PRESENT.bits();
     /// A directory entry: a 2 MiB page, present and writable, executable
     /// (no NX: EFER.NXE may be off, which makes bit 63 reserved). The
-    /// kernel's own tables (k175-5b) give each part of the image its
+    /// kernel's own tables (k175-5b-1) give each part of the image its
     /// own permissions.
     pub const DIRECTORY_ENTRY: u64 = Flags::PRESENT.bits() | Flags::WRITABLE.bits() | Flags::HUGE.bits();
 
@@ -193,6 +193,94 @@ pub mod early {
     const _: () = assert!(KERNEL_WINDOW.is_multiple_of(1 << 30) && ROOT_SLOTS[1] < 4 && ROOT_SLOTS[1] != ROOT_SLOTS[0]);
     // The image (from 1 MiB) and the boot stack are inside the reach.
     const _: () = assert!(LOAD_ADDRESS < REACH);
+}
+
+/// The CPU's own walk of a PAE tree (Intel SDM vol. 3A, 4.4), written
+/// from the manual's bits and not from paging.rs: the MMU's self-test
+/// (arch/x86/mmu.rs, k175-5b-1) compares what paging.rs says of an
+/// address with what this says the CPU will do.
+pub mod walk {
+    /// A PAE entry's address field: bits 12-51 (MAXPHYADDR at most 52).
+    const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+    const PRESENT: u64 = 1 << 0;
+    const WRITABLE: u64 = 1 << 1;
+    const USER: u64 = 1 << 2;
+    const LARGE: u64 = 1 << 7;
+    const NO_EXECUTE: u64 = 1 << 63;
+
+    /// What the CPU makes of an address.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Found {
+        pub physical: u64,
+        /// 4 KiB or 2 MiB.
+        pub size: u64,
+        /// Writable, by ring 0 with CR0.WP on: RW in the directory entry
+        /// and the page's.
+        pub writable: bool,
+        /// US in both.
+        pub user: bool,
+        /// No NX in either - and NX only counts with EFER.NXE on.
+        pub executable: bool,
+    }
+
+    /// Translates `virt` through the tree whose root CR3 holds (`cr3`:
+    /// the PDPT, 32-byte aligned), reading each 8-byte entry at its
+    /// physical address with `read`. `nxe`: EFER.NXE, without which
+    /// bit 63 means nothing to the walk (reserved, in fact: the CPU
+    /// faults on it - which the kernel never writes then). The PDPT's
+    /// entries have no RW, US or NX: only P and the address.
+    pub fn translate(read: impl Fn(u64) -> u64, cr3: u32, virt: u32, nxe: bool) -> Option<Found> {
+        let virt = u64::from(virt);
+        let pdpte = read(u64::from(cr3 & !0x1F) + 8 * (virt >> 30));
+        if pdpte & PRESENT == 0 {
+            return None;
+        }
+        let pde = read((pdpte & ADDRESS) + 8 * ((virt >> 21) & 0x1FF));
+        if pde & PRESENT == 0 {
+            return None;
+        }
+        let (entries, physical, size) = if pde & LARGE != 0 {
+            let page = 2 << 20;
+            ([pde, pde], (pde & ADDRESS & !(page - 1)) + (virt & (page - 1)), page)
+        } else {
+            let pte = read((pde & ADDRESS) + 8 * ((virt >> 12) & 0x1FF));
+            if pte & PRESENT == 0 {
+                return None;
+            }
+            ([pde, pte], (pte & ADDRESS) + (virt & 0xFFF), 4096)
+        };
+        let all = |bit: u64| entries.iter().all(|&e| e & bit != 0);
+        Some(Found {
+            physical,
+            size,
+            writable: all(WRITABLE),
+            user: all(USER),
+            executable: !nxe || entries.iter().all(|&e| e & NO_EXECUTE == 0),
+        })
+    }
+}
+
+/// Switching the machine off (k175-5b-1): ACPI's S5, SLP_TYP and SLP_EN
+/// written to PM1a's control register, and PM1b's if there is one, as
+/// the FADT names them. QEMU's \_S5 is sleep type 0 on both its PCs;
+/// the DSDT's own answer is k175-5b-2's to read. Without a FADT, QEMU's
+/// port (0x604) as k175-5a had it.
+pub mod power {
+    /// QEMU's PM1a control register (both its PCs with SeaBIOS), for a
+    /// machine whose FADT could not be read.
+    pub const QEMU_PM1A_CONTROL: u16 = 0x604;
+    /// QEMU's \_S5: sleep type 0.
+    pub const QEMU_S5: u8 = 0;
+
+    /// The ports to write, and whether the FADT gave them: from
+    /// (pm1a, pm1b) as the FADT has them, None for no FADT. A FADT with
+    /// no PM1a control register (0) is no better than none.
+    pub fn ports(fadt: Option<(u16, u16)>) -> ([u16; 2], bool) {
+        match fadt {
+            Some((pm1a, pm1b)) if pm1a != 0 => ([pm1a, pm1b], true),
+            _ => ([QEMU_PM1A_CONTROL, 0], false),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -387,5 +475,99 @@ mod tests {
     fn the_boot_tables_refuse_a_directory_they_cannot_point_at() {
         assert!(std::panic::catch_unwind(|| early::tables(0x2001)).is_err());
         assert!(std::panic::catch_unwind(|| early::tables(1 << 32)).is_err());
+    }
+
+    impl Memory {
+        fn entry(&self, physical: u64) -> u64 {
+            self.pages[(physical / 4096) as usize].0[((physical % 4096) / 8) as usize]
+        }
+    }
+
+    #[test]
+    fn the_cpu_walk_reads_what_the_page_tables_code_writes() {
+        // The kernel's kinds of mapping (mm.rs on i686): code, constants,
+        // variables in pages; the direct map in 2 MiB pages; a program's
+        // page; a hole for the guard.
+        let mut memory = Memory::new(16);
+        let base = memory.base();
+        // SAFETY: frames come from `memory`, at its base.
+        let mut tables = unsafe { PageTables::new_in(&mut memory, base, Format::X86Pae) }.unwrap();
+        let nx = Flags::NO_EXECUTE;
+        let pages: [(u64, u64, Flags, PageSize); 7] = [
+            (KERNEL_LINK, LOAD_ADDRESS, Flags::GLOBAL, PageSize::Size4K),
+            (KERNEL_LINK + 0x7000, LOAD_ADDRESS + 0x7000, nx | Flags::GLOBAL, PageSize::Size4K),
+            (KERNEL_LINK + 0x4A000, LOAD_ADDRESS + 0x4A000, Flags::WRITABLE | nx, PageSize::Size4K),
+            (KERNEL_WINDOW + 0x40_0000, 0x40_0000, Flags::WRITABLE | nx | Flags::GLOBAL, PageSize::Size2M),
+            (W32.heap, 0x7_3000, Flags::WRITABLE | nx, PageSize::Size4K),
+            (0x0804_8000, 0x1234_5000, Flags::USER, PageSize::Size4K),
+            (0x4000_0000, 0x0060_0000, Flags::USER | Flags::WRITABLE | nx, PageSize::Size2M),
+        ];
+        for &(virt, physical, flags, size) in &pages {
+            tables.map(VirtAddr::new(virt), PhysAddr::new(physical), size, flags, &mut memory).unwrap();
+        }
+        let cr3 = (tables.root().as_u64()) as u32;
+        let read = |physical: u64| memory.entry(physical);
+        let mut checked = 0;
+        for &(virt, _, _, size) in &pages {
+            for offset in [0, 0x123, size.bytes() - 8] {
+                let virt = virt + offset;
+                let ours = tables.translate(VirtAddr::new(virt)).expect("mapped");
+                let cpu = walk::translate(read, cr3, virt as u32, true).expect("the walk finds it");
+                assert_eq!(cpu.physical, ours.physical.as_u64(), "{virt:#x}");
+                assert_eq!(cpu.size, ours.page_size, "{virt:#x}");
+                assert_eq!(cpu.writable, ours.flags.contains(Flags::WRITABLE), "{virt:#x}");
+                assert_eq!(cpu.user, ours.flags.contains(Flags::USER), "{virt:#x}");
+                assert_eq!(cpu.executable, !ours.flags.contains(Flags::NO_EXECUTE), "{virt:#x}");
+                // Without NXE nothing is no-execute to the CPU.
+                assert!(walk::translate(read, cr3, virt as u32, false).unwrap().executable);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 21);
+        // Unmapped: next to the pages, in an empty quarter, past the
+        // 2 MiB page.
+        for virt in [KERNEL_LINK + 0x1000, KERNEL_LINK - 0x1000, 0x0000_0000, 0xC000_0000, KERNEL_WINDOW + 0x60_0000] {
+            assert_eq!(tables.translate(VirtAddr::new(virt)), None, "{virt:#x}");
+            assert_eq!(walk::translate(read, cr3, virt as u32, true), None, "{virt:#x}");
+        }
+    }
+
+    #[test]
+    fn the_cpu_walk_follows_the_manual() {
+        // A tree by hand: root at 0x1000 (low bits of CR3 ignored), a
+        // directory at 0x2000, a table at 0x3000.
+        let mut memory = Memory::new(4);
+        memory.pages[1].0[2] = 0x2000 | 1;
+        memory.pages[2].0[0] = 0x3000 | 0b111; // P RW US: a table
+        memory.pages[2].0[1] = 0x0060_0000 | 0x83 | 1 << 63; // a 2 MiB page, RW, NX
+        memory.pages[2].0[2] = 0x3000 | 0b101; // P US, not RW: its pages read-only
+        memory.pages[3].0[5] = 0x0001_2000 | 0b111;
+        memory.pages[3].0[6] = 0x0001_3000 | 0b011 | 1 << 63; // RW, not US, NX
+        let read = |physical: u64| memory.entry(physical);
+        let at = |virt: u32, nxe: bool| walk::translate(read, 0x1018, virt, nxe);
+        let found = at(0x8000_5ABC, true).unwrap();
+        assert_eq!((found.physical, found.size, found.writable, found.user, found.executable), (0x1_2ABC, 4096, true, true, true));
+        let found = at(0x8000_6000, true).unwrap();
+        assert_eq!((found.writable, found.user, found.executable), (true, false, false));
+        assert!(at(0x8000_6000, false).unwrap().executable, "NX means nothing without NXE");
+        let found = at(0x8034_5678, true).unwrap();
+        assert_eq!((found.physical, found.size, found.writable, found.executable), (0x74_5678, 2 << 20, true, false));
+        // RW must be in both: the directory's entry without it makes its
+        // pages read-only, the table's own say what they like.
+        let found = at(0x8040_5000, true).unwrap();
+        assert_eq!((found.physical, found.writable, found.user), (0x1_2000, false, true));
+        // Absent at each level.
+        assert_eq!(at(0x0000_5000, true), None, "root entry 0 absent");
+        assert_eq!(at(0x8060_0000, true), None, "directory entry 3 absent");
+        assert_eq!(at(0x8000_7000, true), None, "table entry 7 absent");
+    }
+
+    #[test]
+    fn power_off_takes_the_fadts_ports_or_qemus() {
+        assert_eq!(power::ports(Some((0x604, 0))), ([0x604, 0], true));
+        assert_eq!(power::ports(Some((0xB004, 0xB044))), ([0xB004, 0xB044], true));
+        assert_eq!(power::ports(Some((0, 0x1234))), ([0x604, 0], false), "no PM1a: as no FADT");
+        assert_eq!(power::ports(None), ([0x604, 0], false));
+        assert_eq!(power::QEMU_S5, 0);
     }
 }

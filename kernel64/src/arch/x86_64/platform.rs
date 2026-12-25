@@ -469,6 +469,8 @@ pub fn handle_interrupt(vector: u8) {
         }
         // Returns once the machine is back from S3 and this CPU started
         // again; then the thread it interrupted goes on.
+        // (Not on i686, which has no S3 yet: there unexpected.)
+        #[cfg(target_arch = "x86_64")]
         PARK_VECTOR => {
             apic::end_of_interrupt();
             // Not timed: the machine's sleep is nobody's interrupt time.

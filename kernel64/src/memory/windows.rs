@@ -36,6 +36,9 @@
 
 use core::ops::Range;
 
+use crate::memory::addr::{align_down, align_up, PhysAddr, VirtAddr, PAGE_SIZE};
+use crate::paging::{Flags, FrameSource, MapError, PageSize, PageTables};
+
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
@@ -178,6 +181,79 @@ impl Windows {
     }
 }
 
+impl Windows {
+    /// Whether the image is inside the direct map (32 bits: its pages
+    /// are the direct map's pages of the same frames). Then mm.rs maps
+    /// the image's parts first, each with its own permissions, and the
+    /// direct map around them after (`map_direct` leaves pages already
+    /// mapped as they are). On 64 bits the image has a window of its
+    /// own, and the order is as it always was.
+    pub const fn image_in_direct_map(&self) -> bool {
+        self.kernel_window == self.direct_map
+    }
+
+    /// Maps `range` (physical) into the direct map with `flags`,
+    /// rounded out to 2 MiB steps, skipping what is mapped already
+    /// (mm.rs's `map_direct`, moved here for the host's tests in
+    /// k175-5b-1; unchanged but for `skip`).
+    ///
+    /// With 4 KiB pages every step is one big page. With AArch64's 16 or
+    /// 64 KiB pages (K205) a big page is 32 or 512 MiB: rounding out to
+    /// that would map up to 512 MiB that is not this memory - a device's
+    /// registers, as ordinary cached memory, which the CPU may read ahead
+    /// at any time. So the range is still rounded to 2 MiB, as it always
+    /// was, and inside it a big page goes wherever one fits whole, pages
+    /// everywhere else.
+    ///
+    /// Only what the direct map has room for (K175): on 32 bits low memory
+    /// alone, and a range above it is not mapped at all - a device's
+    /// memory up there (the screen) needs a mapping of its own. On 64
+    /// bits every range is mapped whole, as before.
+    ///
+    /// `skip`: a virtual address whose page is never mapped here - the
+    /// boot stack's guard, which on 32 bits is in the direct map (the
+    /// image is); on 64 bits it never is, and so is never met.
+    pub fn map_direct(&self, tables: &mut PageTables, frames: &mut impl FrameSource, range: Range<u64>, flags: Flags, skip: u64) {
+        const STEP: u64 = 2 * 1024 * 1024;
+        let Some(range) = self.low_part(range) else { return };
+        let big = PageSize::Size2M.bytes();
+        let end = align_up(range.end, STEP);
+        let mut physical = align_down(range.start, STEP);
+        while physical < end {
+            let virt = VirtAddr::new(self.direct_map + physical);
+            if physical % big == 0 && physical + big <= end {
+                match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
+                    Ok(()) => {
+                        physical += big;
+                        continue;
+                    }
+                    // A big page there already: done. A table of pages
+                    // (an earlier range's edge, or the image's pages):
+                    // fill it, below.
+                    Err(MapError::AlreadyMapped) if tables.translate(virt).map(|t| t.page_size) == Some(big) => {
+                        physical += big;
+                        continue;
+                    }
+                    Err(MapError::AlreadyMapped) => {}
+                    Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
+                }
+            }
+            // Pages, to the next big page's boundary or the end.
+            let stop = align_up(physical + 1, big).min(end);
+            while physical < stop {
+                let virt = VirtAddr::new(self.direct_map + physical);
+                if virt.as_u64() != align_down(skip, PAGE_SIZE) {
+                    match tables.map(virt, PhysAddr::new(physical), PageSize::Size4K, flags, frames) {
+                        Ok(()) | Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => {}
+                        Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
+                    }
+                }
+                physical += PAGE_SIZE;
+            }
+        }
+    }
+}
+
 const _: () = assert!(W64.sound(0xFFFF_8000_0000_0000));
 const _: () = assert!(W32.sound(0x8000_0000));
 
@@ -275,5 +351,77 @@ mod tests {
                 assert!(low.end.next_multiple_of(BIG) <= W32.direct_map_size);
             }
         }
+    }
+
+    // ---- the direct map with the image inside it (k175-5b-1) ----------
+
+    #[repr(C, align(4096))]
+    struct Page([u64; 512]);
+
+    /// Page-table frames in a buffer: frame n at the buffer's base plus
+    /// n * 4096 (the tables' offset).
+    struct Frames {
+        pages: Vec<Page>,
+        next: usize,
+    }
+
+    impl FrameSource for Frames {
+        fn allocate_frame(&mut self) -> Option<PhysAddr> {
+            (self.next < self.pages.len()).then(|| {
+                self.next += 1;
+                PhysAddr::new((self.next as u64 - 1) * 4096)
+            })
+        }
+        fn free_frame(&mut self, _frame: PhysAddr) {}
+    }
+
+    #[test]
+    fn the_direct_map_goes_around_the_image_and_its_guard() {
+        use crate::paging::Format;
+        let mut frames = Frames { pages: (0..32).map(|_| Page([0; 512])).collect(), next: 1 };
+        let base = frames.pages.as_ptr() as u64;
+        // SAFETY: every table in `frames`, at its base.
+        let mut tables = unsafe { PageTables::new_in(&mut frames, base, Format::X86Pae) }.unwrap();
+        // The image as mm.rs maps it on i686, first: code, constants,
+        // variables with the guard page left out.
+        let (text, rodata, data, guard) = (0x8010_0000u64, 0x8010_7000u64, 0x8014_A000u64, 0x8015_E000u64);
+        let image = [(text, rodata, Flags::NONE), (rodata, data, Flags::NO_EXECUTE), (data, 0x8017_0000, Flags::WRITABLE | Flags::NO_EXECUTE)];
+        for (start, end, flags) in image {
+            for virt in (start..end).step_by(4096).filter(|&v| v != guard) {
+                tables.map(VirtAddr::new(virt), PhysAddr::new(virt - W32.direct_map), PageSize::Size4K, flags | Flags::GLOBAL, &mut frames).unwrap();
+            }
+        }
+        assert!(W32.image_in_direct_map() && !W64.image_in_direct_map());
+        let flags = Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE;
+        // QEMU's -m 1G map, and a range wholly above low memory.
+        for range in [0..0x9_FC00, 0x10_0000..0x3FFE_0000, 0x6000_0000..0x7000_0000] {
+            W32.map_direct(&mut tables, &mut frames, range, flags, guard);
+        }
+        let at = |virt: u64| tables.translate(VirtAddr::new(virt));
+        // The image's pages kept their own permissions.
+        let code = at(text + 0x1000).unwrap();
+        assert!(!code.flags.contains(Flags::WRITABLE) && !code.flags.contains(Flags::NO_EXECUTE), "the code");
+        let constant = at(rodata).unwrap();
+        assert!(!constant.flags.contains(Flags::WRITABLE) && constant.flags.contains(Flags::NO_EXECUTE), "the constants");
+        assert_eq!(at(guard), None, "the guard page is mapped");
+        assert!(at(guard + 4096).unwrap().flags.contains(Flags::WRITABLE), "the boot stack");
+        // Around the image, in its 2 MiB: the direct map's pages.
+        for virt in [W32.direct_map, W32.direct_map + 0xF_F000, 0x8017_0000, 0x801F_F000] {
+            let found = at(virt).unwrap_or_else(|| panic!("{virt:#x} not mapped"));
+            assert_eq!((found.physical.as_u64(), found.page_size), (virt - W32.direct_map, 4096), "{virt:#x}");
+            assert!(found.flags.contains(flags), "{virt:#x}");
+        }
+        // Elsewhere 2 MiB pages, to the end of the last range rounded up.
+        for virt in [0x8020_0000u64, 0xBFE0_0000] {
+            assert_eq!(at(virt).map(|t| t.page_size), Some(BIG), "{virt:#x}");
+        }
+        assert_eq!(at(0xC000_0000), None, "past the memory");
+        assert_eq!(at(W32.direct_map + 0x6000_0000), None, "above low memory");
+        // A second pass changes nothing (the ranges listed twice: taken
+        // ones, the ACPI tables).
+        let before = frames.next;
+        W32.map_direct(&mut tables, &mut frames, 0..0x40_0000, flags, guard);
+        assert_eq!(frames.next, before, "a new table for what was mapped");
+        assert_eq!(tables.translate(VirtAddr::new(guard)), None, "the guard mapped the second time");
     }
 }

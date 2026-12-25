@@ -59,7 +59,7 @@ fn words() -> [u64; 2] {
 }
 
 /// i686 (K175): nothing said yet - Linux's i386 AT_HWCAP is CPUID 1's
-/// edx, which the kernel reads with the rest of the CPU in k175-5b.
+/// edx, which the kernel reads with the rest of the CPU in k175-5b-2.
 #[cfg(target_arch = "x86")]
 fn words() -> [u64; 2] {
     [0, 0]

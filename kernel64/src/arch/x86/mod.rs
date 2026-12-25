@@ -1,27 +1,45 @@
-//! i686 (K175): the 32-bit PC - its first slice, k175-5a.
+//! i686 (K175): the 32-bit PC - k175-5a's first slice, and k175-5b-1's
+//! early kernel.
 //!
-//! What the kernel asks of a CPU (docs/port-contract.md), as far as this
-//! slice goes: the first instructions after a multiboot-1 loader, with
+//! What the kernel asks of a CPU (docs/port-contract.md), as far as it
+//! goes: the first instructions after a multiboot-1 loader, with
 //! boot-time page tables in PAE format (entry.rs), the kernel's own GDT
 //! with a TSS (gdt.rs), an IDT whose exception stubs say what happened
-//! and stop (idt.rs), the console on COM1 (x86_64's driver, by path),
-//! and the panic path. The kernel's half is k175-4's layout
+//! and stop and whose other vectors go to the interrupt controller
+//! (idt.rs), the console on COM1, the kernel's own page tables (mmu.rs,
+//! built by mm.rs), and the context switch between kernel threads
+//! (context.rs). The kernel's half is k175-4's layout
 //! (`memory::windows::W32`): 0x8000_0000 up, the image in the direct map.
 //!
-//! Not yet - k175-5b's, and each one says so where it is reached, with a
-//! panic naming k175-5b rather than a silent wrong answer: `int 0x80`
-//! and system calls, the context switch, the thread pointer through GS,
-//! the kernel's own page tables (and so the memory manager), the other
-//! CPUs, the PC's drivers (PIC, PIT, local APIC and I/O APIC, PCI
-//! through 0xCF8), the timer, programs. boot_i686.rs stops before any
-//! of them is needed.
+//! The PC's drivers are x86_64's, by path, where they are nothing but
+//! ports, memory-mapped registers and CPUID (k175-5b-1): COM1, PCI's
+//! configuration ports, the 8259s (remapped and masked), the PIT (as a
+//! ruler), the local APIC and the I/O APICs, the TSC's calibration, the
+//! APIC timer one-shot, the CMOS clock - and platform.rs, which sets them
+//! up from the MADT and is the first stop of every interrupt, with the
+//! controller and timer `arch::irq` asks for.
+//!
+//! Not yet - k175-5b-2's, and each one says so where it is reached, with
+//! a panic naming it rather than a silent wrong answer: `int 0x80` and
+//! system calls, entering user mode, the thread pointer through GS (and
+//! the per-CPU block), the FP state in the switch, the other CPUs,
+//! RDRAND, programs.
 //!
 //! Registers with a meaning of the kernel's choosing: none yet. GS will
-//! hold the CPU's block (k175-5b), as it does on x86_64.
+//! hold the CPU's block (k175-5b-2), as it does on x86_64.
 
+/// The local APIC and the I/O APICs: x86_64's (CPUID by core::arch::x86
+/// there, the rest registers and MSRs).
+#[path = "../x86_64/apic.rs"]
+mod apic;
+/// The CMOS clock: x86_64's, ports only.
+#[path = "../x86_64/cmos.rs"]
+pub mod cmos;
 pub mod context;
-pub mod energy;
+/// `arch::irq`'s controller and timer: x86_64's, over platform.rs.
+#[path = "../x86_64/controller.rs"]
 mod controller;
+pub mod energy;
 mod entry;
 mod gdt;
 mod idt;
@@ -30,12 +48,21 @@ pub mod mmu;
 /// 32-bit mode - the first of the PC's drivers shared by path.
 #[path = "../x86_64/pci.rs"]
 pub mod pci;
+/// The 8259s, remapped and masked: x86_64's.
+#[path = "../x86_64/pic.rs"]
+mod pic;
+/// The PIT as the TSC's ruler: x86_64's.
+#[path = "../x86_64/pit.rs"]
+mod pit;
+/// Interrupt setup from the MADT, the one-shot APIC timer, the first
+/// stop of every interrupt: x86_64's (k175-5b-1), all but S3's parking.
+#[path = "../x86_64/platform.rs"]
+pub mod platform;
 pub mod smp;
 pub mod spec;
 pub mod thermal;
-pub mod timer;
 /// The hardware watchdog (K223): none yet, as on AArch64 - the same
-/// stubs (the PC's, x86_64's TCO and iTCO, are k175-5b's PC drivers).
+/// stubs (the PC's, x86_64's TCO and iTCO, are later).
 #[path = "../aarch64/watchdog.rs"]
 pub mod watchdog;
 /// I/O ports: x86_64's `in` and `out`, which are the same instructions
@@ -56,7 +83,7 @@ use core::arch::asm;
 /// will write it, so that a boot reaching it says so in its last line.
 macro_rules! k175_5b {
     ($what:literal) => {
-        panic!(concat!("i686: ", $what, " - not written yet (k175-5b)"))
+        panic!(concat!("i686: ", $what, " - not written yet (k175-5b-2)"))
     };
 }
 pub(crate) use k175_5b;
@@ -84,12 +111,13 @@ pub fn console_room() -> bool {
     console_empty()
 }
 
-/// The transmit interrupt (K22): its line is not routed until the PIC
-/// and the I/O APIC are driven (k175-5b), so it stays off.
-pub fn console_transmit_interrupt(_on: bool) {}
+/// The transmit interrupt on or off (K22): COM1's line is routed by
+/// platform.rs, as on x86_64.
+pub fn console_transmit_interrupt(on: bool) {
+    serial::transmit_interrupt(on);
+}
 
-/// From the transmit interrupt, which never comes yet: x86_64's filling
-/// of the FIFO, ready for when it does.
+/// From the transmit interrupt: x86_64's filling of the FIFO.
 pub fn console_fill(mut next: impl FnMut() -> Option<u8>) -> usize {
     let mut out = [0u8; serial::FIFO_SIZE];
     let (mut n, mut taken) = (0, 0);
@@ -132,13 +160,13 @@ pub fn breakpoint() {
 /// The frame pointer, for a backtrace - which reads 8-byte frame
 /// records (symbols::walk). i686's are two 4-byte words, so a walk here
 /// would read nonsense: 0, which ends it at once, until the walk takes
-/// the width (k175-5b).
+/// the width (k175-5b-2).
 #[inline(always)]
 pub fn frame_pointer() -> u64 {
     0
 }
 
-/// This CPU's number. One CPU in this slice; GS will say (k175-5b).
+/// This CPU's number. One CPU so far; GS will say (k175-5b-2).
 pub fn cpu() -> usize {
     0
 }
@@ -164,8 +192,7 @@ pub fn restore_interrupts(were_enabled: bool) {
     }
 }
 
-/// Interrupts on: no device or timer is set up to send any (k175-5b),
-/// so nothing comes but what the IDT catches as unexpected.
+/// Interrupts on.
 pub fn enable_interrupts() {
     // SAFETY: the IDT has an entry for every vector by the time anyone
     // calls this.
@@ -197,26 +224,43 @@ pub fn timer() -> &'static dyn crate::arch::irq::Timer {
     &controller::TIMER
 }
 
+/// The clock and its rate: the TSC, at the rate platform.rs found (the
+/// PIT's measure under QEMU's TCG), as on x86_64.
 pub fn clock() -> u64 {
-    timer::counter()
+    crate::arch::irq::Timer::now(&controller::TIMER)
 }
 
 pub fn clock_hz() -> u64 {
-    timer::frequency()
+    crate::arch::irq::Timer::hz(&controller::TIMER)
 }
 
 pub fn timer_wake_by(at: u64) {
-    timer::wake_by(at);
+    crate::arch::irq::Timer::wake_by(&controller::TIMER, at);
 }
 
 pub fn timer_stop_ticks() {
-    timer::stop_ticks();
+    crate::arch::irq::Timer::stop_ticks(&controller::TIMER);
     crate::watchdog::quiet();
 }
 
 pub fn timer_resume_ticks() {
-    timer::resume_ticks();
+    crate::arch::irq::Timer::resume_ticks(&controller::TIMER);
     crate::watchdog::ticking();
+}
+
+/// The time-stamp counter (`rdtsc` is the same in 32-bit mode): the
+/// clock, by the name x86_64's drivers call it.
+pub fn tsc() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: rdtsc only reads the counter into edx:eax.
+    unsafe { asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags)) };
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// How long until this CPU's timer interrupts, in microseconds
+/// (`platform::time_to_timer_us`).
+pub fn time_to_timer_us() -> u64 {
+    platform::time_to_timer_us()
 }
 
 /// CPU `cpu` going offline or back (K256): one CPU, nothing to move.
@@ -245,7 +289,7 @@ pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
     Err(kernel64::psci::Refusal::NotSupported)
 }
 
-/// RDRAND and RDSEED: x86_64's use of them, k175-5b's here (with
+/// RDRAND and RDSEED: x86_64's use of them, k175-5b-2's here (with
 /// CPUID's answer read in 32-bit mode). None until then: the generator
 /// is seeded from what else it has.
 pub fn hardware_random() -> Option<u64> {
@@ -253,11 +297,11 @@ pub fn hardware_random() -> Option<u64> {
 }
 
 pub fn hardware_random_name() -> &'static str {
-    "none yet (k175-5b)"
+    "none yet (k175-5b-2)"
 }
 
-/// Programs: k175-5b's `int 0x80` with the argument block (abi's
-/// 32-bit convention). Nothing enters user mode in this slice.
+/// Programs: k175-5b-2's `int 0x80` with the argument block (abi's
+/// 32-bit convention). Nothing enters user mode yet.
 pub mod syscall {
     /// What the entry pushes under a thread's kernel stack top: the
     /// CPU's interrupt frame from ring 3 (ss, esp, eflags, cs, eip) and
@@ -268,7 +312,7 @@ pub mod syscall {
         super::gdt::set_kernel_stack(top);
     }
 
-    /// Drops to ring 3 at `entry`: k175-5b's.
+    /// Drops to ring 3 at `entry`: k175-5b-2's.
     ///
     /// # Safety
     /// As on the other CPUs.
@@ -291,8 +335,44 @@ pub fn halt_forever() -> ! {
     }
 }
 
-/// A line for a PCI pin wired to `gsi` (K14): none until the I/O APIC
-/// is driven (k175-5b).
-pub fn wire_pci(_gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
-    None
+/// A line for a PCI pin wired to `gsi` (K14): platform.rs's, as on
+/// x86_64.
+pub fn wire_pci(gsi: u32, level: bool, active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    platform::wire_gsi(gsi, level, active_low)
+}
+
+/// The checks of interrupts and switches (k175-5b-1), as LoongArch's
+/// and RISC-V's: a switch keeps every register it must; masked means
+/// masked, and unmasked the ticks owed are counted at once.
+pub fn selftest_interrupts() {
+    use crate::interrupts::{ticks, timer_interrupts};
+
+    let stack = crate::mm::allocate_stack().expect("no stack for the switch test");
+    let were_enabled = disable_interrupts();
+    // SAFETY: interrupts are off; the stack is this test's alone.
+    let changed = unsafe { context::round_trip(stack.top()) };
+    restore_interrupts(were_enabled);
+    drop(stack);
+    assert!(changed == 0, "{changed} of 4 registers were changed by a switch to another stack and back");
+    kprintln!("[selftest] context switch: there and back with a known value in each of 4 registers, none changed");
+
+    disable_interrupts();
+    let (before, interrupts_before, start) = (ticks(), timer_interrupts(), tsc());
+    let hz = clock_hz().max(1);
+    while (tsc() - start) * 1000 / hz < 35 {
+        core::hint::spin_loop();
+    }
+    let during = timer_interrupts() - interrupts_before;
+    enable_interrupts();
+    let mut spins = 0u32;
+    while timer_interrupts() == interrupts_before + during && spins < 10_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let came = timer_interrupts() - interrupts_before;
+    let after = ticks() - before;
+    assert!(during == 0, "{during} timer interrupts arrived while interrupts were masked");
+    assert!(came >= 1, "no timer interrupt came within ten million spins of unmasking");
+    assert!(after >= 3, "after 35 ms masked only {after} ticks were counted, not the 3 that passed");
+    kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once");
 }

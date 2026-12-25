@@ -1,5 +1,5 @@
 //! The CPU's thermal sensors (K243) on i686: none read yet (x86_64's
-//! MSRs, k175-5b). As LoongArch's until then.
+//! MSRs, k175-5b-2). As LoongArch's until then.
 
 #[derive(Clone, Copy, Default)]
 pub struct Sensors {

@@ -154,7 +154,12 @@ fn top_of_memory() {
 }
 
 /// An address nothing else uses.
+#[cfg(target_pointer_width = "64")]
 const TEST_PAGE: u64 = 0xFFFF_D000_0000_0000;
+/// On 32 bits (K175, k175-5b-1): the temporary mappings' first page,
+/// which nothing maps until they exist (k175-8).
+#[cfg(target_pointer_width = "32")]
+const TEST_PAGE: u64 = kernel64::memory::windows::W32.temporary;
 
 fn paging() {
     mm::with_memory(|tables, frames| {

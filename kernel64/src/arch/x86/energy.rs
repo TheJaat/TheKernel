@@ -1,6 +1,6 @@
 //! The CPU's energy counters (K247) on i686: none read yet - x86_64's
 //! RAPL MSRs are the same in 32-bit mode, and come with the PC drivers
-//! (k175-5b). As LoongArch's until then.
+//! (k175-5b-2). As LoongArch's until then.
 
 use kernel64::energy::{Cpuid, Source};
 

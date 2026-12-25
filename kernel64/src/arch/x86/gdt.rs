@@ -12,10 +12,10 @@
 //!     after it, which the kernel's TSS has none of yet (offset past the
 //!     limit: every port refused to ring 3);
 //!   - the thread pointer: a segment whose base is the thread's TLS
-//!     block, loaded into GS (k175-5b, the slot is reserved here).
+//!     block, loaded into GS (k175-5b-2, the slot is reserved here).
 //!
 //! One CPU in this slice, so one table; per-CPU tables, as x86_64's, come
-//! with the other CPUs (k175-5b).
+//! with the other CPUs (k175-5b-2).
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -28,7 +28,7 @@ pub const KERNEL_DATA: u16 = 0x10;
 pub const USER_DATA: u16 = 0x18 | 3;
 pub const USER_CODE: u16 = 0x20 | 3;
 pub const TSS: u16 = 0x28;
-/// The thread pointer's segment (k175-5b): its base is written at each
+/// The thread pointer's segment (k175-5b-2): its base is written at each
 /// switch, and programs load it into GS.
 pub const USER_TLS: u16 = 0x30 | 3;
 
@@ -111,7 +111,7 @@ pub unsafe fn init() {
         flat(USER_DATA_ACCESS),
         flat(USER_CODE_ACCESS),
         descriptor(tss_base, size_of::<TaskStateSegment>() as u32 - 1, TSS_ACCESS, 0),
-        // The thread pointer's: not present until k175-5b writes it.
+        // The thread pointer's: not present until k175-5b-2 writes it.
         0,
     ];
     let pointer = Pointer { limit: (size_of::<[u64; ENTRIES]>() - 1) as u16, base: &raw const tables.gdt as u32 };
@@ -149,7 +149,7 @@ pub fn set_kernel_stack(top: u64) {
     unsafe { (&raw mut (*TABLES.0.get()).tss.esp0).write_volatile(top) };
 }
 
-/// Which I/O ports a program may use (K75): no TSS bitmap yet (k175-5b),
+/// Which I/O ports a program may use (K75): no TSS bitmap yet (k175-5b-2),
 /// so none.
 pub fn set_io_bitmap(_ports: &kernel64::ioports::PortBitmap) {}
 

@@ -75,8 +75,8 @@ pub fn no_execute() -> bool {
     BOOT_NX.load(Ordering::Relaxed) != 0
 }
 
-/// The boot root's physical address, for the kernel's own tables to
-/// replace (k175-5b) and for the boot to report.
+/// The boot root's physical address: the tables the kernel's own
+/// replace (mm.rs, k175-5b-1).
 pub fn boot_root() -> u64 {
     &raw const BOOT_ROOT as u64 - KERNEL_WINDOW
 }

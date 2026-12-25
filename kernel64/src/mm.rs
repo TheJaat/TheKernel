@@ -55,7 +55,7 @@ use kernel64::memory::frame::FrameAllocator;
 use heap::{magazines, Heap};
 use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
 use kernel64::memory::windows::Windows;
-use kernel64::paging::{FrameSource, Flags, MapError, PageSize, PageTables};
+use kernel64::paging::{FrameSource, Flags, PageSize, PageTables};
 use kernel64::acpi::PhysicalMemory;
 
 use crate::arch::mmu;
@@ -391,56 +391,13 @@ pub fn with_memory<R>(f: impl FnOnce(&mut PageTables, &mut FrameAllocator) -> R)
 }
 
 /// Maps `range` (physical) into the direct map, rounded out to 2 MiB
-/// steps, skipping what is mapped already.
-///
-/// With 4 KiB pages every step is one big page. With AArch64's 16 or
-/// 64 KiB pages (K205) a big page is 32 or 512 MiB: rounding out to
-/// that would map up to 512 MiB that is not this memory - a device's
-/// registers, as ordinary cached memory, which the CPU may read ahead
-/// at any time. So the range is still rounded to 2 MiB, as it always
-/// was, and inside it a big page goes wherever one fits whole, pages
-/// everywhere else.
-///
-/// Only what the direct map has room for (K175): on 32 bits low memory
-/// alone (memory::windows), and a range above it is not mapped at all -
-/// a device's memory up there (the screen) needs a mapping of its own.
-/// On 64 bits every range is mapped whole, as before.
+/// steps, skipping what is mapped already: `Windows::map_direct`
+/// (kernel64::memory::windows, where the host tests it), read/write,
+/// global, never executable - and never the boot stack's guard page,
+/// which on 32 bits is in the direct map with the image.
 fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range<u64>) {
-    const STEP: u64 = 2 * 1024 * 1024;
-    let Some(range) = WINDOWS.low_part(range) else { return };
-    let big = PageSize::Size2M.bytes();
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
-    let end = align_up(range.end, STEP);
-    let mut physical = align_down(range.start, STEP);
-    while physical < end {
-        let virt = VirtAddr::new(DIRECT_MAP + physical);
-        if physical % big == 0 && physical + big <= end {
-            match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
-                Ok(()) => {
-                    physical += big;
-                    continue;
-                }
-                // A big page there already: done. A table of pages
-                // (an earlier range's edge): fill it, below.
-                Err(MapError::AlreadyMapped) if tables.translate(virt).map(|t| t.page_size) == Some(big) => {
-                    physical += big;
-                    continue;
-                }
-                Err(MapError::AlreadyMapped) => {}
-                Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
-            }
-        }
-        // Pages, to the next big page's boundary or the end.
-        let stop = align_up(physical + 1, big).min(end);
-        while physical < stop {
-            let virt = VirtAddr::new(DIRECT_MAP + physical);
-            match tables.map(virt, PhysAddr::new(physical), PageSize::Size4K, flags, frames) {
-                Ok(()) | Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => {}
-                Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
-            }
-            physical += PAGE_SIZE;
-        }
-    }
+    WINDOWS.map_direct(tables, frames, range, flags, kernel_layout().stack_guard);
 }
 
 /// Maps the kernel image pages in `range` with `flags`, leaving out the
@@ -569,6 +526,19 @@ pub fn init(memory: &BootMemory) {
     // each new table can be written at its physical address (offset 0).
     let mut tables = unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table");
 
+    let map_image = |tables: &mut PageTables, frames: &mut FrameAllocator| {
+        map_kernel(tables, frames, layout.text.clone(), Flags::NONE);
+        map_kernel(tables, frames, layout.rodata.clone(), no_execute());
+        map_kernel(tables, frames, layout.data.clone(), Flags::WRITABLE | no_execute());
+    };
+    // On 32 bits the image is in the direct map (K175, k175-4): its
+    // parts first, each with its own permissions, and the direct map
+    // around them, which leaves their pages as they are. On 64 bits,
+    // the image's own window after the direct map, as always.
+    if WINDOWS.image_in_direct_map() {
+        map_image(&mut tables, &mut frames);
+    }
+
     for region in regions {
         let interesting = region.is_usable()
             || region.kind == MEMORY_ACPI_RECLAIMABLE
@@ -581,9 +551,9 @@ pub fn init(memory: &BootMemory) {
         map_direct(&mut tables, &mut frames, range.clone());
     }
 
-    map_kernel(&mut tables, &mut frames, layout.text.clone(), Flags::NONE);
-    map_kernel(&mut tables, &mut frames, layout.rodata.clone(), no_execute());
-    map_kernel(&mut tables, &mut frames, layout.data.clone(), Flags::WRITABLE | no_execute());
+    if !WINDOWS.image_in_direct_map() {
+        map_image(&mut tables, &mut frames);
+    }
 
     // Devices the kernel is already using (its console, where that is
     // a device with registers) stay where they are.

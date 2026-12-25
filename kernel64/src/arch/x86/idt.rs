@@ -13,10 +13,11 @@
 //!   Rust         reads the saved state
 //!   common       `popad`, drops the two words, `iretd`
 //!
-//! Interrupts from devices and `int 0x80` arrive at vectors 32-255,
-//! whose stubs are the same: until k175-5b drives a controller or takes
-//! system calls, any of them is unexpected and stops the kernel too.
-//! A double fault has no stack of its own yet (a task gate, k175-5b):
+//! Interrupts arrive at vectors 32-255, whose stubs are the same, and go
+//! to platform.rs (x86_64's, by path: k175-5b-1) - which may switch to
+//! another thread before the `iretd`: the switch is a call, and ebx
+//! keeps the frame across it. `int 0x80` (system calls) is k175-5b-2's.
+//! A double fault has no stack of its own yet (a task gate, k175-5b-2):
 //! one that comes from an overflowed stack resets the machine.
 
 use core::arch::{asm, global_asm};
@@ -190,6 +191,10 @@ pub fn breakpoints() -> u32 {
 /// Every exception and interrupt lands here.
 extern "C" fn exception(frame: &mut InterruptFrame) {
     let vector = frame.vector;
+    if vector >= 32 {
+        super::platform::handle_interrupt(vector as u8);
+        return;
+    }
     if vector == BREAKPOINT {
         BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         // eip is past the int3: the instruction after it, where the
@@ -236,7 +241,7 @@ extern "C" fn exception(frame: &mut InterruptFrame) {
         // three words (pushad saw it below the stub's two and those).
         frame.esp_pushed + 5 * 4
     );
-    panic!("unhandled {what} at {:#010x} (i686 handles exceptions from k175-5b on)", frame.eip);
+    panic!("unhandled {what} at {:#010x} (i686 handles exceptions from k175-5b-2 on)", frame.eip);
 }
 
 /// The IDT: 256 eight-byte gates.

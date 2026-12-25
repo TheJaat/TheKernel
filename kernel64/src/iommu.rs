@@ -162,6 +162,47 @@ mod remap {
     }
 }
 
+/// i686 (K175, k175-5b-1): no IOMMU driven yet, so no interrupt
+/// remapping - the same calls as the PC's, for x86_64's platform.rs and
+/// controller.rs by path, each answering "none": nothing is remapped, and
+/// a device's message is the ordinary one.
+#[cfg(target_arch = "x86")]
+mod remap {
+    use kernel64::pci::Source;
+
+    pub fn remapping() -> bool {
+        false
+    }
+    pub fn io_apic_source(_id: u8) -> Option<Source> {
+        None
+    }
+    pub fn prepare_remapping(_io_apics: &[u8], _sources: alloc::vec::Vec<(u16, Source)>) -> Result<(), &'static str> {
+        Err("no IOMMU on i686 yet")
+    }
+    pub fn interrupt_entry(_io_apic: Option<u8>, _source: Source, _apic: u8, _vector: u8, _level: bool) -> Option<u16> {
+        None
+    }
+    pub fn abandon_remapping() {}
+    pub fn start_remapping() -> bool {
+        false
+    }
+    pub fn remapped_message(_index: u16, apic: u8, vector: u8) -> (u64, u32) {
+        kernel64::pci::msi_message(apic, vector)
+    }
+    pub fn remapping_confirmed() -> bool {
+        false
+    }
+    pub fn rewrites_io_apics() -> bool {
+        false
+    }
+    /// The source a device's messages carry: not known without a unit.
+    pub fn device_source(_requester: u16) -> Option<Source> {
+        None
+    }
+}
+#[cfg(target_arch = "x86")]
+pub use remap::*;
+
 /// Where programs' memory goes in a device's addresses (K80): from
 /// 16 MiB - above anything an ISA-era limit reaches - up to 4 GiB, so
 /// that a device that can make only 32-bit addresses reaches it too.
@@ -527,6 +568,10 @@ pub fn enable() -> bool {
 pub fn faults() {
     intel::faults();
 }
+
+/// No unit on i686 (k175-5b-1): nothing to record.
+#[cfg(target_arch = "x86")]
+pub fn faults() {}
 
 /// From CPU 0's tick: what AMD-Vi's and the SMMU's event queues hold
 /// (and RISC-V's IOMMU's fault queue),
