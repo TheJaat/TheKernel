@@ -19,8 +19,12 @@
 //!      `kernel_main(device_tree, hart, loaded_at)`: three u64s, each in
 //!      a pair of registers (ILP32), low half first.
 //!
-//! One hart for now: `secondary_start` is only there for smp.rs's
-//! sake, and no hart is started (smp.rs says so).
+//! The other harts (k175-rv32-2) start at `secondary_start`, by the
+//! SBI's HSM (smp.rs): MMU off, their id in a0. As the image is where
+//! it is linked, and the kernel's own tables map it there too, such a
+//! hart needs no boot table: it reads `START` at its own address, turns
+//! the kernel's tables on - the next instruction is at the same address
+//! either way - and takes its stack and number from `START`.
 
 use core::arch::global_asm;
 
@@ -103,11 +107,25 @@ _start:
     wfi
     j       .Lhang
 
-    // Another hart: not started on RV32 yet (smp.rs). Stops.
+    // ---- another hart (smp.rs) ---------------------------------------
+    // Started by the firmware (the SBI's HSM) at this address, MMU off,
+    // its id in a0, smp.rs's number (unused) in a1.
     .global secondary_start
 secondary_start:
     csrw    sie, zero
     csrci   sstatus, 2
+    lla     t2, {start}
+    lw      t0, {start_tables}(t2)
+    sfence.vma
+    csrw    satp, t0
+    sfence.vma
+    lw      sp, {start_stack}(t2)
+    lw      tp, {start_index}(t2)
+    csrw    sscratch, zero
+    li      s0, 0
+    li      ra, 0
+    mv      a0, tp
+    call    secondary_main
 1:  wfi
     j       1b
 
@@ -140,6 +158,10 @@ overflow_stack_top:
     stack_size = const BOOT_STACK_SIZE,
     overflow_margin = const super::traps::OVERFLOW_MARGIN,
     overflow_size = const OVERFLOW_STACK_SIZE,
+    start = sym super::smp::START,
+    start_tables = const super::smp::START_TABLES,
+    start_stack = const super::smp::START_STACK,
+    start_index = const super::smp::START_INDEX,
 );
 
 // What the loop writes is what the library's host-tested `early::tables`

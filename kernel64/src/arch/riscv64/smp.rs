@@ -58,15 +58,16 @@ static IDLING: AtomicUsize = AtomicUsize::new(0);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// What the boot hart prepares for the hart being started. Read by
-/// `secondary_start` (entry.rs) at each field's offset (`START_*`).
+/// `secondary_start` (entry.rs, entry32.rs) at each field's offset
+/// (`START_*`). Register-wide: one `ld` on RV64, one `lw` on RV32.
 #[repr(C)]
 pub(super) struct Start {
     /// `satp` for the kernel's own tables.
-    tables: AtomicU64,
+    tables: AtomicUsize,
     /// The top of the hart's own stack.
-    stack_top: AtomicU64,
+    stack_top: AtomicUsize,
     /// The kernel's number for the hart (`tp`).
-    index: AtomicU64,
+    index: AtomicUsize,
 }
 
 /// Where entry.rs finds `START`'s fields.
@@ -74,7 +75,7 @@ pub(super) const START_TABLES: usize = core::mem::offset_of!(Start, tables);
 pub(super) const START_STACK: usize = core::mem::offset_of!(Start, stack_top);
 pub(super) const START_INDEX: usize = core::mem::offset_of!(Start, index);
 
-pub(super) static START: Start = Start { tables: AtomicU64::new(0), stack_top: AtomicU64::new(0), index: AtomicU64::new(0) };
+pub(super) static START: Start = Start { tables: AtomicUsize::new(0), stack_top: AtomicUsize::new(0), index: AtomicUsize::new(0) };
 
 static SHAKE: Handshake = Handshake::new();
 
@@ -134,12 +135,6 @@ pub unsafe fn start(machine: &Machine) {
         kprintln!("[smp] 1 hart: no others to start");
         return;
     }
-    // RV32 (K175, k175-rv32-1): no secondary entry yet (entry32.rs's
-    // `secondary_start` only stops), so the others are left asleep.
-    if cfg!(target_arch = "riscv32") {
-        kprintln!("[smp] RV32: {} other hart(s) left asleep - one hart for now", plan.start.len());
-        return;
-    }
     // Without HSM no hart can be started; without IPI and RFENCE a
     // started one could not be poked or told of a changed mapping.
     let missing: Vec<&str> = [(sbi::HSM, "HSM"), (sbi::IPI, "IPI"), (sbi::RFENCE, "RFENCE")]
@@ -165,12 +160,14 @@ pub unsafe fn start(machine: &Machine) {
     }
 
     // Where a started hart begins: a physical address in the image,
-    // which the boot tables map where it is.
+    // which the boot tables map where it is (RV64). On RV32 the image
+    // is linked where it is, and the kernel's own tables map it there:
+    // entry32.rs turns them on straight from `START`.
     let entry = mmu::kernel_physical(secondary_start as *const () as u64);
     let tables: usize;
     // SAFETY: reading this hart's satp changes nothing.
     unsafe { core::arch::asm!("csrr {}, satp", out(reg) tables, options(nomem, nostack, preserves_flags)) };
-    START.tables.store(tables as u64, Ordering::Relaxed);
+    START.tables.store(tables, Ordering::Relaxed);
 
     // The kernel's numbers of the harts that woke, in order: CPU n is
     // the nth to answer, so the numbers have no holes even if a hart
@@ -201,8 +198,8 @@ pub unsafe fn start(machine: &Machine) {
             continue;
         };
         traps::OVERFLOW_TOPS[awake].store(overflow.top() as usize, Ordering::Relaxed);
-        START.stack_top.store(stack.top(), Ordering::Relaxed);
-        START.index.store(awake as u64, Ordering::Relaxed);
+        START.stack_top.store(stack.top() as usize, Ordering::Relaxed);
+        START.index.store(awake, Ordering::Relaxed);
         HART_IDS[awake].store(hart, Ordering::Relaxed);
         CONTEXT_FOR[awake].store(u64::from(context), Ordering::Relaxed);
         // Release: the new hart, reading this, also reads everything above.
@@ -356,13 +353,13 @@ pub fn fence_i_others() {
 /// Interrupts are off. `index` is the kernel's number for this CPU,
 /// which `super::cpu()` already returns.
 #[no_mangle]
-extern "C" fn secondary_main(index: u64) -> ! {
+extern "C" fn secondary_main(index: usize) -> ! {
     // First, before anything shared is touched: is this hart still
     // wanted? One the boot hart gave up on stops here, silently.
     if !SHAKE.arrive() {
         super::halt_forever();
     }
-    let cpu = index as usize;
+    let cpu = index;
     // SAFETY: this hart is being set up for the first time, interrupts
     // off; its PLIC context is its own.
     unsafe {

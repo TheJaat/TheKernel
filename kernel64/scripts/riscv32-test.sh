@@ -19,6 +19,12 @@
 #           through its PLIC line, and blkcheck checks it - twice - on
 #           an image of a known pattern, which must then be as the test
 #           leaves it
+#   smp2    two harts (k175-rv32-2): the second started by the
+#           firmware (the SBI's HSM) at entry32.rs's `secondary_start`;
+#           the counting proof, threads on both, wake-ups across, a
+#           kernel page moved under both (the SBI's remote fence)
+#   smp4    four: OpenSBI's boot hart need not be hart 0 (its lottery),
+#           and the harts' masks are 32 bits wide
 #   init    no `noinit`: keeper and init start, with the 16550's driver
 #           and the shell; a command is typed at the prompt, through
 #           QEMU's serial line, and its answer must come back
@@ -105,6 +111,22 @@ CHECK
     for want in "load page fault at" "store page fault at" "illegal instruction at"; do
         grep -qF "$want" "$log.text" || { echo "riscv32-test: $name: missing: $want"; failed=1; return; }
     done
+    case "$name" in
+    smp2 | smp4)
+        harts=${name#smp}
+        for want in "[smp] $harts harts awake" \
+            "[smp] counting together: $harts harts reached ${harts}00000 of ${harts}00000 with a lock" \
+            "[smp] $harts harts run threads" \
+            "[selftest] smp: threads ran on all $harts CPUs at once" \
+            "[selftest] shootdown: a kernel page moved to another frame under $harts CPUs"; do
+            grep -qF "$want" "$log.text" || { echo "riscv32-test: $name: missing: $want"; failed=1; return; }
+        done
+        ;;
+    *)
+        grep -qF "[smp] 1 hart: no others to start" "$log.text" \
+            || { echo "riscv32-test: $name: other harts on a one-hart machine"; failed=1; return; }
+        ;;
+    esac
     if [ "$name" = disk ]; then
         for want in "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
             "[selftest] disk: blk and blkcheck, twice on one device - every check passed;"; do
@@ -167,6 +189,8 @@ init_boot() {
 
 boot checks "compared by the hart itself (Sstc)"
 boot sbi "compared by the firmware (SBI)" -cpu rv32,sstc=false
+boot smp2 "compared by the hart itself (Sstc)" -smp 2
+boot smp4 "compared by the hart itself (Sstc)" -smp 4
 "$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
 boot disk "compared by the hart itself (Sstc)" -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
 init_boot

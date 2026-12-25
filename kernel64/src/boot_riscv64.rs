@@ -186,6 +186,15 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             threads::init();
             selftest::threads();
             arch::smp::release();
+            // RV32 (k175-rv32-2): the checks of several harts at once -
+            // threads on all of them, wake-ups across, idle harts
+            // without ticks, the last taken offline and back - as on the
+            // PC and i686.
+            #[cfg(target_arch = "riscv32")]
+            {
+                selftest::smp();
+                selftest::shootdown();
+            }
             selftest::wakeups();
             selftest::pressure();
 
