@@ -385,12 +385,22 @@ pub const LONG_US: u64 = 25_000;
 const EACH: usize = 3;
 /// The most windows of each length taken, clean or not (tsc-3).
 const TRIES: usize = 8;
+/// And while no two clean windows of a length agree (`tscrate::
+/// from_agreeing`, small-libc-clock-1), more, up to this many of each:
+/// a host that delays every window a little needs a few more tries to
+/// leave two alone. Up to 16 x 30 ms; a quiet host agrees in the first
+/// three.
+const AGREE_TRIES: usize = 16;
 
 /// What the last calibration kept: windows taken of each length, clean
 /// ones kept of each (short << 32 | long), and their spread in ppm.
 static TRIED: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static SPREAD: AtomicU64 = AtomicU64::new(0);
+/// How closely the windows the PIT's rate came from agreed with another
+/// of their length, in ppm (`tscrate::from_agreeing`); u64::MAX when
+/// none did and the shortest of each was taken.
+static AGREED: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Whether one of the lengths had no clean window at all (night-c2): what
 /// was kept is then every window, spoilt ones too, and the PIT's rate is
 /// only rough.
@@ -398,10 +408,12 @@ static ROUGH: AtomicBool = AtomicBool::new(false);
 
 /// (windows taken of each length, clean short ones kept, clean long ones
 /// kept, the spread of the kept ones' rates in ppm, whether a length had
-/// no clean one): for the boot log.
-pub fn windows_kept() -> (u64, u64, u64, u64, bool) {
+/// no clean one, how closely the windows used agreed - None if none
+/// did): for the boot log.
+pub fn windows_kept() -> (u64, u64, u64, u64, bool, Option<u64>) {
     let kept = KEPT.load(Ordering::Relaxed);
-    (TRIED.load(Ordering::Relaxed), kept >> 32, kept & 0xFFFF_FFFF, SPREAD.load(Ordering::Relaxed), ROUGH.load(Ordering::Relaxed))
+    let agreed = Some(AGREED.load(Ordering::Relaxed)).filter(|&a| a != u64::MAX);
+    (TRIED.load(Ordering::Relaxed), kept >> 32, kept & 0xFFFF_FFFF, SPREAD.load(Ordering::Relaxed), ROUGH.load(Ordering::Relaxed), agreed)
 }
 
 /// How fast the APIC timer and the TSC run, and where that was learnt:
@@ -425,32 +437,50 @@ pub unsafe fn calibrate(cross_check: bool) -> (u64, u64, Source, Option<(u64, u6
             KEPT.store(0, Ordering::Relaxed);
             SPREAD.store(0, Ordering::Relaxed);
             ROUGH.store(false, Ordering::Relaxed);
+            AGREED.store(u64::MAX, Ordering::Relaxed);
             return quick;
         }
     }
     // Windows the vCPU was stopped in, at their start or end, are taken
     // again (tsc-3; `tscrate::Window::clean`), up to TRIES in all of
     // each length; if too few come clean, the best of what there is.
+    // Then (small-libc-clock-1) until two clean ones of each length
+    // agree, up to AGREE_TRIES: kept windows that were all delayed a
+    // little - each clean by its gaps - gave a rate 1673 ppm off.
     let empty = Window { pit_clocks: 0, tsc: 0, apic: 0, start_gap: 0, end_gap: 0, usual: 0, longest: 0 };
-    let (mut short, mut long) = ([empty; TRIES], [empty; TRIES]);
+    let (mut short, mut long) = ([empty; AGREE_TRIES], [empty; AGREE_TRIES]);
+    let (mut kept_short, mut kept_long) = ([empty; AGREE_TRIES], [empty; AGREE_TRIES]);
     let (mut s, mut l, mut taken) = (0, 0, 0);
-    while (s < EACH || l < EACH) && taken < TRIES {
+    loop {
+        let done = if taken >= AGREE_TRIES {
+            true
+        } else if (s < EACH || l < EACH) && taken < TRIES || s == 0 || l == 0 {
+            false
+        } else {
+            let short = tscrate::keep_clean(&short[..taken], &mut kept_short);
+            let long = tscrate::keep_clean(&long[..taken], &mut kept_long);
+            tscrate::from_agreeing(short, long).is_some()
+        };
+        if done {
+            break;
+        }
         short[taken] = window(SHORT_US);
         long[taken] = window(LONG_US);
         s += usize::from(short[taken].clean());
         l += usize::from(long[taken].clean());
         taken += 1;
     }
-    let (short, long) = (&short[..taken], &long[..taken]);
-    let mut kept_short = [empty; TRIES];
-    let mut kept_long = [empty; TRIES];
-    let short = tscrate::keep_clean(short, &mut kept_short);
-    let long = tscrate::keep_clean(long, &mut kept_long);
+    let short = tscrate::keep_clean(&short[..taken], &mut kept_short);
+    let long = tscrate::keep_clean(&long[..taken], &mut kept_long);
     TRIED.store(taken as u64, Ordering::Relaxed);
     ROUGH.store(s == 0 || l == 0, Ordering::Relaxed);
     KEPT.store((short.len() as u64) << 32 | long.len() as u64, Ordering::Relaxed);
     SPREAD.store(tscrate::spread_ppm(short).max(tscrate::spread_ppm(long)), Ordering::Relaxed);
-    let measured = tscrate::from_windows(&short, &long);
+    // Windows that agree if any two of each length do; else, as before,
+    // the shortest of each (and the log says none agreed).
+    let agreeing = tscrate::from_agreeing(short, long);
+    AGREED.store(agreeing.map_or(u64::MAX, |(_, _, agreed)| agreed), Ordering::Relaxed);
+    let measured = agreeing.map(|(bus, tsc, _)| (bus, tsc)).or_else(|| tscrate::from_windows(short, long));
     if let Some((bus, tsc)) = stated_frequencies() {
         return (bus, tsc, Source::Hypervisor, measured);
     }

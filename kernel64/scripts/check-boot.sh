@@ -85,12 +85,25 @@ if [ "$ARCH" = pc ]; then
     # while test64 built beside it). A ruler that disagrees with itself
     # by half cannot say that a rate is a quarter off.
     within=1000
-    # j95-flaky-2: and with only one or two clean windows of a length
-    # nothing confirms them: +1275 ppm with 5+1 kept of 8+8 and +1803
-    # with 3+1, of a rate that was right; every boot of that round with
-    # more was within 1000. 5000 then.
+    # small-libc-clock-1: the rate is taken from windows another of their
+    # length agrees with (to 250 ppm each, so 500 for the two), the kernel
+    # measuring again, up to 16 of each, until two do. That 1000 holds
+    # then: 3+3 kept but 9640 ppm apart gave +1673 at a host load of 16,
+    # from the shortest alone. When none agreed even so, the host stopped
+    # the vCPU in nearly every window: 3000 - still under a rate 0.5% off.
+    # j95-flaky-2: and with only one or two clean windows of a length,
+    # not agreeing, nothing confirms them: +1275 ppm with 5+1 kept of 8+8
+    # and +1803 with 3+1, of a rate that was right; every boot of that
+    # round with more was within 1000. 5000 then. (Two that agree are
+    # what confirms them now: 1000 for those.)
     kept=$(printf '%s' "$rate" | sed -n 's/.*PIT windows kept \([0-9]*\)+\([0-9]*\) of .*/\1 \2/p')
-    for n in $kept; do [ "$n" -lt 3 ] && within=5000; done
+    if printf '%s' "$rate" | grep -q ", none agreeing"; then
+        within=3000
+        for n in $kept; do [ "$n" -lt 3 ] && within=5000; done
+    elif [ -n "$kept" ]; then
+        agreed=$(printf '%s' "$rate" | sed -n 's/.*, agreeing to \([0-9]*\) ppm.*/\1/p')
+        [ -n "$agreed" ] && [ "$agreed" -le 500 ] || fail "the PIT's windows do not say how closely they agreed (at most 500 ppm): $rate"
+    fi
     printf '%s' "$rate" | grep -q "none clean: the PIT's rate is rough" && {
         within=200000
         spread=$(printf '%s' "$rate" | sed -n 's/.*, spread \([0-9]*\) ppm.*/\1/p')
