@@ -3014,7 +3014,11 @@ pub mod channel_flags {
     /// accepted while its bytes fit; WRITABLE is room for a whole
     /// message (DATA_MAX bytes, and a place), so a writer told there is
     /// room is never refused. Messages with handles, or another first
-    /// byte, keep their own place, as on any channel.
+    /// byte, keep their own place, as on any channel. A receive into a
+    /// buffer smaller than a data message (and room for its tag and a
+    /// byte) takes its tag and as many bytes as fit, the rest left first
+    /// for the next receive - by any reader, as a pipe's read is - where
+    /// a plain channel refuses it (BufferTooSmall).
     pub const STREAM: u64 = 1;
     /// Every flag there is.
     pub const KNOWN: u64 = STREAM;

@@ -1245,7 +1245,10 @@ fn receive_serving(
         let mut state = end.shared.state.lock();
         // Someone else holding this end may have taken it meanwhile (and
         // the loan its wake-up came with is given back above).
-        let Some((length, count)) = state.peek(end.end)? else { continue 'receive };
+        // A stream's data message longer than the buffer: as much of it
+        // as fits (pipe-capacity-1, Channel::receive_up_to).
+        let up_to = capacity.min(abi::MESSAGE_MAX) as usize;
+        let Some((length, count)) = state.peek_up_to(end.end, up_to)? else { continue 'receive };
         if length as u64 > capacity || count as u64 > handle_capacity {
             return Err(Error::BufferTooSmall);
         }
@@ -1264,7 +1267,7 @@ fn receive_serving(
             return Err(Error::TooManyHandles);
         }
         // Nothing can fail now: take the message, install its handles.
-        let message = state.receive(end.end).expect("peeked");
+        let message = state.receive_up_to(end.end, up_to).expect("peeked");
         drop(state);
         let (sender, client) = (message.priority, message.client);
         end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);

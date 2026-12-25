@@ -81,6 +81,14 @@ impl Charge {
         self.count += other.count;
         other.count = 0; // given back with this one, not now
     }
+
+    /// `count` of this charge given back now, the rest kept: part of a
+    /// message delivered, the rest still waiting (pipe-capacity-1).
+    pub fn give_back(&mut self, count: u64) {
+        let count = count.min(self.count);
+        self.account.uncharge_object(self.kind, count);
+        self.count -= count;
+    }
 }
 
 impl Drop for Charge {

@@ -39,6 +39,13 @@
 //! their sender already, and a joined message is one allocation, not
 //! many. A message already taken by a receiver is no longer in the inbox,
 //! so nothing joins a message being received.
+//!
+//! A stream's reader takes what it asks for: a receive into a buffer
+//! smaller than the data message waiting takes its tag and as many bytes
+//! as fit, and the rest waits first, its tag in front again
+//! (`receive_up_to`). A message may hold several writes now, and a pipe
+//! may have several readers in several programs; each must get what it
+//! asked for and leave the rest to the others, as POSIX's pipe does.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -207,6 +214,50 @@ impl<H> Channel<H> {
 
     pub fn receive(&mut self, end: usize) -> Option<Message<H>> {
         self.inbox[end].pop_front()
+    }
+
+    /// What a receive into `capacity` bytes would take at `end`: as
+    /// `peek`, but on a stream channel a data message longer than the
+    /// buffer is taken in part (`receive_up_to`) - its tag and as many of
+    /// its bytes as fit - rather than refused as too big.
+    pub fn peek_up_to(&self, end: usize, capacity: usize) -> Result<Option<(usize, usize)>, Error> {
+        Ok(self.peek(end)?.map(|(length, count)| match self.splits(end, capacity) {
+            true => (capacity, count),
+            false => (length, count),
+        }))
+    }
+
+    /// The next message for `end`, or - on a stream channel, a data
+    /// message longer than `capacity` - its first part: its tag and
+    /// `capacity - 1` of its bytes, the rest left first in the inbox, its
+    /// tag in front again (pipe-capacity-1). A pipe's reader takes what
+    /// it asks for and no more, as POSIX's read does: with a small write
+    /// joined to the last message, a message may hold several writes,
+    /// and a reader that took all of it into its own memory would keep
+    /// from the pipe's other readers what it did not ask for
+    /// (multiprocessing's workers each read one task from one pipe).
+    /// The part is charged to nobody now: its bytes are delivered.
+    pub fn receive_up_to(&mut self, end: usize, capacity: usize) -> Option<Message<H>> {
+        if !self.splits(end, capacity) {
+            return self.receive(end);
+        }
+        let front = self.inbox[end].front_mut()?;
+        let part = front.data[..capacity].to_vec();
+        front.data.drain(1..capacity);
+        if let Some(charge) = front.charge.as_mut() {
+            charge.give_back(capacity as u64 - 1);
+        }
+        Some(Message { data: part, handles: Vec::new(), charge: None, priority: front.priority, client: front.client.clone() })
+    }
+
+    /// Whether the next message for `end` is taken in part by a receive
+    /// into `capacity` bytes: a stream's data message (its tag and bytes,
+    /// no handles) longer than the buffer, which holds the tag and at
+    /// least one byte.
+    fn splits(&self, end: usize, capacity: usize) -> bool {
+        self.stream
+            && capacity >= 2
+            && self.inbox[end].front().is_some_and(|m| m.handles.is_empty() && m.data.len() > capacity)
     }
 
     /// Closes `end`. Returns the messages that were waiting for it, for
@@ -432,6 +483,53 @@ mod tests {
         assert_eq!(mine.objects(Object::MessageBytes), 0, "given back whole when it went");
         assert_eq!(payload(c.receive(1).unwrap()), b"ef", "theirs its own");
         assert_eq!(theirs.objects(Object::MessageBytes), 0);
+    }
+
+    #[test]
+    fn a_stream_reader_takes_what_it_asks_for_and_leaves_the_rest() {
+        use crate::account::{Account, Charge, Object};
+        use alloc::sync::Arc;
+        let account = Arc::new(Account::new(1 << 20));
+        let mut c = Channel::new_stream(4);
+        for task in [b"one|", b"two|"] {
+            let mut m = data(task);
+            m.charge = Charge::take(&account, Object::MessageBytes, m.data.len() as u64);
+            c.send(0, m).ok().unwrap();
+        }
+        assert_eq!(account.objects(Object::MessageBytes), 10);
+        // Two tasks in one message; a reader asking for one takes one.
+        assert_eq!(c.peek_up_to(1, 5), Ok(Some((5, 0))), "the tag and four bytes");
+        assert_eq!(payload(c.receive_up_to(1, 5).unwrap()), b"one|");
+        assert_eq!(account.objects(Object::MessageBytes), 6, "the part delivered given back");
+        assert_eq!(c.peek(1), Ok(Some((5, 0))), "the rest, its tag in front again");
+        assert_eq!(c.queued_bytes(1), 4);
+        assert_eq!(c.peek_up_to(1, 100), Ok(Some((5, 0))), "a big enough buffer takes it whole");
+        assert_eq!(payload(c.receive_up_to(1, 100).unwrap()), b"two|");
+        assert_eq!(account.objects(Object::MessageBytes), 0, "all given back");
+        assert!(c.receive_up_to(1, 5).is_none());
+    }
+
+    #[test]
+    fn only_a_streams_data_is_taken_in_part() {
+        // A plain channel: the whole message's size, for the caller's
+        // BufferTooSmall, and the whole message.
+        let mut c = Channel::new(4);
+        c.send(0, data(b"abcdef")).ok().unwrap();
+        assert_eq!(c.peek_up_to(1, 3), Ok(Some((7, 0))));
+        assert_eq!(payload(c.receive_up_to(1, 3).unwrap()), b"abcdef");
+        // A stream: not a message with handles, and not into a buffer
+        // with no room for a byte after the tag.
+        let mut c = Channel::new_stream(4);
+        let mut carrying = data(b"abcdef");
+        carrying.handles.push(1);
+        c.send(0, carrying).ok().unwrap();
+        assert_eq!(c.peek_up_to(1, 3), Ok(Some((7, 1))));
+        assert_eq!(c.receive_up_to(1, 3).unwrap().data.len(), 7);
+        c.send(0, data(b"abcdef")).ok().unwrap();
+        assert_eq!(c.peek_up_to(1, 1), Ok(Some((7, 0))), "a buffer of one byte: too small, nothing taken");
+        assert_eq!(c.peek_up_to(1, 2), Ok(Some((2, 0))));
+        assert_eq!(payload(c.receive_up_to(1, 2).unwrap()), b"a");
+        assert_eq!(payload(c.receive(1).unwrap()), b"bcdef");
     }
 
     #[test]
