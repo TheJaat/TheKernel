@@ -399,6 +399,30 @@ pub fn bridge_above(config: &mut impl ConfigSpace, bus: u8) -> Option<Address> {
     None
 }
 
+/// The last bus behind root bus `root`'s bridges, as firmware numbered
+/// them (k171-3: pseries's SLOF numbers the bridges behind its host
+/// bridge, and a scan of the root bus alone missed what is behind them):
+/// the highest subordinate bus of a bridge on `root` whose numbers make
+/// sense - its primary bus `root`, its secondary past `root`, its
+/// subordinate not before its secondary - up to `limit`. `root` if
+/// there is none, or none is numbered yet.
+pub fn last_bus_behind(config: &mut impl ConfigSpace, root: u8, limit: u8) -> u8 {
+    let mut last = root;
+    for device in 0..32u8 {
+        for address in functions(config, root, device) {
+            if config.read8(address, HEADER_TYPE) & 0x7F != 1 {
+                continue;
+            }
+            let buses = config.read32(address, BRIDGE_BUSES);
+            let (primary, secondary, subordinate) = (buses as u8, (buses >> 8) as u8, (buses >> 16) as u8);
+            if primary == root && secondary > root && subordinate >= secondary {
+                last = last.max(subordinate.min(limit));
+            }
+        }
+    }
+    last
+}
+
 /// Bridges a pin is followed up through, at most: a chain longer than
 /// this is a loop in what the bridges say.
 pub const BRIDGES_MAX: u8 = 8;
@@ -1699,6 +1723,31 @@ mod tests {
     fn walk(bus: &mut Bus, target: Address) -> Result<Source, &'static str> {
         let devices = scan(bus);
         interrupt_source(bus, &devices, target, 0)
+    }
+
+    #[test]
+    fn the_buses_behind_numbered_bridges() {
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 0, 0), function(0x1AF4, 0x1001, 0x01_00_00, false));
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 0, "no bridge");
+        // Two bridges on the root bus, one with another behind it.
+        bus.0.insert(at(0, 2, 0), numbered_bridge(0, 1, 2, None));
+        bus.0.insert(at(1, 0, 0), numbered_bridge(1, 2, 2, None));
+        bus.0.insert(at(0, 3, 0), numbered_bridge(0, 3, 3, None));
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 3);
+        assert_eq!(last_bus_behind(&mut bus, 0, 2), 2, "no further than the host bridge's buses");
+        // One not numbered (as firmware may leave it), one numbered
+        // backwards, one whose primary is another bus: none counts.
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 1, 0), numbered_bridge(0, 0, 0, None));
+        bus.0.insert(at(0, 2, 0), numbered_bridge(0, 5, 4, None));
+        bus.0.insert(at(0, 3, 0), numbered_bridge(7, 8, 9, None));
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 0);
+        // A root bus that is not 0.
+        let mut bus = Bus::default();
+        bus.0.insert(at(4, 1, 0), numbered_bridge(4, 5, 6, None));
+        assert_eq!(last_bus_behind(&mut bus, 4, 255), 6);
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 0);
     }
 
     #[test]

@@ -351,11 +351,13 @@ impl ConfigSpace for Config {
     }
 }
 
-/// The functions on the bridge's first bus. (QEMU's spapr puts its
-/// devices there; a bridge behind it is not followed yet.)
+/// The functions on the bridge's first bus, and (k171-3) on the buses
+/// behind the PCI-to-PCI bridges there, as SLOF numbered them.
 pub fn scan(config: &mut Config) -> Vec<Device> {
     let Some(bridge) = bridge().filter(|_| present()) else { return Vec::new() };
-    pci::scan_buses(config, bridge.buses.0..=bridge.buses.0)
+    let root = bridge.buses.0;
+    let last = pci::last_bus_behind(config, root, bridge.buses.1.max(root));
+    pci::scan_buses(config, root..=last)
 }
 
 /// The CPU's address for a BAR at `pci` on the bus, if a memory window

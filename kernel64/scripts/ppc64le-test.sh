@@ -37,6 +37,9 @@
 #             program on PowerPC64's libc) run from it, and `cmem`, the C
 #             library's strings and memory checks. Then QEMU is stopped:
 #             nothing in the system switches it off.
+#   bridge    (k171-3, with DISK) the disk behind a PCI-to-PCI bridge on
+#             bus 1, as SLOF numbers it: found, its MSI-X messages given,
+#             blk drives it and fs mounts it.
 set -eu
 
 ELF=$1
@@ -229,6 +232,44 @@ init_boot() {
     echo "ppc64le-test: init passed"
 }
 init_boot
+
+bridge_boot() {
+    log=$OUT/bridge.log
+    rm -f "$log" "$log.text"
+    cp "$DISK" "$OUT/bridge.img"
+    timeout -k 10 600 "$QEMU" -M pseries -cpu power9 -m 512M -smp 2 -nographic -nodefaults -serial mon:stdio -no-reboot \
+        -device pci-bridge,id=b1,chassis_nr=1,addr=2 -drive file="$OUT/bridge.img",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0,bus=b1,addr=3 \
+        -kernel "$ELF" < /dev/null > "$log" 2>&1 &
+    qemu=$!
+    waited=0
+    until grep -aqF "[fs] ready: TaajFS on the disk" "$log" 2>/dev/null || [ $waited -ge 400 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    rm -f "$OUT/bridge.img"
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "[pci] 00:02.0 1b36:0001 class 06.04.00" \
+        "[pci] 01:03.0 1af4:1001 class 01.00.00" \
+        "[pci] 01:03.0: MSI-X entry 0 is XICS source" \
+        "[blk] virtio disk at 01:03.0, the modern interface" \
+        "[fs] ready: TaajFS on the disk"; do
+        grep -qF "$want" "$log.text" || { echo "ppc64le-test: bridge: missing: $want - see $log"; failed=1; return; }
+    done
+    for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do
+        if grep -qF "$bad" "$log.text"; then
+            echo "ppc64le-test: bridge: the kernel says \"$bad\" - see $log"
+            failed=1
+            return
+        fi
+    done
+    echo "ppc64le-test: bridge passed"
+}
+if [ -n "$DISK" ]; then
+    bridge_boot
+fi
 
 if [ $failed -ne 0 ]; then
     exit 1
