@@ -12,6 +12,19 @@
 # DISK holds `sharp` (a window that draws at its monitor's scale and
 # takes dropped files) and /k232/note.txt.
 #
+# The first is doubled by its dpi (desktop-k232-2): a 13.3-inch panel,
+# 294x165 mm, 221 dpi. QEMU's EDID says 100 dpi unless its display
+# front end tells it the monitor's size in mm, as its GTK window does
+# from the host's monitor - and `-display dbus` does when asked over
+# D-Bus (org.qemu.Display1.Console's SetUIInfo: mm, then the size).
+# So QEMU runs with `-display dbus` on a bus of the test's own (a
+# dbus-daemon on a socket beside the log, gone with the test), and a
+# watcher gives output 0 those mm as soon as QEMU is on the bus: the
+# GPU's driver reads them in the EDID, the display works out the dpi
+# and doubles the panel. Without dbus (QEMU built without its module,
+# or no dbus-daemon or gdbus on the host) the panel is doubled by hand,
+# `display scale 2 0`, and the test says so: the rest is the same.
+#
 #   sharp &             at (200, 150) by the cascade: told scale 2, its
 #                       pixels 480x160 for 240x80 of the desktop; the
 #                       screen read back - its stripes one screen pixel
@@ -44,7 +57,8 @@
 #                       not connected): virtio-gpu's display event, read by
 #                       the driver and told the display - the second
 #                       monitor gone, sharp moved to the first, still
-#                       240x80, at its scale 1
+#                       240x80, at its scale 1 (VNC gives QEMU no mm: its
+#                       100 dpi, read again from the new EDID)
 #
 # x86_64 only: the AArch64 machine's ramfb is one screen.
 
@@ -75,7 +89,16 @@ moves() { # COUNT DX DY
 click() { echo "!mouse_button,1 !mouse_button,0"; }
 AMP="spc shift-7 ret"
 
-STEPS="$(keys 'display accel 0') ret see:[display],pointer,acceleration,0"
+# The first output doubled: by its dpi, told over D-Bus; else by hand.
+DBUS=""
+if qemu-system-x86_64 -display help 2>/dev/null | grep -qx dbus && command -v dbus-daemon > /dev/null && command -v gdbus > /dev/null; then
+    DBUS="unix:path=$LOG.bus"
+    STEPS="see~~:221,dpi:,scale,2"
+else
+    echo "  (no -display dbus here: the first monitor doubled by hand, not by its dpi)"
+    STEPS="$(keys 'display scale 2 0') ret see:output,0:,scale,2"
+fi
+STEPS="$STEPS $(keys 'display accel 0') ret see:[display],pointer,acceleration,0"
 STEPS="$STEPS $(keys 'sharp') $AMP see:[sharp],drawn,at,480x160 next:animations,ended !screendump,$LOG.one.ppm,gpu0,0"
 STEPS="$STEPS ctrl-alt-p see:2,monitor(s)"
 # From the middle (640, 360) to sharp's title bar (300, 160), then
@@ -112,13 +135,54 @@ rm -f "$VNC" "$LOG.resize"
 ) &
 watcher=$!
 
+# The bus, and the watcher that gives output 0 its size in mm once
+# QEMU is on it (SetUIInfo: width_mm, height_mm, x, y, width, height).
+DISPLAY_ARGS=""
+bus=""
+told=""
+rm -f "$LOG.bus" "$LOG.uiinfo"
+if [ -n "$DBUS" ]; then
+    printf '%s\n' '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">' \
+        "<busconfig><type>session</type><listen>$DBUS</listen><auth>EXTERNAL</auth>" \
+        '<policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>' > "$LOG.bus.conf"
+    bus=$(dbus-daemon --config-file="$LOG.bus.conf" --fork --print-pid) || fail "dbus-daemon did not start"
+    # The bus answers before QEMU is started on it: a bus that takes
+    # connections but sends nothing back (a policy with no receive rule:
+    # this test's first boot) makes QEMU wait 25 s and quit.
+    DBUS_SESSION_BUS_ADDRESS=$DBUS timeout 10 gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
+        -m org.freedesktop.DBus.GetId > /dev/null 2>&1 || { kill "$bus"; fail "the test's own D-Bus does not answer"; }
+    DISPLAY_ARGS="-display dbus,addr=$DBUS"
+    (
+        ticks=0
+        until DBUS_SESSION_BUS_ADDRESS=$DBUS gdbus call --session -d org.qemu -o /org/qemu/Display1/Console_0 \
+            -m org.qemu.Display1.Console.SetUIInfo 294 165 0 0 2560 1440 > "$LOG.uiinfo" 2>&1; do
+            ticks=$((ticks + 1))
+            [ $ticks -ge 300 ] && exit 1
+            sleep 0.1
+        done
+    ) &
+    told=$!
+fi
+
 echo "Booting with a GPU of two outputs: a scale per monitor, sharp windows, a monitor taken away, a file dropped (log: $LOG)..."
 DISK="$DISK" SMP=2 KEYS="$STEPS" \
-    QEMU_ARGS="-vga none -device virtio-gpu-pci,id=gpu0,max_outputs=2,xres=2560,yres=1440 -vnc unix:$VNC" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 150
-kill $watcher 2>/dev/null
-wait $watcher 2>/dev/null
+    QEMU_ARGS="-vga none -device virtio-gpu-pci,id=gpu0,max_outputs=2,xres=2560,yres=1440 -vnc unix:$VNC $DISPLAY_ARGS" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 150
+kill $watcher $told 2>/dev/null
+wait $watcher $told 2>/dev/null
+[ -n "$bus" ] && kill "$bus" 2>/dev/null
+rm -f "$LOG.bus" "$LOG.bus.conf"
 
 said '\[display\] a screen of many pixels: the desktop is 1280x720, each of its pixels 2x2' "the 2560x1440 output was not doubled"
+# Its dpi (desktop-k232-2): the EDID's mm read by the driver, the dpi
+# worked out by the display - or, without dbus, the scale by hand.
+if [ -n "$DBUS" ]; then
+    grep -qx '()' "$LOG.uiinfo" 2>/dev/null || fail "QEMU was not given the monitor's size over D-Bus: $(cat "$LOG.uiinfo" 2>/dev/null)"
+    said "\\[gpu\\] output 0's monitor is 294x165 mm" "the GPU's driver did not read the monitor's size in its EDID"
+    said '\[display\] output 0: 2560x1440, 294x165 mm, 221 dpi: scale 2' "the 2560x1440 panel of 221 dpi was not doubled by its dpi"
+    grep -aoE '\[(gpu|display)\] output 0(.s monitor is|: 2560x1440).*' "$LOG" | head -4 | sed 's/^/  /'
+else
+    said '\[display\] output 0: scale 2' "display scale 2 0 was not taken"
+fi
 # Scale 2 told, its pixels twice the window's size.
 said '\[display\] window [0-9]+ draws at any scale' "sharp did not say it draws at any scale"
 said '\[display\] window [0-9]+ on output 0: its scale 1 -> 2' "sharp, on the doubled monitor, was not given its scale"
@@ -201,6 +265,9 @@ said "\\[display\\] the GPU's outputs changed: 0 1920x1080 1 none" "the display 
 said '\[display\] 1 monitor\(s\): 1920x1080 at 0 \(scale 1\), one desktop 1920x1080' "the desktop was not laid out on the one monitor left"
 said "\\[display\\] window $sharp moved to output 0 at \\([0-9]+, [0-9]+\\), still 240x80" "sharp was not moved off the monitor taken away"
 said "\\[display\\] window $sharp on output 0: its scale 2 -> 1" "sharp was not given the scale of the monitor it was moved to"
+# The new monitor's EDID read again: VNC gives QEMU no mm, so 100 dpi.
+said "\\[gpu\\] output 0's monitor is 487x274 mm" "the GPU's driver did not read the new monitor's EDID"
+said '\[display\] output 0: 1920x1080, 487x274 mm, 100 dpi: scale 1' "the new monitor's scale was not its dpi's"
 grep -aq 'panicked\|PANIC' "$LOG" && fail "something panicked"
 grep -aoE '\[display\] (window [0-9]+ (on output|moved to output|opened on output)|output 1:|dropped the file).*' "$LOG" | sed 's/^/  /'
 exit 0
