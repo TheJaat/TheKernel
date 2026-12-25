@@ -105,19 +105,19 @@ logged both '^\[usb\] port [0-9]+\.1\.7: keyboard \(0627:0001, [a-zA-Z ]+\) read
 counted both 12 '^\[usb\] port [0-9]+\.1\.[1-6]: mouse \(0627:0001, [a-zA-Z ]+\) ready$' "the six mice were not all driven, twice"
 not both 'more (devices|sticks|keyboards)' "a device found no place"
 # The serial adapter (a real PC's log comes out of one): the log, on it.
-logged both '^\[usbserial\] port 1[0-9][0-9]\.2: FTDI adapter \(0403:6001\) - the system log' "the second controller's serial adapter was not driven"
+logged both '^\[usbserial\] port 5[0-9]\.2: FTDI adapter \(0403:6001\) - the system log' "the second controller's serial adapter was not driven"
 grep -aq "TheTaaJ's system log follows" "$LOG.line" || fail "$LOG.line: the second controller's serial adapter did not send the log"
 grep -aq '^after the first' "$LOG.line" || fail "$LOG.line: the adapter stopped when the other controller's driver was started again"
 # The network adapter: served once, kept when the other controller's
 # driver was started again, and back after its own was.
-logged both '^\[usbnet\] port 1[0-9][0-9]\.3: CDC-ECM adapter \(0525:a4a2\), address 52:54:00:12:34:59 - served as nic\.usb$' "the second controller's network adapter was not served"
-counted both 1 '^\[usbnet\] port 1[0-9][0-9]\.3: usb started again$' "the network adapter was not let go once, by its own controller's driver"
-logged both '^\[usbnet\] port 1[0-9][0-9]\.3: the same adapter, back$' "the network adapter was not served again"
+logged both '^\[usbnet\] port 5[0-9]\.3: CDC-ECM adapter \(0525:a4a2\), address 52:54:00:12:34:59 - served as nic\.usb$' "the second controller's network adapter was not served"
+counted both 1 '^\[usbnet\] port 5[0-9]\.3: usb started again$' "the network adapter was not let go once, by its own controller's driver"
+logged both '^\[usbnet\] port 5[0-9]\.3: the same adapter, back$' "the network adapter was not served again"
 # Each driver started again: only its own devices went, and came back.
 logged both '^after the first$' "the second controller's keyboard did not type after the first's driver was started again"
 logged both '^after the second$' "the keyboard did not type after its own driver was started again"
-counted both 2 '^\[usbstorage\] port [0-9]{1,2}: disk .* ready$' "the first controller's stick was not started twice: at the start, and after its driver"
-counted both 2 '^\[usbstorage\] port 1[0-9][0-9]: disk .* ready$' "the second controller's stick was not started twice: at the start, and after its driver"
+counted both 2 '^\[usbstorage\] port [1-9]: disk .* ready$' "the first controller's stick was not started twice: at the start, and after its driver"
+counted both 2 '^\[usbstorage\] port 5[0-9]: disk .* ready$' "the second controller's stick was not started twice: at the start, and after its driver"
 logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk and usb\.disk\.look$' "no stick was served as usb.disk"
 logged both '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk\.2\.look$' "no stick was served as usb.disk.2"
 not both '^\[init\] usb(hid|storage|serial|net) ended' "a class driver ended with a controller's"
@@ -131,7 +131,8 @@ logged both "^\[power\] USB selective suspend: .* \(sent to the second controlle
 # since the first controller's driver says it again at each minute's
 # policy and after its restart.
 # usb's own lines number each controller's ports from 1 - only the
-# class drivers' are moved up by 100 for the second (K76), and a first
+# class drivers' are moved up, by 50 for the second (K76; 100 until K76
+# step 2, which made room for four controllers), and a first
 # version of this check looked for 1xx in usb's (k83-usb-two-1's bug 1).
 # The reader is the machine's one device nobody drives, so its port is
 # read from its line, and that port must be suspended.
@@ -144,9 +145,9 @@ counted silent 2 '^\[usbstorage\] port [0-9]+: served as usb\.disk and' "the sti
 
 SECTORS=$(($(stat -c %s "$LOG.system.img") / 512))
 counted system 2 "^disk: $SECTORS sectors of 512 bytes" "the system's disk is not the stick started from, before and after usbstorage was started again"
-counted system 2 "^\\[usbstorage\\] port 1[0-9][0-9]: the system's disk" "the second controller's stick was not chosen, twice"
-not system "^\\[usbstorage\\] port [0-9]{1,2}: the system's disk" "the first controller's stick was taken for the system's"
-counted system 2 '^\[usbstorage\] port [0-9]{1,2}: served as usb\.disk and' "the other stick was not served as usb.disk, twice"
+counted system 2 "^\\[usbstorage\\] port 5[0-9]: the system's disk" "the second controller's stick was not chosen, twice"
+not system "^\\[usbstorage\\] port [1-9]: the system's disk" "the first controller's stick was taken for the system's"
+counted system 2 '^\[usbstorage\] port [1-9]: served as usb\.disk and' "the other stick was not served as usb.disk, twice"
 logged system '^\[init\] usbstorage ended with code -1001 - restarting it$' "usbstorage was not started again"
 logged system '^kept$' "a file written to the system's stick was not there after usbstorage was started again"
 rm -f "$LOG".*.img "$LOG.blank"
