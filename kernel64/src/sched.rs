@@ -798,6 +798,18 @@ pub trait IdleCpu {
     /// A point at which an interrupt is taken, if they are let in. Nothing
     /// on a CPU, where that may be anywhere; the host tests interrupt here.
     fn between(&mut self) {}
+    /// How long to poll before halting, in ns (K252, k252-wake-1): 0 for
+    /// no poll - the default, and always where a halt is cheap to wake
+    /// (a real PC, AArch64). The mechanism keeps the window, grows and
+    /// shrinks it (`kernel64::idle::next_poll_limit`), and notes when
+    /// this idle began, for that.
+    fn poll_window_ns(&mut self) -> u64 {
+        0
+    }
+    /// Spins, interrupts on, until `done` says so or `window_ns` have
+    /// passed (`pause` between looks). Called only with a window from
+    /// `poll_window_ns`.
+    fn spin(&mut self, _window_ns: u64, _done: &dyn Fn() -> bool) {}
 }
 
 /// A value on a cache line of its own (64 bytes, both CPUs' line size):
@@ -836,15 +848,21 @@ pub struct Scheduler {
     /// Counts every thread that joins a queue: among equally important
     /// threads, the one that joined first is taken first, whichever
     /// CPU's queue it waits in.
-    joined: AtomicU64,
+    ///
+    /// This and the three below are written by every CPU - at wake-ups,
+    /// offers and switches - so each is on a line of its own (K252,
+    /// k252-wake-2). Beside `cpus` and `count`, which every look at the
+    /// policy reads, each such write made every other CPU's next look
+    /// miss in its cache: false sharing on the whole way of a wake-up.
+    joined: OwnLine<AtomicU64>,
     /// The last `reference` found (K99): what a thread that becomes
     /// runnable is placed by when no fair thread is runnable anywhere.
-    reference: AtomicU64,
+    reference: OwnLine<AtomicU64>,
     /// The CPUs that must be interrupted, one bit each: idling CPUs
     /// that were offered a thread by another CPU and cannot know it.
     /// The policy cannot interrupt anyone; the caller collects this
     /// with `take_pokes` and does.
-    pokes: AtomicCpuSet,
+    pokes: OwnLine<AtomicCpuSet>,
     /// The CPUs whose queue has a thread waiting: `head` not EMPTY (K258,
     /// scale-2). Kept by `publish`, under the queue's lock, so it follows
     /// `head`. A CPU choosing looks into the queues named here, not into
@@ -852,7 +870,7 @@ pub struct Scheduler {
     /// where the scan read a line of every CPU's at every switch (scale-1:
     /// a yield 1.2 ns slower for each CPU there is). Written only when a
     /// queue goes empty or stops being empty - not at every publish.
-    queued: AtomicCpuSet,
+    queued: OwnLine<AtomicCpuSet>,
     /// Whether any two CPUs share a core (K256): only then does placing
     /// a thread look at a CPU's siblings.
     smt: AtomicBool,
@@ -948,10 +966,10 @@ impl Scheduler {
             cpus: (0..MAX_CPUS).map(|_| Cpu::new()).collect(),
             count: AtomicUsize::new(0),
             threads: SpinLock::new(BTreeMap::new()),
-            joined: AtomicU64::new(0),
-            reference: AtomicU64::new(0),
-            pokes: AtomicCpuSet::new(),
-            queued: AtomicCpuSet::new(),
+            joined: OwnLine(AtomicU64::new(0)),
+            reference: OwnLine(AtomicU64::new(0)),
+            pokes: OwnLine(AtomicCpuSet::new()),
+            queued: OwnLine(AtomicCpuSet::new()),
             smt: AtomicBool::new(false),
             numa: AtomicBool::new(false),
             nearer: [const { [const { AtomicU8::new(NO_NODE) }; MAX_NODES] }; MAX_NODES],
@@ -1279,6 +1297,14 @@ impl Scheduler {
         cpu < self.cpu_count() && self.cpus[cpu].idling.load(SeqCst)
     }
 
+    /// Where `cpu`'s record is and how long it is - its lock, its queue,
+    /// what it publishes - for the mechanism to ask the CPU's cache for
+    /// it ahead of a choice (k252-wake-2). Nothing is read.
+    pub fn cpu_record(&self, cpu: usize) -> (*const u8, usize) {
+        let cpu = cpu.min(MAX_CPUS - 1);
+        ((&raw const self.cpus[cpu]).cast(), core::mem::size_of::<Cpu>())
+    }
+
     /// Whether `id` is some CPU's idle thread.
     pub fn is_idle(&self, id: ThreadId) -> bool {
         (0..self.cpu_count()).any(|c| self.cpus[c].idle.load(SeqCst) == id)
@@ -1357,7 +1383,12 @@ impl Scheduler {
         if least == u64::MAX {
             return self.reference.load(SeqCst);
         }
-        self.reference.store(least, SeqCst);
+        // Written only when it moved (k252-wake-2): every wake-up comes
+        // here, from every CPU, and a store of the same value is a write
+        // all the same - the line taken from the CPU that wrote last.
+        if self.reference.load(SeqCst) != least {
+            self.reference.store(least, SeqCst);
+        }
         least
     }
 
@@ -1733,6 +1764,15 @@ impl Scheduler {
             here.between();
         }
         here.between();
+        // A poll before the halt (K252, k252-wake-1): under KVM a halted
+        // CPU costs whoever wakes it an interrupt (a VM exit on both
+        // sides) and the host's wake-up of the vCPU - 30-47 us here. A
+        // CPU that spins on its `reschedule` a while first, saying so in
+        // `polling`, is asked by the write alone (`needing_interrupt`).
+        if self.poll_before_halt(cpu, here) {
+            here.preempt();
+            return;
+        }
         here.disable_interrupts();
         // The mask is an instruction the compiler knows nothing of: the
         // look must not be moved before it. This fence is all that keeps
@@ -1765,6 +1805,51 @@ impl Scheduler {
         // (`polling` was cleared before this look: `needing_interrupt`.)
         if self.reschedule_pending(cpu) {
             here.preempt();
+        }
+    }
+
+    /// The poll before the halt (K252, k252-wake-1), interrupts on: true
+    /// if a request to choose came - the caller chooses, and does not
+    /// halt. False if there was no window, or it ran out, or an
+    /// interrupt ended it (`end_poll`): the masked look and the halt
+    /// follow, as without a poll.
+    ///
+    /// Why no wake-up is lost - the store-buffer pairing of
+    /// `needing_interrupt`, each side SeqCst. The asker stores
+    /// `reschedule`, then loads `polling`, and sends no interrupt only
+    /// if it reads true. This CPU stores `polling` true, then loads
+    /// `reschedule` in the spin; it stores `polling` false - here, when
+    /// the spin ends, or at an interrupt's entry (`end_poll`) - and only
+    /// after that store loads `reschedule` again: below, or in the
+    /// masked look that follows, or in the interrupt's end
+    /// (`preempt_if_needed`). An asker that read `polling` true made its
+    /// store before that clear, so one of those later loads sees it.
+    ///
+    /// Why the interrupt's entry must end the poll: interrupts are on
+    /// while it spins, and an interrupt's end may switch this CPU from
+    /// its idle thread to another. Were `polling` still set then, a CPU
+    /// asking this one to preempt that thread would send nothing, and
+    /// the request would wait for the next tick. Every way off the idle
+    /// thread during the spin is an interrupt, so clearing at the entry
+    /// covers them all.
+    fn poll_before_halt(&self, cpu: usize, here: &mut impl IdleCpu) -> bool {
+        let window = here.poll_window_ns();
+        if window == 0 {
+            return false;
+        }
+        let c = &self.cpus[cpu];
+        c.polling.store(true, SeqCst);
+        here.spin(window, &|| c.reschedule.load(SeqCst) || !c.polling.load(SeqCst));
+        c.polling.store(false, SeqCst);
+        self.reschedule_pending(cpu)
+    }
+
+    /// An interrupt entered on `cpu` (K252, k252-wake-1): a poll before
+    /// the halt is over - see `poll_before_halt`. A load, and a store
+    /// only if it was polling: every interrupt calls this.
+    pub fn end_poll(&self, cpu: usize) {
+        if cpu < MAX_CPUS && self.cpus[cpu].polling.load(SeqCst) {
+            self.cpus[cpu].polling.store(false, SeqCst);
         }
     }
 
@@ -2409,7 +2494,7 @@ impl Scheduler {
             // Work in a queue whose lock was busy: look again soon.
             this.reschedule.store(true, SeqCst);
         }
-        let Some((to, priority, affinity)) = chosen else {
+        let Some((to, priority, affinity, own)) = chosen else {
             if may_stay {
                 l.slice_left = SLICE;
                 self.publish_current(cpu, l);
@@ -2428,6 +2513,16 @@ impl Scheduler {
             return switch.map(|s| (s, from.handle, l.current.handle));
         };
         let to_handle = to.handle;
+        // Taken from this CPU's queue: published now - unless the thread
+        // that gave way goes back into it below, whose `push` publishes
+        // the queue as it ends up (k252-wake-2). Until then, under this
+        // lock, other CPUs see it as it was: a thread there that is not,
+        // which they look for under the lock and do not find - never a
+        // queue that seems empty with a thread in it.
+        let requeue = still_running && !from.idle;
+        if own && !requeue {
+            self.publish(cpu, &l.queue);
+        }
         // The switch comes first: `from` is on no CPU from here on, and
         // only then may it be queued.
         let switch = self.switch_to(cpu, l, to, priority, affinity);
@@ -2618,7 +2713,11 @@ impl Scheduler {
     ///
     /// Of queues with equal keys, the one on the nearest NUMA node when
     /// ACPI's SLIT gave the distances (`closer`), else the lowest CPU.
-    fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
+    ///
+    /// The thread's last field says whether it was taken from this CPU's
+    /// own queue: if so, that queue is not yet published - the caller
+    /// must, before it lets the lock go (`publish`).
+    fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet, bool)>, bool) {
         let count = self.cpu_count();
         // What each other queue has for this CPU, once looked into.
         let mut seen = Seen::new();
@@ -2691,13 +2790,16 @@ impl Scheduler {
                 let (entry, priority) = theirs.queue.take(place);
                 self.publish(c, &theirs.queue);
                 entry.rec.rq.store(cpu, SeqCst); // both locks held
-                return (Some((entry.rec, priority, entry.affinity)), missed);
+                return (Some((entry.rec, priority, entry.affinity, false)), missed);
             }
         }
+        // Not published here (k252-wake-2): the caller does, once it is
+        // done with this queue under the lock still held - a thread that
+        // gave way is put back in it straight after (`requeue`), and two
+        // publishes were twice the stores other CPUs then missed on.
         let taken = own.map(|place| {
             let (entry, priority) = l.queue.take(place);
-            self.publish(cpu, &l.queue);
-            (entry.rec, priority, entry.affinity)
+            (entry.rec, priority, entry.affinity, true)
         });
         (taken, missed)
     }
@@ -4829,6 +4931,143 @@ mod tests {
         assert_eq!((left.to_mask(), polled), (1 << 1, 0));
     }
 
+    /// k252-wake-1: an idle CPU polling before its halt. What happens
+    /// during the spin is `during`'s: another CPU asking it, an
+    /// interrupt, or nothing (the window runs out).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum DuringPoll {
+        Asked,
+        Interrupted,
+        Nothing,
+        /// An interrupt, then CPU 0 asks CPU 1 (after the interrupt's
+        /// entry cleared `polling`, before the masked look).
+        InterruptedThenAsked,
+    }
+
+    struct HaltPollModel<'a> {
+        s: &'a Scheduler,
+        window: u64,
+        during: DuringPoll,
+        enabled: bool,
+        /// Interrupts masked at some point: the look before the halt.
+        masked: bool,
+        spun: bool,
+        /// What CPU 0's ask left to send, and how many it counted as
+        /// told with no interrupt.
+        sent: Option<(CpuSet, u32)>,
+        halted: bool,
+        preempted: bool,
+    }
+
+    impl HaltPollModel<'_> {
+        fn ask_from_0(&mut self) {
+            self.s.ask(1, 0);
+            self.sent = Some(self.s.needing_interrupt(self.s.take_pokes()));
+        }
+    }
+
+    impl IdleCpu for HaltPollModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn disable_interrupts(&mut self) {
+            self.enabled = false;
+            self.masked = true;
+        }
+        fn enable_interrupts(&mut self) {
+            self.enabled = true;
+        }
+        fn stop_ticks(&mut self) {}
+        fn halt(&mut self) {
+            assert!(!self.s.cpus[1].polling.load(SeqCst), "never halted still saying it polls");
+            self.halted = true;
+        }
+        fn preempt(&mut self) {
+            assert!(!self.s.cpus[1].polling.load(SeqCst), "never chooses still saying it polls");
+            self.preempted = self.s.take_reschedule(1);
+        }
+        fn poll_window_ns(&mut self) -> u64 {
+            self.window
+        }
+        fn spin(&mut self, window_ns: u64, done: &dyn Fn() -> bool) {
+            assert!(self.enabled && window_ns == self.window, "spins with interrupts on, for its window");
+            assert!(self.s.cpus[1].polling.load(SeqCst), "says it polls while it spins");
+            self.spun = true;
+            assert!(!done(), "nothing yet");
+            match self.during {
+                DuringPoll::Asked => self.ask_from_0(),
+                // The interrupt's entry (x86's `handle_interrupt`).
+                DuringPoll::Interrupted => self.s.end_poll(1),
+                DuringPoll::InterruptedThenAsked => {
+                    self.s.end_poll(1);
+                    self.ask_from_0();
+                }
+                DuringPoll::Nothing => return, // the window ran out
+            }
+            assert!(done(), "the spin ends on it");
+        }
+    }
+
+    fn halt_poll_round(window: u64, during: DuringPoll) -> HaltPollModel<'static> {
+        let s: &'static Scheduler = Box::leak(Box::new(one_busy_one_idle()));
+        s.take_pokes();
+        let mut m = HaltPollModel { s, window, during, enabled: true, masked: false, spun: false, sent: None, halted: false, preempted: false };
+        s.idle_round(1, &mut m);
+        m
+    }
+
+    #[test]
+    fn a_cpu_polling_before_its_halt_is_asked_with_no_interrupt() {
+        let m = halt_poll_round(50_000, DuringPoll::Asked);
+        let (left, polled) = m.sent.expect("asked during the poll");
+        assert!(left.is_empty() && polled == 1, "no interrupt for the polling CPU, counted as told");
+        assert!(m.spun && m.preempted && !m.halted, "it chose at once, without halting");
+        assert!(!m.masked, "straight from the poll: no masked look, no arming");
+        assert!(!m.s.cpus[1].polling.load(SeqCst));
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_poll_and_asking_then_interrupts() {
+        // The interrupt alone: the poll ends, the masked look finds
+        // nothing, and the CPU halts.
+        let m = halt_poll_round(50_000, DuringPoll::Interrupted);
+        assert!(m.spun && m.halted && !m.preempted);
+        // An ask after the interrupt's entry: polling is over, so the
+        // interrupt is sent - and the CPU, which may have been switched
+        // to another thread by that interrupt's end, hears it. Here it
+        // stayed idle: the request is seen before the halt.
+        let m = halt_poll_round(50_000, DuringPoll::InterruptedThenAsked);
+        assert_eq!(m.sent.map(|(left, polled)| (left.to_mask(), polled)), Some((1 << 1, 0)), "interrupted, not counted as polled");
+        assert!(m.preempted && !m.halted, "the look after the poll found it");
+    }
+
+    #[test]
+    fn a_poll_whose_window_runs_out_halts_as_before() {
+        let m = halt_poll_round(50_000, DuringPoll::Nothing);
+        assert!(m.spun && m.halted && !m.preempted);
+        assert!(!m.s.cpus[1].polling.load(SeqCst));
+        // Asked while halted: the interrupt is sent.
+        m.s.ask(1, 0);
+        assert_eq!(m.s.needing_interrupt(m.s.take_pokes()).0.to_mask(), 1 << 1);
+        // No window (no KVM, AArch64): no spin at all.
+        let m = halt_poll_round(0, DuringPoll::Asked);
+        assert!(!m.spun && m.halted && m.sent.is_none());
+    }
+
+    /// The end of a poll by an interrupt is only a clear of this CPU's
+    /// word, and only when it was set.
+    #[test]
+    fn end_poll_clears_only_its_own_cpu() {
+        let s = one_busy_one_idle();
+        s.set_polling(0, true);
+        s.set_polling(1, true);
+        s.end_poll(1);
+        assert!(s.cpus[0].polling.load(SeqCst) && !s.cpus[1].polling.load(SeqCst));
+        s.end_poll(1);
+        s.end_poll(MAX_CPUS); // out of range: nothing
+        assert!(!s.cpus[1].polling.load(SeqCst));
+    }
+
     /// spawn-6: the idle loop's work ahead runs with interrupts on, a
     /// step at a time, until there is none; and a request to choose that
     /// comes between two steps is answered before the next.
@@ -6141,6 +6380,30 @@ mod tests {
         s.pick_next(0);
         let had = run_ticks(&s, 400);
         assert!(had[&1] < 250, "the sleeper ran {} of 400 ticks on its return", had[&1]);
+    }
+
+    /// The fair class's place in virtual time is kept when no fair thread
+    /// is runnable (K99), for the next one to start there - not at 0,
+    /// owed everything the others ran. k252-wake-2 writes it only when it
+    /// moved: a write left out where it did move would start the next
+    /// thread at 0.
+    #[test]
+    fn a_thread_started_when_none_is_runnable_starts_where_the_last_left_off() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        s.account(0, 10_000_000_000);
+        // Started while 1 runs: at 1's virtual time.
+        s.add_with(2, 0, 0, ANY_CPU);
+        let at = s.rec(2).unwrap().vruntime.load(SeqCst);
+        assert!(at >= s.rec(1).unwrap().vruntime.load(SeqCst) - SLICE_V, "2 started at {at}");
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 2);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), IDLE);
+        // Nobody fair is runnable: 3 starts where they left off.
+        s.add_with(3, 0, 0, ANY_CPU);
+        assert!(s.rec(3).unwrap().vruntime.load(SeqCst) >= at, "a thread started with nobody runnable was owed all the time before");
     }
 
     /// A fair thread that yields gives the CPU to a waiting fair thread

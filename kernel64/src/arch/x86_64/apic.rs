@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use kernel64::acpi::{Polarity, Trigger};
+use kernel64::smp::Padded;
 
 use super::pit;
 
@@ -231,7 +232,10 @@ pub fn end_of_interrupt() {
 /// register is a VM exit - about 10,400 cycles (3.6 us) on this PC's
 /// nested KVM, measured in the sched-28 journal - and every interrupt
 /// paid one: each tick, each device interrupt, each cross-CPU poke.
-static PV_EOI: [AtomicU32; kernel64::smp::MAX_CPUS] = [const { AtomicU32::new(0) }; kernel64::smp::MAX_CPUS];
+/// Each word on a cache line of its own (k252-wake-2): KVM sets a CPU's
+/// as it injects, and the CPU clears it at the end - sixteen CPUs' words
+/// to a line, each such write took the line from the others.
+static PV_EOI: [Padded<AtomicU32>; kernel64::smp::MAX_CPUS] = [const { Padded::new(AtomicU32::new(0)) }; kernel64::smp::MAX_CPUS];
 /// Bit 0 of a CPU's word: KVM injected an interrupt whose end may be
 /// this bit cleared.
 const PV_EOI_PENDING: u32 = 1;
@@ -250,6 +254,20 @@ fn kvm_has_pv_eoi() -> bool {
     };
     let top = ask(0x4000_0000);
     hypervisor::has_pv_eoi(ask(1).ecx, top, ask(hypervisor::KVM_FEATURES_LEAF))
+}
+
+/// Whether this kernel runs under KVM, and whether KVM says each vCPU
+/// has a host CPU of its own (K252, k252-wake-1): the idle loop polls
+/// before halting only with both, by default (`threads::decide_halt_poll`).
+pub fn under_kvm() -> (bool, bool) {
+    use core::arch::x86_64::__cpuid;
+    use kernel64::hypervisor::{self, Answer};
+    let ask = |leaf| {
+        let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU
+        Answer { eax: r.eax, ebx: r.ebx, ecx: r.ecx, edx: r.edx }
+    };
+    let (ecx, top) = (ask(1).ecx, ask(0x4000_0000));
+    (hypervisor::is_kvm(ecx, top), hypervisor::kvm_dedicated(ecx, top, ask(hypervisor::KVM_FEATURES_LEAF)))
 }
 
 /// Gives KVM this CPU's word, where KVM offers it: from `enable_local`,

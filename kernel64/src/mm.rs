@@ -788,7 +788,10 @@ static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
 /// meanwhile - growing maps at the end, past the tail, so the two never
 /// meet; if it did grow, the tail stays a hole in the heap's addresses.
 pub fn trim_heap() -> usize {
-    if !TRIM_WANTED.swap(false, Ordering::Relaxed) {
+    // Read first, and swapped only when set (k252-wake-2): this runs at
+    // the end of every system call on every CPU, and the swap was a
+    // write to one line they all share - the next CPU's end missed it.
+    if !TRIM_WANTED.load(Ordering::Relaxed) || !TRIM_WANTED.swap(false, Ordering::Relaxed) {
         return 0;
     }
     // The CPUs' small blocks (K200) back to the heap first: one kept at

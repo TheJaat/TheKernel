@@ -303,13 +303,14 @@ pub fn wakeups() {
     times.sort_unstable();
     let (median, slowest) = (times[ROUNDS / 2], times[ROUNDS - 1]);
     let told = interrupts::pokes() - pokes;
-    // Of those, the CPUs asleep in MWAIT that the asking itself woke
-    // (mwait-poll-1): told, with no interrupt. Said apart, only when
+    // Of those, the CPUs asleep in MWAIT (mwait-poll-1) or polling
+    // before a halt (k252-wake-1) that the asking itself woke: told,
+    // with no interrupt. Said apart, only when
     // there were any, so the line below (read by check-boot.sh and
     // aarch64-test.sh) stays as it was.
     let by_line = interrupts::polled_count() - polled;
     if by_line > 0 {
-        kprintln!("[selftest] wake-ups: {by_line} of the CPUs told were asleep in mwait and woken by the asking, with no interrupt (mwait-poll-1)");
+        kprintln!("[selftest] wake-ups: {by_line} of the CPUs told were asleep in mwait or polling, and woken by the asking with no interrupt (mwait-poll-1, k252-wake-1)");
     }
     // What is required is that the interrupts were sent and taken,
     // about one for each wake-up. The time is reported and not judged:

@@ -79,7 +79,9 @@ struct Key {
 
 /// The current process's own `address`.
 fn private_key(address: u64) -> Result<Key, Error> {
-    let pid = process::current().ok_or(Error::InvalidArgument)?.pid;
+    // The number by a borrow, not a clone of the process's `Arc` - whose
+    // count every thread's CPU writes (k252-wake-2).
+    let pid = crate::threads::with_current_process(|process| process.map(|process| process.pid)).ok_or(Error::InvalidArgument)?;
     Ok(Key { space: pid, at: address, object: None })
 }
 
@@ -175,7 +177,7 @@ pub fn wake_here(address: u64, count: u64) -> Result<u64, Error> {
     if !address.is_multiple_of(4) {
         return Err(Error::InvalidArgument);
     }
-    let pid = process::current().ok_or(Error::InvalidArgument)?.pid;
+    let pid = crate::threads::with_current_process(|process| process.map(|process| process.pid)).ok_or(Error::InvalidArgument)?;
     Ok(wake(pid, address, count))
 }
 

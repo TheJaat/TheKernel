@@ -1519,6 +1519,7 @@ pub fn ioports_enable(handle: Handle) -> Result<u64, Error> {
     if !map.allow(ports.clone()) {
         return Err(Error::InvalidArgument);
     }
+    process.granted_io_ports();
     // This process is running: load the change now, not at the next switch.
     arch::set_io_bitmap(&map);
     drop(map);

@@ -186,7 +186,10 @@ pub enum Change {
 /// The table as `TABLE::try_read` gives it, and its version.
 pub type Reading = ([Entry; abi::perf::ENTRIES_MAX], usize, usize, u64);
 
-/// One CPU's row.
+/// One CPU's row, on lines of its own (k252-wake-2): 72 bytes, each
+/// CPU's shared lines with its neighbours', and `busy`, added to at
+/// every switch, made the next CPU's switch miss.
+#[repr(align(64))]
 struct Cpu {
     /// Busy nanoseconds since boot: the idle thread's time not counted.
     busy: AtomicU64,
@@ -364,6 +367,14 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    /// k252-wake-2: each CPU's row starts a cache line, and no two share
+    /// one - every switch adds to its CPU's `busy`.
+    #[test]
+    fn each_cpus_row_is_on_lines_of_its_own() {
+        assert_eq!(core::mem::align_of::<Cpu>(), 64);
+        assert_eq!(core::mem::size_of::<Cpu>() % 64, 0);
+    }
 
     fn e(mhz: u32, ratio: u32, latency_us: u32) -> Entry {
         Entry { mhz, control: ratio << 8, latency_us, power_mw: 0 }
