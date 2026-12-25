@@ -27,7 +27,8 @@
 #           typed and answered, then `poweroff`, which must end QEMU
 #   jit     (ports-32-jit-1) the disk boot on a CPU with NX (qemu32,+nx):
 #           the kernel's jit check with W^X refused by the tables;
-#           jitcheck, jitdeny and `ipcbench ways` typed at the shell
+#           jitcheck, jitdeny and `with programs ipcbench ways` typed at
+#           the shell
 #   panic   (k175-7) two CPUs, `panic`: the kernel panics on purpose
 #           after the checks of several CPUs (the other CPU sent its
 #           stopping NMI) - the panic's line and a backtrace through ebp's 4-byte
@@ -243,8 +244,9 @@ disk_boot() {
 # check now finds a program's page writable and runnable refused by the
 # tables; then, typed at the shell, jitcheck (code made at run time with
 # the jit handle - jit-test.sh's checks), jitdeny (refused without it)
-# and `ipcbench ways` (K251's register messages through the argument
-# block, the same answers as through memory), and `poweroff`.
+# and `with programs ipcbench ways` (K251's register messages through
+# the argument block, the same answers as through memory), and
+# `poweroff`.
 jit_boot() {
     log=$OUT/jit.log
     rm -f "$log" "$log.text"
@@ -266,7 +268,7 @@ jit_boot() {
     sleep 2
     type_and_wait 'jitcheck' '^jitcheck: [0-9]* checks\|"jitcheck" exited' 90
     type_and_wait 'jitdeny' '^jitdeny: [0-9]* checks\|"jitdeny" exited' 90
-    type_and_wait 'ipcbench ways' '"ipcbench" exited' 180
+    type_and_wait 'with programs ipcbench ways' '^ipcbench: a request with a handle\|^ipcbench: the two ways differ\|^ipcbench: could not' 240
     printf 'poweroff\r' >&3 2>/dev/null || true
     waited=0
     while kill -0 $qemu 2>/dev/null && [ $waited -lt 60 ]; do
@@ -286,7 +288,7 @@ jit_boot() {
         "jitcheck: write-and-run, shared memory and files refused" \
         "jitdeny: without the jit handle every PROT_EXEC is refused, and nothing runs" \
         "ipcbench: register messages gave the same answers as messages in memory, 0 to 32 bytes" \
-        '"ipcbench" exited with code 0'; do
+        "ipcbench: a request with a handle to a server waiting in its receive and to one not yet"; do
         grep -qF "$want" "$log.text" || { echo "i686-test: jit: missing: $want - see $log"; failed=1; return; }
     done
     grep -qE '^jitcheck: [0-9]+ checks, all passed$' "$log.text" || { echo "i686-test: jit: jitcheck did not pass - see $log"; failed=1; return; }
