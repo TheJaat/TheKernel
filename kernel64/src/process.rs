@@ -900,6 +900,12 @@ pub fn map_ports(ports: core::ops::Range<u32>) -> Result<u64, Error> {
 /// memory's here.
 pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
+    unmap_memory_of(&process, start)
+}
+
+/// MEMORY_UNMAP's work, in `process` - the current one, or one a
+/// debugger gives back memory of (op::FREE, k262-4).
+fn unmap_memory_of(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
     // The region is marked as leaving, not removed, and the mappings'
     // lock let go (K?-long-unmap): both locks keep interrupts off, and
     // a range all touched - 1.5 GiB is 393,216 pages - took seconds
@@ -929,7 +935,7 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     let private = matches!(&mapping, Mapping::Object(ObjectMapping { private: true, .. }));
     if private {
         // Reads only: nothing told, nothing to forget.
-        let _ = in_chunks(&process, range.clone(), |tables, at, _| {
+        let _ = in_chunks(process, range.clone(), |tables, at, _| {
             match tables.translate(VirtAddr::new(at)) {
                 Some(translation) if translation.flags.contains(Flags::OWNED) => taken.push(translation.physical),
                 _ => {}
@@ -942,11 +948,11 @@ pub fn unmap_memory(start: u64) -> Result<u64, Error> {
     // shootdown below, on every CPU (`in_chunks`); made whatever the
     // walk found, as before.
     let mut frames = Vec::new();
-    let _ = in_chunks(&process, range.clone(), |tables, at, forget| unmap_at(tables, at, range.end, &mut frames, forget));
+    let _ = in_chunks(process, range.clone(), |tables, at, forget| unmap_at(tables, at, range.end, &mut frames, forget));
     if let Mapping::Reserved(_) = &mapping {
         taken = frames;
     }
-    crate::tlb::shootdown(&process, range.clone());
+    crate::tlb::shootdown(process, range.clone());
     if !taken.is_empty() {
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.uncharge_own(taken.len() as u64);
@@ -985,6 +991,83 @@ pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
     let align = if size >= 32 * BIG { BIG } else { PAGE_SIZE };
     let start = process.mappings.lock().allocate_aligned(size, align, Mapping::Reserved(Protections::new(usual)));
     start.ok_or(Error::OutOfMemory)
+}
+
+/// op::ALLOCATE (k262-4): `size` bytes for the debugger in `process`,
+/// every page there now - zeroed frames of its own, counted against its
+/// limit - with `access` (abi::debug::access). Recorded as reserved
+/// memory, so that MEMORY_UNMAP's walk (op::FREE) and the end of the
+/// process give the frames back as they give back a touched
+/// reservation's; never filled by a fault, since no page of it is
+/// missing. The frames are taken and zeroed before the locks, which
+/// keep interrupts off.
+pub fn debug_allocate(process: &Arc<Process>, size: u64, access: u64) -> Result<u64, Error> {
+    use abi::debug::access::{EXECUTE, WRITE};
+    let pages = abi::debug::allocate_pages(size, access, PAGE_SIZE).ok_or(Error::InvalidArgument)?;
+    if !process.charge_own(pages) {
+        return Err(Error::OutOfMemory);
+    }
+    let give_back = |frames: &[PhysAddr]| {
+        mm::with_frames(|all| frames.iter().for_each(|&frame| all.free(frame)));
+        process.uncharge_own(pages);
+    };
+    let mut frames = Vec::with_capacity(pages as usize);
+    for _ in 0..pages {
+        let Some(frame) = mm::program_frame() else {
+            give_back(&frames);
+            return Err(Error::OutOfMemory);
+        };
+        // SAFETY: a fresh frame, through the direct map.
+        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        frames.push(frame);
+    }
+    let mut flags = Flags::USER | Flags::OWNED;
+    if access & WRITE != 0 {
+        flags |= Flags::WRITABLE;
+    }
+    if access & EXECUTE == 0 {
+        flags |= mm::no_execute();
+    }
+    let usual = if access & WRITE != 0 { Access::ReadWrite } else { Access::Read };
+    let mut mappings = process.mappings.lock();
+    let Some(start) = mappings.allocate_aligned(pages * PAGE_SIZE, PAGE_SIZE, Mapping::Reserved(Protections::new(usual))) else {
+        drop(mappings);
+        give_back(&frames);
+        return Err(Error::OutOfMemory);
+    };
+    let mut guard = process.tables.lock();
+    let mut mapped = 0;
+    if let Some(tables) = guard.as_mut() {
+        for (n, &frame) in frames.iter().enumerate() {
+            let at = VirtAddr::new(start + n as u64 * PAGE_SIZE);
+            if tables.map(at, frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
+                break;
+            }
+            mapped += 1;
+        }
+        if mapped < frames.len() {
+            // The page tables' own frames ran out: undone. The pages
+            // were never the program's to use, so nothing remembers them.
+            let _ = unmap_range(tables, start..start + mapped as u64 * PAGE_SIZE);
+        }
+    }
+    drop(guard);
+    if mapped < frames.len() {
+        mappings.remove(start);
+        drop(mappings);
+        give_back(&frames);
+        return Err(Error::OutOfMemory);
+    }
+    drop(mappings);
+    mmu::commit_mappings();
+    Ok(start)
+}
+
+/// op::FREE (k262-4): the memory op::ALLOCATE put at `start` in
+/// `process`, given back as MEMORY_UNMAP gives back a reservation.
+/// The caller checks that `start` is one of the debugger's.
+pub fn debug_free(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
+    unmap_memory_of(process, start)
 }
 
 /// The flags of a touched page of reserved memory with `access`. A

@@ -43,6 +43,12 @@
 //!   thread steps over it with its slots off.
 //! - Detaching clears all of it: every step, every slot; the registers
 //!   of every CPU are cleared at its next switch or way back.
+//!
+//! Memory for the debugger (k262-4, `op::ALLOCATE` and `op::FREE`):
+//! pages in the process, mapped at once with the access asked - written
+//! and run too - where lldb puts the code its expressions compile to and
+//! the values they work on (process::debug_allocate). Only what
+//! ALLOCATE made may be freed here (`State::allocations`).
 
 use crate::ipc::Object;
 use crate::process::{self, Process};
@@ -82,6 +88,11 @@ pub struct State {
     slots: Slots,
     /// Changed with `slots`: what a CPU's registers were loaded from.
     generation: u64,
+    /// Where op::ALLOCATE put memory for the debugger (k262-4), not yet
+    /// given back: what op::FREE may give back. Kept through a detach -
+    /// the pages stay the process's until it ends - so a later debugger
+    /// may still free them.
+    allocations: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -758,6 +769,19 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
             let words: Vec<u8> = ids.iter().take(c as usize).flat_map(|id| id.to_le_bytes()).collect();
             process::copy_to_user(b, &words)?;
             Ok(ids.len() as u64)
+        }
+        op::ALLOCATE => {
+            let start = process::debug_allocate(&target, a, b)?;
+            target.debug.lock().allocations.push(start);
+            Ok(start)
+        }
+        op::FREE => {
+            {
+                let mut state = target.debug.lock();
+                let n = state.allocations.iter().position(|&start| start == a).ok_or(Error::InvalidArgument)?;
+                state.allocations.swap_remove(n);
+            }
+            process::debug_free(&target, a)
         }
         op::SET_REGISTERS => {
             let bytes = process::copy_from_user(b, abi::signal::CONTEXT_SIZE as u64)?;
