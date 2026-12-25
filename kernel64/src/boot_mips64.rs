@@ -2,14 +2,17 @@
 //! arch/mips64/entry.rs with what QEMU's Malta said in a3 - the memory
 //! below 256 MiB - and the YAMON environment's address (a2).
 //!
-//! The same steps as LoongArch's (boot_loongarch64.rs), as far as this
-//! first step goes: the console, exceptions, memory, the self-tests, the
-//! timer, threads, the first programs (the user checks). Then the
-//! machine is switched off (Malta's reset, arch/mips64/smp.rs).
+//! The same steps as RISC-V's (boot_riscv64.rs), as far as the port has
+//! come: the console, exceptions, memory, the self-tests, the timer and
+//! the i8259 pair, threads, the programs' checks (user mode, IPC, files,
+//! kill). Then init (k173-4), which starts the serial port's driver and
+//! the shell - or, with `noinit` on the command line (`-append`, the
+//! checks' boots), the machine is switched off (Malta's reset,
+//! arch/mips64/smp.rs).
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_USABLE};
-use kernel64::devicetree::Machine;
-use kernel64::mips64::{low_memory, TEXT_OFFSET};
+use kernel64::devicetree::{CommandLine, Machine, Range, Serial};
+use kernel64::mips64::{boot_pointer, low_memory, TEXT_OFFSET, UART};
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
 
@@ -56,11 +59,14 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
     arch::mmu::selftest();
 
     kprintln!();
-    let machine = Machine::default();
+    let machine = malta(environment);
+    if let Some(line) = machine.command_line.get() {
+        kprintln!("[malta] command line: {line}");
+    }
     // SAFETY: once, on the only CPU running, interrupts still masked.
-    match unsafe { arch::init_interrupts(&machine) } {
+    let threads_run = match unsafe { arch::init_interrupts(&machine) } {
         Some(found) => {
-            kprintln!("[irq] {}: no device lines yet", arch::interrupt_controller().name());
+            kprintln!("[irq] {}: 15 device lines, all masked", arch::interrupt_controller().name());
             kprintln!("[timer] CP0 Count, measured against the i8254: {} Hz, {} ticks a second", found.timer_hz, interrupts::HZ);
             crate::report_irq();
             arch::enable_interrupts();
@@ -82,12 +88,62 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
             // every CPU's (`programs::USER_CHECK`).
             kprintln!();
             selftest::user();
+            // IPC, files and kill, as every CPU's boot runs them.
+            selftest::ipc();
+            selftest::files();
+            selftest::kill();
+            true
         }
-        None => kprintln!("[irq] Count's rate could not be measured: no timer, no threads"),
-    }
+        None => {
+            kprintln!("[irq] Count's rate could not be measured: no timer, no threads");
+            false
+        }
+    };
 
+    // Then init, and what it starts - the serial port's driver for a
+    // terminal, the file service, the shell - as on RISC-V (k173-4).
+    // No disk: Malta's IDE and PCI are not driven yet, and the file
+    // service runs from memory, as on a RISC-V machine without one.
+    let noinit = machine.command_line.get().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
+    if threads_run && !noinit && crate::start_init(&machine, None, alloc::vec::Vec::new(), None) {
+        crate::idle()
+    }
     kprintln!();
-    kprintln!("[kernel] MIPS64: the first step's checks done");
+    if noinit {
+        kprintln!("[kernel] MIPS64: the checks done; no init (the command line says noinit)");
+    } else {
+        kprintln!("[kernel] MIPS64: no programs can run on this machine");
+    }
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
+}
+
+/// What the kernel knows of the board: no device tree on Malta, so the
+/// PIIX4's first serial port as the PC has it (ISA 0x3f8, IRQ 4, the
+/// i8259 pair's numbering), and the command line from the boot code's
+/// argument table (argv[1], the word before `environment`).
+fn malta(environment: u64) -> Machine<'static> {
+    let mut machine = Machine::default();
+    machine.serial = Some(Serial { registers: Range { start: UART, size: 8 }, clock_hz: Some(1_843_200), chosen: true, interrupt: Some((4, true)), ns16550: true });
+    machine.cpu_count = 1;
+    if let Some(line) = command_line(environment) {
+        machine.command_line = CommandLine::new(line);
+    }
+    machine
+}
+
+/// argv[1], if the table has it where QEMU's Malta puts it: a 32-bit
+/// ckseg0 pointer just before envp, to a string of at most
+/// `abi::COMMAND_LINE_MAX` bytes ending in a NUL.
+fn command_line(environment: u64) -> Option<&'static str> {
+    let table = boot_pointer(environment as u32)?;
+    // SAFETY: a word of the argument table in ckseg0's low memory, which
+    // mm::init kept (below the image).
+    let word = unsafe { ((table - 4) as *const u32).read_volatile() };
+    let start = boot_pointer(word)?;
+    // SAFETY: the string the table points to, in ckseg0's low memory;
+    // read up to its NUL or the limit, no further.
+    let bytes = unsafe { core::slice::from_raw_parts(start as *const u8, abi::COMMAND_LINE_MAX) };
+    let length = bytes.iter().position(|&b| b == 0)?;
+    core::str::from_utf8(&bytes[..length]).ok()
 }

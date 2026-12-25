@@ -43,10 +43,11 @@ macro_rules! program {
     };
 }
 
-/// MIPS64 (K173): the user checks' programs (`USER_CHECK`) from the
-/// MIPS build's own target directory (the Makefile's MIPS64EL_CARGO),
-/// built by `kernel-mips64el` before the kernel; every other program
-/// empty, as on LoongArch, until more of the system runs here.
+/// MIPS64 (K173): every program, as on RISC-V (k173-4: init and the
+/// services, for the shell) - from the MIPS build's own target directory
+/// (the Makefile's MIPS64EL_CARGO), built by `kernel-mips64el` before
+/// the kernel. But the debugger's stepee, which is not built for MIPS
+/// (its _start and breakpoint are per CPU): empty, as on LoongArch.
 #[cfg(target_arch = "mips64")]
 macro_rules! mips_program {
     ($name:literal) => {
@@ -56,14 +57,8 @@ macro_rules! mips_program {
 
 #[cfg(target_arch = "mips64")]
 macro_rules! program {
-    ("hello") => { mips_program!("hello") };
-    ("peek") => { mips_program!("peek") };
-    ("cli") => { mips_program!("cli") };
-    ("memro") => { mips_program!("memro") };
-    ("spin") => { mips_program!("spin") };
-    ("heapcheck") => { mips_program!("heapcheck") };
-    ("regs") => { mips_program!("regs") };
-    ($name:literal) => { &[] };
+    ("stepee") => { &[] };
+    ($name:literal) => { mips_program!($name) };
 }
 
 /// i686 (K175, k175-5b-2): every program, as on RISC-V - from the i686

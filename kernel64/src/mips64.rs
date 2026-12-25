@@ -311,6 +311,16 @@ pub const fn low_memory(a3: u64) -> u64 {
     if size > LOW_MAX { LOW_MAX } else { size }
 }
 
+/// A pointer in the boot code's argument table (YAMON's convention, as
+/// QEMU's Malta writes it at 0x2000: 32-bit ckseg0 addresses), as a
+/// 64-bit address - if it is one into the low memory: sign-extended,
+/// in ckseg0, below 256 MiB of it. The command line (`-append`) is
+/// argv[1], the word just before envp (k173-4).
+pub const fn boot_pointer(word: u32) -> Option<u64> {
+    let address = word as i32 as i64 as u64;
+    if address >= KERNEL_WINDOW && address < KERNEL_WINDOW + (256 << 20) { Some(address) } else { None }
+}
+
 /// Malta's ISA I/O space, through the GT-64120 (QEMU's bootloader sets
 /// its window there): an ISA port's physical address.
 pub const ISA_IO: u64 = 0x1800_0000;
@@ -371,6 +381,85 @@ pub const fn rdhwr_user_local(word: u32) -> Option<u32> {
         Some((word >> 16) & 0x1F)
     } else {
         None
+    }
+}
+
+/// Malta's interrupt controllers (k173-4): the PIIX4's i8259 pair, the
+/// PC's, its output on the CPU's line IP2 (`interrupt::I8259`). The
+/// kernel reaches the ports through the ISA window, uncached. What
+/// is to be written and read is decided here, where the host tests
+/// see it; arch/mips64/i8259.rs only does the port accesses.
+pub mod i8259 {
+    pub const MASTER_COMMAND: u64 = 0x20;
+    pub const MASTER_DATA: u64 = 0x21;
+    pub const SLAVE_COMMAND: u64 = 0xA0;
+    pub const SLAVE_DATA: u64 = 0xA1;
+    /// The master's input the slave's output is wired to.
+    pub const CASCADE: u8 = 2;
+    /// Lines in all, the slave's after the master's.
+    pub const LINES: u8 = 16;
+    /// OCW3's poll command: the next read of the command port answers
+    /// the highest line asking (bit 7 set, the line in 2-0), and takes
+    /// it as acknowledged - as the CPU's INTA cycle would on a PC. So
+    /// no vector, and no GT-64120 acknowledge cycle, is needed.
+    pub const POLL: u8 = 0x0C;
+    /// OCW2's non-specific end of interrupt.
+    pub const END_OF_INTERRUPT: u8 = 0x20;
+
+    /// The setting-up writes, in order: ICW1 (edge, cascade, ICW4
+    /// follows), ICW2 (vectors: unused when polled, the PC's 0x20 and
+    /// 0x28 all the same), ICW3 (the slave on master line 2, and its
+    /// identity 2), ICW4 (8086 mode, normal end of interrupt); then
+    /// every line masked but the cascade.
+    pub const fn setup() -> [(u64, u8); 10] {
+        [
+            (MASTER_COMMAND, 0x11),
+            (SLAVE_COMMAND, 0x11),
+            (MASTER_DATA, 0x20),
+            (SLAVE_DATA, 0x28),
+            (MASTER_DATA, 1 << CASCADE),
+            (SLAVE_DATA, CASCADE),
+            (MASTER_DATA, 0x01),
+            (SLAVE_DATA, 0x01),
+            (MASTER_DATA, mask_bytes(ALL_MASKED).0),
+            (SLAVE_DATA, mask_bytes(ALL_MASKED).1),
+        ]
+    }
+
+    /// Every line masked: the 16 mask bits, master's low.
+    pub const ALL_MASKED: u16 = 0xFFFF;
+
+    /// The two mask registers' values for the 16 bits `mask`: the
+    /// cascade always open on the master - a slave line's own bit
+    /// masks it.
+    pub const fn mask_bytes(mask: u16) -> (u8, u8) {
+        ((mask as u8) & !(1 << CASCADE), (mask >> 8) as u8)
+    }
+
+    /// `mask` with line `line` masked (`on` false) or let through.
+    pub const fn with_line(mask: u16, line: u8, on: bool) -> u16 {
+        let bit = 1u16 << (line & 15);
+        if on { mask & !bit } else { mask | bit }
+    }
+
+    /// Whether `line` is one a device may be given: a line of the pair,
+    /// not the cascade, not the timer's (IRQ 0, which the kernel
+    /// measures Count with and never lets in) - and so never 0, which
+    /// interrupts.rs reserves for "no wired source".
+    pub const fn is_device_line(line: u32) -> bool {
+        line > 0 && line < LINES as u32 && line != CASCADE as u32
+    }
+
+    /// What a poll read: the line asking, if one is.
+    pub const fn polled(byte: u8) -> Option<u8> {
+        if byte & 0x80 != 0 { Some(byte & 7) } else { None }
+    }
+
+    /// The end-of-interrupt writes for `line`, in order: the slave's
+    /// first for one of its lines, then the master's (the cascade's
+    /// acknowledgement). The second is None for a master line.
+    pub const fn end_of(line: u8) -> [Option<u64>; 2] {
+        if line >= 8 { [Some(SLAVE_COMMAND), Some(MASTER_COMMAND)] } else { [Some(MASTER_COMMAND), None] }
     }
 }
 
@@ -492,5 +581,56 @@ mod tests {
         assert_eq!(rdhwr_user_local(0x7C04_E83B), Some(4));
         assert_eq!(rdhwr_user_local(0x7C03_103B), None, "rdhwr $3, $2: the counter, not UserLocal");
         assert_eq!(rdhwr_user_local(0), None);
+    }
+
+    #[test]
+    fn boot_pointers_are_ckseg0_ones() {
+        assert_eq!(boot_pointer(0x8000_2010), Some(0xFFFF_FFFF_8000_2010));
+        assert_eq!(boot_pointer(0x8FFF_FFFF), Some(0xFFFF_FFFF_8FFF_FFFF));
+        assert_eq!(boot_pointer(0x9000_0000), None, "past 256 MiB");
+        assert_eq!(boot_pointer(0x0000_2010), None, "a physical address, not ckseg0");
+        assert_eq!(boot_pointer(0x7FFF_FFFF), None);
+        assert_eq!(boot_pointer(0xA000_2010), None, "ckseg1");
+    }
+
+    #[test]
+    fn the_i8259_pair_is_set_up_as_a_pcs() {
+        use super::i8259::*;
+        let writes = setup();
+        assert_eq!(writes[0], (MASTER_COMMAND, 0x11));
+        assert_eq!(writes[1], (SLAVE_COMMAND, 0x11));
+        assert_eq!(writes[4], (MASTER_DATA, 0x04), "the slave on master line 2");
+        assert_eq!(writes[5], (SLAVE_DATA, 0x02), "the slave's identity");
+        assert_eq!(writes[6], (MASTER_DATA, 0x01));
+        assert_eq!(writes[8], (MASTER_DATA, 0xFB), "all masked but the cascade");
+        assert_eq!(writes[9], (SLAVE_DATA, 0xFF));
+    }
+
+    #[test]
+    fn i8259_lines_are_masked_and_let_through() {
+        use super::i8259::*;
+        let mask = with_line(ALL_MASKED, 4, true);
+        assert_eq!(mask, 0xFFEF);
+        assert_eq!(mask_bytes(mask), (0xEB, 0xFF));
+        assert_eq!(with_line(mask, 4, false), ALL_MASKED);
+        let slave = with_line(ALL_MASKED, 12, true);
+        assert_eq!(mask_bytes(slave), (0xFB, 0xEF), "a slave line: the slave's bit, the cascade open");
+        assert_eq!(mask_bytes(0), (0, 0));
+        assert_eq!(with_line(0, 3, true), 0, "on twice is on");
+    }
+
+    #[test]
+    fn i8259_polls_and_ends_are_read() {
+        use super::i8259::*;
+        assert_eq!(polled(0x84), Some(4));
+        assert_eq!(polled(0x87), Some(7));
+        assert_eq!(polled(0xFC), Some(4), "bits 6-3 are not the line's");
+        assert_eq!(polled(0x04), None, "nothing asking");
+        assert_eq!(polled(0x00), None);
+        assert_eq!(end_of(4), [Some(MASTER_COMMAND), None]);
+        assert_eq!(end_of(7), [Some(MASTER_COMMAND), None]);
+        assert_eq!(end_of(8), [Some(SLAVE_COMMAND), Some(MASTER_COMMAND)]);
+        assert!(is_device_line(4) && is_device_line(1) && is_device_line(15) && is_device_line(3));
+        assert!(!is_device_line(0) && !is_device_line(2) && !is_device_line(16));
     }
 }

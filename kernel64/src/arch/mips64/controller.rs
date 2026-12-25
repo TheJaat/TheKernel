@@ -1,35 +1,50 @@
 //! MIPS64's interrupt controller and timer, as `arch::irq` asks for
-//! them (K173). This step drives no device by interrupt: Malta's i8259
-//! pair (on the CPU's line IP2, through the GT-64120) is the next
-//! step's. Until then every device line and message is refused - a
-//! driver that asks polls, or gives up, as it does on a machine without
-//! that line - and the controller says so in its name. LoongArch's
-//! first step, the same way.
+//! them (K173). The controller is Malta's i8259 pair (k173-4; on the
+//! CPU's line IP2, i8259.rs): wired lines, numbered as the PC's ISA
+//! IRQs - the serial port's is 4. No messages: nothing on Malta's PCI
+//! is driven yet, and the GT-64120 has no MSI.
 
-use super::timer;
+use super::{i8259, timer};
 use crate::arch::irq::{CrossCpu, InterruptController, Timer};
-use crate::interrupts::InterruptLine;
+use crate::interrupts::{self, InterruptLine};
 
-pub struct NoDevices;
+pub struct I8259Pair;
 pub struct CountCompare;
 
-pub static CONTROLLER: NoDevices = NoDevices;
+pub static CONTROLLER: I8259Pair = I8259Pair;
 pub static TIMER: CountCompare = CountCompare;
 
-impl InterruptController for NoDevices {
+impl InterruptController for I8259Pair {
     fn name(&self) -> &'static str {
-        "none yet (the CPU's own lines only)"
+        "i8259 pair (the PIIX4's, on IP2)"
     }
 
-    fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {
-        None
+    /// A device line: masked until its driver waits (`rearm`). The pair
+    /// is edge-triggered; a level device (the 16550 is one) works all
+    /// the same, since its line is masked from when it fires until its
+    /// driver has read the device. Not IRQ 0 (the timer the kernel
+    /// measures with) nor 2 (the cascade).
+    fn wired(&self, number: u32, _edge: bool) -> Option<&'static InterruptLine> {
+        if !kernel64::mips64::i8259::is_device_line(number) {
+            return None;
+        }
+        if let Some(line) = interrupts::wired_line(number) {
+            return Some(line);
+        }
+        let line = interrupts::allocate_device_line_for(number)?;
+        i8259::set(number as u8, false);
+        Some(line)
     }
 
     fn message(&self, _cpu: usize, _requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
         None
     }
 
-    fn rearm(&self, _source: u32) {}
+    fn rearm(&self, source: u32) {
+        if kernel64::mips64::i8259::is_device_line(source) {
+            i8259::set(source as u8, true);
+        }
+    }
 
     /// One CPU only, for now: nobody to send to.
     fn send(&self, _cpus: kernel64::smp::CpuSet, _what: CrossCpu) {}

@@ -8,7 +8,8 @@
 //! timer, context switches, threads - on one CPU; switching off through
 //! Malta's FPGA reset. Programs' half is written in traps.rs (user mode,
 //! `syscall`, faults, `rdhwr` for the thread pointer, the FPU on first
-//! use). Not yet: device interrupts (Malta's i8259 pair), PCI.
+//! use). Device interrupts through Malta's i8259 pair (k173-4: the serial
+//! port's, for init's terminal). Not yet: PCI.
 //!
 //! The kernel runs in kernel mode with no firmware under it: QEMU's
 //! boot code jumps to the kernel and is done.
@@ -21,6 +22,7 @@ pub mod context;
 pub mod energy;
 mod controller;
 mod entry;
+mod i8259;
 pub mod mmu;
 /// PCI Express through ECAM: AArch64's code, as LoongArch uses it. Malta
 /// has no ECAM (its GT-64120 is configured through its own registers),
@@ -354,26 +356,52 @@ pub unsafe fn init_interrupts(_machine: &kernel64::devicetree::Machine) -> Optio
     }
     // SAFETY: the caller's promises are `init`'s.
     unsafe { timer::init(hz) };
+    // The i8259 pair (k173-4), every line masked: IP2 let in, and a
+    // line through only when a driver is given it (controller.rs).
+    i8259::init();
+    // SAFETY: IP2 is the pair's output; no line of theirs is open.
+    unsafe { let_in(line::I8259 << status::IM_SHIFT) };
     Some(Interrupts { timer_hz: hz })
 }
 
 static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
 
-/// No device interrupts yet: always 0.
+static DEVICE_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+/// Device interrupts taken (the i8259 pair's lines).
 pub fn device_interrupts() -> u64 {
-    0
+    DEVICE_INTERRUPTS.load(Ordering::Relaxed)
 }
 
 /// The interrupts pending (Cause.IP) that Status.IM let in: the timer's,
-/// or one nothing asked for. Then the scheduler may take the CPU
+/// the i8259 pair's (asked which line, until none is left), or one
+/// nothing asked for. Then the scheduler may take the CPU
 /// (`interrupt_done`), as on the other CPUs.
 fn interrupt(pending: u64) {
-    crate::interrupts::handler_entered_for(if pending & line::TIMER != 0 { kernel64::irqtime::Source::Timer } else { kernel64::irqtime::Source::Other });
+    crate::interrupts::handler_entered_for(if pending & line::TIMER != 0 {
+        kernel64::irqtime::Source::Timer
+    } else if pending & line::I8259 != 0 {
+        kernel64::irqtime::Source::Device
+    } else {
+        kernel64::irqtime::Source::Other
+    });
     crate::tracing::point(abi::trace::kind::INTERRUPT, pending);
     if pending & line::TIMER != 0 {
         timer::on_interrupt();
     }
-    let other = pending & !line::TIMER;
+    if pending & line::I8259 != 0 {
+        // A device's: masked and acknowledged by `next`, then counted -
+        // its driver lets it through again when it waits (`rearm`).
+        while let Some(source) = i8259::next() {
+            if crate::interrupts::source_fired(u32::from(source)) {
+                DEVICE_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+                kprintln!("[irq] unexpected interrupt from i8259 line {source}: masked");
+            }
+        }
+    }
+    let other = pending & !(line::TIMER | line::I8259);
     if other != 0 {
         UNEXPECTED.fetch_add(1, Ordering::Relaxed);
         kprintln!("[irq] unexpected interrupt, lines {other:#x}");
