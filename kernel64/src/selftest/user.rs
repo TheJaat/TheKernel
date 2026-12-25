@@ -130,14 +130,23 @@ fn aslr() {
     #[cfg(target_pointer_width = "32")]
     let (base_range, entry_range) =
         (abi::MAPPING_AREA.start..abi::MAPPING_AREA.start + (abi::MAPPING_AREA.end - abi::MAPPING_AREA.start) / 4, abi::PROGRAM_AREA);
+    // SPARC64's programs are fixed where they were linked (k173-2: lld
+    // makes no SPARC PIE), so their code stays there, every time; their
+    // stack and memory still move (k173-5).
+    let code_moves = cfg!(not(target_arch = "sparc64"));
     for &(stack, base, entry) in &layouts {
         assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
         assert!((abi::stack::TOP - (64 << 20)..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
         assert!(base_range.contains(&base), "ASLR: a memory base out of range: {base:#x}");
-        assert!(entry_range.contains(&entry), "ASLR: code out of its range: {entry:#x}");
+        assert!(!code_moves || entry_range.contains(&entry), "ASLR: code out of its range: {entry:#x}");
     }
-    assert!(stacks > 1 && bases > 1 && entries > 1, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
-    kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");
+    let code_ok = if code_moves { entries > 1 } else { entries == 1 };
+    assert!(stacks > 1 && bases > 1 && code_ok, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
+    if code_moves {
+        kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");
+    } else {
+        kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases; its code where it was linked, {:#x} (fixed)", layouts[0].2);
+    }
 }
 
 /// IPC: a service and its client, connected by one channel the kernel

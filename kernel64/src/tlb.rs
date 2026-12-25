@@ -294,9 +294,27 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
 /// LoongArch (K170), MIPS64 (K173): no address-space tags yet - every
 /// running CPU forgets the pages (its `forget_everywhere`). i686 (K175)
 /// the same, on its one CPU until k175-5b-2.
-#[cfg(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86"))]
+#[cfg(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+}
+
+/// SPARC64 (k173-5): one CPU, with contexts - a switch keeps what the
+/// TLB holds of a process. Running the process's tables, this CPU
+/// forgets the pages (under its context); not running them, it may
+/// still hold them under the process's context, so the process moves to
+/// a new generation (spaces.rs), and the switch back to it forgets the
+/// whole context first. Interrupts off: with one CPU, no switch comes
+/// between the look and what it decides.
+#[cfg(target_arch = "sparc64")]
+pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    let were_enabled = crate::arch::disable_interrupts();
+    if crate::threads::cpus_running(process.root()).contains(crate::arch::cpu()) {
+        crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+    } else {
+        process.space().moved_on();
+    }
+    crate::arch::restore_interrupts(were_enabled);
 }
 
 /// s390x (K172): one CPU so far - this one forgets (its

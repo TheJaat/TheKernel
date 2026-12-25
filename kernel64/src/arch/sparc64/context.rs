@@ -18,7 +18,9 @@
 //! below it its caller's, all zeros - the trampoline's window.
 
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use kernel64::loongarch64::fp::{self, Kept};
 use kernel64::sparc64::{MINIMUM_FRAME, STACK_BIAS};
 
 global_asm!(
@@ -186,9 +188,8 @@ pub unsafe fn round_trip(other_stack_top: u64) -> u64 {
 
 /// # Safety
 /// Interrupts disabled; `save` valid for writing; `load` a stack pointer
-/// saved by this function or made by `initial_stack`. `_skip`: no FP
-/// state is saved at a switch (no program uses the FPU yet), so nothing
-/// to skip.
+/// saved by this function or made by `initial_stack`. `_skip`: the FP
+/// registers are saved by `fp_leave` and `fp_enter`, not by the switch.
 pub unsafe fn switch(save: *mut u64, load: u64, _skip: u64) {
     // SAFETY: the caller's promises.
     unsafe { switch_context(save, load) };
@@ -213,23 +214,138 @@ pub unsafe fn initial_stack(top: u64) -> u64 {
     switch - STACK_BIAS
 }
 
-/// No thread pointer kept for the kernel's threads; programs' are
-/// k173-5's (%g7 by the SPARC ABI).
+/// The thread pointer is %g7 (the SPARC ABI's), an ordinary register
+/// of the program's, put in its first frame (`enter_user`) and saved in
+/// every trap frame: nothing to save at a switch.
 pub fn save_thread_pointer() -> Option<u64> {
     None
 }
 
 /// # Safety
-/// None needed: nothing is loaded yet.
+/// None needed: the program sets %g7 itself; the kernel puts the
+/// record's in at the start only (threads::pointer, `enter_user`).
 pub unsafe fn load_thread_pointer(_value: u64) {}
 
-/// A thread's FP registers while it is not running: none kept yet - no
-/// program runs on SPARC64, and the kernel's own code has no FP
-/// instructions.
-#[repr(C)]
-#[derive(Default)]
-pub struct FpArea;
+// ---- the floating-point registers (k173-5) --------------------------------
 
-pub fn fp_leave(_area: &mut FpArea) {}
+/// FP words kept: %f0-%f62 as 32 doubles, then %fsr.
+const FP_WORDS: usize = 33;
+const FSR_WORD: usize = 32;
 
-pub fn fp_enter(_area: &FpArea) {}
+/// A thread's FP registers while it is not running, and whether they
+/// are kept at all (LoongArch's rules, kernel64::loongarch64::fp). In
+/// the thread's record (threads.rs).
+#[repr(C, align(64))]
+pub struct FpArea {
+    registers: [u64; FP_WORDS],
+    kept: Kept,
+}
+
+impl Default for FpArea {
+    fn default() -> FpArea {
+        FpArea { registers: [0; FP_WORDS], kept: Kept::Nothing }
+    }
+}
+
+global_asm!(
+    r#"
+    .section .text
+    ! The only FP instructions in the kernel, run with PSTATE.PEF (the
+    ! kernel's always) and FPRS.FEF on.
+    .global sparc_fp_save
+sparc_fp_save:                          ! (area: *mut [u64; 33] = %o0)
+    wr      %g0, 4, %fprs
+    .irp    n, 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62
+    std     %f\n, [%o0 + \n * 4]
+    .endr
+    retl
+    stx     %fsr, [%o0 + {fsr}]
+
+    .global sparc_fp_restore
+sparc_fp_restore:                       ! (area: *const [u64; 33] = %o0)
+    wr      %g0, 4, %fprs
+    .irp    n, 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62
+    ldd     [%o0 + \n * 4], %f\n
+    .endr
+    retl
+    ldx     [%o0 + {fsr}], %fsr
+
+    .global sparc_fp_zero
+sparc_fp_zero:                          ! (zeros: *const [u64; 33] = %o0)
+    wr      %g0, 4, %fprs
+    .irp    n, 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62
+    ldd     [%o0], %f\n
+    .endr
+    retl
+    ldx     [%o0], %fsr
+
+    .global sparc_fp_enable
+sparc_fp_enable:
+    retl
+    wr      %g0, 4, %fprs
+"#,
+    fsr = const FSR_WORD * 8,
+);
+
+extern "C" {
+    fn sparc_fp_save(area: *mut [u64; FP_WORDS]);
+    fn sparc_fp_restore(area: *const [u64; FP_WORDS]);
+    fn sparc_fp_zero(zeros: *const [u64; FP_WORDS]);
+    fn sparc_fp_enable();
+}
+
+/// Whether the running program may use the FPU: the way back to it sets
+/// its TSTATE's PEF from this (traps.rs). The CPU's own PSTATE.PEF and
+/// FPRS.FEF stay on for the kernel; a program's first FP instruction
+/// with PEF off is its first use (`fp_disabled`).
+static FPU_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn fpu_on() -> bool {
+    FPU_ON.load(Ordering::Relaxed)
+}
+
+/// The running thread's FPU on or off for when it is next in user mode.
+pub fn set_fpu(on: bool) {
+    FPU_ON.store(on, Ordering::Relaxed);
+}
+
+/// The leaving thread's FP registers into its record if it has the FPU
+/// on, then off. Called by the switch.
+pub fn fp_leave(area: &mut FpArea) {
+    let (save, kept) = fp::leave(fpu_on(), area.kept);
+    if save {
+        // SAFETY: the FP registers are this CPU's, the leaving thread's;
+        // the area is its record's.
+        unsafe { sparc_fp_save(&raw mut area.registers) };
+    }
+    area.kept = kept;
+    set_fpu(false);
+}
+
+/// The arriving thread's FP registers back if it kept any (the FPU on
+/// for it), otherwise off: what the last thread left is not readable.
+pub fn fp_enter(area: &FpArea) {
+    let (restore, on) = fp::arrive(area.kept);
+    if restore {
+        // SAFETY: the area is the arriving thread's, which this CPU owns.
+        unsafe { sparc_fp_restore(&raw const area.registers) };
+    }
+    set_fpu(on);
+}
+
+/// A program's "FPU disabled": with the FPU off for it, its first use -
+/// the registers zeroed, %fsr too, the FPU on. With it on, the program
+/// turned FPRS.FEF off itself: on again. True: run the instruction again.
+pub fn fp_disabled() -> bool {
+    if fp::first_use(fpu_on()) {
+        static ZEROS: [u64; FP_WORDS] = [0; FP_WORDS];
+        // SAFETY: the registers zeroed are this CPU's, the running
+        // thread's from now on.
+        unsafe { sparc_fp_zero(&ZEROS) };
+        set_fpu(true);
+    } else {
+        // SAFETY: FPRS.FEF on; nothing else changes.
+        unsafe { sparc_fp_enable() };
+    }
+    true
+}

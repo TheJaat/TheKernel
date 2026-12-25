@@ -13,8 +13,13 @@
 //! `install_kernel_tables` closes it and forgets every TTE the handler
 //! made, keeping the locked ones (the image's, entry.rs).
 //!
-//! One context (0) for everything yet: every switch forgets the TLB's
-//! unlocked TTEs, as MIPS's first step without ASIDs.
+//! Contexts (k173-5): the kernel runs in context 0, a process in its own
+//! - its space's tag (spaces.rs), `kernel64::sparc64::context_of`. The
+//! secondary context register always holds the running process's: the
+//! way back to user mode copies it into the primary (entry.rs), and the
+//! spills and fills of a program's windows go through it. A switch to a
+//! process keeps what the TLB holds of it, unless the tag was another
+//! space's since (`forget`): then that context is demapped first.
 
 use core::arch::asm;
 use core::ops::Range;
@@ -179,30 +184,102 @@ pub unsafe fn low_half_off() {}
 /// # Safety
 /// The tree must map what the kernel uses there.
 pub unsafe fn activate(root: u64) {
-    TLB_ROOTS[1].store(root, Ordering::Relaxed);
-    forget_all();
+    // The same tree again (a switch to a kernel thread): kept (k173-5).
+    if TLB_ROOTS[1].swap(root, Ordering::Relaxed) != root {
+        forget_all();
+    }
 }
 
-/// No contexts used yet: every switch forgets everything.
+/// Contexts: every switch keeps the TLB (k173-5).
 pub fn tags_on() -> bool {
-    false
+    true
 }
 
-/// A process's tree, for the low half; the kernel's half stays.
+/// A process's tree, for the low half, under its context (from `tag`);
+/// the kernel's half stays. `forget`: what the TLB holds under that
+/// context is not this process's - demapped first. A space without a tag
+/// shares one context, forgotten every time.
 ///
 /// # Safety
 /// The tree must be a process's.
-pub unsafe fn activate_space(root: u64, _tag: u16, _forget: bool, _user_root: u64) {
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
+    let context = kernel64::sparc64::context_of(tag);
+    let were_enabled = super::disable_interrupts();
     TLB_ROOTS[0].store(root, Ordering::Relaxed);
-    forget_all();
+    if forget || tag == 0 {
+        forget_context(context);
+    }
+    // SAFETY: the secondary context is the program's for its windows and
+    // the way back; the kernel's own accesses use the primary (0).
+    unsafe {
+        asm!(
+            "stxa {c}, [{r}] {dmmu}",
+            "membar #Sync",
+            c = in(reg) context,
+            r = in(reg) kernel64::sparc64::mmu_register::SECONDARY_CONTEXT,
+            dmmu = const asi::DMMU,
+            options(nostack, preserves_flags),
+        )
+    };
+    super::restore_interrupts(were_enabled);
+}
+
+/// The running process's context (the secondary register).
+pub fn current_context() -> u64 {
+    let value: u64;
+    // SAFETY: reading an MMU register.
+    unsafe {
+        asm!(
+            "ldxa [{r}] {dmmu}, {v}",
+            r = in(reg) kernel64::sparc64::mmu_register::SECONDARY_CONTEXT,
+            v = out(reg) value,
+            dmmu = const asi::DMMU,
+            options(nostack, preserves_flags),
+        )
+    };
+    value
+}
+
+/// Both TLBs forget every TTE of `context` (a demap of the context, by
+/// way of the secondary register, put back after).
+fn forget_context(context: u64) {
+    let were_enabled = super::disable_interrupts();
+    let before = current_context();
+    // SAFETY: only remembered translations are discarded; the secondary
+    // context is the running process's again afterwards.
+    unsafe {
+        asm!(
+            "stxa {c}, [{r}] {dmmu}",
+            "membar #Sync",
+            "stxa %g0, [{demap}] {ddemap}",
+            "stxa %g0, [{demap}] {idemap}",
+            "membar #Sync",
+            "stxa {b}, [{r}] {dmmu}",
+            "membar #Sync",
+            "flush {here}",
+            c = in(reg) context,
+            b = in(reg) before,
+            r = in(reg) kernel64::sparc64::mmu_register::SECONDARY_CONTEXT,
+            // A demap of a context (bit 6), the secondary's (bits 5-4 01).
+            demap = in(reg) 0x50u64,
+            here = in(reg) forget_context as *const () as u64,
+            dmmu = const asi::DMMU,
+            ddemap = const asi::DMMU_DEMAP,
+            idemap = const asi::IMMU_DEMAP,
+            options(nostack, preserves_flags),
+        )
+    };
+    super::restore_interrupts(were_enabled);
 }
 
 pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
     Ok(0)
 }
 
-pub fn forget_tag(_tag: u16) {
-    forget_all();
+/// A tag given back, or every page of a process's: its context
+/// forgotten.
+pub fn forget_tag(tag: u16) {
+    forget_context(kernel64::sparc64::context_of(tag));
 }
 
 pub fn flush_pages(pages: &[u64]) {
@@ -251,19 +328,23 @@ pub fn forget_everywhere(start: u64, end: u64) {
 }
 
 /// Makes both TLBs forget `virt`'s page: a demap of the page in the
-/// primary context (which a global TTE matches too) and in the nucleus.
+/// primary context (the kernel's 0, which a global TTE matches too), the
+/// secondary (the running process's) and the nucleus.
 pub fn flush(virt: u64) {
     let page = virt & !(PAGE_SIZE - 1);
     // SAFETY: only discards remembered translations.
     unsafe {
         asm!(
             "stxa %g0, [{primary}] {ddemap}",
+            "stxa %g0, [{secondary}] {ddemap}",
             "stxa %g0, [{nucleus}] {ddemap}",
             "membar #Sync",
             "stxa %g0, [{primary}] {idemap}",
+            "stxa %g0, [{secondary}] {idemap}",
             "stxa %g0, [{nucleus}] {idemap}",
             "flush {here}",
             primary = in(reg) page,
+            secondary = in(reg) page | 0x10,
             nucleus = in(reg) page | 0x20,
             here = in(reg) flush as *const () as u64,
             ddemap = const asi::DMMU_DEMAP,

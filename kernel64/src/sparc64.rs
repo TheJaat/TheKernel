@@ -86,6 +86,13 @@ pub mod asi {
     pub const PHYS_USE_EC: u8 = 0x14;
     /// Physical, uncached, side effects: device registers.
     pub const PHYS_BYPASS_EC_E: u8 = 0x15;
+    /// As if from user mode, in the secondary context (k173-5): where a
+    /// program's register windows are spilled and filled - privilege
+    /// checked as the program's own access would be.
+    pub const AS_IF_USER_SECONDARY: u8 = 0x11;
+    /// A program's default ASI (TSTATE's ASI on its way in): the
+    /// primary context, no-fault loads allowed, as Linux gives.
+    pub const PRIMARY_NO_FAULT: u8 = 0x82;
     /// The instruction MMU's registers; its TLB's data-in, data access
     /// and tag read; its demap.
     pub const IMMU: u8 = 0x50;
@@ -161,6 +168,181 @@ pub mod tstate {
     pub const fn with_cwp(tstate: u64, cwp: u64) -> u64 {
         (tstate & !CWP_MASK) | (cwp & CWP_MASK)
     }
+
+    /// PSTATE.PRIV as TSTATE holds it, for the assembly's test.
+    pub const PRIV: u64 = super::pstate::PRIV << PSTATE_SHIFT;
+    /// PSTATE.PEF as TSTATE holds it.
+    pub const PEF: u64 = super::pstate::PEF << PSTATE_SHIFT;
+    /// The condition codes (CCR), as TSTATE holds them.
+    pub const CCR_MASK: u64 = 0xFF << CCR_SHIFT;
+
+    /// What a program starts with (k173-5): user mode, interrupts on,
+    /// the FPU as `fpu` says (off until its first use), its default ASI
+    /// (primary, no-fault), no condition codes; CWP is the entry's.
+    pub const fn for_program(fpu: bool) -> u64 {
+        ((super::asi::PRIMARY_NO_FAULT as u64) << ASI_SHIFT) | (super::pstate::IE << PSTATE_SHIFT) | if fpu { PEF } else { 0 }
+    }
+
+    /// TSTATE with the FPU on or off for the way back to a program.
+    pub const fn with_fpu(tstate: u64, fpu: bool) -> u64 {
+        if fpu {
+            tstate | PEF
+        } else {
+            tstate & !PEF
+        }
+    }
+
+    /// The condition codes a program may set (a signal handler's return):
+    /// CCR only; the rest of TSTATE stays the kernel's.
+    pub const fn with_ccr(tstate: u64, ccr: u64) -> u64 {
+        (tstate & !CCR_MASK) | ((ccr & 0xFF) << CCR_SHIFT)
+    }
+
+    pub const fn ccr(tstate: u64) -> u64 {
+        (tstate & CCR_MASK) >> CCR_SHIFT
+    }
+}
+
+/// WSTATE (k173-5): which spill and fill traps the windows take. Its
+/// low three bits ("normal") are for the running mode's own windows,
+/// the next three ("other") for a program's windows while the kernel
+/// runs (%otherwin).
+pub mod wstate {
+    /// The kernel's windows: spill_0_normal and fill_0_normal, to and
+    /// from the kernel's stacks.
+    pub const KERNEL_WINDOWS: u64 = 0;
+    /// A program's: spill_1 and fill_1, to and from its stack through
+    /// the secondary context, as if from user mode.
+    pub const PROGRAM_WINDOWS: u64 = 1;
+    /// In the kernel: its windows normal, a program's other.
+    pub const KERNEL: u64 = KERNEL_WINDOWS | PROGRAM_WINDOWS << 3;
+    /// In a program: its windows normal (other is never used there).
+    pub const PROGRAM: u64 = PROGRAM_WINDOWS | PROGRAM_WINDOWS << 3;
+}
+
+/// The window buffer (k173-5): where a program's register windows go
+/// when the kernel needs the CPU's windows while it runs for the program
+/// (spill_1_other, and the trap entry's own spill when no window is
+/// free). The kernel's spill cannot write the program's stack itself: a
+/// fault there, with the trap levels nested, has no way back. So each
+/// window is kept here, with the stack pointer it belongs at, and
+/// written to the program's stack by ordinary code before the return to
+/// the program (arch/sparc64/traps.rs), where a fault is a page to fill
+/// or a program to stop. At the top of the thread's kernel stack:
+/// a count, then the windows in the order they were spilled.
+pub mod windows {
+    /// The most windows held: a program has at most NWINDOWS - 1 in the
+    /// CPU when it traps (8 windows on the UltraSPARC-IIi).
+    pub const SLOTS: u64 = 8;
+    /// A window: %l0-%l7, %i0-%i7, then its %sp.
+    pub const WORDS: u64 = 17;
+    pub const SLOT: u64 = WORDS * 8;
+    /// The stack pointer's place in a slot.
+    pub const SP: u64 = 16 * 8;
+    /// The buffer's size, below the kernel stack's top: the count and
+    /// the slots, rounded up to 64.
+    pub const SIZE: u64 = (8 + SLOTS * SLOT).div_ceil(64) * 64;
+
+    /// Where slot `n` starts in the buffer.
+    pub const fn slot(n: u64) -> u64 {
+        8 + n * SLOT
+    }
+}
+
+/// sun4u's device interrupts (k173-5): the PCI host bridge (QEMU's
+/// "sabre", Sun's Sabre/Psycho) turns each device's line - an
+/// interrupt number (INO) - into an interrupt vector sent to the CPU
+/// (trap 0x60), as its mapping register for that INO says: valid
+/// (bit 31) and to which CPU. The vector's first data word is the
+/// interrupt number (IGN << 6 | INO). One line is in service at a time:
+/// the bridge sends no other until the line's clear register is written
+/// (or its mapping made invalid). The INOs below 0x20 are the PCI slots'
+/// (four each), from 0x20 the on-board devices' (OBIO): QEMU wires the
+/// EBus's ISA lines to them - the 16550's (ISA 4) to 0x2B.
+pub mod sabre {
+    /// The bridge's registers, physical.
+    pub const REGISTERS: u64 = 0x1FE_0000_0000;
+    /// A mapping register's valid bit (in its low 32 bits).
+    pub const VALID: u32 = 1 << 31;
+    /// The 16550's line, as QEMU's sun4u wires it (OBIO_SER_IRQ).
+    pub const SERIAL: u32 = 0x2B;
+    /// The on-board lines QEMU's bridge has mapping registers for.
+    pub const OBIO_FIRST: u32 = 0x20;
+    pub const OBIO_END: u32 = 0x30;
+    /// The PCI slots' lines: eight mapping registers of four lines each.
+    pub const PCI_END: u32 = 0x20;
+
+    /// Whether `ino` is a line the kernel drives through a mapping
+    /// register.
+    pub const fn is_line(ino: u32) -> bool {
+        ino < PCI_END || (ino >= OBIO_FIRST && ino < OBIO_END)
+    }
+
+    /// The offset of `ino`'s mapping register from REGISTERS: one per
+    /// PCI slot (its four lines share it) from 0xC00, one per on-board
+    /// line from 0x1000.
+    pub const fn mapping(ino: u32) -> Option<u64> {
+        if ino < PCI_END {
+            Some(0xC00 + 8 * (ino as u64 >> 2))
+        } else if ino >= OBIO_FIRST && ino < OBIO_END {
+            Some(0x1000 + 8 * (ino - OBIO_FIRST) as u64)
+        } else {
+            None
+        }
+    }
+
+    /// The offset of `ino`'s clear register: one per line, from 0x1400
+    /// for the PCI slots' lines, from 0x1800 for the on-board ones.
+    pub const fn clear(ino: u32) -> Option<u64> {
+        if ino < PCI_END {
+            Some(0x1400 + 8 * ino as u64)
+        } else if ino >= OBIO_FIRST && ino < OBIO_END {
+            Some(0x1800 + 8 * (ino - OBIO_FIRST) as u64)
+        } else {
+            None
+        }
+    }
+
+    /// The register's low 32 bits are what the bridge acts on: written as
+    /// a 32-bit store four bytes in (big-endian).
+    pub const LOW_WORD: u64 = 4;
+
+    /// A mapping register's value: valid or not, to CPU 0 (the target
+    /// ID, bits 30-26, 0).
+    pub const fn mapping_value(on: bool) -> u32 {
+        if on {
+            VALID
+        } else {
+            0
+        }
+    }
+
+    /// The INO in an interrupt vector's first data word.
+    pub const fn ino_of(data: u64) -> u32 {
+        (data & 0x3F) as u32
+    }
+
+    /// The ASIs and addresses of the CPU's incoming vector: its status
+    /// (busy, bit 5), cleared by writing 0; its three data words.
+    pub const ASI_RECEIVE: u8 = 0x49;
+    pub const ASI_DATA: u8 = 0x7F;
+    pub const DATA_0: u64 = 0x40;
+    pub const BUSY: u64 = 1 << 5;
+}
+
+/// The MMU context (13 bits) a program's address-space tag runs under
+/// (k173-5): the tag itself (spaces.rs's 1-255); a space without a tag
+/// one context kept for all of them, forgotten at every switch. Never
+/// 0, the kernel's (its image's window is context 0's).
+pub const UNTAGGED_CONTEXT: u64 = 0x1FFF;
+
+pub const fn context_of(tag: u16) -> u64 {
+    let context = tag as u64 & UNTAGGED_CONTEXT;
+    if context == 0 {
+        UNTAGGED_CONTEXT
+    } else {
+        context
+    }
 }
 
 /// VER's fields: who made the CPU, which part, how many register
@@ -205,6 +387,50 @@ pub mod trap {
     pub const TRAP_INSTRUCTION: u64 = 0x100;
     /// The kernel's breakpoint, `ta 1` (as Solaris's).
     pub const BREAKPOINT: u64 = TRAP_INSTRUCTION + 1;
+    /// A program's system call, `ta 0x6d` (k173-2's convention).
+    pub const SYSCALL: u64 = TRAP_INSTRUCTION + 0x6D;
+    /// The instruction access exception (a program's fetch from a page
+    /// it may not run: the kernel's, privileged).
+    pub const INSTRUCTION_ACCESS_EXCEPTION: u64 = 0x08;
+
+    /// The spill and fill traps of WSTATE's `n` (0-7), for the normal
+    /// windows (`other` false: the running mode's own) or the other ones
+    /// (%otherwin: a program's, while the kernel runs): four entries
+    /// each, from 0x80, 0xA0, 0xC0 and 0xE0.
+    pub const fn spill(n: u64, other: bool) -> u64 {
+        0x80 + if other { 0x20 } else { 0 } + 4 * (n & 7)
+    }
+    pub const fn fill(n: u64, other: bool) -> u64 {
+        0xC0 + if other { 0x20 } else { 0 } + 4 * (n & 7)
+    }
+
+    /// A program's own spill or fill (WSTATE's normal 1, from user
+    /// mode): the traps whose fault on the program's stack the kernel
+    /// recovers from (arch/sparc64/entry.rs, `sparc_nested`).
+    pub const SPILL_PROGRAM: u64 = spill(super::wstate::PROGRAM_WINDOWS, false);
+    pub const FILL_PROGRAM: u64 = fill(super::wstate::PROGRAM_WINDOWS, false);
+    /// A program's windows spilled while the kernel runs (WSTATE's other
+    /// 1): into the thread's window buffer (`windows`).
+    pub const SPILL_OTHER: u64 = spill(super::wstate::PROGRAM_WINDOWS, true);
+    pub const FILL_OTHER: u64 = fill(super::wstate::PROGRAM_WINDOWS, true);
+
+    /// Whether a trap a program took, recovered from a fault inside its
+    /// own spill or fill, was one.
+    pub const fn is_program_window(tt: u64) -> bool {
+        tt == SPILL_PROGRAM || tt == FILL_PROGRAM
+    }
+
+    /// The signal a program gets for a trap the kernel cannot answer.
+    pub const fn signal(tt: u64) -> u64 {
+        match tt {
+            INSTRUCTION_MISS | DATA_MISS | DATA_PROTECTION | DATA_ACCESS_EXCEPTION | INSTRUCTION_ACCESS_EXCEPTION => abi::signal::SIGSEGV,
+            SPILL_PROGRAM | FILL_PROGRAM => abi::signal::SIGSEGV,
+            MEM_ADDRESS_NOT_ALIGNED => abi::signal::SIGBUS,
+            DIVISION_BY_ZERO | 0x21 | 0x22 => abi::signal::SIGFPE,
+            BREAKPOINT => abi::signal::SIGTRAP,
+            _ => abi::signal::SIGILL,
+        }
+    }
 
     /// The interrupt level of an interrupt's TT.
     pub const fn interrupt_level(tt: u64) -> Option<u64> {
@@ -225,9 +451,13 @@ pub mod trap {
             DATA_ACCESS_EXCEPTION => "data access exception",
             MEM_ADDRESS_NOT_ALIGNED => "misaligned address",
             INSTRUCTION_MISS => "instruction TLB miss",
+            INSTRUCTION_ACCESS_EXCEPTION => "instruction access exception",
+            SPILL_PROGRAM => "register window spill to a bad stack",
+            FILL_PROGRAM => "register window fill from a bad stack",
+            SYSCALL => "system call",
+            0x21 | 0x22 => "floating-point exception",
             DATA_MISS => "data TLB miss",
             DATA_PROTECTION => "write to a read-only page",
-            0x08 => "instruction access exception",
             0x0A => "instruction access error",
             0x40 => "asynchronous data error",
             _ if tt >= 0x41 && tt <= 0x4F => "interrupt",
@@ -384,6 +614,11 @@ pub enum Window {
     /// The kernel's tree (its half), or the running process's.
     KernelTree,
     ProcessTree,
+    /// Nothing: a low address in the kernel's context once the identity
+    /// window is closed (k173-5). The kernel reaches programs' memory
+    /// only through its copies, and their pages are their contexts':
+    /// one made in context 0 would outlive the process's switch.
+    Nothing,
 }
 
 /// Which window answers a miss at `address` in `context`, with the boot
@@ -399,6 +634,8 @@ pub const fn window_of(address: u64, context: u64, identity: bool) -> Window {
         Window::KernelTree
     } else if context == 0 && identity && address < IDENTITY_SIZE {
         Window::Identity
+    } else if context == 0 {
+        Window::Nothing
     } else {
         Window::ProcessTree
     }
@@ -417,7 +654,7 @@ pub const fn window_physical(address: u64, window: Window) -> Option<u64> {
         Window::Image => Some(address - KERNEL_WINDOW),
         Window::Direct => Some(address - DIRECT_MAP),
         Window::Identity => Some(address),
-        Window::KernelTree | Window::ProcessTree => None,
+        Window::KernelTree | Window::ProcessTree | Window::Nothing => None,
     }
 }
 
@@ -556,7 +793,8 @@ mod tests {
         assert_eq!(window_of(KERNEL_WINDOW + LOAD_ADDRESS, 0, false), Window::Image);
         assert_eq!(window_of(KERNEL_WINDOW, 0, true), Window::Image);
         assert_eq!(window_of(KERNEL_WINDOW + KERNEL_WINDOW_SIZE - 1, 0, false), Window::Image);
-        assert_eq!(window_of(KERNEL_WINDOW + KERNEL_WINDOW_SIZE, 0, false), Window::ProcessTree);
+        assert_eq!(window_of(KERNEL_WINDOW + KERNEL_WINDOW_SIZE, 0, false), Window::Nothing);
+        assert_eq!(window_of(KERNEL_WINDOW + KERNEL_WINDOW_SIZE, 1, false), Window::ProcessTree);
         assert_eq!(window_of(KERNEL_WINDOW + LOAD_ADDRESS, 5, false), Window::ProcessTree, "a program's context: its own");
         assert_eq!(window_of(u64::MAX, 0, true), Window::KernelTree);
         assert_eq!(window_of(DIRECT_MAP, 0, false), Window::Direct);
@@ -567,7 +805,9 @@ mod tests {
         assert_eq!(window_of(0x40_0000, 0, true), Window::Identity);
         assert_eq!(window_of(0x40_0000, 3, true), Window::ProcessTree);
         assert_eq!(window_of(IDENTITY_SIZE - 1, 0, true), Window::Identity);
-        assert_eq!(window_of(0x40_0000, 0, false), Window::ProcessTree);
+        assert_eq!(window_of(0x40_0000, 0, false), Window::Nothing, "a program's page is never context 0's");
+        assert_eq!(window_of(0x40_0000, 0x1FFF, false), Window::ProcessTree);
+        assert_eq!(window_physical(0x40_0000, Window::Nothing), None);
         assert!(window_is_global(Window::Direct));
         assert!(!window_is_global(Window::Image) && !window_is_global(Window::Identity));
         assert_eq!(window_physical(KERNEL_WINDOW + LOAD_ADDRESS, Window::Image), Some(LOAD_ADDRESS));
@@ -593,5 +833,86 @@ mod tests {
         let cells = [0x1001, 0x4000, 0x10_0000, 0x1000, 0x20_0000, 0x10_0000, u64::MAX - 5, 10];
         assert_eq!(available_ranges(&cells, 0x2000).collect::<alloc::vec::Vec<_>>(), [0x2000..0x4000, 0x20_0000..0x30_0000]);
         assert_eq!(available_ranges(&[1, 2, 3], 0x2000).count(), 0);
+    }
+
+    #[test]
+    fn a_programs_windows_take_their_own_traps() {
+        assert_eq!(trap::spill(0, false), trap::SPILL_0_NORMAL);
+        assert_eq!(trap::fill(0, false), trap::FILL_0_NORMAL);
+        assert_eq!(trap::SPILL_PROGRAM, 0x84);
+        assert_eq!(trap::FILL_PROGRAM, 0xC4);
+        assert_eq!(trap::SPILL_OTHER, 0xA4);
+        assert_eq!(trap::FILL_OTHER, 0xE4);
+        assert_eq!(trap::spill(7, true), 0xBC);
+        assert_eq!(trap::fill(9, false), 0xC4, "n is three bits");
+        assert_eq!(wstate::KERNEL, 0b001_000);
+        assert_eq!(wstate::PROGRAM, 0b001_001);
+        assert!(trap::is_program_window(0x84) && trap::is_program_window(0xC4));
+        assert!(!trap::is_program_window(0xA4) && !trap::is_program_window(0x80) && !trap::is_program_window(0xC0));
+        assert_eq!(trap::SYSCALL, 0x16D);
+    }
+
+    #[test]
+    fn the_window_buffer_holds_every_window_a_program_can_have() {
+        assert_eq!(windows::SLOT, 136);
+        assert_eq!(windows::slot(0), 8);
+        assert_eq!(windows::slot(7) + windows::SLOT, 8 + 8 * 136);
+        assert!(windows::slot(windows::SLOTS) <= windows::SIZE);
+        assert_eq!(windows::SIZE % 64, 0);
+        assert_eq!(windows::SIZE, 1152);
+        assert_eq!(windows::SP, 128);
+        // The trap entry subtracts the buffer and the bias with one
+        // immediate (13 bits, signed).
+        assert!(windows::SIZE + STACK_BIAS < 4096);
+    }
+
+    #[test]
+    fn a_program_starts_in_user_mode_with_interrupts_on() {
+        let t = tstate::for_program(false);
+        assert!(!tstate::from_kernel(t));
+        assert_eq!(tstate::pstate(t), pstate::IE);
+        assert_eq!((t >> tstate::ASI_SHIFT) & 0xFF, 0x82);
+        assert_eq!(t & tstate::CWP_MASK, 0);
+        assert_eq!(tstate::ccr(t), 0);
+        assert_eq!(tstate::pstate(tstate::for_program(true)), pstate::IE | pstate::PEF);
+        assert_eq!(tstate::with_fpu(t, true), tstate::for_program(true));
+        assert_eq!(tstate::with_fpu(tstate::for_program(true), false), t);
+        assert_eq!(tstate::PRIV, 0x400);
+        let k = tstate::with_ccr(t | 3, 0x1CC);
+        assert_eq!(tstate::ccr(k), 0xCC, "CCR is 8 bits");
+        assert_eq!(k & !tstate::CCR_MASK, t | 3, "nothing else changes");
+        assert_eq!(tstate::ccr(tstate::with_ccr(k, 0x0C)), 0x0C, "the old codes replaced, not kept");
+    }
+
+    #[test]
+    fn a_programs_context_is_never_the_kernels() {
+        assert_eq!(context_of(0), UNTAGGED_CONTEXT);
+        assert_eq!(context_of(1), 1);
+        assert_eq!(context_of(255), 255);
+        assert_ne!(context_of(0x2000), 0, "13 bits, never 0");
+        assert!(trap::signal(trap::DATA_PROTECTION) == abi::signal::SIGSEGV && trap::signal(trap::PRIVILEGED_OPCODE) == abi::signal::SIGILL);
+        assert_eq!(trap::signal(trap::MEM_ADDRESS_NOT_ALIGNED), abi::signal::SIGBUS);
+    }
+
+    #[test]
+    fn the_bridges_registers_are_found_by_line() {
+        assert_eq!(sabre::mapping(sabre::SERIAL), Some(0x1058));
+        assert_eq!(sabre::clear(sabre::SERIAL), Some(0x1858));
+        assert_eq!(sabre::mapping(0x20), Some(0x1000));
+        assert_eq!(sabre::mapping(0x2F), Some(0x1078));
+        assert_eq!(sabre::mapping(0x30), None);
+        assert_eq!(sabre::clear(0x30), None);
+        assert_eq!(sabre::mapping(0), Some(0xC00));
+        assert_eq!(sabre::mapping(3), Some(0xC00), "a slot's four lines share one");
+        assert_eq!(sabre::mapping(4), Some(0xC08));
+        assert_eq!(sabre::mapping(0x1F), Some(0xC38));
+        assert_eq!(sabre::clear(5), Some(0x1428), "each line its own clear");
+        assert_eq!(sabre::clear(0x1F), Some(0x14F8));
+        assert!(sabre::is_line(0) && sabre::is_line(0x1F) && sabre::is_line(0x20) && sabre::is_line(0x2F));
+        assert!(!sabre::is_line(0x30) && !sabre::is_line(0x3F) && !sabre::is_line(u32::MAX));
+        assert_eq!(sabre::mapping_value(true), 0x8000_0000);
+        assert_eq!(sabre::mapping_value(false), 0);
+        assert_eq!(sabre::ino_of((0x1F << 6) | 0x2B), 0x2B, "QEMU's IGN 0x1F");
+        assert_eq!(sabre::ino_of(0xFFFF_FFC0), 0);
     }
 }
