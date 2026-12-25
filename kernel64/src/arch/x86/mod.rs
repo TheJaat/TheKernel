@@ -23,15 +23,19 @@
 //! up from the MADT and is the first stop of every interrupt, with the
 //! controller and timer `arch::irq` asks for.
 //!
-//! Not yet, and each one says so where it is reached: the other CPUs
-//! (smp.rs), the per-CPU block (`cpu` answers 0), the backtrace's walk
-//! (`frame_pointer` answers 0).
+//! k175-7: the other CPUs (smp.rs, a 32-bit trampoline), each with its
+//! own GDT and TSS (gdt.rs) and its own block, found through FS
+//! (percpu.rs: `cpu` reads its number there).
+//!
+//! Not yet, and each one says so where it is reached: the backtrace's
+//! walk (`frame_pointer` answers 0).
 //!
 //! Registers with a meaning of the kernel's choosing: GS holds the
 //! running program's thread pointer (k175-6b's contract: a ring-3 data
 //! descriptor whose base is the thread pointer, rewritten at every
-//! switch); the kernel never uses it, nor FS. DS and ES are loaded with
-//! the kernel's data segment at every entry (idt.rs).
+//! switch); the kernel never uses it. FS holds the CPU's block in the
+//! kernel (k175-7), saved, loaded and put back at every entry, as DS
+//! and ES are loaded with the kernel's data segment (idt.rs).
 
 /// The local APIC and the I/O APICs: x86_64's (CPUID by core::arch::x86
 /// there, the rest registers and MSRs).
@@ -49,6 +53,7 @@ mod entry;
 mod gdt;
 mod idt;
 pub mod mmu;
+mod percpu;
 /// PCI configuration through 0xCF8/0xCFC: x86_64's, the same ports in
 /// 32-bit mode - the first of the PC's drivers shared by path.
 #[path = "../x86_64/pci.rs"]
@@ -134,7 +139,8 @@ pub fn console_fill(mut next: impl FnMut() -> Option<u8>) -> usize {
 /// Replaces the loader's descriptor tables (a multiboot loader leaves a
 /// GDT the kernel may not rely on, and no IDT) with the kernel's own: a
 /// GDT with kernel and user segments and a TSS, and an IDT that catches
-/// every CPU exception.
+/// every CPU exception. FS the boot CPU's block from here (`cpu` reads
+/// it): called before anything that may ask which CPU this is.
 pub fn init_cpu() {
     // SAFETY: called once, from kernel_main, on the only CPU running,
     // with interrupts disabled (the loader leaves them so).
@@ -163,11 +169,20 @@ pub fn frame_pointer() -> u64 {
     0
 }
 
-/// This CPU's number. One CPU so far: the other CPUs, and a per-CPU
-/// block to say which (GS is the programs' thread pointer, k175-6b's
-/// contract, so not GS), are still to come.
+/// This CPU's number (k175-7): its block's, read through FS
+/// (percpu.rs; GS is the programs' thread pointer, k175-6b's contract).
 pub fn cpu() -> usize {
-    0
+    percpu::index()
+}
+
+/// Waits `microseconds` by the TSC, at the rate platform.rs found - as
+/// x86_64's (smp.rs's INIT and STARTUP).
+pub fn delay_us(microseconds: u64) {
+    let cycles = platform::tsc_hz() / 1_000_000 * microseconds;
+    let start = tsc();
+    while tsc().wrapping_sub(start) < cycles {
+        core::hint::spin_loop();
+    }
 }
 
 /// Whether this CPU accepts interrupts now (EFLAGS.IF).
@@ -363,7 +378,7 @@ pub mod syscall {
     }
 }
 
-/// Stops the other CPUs: there are none yet.
+/// Stops the other CPUs (smp.rs: an NMI each).
 pub fn stop_other_cpus() {
     disable_interrupts();
     smp::stop_others();

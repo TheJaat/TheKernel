@@ -11,16 +11,21 @@
 //!                some vectors), then jumps to the IDT entry
 //!   stub         pushes a 0 if the CPU pushed no error code - so every
 //!                frame has the same shape - then the vector number
-//!   common       `pushad` (the eight general registers), DS and ES, the
-//!                kernel's data segment into both, calls Rust
+//!   common       `pushad` (the eight general registers), DS, ES and FS;
+//!                the kernel's data segment into DS and ES, the CPU's
+//!                block's selector into FS (k175-7); calls Rust
 //!   Rust         reads and changes the saved state
-//!   common       ES and DS back, `popad`, drops the two words, `iretd`
+//!   common       FS, ES and DS back, `popad`, drops the two words,
+//!                `iretd`
 //!
 //! DS and ES are saved and loaded because a program may load them with
 //! any selector it can - the thread pointer's, whose base is not 0, or
-//! a null one - and the kernel's accesses go through DS and ES. FS and
-//! GS are never used by the kernel: GS keeps the thread pointer
-//! (k175-6b's contract, gdt.rs) through every entry and exit.
+//! a null one - and the kernel's accesses go through DS and ES. FS is
+//! the kernel's per-CPU block (percpu.rs): in ring 3 it is the
+//! program's, or null, so every way in loads the kernel's and every way
+//! out puts back what was there. GS is never used by the kernel: it
+//! keeps the thread pointer (k175-6b's contract, gdt.rs) through every
+//! entry and exit.
 //!
 //! Interrupts arrive at vectors 32-255, whose stubs are the same, and go
 //! to platform.rs (x86_64's, by path) - which may switch to another
@@ -36,7 +41,7 @@ use core::cell::UnsafeCell;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::gdt::{DOUBLE_FAULT_TSS, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
+use super::gdt::{DOUBLE_FAULT_TSS, KERNEL_CODE, KERNEL_DATA, KERNEL_PERCPU, USER_CODE, USER_DATA};
 
 /// Everything saved on an exception, in memory order (lowest address,
 /// last pushed, first): this struct is the stack the stubs build.
@@ -44,6 +49,7 @@ use super::gdt::{DOUBLE_FAULT_TSS, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DAT
 #[derive(Debug)]
 pub struct InterruptFrame {
     // The common path's.
+    pub fs: u32,
     pub es: u32,
     pub ds: u32,
     // `pushad`'s, in memory order.
@@ -65,7 +71,7 @@ pub struct InterruptFrame {
     pub eflags: u32,
 }
 
-const _: () = assert!(size_of::<InterruptFrame>() == 15 * 4);
+const _: () = assert!(size_of::<InterruptFrame>() == 16 * 4);
 
 /// A frame from ring 3: the CPU pushed the program's stack too. Only
 /// made from a frame whose CS says ring 3 (from ring 0 the two words
@@ -82,7 +88,7 @@ pub struct UserTrapFrame {
 /// trap from a program finds that stack empty, so its frame is always
 /// this far below the top (`enter_user` builds one there).
 pub const USER_FRAME: u32 = size_of::<UserTrapFrame>() as u32;
-const _: () = assert!(USER_FRAME == 17 * 4);
+const _: () = assert!(USER_FRAME == 18 * 4);
 
 /// The system call's vector.
 pub const SYSCALL_VECTOR: u32 = 0x80;
@@ -157,9 +163,13 @@ global_asm!(
     "    push eax",
     "    mov eax, es",
     "    push eax",
+    "    mov eax, fs",
+    "    push eax",
     "    mov eax, {kernel_data}",
     "    mov ds, eax",
     "    mov es, eax",
+    "    mov eax, {kernel_percpu}",
+    "    mov fs, eax",
     "    cld",
     "    mov ebx, esp",
     "    and esp, -16",
@@ -171,6 +181,8 @@ global_asm!(
     // from one, or `enter_user`'s first frame).
     ".global isr32_return",
     "isr32_return:",
+    "    pop eax",
+    "    mov fs, eax",
     "    pop eax",
     "    mov es, eax",
     "    pop eax",
@@ -197,6 +209,7 @@ global_asm!(
     handler = sym exception,
     double_fault = sym double_fault,
     kernel_data = const KERNEL_DATA as u32,
+    kernel_percpu = const KERNEL_PERCPU as u32,
 );
 
 extern "C" {
@@ -246,6 +259,7 @@ const NAMES: [&str; 32] = [
     "reserved (31)",
 ];
 
+const NMI: u32 = 2;
 const BREAKPOINT: u32 = 3;
 const PAGE_FAULT: u32 = 14;
 
@@ -271,6 +285,11 @@ extern "C" fn exception(frame: &mut InterruptFrame) {
     if vector >= 32 {
         super::platform::handle_interrupt(vector as u8);
         return;
+    }
+    // Another CPU is stopping the machine (`stop_other_cpus`, k175-7):
+    // its NMI stops this one here, quietly.
+    if vector == NMI && super::smp::stopping() {
+        super::halt_forever();
     }
     if vector == BREAKPOINT {
         BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
@@ -522,8 +541,8 @@ extern "C" fn double_fault() -> ! {
 /// stack pointer `stack` (its top - ENTRY_STACK_GAP), the two arguments
 /// written there as if `_start` had been called with two u64s - [esp]
 /// 0 for the return address, [esp + 4] `first`, [esp + 12] `second`.
-/// Every general register 0, DS and ES the flat user segment, GS the
-/// thread pointer's (the switch to this thread loaded it). The frame is
+/// Every general register 0, DS and ES the flat user segment, FS null,
+/// GS the thread pointer's (the switch to this thread loaded it). The frame is
 /// made where a program's trap would leave one, at the top of the
 /// thread's kernel stack, and taken by the common way out.
 ///
@@ -557,6 +576,7 @@ pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: 
             "push eax", "push eax", "push eax", "push eax", // esp, ebp, esi, edi
             "push {ss}",         // ds
             "push {ss}",         // es
+            "push 0",            // fs: null, as a program finds it
             "xor ecx, ecx",
             "xor edx, edx",
             "xor edi, edi",
@@ -631,7 +651,17 @@ pub unsafe fn init() {
             _ => gate(handler),
         };
     }
-    let pointer = Pointer { limit: (size_of::<[u64; 256]>() - 1) as u16, base: table.as_ptr() as u32 };
+    // SAFETY: filled just now.
+    unsafe { load() };
+}
+
+/// Loads the IDT on the CPU this runs on: the one table every CPU
+/// shares (k175-7: the other CPUs load it as they start).
+///
+/// # Safety
+/// After `init` (on the boot CPU), and after this CPU's GDT is loaded.
+pub unsafe fn load() {
+    let pointer = Pointer { limit: (size_of::<[u64; 256]>() - 1) as u16, base: IDT.0.get() as u32 };
     // SAFETY: a well-formed table that lives for ever.
     unsafe { asm!("lidt [{}]", in(reg) &raw const pointer, options(nostack)) };
 }

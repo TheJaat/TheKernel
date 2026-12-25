@@ -10,15 +10,17 @@
 # without it.
 #
 # The boots:
-#   checks  one CPU, `noinit`: the kernel's checks - memory, interrupts,
-#           threads, the FP state - and the programs' (user mode, ctls
-#           for the C library's thread-locals, IPC, files, kill); then
-#           the machine is switched off through the FADT, which ends
-#           QEMU
-#   init    no `noinit`: keeper and init start, with COM1's driver and
+#   checks  two CPUs (k175-7: the second started through the 32-bit
+#           trampoline), `noinit`: the kernel's checks - memory,
+#           interrupts, threads, several CPUs (threads on both, hand-offs
+#           between them, one taken offline and back, wake-ups), the FP
+#           state - and the programs' (user mode, ctls for the C
+#           library's thread-locals, IPC, files, kill); then the machine
+#           is switched off through the FADT, which ends QEMU
+#   init    one CPU, no `noinit`: keeper and init start, with COM1's driver and
 #           the shell; a command is typed at the prompt, through QEMU's
 #           serial line, and its answer must come back
-#   disk    (k175-7) the i686 disk on a virtio disk and a virtio network
+#   disk    (k175-7) two CPUs, the i686 disk on a virtio disk and a virtio network
 #           card, both PCI functions the kernel hands to init: fs on the
 #           disk, an address from QEMU's DHCP, the power service's ACPI;
 #           `ls`, `cat welcome` and `primes 50` (a program from the disk)
@@ -34,7 +36,13 @@ mkdir -p "$OUT"
 EXPECT='Hello from TheTaaJ!
 32-bit kernel on i686
 [cpu] resumed after the breakpoint - exceptions round-trip
+[smp] CPU 1 awake: APIC id 1
+[smp] 2 CPUs awake: CPU 1 started through the page at
 [selftest] fpu: new threads start with the reset FP state
+[smp] 2 CPUs run threads: each has its own timer and idle thread
+[selftest] smp: threads ran on all 2 CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked
+[selftest] CPU 1 taken offline and back (K256)
+[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one
 [selftest] user: hello exited 42, spin, heapcheck, gs and ctls exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
 [selftest] aslr: one program loaded 8 times:
 [selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
@@ -57,7 +65,7 @@ check_bad() {
 checks_boot() {
     log=$OUT/checks.log
     rm -f "$log" "$log.text"
-    if ! timeout -k 10 180 qemu-system-i386 -m 1G -display none -serial stdio -no-reboot \
+    if ! timeout -k 10 240 qemu-system-i386 -m 1G -smp 2 -display none -serial stdio -no-reboot \
         -append noinit -kernel "$KERNEL" < /dev/null > "$log" 2>&1; then
         echo "i686-test: checks: QEMU did not end by itself (the kernel never switched it off) - see $log"
         failed=1
@@ -149,7 +157,7 @@ disk_boot() {
     rm -f "$keys"
     mkfifo "$keys"
     trap '' PIPE
-    qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel "$KERNEL" \
+    qemu-system-i386 -m 1G -smp 2 -display none -serial stdio -no-reboot -kernel "$KERNEL" \
         -drive file="$copy",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
         -netdev user,id=n0 -device virtio-net-pci,netdev=n0 < "$keys" > "$log" 2>&1 &
     qemu=$!

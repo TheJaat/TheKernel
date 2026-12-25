@@ -121,6 +121,10 @@ pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
     Ok(0)
 }
 
+/// No separate tables for programs (K94) on i686: nothing goes stale
+/// under a user-mode tag (tlb.rs asks).
+pub fn user_tag_stale() {}
+
 pub fn forget_tag(_tag: u16) {
     forget_all();
 }

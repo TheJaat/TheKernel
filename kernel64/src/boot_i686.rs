@@ -19,7 +19,9 @@
 //! `stay`, the boot thread ends and the idle thread keeps the CPU.
 //! k175-7: the PCI functions handed to init (`devices::offer`, as on
 //! x86_64: the disk, the network card), and the power service's ACPI
-//! controls (`power::offer`).
+//! controls (`power::offer`); the other CPUs (arch/x86/smp.rs: a 32-bit
+//! trampoline through a page below 1 MiB, kept out of the allocator
+//! here), and the checks of several CPUs (`selftest::smp`).
 
 use core::arch::asm;
 use core::cell::RefCell;
@@ -61,13 +63,14 @@ impl Loader {
 #[no_mangle]
 pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     arch::init_early_console();
+    // From here on, a CPU fault is a message rather than a reset - and
+    // FS is the boot CPU's block (k175-7), which the console's locks may
+    // ask for, so before the first line.
+    arch::init_cpu();
 
     kprintln!();
     kprintln!("Hello from TheTaaJ!");
     kprintln!("32-bit kernel on i686, kernel_main at {:p}", kernel_main as *const ());
-
-    // From here on, a CPU fault is a message rather than a reset.
-    arch::init_cpu();
     kprintln!("[cpu] GDT, TSS and IDT loaded");
     arch::breakpoint();
     kprintln!("[cpu] resumed after the breakpoint - exceptions round-trip");
@@ -86,12 +89,16 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     };
 
     // Memory: the kernel's own tables, the frames of low memory, the
-    // heap. The first page (the real-mode interrupt table and the BIOS's
-    // data, whose word at 0x40E says where the EBDA is) kept too: the
-    // RSDP is looked for there after.
+    // heap. The first MiB kept out whole, as on x86_64 (k175-7): the
+    // real-mode interrupt table and the BIOS's data (whose word at 0x40E
+    // says where the EBDA is: the RSDP is looked for there after), and
+    // the page the other CPUs start in, picked first - not page 0, not
+    // the loader's structures.
     kprintln!();
     let [a, b, c] = loader.taken.clone();
-    mm::init(&mm::BootMemory { regions: &loader.regions[..loader.count], taken: [0..0x1000, a, b, c], also_mapped: [0..0, 0..0] });
+    let regions = &loader.regions[..loader.count];
+    mm::pick_low_page(regions, &[0..0x1000, a.clone(), b.clone(), c.clone()]);
+    mm::init(&mm::BootMemory { regions, taken: [0..MIB, a, b, c], also_mapped: [0..0, 0..0] });
 
     logtap::start();
     selftest::run();
@@ -120,8 +127,10 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     selftest::timer();
     arch::selftest_interrupts();
 
+    // The other CPUs (k175-7), one after another.
     kprintln!();
-    arch::smp::report(cpus);
+    // SAFETY: once, on the boot CPU, after platform::init; no process yet.
+    unsafe { arch::smp::start(&madt) };
     arch::spec::init(None);
 
     // Threads: this code becomes thread 1, "boot"; thread 0 idles.
@@ -129,6 +138,7 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     threads::init();
     selftest::threads();
     arch::smp::release();
+    selftest::smp();
     selftest::wakeups();
     idle_a_second();
 
