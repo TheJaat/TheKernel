@@ -9,7 +9,7 @@
  *   vector: signals: 20 handlers that used AVX, the interrupted code's
  *           YMM registers kept
  *   vector: mixed (AVX): 8 threads x 400 rounds (yield, sleep,
- *           preempted), N signals in them, YMM MXCSR FCW kept
+ *           preempted, 20 yields), N signals in them, YMM MXCSR FCW kept
  *   vector: mixed (SSE): ... XMM MXCSR FCW kept    on a CPU without AVX
  *
  * Each thread fills all sixteen YMM registers - both halves - with
@@ -51,6 +51,7 @@
 #define MIXED_ROUNDS 400
 /* About 0.1-1 ms on KVM: often enough cut by the tick. */
 #define MIXED_SPINS 300000
+#define YIELDS_IN_A_ROW 20
 
 static void cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c, unsigned *d)
 {
@@ -210,13 +211,15 @@ typedef struct {
     "movdqa %%xmm12, 384(" p ")\n movdqa %%xmm13, 416(" p ")\n movdqa %%xmm14, 448(" p ")\n movdqa %%xmm15, 480(" p ")\n"
 /* Loads the registers, MXCSR and FCW; makes system call `number` with
  * argument `argument` (rdi), or spins `c->spins` times if `number` is
- * -1; stores what they all hold after - one asm, nothing of the
+ * -1, or yields `c->spins` times in a row if it is -2; stores what they all hold after - one asm, nothing of the
  * compiler's in between. The pointers stay in registers a system call
  * keeps (every argument register is listed as clobbered). */
 #define ACROSS_BODY(LOAD, STORE) \
     __asm__ volatile(LOAD("%1") \
                      "ldmxcsr 0(%3)\n fldcw 4(%3)\n" \
-                     "cmp $-1, %0\n jne 1f\n" \
+                     "cmp $-2, %0\n jne 4f\n" \
+                     "5: mov $2, %%eax\n syscall\n decl 16(%3)\n jnz 5b\n jmp 3f\n" \
+                     "4: cmp $-1, %0\n jne 1f\n" \
                      "mov 16(%3), %%r8d\n 2: dec %%r8d\n jnz 2b\n jmp 3f\n" \
                      "1: mov %4, %%rdi\n syscall\n" \
                      "3:\n" STORE("%2") \
@@ -264,10 +267,21 @@ static void *mixed_thread(void *argument)
             .spins = MIXED_SPINS,
         };
         long number;
-        switch ((seed + i) % 3) {
+        switch ((seed + i) % 4) {
         case 0: number = CALL_YIELD; break;
         case 1: number = CALL_SLEEP; break;
-        default: number = -1; break;
+        case 2: number = -1; break;
+        default:
+            /* 20 yields with nothing changed between them: each arrival
+             * loads the block and the next leaving saves it with no
+             * register written since, so XSAVEOPT writes no part - the
+             * block must still hold them (a hand-made writer of the
+             * block after the load was seen by this, and only now and
+             * then by the others: a tick's exit to the hypervisor
+             * between load and save makes the save write everything). */
+            number = -2;
+            c.spins = YIELDS_IN_A_ROW;
+            break;
         }
         memset(&after, 0, sizeof after);
         if (have_avx)
@@ -285,7 +299,7 @@ static void *mixed_thread(void *argument)
         }
         if (bad) {
             printf("vector: mixed: thread %u, round %d (%s)\n", seed, i,
-                   number == CALL_YIELD ? "yield" : number == CALL_SLEEP ? "sleep" : "preempted");
+                   number == CALL_YIELD ? "yield" : number == CALL_SLEEP ? "sleep" : number == -1 ? "preempted" : "20 yields");
             __atomic_fetch_add(&mixed_failures, 1, __ATOMIC_SEQ_CST);
             break;
         }
@@ -326,7 +340,7 @@ static int mixed(void)
         printf("vector: mixed: no SIGALRM ran in a worker\n");
         return 1;
     }
-    printf("vector: mixed (%s): %d threads x %d rounds (yield, sleep, preempted), %d signals in them, %s MXCSR FCW kept\n",
+    printf("vector: mixed (%s): %d threads x %d rounds (yield, sleep, preempted, 20 yields), %d signals in them, %s MXCSR FCW kept\n",
            have_avx ? "AVX" : "SSE", THREADS, MIXED_ROUNDS, signals, have_avx ? "YMM" : "XMM");
     return 0;
 }

@@ -66,7 +66,7 @@ grep -aEq '^\[cpu\] each thread.s registers: x87 SSE, by FXSAVE \(512 bytes\)' "
 grep -aEq '^vector: no AVX here \(OSXSAVE 0, AVX 0\)' "$WORK/log" || fail "vector did not find AVX turned off"
 # k254-fpu-2: threads on several CPUs keep their XMM registers, MXCSR and
 # FCW across yields, sleeps and preemption, with signals coming in them.
-grep -aEq '^vector: mixed \(SSE\): 8 threads x 400 rounds \(yield, sleep, preempted\), [1-9][0-9]* signals in them, XMM MXCSR FCW kept' "$WORK/log" \
+grep -aEq '^vector: mixed \(SSE\): 8 threads x 400 rounds \(yield, sleep, preempted, 20 yields\), [1-9][0-9]* signals in them, XMM MXCSR FCW kept' "$WORK/log" \
     || fail "the mixed phase (SSE) did not keep every thread's registers"
 healthy "$WORK/log"
 
@@ -85,7 +85,7 @@ grep -aEq '^vector: signals: 20 handlers that used AVX, the interrupted code.s Y
     || fail "a signal handler's AVX changed the YMM registers of the code it interrupted"
 # k254-fpu-2: the same mixed phase with the YMM registers - the one
 # XSAVEOPT saves under KVM (its modified optimization, k254-fpu-1).
-grep -aEq '^vector: mixed \(AVX\): 8 threads x 400 rounds \(yield, sleep, preempted\), [1-9][0-9]* signals in them, YMM MXCSR FCW kept' "$WORK/max" \
+grep -aEq '^vector: mixed \(AVX\): 8 threads x 400 rounds \(yield, sleep, preempted, 20 yields\), [1-9][0-9]* signals in them, YMM MXCSR FCW kept' "$WORK/max" \
     || fail "the mixed phase (AVX) did not keep every thread's registers"
 healthy "$WORK/max"
 
