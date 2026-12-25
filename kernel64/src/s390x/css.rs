@@ -490,9 +490,13 @@ mod tests {
         assert_eq!(data_address(&frames, PAGE, 0x3000, 1), None);
         assert_eq!(data_address(&frames, PAGE, u32::MAX, u16::MAX), None);
         assert_eq!(data_address(&frames, PAGE, 0, 0), None);
-        // Above 2 GiB: a format-1 word cannot name it.
-        assert_eq!(data_address(&[0x7FFF_F000], PAGE, 0xFF0, 16), Some(0x7FFF_FFF0));
-        assert_eq!(data_address(&[0x7FFF_F000], PAGE, 0xFF1, 16), None);
+        // Above 2 GiB: a format-1 word cannot name it - not even a byte
+        // of it, in a frame that follows on.
+        let high = [0x7FFF_F000, 0x8000_0000];
+        assert_eq!(data_address(&high, PAGE, 0xFF0, 16), Some(0x7FFF_FFF0));
+        assert_eq!(data_address(&high, PAGE, 0xFF1, 16), None);
+        assert_eq!(data_address(&high, PAGE, 0x1000, 8), None);
+        assert_eq!(data_address(&[0x8000_0000], PAGE, 0, 8), None);
         assert_eq!(data_address(&[0x1_0000_0000], PAGE, 0, 8), None);
     }
 
