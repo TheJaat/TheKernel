@@ -30,7 +30,7 @@ pub mod mmu;
 /// nothing is scanned.
 #[path = "../aarch64/pci.rs"]
 pub mod pci;
-mod sclp;
+pub mod sclp;
 pub mod smp;
 pub mod spec;
 pub mod thermal;
@@ -364,15 +364,18 @@ pub fn device_interrupts() -> u64 {
     css::interrupts_taken()
 }
 
-/// An external interruption, by its code: the clock comparator's, or one
-/// nothing asked for. Then the scheduler may take the CPU
-/// (`interrupt_done`), as on the other CPUs.
-fn external(code: u16) {
+/// An external interruption, by its code: the clock comparator's, the
+/// SCLP's service signal (k172-3: a request answered, or console input
+/// waiting - `parameter`'s low bit), or one nothing asked for. Then the
+/// scheduler may take the CPU (`interrupt_done`), as on the other CPUs.
+fn external(code: u16, parameter: u32) {
     let timer = code == external::CLOCK_COMPARATOR;
     crate::interrupts::handler_entered_for(if timer { kernel64::irqtime::Source::Timer } else { kernel64::irqtime::Source::Other });
     crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(code));
     if timer {
         timer::on_interrupt();
+    } else if code == external::SERVICE_SIGNAL {
+        sclp::service_signal(parameter);
     } else {
         UNEXPECTED.fetch_add(1, Ordering::Relaxed);
         kprintln!("[irq] unexpected external interruption, code {code:#x}");

@@ -4359,6 +4359,11 @@ pub mod device {
     /// `argument` has new buffers", for this subchannel and no other. The
     /// hypervisor's answer (a cookie). 17.
     pub const CHANNEL_NOTIFY: u64 = 17;
+    /// The console's input (s390x, k172-3: the SCLP's VT220 console, on
+    /// the handle init is given for its terminal): up to `argument` bytes
+    /// typed, at most 256, copied to `out`, in the order typed. How many
+    /// (0: none waiting; its line fires when some come). 18.
+    pub const CONSOLE_READ: u64 = 18;
     /// CHANNEL_START's one flag a driver may give: suppress the
     /// incorrect-length indication.
     pub const CHANNEL_SLI: u8 = 0x20;

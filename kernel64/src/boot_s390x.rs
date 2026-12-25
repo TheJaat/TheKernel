@@ -101,8 +101,77 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
     let handed = arch::css::hand_out(&found);
     selftest::disk(handed.iter().find(|(info, _)| info.device == VIRTIO_BLOCK));
 
+    // Then init, and what it starts - the serial driver on the SCLP's
+    // console for a terminal, the file service, the shell - as on
+    // RISC-V (k172-3). Unless the load parameter says NOINIT (QEMU's
+    // `-M s390-ccw-virtio,loadparm=NOINIT`; there is no command line
+    // for an ELF loaded at 1 MiB): the checks' boots end here, switching
+    // the machine off, so that QEMU ends by itself.
+    let noinit = info.loadparm() == b"NOINIT";
+    if !noinit && start_init(handed) {
+        crate::idle()
+    }
     kprintln!();
-    kprintln!("[kernel] s390x: the checks done");
+    if noinit {
+        kprintln!("[kernel] s390x: the checks done; no init (the load parameter says NOINIT)");
+    } else {
+        kprintln!("[kernel] s390x: the checks done; init could not be started");
+    }
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
+}
+
+/// Starts keeper, which starts init, with init's handles as on RISC-V:
+///   1  the launcher
+///   2  the console's input line (the SCLP's VT220 console, k172-3)
+///   3  the console's device handle, where a serial port's registers are
+///      elsewhere: the serial driver reads the bytes typed through it
+///      (abi::device::CONSOLE_READ) and writes through the kernel's log,
+///      which is the same console
+///   4  the channel of devices: each virtio device on a subchannel, as
+///      `css::hand_out` describes it, with its device handle; the log,
+///      the trace rings and the linker
+///   5  the system handle
+/// False, and why said, if the console takes no input.
+fn start_init(devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device::Device>)>) -> bool {
+    use crate::ipc::{self, Object};
+    use alloc::sync::Arc;
+    use kernel64::cap::Rights;
+
+    let Some(line) = arch::sclp::start_input() else {
+        kprintln!("[kernel] the SCLP's console takes no input: no terminal, and so no init");
+        return false;
+    };
+    let console = Arc::new(crate::device::Device::new(crate::device::Bus::Console, true));
+    kprintln!("[kernel] the SCLP's VT220 console: its input handed to init, for a driver");
+
+    let (from_kernel, to_init) = ipc::boot_channel();
+    let found = devices.len();
+    let mut handed = 0;
+    for (info, device) in devices {
+        let mut message = b"mmio".to_vec();
+        message.extend_from_slice(&info.to_bytes());
+        match ipc::kernel_send(&to_init, &message, alloc::vec![(Object::Device(device), Rights::ALL)]) {
+            Ok(()) => handed += 1,
+            Err(error) => kprintln!("[css] subchannel {:#x}: could not hand it to init: {error:?}", info.registers),
+        }
+    }
+    kprintln!("[css] {handed} of {found} virtio devices handed to init, each with a handle to start its channel commands and ask for its line");
+    crate::logtap::offer(&to_init);
+    crate::tracing::offer(&to_init);
+    ipc::offer_linker(&to_init);
+    drop(to_init); // what was sent stays readable; the kernel keeps nothing
+
+    let handles = alloc::vec![
+        (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
+        (Object::Interrupt(line.hold().expect("a new line has room for a holder")), Rights::ALL),
+        (Object::Device(console), Rights::ALL),
+        (from_kernel, Rights(abi::rights::RECEIVE)),
+        (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
+    ];
+    crate::alarms::start();
+    crate::watchdog::start();
+    let (keeper, _) = crate::process::spawn_system("keeper", crate::programs::KEEPER, handles).expect("starting keeper");
+    crate::process::set_essential(&keeper);
+    true
 }

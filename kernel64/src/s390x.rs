@@ -483,12 +483,80 @@ pub mod sclp {
         SCCB_MAX
     }
 
-    /// What read-SCP-info said: the memory's size in bytes, and how many
-    /// CPUs are configured.
+    /// What read-SCP-info said: the memory's size in bytes, how many
+    /// CPUs are configured, and the load parameter (k172-3: QEMU's
+    /// `-M s390-ccw-virtio,loadparm=`, bytes 24-31 in EBCDIC - as its own
+    /// firmware reads it, pc-bios/s390-ccw/sclp.c), in ASCII, blank if
+    /// none was given.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Info {
         pub memory: u64,
         pub cpus: u16,
+        pub loadparm: [u8; 8],
+    }
+
+    impl Info {
+        /// The load parameter, its trailing blanks dropped.
+        pub fn loadparm(&self) -> &[u8] {
+            let end = self.loadparm.iter().rposition(|&b| b != b' ' && b != 0).map_or(0, |at| at + 1);
+            &self.loadparm[..end]
+        }
+    }
+
+    /// An EBCDIC byte of a load parameter in ASCII: the letters, the
+    /// digits, the blank and the dot (all a load parameter may hold);
+    /// '?' for anything else.
+    pub fn ebcdic(byte: u8) -> u8 {
+        match byte {
+            0xC1..=0xC9 => b'A' + (byte - 0xC1),
+            0xD1..=0xD9 => b'J' + (byte - 0xD1),
+            0xE2..=0xE9 => b'S' + (byte - 0xE2),
+            0xF0..=0xF9 => b'0' + (byte - 0xF0),
+            0x40 | 0x00 => b' ',
+            0x4B => b'.',
+            _ => b'?',
+        }
+    }
+
+    /// No event was waiting: a read-event-data request's answer (QEMU's
+    /// SCLP_RC_NO_EVENT_BUFFERS_STORED).
+    pub const NO_EVENTS: u16 = 0x60F0;
+
+    /// A read-event-data request (unconditional: every event type the
+    /// kernel receives, `event_mask`): a whole page for the answer. Its
+    /// length.
+    pub fn read_events(sccb: &mut [u8]) -> usize {
+        let length = sccb.len().min(SCCB_MAX);
+        sccb[..length].fill(0);
+        header(sccb, length);
+        length
+    }
+
+    /// The VT220 console's input in an answered read-event-data request:
+    /// each byte, in order, to `byte`. Other events are passed over; an
+    /// event buffer whose length leaves the block ends the walk. How
+    /// many bytes.
+    pub fn vt220_input(sccb: &[u8], mut byte: impl FnMut(u8)) -> usize {
+        if sccb.len() < HEADER || response(sccb) != NORMAL_COMPLETION {
+            return 0;
+        }
+        let end = usize::from(get16(sccb, 0)).min(sccb.len());
+        let mut at = HEADER;
+        let mut count = 0;
+        while at + EVENT_HEADER <= end {
+            let length = usize::from(get16(sccb, at));
+            if length < EVENT_HEADER || at + length > end {
+                break;
+            }
+            if sccb[at + 2] == EVENT_VT220 {
+                for &b in &sccb[at + EVENT_HEADER..at + length] {
+                    byte(b);
+                    count += 1;
+                }
+            }
+            at += length;
+        }
+        count
     }
 
     /// The answer's memory: increments of `rnsize` MiB (byte 10; or the
@@ -512,7 +580,11 @@ pub mod sclp {
         if memory == 0 {
             return None;
         }
-        Some(Info { memory, cpus: get16(sccb, 16) })
+        let mut loadparm = [b' '; 8];
+        for (to, &from) in loadparm.iter_mut().zip(&sccb[24..32]) {
+            *to = ebcdic(from);
+        }
+        Some(Info { memory, cpus: get16(sccb, 16), loadparm })
     }
 }
 
@@ -682,7 +754,13 @@ mod tests {
         sccb[8..10].copy_from_slice(&512u16.to_be_bytes());
         sccb[10] = 1;
         sccb[16..18].copy_from_slice(&2u16.to_be_bytes());
-        assert_eq!(sclp::info(&sccb), Some(sclp::Info { memory: 512 << 20, cpus: 2 }));
+        assert_eq!(sclp::info(&sccb), Some(sclp::Info { memory: 512 << 20, cpus: 2, loadparm: *b"        " }));
+        assert_eq!(sclp::info(&sccb).unwrap().loadparm(), b"");
+        // `loadparm=NOINIT`, in EBCDIC, blank-padded.
+        sccb[24..32].copy_from_slice(&[0xD5, 0xD6, 0xC9, 0xD5, 0xC9, 0xE3, 0x40, 0x40]);
+        assert_eq!(sclp::info(&sccb).unwrap().loadparm(), b"NOINIT");
+        sccb[24..32].copy_from_slice(&[0xF0, 0xF9, 0x4B, 0xC1, 0xE9, 0xD1, 0xD9, 0xE2]);
+        assert_eq!(sclp::info(&sccb).unwrap().loadparm, *b"09.AZJRS");
         // The wide pair, when the narrow one says 0.
         sccb[8..10].fill(0);
         sccb[10] = 0;
@@ -696,5 +774,42 @@ mod tests {
         sccb[104..112].copy_from_slice(&64u64.to_be_bytes());
         sccb[6..8].copy_from_slice(&0x01F0u16.to_be_bytes());
         assert_eq!(sclp::info(&sccb), None, "an error answer");
+    }
+
+    #[test]
+    fn the_vt220_consoles_input_is_read_from_its_events() {
+        let mut sccb = [0u8; sclp::SCCB_MAX];
+        assert_eq!(sclp::read_events(&mut sccb), 4096);
+        assert_eq!(&sccb[..8], &[0x10, 0, 0, 0, 0, 0, 0, 0], "unconditional: function code 0");
+        let mut got = Vec::new();
+        assert_eq!(sclp::vt220_input(&sccb, |b| got.push(b)), 0, "not answered");
+        // QEMU's answer (sclpconsole.c, read_event_data): a VT220 event
+        // with "ls\r", after an event of another kind; the length the
+        // events' end.
+        let mut at = sclp::HEADER;
+        for (kind, data) in [(sclp::EVENT_MESSAGE, &b"xy"[..]), (sclp::EVENT_VT220, &b"ls\r"[..])] {
+            let length = sclp::EVENT_HEADER + data.len();
+            sccb[at..at + 2].copy_from_slice(&(length as u16).to_be_bytes());
+            sccb[at + 2] = kind;
+            sccb[at + 3] = 0x80; // accepted
+            sccb[at + sclp::EVENT_HEADER..at + length].copy_from_slice(data);
+            at += length;
+        }
+        sccb[0..2].copy_from_slice(&(at as u16).to_be_bytes());
+        sccb[6..8].copy_from_slice(&sclp::NORMAL_COMPLETION.to_be_bytes());
+        assert_eq!(sclp::vt220_input(&sccb, |b| got.push(b)), 3);
+        assert_eq!(got, b"ls\r");
+        // No events: nothing read.
+        sccb[6..8].copy_from_slice(&sclp::NO_EVENTS.to_be_bytes());
+        assert_eq!(sclp::vt220_input(&sccb, |_| panic!("no byte")), 0);
+        // An event whose length runs past the block's: the walk ends.
+        sccb[6..8].copy_from_slice(&sclp::NORMAL_COMPLETION.to_be_bytes());
+        sccb[0..2].copy_from_slice(&((at - 1) as u16).to_be_bytes());
+        let mut got = Vec::new();
+        assert_eq!(sclp::vt220_input(&sccb, |b| got.push(b)), 0);
+        // A zero length would never end it: refused.
+        sccb[0..2].copy_from_slice(&(at as u16).to_be_bytes());
+        sccb[sclp::HEADER..sclp::HEADER + 2].fill(0);
+        assert_eq!(sclp::vt220_input(&sccb, |_| panic!("no byte")), 0);
     }
 }
