@@ -45,8 +45,8 @@ wait
 
 SUMMARY=$LOG.summary
 {
-    echo "| Machine | CPUs | Round trip, two programs (median, 99%) | Round trip, two threads | Messages, 1 KiB | Shared memory | 4 clients: a server of 1 thread, of 4 (requests/s) | 4 clients, no work: plain calls 1, 4 threads; port_reply_receive 1, 4 (requests/s) |"
-    echo "|---|---|---|---|---|---|---|---|"
+    echo "| Machine | CPUs | Round trip, two programs (median, 99%) | Round trip, two threads | Messages, 1 KiB | Shared memory | 4 clients: a server of 1 thread, of 4 (requests/s) | 4 clients, no work: plain calls 1, 4 threads; port_reply_receive 1, 4 (requests/s) | channel_call through memory (median) | In registers (K251, medians): both; a call through memory to a server in registers; a call in registers to channel_reply_receive | In turn (K251, medians): in registers; through memory to channel_reply_receive |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|"
 } > "$SUMMARY"
 for arch in x86_64 aarch64; do
     for cpus in 1 2; do
@@ -62,6 +62,9 @@ for arch in x86_64 aarch64; do
             "round trip, two programs, init's shape \\(an answer channel each; the server receives at once, no wait first\\): send and receive median [0-9]+ ns, 99% [0-9]+ ns; channel_call_reply median [0-9]+ ns, 99% [0-9]+ ns" \
             "shared memory, 1 MiB at a time: [0-9]+ MB/s \(16 MiB\), every byte checked" "done in [0-9]+ ms" \
             "a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers" \
+            "register messages gave the same answers as messages in memory, 0 to 32 bytes" \
+            "round trip, two programs, one channel, 16 bytes, in turn: in registers both ways median [0-9]+ ns, 99% [0-9]+ ns; through memory, the server answering with channel_reply_receive, median [0-9]+ ns, 99% [0-9]+ ns" \
+            "round trip in registers, two programs, one channel, 16 bytes: channel_call_regs to a server answering with channel_reply_receive_regs median [0-9]+ ns, 99% [0-9]+ ns; channel_call to it median [0-9]+ ns, 99% [0-9]+ ns; channel_call_regs to a server answering with channel_reply_receive median [0-9]+ ns, 99% [0-9]+ ns" \
             "4 clients, 50 us of work a request: a server with 1 thread [0-9]+ requests/s, with 4 threads [0-9]+ requests/s; every reply its own request's, no client served by two threads at once: yes" \
             "4 clients, no work: a pool answering by plain calls, 1 thread [0-9]+ requests/s, 4 threads [0-9]+ requests/s; by port_reply_receive, 1 thread [0-9]+ requests/s, 4 threads [0-9]+ requests/s; every reply its own request's, no client served by two threads at once: yes"; do
             grep -aEq "^ipcbench: $what" "$T.text" || fail "$T: no \"ipcbench: $what\""
@@ -71,9 +74,12 @@ for arch in x86_64 aarch64; do
         messages=$(sed -n 's/^ipcbench: messages, 1024 bytes: \([0-9]*\) MB\/s.*/\1 MB\/s/p' "$T.text")
         shared=$(sed -n 's/^ipcbench: shared memory, 1 MiB at a time: \([0-9]*\) MB\/s.*/\1 MB\/s/p' "$T.text")
         pool=$(sed -n 's/^ipcbench: 4 clients.*with 1 thread \([0-9]*\) requests\/s, with 4 threads \([0-9]*\) requests\/s.*/\1, \2/p' "$T.text")
+        regs=$(sed -n 's/^ipcbench: round trip in registers.*receive_regs median \([0-9]*\) ns.*; channel_call to it median \([0-9]*\) ns.*receive median \([0-9]*\) ns.*/\1 ns; \2 ns; \3 ns/p' "$T.text")
+        turn=$(sed -n 's/^ipcbench: round trip, two programs, one channel, 16 bytes, in turn: in registers both ways median \([0-9]*\) ns.*channel_reply_receive, median \([0-9]*\) ns.*/\1 ns, \2 ns/p' "$T.text")
+        call=$(sed -n 's/^ipcbench: round trip, two programs, one channel: .*channel_call median \([0-9]*\) ns.*/\1 ns/p' "$T.text")
         answering=$(sed -n 's/^ipcbench: 4 clients, no work: .* 1 thread \([0-9]*\) requests\/s, 4 threads \([0-9]*\) requests\/s; by port_reply_receive, 1 thread \([0-9]*\) requests\/s, 4 threads \([0-9]*\) requests\/s.*/\1, \2; \3, \4/p' "$T.text")
         machine=$([ $arch = x86_64 ] && echo "PC (${TAAJ_ACCEL:-tcg})" || echo "AArch64 (emulated)")
-        echo "| $machine | $cpus | $programs | $threads | $messages | $shared | $pool | $answering |" >> "$SUMMARY"
+        echo "| $machine | $cpus | $programs | $threads | $messages | $shared | $pool | $answering | $call | $regs | $turn |" >> "$SUMMARY"
     done
 done
 cat "$SUMMARY"
