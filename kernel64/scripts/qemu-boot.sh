@@ -159,7 +159,10 @@ start_qemu() {
         # did, so usb-test's hot boot unplugged it in the keyboard's place
         # (device[1]) and never saw the keyboard go (full-1219's
         # usb64-test, TheJat-WSL's mail 288).
-        CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-pci,id=vserial -device virtconsole,chardev=vcon,bus=vserial.0,id=vconsole0"
+        # VCONSOLE_PROPS: more of the device's properties, after a comma
+        # (iommu-test.sh's ",disable-legacy=on,iommu_platform=on": its
+        # DMA through the IOMMU, k221-rest-2).
+        CONSOLE_ARGS="-chardev file,id=vcon,path=$LOG,append=on -device virtio-serial-pci,id=vserial${VCONSOLE_PROPS:-} -device virtconsole,chardev=vcon,bus=vserial.0,id=vconsole0"
     fi
     qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -m "${MEMORY:-512M}" $CD_ARGS \
         -smp "${SMP:-4}" -display none -no-reboot $LOG_ARGS \

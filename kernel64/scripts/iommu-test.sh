@@ -135,7 +135,7 @@ case $CONTROLLER in
 esac
 # Every other DMA-capable driver behind the IOMMU too (k221-rest-1, K221's
 # audit): the network card on each machine, and on the NVMe one the
-# screen and the sound card.
+# screen and the sound card. (And the log's virtio console, below.)
 #   - QEMU's own card on a q35 (no -nic given) is an e1000e: `e1000`
 #     drives it through its DMA memory, on VT-d (nvme, sdhci, usb) and
 #     AMD-Vi (ahci).
@@ -159,7 +159,12 @@ case $CONTROLLER in
         ;;
 esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
-KEYS="$run" QEMU_ARGS="$ARGS" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
+# The log's virtio console (qemu-boot.sh's, K280) behind the IOMMU too,
+# on every machine (k221-rest-2): modern only, its DMA translated
+# (iommu_platform=on - QEMU then takes no features without
+# ACCESS_PLATFORM, which `virtio::modern::start` accepts). Everything
+# logd writes after its handover - most of this log - came through it.
+KEYS="$run" QEMU_ARGS="$ARGS" VCONSOLE_PROPS=",disable-legacy=on,iommu_platform=on" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
 
 tr -d '\r' < "$LOG" > "$LOG.text"
 TEXT=$LOG.text
@@ -202,8 +207,9 @@ logged '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's 
 logged '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
 logged '\[edu\] after the mapping closed, the device.s write did not land$' "the device wrote a page no longer mapped for it"
 logged '\[edu\] all passed$' "edu's checks did not all pass"
-# What a mapping costs against a copy (k221-rest-1): said, not judged.
-logged '\[edu\] measured \(mean of 64\): DMA_MAP and its close [0-9]+ ns for 4 KiB, [0-9]+ ns for 64 KiB; a copy [0-9]+ ns for 1514 bytes, [0-9]+ ns for 64 KiB$' "edu did not measure a mapping against a copy"
+# What a mapping costs against a copy (k221-rest-1; the map and its
+# close each timed, for 1, 16 and 256 pages, k221-rest-2): said, not judged.
+logged '\[edu\] measured \(median of 64\): DMA_MAP [0-9]+ ns and its close [0-9]+ ns for 1 page, [0-9]+ and [0-9]+ ns for 16, [0-9]+ and [0-9]+ ns for 256; a copy \(mean\) [0-9]+ ns for 1514 bytes, [0-9]+ ns for 64 KiB$' "edu did not measure a mapping against a copy"
 # The network card behind the IOMMU (k221-rest-1): an address from
 # QEMU's DHCP server - frames out of and into the card's DMA memory.
 if [ "$NET" = nic ]; then
@@ -212,6 +218,18 @@ else
     logged '\[e1000\] .* at .*: address ..:..:..:..:..:.., link up' "the e1000e did not start behind the IOMMU"
 fi
 logged '\[net\] this machine is 10\.0\.2\.15/24 on card ' "no DHCP answer through the $NET card behind the IOMMU"
+# The virtio console behind the IOMMU (k221-rest-2): the modern one
+# (1af4:1043) started, logd took the console from the kernel, and kept
+# it - the lines after, "== end ==" among them, came through its DMA.
+logged '^\[pci\] [0-9a-f:.]+ 1af4:1043 ' "the virtio console was not the modern one (iommu_platform=on)"
+logged '\[vconsole\] ready: ' "vconsole did not start behind the IOMMU"
+logged '\[logd\] the console is the virtio console.s from here' "logd did not hand the log to the virtio console behind the IOMMU"
+grep -aEq '\[vconsole\] the device would not start|\[logd\] the virtio console is gone|\[logd\] the kernel took the console back' "$TEXT" && fail "the virtio console stopped behind the IOMMU"
+grep -aq '\[selftest\] .*FAILED' "$TEXT" && fail "a kernel selftest failed"
+# Each device's DMA memory mapped in its domain, taken out when freed,
+# none given when refused (k221-rest-2): checked by the kernel for every
+# function the unit translates.
+logged '^\[selftest\] DMA memory of [1-9][0-9]* function\(s\) mapped in each one.s IOMMU domain, taken out when freed, none given when refused$' "the kernel's DMA memory selftest did not run"
 if [ "$CONTROLLER" = nvme ]; then
     logged '\[gpu\] virtio GPU at [0-9a-f:.]+: ' "the virtio GPU (iommu_platform=on) did not start behind the IOMMU"
     grep -aq '\[gpu\] the device will show nothing more' "$TEXT" && fail "the GPU stopped: it found an error in a command"
@@ -245,6 +263,6 @@ else
     logged "\\[iommu\\] refused: $edu writing $refused - " "the IOMMU did not say it refused edu's write to $refused"
     [ "$(grep -ac '\[iommu\] refused' "$TEXT")" = 1 ] || fail "DMA other than edu's last write was refused"
 fi
-also=" and the $NET card"
-[ "$CONTROLLER" = nvme ] && also=", the $NET card, the virtio GPU and the sound card"
+also=", the $NET card and the virtio console"
+[ "$CONTROLLER" = nvme ] && also=", the $NET card, the virtio console, the virtio GPU and the sound card"
 echo "the IOMMU ($IOMMU) confined each device: the disk on $CONTROLLER$also worked through it, the disk's driver giving the controller the clients' memory, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused"
