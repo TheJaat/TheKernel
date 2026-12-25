@@ -195,7 +195,7 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
 ///      function (k175-7: `devices::offer`, as on x86_64 - the disk,
 ///      the network card, the display), the power service's ACPI
 ///      controls (`power::offer`, the FADT's ports and the AML), the
-///      log, the trace rings and the linker handle
+///      log, the trace rings, the linker handle and the jit handle
 ///   5  the system handle
 /// False, and a line saying why, if IRQ 4 has no line.
 fn start_init(command_line: &str, firmware: &Firmware, rsdp: u64) -> bool {
@@ -233,6 +233,9 @@ fn start_init(command_line: &str, firmware: &Firmware, rsdp: u64) -> bool {
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    // The jit handle (jit-1), as on every other machine: init serves it
+    // to the programs whose manifest says `uses jit`.
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     let handles = vec![

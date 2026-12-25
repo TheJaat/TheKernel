@@ -65,6 +65,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their 32 vector registers
 [selftest] user: hello exited 42, spin, heapcheck and ctls exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
 [selftest] aslr: one program loaded 8 times:
+[selftest] jit: a program'"'"'s page writable and runnable refused (Sv32); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; fence.i here and on the other harts (the SBI'"'"'s); nothing leaked
 [selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
 [selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked

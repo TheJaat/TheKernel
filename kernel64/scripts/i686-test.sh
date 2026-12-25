@@ -60,6 +60,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] wake-ups: a thread woken by a busy CPU ran on an idle one
 [selftest] user: hello exited 42, spin, heapcheck, gs and ctls exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
 [selftest] aslr: one program loaded 8 times:
+[selftest] jit: no NX on this CPU: no page can be kept from running, W^X not held by the tables (X86Pae); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; no instruction-cache step (the PC'"'"'s fetches follow writes); nothing leaked
 [selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
 [selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked

@@ -269,6 +269,12 @@ pub use pc::*;
 #[cfg(target_arch = "x86")]
 pub static GS: &[u8] = program!("gs");
 
+/// Code made at run time behind the jit handle (jit-1), checked by the
+/// kernel's own self-test where the boots have no disk of C programs
+/// for jitcheck (ports-32-jit-1: selftest's `jit`).
+#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+pub static JITRUN: &[u8] = program!("jitrun");
+
 /// AArch64 and RISC-V: it checks registers by name.
 #[cfg(not(target_arch = "x86_64"))]
 pub static REGS: &[u8] = program!("regs");

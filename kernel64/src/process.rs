@@ -1056,14 +1056,20 @@ pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<
         if writable {
             retag(&process, range.clone(), Access::Read);
         }
-        // Step 2: the caches, then runnable. AArch64 cleans each page's
-        // data cache lines to where instructions are fetched from, page
-        // by page below, and drops every instruction cache (`ic
-        // ialluis`, all CPUs); RISC-V's `fence.i`, here and on every
-        // other hart, and LoongArch's `ibar` need no address: once,
-        // before any page can be run.
-        #[cfg(not(target_arch = "aarch64"))]
-        mmu::code_written(core::ptr::null(), 0);
+        // Step 2: the caches, then runnable. AArch64 and ARMv7 clean
+        // each page's data cache lines to where instructions are fetched
+        // from, page by page below, and drop every instruction cache
+        // (`ic ialluis`; ARMv7's ICIALLUIS and BPIALLIS - all CPUs);
+        // RISC-V's `fence.i` (RV64 and RV32), here and on every other
+        // hart through the SBI, and LoongArch's `ibar` need no address:
+        // once, before any page can be run. The PC (x86_64, i686) keeps
+        // instruction fetches coherent with writes: nothing beyond the
+        // shootdowns.
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            mmu::code_written(core::ptr::null(), 0);
+            CODE_CACHE_STEPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     retag(&process, range, access);
     end_walk(&process, start);
@@ -1118,16 +1124,34 @@ fn retag(process: &Arc<Process>, range: core::ops::Range<u64>, access: Access) {
     }
 }
 
-/// A page about to be run (jit-1), written as data: on AArch64 its data
-/// cache lines go to where instructions are fetched from and every CPU's
-/// instruction cache forgets what it held (`mmu::code_written`). Through
-/// the direct map: the caches are physically tagged. Elsewhere nothing
-/// per page (`protect_memory` fenced once).
+/// A page about to be run (jit-1), written as data: on AArch64 and
+/// ARMv7 its data cache lines go to where instructions are fetched from
+/// (DC CVAU; ARMv7's DCCMVAU) and every CPU's instruction cache forgets
+/// what it held (`mmu::code_written`). Through the kernel's own mapping
+/// of the frame - the direct map, or on ARMv7 a temporary one for a
+/// frame of high memory (`mm::with_page`): the data cache behaves as
+/// physically tagged, and the instruction caches are dropped whole.
+/// Elsewhere nothing per page (`protect_memory` fenced once).
 fn code_page(frame: PhysAddr) {
-    #[cfg(target_arch = "aarch64")]
-    mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    {
+        mm::with_page(frame, |page| mmu::code_written(page, PAGE_SIZE as usize));
+        CODE_CACHE_STEPS.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     let _ = frame;
+}
+
+/// The instruction-cache steps made for code made at run time since
+/// boot (ports-32-jit-1): one per page made code on AArch64 and ARMv7,
+/// one per MEMORY_PROTECT to code elsewhere. selftest's `jit` check
+/// counts them - a step left out is otherwise invisible under QEMU,
+/// whose translated code follows writes by itself.
+static CODE_CACHE_STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// CODE_CACHE_STEPS's count.
+pub fn code_cache_steps() -> u64 {
+    CODE_CACHE_STEPS.load(Ordering::Relaxed)
 }
 
 /// MEMORY_DISCARD: gives back the frames of the pages

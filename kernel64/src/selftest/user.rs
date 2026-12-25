@@ -87,6 +87,84 @@ pub fn user() {
         kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
     }
     aslr();
+    #[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+    jit();
+}
+
+/// Code made at run time (jit-1) on the 32-bit ports, whose boots have
+/// no disk of C programs for jitcheck (ports-32-jit-1). First the
+/// tables' own refusal: a program's page writable and runnable is
+/// refused by `PageTables::map` in this CPU's format, before any table
+/// is made for it. Then jitrun, started with the jit handle, writes
+/// code into reserved memory and runs it (from read-write straight to
+/// code, and from read-only) and finds code stays code; started
+/// without it, every READ_EXECUTE is refused. The instruction caches
+/// are made right on the way to code (`process::code_cache_steps`):
+/// once per page on ARMv7 (DCCMVAU, then ICIALLUIS and BPIALLIS), once
+/// per call on RV32 (`fence.i` here and the SBI's on the other harts)
+/// and on i686 (nothing to do: the PC's fetches follow writes). Twice,
+/// and nothing may be left.
+#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+fn jit() {
+    use crate::ipc::Object;
+    use crate::{process, programs};
+    use kernel64::cap::Rights;
+    use kernel64::memory::addr::{PhysAddr, VirtAddr};
+    use kernel64::paging::{Flags, Format, MapError, PageSize};
+
+    // A program's page, writable and runnable: refused - with a frame
+    // no one uses, at a program's address, in the kernel's own tables
+    // (nothing is made there when the map is refused). Not on a PC CPU
+    // without NX (QEMU's qemu32): no entry can say "not executable"
+    // there, so every page a program may read it may also run, and
+    // there is nothing to refuse (i686-test's jit boot has NX).
+    let nx = mm::no_execute().contains(Flags::NO_EXECUTE);
+    if nx {
+        let refused = mm::with_memory(|tables, frames| {
+            let virt = VirtAddr::new(0x40_0000);
+            let answer = tables.map(virt, PhysAddr::new(0x10_0000), PageSize::Size4K, Flags::USER | Flags::WRITABLE, frames);
+            if answer.is_ok() {
+                let _ = tables.unmap(virt);
+            }
+            answer
+        });
+        assert_eq!(refused, Err(MapError::WritableAndExecutable), "W^X: a program's page writable and runnable was not refused");
+    }
+
+    let run = |with_jit: bool| {
+        let handles = if with_jit { alloc::vec![(Object::Jit, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER))] } else { Vec::new() };
+        let (jitrun, thread) = process::spawn("jitrun", programs::JITRUN, handles).expect("loading jitrun");
+        threads::join(thread);
+        assert_eq!(jitrun.exit_code(), Some(0), "jitrun failed, with the jit handle: {with_jit} (the code is the failed check's)");
+    };
+    let steps = process::code_cache_steps();
+    run(true);
+    run(false);
+    // Two pages made code: one step each on ARMv7, one a call elsewhere.
+    let made = process::code_cache_steps() - steps;
+    assert_eq!(made, 2, "the instruction caches were not made right for each piece of code");
+    threads::yield_now();
+    let frames = mm::unused_frames();
+    run(true);
+    run(false);
+    threads::yield_now();
+    assert_eq!(mm::unused_frames(), frames, "jitrun leaked frames");
+    let how = if cfg!(target_arch = "arm") {
+        "each page's data cache cleaned (DCCMVAU) and the instruction caches dropped (ICIALLUIS)"
+    } else if cfg!(target_arch = "riscv32") {
+        "fence.i here and on the other harts (the SBI's)"
+    } else {
+        "no instruction-cache step (the PC's fetches follow writes)"
+    };
+    let tables = if nx {
+        "a program's page writable and runnable refused"
+    } else {
+        "no NX on this CPU: no page can be kept from running, W^X not held by the tables"
+    };
+    kprintln!(
+        "[selftest] jit: {tables} ({:?}); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; {how}; nothing leaked",
+        Format::native()
+    );
 }
 
 /// K25: one program loaded eight times gets its stack, its memory and
