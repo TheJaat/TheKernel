@@ -244,6 +244,13 @@ pub fn apic_id_of(cpu: usize) -> Option<u32> {
     (answered > 0).then(|| APIC_IDS[kernel64::smp::entry_cpu(cpu, answered)].load(Ordering::Relaxed))
 }
 
+/// The kernel's number of the CPU a device's message for `cpu` goes to
+/// (`apic_id_of`'s count round the CPUs); None before any has answered.
+pub fn message_cpu(cpu: usize) -> Option<usize> {
+    let answered = ANSWERED.load(Ordering::Acquire);
+    (answered > 0).then(|| kernel64::smp::entry_cpu(cpu, answered))
+}
+
 /// Sends a non-maskable interrupt to every CPU this kernel started but
 /// this one - to stop them (`stop_other_cpus`). Only those: the CPUs it
 /// left asleep are the firmware's, and an NMI is a triple fault there
@@ -435,7 +442,9 @@ pub unsafe fn start(madt: &Madt) {
         let cpu = smp::Cpu { index: awake.len(), apic_id: listed.apic_id };
         // Two stacks of its own, each with a guard page below it: the
         // one it runs on, and the one for a double fault.
-        let (Some(stack), Some(double_fault_stack)) = (mm::allocate_stack(), mm::allocate_stack()) else {
+        // From its own NUMA node (K256), where the SRAT says one.
+        let node = numa_node_of_apic(listed.apic_id);
+        let (Some(stack), Some(double_fault_stack)) = (mm::allocate_stack_on(node), mm::allocate_stack_on(node)) else {
             kprintln!("[smp] no memory for CPU {}'s stacks: not started", cpu.index);
             continue;
         };
@@ -568,10 +577,23 @@ fn topology(cpus: usize) {
 /// of them.
 ///
 /// Called once by the boot CPU, after `threads::init`.
-/// Each CPU's NUMA node, from ACPI's SRAT (K256), told to the scheduler:
-/// a woken thread then prefers an idle CPU on the node it last ran on,
-/// where its memory is. Nothing with one node, or no SRAT.
-pub fn numa(rsdp: u64) {
+/// The SRAT, read before the other CPUs start (`numa_memory`), for
+/// their stacks and then the scheduler (`numa`). None with one node.
+static SRAT: SpinLock<Option<kernel64::topology::Srat>> = SpinLock::new(None);
+
+/// The NUMA node of the CPU with this APIC id, from the SRAT read by
+/// `numa_memory`.
+fn numa_node_of_apic(apic_id: u32) -> Option<usize> {
+    SRAT.lock().as_ref()?.domain_of(apic_id).map(|domain| domain as usize)
+}
+
+/// Where memory is, by NUMA node (K256): ACPI's SRAT read before the
+/// other CPUs start, its memory ranges told to the frame allocator,
+/// which then keeps each node's free blocks apart, and the SLIT's
+/// distances to the frame lists (`mm::NODE_LISTS`): a CPU takes frames
+/// from its own node, then the nearest. The other CPUs' stacks come
+/// from their nodes. Nothing with one node, or no SRAT.
+pub fn numa_memory(rsdp: u64) {
     use kernel64::acpi::Acpi;
     let memory = mm::DirectMap;
     let Ok(table) = Acpi::new(&memory, rsdp).and_then(|acpi| acpi.find(&memory, b"SRAT")) else {
@@ -584,15 +606,34 @@ pub fn numa(rsdp: u64) {
     if srat.domains() < 2 {
         return;
     }
+    let ranges: Vec<(u64, u64, u32)> = srat.memory.iter().map(|&(base, length, domain)| (base, base.saturating_add(length), domain)).collect();
+    let slit = Acpi::new(&memory, rsdp)
+        .and_then(|acpi| acpi.find(&memory, b"SLIT"))
+        .ok()
+        .and_then(|table| kernel64::topology::Slit::parse(&table.bytes));
+    mm::numa_tell_memory(&ranges, &srat.domain_list(), slit.as_ref(), "SRAT", "SLIT");
+    mm::NODE_LISTS.set_cpu(0, srat.domain_of(apic::local_id()).unwrap_or(u32::MAX));
+    *SRAT.lock() = Some(srat);
+}
+
+/// Each CPU's NUMA node, from ACPI's SRAT (K256), told to the scheduler:
+/// a woken thread then prefers an idle CPU on the node it last ran on,
+/// where its memory is - and to the frame lists, so each CPU's frames
+/// come from its node. Nothing with one node, or no SRAT.
+pub fn numa(rsdp: u64) {
+    let memory = mm::DirectMap;
+    let Some(srat) = SRAT.lock().take() else { return };
     // The CPUs that answered (`apic_id_of` wraps around past them).
     let cpus = ANSWERED.load(Ordering::Acquire);
     let mut named = 0;
     for cpu in 0..cpus {
         if let Some(domain) = apic_id_of(cpu).and_then(|id| srat.domain_of(id)) {
             crate::threads::set_node(cpu, domain as usize);
+            mm::NODE_LISTS.set_cpu(cpu, domain);
             named += 1;
         }
     }
+    mm::numa_tell_cpus(cpus);
     let megabytes: alloc::vec::Vec<alloc::string::String> = srat.memory.iter().map(|&(_, length, domain)| alloc::format!("{} MiB on node {domain}", length >> 20)).collect();
     kprintln!(
         "[smp] NUMA: {} nodes, {named} of {cpus} CPUs placed ({}); a woken thread prefers its node",
@@ -600,7 +641,9 @@ pub fn numa(rsdp: u64) {
         megabytes.join(", ")
     );
     distances(&memory, rsdp, &srat);
+    *SRAT.lock() = Some(srat);
 }
+
 
 /// The distances between the nodes, from ACPI's SLIT (slit-1), found
 /// as the SRAT is: for each node, the other nodes nearest first, where

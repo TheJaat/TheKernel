@@ -329,7 +329,18 @@ fn hardware_id() -> u32 {
 /// the I/O APIC's lines) and hands any thread they make ready to an
 /// online CPU, since it is offered and queued none. Routing them away
 /// on the PC is not done here (K256's journal).
-pub fn cpu_leaving(_cpu: usize) {}
+///
+/// Said, so that the cost is seen (K256): how many device messages were
+/// made for this CPU - the interrupts it still takes while offline, and
+/// why it cannot be switched off (INIT) here: a message sent to a CPU in
+/// INIT's wait is lost, and the messages are in the devices, written by
+/// their drivers, not the kernel's to move.
+pub fn cpu_leaving(cpu: usize) {
+    let messages = controller::MESSAGES.get(cpu).map_or(0, |count| count.load(core::sync::atomic::Ordering::Relaxed));
+    if messages > 0 {
+        kprintln!("[smp] CPU {cpu} offline: {messages} device interrupt message(s) were made for it; it still takes them and hands their work to the CPUs online (K256)");
+    }
+}
 
 /// CPU `cpu` is back (K256). Nothing to move back (see `cpu_leaving`).
 pub fn cpu_back(_cpu: usize) {}

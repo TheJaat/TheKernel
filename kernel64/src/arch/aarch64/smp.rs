@@ -283,7 +283,9 @@ pub unsafe fn start(machine: &Machine) {
     let mut awake = 1;
     let mut others = String::new();
     for (n, &name) in plan.start.iter().enumerate() {
-        let Some(stack) = mm::allocate_stack() else {
+        // From its own NUMA node (K256), where the tree says one.
+        let node = node_of_mpidr(machine, name);
+        let Some(stack) = mm::allocate_stack_on(node) else {
             kprintln!("[smp] no memory for CPU {awake}'s stack: not started");
             continue;
         };
@@ -400,6 +402,92 @@ fn kinds(cpus: usize) {
 /// running. Before this they wait; after it, any thread may run on any
 /// of them.
 ///
+/// The NUMA node of the CPU the tree names `mpidr` (K256): its node's
+/// `numa-node-id`.
+fn node_of_mpidr(machine: &Machine, mpidr: u64) -> Option<usize> {
+    // The affinity fields only: a CPU's own register has bit 31 (RES1)
+    // and the MT and U bits beside them; the tree's `reg` has neither.
+    const AFFINITY: u64 = 0xFF_00FF_FFFF;
+    let place = machine.cpus().iter().position(|&listed| listed & AFFINITY == mpidr & AFFINITY)?;
+    machine.cpu_nodes().get(place).copied().flatten().map(|node| node as usize)
+}
+
+/// The distances the tree's map gave (`numa_memory`), for the
+/// scheduler's lists once the CPUs are known (`numa`).
+static DISTANCES: SpinLock<Option<kernel64::topology::Slit>> = SpinLock::new(None);
+
+/// Where memory is, by NUMA node (K256), from the device tree: each
+/// memory node's `numa-node-id`, and the `numa-distance-map-v1` node's
+/// `distance-matrix` - Linux's binding, what QEMU's `-numa` writes.
+/// Told to the frame allocator and the frame lists before the other
+/// CPUs start, so that their stacks come from their nodes. Nothing
+/// unless memory is on two nodes or more.
+pub fn numa_memory(machine: &Machine, tree: Option<&kernel64::devicetree::Tree>) {
+    use alloc::vec::Vec;
+    let ranges: Vec<(u64, u64, u32)> = machine
+        .memory()
+        .iter()
+        .zip(machine.memory_nodes())
+        .filter_map(|(range, node)| Some((range.start, range.start.saturating_add(range.size), (*node)?)))
+        .collect();
+    let mut nodes: Vec<u32> = ranges.iter().map(|&(_, _, node)| node).chain(machine.cpu_nodes().iter().filter_map(|&node| node)).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    if nodes.len() < 2 || ranges.is_empty() {
+        return;
+    }
+    let triples: Option<Vec<(u32, u32, u32)>> = tree.and_then(|tree| tree.compatible("numa-distance-map-v1")).map(|map| {
+        let mut cells = map.numbers("distance-matrix");
+        let mut triples = Vec::new();
+        while let (Some(from), Some(to), Some(distance)) = (cells.next(), cells.next(), cells.next()) {
+            triples.push((from, to, distance));
+        }
+        triples
+    });
+    let slit = triples.as_deref().and_then(kernel64::topology::Slit::from_tree);
+    if triples.is_some() && slit.is_none() {
+        kprintln!("[numa] the device tree's distance map refused (a node past 63, or distances the binding forbids)");
+    }
+    mm::numa_tell_memory(&ranges, &nodes, slit.as_ref(), "device tree", "distance map");
+    if let Some(node) = node_of_mpidr(machine, own_mpidr()) {
+        mm::NODE_LISTS.set_cpu(0, node as u32);
+    }
+    *DISTANCES.lock() = slit;
+}
+
+/// Each started CPU's NUMA node (K256), from the tree, told to the
+/// scheduler (a woken thread prefers its node, then the nearest by
+/// the distance map) and to the frame lists. After `release`.
+pub fn numa(machine: &Machine) {
+    use alloc::vec::Vec;
+    if !mm::NODE_LISTS.is_on() {
+        return;
+    }
+    let cpus = OTHERS.load(Ordering::Acquire) + 1;
+    let mut cpu_nodes = Vec::new();
+    for cpu in 0..cpus {
+        let mpidr = MPIDRS[cpu].load(Ordering::Relaxed);
+        if let Some(node) = node_of_mpidr(machine, mpidr) {
+            crate::threads::set_node(cpu, node);
+            mm::NODE_LISTS.set_cpu(cpu, node as u32);
+            cpu_nodes.push(node as u32);
+        }
+    }
+    mm::numa_tell_cpus(cpus);
+    cpu_nodes.sort_unstable();
+    cpu_nodes.dedup();
+    // As x86-64's SLIT (slit-1): lists only with three CPU nodes or more.
+    if cpu_nodes.len() >= 3 {
+        if let Some(slit) = DISTANCES.lock().as_ref() {
+            for &node in &cpu_nodes {
+                let nearer: Vec<usize> = slit.nearest_first(node, &cpu_nodes).into_iter().map(|n| n as usize).collect();
+                crate::threads::set_nearer(node as usize, &nearer);
+            }
+            kprintln!("[smp] NUMA: distance map of {0}x{0} distances used; a woken thread tries the nearest other nodes first", slit.localities());
+        }
+    }
+}
+
 /// Called once by the boot CPU, after `threads::init`.
 pub fn release() {
     let others = OTHERS.load(Ordering::Acquire);

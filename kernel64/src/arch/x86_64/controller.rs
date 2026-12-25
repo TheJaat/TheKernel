@@ -10,6 +10,11 @@ pub struct LocalApic;
 pub struct TscAndApicTimer;
 
 pub static CONTROLLER: LocalApic = LocalApic;
+
+/// Device messages made for each CPU (K256): how many interrupts a CPU
+/// taken offline would still be sent. Counted up only - a line is not
+/// given back when its driver ends - so it says at most how many.
+pub static MESSAGES: [core::sync::atomic::AtomicU32; kernel64::smp::MAX_CPUS] = [const { core::sync::atomic::AtomicU32::new(0) }; kernel64::smp::MAX_CPUS];
 pub static TIMER: TscAndApicTimer = TscAndApicTimer;
 
 impl InterruptController for LocalApic {
@@ -36,6 +41,9 @@ impl InterruptController for LocalApic {
         let (n, line) = interrupts::allocate_device_line()?;
         let (vector, boot) = platform::device_vector(n);
         let apic = smp::apic_id_of(cpu).map_or(boot, |id| id as u8);
+        if let Some(count) = smp::message_cpu(cpu).and_then(|cpu| MESSAGES.get(cpu)) {
+            count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         if crate::iommu::remapping() {
             // Its own requester id, or the alias a bridge to
             // conventional PCI gives it (found at boot).

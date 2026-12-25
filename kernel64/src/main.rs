@@ -237,6 +237,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         arch::split::init_cpu(arch::split::boot_double_fault_stack());
     }
 
+    // Where memory is, by NUMA node (K256): before the other CPUs
+    // start, so that their stacks come from their own nodes.
+    arch::smp::numa_memory(info.acpi_rsdp);
+
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
     // SAFETY: once, on the boot CPU, after platform::init, before any
@@ -259,6 +263,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     arch::watchdog::find(info);
     if selftest::full() {
         selftest::smp();
+        selftest::numa();
         selftest::wakeups();
         selftest::pressure();
         selftest::serial();
@@ -636,6 +641,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // The other CPUs, if the machine has any: woken, shown to
             // run at the same time, and then left waiting.
             kprintln!();
+            // Where memory is, by NUMA node (K256): before the other
+            // CPUs start, so that their stacks come from their nodes.
+            #[cfg(target_arch = "aarch64")]
+            arch::smp::numa_memory(&machine, tree.as_ref().and_then(|tree| tree.as_ref().ok()));
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };
@@ -656,8 +665,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // Now all of them. Everything after this runs on
             // whichever CPU is free.
             arch::smp::release();
+            #[cfg(target_arch = "aarch64")]
+            arch::smp::numa(&machine);
             if selftest::full() {
                 selftest::smp();
+                selftest::numa();
                 selftest::wakeups();
                 selftest::pressure();
                 selftest::serial();

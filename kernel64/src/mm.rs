@@ -49,7 +49,8 @@ use kernel64::memory::addr::{
     PAGE_SIZE,
 };
 use kernel64::memory::ahead::{Ahead, AHEAD};
-use kernel64::memory::frame::FrameAllocator;
+use kernel64::memory::frame::{FrameAllocator, NODES};
+use kernel64::memory::numa::NodeLists;
 use heap::{magazines, Heap};
 use kernel64::memory::layout::{big_pieces, covered_windows, find_free_space, find_free_space_avoiding, inside, outside};
 use kernel64::paging::{FrameSource, Flags, MapError, PageSize, PageTables};
@@ -154,11 +155,16 @@ static CACHED: AtomicUsize = AtomicUsize::new(0);
 /// filled from the allocator when they run out. None rather than a
 /// frame of the kernel's reserve (K85).
 pub fn program_frame() -> Option<PhysAddr> {
-    let mut cache = CPU_CACHES[mmu_cpu()].lock();
+    let cpu = mmu_cpu();
+    let mut cache = CPU_CACHES[cpu].lock();
     if cache.count == 0 {
+        // From this CPU's NUMA node, then the nearest (K256): the cache
+        // is this CPU's, so its frames are near where they are touched.
+        let mut near = [0; NODES];
+        let nodes = NODE_LISTS.for_cpu(cpu, &mut near);
         with_frames(|frames| {
             while cache.count < CPU_FRAMES {
-                let Some(frame) = frames.allocate_for_program() else { break };
+                let Some(frame) = frames.allocate_near_for_program(nodes) else { break };
                 let at = cache.count;
                 cache.frames[at] = frame.as_u64();
                 cache.count += 1;
@@ -304,6 +310,132 @@ fn mmu_cpu() -> usize {
     crate::arch::cpu()
 }
 
+// ---- NUMA nodes (K256) ----------------------------------------------------
+
+/// Which nodes each CPU takes its frames from, in order (K256): told at
+/// boot by the architecture's code (ACPI's SRAT and SLIT, or the device
+/// tree), empty - frames from anywhere, as before - on a machine of one
+/// node.
+pub static NODE_LISTS: NodeLists = NodeLists::new();
+
+/// The nodes this CPU takes frames from, in order (empty without NUMA).
+pub fn near_nodes(out: &mut [u8; NODES]) -> &[u8] {
+    NODE_LISTS.for_cpu(mmu_cpu(), out)
+}
+
+/// Tells the frame allocator which memory is on which node: (start,
+/// end, node) byte ranges (K256). Returns the ranges kept
+/// (`FrameAllocator::set_zones`).
+pub fn set_numa_zones(ranges: &[(u64, u64, u32)]) -> usize {
+    FRAMES.lock().as_mut().map_or(0, |frames| frames.set_zones(ranges))
+}
+
+/// Each node's free frames, and how its CPUs' asks were met (from the
+/// node itself, from another), for the nodes that have zones.
+pub fn numa_counts() -> alloc::vec::Vec<(usize, usize, kernel64::memory::frame::NearCounts)> {
+    let frames = FRAMES.lock();
+    let Some(frames) = frames.as_ref() else { return alloc::vec::Vec::new() };
+    let mut nodes: alloc::vec::Vec<usize> = frames.zones().iter().map(|zone| usize::from(zone.node)).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    nodes.into_iter().map(|node| (node, frames.node_free_frames(node), frames.near_counts(node))).collect()
+}
+
+/// The node of the frame at `frame`, if it is in a zone.
+pub fn node_of_frame(frame: PhysAddr) -> Option<usize> {
+    let index = (frame.as_u64() / PAGE_SIZE) as usize;
+    let frames = FRAMES.lock();
+    frames.as_ref()?.zones().iter().find(|zone| zone.first <= index && index < zone.end).map(|zone| usize::from(zone.node))
+}
+
+/// A frame from the nodes this CPU takes from, in order, past them from
+/// anywhere: what a refill of its frames gets (K256's self-test asks
+/// through here, without the CPU's cache in between).
+pub fn near_frame() -> Option<PhysAddr> {
+    let mut near = [0; NODES];
+    let nodes = near_nodes(&mut near);
+    with_frames(|frames| frames.allocate_near(0, nodes))
+}
+
+/// A frame from node `node` alone - None if it has none free.
+pub fn frame_on_node(node: usize) -> Option<PhysAddr> {
+    with_frames(|frames| frames.allocate_block_on(0, node))
+}
+
+/// A block of 2^`order` frames from node `node` alone (K256's measure).
+pub fn block_on_node(order: usize, node: usize) -> Option<PhysAddr> {
+    with_frames(|frames| frames.allocate_block_on(order, node))
+}
+
+/// Gives back a block from `block_on_node`.
+pub fn free_block(start: PhysAddr, order: usize) {
+    with_frames(|frames| frames.free_block(start, order));
+}
+
+/// Gives back a frame from `near_frame` or `frame_on_node`.
+pub fn free_frame(frame: PhysAddr) {
+    with_frames(|frames| frames.free(frame));
+}
+
+/// Tells the frame allocator and the frame lists where memory is
+/// (K256), and says so: the zones, then the distances, nearest first
+/// for each node. `nodes` are every node the firmware names; `table`
+/// and `distances` the names of where they came from, for the log.
+/// From ACPI (`arch::x86_64::smp`) or the device tree (`arch::aarch64::smp`).
+pub fn numa_tell_memory(ranges: &[(u64, u64, u32)], nodes: &[u32], slit: Option<&kernel64::topology::Slit>, table: &str, distances: &str) {
+    let kept = set_numa_zones(ranges);
+    let mut by_node = alloc::string::String::new();
+    for &node in nodes {
+        let bytes: u64 = ranges.iter().filter(|&&(_, _, n)| n == node).map(|&(start, end, _)| end - start).sum();
+        if !by_node.is_empty() {
+            by_node.push_str(", ");
+        }
+        by_node.push_str(&alloc::format!("node {node} {} MiB", bytes >> 20));
+    }
+    kprintln!("[numa] {} nodes ({table}): {by_node}; {kept} memory ranges kept apart in the frame allocator", nodes.len());
+    let mut rows = alloc::string::String::new();
+    if let Some(slit) = slit {
+        for &from in nodes {
+            let nearer = slit.nearest_first(from, nodes);
+            NODE_LISTS.set_nearer(from, &nearer);
+            let row: alloc::vec::Vec<alloc::string::String> = nodes.iter().map(|&to| slit.distance(from, to).map_or(alloc::format!("-"), |d| alloc::format!("{d}"))).collect();
+            if !rows.is_empty() {
+                rows.push_str("; ");
+            }
+            rows.push_str(&alloc::format!("{from}: {}", row.join(" ")));
+        }
+        kprintln!("[numa] distances ({distances}, {0}x{0}): {rows}", slit.localities());
+    } else {
+        kprintln!("[numa] no {distances}: a CPU's frames come from its own node, then from anywhere");
+    }
+    NODE_LISTS.turn_on(kept > 0);
+    let mut orders = alloc::string::String::new();
+    for &from in nodes {
+        let mut near = [0; kernel64::memory::frame::NODES];
+        let order: alloc::vec::Vec<alloc::string::String> = NODE_LISTS.for_node(from as usize, &mut near).iter().map(|n| alloc::format!("{n}")).collect();
+        if !orders.is_empty() {
+            orders.push_str("; ");
+        }
+        orders.push_str(&alloc::format!("{from}: {}", order.join(" ")));
+    }
+    kprintln!("[numa] frames for a CPU of node n come from, in order: {orders}");
+}
+
+/// Says which CPUs are on which node (K256), as the frame lists were told.
+pub fn numa_tell_cpus(cpus: usize) {
+    let mut by_node: alloc::vec::Vec<(usize, alloc::vec::Vec<usize>)> = alloc::vec::Vec::new();
+    for cpu in 0..cpus {
+        let Some(node) = NODE_LISTS.cpu_node(cpu) else { continue };
+        match by_node.iter_mut().find(|(n, _)| *n == node) {
+            Some((_, list)) => list.push(cpu),
+            None => by_node.push((node, alloc::vec![cpu])),
+        }
+    }
+    by_node.sort_unstable();
+    let text: alloc::vec::Vec<alloc::string::String> = by_node.iter().map(|(node, list)| alloc::format!("node {node}: CPU {}", list.iter().map(|c| alloc::format!("{c}")).collect::<alloc::vec::Vec<_>>().join(" "))).collect();
+    kprintln!("[numa] CPUs by node: {}", text.join("; "));
+}
+
 /// The frame allocator as a `FrameSource` that takes its lock only when
 /// a frame is asked for or given back - for a mapping that seldom needs
 /// a new page table (K69).
@@ -311,7 +443,11 @@ pub struct LockedFrames;
 
 impl FrameSource for LockedFrames {
     fn allocate_frame(&mut self) -> Option<PhysAddr> {
-        with_frames(|frames| frames.allocate())
+        // A page table for the kernel or a program, near the CPU that
+        // maps (K256).
+        let mut near = [0; NODES];
+        let nodes = near_nodes(&mut near);
+        with_frames(|frames| frames.allocate_near(0, nodes))
     }
     fn free_frame(&mut self, frame: PhysAddr) {
         with_frames(|frames| frames.free(frame));
@@ -1083,6 +1219,24 @@ impl KernelStack {
 }
 
 pub fn allocate_stack() -> Option<KernelStack> {
+    let mut near = [0; NODES];
+    let nodes = near_nodes(&mut near);
+    allocate_stack_near(nodes)
+}
+
+/// A kernel stack whose new pages come from node `node`, then the
+/// nodes nearest it (K256): a started CPU's own stacks, from its node.
+/// A slot given back and taken again keeps the pages it had.
+pub fn allocate_stack_on(node: Option<usize>) -> Option<KernelStack> {
+    let mut near = [0; NODES];
+    let nodes = match node {
+        Some(node) => NODE_LISTS.for_node(node, &mut near),
+        None => &near[..0],
+    };
+    allocate_stack_near(nodes)
+}
+
+fn allocate_stack_near(nodes: &[u8]) -> Option<KernelStack> {
     let mut slots = SLOTS.lock();
     if let Some(slot) = slots.free.pop() {
         return Some(KernelStack { slot }); // mapped already
@@ -1095,7 +1249,7 @@ pub fn allocate_stack() -> Option<KernelStack> {
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
     let mapped = with_memory(|tables, frames| {
         for page in (stack.base() + PAGE_SIZE..stack.top()).step_by(PAGE_SIZE as usize) {
-            let Some(frame) = frames.allocate() else { return false };
+            let Some(frame) = frames.allocate_near(0, nodes) else { return false };
             tables
                 .map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames)
                 .unwrap_or_else(|error| panic!("stack mapping at {page:#x} failed: {error:?}"));

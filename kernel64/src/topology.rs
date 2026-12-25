@@ -241,6 +241,56 @@ impl Slit {
         Some(Slit { localities, distances })
     }
 
+    /// Nodes a device tree's distance map may name: 0 to 63. A map
+    /// naming a higher node is refused.
+    const TREE_MOST: u32 = 64;
+
+    /// From a device tree's `distance-matrix` (Linux's binding
+    /// `numa-distance-map-v1`, K256 on AArch64): (from, to, distance)
+    /// triples. N is one more than the highest node named. A pair given
+    /// one way only is the same both ways; a pair not given at all is 20
+    /// (Linux's REMOTE_DISTANCE), a node's own distance 10. None - the
+    /// map is not used - for an empty map, a node past 63, a distance
+    /// past 255, a node's own distance other than 10, another 10 or
+    /// less, or a pair given twice with two distances: as the SLIT's
+    /// checks, a map half right is worse than none.
+    pub fn from_tree(triples: &[(u32, u32, u32)]) -> Option<Slit> {
+        let highest = triples.iter().map(|&(from, to, _)| from.max(to)).max()?;
+        if highest >= Self::TREE_MOST {
+            return None;
+        }
+        let localities = highest as usize + 1;
+        // 0: nothing yet. `given`: said by a triple itself, not only
+        // copied from the other way.
+        let mut distances = alloc::vec![0u8; localities * localities];
+        let mut given = alloc::vec![false; localities * localities];
+        for &(from, to, distance) in triples {
+            let distance = u8::try_from(distance).ok()?;
+            if (from == to) != (distance == Self::LOCAL) || distance < Self::LOCAL {
+                return None;
+            }
+            let (here, back) = (from as usize * localities + to as usize, to as usize * localities + from as usize);
+            // Said before with another distance: the map contradicts itself.
+            if given[here] && distances[here] != distance {
+                return None;
+            }
+            distances[here] = distance;
+            given[here] = true;
+            if !given[back] {
+                distances[back] = distance;
+            }
+        }
+        for from in 0..localities {
+            for to in 0..localities {
+                let slot = &mut distances[from * localities + to];
+                if *slot == 0 {
+                    *slot = if from == to { Self::LOCAL } else { 20 };
+                }
+            }
+        }
+        Some(Slit { localities, distances })
+    }
+
     /// How many localities (nodes) its matrix has: N, of N by N.
     pub fn localities(&self) -> usize {
         self.localities
@@ -395,6 +445,41 @@ mod tests {
         let mut longer = slit_table(1, &[10]);
         longer.extend_from_slice(&[0xAA; 8]);
         assert_eq!(Slit::parse(&longer), Some(one));
+    }
+
+    #[test]
+    fn a_device_trees_distance_map_is_read_as_a_slit() {
+        // QEMU's ring of four, every pair both ways.
+        let mut triples = alloc::vec::Vec::new();
+        for from in 0..4u32 {
+            for to in 0..4u32 {
+                triples.push((from, to, u32::from(RING[(from * 4 + to) as usize])));
+            }
+        }
+        assert_eq!(Slit::from_tree(&triples), Slit::parse(&slit_table(4, &RING)));
+        // One way only (the binding's example), the other way the same.
+        let half: alloc::vec::Vec<(u32, u32, u32)> = triples.iter().copied().filter(|&(from, to, _)| from <= to).collect();
+        let slit = Slit::from_tree(&half).unwrap();
+        assert_eq!(slit, Slit::parse(&slit_table(4, &RING)).unwrap());
+        assert_eq!(slit.nearest_first(0, &[0, 1, 2, 3]), alloc::vec![1, 3, 2]);
+        // Pairs and diagonals not given: 20 and 10.
+        let sparse = Slit::from_tree(&[(0, 2, 40)]).unwrap();
+        assert_eq!(sparse.localities(), 3);
+        assert_eq!((sparse.distance(2, 0), sparse.distance(0, 1), sparse.distance(1, 1)), (Some(40), Some(20), Some(10)));
+        // Asymmetric, both given: each its own.
+        let both = Slit::from_tree(&[(0, 1, 20), (1, 0, 30)]).unwrap();
+        assert_eq!((both.distance(0, 1), both.distance(1, 0)), (Some(20), Some(30)));
+        // Refused: empty, a node past 63, a distance past 255, an own
+        // distance not 10, another of 10 or less, a pair given twice.
+        assert_eq!(Slit::from_tree(&[]), None);
+        assert_eq!(Slit::from_tree(&[(0, 64, 20)]), None);
+        assert!(Slit::from_tree(&[(0, 63, 20)]).is_some());
+        assert_eq!(Slit::from_tree(&[(0, 1, 256)]), None);
+        assert_eq!(Slit::from_tree(&[(1, 1, 20)]), None);
+        assert_eq!(Slit::from_tree(&[(0, 1, 10)]), None);
+        assert_eq!(Slit::from_tree(&[(0, 1, 9)]), None);
+        assert_eq!(Slit::from_tree(&[(0, 1, 20), (0, 1, 30)]), None);
+        assert!(Slit::from_tree(&[(0, 1, 20), (0, 1, 20)]).is_some(), "the same twice is no contradiction");
     }
 
     #[test]

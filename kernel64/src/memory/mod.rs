@@ -4,6 +4,7 @@ pub mod addr;
 pub mod ahead;
 pub mod frame;
 pub mod layout;
+pub mod numa;
 pub mod paged;
 pub mod reclaim_level;
 
