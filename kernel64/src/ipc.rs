@@ -3569,19 +3569,13 @@ pub struct Port {
     account: Option<Arc<Account>>,
 }
 
-struct PortState {
-    bindings: alloc::collections::BTreeMap<u64, Binding>,
-    /// Keys told ready, in order, each at most once.
-    queued: alloc::collections::VecDeque<u64>,
-}
+/// The keys: bound, armed, queued (`kernel64::portkeys`, whose claim
+/// keeps a hand-out one - reply-match-1).
+type PortState = kernel64::portkeys::Keys<Binding>;
 
 struct Binding {
     end: alloc::sync::Weak<ChannelEnd>,
     what: u64,
-    /// Handed out only while armed: binding again arms it.
-    armed: bool,
-    /// In `queued` now.
-    queued: bool,
     /// The handle the binder named the end by (K251, k251-port-1): what
     /// port_reply_receive takes the key's message through - if that
     /// handle still names this end, with RECEIVE, in the table of the
@@ -3592,19 +3586,13 @@ struct Binding {
 impl Port {
     /// `key`'s channel is ready: queued, if armed and not queued yet.
     fn post(&self, key: u64) {
-        let mut state = self.state.lock();
-        let Some(binding) = state.bindings.get_mut(&key) else { return };
-        if !binding.armed || binding.queued {
-            return;
+        if self.state.lock().post(key) {
+            self.waiters.wake_all();
         }
-        binding.queued = true;
-        state.queued.push_back(key);
-        drop(state);
-        self.waiters.wake_all();
     }
 
     fn has_pending(&self) -> bool {
-        !self.state.lock().queued.is_empty()
+        self.state.lock().has_pending()
     }
 
     /// `key` armed again, bound as it was (K251, port_reply_receive's
@@ -3623,7 +3611,7 @@ impl Port {
     fn rearm(&self, key: u64, process: &process::Process) -> Result<(), Error> {
         let (weak, what, handle) = {
             let state = self.state.lock();
-            let binding = state.bindings.get(&key).ok_or(Error::NotFound)?;
+            let binding = state.get(key).ok_or(Error::NotFound)?;
             (binding.end.clone(), binding.what, binding.handle)
         };
         let end = weak.upgrade();
@@ -3634,8 +3622,8 @@ impl Port {
             kernel64::portreply::Rearm::Refused(error) => return Err(error),
             kernel64::portreply::Rearm::Gone => {
                 let mut state = self.state.lock();
-                if state.bindings.get(&key).is_some_and(|binding| binding.end.ptr_eq(&weak)) {
-                    state.bindings.remove(&key);
+                if state.get(key).is_some_and(|binding| binding.end.ptr_eq(&weak)) {
+                    state.remove(key);
                 }
                 return Err(Error::NotFound);
             }
@@ -3648,11 +3636,9 @@ impl Port {
     /// bound to `end` for `what`: a port_bind meanwhile (to another end,
     /// or another `what`) armed it itself. NotFound otherwise.
     fn arm_bound(&self, key: u64, end: Arc<ChannelEnd>, what: u64) -> Result<(), Error> {
-        {
-            let mut state = self.state.lock();
-            let still = |binding: &&mut Binding| core::ptr::eq(binding.end.as_ptr(), Arc::as_ptr(&end)) && binding.what == what;
-            let binding = state.bindings.get_mut(&key).filter(still).ok_or(Error::NotFound)?;
-            binding.armed = true;
+        let still = |binding: &Binding| core::ptr::eq(binding.end.as_ptr(), Arc::as_ptr(&end)) && binding.what == what;
+        if !self.state.lock().arm(key, still) {
+            return Err(Error::NotFound);
         }
         let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
         if ready {
@@ -3665,7 +3651,7 @@ impl Port {
     /// if it is (port_reply_receive's take).
     fn bound_ready(&self, key: u64) -> Option<(Arc<ChannelEnd>, Handle)> {
         let state = self.state.lock();
-        let binding = state.bindings.get(&key).filter(|binding| binding.what == abi::wait::READY)?;
+        let binding = state.get(key).filter(|binding| binding.what == abi::wait::READY)?;
         Some((binding.end.upgrade()?, binding.handle))
     }
 
@@ -3680,26 +3666,29 @@ impl Port {
                 if taken.len() == capacity {
                     break;
                 }
-                let Some(key) = state.queued.pop_front() else { break };
-                let Some(binding) = state.bindings.get_mut(&key) else { continue };
-                binding.queued = false;
-                if !binding.armed {
-                    continue;
-                }
+                let Some(key) = state.pop() else { break };
+                let Some(binding) = state.get(key) else { continue };
                 (key, binding.end.clone(), binding.what)
             };
             let Some(end) = end.upgrade() else {
-                // Closed by its holder: the binding goes.
-                self.state.lock().bindings.remove(&key);
+                // Closed by its holder: the binding goes - if it is still
+                // that one.
+                let mut state = self.state.lock();
+                if state.get(key).is_some_and(|binding| binding.end.ptr_eq(&end)) {
+                    state.remove(key);
+                }
                 continue;
             };
+            let at = Arc::as_ptr(&end);
             let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
             if !ready {
                 continue; // still armed: the next message queues it again
             }
-            let mut state = self.state.lock();
-            if let Some(binding) = state.bindings.get_mut(&key) {
-                binding.armed = false;
+            // Handed out only if no other waiter claimed it since the pop
+            // (a post meanwhile queued it again) and it is still bound
+            // so: one key, one waiter (reply-match-1).
+            let still = |binding: &Binding| core::ptr::eq(binding.end.as_ptr(), at) && binding.what == what;
+            if self.state.lock().claim(key, still) {
                 taken.push(key);
             }
         }
@@ -3710,8 +3699,8 @@ impl Port {
 impl Drop for Port {
     fn drop(&mut self) {
         // The channels' notes of it: gone at their next telling, or now.
-        let bindings = core::mem::take(&mut self.state.lock().bindings);
-        for binding in bindings.into_values() {
+        let bindings: Vec<Binding> = self.state.lock().take_all().collect();
+        for binding in bindings {
             if let Some(end) = binding.end.upgrade() {
                 end.shared.watches.lock().retain(|watch| watch.port.strong_count() > 0);
             }
@@ -3742,7 +3731,7 @@ pub fn port_create() -> Result<u64, Error> {
     }
     LIVE.fetch_add(1, Ordering::Relaxed);
     let port = Arc::new(Port {
-        state: IrqLock::new(PortState { bindings: alloc::collections::BTreeMap::new(), queued: alloc::collections::VecDeque::new() }),
+        state: IrqLock::new(PortState::new()),
         waiters: WaitQueue::new(),
         account: Some(Arc::clone(&process.account)),
     });
@@ -3754,7 +3743,7 @@ pub fn port_create() -> Result<u64, Error> {
 pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u64, Error> {
     let port = port_of(port, rights::SEND)?;
     if what == abi::port::UNBIND {
-        let old = port.state.lock().bindings.remove(&key);
+        let old = port.state.lock().remove(key);
         if let Some(end) = old.and_then(|binding| binding.end.upgrade()) {
             let me = Arc::as_ptr(&port);
             end.shared.watches.lock().retain(|w| !(w.key == key && core::ptr::eq(w.port.as_ptr(), me)));
@@ -3775,11 +3764,10 @@ pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u6
     // another end, or another `what`).
     let old_end = {
         let mut state = port.state.lock();
-        if !state.bindings.contains_key(&key) && state.bindings.len() >= abi::port::BINDINGS_MAX {
+        if !state.contains(key) && state.len() >= abi::port::BINDINGS_MAX {
             return Err(Error::TooManyHandles);
         }
-        let queued = state.bindings.get(&key).is_some_and(|b| b.queued);
-        let old = state.bindings.insert(key, Binding { end: Arc::downgrade(&end), what, armed: true, queued, handle });
+        let old = state.bind(key, Binding { end: Arc::downgrade(&end), what, handle });
         old.and_then(|binding| binding.end.upgrade())
     };
     // The channels' notes: one per (port, key), on the end's channel only.
