@@ -196,6 +196,11 @@ static PARKED: AtomicUsize = AtomicUsize::new(0);
 /// again (INIT to a CPU still running would reset it mid-thread).
 static PARKED_SET: AtomicU64 = AtomicU64::new(0);
 static BACK: AtomicUsize = AtomicUsize::new(0);
+/// Sleeps (S3) the machine came back from (k256-offline-1's
+/// `cpuoff=sleep` waits for one).
+pub static SLEPT: AtomicUsize = AtomicUsize::new(0);
+/// How many CPUs the last park passed over, switched off (K256).
+static SKIPPED: AtomicUsize = AtomicUsize::new(0);
 /// The TSC handshake: a CPU back from S3 asks (ASKED = its number + 1),
 /// the boot CPU answers with its counter (TSC_NOW, then ANSWERED).
 static ASKED: AtomicUsize = AtomicUsize::new(0);
@@ -287,8 +292,9 @@ fn read_checked_msrs() -> [u64; CHECKED_MSRS] {
     values
 }
 
-/// Before the sleep, on each CPU: its MSRs noted.
-fn note_msrs(cpu: usize) {
+/// Before the sleep, on each CPU: its MSRs noted. And on a CPU about to
+/// be switched off (K256, `cpu_quiet`), for `mend_after_start`.
+pub(super) fn note_msrs(cpu: usize) {
     let cpu = cpu.min(MAX_CPUS - 1);
     for (slot, value) in MSRS_BEFORE[cpu].iter().zip(read_checked_msrs()) {
         slot.store(value, Ordering::Relaxed);
@@ -330,6 +336,19 @@ fn mend_msrs(cpu: usize) {
     }
 }
 
+/// A CPU switched off and started again (K256, smp.rs's `come_back`),
+/// interrupts off: what a wake mends (`mend_msrs`), against what it
+/// noted as it went off - its comparison kept out of the next sleep's.
+pub(super) fn mend_after_start(cpu: usize) {
+    mend_msrs(cpu);
+    if let Some(changed) = MSRS_CHANGED.get(cpu) {
+        changed.store(0, Ordering::Release);
+    }
+    if cpu < 64 {
+        MSRS_COMPARED.fetch_and(!(1 << cpu), Ordering::AcqRel);
+    }
+}
+
 /// On the boot CPU, once every CPU is back: what the comparison found.
 fn say_msrs(others: usize) {
     let put_back = SPEC_CTRL_PUT_BACK.swap(0, Ordering::AcqRel);
@@ -339,6 +358,10 @@ fn say_msrs(others: usize) {
     let compared = MSRS_COMPARED.swap(0, Ordering::AcqRel);
     let mut all = true;
     for cpu in 0..=others.min(63) {
+        // One switched off (K256) was not parked, nor started again.
+        if !crate::threads::answers(cpu) {
+            continue;
+        }
         if compared & (1 << cpu) == 0 {
             kprintln!("[acpi] suspend: CPU {cpu}'s MSRs not compared (not back)");
             all = false;
@@ -455,17 +478,30 @@ fn unpark(cpu: usize, stack: u64) -> bool {
 /// may be waiting, its interrupts off, for this one, whose interrupts
 /// are off too: then those that did stop are started again, and the
 /// machine stays up.
+///
+/// A CPU switched off (K256) is passed over: it is in INIT's wait for a
+/// SIPI already, has nothing to save, and is not started again after -
+/// `unpark_others` starts only those that parked; it stays off until it
+/// is brought back. One part way off or back is refused: it may be
+/// halted with its interrupts off any moment.
 fn park_others(others: usize, stack: u64, routes: &[Vec<(u32, u32)>]) -> Result<(), &'static str> {
+    let Ok((parking, off)) = crate::threads::to_park(others) else {
+        return Err("a CPU is being switched off or started again");
+    };
     PARKED.store(0, Ordering::Release);
     PARKED_SET.store(0, Ordering::Release);
     super::platform::route_all_to(super::apic::local_id());
     let message = kernel64::smp::interrupt_message(super::platform::PARK_VECTOR);
-    for cpu in 1..=others {
+    for cpu in parking.iter() {
         if let Some(id) = super::smp::apic_id_of(cpu) {
             super::apic::send(id, message);
         }
     }
-    if wait_until(&PARKED, others) {
+    SKIPPED.store(off, Ordering::Release);
+    if off > 0 {
+        kprintln!("[acpi] {off} CPU(s) switched off (K256): not parked, and not woken after");
+    }
+    if wait_until(&PARKED, parking.len()) {
         return Ok(());
     }
     unpark_others(stack);
@@ -732,9 +768,15 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     super::restore_interrupts(were_enabled);
     kprintln!("[acpi] suspend: {entries} MSI-X entries written again");
     if others > 0 {
-        kprintln!("[acpi] suspend: {back} of {others} other CPUs parked and started again");
+        let off = SKIPPED.swap(0, Ordering::AcqRel);
+        if off > 0 {
+            kprintln!("[acpi] suspend: {back} of {} other CPUs parked and started again; {off} switched off, left off (K256)", others - off);
+        } else {
+            kprintln!("[acpi] suspend: {back} of {others} other CPUs parked and started again");
+        }
     }
     kprintln!("[acpi] suspend: {asleep} PCI devices were put in D3hot, and every function's configuration written back");
     say_msrs(others);
+    SLEPT.fetch_add(1, Ordering::AcqRel);
     Ok(slept)
 }

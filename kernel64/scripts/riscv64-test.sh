@@ -144,6 +144,10 @@ CHECK
     case $name in
     sbi-timer) grep -q "compared by the firmware (SBI)" "$log.text" || { echo "riscv64-test: $name: the timer was not set through the firmware"; failed=1; return; } ;;
     plain) grep -q "compared by the hart itself (Sstc)" "$log.text" || { echo "riscv64-test: $name: the timer was not Sstc's"; failed=1; return; } ;;
+    big)
+        # 2 GiB at 2 GiB: each GiB one page of the direct map (K91).
+        grep -qF "[memory] big pages for the kernel (K91): 2 of 1024 MiB in the direct map (the CPU has them)" "$log.text" \
+            || { echo "riscv64-test: $name: the direct map has not two 1 GiB pages"; failed=1; return; } ;;
     smp2 | smp4)
         harts=${name#smp}
         for want in "[smp] $harts harts awake" \
@@ -164,6 +168,8 @@ boot plain
 boot sbi-timer -cpu rv64,sstc=false
 boot smp2 -smp 2
 boot smp4 -smp 4
+# 2 GiB (QEMU takes the last -m): the direct map in 1 GiB pages (K91).
+boot big -m 2G
 # A virtio disk (rv-devices-1): found in the tree's places, driven by
 # blk through its PLIC line, checked by blkcheck - twice - on an image
 # of a known pattern, which must then be as the test leaves it.

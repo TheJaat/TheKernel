@@ -5,6 +5,7 @@ pub mod ahead;
 pub mod frame;
 pub mod filepages;
 pub mod layout;
+pub mod numa;
 pub mod paged;
 pub mod reclaim_level;
 pub mod share;

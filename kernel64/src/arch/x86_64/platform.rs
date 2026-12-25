@@ -19,7 +19,7 @@
 //! all: see `SERIAL_VECTOR`.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::smp::MAX_CPUS;
 
@@ -58,18 +58,45 @@ pub const TLB_VECTOR: u8 = 0xF1;
 pub const PARK_VECTOR: u8 = 0xF2;
 const DEVICE_VECTOR_BASE: u8 = 0x30;
 
-/// The vector device line `n` (interrupts::allocate_device_line) is
-/// raised by, and the local APIC id of the CPU to send it to - what an
-/// MSI-X message must name.
-/// The boot CPU's local APIC id: where the kernel's own interrupts go.
+/// The boot CPU's local APIC id: where the kernel's own interrupts go,
+/// and every wired line (k256-offline-1: the boot CPU's, CPU 0's, kept
+/// since `smp::start`; before it, the CPU this runs on, which is the
+/// boot CPU then). It was the id of whichever CPU asked - a driver's
+/// wired line, routed from its `device` call on CPU 2, went to CPU 2,
+/// which may go offline; CPU 0 never does.
 pub fn boot_apic_id() -> u8 {
-    apic::local_id() as u8
+    super::smp::apic_id_of(0).map_or_else(apic::local_id, |id| id) as u8
 }
 
+/// The vector device line `n` (interrupts::allocate_device_line) is
+/// raised by, and the boot CPU's local APIC id (a message for another
+/// CPU names that one's: controller.rs).
 pub fn device_vector(n: usize) -> (u8, u8) {
     // An MSI message names 8 bits of id; the boot CPU, which takes the
     // devices' interrupts, is the first listed - 0 on every PC seen.
-    (DEVICE_VECTOR_BASE + n as u8, apic::local_id() as u8)
+    (DEVICE_VECTOR_BASE + n as u8, boot_apic_id())
+}
+
+/// The device line vector `vector` raises, if it is one's.
+pub fn device_line(vector: u8) -> Option<usize> {
+    (DEVICE_VECTOR_BASE..DEVICE_VECTOR_BASE + interrupts::DEVICE_LINES as u8).contains(&vector).then(|| usize::from(vector - DEVICE_VECTOR_BASE))
+}
+
+/// Device interrupts taken, by CPU and by line (k256-offline-1): where
+/// they arrive, for `cpuoff=cycle`'s check that none goes to a CPU
+/// switched off and that its lines go on firing elsewhere.
+pub static DEVICE_TAKEN: [AtomicU64; kernel64::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; kernel64::smp::MAX_CPUS];
+pub static LINE_TAKEN: [AtomicU64; interrupts::DEVICE_LINES] = [const { AtomicU64::new(0) }; interrupts::DEVICE_LINES];
+/// `cpuoff=cycle`'s interrupt left pending on a CPU as it goes off
+/// (`smp::off_here`): its line + 1 while it is waited for, and the CPU
+/// that then took it + 1.
+pub static LEFT_LINE: AtomicUsize = AtomicUsize::new(0);
+pub static LEFT_TAKEN_ON: AtomicUsize = AtomicUsize::new(0);
+
+/// The I/O APICs' entries that would deliver to APIC `apic` (K256): how
+/// many (`kernel64::irqmove::io_apic_entries_naming`).
+pub fn io_apic_entries_naming(apic: u8) -> usize {
+    IO_APICS.lock().iter().map(|io| kernel64::irqmove::io_apic_entries_naming(&io.entries(), apic)).sum()
 }
 
 /// What `init` found and set up, for the boot log.
@@ -448,6 +475,11 @@ pub fn handle_interrupt(vector: u8) {
             let source = interrupts::device_source(n);
             if source != 0 {
                 set_masked(source - 1, true);
+            }
+            DEVICE_TAKEN[super::cpu()].fetch_add(1, Ordering::Relaxed);
+            LINE_TAKEN[n].fetch_add(1, Ordering::Relaxed);
+            if LEFT_LINE.compare_exchange(n + 1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                LEFT_TAKEN_ON.store(super::cpu() + 1, Ordering::Release);
             }
             interrupts::device_fired(n);
             apic::end_of_interrupt();

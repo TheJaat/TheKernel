@@ -38,6 +38,8 @@ extern crate alloc;
 
 #[macro_use]
 mod console; // first, so its macros are visible in every later module
+#[cfg(target_arch = "x86_64")]
+mod cpuoff;
 
 mod alarms;
 mod arch;
@@ -237,6 +239,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         arch::split::init_cpu(arch::split::boot_double_fault_stack());
     }
 
+    // Where memory is, by NUMA node (K256): before the other CPUs
+    // start, so that their stacks come from their own nodes.
+    arch::smp::numa_memory(info.acpi_rsdp);
+
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
     // SAFETY: once, on the boot CPU, after platform::init, before any
@@ -259,6 +265,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     arch::watchdog::find(info);
     if selftest::full() {
         selftest::smp();
+        selftest::numa();
         selftest::wakeups();
         selftest::pressure();
         selftest::serial();
@@ -306,6 +313,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     thermals::init();
     energies::init();
 
+    cpuoff::start();
     start_init(info);
 
     // Only in a build with one of the `fault-*` features: proves each
@@ -375,6 +383,8 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
         }
         _ => regions,
     };
+    // 1 GiB pages for the direct map where this CPU has them (K91).
+    kernel64::paging::set_x86_giant_pages(arch::mmu::supports_giant_pages());
     mm::init(&mm::BootMemory {
         regions,
         taken: [
@@ -634,6 +644,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // The other CPUs, if the machine has any: woken, shown to
             // run at the same time, and then left waiting.
             kprintln!();
+            // Where memory is, by NUMA node (K256): before the other
+            // CPUs start, so that their stacks come from their nodes.
+            #[cfg(target_arch = "aarch64")]
+            arch::smp::numa_memory(&machine, tree.as_ref().and_then(|tree| tree.as_ref().ok()));
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };
@@ -654,8 +668,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // Now all of them. Everything after this runs on
             // whichever CPU is free.
             arch::smp::release();
+            #[cfg(target_arch = "aarch64")]
+            arch::smp::numa(&machine);
             if selftest::full() {
                 selftest::smp();
+                selftest::numa();
                 selftest::wakeups();
                 selftest::pressure();
                 selftest::serial();
@@ -1129,7 +1146,7 @@ fn read_madt(rsdp: u64) -> Madt {
 /// through a pointer of its own, and every reference to the tree made
 /// before is dead by then. The tree is read again afterwards, through
 /// the direct map, and finds zeroes in those properties.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) fn take_tree_seed(device_tree: u64) -> kernel64::bootseed::Seed {
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};
     let mut seed = kernel64::bootseed::Seed::new();
@@ -1249,6 +1266,17 @@ fn options(line: &str) {
     #[cfg(target_arch = "x86_64")]
     if line.split_ascii_whitespace().any(|word| word == "intremap=off") {
         iommu::intremap_off();
+    }
+    // A CPU switched off and on under load (k256-offline-1's test).
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "cpuoff=cycle") {
+        cpuoff::ask();
+        kprintln!("  cpuoff=cycle: CPU 1 is switched off and started again three times once its devices' interrupts flow (K256)");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "cpuoff=sleep") {
+        cpuoff::ask_sleep();
+        kprintln!("  cpuoff=sleep: CPU 1 is switched off before the next suspend to RAM, and started again after it (K256)");
     }
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);

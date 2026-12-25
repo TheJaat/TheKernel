@@ -167,6 +167,12 @@ else
     # K256: the last CPU taken offline while threads spin, and back.
     grep -q "\[selftest\] CPU $((CPUS - 1)) taken offline and back (K256)" "$LOG" \
         || fail "a CPU taken offline and back"
+    # On the PC, switched off (INIT) and started again (k256-offline-1).
+    if [ "$ARCH" = pc ]; then
+        grep -q "\[selftest\] CPU $((CPUS - 1)) taken offline and back (K256): switched off (INIT: waiting for a SIPI)" "$LOG" \
+            || fail "the offline CPU was not switched off (INIT) and started again"
+        grep -q "\[smp\] CPU $((CPUS - 1)) awake again (K256)" "$LOG" || fail "the CPU switched off did not start again"
+    fi
     # A thread woken by a busy CPU must start on an idle one because
     # that CPU was interrupted, not because its timer happened to tick.
     grep -q "\[selftest\] wake-ups: a thread woken by a busy CPU ran on an idle one" "$LOG" \

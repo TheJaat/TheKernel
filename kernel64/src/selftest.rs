@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_ORDER, BIG_PAGE_SIZE};
+use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_ORDER, BIG_PAGE_SIZE, PAGE_SIZE};
 use kernel64::paging::{Flags, PageSize};
 
 use crate::arch::{self, mmu};
@@ -26,7 +26,7 @@ use crate::{interrupts, mm, threads};
 mod fpu;
 mod system;
 mod user;
-pub use system::{console_cost, pressure, serial, smp, wakeups};
+pub use system::{console_cost, numa, pressure, serial, smp, wakeups};
 pub use user::{debugger, files, ipc, kill, user};
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub use user::disk;
@@ -263,6 +263,19 @@ fn heap() {
         let (_, total) = mm::heap_usage();
         assert!(total > total_before, "the heap did not grow");
         kprintln!("[selftest] heap: Box, Vec, String; grew from {} KiB to {} KiB", total_before / 1024, total / 1024);
+        // Grown in 2 MiB pages (K91), where a big page is 2 MiB and there
+        // are frames to spare (128 MiB of memory is plenty at this point
+        // of the boot): 4 MiB anywhere holds a whole 2 MiB window.
+        let (bigs, _) = mm::heap_big_pages();
+        let page_sizes = mm::with_memory(|tables, _| {
+            let sizes = (0..numbers.len() * 8).step_by(PAGE_SIZE as usize).map(|n| numbers.as_ptr() as u64 + n as u64);
+            sizes.filter_map(|at| tables.translate(VirtAddr::new(at))).map(|t| t.page_size).max()
+        });
+        if BIG_PAGE_SIZE == 2 << 20 && mm::memory_frames() * PAGE_SIZE >= 128 << 20 {
+            assert!(bigs > 0, "the heap has no big page");
+            assert_eq!(page_sizes, Some(BIG_PAGE_SIZE), "4 MiB of heap, and none of it in a big page");
+        }
+        kprintln!("[selftest] heap: {bigs} big pages of {} KiB mapped since boot; 4 MiB of it in pages up to {} KiB", BIG_PAGE_SIZE / 1024, page_sizes.unwrap_or(0) / 1024);
     }
     let (used_after, total_after) = mm::heap_usage();
     assert_eq!(used_after, used_before, "dropping everything did not free everything");

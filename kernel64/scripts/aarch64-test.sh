@@ -368,7 +368,7 @@ boot() {
     # K36's IPv6 took it 64 KiB lower again, inside the 16.)
     need "$log" "\[memory\] [0-9]+ frames free of $(((mib + 1024) * 1048576 / page)) \(($(seq -s '|' $((free - 16)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
-    need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
+    need "$log" "\[memory\] heap at 0xffffc00000000000, [0-9]+ KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
     need "$log" "\[selftest\] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free"
     need "$log" "\[selftest\] top of memory: the highest free frame, at 0x[0-9a-f]+000, written and read back"
@@ -378,7 +378,7 @@ boot() {
     fi
     need "$log" "\[selftest\] paging: map, alias through the direct map, unmap"
     need "$log" "\[selftest\] protections: code RX, rodata R, data RW\+NX, null and stack guard unmapped"
-    need "$log" "\[selftest\] heap: Box, Vec, String; grew from 1024 KiB to [0-9]+ KiB"
+    need "$log" "\[selftest\] heap: Box, Vec, String; grew from [0-9]+ KiB to [0-9]+ KiB"
     need "$log" "\[selftest\] memory: all passed"
     need "$log" "\[paging\] the kernel's own tables, read by the kernel and by the CPU: 8 lookups, all the same"
     need "$log" "\[paging\] the CPU refuses a write to code and to constants, and allows one to variables and the heap"
@@ -456,14 +456,21 @@ overflow() {
 }
 
 # ---- the ordinary boots ----------------------------------------------
-job plain boot plain 1 512 1 2 hvc
+# QEMU puts random bytes in /chosen when it starts a kernel itself
+# (rng-seed, kaslr-seed): the kernel's generator takes them (boot-rng-1,
+# K25). And 512 MiB at 1 GiB holds no whole GiB: no 1 GiB page (K91),
+# the kernel's image in 2 MiB pages where whole ones fit.
+ALSO="\[random\] [0-9]+ random bytes from the firmware
+\[memory\] big pages for the kernel \(K91\): 0 of 1024 MiB in the direct map \(the CPU has them\), [1-9][0-9]* of 2048 KiB in its image
+\[selftest\] heap: [1-9][0-9]* big pages of 2048 KiB mapped since boot; 4 MiB of it in pages up to 2048 KiB" job plain boot plain 1 512 1 2 hvc
 MACHINE=,virtualization=on job el2 boot el2 2 512 1 2 smc
 MACHINE=,virtualization=on,gic-version=3 job el2v3 boot el2v3 2 512 1 3 smc
 # 6 GiB: the end of memory is above 4 GiB, a number that needs both of
 # the two cells the tree gives it. And five of the six are out of the
 # kernel's reach while it builds its page tables: this is the boot that
 # has memory handed over in the second go.
-CPU=cortex-a53 MEMORY=6G job a53 boot a53 1 6144 1 2 hvc
+# 6 GiB from 1 GiB: six whole GiBs, each one page in the direct map (K91).
+CPU=cortex-a53 MEMORY=6G ALSO="\[memory\] big pages for the kernel \(K91\): 6 of 1024 MiB in the direct map" job a53 boot a53 1 6144 1 2 hvc
 CPU=max MEMORY=128M MACHINE=,gic-version=3 job max boot max 1 128 1 3 hvc
 # Bigger pages (K205): the whole boot as above, with 16 KiB pages (four
 # levels; QEMU's "max" CPU, as a cortex-a72 has no 16 KiB granule) and
@@ -475,7 +482,8 @@ CPU=max MEMORY=128M MACHINE=,gic-version=3 job max boot max 1 128 1 3 hvc
 # PAGE_KIB counts the frames in the kernel's own pages.
 PAGE_KIB=16 CPU=max IMAGE=Image-pages-16k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k boot pages-16k 1 512 4 2 hvc
 PAGE_KIB=16 CPU=max IMAGE=Image-pages-16k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k-el2v3 boot pages-16k-el2v3 2 512 4 3 smc
-PAGE_KIB=64 MEMORY=2G IMAGE=Image-pages-64k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k boot pages-64k 1 2048 4 2 hvc
+PAGE_KIB=64 MEMORY=2G IMAGE=Image-pages-64k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB
+\[memory\] big pages for the kernel \(K91\): 0 of .* \(none on this CPU, or with these pages\)" job pages-64k boot pages-64k 1 2048 4 2 hvc
 PAGE_KIB=64 MEMORY=2G CPU=max IMAGE=Image-pages-64k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k-el2v3 boot pages-64k-el2v3 2 2048 4 3 smc
 # And the plain 4 KiB kernel says so.
 # More CPUs than one. Four, on each version of the interrupt controller

@@ -77,10 +77,32 @@ fn route(id: u32) {
         let mpidr = if cpu == 0 { None } else { super::smp::mpidr_of(cpu) };
         let route = gic::route(mpidr.unwrap_or(BOOT_MPIDR.load(Ordering::Relaxed)));
         let at = distributor::ROUTE + 8 * id as usize;
-        // SAFETY: as above; the interrupt's own route register.
+        // An enabled interrupt is disabled around the change, and the
+        // distributor waited for (GICD_CTLR.RWP) before the route is
+        // written: the GICv3 architecture leaves the routing of an
+        // interrupt changed while it is enabled unpredictable - Linux's
+        // gic_set_affinity does the same. Disabling keeps its pending
+        // state; enabled again, a pending one is forwarded to the new
+        // CPU (k256-offline-1: a line moved off a CPU going offline
+        // loses nothing). Version 2 needs none of it: a TARGETS byte
+        // changed moves a pending interrupt to the new CPU by itself.
+        let (set, mask) = gic::bit(distributor::SET_ENABLE, id);
+        let (clear, _) = gic::bit(distributor::CLEAR_ENABLE, id);
+        // SAFETY: as above; the interrupt's own enable bits and route
+        // register; CONTROL's RWP bit only read.
         unsafe {
+            let enabled = read(dist, set) & mask != 0;
+            if enabled {
+                write(dist, clear, mask);
+                while read(dist, distributor::CONTROL) & distributor::WRITE_PENDING != 0 {
+                    core::hint::spin_loop();
+                }
+            }
             write(dist, at, route as u32);
             write(dist, at + 4, (route >> 32) as u32);
+            if enabled {
+                write(dist, set, mask);
+            }
         }
     }
 }

@@ -96,6 +96,11 @@ extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64) -> ! {
     let below_image = 0..loaded_at.min(TEXT_OFFSET);
     let tree_range = if below_image.start <= tree_range.start && tree_range.end <= below_image.end { 0..0 } else { tree_range };
     let nodes = machine.nodes;
+    // The firmware's random bytes in /chosen (K25, K135: as boot-rng-1
+    // takes them on AArch64 and RISC-V): taken, and zeroed in the tree,
+    // now - `tree` and `machine` are read no more. Written through DMW0,
+    // the low window, which is cached memory and writable.
+    let mut seed = crate::take_tree_seed(device_tree);
     mm::init(&mm::BootMemory { regions: &regions[..count], taken: [below_image, tree_range, 0..0, 0..0], also_mapped: [0..0, 0..0] });
 
     // The low window is gone: read the tree again, through the direct map.
@@ -123,6 +128,9 @@ extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64) -> ! {
             kprintln!("[irq] {}: no device lines yet", arch::interrupt_controller().name());
             kprintln!("[timer] the constant timer: counts at {} Hz, {} ticks a second", found.timer_hz, interrupts::HZ);
             crate::report_irq();
+            // The clock from the counter, and the generator seeded (K25):
+            // no real-time clock is read on LoongArch yet.
+            crate::start_clock(None, "a real-time clock (none read on LoongArch yet)", &mut seed);
             arch::enable_interrupts();
             selftest::timer();
             arch::selftest_interrupts();
