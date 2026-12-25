@@ -45,12 +45,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_ACPI_NVS, MEMORY_ACPI_RECLAIMABLE};
 use kernel64::memory::addr::{
-    align_down, align_up, phys_to_virt, set_physical_offset, PhysAddr, VirtAddr, PAGE_SIZE,
+    align_down, align_up, phys_to_virt, set_physical_offset, PhysAddr, VirtAddr, BIG_PAGE_FRAMES, BIG_PAGE_ORDER, BIG_PAGE_SIZE,
+    PAGE_SIZE,
 };
 use kernel64::memory::ahead::{Ahead, AHEAD};
 use kernel64::memory::frame::FrameAllocator;
 use heap::{magazines, Heap};
-use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
+use kernel64::memory::layout::{big_pieces, covered_windows, find_free_space, find_free_space_avoiding, inside, outside};
 use kernel64::paging::{FrameSource, Flags, MapError, PageSize, PageTables};
 use kernel64::acpi::PhysicalMemory;
 
@@ -369,7 +370,8 @@ pub fn with_memory<R>(f: impl FnOnce(&mut PageTables, &mut FrameAllocator) -> R)
 }
 
 /// Maps `range` (physical) into the direct map, rounded out to 2 MiB
-/// steps, skipping what is mapped already.
+/// steps, skipping what is mapped already - 1 GiB pages too (K91,
+/// `map_giant`).
 ///
 /// With 4 KiB pages every step is one big page. With AArch64's 16 or
 /// 64 KiB pages (K205) a big page is 32 or 512 MiB: rounding out to
@@ -399,6 +401,11 @@ fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range
                     continue;
                 }
                 Err(MapError::AlreadyMapped) => {}
+                // Inside a 1 GiB page (K91): mapped already.
+                Err(MapError::HugePageInTheWay) => {
+                    physical += big;
+                    continue;
+                }
                 Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
             }
         }
@@ -415,19 +422,55 @@ fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range
     }
 }
 
+/// The direct map's 1 GiB pages (K91): each whole, aligned GiB of
+/// memory the map calls usable, where the CPU has such pages
+/// (`Format::giant_pages`). Before the 2 MiB pages, which then skip
+/// them. Returns how many.
+///
+/// Only usable memory, not the rest the direct map shows (on a PC the
+/// whole first 4 GiB, firmware and devices included): on x86 one page
+/// must not span memory the MTRRs give different types - the processor
+/// "can behave in an undefined manner" (Intel SDM vol. 3A, 12.11.9,
+/// large page size considerations) - and the CPU may read ahead into
+/// any of it. RAM is one type throughout. A reservation inside usable
+/// memory (the crash record's area) is RAM too.
+fn map_giant(tables: &mut PageTables, frames: &mut FrameAllocator, regions: &[MemoryRegion]) -> usize {
+    let giant = PageSize::Size1G.bytes();
+    if !kernel64::paging::Format::native().giant_pages() {
+        return 0;
+    }
+    let usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
+    let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
+    let mut count = 0;
+    for physical in covered_windows(usable, giant) {
+        match tables.map(VirtAddr::new(DIRECT_MAP + physical), PhysAddr::new(physical), PageSize::Size1G, flags, frames) {
+            Ok(()) => count += 1,
+            Err(error) => panic!("direct map of the GiB at {physical:#x} failed: {error:?}"),
+        }
+    }
+    count
+}
+
 /// Maps the kernel image pages in `range` with `flags`, leaving out the
-/// stack guard page.
-fn map_kernel(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range<u64>, flags: Flags) {
+/// stack guard page. Each whole 2 MiB of it in one big page (K91), where
+/// its bytes are as far from 2 MiB boundaries as its addresses (both
+/// loaders move it by whole 2 MiB pages, K135); returns how many.
+fn map_kernel(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range<u64>, flags: Flags) -> usize {
     let guard = kernel_layout().stack_guard;
-    for virt in (range.start..range.end).step_by(PAGE_SIZE as usize) {
+    let big = PageSize::Size2M.bytes();
+    let in_step = mmu::kernel_physical(range.start) % big == range.start % big;
+    let mut bigs = 0;
+    for (virt, whole) in big_pieces(range, if in_step { big } else { PAGE_SIZE }, PAGE_SIZE, Some(guard)) {
         if virt == guard {
             continue;
         }
-        let physical = PhysAddr::new(mmu::kernel_physical(virt));
+        let (size, physical) = (if whole && in_step { PageSize::Size2M } else { PageSize::Size4K }, PhysAddr::new(mmu::kernel_physical(virt)));
+        bigs += usize::from(size == PageSize::Size2M);
         tables
-            .map(VirtAddr::new(virt), physical, PageSize::Size4K, flags | Flags::GLOBAL, frames)
+            .map(VirtAddr::new(virt), physical, size, flags | Flags::GLOBAL, frames)
             .unwrap_or_else(|error| panic!("mapping the kernel at {virt:#x} failed: {error:?}"));
     }
+    bigs
 }
 
 /// What the kernel is told about memory when it starts - by the
@@ -533,6 +576,7 @@ pub fn init(memory: &BootMemory) {
     // each new table can be written at its physical address (offset 0).
     let mut tables = unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table");
 
+    let giants = map_giant(&mut tables, &mut frames, regions);
     for region in regions {
         let interesting = region.is_usable()
             || region.kind == MEMORY_ACPI_RECLAIMABLE
@@ -545,9 +589,15 @@ pub fn init(memory: &BootMemory) {
         map_direct(&mut tables, &mut frames, range.clone());
     }
 
-    map_kernel(&mut tables, &mut frames, layout.text.clone(), Flags::NONE);
-    map_kernel(&mut tables, &mut frames, layout.rodata.clone(), no_execute());
-    map_kernel(&mut tables, &mut frames, layout.data.clone(), Flags::WRITABLE | no_execute());
+    let image_bigs = map_kernel(&mut tables, &mut frames, layout.text.clone(), Flags::NONE)
+        + map_kernel(&mut tables, &mut frames, layout.rodata.clone(), no_execute())
+        + map_kernel(&mut tables, &mut frames, layout.data.clone(), Flags::WRITABLE | no_execute());
+    kprintln!(
+        "[memory] big pages for the kernel (K91): {giants} of {} MiB in the direct map ({}), {image_bigs} of {} KiB in its image",
+        PageSize::Size1G.bytes() / MIB,
+        if kernel64::paging::Format::native().giant_pages() { "the CPU has them" } else { "none on this CPU, or with these pages" },
+        PageSize::Size2M.bytes() / 1024
+    );
 
     // Devices the kernel is already using (its console, where that is
     // a device with registers) stay where they are.
@@ -619,7 +669,8 @@ pub fn init(memory: &BootMemory) {
     // ---- 4. the heap -----------------------------------------------------
 
     assert!(HEAP.state.lock().grow(HEAP_INITIAL), "no memory for the initial heap");
-    kprintln!("[memory] heap at {HEAP_START:#x}, {} KiB to start", HEAP_INITIAL / 1024);
+    // (More than HEAP_INITIAL if it began with a 2 MiB page, K91.)
+    kprintln!("[memory] heap at {HEAP_START:#x}, {} KiB to start", heap_usage().1 / 1024);
 }
 
 // ---- the heap ---------------------------------------------------------
@@ -633,6 +684,13 @@ struct HeapState {
 impl HeapState {
     /// Maps `bytes` more at the end of the heap and hands them to it.
     /// Returns whether any memory was added.
+    ///
+    /// In 2 MiB pages where it can (K91): wherever the end is on a 2 MiB
+    /// boundary, a whole block of 512 frames if the allocator has one to
+    /// spare beyond the kernel's reserve, as one big page - more than was
+    /// asked, perhaps, which the heap keeps. Pages of 4 KiB otherwise,
+    /// and where a big page is not 2 MiB (AArch64's 16 and 64 KiB pages
+    /// make it 32 or 512 MiB, K205).
     fn grow(&mut self, bytes: u64) -> bool {
         let bytes = bytes.min(HEAP_START + HEAP_MAX - self.end);
         let mut mapped = 0;
@@ -644,6 +702,17 @@ impl HeapState {
             };
             let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
             while mapped < bytes {
+                let at = self.end + mapped;
+                if heap_big_page_fits(at, frames) {
+                    if let Some(block) = frames.allocate_block(BIG_PAGE_ORDER as usize) {
+                        tables
+                            .map(VirtAddr::new(at), block, PageSize::Size2M, flags, frames)
+                            .unwrap_or_else(|error| panic!("heap mapping at {at:#x} failed: {error:?}"));
+                        mapped += BIG_PAGE_SIZE;
+                        HEAP_BIG_PAGES.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
                 let Some(frame) = frames.allocate() else { break };
                 let virt = VirtAddr::new(self.end + mapped);
                 tables
@@ -661,6 +730,23 @@ impl HeapState {
         self.end += mapped;
         true
     }
+}
+
+/// Whether the heap's next page, at `at`, may be a big one (`grow`).
+fn heap_big_page_fits(at: u64, frames: &FrameAllocator) -> bool {
+    BIG_PAGE_SIZE == 2 * MIB
+        && at.is_multiple_of(BIG_PAGE_SIZE)
+        && HEAP_START + HEAP_MAX - at >= BIG_PAGE_SIZE
+        && frames.free_frames() >= frames.reserve() + 2 * BIG_PAGE_FRAMES as usize
+}
+
+/// The heap's 2 MiB pages mapped since boot, and given back (K91).
+static HEAP_BIG_PAGES: AtomicU64 = AtomicU64::new(0);
+static HEAP_BIG_PAGES_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// (the heap's big pages mapped since boot, given back since boot).
+pub fn heap_big_pages() -> (u64, u64) {
+    (HEAP_BIG_PAGES.load(Ordering::Relaxed), HEAP_BIG_PAGES_BACK.load(Ordering::Relaxed))
 }
 
 struct KernelHeap {
@@ -810,22 +896,45 @@ pub fn trim_heap() -> usize {
     let (start, end) = {
         let mut state = HEAP.state.lock();
         let end = state.end;
-        match state.heap.release_tail(end as usize, PAGE_SIZE as usize, TRIM_AT as usize) {
-            Some(new_end) => (new_end as u64, end),
-            None => return 0,
+        let Some(new_end) = state.heap.release_tail(end as usize, PAGE_SIZE as usize, TRIM_AT as usize) else { return 0 };
+        // A tail that begins inside a big page (K91) begins after it:
+        // a big page goes back whole or not at all. Its part of the tail
+        // is the heap's again.
+        let new_end = new_end as u64;
+        let cut = match TABLES.lock().as_ref().and_then(|tables| tables.translate(VirtAddr::new(new_end))) {
+            Some(t) if t.page_size == BIG_PAGE_SIZE && !new_end.is_multiple_of(BIG_PAGE_SIZE) => align_up(new_end, BIG_PAGE_SIZE).min(end),
+            _ => new_end,
+        };
+        if cut > new_end {
+            // SAFETY: mapped, writable, and the heap's free tail a moment
+            // ago: handed to no one.
+            unsafe { state.heap.add_region(new_end as usize, (cut - new_end) as usize) };
         }
+        if cut >= end {
+            return 0;
+        }
+        (cut, end)
     };
     const BATCH: usize = 64;
     let mut given = 0;
     let mut at = start;
     while at < end {
-        let mut frames = [PhysAddr::new(0); BATCH];
+        // Each a first frame and how many: one, or a big page's.
+        let mut frames = [(PhysAddr::new(0), 0usize); BATCH];
         let mut count = 0;
         let batch_start = at;
         with_memory(|tables, _| {
             while at < end && count < BATCH {
+                if at.is_multiple_of(BIG_PAGE_SIZE) && end - at >= BIG_PAGE_SIZE {
+                    if let Some(first) = tables.unmap_big(VirtAddr::new(at)) {
+                        frames[count] = (first, BIG_PAGE_FRAMES as usize);
+                        count += 1;
+                        at += BIG_PAGE_SIZE;
+                        continue;
+                    }
+                }
                 if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
-                    frames[count] = frame;
+                    frames[count] = (frame, 1);
                     count += 1;
                 }
                 at += PAGE_SIZE;
@@ -833,11 +942,16 @@ pub fn trim_heap() -> usize {
         });
         crate::tlb::kernel_unmapped(batch_start, at);
         with_frames(|allocator| {
-            for &frame in &frames[..count] {
-                allocator.free(frame);
+            for &(first, frames) in &frames[..count] {
+                if frames == 1 {
+                    allocator.free(first);
+                } else {
+                    allocator.free_block(first, BIG_PAGE_ORDER as usize);
+                    HEAP_BIG_PAGES_BACK.fetch_add(1, Ordering::Relaxed);
+                }
+                given += frames;
             }
         });
-        given += count;
     }
     let mut state = HEAP.state.lock();
     if state.end == end {

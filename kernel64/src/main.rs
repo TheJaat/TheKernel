@@ -375,6 +375,8 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
         }
         _ => regions,
     };
+    // 1 GiB pages for the direct map where this CPU has them (K91).
+    kernel64::paging::set_x86_giant_pages(arch::mmu::supports_giant_pages());
     mm::init(&mm::BootMemory {
         regions,
         taken: [
