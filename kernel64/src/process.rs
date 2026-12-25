@@ -2091,25 +2091,36 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         return Fault::NotOurs;
     }
     let writable = access == Access::ReadWrite;
+    // Code made at run time (jit-1): a page of a reservation made
+    // read-and-run before it was ever touched is mapped runnable when
+    // first touched - not with NO_EXECUTE as a data page (ports-64-jit-1,
+    // from review: an instruction fetch there faulted, found the page
+    // present and "filled", and faulted again for ever).
+    let code = access == Access::ReadExecute;
     let page = address & !(PAGE_SIZE - 1);
-    let mut flags = Flags::USER | Flags::OWNED | mm::no_execute();
-    if writable {
-        flags |= Flags::WRITABLE;
-    }
+    let flags = access.page_flags(mm::no_execute());
     // Two threads may touch the same new page at once: both fault, and
     // the second to get here finds it filled.
     if let Some(translation) = tables.translate(VirtAddr::new(page)) {
         // A write where the page is mapped read-only though the memory
         // is writable: the zero page, or a debugger's copy of it.
         if write && writable && !translation.flags.contains(Flags::WRITABLE) {
-            return written_at_last(process, tables, page, translation.physical, flags, prepaid, shoot);
+            return written_at_last(process, tables, page, translation.physical, flags, prepaid, false, shoot);
+        }
+        // Code whose page is still the shared zero page, which is never
+        // run (`retag`): read before it was made code, it can only fault
+        // now by being run - it gets a zeroed frame of its own, runnable,
+        // as a write would have given it one.
+        if code && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame() {
+            return written_at_last(process, tables, page, translation.physical, flags, prepaid, true, shoot);
         }
         return Fault::Filled;
     }
     // A read of memory never written (K92): the shared zero page,
     // read-only, which costs no frame and is not charged. The first
-    // write gives the page a frame of its own.
-    if !write {
+    // write gives the page a frame of its own. Not code: the zero page
+    // is never run, so code takes a zeroed frame of its own below.
+    if !write && !code {
         let zero = flags.without(Flags::OWNED).without(Flags::WRITABLE);
         if tables.map(VirtAddr::new(page), mm::zero_frame(), PageSize::Size4K, zero, &mut mm::LockedFrames).is_err() {
             return Fault::NoMemory; // no frame left for a page table
@@ -2117,7 +2128,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         mmu::user_page_added(page);
         return Fault::Filled;
     }
-    if fill_big(process, mappings, tables, address, access, flags) {
+    if !code && fill_big(process, mappings, tables, address, access, flags) {
         return Fault::Filled;
     }
     // .bss was charged when the program was loaded (spawn-4).
@@ -2129,6 +2140,11 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     // had time (spawn-6) - without the allocator's lock (K69), which only
     // a new page table takes.
     let mapped = mm::zeroed_program_frame().and_then(|frame| {
+        // Zeroes written as data, about to be run: the caches as for any
+        // code made at run time.
+        if code {
+            code_page(frame);
+        }
         if tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
             mm::with_frames(|frames| frames.free(frame)); // no frame left for a page table
             return None;
@@ -2150,7 +2166,10 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
 /// a frame the program already owns (a debugger's copy of the zero page)
 /// is only made writable.
 /// `prepaid`: the page is .bss, charged when the program was loaded.
-fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, prepaid: bool, shoot: &mut bool) -> Fault {
+/// `code`: the zero page is replaced for being run, not written
+/// (ports-64-jit-1): the new frame's caches made right first.
+#[allow(clippy::too_many_arguments)]
+fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, prepaid: bool, code: bool, shoot: &mut bool) -> Fault {
     let page_address = VirtAddr::new(page);
     if physical.align_down(PAGE_SIZE) != mm::zero_frame() {
         tables.unmap(page_address);
@@ -2171,6 +2190,9 @@ fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physic
         }
         return Fault::NoMemory;
     };
+    if code {
+        code_page(frame);
+    }
     tables.unmap(page_address);
     mmu::flush(page);
     let _ = tables.map(page_address, frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
