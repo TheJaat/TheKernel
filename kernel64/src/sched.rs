@@ -518,6 +518,11 @@ pub struct Group {
     /// The group this one is part of, if any: fixed when it is made, so
     /// that the chain is read with no lock.
     parent: Option<Arc<Group>>,
+    /// Its word at its terminal (K45's SIGTTOU, k45-2), when it is a
+    /// shell's job: kept here, not on each process, so that the shell's
+    /// one SET covers every member - those started later, and those its
+    /// programs start in groups inside it (`within`, `sibling`).
+    pub terminal: crate::job::Terminal,
 }
 
 impl Group {
@@ -528,7 +533,7 @@ impl Group {
     /// A group inside `parent`. Made with nothing runnable: the parent
     /// counts it from its first runnable thread on.
     pub fn within(parent: &Arc<Group>) -> Arc<Group> {
-        Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()) })
+        Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()), terminal: Default::default() })
     }
 
     /// A new group beside this one: in the same parent, or at the top
@@ -545,6 +550,46 @@ impl Group {
     /// The group this one is part of, if any.
     pub fn parent(&self) -> Option<&Arc<Group>> {
         self.parent.as_ref()
+    }
+
+    /// Whether `group` is this one, or one it is inside (k45-2: a job's
+    /// members are the processes whose group is inside the job's).
+    pub fn is_in(&self, group: &Group) -> bool {
+        let mut at = Some(self);
+        while let Some(g) = at {
+            if core::ptr::eq(g, group) {
+                return true;
+            }
+            at = g.parent.as_deref();
+        }
+        false
+    }
+
+    /// The words at its terminal of this group and those around it that
+    /// have one, innermost first (k45-2): what `job::terminal_check`
+    /// decides by. With the index of each's group in the chain, for
+    /// `nth_out`.
+    pub fn terminal_levels(&self) -> alloc::vec::Vec<(usize, crate::job::Level)> {
+        let mut levels = alloc::vec::Vec::new();
+        let mut at = Some(self);
+        let mut n = 0;
+        while let Some(g) = at {
+            if let Some(level) = g.terminal.level() {
+                levels.push((n, level));
+            }
+            at = g.parent.as_deref();
+            n += 1;
+        }
+        levels
+    }
+
+    /// The group `n` steps out from this one (0: itself).
+    pub fn nth_out(self: &Arc<Group>, n: usize) -> Option<Arc<Group>> {
+        let mut at = self.clone();
+        for _ in 0..n {
+            at = at.parent.clone()?;
+        }
+        Some(at)
     }
 
     /// How many of its threads are runnable - or, for a group of
@@ -3395,6 +3440,41 @@ mod tests {
         assert_eq!(s.current(0), waiting, "SCHED_RR: turns again (was {running})");
         assert!(!s.set_fifo(99, true, 0), "no such thread");
         sleepers_match(&s);
+    }
+
+    #[test]
+    fn a_jobs_word_covers_the_groups_inside_it() {
+        // k45-2 (TheJat-WSL's review, mail 449, risk 4): the word on the
+        // job's group, read by every member - a pipeline's programs
+        // (`within` the job), and a program one of them starts (a group
+        // `sibling` to its starter's, and the child `within` that).
+        use crate::job::Level;
+        use abi::job_terminal::{BACKGROUND, TOSTOP};
+        let job = Group::new();
+        job.terminal.set(BACKGROUND | TOSTOP, 5);
+        let member = Group::within(&job);
+        let made = member.sibling();
+        let grandchild = Group::within(&made);
+        let elsewhere = job.sibling();
+        assert!(member.is_in(&job) && grandchild.is_in(&job) && job.is_in(&job));
+        assert!(!elsewhere.is_in(&job) && !job.is_in(&member));
+        let behind = Level { word: BACKGROUND | TOSTOP, orphaned: false };
+        assert_eq!(member.terminal_levels(), alloc::vec![(1, behind)]);
+        assert_eq!(grandchild.terminal_levels(), alloc::vec![(2, behind)]);
+        assert!(Arc::ptr_eq(&grandchild.nth_out(2).unwrap(), &job));
+        assert!(grandchild.nth_out(3).is_none(), "past the outermost");
+        assert!(elsewhere.terminal_levels().is_empty(), "no job's group around it");
+        // Set later (the shell's `fg`): every member reads it at once.
+        job.terminal.set(TOSTOP, 5);
+        assert_eq!(grandchild.terminal_levels(), alloc::vec![(2, Level { word: TOSTOP, orphaned: false })]);
+        // An inner shell's job inside: innermost first.
+        let inner = Group::within(&grandchild);
+        inner.terminal.set(BACKGROUND, 6);
+        let theirs = Group::within(&inner);
+        assert_eq!(
+            theirs.terminal_levels(),
+            alloc::vec![(1, Level { word: BACKGROUND, orphaned: false }), (4, Level { word: TOSTOP, orphaned: false })]
+        );
     }
 
     #[test]

@@ -3,7 +3,9 @@
 # `jobcheck` (user/src/bin/jobcheck.rs: a stop held until a kill, stop and
 # continue told once each, Ctrl+C ending a stopped job, spawn_system
 # refused, NOHANG; k45-k253-1: SIGTTOU from JOB_TERMINAL under tostop and
-# for a change of settings, its rules, SCHED_FIFO read back) and `chldstop` (chldstop.c, next to this script:
+# for a change of settings, its rules, SCHED_FIFO read back; k45-2: SIGTTOU
+# to a whole pipeline and to a grandchild, an orphaned job refused and sent
+# SIGHUP and SIGCONT) and `chldstop` (chldstop.c, next to this script:
 # SIGCHLD to the parent at a child's stop and continue, SIGNAL_NOCLDSTOP).
 #
 #   usage: jobcheck-test.sh ARCH IMAGE DISK LOG CHLDSTOP
@@ -62,11 +64,15 @@ tr -d '\r' < "$LOG" > "$LOG.text"
 T="$LOG.text"
 grep -aq '^== end ==$' "$T" || fail "the steps did not all run"
 grep -aE '(jobcheck|chldstop): .*FAILED' "$T" && fail "a check failed (above)"
-for n in 1 2 3 4 5 6 7 8 9; do
+for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
     grep -aEq "^jobcheck: $n passed" "$T" || fail "jobcheck's check $n did not pass"
 done
 # k45-k253-1: the kernel said the SIGTTOU stops (checks 6 and 7).
 grep -aEq '"jobcheck": stopped by SIGTTOU \(K45\)' "$T" || fail "the kernel never said a program was stopped by SIGTTOU"
+# k45-2: check 12's orphaned job - SIGHUP and SIGCONT to its stopped
+# members, the one taking SIGHUP's default ended by it.
+grep -aEq '"jobcheck": its job of 2 processes, stopped, is orphaned: SIGHUP and SIGCONT \(K45\)' "$T" || fail "the kernel did not say it orphaned check 12's job"
+grep -aEq '"jobcheck" ended by signal 1 \(SIGHUP\)' "$T" || fail "no program was ended by SIGHUP (check 12's orphaned job)"
 
 grep -aq '^jobcheck: all passed' "$T" || fail "jobcheck did not say all passed"
 for n in 1 2 3 4 5 6; do
@@ -76,4 +82,4 @@ grep -aq '^chldstop: all passed' "$T" || fail "chldstop did not say all passed"
 grep -aq '"jobcheck" exited with code 0' "$T" || fail "jobcheck did not exit with code 0"
 grep -aq '"chldstop" exited with code 0' "$T" || fail "chldstop did not exit with code 0"
 grep -aiE 'panicked at|kernel panic|page fault in kernel' "$T" && fail "the kernel failed"
-echo "job control's kernel half: jobcheck's 9 checks and chldstop's 6 passed on $ARCH"
+echo "job control's kernel half: jobcheck's 12 checks and chldstop's 6 passed on $ARCH"

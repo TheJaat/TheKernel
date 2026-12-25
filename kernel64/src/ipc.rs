@@ -1600,10 +1600,6 @@ fn spawn_from(
     if stopped {
         crate::debug::stop_at_entry(&loaded, loaded.entry());
     }
-    // Its place at its terminal from its first instruction (K45's
-    // SIGTTOU): a job started behind with `stty tostop` on cannot write a
-    // line before its shell could have said so.
-    loaded.set_job_terminal(abi::startup::job_terminal(argument));
     process::start(&loaded, given, argument);
     // The handle lets its holder wait for the process, end it, and debug
     // it (K142); and pass it on (the shell's `run` relies on it), so that
@@ -1753,29 +1749,42 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
     Ok(0)
 }
 
-/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1): a job's word at its
-/// terminal (abi::job_terminal). SET by whoever holds the process with
-/// KILL - its shell, which also stops and continues it - on the record
-/// it is now (an exec's, as a signal is: `exec::deliver`); never on
-/// SELF. GET on SELF, or such a handle. CHECK on SELF: SIGTTOU sent as
+/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1, k45-2): a job's word
+/// at its terminal (abi::job_terminal), kept on its group of processes.
+/// SET and SIGNAL on a group handle with KILL - the shell's own copy of
+/// its job's group: the copies its programs are handed are made without
+/// KILL, so none of them can bring its job to the front or signal its
+/// job. GET on SELF or a process held with KILL (the words around it,
+/// together), or on a group (its own). CHECK on SELF: SIGTTOU sent as
 /// `kernel64::job::terminal_check` says, and its answer.
 pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
-    use abi::job_terminal::{CHECK, GET, SET};
+    use abi::job_terminal::{CHECK, GET, SET, SIGNAL};
     let me = me()?;
-    let target = |handle: u64| -> Result<Arc<process::Process>, Error> {
-        match me.handles.lock().get(handle as Handle, Rights(rights::KILL))? {
-            Object::Process(target) => Ok(Arc::clone(target)),
+    let own = handle == abi::signal::SELF;
+    let group = |handle: u64, wanted: u32| -> Result<Arc<kernel64::sched::Group>, Error> {
+        match me.handles.lock().get(handle as Handle, Rights(wanted))? {
+            Object::SchedGroup(group) => Ok(Arc::clone(group)),
             _ => Err(Error::WrongType),
         }
     };
-    let own = handle == abi::signal::SELF;
     match op {
         SET if !own && value & !abi::job_terminal::ALL == 0 => {
-            kernel64::exec::deliver(&target(handle)?, |at| at.set_job_terminal(value));
+            process::job_terminal_set(&me, &group(handle, rights::KILL)?, value);
+            Ok(0)
+        }
+        SIGNAL if !own && (1..=abi::signal::MAX).contains(&value) => {
+            process::signal_group(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid));
             Ok(0)
         }
         GET if own => Ok(me.job_terminal()),
-        GET => Ok(target(handle)?.job_terminal()),
+        GET => {
+            let object = me.handles.lock().get(handle as Handle, Rights(0))?.clone();
+            match object {
+                Object::SchedGroup(group) => Ok(group.terminal.word()),
+                Object::Process(_) => Ok(signal_target(&me, handle as Handle)?.job_terminal()),
+                _ => Err(Error::WrongType),
+            }
+        }
         CHECK if own => process::job_terminal_check(&me, value),
         _ => Err(Error::InvalidArgument),
     }
@@ -1869,7 +1878,13 @@ pub fn sched_group_create(parent: Handle) -> Result<u64, Error> {
             _ => return Err(Error::WrongType),
         }
     };
-    let handle = process.handles.lock().insert(Object::SchedGroup(group), Rights(rights::DUPLICATE | rights::TRANSFER))?;
+    // KILL (k45-2): its maker's authority over the group's processes -
+    // JOB_TERMINAL's SET and SIGNAL, the shell's for its jobs. The copy
+    // a program is started in is made without it (the shell's, as each
+    // `duplicate` may drop rights), or holds a group around that program
+    // and its own children only (taaj's and libc's start: a group made
+    // for that one start).
+    let handle = process.handles.lock().insert(Object::SchedGroup(group), Rights(rights::DUPLICATE | rights::TRANSFER | rights::KILL))?;
     Ok(handle as u64)
 }
 

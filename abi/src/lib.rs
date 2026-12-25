@@ -979,35 +979,55 @@ pub mod call {
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
     pub const LAST: u64 = JOB_TERMINAL;
-    /// job_terminal(process, op, value) (K45, k45-k253-1): a job's place
-    /// at its terminal, which its shell keeps - `job_terminal`'s module
-    /// says each op. SET on a handle with KILL (the shell's on the
-    /// programs it started; never on signal::SELF: a program does not
-    /// bring itself to the front); GET on SELF or such a handle; CHECK
-    /// on SELF only, before the program writes to its terminal or
-    /// changes its settings: SIGTTOU as POSIX's terminal driver sends
-    /// it. 109: 108 is SCHED_GROUP_WEIGHT on `k100-weight-1`, not yet
-    /// merged.
+    /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
+    /// place at its terminal, which its shell keeps on the job's group of
+    /// processes - `job_terminal`'s module says each op. SET and SIGNAL
+    /// on a group handle (call::SCHED_GROUP_CREATE's) with KILL: the
+    /// shell's own copy of its job's group, never the copies its
+    /// programs are handed (made without KILL), so a program does not
+    /// bring itself to the front; GET on SELF, a process or a group;
+    /// CHECK on SELF only, before the program writes to its terminal or
+    /// changes its settings: SIGTTOU as POSIX's terminal driver sends it.
+    /// 109: 108 is SCHED_GROUP_WEIGHT on `k100-weight-1`, not yet merged.
     pub const JOB_TERMINAL: u64 = 109;
 }
 
-/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1). TheTaaJ has no
-/// process groups and no terminal driver that knows a foreground group
-/// (k45-ttin-1's decision: the job is the group, and the shell, which
-/// holds a handle to each of its programs, is the one who knows which
-/// job is in front). So the shell writes each of its programs a word:
+/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1; on groups since
+/// k45-2). TheTaaJ has no process groups and no terminal driver that
+/// knows a foreground group (k45-ttin-1's decision: the job is the
+/// group, and the shell, which started its programs, is the one who
+/// knows which job is in front). The job is the kernel's group of
+/// processes the shell makes for each line (K100's SCHED_GROUP_CREATE):
+/// every program of the line starts in it, and every program one of
+/// them starts - a pipeline's, a script's, `make`'s compilers - in a
+/// group inside it. So the shell writes the job's group a word, once:
 /// BACKGROUND while the job is not in front, TOSTOP while `stty tostop`
-/// is on. The program's own library asks (CHECK) before it writes to
-/// the terminal or changes its settings, and the kernel sends SIGTTOU
-/// to it as POSIX's driver would to its process group: for a write only
-/// with TOSTOP, for a change of settings always - unless the program
-/// ignores SIGTTOU, or (libc's to say, which keeps the mask) blocks it,
-/// when the write or the change goes ahead and nothing is sent.
+/// is on - and it holds for every member, now and later. The program's
+/// own library asks (CHECK) before it writes to the terminal or changes
+/// its settings, and the kernel sends SIGTTOU as POSIX's driver would,
+/// to the whole job: for a write only with TOSTOP, for a change of
+/// settings always - unless the program ignores SIGTTOU, or blocks it
+/// (libc says that, as it keeps the mask; the kernel's own hold too),
+/// when the write or the change goes ahead and nothing is sent. A job
+/// whose shell has ended is orphaned: nobody could continue it, so
+/// instead of stopping it the call answers ORPHANED (POSIX's EIO).
+///
+/// Groups inside groups (a shell started by a shell's job, its own jobs
+/// inside): a member is behind if any group with a word around it says
+/// so, and its write stops if any of them says BACKGROUND with TOSTOP -
+/// so no program escapes its job by making a group of its own, and an
+/// inner shell's background job is behind even while the outer job is
+/// in front, as on Unix.
 pub mod job_terminal {
     /// The ops.
     pub const SET: u64 = 0;
     pub const GET: u64 = 1;
     pub const CHECK: u64 = 2;
+    /// SIGNAL (k45-2): `value`, a signal, sent to every process of the
+    /// group - its programs, and the programs they started (POSIX's
+    /// killpg): the shell's `fg` and `bg` continue a stopped grandchild
+    /// with it, whom it holds no handle to.
+    pub const SIGNAL: u64 = 3;
     /// The word's bits.
     pub const BACKGROUND: u64 = 1;
     pub const TOSTOP: u64 = 2;
@@ -1016,15 +1036,20 @@ pub mod job_terminal {
     pub const OUTPUT: u64 = 0;
     pub const SETTINGS: u64 = 1;
     /// CHECK's answers.
-    /// Go ahead: in front, or a write with TOSTOP off, or SIGTTOU ignored.
+    /// Go ahead: in front, or a write with TOSTOP off, or SIGTTOU ignored
+    /// or held.
     pub const GO: u64 = 0;
     /// It was stopped by SIGTTOU and has been continued since: ask
     /// again (POSIX's write is tried again, and stops again while the
     /// job is still behind).
     pub const STOPPED: u64 = 1;
-    /// SIGTTOU was sent and is caught (a handler, or libc keeping it
-    /// for a mask): the handler runs on the way back. Nothing stopped.
+    /// SIGTTOU was sent and is caught by a handler: the handler runs on
+    /// the way back. Nothing stopped.
     pub const CAUGHT: u64 = 2;
+    /// The job is behind and its shell has ended (k45-2): nobody could
+    /// continue it, so nothing is sent and the write or the change fails
+    /// - POSIX's EIO for an orphaned process group.
+    pub const ORPHANED: u64 = 3;
 
     /// Whether a program whose word is `word` must be sent SIGTTOU for
     /// `what` (OUTPUT or SETTINGS): POSIX's rule - a background job's
@@ -1055,20 +1080,14 @@ pub mod job_terminal {
         }
 
         #[test]
-        fn the_startup_flags_give_the_word() {
-            use crate::startup;
-            assert_eq!(startup::job_terminal(0), 0);
-            assert_eq!(startup::job_terminal(startup::BACKGROUND | startup::SCREEN), BACKGROUND);
-            assert_eq!(startup::job_terminal(startup::TOSTOP | startup::KEYBOARD), TOSTOP);
-            assert_eq!(startup::job_terminal(startup::BACKGROUND | startup::TOSTOP), BACKGROUND | TOSTOP);
-            // Clear of every other startup flag, and inside init's two bytes.
-            let others = startup::STDOUT | startup::ARGUMENTS | startup::SERVICES | startup::DIRECTORY | startup::STDIN
-                | startup::STDERR | startup::KEYBOARD | startup::SCREEN | startup::DESCRIPTORS | startup::LOG | startup::GROUP | startup::EXEC;
-            assert_eq!(others & (startup::BACKGROUND | startup::TOSTOP), 0);
-            assert!(startup::TOSTOP < 1 << 15, "below init::SHELL, in Run's u16");
-            // Bit 11 is j82-shell-1's ERROR_ELSEWHERE (found in review):
-            // never one of these two.
-            assert_eq!((startup::BACKGROUND | startup::TOSTOP) & 1 << 11, 0, "bit 11 is ERROR_ELSEWHERE's");
+        fn the_answers_are_apart() {
+            let answers = [GO, STOPPED, CAUGHT, ORPHANED];
+            let ops = [SET, GET, CHECK, SIGNAL];
+            for list in [answers, ops] {
+                for (i, a) in list.iter().enumerate() {
+                    assert!(list[i + 1..].iter().all(|b| b != a), "{list:?}: two the same");
+                }
+            }
         }
     }
 }
@@ -1593,6 +1612,24 @@ pub mod sched {
         policy == SCHED_FIFO
     }
 
+    /// Sets a policy's two kernel words through `set` (SCHED_SET's
+    /// `what` and `value`) so that a failure leaves the policy as it was
+    /// (k45-2; TheJat-WSL's review, mail 449): the priority first - the
+    /// one a ceiling refuses, refused before anything changed - then the
+    /// FIFO flag; and if the flag is refused, the priority it had (`was`,
+    /// a level) put back. Not one step for a program watching between
+    /// the two calls: it may see the new priority with the old flag - the
+    /// flag only orders a thread among its equals, so for one slice at
+    /// most. libc's sched_setscheduler and sched_setparam.
+    pub fn set_policy_words<E>(was: u64, level: u64, fifo: bool, mut set: impl FnMut(u64, u64) -> Result<(), E>) -> Result<(), E> {
+        set(PRIORITY, level)?;
+        if let Err(error) = set(FIFO, u64::from(fifo)) {
+            let _ = set(PRIORITY, was);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// What a started program is given before its first instruction:
     /// a priority, and the FIFO flag with it.
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -1717,6 +1754,27 @@ pub mod sched {
             assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST, false), Ok(given(LOWEST)), "the attributes' policy is not looked at");
             assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5, false), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
             assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5, false), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
+        }
+
+        #[test]
+        fn a_refused_policy_changes_nothing() {
+            // k45-2 (mail 449's nit): set_policy's two words, failure-atomic.
+            let run = |refuse: u64| {
+                let mut words = [7u64, 0u64]; // PRIORITY's level, FIFO
+                let mut calls = 0;
+                let result = set_policy_words(7, 3, true, |what, value| {
+                    calls += 1;
+                    if what == refuse && calls <= 2 {
+                        return Err(what);
+                    }
+                    words[if what == PRIORITY { 0 } else { 1 }] = value;
+                    Ok(())
+                });
+                (result, words)
+            };
+            assert_eq!(run(99), (Ok(()), [3, 1]), "both set");
+            assert_eq!(run(PRIORITY), (Err(PRIORITY), [7, 0]), "the priority refused: nothing changed, the flag not tried");
+            assert_eq!(run(FIFO), (Err(FIFO), [7, 0]), "the flag refused: the priority put back");
         }
 
         #[test]
@@ -2349,24 +2407,6 @@ pub mod startup {
     /// whose grants are plain handles (no flags) finds them where they
     /// always were, and the group after them.
     pub const GROUP: u64 = 1 << 10;
-    /// Its place at its terminal from its first instruction (K45's
-    /// SIGTTOU, k45-k253-1): the kernel sets the program's
-    /// abi::job_terminal word from these two at its start - BACKGROUND
-    /// for a job the shell starts with `&`, TOSTOP while `stty tostop` is
-    /// on - so that it cannot write a line before its shell could set
-    /// the word. No handle. In init's start request's flags too (bits 8
-    /// to 15 are for such bits, `init::Run`), passed on as they are.
-    /// Bits 12 and 13, not 11: bit 11 is ERROR_ELSEWHERE, standard error
-    /// not the screen (J82, branch j82-shell-1, not merged when this was
-    /// written) - left unused here so that the two meet cleanly at merge.
-    pub const BACKGROUND: u64 = 1 << 12;
-    pub const TOSTOP: u64 = 1 << 13;
-
-    /// The abi::job_terminal word the startup flags `argument` give.
-    pub fn job_terminal(argument: u64) -> u64 {
-        (if argument & BACKGROUND != 0 { super::job_terminal::BACKGROUND } else { 0 })
-            | (if argument & TOSTOP != 0 { super::job_terminal::TOSTOP } else { 0 })
-    }
     /// The program was started by an exec (J57, PROCESS_EXEC): it took
     /// the place of the program before, with the same pid. Two words of
     /// that program's are at the top of its stack, `EXEC_WORDS` bytes
