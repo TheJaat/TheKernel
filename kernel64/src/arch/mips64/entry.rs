@@ -232,6 +232,24 @@ xtlb_refill:
     dmtc0   $k0, $2
     ld      $k0, 8($k1)
     dsrl    $k0, $k0, 6
+    dmtc0   $k0, $3
+
+.Lglobal:
+    // xkseg's pairs are global, both halves (ports-64-jit-1, from
+    // review): a pair's G is the AND of its halves', and an empty leaf
+    // is 0 - a kernel page beside an unmapped one (a stack beside its
+    // guard) was entered under the running ASID, where `flush`, probing
+    // under another, never found it, and a later mapping there read the
+    // freed frame. G on an invalid half changes nothing else.
+    dmfc0   $k1, $8
+    bgez    $k1, .Lfill             // xuseg: the process's own
+    nop
+    ehb
+    dmfc0   $k0, $2
+    ori     $k0, $k0, 1
+    dmtc0   $k0, $2
+    dmfc0   $k0, $3
+    ori     $k0, $k0, 1
     b       .Lfill
     dmtc0   $k0, $3
 
@@ -254,6 +272,7 @@ xtlb_refill:
     // Nothing mapped: an invalid pair, so that the access raises TLBL or
     // TLBS through the general entry.
     dmtc0   $zero, $2
+    b       .Lglobal
     dmtc0   $zero, $3
 .Lfill:
     ehb

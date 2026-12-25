@@ -65,6 +65,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] memory: all passed
 [paging] xkseg'"'"'s tables, read by paging.rs and by the refill'"'"'s rules: 4 lookups, all the same
 [paging] one address mapped to the page at
+[paging] a kernel page read under ASID 
 [malta] command line: noinit
 [irq] i8259 pair (the PIIX4'"'"'s, on IP2): 15 device lines, all masked
 [timer] CP0 Count, measured against the i8254:
@@ -94,6 +95,7 @@ EXPECT_LOONGSON='Hello from TheTaaJ!
 [memory] page tables of 4 levels (Mips)
 [selftest] memory: all passed
 [paging] one address mapped to the page at
+[paging] a kernel page read under ASID 
 [board] command line: noinit
 [irq] LIOINTC (on IP2; IPIs on IP6): 32 inputs, all held, routed to this CPU
 [timer] CP0 Count, measured against the Goldfish clock:

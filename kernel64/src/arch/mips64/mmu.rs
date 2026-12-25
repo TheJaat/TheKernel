@@ -629,6 +629,62 @@ pub fn selftest() {
         first.as_u64(),
         second.as_u64()
     );
+    other_asid_selftest();
+}
+
+/// A kernel page read under one ASID - a program's, say - and taken away
+/// under another (ports-64-jit-1, from review): `flush` probes under its
+/// own ASID only, so the pair must be global for it to be found. The
+/// page's odd neighbour is unmapped, as a stack's guard is: before the
+/// refill set G on both halves of xkseg's pairs, the pair was entered
+/// under the reader's ASID and the reader then read the freed frame.
+fn other_asid_selftest() {
+    /// EntryHi's ASID, set for this CPU alone with interrupts off.
+    fn run_as(asid: u64) {
+        // SAFETY: only the ASID the TLB matches against; the kernel's
+        // image is in ckseg0, its other memory refilled under any ASID.
+        unsafe { asm!("dmtc0 {}, $10", "ehb", in(reg) asid, options(nomem, nostack, preserves_flags)) };
+    }
+    const FIRST: u64 = 0x6f74_6865_7231;
+    const SECOND: u64 = 0x6f74_6865_7232;
+    let ours = asid();
+    let reader = (ours + 1) & ASID_MASK;
+    let were_enabled = super::disable_interrupts();
+    let (old, new) = mm::with_memory(|tables, frames| {
+        let first = frames.allocate().expect("no free frame");
+        let second = frames.allocate().expect("no free frame");
+        let flags = Flags::GLOBAL | Flags::NO_EXECUTE;
+        // SAFETY: both frames are fresh, written through the direct map
+        // and read at TEST_PAGE, mapped to one of them each time; the
+        // address is the kernel's own.
+        let read = unsafe {
+            phys_to_virt(first).as_mut_ptr::<u64>().write_volatile(FIRST);
+            phys_to_virt(second).as_mut_ptr::<u64>().write_volatile(SECOND);
+            tables.map(VirtAddr::new(TEST_PAGE), first, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            commit_mappings();
+            run_as(reader);
+            let before = (TEST_PAGE as *const u64).read_volatile();
+            run_as(ours);
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(first));
+            flush(TEST_PAGE);
+            tables.map(VirtAddr::new(TEST_PAGE), second, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            user_page_added(TEST_PAGE);
+            run_as(reader);
+            let after = (TEST_PAGE as *const u64).read_volatile();
+            run_as(ours);
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(second));
+            // Whatever was left, under any ASID.
+            commit_mappings();
+            (before, after)
+        };
+        frames.free(first);
+        frames.free(second);
+        read
+    });
+    super::restore_interrupts(were_enabled);
+    assert_eq!(old, FIRST, "the test page under ASID {reader}");
+    assert_eq!(new, SECOND, "a kernel page read under ASID {reader}, taken away under {ours}: the old frame still read");
+    kprintln!("[paging] a kernel page read under ASID {reader}, taken away and mapped again under {ours}: read again, the new page");
 }
 
 /// The kernel touching programs' memory through their addresses is not
