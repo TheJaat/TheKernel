@@ -558,7 +558,9 @@ pub mod call {
     /// system call's is BadAddress (EFAULT). Its pages there stay, and
     /// memory short does not drop them while it has no pager to fill
     /// them again (K89's reclaim passes such an object over).
-    pub const MEMORY_ATTACH: u64 = 109;
+    // 110, not 109: k45-k253-1 (MaK-WSL) took 109 for JOB_TERMINAL after
+    // k100-weight-1's 108; the merge raises LAST to the higher of the two.
+    pub const MEMORY_ATTACH: u64 = 110;
     /// memory_compose(pieces, count) - a new memory object made of pages
     /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -
     /// a memory object's handle, its first page, how many pages - in
