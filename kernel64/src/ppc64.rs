@@ -683,6 +683,62 @@ pub mod elfv2 {
     }
 }
 
+/// A PCI function's messages on pseries (k171-3): the partition does
+/// not write an MSI or MSI-X message itself. It asks RTAS's
+/// `ibm,change-msi` for a number of them (PAPR 7.3.10.5), and the
+/// hypervisor gives each an interrupt source of its own (XICS) and
+/// writes the message into the function - its MSI capability or its
+/// MSI-X table. `ibm,query-interrupt-source-number` then names the
+/// source of message n, which `ibm,set-xive` routes to a CPU and
+/// `ibm,int-on` turns on, as the vty's.
+pub mod msi {
+    /// `ibm,change-msi`'s functions: MSI-X (not MSI, which a function
+    /// with both would get from the plain "change"), and none (remove).
+    pub const FUNCTION_MSIX: u32 = 4;
+    pub const FUNCTION_REMOVE: u32 = 2;
+    /// The most messages asked for one function.
+    pub const MOST: u16 = 16;
+
+    /// `ibm,change-msi`'s six inputs: the function's configuration
+    /// address, the bridge's BUID (high, low), what to do, how many, and
+    /// the sequence number (0: the first call).
+    pub fn change_inputs(config: u32, buid: u64, function: u32, wanted: u16) -> [u32; 6] {
+        [config, (buid >> 32) as u32, buid as u32, function, u32::from(wanted), 0]
+    }
+
+    /// `ibm,query-interrupt-source-number`'s four inputs, for message n.
+    pub fn query_inputs(config: u32, buid: u64, n: u16) -> [u32; 4] {
+        [config, (buid >> 32) as u32, buid as u32, u32::from(n)]
+    }
+
+    /// What `ibm,change-msi` answered (its outputs: status, how many,
+    /// the sequence number) to a request for `wanted`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Granted {
+        /// All of them.
+        All(u16),
+        /// Fewer, and none given yet: ask again for this many (QEMU
+        /// answers a request past the function's table so, and allocates
+        /// nothing).
+        AskFor(u16),
+        /// Refused, or none.
+        Nothing,
+    }
+
+    pub fn granted(outputs: &[u32], wanted: u16) -> Granted {
+        match outputs {
+            [0, given, ..] if *given == u32::from(wanted) && wanted > 0 => Granted::All(wanted),
+            [0, given, ..] if *given > 0 && *given < u32::from(wanted) => Granted::AskFor(*given as u16),
+            _ => Granted::Nothing,
+        }
+    }
+
+    /// How many to ask for, of a function with `entries` in its table.
+    pub fn wanted(entries: u16) -> u16 {
+        entries.min(MOST)
+    }
+}
+
 /// The other CPUs (k171-3): starting one through RTAS, and the PID its
 /// programs run under.
 ///
@@ -774,6 +830,24 @@ mod tests {
         assert_eq!(r1 + FRAME_HEADER, at);
         assert_eq!(r1 % 16, 0);
         assert_eq!(FRAME_HEADER % 16, 0);
+    }
+
+    #[test]
+    fn msi_through_rtas() {
+        use msi::*;
+        // QEMU's spapr PHB 0 (BUID 0x800000020000000), 00:01.0.
+        let config = phb::config_address(0, 1, 0, 0);
+        assert_eq!(change_inputs(config, 0x0800_0000_2000_0000, FUNCTION_MSIX, 3), [0x800, 0x0800_0000, 0x2000_0000, 4, 3, 0]);
+        assert_eq!(query_inputs(config, 0x0800_0000_2000_0000, 2), [0x800, 0x0800_0000, 0x2000_0000, 2]);
+        assert_eq!(granted(&[0, 3, 1], 3), Granted::All(3));
+        assert_eq!(granted(&[0, 2, 1], 3), Granted::AskFor(2), "fewer than asked: none given yet");
+        assert_eq!(granted(&[0, 0, 1], 3), Granted::Nothing);
+        assert_eq!(granted(&[0, 4, 1], 3), Granted::Nothing, "more than asked is no answer");
+        assert_eq!(granted(&[(-3i32) as u32, 3, 1], 3), Granted::Nothing, "a refusal");
+        assert_eq!(granted(&[0, 0], 0), Granted::Nothing);
+        assert_eq!(granted(&[0], 1), Granted::Nothing, "too short");
+        assert_eq!(wanted(3), 3);
+        assert_eq!(wanted(2048), MOST);
     }
 
     #[test]

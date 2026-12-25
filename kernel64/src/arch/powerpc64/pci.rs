@@ -23,9 +23,19 @@
 //!     functions are confined from the rest of memory, not from each
 //!     other.
 //!
+//!   - **Interrupts are messages the hypervisor writes** (k171-3): the
+//!     partition asks `ibm,change-msi` for a function's MSI-X messages,
+//!     all its table has (up to 16) at the first request, and the
+//!     hypervisor gives each an XICS source and writes its message into
+//!     the table; `ibm,query-interrupt-source-number` names each one's
+//!     source. Entry n's source is routed (`ibm,set-xive`, `ibm,int-on`)
+//!     to CPU n's server (of those running) when a driver asks for entry
+//!     n, with a new device line; devices.rs then only unmasks the entry.
+//!     mod.rs's `external` fires the line when the source arrives.
+//!
 //! I/O BARs are not placed (the PHB's I/O window is not used): virtio's
-//! modern interface is in memory. Interrupts: none yet - drivers poll (a
-//! pin's LSI or an MSI through `ibm,change-msi` is a later step).
+//! modern interface is in memory. A function with MSI and no MSI-X, or
+//! only a pin (its LSI, through `interrupt-map`), is polled still.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,6 +48,21 @@ use kernel64::sync::SpinLock;
 use super::firmware::{said, Bridge};
 use super::hv;
 use super::rtas::{self, Token};
+use crate::irqlock::IrqLock;
+use kernel64::ppc64::msi::{self, Granted};
+
+/// The XICS priority a function's message is given: as the vty's, one
+/// every CPPR here (0xFF) lets in.
+const PRIORITY: u32 = 5;
+
+/// Each function's sources, as `ibm,change-msi` gave them, by entry.
+static GIVEN: SpinLock<Vec<(Address, Vec<u32>)>> = SpinLock::new(Vec::new());
+/// Each source routed to a device line: (source, the line's number, the
+/// line). Read by `external`, in an interrupt.
+type Routed = (u32, usize, &'static crate::interrupts::InterruptLine);
+static ROUTED: IrqLock<Vec<Routed>> = IrqLock::new(Vec::new());
+/// Messages taken, all functions together.
+static MESSAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `init` found a bridge it can reach.
 static PRESENT: AtomicBool = AtomicBool::new(false);
@@ -189,6 +214,90 @@ pub fn selftest_tce() {
     assert_eq!(written, Some(tce::entry(frame, true, true)), "the TCE written for {frame:#x} reads back differently");
     assert_eq!(emptied, Some(0), "the TCE emptied for {frame:#x} reads back not empty");
     kprintln!("[selftest] TCE: DMA address {frame:#x} mapped to its own page, read and write, read back through H_GET_TCE; emptied, read back empty");
+}
+
+/// The sources the hypervisor gives function `address`'s MSI-X
+/// messages, asked once, for as many as its table has (up to
+/// msi::MOST); asked again for fewer if it says so. None if it gives
+/// none.
+fn sources(address: Address, entries: u16) -> Option<Vec<u32>> {
+    if let Some((_, given)) = GIVEN.lock().iter().find(|(at, _)| *at == address) {
+        return Some(given.clone());
+    }
+    let bridge = bridge().filter(|_| present())?;
+    let config = phb::config_address(address.bus, address.device, address.function, 0);
+    let mut wanted = msi::wanted(entries);
+    let mut out = [0u32; 4];
+    let count = loop {
+        let status = rtas::call(Token::ChangeMsi, &msi::change_inputs(config, bridge.buid, msi::FUNCTION_MSIX, wanted), &mut out)?;
+        if status != 0 {
+            kprintln!("[pci] {address}: ibm,change-msi refused {wanted} MSI-X messages ({status})");
+            return None;
+        }
+        match msi::granted(&out, wanted) {
+            Granted::All(count) => break count,
+            Granted::AskFor(fewer) if fewer < wanted => wanted = fewer,
+            _ => {
+                kprintln!("[pci] {address}: ibm,change-msi gave {} of {wanted} MSI-X messages", out[1]);
+                return None;
+            }
+        }
+    };
+    let mut given = Vec::with_capacity(usize::from(count));
+    for n in 0..count {
+        let mut out = [0u32; 3];
+        match rtas::call(Token::QueryInterruptSource, &msi::query_inputs(config, bridge.buid, n), &mut out) {
+            Some(0) if out[1] != 0 => given.push(out[1]),
+            answer => {
+                kprintln!("[pci] {address}: ibm,query-interrupt-source-number for message {n} answered {answer:?}");
+                return None;
+            }
+        }
+    }
+    kprintln!(
+        "[pci] {address}: {count} MSI-X message(s) from the hypervisor (ibm,change-msi), XICS sources {:#x}-{:#x}",
+        given[0],
+        given[given.len() - 1]
+    );
+    GIVEN.lock().push((address, given.clone()));
+    Some(given)
+}
+
+/// MSI-X entry `index` of function `address` (with `entries` in its
+/// table) on a new device line: its source routed to CPU `index`'s
+/// server (of those running) and turned on. The line, and the source.
+/// None if the hypervisor gives no messages, or no line is left.
+pub fn msix_line(address: Address, index: u16, entries: u16) -> Option<(&'static crate::interrupts::InterruptLine, u32)> {
+    let source = *sources(address, entries)?.get(usize::from(index))?;
+    if let Some(&(_, _, line)) = ROUTED.lock().iter().find(|&&(routed, ..)| routed == source) {
+        return Some((line, source));
+    }
+    let (n, line) = crate::interrupts::allocate_device_line()?;
+    ROUTED.lock().push((source, n, line));
+    let cpu = usize::from(index) % super::smp::running();
+    let server = super::smp::server(cpu) as u32;
+    let mut status = [0u32; 1];
+    let routed = rtas::call(Token::SetXive, &[source, server, PRIORITY], &mut status);
+    let on = rtas::call(Token::IntOn, &[source], &mut status);
+    if routed != Some(0) || on != Some(0) {
+        kprintln!("[pci] {address}: XICS source {source:#x} not turned on (ibm,set-xive {routed:?}, ibm,int-on {on:?})");
+        return None;
+    }
+    kprintln!("[pci] {address}: MSI-X entry {index} is XICS source {source:#x}, to CPU {cpu} (server {server})");
+    Some((line, source))
+}
+
+/// From `external`: whether `source` is a function's message, and if so
+/// its line fired.
+pub fn message(source: u32) -> bool {
+    let Some(n) = ROUTED.lock().iter().find(|&&(routed, ..)| routed == source).map(|&(_, n, _)| n) else { return false };
+    let taken = MESSAGES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::interrupts::device_fired(n);
+    // Said now and then, so that a log shows they keep coming.
+    if taken == 1 || taken == 10 || taken == 100 || taken == 1000 || taken == 10_000 {
+        kprintln!("[pci] {taken} interrupt(s) from PCI functions' messages so far, the last from XICS source {source:#x}");
+    }
+    true
 }
 
 /// Pages mapped for devices so far.

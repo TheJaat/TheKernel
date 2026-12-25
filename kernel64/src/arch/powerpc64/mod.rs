@@ -374,6 +374,8 @@ fn external() {
         } else if vty::is_source(source) {
             DEVICE.fetch_add(1, Ordering::Relaxed);
             vty::interrupt();
+        } else if pci::message(source) {
+            DEVICE.fetch_add(1, Ordering::Relaxed);
         } else {
             UNEXPECTED.fetch_add(1, Ordering::Relaxed);
             kprintln!("[irq] unexpected interrupt from XICS source {source:#x}");

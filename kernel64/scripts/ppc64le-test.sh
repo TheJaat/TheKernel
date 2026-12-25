@@ -30,7 +30,8 @@
 #             a command is typed at the prompt and must be answered.
 #             With DISK, a TaajFS image on a virtio-blk-pci disk behind
 #             the PCI host bridge - configuration through RTAS, DMA
-#             through the bridge's TCE table: blk drives it, fs mounts
+#             through the bridge's TCE table, interrupts by MSI-X
+#             messages the hypervisor gives (k171-3): blk drives it, fs mounts
 #             it, and `ls`, `cat welcome` ("Hello from the host"),
 #             `diskhello` (hello, exiting 42) and `chello ppc64le` (a C
 #             program on PowerPC64's libc) run from it, and `cmem`, the C
@@ -207,6 +208,11 @@ init_boot() {
             grep -qF "$want" "$log.text" || { echo "ppc64le-test: init: missing: $want - see $log"; failed=1; return; }
         done
         grep -q "^\[blk\] virtio disk at 00:0[0-9a-f].0, the modern interface" "$log.text" || { echo "ppc64le-test: init: blk did not take the PCI disk - see $log"; failed=1; return; }
+        # k171-3: its interrupts, MSI-X messages the hypervisor gave
+        # (ibm,change-msi) on an XICS source - not polled - and they come.
+        grep -q "^\[pci\] 00:0[0-9a-f].0: [0-9]* MSI-X message(s) from the hypervisor (ibm,change-msi)" "$log.text" || { echo "ppc64le-test: init: no MSI-X messages for the disk - see $log"; failed=1; return; }
+        grep -q "^\[blk\] virtio disk at .* MSI-X interrupts" "$log.text" || { echo "ppc64le-test: init: blk polls the disk - see $log"; failed=1; return; }
+        grep -qF "[pci] 10 interrupt(s) from PCI functions' messages so far" "$log.text" || { echo "ppc64le-test: init: the disk's interrupts did not come - see $log"; failed=1; return; }
         grep -q "^Hello from the host" "$log.text" || { echo "ppc64le-test: init: cat welcome did not show the disk's file - see $log"; failed=1; return; }
         grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "ppc64le-test: init: diskhello, the disk's program, did not run - see $log"; failed=1; return; }
         for want in "Hello from C" "argc 2" "argv[1] ppc64le" "strings: 28 checks, all passed" "memory: 20 checks, all passed"; do
