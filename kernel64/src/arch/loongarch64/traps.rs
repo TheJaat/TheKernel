@@ -457,6 +457,11 @@ fn from_program(frame: &mut Frame) {
                 return;
             }
             crate::process::Fault::NotOurs => {}
+            // Its pager gone, none attached in time (k88-restart-1).
+            crate::process::Fault::PagerGone => {
+                crate::signals::bus_error(frame);
+                return;
+            }
             fault => {
                 kprintln!("[process] {} at {:#x}, for {:#x}", code::name(which), frame.era, frame.badv);
                 crate::process::out_of_memory(fault);

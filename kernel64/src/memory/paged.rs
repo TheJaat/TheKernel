@@ -233,6 +233,20 @@ impl Pages {
         }
     }
 
+    /// Its pager gone (K88, k88-restart-1): every page asked of it
+    /// Missing again - asked of the next pager, attached in its place, or
+    /// found unanswerable once none comes (`orphan_deadline`). A page
+    /// asked of a pager that is gone would otherwise be waited for for
+    /// ever: nobody is left to answer it. How many were asked.
+    pub fn forget_asked(&mut self) -> usize {
+        let mut asked = 0;
+        for page in self.list.iter_mut().filter(|page| **page == Page::Asked) {
+            *page = Page::Missing;
+            asked += 1;
+        }
+        asked
+    }
+
     /// Ends a fill (step 3): page `n` Present, if it was Filling. Only
     /// its filler calls this, once every mapping has lost the zero page.
     pub fn end_fill(&mut self, n: u64) -> bool {
@@ -268,6 +282,70 @@ impl DerefMut for Pages {
 /// page's frame after the fill, or it is a private copy.
 pub fn takes_out(found: PhysAddr, owned: bool, zero: PhysAddr) -> bool {
     found == zero && !owned
+}
+
+/// A paged object's pager is there (k88-restart-1): `Paged::orphaned`'s
+/// value then.
+pub const HAS_PAGER: u64 = 0;
+/// Its pager gone and no other to come (MEMORY_ATTACH with no channel):
+/// `Paged::orphaned`'s value then. The deadline below is then long past.
+pub const NO_PAGER_TO_COME: u64 = u64::MAX;
+
+/// `Paged::orphaned`'s value for a pager found gone at `now`: never one
+/// of the two above (a clock read 0 at boot, say).
+pub fn orphaned_at(now: u64) -> u64 {
+    now.clamp(HAS_PAGER + 1, NO_PAGER_TO_COME - 1)
+}
+
+/// Until when a toucher of a paged object waits for a new pager, its
+/// pager gone since `orphaned` (nanoseconds of the clock; HAS_PAGER: it
+/// has one), the wait `patience` long (abi::pager::ORPHAN_WAIT_NS). None
+/// while it has a pager. Past the deadline, a touch of a page not there
+/// fails at once (SIGBUS; EFAULT for a system call).
+pub fn orphan_deadline(orphaned: u64, patience: u64) -> Option<u64> {
+    match orphaned {
+        HAS_PAGER => None,
+        NO_PAGER_TO_COME => Some(0),
+        since => Some(since.saturating_add(patience)),
+    }
+}
+
+#[cfg(test)]
+mod orphan_tests {
+    use super::*;
+
+    #[test]
+    fn a_pager_gone_makes_every_page_asked_of_it_missing_again() {
+        let mut pages = Pages::new(6, false).unwrap();
+        pages[1] = Page::Asked;
+        pages[2] = Page::Present(PhysAddr::new(0x5000));
+        pages[3] = Page::Asked;
+        pages[4] = Page::Lost;
+        pages[5] = Page::Evicting(PhysAddr::new(0x6000));
+        assert_eq!(pages.forget_asked(), 2);
+        assert_eq!(
+            &pages[..],
+            &[Page::Missing, Page::Missing, Page::Present(PhysAddr::new(0x5000)), Page::Missing, Page::Lost, Page::Evicting(PhysAddr::new(0x6000))],
+            "only Asked pages change: what is there stays there"
+        );
+        assert_eq!(pages.forget_asked(), 0, "twice is nothing more");
+        assert!(!pages.iter().any(|page| page.waited() && *page == Page::Asked));
+    }
+
+    #[test]
+    fn a_toucher_waits_for_a_new_pager_only_so_long() {
+        assert_eq!(orphan_deadline(HAS_PAGER, 20), None, "a pager there: no deadline");
+        assert_eq!(orphan_deadline(1000, 20), Some(1020));
+        assert_eq!(orphan_deadline(u64::MAX - 5, 20), Some(u64::MAX), "never wraps to the past");
+        // Given up (MEMORY_ATTACH of no channel): past at any time - the
+        // wait is over at once.
+        assert_eq!(orphan_deadline(NO_PAGER_TO_COME, 20), Some(0));
+        // A pager found gone at the clock's first moments is gone, not
+        // there; and never "none to come" by its time alone.
+        assert_eq!(orphan_deadline(orphaned_at(0), 20), Some(21));
+        assert_eq!(orphaned_at(5), 5);
+        assert_eq!(orphan_deadline(orphaned_at(u64::MAX), 20), Some(u64::MAX));
+    }
 }
 
 #[cfg(test)]

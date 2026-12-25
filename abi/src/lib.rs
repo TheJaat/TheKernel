@@ -533,6 +533,32 @@ pub mod call {
     /// waiting for it is ended, "a page lost", and it is asked for again
     /// at its next touch. Nothing if nobody asked for it.
     pub const MEMORY_SUPPLY: u64 = 66;
+    /// memory_attach(handle, channel, key) - a new pager for a paged
+    /// object whose pager is gone (K88, k88-restart-1): its pages not
+    /// there are asked for through `channel` from now on (an end the
+    /// caller made, as MEMORY_PAGED's), with `key` in each message, and
+    /// every toucher waiting for one - asked of the old pager, never
+    /// answered, or waiting since for a new one - asks again. A pager's
+    /// service started again finds its objects this way: it kept their
+    /// handles in its hold (K146; a pager's handle, `PagerMemory`, holds
+    /// the object weakly - PeerClosed once it has gone), and the kernel
+    /// knows nothing of what they were made from. `channel` 0: no pager
+    /// will come - a touch of a page not there fails at once, as after
+    /// `pager::ORPHAN_WAIT_NS` (the service cannot give the pages again:
+    /// the file changed while it was not there, say). Needs WRITE (a
+    /// pager's handle has it). AccessDenied while its pager is still
+    /// there (the channel's other end open): a live pager is never
+    /// replaced.
+    ///
+    /// While its pager is gone and no new one attached, a toucher of a
+    /// page not there waits for one, up to `pager::ORPHAN_WAIT_NS` from
+    /// when the kernel first found it gone; after that - or once told no
+    /// pager will come - the touch fails: a program's touch is a SIGBUS
+    /// (its handler runs if it catches it; else it ends, by SIGBUS), a
+    /// system call's is BadAddress (EFAULT). Its pages there stay, and
+    /// memory short does not drop them while it has no pager to fill
+    /// them again (K89's reclaim passes such an object over).
+    pub const MEMORY_ATTACH: u64 = 109;
     /// memory_compose(pieces, count) - a new memory object made of pages
     /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -
     /// a memory object's handle, its first page, how many pages - in
@@ -978,7 +1004,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = PORT_REPLY_RECEIVE;
+    pub const LAST: u64 = MEMORY_ATTACH;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1253,6 +1279,13 @@ pub mod pager {
     pub const CLEAN: u64 = 4;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
+    /// How long a toucher of a paged object whose pager is gone waits
+    /// for a new one to be attached (MEMORY_ATTACH, k88-restart-1),
+    /// counted from when the kernel first found the pager gone: 20 s -
+    /// room for a service init starts again (the file service mounting
+    /// its disk and taking back its hold on a slow machine), and no hang
+    /// when none comes. In nanoseconds.
+    pub const ORPHAN_WAIT_NS: u64 = 20_000_000_000;
     /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
     /// gives back unasked (K288: it cannot keep it - the disk full):
     /// the number of STOREs of that page the pager has read, wrapping

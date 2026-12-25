@@ -900,6 +900,11 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
                     return;
                 }
                 crate::process::Fault::NotOurs => {}
+                // Its pager gone, none attached in time (k88-restart-1).
+                crate::process::Fault::PagerGone => {
+                    crate::signals::bus_error(frame);
+                    return;
+                }
                 fault => {
                     kprintln!("[process] page fault at {:#x} in user mode, for {:#x}", frame.rip, read_cr2());
                     crate::process::out_of_memory(fault);
