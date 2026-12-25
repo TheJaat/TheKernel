@@ -39,11 +39,36 @@ pub fn mpidr_of(cpu: usize) -> Option<u64> {
     (cpu < started()).then(|| MPIDRS[cpu].load(Ordering::Relaxed))
 }
 
-/// Each CPU's kind, by the kernel's number for it (K255): an efficiency
-/// core of a big.LITTLE machine, by the device tree's capacities. Set by
+/// Each CPU's tier, by the kernel's number for it (K255,
+/// `topology::Tier` as a number): prime, mid or little, by the device
+/// tree's capacities or else ACPI's GICC efficiency classes. Set by
 /// `start`, which has the tree; told to the scheduler by `release`,
 /// after `threads::init`, which is when the scheduler is there to tell.
-static EFFICIENT: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static TIERS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+/// Where the tiers came from, for `kinds`' line.
+static TIERS_FROM: SpinLock<&'static str> = SpinLock::new("");
+
+/// The CPUs ACPI's MADT lists (K255): each usable GICC entry's MPIDR and
+/// efficiency class as a rank (`topology::gicc_ranks`). Given by
+/// `main.rs` before `start`, from QEMU's fw_cfg or the firmware; used
+/// only when the device tree gives no capacities.
+static GICC: SpinLock<Option<(alloc::vec::Vec<u64>, alloc::vec::Vec<Option<u32>>)>> = SpinLock::new(None);
+
+/// Gives `start` ACPI's MADT (the whole table) for the CPUs' tiers, and
+/// says what it found: how many GICC entries, and their classes.
+pub fn set_acpi_madt(madt: &[u8], from: &str) {
+    let entries = kernel64::topology::gicc_entries(madt);
+    let (listed, ranks) = kernel64::topology::gicc_ranks(&entries);
+    let mut classes: alloc::vec::Vec<u32> = ranks.iter().flatten().copied().collect();
+    classes.sort_unstable();
+    classes.dedup();
+    kprintln!(
+        "[smp] ACPI's MADT ({from}): {} GICC entries, {} usable, efficiency classes {classes:?}",
+        entries.len(),
+        listed.len()
+    );
+    *GICC.lock() = Some((listed, ranks));
+}
 
 /// How many CPUs the kernel started, the boot CPU among them.
 pub fn started() -> usize {
@@ -334,13 +359,21 @@ pub unsafe fn start(machine: &Machine) {
         return;
     }
     kprintln!("[smp] {awake} CPUs awake: CPU {others} started by the firmware (PSCI {major}.{minor}, asked by {by})");
-    // Which of the CPUs that woke are efficiency cores (K255): matched
-    // by MPIDR, since CPU n is the nth to answer, not the tree's nth.
+    // Each woken CPU's tier (K255): matched by MPIDR, since CPU n is
+    // the nth to answer, not the firmware's nth. The device tree's
+    // capacities first; without them, ACPI's GICC efficiency classes.
     let names: alloc::vec::Vec<u64> = MPIDRS[..awake].iter().map(|mpidr| mpidr.load(Ordering::Relaxed)).collect();
-    if let Some(kinds) = kernel64::topology::efficiency_by_capacity(machine.cpus(), machine.capacities(), &names) {
-        for (cpu, efficient) in kinds.into_iter().enumerate() {
-            EFFICIENT[cpu].store(efficient, Ordering::Relaxed);
+    let by_tree = kernel64::topology::tiers_of_started(machine.cpus(), machine.capacities(), &names).map(|tiers| (tiers, "the device tree's capacity-dmips-mhz"));
+    let by_acpi = || {
+        let gicc = GICC.lock();
+        let (listed, ranks) = gicc.as_ref()?;
+        kernel64::topology::tiers_of_started(listed, ranks, &names).map(|tiers| (tiers, "ACPI's GICC efficiency classes"))
+    };
+    if let Some((tiers, from)) = by_tree.or_else(by_acpi) {
+        for (cpu, tier) in tiers.into_iter().enumerate() {
+            TIERS[cpu].store(tier as u8, Ordering::Relaxed);
         }
+        *TIERS_FROM.lock() = from;
     }
     count_together(awake);
 }
@@ -378,21 +411,28 @@ fn topology(cpus: usize) {
     kprintln!("[smp] topology: {cpus} CPUs on {} cores (MPIDR_EL1's MT bit); an idle core is chosen before an idle sibling", cores.len());
 }
 
-/// The CPUs' kinds on a big.LITTLE machine (K255), told to the
-/// scheduler as x86 tells it CPUID 0x1A's: a woken thread goes to an
-/// idle core of its kind first. Only when both kinds are among the
-/// CPUs that started - if every big core failed to start, there is no
-/// choice to make and nothing is said.
+/// The CPUs' tiers on a big.LITTLE machine (K255), told to the
+/// scheduler as x86 tells it CPUID 0x1A's kinds: a woken thread goes to
+/// an idle core of its tier first. Only when more than one tier is
+/// among the CPUs that started - if every big core failed to start,
+/// there is no choice to make and nothing is said.
 fn kinds(cpus: usize) {
-    let efficient: alloc::vec::Vec<bool> = EFFICIENT[..cpus].iter().map(|flag| flag.load(Ordering::Relaxed)).collect();
-    let efficiency = efficient.iter().filter(|&&flag| flag).count();
-    if efficiency == 0 || efficiency == cpus {
+    use kernel64::topology::Tier;
+    let tiers: alloc::vec::Vec<Tier> = TIERS[..cpus].iter().map(|tier| Tier::from_u8(tier.load(Ordering::Relaxed))).collect();
+    let count = |wanted: Tier| tiers.iter().filter(|&&tier| tier == wanted).count();
+    let (prime, mid, little) = (count(Tier::Prime), count(Tier::Mid), count(Tier::Little));
+    if [prime, mid, little].iter().filter(|&&n| n > 0).count() < 2 {
         return;
     }
-    for (cpu, &flag) in efficient.iter().enumerate() {
-        crate::threads::set_efficiency(cpu, flag);
+    for (cpu, &tier) in tiers.iter().enumerate() {
+        crate::threads::set_tier(cpu, tier);
     }
-    kprintln!("[smp] hybrid CPU: {} performance and {efficiency} efficiency cores (the device tree's capacity-dmips-mhz); background threads go to efficiency cores first, the rest to performance cores", cpus - efficiency);
+    let from = *TIERS_FROM.lock();
+    if mid == 0 {
+        kprintln!("[smp] hybrid CPU: {prime} performance and {little} efficiency cores ({from}); background threads go to efficiency cores first, the rest to performance cores");
+    } else {
+        kprintln!("[smp] hybrid CPU: {prime} prime, {mid} mid and {little} little cores ({from}); background threads go to little cores first, the rest to prime cores, then mid ones");
+    }
 }
 
 /// Lets the started CPUs into the scheduler: gives it an idle thread

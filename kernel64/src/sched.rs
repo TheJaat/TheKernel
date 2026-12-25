@@ -108,6 +108,7 @@ use core::hint;
 use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 use crate::smp::{AtomicCpuSet, CpuSet, MAX_CPUS};
+use crate::topology::Tier;
 use crate::sync::{SpinLock, SpinLockGuard};
 
 pub type ThreadId = u64;
@@ -673,9 +674,12 @@ struct Cpu {
     /// Its NUMA node (K256): where the memory nearest it is. 0 until
     /// `set_node`, as on a machine with one.
     node: AtomicUsize,
-    /// An efficiency core of a hybrid CPU (K255, CPUID 0x1A's "Atom"):
-    /// set by `set_efficiency`, false everywhere else.
-    efficient: AtomicBool,
+    /// Its tier on a CPU with cores of more than one speed (K255,
+    /// `topology::Tier` as a number): an efficiency core of a hybrid CPU
+    /// (CPUID 0x1A's "Atom") or a little core is Little, a mid core of
+    /// a three-tier chip Mid; Prime (0) everywhere else. Set by
+    /// `set_tier` (`set_efficiency`).
+    tier: AtomicU8,
     /// Taken offline (K256, `offline`): offered nothing, queued nothing,
     /// running only its idle thread, until `online`. Read under `local`'s
     /// lock wherever a thread is put in its queue, and set under it, so
@@ -712,7 +716,7 @@ impl Cpu {
             running_key: AtomicU64::new(ANYONE),
             core: AtomicUsize::new(usize::MAX),
             node: AtomicUsize::new(0),
-            efficient: AtomicBool::new(false),
+            tier: AtomicU8::new(Tier::Prime as u8),
             offline: AtomicBool::new(false),
             spread: AtomicBool::new(false),
             leader: AtomicUsize::new(usize::MAX),
@@ -880,9 +884,13 @@ pub struct Scheduler {
     /// read one, so that without a SLIT, or with two nodes (where the
     /// only other node is "the rest" anyway), the search is as before.
     ladders: AtomicBool,
-    /// Whether the CPUs are of two kinds, performance and efficiency
-    /// (K255): only then does placing a thread look at a CPU's kind.
+    /// Whether the CPUs are of more than one tier, performance and
+    /// efficiency (K255) or prime, mid and little: only then does
+    /// placing a thread look at a CPU's tier.
     hybrid: AtomicBool,
+    /// The tiers among the CPUs, a bit for each (`1 << Tier as u8`):
+    /// a pass for a tier no CPU has is skipped.
+    tiers: AtomicU8,
     /// Energy-aware placement (K257): with hyper-threads, a woken thread
     /// takes an idle sibling of a busy CPU first, so that whole idle
     /// cores stay asleep. Off: whole idle cores first, for speed.
@@ -958,6 +966,7 @@ impl Scheduler {
             ranks: [const { [const { AtomicU8::new(UNRANKED) }; MAX_NODES] }; MAX_NODES],
             ladders: AtomicBool::new(false),
             hybrid: AtomicBool::new(false),
+            tiers: AtomicU8::new(1 << Tier::Prime as u8),
             saving: AtomicBool::new(false),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
@@ -1047,13 +1056,30 @@ impl Scheduler {
     /// its kind first (`offer_from`): a background one (priority 19) to
     /// an efficiency core, any other to a performance one.
     pub fn set_efficiency(&self, cpu: usize, efficient: bool) {
+        self.set_tier(cpu, if efficient { Tier::Little } else { Tier::Prime });
+    }
+
+    /// Tells the scheduler CPU `cpu`'s tier (K255): two tiers as
+    /// `set_efficiency` says them, or three - prime, mid and little, as
+    /// on many phone chips (the device tree's capacities, or ACPI's
+    /// GICC efficiency classes). Once more than one tier is among the
+    /// CPUs, a thread made ready is offered to an idle CPU of the tier
+    /// it wants first: a background thread to a little core, then a mid
+    /// one; any other to a prime core, then a mid one; then any.
+    pub fn set_tier(&self, cpu: usize, tier: Tier) {
         if cpu >= MAX_CPUS {
             return;
         }
-        self.cpus[cpu].efficient.store(efficient, SeqCst);
+        self.cpus[cpu].tier.store(tier as u8, SeqCst);
         let count = self.cpu_count().max(cpu + 1).min(MAX_CPUS);
-        let some = |kind: bool| (0..count).any(|c| self.cpus[c].efficient.load(SeqCst) == kind);
-        self.hybrid.store(some(true) && some(false), SeqCst);
+        let present = (0..count).fold(0u8, |bits, c| bits | 1 << self.cpus[c].tier.load(SeqCst));
+        self.tiers.store(present, SeqCst);
+        self.hybrid.store(present.count_ones() > 1, SeqCst);
+    }
+
+    /// CPU `cpu`'s tier (K255), Prime unless `set_tier` said otherwise.
+    pub fn tier_of(&self, cpu: usize) -> Tier {
+        Tier::from_u8(self.cpus[cpu.min(MAX_CPUS - 1)].tier.load(SeqCst))
     }
 
     /// Tells the scheduler CPU `cpu`'s NUMA node (from ACPI's SRAT).
@@ -1978,17 +2004,22 @@ impl Scheduler {
         // every idle CPU in the only pass (sched-29's bug).
         let smt = self.smt.load(SeqCst);
         let pack = smt && self.saving.load(SeqCst);
-        // On a hybrid CPU (K255): first only the idle CPUs of the kind
-        // the thread wants - an efficiency core for a background thread,
-        // a performance core for any other - in the order below; then
-        // every idle CPU, as before. A background thread then leaves the
-        // fast cores to work someone waits for, and that work starts on
-        // a fast core when one idles. Not hybrid: one pass, the old one.
-        // The kind's pass is the outermost (full-1220, as MaK-WSL's
-        // mail 388 asked): within it, the shallowest idle state first.
-        let wants_efficient = level_of_key(offered) == BACKGROUND;
-        let kinds: &[Option<bool>] = if self.hybrid.load(SeqCst) { &[Some(wants_efficient), None] } else { &[None] };
-        for &kind in kinds {
+        // On a hybrid CPU (K255): first only the idle CPUs of the tier
+        // the thread wants - a little (efficiency) core for a background
+        // thread, a prime (performance) core for any other - then a mid
+        // core, on a chip of three tiers; then every idle CPU, as
+        // before. A background thread then leaves the fast cores to work
+        // someone waits for, and that work starts on a fast core when one
+        // idles. A tier no CPU has is skipped, so two tiers make the two
+        // passes of before. Not hybrid: one pass, the old one. The
+        // tier's pass is the outermost (full-1220, as MaK-WSL's mail 388
+        // asked): within it, the shallowest idle state first.
+        let wants_little = level_of_key(offered) == BACKGROUND;
+        let wanted = if wants_little { Tier::Little } else { Tier::Prime };
+        let present = self.tiers.load(SeqCst);
+        let passes = [Some(wanted), Some(Tier::Mid), None];
+        let kinds: &[Option<Tier>] = if self.hybrid.load(SeqCst) { &passes } else { &[None] };
+        for &kind in kinds.iter().filter(|kind| kind.is_none_or(|tier| present & 1 << tier as u8 != 0)) {
             for first in [true, false] {
                 // Then, on a NUMA machine, the CPUs on the node where the
                 // thread last ran - its memory's (K256) - before the rest.
@@ -2008,7 +2039,7 @@ impl Scheduler {
                 // pass's (K256, K257), or not of the kind wanted (K255).
                 let passed = |c: usize| {
                     (first && self.core_idles(c, count) == pack)
-                        || kind.is_some_and(|efficient| c >= count || self.cpus[c].efficient.load(SeqCst) != efficient)
+                        || kind.is_some_and(|tier| c >= count || self.cpus[c].tier.load(SeqCst) != tier as u8)
                 };
                 // `last` is guarded as above (`node`): any number may come.
                 let exit = |c: usize| self.cpus[c.min(MAX_CPUS - 1)].idle_exit_us.load(SeqCst);
@@ -5076,6 +5107,62 @@ mod tests {
         assert_eq!(s.queued_on(2), [4], "every fast core taken: any idle CPU");
         assert_eq!(s.take_pokes().to_mask(), 1 << 2);
         s.check_consistent();
+    }
+
+    /// K255's third tier: on a chip of prime, mid and little cores, a
+    /// default thread goes to the prime core, then a mid one; a
+    /// background thread to a little core, then a mid one; then any.
+    #[test]
+    fn three_tiers_place_threads_fastest_or_slowest_first() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..6 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0); // CPU 0 busy; CPUs 1-5 idle
+        s.take_pokes();
+        // CPU 0 and 5 prime, 2 and 4 mid, 1 and 3 little: in CPU order
+        // a little core comes before each mid one.
+        for (cpu, tier) in [(0, Tier::Prime), (1, Tier::Little), (2, Tier::Mid), (3, Tier::Little), (4, Tier::Mid), (5, Tier::Prime)] {
+            s.set_tier(cpu, tier);
+        }
+        assert_eq!(s.tier_of(2), Tier::Mid);
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(5), [2], "a default thread: the idle prime core");
+        s.add_with(3, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(2), [3], "no prime core idle: a mid core before the little CPU 1");
+        s.add_with(4, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.queued_on(1), [4], "a background thread: a little core");
+        s.add_with(5, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.queued_on(3), [5], "the other little core");
+        s.add_with(6, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(4), [6], "the last idle CPU, a mid core");
+        s.check_consistent();
+    }
+
+    /// Two tiers set by `set_tier` (prime and little) behave exactly as
+    /// `set_efficiency`'s two kinds; a mid core alone beside prime ones
+    /// is a tier of its own.
+    #[test]
+    fn two_tiers_are_the_two_kinds() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0);
+        s.take_pokes();
+        s.set_tier(1, Tier::Mid);
+        s.set_tier(2, Tier::Mid);
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(3), [2], "prime and mid: a default thread to the prime core");
+        s.add_with(3, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.queued_on(1), [3], "no little core: a background thread to a mid one");
+        // Back to one tier: the old order.
+        for cpu in 0..4 {
+            s.set_tier(cpu, Tier::Prime);
+        }
+        assert!(!s.hybrid.load(SeqCst));
     }
 
     /// One kind only - every CPU marked efficient, or none, as on every

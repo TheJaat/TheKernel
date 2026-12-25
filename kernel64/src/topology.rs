@@ -74,27 +74,141 @@ pub fn big_capacity(capacities: &[Option<u32>]) -> Option<u32> {
     (!equal).then_some(big)
 }
 
-/// Which started CPUs are efficiency cores, by the device tree's
-/// capacities (K255 on AArch64): those below the biggest. `listed` and
-/// `capacities` are the tree's CPUs (`Machine::cpus`, `capacities`);
-/// `started` each started CPU's MPIDR, by the kernel's number for it -
-/// the kernel numbers CPUs in the order they answered, not the tree's,
-/// so each is found in the list by its name, as `psci::plan` named it.
-/// A started CPU the list does not name counts as a performance core,
-/// as an unknown kind does on x86. None when the tree says nothing of
-/// kinds (`big_capacity`).
-pub fn efficiency_by_capacity(listed: &[u64], capacities: &[Option<u32>], started: &[u64]) -> Option<Vec<bool>> {
-    let big = big_capacity(capacities)?;
+/// A CPU's tier on a machine whose cores run at more than one speed
+/// (K255): two tiers on Intel's hybrid CPUs and on big.LITTLE, three on
+/// many phone chips (one or two "prime" cores, a few "mid" ones, and
+/// "little" ones). What someone waits for goes to the fastest tier
+/// first, background work to the slowest (`sched`'s `offer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Tier {
+    /// The fastest cores (a performance core, a big or prime core).
+    Prime = 0,
+    /// Between the fastest and the slowest.
+    Mid = 1,
+    /// The slowest, most efficient cores (an efficiency core, a little
+    /// core).
+    Little = 2,
+}
+
+impl Tier {
+    /// The tier numbered `n` (`Tier as u8`); anything else is Prime, as
+    /// a kind not known counts as a performance core.
+    pub fn from_u8(n: u8) -> Tier {
+        match n {
+            1 => Tier::Mid,
+            2 => Tier::Little,
+            _ => Tier::Prime,
+        }
+    }
+}
+
+/// Each CPU's tier, from a rank per CPU in which bigger is faster: the
+/// device tree's `capacity-dmips-mhz`, or the MADT GICC's efficiency
+/// class (bigger is less efficient, so faster). The largest rank is
+/// Prime, the smallest Little, any rank between them Mid - so two
+/// ranks give Prime and Little (the two kinds as before), three or more
+/// give all three tiers. None when every CPU ranks the same, when there
+/// is no CPU, or when any CPU's rank is not known (Linux then treats
+/// every CPU as equal, "partial information", and so does this).
+pub fn tiers(ranks: &[Option<u32>]) -> Option<Vec<Tier>> {
+    let known: Vec<u32> = ranks.iter().copied().collect::<Option<Vec<u32>>>()?;
+    let top = *known.iter().max()?;
+    let bottom = *known.iter().min()?;
+    if top == bottom {
+        return None;
+    }
+    Some(
+        known
+            .iter()
+            .map(|&rank| {
+                if rank == top {
+                    Tier::Prime
+                } else if rank == bottom {
+                    Tier::Little
+                } else {
+                    Tier::Mid
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Each started CPU's tier (K255 on AArch64). `listed` names the CPUs
+/// the firmware describes (the device tree's `reg`, or the MADT GICC's
+/// MPIDR) and `ranks` gives each one's rank as `tiers` takes it;
+/// `started` is each started CPU's MPIDR, by the kernel's number for
+/// it - the kernel numbers CPUs in the order they answered, not the
+/// firmware's, so each is found in the list by its name, as
+/// `psci::plan` named it. A started CPU the list does not name is a
+/// Prime core, as an unknown kind counts as a performance core on x86.
+/// None when the firmware says nothing of tiers (`tiers`).
+pub fn tiers_of_started(listed: &[u64], ranks: &[Option<u32>], started: &[u64]) -> Option<Vec<Tier>> {
+    let tiers = tiers(ranks)?;
     Some(
         started
             .iter()
             .map(|&mpidr| {
                 let name = crate::psci::name(mpidr);
-                let place = listed.iter().position(|&id| crate::psci::name(id) == name);
-                place.and_then(|place| capacities.get(place).copied().flatten()).is_some_and(|capacity| capacity < big)
+                listed.iter().position(|&id| crate::psci::name(id) == name).and_then(|place| tiers.get(place).copied()).unwrap_or(Tier::Prime)
             })
             .collect(),
     )
+}
+
+/// Which started CPUs are efficiency cores, by the device tree's
+/// capacities: those below the biggest (the two kinds `tiers_of_started`
+/// refines into three tiers). None when the tree says nothing of kinds.
+pub fn efficiency_by_capacity(listed: &[u64], capacities: &[Option<u32>], started: &[u64]) -> Option<Vec<bool>> {
+    big_capacity(capacities)?;
+    Some(tiers_of_started(listed, capacities, started)?.into_iter().map(|tier| tier != Tier::Prime).collect())
+}
+
+/// One GICC entry of ACPI's MADT (ACPI 6.0 and later, type 0x0B): a
+/// CPU's MPIDR and its Processor Power Efficiency Class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gicc {
+    pub mpidr: u64,
+    /// Lower is more efficient (ACPI 6.5, 5.2.12.14: "efficiency class
+    /// 0 should be treated as more efficient than efficiency class 1").
+    /// None in an ACPI 5.1 entry (76 bytes), which has no such byte.
+    pub class: Option<u8>,
+    /// Enabled, or online-capable (flags bits 0 and 3).
+    pub usable: bool,
+}
+
+/// The GICC entries of a MADT (the whole table, its 36-byte header
+/// included): the AArch64 CPUs ACPI describes. An entry cut short ends
+/// the list; a table too short to have entries gives none.
+pub fn gicc_entries(madt: &[u8]) -> Vec<Gicc> {
+    let mut found = Vec::new();
+    // The header (36), the GIC's address (4) and the flags (4).
+    let Some(mut entries) = madt.get(44..) else { return found };
+    while entries.len() >= 2 {
+        let (kind, length) = (entries[0], entries[1] as usize);
+        if length < 2 || length > entries.len() {
+            break;
+        }
+        let entry = &entries[..length];
+        // GICC: flags at 12, MPIDR at 68, the efficiency class at 76.
+        if kind == 0x0B && length >= 76 {
+            let flags = u32::from_le_bytes(entry[12..16].try_into().unwrap());
+            found.push(Gicc {
+                mpidr: u64::from_le_bytes(entry[68..76].try_into().unwrap()),
+                class: (length >= 77).then(|| entry[76]),
+                usable: flags & 0b1001 != 0,
+            });
+        }
+        entries = &entries[length..];
+    }
+    found
+}
+
+/// The usable GICC entries as `tiers_of_started` takes them: their
+/// MPIDRs, and each efficiency class as a rank (a bigger class is less
+/// efficient: faster).
+pub fn gicc_ranks(entries: &[Gicc]) -> (Vec<u64>, Vec<Option<u32>>) {
+    entries.iter().filter(|entry| entry.usable).map(|entry| (entry.mpidr, entry.class.map(u32::from))).unzip()
 }
 
 /// What ACPI's SRAT says: each processor's proximity domain (its NUMA
@@ -298,6 +412,93 @@ mod tests {
         assert_eq!(performance_first(&[Efficiency, Performance, Efficiency, Performance]), alloc::vec![1, 3, 0, 2]);
         // Not hybrid: the order is the CPUs' own.
         assert_eq!(performance_first(&[Unknown; 3]), alloc::vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn ranks_make_two_or_three_tiers() {
+        use Tier::*;
+        // Two ranks: the two kinds as before.
+        assert_eq!(tiers(&[Some(446), Some(1024), Some(446)]), Some(alloc::vec![Little, Prime, Little]));
+        // Three (a phone's 1 + 3 + 4): prime, mid and little.
+        let phone = [Some(1024), Some(870), Some(870), Some(870), Some(380), Some(380), Some(380), Some(380)];
+        assert_eq!(tiers(&phone), Some(alloc::vec![Prime, Mid, Mid, Mid, Little, Little, Little, Little]));
+        // Four ranks: every one between the ends is a mid core.
+        assert_eq!(tiers(&[Some(4), Some(3), Some(2), Some(1)]), Some(alloc::vec![Prime, Mid, Mid, Little]));
+        // Equal, partial, or empty: nothing said.
+        assert_eq!(tiers(&[Some(7), Some(7)]), None);
+        assert_eq!(tiers(&[Some(1), None, Some(3)]), None);
+        assert_eq!(tiers(&[]), None);
+        assert_eq!(Tier::from_u8(Mid as u8), Mid);
+        assert_eq!(Tier::from_u8(Little as u8), Little);
+        assert_eq!(Tier::from_u8(9), Prime);
+    }
+
+    /// A MADT with a GICC entry per (MPIDR, class, flags), as QEMU's
+    /// `virt` writes them (80 bytes each), or 76 for ACPI 5.1's.
+    fn madt_with_giccs(cpus: &[(u64, u8, u32)], length: u8) -> Vec<u8> {
+        let mut table = alloc::vec![0u8; 44];
+        table[..4].copy_from_slice(b"APIC");
+        for &(mpidr, class, flags) in cpus {
+            let mut entry = alloc::vec![0u8; length as usize];
+            entry[0] = 0x0B;
+            entry[1] = length;
+            entry[12..16].copy_from_slice(&flags.to_le_bytes());
+            entry[68..76].copy_from_slice(&mpidr.to_le_bytes());
+            if length > 76 {
+                entry[76] = class;
+            }
+            table.extend_from_slice(&entry);
+        }
+        // A GICD entry after them, which is not a CPU.
+        table.extend_from_slice(&[0x0C, 24]);
+        table.extend_from_slice(&[0; 22]);
+        let length = table.len() as u32;
+        table[4..8].copy_from_slice(&length.to_le_bytes());
+        table
+    }
+
+    #[test]
+    fn a_madt_s_gicc_classes_give_each_started_cpu_its_tier() {
+        use Tier::*;
+        // Class 2 the prime core (least efficient), 1 the mid, 0 the
+        // little ones; one CPU disabled and not online-capable.
+        let madt = madt_with_giccs(&[(0x0, 0, 1), (0x1, 0, 1), (0x100, 1, 1), (0x101, 1, 8), (0x200, 2, 1), (0x300, 2, 0)], 80);
+        let entries = gicc_entries(&madt);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[3], Gicc { mpidr: 0x101, class: Some(1), usable: true });
+        assert!(!entries[5].usable);
+        let (listed, ranks) = gicc_ranks(&entries);
+        assert_eq!(listed, [0x0, 0x1, 0x100, 0x101, 0x200]);
+        // Booted on the prime core (bit 31 as the register reads it),
+        // the others in the order they answered.
+        let started = [0x8000_0200, 0x101, 0x0, 0x100, 0x1];
+        assert_eq!(tiers_of_started(&listed, &ranks, &started), Some(alloc::vec![Prime, Mid, Little, Mid, Little]));
+        // A started CPU the MADT does not list: a prime core.
+        assert_eq!(tiers_of_started(&listed, &ranks, &[0x1, 0x7]), Some(alloc::vec![Little, Prime]));
+        // QEMU's: every class 0 - nothing said.
+        let uniform = madt_with_giccs(&[(0, 0, 1), (1, 0, 1), (2, 0, 1), (3, 0, 1)], 80);
+        let (listed, ranks) = gicc_ranks(&gicc_entries(&uniform));
+        assert_eq!(tiers_of_started(&listed, &ranks, &listed), None);
+        // ACPI 5.1's entries have no class: nothing said.
+        let old = madt_with_giccs(&[(0, 0, 1), (1, 1, 1)], 76);
+        let entries = gicc_entries(&old);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].class, None);
+        let (listed, ranks) = gicc_ranks(&entries);
+        assert_eq!(tiers_of_started(&listed, &ranks, &listed), None);
+    }
+
+    #[test]
+    fn a_cut_or_short_madt_gives_what_is_whole() {
+        let mut madt = madt_with_giccs(&[(0, 0, 1), (1, 1, 1)], 80);
+        // The second entry cut in half: only the first.
+        madt.truncate(44 + 80 + 40);
+        assert_eq!(gicc_entries(&madt).len(), 1);
+        assert_eq!(gicc_entries(&madt[..20]), []);
+        // An entry claiming length 0 ends the walk.
+        let mut zero = madt_with_giccs(&[(0, 0, 1)], 80);
+        zero[44 + 1] = 0;
+        assert_eq!(gicc_entries(&zero), []);
     }
 
     /// A SRAT as QEMU writes it for `-numa node,cpus=0-1 -numa node,cpus=2-3`.
