@@ -43,6 +43,9 @@ disk() { # disk FILE
     for program in cp rm; do
         "$TFSTOOL" put "$1" "bin/$program" "$BIN/$program" > /dev/null || fail "cannot put $program on $1"
     done
+    # Its /bin signed, as a real disk's is (K106, k133-k106-1): the shell then
+    # checks each program against /bin/signed rather than nothing.
+    "$HERE/sign-disk.sh" "$1" || fail "cannot sign $1"
     python3 -I -c '
 import sys
 open(sys.argv[1], "wb").write(b"".join(b"TRIMDISK %07d\n" % n for n in range(2 * 1024 * 1024 // 17))[: 2 * 1024 * 1024])

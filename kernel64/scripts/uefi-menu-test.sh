@@ -18,6 +18,9 @@
 #      on "recovery", and the line the kernel got checked;
 #   12. a key that is no choice stops the countdown: "2" two seconds
 #      later still chooses; 13. Enter boots the first entry.
+#   14. (k133-k106-1) menu.cfg's `columns 100`: the console set to its
+#      100-column mode (OVMF's 800 x 600 one), the edited line's field
+#      83 cells - to the next-to-last column - not mode 0's 63.
 # Each boot stops once the kernel has said its command line (or not),
 # long before the system is up: the menu is what is tested. QEMU is
 # run here, not by qemu-boot.sh, which types only once the kernel's
@@ -138,4 +141,17 @@ grep -q "^  booting Recovery$" "$OUT/boot-12.log.text" || fail "a key that is no
 boot 13 "spc pause ret" "memory map"
 grep -q "^  booting TheTaaJ$" "$OUT/boot-13.log.text" || fail "Enter did not boot the first entry"
 
-echo "the UEFI boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting; the editor's keys - Ctrl+W, Escape, Ctrl+A/E, Left with Ctrl+K and Ctrl+U, Home, End and Delete - each gave the kernel the line expected; a key that is no choice stopped the countdown, and Enter chose the first entry"
+# A console not 80 wide (k133-k106-1): `columns 100` sets OVMF's mode of
+# 100 columns, and the editor's field is then 83 cells (100, less the
+# prompt's 16 and the last column) - "recovery debug" and 69 spaces
+# before the cursor's steps back, where 80 columns gave 49.
+printf '# the boot menu test, 100 columns (uefi-menu-test.sh)\ntimeout 1\ncolumns 100\nentry TheTaaJ | \\kernel\\kernel.elf |\nentry Recovery | \\kernel\\kernel.elf | recovery\nentry Missing | \\kernel\\nothere.elf |\n' > "$OUT/menu.cfg"
+mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
+"$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/menu.iso" "$OUT/iso"
+boot 14 "e 2 spc d e b u g ret" "memory map"
+grep -q "no console mode 100 columns wide" "$OUT/boot-14.log.text" && fail "columns 100: the firmware has no 100-column mode (the test's premise)"
+grep -aq "  command line: recovery debug$(printf '%69s')$(printf '\b')" "$OUT/boot-14.log.text" \
+    || fail "columns 100: the field not 83 cells wide"
+grep -q "^  command line   recovery debug$" "$OUT/boot-14.log.text" || fail "columns 100: the kernel did not get the edited line"
+
+echo "the UEFI boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting; the editor's keys - Ctrl+W, Escape, Ctrl+A/E, Left with Ctrl+K and Ctrl+U, Home, End and Delete - each gave the kernel the line expected; a key that is no choice stopped the countdown, and Enter chose the first entry; on a 100-column console the line's field was 83 cells"
