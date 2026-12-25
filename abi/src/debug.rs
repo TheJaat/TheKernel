@@ -79,7 +79,8 @@ pub mod op {
     /// Memory for the debugger in the process (k262-4): `a` bytes
     /// (rounded up to whole pages, at most `ALLOCATE_MAX`), zeroed, with
     /// the access in `b` (`access`: READ, WRITE and EXECUTE, any of them;
-    /// none is InvalidArgument); returns where. Every page is there at
+    /// none is InvalidArgument; a page that may be written or run may be
+    /// read too, as the CPUs map it); returns where. Every page is there at
     /// once - no page of it is filled later - and counted against the
     /// process's memory limit (OutOfMemory past it). What lldb's
     /// expressions are compiled into and run from, and keep their
@@ -89,8 +90,9 @@ pub mod op {
     /// (`WRITE`), gives it no power it did not have.
     pub const ALLOCATE: u64 = 13;
     /// Gives back memory `ALLOCATE` made, by the address it returned
-    /// (`_m`). InvalidArgument for any other address; AccessDenied for
-    /// memory the program itself made or was given.
+    /// (`_m`). InvalidArgument for any other address - memory the
+    /// program itself made or was given too - and for one given back
+    /// already.
     pub const FREE: u64 = 14;
 }
 
