@@ -13,7 +13,8 @@
 #           programs' (user mode, IPC, files, kill); then PSCI switches
 #           the machine off, which ends QEMU
 #   checks-smp2  the same on two CPUs (k175-armv7-2): the second started
-#           by PSCI's CPU_ON, both counting under one lock, threads on
+#           by PSCI's CPU_ON, both counting under one lock, a page
+#           forgotten by one CPU read anew by the other, threads on
 #           both at once (selftest::smp)
 #   disk    the same with a virtio disk: blk drives it from user mode,
 #           through its GIC line, and blkcheck checks it - twice - on an
@@ -45,7 +46,7 @@ EXPECT='Hello from TheTaaJ!
 [paging] the direct map starts at the RAM'"'"'s base: physical 0x40000000 at 0x80000000, the last frame (0x7ffff000) at 0xbffff000
 [paging] the low half is empty (TTBR0 an empty table)
 [paging] one address mapped to the page at
-[paging] ASIDs: two trees at one address, 8 times each under its own tag, each read its own frame; one tag for both, forgotten between, read each its own; 2 frames given back
+[paging] ASIDs: two trees at one address, 8 times each under its own tag, each read its own frame; one tag for both, forgotten between (at the switch, then given back), read each its own; 2 frames given back
 [irq] GICv2:
 [timer] generic timer (virtual): counts at 62500000 Hz, interrupt 27, 100 ticks a second
 [selftest] context switch: there and back with a known value in each of 8 registers, none changed
@@ -118,6 +119,7 @@ CHECK
         cpus=$(echo "$name" | sed 's/.*smp//')
         for want in "[smp] $cpus CPUs awake:" "started by the firmware (PSCI 1.1 CPU_ON, asked by hvc)" \
             "[smp] counting together: $cpus CPUs reached ${cpus}00000 of ${cpus}00000 with a lock" \
+            "CPU 1 read the new frame" \
             "[smp] $cpus CPUs run threads: each has its own timer and idle thread" \
             "[selftest] smp: threads ran on all $cpus CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked"; do
             grep -qF "$want" "$log.text" || { echo "armv7-test: $name: missing: $want"; failed=1; return; }

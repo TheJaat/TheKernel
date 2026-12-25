@@ -245,6 +245,7 @@ pub unsafe fn start(machine: &Machine) {
     }
     kprintln!("[smp] {awake} CPUs awake: CPU {others} started by the firmware (PSCI {major}.{minor} CPU_ON, asked by {by})");
     count_together(awake);
+    tlb_check();
 }
 
 /// Waits, up to START_TIMEOUT_US, for the CPU being started to leave
@@ -324,6 +325,9 @@ pub(super) extern "C" fn secondary_main(index: u32) -> ! {
         super::halt_forever();
     }
     count();
+    if cpu == 1 {
+        tlb_witness();
+    }
     while !RELEASED.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
@@ -331,6 +335,94 @@ pub(super) extern "C" fn secondary_main(index: u32) -> ! {
     unsafe { timer::start_here() };
     IDLING.fetch_add(1, Ordering::Release);
     crate::threads::run_idle()
+}
+
+// ---- the TLB, broadcast ----------------------------------------------------
+// The kernel forgets a page with TLBIMVAAIS (mmu::flush), which every CPU
+// carries out: so a page another CPU has in its TLB needs no shootdown
+// (tlb.rs). Checked here, with CPU 1, before the scheduler: it reads a
+// page; this CPU maps that address to another frame and forgets it; CPU 1
+// must read the new frame. A flush of this CPU's TLB alone (TLBIMVAA)
+// would leave CPU 1 the old one.
+
+/// The address: the temporary window's third page (selftest.rs has the
+/// first, mmu.rs's self-test the second), until k175-8 maps there.
+const TLB_PAGE: u64 = kernel64::memory::windows::W32.temporary + 2 * kernel64::memory::addr::PAGE_SIZE;
+/// 1: read the page; 2: read; 3: read again; 4: read.
+static TLB_STEP: AtomicU32 = AtomicU32::new(0);
+static TLB_SEEN: AtomicU64 = AtomicU64::new(0);
+
+fn tlb_wait(step: u32) -> bool {
+    let mut waited = 0;
+    while TLB_STEP.load(Ordering::Acquire) != step && waited < START_TIMEOUT_US {
+        delay_us(50);
+        waited += 50;
+    }
+    TLB_STEP.load(Ordering::Acquire) == step
+}
+
+/// CPU 1's side: two reads of TLB_PAGE, when told.
+fn tlb_witness() {
+    for (asked, done) in [(1, 2), (3, 4)] {
+        if !tlb_wait(asked) {
+            return;
+        }
+        // SAFETY: the boot CPU mapped the page before it asked.
+        TLB_SEEN.store(unsafe { (TLB_PAGE as *const u64).read_volatile() }, Ordering::Relaxed);
+        TLB_STEP.store(done, Ordering::Release);
+    }
+}
+
+/// The boot CPU's side; says what came of it.
+fn tlb_check() {
+    use kernel64::memory::addr::{phys_to_virt, VirtAddr};
+    use kernel64::paging::PageSize;
+    const FIRST: u64 = 0x0066_6972_7374;
+    const SECOND: u64 = 0x7365_636F_6E64;
+    let flags = mm::no_execute();
+    // Two frames, both held until the end: with the first given back
+    // before the second is taken, the allocator hands out the same
+    // frame again, and an old TLB entry would read the new value too.
+    let [a, b] = mm::with_memory(|_, frames| {
+        [(FIRST, frames.allocate().expect("no free frame")), (SECOND, frames.allocate().expect("no free frame"))].map(|(value, frame)| {
+            // SAFETY: a fresh frame, through the direct map.
+            unsafe { phys_to_virt(frame).as_mut_ptr::<u64>().write_volatile(value) };
+            frame
+        })
+    });
+    let map = |frame| {
+        mm::with_memory(|tables, frames| {
+            tables.map(VirtAddr::new(TLB_PAGE), frame, PageSize::Size4K, flags, frames).expect("mapping the TLB page");
+            mmu::commit_mappings();
+        })
+    };
+    let unmap = || {
+        mm::with_memory(|tables, _| {
+            tables.unmap(VirtAddr::new(TLB_PAGE)).expect("the TLB page was mapped");
+            mmu::flush(TLB_PAGE);
+        })
+    };
+    map(a);
+    TLB_STEP.store(1, Ordering::Release);
+    let first = tlb_wait(2).then(|| TLB_SEEN.load(Ordering::Relaxed));
+    unmap();
+    map(b);
+    TLB_STEP.store(3, Ordering::Release);
+    let second = tlb_wait(4).then(|| TLB_SEEN.load(Ordering::Relaxed));
+    unmap();
+    mm::with_memory(|_, frames| {
+        frames.free(a);
+        frames.free(b);
+    });
+    match (first, second) {
+        (Some(FIRST), Some(SECOND)) => {
+            kprintln!("[smp] TLB: a page CPU 1 had read, mapped to another frame and forgotten by CPU 0 (TLBIMVAAIS): CPU 1 read the new frame")
+        }
+        (Some(FIRST), Some(old)) if old == FIRST => {
+            kprintln!("[smp] TLB: FAILED - CPU 1 still read the old frame after CPU 0 forgot the page")
+        }
+        other => kprintln!("[smp] TLB: FAILED - CPU 1 read {other:x?}"),
+    }
 }
 
 /// The machine off (or reset) through PSCI; if there is none, or it

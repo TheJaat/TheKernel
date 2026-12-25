@@ -407,8 +407,12 @@ pub fn selftest() {
 /// tag for both trees in turn reads right only because the switch
 /// forgets the tag's entries (`forget`), as spaces.rs asks when a tag
 /// has passed to another space - a CPU that keeps entries while the
-/// ASID stays the same would read the first tree's frame. The tags are
-/// the pool's last three, which no process has yet (before init).
+/// ASID stays the same would read the first tree's frame (QEMU does).
+/// Last, a switch back under that tag without forgetting, then
+/// `forget_tag` (a tag given back, TLBIASIDIS): the first tree's frame
+/// again. Every switch is the scheduler's own `activate_space`. The
+/// tags are the pool's last three, which no process has yet (before
+/// init).
 fn asid_selftest() {
     const LOW: u64 = 0x1000_0000;
     let [first, second, shared] = [255u16, 254, 253];
@@ -433,26 +437,24 @@ fn asid_selftest() {
         // SAFETY: LOW is mapped in both trees, readable by the kernel
         // (no PAN); interrupts are off, so nothing else runs meanwhile.
         let read = || unsafe { (LOW as *const u64).read_volatile() };
+        // SAFETY: both roots are whole program trees sharing the
+        // kernel's half; the switch back to the empty table is below.
+        let switch = |tree: &PageTables, tag: u16, forget: bool| unsafe { activate_space(tree.root().as_u64(), tag, forget, 0) };
         let mut rounds = 0;
         for round in 0..8 {
-            set_ttbr0_tagged(tree_a.root().as_u64(), first);
-            if round == 0 {
-                forget_tag_here(first);
-            }
+            switch(&tree_a, first, round == 0);
             assert_eq!(read(), 0xA5A5, "under ASID {first} the address read another tree's frame");
-            set_ttbr0_tagged(tree_b.root().as_u64(), second);
-            if round == 0 {
-                forget_tag_here(second);
-            }
+            switch(&tree_b, second, round == 0);
             assert_eq!(read(), 0xB6B6, "under ASID {second} the address read another tree's frame");
             rounds += 1;
         }
-        set_ttbr0_tagged(tree_a.root().as_u64(), shared);
-        forget_tag_here(shared);
+        switch(&tree_a, shared, true);
         assert_eq!(read(), 0xA5A5);
-        set_ttbr0_tagged(tree_b.root().as_u64(), shared);
-        forget_tag_here(shared);
+        switch(&tree_b, shared, true);
         assert_eq!(read(), 0xB6B6, "one ASID for two trees: the first tree's entry was kept");
+        switch(&tree_a, shared, false);
+        forget_tag(shared);
+        assert_eq!(read(), 0xA5A5, "a tag given back (TLBIASIDIS): the other tree's entry was kept");
         set_ttbr0(empty_root());
         for tag in [first, second, shared] {
             forget_tag(tag);
@@ -465,7 +467,7 @@ fn asid_selftest() {
     });
     super::restore_interrupts(were);
     kprintln!(
-        "[paging] ASIDs: two trees at one address, {rounds} times each under its own tag, each read its own frame; one tag for both, forgotten between, read each its own; {frames_used} frames given back"
+        "[paging] ASIDs: two trees at one address, {rounds} times each under its own tag, each read its own frame; one tag for both, forgotten between (at the switch, then given back), read each its own; {frames_used} frames given back"
     );
 }
 
