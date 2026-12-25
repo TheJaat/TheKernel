@@ -573,6 +573,14 @@ pub fn set_efficiency(cpu: usize, efficient: bool) {
     policy().set_efficiency(cpu, efficient);
 }
 
+/// CPU `cpu`'s tier: prime, mid or little (K255's third tier). Told
+/// by AArch64's start (the device tree's capacities, ACPI's GICC
+/// classes); x86 has two kinds only (`set_efficiency`).
+#[cfg(target_arch = "aarch64")]
+pub fn set_tier(cpu: usize, tier: kernel64::topology::Tier) {
+    policy().set_tier(cpu, tier);
+}
+
 /// What a started CPU does for the rest of its life: it is its idle
 /// thread from here on, and everything else it ever runs it reaches by
 /// an interrupt switching away from this loop.

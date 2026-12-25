@@ -648,6 +648,16 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // CPUs start, so that their stacks come from their nodes.
             #[cfg(target_arch = "aarch64")]
             arch::smp::numa_memory(&machine, tree.as_ref().and_then(|tree| tree.as_ref().ok()));
+            // ACPI's MADT, where QEMU gives one beside the device tree
+            // (K255): its GICC efficiency classes, for the CPUs' tiers
+            // when the tree gives no capacities.
+            if let Some(Ok(tree)) = &tree {
+                if let Some(blob) = fwcfg_file(tree, kernel64::fwcfg::ACPI_TABLES) {
+                    if let Some(madt) = kernel64::fwcfg::acpi_table(&blob, b"APIC") {
+                        arch::smp::set_acpi_madt(madt, "QEMU's fw_cfg");
+                    }
+                }
+            }
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };
@@ -897,6 +907,34 @@ pub(crate) fn start_init(
 /// machines show the same console.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SCREEN: (u32, u32) = (1024, 768);
+
+/// The fw_cfg file `name` (K255: "etc/acpi/tables"), read whole a byte
+/// at a time through the data register; None if there is no fw_cfg
+/// device, no such file, or it is larger than 1 MiB.
+#[cfg(target_arch = "aarch64")]
+fn fwcfg_file(tree: &kernel64::devicetree::Tree, name: &str) -> Option<alloc::vec::Vec<u8>> {
+    use kernel64::fwcfg;
+    let registers = tree.compatible("qemu,fw-cfg-mmio")?.reg().next()?;
+    if registers.size < fwcfg::DMA_ADDRESS + 8 {
+        return None;
+    }
+    let base = mm::map_mmio(registers.start, registers.size);
+    // SAFETY: the selector register, within the mapping just made.
+    let select = |selector: u16| unsafe { ((base + fwcfg::SELECTOR) as *mut u16).write_volatile(selector.to_be()) };
+    // SAFETY: the data register, within the mapping.
+    let byte = || unsafe { ((base + fwcfg::DATA) as *const u8).read_volatile() };
+    select(fwcfg::FILE_DIR);
+    let mut directory = alloc::vec::Vec::new();
+    directory.extend((0..4).map(|_| byte()));
+    let count = u32::from_be_bytes([directory[0], directory[1], directory[2], directory[3]]).min(1024) as usize;
+    directory.extend((0..count * fwcfg::DIR_ENTRY).map(|_| byte()));
+    let (selector, size) = fwcfg::find(&directory, name)?;
+    if size > 1 << 20 {
+        return None;
+    }
+    select(selector);
+    Some((0..size).map(|_| byte()).collect())
+}
 
 /// A screen, if QEMU was asked for one (`-device ramfb`): memory for
 /// its pixels, and QEMU told where it is (kernel64::fwcfg says how).

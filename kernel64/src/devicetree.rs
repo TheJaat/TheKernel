@@ -1907,6 +1907,17 @@ pub(crate) mod tests {
         assert_eq!(efficiency_by_capacity(&listed, &capacities, &[0x100, 0x7]), Some(alloc::vec![false, false]));
     }
 
+    /// K255's third tier: a phone's 1 + 3 + 4 (prime 1024, mid 870,
+    /// little 380) gives every started CPU its tier.
+    #[test]
+    fn a_tree_of_three_capacities_gives_three_tiers() {
+        use crate::topology::{tiers_of_started, Tier::*};
+        let tree = [(0, Some(380)), (1, Some(380)), (2, Some(380)), (3, Some(380)), (0x100, Some(870)), (0x101, Some(870)), (0x102, Some(870)), (0x200, Some(1024))];
+        let (listed, capacities) = cpus_with_capacities(&tree);
+        let started = [0x8000_0000, 0x200, 0x100, 0x1, 0x101, 0x2, 0x102, 0x3];
+        assert_eq!(tiers_of_started(&listed, &capacities, &started), Some(alloc::vec![Little, Prime, Mid, Little, Mid, Little, Mid, Little]));
+    }
+
     #[test]
     fn equal_missing_or_single_capacities_say_nothing_of_kinds() {
         use crate::topology::efficiency_by_capacity;
