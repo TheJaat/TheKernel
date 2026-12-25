@@ -256,6 +256,10 @@ def main():
             want = token[5:].replace(",", " ").encode()
             if not wait_until(lambda: count_after(log, want, mark) > 0, 10):
                 print(f"qmp-type: never saw {want.decode()!r} after the last key", file=sys.stderr)
+                # Said, but before that key or pointer event was sent: the
+                # wait came too late, not the program (gui64-stall-1).
+                if count(log, want) > count_after(log, want, mark):
+                    print(f"qmp-type: {want.decode()!r} was in the log before the last key (at byte {mark}): the step waits after the wrong key", file=sys.stderr)
         elif token.startswith(("see:", "see~~:")):
             long = token.startswith("see~~:")
             want = token[6 if long else 4:].replace(",", " ").encode()
