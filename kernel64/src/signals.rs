@@ -94,6 +94,11 @@ pub fn deliver_with(frame: &mut impl UserFrame, info: &Info, entry: u64) {
     let mut bytes = [0u8; CONTEXT_SIZE + INFO_SIZE];
     bytes[..CONTEXT_SIZE].copy_from_slice(&context.to_bytes());
     bytes[CONTEXT_SIZE..].copy_from_slice(&info.to_bytes());
+    // PowerPC64's ELFv2 (K171) gives a function 288 bytes below its
+    // stack pointer, not x86_64's 128: those are left alone there.
+    #[cfg(target_arch = "powerpc64")]
+    let at = kernel64::ppc64::elfv2::signal_frame(top, bytes.len() as u64);
+    #[cfg(not(target_arch = "powerpc64"))]
     let at = top.checked_sub(STACK_SKIP + bytes.len() as u64).map(|at| at & !15);
     match at.map(|at| (at, process::copy_to_user(at, &bytes))) {
         Some((at, Ok(()))) => {

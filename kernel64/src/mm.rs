@@ -83,8 +83,9 @@ const HEAP_MAX: u64 = WINDOWS.heap_size;
 // The 64-bit kernels' places, as they were before the windows were made
 // per width: a change to any of them is a change to every 64-bit boot.
 // (MIPS64's, K173, are `windows::WMIPS`: the same low 48 bits; SPARC64's
-// `windows::WSPARC`, the image's window below 4 GiB.)
-#[cfg(all(target_pointer_width = "64", not(any(target_arch = "mips64", target_arch = "sparc64"))))]
+// `windows::WSPARC`, the image's window below 4 GiB; PowerPC64's, K171,
+// `windows::WPPC64`: radix's quadrant 3.)
+#[cfg(all(target_pointer_width = "64", not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))))]
 const _: () = assert!(
     KERNEL_WINDOW == 0xFFFF_FFFF_8000_0000
         && DIRECT_MAP == 0xFFFF_8000_0000_0000

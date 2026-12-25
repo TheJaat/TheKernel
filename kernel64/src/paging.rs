@@ -9,6 +9,7 @@
 //! LA57 has five; RISC-V's Sv39, Sv48 and Sv57 three, four and five;
 //! LoongArch64's four (K170), walked by the kernel's own TLB refill;
 //! MIPS64's four (K173), walked by its XTLB refill.
+//! PowerPC64's radix tree four (K171), its root 8192 entries wide.
 //! i686 with PAE three (K175), the root only four entries.
 //! Callers ask for what they want in the kernel's own terms (`Flags`:
 //! writable, user, no-execute...) and never see a CPU's bits, nor walk
@@ -296,6 +297,11 @@ mod la {
 /// makes EntryLo with one shift. Table entries are the next table's
 /// address and PRESENT; a 2 MiB page above the last level has BIG.
 use crate::mips64::leaf as mips;
+/// A PowerPC64 radix entry (K171): `crate::ppc64::leaf`'s bits, kept in
+/// the table big-endian - as the CPU reads it whatever its byte order -
+/// so `Format::Radix`'s methods swap on the way in and out
+/// (`u64::to_be`, `from_be`; nothing on a big-endian build).
+use crate::ppc64::leaf as radix;
 use crate::sparc64::leaf as sparc;
 /// The bits of an s390x entry (K172), the z/Architecture Principles of
 /// Operation's names in brackets. Unlike every other CPU here, an empty
@@ -430,6 +436,16 @@ pub enum Format {
     /// page (8 MiB with 8 KiB pages) is loaded as the 4 MiB TTE of the
     /// half the address is in (`sparc64::tte_of_big`).
     Sparc,
+    /// PowerPC64 with the radix MMU (K171, ISA 3.0): the CPU walks a
+    /// tree of four levels over 52 bits - a root of 8192 entries (13
+    /// bits, 64 KiB, `table_order` 4), then three of 512 - from a
+    /// process table entry: a program's tree for quadrant 0 (entry
+    /// PIDR), the kernel's for quadrant 3 (entry 0). Two roots, as
+    /// AArch64's. Entries are big-endian in memory (kernel64::ppc64's
+    /// `leaf` says the bits), a big page is 2 MiB, and every leaf has
+    /// its referenced and changed bits set by the kernel: POWER9 may
+    /// fault rather than set them.
+    Radix,
 }
 
 impl Format {
@@ -450,6 +466,8 @@ impl Format {
         Format::S390x
     } else if cfg!(target_arch = "sparc64") {
         Format::Sparc
+    } else if cfg!(target_arch = "powerpc64") {
+        Format::Radix
     } else {
         Format::X86_64
     };
@@ -477,8 +495,11 @@ impl Format {
     /// 4 KiB pages (12 + 4 x 9), 4 with 16 KiB (14 + 3 x 11, and a root of
     /// 2 entries) and 3 with 64 KiB (16 + 2 x 13, and a root of 64) - K205.
     pub const fn levels(self) -> u32 {
-        if let Format::S390x = self {
-            return 5;
+        match self {
+            Format::S390x => return 5,
+            // 12 + 13 + 9 + 9 + 9: the root takes the four bits more.
+            Format::Radix => return 4,
+            _ => {}
         }
         let above = self.va_bits() - PAGE_SIZE.trailing_zeros();
         above.div_ceil(self.index_bits())
@@ -494,6 +515,7 @@ impl Format {
             Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch | Format::Mips | Format::Sparc => 48,
             Format::X86_64La57 | Format::Sv57 => 57,
             Format::S390x => 64,
+            Format::Radix => crate::ppc64::TREE_BITS,
         }
     }
 
@@ -520,6 +542,7 @@ impl Format {
     pub const fn level_bits(self, level: u32) -> u32 {
         match self {
             Format::S390x if level == 1 => 8,
+            Format::Radix if level == 4 => crate::ppc64::ROOT_BITS,
             _ => self.index_bits(),
         }
     }
@@ -534,6 +557,8 @@ impl Format {
     pub const fn table_order(self, level: u32) -> u32 {
         match self {
             Format::S390x if level > 1 => 2,
+            // The root: 8192 entries, 16 frames.
+            Format::Radix if level == 4 => crate::ppc64::ROOT_BITS - (PAGE_SIZE.trailing_zeros() - 3),
             _ => 0,
         }
     }
@@ -613,7 +638,7 @@ impl Format {
     /// root. Not on AArch64, LoongArch nor s390x: a second root register
     /// holds the kernel's (TTBR1, PGDH, control register 13).
     fn shares_kernel_root(self) -> bool {
-        !matches!(self, Format::AArch64 | Format::LoongArch | Format::Mips | Format::S390x | Format::Sparc)
+        !matches!(self, Format::AArch64 | Format::LoongArch | Format::Mips | Format::S390x | Format::Sparc | Format::Radix)
     }
 
     /// What an empty entry at `level` holds: 0, but on s390x, where 0 is
@@ -640,6 +665,7 @@ impl Format {
     fn is_present(self, entry: u64) -> bool {
         match self {
             Format::S390x => entry & s390::INVALID == 0,
+            Format::Radix => u64::from_be(entry) & radix::VALID != 0,
             _ => entry & 1 != 0,
         }
     }
@@ -655,6 +681,7 @@ impl Format {
             Format::Mips => entry & mips::BIG == 0,
             Format::Sparc => entry & sparc::BIG == 0,
             Format::S390x => entry & s390::LARGE == 0,
+            Format::Radix => u64::from_be(entry) & radix::LEAF == 0,
         }
     }
 
@@ -673,6 +700,9 @@ impl Format {
             // page entry never has bit 0x400 (`PAGE_INVALID`).
             Format::S390x if entry & s390::LARGE != 0 => entry & !0xF_FFFF,
             Format::S390x => entry & !0xFFF,
+            // A table's address (NLB) and a page's (RPN) are both whole
+            // pages below 2^56: one mask reads either.
+            Format::Radix => u64::from_be(entry) & radix::ADDRESS_MASK,
         }
     }
 
@@ -711,6 +741,9 @@ impl Format {
                 4 => frame.as_u64() | s390::TYPE_R2 | s390::FULL_LENGTH,
                 _ => frame.as_u64() | s390::TYPE_R1 | s390::FULL_LENGTH,
             },
+            // The next table and its size (NLS): every table below the
+            // root has 512 entries. Permissions are the leaf's alone.
+            Format::Radix => radix::directory(frame.as_u64(), self.level_bits(level - 1)).to_be(),
         }
     }
 
@@ -926,6 +959,38 @@ impl Format {
                 }
                 entry
             }
+            Format::Radix => {
+                // Every page may be read; R set, and C where writable, so
+                // that the CPU never needs to set them. A kernel page is
+                // privileged: a program's access to it faults.
+                let mut entry = phys.as_u64() | radix::VALID | radix::LEAF | radix::REFERENCED | radix::READ;
+                if flags.contains(Flags::WRITABLE) {
+                    entry |= radix::READ_WRITE | radix::CHANGED;
+                }
+                if !flags.contains(Flags::NO_EXECUTE) {
+                    entry |= radix::EXECUTE;
+                }
+                if !flags.contains(Flags::USER) {
+                    entry |= radix::PRIVILEGED;
+                }
+                if flags.contains(Flags::GLOBAL) {
+                    entry |= radix::GLOBAL;
+                }
+                if flags.contains(Flags::OWNED) {
+                    entry |= radix::OWNED;
+                }
+                // What x86 says with two cache bits: uncached is a
+                // device (guarded); write-through alone is memory that
+                // must not be cached (a framebuffer).
+                entry |= if flags.contains(Flags::NO_CACHE) {
+                    radix::KIND_DEVICE
+                } else if flags.contains(Flags::WRITE_THROUGH) {
+                    radix::KIND_TOLERANT
+                } else {
+                    0
+                };
+                entry.to_be()
+            }
         }
     }
 
@@ -1074,6 +1139,33 @@ impl Format {
                     if entry & bit != 0 {
                         flags |= flag;
                     }
+                }
+                flags
+            }
+            Format::Radix => {
+                let entry = u64::from_be(entry);
+                let mut flags = Flags::PRESENT;
+                if big {
+                    flags |= Flags::HUGE;
+                }
+                if entry & radix::READ_WRITE != 0 {
+                    flags |= Flags::WRITABLE;
+                }
+                if entry & radix::EXECUTE == 0 {
+                    flags |= Flags::NO_EXECUTE;
+                }
+                if entry & radix::PRIVILEGED == 0 {
+                    flags |= Flags::USER;
+                }
+                for (bit, flag) in [(radix::GLOBAL, Flags::GLOBAL), (radix::OWNED, Flags::OWNED)] {
+                    if entry & bit != 0 {
+                        flags |= flag;
+                    }
+                }
+                match entry & radix::KIND_MASK {
+                    radix::KIND_DEVICE => flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH,
+                    radix::KIND_TOLERANT => flags |= Flags::WRITE_THROUGH,
+                    _ => {}
                 }
                 flags
             }
@@ -3154,4 +3246,195 @@ mod tests {
         tables.table(tables.root)[1] = 0x4000_0000 | (Flags::PRESENT | Flags::HUGE).bits();
         assert_eq!(tables.translate(VirtAddr::new(1 << 30)), None);
     }
+
+    // ---- PowerPC64 radix (K171) --------------------------------------------
+
+    /// What the CPU finds for an access, as the Power ISA's radix walk
+    /// (Book III, 6.7.10.2) does it, written apart from paging.rs's code:
+    /// from a process table entry's root (RPDB) and its size (RPDS), each
+    /// directory entry's next table (NLB) and size (NLS) - the address's
+    /// bits taken from the top of the tree's 52 down - to a leaf, whose
+    /// page size is what is left. Every entry is read big-endian. Then
+    /// the leaf's checks: EAA - a program may not touch a privileged
+    /// page, a store needs read/write, a fetch execute - and R set (C too
+    /// for a store). Err names what the CPU would raise.
+    struct RadixAccess {
+        store: bool,
+        fetch: bool,
+        program: bool,
+    }
+
+    fn radix_walk(memory: &FakeMemory, process_entry: u64, virt: u64, access: RadixAccess) -> Result<(u64, u64), &'static str> {
+        let read = |table: u64, index: u64| -> u64 {
+            // SAFETY: tables in FakeMemory's storage, at base + physical.
+            u64::from_be(unsafe { ((memory.base + table + 8 * index) as *const u64).read() })
+        };
+        let rts = ((process_entry >> 61) & 3) << 3 | (process_entry >> 5) & 7;
+        let mut size = rts + 31;
+        if size != 52 {
+            return Err("RTS: POWER9 walks 52-bit trees only");
+        }
+        if virt << 2 >> (size + 2) != 0 {
+            return Err("segment interrupt");
+        }
+        let mut table = process_entry & 0x0FFF_FFFF_FFFF_FF00;
+        let mut bits = process_entry & 0x1F;
+        loop {
+            if bits < 5 {
+                return Err("NLS too small");
+            }
+            let index = (virt >> (size - bits)) & ((1 << bits) - 1);
+            size -= bits;
+            let entry = read(table, index);
+            if entry & (1 << 63) == 0 {
+                return Err("not found");
+            }
+            if entry & (1 << 62) == 0 {
+                table = entry & 0x0FFF_FFFF_FFFF_FF00;
+                bits = entry & 0x1F;
+                continue;
+            }
+            if size != 12 && size != 21 && size != 30 {
+                return Err("no such page size");
+            }
+            // Permissions first, as QEMU's ppc_radix64_xlate checks.
+            let denied = (access.program && entry & 0x8 != 0) || (access.store && entry & 0x2 == 0) || (access.fetch && entry & 0x1 == 0) || entry & 0x4 == 0;
+            if denied {
+                return Err("protection");
+            }
+            if entry & 0x100 == 0 || (access.store && entry & 0x80 == 0) {
+                return Err("R or C clear");
+            }
+            let page = 1u64 << size;
+            return Ok(((entry & 0x00FF_FFFF_FFFF_F000 & !(page - 1)) | (virt & (page - 1)), page));
+        }
+    }
+
+    const LOAD: RadixAccess = RadixAccess { store: false, fetch: false, program: false };
+    const STORE: RadixAccess = RadixAccess { store: true, fetch: false, program: false };
+    const FETCH: RadixAccess = RadixAccess { store: false, fetch: true, program: false };
+    const USER_LOAD: RadixAccess = RadixAccess { store: false, fetch: false, program: true };
+    const USER_STORE: RadixAccess = RadixAccess { store: true, fetch: false, program: true };
+
+    fn radix_entry(tables: &PageTables) -> u64 {
+        crate::ppc64::process_entry(tables.root().as_u64(), crate::ppc64::ROOT_BITS)
+    }
+
+    #[test]
+    fn the_radix_shape() {
+        let f = Format::Radix;
+        assert_eq!((f.levels(), f.va_bits()), (4, 52));
+        assert_eq!([f.shift(1), f.shift(2), f.shift(3), f.shift(4)], [12, 21, 30, 39]);
+        assert_eq!([f.table_entries(1), f.table_entries(3), f.table_entries(4)], [512, 512, 8192]);
+        assert_eq!([f.table_order(1), f.table_order(3), f.table_order(4)], [0, 0, 4]);
+        assert_eq!((f.root_entries(), f.big(), f.limit()), (8192, BIG, None));
+        // The kernel's heap: quadrant 3's bits are not an index.
+        let heap = VirtAddr::new(0xC000_C000_0000_0000);
+        assert_eq!(f.index(heap, 4), 0x180);
+        assert_eq!(f.index(VirtAddr::new(0x000F_FF80_0000_0000), 4), 0x1FFF);
+        assert!(!f.shares_kernel_root());
+        for level in 1..=4 {
+            assert_eq!(f.index(heap, level) as u64, crate::ppc64::index(heap.as_u64(), level), "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_radix_tree_is_what_the_cpu_walks() {
+        let (mut memory, mut tables) = setup_in(64, Format::Radix);
+        assert_eq!(tables.root().as_u64() % (64 << 10), 0, "the root aligned to its 64 KiB");
+        assert_eq!(radix_walk(&memory, radix_entry(&tables), 0x40_0000, LOAD), Err("not found"));
+        let code = 0xC000_0000_0040_0000u64;
+        tables.map(VirtAddr::new(code), PhysAddr::new(0x40_0000), PageSize::Size4K, Flags::GLOBAL, &mut memory).unwrap();
+        let entry = radix_entry(&tables);
+        assert_eq!(radix_walk(&memory, entry, code + 0x10, FETCH), Ok((0x40_0010, PAGE_SIZE)));
+        assert_eq!(radix_walk(&memory, entry, code, STORE), Err("protection"), "code is not writable");
+        assert_eq!(radix_walk(&memory, entry, code, USER_LOAD), Err("protection"), "nor a program's");
+        assert_eq!(radix_walk(&memory, entry, code + PAGE_SIZE, LOAD), Err("not found"));
+        assert_eq!(radix_walk(&memory, entry, 0xFFFF_FFFF_8040_0000, LOAD), Err("segment interrupt"));
+
+        let data = 0xC000_C000_0000_0000u64;
+        tables.map(VirtAddr::new(data), PhysAddr::new(0x9000), PageSize::Size4K, RW | Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(radix_walk(&memory, entry, data + 8, STORE), Ok((0x9008, PAGE_SIZE)));
+        assert_eq!(radix_walk(&memory, entry, data, FETCH), Err("protection"), "data is not run");
+
+        // A program's page: its own, read-only, then writable.
+        let user = 0x0000_7FFF_FFFF_E000u64;
+        tables.map(VirtAddr::new(user), PhysAddr::new(0xA000), PageSize::Size4K, Flags::USER | Flags::NO_EXECUTE, &mut memory).unwrap();
+        tables.map(VirtAddr::new(user + PAGE_SIZE), PhysAddr::new(0xB000), PageSize::Size4K, Flags::USER | RW, &mut memory).unwrap();
+        assert_eq!(radix_walk(&memory, entry, user, USER_LOAD), Ok((0xA000, PAGE_SIZE)));
+        assert_eq!(radix_walk(&memory, entry, user, USER_STORE), Err("protection"));
+        assert_eq!(radix_walk(&memory, entry, user + PAGE_SIZE + 0xFF8, USER_STORE), Ok((0xBFF8, PAGE_SIZE)));
+        assert_eq!(tables.translate(VirtAddr::new(user + PAGE_SIZE)).map(|t| t.flags.contains(Flags::USER | Flags::WRITABLE)), Some(true));
+
+        // A 2 MiB page of the direct map, then split.
+        let direct = 0xC000_0000_0000_0000u64;
+        tables.map(VirtAddr::new(direct), PhysAddr::new(0), PageSize::Size2M, RW | Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(radix_walk(&memory, entry, direct + 0x1_2345, STORE), Ok((0x1_2345, BIG)));
+        assert_eq!(tables.split(VirtAddr::new(direct + 0x4000), &mut memory), Ok(true));
+        assert_eq!(radix_walk(&memory, entry, direct + 0x1_2345, STORE), Ok((0x1_2345, PAGE_SIZE)));
+        assert_eq!(tables.unmap(VirtAddr::new(direct + 0x4000)), Some(PhysAddr::new(0x4000)));
+        assert_eq!(radix_walk(&memory, entry, direct + 0x4000, FETCH), Err("not found"));
+        tables.map(VirtAddr::new(direct + 0x4000), PhysAddr::new(0x4000), PageSize::Size4K, Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(radix_walk(&memory, entry, direct + 0x4C00, FETCH), Ok((0x4C00, PAGE_SIZE)), "the vectors' page, runnable");
+        assert_eq!(radix_walk(&memory, entry, direct + 0x5000, FETCH), Err("protection"));
+    }
+
+    #[test]
+    fn radix_entries_keep_what_the_kernel_asked() {
+        let f = Format::Radix;
+        let kinds = [Flags::WRITABLE, Flags::USER, Flags::GLOBAL, Flags::NO_EXECUTE, Flags::OWNED, Flags::NO_CACHE, Flags::WRITE_THROUGH];
+        for big in [false, true] {
+            let (size, phys) = if big { (PageSize::Size2M, 0x1234_5660_0000u64) } else { (PageSize::Size4K, 0x1234_5678_9000) };
+            for set in 0u32..1 << kinds.len() {
+                let flags = kinds.iter().enumerate().filter(|&(n, _)| set & 1 << n != 0).fold(Flags::NONE, |all, (_, &kind)| all | kind);
+                let entry = f.leaf_entry(PhysAddr::new(phys), size, flags);
+                let mut expected = flags | Flags::PRESENT;
+                if big {
+                    expected |= Flags::HUGE;
+                }
+                if flags.contains(Flags::NO_CACHE) {
+                    expected |= Flags::WRITE_THROUGH;
+                }
+                assert_eq!(f.flags(entry, big), expected, "{flags:?}, big {big}");
+                assert!(f.is_present(entry) && !f.is_table(entry), "{flags:?}");
+                assert_eq!(f.address(entry), phys, "{flags:?}");
+                // In memory: big-endian, so the valid bit is the first byte's top.
+                let cpu = u64::from_be(entry);
+                assert_eq!(entry.to_ne_bytes()[0] & 0xC0, 0xC0, "valid and leaf, in the first byte");
+                assert_eq!(cpu & 0x180 == 0x180, flags.contains(Flags::WRITABLE), "R, and C iff writable");
+                assert_ne!(cpu & 0x100, 0);
+                assert_eq!(cpu & 0x8 != 0, !flags.contains(Flags::USER));
+            }
+        }
+        for level in 2..=4 {
+            let entry = f.table_entry(PhysAddr::new(0x12_3000), false, level);
+            assert!(f.is_present(entry) && f.is_table(entry), "level {level}");
+            assert_eq!(f.address(entry), 0x12_3000);
+            assert_eq!(u64::from_be(entry), 0x8000_0000_0012_3009, "NLS 9 below every level");
+        }
+        assert!(!f.is_present(f.empty(1)) && !f.is_present(f.empty(4)));
+    }
+
+    #[test]
+    fn a_radix_process_tree_is_freed_whole() {
+        let (mut memory, kernel) = setup_in(600, Format::Radix);
+        let base = memory.base;
+        let before = memory.used();
+        // SAFETY: as in setup.
+        let mut process = unsafe { PageTables::new_user(&mut memory, base, &kernel) }.unwrap();
+        let mut owned = Vec::new();
+        for virt in [0x40_0000u64, 0x40_1000, 0x8000_0000, 0x7FFF_FFFF_F000] {
+            let frame = memory.allocate_frame().unwrap();
+            owned.push(frame);
+            process.map(VirtAddr::new(virt), frame, PageSize::Size4K, RW | Flags::USER | Flags::OWNED, &mut memory).unwrap();
+        }
+        assert_eq!(radix_walk(&memory, radix_entry(&process), 0x7FFF_FFFF_F010, USER_STORE).map(|(p, _)| p), Ok(owned[3].as_u64() + 0x10));
+        assert_eq!(process.next_present(VirtAddr::new(0x40_2000), VirtAddr::new(u64::MAX)), Some(VirtAddr::new(0x8000_0000)));
+        process.destroy(&mut memory);
+        assert_eq!(memory.used(), before, "every table, the 64 KiB root and every owned frame given back");
+        for frame in owned {
+            assert!(memory.freed.contains(&frame));
+        }
+    }
+
 }

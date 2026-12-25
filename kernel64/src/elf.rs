@@ -422,6 +422,8 @@ pub const EM_LOONGARCH: u16 = 258;
 pub const EM_S390: u16 = 22;
 pub const EM_MIPS: u16 = 8;
 pub const EM_SPARCV9: u16 = 43;
+/// PowerPC64 (K171): little-endian here (its byte order in the file).
+pub const EM_PPC64: u16 = 21;
 /// i686 (K175): an ELF32 file.
 pub const EM_386: u16 = 3;
 /// RISC-V's e_flags say the float ABI the file was built for (bits 1-2)
@@ -439,6 +441,13 @@ const EF_RISCV_RVE: u32 = 0x8;
 /// and keep pointers differently: refused, as a program for another CPU.
 const EF_MIPS_ABI2: u32 = 0x20;
 const EF_MIPS_ABI: u32 = 0xF000;
+/// PowerPC64's e_flags say the ABI version in bits 0-1: 2 is ELFv2,
+/// every little-endian program's (and TheTaaJ's, k171-1) - functions
+/// entered at their global entry with r12 their address, no function
+/// descriptors. ELFv1 (1, or 0 for "unspecified": old big-endian files)
+/// calls through descriptors: refused, as a program for another CPU.
+const EF_PPC64_ABI: u32 = 0x3;
+const EF_PPC64_ABI_V2: u32 = 0x2;
 
 /// The machine this kernel was built for. A program for the other one
 /// is a perfectly good ELF file whose first instruction would be
@@ -457,6 +466,8 @@ pub const NATIVE_MACHINE: u16 = EM_S390;
 pub const NATIVE_MACHINE: u16 = EM_MIPS;
 #[cfg(target_arch = "sparc64")]
 pub const NATIVE_MACHINE: u16 = EM_SPARCV9;
+#[cfg(target_arch = "powerpc64")]
+pub const NATIVE_MACHINE: u16 = EM_PPC64;
 #[cfg(target_arch = "x86")]
 pub const NATIVE_MACHINE: u16 = EM_386;
 /// The size of one program header as the kernel keeps a program's
@@ -657,6 +668,9 @@ impl Machine {
             // mips64el's (K173). A big-endian MIPS64 has the same number
             // and is refused for its byte order.
             EM_MIPS => (ByteOrder::Little, Relocations::MipsRel),
+            // R_PPC64_RELATIVE (K171). A big-endian PowerPC64 file has
+            // the same number and is refused for its byte order.
+            EM_PPC64 => (ByteOrder::Little, Relocations::Rela { relative: 22 }),
             _ => return None,
         };
         Some(Machine { order, class: Class::Elf64, relocations })
@@ -741,6 +755,9 @@ fn parse_with(source: &(impl Source + ?Sized), user_end: u64, machine: u16, late
         return Err(ElfError::WrongMachine);
     }
     if machine == EM_MIPS && flags & (EF_MIPS_ABI2 | EF_MIPS_ABI) != 0 {
+        return Err(ElfError::WrongMachine);
+    }
+    if machine == EM_PPC64 && flags & EF_PPC64_ABI != EF_PPC64_ABI_V2 {
         return Err(ElfError::WrongMachine);
     }
     if late.is_some() && !movable {
@@ -1671,7 +1688,10 @@ mod tests {
     const S390X: &[u8] = include_bytes!("testdata/hello-s390x");
     const MIPS64EL: &[u8] = include_bytes!("testdata/hello-mips64el");
     const SPARC64: &[u8] = include_bytes!("testdata/hello-sparc64");
-    const PROGRAMS: [(&[u8], u16); 3] = [(S390X, EM_S390), (MIPS64EL, EM_MIPS), (SPARC64, EM_SPARCV9)];
+    // PowerPC64 little-endian's (K171): `make user-ppc64le` (k171-1),
+    // stripped.
+    const PPC64LE: &[u8] = include_bytes!("testdata/hello-ppc64le");
+    const PROGRAMS: [(&[u8], u16); 4] = [(S390X, EM_S390), (MIPS64EL, EM_MIPS), (SPARC64, EM_SPARCV9), (PPC64LE, EM_PPC64)];
     // i686's (k175-3): a freestanding static PIE from the pinned clang
     // and ld.lld (`-m elf_i386 -static -pie -z separate-code -z relro -z
     // now --image-base=0x400000`), stripped: a table of pointers in .data
@@ -1758,6 +1778,15 @@ mod tests {
             [(0x40_0000..0x40_2b68, false, true), (0x41_0b68..0x41_1050, false, false), (0x42_0050..0x42_0061, true, false)]
         );
         assert!(image.relocations.is_empty() && image.segments[2].file_range.is_empty());
+        // PowerPC64 little-endian: a static PIE, 42 RELATIVE entries.
+        let image = parse_for(PPC64LE, END, EM_PPC64).unwrap();
+        assert_eq!((image.entry, image.byte_order, image.movable), (0x40_0404, ByteOrder::Little, true));
+        assert_eq!(
+            ranges(&image),
+            [(0x40_0000..0x40_4fdc, false, true), (0x41_0fdc..0x41_1418, false, false), (0x42_0418..0x42_1120, true, false)]
+        );
+        assert_eq!(image.segments[2].file_range, 0x6418..0x7058);
+        assert_eq!(image.relocations.len(), 42);
         // The program headers, as the program reads them: in its order,
         // and moved with it.
         let mut image = parse_for(S390X, END, EM_S390).unwrap();
@@ -1819,7 +1848,7 @@ mod tests {
     #[test]
     fn another_cpus_program_is_refused() {
         for (file, machine) in PROGRAMS {
-            for asked in [EM_X86_64, EM_AARCH64, EM_RISCV, EM_LOONGARCH, EM_S390, EM_MIPS, EM_SPARCV9, EM_386] {
+            for asked in [EM_X86_64, EM_AARCH64, EM_RISCV, EM_LOONGARCH, EM_S390, EM_MIPS, EM_SPARCV9, EM_386, EM_PPC64] {
                 let result = parse_for(file, END, asked);
                 if asked == machine {
                     assert!(result.is_ok(), "{machine} for {asked}");
@@ -1843,6 +1872,14 @@ mod tests {
         assert_eq!(parse_for(&*swapped(MIPS64EL, 2), END, EM_MIPS), Err(ElfError::WrongByteOrder));
         assert_eq!(parse_for(&*swapped(S390X, 1), END, EM_S390), Err(ElfError::WrongByteOrder));
         assert_eq!(parse_for(&*swapped(SPARC64, 1), END, EM_SPARCV9), Err(ElfError::WrongByteOrder));
+        assert_eq!(parse_for(&*swapped(PPC64LE, 2), END, EM_PPC64), Err(ElfError::WrongByteOrder));
+        // PowerPC64's ELFv1 (and "unspecified"): function descriptors,
+        // another ABI - refused as another CPU's.
+        for abi in [0u8, 1, 3] {
+            let mut f = PPC64LE.to_vec();
+            f[48] = (f[48] & !3) | abi;
+            assert_eq!(parse_for(&*f, END, EM_PPC64), Err(ElfError::WrongMachine), "ABI {abi}");
+        }
         let mut f = typical();
         f[5] = 2;
         f.swap(16, 17);
@@ -2060,6 +2097,7 @@ mod tests {
             let tables: &[core::ops::Range<usize>] = match machine {
                 EM_S390 => &[0x37a0..0x37a0 + 360],
                 EM_MIPS => &[0x46b0..0x46b0 + 0x70, 0x49f0..0x49f0 + 240],
+                EM_PPC64 => &[0x6028..0x6028 + 0x3f0],
                 _ => &[],
             };
             let places = (0..64 + 8 * 56).chain(dynamic..dynamic + size).chain(tables.iter().flat_map(|r| r.clone()));
