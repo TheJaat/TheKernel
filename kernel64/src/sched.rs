@@ -135,6 +135,13 @@ const _: () = assert!(SLICE_NS == SLICE * 10_000_000, "the slice's nanoseconds a
 /// The same, in the unit of virtual time: microseconds of a nice-0
 /// thread's running.
 const SLICE_V: u64 = SLICE_NS / 1000;
+/// K257's packing without hyper-threads: a thread woken at least this
+/// many times, running on average no more than PACK_BURST_NS after
+/// each wake-up, is a short waker. 100 us is two of power-2's weighed
+/// wake-ups (`WAKEUP_AS_NS`, 50 us): work of about the cost of waking
+/// a CPU for it.
+const PACK_WAKES: u32 = 8;
+const PACK_BURST_NS: u64 = 100_000;
 
 /// Priorities: lower is more important, as with `nice`.
 pub type Priority = i8;
@@ -246,6 +253,15 @@ struct Rec {
     /// The group whose share it is part of (K100): its process's. None
     /// for the kernel's own threads, and in most host tests.
     group: Option<Arc<Group>>,
+    /// How it wakes (K257, the scheduler's own count beside power-2's
+    /// per-process `wakeups`): the nanoseconds run since it was last
+    /// woken (grown by `account`), the average of that per wake-up (an
+    /// eighth of each new one mixed in), and how many wake-ups it has
+    /// had (up to u32::MAX). A thread that wakes often for little work
+    /// (`short_waker`) is packed onto a busy CPU under the saver.
+    ran_ns: AtomicU64,
+    burst_ns: AtomicU64,
+    wakes: AtomicU32,
 }
 
 impl Rec {
@@ -263,6 +279,9 @@ impl Rec {
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
             group,
+            ran_ns: AtomicU64::new(0),
+            burst_ns: AtomicU64::new(0),
+            wakes: AtomicU32::new(0),
         })
     }
 
@@ -278,6 +297,24 @@ impl Rec {
         }
     }
 
+    /// A wake-up (K257): the run since the last one becomes part of the
+    /// average run per wake-up - the first one whole, then an eighth.
+    fn count_wake(&self) {
+        let ran = self.ran_ns.swap(0, SeqCst);
+        let wakes = self.wakes.load(SeqCst);
+        let burst = if wakes == 0 { ran } else { (self.burst_ns.load(SeqCst).saturating_mul(7).saturating_add(ran)) / 8 };
+        self.burst_ns.store(burst, SeqCst);
+        self.wakes.store(wakes.saturating_add(1), SeqCst);
+    }
+
+    /// Whether it wakes often for little work (K257): at least
+    /// PACK_WAKES wake-ups, running PACK_BURST_NS or less after each on
+    /// average - the threads worth packing onto a busy CPU rather than
+    /// waking a sleeping one (a timer's tick, an audio period, a poll).
+    fn short_waker(&self) -> bool {
+        self.wakes.load(SeqCst) >= PACK_WAKES && self.burst_ns.load(SeqCst) <= PACK_BURST_NS
+    }
+
     fn idle(id: ThreadId, cpu: usize, handle: usize) -> Arc<Rec> {
         let settings =
             Settings { priority: IDLE_PRIORITY, own: IDLE_PRIORITY, lent: None, affinity: CpuSet::one(cpu), last: cpu, until: 0, asleep_on: 0 };
@@ -290,6 +327,9 @@ impl Rec {
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
             group: None,
+            ran_ns: AtomicU64::new(0),
+            burst_ns: AtomicU64::new(0),
+            wakes: AtomicU32::new(0),
         })
     }
 }
@@ -895,6 +935,8 @@ pub struct Scheduler {
     /// takes an idle sibling of a busy CPU first, so that whole idle
     /// cores stay asleep. Off: whole idle cores first, for speed.
     saving: AtomicBool,
+    /// Wake-ups packed onto a busy CPU (K257, `pack_onto`).
+    packed: AtomicU64,
 }
 
 /// A thread, as a wait queue keeps it to wake it later: its record,
@@ -968,6 +1010,7 @@ impl Scheduler {
             hybrid: AtomicBool::new(false),
             tiers: AtomicU8::new(1 << Tier::Prime as u8),
             saving: AtomicBool::new(false),
+            packed: AtomicU64::new(0),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
         s.threads.lock().insert(idle, idle_rec.clone());
@@ -1412,7 +1455,11 @@ impl Scheduler {
 
     /// `account`, `cpu`'s lock held.
     fn account_locked(&self, cpu: usize, l: &mut Local, ns: u64) {
-        if l.current.idle || level(l.priority) != FAIR {
+        if l.current.idle {
+            return;
+        }
+        l.current.ran_ns.fetch_add(ns, SeqCst);
+        if level(l.priority) != FAIR {
             return;
         }
         let many = l.current.group.as_ref().map_or(1, |g| g.scale());
@@ -1886,6 +1933,14 @@ impl Scheduler {
     /// the thread is there, find nothing and go back to idling.
     fn enqueue(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) {
         let (offered, affinity, last) = (self.offer_key(rec, settings.priority), settings.affinity, settings.last);
+        // Packing without hyper-threads (K257): under the saver, a short
+        // waker goes first to a busy CPU it may take at once (one running
+        // somebody less important: a fair thread with a later deadline) -
+        // no sleeping CPU is woken for a moment's work. If there is none
+        // it is offered as any other: it never waits while a CPU idles.
+        if self.packs(rec) && self.pack_onto(rec, settings, offered, cpu).is_some() {
+            return;
+        }
         loop {
             let on = self.offer_from(offered, affinity, cpu, last, false).unwrap_or_else(|| self.home(affinity, last));
             race_window("chosen");
@@ -1901,6 +1956,63 @@ impl Scheduler {
         }
         race_window("queued");
         self.offer_from(offered, affinity, cpu, last, true);
+    }
+
+    /// Whether `rec`, made ready now, is packed onto a busy CPU (K257):
+    /// under the saver profile (`set_energy_saving`), on a machine
+    /// without hyper-threads (with them, `offer`'s first pass already
+    /// packs onto an awake core's idle sibling), a short waker.
+    fn packs(&self, rec: &Rec) -> bool {
+        self.saving.load(SeqCst) && !self.smt.load(SeqCst) && rec.short_waker()
+    }
+
+    /// Packs `rec` onto a busy CPU running somebody it may take the CPU
+    /// from (K257): queued there and that CPU asked, as `offer`'s second
+    /// pass asks a victim. None, and nothing done, if no allowed busy
+    /// CPU runs anyone less important - the caller then offers it to an
+    /// idle one. The CPU is chosen again under its lock: if it went idle
+    /// or was claimed meanwhile, the next is tried.
+    fn pack_onto(&self, rec: &Arc<Rec>, settings: &Settings, offered: u64, cpu: usize) -> Option<usize> {
+        let count = self.cpu_count();
+        for _ in 0..count {
+            let on = self.busy_victim(offered, settings.affinity, cpu)?;
+            let mut guard = self.cpus[on].local.lock();
+            let this = &self.cpus[on];
+            if this.offline.load(SeqCst) || this.idling.load(SeqCst) || this.running_key.load(SeqCst) <= offered {
+                continue;
+            }
+            self.push(on, local(&mut guard), rec.clone(), settings.priority, settings.affinity);
+            drop(guard);
+            self.packed.fetch_add(1, SeqCst);
+            self.ask(on, cpu);
+            return Some(on);
+        }
+        None
+    }
+
+    /// The allowed busy CPU running the least important thread `offered`
+    /// beats (`offer`'s victims, idle CPUs left out), this CPU first
+    /// among equals.
+    fn busy_victim(&self, offered: u64, affinity: CpuSet, cpu: usize) -> Option<usize> {
+        let count = self.cpu_count();
+        let mut victim: Option<(usize, u64)> = None;
+        for c in (0..count).map(|n| (cpu + n) % count) {
+            let this = &self.cpus[c];
+            if !affinity.contains(c) || this.offline.load(SeqCst) || this.idling.load(SeqCst) || this.reschedule.load(SeqCst) {
+                continue;
+            }
+            let theirs = this.running_key.load(SeqCst);
+            if theirs > offered && victim.is_none_or(|(_, worst)| theirs > worst) {
+                victim = Some((c, theirs));
+            }
+        }
+        victim.map(|(c, _)| c)
+    }
+
+    /// How many wake-ups were packed onto a busy CPU (K257) since boot:
+    /// each one a sleeping CPU not woken.
+    pub fn packed_wakeups(&self) -> u64 {
+        self.packed.load(SeqCst)
     }
 
     /// A sync wake-up's queueing (K192): on `cpu`, the waker's, offered
@@ -2102,6 +2214,7 @@ impl Scheduler {
     /// Ends the sleep or block of `rec`, its settings held. If it has not
     /// left its CPU yet it stays there, running; otherwise it is queued.
     fn make_runnable(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize, sync: bool) {
+        rec.count_wake();
         if rec.kind.load(SeqCst) == SLEEPING {
             self.cpus[settings.asleep_on].sleepers.lock().remove(&(settings.until, rec.id));
         }
@@ -2484,7 +2597,13 @@ impl Scheduler {
             }
         }
         if still_running {
-            if !from.idle {
+            if !from.idle && self.packs(&l.current) {
+                // It gave way to a short waker packed here (K257): it
+                // waits here for that moment's work, rather than wake a
+                // sleeping CPU - which would undo the packing. This CPU
+                // is busy, so it is not left behind an idle one unasked.
+                self.push(cpu, l, from.clone(), mine, my_affinity);
+            } else if !from.idle {
                 // It gave way on this CPU; another may be idling, or
                 // running someone less important.
                 self.requeue(cpu, l, from.clone(), mine, my_affinity);
@@ -3667,6 +3786,112 @@ mod tests {
         assert!(s.wake(b, 0));
         assert_eq!(s.take_pokes().to_mask(), 1 << 1, "the idle CPU 1 interrupted");
         assert_eq!(s.current(0), a);
+    }
+
+    /// K257 without hyper-threads: a thread that wakes often for little
+    /// work, woken while CPU 0 runs a long fair thread and CPUs 1-3
+    /// sleep. Saving energy, after PACK_WAKES wake-ups it is packed onto
+    /// CPU 0 - no sleeping CPU interrupted - and the long thread waits
+    /// there for it, then runs again; not saving, every wake-up wakes
+    /// CPU 1. Returns the idle CPUs interrupted in `rounds` wake-ups,
+    /// and the wake-ups packed.
+    fn short_waker_rounds(saving: bool, run_ns: u64, rounds: usize) -> (u32, u64) {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.set_energy_saving(saving);
+        s.add(1, 0);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 1);
+        s.add_with(2, 1, DEFAULT, ANY_CPU);
+        s.take_reschedule(1);
+        s.pick_next(1);
+        assert_eq!(s.current(1), 2);
+        s.take_pokes();
+        let mut interrupted = 0;
+        for _ in 0..rounds {
+            let on = s.cpu_of(2).expect("the short waker runs");
+            s.account(on, run_ns);
+            s.suspend_current(on, State::Blocked);
+            s.take_reschedule(on);
+            s.pick_next(on);
+            assert_eq!(s.current(0), 1, "the long thread runs again after the short one");
+            // The long thread runs on: its deadline far behind the woken
+            // one's.
+            s.account(0, 20_000_000);
+            s.take_pokes();
+            assert!(s.wake(2, 0));
+            let pokes = s.take_pokes();
+            interrupted += pokes.to_mask().count_ones();
+            // Whichever CPU was asked takes it - and the thread it
+            // takes the CPU from (packed) is not sent to a sleeping one.
+            let asked = (0..4).find(|&c| s.take_reschedule(c)).expect("some CPU asked to take the woken thread");
+            s.pick_next(asked);
+            assert_eq!(s.current(asked), 2);
+            interrupted += s.take_pokes().to_mask().count_ones();
+            s.check_consistent();
+        }
+        (interrupted, s.packed_wakeups())
+    }
+
+    #[test]
+    fn saving_without_hyper_threads_a_short_waker_is_packed_onto_a_busy_cpu() {
+        // 40 wake-ups of 20 us each.
+        let (spread, none) = short_waker_rounds(false, 20_000, 40);
+        assert_eq!((spread, none), (40, 0), "not saving: every wake-up wakes a sleeping CPU");
+        let (packed_pokes, packed) = short_waker_rounds(true, 20_000, 40);
+        // The first PACK_WAKES - 1 wake-ups (the average not yet known)
+        // wake CPU 1, as before; every later one is packed onto CPU 0,
+        // the waker's own (no interrupt at all).
+        assert_eq!(packed_pokes, PACK_WAKES - 1);
+        assert_eq!(packed, 40 - u64::from(PACK_WAKES - 1));
+        // A thread that runs long after each wake-up is never packed.
+        let (long_pokes, long_packed) = short_waker_rounds(true, 2_000_000, 40);
+        assert_eq!((long_pokes, long_packed), (40, 0), "2 ms a wake-up: not a short waker");
+    }
+
+    /// K257's average: the first wake-up's run counts whole, each later
+    /// one an eighth.
+    #[test]
+    fn the_run_per_wake_up_is_averaged() {
+        let rec = Rec::new(9, DEFAULT, ANY, 0, 0, None);
+        rec.ran_ns.store(800_000, SeqCst);
+        rec.count_wake();
+        assert_eq!(rec.burst_ns.load(SeqCst), 800_000, "the first counts whole");
+        rec.count_wake(); // ran nothing since
+        assert_eq!(rec.burst_ns.load(SeqCst), 700_000);
+        assert_eq!(rec.ran_ns.load(SeqCst), 0);
+        assert_eq!(rec.wakes.load(SeqCst), 2);
+        assert!(!rec.short_waker());
+    }
+
+    /// Saving, but nobody busy it may take a CPU from (the busy CPU runs
+    /// a real-time thread): the short waker goes to an idle CPU at once,
+    /// never waiting behind the busy one.
+    #[test]
+    fn a_short_waker_never_waits_while_a_cpu_idles() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(200);
+        s.set_energy_saving(true);
+        s.add_with(1, 0, -1, ANY_CPU);
+        s.pick_next(0);
+        s.add_with(2, 1, DEFAULT, ANY_CPU);
+        s.take_reschedule(1);
+        s.pick_next(1);
+        for _ in 0..PACK_WAKES + 2 {
+            s.account(1, 10_000);
+            s.suspend_current(1, State::Blocked);
+            s.pick_next(1);
+            s.take_pokes();
+            assert!(s.wake(2, 0));
+            assert_eq!(s.take_pokes().to_mask(), 1 << 1, "the idle CPU, not a wait behind the real-time thread");
+            s.take_reschedule(1);
+            s.pick_next(1);
+            assert_eq!(s.current(1), 2);
+        }
+        assert_eq!(s.packed_wakeups(), 0);
+        s.check_consistent();
     }
 
     /// On two NUMA nodes, a thread woken goes to an idle CPU on the node
