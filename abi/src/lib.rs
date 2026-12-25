@@ -1292,8 +1292,10 @@ pub mod pager {
     /// nothing after it is unmarked. Answers `TAKEN`, `NONE` or `MOVING`
     /// in the low byte, the page's number from `TAKE_PAGE_SHIFT` (24
     /// bits), and the object's count of STOREs and DROPs sent so far
-    /// (wrapping at 2^32) from `TAKE_SENT_SHIFT`: a pager that counts
-    /// those it read knows whether one is still on its way.
+    /// from `TAKE_SENT_SHIFT`, its low 31 bits (`TAKE_SENT_MASK`: the
+    /// answer's top bit stays clear, never an error): a pager that counts
+    /// those it read, compared under the same mask, knows whether one is
+    /// still on its way.
     pub const SUPPLY_TAKE_DIRTY: u64 = 2;
     /// MEMORY_SUPPLY's word for op `op`.
     pub fn supply_word(op: u64) -> u64 {
@@ -1319,13 +1321,32 @@ pub mod pager {
     /// Where SUPPLY_TAKE_DIRTY's answer has the object's count of STOREs
     /// and DROPs sent.
     pub const TAKE_SENT_SHIFT: u32 = 32;
+    /// The bits of that count the answer carries: it wraps at 2^31.
+    pub const TAKE_SENT_MASK: u32 = 0x7FFF_FFFF;
     /// (what, page, sent) of a SUPPLY_TAKE_DIRTY answer.
     pub fn take_decode(answer: u64) -> (u64, u64, u32) {
-        (answer & 0xFF, (answer >> TAKE_PAGE_SHIFT) & 0xFF_FFFF, (answer >> TAKE_SENT_SHIFT) as u32)
+        (answer & 0xFF, (answer >> TAKE_PAGE_SHIFT) & 0xFF_FFFF, (answer >> TAKE_SENT_SHIFT) as u32 & TAKE_SENT_MASK)
     }
     /// The answer for (what, page, sent).
     pub fn take_encode(what: u64, page: u64, sent: u32) -> u64 {
-        (what & 0xFF) | ((page & 0xFF_FFFF) << TAKE_PAGE_SHIFT) | (u64::from(sent) << TAKE_SENT_SHIFT)
+        (what & 0xFF) | ((page & 0xFF_FFFF) << TAKE_PAGE_SHIFT) | (u64::from(sent & TAKE_SENT_MASK) << TAKE_SENT_SHIFT)
+    }
+
+    #[cfg(test)]
+    mod take_tests {
+        use super::*;
+
+        #[test]
+        fn a_take_answer_round_trips_and_is_never_an_error() {
+            for (what, page, sent) in [(TAKEN, 0, 0), (NONE, 0, 7), (MOVING, 0xFF_FFFF, u32::MAX), (TAKEN, 1 << 20, 1 << 31)] {
+                let answer = take_encode(what, page, sent);
+                assert!((answer as i64) >= 0, "{answer:#x} would read as an error");
+                assert_eq!(crate::decode(answer), Ok(answer));
+                assert_eq!(take_decode(answer), (what, page, sent & TAKE_SENT_MASK));
+            }
+            // The count wraps at 2^31 on both sides.
+            assert_eq!(take_decode(take_encode(TAKEN, 3, TAKE_SENT_MASK.wrapping_add(1))).2, 0);
+        }
     }
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
