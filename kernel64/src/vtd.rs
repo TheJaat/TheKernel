@@ -291,6 +291,13 @@ pub mod reg {
     /// IOTLB register (at the extended capability's offset + 8):
     /// invalidate every translation, waiting for writes to drain.
     pub const IOTLB_INVALIDATE_ALL: u64 = 1 << 63 | 1 << 60 | 1 << 49 | 1 << 48;
+    /// IOTLB register: invalidate domain `domain`'s translations only
+    /// (IIRG 10, DID in bits 47:32), waiting for writes to drain
+    /// (k221-rest-2: what a page table change needs - the context
+    /// entries are unchanged, and other domains' translations stay).
+    pub const fn iotlb_invalidate_domain(domain: u16) -> u64 {
+        1 << 63 | 2 << 60 | 1 << 49 | 1 << 48 | (domain as u64) << 32
+    }
     pub const IOTLB_BUSY: u64 = 1 << 63;
 
     /// FSTS: a fault is recorded (primary pending), the fault log
@@ -306,6 +313,12 @@ pub mod reg {
     /// addresses; bit 2: 4 levels, 48-bit).
     pub const fn walks(cap: u64, levels: u32) -> bool {
         (cap >> 8) & (1 << (levels - 2)) != 0
+    }
+    /// It may cache entries it found not present (CM, caching mode):
+    /// then a page made present must be invalidated too, as one taken
+    /// away is. Without it, nothing absent is remembered (VT-d 6.1).
+    pub const fn caching_mode(cap: u64) -> bool {
+        cap & (1 << 7) != 0
     }
     /// It must be told to flush its write buffers (RWBF).
     pub const fn needs_write_buffer_flush(cap: u64) -> bool {
@@ -408,6 +421,11 @@ pub mod queue {
     /// Every translation (global, G = 01), writes and reads drained.
     pub const fn iotlb_all() -> [u64; 2] {
         [0x2 | 1 << 4 | 1 << 6 | 1 << 7, 0]
+    }
+    /// Domain `domain`'s translations only (G = 10, DID in bits 31:16),
+    /// writes and reads drained (k221-rest-2).
+    pub const fn iotlb_domain(domain: u16) -> [u64; 2] {
+        [0x2 | 2 << 4 | 1 << 6 | 1 << 7 | (domain as u64) << 16, 0]
     }
     /// Every cached interrupt entry (global: G 0).
     pub const fn interrupt_entries() -> [u64; 2] {
@@ -964,6 +982,11 @@ mod tests {
     fn queued_invalidation_descriptors() {
         assert_eq!(queue::context_all(), [0x11, 0]);
         assert_eq!(queue::iotlb_all(), [0xD2, 0]);
+        // Type 2, G 10 (domain), DW and DR, DID 0x1234 at bits 31:16.
+        assert_eq!(queue::iotlb_domain(0x1234), [0x2 | 0x20 | 0xC0 | 0x1234 << 16, 0]);
+        assert_eq!(queue::iotlb_domain(1)[0] & 0x30, 0x20, "domain-selective, not global");
+        // IVT, IIRG 10, DR, DW, DID 7 at 47:32.
+        assert_eq!(reg::iotlb_invalidate_domain(7), 1 << 63 | 1 << 61 | 1 << 49 | 1 << 48 | 7 << 32);
         assert_eq!(queue::interrupt_entries(), [0x4, 0]);
         assert_eq!(queue::wait(0x2000_0040, 7), [0x25 | 7 << 32, 0x2000_0040]);
         assert_eq!(queue::tail(1), 0x10);
@@ -1017,6 +1040,9 @@ mod tests {
         assert!(reg::walks(cap, 4) && reg::walks(cap, 3));
         assert_eq!(reg::fault_records(cap), (0x220, 1));
         assert!(!reg::needs_write_buffer_flush(cap));
+        // QEMU's default (caching-mode=off): nothing absent cached.
+        assert!(!reg::caching_mode(cap));
+        assert!(reg::caching_mode(cap | 1 << 7));
         assert_eq!(reg::iotlb(0xF0 << 8), 0xF00);
     }
 

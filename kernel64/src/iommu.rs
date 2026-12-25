@@ -200,6 +200,15 @@ pub(crate) trait Unit: Send {
     /// After `address`'s tables changed, with translation on: forgets
     /// what it cached of them, and waits for that to be done.
     fn flush(&mut self, address: Address, domain: u16);
+    /// After pages were added to `address`'s tables (none taken away),
+    /// with translation on: whatever the unit needs to see them
+    /// (k221-rest-2). A flush unless the unit says less will do: one that
+    /// never caches an absent entry needs at most the new entries pushed
+    /// to memory - and a flush is most of a mapping's cost (a trap to
+    /// QEMU; a wait for a real unit).
+    fn added(&mut self, address: Address, domain: u16) {
+        self.flush(address, domain);
+    }
     /// Translation on.
     fn enable(&mut self) -> bool;
     /// Pages of the top table, aligned to their size: RISC-V's second
@@ -326,7 +335,7 @@ impl State {
         let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
         let mapped = tables.map(&mut Frames { coherent: self.units[unit].coherent() }, physical, physical, pages, true);
         if self.on {
-            self.units[unit].flush(address, id);
+            self.units[unit].added(address, id);
         }
         mapped
     }
@@ -584,10 +593,11 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
         }
         return None;
     }
-    // A unit may cache "not there" (VT-d's caching mode, QEMU's): told
-    // of new pages too.
+    // A unit that may cache "not there" (VT-d's caching mode) is told of
+    // new pages too; one that does not needs only to see them (`added`,
+    // k221-rest-2).
     if state.on {
-        state.units[unit].flush(address, id);
+        state.units[unit].added(address, id);
     }
     Some(at)
 }
