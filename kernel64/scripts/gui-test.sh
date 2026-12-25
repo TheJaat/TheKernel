@@ -782,6 +782,10 @@ if [ "$ARCH" = x86_64 ]; then
     # is printed, not checked (KVM and TCG differ tenfold).
     said '\[gldemo\] window [0-9]+ open, 320x240' "gldemo did not open its window"
     said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, [0-9]+ culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
+    # Paced by the display's answers to its frame requests
+    # (window-frames-1, taaj::window's present): the display said it
+    # showed some of them, and how long from present to screen.
+    said '\[gldemo\] 120 frames, 320x240: .*; the display: [1-9][0-9]* shown, [0-9]+ us present to screen' "the display did not answer gldemo's frame requests"
     grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
     # gl-2's second demo: the scene through GL ES 2's API with a program
     # of its own - 52 triangles a frame, the grate's holes discarded

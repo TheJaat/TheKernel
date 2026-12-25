@@ -132,6 +132,19 @@ for machine in pc q35; do
         logged $machine '^\[nvme\] APST: off - the drive on a Lenovo N60z \(board LXKT-ZXEG-N6\) is known to fail with it' \
             "the machine's SMBIOS names did not reach nvme, or its machine-keyed quirk did not hold"
     fi
+    # The power profile's disk choices reach the driver (device-idle-2,
+    # init's half on device-idle-init-1): power sends the profile in
+    # force on power.profile, init passes it to nvme as `options` - or,
+    # if nvme is not running yet, keeps it for its next start. Matched
+    # anywhere in a line: it may come on a typed echo's line.
+    logged $machine '\[power\] disks: the balanced profile.s choices \(nvme\.apst=100000 ahci\.lpm=med_power_with_dipm\) sent to init$' \
+        "power did not send the profile on power.profile"
+    # The line main's init prints (K246, device-idle-2): device-idle-init-1's
+    # own init half, whose words this checked, was dropped in m7-1 as a
+    # duplicate of main's (TheJat-WSL, mail 413); round 4 found the check left.
+    logged $machine "\\[init\\] the balanced profile.s disk choices sent to nvme$" \
+        "init did not take power's profile for the disk's driver"
+    grep -aq 'no power.profile channel from init' "$LOG.$machine.text" && fail "$machine: power was not granted power.profile"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the NVMe disk"

@@ -21,6 +21,9 @@
 #           (cst-1, K157) a processor with three C-states in its _CST
 #           (--cst 1), read and said by `power`, and three P-states in
 #           its _PSS with _PCT and _PPC (--pss 1, pss-1), said too;
+#           and (tstates-apply-1) four T-states in its _TSS with _PTC
+#           and _TPC 1 (--tss 1): handed to the kernel, which refuses
+#           them in a virtual machine, so _TPC's 75 % stays a speed cap;
 #   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
@@ -56,7 +59,13 @@
 #   boot 8: a battery at 3%, discharging, no mains (battery-critical-1,
 #           K17/K246): power warns, asks init to hibernate 30 s on (it
 #           cannot: nobody logged in), and 30 s after that switches off
-#           through init - `power.critical` at its default.
+#           through init - `power.critical` at its default;
+#   boot 9: a battery that notifies (battery-trip-1, K17): its _BST
+#           drains 1000 mWh a read from 30000 of 45000 down to 26000, and
+#           its _BTP keeps the trip power sets - the charge's next step
+#           (60 %, 27000 mWh). When the charge falls under it, _BST does
+#           Notify (BAT0, 0x80), as firmware does: power must set the
+#           trip, take the Notify, and set the next (55 %).
 set -u
 ISO=$1
 DISK=$2
@@ -65,7 +74,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -80,7 +89,9 @@ python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the
 python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 --backlight 1 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
-python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 || fail "the C-states SSDT could not be made"
+python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
+python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
+python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
@@ -128,6 +139,17 @@ has "$LOG.3" '^\[power\] P-states: [0-9]+ of [0-9]+ processors have no _PSS$' "Q
 # EIST; a hypervisor) - checked, and said by both.
 has "$LOG.3" '^\[perf\] a table refused: this CPU.s speed is not set through IA32_PERF_CTL here' "the kernel did not check the P-state table against the CPU"
 has "$LOG.3" '^\[power\] P-states: not handed over - the kernel cannot set this CPU.s speed' "power did not hand the P-states to the kernel, or did not say the answer"
+# tstates-apply-1 (K157's T-states): the same processor's _TSS, _PTC
+# and _TPC (a method) read and said; the table handed to the kernel
+# (THROTTLE_STATES), which checks it against the CPU and refuses it in
+# QEMU (a hypervisor; no clock modulation) - so power keeps _TPC's 75 %
+# as the speed cap (energy-cap-1's), and nothing is modulated.
+has "$LOG.3" '\[power\] T-states of \\_SB_\.CPX0: 100% 4000 mW, 75% 3000 mW, 50% 2000 mW, 25% 1000 mW \(5 us\); control the CPU.s MSRs; _TPC 1: at most 75%$' "the processor's _TSS was not read"
+has "$LOG.3" '\[power\] T-states: [0-9]+ of [0-9]+ processors have no _TSS$' "QEMU's processors (no _TSS) were not counted"
+has "$LOG.3" '\[throttle\] a table refused: this CPU.s clock is not modulated through IA32_CLOCK_MODULATION here' "the kernel did not check the T-state table against the CPU"
+has "$LOG.3" '\[power\] T-states: not handed over - the kernel cannot modulate this CPU.s clock .*; _TPC kept as the CPU.s speed cap$' "power did not hand the T-states to the kernel, or did not say the answer"
+has "$LOG.3" '\[power\] thermal: the CPU capped at 75 % \(the firmware.s throttling limit \(_TPC\)\)$' "_TPC did not stay the speed cap when the kernel refused the T-states"
+text "$LOG.3" | grep -aq '\[throttle\] every CPU' && fail "the kernel modulated the clock in a virtual machine"
 has "$LOG.3" '^\[power\] ACPI: the firmware.s AML loaded \([0-9]+ names\); 0 thermal zones, 1 batteries, 1 AC adapters$' "power did not find the battery and the adapter"
 has "$LOG.3" '^\[power\] battery \\_SB_\.BAT0: FAKE1 at 66%, 30000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the battery was not read"
 has "$LOG.3" '^\[power\] AC adapter \\_SB_\.ADP0: unplugged$' "the adapter was not read"
@@ -230,7 +252,33 @@ asked=$(grep -n 'battery critical: 3% - asking init' "$LOG.8" | head -1 | cut -d
 off=$(grep -n 'battery critical: 3% - switching off' "$LOG.8" | head -1 | cut -d: -f1)
 [ "$warned" -lt "$asked" ] && [ "$asked" -lt "$off" ] || fail "the flat battery's steps came out of order"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8"; do
+echo "Booting on a battery that notifies at its trip (log: $LOG.9)..."
+STEPS="see~~:notify,at,24750 ~ $(keys 'poweroff') ret"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml -acpitable file=$LOG.touchpad.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
+# Each read drains 1000: the first says 29000 (64 %), and the trip is
+# set where the reading next moves - under 60 %.
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: FAKE1 at 64%, 29000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the notifying battery was not read"
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 27000 mWh \(_BTP: the next step, 60%\)$' "power did not set the battery's trip (_BTP)"
+# Under it (26000): the table's _BST notified - which it does only when
+# a trip was stored, so _BTP really was run - and power took it.
+has "$LOG.9" '\[power\] battery: the firmware notifies a battery.s or an adapter.s change - read at once' "power did not take the battery's Notify"
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: FAKE1 at 57%, 26000 of 45000 mWh' "the battery under its trip was not read"
+has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: the firmware asked to notify at 24750 mWh \(_BTP: the next step, 55%\)$' "power did not set the next trip"
+set_at=$(grep -an 'notify at 27000 mWh' "$LOG.9" | head -1 | cut -d: -f1)
+told_at=$(grep -an 'the firmware notifies a battery' "$LOG.9" | head -1 | cut -d: -f1)
+[ -n "$set_at" ] && [ -n "$told_at" ] && [ "$set_at" -lt "$told_at" ] || fail "the battery notified before its trip was set"
+[ "$(text "$LOG.9" | grep -ac 'notify at 27000 mWh')" = 1 ] || fail "the same trip was set more than once"
+text "$LOG.9" | grep -aq '_BTP) failed' && fail "the battery's _BTP failed"
+# The same boot, a second SSDT (i2c-hid-1, K220): a touchpad on an I2C
+# controller at 00:15.1, as a laptop's firmware says it - found by power
+# with its address, speed, HID descriptor register, GPIO pin and the
+# controller's counts; the one switched off (TPD1) not. QEMU has no
+# such controller, so init starts no i2chid. Matched anywhere in a line.
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0 at 0x15, 400 kHz, on PCI 00:15\.1; HID descriptor at 0x20; GPIO pin 0x55; the firmware.s SCL counts$' "power did not find the firmware's touchpad"
+text "$LOG.9" | grep -aq 'I2C-HID: .*TPD1' && fail "power took the touchpad that is switched off"
+text "$LOG.9" | grep -aq '\[i2chid\]' && fail "i2chid ran on a machine with no I2C controller"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
 echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart"

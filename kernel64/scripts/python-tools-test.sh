@@ -196,7 +196,7 @@ run("testing-notes", "tools/testing-notes.py", makes=["docs/testing-notes.md"])
 run("make-icons", "tools/make-icons.py", makes=["user/icons/folder.png", "user/icons/file.png", "user/icons/picture.png"])
 run("fake-ssdt", "tools/fake-ssdt.py", "out/ssdt.aml", "--tmp", "45", "--crt", "95", "--psv", "80",
     "--battery", "1,30000,50000,7000", "--ac", "0", "--ec", "1", "--lid-closes-after", "3", "--cst", "1",
-    "--pss", "1", makes=["out/ssdt.aml"])
+    "--pss", "1", "--tss", "1", makes=["out/ssdt.aml"])
 run("fake-wdat", "tools/fake-wdat.py", "out/wdat.aml", makes=["out/wdat.aml"])
 run("fake-wdat --broken", "tools/fake-wdat.py", "out/wdat-broken.aml", "--broken", makes=["out/wdat-broken.aml"])
 run("prt-ssdt", "tools/prt-ssdt.py", "out/prt.aml", makes=["out/prt.aml"])

@@ -1785,16 +1785,18 @@ fn reap() {
     // once, one takes each - but forgotten by the policy only after its
     // stack is freed: `join` waits for the policy to forget it, and must
     // then find the stack back. The other order let a joiner count the
-    // free frames one stack short (journal entry 153, bug 9). Off its CPU
-    // (`leaving` clear) is asked first: removable before that, it could
-    // still be saving onto that stack.
+    // free frames one stack short (journal entry 153, bug 9). Removable
+    // is asked first and `leaving` only then (`Scheduler::reapable`): a
+    // running thread's flag is clear as well, and read first it let a
+    // stack be freed while its CPU was still switching away from it
+    // (aa64-stack-slot-1).
     let dead: Vec<(ThreadId, Box<Thread>)> = {
         let mut guard = THREADS.lock();
         let t = guard.as_mut().expect("threads not initialised");
         let exited: Vec<ThreadId> = t
             .table
             .iter()
-            .filter(|(&id, thread)| !thread.leaving.load(Ordering::Acquire) && policy.removable(id))
+            .filter(|(&id, thread)| policy.reapable(id, || thread.leaving.load(Ordering::Acquire)))
             .map(|(&id, _)| id)
             .collect();
         exited.into_iter().filter_map(|id| t.table.remove(&id).map(|thread| (id, thread))).collect()

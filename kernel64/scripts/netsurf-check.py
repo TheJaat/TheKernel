@@ -13,7 +13,12 @@ CSS pixels, and black text on white above and below it. Checked:
   toolbar - CSS's box drawn where the layout put it, at its size;
 - there are dark pixels (text) both above the block and below it, and
   the page around them is white - the heading and the paragraph drawn
-  by the internal font, on the page's background.
+  on the page's background;
+- the heading is anti-aliased (k235-fonts-1): among its pixels, at
+  least GREYS_MIN grey levels between black and white, GREY_PIXELS_MIN
+  pixels of them - TheTaaJ's TrueType glyphs blended onto the page. The
+  front end's built-in bitmap font draws each pixel all or nothing:
+  black and white only.
 
 Prints what it found; exits 1 with the reason on the first thing wrong.
 """
@@ -22,6 +27,8 @@ import sys
 ORANGE = (0xFF, 0x80, 0x00)
 WIDTH, HEIGHT = 800, 600
 BLOCK_W, BLOCK_H = 200, 100
+GREYS_MIN = 8
+GREY_PIXELS_MIN = 30
 
 
 def fail(why):
@@ -102,6 +109,17 @@ def main():
         fail("no text above the block: the heading was not drawn")
     if below < 50:
         fail("no text below the block: the paragraph was not drawn")
+    # The heading's edges: greys, black text blended onto white.
+    greys = {}
+    for y in range(30, top):
+        for x in range(page_right):
+            r, g, b = at(x, y)
+            if r == g == b and 0 < r < 255:
+                greys[r] = greys.get(r, 0) + 1
+    grey_pixels = sum(greys.values())
+    print(f"netsurf-check: the heading's grey levels {len(greys)}, {grey_pixels} pixels")
+    if len(greys) < GREYS_MIN or grey_pixels < GREY_PIXELS_MIN:
+        fail(f"the heading is not anti-aliased: {len(greys)} grey levels in {grey_pixels} pixels, not {GREYS_MIN} in {GREY_PIXELS_MIN} (the bitmap font, not TrueType?)")
     # Beside the block, on its rows: the page's white.
     beside = [(x, y) for y in range(top, bottom + 1) for x in range(right + 20, min(width, right + 120))]
     whites = sum(white(x, y) for x, y in beside)

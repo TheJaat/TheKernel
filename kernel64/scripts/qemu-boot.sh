@@ -46,6 +46,11 @@
 #              `see:` takes TEXT anywhere in the log, so for text an
 #              earlier step printed too it does not wait at all
 #              (focus-check-1). "next~~:TEXT" waits up to ninety.
+#              "digits:TEXT" waits (ninety seconds at most) until TEXT
+#              is in the log after the last key, followed by digits,
+#              and types those digits: what a program shows and the
+#              test is to type back (bt-sim-1: the passkey a simulated
+#              keyboard shows, typed at `bt pair`'s prompt).
 #              "ask:COMMAND" is a monitor command whose answer is wanted:
 #              added to LOG.asked ("ask:i,/h,0x668" reads a port).
 #              "asleep" waits (thirty seconds at most) until the
@@ -390,6 +395,27 @@ if [ $finished -eq 0 ]; then
                     ;;
                 ask:*)
                     echo "${key#ask:}" | tr ',+' ' ,' | nc -U -N "$MONITOR" >> "$LOG.asked"
+                    continue
+                    ;;
+                digits:*)
+                    # The first TEXT after the last key, and the digits
+                    # right after it (awk: TEXT taken as it is).
+                    want=$(echo "${key#digits:}" | tr ',' ' ')
+                    ticks=900
+                    typed=
+                    until typed=$(tail -c +$((mark + 1)) "$LOG" | tr -d '\r' | WANT="$want" awk '{ at = index($0, ENVIRON["WANT"]); if (at) { rest = substr($0, at + length(ENVIRON["WANT"])); if (match(rest, /^[0-9]+/)) { print substr(rest, 1, RLENGTH); exit } } }') && [ -n "$typed" ] || [ $ticks -le 0 ]; do
+                        sleep 0.1
+                        ticks=$((ticks - 1))
+                    done
+                    if [ -z "$typed" ]; then
+                        echo "qemu-boot: never saw \"$want\" and digits after the last key" >&2
+                        continue
+                    fi
+                    mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+                    for digit in $(echo "$typed" | sed 's/./& /g'); do
+                        press "$digit"
+                        sleep 0.05
+                    done
                     continue
                     ;;
                 next:*|next~~:*)

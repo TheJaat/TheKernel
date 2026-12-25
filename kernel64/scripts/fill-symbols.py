@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 MAGIC = b"TAAJSYM1"
-BLOCK_SIZE = 128 * 1024
+BLOCK_SIZE = 256 * 1024  # abi::symbols::BLOCK_SIZE (256 KiB since symbols-256k-1)
 
 
 def functions(path):

@@ -182,14 +182,21 @@ for y in range(0, height, 2):
     # of 1000 the pointer went 635), clicks on the second; both outputs
     # are read
     # back; and the benchmark runs on the two.
+    # The first is doubled by hand (desktop-k232-2): QEMU's EDID says
+    # 100 dpi (650x365 mm), so by its dpi it is 1 - which is checked -
+    # and `display scale 2 0` doubles it as before. monitors-test.sh
+    # boots the dpi's own doubling, with the mm given over D-Bus.
     TWO="$LOG.two"
     cp "$DISK" "$TWO.disk" || fail "cannot copy the disk"
     echo "Booting again with a GPU of two outputs, a second monitor turned on (log: $TWO)..."
-    DISK="$TWO.disk" SMP=1 KEYS="$(keys 'display accel 0') ret see:[display],pointer,acceleration,0 ctrl-alt-p see:2,monitor(s) !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_button,1 !mouse_button,0 see:left,button !screendump,$TWO.0.ppm,gpu0,0 !screendump,$TWO.1.ppm,gpu0,1 $(keys 'display bench') ret see:part,3: ~" \
+    DISK="$TWO.disk" SMP=1 KEYS="see~~:100,dpi:,scale,1 $(keys 'display scale 2 0') ret see:output,0:,scale,2 $(keys 'display accel 0') ret see:[display],pointer,acceleration,0 ctrl-alt-p see:2,monitor(s) !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_move,100,0 !mouse_button,1 !mouse_button,0 see:left,button !screendump,$TWO.0.ppm,gpu0,0 !screendump,$TWO.1.ppm,gpu0,1 $(keys 'display bench') ret see:part,3: ~" \
         QEMU_ARGS="-vga none -device virtio-gpu-pci,id=gpu0,max_outputs=2,xres=2560,yres=1440" "$HERE/qemu-boot.sh" "$IMAGE" "$TWO" 120
     LOG=$TWO
     said '\[gpu\] virtio GPU at [0-9a-f:.]+: 1 screen\(s\) side by side, 2560x1440,' "the GPU's driver did not make the first output's 2560x1440"
     said '\[display\] a screen of many pixels: the desktop is 1280x720, each of its pixels 2x2' "the 2560x1440 output was not doubled"
+    said "\\[gpu\\] output 0's monitor is 650x365 mm" "the GPU's driver did not read the monitor's size in its EDID"
+    said '\[display\] output 0: 2560x1440, 650x365 mm, 100 dpi: scale 1' "the 2560x1440 monitor of QEMU's 100 dpi was not at scale 1"
+    said '\[display\] output 0: scale 2' "display scale 2 0 was not taken"
     said '\[gpu\] the screen laid out again: 2 output\(s\), 2560x1440 1024x768, 3584x1440 in all' "Ctrl+Alt+P did not lay the GPU's screen out on two outputs"
     # Two outputs, memory for both from the start (desktop-7): the
     # second's turned-on size, 1024x768, beside the first - 3584x1440x4,
