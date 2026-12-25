@@ -76,6 +76,45 @@ pub mod op {
     /// different at every start for a position-independent one (K25).
     /// What a debugger answers `qOffsets` with.
     pub const IMAGES: u64 = 12;
+    /// Memory for the debugger in the process (k262-4): `a` bytes
+    /// (rounded up to whole pages, at most `ALLOCATE_MAX`), zeroed, with
+    /// the access in `b` (`access`: READ, WRITE and EXECUTE, any of them;
+    /// none is InvalidArgument); returns where. Every page is there at
+    /// once - no page of it is filled later - and counted against the
+    /// process's memory limit (OutOfMemory past it). What lldb's
+    /// expressions are compiled into and run from, and keep their
+    /// results in (gdb's remote protocol `_M`). The only memory a
+    /// program may both write and run, and only its debugger can make
+    /// it: the debugger, who may already write anything into its code
+    /// (`WRITE`), gives it no power it did not have.
+    pub const ALLOCATE: u64 = 13;
+    /// Gives back memory `ALLOCATE` made, by the address it returned
+    /// (`_m`). InvalidArgument for any other address; AccessDenied for
+    /// memory the program itself made or was given.
+    pub const FREE: u64 = 14;
+}
+
+/// ALLOCATE's access (`b`).
+pub mod access {
+    pub const READ: u64 = 1;
+    pub const WRITE: u64 = 2;
+    pub const EXECUTE: u64 = 4;
+    /// Every bit ALLOCATE knows.
+    pub const ALL: u64 = READ | WRITE | EXECUTE;
+}
+
+/// The most one ALLOCATE gives: 64 MiB (lldb asks a page or a few at a
+/// time).
+pub const ALLOCATE_MAX: u64 = 64 << 20;
+
+/// How many pages of `page` bytes an ALLOCATE of `size` bytes with
+/// `access` takes; None if it is refused (InvalidArgument): no bytes,
+/// more than ALLOCATE_MAX, no access, or a bit `access` does not know.
+pub const fn allocate_pages(size: u64, access: u64, page: u64) -> Option<u64> {
+    if size == 0 || size > ALLOCATE_MAX || access == 0 || access & !access::ALL != 0 || page == 0 {
+        return None;
+    }
+    Some(size.div_ceil(page))
 }
 
 /// HW_SET's kind and length (`c`): the kind in bits 0-1, the length in
@@ -158,6 +197,20 @@ impl Stop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_allocate_takes() {
+        assert_eq!(allocate_pages(8, access::ALL, 4096), Some(1), "lldb's first: may it JIT");
+        assert_eq!(allocate_pages(4096, access::READ | access::EXECUTE, 4096), Some(1));
+        assert_eq!(allocate_pages(4097, access::READ | access::WRITE, 4096), Some(2));
+        assert_eq!(allocate_pages(ALLOCATE_MAX, access::WRITE, 4096), Some(ALLOCATE_MAX / 4096));
+        assert_eq!(allocate_pages(ALLOCATE_MAX + 1, access::READ, 4096), None, "too much");
+        assert_eq!(allocate_pages(0, access::READ, 4096), None, "nothing");
+        assert_eq!(allocate_pages(16, 0, 4096), None, "no access");
+        assert_eq!(allocate_pages(16, access::ALL | 8, 4096), None, "an unknown bit");
+        assert_eq!(allocate_pages(16, access::EXECUTE, 4096), Some(1), "any one bit alone");
+        assert_eq!(allocate_pages(16, access::READ, 0), None);
+    }
 
     #[test]
     fn a_stop_survives_its_words() {
