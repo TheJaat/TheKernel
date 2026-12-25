@@ -149,6 +149,7 @@ fn reclaim(want: usize) {
     let objects: Vec<Arc<MemoryObject>> = PAGED.lock().iter().filter_map(Weak::upgrade).collect();
     let mut given = 0;
     let mut full = false;
+    let now = crate::interrupts::ticks();
     for swap in [false, true] {
         for object in &objects {
             if given >= want {
@@ -159,6 +160,12 @@ fn reclaim(want: usize) {
             // pager gave it. A swap object's pages are written: they go
             // to the pager first.
             if paged.swap != swap || (!swap && !object.writable_mapped_now_none()) {
+                continue;
+            }
+            // Its pager gave a page back within the second: it keeps
+            // nothing now, and a page sent would come straight back
+            // (K288, swap-limits-1).
+            if swap && paged.held(now) {
                 continue;
             }
             let (taken, stopped) = take_pages(object, want - given);
