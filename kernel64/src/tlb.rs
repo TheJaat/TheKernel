@@ -235,7 +235,7 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// address space. LoongArch (K170) the same: `invtlb` is this CPU's
 /// alone, and its `forget_everywhere` says how far it reaches. MIPS64
 /// (K173) too: `tlbwi` is this CPU's alone.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
@@ -300,8 +300,8 @@ pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64
 }
 
 /// s390x (K172): one CPU so far - this one forgets (its
-/// `forget_everywhere`).
-#[cfg(target_arch = "s390x")]
+/// `forget_everywhere`). PowerPC64 (K171) the same.
+#[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
 }

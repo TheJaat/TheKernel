@@ -94,7 +94,10 @@ pub fn deliver_with(frame: &mut impl UserFrame, info: &Info, entry: u64) {
     let mut bytes = [0u8; CONTEXT_SIZE + INFO_SIZE];
     bytes[..CONTEXT_SIZE].copy_from_slice(&context.to_bytes());
     bytes[CONTEXT_SIZE..].copy_from_slice(&info.to_bytes());
-    let at = top.checked_sub(STACK_SKIP + bytes.len() as u64).map(|at| at & !15);
+    // PowerPC64's ELFv2 (K171) gives a function 288 bytes below its
+    // stack pointer, not x86_64's 128: those are left alone there.
+    let skip = if cfg!(target_arch = "powerpc64") { 288 } else { STACK_SKIP };
+    let at = top.checked_sub(skip + bytes.len() as u64).map(|at| at & !15);
     match at.map(|at| (at, process::copy_to_user(at, &bytes))) {
         Some((at, Ok(()))) => {
             frame.enter(entry, at, signal, at);

@@ -158,6 +158,21 @@ rustflags = [
     "-C", "link-arg=-Tlinker-s390x.ld",
 ]
 
+# PowerPC64 little-endian (K171): `cargo build --target
+# powerpc64le-unknown-none-softfloat.json` with build-std (no ready-built
+# bare-metal PowerPC target; TheTaaJ's Makefile, `kernel-ppc64le`).
+# Static, ELFv2's medium code model: every global through the TOC (r2),
+# which the first instructions and every interrupt's entry load. Not
+# soft-float - Rust's ELFv2 ABI needs the FP registers to exist - but
+# the kernel runs with MSR[FP] off, so an FP instruction of its own
+# would trap (src/ppc64.rs). No frame pointer to force: PowerPC's frames
+# are chained through r1 itself (the back chain).
+[target.powerpc64le-unknown-none-softfloat]
+rustflags = [
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-powerpc64le.ld",
+]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../../Cargo.toml).
 # No unwinding: there is nothing to unwind into. A panic prints and halts.

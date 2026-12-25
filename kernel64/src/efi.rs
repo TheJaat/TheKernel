@@ -203,7 +203,7 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
 ///
 /// # Safety
 /// None needed: it does nothing.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64"))]
 unsafe fn call(_root: u64, _table: u64, _name: *const u16, _vendor: &[u8; 16], _attributes: u32, _size: usize, _data: *const u8) -> u64 {
     const UNSUPPORTED: u64 = 1 << 63 | 3;
     UNSUPPORTED

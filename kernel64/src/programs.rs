@@ -92,6 +92,23 @@ macro_rules! program {
     };
 }
 
+/// PowerPC64 little-endian (K171, k171-kernel-1): every program `make
+/// user-ppc64le` builds (k171-1), from its own target directory - but
+/// `debug` and `stepee`, not built for it (no PowerPC half of the
+/// debugger, K142): empty, as s390x's.
+#[cfg(target_arch = "powerpc64")]
+macro_rules! program {
+    ("debug") => {
+        &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/ppc64le-cc/powerpc64le-unknown-none/release/", $name))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
@@ -363,6 +380,18 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 /// s390x's first programs (K172, k172-2): AArch64's checks but `regs`
 /// (whose registers are each CPU's own, and have no s390x half yet).
 #[cfg(target_arch = "s390x")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+];
+
+/// PowerPC64's first programs (K171): s390x's - AArch64's checks but
+/// `regs`, which has no PowerPC half yet.
+#[cfg(target_arch = "powerpc64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("hello", HELLO, 42),
     ("peek", PEEK, abi::KILLED),

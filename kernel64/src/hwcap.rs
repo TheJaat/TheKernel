@@ -75,6 +75,23 @@ fn words() -> [u64; 2] {
 /// s390x: Linux's HWCAP_S390 bits for what every program here is built
 /// for (z10, k172-1): ZARCH (2), STFLE (4), LDISP (16), EIMM (32), and
 /// HIGH_GPRS (512) - the 64-bit registers are whole. No vectors.
+#[cfg(target_arch = "powerpc64")]
+fn words() -> [u64; 2] {
+    // Linux's PPC_FEATURE_* (AT_HWCAP) and PPC_FEATURE2_* (AT_HWCAP2) for
+    // what the kernel lets programs use (K171): 64-bit, FPU, AltiVec,
+    // VSX, ISA 2.06/2.07/3.00, true little-endian; no HTM, no MMA.
+    const FEATURE_64: u64 = 0x4000_0000;
+    const HAS_ALTIVEC: u64 = 0x1000_0000;
+    const HAS_FPU: u64 = 0x0800_0000;
+    const HAS_MMU: u64 = 0x0400_0000;
+    const TRUE_LE: u64 = 0x0000_0002;
+    const ARCH_2_06: u64 = 0x0000_0100;
+    const HAS_VSX: u64 = 0x0000_0080;
+    const ARCH_2_07: u64 = 0x8000_0000;
+    const ARCH_3_00: u64 = 0x0080_0000;
+    [FEATURE_64 | HAS_ALTIVEC | HAS_FPU | HAS_MMU | TRUE_LE | ARCH_2_06 | HAS_VSX, ARCH_2_07 | ARCH_3_00]
+}
+
 #[cfg(target_arch = "s390x")]
 fn words() -> [u64; 2] {
     [2 | 4 | 16 | 32 | 512, 0]

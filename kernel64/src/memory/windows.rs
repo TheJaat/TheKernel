@@ -129,8 +129,25 @@ pub const WMIPS: Windows = Windows {
 /// kernel's own context (kernel64::sparc64 says why).
 pub const WSPARC: Windows = Windows { kernel_window: crate::sparc64::KERNEL_WINDOW, ..W64 };
 
-#[cfg(all(target_pointer_width = "64", not(any(target_arch = "mips64", target_arch = "sparc64"))))]
+/// PowerPC64 (K171): radix's quadrant 3 (kernel64::ppc64's layout) -
+/// the direct map at 0xC000_0000_0000_0000, the image inside it at its
+/// physical address (so it runs before translation is on, in real
+/// mode), the rest at `W64`'s low 48 bits. Every window below 2^52 in
+/// the quadrant, which is all a POWER9 radix tree takes.
+pub const WPPC64: Windows = Windows {
+    kernel_window: crate::ppc64::KERNEL_BASE,
+    direct_map: crate::ppc64::KERNEL_BASE,
+    direct_map_size: 0xC000_0000_0000,
+    heap: crate::ppc64::KERNEL_BASE | 0xC000_0000_0000,
+    stacks: crate::ppc64::KERNEL_BASE | 0xD800_0000_0000,
+    mmio: crate::ppc64::KERNEL_BASE | 0xE000_0000_0000,
+    ..W64
+};
+
+#[cfg(all(target_pointer_width = "64", not(any(target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64"))))]
 pub const NATIVE: Windows = W64;
+#[cfg(target_arch = "powerpc64")]
+pub const NATIVE: Windows = WPPC64;
 #[cfg(target_arch = "sparc64")]
 pub const NATIVE: Windows = WSPARC;
 #[cfg(target_arch = "mips64")]
@@ -279,6 +296,7 @@ impl Windows {
 
 const _: () = assert!(W64.sound(0xFFFF_8000_0000_0000));
 const _: () = assert!(W32.sound(0x8000_0000));
+const _: () = assert!(WPPC64.sound(crate::ppc64::KERNEL_BASE));
 
 #[cfg(test)]
 mod tests {
@@ -320,6 +338,22 @@ mod tests {
         // Temporary mappings: plenty of slots for each of 32 CPUs.
         assert!(W32.temporary_size / 4096 / 32 >= 512);
         assert_eq!(W32.low_memory, Some(5 * GIB / 4));
+    }
+
+    #[test]
+    fn the_powerpc_windows_are_radix_quadrant_three() {
+        let all = WPPC64.all();
+        for (name, r) in all.iter().filter(|(_, r)| !r.is_empty()) {
+            assert!(crate::ppc64::translatable(r.start) && crate::ppc64::translatable(r.end - 1), "{name} {r:#x?}");
+        }
+        assert!(WPPC64.image_in_direct_map());
+        // The image: linked where its physical address is in the direct map.
+        assert_eq!(WPPC64.direct_map + crate::ppc64::LOAD_ADDRESS, 0xC000_0000_0040_0000);
+        // The heap, stacks and devices at W64's low 48 bits.
+        for (a, b) in [(WPPC64.heap, W64.heap), (WPPC64.stacks, W64.stacks), (WPPC64.mmio, W64.mmio)] {
+            assert_eq!(a & 0xFFFF_FFFF_FFFF, b & 0xFFFF_FFFF_FFFF);
+        }
+        assert_eq!(WPPC64.direct_map + WPPC64.direct_map_size, WPPC64.heap);
     }
 
     #[test]

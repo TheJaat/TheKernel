@@ -160,5 +160,5 @@ mod tests {
 // chose it again from the features and passed it as --defsym; a build
 // script is gone because cargo hashes the builder's `rustc -vV` host line
 // into the kernel's crate hashes (TheTaaJ's buildrs-1 journal entry).
-#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x")))]
+#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64")))]
 core::arch::global_asm!(".globl KERNEL_PAGE", ".set KERNEL_PAGE, {page}", page = const PAGE_SIZE);
