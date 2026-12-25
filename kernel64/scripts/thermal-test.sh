@@ -68,6 +68,14 @@
 #           (60 %, 27000 mWh). When the charge falls under it, _BST does
 #           Notify (BAT0, 0x80), as firmware does: power must set the
 #           trip, take the Notify, and set the next (55 %).
+#   boot 10: a zone that notifies (m7-power-1, K17; journal 1065's
+#           proposal): _TZP 600 (read every 60 s), at 50 °C under its
+#           passive trip (60); the lid's third reading - standing for
+#           the firmware's EC query - warms it to 62 °C and does Notify
+#           (\_TZ.TZ00, 0x80). power must read it at once (well inside
+#           its 60 s), start passive cooling, and work out the passive
+#           formula's first sample with _TC1 4, _TC2 3: 3 x 2.0 K off
+#           100 %, the CPU capped at 94 %.
 set -u
 ISO=$1
 DISK=$2
@@ -76,7 +84,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9, $LOG.10)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -94,6 +102,7 @@ python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "
 python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
 python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
+python3 -I "$TOOL" "$LOG.tznotify.aml" --tmp 50 --crt 100 --psv 60 --tz-notify 3,62 || fail "the notifying zone's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"
@@ -287,7 +296,22 @@ has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0 at 0x15, 400 kHz, on P
 text "$LOG.9" | grep -aq 'I2C-HID: .*TPD1' && fail "power took the touchpad that is switched off"
 text "$LOG.9" | grep -aq '\[i2chid\]' && fail "i2chid ran on a machine with no I2C controller"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9"; do
+echo "Booting with a zone that notifies (log: $LOG.10)..."
+STEPS="see~~:cap:,94% ~ $(keys 'poweroff') ret"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.tznotify.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.10" 180 > /dev/null 2> "$LOG.10.err"
+has "$LOG.10" '^\[power\] thermal: \\_TZ_\.TZ00 at 50\.0 °C, critical 100\.0 °C, passive 60\.0 °C$' "the notifying zone was not read at the start"
+has "$LOG.10" '^\[power\] thermal: \\_TZ_\.TZ00: read every 60 s \(_TZP 600\)$' "the zone's _TZP was not taken"
+has "$LOG.10" '\[power\] thermal: \\_TZ_\.TZ00: the firmware notifies it - read at once, not only at its period$' "power did not take the zone's Notify"
+has "$LOG.10" '\[power\] thermal: \\_TZ_\.TZ00 at 62\.0 °C - passive cooling on: the CPU held at the saver profile$' "the notified zone was not read warmer"
+has "$LOG.10" '\[power\] thermal: \\_TZ_\.TZ00 at 62\.0 °C - the passive formula.s cap: 94% \(_TC1 4, _TC2 3\)$' "the passive formula's first sample was not 94 %"
+has "$LOG.10" '\[power\] thermal: the CPU capped at 94 % \(passive cooling\)$' "the passive formula's cap was not given to the kernel"
+# Read at once: the Notify taken before the warm reading (the zone's
+# own next read is 60 s off).
+told_at=$(grep -an 'TZ00: the firmware notifies it' "$LOG.10" | head -1 | cut -d: -f1)
+warm_at=$(grep -an 'TZ00 at 62.0 °C - passive cooling on' "$LOG.10" | head -1 | cut -d: -f1)
+[ -n "$told_at" ] && [ -n "$warm_at" ] && [ "$told_at" -lt "$warm_at" ] || fail "the zone was read warm before its Notify was taken"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9" "$LOG.10"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart; a zone that notifies was read at once and capped by its passive formula"
