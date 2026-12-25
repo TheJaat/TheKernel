@@ -1,6 +1,9 @@
 //! The kernel's start on MIPS64 (K173): `kernel_main`, called by
-//! arch/mips64/entry.rs with what QEMU's Malta said in a3 - the memory
-//! below 256 MiB - and the YAMON environment's address (a2).
+//! arch/mips64/entry.rs with what QEMU said in a3, a2, a0 and a1. On
+//! Malta: a3 the memory below 256 MiB, a2 the YAMON environment's
+//! address. On loongson3-virt (k173-8): a0 = 2, a1 the argument table,
+//! a2 the LEFI tables - the memory map, the CPUs. The arguments say which
+//! board (`loongson::choose`); one image serves both.
 //!
 //! The same steps as RISC-V's (boot_riscv64.rs), as far as the port has
 //! come: the console, exceptions, memory, the self-tests, the timer and
@@ -17,13 +20,17 @@ use kernel64::mips64::{boot_pointer, low_memory, TEXT_OFFSET, UART};
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
 
 #[no_mangle]
-extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
+extern "C" fn kernel_main(memory_size: u64, environment: u64, argc: u64, arguments: u64) -> ! {
     arch::mmu::set_load_address(TEXT_OFFSET);
+    let loongson = arch::loongson::choose(argc, environment);
     arch::init_early_console(None);
 
     kprintln!();
     kprintln!("Hello from TheTaaJ!");
     kprintln!("64-bit kernel on MIPS64, kernel_main at {:p}", kernel_main as *const ());
+    if loongson {
+        kprintln!("[board] loongson3-virt: LEFI's tables at {environment:#x}, the arguments at {arguments:#x}");
+    }
 
     arch::init_cpu();
     kprintln!("[cpu] exception vectors at EBASE, the TLB forgotten ({} entries)", arch::mmu::tlb_entries());
@@ -41,33 +48,58 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
     );
     kprintln!("[cpu] the image in ckseg0 at {:#x}, physical {TEXT_OFFSET:#x}: no TLB for it", kernel64::mips64::KERNEL_WINDOW + TEXT_OFFSET);
 
-    // Memory: what Malta's boot code said in a3, below 256 MiB. Below the
-    // image are YAMON's arguments (the environment at 0x2000): kept.
+    // Memory: on Malta what its boot code said in a3, below 256 MiB -
+    // below the image are YAMON's arguments (the environment at 0x2000):
+    // kept. On loongson3-virt LEFI's regions: the low 240 MiB (QEMU's
+    // argument table above them) and the RAM past its first 256 MiB at
+    // 0x9000_0000 (k173-8).
     kprintln!();
-    let size = low_memory(memory_size);
-    kprintln!("[malta] {} MiB of memory below the I/O (a3 {memory_size:#x}), the environment at {environment:#x}", size >> 20);
-    let regions = [MemoryRegion::new(0, size, MEMORY_USABLE)];
+    let mut regions = [MemoryRegion::new(0, 0, MEMORY_USABLE); 4];
+    let mut count = 0;
+    if loongson {
+        let Some(lefi) = arch::loongson::lefi() else {
+            kprintln!("[board] FAILED - LEFI's tables cannot be read: no memory map");
+            arch::smp::system_power(false)
+        };
+        for &(start, length) in &lefi.memory[..lefi.regions] {
+            kprintln!("[lefi] memory {start:#x}+{length:#x} ({} MiB)", length >> 20);
+            regions[count] = MemoryRegion::new(start, length, MEMORY_USABLE);
+            count += 1;
+        }
+        kprintln!("[lefi] {} CPU(s), the boot core {}, PRId {:#x}, the core's clock {} Hz", lefi.cpus, lefi.boot_core, lefi.processor_id, lefi.cpu_hz);
+    } else {
+        let size = low_memory(memory_size);
+        kprintln!("[malta] {} MiB of memory below the I/O (a3 {memory_size:#x}), the environment at {environment:#x}", size >> 20);
+        regions[0] = MemoryRegion::new(0, size, MEMORY_USABLE);
+        count = 1;
+    }
+    let regions = &regions[..count];
     let below_image = 0..TEXT_OFFSET;
     // SAFETY: interrupts are masked (Status.IE has been clear since the
     // first instruction) and nothing until the kernel's tables are in
     // raises an exception: mm::init writes memory and the console only.
     unsafe { arch::mmu::low_window_on() };
-    mm::init(&mm::BootMemory { regions: &regions, taken: [below_image, 0..0, 0..0, 0..0], also_mapped: [0..0, 0..0] });
+    mm::init(&mm::BootMemory { regions, taken: [below_image, 0..0, 0..0, 0..0], also_mapped: [0..0, 0..0] });
 
     logtap::start();
     selftest::run();
     arch::mmu::selftest();
 
     kprintln!();
-    let mut machine = malta(environment);
+    let mut machine = if loongson { loongson3_virt(arguments) } else { malta(environment) };
     if let Some(line) = machine.command_line.get() {
-        kprintln!("[malta] command line: {line}");
+        kprintln!("[{}] command line: {line}", if loongson { "board" } else { "malta" });
     }
     // SAFETY: once, on the only CPU running, interrupts still masked.
     let threads_run = match unsafe { arch::init_interrupts(&machine) } {
         Some(found) => {
-            kprintln!("[irq] {}: 15 device lines, all masked", arch::interrupt_controller().name());
-            kprintln!("[timer] CP0 Count, measured against the i8254: {} Hz, {} ticks a second", found.timer_hz, interrupts::HZ);
+            if loongson {
+                kprintln!("[irq] {}: 32 inputs, all held, routed to this CPU", arch::interrupt_controller().name());
+                kprintln!("[timer] CP0 Count, measured against the Goldfish clock: {} Hz, {} ticks a second", found.timer_hz, interrupts::HZ);
+            } else {
+                kprintln!("[irq] {}: 15 device lines, all masked", arch::interrupt_controller().name());
+                kprintln!("[timer] CP0 Count, measured against the i8254: {} Hz, {} ticks a second", found.timer_hz, interrupts::HZ);
+            }
             crate::report_irq();
             arch::enable_interrupts();
             selftest::timer();
@@ -76,7 +108,11 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
             // from its CMOS clock. Without it CLOCK_MONOTONIC and
             // CLOCK_REALTIME read 0 for ever, which no kernel check sees
             // (they count ticks) but clib's waits did, as on s390x.
-            crate::start_clock(arch::cmos::seconds(), "the MC146818", &mut kernel64::bootseed::Seed::new());
+            if loongson {
+                crate::start_clock(arch::loongson::seconds(), "the Goldfish clock", &mut kernel64::bootseed::Seed::new());
+            } else {
+                crate::start_clock(arch::cmos::seconds(), "the MC146818", &mut kernel64::bootseed::Seed::new());
+            }
 
             kprintln!();
             // SAFETY: once, on the boot CPU, the timer set up.
@@ -88,6 +124,12 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
             selftest::threads();
             arch::smp::release();
             selftest::wakeups();
+            if threads::cpus() > 1 {
+                // Threads on every CPU, and the TLB told on every CPU
+                // (k173-8).
+                selftest::smp();
+                arch::smp::selftest_tlb();
+            }
 
             // The port contract's step 6: programs, the user checks as
             // every CPU's (`programs::USER_CHECK`).
@@ -111,7 +153,11 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
     // which offers the bus's functions when there is one.
     kprintln!();
     if arch::pci::init() {
-        machine.pci = Some(kernel64::devicetree::PciHost { ecam: Range { start: kernel64::mips64::gt64120::REGISTERS, size: 0x1000 }, coherent: true, ..Default::default() });
+        machine.pci = Some(if loongson {
+            arch::pci::host()
+        } else {
+            kernel64::devicetree::PciHost { ecam: Range { start: kernel64::mips64::gt64120::REGISTERS, size: 0x1000 }, coherent: true, ..Default::default() }
+        });
     }
 
     // Then init, and what it starts - the serial port's driver for a
@@ -122,6 +168,7 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
         crate::idle()
     }
     kprintln!();
+    arch::smp::report();
     if noinit {
         kprintln!("[kernel] MIPS64: the checks done; no init (the command line says noinit)");
     } else {
@@ -140,6 +187,20 @@ fn malta(environment: u64) -> Machine<'static> {
     machine.serial = Some(Serial { registers: Range { start: UART, size: 8 }, clock_hz: Some(1_843_200), chosen: true, interrupt: Some((4, true)), ns16550: true });
     machine.cpu_count = 1;
     if let Some(line) = command_line(environment) {
+        machine.command_line = CommandLine::new(line);
+    }
+    machine
+}
+
+/// What the kernel knows of loongson3-virt (k173-8): its 16550 on the
+/// LIOINTC's input 0 (a level), the CPUs LEFI counts, the command line
+/// from the argument table at a1.
+fn loongson3_virt(arguments: u64) -> Machine<'static> {
+    use kernel64::mips64::loongson as board;
+    let mut machine = Machine::default();
+    machine.serial = Some(Serial { registers: Range { start: board::UART, size: 8 }, clock_hz: Some(1_843_200), chosen: true, interrupt: Some((board::UART_LINE, false)), ns16550: true });
+    machine.cpu_count = arch::loongson::lefi().map_or(1, |lefi| lefi.cpus as usize);
+    if let Some(line) = arch::loongson::command_line(arguments) {
         machine.command_line = CommandLine::new(line);
     }
     machine

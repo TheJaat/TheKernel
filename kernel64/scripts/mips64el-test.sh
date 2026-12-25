@@ -1,6 +1,6 @@
 #!/bin/sh
-# mips64el-test.sh - boots the MIPS64 kernel (K173) on QEMU's Malta,
-# and checks what it says.
+# mips64el-test.sh - boots the MIPS64 kernel (K173) on QEMU's Malta and
+# on its loongson3-virt (k173-8), and checks what it says.
 #
 #   usage: [QEMU=qemu-system-mips64el] mips64el-test.sh ELF OUT [DISK]
 #
@@ -34,6 +34,17 @@
 #          runs programs from /bin (k173-7): cat (the disk's `welcome`,
 #          "Hello from the host"), chello and cprint - C programs on
 #          MIPS64's libc - and `diskhello`, a program only this disk has.
+#
+# Then the same kernel on loongson3-virt (k173-8): LEFI's memory map,
+# the LIOINTC, the Goldfish clock, its power register - and more CPUs,
+# started through their IPI mailboxes:
+#   loongson2  `-smp 2 -append noinit`: the plain boot's checks, and the
+#              CPUs' - counting together, threads on both, a wake-up by
+#              IPI, the TLB told on both - then off.
+#   loongson4  the same on four CPUs.
+#   loongson-init  `-smp 2`, with DISK on the PCI Express host (ECAM;
+#              its pin on the LIOINTC): init, the shell, the same
+#              commands as Malta's init boot.
 set -eu
 
 ELF=$1
@@ -70,22 +81,62 @@ EXPECT='Hello from TheTaaJ!
 [kernel] MIPS64: the checks done; no init (the command line says noinit)
 [kernel] switching the machine off'
 
+# loongson3-virt's plain boots (k173-8): these, in this order. CPUS is
+# put in where it says @CPUS@.
+EXPECT_LOONGSON='Hello from TheTaaJ!
+64-bit kernel on MIPS64
+[board] loongson3-virt: LEFI'"'"'s tables at 0xffffffff9fc01000
+[cpu] resumed after the breakpoint - exceptions round-trip
+[lefi] memory 0x0+0xf000000 (240 MiB)
+[lefi] memory 0x90000000+0x30000000 (768 MiB)
+[lefi] @CPUS@ CPU(s), the boot core 0
+[memory] page tables of 4 levels (Mips)
+[selftest] memory: all passed
+[paging] one address mapped to the page at
+[board] command line: noinit
+[irq] LIOINTC (on IP2; IPIs on IP6): 32 inputs, all held, routed to this CPU
+[timer] CP0 Count, measured against the Goldfish clock:
+[selftest] timer: 10 interrupts
+[selftest] interrupts masked for 35 ms: no tick arrived
+[clock] the Goldfish clock says
+[smp] IPIs: this CPU
+[smp] @CPUS@ CPUs awake: CPU 1 (CPUNum
+[smp] counting together: @CPUS@ CPUs reached
+[selftest] threads: sleep(5) took
+[smp] @CPUS@ CPUs run threads: each has its own timer and idle thread
+[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one
+[selftest] smp: threads ran on all @CPUS@ CPUs at once
+[smp] the TLB on every CPU: a page read on
+[hello] hello from user mode! I am process 1, running in user mode
+[selftest] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
+[selftest] ipc: echo service and client
+[selftest] files: fs and fscheck, twice - every check passed
+[selftest] kill: spinning, yielding, sleeping, waiting and not yet started
+[kernel] MIPS64: the checks done; no init (the command line says noinit)
+[kernel] switching the machine off'
+
+LOONGSON="-M loongson3-virt -cpu Loongson-3A1000 -m 1G -nodefaults"
+
 failed=0
+# boot NAME EXPECTED MACHINE QEMU-ARGUMENTS...
 boot() {
     name=$1
-    shift
+    expected=$2
+    machine=$3
+    shift 3
     log=$OUT/$name.log
     rm -f "$log" "$log.text"
     # The kernel resets the board itself; the timeout is for a kernel
     # that does not get that far. -k 10: a QEMU that takes no notice of
     # the TERM is killed 10 s later.
-    if ! timeout -k 10 180 "$QEMU" -M malta -cpu Loongson-3A1000 -m 256M -display none -monitor none -serial stdio -no-reboot "$@" -kernel "$ELF" > "$log" 2>&1; then
+    # shellcheck disable=SC2086 # the machine's words
+    if ! timeout -k 10 300 "$QEMU" $machine -display none -monitor none -serial stdio -no-reboot "$@" -kernel "$ELF" > "$log" 2>&1; then
         echo "mips64el-test: $name: QEMU did not end by itself (the kernel never reset the board) - see $log"
         failed=1
         return
     fi
     tr -d '\r' < "$log" > "$log.text"
-    if ! python3 - "$log.text" "$EXPECT" <<'CHECK'
+    if ! python3 - "$log.text" "$expected" <<'CHECK'
 import sys
 text = open(sys.argv[1], errors="replace").read()
 at = 0
@@ -95,7 +146,7 @@ for line in sys.argv[2].split("\n"):
         print(f"  missing, or out of order: {line!r}")
         sys.exit(1)
     at = found + len(line)
-for bad in ("panicked", "KERNEL PANIC", " in the kernel at ", "unexpected interrupt"):
+for bad in ("panicked", "KERNEL PANIC", " in the kernel at ", "unexpected interrupt", "FAILED"):
     if bad in text:
         print(f"  the kernel says {bad!r}")
         sys.exit(1)
@@ -108,20 +159,28 @@ CHECK
     echo "mips64el-test: $name passed"
 }
 
-boot plain -append noinit
+boot plain "$EXPECT" "-M malta -cpu Loongson-3A1000 -m 256M" -append noinit
+for cpus in 2 4; do
+    boot "loongson$cpus" "$(printf '%s' "$EXPECT_LOONGSON" | sed "s/@CPUS@/$cpus/g")" "$LOONGSON" -smp $cpus -append noinit
+done
 
+# init_boot NAME BOARD MACHINE QEMU-ARGUMENTS...: BOARD malta or loongson.
 init_boot() {
-    log=$OUT/init.log
+    name=$1
+    board=$2
+    machine=$3
+    shift 3
+    log=$OUT/$name.log
     rm -f "$log" "$log.text"
     keys=$OUT/init.keys
     rm -f "$keys"
     mkfifo "$keys"
-    set --
     if [ -n "$DISK" ]; then
         cp "$DISK" "$OUT/init.img"
-        set -- -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0
+        set -- "$@" -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0
     fi
-    timeout -k 10 400 "$QEMU" -M malta -cpu Loongson-3A1000 -m 256M -display none -monitor none -serial stdio -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    # shellcheck disable=SC2086 # the machine's words
+    timeout -k 10 400 "$QEMU" $machine -display none -monitor none -serial stdio -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
     qemu=$!
     exec 3> "$keys"
     waited=0
@@ -153,38 +212,52 @@ init_boot() {
     wait $qemu 2>/dev/null || true
     rm -f "$keys" "$OUT/init.img"
     tr -d '\r' < "$log" > "$log.text"
-    for want in "[kernel] serial port at 0x180003f8, interrupt 4 (edge): handed to init, for a driver" \
+    if [ "$board" = malta ]; then
+        serial="[kernel] serial port at 0x180003f8, interrupt 4 (edge): handed to init, for a driver"
+    else
+        serial="[kernel] serial port at 0x1fe001e0, interrupt 0 (level): handed to init, for a driver"
+    fi
+    for want in "$serial" \
         "[kernel] idle - the services take it from here" \
         "[serial] serial port ready: keys in, text out" \
         "taaj:/> "; do
-        grep -qF "$want" "$log.text" || { echo "mips64el-test: init: missing: $want - see $log"; failed=1; return; }
+        grep -qF "$want" "$log.text" || { echo "mips64el-test: $name: missing: $want - see $log"; failed=1; return; }
     done
-    grep -q "^mips says hello" "$log.text" || { echo "mips64el-test: init: the shell did not answer what was typed - see $log"; failed=1; return; }
+    grep -q "^mips says hello" "$log.text" || { echo "mips64el-test: $name: the shell did not answer what was typed - see $log"; failed=1; return; }
     if [ -n "$DISK" ]; then
-        for want in "[pci] the GT-64120's bus 0" \
-            "[pci] the PIIX4's PIRQA-D to IRQ 10, 10, 11, 11, level-triggered" \
-            "[pci] 00:13.0: pin INTA# wired to GSI 10 (level, active low)" \
-            "its pin's interrupts (wired)" \
-            "[fs] ready: TaajFS on the disk"; do
-            grep -qF "$want" "$log.text" || { echo "mips64el-test: init: missing: $want - see $log"; failed=1; return; }
+        if [ "$board" = malta ]; then
+            set -- "[pci] the GT-64120's bus 0" \
+                "[pci] the PIIX4's PIRQA-D to IRQ 10, 10, 11, 11, level-triggered" \
+                "[pci] 00:13.0: pin INTA# wired to GSI 10 (level, active low)"
+            disk=00:13.0
+        else
+            # QEMU's first free slot on the root bus: 00:01.0, its INTA#
+            # on the LIOINTC's input 3 (GPEX's swizzle).
+            set -- "[pci] PCI Express: configuration space at 0x1a000000" \
+                "[pci] 00:01.0: pin INTA# wired to GSI 3 (level, active low)"
+            disk=00:01.0
+        fi
+        for want in "$@" "its pin's interrupts (wired)" "[fs] ready: TaajFS on the disk"; do
+            grep -qF "$want" "$log.text" || { echo "mips64el-test: $name: missing: $want - see $log"; failed=1; return; }
         done
-        grep -q "^\[blk\] virtio disk at 00:13.0, the modern interface" "$log.text" || { echo "mips64el-test: init: blk did not take the PCI disk - see $log"; failed=1; return; }
-        grep -q "^Hello from the host" "$log.text" || { echo "mips64el-test: init: cat welcome did not print the file - see $log"; failed=1; return; }
+        grep -q "^\[blk\] virtio disk at $disk, the modern interface" "$log.text" || { echo "mips64el-test: $name: blk did not take the PCI disk - see $log"; failed=1; return; }
+        grep -q "^Hello from the host" "$log.text" || { echo "mips64el-test: $name: cat welcome did not print the file - see $log"; failed=1; return; }
         for want in "Hello from C" "argc 2" "argv[1] mips64el" "printf: 42 -7 ff 0X2A [   hi] [hi   ] [00042] x 100%" \
             "sizes: 18446744073709551615 -9223372036854775808" "cprint: 7 lines went to standard output"; do
-            grep -qF "$want" "$log.text" || { echo "mips64el-test: init: a C program: missing: $want - see $log"; failed=1; return; }
+            grep -qF "$want" "$log.text" || { echo "mips64el-test: $name: a C program: missing: $want - see $log"; failed=1; return; }
         done
-        grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "mips64el-test: init: diskhello, the disk's program, did not run - see $log"; failed=1; return; }
+        grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "mips64el-test: $name: diskhello, the disk's program, did not run - see $log"; failed=1; return; }
     fi
     for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do
         if grep -qF "$bad" "$log.text"; then
-            echo "mips64el-test: init: the kernel says \"$bad\" - see $log"
+            echo "mips64el-test: $name: the kernel says \"$bad\" - see $log"
             failed=1
             return
         fi
     done
-    echo "mips64el-test: init passed"
+    echo "mips64el-test: $name passed"
 }
-init_boot
+init_boot init malta "-M malta -cpu Loongson-3A1000 -m 256M"
+init_boot loongson-init loongson "$LOONGSON" -smp 2
 
 exit $failed

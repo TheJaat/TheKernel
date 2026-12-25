@@ -8,7 +8,13 @@
 //! through the TLB, filled by the kernel's own refill (entry.rs) from two
 //! roots, as LoongArch's PGDL and PGDH: `TLB_ROOTS`. So a change to a
 //! table needs only the TLB told: `tlbp` and `tlbwi`, which reach this
-//! CPU only (Malta has one).
+//! CPU only. With more than one CPU (k173-8, loongson3-virt), a mapping
+//! taken away is forgotten on the others too, by request (smp.rs's
+//! `forget_on`, from `forget_everywhere` and tlb.rs's shootdown); a
+//! mapping added is not - another CPU holding the address's pair as
+//! invalid takes one fault for it, which finds the page mapped and
+//! forgets the pair (traps.rs: the program's `Filled`, the kernel's
+//! spurious fault).
 //!
 //! Before the kernel's tables, the memory manager writes its first
 //! tables and its frame bitmap at their physical addresses
@@ -28,6 +34,7 @@ use kernel64::mips64::{
     is_kernel_mapped, leaf, status, CACHED_PHYSICAL, KERNEL_MAPPED, KERNEL_WINDOW, TEXT_OFFSET, UNCACHED_WINDOW, WINDOW_SIZE,
 };
 use kernel64::paging::{Flags, PageSize, PageTables};
+use kernel64::smp::{CpuSet, MAX_CPUS};
 
 use super::entry::TLB_ROOTS;
 use crate::mm;
@@ -35,16 +42,17 @@ use crate::mm;
 /// The TLB's size, read from Config1 once (`init`).
 static TLB_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
-/// The ASID the running process's entries carry (k173-5): its space's
-/// tag (spaces.rs), 0 for the kernel's own threads and a space without
-/// one. EntryHi holds it whenever nothing else is being looked up.
-static ASID: AtomicU64 = AtomicU64::new(0);
+/// The ASID the running process's entries carry on each CPU (k173-5): its
+/// space's tag (spaces.rs), 0 for the kernel's own threads and a space
+/// without one. EntryHi holds it whenever nothing else is being looked
+/// up.
+static ASID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// EntryHi's ASID field.
 const ASID_MASK: u64 = 0xFF;
 
 fn asid() -> u64 {
-    ASID.load(Ordering::Relaxed)
+    ASID[super::cpu()].load(Ordering::Relaxed)
 }
 
 /// Reads Config1's MMU size (bits 30-25, entries less one); PageMask 4
@@ -223,6 +231,14 @@ fn cpu_roots() -> &'static [AtomicU64; 2] {
     &TLB_ROOTS[super::cpu()]
 }
 
+/// CPU `cpu`'s roots before it starts (k173-8): the kernel's tree, as
+/// this CPU's, and no process's - its refill can then fill its stack's
+/// pages (xkseg) from its first instruction.
+pub fn prepare_cpu(cpu: usize) {
+    TLB_ROOTS[cpu][0].store(0, Ordering::Relaxed);
+    TLB_ROOTS[cpu][1].store(cpu_roots()[1].load(Ordering::Relaxed), Ordering::Release);
+}
+
 /// Makes the tree at physical `root` the kernel's half (xkseg), and
 /// ends the boot window: ERL clear. No process's tree yet. Every TLB
 /// entry forgotten.
@@ -279,7 +295,7 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64)
     if forget || asid == 0 {
         forget_asid(asid);
     }
-    ASID.store(asid, Ordering::Relaxed);
+    ASID[super::cpu()].store(asid, Ordering::Relaxed);
     // SAFETY: the ASID the refill's entries and the program's accesses
     // carry from now on; the kernel's own are unmapped or global.
     unsafe { asm!("dmtc0 {}, $10", "ehb", in(reg) asid, options(nomem, nostack, preserves_flags)) };
@@ -341,10 +357,39 @@ pub fn commit_mappings() {
 /// Beyond this many pages a range is forgotten whole.
 const PAGE_BY_PAGE: u64 = 64;
 
-/// This CPU forgets what it remembered of `start..end` (the only CPU).
+/// Every CPU forgets what it remembered of `start..end`, under every
+/// ASID; returns when they have (k173-8: the others by request).
 pub fn forget_everywhere(start: u64, end: u64) {
+    forget_here(start, end, None);
+    super::smp::forget_on(CpuSet::ALL, start, end, None);
+}
+
+/// The CPUs in `cpus` but this one forget `start..end` - under `asid`,
+/// or every ASID; returns when they have (tlb.rs's shootdown).
+pub fn forget_on(cpus: CpuSet, start: u64, end: u64, asid: Option<u16>) {
+    super::smp::forget_on(cpus, start, end, asid);
+}
+
+/// This CPU forgets `start..end` - under `asid` (None: whatever it
+/// runs), page by page if they are few, else everything of the ASID
+/// (or everything). A request for an ASID this CPU no longer runs
+/// needs nothing: the process moved to a new generation first, and this
+/// CPU forgets its tag before it runs it again (spaces.rs).
+pub fn forget_here(start: u64, end: u64, asid: Option<u16>) {
+    let were_enabled = super::disable_interrupts();
+    let running = asid.is_none_or(|tag| u64::from(tag) & ASID_MASK == self::asid());
+    if running {
+        forget_range(start, end, asid);
+    }
+    super::restore_interrupts(were_enabled);
+}
+
+fn forget_range(start: u64, end: u64, asid: Option<u16>) {
     if end.saturating_sub(start) / PAGE_SIZE > PAGE_BY_PAGE {
-        forget_all();
+        match asid {
+            Some(tag) => forget_asid(u64::from(tag) & ASID_MASK),
+            None => forget_all(),
+        }
         return;
     }
     // From the pair's even page: a range starting on an odd page and

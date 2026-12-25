@@ -132,6 +132,9 @@ pub use self::mips64::fault_tests;
 // k173-7: Malta's MC146818, for the date at boot.
 #[cfg(target_arch = "mips64")]
 pub use self::mips64::cmos;
+// k173-8: loongson3-virt's devices (the board's choice, LEFI, the clock).
+#[cfg(target_arch = "mips64")]
+pub use self::mips64::loongson;
 
 #[cfg(target_arch = "sparc64")]
 mod sparc64;

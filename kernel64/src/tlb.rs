@@ -306,14 +306,62 @@ pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
 }
 
-/// SPARC64 and MIPS64 (k173-5): one CPU, with contexts (MIPS's ASIDs) -
-/// a switch keeps what the TLB holds of a process. Running the process's tables, this CPU
+/// MIPS64 (k173-5, k173-8): ASIDs - a switch keeps what the TLB holds
+/// of a process - and since k173-8 more than one CPU on loongson3-virt.
+/// RISC-V's steps (kernel64::riscv64::asid::shootdown, host-tested):
+/// the process to a new generation, so a CPU that ran it before forgets
+/// its ASID when it next runs it; then the CPUs running its tables now
+/// are asked (smp.rs's FORGET request), and this one forgets too, all
+/// under its ASID. Returns once every CPU asked has answered.
+#[cfg(target_arch = "mips64")]
+pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    use crate::arch::mmu;
+    use kernel64::smp::CpuSet;
+
+    struct Kernel<'a> {
+        process: &'a crate::process::Process,
+        pages: core::ops::Range<u64>,
+    }
+
+    impl kernel64::riscv64::asid::Harts for Kernel<'_> {
+        fn new_generation(&mut self) {
+            self.process.space().moved_on();
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        fn running(&mut self) -> CpuSet {
+            crate::threads::cpus_running(self.process.root())
+        }
+        fn started(&mut self) -> CpuSet {
+            crate::arch::smp::started()
+        }
+        fn off(&mut self) -> CpuSet {
+            CpuSet::EMPTY
+        }
+        fn ask(&mut self, cpus: CpuSet, asid: Option<u16>) {
+            mmu::forget_on(cpus, self.pages.start, self.pages.end, asid);
+        }
+        fn forget_here(&mut self, asid: Option<u16>) {
+            mmu::forget_here(self.pages.start, self.pages.end, asid);
+        }
+    }
+
+    // Interrupts off: this CPU is not moved while it decides which CPUs
+    // are others (`forget_on` answers requests while it waits).
+    let were_enabled = crate::arch::disable_interrupts();
+    let me = crate::arch::cpu();
+    let tag = process.space().tag();
+    kernel64::riscv64::asid::shootdown(mmu::tags_on(), tag, me, &mut Kernel { process, pages });
+    crate::arch::restore_interrupts(were_enabled);
+}
+
+/// SPARC64 (k173-5): one CPU, with contexts - a switch keeps what the
+/// TLB holds of a process. Running the process's tables, this CPU
 /// forgets the pages (under its context); not running them, it may
 /// still hold them under the process's context, so the process moves to
 /// a new generation (spaces.rs), and the switch back to it forgets the
 /// whole context first. Interrupts off: with one CPU, no switch comes
 /// between the look and what it decides.
-#[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
+#[cfg(target_arch = "sparc64")]
 pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
     let were_enabled = crate::arch::disable_interrupts();
     if crate::threads::cpus_running(process.root()).contains(crate::arch::cpu()) {

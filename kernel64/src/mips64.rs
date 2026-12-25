@@ -46,6 +46,11 @@ pub const UNCACHED_WINDOW: u64 = 0xFFFF_FFFF_A000_0000;
 /// address, with no TLB - the direct map.
 pub const CACHED_PHYSICAL: u64 = 0x9800_0000_0000_0000;
 
+/// xkphys with cache mode 2 (uncached): every physical address, for
+/// device registers past ckseg1's 512 MiB (k173-8: loongson3-virt's
+/// interrupt controller and mailboxes at 0x3FF0_xxxx).
+pub const UNCACHED_PHYSICAL: u64 = 0x9000_0000_0000_0000;
+
 /// xkseg, the kernel's mapped half: bits 63-62 both set (EntryHi.R 3).
 pub const KERNEL_MAPPED: u64 = 0xC000_0000_0000_0000;
 
@@ -149,6 +154,11 @@ pub mod interrupt {
     pub const SOFTWARE: u64 = 3;
     /// IP2: Malta's i8259 pair (through the GT-64120).
     pub const I8259: u64 = 1 << 2;
+    /// IP2 on loongson3-virt (k173-8): its LIOINTC, every input routed
+    /// there.
+    pub const LIOINTC: u64 = 1 << 2;
+    /// IP6 on loongson3-virt: the core's IPI status word.
+    pub const IPI: u64 = 1 << 6;
     /// IP7: the CP0 timer (Count reached Compare).
     pub const TIMER: u64 = 1 << 7;
 }
@@ -362,6 +372,14 @@ pub const fn compare_after(now: u64, ticks: u64) -> u32 {
     now.wrapping_add(ticks) as u32
 }
 
+/// Whether Count (`count`) has already passed `compare`, so that the
+/// interrupt would come only after a whole turn: the two within half a
+/// turn of each other, and Compare not ahead (k173-8). Equal is passed:
+/// the match may have been missed in the very write.
+pub const fn compare_passed(compare: u32, count: u32) -> bool {
+    (compare.wrapping_sub(count) as i32) <= 0
+}
+
 /// A 64-bit count from the 32-bit Count register: `last` the previous
 /// 64-bit value (from this CPU), `count` what Count says now. Correct
 /// while it is read at least once per 2^32 ticks (21 s at 200 MHz) -
@@ -382,6 +400,27 @@ pub const fn rdhwr_user_local(word: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// The second board, QEMU's `loongson3-virt` (k173-8): SMP, a PCI
+/// Express host, LEFI's tables.
+pub mod loongson;
+
+/// The kernel's number for a CPU, kept in CP0 Context's PTEBase field
+/// (bits 63-23, which software owns: the CPU writes only BadVPN2 below
+/// them), as Linux's MIPS SMP keeps it there - not EBase.CPUNum, which on
+/// loongson3-virt is not 0 for the boot CPU (k173-8: QEMU makes its CPUs
+/// last first). Set at each CPU's first instruction.
+pub const CPU_NUMBER_SHIFT: u32 = 23;
+
+/// Context's value for CPU `number`.
+pub const fn context_for(number: u64) -> u64 {
+    number << CPU_NUMBER_SHIFT
+}
+
+/// The CPU number in a Context value.
+pub const fn cpu_number(context: u64) -> u64 {
+    context >> CPU_NUMBER_SHIFT
 }
 
 /// Malta's interrupt controllers (k173-4): the PIIX4's i8259 pair, the
@@ -598,6 +637,7 @@ mod tests {
         // xkphys: bits 63-62 = 2, the cache mode in 61-59 (3).
         assert_eq!(CACHED_PHYSICAL >> 62, 2);
         assert_eq!((CACHED_PHYSICAL >> 59) & 7, 3);
+        assert_eq!((UNCACHED_PHYSICAL >> 62, (UNCACHED_PHYSICAL >> 59) & 7), (2, 2), "xkphys, uncached");
         assert!(is_kernel_mapped(KERNEL_MAPPED) && is_kernel_mapped(0xC000_C000_0000_0000));
         assert!(!is_kernel_mapped(0x7FFF_FFFF_0000) && !is_kernel_mapped(CACHED_PHYSICAL));
         // ckseg0 is not xkseg: it never reaches the refill.
@@ -731,6 +771,16 @@ mod tests {
     }
 
     #[test]
+    fn a_compare_count_has_passed_is_known() {
+        assert!(!compare_passed(1500, 1000));
+        assert!(compare_passed(1000, 1500), "Count went past while the write waited");
+        assert!(compare_passed(1000, 1000));
+        assert!(!compare_passed(0x10, 0xFFFF_FFF0), "ahead, past the 32-bit top");
+        assert!(compare_passed(0xFFFF_FFF0, 0x10), "behind, Count wrapped");
+        assert!(!compare_passed(compare_after(5, 0x7FFF_FFFF), 5), "the farthest compare_after sets is still ahead");
+    }
+
+    #[test]
     fn the_count_is_extended_to_64_bits() {
         assert_eq!(extend_count(0, 5), 5);
         assert_eq!(extend_count(0x1_0000_0010, 0x20), 0x1_0000_0020);
@@ -745,6 +795,14 @@ mod tests {
         assert_eq!(rdhwr_user_local(0x7C04_E83B), Some(4));
         assert_eq!(rdhwr_user_local(0x7C03_103B), None, "rdhwr $3, $2: the counter, not UserLocal");
         assert_eq!(rdhwr_user_local(0), None);
+    }
+
+    #[test]
+    fn the_cpus_number_is_in_contexts_software_bits() {
+        assert_eq!(context_for(3), 3 << 23);
+        assert_eq!(cpu_number(context_for(5) | 0x7F_FFF0), 5, "BadVPN2, the CPU's half, does not change it");
+        assert_eq!(cpu_number(context_for(255)), 255);
+        assert_eq!(cpu_number(0), 0);
     }
 
     #[test]

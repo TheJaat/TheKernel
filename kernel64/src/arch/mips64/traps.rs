@@ -68,7 +68,7 @@ pub struct SaveArea {
 const AREA_SHIFT: u32 = 9;
 const _: () = assert!(core::mem::size_of::<SaveArea>() == 1 << AREA_SHIFT);
 
-/// Each CPU's save area, by its number (EBase.CPUNum).
+/// Each CPU's save area, by its number (Context's software bits).
 pub static SAVE_AREAS: [SaveArea; MAX_CPUS] =
     [const { SaveArea { words: [const { AtomicU64::new(0) }; FRAME_WORDS], kernel_stack: AtomicU64::new(0) } }; MAX_CPUS];
 
@@ -81,8 +81,8 @@ global_asm!(
 
     .global general_exception
 general_exception:
-    mfc0    $k0, $15, 1             // EBase: this CPU's number
-    andi    $k0, $k0, 0x3ff
+    dmfc0   $k0, $4                 // this CPU's number: Context's
+    dsrl    $k0, $k0, {cpu_shift}   // software bits (k173-8)
     dsll    $k0, $k0, {area_shift}
     lui     $k1, %hi({areas})
     daddiu  $k1, $k1, %lo({areas})
@@ -148,8 +148,8 @@ trap_return:
     and     $8, $8, $9
     mtc0    $8, $12                 // interrupts off
     ehb
-    mfc0    $1, $15, 1
-    andi    $1, $1, 0x3ff
+    dmfc0   $1, $4
+    dsrl    $1, $1, {cpu_shift}
     dsll    $1, $1, {area_shift}
     lui     $2, %hi({areas})
     daddiu  $2, $2, %lo({areas})
@@ -313,6 +313,7 @@ interrupt_round_trip:
     frame_words = const FRAME_WORDS,
     area_shift = const AREA_SHIFT,
     areas = sym SAVE_AREAS,
+    cpu_shift = const kernel64::mips64::CPU_NUMBER_SHIFT,
     kernel_stack = const core::mem::offset_of!(SaveArea, kernel_stack),
     trap = sym trap,
     ksu_mask = const status::KSU_MASK,
@@ -338,6 +339,10 @@ pub fn set_kernel_stack(top: u64) {
 pub fn kernel_stack() -> u64 {
     SAVE_AREAS[super::cpu()].kernel_stack.load(Ordering::Relaxed)
 }
+
+/// The kernel's faults on its own pages that another CPU had mapped
+/// (k173-8), forgotten and run again.
+pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
 /// Breakpoints taken (`break`), for the round-trip check.
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
@@ -397,6 +402,17 @@ extern "C" fn trap(frame: &mut Frame) {
         code::BREAK if !cause::in_delay_slot(frame.cause) => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
             frame.epc += 4;
+        }
+        // A pair the refill wrote invalid before another CPU mapped the
+        // page (k173-8): mappings added are not sent to the other CPUs,
+        // so the kernel's tables are asked - mapped there, the pair is
+        // forgotten and the access runs again.
+        _ if code::is_page_fault(which)
+            && kernel64::mips64::is_kernel_mapped(frame.badvaddr)
+            && super::mmu::cpu_translate(frame.badvaddr, code::is_write(which)).is_some() =>
+        {
+            SPURIOUS.fetch_add(1, Ordering::Relaxed);
+            super::mmu::flush(frame.badvaddr);
         }
         _ => fatal(frame),
     }
