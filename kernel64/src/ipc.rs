@@ -2167,6 +2167,11 @@ pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     // its pages, and its record of where it is mapped, are that one's -
     // what an eviction takes them out of.
     let object = MemoryObject::clean_of(&object).unwrap_or(object);
+    // A mixed object (j29-paged-2) is only ever a program's image: its
+    // pages are its pieces', which no one mapping covers.
+    if object.is_mixed() {
+        return Err(Error::InvalidArgument);
+    }
     process::map_memory(&object, writable, private)
 }
 
@@ -2305,7 +2310,7 @@ pub fn dma_sync(handle: Handle, offset: u64, length: u64, direction: u64) -> Res
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
-    if object.pager().is_some() {
+    if object.pager().is_some() || object.is_mixed() {
         return Err(Error::InvalidArgument); // not DMA memory
     }
     let end = offset.checked_add(length).filter(|&end| end <= object.size()).ok_or(Error::InvalidArgument)?;
@@ -2352,7 +2357,8 @@ fn copy_object(handle: Handle, needed: u32, offset: u64, length: u64) -> Result<
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
-    if object.pager().is_some() || !object.owned() || object.cache != kernel64::paging::Flags::NONE {
+    // Nor a mixed object (j29-paged-2): it has no frames of its own.
+    if object.pager().is_some() || object.is_mixed() || !object.owned() || object.cache != kernel64::paging::Flags::NONE {
         return Err(Error::WrongType);
     }
     let end = offset.checked_add(length).ok_or(Error::InvalidArgument)?;

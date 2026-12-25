@@ -38,6 +38,16 @@
 //! Made another program's own by MEMORY_COMPOSE (its maker's limit and
 //! priority for what is started from it), it is an alias: an object of
 //! no frames of its own that is the clean object whole (`alias`).
+//!
+//! A mixed object (j29-paged-2) is what imaged makes of a linked program
+//! with a big library or a big program file: MEMORY_COMPOSE of pieces of
+//! plain sealed memory (the image's own pages, zeroes, small libraries'
+//! copies) and pieces of clean paged objects (the big files' read-only
+//! pages, never read by imaged). It has no frames of its own, and no
+//! frames list: its pages are its pieces' (`mixed`, `piece_page`). Only a
+//! program is started from one - it is never mapped, copied, given to a
+//! device, composed again or marked linked - and the loader maps each
+//! clean piece's pages at their first touch, as a clean program file's.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -592,6 +602,27 @@ pub struct MemoryObject {
     /// that they are not freed while it lives. Its frames are theirs:
     /// it frees none, and is charged none.
     parts: Vec<Arc<MemoryObject>>,
+    /// A mixed object's pieces (j29-paged-2), in order, none empty: its
+    /// pages, in place of `frames` (empty). Empty for every other object.
+    mixed: Vec<Piece>,
+}
+
+/// A piece of a mixed object (j29-paged-2): `pages` pages from page
+/// `at` of the mixed object on, which are `part`'s from page `first` on.
+/// `part` is a clean paged object, or plain sealed memory.
+pub struct Piece {
+    pub at: u64,
+    pub pages: u64,
+    pub first: u64,
+    pub part: Arc<MemoryObject>,
+}
+
+/// What a page of a mixed object is (`MemoryObject::piece_page`).
+pub enum PiecePage<'a> {
+    /// A frame of plain sealed memory.
+    Frame(PhysAddr),
+    /// Page `n` of the clean paged object.
+    Clean(&'a Arc<MemoryObject>, u64),
 }
 
 /// Frames in a big page: 512, a 2 MiB page (fewer bigger ones with
@@ -620,6 +651,7 @@ impl MemoryObject {
             paged: None,
             on_free: None,
             parts: Vec::new(),
+            mixed: Vec::new(),
         };
         // The list's room first, refused rather than a panic if the heap
         // has none (K85); then a program's frames, outside the kernel's
@@ -677,6 +709,7 @@ impl MemoryObject {
             paged: None,
             on_free: None,
             parts: Vec::new(),
+            mixed: Vec::new(),
         };
         Some((object, start.as_u64()))
     }
@@ -710,6 +743,7 @@ impl MemoryObject {
             on_free: None,
             // spawn-shlib.md C: merged without a conflict, but needed.
             parts: Vec::new(),
+            mixed: Vec::new(),
         };
         object.frames.try_reserve_exact(pages as usize).ok()?;
         let mut want = run_max.max(1);
@@ -737,7 +771,7 @@ impl MemoryObject {
         let first = physical & !(PAGE_SIZE - 1);
         let end = (physical + bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let frames = (first..end).step_by(PAGE_SIZE as usize).map(PhysAddr::new).collect();
-        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None, on_free: None, parts: Vec::new() }
+        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None, on_free: None, parts: Vec::new(), mixed: Vec::new() }
     }
 
     /// A paged object of `pages` pages, none there yet (K88): asked of
@@ -778,6 +812,7 @@ impl MemoryObject {
             paged: Some(Box::new(paged)),
             on_free: None,
             parts: Vec::new(),
+            mixed: Vec::new(),
         })
     }
 
@@ -816,9 +851,15 @@ impl MemoryObject {
                     sealable: true,
                     paged: None,
                     parts,
+                    mixed: Vec::new(),
                     on_free: None,
                 });
             }
+        }
+        // Any piece of a clean paged object (j29-paged-2): a mixed object,
+        // its pages its pieces' - the clean ones' come as touched.
+        if pieces.iter().any(|(object, _, _)| object.clean_object().is_some()) {
+            return Self::mixed_of(pieces);
         }
         let mut total = 0u64;
         for (object, first, pages) in pieces {
@@ -852,8 +893,88 @@ impl MemoryObject {
             sealable: true,
             paged: None,
             parts,
+            mixed: Vec::new(),
             on_free: None,
         })
+    }
+
+    /// A mixed object (j29-paged-2) of `pieces`: each a clean paged
+    /// object (or an alias of one), or plain sealed memory as `composed`
+    /// takes it, the pages asked inside it. A mixed object is no piece:
+    /// its frames list is empty, so it is refused as memory too small.
+    fn mixed_of(pieces: &[(Arc<MemoryObject>, u64, u64)]) -> Result<MemoryObject, abi::Error> {
+        let mut list: Vec<Piece> = Vec::new();
+        list.try_reserve_exact(pieces.len()).map_err(|_| abi::Error::OutOfMemory)?;
+        let mut parts: Vec<Arc<MemoryObject>> = Vec::new();
+        let mut at = 0u64;
+        for (object, first, pages) in pieces {
+            let part = match object.clean_object() {
+                Some(clean) => {
+                    let inside = first.checked_add(*pages).is_some_and(|end| end <= clean.size().div_ceil(PAGE_SIZE));
+                    if !inside {
+                        return Err(abi::Error::InvalidArgument);
+                    }
+                    clean
+                }
+                None => {
+                    let sealed_memory = object.sealed() && object.owned && object.paged.is_none() && object.mixed.is_empty() && object.cache == Flags::NONE;
+                    let inside = first.checked_add(*pages).is_some_and(|end| end <= object.frames.len() as u64);
+                    if !sealed_memory || !inside {
+                        return Err(abi::Error::InvalidArgument);
+                    }
+                    object
+                }
+            };
+            if *pages == 0 {
+                return Err(abi::Error::InvalidArgument);
+            }
+            list.push(Piece { at, pages: *pages, first: *first, part: Arc::clone(part) });
+            at = at.checked_add(*pages).ok_or(abi::Error::InvalidArgument)?;
+            if !parts.iter().any(|have| Arc::ptr_eq(have, part)) {
+                parts.try_reserve(1).map_err(|_| abi::Error::OutOfMemory)?;
+                parts.push(Arc::clone(part));
+            }
+        }
+        if at > abi::MEMORY_MAX / PAGE_SIZE {
+            return Err(abi::Error::InvalidArgument);
+        }
+        Ok(MemoryObject {
+            frames: Vec::new(),
+            owned: true,
+            cache: Flags::NONE,
+            account: None,
+            maker_priority: None,
+            writers: AtomicU64::new(SEALED),
+            sealable: true,
+            paged: None,
+            parts,
+            mixed: list,
+            on_free: None,
+        })
+    }
+
+    /// Whether it is a mixed object (j29-paged-2): composed of pieces of
+    /// which some are clean paged objects. Started as a program only.
+    pub fn is_mixed(&self) -> bool {
+        !self.mixed.is_empty()
+    }
+
+    /// The piece of a mixed object that page `n` is in (j29-paged-2).
+    pub fn piece_of(&self, n: u64) -> Option<&Piece> {
+        let at = self.mixed.partition_point(|piece| piece.at + piece.pages <= n);
+        self.mixed.get(at).filter(|piece| piece.at <= n)
+    }
+
+    /// What page `n` of a mixed object is (j29-paged-2): a frame of plain
+    /// memory, or a page of a clean paged object. None past its end, or
+    /// for any other object.
+    pub fn piece_page(&self, n: u64) -> Option<PiecePage<'_>> {
+        let piece = self.piece_of(n)?;
+        let k = piece.first + (n - piece.at);
+        if piece.part.paged.is_some() {
+            return Some(PiecePage::Clean(&piece.part, k));
+        }
+        piece.part.frames.get(k as usize).copied().map(PiecePage::Frame)
     }
 
     /// The account of whoever made it, for the limit of a program
@@ -874,7 +995,7 @@ impl MemoryObject {
     /// The clean paged object an alias is (J29 part 2): a composed object
     /// of no frames of its own, made of that object whole.
     fn alias(&self) -> Option<&Arc<MemoryObject>> {
-        if !self.frames.is_empty() || self.paged.is_some() {
+        if !self.frames.is_empty() || self.paged.is_some() || !self.mixed.is_empty() {
             return None;
         }
         self.parts.first().filter(|part| part.paged.is_some())
@@ -909,6 +1030,9 @@ impl MemoryObject {
     /// alias) into `out`, asking its pager for each page not there and
     /// waiting (`Paged::read_page`). Never with a lock held.
     pub fn read_paged(&self, offset: u64, out: &mut [u8]) -> Result<(), abi::Error> {
+        if self.is_mixed() {
+            return self.read_mixed(offset, out);
+        }
         let paged = self.pager().ok_or(abi::Error::InvalidArgument)?;
         let account = self.alias().map_or(self.account.as_ref(), |clean| clean.account.as_ref());
         let mut done = 0;
@@ -917,6 +1041,35 @@ impl MemoryObject {
             let within = (at % PAGE_SIZE) as usize;
             let n = (PAGE_SIZE as usize - within).min(out.len() - done);
             paged.read_page(at / PAGE_SIZE, within, &mut out[done..done + n], account)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// `read_paged` of a mixed object (j29-paged-2): each page from its
+    /// piece - a clean one's asked of its pager and waited for, plain
+    /// memory's copied from its frame.
+    fn read_mixed(&self, offset: u64, out: &mut [u8]) -> Result<(), abi::Error> {
+        if offset.checked_add(out.len() as u64).is_none_or(|end| end > self.size()) {
+            return Err(abi::Error::InvalidArgument);
+        }
+        let mut done = 0;
+        while done < out.len() {
+            let at = offset + done as u64;
+            let within = (at % PAGE_SIZE) as usize;
+            let n = (PAGE_SIZE as usize - within).min(out.len() - done);
+            match self.piece_page(at / PAGE_SIZE).ok_or(abi::Error::InvalidArgument)? {
+                PiecePage::Clean(clean, k) => {
+                    let paged = clean.paged.as_deref().ok_or(abi::Error::InvalidArgument)?;
+                    paged.read_page(k, within, &mut out[done..done + n], clean.account.as_ref())?;
+                }
+                PiecePage::Frame(frame) => {
+                    // SAFETY: a frame of a sealed part this object holds,
+                    // through the direct map; `within + n` stays inside it.
+                    let page = unsafe { core::slice::from_raw_parts(phys_to_virt(frame).as_ptr::<u8>(), PAGE_SIZE as usize) };
+                    out[done..done + n].copy_from_slice(&page[within..within + n]);
+                }
+            }
             done += n;
         }
         Ok(())
@@ -978,7 +1131,7 @@ impl MemoryObject {
     pub fn mark_linked(&self) -> Result<(), abi::Error> {
         // Not a paged object, nor an alias (J29 part 2): a late image is
         // mapped from its frames (`process::map_image`).
-        if self.pager().is_some() {
+        if self.pager().is_some() || self.is_mixed() {
             return Err(abi::Error::InvalidArgument);
         }
         self.writers
@@ -1016,6 +1169,10 @@ impl MemoryObject {
     /// not the kernel's heap: they go back to the frame allocator when
     /// the copy is dropped, however big it was. None if memory runs out.
     pub fn copy(&self) -> Option<MemoryObject> {
+        // A mixed object (j29-paged-2) has no frames to copy.
+        if self.is_mixed() {
+            return None;
+        }
         let copy = MemoryObject::new(self.frames.len() as u64)?;
         for (&from, &to) in self.frames.iter().zip(&copy.frames) {
             // SAFETY: two frames, through the direct map: `to` is the
@@ -1034,6 +1191,10 @@ impl MemoryObject {
     }
 
     pub fn size(&self) -> u64 {
+        // A mixed object (j29-paged-2): its pieces'.
+        if let Some(last) = self.mixed.last() {
+            return (last.at + last.pages) * PAGE_SIZE;
+        }
         match (&self.paged, self.alias()) {
             (Some(paged), _) => paged.size,
             (None, Some(clean)) => clean.size(),
@@ -1052,7 +1213,7 @@ impl kernel64::elf::Source for MemoryObject {
         // A paged object, or an alias (J29 part 2): through its pager.
         // A page that cannot be had reads as zeros here; the loader reads
         // such a file through `process::PagedFile`, which tells it so.
-        if self.pager().is_some() {
+        if self.pager().is_some() || self.is_mixed() {
             if self.read_paged(offset, out).is_err() {
                 out.fill(0);
             }
