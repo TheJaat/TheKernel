@@ -70,9 +70,10 @@ has "$LOG.first" "${LINE}peek +error +crash report: peek \(pid [0-9]+\)$" "log -
 # Not allowed, or - with separate tables for programs (K94, on with QEMU's
 # own PC CPU) - nothing there: the kernel is not in peek's tables at all.
 # Each CPU says it in its own words: a page fault and rip on the PC, a
-# data abort and pc on AArch64.
+# data abort and pc on AArch64 - where separate tables (K94's AArch64
+# half, `KERNEL64_FEATURES=separate-tables`) make it "not mapped".
 if [ "$ARCH" = aarch64 ]; then
-    has "$LOG.first" "${LINE}peek +error +broke a rule: data abort in a program at 0x[0-9a-f]+: user read at 0xffffffff80100000: (protection violation|page not present)" "peek's report did not say what it did"
+    has "$LOG.first" "${LINE}peek +error +broke a rule: data abort in a program at 0x[0-9a-f]+: user read at 0xffffffff80100000: (protection violation|page not present|not mapped)" "peek's report did not say what it did"
     has "$LOG.first" "${LINE}peek +error +     pc 0x[0-9a-f]{16} +sp 0x[0-9a-f]{16}" "peek's report did not give its registers"
 else
     has "$LOG.first" "${LINE}peek +error +broke a rule: page fault at 0x[0-9a-f]+, reading 0xffffffff80100000: (not allowed|nothing there)$" "peek's report did not say what it did"

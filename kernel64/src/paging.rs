@@ -43,7 +43,7 @@
 //! tests run this against a Vec standing in for physical RAM.
 
 use core::fmt;
-use core::ops::{BitOr, BitOrAssign};
+use core::ops::{BitOr, BitOrAssign, Range};
 
 use crate::memory::addr::{PhysAddr, VirtAddr, BIG_PAGE_SIZE, PAGE_SIZE};
 use crate::memory::frame::FrameAllocator;
@@ -665,6 +665,8 @@ pub enum MapError {
     HugePageInTheWay,
     /// The virtual or physical address is not aligned to the page size.
     Misaligned,
+    /// `mirror`: the source does not map a page of the range.
+    NotMapped,
 }
 
 /// Where page-table frames come from. A trait rather than the frame
@@ -713,6 +715,9 @@ pub struct PageTables {
     /// each top-level entry made in `root` is copied here - and, of the
     /// kernel, only what entering and leaving it needs.
     shadow: Option<PhysAddr>,
+    /// Every mapping made is tagged with the address space, whatever
+    /// its flags ask (K94, AArch64): `set_no_global`.
+    no_global: bool,
 }
 
 impl PageTables {
@@ -732,7 +737,7 @@ impl PageTables {
     /// As for `new`.
     pub unsafe fn new_in(frames: &mut impl FrameSource, offset: u64, format: Format) -> Option<PageTables> {
         let root = frames.allocate_frame()?;
-        let tables = PageTables { root, offset, format, shadow: None };
+        let tables = PageTables { root, offset, format, shadow: None, no_global: false };
         tables.table(root).fill(0);
         Some(tables)
     }
@@ -745,7 +750,7 @@ impl PageTables {
     /// table of which is at `its address + offset`; and as for `new`.
     /// Nothing else may change the tree while this value exists.
     pub unsafe fn adopt(root: PhysAddr, offset: u64, format: Format) -> PageTables {
-        PageTables { root, offset, format, shadow: None }
+        PageTables { root, offset, format, shadow: None, no_global: false }
     }
 
     /// A new address space for a process: an empty lower half, and the
@@ -795,6 +800,52 @@ impl PageTables {
     /// The root for user mode (K94), if there is one.
     pub fn shadow(&self) -> Option<PhysAddr> {
         self.shadow
+    }
+
+    /// From here on no mapping is global, whatever its flags ask (K94's
+    /// AArch64 half). With separate tables the kernel's own tree leaves
+    /// TTBR1 while a program runs, and a global entry would stay in the
+    /// TLB across that switch, the kernel's page reachable as before.
+    /// Not global, each entry is kept under the ASID the CPU had when it
+    /// walked it - the kernel's ASID, never the program's (arch/aarch64/
+    /// split.rs). Before the first mapping: those made earlier keep
+    /// their flags.
+    pub fn set_no_global(&mut self) {
+        self.no_global = true;
+    }
+
+    /// Maps into these tables, page by page, `range` of `source`'s
+    /// addresses: at the same addresses, to the same frames, with
+    /// `flags` (K94's AArch64 half: the trampoline's tables, made of
+    /// pages of the kernel's). Every page of the range must be mapped in
+    /// `source`. Returns how many pages were mapped.
+    pub fn mirror(&mut self, source: &PageTables, range: Range<u64>, flags: Flags, frames: &mut impl FrameSource) -> Result<usize, MapError> {
+        let mut page = range.start & !(PAGE_SIZE - 1);
+        let mut count = 0;
+        while page < range.end {
+            let found = source.translate(VirtAddr::new(page)).ok_or(MapError::NotMapped)?;
+            let frame = PhysAddr::new(found.physical.as_u64() & !(PAGE_SIZE - 1));
+            self.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames)?;
+            page += PAGE_SIZE;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// How many pages (a big page is one) are mapped in `range`: for the
+    /// proof that a tree maps nothing but what it is meant to (K94).
+    pub fn count_mapped(&self, range: Range<u64>) -> usize {
+        let mut count = 0;
+        let mut at = range.start;
+        while let Some(page) = self.next_present(VirtAddr::new(at), VirtAddr::new(range.end)) {
+            count += 1;
+            let size = self.translate(page).map_or(PAGE_SIZE, |found| found.page_size);
+            match (page.as_u64() & !(size - 1)).checked_add(size) {
+                Some(next) if next < range.end => at = next,
+                _ => break,
+            }
+        }
+        count
     }
 
     /// Gives every empty upper-half PML4 slot a (empty) PDPT, so the
@@ -923,6 +974,7 @@ impl PageTables {
             return Err(MapError::Misaligned);
         }
         let user = flags.contains(Flags::USER);
+        let flags = if self.no_global { flags.without(Flags::GLOBAL) } else { flags };
         // The level the page's entry is at.
         let target = match size {
             PageSize::Size2M => 2,
@@ -1443,6 +1495,71 @@ mod tests {
         // a framebuffer: kind 2.
         let screen = Flags::GLOBAL | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH;
         assert_eq!(bits(5, screen), 0x0060_0000_0000_070B);
+    }
+
+    #[test]
+    fn aarch64_tables_with_no_global_pages_tag_every_entry() {
+        // K94: once set, a mapping asked to be global is not (bit 11
+        // set), and its other bits are as they were.
+        let (mut memory, mut tables) = setup_a64(32);
+        let a = VirtAddr::new(0xFFFF_8000_0000_0000);
+        let b = VirtAddr::new(0xFFFF_8000_0000_0000 + PAGE_SIZE);
+        let phys = PhysAddr::new(0x4008_5000);
+        tables.map(a, phys, PageSize::Size4K, Flags::GLOBAL | Flags::NO_EXECUTE, &mut memory).unwrap();
+        tables.set_no_global();
+        tables.map(b, phys, PageSize::Size4K, Flags::GLOBAL | Flags::NO_EXECUTE, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, a) & !0x4008_5000, 0x0060_0000_0000_0783, "a mapping from before keeps its flags");
+        assert_eq!(leaf_bits(&tables, b) & !0x4008_5000, 0x0060_0000_0000_0F83);
+        // A big page too, and the 4 KiB pages it is split into.
+        let big = VirtAddr::new(0xFFFF_8000_4000_0000);
+        tables.map(big, PhysAddr::new(0x8000_0000), PageSize::Size2M, Flags::GLOBAL | Flags::WRITABLE, &mut memory).unwrap();
+        assert_ne!(leaf_bits(&tables, big) & (1 << 11), 0);
+        assert!(tables.split(big, &mut memory).unwrap());
+        assert_ne!(leaf_bits(&tables, VirtAddr::new(big.as_u64() + 5 * PAGE_SIZE)) & (1 << 11), 0);
+        assert!(!tables.translate(big).unwrap().flags.contains(Flags::GLOBAL));
+    }
+
+    #[test]
+    fn a_mirror_maps_only_its_range_to_the_same_frames() {
+        // K94's AArch64 trampoline: a tree with two ranges of the
+        // kernel's pages, and nothing else.
+        let (mut memory, mut kernel) = setup_a64(64);
+        let base = memory.base;
+        let text = 0xFFFF_FFFF_8008_0000u64;
+        for n in 0..8 {
+            let virt = VirtAddr::new(text + n * PAGE_SIZE);
+            kernel.map(virt, PhysAddr::new(0x4008_0000 + n * PAGE_SIZE), PageSize::Size4K, Flags::GLOBAL, &mut memory).unwrap();
+        }
+        // SAFETY: as in setup.
+        let mut part = unsafe { PageTables::new_in(&mut memory, base, Format::AArch64) }.unwrap();
+        part.set_no_global();
+        // Pages 2 and 3 (a range that ends inside page 3), and page 6.
+        let first = text + 2 * PAGE_SIZE..text + 3 * PAGE_SIZE + 8;
+        assert_eq!(part.mirror(&kernel, first, Flags::NONE, &mut memory), Ok(2));
+        // A range that starts inside its page: the whole page.
+        assert_eq!(part.mirror(&kernel, text + 6 * PAGE_SIZE + 0x40..text + 7 * PAGE_SIZE, Flags::NO_EXECUTE, &mut memory), Ok(1));
+        for n in 0..8 {
+            let virt = VirtAddr::new(text + n * PAGE_SIZE + 0x18);
+            let mine = part.translate(virt);
+            if [2, 3, 6].contains(&n) {
+                assert_eq!(mine.map(|t| t.physical), kernel.translate(virt).map(|t| t.physical), "page {n}");
+                assert!(!mine.unwrap().flags.contains(Flags::GLOBAL));
+            } else {
+                assert!(mine.is_none(), "page {n} is mapped");
+            }
+        }
+        assert!(part.translate(VirtAddr::new(text + 6 * PAGE_SIZE)).unwrap().flags.contains(Flags::NO_EXECUTE));
+        // The count over the whole upper half: those three pages.
+        let upper = 0xFFFF_0000_0000_0000..u64::MAX;
+        assert_eq!(part.count_mapped(upper.clone()), 3);
+        assert_eq!(kernel.count_mapped(upper.clone()), 8);
+        assert_eq!(part.count_mapped(text + 3 * PAGE_SIZE..text + 6 * PAGE_SIZE), 1);
+        assert_eq!(part.count_mapped(text + 3 * PAGE_SIZE..text + 6 * PAGE_SIZE + 1), 2);
+        // A big page counts once.
+        kernel.map(VirtAddr::new(0xFFFF_8000_4000_0000), PhysAddr::new(0x8000_0000), PageSize::Size2M, Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(kernel.count_mapped(upper), 9);
+        // A page the source does not map is refused.
+        assert_eq!(part.mirror(&kernel, text + 8 * PAGE_SIZE..text + 9 * PAGE_SIZE, Flags::NONE, &mut memory), Err(MapError::NotMapped));
     }
 
     #[test]

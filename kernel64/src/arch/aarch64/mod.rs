@@ -14,6 +14,7 @@ pub mod pci;
 mod pl011;
 pub mod smp;
 pub mod spec;
+pub mod split;
 pub mod energy;
 pub mod thermal;
 pub mod timer;
@@ -165,6 +166,9 @@ pub fn init_cpu() {
     // SAFETY: called once, from kernel_main, on the only CPU running,
     // before any thread exists.
     unsafe {
+        // Separate tables or not (K94): before the vectors, which are
+        // the trampoline's if so, and before the kernel's tables are made.
+        split::decide();
         vectors::init();
         context::enable_fpu();
         // The debugger's registers unlocked, and off (K262).

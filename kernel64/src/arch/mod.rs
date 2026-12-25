@@ -68,6 +68,9 @@ pub use self::aarch64::{
 
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::halt_masked;
+// Separate tables for programs (K94's AArch64 half): a line of its own.
+#[cfg(target_arch = "aarch64")]
+pub use self::aarch64::split;
 
 #[cfg(all(target_arch = "aarch64", feature = "fault-tests"))]
 pub use self::aarch64::fault_tests;
