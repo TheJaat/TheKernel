@@ -1872,6 +1872,18 @@ pub fn kill(handle: Handle) -> Result<u64, Error> {
     Ok(0)
 }
 
+/// clock(PROCESS_CPU_OF, process) (J122): the CPU time of the process
+/// `handle` names - any handle to it, as for waiting. Its record now
+/// (an exec's next self, which took the time used before over), up to
+/// its threads' last switch or tick; all of it once it has ended.
+pub fn process_cpu(handle: Handle) -> Result<u64, Error> {
+    let target = match me()?.handles.lock().get(handle, Rights(0))? {
+        Object::Process(target) => Arc::clone(target),
+        _ => return Err(Error::WrongType),
+    };
+    Ok(target.now().cpu_ns())
+}
+
 /// signal_send: `signal` to the process `handle` names (with the KILL
 /// right), or to this one.
 pub fn signal(handle: Handle, signal: u64) -> Result<u64, Error> {

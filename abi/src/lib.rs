@@ -245,7 +245,9 @@ pub mod call {
     /// clock(which) - nanoseconds on one of the clocks in `clock`:
     /// since boot, since 1970 (the time of day), or the CPU time the
     /// calling process has used. Read from the CPU's counter, so finer
-    /// than a tick; InvalidArgument for another `which`.
+    /// than a tick; InvalidArgument for another `which`. clock(
+    /// PROCESS_CPU_OF, process) - another process's, by a handle to it
+    /// (J122).
     pub const CLOCK: u64 = 34;
     /// signal_setup(entry, caught, ignored, on_stack) - how this
     /// process takes signals (see `signal`): `entry` is where a caught
@@ -2097,6 +2099,16 @@ pub mod clock {
     /// a moment in which a host stops a virtual CPU counts to the thread
     /// that was on it.
     pub const PROCESS_CPU: u64 = 2;
+    /// The CPU time of the process the call's second word names, a
+    /// handle to it (J122): what clock::PROCESS_CPU would say in it, up
+    /// to its threads' last switch or tick - all it ever used once it
+    /// has ended (an exec's next self's included). Any handle to the
+    /// process will do, as for waiting: whoever may wait for a process
+    /// may know what it used. A parent reads it for a child it has
+    /// waited for, before it lets the handle go: `times`' tms_cutime,
+    /// getrusage's RUSAGE_CHILDREN, wait4's usage. WrongType for a
+    /// handle that is no process.
+    pub const PROCESS_CPU_OF: u64 = 3;
 
     /// CLOCK_SET's third word (ntp-slew-1): the time of day set to the
     /// second word, nanoseconds since 1970 - a jump (K156's, and what a
@@ -2249,6 +2261,12 @@ pub mod startup {
 ///   [descriptor] [READ]       + one handle: a stream to read from
 ///   [descriptor] [WRITE]      + one handle: a stream to write to
 ///   [0]          [MOUNT] [path] + one handle: a directory, mounted
+///   [0]          [MASK] [mask, 2 bytes]   no handle: the file mode mask
+///
+/// A MASK is not a descriptor either: the parent's umask (J122), which
+/// a child starts with as POSIX says - sent only when it is not 022,
+/// what a program that is told none starts with. A child's library
+/// from before it drops the entry, as any kind it does not know.
 ///
 /// A MOUNT is not a descriptor: it is one of the parent's mounts (J62,
 /// a namespace per process: `taaj::files::Files::mounted`), handed down
@@ -2267,6 +2285,7 @@ pub mod descriptors {
     pub const READ: u8 = 2;
     pub const WRITE: u8 = 3;
     pub const MOUNT: u8 = 4;
+    pub const MASK: u8 = 5;
 
     /// One descriptor, as a message says it.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2281,6 +2300,9 @@ pub mod descriptors {
         /// A directory mounted at `path` (from the root) in the
         /// parent's namespace; its channel travels with the message.
         Mount { path: &'a str },
+        /// The parent's file mode mask (umask, J122): the permission
+        /// bits, 0o777 at most. No handle comes with it.
+        Mask { mask: u16 },
     }
 
     impl<'a> Entry<'a> {
@@ -2310,6 +2332,15 @@ pub mod descriptors {
                     out[2..length].copy_from_slice(path.as_bytes());
                     Some(length)
                 }
+                Entry::Mask { mask } => {
+                    if out.len() < 4 {
+                        return None;
+                    }
+                    out[0] = 0;
+                    out[1] = MASK;
+                    out[2..4].copy_from_slice(&mask.to_le_bytes());
+                    Some(4)
+                }
                 Entry::Read { descriptor } | Entry::Write { descriptor } => {
                     if out.len() < 2 {
                         return None;
@@ -2338,6 +2369,10 @@ pub mod descriptors {
                     let path = core::str::from_utf8(rest).ok().filter(|path| path.starts_with('/'))?;
                     Some(Entry::Mount { path })
                 }
+                MASK if descriptor == 0 => {
+                    let mask = u16::from_le_bytes(*<&[u8; 2]>::try_from(rest).ok()?);
+                    (mask <= 0o777).then_some(Entry::Mask { mask })
+                }
                 _ => None,
             }
         }
@@ -2346,14 +2381,14 @@ pub mod descriptors {
             match *self {
                 Entry::File { descriptor, .. } | Entry::Read { descriptor } | Entry::Write { descriptor } => descriptor,
                 // Not a descriptor: 0, which no entry is ever for.
-                Entry::Mount { .. } => 0,
+                Entry::Mount { .. } | Entry::Mask { .. } => 0,
             }
         }
 
-        /// Whether a handle comes with it: every kind has one (a file
-        /// its channel, since J60; a mount its directory's).
+        /// Whether a handle comes with it: every kind but a MASK has one
+        /// (a file its channel, since J60; a mount its directory's).
         pub fn has_handle(&self) -> bool {
-            true
+            !matches!(self, Entry::Mask { .. })
         }
     }
 }
@@ -7247,6 +7282,26 @@ mod tests {
         assert_eq!(Entry::decode(&[3, 9]), None);
         assert_eq!(Entry::decode(&[3, READ, 0]), None);
         assert_eq!(Entry::decode(&[3, FILE, 0, 0]), None);
+    }
+
+    /// J122: the umask goes down with the descriptors - no handle, for
+    /// no descriptor, the permission bits only.
+    #[test]
+    fn a_mask_goes_with_the_descriptors() {
+        use super::descriptors::*;
+        let mask = Entry::Mask { mask: 0o077 };
+        let mut out = [0u8; 8];
+        let n = mask.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], b"\0\x05\x3f\0");
+        assert_eq!(Entry::decode(&out[..n]), Some(mask.clone()));
+        assert!(!mask.has_handle(), "nothing travels with it");
+        assert_eq!(mask.descriptor(), 0);
+        assert_eq!(Entry::decode(&[0, MASK, 0xff, 0x01]), Some(Entry::Mask { mask: 0o777 }));
+        assert_eq!(Entry::decode(&[0, MASK, 0, 0x02]), None, "past the permission bits");
+        assert_eq!(Entry::decode(&[3, MASK, 0x3f, 0]), None, "for no descriptor");
+        assert_eq!(Entry::decode(&[0, MASK, 0x3f]), None, "cut short");
+        assert_eq!(Entry::decode(&[0, MASK, 0x3f, 0, 0]), None, "too long");
+        assert_eq!(mask.encode(&mut [0u8; 3]), None);
     }
 
     #[test]
