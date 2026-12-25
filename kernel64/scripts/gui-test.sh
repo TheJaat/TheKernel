@@ -271,6 +271,18 @@ steps="$steps $(keys 'display theme light') ret next:window,1:,light,theme,on"
 # again, 0.2 s apart; the last is looked at.
 for _ in 1 2 3 4 5 6 7 8; do steps="$steps !screendump,$LOG.light.ppm"; done
 steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
+# Subpixel text (K231, m8-small-1): the display told, every window
+# told (the terminal says it), then grey again.
+steps="$steps $(keys 'display text bgr') ret next:window,1:,subpixel,text,bgr"
+steps="$steps $(keys 'display text grey') ret next:window,1:,subpixel,text,grey"
+# Sticky keys' latches (K127, m8-small-1): shown in the panel and said -
+# Shift let go alone latched, again locked, a third time let go; then
+# off again. Mouse keys' speed set to the fastest and back to X's.
+steps="$steps $(keys 'display sticky on') ret next:sticky,keys,on"
+steps="$steps shift next:sticky,keys:,Shift,latched shift next:sticky,keys:,Shift,locked shift next:sticky,keys:,Shift,off"
+steps="$steps $(keys 'display sticky off') ret next:sticky,keys,off"
+steps="$steps $(keys 'display mousekeys speed 4') ret next:mouse,keys,speed,fastest"
+steps="$steps $(keys 'display mousekeys speed 2') ret next:mouse,keys,speed,normal"
 # xterm's mouse reports (K273): with 1000 set, a click in the terminal
 # is the program's - here the shell's own raw read (`stty raw 2`), which
 # ends when it has the press's and the release's reports. (What it says
@@ -512,6 +524,14 @@ said '\[shell\] a hang-up: HUP.s trap ran' "closing a pane did not run its shell
 said '\[display\] notification: hup in the pane' "the HUP trap's command did not run (stop-1)"
 said '\[term\] window 1: light theme on' "display theme light did not reach the terminal (term-4)"
 said '\[term\] window 1: light theme off' "display theme dark did not reach the terminal (term-4)"
+said '\[display\] subpixel text bgr - told to [1-9][0-9]* windows' "display text bgr did not reach the display (m8-small-1)"
+said '\[term\] window 1: subpixel text bgr' "display text bgr did not reach the terminal (m8-small-1)"
+said '\[term\] window 1: subpixel text grey' "display text grey did not reach the terminal (m8-small-1)"
+said '\[display\] sticky keys: Shift latched' "a Shift let go alone with sticky keys on was not said latched (K127, m8-small-1)"
+said '\[display\] sticky keys: Shift locked' "a Shift let go alone twice was not said locked (K127, m8-small-1)"
+said '\[display\] sticky keys: Shift off' "a locked Shift pressed again was not said let go (K127, m8-small-1)"
+said '\[display\] mouse keys speed fastest' "display mousekeys speed 4 did not reach the display (K127, m8-small-1)"
+said '\[settings\] desktop.access=mousespeed-4' "mouse keys' speed was not kept (K127, m8-small-1)"
 light_cells() {
     python3 -I -c '
 import sys
