@@ -286,6 +286,13 @@ pub unsafe fn load_thread_pointer(value: u64) {
 #[derive(Default)]
 pub struct FpArea;
 
+impl FpArea {
+    /// A thread's (threads.rs): nothing to make here.
+    pub fn new(_uses: bool) -> FpArea {
+        FpArea
+    }
+}
+
 /// Nothing to do here: see `FpArea`.
 pub fn fp_leave(_area: &mut FpArea) {}
 
