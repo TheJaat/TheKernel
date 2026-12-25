@@ -232,10 +232,19 @@ PY
 #   - ann (an administrator) logs in. bob's `edit` is still open: Alt+Tab
 #     to it, Ctrl+O - refused, its session ended; never ann's whole disk
 #     (bob's session's chooser is gone, and the machine's is not asked).
-#   - ann's own `edit` (chooser-admin-1): her session has the machine's
-#     door, so its Ctrl+O goes to the machine's chooser - which starts in
-#     /home/ann, her home (from the session file the log-in wrote: a
-#     starting folder only), not at the top. Escape; Ctrl+Q.
+#   - ann's own session (k279-chooser-1): since then an administrator's
+#     session has its own door and chooser too - the whole disk, from her
+#     home - registered as the display's session 2. In her terminal she
+#     makes two links in her home: `to-docs` to /docs, `dead` to nothing.
+#     Her own `edit`'s Ctrl+O goes to her session's chooser, starting in
+#     /home/ann. `dead`, Enter: it cannot be opened, said in the window,
+#     and the choice goes on (before, the choice ended Failed); Up to
+#     `to-docs` - a link to a folder, shown as one - Enter walks into it,
+#     and `readme`, Enter, opens /docs/readme through the link. Ctrl+Q.
+#   - Then `paint` in her session: Ctrl+S, and the same chooser starts in
+#     the folder last used, /home/ann/to-docs; Enter saves picture.png
+#     there - through the link, so it lands as /docs/picture.png, read
+#     off the disk below (an open in one program, a save in another).
 for dir in home/ann home/bob; do "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null 2>&1; done
 printf "ann's secret\n" > "$LOG.secret"
 printf "bob's own\n" > "$LOG.mine"
@@ -250,8 +259,13 @@ steps="$steps ctrl-o see:[chooser],choice,3,for,window alt-tab next:focus:,windo
 steps="$steps see:[display],session,1,ended $ASK"
 steps="$steps $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal"
 steps="$steps alt-tab next:focus:,window ctrl-o next:[edit],the,chooser:,refused"
-steps="$steps alt-tab next:focus:,window,1, $(keys 'edit &') ret next:[edit],window ctrl-o next:[chooser],choice,1,for,window"
-steps="$steps esc next:[chooser],choice,1:,cancelled ctrl-q next:[edit],quit $(keys 'echo == end ==') ret ~"
+steps="$steps alt-tab next:focus:,window,1, $(keys 'ln -s /docs to-docs') ret ~ $(keys 'ln -s /nothing dead') ret ~"
+steps="$steps $(keys 'edit &') ret next:[edit],window ctrl-o next:[chooser],choice,1,for,window"
+steps="$steps $(keys 'dead') ret next:[chooser],choice,1:,could,not,open up ret next:[chooser],choice,1:,in,/home/ann/to-docs"
+steps="$steps $(keys 'readme') ret next:[edit],opened,readme ctrl-q next:[edit],quit"
+steps="$steps $(keys 'paint &') ret next:[paint],picture.png: ctrl-s next:[chooser],choice,2,for,window ret next:[chooser],choice,2:"
+steps="$steps esc next:[paint],closed: $(keys 'echo == end ==') ret ~"
+"$TFSTOOL" rm "$DISK" docs/picture.png > /dev/null 2>&1
 echo "Booting again with users: bob's choices through his own session's chooser only (log: $LOG.user)..."
 KEYS="$steps" DISK="$DISK" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.user" 150
 tr -d '\r' < "$LOG.user" > "$LOG.user.text"
@@ -285,11 +299,27 @@ user_logged '\[chooser\] its requests ended: done' "bob's chooser did not end wi
 user_logged '^\[login\] user 1000 logged in' "ann did not log in"
 user_logged '\[display\] window [0-9]+ asks for a file: refused, its session ended' "bob's edit's choice after his session's end was not refused"
 user_logged '\[edit\] the chooser: refused' "edit was not told its choice was refused"
-# ann's own choice (chooser-admin-1): the machine's chooser, from her home.
-user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser$' "ann's edit's Ctrl+O did not go to the machine's chooser"
+# ann's own session (k279-chooser-1): its own door and chooser, the
+# whole disk, from her home - never the machine's chooser.
+user_logged "^\[login\] user 1000's session is the display's session 2, with its own file chooser$" "ann's session was not registered with the display (k279-chooser-1)"
+[ "$(grep -aEc '\[chooser\] ready \(for a session, through its files only\)' "$LOG.user.text")" -eq 2 ] || fail "ann's session's chooser did not start ($LOG.user)"
+user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 2$' "ann's edit's Ctrl+O did not go to her session's chooser"
+grep -aEq '\[display\] window [0-9]+ asks for a file to (open|save): passed to the file chooser$' "$LOG.user.text" && fail "a choice in ann's session went to the machine's chooser ($LOG.user)"
 user_logged '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/ann$' "ann's choice did not start in her home"
-[ "$(grep -aEc '\[chooser\] choice [0-9]+: cancelled' "$LOG.user.text")" -eq 2 ] || fail "ann's choice was not cancelled by Escape ($LOG.user)"
-[ "$(grep -aEc '\[chooser\] choice [0-9]+ for window' "$LOG.user.text")" -eq 4 ] \
-    || fail "a chooser was given a choice it should not have: only bob's three and ann's one ($LOG.user)"
+# The walk: a link to nothing said and the choice kept; a link to a
+# folder entered; a file opened through it.
+user_logged '\[chooser\] choice 1: could not open /home/ann/dead: ' "the link to nothing was not refused in the window"
+user_logged '\[chooser\] choice 1: in /home/ann/to-docs$' "the link to a folder was not walked into"
+user_logged '\[chooser\] choice 1: picked /home/ann/to-docs/readme$' "readme was not picked through the link"
+user_logged '\[edit\] opened readme through the chooser: [0-9]+ lines, 23 bytes' "edit did not open /docs/readme through the link"
+# The save in another program, in the folder last used.
+user_logged '\[chooser\] choice 2 for window [0-9]+: save "Save the picture", starting in /home/ann/to-docs$' "paint's save did not start in the folder last used"
+user_logged '\[chooser\] choice 2: /home/ann/to-docs/picture\.png saved' "paint's save through the link was not put in place"
+[ "$(grep -aEc '\[chooser\] choice [0-9]+: cancelled' "$LOG.user.text")" -eq 1 ] || fail "only bob's first choice was to be cancelled by Escape ($LOG.user)"
+[ "$(grep -aEc '\[chooser\] choice [0-9]+ for window' "$LOG.user.text")" -eq 5 ] \
+    || fail "a chooser was given a choice it should not have: only bob's three and ann's two ($LOG.user)"
+"$TFSTOOL" get "$DISK" docs/picture.png > "$LOG.user.png" 2>/dev/null || fail "paint's picture did not land in /docs through ann's link"
+"$TFSTOOL" get "$DISK" docs/picture.png.saving > /dev/null 2>&1 && fail "docs/picture.png.saving was left on the disk"
+head -c 8 "$LOG.user.png" | od -An -tx1 | tr -d ' \n' | grep -q '^89504e470d0a1a0a$' || fail "docs/picture.png is not a PNG ($LOG.user.png)"
 
-echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; a user's session's choices through its own chooser and their view only, its open choice cancelled at its end, its windows' later choices refused; an administrator's choice from their home"
+echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; a user's session's choices through its own chooser and their view only, its open choice cancelled at its end, its windows' later choices refused; an administrator's session's own chooser, the whole disk from their home: a link to nothing refused in the window, a link to a folder walked, a file opened in edit and a picture saved in paint through it"
