@@ -384,12 +384,19 @@ has program '^hello: derived by a proc-macro on TheTaaJ: Point$' "the program us
 [ -n "$CARGO" ] || [ "$(grep -ac '"rustc" exited with code 0$' "$WORK/log")" = 3 ] || fail "rustc did not end with 0 for -vV, the macro and the program"
 has denied 'dlopen failed: .*build-code' "rustc without build-code did not say the macro needs it: $(part denied | grep -a 'error' | head -3)"
 part denied | grep -aq 'linked the unsigned file' && fail "the macro was loaded without build-code"
+# k261-cargo-2: what rustc starts - its linker - is given a namespace of
+# its own without build-code: libc's posix_spawn hands build-code itself
+# to no program (a project's `linker = "./evil"` would get nothing).
+grep -aq '\[registry\] rustc gave ' "$WORK/log" || fail "rustc, holding build-code, started its linker without a namespace of its own: $(grep -a 'gave' "$WORK/log" | head -3)"
+grep -a '\[registry\] rustc gave ' "$WORK/log" | grep -aq 'build-code' && fail "rustc handed build-code to what it started: $(grep -a 'rustc gave' "$WORK/log" | grep -a 'build-code' | head -2)"
 if [ -n "$CARGO" ]; then
     grep -aq 'panicked at' "$WORK/log" && fail "a program panicked: $(grep -a -A1 'panicked at' "$WORK/log" | head -4)"
     has cargo '^cargo 1\.100\.0' "cargo -V did not say 1.100.0"
     # cargo given build-code to carry, by its manifest - under the name
-    # it cannot look up; rustc handed it, the build script not.
-    has cargo '\[registry\] shell gave cargo: .*carried\.build-code=build-code' "the shell did not give cargo build-code to carry: $(part cargo | grep -a 'registry\] shell gave' | head -2)"
+    # it cannot look up, the shell's own (k261-cargo-2: init made it; the
+    # registry makes none from build-code); rustc handed it, the build
+    # script not.
+    has cargo '\[registry\] shell gave cargo: .* carried\.build-code( |$)' "the shell did not give cargo build-code to carry: $(part cargo | grep -a 'registry\] shell gave' | head -2)"
     has cargo 'cargo gave rustc: .*build-code=carried\.build-code' "cargo did not hand build-code to rustc: $(part cargo | grep -a 'cargo gave' | head -3)"
     part cargo | grep -a 'cargo gave build-script' | grep -aq 'build-code' && fail "cargo gave its build script build-code: $(part cargo | grep -a 'cargo gave build-script' | head -2)"
     part cargo | grep -aq 'cargo gave build-script' || fail "cargo started no build script (or not in its own namespace)"

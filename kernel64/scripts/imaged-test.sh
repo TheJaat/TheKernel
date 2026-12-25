@@ -57,15 +57,18 @@
 #                  Rust proc-macros): libunsigned.so is in no package -
 #                  at /target, as a proc-macro cargo built. codeload
 #                  (static, in /bin, signed, its manifest says `uses
-#                  build-code` - as cargo for rustc) starts codecheck
-#                  (linked with libc.so), which loads it by its path;
-#                  liblate.so's copy at /target is refused (a signed
-#                  library's name)
+#                  build-code`) starts codecheck (linked with libc.so),
+#                  which is not given build-code (k261-cargo-2: libc's
+#                  posix_spawn hands build-code itself to no program)
 #   codecarry      a carried name (k261-cargo-1, the user's choice for
-#                  cargo): in /bin, signed, linked with libc.so, its
-#                  manifest says `carries build-code` as cargo's does; with
-#                  codecheck again as /bin/rustc, signed - the one program
-#                  build-code is handed to
+#                  cargo): signed, linked with libc.so, as /bin/cargo -
+#                  cargo's manifest, `carries build-code` (k261-cargo-2:
+#                  no test program's manifest carries it); with codecheck
+#                  again as /bin/rustc, signed - the one program build-code
+#                  is handed to - which loads libunsigned.so by its path
+#                  (liblate.so's copy at /target refused: a signed
+#                  library's name) and then starts /codecheck deny, as
+#                  rustc its linker: not given build-code
 #
 # and MAPLATE, in the environment (a Rust program): PROCESS_MAP_IMAGE
 # refuses every image imaged did not mark - its own start image, a
@@ -91,18 +94,20 @@
 #                  "dlopentest: loaded later right"
 #   with programs maplate
 #                  "maplate: every try refused"
-#   codeload, with programs codeload deny, codecheck deny
-#                  an unsigned library loaded by codecheck with
-#                  build-code; refused (EPERM) without it - and
-#                  imagedask's LoadFile on "imaged" refused by imaged;
-#                  and codecheck typed by name: the shell starts a
+#   codeload deny, with programs codeload deny, codecheck deny
+#                  an unsigned library refused (EPERM) without build-code:
+#                  started by codeload, which holds it and passes it to
+#                  nothing (k261-cargo-2), by codeload with nothing, and
+#                  by name - and imagedask's LoadFile on "imaged" refused
+#                  by imaged; codecheck typed by name: the shell starts a
 #                  dynamic program from imaged's image (no names)
-#   codecarry, echo >> /bin/rustc, codecarry unsigned
-#                  the carrier's own dlopen refused (EPERM); /codecheck,
-#                  which it starts, given no build-code; the signed
-#                  /bin/rustc given it, and loading the library - and
-#                  once /bin/rustc is no longer as /bin/signed says,
-#                  given nothing
+#   cargo, echo >> /bin/rustc, cargo unsigned
+#                  (codecarry as /bin/cargo) the carrier's own dlopen
+#                  refused (EPERM); /codecheck, which it starts, given no
+#                  build-code; the signed /bin/rustc given it, loading the
+#                  library, and its own child (a linker's place) given
+#                  none - and once /bin/rustc is no longer as /bin/signed
+#                  says, given nothing
 #   with programs sh -c dynnice
 #                  dynnice (linked with libc.so) at nice 7 and under 64
 #                  MiB starts itself linked again: the child runs at nice
@@ -240,13 +245,16 @@ put bin/sh "$SH"
 # codeload too (k261-macros-2): its manifest's build-code is given only
 # to a signed program in /bin.
 put bin/codeload "$C_DIR/codeload"
-# codecarry, and codecheck as /bin/rustc (k261-cargo-1): a carried name
-# goes only to the signed program at the one path it is handed to. The
-# list names a program by its file's name: codecheck's copy is "rustc".
-put bin/codecarry "$C_DIR/dynamic/codecarry"
+# codecarry as /bin/cargo, and codecheck as /bin/rustc (k261-cargo-1): a
+# carried name goes only to the signed program at the one path it is
+# handed to. The list names a program by its file's name: the copies are
+# "cargo" and "rustc" - codecarry gets cargo's manifest (k261-cargo-2: no
+# test program's manifest in every shell carries build-code).
+cp "$C_DIR/dynamic/codecarry" "$WORK/cargo"
+put bin/cargo "$WORK/cargo"
 cp "$C_DIR/dynamic/codecheck" "$WORK/rustc"
 put bin/rustc "$WORK/rustc"
-"$PKGTOOL" sign-bin "$WORK/signed" --key "$WORK/trusted.seed" "$SH" "$C_DIR/codeload" "$C_DIR/dynamic/codecarry" "$WORK/rustc" > /dev/null || fail "cannot sign sh, codeload, codecarry and rustc"
+"$PKGTOOL" sign-bin "$WORK/signed" --key "$WORK/trusted.seed" "$SH" "$C_DIR/codeload" "$WORK/cargo" "$WORK/rustc" > /dev/null || fail "cannot sign sh, codeload, cargo and rustc"
 put bin/signed "$WORK/signed"
 put imagedask "$IMAGEDASK"
 put chello "$CHELLO"
@@ -287,8 +295,8 @@ steps="$steps $(keys 'echo == dyntls ==') ret ~ $(keys 'with programs sh -c dynt
 steps="$steps $(keys 'echo == dlopen ==') ret ~ $(keys 'with programs sh -c dlopentest') ret ~~"
 steps="$steps $(keys 'echo == maplate ==') ret ~ $(keys 'with programs maplate') ret ~~"
 steps="$steps $(keys 'echo == nice ==') ret ~ $(keys 'with programs sh -c dynnice') ret ~~"
-steps="$steps $(keys 'echo == code ==') ret ~ $(keys 'codeload') ret ~~ $(keys 'with programs codeload deny') ret ~~ $(keys 'codecheck deny') ret ~~"
-steps="$steps $(keys 'echo == carry ==') ret ~ $(keys 'codecarry') ret ~~ $(keys 'echo changed >> /bin/rustc') ret ~ $(keys 'codecarry unsigned') ret ~~"
+steps="$steps $(keys 'echo == code ==') ret ~ $(keys 'codeload deny') ret ~~ $(keys 'with programs codeload deny') ret ~~ $(keys 'codecheck deny') ret ~~"
+steps="$steps $(keys 'echo == carry ==') ret ~ $(keys 'cargo') ret ~~ $(keys 'echo changed >> /bin/rustc') ret ~ $(keys 'cargo unsigned') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
 steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
@@ -381,28 +389,37 @@ has dlopen 'liblate: its destructor ran' "liblate.so's destructor did not run at
 [ "$(part dlopen | grep -ac 'linked liblate.so for a running process')" -eq 1 ] || fail "liblate.so was linked more than once"
 has maplate '^maplate: a sealed copy it made itself: refused \(AccessDenied\)' "PROCESS_MAP_IMAGE did not refuse a sealed image the process made itself"
 has maplate '^maplate: every try refused' "maplate: $(part maplate | grep -a 'MAPPED\|FAILED' | head -3)"
-# k261-macros-2: build-code. An unsigned library loaded by the program
-# whose manifest says `uses build-code`, its needs from /system/lib; a
-# signed library's name refused; without build-code, EPERM.
-has code '\[imaged\] linked the unsigned file libunsigned.so for a running process, against its 1 images, with \[liblatedep.so\]' "imaged did not link the unsigned libunsigned.so (with liblatedep.so) for codecheck: $(part code | grep -a 'imaged\|code' | head -3)"
-has code '^codecheck: an unsigned library loaded with build-code: 42 from it$' "codecheck did not load the unsigned library with build-code: $(part code | grep -a '^code' | head -3)"
-has code 'refused loading the unsigned liblate.so later: an unsigned library may not take the name of a library in /system/lib' "imaged did not refuse an unsigned file named as a signed library"
+# k261-macros-2: build-code. Without it, EPERM - k261-cargo-2: also for
+# codecheck started by codeload, whose manifest says `uses build-code`:
+# posix_spawn hands build-code itself to no program.
 has code '^codecheck: deny: .*build-code' "codecheck without build-code was not told why"
 has code '^codecheck: without build-code an unsigned library is refused$' "an unsigned library was not refused without build-code: $(part code | grep -a '^code' | head -3)"
 # And codecheck typed by name: the shell starts a dynamic program from
 # imaged's image too (k261-macros-2), as posix_spawn does - unsigned, it
 # has no names, so no build-code.
 has code '^\[init\] started codecheck for the shell' "the shell did not start codecheck, a dynamic program, by name: $(part code | grep -a 'codecheck' | tail -3)"
-[ "$(part code | grep -ac '^codecheck: [0-9]* checks, all passed$')" -eq 3 ] || fail "codecheck did not pass its three runs: $(part code | grep -a 'WRONG\|codeload' | head -3)"
-part code | grep -aq 'linked the unsigned file libunsigned.so.*' && [ "$(part code | grep -ac 'linked the unsigned file')" -eq 1 ] || fail "the unsigned library was linked more than once (or never)"
+[ "$(part code | grep -ac '^codecheck: [0-9]* checks, all passed$')" -eq 3 ] || fail "codecheck did not pass its three runs (codeload's child given build-code?): $(part code | grep -a 'WRONG\|codeload' | head -3)"
+part code | grep -a 'codeload gave codecheck:' | grep -q . || fail "codeload, holding build-code, did not give codecheck a namespace of its own: $(part code | grep -a 'gave' | head -3)"
+part code | grep -a 'codeload gave codecheck:' | grep -aq 'build-code' && fail "codeload handed build-code on: $(part code | grep -a 'codeload gave' | head -2)"
+part code | grep -aq 'linked the unsigned file' && fail "an unsigned library was linked without build-code: $(part code | grep -a 'unsigned file' | head -3)"
 # k261-cargo-1: a carried name. The carrier cannot use it; what it
 # starts gets it only as the signed /bin/rustc - once, the first run: the
-# second /bin/rustc is no longer as /bin/signed says.
+# second /bin/rustc is no longer as /bin/signed says. That rustc loads an
+# unsigned library, its needs from /system/lib; a signed library's name
+# refused; and what it starts - a linker's place - gets no build-code
+# (k261-cargo-2).
+has carry '\[registry\] shell gave cargo: .* carried\.build-code( |$)' "the shell did not give /bin/cargo its carried name as itself: $(part carry | grep -a 'shell gave cargo' | head -2)"
+has carry '\[imaged\] linked the unsigned file libunsigned.so for a running process, against its 1 images, with \[liblatedep.so\]' "imaged did not link the unsigned libunsigned.so (with liblatedep.so) for codecheck: $(part carry | grep -a 'imaged\|code' | head -3)"
+has carry '^codecheck: an unsigned library loaded with build-code: 42 from it$' "codecheck did not load the unsigned library with build-code: $(part carry | grep -a '^code' | head -3)"
+has carry 'refused loading the unsigned liblate.so later: an unsigned library may not take the name of a library in /system/lib' "imaged did not refuse an unsigned file named as a signed library"
+has carry '^codecheck: a program it starts is given no build-code$' "the signed /bin/rustc's child was given build-code: $(part carry | grep -a 'WRONG\|^code' | head -4)"
+part carry | grep -a 'rustc gave codecheck:' | grep -q . || fail "/bin/rustc, holding build-code, did not give its child a namespace of its own: $(part carry | grep -a 'gave' | head -4)"
+part carry | grep -a 'rustc gave codecheck:' | grep -aq 'build-code' && fail "/bin/rustc handed build-code on: $(part carry | grep -a 'rustc gave' | head -2)"
 has carry '^codecarry: carried, not used: .*build-code' "the carrier's own dlopen was not refused for want of build-code: $(part carry | grep -a '^code' | head -3)"
 has carry '^codecarry: build-code handed to the signed /bin/rustc alone$' "build-code was not handed to the signed /bin/rustc alone: $(part carry | grep -a 'WRONG\|^code' | head -4)"
 has carry '^codecarry: an unsigned /bin/rustc is given nothing carried$' "an unsigned /bin/rustc was given build-code: $(part carry | grep -a 'WRONG\|^code' | head -4)"
 [ "$(part carry | grep -ac '^codecarry: all passed$')" -eq 2 ] || fail "codecarry did not pass its two runs: $(part carry | grep -a 'WRONG' | head -3)"
-[ "$(part carry | grep -ac '^codecheck: without build-code an unsigned library is refused$')" -eq 3 ] || fail "codecheck was not refused three times in the carrier's runs"
+[ "$(part carry | grep -ac '^codecheck: without build-code an unsigned library is refused$')" -eq 4 ] || fail "codecheck was not refused four times in the carrier's runs (two by the carrier, one by rustc's child, one as the unsigned /bin/rustc)"
 [ "$(part carry | grep -ac 'linked the unsigned file libunsigned.so')" -eq 1 ] || fail "the carrier's runs linked the unsigned library other than once: $(part carry | grep -a 'unsigned file' | head -3)"
 # A linked program's child, through imaged's image made the spawner's
 # own (libc's `mine`): the spawner's nice and limit, not imaged's.
@@ -423,7 +440,7 @@ part timed | grep -aq '\[imaged\] linked /dchello' && fail "imaged linked dchell
 # The timings are for the journal: printed, not judged.
 part timed | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/imaged-test: /'
 part spawned | grep -aq '\[imaged\] prepared /chello$' && fail "posix_spawn asked imaged about a static program"
-grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate|dynnice|codeload|codecheck|codecarry|rustc)" killed' "$WORK/log" && fail "a program was killed"
+grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate|dynnice|codeload|codecheck|codecarry|cargo|rustc)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -a '\] sh is not signed' "$WORK/log" && fail "sh, in /bin and signed, was refused its manifest (K106)"
 
