@@ -218,7 +218,11 @@ PY
 # third boot its journal proposed; it replaces chooser-session-1's second
 # boot, which played a user by writing /var/session). A second boot of
 # the same disk, now with users: ann's home has a file of hers.
-#   - bob logs in and starts `edit` from his shell - through init
+#   - bob logs in, and Super+L locks the screen (K125, k125-lock-1): its
+#     password is his own now, checked by the log-in - a wrong one is
+#     refused (it said so, after its Argon2id), and after the wait it
+#     earned, his password opens it.
+#   - bob starts `edit` from his shell - through init
 #     (TheJat-WSL's point 1): its window comes through his session's
 #     door, and its Ctrl+O goes to his session's chooser, never the
 #     machine's. Up to the top, "ann", Enter, "secret.txt", Enter: his
@@ -243,6 +247,7 @@ printf "bob's own\n" > "$LOG.mine"
 "$TFSTOOL" put "$DISK" home/bob/mine.txt "$LOG.mine" > /dev/null || fail "cannot put bob's file"
 ASK='next~~:[login],ready'
 steps="$ASK $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal"
+steps="$steps meta_l-l next:screen,is,locked $(keys 'not-his') ctrl-j next~~:password:,wrong !sendkey,shift,1500 $(keys "$BOB") ctrl-j next~~:unlocked"
 steps="$steps $(keys 'edit &') ret see:[edit],window ctrl-o see:[chooser],choice,1,for,window"
 steps="$steps backspace ~ $(keys 'ann') ret ~ $(keys 'secret.txt') ret ~ esc see:[chooser],choice,1:,cancelled"
 steps="$steps ctrl-o see:[chooser],choice,2,for,window $(keys 'mine.txt') ret see:[edit],opened,mine.txt"
@@ -261,6 +266,15 @@ user_logged() { # user_logged PATTERN WHY
 grep -aq '^== end ==$' "$LOG.user.text" || fail "the second boot's steps did not all run ($LOG.user)"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.user.text" && fail "the kernel stopped ($LOG.user)"
 user_logged '^\[login\] user 1001 logged in$' "bob did not log in"
+# k125-lock-1: the lock's password is bob's, checked by the log-in.
+user_logged "^\[login\] user 1001's session: the screen lock opens with their password$" "the log-in did not give the display the lock's check"
+user_logged "\[display\] the lock now opens with the password of the session's user, checked by the log-in" "the display did not take the log-in's check"
+user_logged '\[display\] Super\+L: lock' "Super+L did not lock bob's screen"
+user_logged '^\[login\] the screen lock.s password: wrong$' "a wrong password at the lock was not refused by the log-in"
+user_logged '^\[login\] the screen lock.s password: right$' "bob's password did not open the lock"
+user_logged '\[display\] the system.s screen: unlocked' "the display did not unlock on the log-in's word"
+grep -aEq '(not-his|sesame-bob)' "$LOG.user.text" && fail "a password typed at the lock was logged ($LOG.user)"
+user_logged "\[display\] the log-in's checker closed: its session ended" "the display was not told bob's session ended (k125-lock-1)"
 user_logged "^\[login\] user 1001's session is the display's session 1, with its own file chooser$" "bob's session was not registered with the display"
 user_logged '\[display\] session 1 registered' "the display did not register bob's session"
 user_logged '\[chooser\] ready \(for a session, through its files only\)' "bob's session's chooser did not start"
