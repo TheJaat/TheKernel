@@ -1050,6 +1050,49 @@ pub fn kernel_room() -> bool {
     with_frames(|frames| frames.free_frames() > frames.reserve() / 2)
 }
 
+/// Frames promised to calls that need more than a few at once and have
+/// not finished (k85-half-1, `with_share`).
+static PROMISED: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of the kernel's heap promised likewise (`with_heap_share`).
+static HEAP_PROMISED: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs `work`, which may take up to `need` frames at once - a mapping's
+/// page tables - if they can come from above the half of the reserve
+/// the gate keeps (K85, k85-half-1; `kernel64::memory::share`). None,
+/// before anything is taken, if they cannot: the caller answers
+/// OutOfMemory. A need of a few frames (`share::SMALL`) always runs: the
+/// kept half is for it.
+pub fn with_share<R>(need: usize, work: impl FnOnce() -> R) -> Option<R> {
+    use kernel64::memory::share;
+    if need <= share::SMALL {
+        return Some(work());
+    }
+    let others = PROMISED.fetch_add(need, Ordering::SeqCst);
+    let fits = with_frames(|frames| share::fits(frames.free_frames(), frames.reserve(), others, need));
+    let result = fits.then(work);
+    PROMISED.fetch_sub(need, Ordering::SeqCst);
+    result
+}
+
+/// `with_share` for `work` that makes one block of `bytes` on the
+/// kernel's heap - a memory object's list of pages: its frames as
+/// `with_share` takes them, and room in the heap itself, which is at most
+/// HEAP_MAX - a quarter of it kept for every other call (k85-half-1:
+/// sixteen 4 GiB paged objects, 16 MiB of list each and no memory
+/// charged for them, filled the 256 MiB).
+pub fn with_heap_share<R>(bytes: u64, work: impl FnOnce() -> R) -> Option<R> {
+    use kernel64::memory::share;
+    let need = usize::try_from(bytes).unwrap_or(usize::MAX);
+    if need <= share::SMALL * PAGE_SIZE as usize {
+        return Some(work());
+    }
+    let others = HEAP_PROMISED.fetch_add(need, Ordering::SeqCst);
+    let used = HEAP.state.lock().heap.used();
+    let result = if share::heap_fits(HEAP_MAX as usize, used, others, need) { with_share(share::heap_frames(bytes), work) } else { None };
+    HEAP_PROMISED.fetch_sub(need, Ordering::SeqCst);
+    result
+}
+
 pub fn boot_free_frames() -> u64 {
     BOOT_FREE_FRAMES.load(Ordering::Relaxed)
 }
