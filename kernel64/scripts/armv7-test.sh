@@ -45,6 +45,7 @@ EXPECT='Hello from TheTaaJ!
 [paging] the direct map starts at the RAM'"'"'s base: physical 0x40000000 at 0x80000000, the last frame (0x7ffff000) at 0xbffff000
 [paging] the low half is empty (TTBR0 an empty table)
 [paging] one address mapped to the page at
+[paging] ASIDs: two trees at one address, 8 times each under its own tag, each read its own frame; one tag for both, forgotten between, read each its own; 2 frames given back
 [irq] GICv2:
 [timer] generic timer (virtual): counts at 62500000 Hz, interrupt 27, 100 ticks a second
 [selftest] context switch: there and back with a known value in each of 8 registers, none changed
@@ -101,6 +102,9 @@ CHECK
         return
     fi
     check_bad "$log.text" "$name" || { failed=1; return; }
+    # ASIDs (k175-armv7-2): switches between programs keep the TLB.
+    grep -qE '^\[selftest\] spaces: every TLB tag given back; [1-9][0-9]* switches kept what the TLB held' "$log.text" \
+        || { echo "armv7-test: $name: no switch kept the TLB (ASIDs)"; failed=1; return; }
     # All of the 1 GiB for the frame allocator: the frames from 0 to its
     # end, over 1000 MiB of them free (k175-armv7-2).
     grep -qE '^\[memory\] [0-9]+ frames free of 524288 \(1[0-9]{3} MiB\)' "$log.text" \

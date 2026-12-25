@@ -292,8 +292,9 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
 
 /// LoongArch (K170): no address-space tags yet - every running CPU
 /// forgets the pages (its `forget_everywhere`). i686 (K175) the same,
-/// on its one CPU until k175-5b-2; ARMv7-A (k175-armv7-1) too, no ASIDs
-/// yet, its flush reaching every CPU.
+/// on its one CPU until k175-5b-2. ARMv7-A as AArch64: its flush
+/// (TLBIMVAAIS) reaches every CPU and every ASID (k175-armv7-2), so the
+/// generation need not move.
 #[cfg(any(target_arch = "loongarch64", target_arch = "x86", target_arch = "arm"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);

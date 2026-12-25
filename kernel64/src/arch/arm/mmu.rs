@@ -9,8 +9,9 @@
 //! plus 16 (its entries 2 and 3, the upper 2 GiB), TTBR0 an empty table
 //! until a program's tree takes it (`activate_space`). The image stays
 //! where the linker put it; kernel pages are global (nG clear) and a
-//! program's are not, without ASIDs yet: a change of TTBR0 forgets the
-//! whole TLB.
+//! program's are not. Since k175-armv7-2 each process's tree goes in
+//! TTBR0 with its ASID (spaces.rs's tag, 8 bits), so a switch forgets
+//! nothing but what spaces.rs says is another space's.
 //!
 //! The CPU says what an address translates to (ATS1CPR/ATS1CPW and the
 //! 64-bit PAR, as AArch64's `at`), so the self-test compares paging.rs's
@@ -111,9 +112,22 @@ pub fn map_early_devices(tables: &mut PageTables, frames: &mut FrameAllocator) {
 }
 
 fn set_ttbr0(root: u64) {
-    // SAFETY: TTBR0 written (ASID 0); the caller forgets what the TLB
-    // held of the old tree.
-    unsafe { asm!("mcrr p15, 0, {}, {}, c2", "isb", in(reg) root as u32, in(reg) (root >> 32) as u32, options(nostack, preserves_flags)) };
+    set_ttbr0_tagged(root, 0);
+}
+
+/// TTBR0: `root` under ASID `tag`, in one write (regs::ttbr0).
+fn set_ttbr0_tagged(root: u64, tag: u16) {
+    let value = regs::ttbr0(root, tag);
+    // SAFETY: TTBR0 written; the caller forgets what the TLB held under
+    // the ASID if it was another tree's.
+    unsafe { asm!("mcrr p15, 0, {}, {}, c2", "isb", in(reg) value as u32, in(reg) (value >> 32) as u32, options(nostack, preserves_flags)) };
+}
+
+/// Forgets this CPU's entries under ASID `tag` (TLBIASID): what a
+/// space switched to holds there if the tag was another's.
+fn forget_tag_here(tag: u16) {
+    // SAFETY: drops TLB entries only.
+    unsafe { asm!("mcr p15, 0, {}, c8, c7, 2", "dsb nsh", "isb", in(reg) u32::from(tag & 0xFF), options(nostack, preserves_flags)) };
 }
 
 fn set_ttbr1(root: u64) {
@@ -172,24 +186,35 @@ pub unsafe fn low_half_off() {
 /// `root` must be the kernel's tree.
 pub unsafe fn activate(root: u64) {
     debug_assert_eq!(root, mm::kernel_root());
+    // ASID 0 - an untagged process's too: what it left is forgotten
+    // (AArch64's `tlbi aside1, xzr`). Kernel pages are global.
     set_ttbr0(empty_root());
-    forget_all();
+    forget_tag_here(0);
 }
 
-/// No ASIDs yet: a switch forgets everything.
+/// ASIDs: LPAE's 8 bits are on every ARMv7 CPU with LPAE.
 pub fn tags_on() -> bool {
-    false
+    true
 }
 
-/// A thread's address space: a program's tree in TTBR0, or the empty
-/// table for the kernel's own (whose tree is TTBR1's, always).
+/// A thread's address space: a program's tree in TTBR0 under its ASID
+/// (`tag`), forgetting this CPU's entries under the tag first only when
+/// spaces.rs says they are another space's (`forget`: always for tag 0,
+/// a space past the 255th). The kernel's own threads get the empty
+/// table (`activate`).
 ///
 /// # Safety
-/// `root` must be a program's tree or the kernel's.
-pub unsafe fn activate_space(root: u64, _tag: u16, _forget: bool, _user_root: u64) {
-    let lower = if root == mm::kernel_root() { empty_root() } else { root };
-    set_ttbr0(lower);
-    forget_all();
+/// `root` must be a program's tree.
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
+    if root == mm::kernel_root() {
+        // SAFETY: the caller's promise.
+        unsafe { activate(root) };
+        return;
+    }
+    set_ttbr0_tagged(root, tag);
+    if forget {
+        forget_tag_here(tag);
+    }
 }
 
 /// Separate tables for programs (K94): not on ARMv7.
@@ -197,8 +222,11 @@ pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
     Ok(0)
 }
 
-pub fn forget_tag(_tag: u16) {
-    forget_all();
+/// A tag given back (spaces.rs): every CPU forgets its entries
+/// (TLBIASIDIS), before another process can be given it.
+pub fn forget_tag(tag: u16) {
+    // SAFETY: drops TLB entries only; `dsb ish` waits for every CPU.
+    unsafe { asm!("dsb ishst", "mcr p15, 0, {}, c8, c3, 2", "dsb ish", "isb", in(reg) u32::from(tag & 0xFF), options(nostack, preserves_flags)) };
 }
 
 /// Forgets one page's translation, any ASID, every CPU (TLBIMVAAIS).
@@ -369,6 +397,75 @@ pub fn selftest() {
         "[paging] one address mapped to the page at {:#x}, then to the one at {:#x}: the CPU reads the new page there",
         first.as_u64(),
         second.as_u64()
+    );
+    asid_selftest();
+}
+
+/// ASIDs on this CPU (k175-armv7-2): two programs' trees mapping one
+/// low address to different frames, switched between under their own
+/// tags without forgetting, read the right frame each time; then one
+/// tag for both trees in turn reads right only because the switch
+/// forgets the tag's entries (`forget`), as spaces.rs asks when a tag
+/// has passed to another space - a CPU that keeps entries while the
+/// ASID stays the same would read the first tree's frame. The tags are
+/// the pool's last three, which no process has yet (before init).
+fn asid_selftest() {
+    const LOW: u64 = 0x1000_0000;
+    let [first, second, shared] = [255u16, 254, 253];
+    let were = super::disable_interrupts();
+    let (rounds, frames_used) = mm::with_memory(|kernel, frames| {
+        let a = frames.allocate().expect("no free frame");
+        let b = frames.allocate().expect("no free frame");
+        // SAFETY: fresh frames, through the direct map; new trees for
+        // programs (the kernel's half is TTBR1's, not theirs).
+        let (mut tree_a, mut tree_b) = unsafe {
+            phys_to_virt(a).as_mut_ptr::<u64>().write_volatile(0xA5A5);
+            phys_to_virt(b).as_mut_ptr::<u64>().write_volatile(0xB6B6);
+            (
+                PageTables::new_user(frames, mm::PHYSICAL_OFFSET, kernel).expect("no frame for a tree"),
+                PageTables::new_user(frames, mm::PHYSICAL_OFFSET, kernel).expect("no frame for a tree"),
+            )
+        };
+        let flags = Flags::USER | Flags::NO_EXECUTE;
+        tree_a.map(VirtAddr::new(LOW), a, PageSize::Size4K, flags, frames).expect("mapping");
+        tree_b.map(VirtAddr::new(LOW), b, PageSize::Size4K, flags, frames).expect("mapping");
+        commit_mappings();
+        // SAFETY: LOW is mapped in both trees, readable by the kernel
+        // (no PAN); interrupts are off, so nothing else runs meanwhile.
+        let read = || unsafe { (LOW as *const u64).read_volatile() };
+        let mut rounds = 0;
+        for round in 0..8 {
+            set_ttbr0_tagged(tree_a.root().as_u64(), first);
+            if round == 0 {
+                forget_tag_here(first);
+            }
+            assert_eq!(read(), 0xA5A5, "under ASID {first} the address read another tree's frame");
+            set_ttbr0_tagged(tree_b.root().as_u64(), second);
+            if round == 0 {
+                forget_tag_here(second);
+            }
+            assert_eq!(read(), 0xB6B6, "under ASID {second} the address read another tree's frame");
+            rounds += 1;
+        }
+        set_ttbr0_tagged(tree_a.root().as_u64(), shared);
+        forget_tag_here(shared);
+        assert_eq!(read(), 0xA5A5);
+        set_ttbr0_tagged(tree_b.root().as_u64(), shared);
+        forget_tag_here(shared);
+        assert_eq!(read(), 0xB6B6, "one ASID for two trees: the first tree's entry was kept");
+        set_ttbr0(empty_root());
+        for tag in [first, second, shared] {
+            forget_tag(tag);
+        }
+        tree_a.destroy(frames);
+        tree_b.destroy(frames);
+        frames.free(a);
+        frames.free(b);
+        (rounds, 2)
+    });
+    super::restore_interrupts(were);
+    kprintln!(
+        "[paging] ASIDs: two trees at one address, {rounds} times each under its own tag, each read its own frame; one tag for both, forgotten between, read each its own; {frames_used} frames given back"
     );
 }
 

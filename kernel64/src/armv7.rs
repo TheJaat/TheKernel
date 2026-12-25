@@ -161,6 +161,20 @@ pub mod regs {
     pub const SCTLR_SET: u32 = 1 << 0 | 1 << 2 | 1 << 11 | 1 << 12;
     pub const SCTLR_CLEAR: u32 = 1 << 1 | 1 << 13 | 1 << 28 | 1 << 29 | 1 << 30;
 
+    /// TTBR0 with an ASID (k175-armv7-2): LPAE's 64-bit TTBR0 has the
+    /// ASID in bits 55-48 (TTBCR.A1 clear: TTBR0's names the current
+    /// one), 8 bits of it - spaces.rs's 255 tags and 0. The root's
+    /// address in bits 39-0. One write changes both, so the CPU never
+    /// walks one space's tables under another's ASID.
+    pub const fn ttbr0(root: u64, asid: u16) -> u64 {
+        (root & 0xFF_FFFF_FFFF) | ((asid as u64 & 0xFF) << 48)
+    }
+
+    /// The ASID of a TTBR0 value.
+    pub const fn ttbr0_asid(value: u64) -> u16 {
+        ((value >> 48) & 0xFF) as u16
+    }
+
     /// CPSR's mode field and the modes.
     pub const MODE_MASK: u32 = 0x1F;
     pub const MODE_USER: u32 = 0x10;
@@ -546,6 +560,22 @@ mod tests {
         assert_eq!(directory[0], 0x4000_0701);
         assert_eq!(directory[early::RAM_BLOCKS - 1], 0x4FE0_0701);
         assert!(directory[early::RAM_BLOCKS..].iter().all(|&e| e == 0));
+    }
+
+    #[test]
+    fn ttbr0_holds_the_asid_above_the_root() {
+        use regs::*;
+        assert_eq!(ttbr0(0x4123_4000, 0), 0x4123_4000);
+        assert_eq!(ttbr0(0x4123_4000, 1), 0x0001_0000_4123_4000);
+        assert_eq!(ttbr0(0x4123_4000, 255), 0x00FF_0000_4123_4000);
+        // The high word, as `mcrr` takes it: the ASID in bits 23-16.
+        assert_eq!((ttbr0(0x4123_4000, 0x5A) >> 32) as u32, 0x5A << 16);
+        assert_eq!(ttbr0_asid(ttbr0(0x4123_4000, 200)), 200);
+        // Only 8 bits: spaces.rs's tags are 1 to 255.
+        assert_eq!(ttbr0_asid(ttbr0(0x1000, 0x1FF)), 0xFF);
+        assert!(crate::memory::windows::LOW_MEMORY_32 < 1 << 40);
+        // TTBCR.A1 clear: TTBR0's ASID is the one in use.
+        assert_eq!(TTBCR_SPLIT & 1 << 22, 0);
     }
 
     #[test]
