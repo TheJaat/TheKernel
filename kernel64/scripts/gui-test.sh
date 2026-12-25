@@ -379,6 +379,22 @@ steps="$steps $(keys 'milk') kp_enter $(keys 'eggs') see:[notes],note,3,has,2,li
 [ "$ARCH" = x86_64 ] && X=512 && Y=384
 go $((SKETCH_X + 100)) $((SKETCH_Y + 40)); steps="$steps $MOVES $(click) see:[notes],sketch,pressed,at,x,100,y,40"
 steps="$steps ctrl-s see:[notes],3,notes:,Welcome,/,Ideas,/,shop see:[notes],kept,3,notes !screendump,$LOG.notes.ppm !screendump,$LOG.notes-b.ppm"
+# Copy and paste in C (k275-capi-2): the text view still has the focus
+# (the sketch takes none). Ctrl+A selects note 3's "milk\neggs", which
+# Ctrl+Shift+C hands the display (9 bytes); Shift+Tab three times to the
+# title field (Delete, New, then it), Ctrl+Shift+V there - one line, the
+# line end a space - and Enter: note 4 is "milk eggs". Then the window's
+# own handlers: Shift+Tab four times to the list (from note 4's text),
+# Up to note 3, Ctrl+Shift+C copies its text through the window's COPY
+# handler, Ctrl+Shift+V makes note 5 of it (PASTE), and Ctrl+Shift+X
+# cuts note 5 (CUT: copied, then deleted). Ctrl+S then lists four.
+# Each wait is next: - "copied 9 bytes", "pasted 9 bytes" and "note 3:
+# shop" (in "new note 3: shop") are in the log from earlier steps.
+steps="$steps ctrl-a ctrl-shift-c next:copied,9,bytes,from,window"
+steps="$steps shift-tab shift-tab shift-tab ctrl-shift-v next:pasted,9,bytes,into,window kp_enter next:[notes],new,note,4:,milk,eggs"
+steps="$steps shift-tab shift-tab shift-tab shift-tab up next:[notes],note,3:,shop ctrl-shift-c next:[notes],copied,note,3:,9,bytes"
+steps="$steps ctrl-shift-v next:[notes],pasted,9,bytes,as,note,5 ctrl-shift-x next:[notes],deleted,note,5:,Pasted,5"
+steps="$steps ctrl-s next:[notes],4,notes:,Welcome,/,Ideas,/,shop,/,milk,eggs next:[notes],kept,4,notes"
 steps="$steps esc see:[notes],closed"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
@@ -746,13 +762,25 @@ said '\[display\] menu: [0-9]+ entries, 1 from /system/apps' "the notes package'
 said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
 said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
 said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
-said '\[notes\] libtaajui 1\.0' "notes did not start (K275)"
+said '\[notes\] libtaajui 1\.1' "notes did not start, or not on libtaajui 1.1 (K275)"
 said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
 said '\[notes\] new note 3: shop' "Enter in notes' title field made no note (K275)"
 said '\[notes\] note 3 has 2 lines and 8 chars' "what was typed did not reach notes' text (K275)"
 said '\[notes\] sketch pressed at x 100 y 40' "the press on notes' sketch did not reach it, in its own place (K275)"
 said '\[notes\] 3 notes: Welcome / Ideas / shop' "Ctrl+S did not reach notes' window (K275)"
 said '\[notes\] kept 3 notes' "notes' timer did not run (K275)"
+# Copy and paste (k275-capi-2): the text view's selection copied by the
+# widget itself, pasted into the entry as one line, then the window's
+# COPY, PASTE and CUT handlers (taaj_ui_clipboard_offer_text and
+# _paste_text).
+said '\[display\] copied 9 bytes from window [0-9]+ "notes"' "notes' text view did not answer Ctrl+Shift+C with its selection (k275-capi-2)"
+said '\[notes\] new note 4: milk eggs' "the paste did not reach notes' title field as one line (k275-capi-2)"
+said '\[notes\] copied note 3: 9 bytes' "notes' window COPY handler did not offer the note (k275-capi-2)"
+said '\[notes\] pasted 9 bytes as note 5' "notes' window PASTE handler did not read the paste (k275-capi-2)"
+said '\[notes\] cut note 5: 9 bytes' "notes' window CUT handler did not offer the note (k275-capi-2)"
+said '\[notes\] deleted note 5: Pasted 5' "notes' cut did not take the note out (k275-capi-2)"
+said '\[notes\] 4 notes: Welcome / Ideas / shop / milk eggs' "notes' notes after the copies and pastes are not as made (k275-capi-2)"
+grep -aq '\[notes\] could not copy' "$LOG" && fail "notes: $(grep -a '\[notes\] could not copy' "$LOG" | head -1)"
 said '\[notes\] window closed' "notes' window was not destroyed by Escape (K275)"
 said '\[notes\] closed \(ok\)' "notes did not end cleanly (K275)"
 grep -aq '\[notes\].*FAILED' "$LOG" && fail "notes: $(grep -a '\[notes\].*FAILED' "$LOG" | head -1)"
