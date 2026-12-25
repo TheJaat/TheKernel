@@ -85,7 +85,10 @@ pub mod call {
     pub const HANDLE_CLOSE: u64 = 9;
     /// handle_duplicate(handle, rights) - a second handle to the same
     /// object, with `rights`, which must be a subset of the original's.
-    /// Needs DUPLICATE.
+    /// Needs DUPLICATE. A swap object's copy without READ - its pager's -
+    /// does not keep the object alive (swap-restart-1): the object goes
+    /// with the last handle that can read it and its last mapping, and
+    /// the pager's calls on it then fail with PeerClosed.
     pub const HANDLE_DUPLICATE: u64 = 10;
     /// interrupt_wait(handle) - waits until the interrupt has fired;
     /// returns how many times it did since the last wait. Needs RECEIVE.
@@ -409,8 +412,10 @@ pub mod call {
     /// meeting). Nothing in the list is trusted: see `robust`.
     pub const ROBUST_LIST_SET: u64 = 89;
     /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
-    /// memory is running low: free frames under twice what the kernel
-    /// keeps for itself, before the calls that allocate are refused. A
+    /// memory is running low: free frames under the swap level, where
+    /// the kernel starts sending pages to their pagers (three times what
+    /// it keeps for itself on most machines; twice until swap-stall-1),
+    /// before the calls that allocate are refused. A
     /// program with a cache gives some back. It stays ready while memory
     /// is low (K86, TheTaaJ memory-1).
     pub const MEMORY_PRESSURE: u64 = 52;

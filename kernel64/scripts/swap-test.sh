@@ -74,7 +74,13 @@ has '^pagecheck: [1-9][0-9]* mappings made and read whole while memory was short
 PAGE_KIB=${PAGE_KIB:-4}
 SWAP_PAGES=$((160 * 1024 / PAGE_KIB))
 has "^swapcheck: 160 MiB of swap memory: $SWAP_PAGES pages written and read back in [0-9]+ ticks; every page as written\$" "swap memory was not read back as written"
-# The second, in the background: its line may follow the prompt.
+# The second, in the background: its line may follow the prompt. Ended
+# by memd instead, it is said so, with whom memd ended it for (its line
+# names who waited, swap-restart-1): not the same failure as pages read
+# back wrong.
+if grep -aq '"swapcheck" killed: out of memory' "$LOG.text"; then
+    fail "a swapcheck was ended for want of memory, across the file service's restart (swapd-keep-1): $(grep -a '\[memd\] no memory left' "$LOG.text" | head -1)"
+fi
 [ "$(grep -acE "(^|> )swapcheck: 160 MiB of swap memory: $SWAP_PAGES pages written and read back in [0-9]+ ticks; every page as written\$" "$LOG.text")" -eq 2 ] \
     || fail "swap memory was not read back as written across the file service's restart (swapd-keep-1)"
 has '\[init\] fs ended with code -?[0-9]+ - restarting it' "the file service was not restarted during the second swapcheck"

@@ -53,6 +53,20 @@ pub enum Object {
     IoPorts(Range<u32>),
     /// Physical pages that can be mapped, and shared.
     Memory(Arc<MemoryObject>),
+    /// A swap object's handle without READ: its pager's (swapd's), made
+    /// by HANDLE_DUPLICATE (swap-restart-1). It answers the object's
+    /// asks (MEMORY_SUPPLY, its losses and give-backs) and tells its
+    /// size, while the object lives, but does not keep it alive: with no
+    /// READ it can never show the pages, so they are of use only to the
+    /// handles that can - the program's own and its mappings - and go
+    /// with them. Held strongly, a program's memory outlived it for as
+    /// long as swapd took to read that the program had ended - and swapd,
+    /// one thread, could be waiting on the file service, which was
+    /// waiting for that very memory: memd ended the program and nothing
+    /// came back (aarch64-swap-test in r5-full-1: swapcheck ended with
+    /// 142 MiB, then "no program to end" for five seconds, and the file
+    /// service ended for want of memory).
+    PagerMemory(alloc::sync::Weak<MemoryObject>),
     /// The authority to start programs. Only init has one.
     Launcher,
     /// The authority to say an image was linked by imaged (shlib-8,
@@ -64,7 +78,7 @@ pub enum Object {
     /// are all closed the moment it ends, which breaks it.
     Process(Arc<process::Process>),
     /// Memory running low (K86): ready while free frames are under
-    /// twice the kernel's reserve. Anyone may have one.
+    /// the swap level (`pressure::low`). Anyone may have one.
     Pressure,
     /// The memory manager's (MEMORY_MANAGER, K86). Held, never read: a
     /// manager is there for as long as this is.
@@ -1272,7 +1286,33 @@ pub fn close(handle: Handle) -> Result<u64, Error> {
 
 pub fn duplicate(handle: Handle, rights: u64) -> Result<u64, Error> {
     let rights = u32::try_from(rights).ok().filter(|r| r & !abi::rights::KNOWN == 0).ok_or(Error::InvalidArgument)?;
-    me()?.handles.lock().duplicate(handle, Rights(rights))
+    me()?.handles.lock().duplicate_as(handle, Rights(rights), held_as)
+}
+
+/// What a copy of a handle to `object` with `rights` holds (HANDLE_DUPLICATE):
+/// the object, but for a swap object without READ - its pager's handle,
+/// which holds it weakly (`Object::PagerMemory`, swap-restart-1). Only
+/// swap objects: what else is handed on without READ (a buffer to fill,
+/// say) may be read by the kernel or a device through it, and is not
+/// changed.
+fn held_as(object: &Object, rights: Rights) -> Object {
+    match object {
+        Object::Memory(memory) if !rights.contains(Rights(rights::READ)) && memory.pager().is_some_and(|paged| paged.swap) => {
+            Object::PagerMemory(Arc::downgrade(memory))
+        }
+        other => other.clone(),
+    }
+}
+
+/// The memory object a handle's object is, for the calls a pager makes
+/// on it - a Memory, or a pager's handle while its object lives
+/// (PeerClosed once it has gone: its program and every mapping with it).
+fn pager_side(object: &Object) -> Result<Arc<MemoryObject>, Error> {
+    match object {
+        Object::Memory(object) => Ok(Arc::clone(object)),
+        Object::PagerMemory(object) => object.upgrade().ok_or(Error::PeerClosed),
+        _ => Err(Error::WrongType),
+    }
 }
 
 pub fn interrupt_wait(handle: Handle) -> Result<u64, Error> {
@@ -1983,6 +2023,14 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
     Ok(index as u64)
 }
 
+/// Whether `kernel_send` on `end` would be taken now: the channel's peer
+/// open and its queue not full (swap-stall-1: reclaim looks before it
+/// unmaps a page whose STORE the channel would refuse). A look only:
+/// the queue may fill before the send.
+pub fn kernel_can_send(end: &Object) -> bool {
+    end.channel().is_ok_and(|end| end.shared.state.lock().can_send(end.end).is_ok())
+}
+
 /// Sends a message from the kernel itself, on a channel end it holds.
 pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Result<(), Error> {
     let end = end.channel()?;
@@ -2052,10 +2100,7 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
 
 /// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory.
 pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) -> Result<u64, Error> {
-    let object = match me()?.handles.lock().get(handle, Rights(rights::WRITE))? {
-        Object::Memory(object) => Arc::clone(object),
-        _ => return Err(Error::WrongType),
-    };
+    let object = pager_side(me()?.handles.lock().get(handle, Rights(rights::WRITE))?)?;
     let paged = object.pager().ok_or(Error::InvalidArgument)?;
     let size = kernel64::memory::addr::PAGE_SIZE;
     if offset % size != 0 {
@@ -2267,10 +2312,9 @@ pub fn is_log_ring(handle: Handle) -> Result<bool, Error> {
 }
 
 pub fn memory_size(handle: Handle) -> Result<u64, Error> {
-    match me()?.handles.lock().get(handle, Rights(0))? {
-        Object::Memory(object) => Ok(object.size()),
-        _ => Err(Error::WrongType),
-    }
+    // A pager's handle too (swapd's check of a piece, K208).
+    let object = pager_side(me()?.handles.lock().get(handle, Rights(0))?)?;
+    Ok(object.size())
 }
 
 /// The memory object behind `handle` for MEMORY_READ or MEMORY_WRITE
