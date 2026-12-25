@@ -23,11 +23,25 @@
 #   3. a virtio network card on the PCI bus instead of the e1000
 #      (k225-netdebug-1): the kernel keeps it, through its modern
 #      interface, and the host receives the boot's lines as in 1
-# The gdb stub is not tried: AArch64 has none yet.
+#   4. no PCI card, two virtio network cards in the tree's places
+#      (k225-rest-1): the kernel keeps the first, through virtio-mmio's
+#      version 1 (QEMU's default), init gets the other; as in 1
+#   5. the same with the places' version 2 (force-legacy=false)
+#   6. the gdb-stub kernel (GDB_IMAGE, GDB_ELF; k225-rest-1), its e1000
+#      kept: it waits for gdb on the card's UDP port 6667 (forwarded by
+#      QEMU); a scripted gdb (gdb-client.py, through tools/netdebug.py
+#      --gdb) reads the registers and memory, stops at a breakpoint in
+#      smp::start, writes a register, steps and detaches - and the boot
+#      goes on to the end. The host's gdb is only for x86 unless it is
+#      gdb-multiarch, so the client speaks the protocol itself; with
+#      gdb-multiarch, gdb itself does the same after it (break, step,
+#      registers, memory).
 set -u
 IMAGE=$1
 DISK=$2
 LOG=$3
+GDB_IMAGE=${GDB_IMAGE:-}
+GDB_ELF=${GDB_ELF:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOLS=$(cd "$HERE/../../../tools" && pwd)
 
@@ -47,14 +61,17 @@ boot() {
     shift
     log=$LOG.$name
     rm -f "$log" "$log.host" "$log.ready"
-    python3 -I "$TOOLS/netdebug.py" --port "$PORT" --log "$log.host" --ready "$log.ready" --seconds 600 > /dev/null 2> "$log.host.err" &
+    # HOST_ARGS: more for the host's end (gdb's port, for boot 6).
+    python3 -I "$TOOLS/netdebug.py" --port "$PORT" --log "$log.host" --ready "$log.ready" --seconds 600 ${HOST_ARGS:-} > /dev/null 2> "$log.host.err" &
     host=$!
     waited=0
     until [ -e "$log.ready" ] || [ $waited -gt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
     [ -e "$log.ready" ] || fail "$name: the host's end did not start"
+    # BOOT_IMAGE: another kernel (boot 6's); DEBUG_NET: more for the
+    # kernel's card's network (gdb's forwarded port).
     UNTIL='^\[net\] this machine is' \
-        QEMU_ARGS="-append $LINE -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=debug -device ${DEBUG_CARD:-e1000},netdev=debug -netdev user,id=n0 -device virtio-net-device,netdev=n0 $*" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 60 > "$log.out" 2>&1
+        QEMU_ARGS="-append $LINE -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=debug${DEBUG_NET:+,$DEBUG_NET} -device ${DEBUG_CARD:-e1000},netdev=debug -netdev user,id=n0 -device virtio-net-device,netdev=n0 $*" \
+        "$HERE/aarch64-boot.sh" "${BOOT_IMAGE:-$IMAGE}" "$log" 60 > "$log.out" 2>&1
     sleep 2
     kill $host 2> /dev/null || true
     wait $host 2> /dev/null || true
@@ -118,4 +135,80 @@ host virtio '^\[netdebug\] .* kept by the kernel' "the card's own line did not r
 host virtio '^\[net\] this machine is' "the network service's line did not reach the host"
 early_virtio=$(python3 -I "$HERE/netdebug-early.py" "$LOG.virtio.text" "$LOG.virtio.host.text") || fail "virtio: $early_virtio"
 
-echo "aarch64-netdebug-test: the e1000 kept by the kernel on AArch64's PCI bus, the boot's first lines ($early) and $total kernel lines after received by the host as UDP; not taken on a bridge without dma-coherent; a virtio card kept as well ($early_virtio)"
+# 4 and 5. A virtio card in one of the tree's places (k225-rest-1): no PCI
+# card at all, the kernel's card and init's both virtio-net-device.
+# mmio NAME INTERFACE [QEMU options]
+mmio() {
+    name=$1
+    interface=$2
+    shift 2
+    echo "Booting it again with virtio network cards in the tree's places only, $interface (log: $LOG.$name)..."
+    DEBUG_CARD=virtio-net-device boot "$name" "$@"
+    stopped "$name"
+    serial "$name" '\[netdebug\] 0x[0-9a-f]+ virtio-net \(mmio, '"$interface"'\) kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the virtio-mmio card ($(grep -a '\[netdebug\]' "$LOG.$name.text" | head -1))"
+    kept=$(sed -n 's/^\[netdebug\] \(0x[0-9a-f]*\) virtio-net (mmio.*/\1/p' "$LOG.$name.text" | head -1)
+    serial "$name" "^\\[virtio\\] $kept: kept by the kernel for debugging over the network, not handed to init" "the kept card's place was handed to init all the same"
+    serial "$name" '^\[virtio\] [0-9]+ of [0-9]+ devices handed to init' "the devices were not handed to init"
+    serial "$name" '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the other card"
+    grep -aE '^\[pci\] [0-9a-f:.]+: kept by the kernel' "$LOG.$name.text" && fail "$name: a PCI function was kept"
+    host "$name" '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
+    host "$name" '^\[net\] this machine is' "the network service's line did not reach the host"
+    python3 -I "$HERE/netdebug-early.py" "$LOG.$name.text" "$LOG.$name.host.text" || fail "$name: the boot's first lines"
+}
+early_mmio=$(mmio mmio legacy) || { echo "$early_mmio"; exit 1; }
+echo "$early_mmio"
+early_modern=$(mmio mmio-modern modern -global virtio-mmio.force-legacy=false) || { echo "$early_modern"; exit 1; }
+echo "$early_modern"
+
+# 6. gdb over the network (k225-rest-1).
+if [ -n "$GDB_IMAGE" ]; then
+    [ -f "$GDB_IMAGE" ] && [ -f "$GDB_ELF" ] || fail "no gdb-stub kernel at $GDB_IMAGE ($GDB_ELF)"
+    BREAK=$(nm -C "$GDB_ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::arch::aarch64::smp::start$/\1/p' | head -1)
+    [ -n "$BREAK" ] || fail "no kernel64::arch::aarch64::smp::start in the gdb kernel's symbols"
+    UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    TCP=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    echo "Booting the gdb-stub kernel, gdb over the e1000 (UDP $UDP, gdb's TCP $TCP; log: $LOG.gdb)..."
+    rm -f "$LOG.gdb" "$LOG.gdb.client"
+    # The client waits for the kernel's word, then connects.
+    (
+        waited=0
+        until grep -aq '^\[gdb\] waiting for gdb over the network' "$LOG.gdb" 2> /dev/null || [ $waited -gt 1800 ]; do sleep 0.1; waited=$((waited + 1)); done
+        timeout 150 python3 -I "$HERE/gdb-client.py" "$TCP" "$BREAK" 120 > "$LOG.gdb.client" 2>&1
+    ) &
+    client=$!
+    BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" boot gdb
+    wait $client 2> /dev/null || true
+    stopped gdb
+    serial gdb '^\[gdb\] waiting for gdb over the network' "the kernel did not wait for gdb over the network"
+    grep -aq 'gdb-client: detached' "$LOG.gdb.client" || fail "gdb: the scripted gdb failed: $(grep -a 'FAIL' "$LOG.gdb.client" | head -1) (all: $LOG.gdb.client)"
+    serial gdb '^\[gdb\] going on$' "the kernel did not go on after gdb"
+    serial gdb '^\[net\] this machine is' "the boot did not finish after gdb detached"
+    host gdb '^\[gdb\] going on' "the log after gdb did not reach the host"
+    sed 's/^/  /' "$LOG.gdb.client"
+    if command -v gdb-multiarch > /dev/null; then
+        echo "gdb-multiarch found: the same with gdb itself (log: $LOG.gdbm)..."
+        rm -f "$LOG.gdbm" "$LOG.gdbm.gdb"
+        (
+            waited=0
+            until grep -aq '^\[gdb\] waiting for gdb over the network' "$LOG.gdbm" 2> /dev/null || [ $waited -gt 1800 ]; do sleep 0.1; waited=$((waited + 1)); done
+            timeout 150 gdb-multiarch -batch -nx -ex 'set pagination off' -ex 'set confirm off' -ex 'set remotetimeout 30' \
+                -ex "target remote 127.0.0.1:$TCP" -ex 'info registers pc sp' -ex 'x/2xg $sp' \
+                -ex "break *0x$BREAK" -ex 'continue' -ex 'info registers pc' -ex 'stepi' -ex 'info registers pc' -ex 'bt 3' -ex 'detach' \
+                "$GDB_ELF" > "$LOG.gdbm.gdb" 2>&1
+        ) &
+        client=$!
+        BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" boot gdbm
+        wait $client 2> /dev/null || true
+        grep -aEq "^Breakpoint 1, 0x0*$BREAK in kernel64::arch::aarch64::smp::start" "$LOG.gdbm.gdb" || fail "gdb-multiarch: no stop at the breakpoint ($(tail -3 "$LOG.gdbm.gdb" | tr '\n' ' '))"
+        grep -aEq 'Detaching from program|detached' "$LOG.gdbm.gdb" || fail "gdb-multiarch: did not detach"
+        serial gdbm '^\[gdb\] going on$' "gdb-multiarch: the kernel did not go on"
+        GDB_SAID="; gdb-multiarch itself: break, stepi, registers, memory, detached"
+    else
+        GDB_SAID="; no gdb-multiarch on this host: gdb's protocol by gdb-client.py only"
+    fi
+    GDB_DONE=", and gdb over the e1000: the stub's registers, memory, a breakpoint, a register written, a step, detached, the boot finished${GDB_SAID}"
+else
+    GDB_DONE=", gdb not tried (no GDB_IMAGE)"
+fi
+
+echo "aarch64-netdebug-test: the e1000 kept by the kernel on AArch64's PCI bus, the boot's first lines ($early) and $total kernel lines after received by the host as UDP; not taken on a bridge without dma-coherent; a virtio card kept as well ($early_virtio); a virtio-mmio card kept, version 1 and 2${GDB_DONE}"

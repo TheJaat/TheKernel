@@ -51,7 +51,7 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
 mod netcons;
 mod lastboot;
 mod efi;
@@ -583,6 +583,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     kprintln!();
     let devices = mmio_devices::find(&machine);
     let handed = mmio_devices::hand_out(&devices);
+    // Its network cards, for netcons::start to look at (k225-rest-1).
+    netcons::places(&devices);
     // A PCI Express bus, if the tree has one (K167): its functions go
     // to init as a PC's do.
     if let Some(host) = &machine.pci {
@@ -635,6 +637,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // functions are handed to init.
             netcons::start(machine.command_line.get());
             arch::selftest_interrupts();
+            // A kernel built for gdb (K225, k225-rest-1): it waits for
+            // gdb here, over the card just kept - there is no other wire.
+            #[cfg(feature = "gdb-stub")]
+            arch::gdb::wait_at_boot();
 
             // The other CPUs, if the machine has any: woken, shown to
             // run at the same time, and then left waiting.
@@ -816,6 +822,19 @@ pub(crate) fn start_init(
             Err(error) => kprintln!("framebuffer: could not hand it to init: {error:?}"),
         }
     }
+    // Every device found, the same way (K75): init picks the drivers -
+    // but the network card the kernel keeps for debugging (K225,
+    // k225-rest-1), which is never a driver's.
+    let devices: alloc::vec::Vec<_> = devices
+        .into_iter()
+        .filter(|(info, _)| {
+            let kept = netcons::kept_place(info.registers);
+            if kept {
+                kprintln!("[virtio] {:#x}: kept by the kernel for debugging over the network, not handed to init", info.registers);
+            }
+            !kept
+        })
+        .collect();
     // Every device found, the same way (K75): init picks the drivers.
     let found = devices.len();
     let mut handed = 0;
@@ -1581,6 +1600,12 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         kprintln!("[gdb] the kernel panicked: stopped for gdb");
         // SAFETY: a breakpoint: the exception handler takes it to gdb.
         unsafe { core::arch::asm!("int3") };
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "gdb-stub"))]
+    if arch::gdb::attached() {
+        kprintln!("[gdb] the kernel panicked: stopped for gdb");
+        // SAFETY: a breakpoint: the exception handler takes it to gdb.
+        unsafe { core::arch::asm!("brk #0") };
     }
     // The crash-record test (K188): the machine is reset, so that the
     // next boot - in the same memory - finds these last words.

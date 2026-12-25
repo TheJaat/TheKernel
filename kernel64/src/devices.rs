@@ -101,7 +101,7 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
 /// (k225-netdebug-1): an RTL8139's registers are in BAR 1, a modern
 /// virtio card's wherever its capabilities say, a legacy one's are
 /// ports.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn keep(device: &pci::Device) -> [Option<Bar>; 6] {
     GATE.lock().keep(device.address);
     let mut config = Config;

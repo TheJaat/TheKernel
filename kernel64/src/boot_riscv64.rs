@@ -111,6 +111,8 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     kprintln!();
     let devices = crate::mmio_devices::find(&machine);
     let handed = crate::mmio_devices::hand_out(&devices);
+    // Its network cards, for netcons::start to look at (k225-rest-1).
+    crate::netcons::places(&devices);
     if let Some(host) = &machine.pci {
         kprintln!();
         arch::pci::init(host);
@@ -162,6 +164,11 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             crate::start_clock(machine.riscv.rtc.and_then(arch::goldfish_seconds), "the Goldfish clock", &mut seed);
             arch::enable_interrupts();
             selftest::timer();
+            // The card kept for debugging over the network (K225,
+            // k225-rest-1), as on the other CPUs: after the clock (its
+            // waits) and the IOMMU's tables (its DMA), before the
+            // devices are handed to init.
+            crate::netcons::start(machine.command_line.get());
             arch::selftest_interrupts();
 
             kprintln!();
@@ -192,6 +199,9 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         }
         None => {
             kprintln!("[irq] the device tree describes no PLIC with a context for this hart, or no timer rate: no interrupts, no threads");
+            // No card without the clock: the boot's first lines stop
+            // being kept for one.
+            crate::netcons::start(None);
             false
         }
     };

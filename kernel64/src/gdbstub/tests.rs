@@ -135,3 +135,95 @@ fn the_kernels_move_is_given_to_gdb_for_all_of_it() {
     assert_eq!(offsets(0x4000_0000), b"Text=40000000;Data=40000000;Bss=40000000");
     assert_eq!(offsets(2 << 20), b"Text=200000;Data=200000;Bss=200000");
 }
+
+// AArch64 (k225-rest-1): the same protocol, gdb's aarch64 layout, a
+// four-byte `brk #0` and a target description.
+
+fn ask64(stub: &mut Stub, registers: &mut Aarch64Registers, target: &mut Memory, packet: &str) -> (String, Action) {
+    let (answer, action) = stub.handle(packet.as_bytes(), registers, target);
+    (String::from_utf8(answer).unwrap(), action)
+}
+
+#[test]
+fn aarch64_registers_go_out_and_come_back_in_gdbs_layout() {
+    let (mut stub, mut target) = (Stub::default(), memory());
+    let mut registers = Aarch64Registers { x: [0; 31], sp: 0xffff_0000_0001_0000, pc: 0xffff_ffff_8008_1234, cpsr: 0x3c5 };
+    registers.x[0] = 0x11;
+    registers.x[30] = 0xffff_ffff_8008_0000;
+    let (g, _) = ask64(&mut stub, &mut registers, &mut target, "g");
+    assert_eq!(g.len(), AARCH64_REGISTER_BYTES * 2);
+    assert_eq!(&g[..16], "1100000000000000");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "p1e").0, "00000880ffffffff"); // 30: x30
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "p1f").0, "000001000000ffff"); // 31: sp
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "p20").0, "34120880ffffffff"); // 32: pc
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "p21").0, "c5030000"); // 33: cpsr
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "p22").0, "E14");
+    // G: x1 = 5, the rest as read.
+    let changed = format!("{}0500000000000000{}", &g[..16], &g[32..]);
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, &format!("G{changed}")).0, "OK");
+    assert_eq!((registers.x[0], registers.x[1], registers.pc, registers.cpsr), (0x11, 5, 0xffff_ffff_8008_1234, 0x3c5));
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, &format!("G{}", &g[..g.len() - 2])).0, "E14", "one byte short");
+}
+
+#[test]
+fn one_register_is_written_alone() {
+    let (mut stub, mut target) = (Stub::default(), memory());
+    let mut registers = Aarch64Registers { x: [7; 31], sp: 1, pc: 2, cpsr: 3 };
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "P20=0010080080ffffff").0, "OK");
+    assert_eq!(registers.pc, 0xffff_ff80_0008_1000);
+    assert_eq!((registers.x, registers.sp, registers.cpsr), ([7; 31], 1, 3), "nothing else changed");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "P21=05000000").0, "OK");
+    assert_eq!(registers.cpsr, 5);
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "P21=0500").0, "E14", "too short for the register");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "P22=05000000").0, "E14", "no register 34");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "P20").0, "E14");
+    // x86-64 too: rip is register 16.
+    let mut x86 = Registers::default();
+    assert_eq!(ask(&mut stub, &mut x86, &mut target, "P10=efbeadde00000000").0, "OK");
+    assert_eq!(x86.rip, 0xdead_beef);
+}
+
+#[test]
+fn an_aarch64_breakpoint_is_four_bytes_and_hides_under_them() {
+    let (mut stub, mut registers, mut target) = (Stub::default(), Aarch64Registers::default(), memory());
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "Z0,1004,4").0, "OK");
+    assert_eq!([target.0[&0x1004], target.0[&0x1005], target.0[&0x1006], target.0[&0x1007]], [0x00, 0x00, 0x20, 0xd4]);
+    assert!(stub.is_breakpoint(0x1004) && !stub.is_breakpoint(0x1005));
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "m1000,10").0, "000102030405060708090a0b0c0d0e0f", "gdb sees what it hid");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "m1006,4").0, "06070809", "from the middle of it");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "Z0,100e,4").0, "E14", "runs off the memory");
+    assert_eq!(target.0[&0x100e], 0x0e, "and nothing was written");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "Z0,1008,4").0, "OK");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "z0,1004,4").0, "OK");
+    assert_eq!([target.0[&0x1004], target.0[&0x1007]], [0x04, 0x07]);
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "D"), ("OK".into(), Action::Detach));
+    assert_eq!([target.0[&0x1008], target.0[&0x1009], target.0[&0x100a], target.0[&0x100b]], [0x08, 0x09, 0x0a, 0x0b]);
+    assert!(!stub.is_breakpoint(0x1008));
+}
+
+#[test]
+fn gdb_is_given_aarch64s_registers_described() {
+    let (mut stub, mut registers, mut target) = (Stub::default(), Aarch64Registers::default(), memory());
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "qSupported:xmlRegisters=aarch64").0, "PacketSize=1000;qXfer:features:read+");
+    let xml = AARCH64_XML;
+    assert!(!xml.contains(['$', '#', '}', '*']), "nothing to escape");
+    assert!(xml.contains("org.gnu.gdb.aarch64.core") && xml.matches("<reg ").count() == 34);
+    // Read in pieces, as gdb does.
+    let mut got = String::new();
+    loop {
+        let (answer, _) = ask64(&mut stub, &mut registers, &mut target, &format!("qXfer:features:read:target.xml:{:x},100", got.len()));
+        let (kind, piece) = answer.split_at(1);
+        got.push_str(piece);
+        if kind == "l" {
+            break;
+        }
+        assert_eq!((kind, piece.len()), ("m", 0x100));
+    }
+    assert_eq!(got, xml);
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "qXfer:features:read:target.xml:ffff,10").0, "l", "past the end");
+    assert_eq!(ask64(&mut stub, &mut registers, &mut target, "qXfer:features:read:target.xml:zz").0, "E14");
+    // x86-64 has none: gdb's default is its layout.
+    let mut x86 = Registers::default();
+    assert_eq!(ask(&mut stub, &mut x86, &mut target, "qXfer:features:read:target.xml:0,100").0, "");
+    assert_eq!(ask(&mut stub, &mut x86, &mut target, "qSupported").0, "PacketSize=1000");
+}

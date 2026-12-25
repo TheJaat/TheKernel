@@ -211,14 +211,14 @@ impl Write for Console {
         // must not wait for anything.
         if !STOPPING.load(Ordering::Relaxed) {
             crate::logtap::piece(Writer::Kernel, text.as_bytes());
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
             crate::netcons::log(text.as_bytes());
         } else {
             // Last words: into the crash record the next boot finds (K188).
             crate::logtap::last_words(text.as_bytes());
             // And to the host over the network (K225), the card's lock
             // taken from whoever held it.
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
             crate::netcons::last_words(text.as_bytes());
         }
         // And on the screen - once the kernel has taken it, to stop.
@@ -314,7 +314,7 @@ impl Write for Queued<'_> {
             self.log.write(Writer::Kernel, text.as_bytes(), 0);
         }
         crate::logtap::piece(Writer::Kernel, text.as_bytes());
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
         crate::netcons::log(text.as_bytes());
         Ok(())
     }
@@ -357,7 +357,7 @@ impl Write for Held<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.log.write(Writer::Kernel, text.as_bytes(), self.now);
         crate::logtap::piece(Writer::Kernel, text.as_bytes());
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
         crate::netcons::log(text.as_bytes());
         Ok(())
     }
@@ -370,7 +370,7 @@ struct Ringed;
 impl Write for Ringed {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         crate::logtap::piece(Writer::Kernel, text.as_bytes());
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
         crate::netcons::log(text.as_bytes());
         Ok(())
     }
@@ -501,7 +501,7 @@ pub fn write_later(pid: u64, bytes: &[u8]) {
     // after the lock, to hold it less; a copy into memory is short.)
     crate::logtap::piece(Writer::Program(pid), bytes);
     drop(log);
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
     crate::netcons::log(bytes);
 }
 

@@ -25,7 +25,10 @@
 # short boot for each other card the kernel can keep - the 82574L
 # (QEMU's e1000e), an RTL8139, a modern virtio card and a legacy one -
 # each the machine's only card, each until the host has the card's line
-# and the boot's first lines before it.
+# and the boot's first lines before it. And (k225-rest-1) the 82574L
+# again with a kernel built with netdebug-i219-rings: set up with the
+# I219's rings (e1000::pch::rings), the part of an I219's start QEMU,
+# which has no I219, can run.
 # The Makefile gives KERNEL_SIGN and KERNEL_KEY: the second kernel is
 # signed, as the loader wants under Secure Boot.
 set -eu
@@ -134,7 +137,7 @@ if [ "$MODE" = cards ]; then
     # card NAME QEMU_DEVICE MODEL: the machine's only card, kept by the
     # kernel; the host has its line, and the boot's start before it.
     card() {
-        ISO=boot DEBUG_CARD=$2 HOST_UNTIL='^\[netdebug\] .* kept by the kernel' \
+        ISO=${CARD_ISO:-boot} DEBUG_CARD=$2 HOST_UNTIL='^\[netdebug\] .* kept by the kernel' \
             run "$1" '\[netdebug\] .* kept by the kernel|\[netdebug\] .* not used|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
         grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/$1.log.text" && fail "$1: the kernel stopped"
         serial "$1" '\[netdebug\] [0-9a-f:.]+ '"$3"' kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the $3 ($(grep -a '\[netdebug\]' "$OUT/$1.log.text" | head -1))"
@@ -146,8 +149,11 @@ if [ "$MODE" = cards ]; then
     card rtl8139 rtl8139 RTL8139
     card virtio virtio-net-pci 'virtio-net \(modern\)'
     card legacy virtio-net-pci,disable-modern=on 'virtio-net \(legacy\)'
+    iso i219 netdebug-i219-rings
+    CARD_ISO=i219 card i219-rings e1000e "82574L \\(the I219's rings\\)"
+    rm -rf "$KERNEL_DIR/target/netdebug-i219-rings"
     rm -f "$OUT"/*.iso "$OUT/vars.fd"
-    echo "the log over the network on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card each kept by the kernel, the boot's first lines and the card's own received by the host"
+    echo "the log over the network on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card each kept by the kernel, and the 82574L on the I219's rings; the boot's first lines and the card's own received by the host"
     exit 0
 fi
 

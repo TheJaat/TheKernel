@@ -32,18 +32,20 @@ virtio = { path = "../../virtio" }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 # The font - for the kernel's last words, on the screen (lastwords.rs).
 console = { path = "../../console" }
-# Intel's gigabit cards (K225): the one the kernel keeps for debugging
-# over the network (netcons.rs) - the same crate the e1000 driver uses.
-e1000 = { path = "../../e1000" }
 # A virtio network card kept for debugging (k225-netdebug-1,
 # netcons/vnet.rs): the queues init's driver uses. Only for that card -
 # the devices themselves are still the drivers' (K75).
 virtio = { path = "../../virtio" }
 
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-# The card kept for debugging over the network on AArch64 too
-# (netdebug-aarch64-1): the same crate as a PC's (above).
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))'.dependencies]
+# The card the kernel keeps for debugging over the network (K225,
+# netcons.rs), on every CPU with a PCI bus: Intel's gigabit cards and
+# the I219 (`e1000::pch`, k225-rest-1) - the crate the e1000 and i219
+# drivers use - and Realtek's RTL8111/8168 (`rtl8168`, k225-rest-1), the
+# crate its driver uses. AArch64 since netdebug-aarch64-1, RISC-V since
+# k225-rest-1. Only for that card: the devices are still the drivers'.
 e1000 = { path = "../../e1000" }
+rtl8168 = { path = "../../rtl8168" }
 
 [features]
 # AArch64's bigger pages (K205): the kernel built for a 16 or 64 KiB
@@ -86,6 +88,11 @@ fault-smap = ["fault-tests"]         # read a program's page (K84: needs a CPU w
 # stops for it at its breakpoints, steps and panics. For debugging the
 # kernel on a real PC; never in a normal build (`make gdb64-test`).
 gdb-stub = []
+# A test kernel (netdebug-cards64-test, K225 k225-rest-1): an 82574L kept
+# for debugging over the network is given the I219's rings
+# (e1000::pch::rings), the part of an I219's start QEMU can run. Never in
+# a normal build.
+netdebug-i219-rings = []
 
 # Separate tables for programs (K94) on every CPU, not only those that
 # leak kernel memory (Meltdown): for testing them on one that does not.
