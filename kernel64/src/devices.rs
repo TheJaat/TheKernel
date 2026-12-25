@@ -94,23 +94,25 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
 
 /// The kernel keeps `device` for itself (K225: the network card for
 /// debugging): never handed to init, never a driver's bus master. Its
-/// decoding and bus mastering on, for the kernel's own use; where its
-/// registers are (BAR 0) and how big, if that BAR is memory - the CPU's
-/// address for it: on AArch64 a BAR no firmware placed is placed here,
-/// as for a driver (`size_bars`).
+/// decoding - memory, and ports if it has any - and bus mastering on, for the kernel's
+/// own use, its pin interrupt off (it is polled); its BARs, each as the
+/// CPU reaches it: on AArch64 a BAR no firmware placed is placed here,
+/// as for a driver (`size_bars`). Every BAR, not only BAR 0
+/// (k225-netdebug-1): an RTL8139's registers are in BAR 1, a modern
+/// virtio card's wherever its capabilities say, a legacy one's are
+/// ports.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn keep(device: &pci::Device) -> Option<(u64, u64)> {
+pub fn keep(device: &pci::Device) -> [Option<Bar>; 6] {
     GATE.lock().keep(device.address);
     let mut config = Config;
     let bars = size_bars(&mut config, device);
     BARS.lock().push((device.address, bars));
-    let registers = match bars[0] {
-        Some(Bar::Memory { base, size, .. }) => (base, size),
-        _ => return None,
-    };
+    // Ports decoded only where a port BAR has a place (size_bars gives
+    // None for one it could not place): never at an address nobody gave.
+    let ports = if bars.iter().any(|bar| matches!(bar, Some(Bar::Io { .. }))) { pci::COMMAND_IO } else { 0 };
     let command = pci::command(&mut config, device.address);
-    pci::set_command(&mut config, device.address, command | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
-    Some(registers)
+    pci::set_command(&mut config, device.address, command | ports | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
+    bars
 }
 
 /// The IOMMU is set up and translating, or will not be used: drivers'

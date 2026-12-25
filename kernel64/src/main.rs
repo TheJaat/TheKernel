@@ -692,6 +692,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         }
         None => {
             kprintln!("[irq] the device tree describes no interrupt controller this kernel knows: no interrupts, no threads");
+            // No card without the clock's interrupts: the boot's first
+            // lines stop being kept for one (k225-netdebug-1).
+            netcons::start(None);
             false
         }
     };

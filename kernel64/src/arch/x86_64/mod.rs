@@ -15,7 +15,7 @@ pub mod pci;
 mod pic;
 mod pit;
 pub mod platform;
-mod port;
+pub mod port;
 #[cfg(feature = "gdb-stub")]
 pub mod gdb;
 mod serial;
