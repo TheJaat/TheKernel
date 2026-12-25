@@ -77,7 +77,7 @@ static GATE: kernel64::sync::SpinLock<pci::Gate> = kernel64::sync::SpinLock::new
 /// queues. Until the IOMMU is decided (iommu.rs), no other function's
 /// bus mastering goes on. Returns where its registers (BAR 0) are, if
 /// that BAR is a memory one of at least `size` bytes.
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))] // (an IOMMU kept is RISC-V's only, so far)
+#[cfg_attr(not(any(target_arch = "riscv64", target_arch = "riscv32")), allow(dead_code))] // (an IOMMU kept is RISC-V's only, so far)
 pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
     GATE.lock().keep_iommu(device.address);
     let mut config = Config;

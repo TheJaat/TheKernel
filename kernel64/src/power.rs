@@ -411,7 +411,7 @@ fn firmware_power(_reset: bool) -> Result<u64, abi::Error> {
 /// RISC-V (K169, rv-screen-1): init gets a power handle, kind SBI - the
 /// machine's own switch (SiFive's test device on QEMU's `virt`), else
 /// the SBI's SRST call (arch/riscv64/smp.rs, `system_power`).
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn offer(to_init: &Object) {
     let info = PowerInfo { kind: power::SBI, ..PowerInfo::default() };
     let mut message = b"power".to_vec();
@@ -425,7 +425,7 @@ pub fn offer(to_init: &Object) {
 /// Only returns if nothing switched the machine off: `system_power`
 /// halts this hart then. LoongArch (K170) the same, though nothing
 /// hands out a power handle there yet.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64"))]
 fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
     kprintln!("[sbi] {}", if reset { "reset" } else { "off" });
     crate::console::drain(); // as above

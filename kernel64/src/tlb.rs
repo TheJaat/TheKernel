@@ -240,7 +240,7 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// they have). Every running hart: the kernel's pages are in every
 /// address space. LoongArch (K170) the same: `invtlb` is this CPU's
 /// alone, and its `forget_everywhere` says how far it reaches.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "arm"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "arm"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
@@ -251,7 +251,7 @@ pub fn kernel_unmapped(start: u64, end: u64) {
 /// (spaces.rs). Without ASIDs, every other started hart, every ASID.
 /// The steps and their order are kernel64::riscv64::asid::shootdown's,
 /// host-tested; returns once every hart asked has answered.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
     use crate::arch::mmu;
     use kernel64::smp::CpuSet;

@@ -131,6 +131,20 @@ rustflags = [
     "-C", "link-arg=-Tlinker-armv7.ld",
 ]
 
+# RV32 (K175, k175-rv32-1): `cargo build --target ../../targets/riscv32imac-unknown-none.json`
+# (TheTaaJ's own target: Rust's riscv32imac-unknown-none-elf, but with
+# `max-atomic-width` 64, so that AtomicU64 exists and becomes calls to
+# the kernel's lock-backed __atomic_*_8 - the user's "RV32 with locks").
+# Soft float, as the others. Static: linked where OpenSBI puts it.
+[target.riscv32imac-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-riscv32.ld",
+]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../../Cargo.toml).
 # No unwinding: there is nothing to unwind into. A panic prints and halts.

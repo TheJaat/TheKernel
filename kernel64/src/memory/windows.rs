@@ -26,8 +26,8 @@
 //! ```
 //!
 //! **Low memory only, on 32 bits.** The direct map there covers
-//! physical `ram_base`..`low_memory` (`ram_base` 0 but on ARMv7-A, whose
-//! RAM starts at 1 GiB) and nothing above: a frame above it has no
+//! physical `ram_base`..`low_memory` (`ram_base` 0 but on ARMv7-A and
+//! RV32, below) and nothing above: a frame above it has no
 //! address the kernel can reach it at until temporary mappings exist
 //! (k175-8, "high memory"). So mm.rs hands the frame allocator only the
 //! memory below `low_memory` - `low_part` cuts every range to it - and
@@ -35,6 +35,15 @@
 //! keeps every frame (the page tables' root included, which PAE's CR3
 //! takes in 32 bits) below 4 GiB and below any CPU's MAXPHYADDR. On
 //! 64 bits `low_memory` is None and `low_part` changes nothing.
+//!
+//! **The RAM's base (K175, k175-rv32-1).** The direct map holds
+//! physical `ram_base..`, not `0..`: 0 on the PC, but QEMU `virt`'s RAM
+//! starts at 1 GiB on ARMv7-A and at 2 GiB on RV32 - from 0, ARMv7's low
+//! memory would hold only the RAM's first 256 MiB and RV32's none of it.
+//! `W32_ARM` (k175-armv7-2) is W32 with the direct map starting at
+//! physical 0x4000_0000 (at 0x8000_0000), and `WRV32` with it starting
+//! at physical 0x8000_0000: the RAM at the same virtual address as its
+//! physical one, the physical offset (mm.rs's DIRECT_MAP) 0.
 //!
 //! **High memory (k175-8).** The RAM above low memory goes to the frame
 //! allocator too, as high memory (memory::frame's `set_low_limit`):
@@ -46,7 +55,8 @@
 //! (Linux's kmap_local). A low frame is reached through the direct map
 //! as before, with no mapping at all, and on 64 bits every frame is.
 //! What decides is `reaches`, which (as `low_part`) starts at the RAM's
-//! base: ARMv7's direct map holds 0x4000_0000..0x9000_0000 (W32_ARM).
+//! base: ARMv7's direct map holds 0x4000_0000..0x9000_0000 (W32_ARM),
+//! RV32's 0x8000_0000..0xD000_0000 (WRV32; k175-rv32-2).
 
 use core::ops::Range;
 
@@ -64,14 +74,15 @@ pub const BIG: u64 = 2 * MIB;
 pub struct Windows {
     /// Where the kernel's image is linked (linker.ld and the others).
     pub kernel_window: u64,
-    /// The direct map: physical address p at `direct_map + p`.
+    /// The direct map: physical address p at `direct_map + (p - ram_base)`.
     pub direct_map: u64,
     /// The address space the direct map has, from `direct_map`.
     pub direct_map_size: u64,
     /// The physical address the direct map starts with: physical p at
-    /// `direct_map + (p - ram_base)`. 0 but on ARMv7-A (k175-armv7-2),
-    /// whose RAM on QEMU's `virt` starts at 1 GiB: from 0 the direct
-    /// map's low memory would hold only the RAM's first 256 MiB.
+    /// `direct_map + (p - ram_base)`. 0 but on ARMv7-A (k175-armv7-2)
+    /// and RV32 (k175-rv32-1), whose RAM on QEMU's `virt` starts at 1
+    /// and 2 GiB: from 0 the direct map's low memory would hold only
+    /// ARMv7's first 256 MiB of RAM, and none of RV32's.
     pub ram_base: u64,
     /// Physical memory the frame allocator may be given: from `ram_base`
     /// to below this, or all of it (None). Some only where the direct
@@ -143,12 +154,20 @@ pub const ARM_RAM_BASE: u64 = 0x4000_0000;
 /// gives the frame allocator the rest.
 pub const W32_ARM: Windows = Windows { ram_base: ARM_RAM_BASE, low_memory: Some(ARM_RAM_BASE + LOW_MEMORY_32), ..W32 };
 
+/// RV32's (K175, k175-rv32-1): W32 over QEMU `virt`'s RAM, at 2 GiB -
+/// low memory is physical 0x8000_0000..0xD000_0000, at the same virtual
+/// addresses. The kernel image, loaded at 0x8040_0000, is linked there.
+pub const RAM_BASE_RV32: u64 = 0x8000_0000;
+pub const WRV32: Windows = Windows { ram_base: RAM_BASE_RV32, low_memory: Some(RAM_BASE_RV32 + LOW_MEMORY_32), ..W32 };
+
 #[cfg(target_pointer_width = "64")]
 pub const NATIVE: Windows = W64;
-#[cfg(all(target_pointer_width = "32", not(target_arch = "arm")))]
+#[cfg(all(target_pointer_width = "32", not(target_arch = "arm"), not(target_arch = "riscv32")))]
 pub const NATIVE: Windows = W32;
 #[cfg(all(target_pointer_width = "32", target_arch = "arm"))]
 pub const NATIVE: Windows = W32_ARM;
+#[cfg(target_arch = "riscv32")]
+pub const NATIVE: Windows = WRV32;
 
 impl Windows {
     /// The windows by name, low to high (the image's own window last
@@ -216,7 +235,7 @@ impl Windows {
         }
         let low_fits = match self.low_memory {
             None => true,
-            Some(low) => low >= self.ram_base && low - self.ram_base <= self.direct_map_size && low % BIG == 0 && self.ram_base % BIG == 0,
+            Some(low) => low > self.ram_base && low - self.ram_base <= self.direct_map_size && low % BIG == 0 && self.ram_base % BIG == 0,
         };
         low_fits && self.kernel_window >= half && self.heap_size > 0 && self.stacks_size > 0 && self.mmio_size > 0
     }
@@ -258,7 +277,8 @@ impl Windows {
     pub fn map_direct(&self, tables: &mut PageTables, frames: &mut impl FrameSource, range: Range<u64>, flags: Flags, skip: u64) {
         const STEP: u64 = 2 * 1024 * 1024;
         let Some(range) = self.low_part(range) else { return };
-        let big = PageSize::Size2M.bytes();
+        // The tree's big page: 4 MiB with Sv32 (K175).
+        let big = tables.format().covers(2);
         let end = align_up(range.end, STEP);
         let mut physical = align_down(range.start, STEP);
         while physical < end {
@@ -383,7 +403,7 @@ pub trait SlotMmu {
 impl Windows {
     /// Whether the direct map holds physical address `physical`: all of
     /// memory on 64 bits, low memory on 32 - from `ram_base` (0 but on
-    /// ARMv7-A) to below `low_memory`.
+    /// ARMv7-A and RV32) to below `low_memory`, as `low_part` counts.
     pub const fn reaches(&self, physical: u64) -> bool {
         match self.low_memory {
             None => true,
@@ -425,10 +445,13 @@ impl Windows {
 pub const TEMPORARY_32: Temporary = Temporary::of(&W32, 32, SLOTS_PER_CPU);
 
 const _: () = assert!(TEMPORARY_32.fits(&W32));
+// RV32's and ARMv7's windows are W32's but for the direct map's start:
+// the same slots.
+const _: () = assert!(TEMPORARY_32.fits(&WRV32) && TEMPORARY_32.fits(&W32_ARM));
 
 /// The boot checks' own pages on 32 bits (k175-9): the three pages just
 /// past every CPU's slots - selftest.rs's paging check the first, the
-/// i686 and ARMv7 mmu.rs checks the second, ARMv7's TLB check (smp.rs)
+/// i686, ARMv7 and RV32 mmu.rs checks the second, ARMv7's TLB check (smp.rs)
 /// the third. Never a slot (a check mapping one would map over a frame
 /// a CPU reaches there), and below ARMv7's early device window
 /// (0xFF80_0000), where the window's last page was.
@@ -438,6 +461,7 @@ const _: () = assert!(TEST_PAGES_32 + 3 * PAGE_SIZE <= 0xFF80_0000 && TEST_PAGES
 const _: () = assert!(W64.sound(0xFFFF_8000_0000_0000));
 const _: () = assert!(W32.sound(0x8000_0000));
 const _: () = assert!(W32_ARM.sound(0x8000_0000));
+const _: () = assert!(WRV32.sound(0x8000_0000));
 
 #[cfg(test)]
 mod tests {
@@ -562,6 +586,23 @@ mod tests {
     }
 
     #[test]
+    fn rv32s_direct_map_starts_at_its_ram() {
+        // W32 but for where the direct map's memory starts.
+        assert_eq!(Windows { ram_base: 0, low_memory: Some(LOW_MEMORY_32), ..WRV32 }, W32);
+        assert_eq!((W32.physical_offset(), WRV32.physical_offset(), W64.physical_offset()), (0x8000_0000, 0, 0xFFFF_8000_0000_0000));
+        // virt's -m 1G: all of it low memory; below the RAM, nothing.
+        assert_eq!(WRV32.low_part(0x8000_0000..0xC000_0000), Some(0x8000_0000..0xC000_0000));
+        assert_eq!(WRV32.low_part(0x8000_0000..0x1_8000_0000), Some(0x8000_0000..0xD000_0000), "cut at 1.25 GiB of RAM");
+        assert_eq!(WRV32.low_part(0x1000..0x8000_0000), None, "below the RAM");
+        assert_eq!(WRV32.low_part(0x7FFF_F000..0x8000_1000), Some(0x8000_0000..0x8000_1000));
+        assert_eq!(WRV32.above_low_memory([0x8000_0000..0x1_0000_0000].into_iter()), 0x1_0000_0000 - 0xD000_0000);
+        assert_eq!(WRV32.above_low_memory([0x7000_0000..0x8000_1000].into_iter()), 0x1000_0000, "below the base");
+        assert!(!Windows { ram_base: 0x8010_0000, ..WRV32 }.sound(0x8000_0000), "the base off a big page");
+        assert!(!Windows { low_memory: Some(0x8000_0000), ..WRV32 }.sound(0x8000_0000), "no low memory");
+        assert!(!Windows { low_memory: Some(0xD040_0000), ..WRV32 }.sound(0x8000_0000), "more than the direct map holds");
+    }
+
+    #[test]
     fn armv7s_direct_map_is_mapped_from_the_base() {
         use crate::paging::Format;
         let mut frames = Frames { pages: (0..32).map(|_| Page([0; 512])).collect(), next: 1 };
@@ -577,6 +618,33 @@ mod tests {
         assert_eq!(at(0xBFFF_F000), Some(0x7FFF_F000), "the last of -m 1G");
         assert_eq!(at(0xC000_0000), None, "past the memory");
         assert_eq!(at(0xD000_0000), None, "above low memory not mapped (the heap's window)");
+    }
+
+    #[test]
+    fn rv32s_direct_map_is_its_ram_where_it_is() {
+        use crate::paging::Format;
+        let mut frames = Frames { pages: (0..32).map(|_| Page([0; 512])).collect(), next: 1 };
+        let base = frames.pages.as_ptr() as u64;
+        // SAFETY: every table in `frames`, at its base.
+        let mut tables = unsafe { PageTables::new_in(&mut frames, base, Format::Sv32) }.unwrap();
+        // The image's pages first, at 0x8040_0000 (as mm.rs does), then
+        // virt's 1 GiB with OpenSBI's 256 KiB at its start.
+        let image = 0x8040_0000u64;
+        for virt in (image..image + 0x2_0000).step_by(4096) {
+            tables.map(VirtAddr::new(virt), PhysAddr::new(virt), PageSize::Size4K, Flags::GLOBAL, &mut frames).unwrap();
+        }
+        let flags = Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE;
+        WRV32.map_direct(&mut tables, &mut frames, 0x8000_0000..0xC000_0000, flags, 0);
+        WRV32.map_direct(&mut tables, &mut frames, 0x1000_0000..0x1000_1000, flags, 0);
+        let at = |virt: u64| tables.translate(VirtAddr::new(virt));
+        assert_eq!(at(0x8000_0000).map(|t| (t.physical.as_u64(), t.page_size)), Some((0x8000_0000, 4 << 20)), "a megapage");
+        assert_eq!(at(0xBFFF_FFF8).map(|t| t.physical.as_u64()), Some(0xBFFF_FFF8));
+        let code = at(image + 0x1000).unwrap();
+        assert!(!code.flags.contains(Flags::WRITABLE) && code.page_size == 4096, "the image's page kept");
+        assert_eq!(at(image + 0x2_0000).map(|t| (t.physical.as_u64(), t.page_size)), Some((image + 0x2_0000, 4096)), "around the image");
+        assert_eq!(at(0xC000_0000), None, "past the RAM");
+        assert_eq!(at(0x1000_0000), None, "a device below the RAM is not in the direct map");
+        assert_eq!(at(0x9000_0000), Some(crate::paging::Translation { physical: PhysAddr::new(0x9000_0000), flags: flags | Flags::PRESENT | Flags::HUGE, page_size: 4 << 20 }));
     }
 
     // ---- the direct map with the image inside it (k175-5b-1) ----------
@@ -902,6 +970,39 @@ mod temporary_tests {
         });
         assert_eq!(fake.frame(HIGH_B)[0], 0xB1);
         assert!(fake.quiet());
+    }
+
+    /// RV32 (k175-rv32-2): its direct map is the RAM at its own address,
+    /// from 0x8000_0000 to below 0xD000_0000. `reaches` starts at the RAM's
+    /// base, and a low frame's address is the frame's own; the RAM above
+    /// is high memory, reached through the same slots as W32's.
+    #[test]
+    fn rv32s_low_memory_starts_at_its_ram_base() {
+        let base = RAM_BASE_RV32;
+        let limit = base + LOW_MEMORY_32;
+        assert_eq!(limit, 0xD000_0000);
+        assert!(WRV32.reaches(base) && WRV32.reaches(base + 0x1234_5000) && WRV32.reaches(limit - 1));
+        assert!(!WRV32.reaches(base - 1) && !WRV32.reaches(0) && !WRV32.reaches(0x1000_0000), "below the RAM: not in the direct map");
+        assert!(!WRV32.reaches(limit) && !WRV32.reaches(0xFFFF_F000) && !WRV32.reaches(0x1_3FFF_F000), "above low memory: high");
+        // W32's (the PC's, ARMv7's) unchanged: from 0.
+        assert!(W32.reaches(0) && W32.reaches(LOW_MEMORY_32 - 1) && !W32.reaches(LOW_MEMORY_32));
+        let fake = Fake::new();
+        let low = base + 0x40_0000;
+        assert_eq!(WRV32.with_frame(&T, &fake, low + 8, |virt| virt), low + 8, "a low frame at its own address");
+        assert!(fake.entries.borrow().is_empty() && fake.quiet(), "a slot taken for low memory");
+        // 2 GiB and 3 GiB of RAM: everything from 0xD000_0000 to the end
+        // is high (the last frame of 3 GiB above 4 GiB, Sv32's 34 bits).
+        let high = 0x1_3FFF_F000;
+        fake.set_frame(high, 0x3C);
+        let got = WRV32.with_frame(&T, &fake, high + 4, |virt| {
+            assert_eq!(virt, T.address(0, 0) + 4, "a high frame in CPU 0's first slot");
+            fake.read(virt, 1)
+        });
+        assert_eq!(got, [0x3C]);
+        assert!(fake.quiet());
+        assert_eq!(WRV32.low_part(0x8000_0000..0x1_4000_0000), Some(0x8000_0000..0xD000_0000));
+        assert_eq!(WRV32.above_low_memory([0x8000_0000..0x1_0000_0000].into_iter()), 768 << 20, "2 GiB: 768 MiB high");
+        assert_eq!(WRV32.above_low_memory([0x8000_0000..0x1_4000_0000].into_iter()), 1792 << 20, "3 GiB: 1.75 GiB high");
     }
 
     #[test]

@@ -2671,7 +2671,7 @@ pub fn clock_set(system: Handle, value: u64, how: u64) -> Result<u64, Error> {
     // RISC-V (K169): the Goldfish clock is read at boot, not set yet.
     // LoongArch (K170): its `virt`'s clock (LS7A's RTC) is not read yet.
     // (i686, K175: the PC's CMOS clock, as x86_64's - k175-5b-1.)
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64"))]
     let (rtc, name) = (None::<u64>, "no real-time clock that the kernel sets");
     let moved = nanoseconds as i128 - was as i128;
     kprintln!(

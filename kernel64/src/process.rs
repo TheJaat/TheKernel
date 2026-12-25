@@ -418,7 +418,7 @@ impl Process {
         // with `fence.i` here and the SBI's on the others: a debugger's
         // breakpoint was otherwise not seen by a hart that had already
         // fetched the bytes it replaced.
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
         if write {
             mmu::code_written(core::ptr::null(), bytes.len());
         }
@@ -3254,7 +3254,7 @@ impl Process {
 /// The flags of the leaf that maps `address` in the running process's
 /// tables now, if one does: for a fault on a page that is mapped
 /// (RISC-V's spurious faults, rv-fill-fence-1).
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "riscv64", target_arch = "riscv32")), allow(dead_code))]
 pub fn user_leaf(address: u64) -> Option<Flags> {
     let process = current()?;
     let tables = process.tables.lock();

@@ -27,9 +27,9 @@ use crate::{interrupts, mm, threads};
 mod fpu;
 mod system;
 mod user;
-pub use system::{console_cost, pressure, serial, smp, wakeups};
+pub use system::{console_cost, pressure, serial, shootdown, smp, wakeups};
 pub use user::{debugger, files, ipc, kill, user};
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "arm"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
 pub use user::disk;
 
 /// `selftest=quick` on the kernel's command line (K259): a boot for use,
@@ -271,8 +271,8 @@ fn low_memory_pressure() {
     );
 }
 
-/// High memory with programs in it (K175, k175-8; i686's and, k175-9,
-/// ARMv7's boot with `hmem`): copies of `hmemcheck` started together, 640 MiB each, as many
+/// High memory with programs in it (K175, k175-8; i686's, k175-9's
+/// ARMv7's and k175-rv32-2's RV32's boot with `hmem`): copies of `hmemcheck` started together, 640 MiB each, as many
 /// as the free memory holds with 384 MiB to spare (at least one, at most
 /// 16; `wanted` caps it) - more than the direct map's 1.25 GiB on a
 /// machine with 3 GiB.
@@ -280,7 +280,7 @@ fn low_memory_pressure() {
 /// twice; every one must exit 0, and nothing may be leaked after. How
 /// much was in use at once is the measure: free memory looked at every
 /// 50 ms while they run.
-#[cfg(any(target_arch = "x86", target_arch = "arm"))]
+#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
 pub fn high_memory_programs(wanted: Option<usize>) {
     use crate::{interrupts, process, programs, threads};
     use alloc::vec::Vec;
@@ -312,7 +312,7 @@ pub fn high_memory_programs(wanted: Option<usize>) {
     threads::yield_now();
     assert_eq!(mm::unused_frames(), unused, "hmemcheck's processes leaked frames");
     let peak = (free - lowest) as u64 * page / MIB;
-    // The direct map's low memory: from the RAM's base (ARMv7's 1 GiB).
+    // The direct map's low memory: from the RAM's base (ARMv7's 1 GiB, RV32's 2 GiB).
     let windows = kernel64::memory::windows::NATIVE;
     let low = windows.low_memory.map_or(0, |limit| limit - windows.ram_base) / MIB;
     kprintln!(

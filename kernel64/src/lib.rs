@@ -58,6 +58,7 @@ pub mod regions;
 pub mod robust;
 pub mod slew;
 pub mod riscv64;
+pub mod riscv32;
 pub mod loongarch64;
 pub mod i686;
 pub mod armv7;

@@ -71,7 +71,8 @@ const WINDOWS: Windows = kernel64::memory::windows::NATIVE;
 pub const KERNEL_WINDOW: u64 = WINDOWS.kernel_window;
 pub const DIRECT_MAP: u64 = WINDOWS.direct_map;
 /// What a physical address gains in the direct map: DIRECT_MAP, less
-/// the RAM's base where the map starts at one (ARMv7-A, k175-armv7-2).
+/// the RAM's base where the map starts at one (ARMv7-A, k175-armv7-2;
+/// RV32, whose direct map is its RAM where it is: 0).
 pub const PHYSICAL_OFFSET: u64 = WINDOWS.physical_offset();
 pub const HEAP_START: u64 = WINDOWS.heap;
 /// Kernel thread stacks, one slot each (see KernelStack).
@@ -337,6 +338,9 @@ fn mmu_cpu() -> usize {
 const TEMPORARY: Temporary = kernel64::memory::windows::TEMPORARY_32;
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(kernel64::smp::MAX_CPUS <= TEMPORARY.cpus);
+// Sv32: every slot in one table's first 1024 entries (k175-rv32-2).
+#[cfg(target_arch = "riscv32")]
+const _: () = assert!(TEMPORARY.tables() == 1 && TEMPORARY.pages() <= 1024 && TEMPORARY.base % (4 << 20) == 0);
 
 /// The tables of the slots' entries (physical; low memory), made by
 /// `prepare_temporary` before the switch.
@@ -364,8 +368,22 @@ fn prepare_temporary(tables: &mut PageTables, frames: &mut FrameAllocator) {
     #[cfg(target_arch = "arm")]
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
     let entry = tables.page_entry(PhysAddr::new(0), flags);
-    let sample = PhysAddr::new(0xF_FFFF_F000);
-    assert_eq!(tables.page_entry(sample, flags), entry | sample.as_u64(), "a slot's entry is not its frame's address added in");
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        let sample = PhysAddr::new(0xF_FFFF_F000);
+        assert_eq!(tables.page_entry(sample, flags), entry | sample.as_u64(), "a slot's entry is not its frame's address added in");
+    }
+    // Sv32 (k175-rv32-2): the frame's number goes in at bit 10, as
+    // `riscv32::pte::entry` puts it; 34-bit physical addresses.
+    #[cfg(target_arch = "riscv32")]
+    {
+        let sample = PhysAddr::new(0x3_FFFF_F000);
+        assert_eq!(
+            u64::from(kernel64::riscv32::pte::entry(sample.as_u64(), entry as u32)),
+            tables.page_entry(sample, flags),
+            "a slot's Sv32 entry is not the template with its frame's number in"
+        );
+    }
     SLOT_ENTRY.store(entry, Ordering::Relaxed);
 }
 
@@ -380,6 +398,7 @@ impl SlotMmu for KernelSlots {
     fn depth(&self, cpu: usize) -> &AtomicUsize {
         &SLOT_DEPTH[cpu]
     }
+    #[cfg(not(target_arch = "riscv32"))]
     fn set_entry(&self, virt: u64, frame: Option<u64>) {
         let (table, index) = TEMPORARY.table_and_entry(virt);
         let table = TEMPORARY_TABLES[table].load(Ordering::Relaxed);
@@ -395,6 +414,25 @@ impl SlotMmu for KernelSlots {
         #[cfg(target_arch = "arm")]
         if frame.is_some() {
             mmu::commit_mappings();
+        }
+    }
+    /// Sv32 (k175-rv32-2): four-byte entries, 1024 to a table of 4 MiB.
+    /// The slots' 2 MiB is the first half of one such table (a const
+    /// assert below), so `table_and_entry`'s (0, n) is its entry n. A
+    /// mapping is followed by `sfence.vma` for the page on this hart: the
+    /// privileged specification lets a hart's walk miss a written entry
+    /// until it has fenced (without Svvptc), even one that was invalid.
+    #[cfg(target_arch = "riscv32")]
+    fn set_entry(&self, virt: u64, frame: Option<u64>) {
+        use core::sync::atomic::AtomicU32;
+        let (table, index) = TEMPORARY.table_and_entry(virt);
+        let table = TEMPORARY_TABLES[table].load(Ordering::Relaxed);
+        let value = frame.map_or(0, |frame| kernel64::riscv32::pte::entry(frame, SLOT_ENTRY.load(Ordering::Relaxed) as u32));
+        // SAFETY: as above; one four-byte store, the whole entry.
+        let entry = unsafe { &*(phys_to_virt(PhysAddr::new(table)).as_mut_ptr::<u32>().add(index) as *const AtomicU32) };
+        entry.store(value, Ordering::Release);
+        if frame.is_some() {
+            mmu::flush(virt);
         }
     }
     fn forget_local(&self, virt: u64) {

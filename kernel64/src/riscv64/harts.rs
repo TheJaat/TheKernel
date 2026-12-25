@@ -123,13 +123,23 @@ pub fn plan(listed: &[u64], boot: u64, max: usize) -> Plan {
 
 /// Names `harts` - any order, repeats allowed - in the SBI's form: a
 /// mask and a base, bit n of the mask meaning hart `base + n`. Calls
-/// `each(mask, base)` once per window of 64 ids that holds any of them,
+/// `each(mask, base)` once per window of ids that holds any of them,
 /// from the lowest id up, so a machine whose ids are spread out needs
 /// one call per window, and one whose ids are 0 to 63 needs one.
 ///
+/// A window is as wide as the SBI's `unsigned long`: 64 ids on RV64, 32
+/// on RV32 (K175, k175-rv32-2), where a wider mask would be cut to its
+/// low half by the register and the harts above lost.
+///
 /// (A base of all ones means "every hart" to the SBI; that form is not
 /// used, since the kernel never means the hart it runs on as well.)
-pub fn windows(harts: &[u64], mut each: impl FnMut(u64, u64)) {
+pub fn windows(harts: &[u64], each: impl FnMut(u64, u64)) {
+    windows_of(harts, usize::BITS as u64, each)
+}
+
+/// `windows` with windows of `bits` ids (1 to 64): the host tests give
+/// RV32's 32 here.
+pub fn windows_of(harts: &[u64], bits: u64, mut each: impl FnMut(u64, u64)) {
     let mut from = 0u64;
     loop {
         let Some(base) = harts.iter().copied().filter(|&hart| hart >= from).min() else {
@@ -137,12 +147,12 @@ pub fn windows(harts: &[u64], mut each: impl FnMut(u64, u64)) {
         };
         let mut mask = 0u64;
         for &hart in harts {
-            if hart >= base && hart - base < 64 {
+            if hart >= base && hart - base < bits {
                 mask |= 1 << (hart - base);
             }
         }
         each(mask, base);
-        match base.checked_add(64) {
+        match base.checked_add(bits) {
             Some(next) => from = next,
             None => return,
         }
@@ -291,6 +301,35 @@ mod tests {
             }
         }
         assert_eq!(named, harts);
+    }
+
+    fn all_of(harts: &[u64], bits: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        windows_of(harts, bits, |mask, base| out.push((mask, base)));
+        out
+    }
+
+    #[test]
+    fn hart_masks_of_32_bits() {
+        // RV32 (k175-rv32-2): an SBI mask is 32 bits, so ids 32 apart are
+        // two windows, and no mask has a bit above 31.
+        assert_eq!(all_of(&[1, 3], 32), vec![(0b101, 1)]);
+        assert_eq!(all_of(&[0, 31, 32], 32), vec![(1 | 1 << 31, 0), (1, 32)]);
+        assert_eq!(all_of(&[0, 63], 32), vec![(1, 0), (1, 63)]);
+        assert_eq!(all_of(&[u64::MAX, u64::MAX - 31], 32), vec![(1 | 1 << 31, u64::MAX - 31)]);
+        let harts: Vec<u64> = (0..300).filter(|n| n % 5 == 0 || n % 13 == 4).collect();
+        let mut named = Vec::new();
+        for (mask, base) in all_of(&harts, 32) {
+            assert_eq!(mask >> 32, 0, "a mask wider than RV32's register");
+            for bit in 0..32 {
+                if mask & 1 << bit != 0 {
+                    named.push(base + bit);
+                }
+            }
+        }
+        assert_eq!(named, harts);
+        // 64 is `windows` on the host.
+        assert_eq!(all_of(&[0, 63, 64], 64), all(&[0, 63, 64]));
     }
 
     #[test]
