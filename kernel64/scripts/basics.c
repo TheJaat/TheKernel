@@ -15,13 +15,20 @@
  *                       wait; a blocked signal waits; SIGSEGV caught;
  *                       children ended by a signal, or catching it, or
  *                       by abort, as waitpid tells; a file written,
- *                       fsync'd and read back
+ *                       fsync'd and read back; the umask kept, files and
+ *                       directories made with it, a child given it; a
+ *                       child's processor time told by wait4, times and
+ *                       getrusage (J122)
  *   basics catch        waits for a line, and catches Ctrl+C (SIGINT):
  *                       "basics: caught SIGINT while waiting for a line"
  *   basics date         the date and time, UTC, and the time since boot
  *   basics speed        writes 4 MiB in 64 KiB writes - each one a
  *                       commit, with its two disk flushes - and says how
  *                       fast
+ *   basics mask FILE    says the umask it started with, then makes FILE
+ *                       (open's 0666) and says its mode (J122)
+ *   basics mode FILE    says FILE's mode
+ *   basics spin         uses 200 ms of processor time (J122: `times`)
  *   basics child-*      what the checks start as children */
 
 #include <errno.h>
@@ -34,7 +41,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/times.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -459,8 +469,30 @@ static void on_abort(int signal)
     write(1, "h", 1);
 }
 
+/* Uses `ms` milliseconds of this program's processor time (clock()). */
+static void spin(long ms)
+{
+    clock_t until = clock() + ms * (CLOCKS_PER_SEC / 1000);
+    while (clock() < until)
+        ;
+}
+
 static int child(const char *what)
 {
+    if (strcmp(what, "child-mask") == 0) {
+        /* The mask it started with, and it left as it was. */
+        mode_t mask = umask(0);
+        umask(mask);
+        char said[16];
+        int n = snprintf(said, sizeof said, "r%04o\n", (unsigned)mask);
+        write(1, said, (size_t)n);
+        return 0;
+    }
+    if (strcmp(what, "child-spin") == 0) {
+        write(1, "r", 1);
+        spin(200);
+        return 0;
+    }
     if (strcmp(what, "child-quick") == 0) {
         write(1, "r", 1);
         return 0;
@@ -500,6 +532,97 @@ static void file_checks(void)
     close(fd);
     check(got == (ssize_t)sizeof data && memcmp(data, back_in, sizeof data) == 0, "and read back the same");
     unlink("basics-file");
+}
+
+/* ---- the umask, the children's time (J122) ---- */
+
+/* The permission bits of what is at `path`, or -1. */
+static int mode_of(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? (int)(st.st_mode & 07777) : -1;
+}
+
+static void mask_checks(void)
+{
+    check(umask(077) == 022, "umask: 022 at the start, and the mask before returned");
+    check(umask(077) == 077, "umask: the mask set is kept, not a constant 022");
+    unlink("basics-mask");
+    int fd = open("basics-mask", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    close(fd);
+    check(fd >= 0 && mode_of("basics-mask") == 0600, "a file open makes: 0666 less the mask, 0600");
+    chmod("basics-mask", 0640);
+    fd = open("basics-mask", O_WRONLY | O_CREAT, 0666);
+    close(fd);
+    check(fd >= 0 && mode_of("basics-mask") == 0640, "a file there already keeps its mode under O_CREAT");
+    unlink("basics-mask");
+    fd = open("basics-mask", O_WRONLY | O_CREAT | O_EXCL, 0751);
+    close(fd);
+    check(fd >= 0 && mode_of("basics-mask") == 0700, "O_CREAT|O_EXCL: 0751 less the mask, 0700");
+    unlink("basics-mask");
+    umask(022);
+    fd = open("basics-mask", O_WRONLY | O_CREAT, 0666);
+    close(fd);
+    check(fd >= 0 && mode_of("basics-mask") == 0644, "under 022: 0644, as before");
+    unlink("basics-mask");
+    umask(027);
+    FILE *made = fopen("basics-mask", "w");
+    if (made)
+        fclose(made);
+    check(made && mode_of("basics-mask") == 0640, "fopen's file: 0666 less the mask 027, 0640");
+    unlink("basics-mask");
+    rmdir("basics-dir");
+    check(mkdir("basics-dir", 0777) == 0 && mode_of("basics-dir") == 0750, "a directory mkdir makes: 0777 less the mask, 0750");
+    rmdir("basics-dir");
+    /* A child starts with it: posix_spawn hands it down. */
+    int output = -1;
+    pid_t child = start("child-mask", &output);
+    char said[16] = {0};
+    ssize_t got = child > 0 ? read(output, said, sizeof said - 1) : -1;
+    int status = child > 0 ? finish(child, output) : -1;
+    check(got == 5 && strcmp(said, "0027\n") == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a child starts with its parent's mask (posix_spawn)");
+    umask(022);
+    child = start("child-mask", &output);
+    memset(said, 0, sizeof said);
+    got = child > 0 ? read(output, said, sizeof said - 1) : -1;
+    if (child > 0)
+        finish(child, output);
+    check(got == 5 && strcmp(said, "0022\n") == 0, "and with 022, none handed down: 022");
+}
+
+static long microseconds(struct timeval t)
+{
+    return t.tv_sec * 1000000L + t.tv_usec;
+}
+
+static void children_time_checks(void)
+{
+    struct tms before, after;
+    struct rusage all_before, all_after, used;
+    times(&before);
+    getrusage(RUSAGE_CHILDREN, &all_before);
+    int output = -1;
+    pid_t child = start("child-spin", &output);
+    int status = -1;
+    memset(&used, 0xff, sizeof used);
+    pid_t waited = child > 0 ? wait4(child, &status, 0, &used) : -1;
+    if (output >= 0)
+        close(output);
+    times(&after);
+    getrusage(RUSAGE_CHILDREN, &all_after);
+    long spun = microseconds(used.ru_utime);
+    check(waited == child && WIFEXITED(status) && spun >= 200000 && spun < 60000000 && used.ru_maxrss == 0,
+          "wait4: the child's processor time (it used 200 ms)");
+    long ticks = (long)(after.tms_cutime - before.tms_cutime);
+    long per_second = sysconf(_SC_CLK_TCK);
+    check(ticks >= per_second / 5 && ticks <= spun * per_second / 1000000 + 1, "times: tms_cutime counts the child waited for");
+    long counted = microseconds(all_after.ru_utime) - microseconds(all_before.ru_utime);
+    /* Each a sum in nanoseconds cut to microseconds: one apart at most. */
+    check(counted == spun || counted == spun + 1, "getrusage(RUSAGE_CHILDREN): the same time");
+    struct tms again;
+    times(&again);
+    check(again.tms_cutime == after.tms_cutime, "and counted once: nothing more without another child");
 }
 
 /* ---- basics catch, basics speed ---- */
@@ -578,10 +701,28 @@ int main(int argc, char **argv)
         return date();
     if (argc > 1 && strcmp(argv[1], "speed") == 0)
         return speed();
+    if (argc > 2 && strcmp(argv[1], "mask") == 0) {
+        mode_t mask = umask(0);
+        umask(mask);
+        int fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        close(fd);
+        printf("basics: umask %04o; %s made %04o\n", (unsigned)mask, argv[2], (unsigned)mode_of(argv[2]));
+        return fd < 0;
+    }
+    if (argc > 2 && strcmp(argv[1], "mode") == 0) {
+        printf("basics: %s is %04o\n", argv[2], (unsigned)mode_of(argv[2]));
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "spin") == 0) {
+        spin(200);
+        return 0;
+    }
     clock_checks();
     signal_checks();
     children_checks();
     file_checks();
+    mask_checks();
+    children_time_checks();
     if (failures == 0)
         printf("basics: %d checks, all passed\n", checks);
     else

@@ -109,6 +109,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::MEMORY_RESERVE => process::reserve_memory(args[0], args[1]),
             call::MEMORY_LIMIT => process::memory_limit(args[0]),
             call::MEMORY_USED => process::memory_used(),
+            // Another process's CPU time names it by a handle (J122):
+            // the handle table is ipc's.
+            call::CLOCK if args[0] == abi::clock::PROCESS_CPU_OF => ipc::process_cpu(args[1]),
             call::CLOCK => crate::clock::read(args[0]),
             call::CLOCK_SET => ipc::clock_set(args[0], args[1], args[2]),
             call::SIGNAL_SETUP => process::signal_setup(args[0], args[1], args[2], args[3]),
