@@ -296,6 +296,24 @@ pub mod leaf {
     }
 }
 
+/// The primary instruction cache's line and whole size in bytes, from
+/// Config1 (CP0 16, select 1): IL (bits 21-19) the line, 2 << IL bytes,
+/// 0 for no cache; IS (24-22) the sets a way, 64 << IS (7: 32); IA
+/// (18-16) the ways, IA + 1. None without an instruction cache. What an
+/// index operation must step over to reach every set of every way
+/// (ports-64-jit-1: `mmu::instruction_cache_dropped`).
+pub const fn instruction_cache(config1: u32) -> Option<(u64, u64)> {
+    let il = (config1 >> 19) & 7;
+    if il == 0 {
+        return None;
+    }
+    let line = 2u64 << il;
+    let is = (config1 >> 22) & 7;
+    let sets = if is == 7 { 32 } else { 64u64 << is };
+    let ways = ((config1 >> 16) & 7) as u64 + 1;
+    Some((line, line * sets * ways))
+}
+
 /// EntryHi's region bits (R, 63-62) for an address: 0 xuseg, 3 xkseg -
 /// which root the refill walks.
 pub const fn is_kernel_mapped(address: u64) -> bool {
@@ -803,6 +821,18 @@ mod tests {
         assert_eq!(cpu_number(context_for(5) | 0x7F_FFF0), 5, "BadVPN2, the CPU's half, does not change it");
         assert_eq!(cpu_number(context_for(255)), 255);
         assert_eq!(cpu_number(0), 0);
+    }
+
+    /// Config1's instruction cache (ports-64-jit-1): Loongson-3A's 64 KiB,
+    /// four ways of 512 sets of 32-byte lines (IS 3, IL 4, IA 3); IS 7
+    /// is 32 sets; IL 0 is no cache, whatever the rest says.
+    #[test]
+    fn config1_gives_the_instruction_cache() {
+        assert_eq!(instruction_cache(3 << 22 | 4 << 19 | 3 << 16), Some((32, 64 << 10)));
+        assert_eq!(instruction_cache(7 << 22 | 1 << 19), Some((4, 4 * 32)), "IS 7: 32 sets; IA 0: one way");
+        assert_eq!(instruction_cache(5 << 22 | 2 << 16), None, "IL 0: no instruction cache");
+        assert_eq!(instruction_cache(0xFFFF_FFFF & !(7 << 19)), None);
+        assert_eq!(instruction_cache(2 << 22 | 5 << 19 | 1 << 16 | 0x8000_0000), Some((64, 64 * 256 * 2)), "the bits around are not read");
     }
 
     #[test]

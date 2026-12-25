@@ -16,7 +16,11 @@
 //!   - `forget_on`: its FORGET bit, with the pages in `REQUEST` - each
 //!     CPU's TLB is its own (`tlbwi`), so a mapping taken away is
 //!     forgotten on every CPU that may hold it, and the asker waits for
-//!     each to answer before the frames go back.
+//!     each to answer before the frames go back;
+//!   - `code_on_others` (ports-64-jit-1): its CODE bit - `synci`
+//!     reaches only its own CPU's instruction cache, so after code is
+//!     made at run time each other CPU drops its whole instruction cache,
+//!     and the asker waits for each answer.
 //!
 //! The registers' order: QEMU wires each CPU's interrupt to the IPI
 //! registers in the reverse of its mailboxes' (loongson.rs,
@@ -239,6 +243,9 @@ static REQUEST: Request = Request { start: AtomicU64::new(0), end: AtomicU64::ne
 static ASKING: SpinLock<()> = SpinLock::new(());
 /// Requests answered, for the report.
 pub static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+/// CODE requests answered (ports-64-jit-1): calls that made code, times
+/// the other CPUs that dropped their instruction caches.
+pub static CODE_SYNCED: AtomicU64 = AtomicU64::new(0);
 
 /// The CPUs in `cpus` but this one forget `start..end` - under `asid`,
 /// or every ASID (None); returns once each has. This CPU's own part is
@@ -246,6 +253,19 @@ pub static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 /// or for the answers - it answers what is asked of it, so two CPUs
 /// asking each other at once do not wait for ever.
 pub fn forget_on(cpus: CpuSet, start: u64, end: u64, asid: Option<u16>) {
+    ask(ipi::FORGET, cpus, start, end, asid);
+}
+
+/// Every other CPU running drops its whole instruction cache
+/// (`mmu::instruction_cache_dropped`); returns once each has. As
+/// `forget_on`, it answers what is asked of it while it waits.
+pub fn code_on_others() {
+    ask(ipi::CODE, CpuSet::ALL, 0, 0, None);
+}
+
+/// A request (`what`: FORGET or CODE) to the CPUs in `cpus` but this
+/// one, answered by each before this returns.
+fn ask(what: u32, cpus: CpuSet, start: u64, end: u64, asid: Option<u16>) {
     if !loongson::on() || others_in(cpus).next().is_none() {
         return;
     }
@@ -262,7 +282,7 @@ pub fn forget_on(cpus: CpuSet, start: u64, end: u64, asid: Option<u16>) {
     REQUEST.asid.store(asid.map_or(0, |tag| u64::from(tag) + 1), Ordering::Relaxed);
     REQUEST.waiting.store(others_in(cpus).count(), Ordering::Release);
     for cpu in others_in(cpus) {
-        loongson::ipi_send(cpu, ipi::FORGET);
+        loongson::ipi_send(cpu, what);
     }
     let mut spins = 0u64;
     while REQUEST.waiting.load(Ordering::Acquire) != 0 {
@@ -270,22 +290,25 @@ pub fn forget_on(cpus: CpuSet, start: u64, end: u64, asid: Option<u16>) {
         core::hint::spin_loop();
         spins += 1;
         if spins == 200_000_000 {
-            kprintln!("[smp] {} CPU(s) have not answered a TLB request in a long while: still waiting", REQUEST.waiting.load(Ordering::Acquire));
+            kprintln!("[smp] {} CPU(s) have not answered a request (TLB or code) in a long while: still waiting", REQUEST.waiting.load(Ordering::Acquire));
         }
     }
     drop(guard);
     super::restore_interrupts(were_enabled);
 }
 
-/// While waiting with interrupts off: a FORGET asked of this CPU is
-/// answered now; the other bits are set again in its own register, so
-/// their interrupt comes once interrupts are on again.
+/// While waiting with interrupts off: a FORGET or CODE asked of this
+/// CPU is answered now; the other bits are set again in its own
+/// register, so their interrupt comes once interrupts are on again.
 fn answer_pending() {
     let bits = loongson::ipi_take();
     if bits & ipi::FORGET != 0 {
         answer_forget();
     }
-    let rest = bits & !ipi::FORGET;
+    if bits & ipi::CODE != 0 {
+        answer_code();
+    }
+    let rest = bits & !(ipi::FORGET | ipi::CODE);
     if rest != 0 {
         loongson::ipi_send(super::cpu(), rest);
     }
@@ -295,6 +318,12 @@ fn answer_forget() {
     let tag = REQUEST.asid.load(Ordering::Relaxed);
     mmu::forget_here(REQUEST.start.load(Ordering::Relaxed), REQUEST.end.load(Ordering::Relaxed), tag.checked_sub(1).map(|tag| tag as u16));
     FORGOTTEN.fetch_add(1, Ordering::Relaxed);
+    REQUEST.waiting.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn answer_code() {
+    mmu::instruction_cache_dropped();
+    CODE_SYNCED.fetch_add(1, Ordering::Relaxed);
     REQUEST.waiting.fetch_sub(1, Ordering::AcqRel);
 }
 
@@ -340,6 +369,9 @@ fn wake_waiting() {
 pub fn on_ipi(bits: u32) {
     if bits & ipi::FORGET != 0 {
         answer_forget();
+    }
+    if bits & ipi::CODE != 0 {
+        answer_code();
     }
     if bits & ipi::STOP != 0 && stopping() {
         super::halt_forever();
@@ -526,14 +558,17 @@ pub fn selftest_tlb() {
 }
 
 /// The CPUs' counts, for the end of a boot: IPIs taken, TLB requests
-/// answered, the kernel's faults on pages another CPU had mapped, and
+/// answered, instruction caches dropped for code made at run time on
+/// another CPU (ports-64-jit-1), the kernel's faults on pages another
+/// CPU had mapped, and
 /// compares written again because Count had passed them.
 pub fn report() {
     if loongson::on() {
         kprintln!(
-            "[smp] {} IPIs taken, {} TLB requests answered, {} kernel faults on pages another CPU mapped, {} compares written again",
+            "[smp] {} IPIs taken, {} TLB requests answered, {} instruction caches dropped for code made on another CPU, {} kernel faults on pages another CPU mapped, {} compares written again",
             loongson::TAKEN.load(Ordering::Relaxed),
             FORGOTTEN.load(Ordering::Relaxed),
+            CODE_SYNCED.load(Ordering::Relaxed),
             super::spurious_faults(),
             timer::MISSED.load(Ordering::Relaxed)
         );

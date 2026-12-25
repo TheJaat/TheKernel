@@ -232,7 +232,10 @@ pub mod ipi {
     pub const WAKE: u32 = 1 << 0;
     pub const STOP: u32 = 1 << 1;
     pub const FORGET: u32 = 1 << 2;
-    pub const ALL: u32 = WAKE | STOP | FORGET;
+    /// Code was made at run time on another CPU (ports-64-jit-1): this
+    /// CPU's instruction cache dropped.
+    pub const CODE: u32 = 1 << 3;
+    pub const ALL: u32 = WAKE | STOP | FORGET | CODE;
 
     /// The registers of the core whose EBase.CPUNum is `number`: a
     /// node's four cores 0x100 apart, nodes 2^44 apart - the address the
@@ -397,7 +400,7 @@ mod tests {
         assert_eq!(interrupt_registers(Layout::Reversed, 1, 4), 0x3FF0_1200);
         assert_eq!(interrupt_registers(Layout::Reversed, 3, 4), 0x3FF0_1000, "QEMU's boot CPU of four");
         assert_eq!(interrupt_registers(Layout::Reversed, 0, 1), 0x3FF0_1000);
-        assert_eq!(ALL, 7);
+        assert_eq!(ALL, 15);
     }
 
     #[test]

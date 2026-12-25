@@ -1064,12 +1064,18 @@ pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<
         // each page's data cache lines to where instructions are fetched
         // from, page by page below, and drop every instruction cache
         // (`ic ialluis`; ARMv7's ICIALLUIS and BPIALLIS - all CPUs);
-        // RISC-V's `fence.i` (RV64 and RV32), here and on every other
-        // hart through the SBI, and LoongArch's `ibar` need no address:
-        // once, before any page can be run. The PC (x86_64, i686) keeps
-        // instruction fetches coherent with writes: nothing beyond the
-        // shootdowns.
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        // PowerPC64, MIPS64 and SPARC64 work by address too, page by
+        // page below (`code_page`). RISC-V's `fence.i` (RV64 and RV32),
+        // here and on every other hart through the SBI, and LoongArch's
+        // `ibar` need no address: once, before any page can be run. The
+        // PC (x86_64, i686) keeps instruction fetches coherent with
+        // writes: nothing beyond the shootdowns. So does s390x
+        // (ports-64-jit-1): z/Architecture has no cache instruction at
+        // all - a store into the instruction stream is seen by every
+        // CPU once it serialises, and each CPU that runs the page has
+        // serialised by then (the shootdown's purge, the return to the
+        // program); its step is a serialisation here, `bcr 15,0`.
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64")))]
         {
             mmu::code_written(core::ptr::null(), 0);
             CODE_CACHE_STEPS.fetch_add(1, Ordering::Relaxed);
@@ -1077,6 +1083,15 @@ pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<
     }
     retag(&process, range, access);
     end_walk(&process, start);
+    // MIPS64 (ports-64-jit-1): `synci` (each page, `code_page`) is this
+    // CPU's own, so every other CPU drops its instruction cache and
+    // answers before the call returns - after the walk, with no lock
+    // held: a CPU spinning on the tables' lock with interrupts off (a
+    // fault of another thread) would never answer.
+    #[cfg(target_arch = "mips64")]
+    if access == Access::ReadExecute {
+        mmu::code_written_on_others();
+    }
     Ok(0)
 }
 
@@ -1135,20 +1150,39 @@ fn retag(process: &Arc<Process>, range: core::ops::Range<u64>, access: Access) {
 /// of the frame - the direct map, or on ARMv7 a temporary one for a
 /// frame of high memory (`mm::with_page`): the data cache behaves as
 /// physically tagged, and the instruction caches are dropped whole.
+///
+/// The 64-bit ports by address too (ports-64-jit-1), each through
+/// `mmu::code_written` on the kernel's mapping of the frame:
+/// - PowerPC64: `dcbst` per line, `sync`, `icbi` per line, `sync`,
+///   `isync`. `icbi` is performed on every CPU's instruction cache (the
+///   ISA's coherence-required storage), and every other CPU enters the
+///   program through `rfid`, which is context-synchronising - so this
+///   CPU's steps are every CPU's.
+/// - MIPS64: `synci` per line (SYNCI_Step) - the data cache line
+///   written back, this CPU's instruction cache line dropped - between
+///   `sync`s, then an instruction hazard barrier (`jr.hb`). `synci` is
+///   only this CPU's on the cores here: the other CPUs drop their
+///   instruction caches once the walk is over (`protect_memory`).
+/// - SPARC64: `flush` every 8 bytes - each doubleword's instruction
+///   fetches made consistent with the stores, the pipeline's too
+///   (UltraSPARC's instruction cache follows stores, but the V9 manual
+///   asks for the FLUSH all the same).
+///
 /// Elsewhere nothing per page (`protect_memory` fenced once).
 fn code_page(frame: PhysAddr) {
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64"))]
     {
         mm::with_page(frame, |page| mmu::code_written(page, PAGE_SIZE as usize));
         CODE_CACHE_STEPS.fetch_add(1, Ordering::Relaxed);
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64")))]
     let _ = frame;
 }
 
 /// The instruction-cache steps made for code made at run time since
-/// boot (ports-32-jit-1): one per page made code on AArch64 and ARMv7,
-/// one per MEMORY_PROTECT to code elsewhere. selftest's `jit` check
+/// boot (ports-32-jit-1): one per page made code on AArch64, ARMv7,
+/// PowerPC64, MIPS64 and SPARC64, one per MEMORY_PROTECT to code
+/// elsewhere (s390x's included). selftest's `jit` check
 /// counts them - a step left out is otherwise invisible under QEMU,
 /// whose translated code follows writes by itself.
 static CODE_CACHE_STEPS: AtomicU64 = AtomicU64::new(0);

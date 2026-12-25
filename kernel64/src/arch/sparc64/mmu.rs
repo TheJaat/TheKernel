@@ -351,17 +351,22 @@ pub fn flush_pages(pages: &[u64]) {
 /// Instructions were written to memory: the UltraSPARC's instruction
 /// cache is kept coherent with stores by `flush`, a doubleword at a
 /// time (the IIi's I-cache snoops stores; the flush also empties the
-/// pipeline).
+/// pipeline). Every 8 bytes, as the V9 manual's FLUSH says (its
+/// doubleword; ports-64-jit-1: it stepped by 32, three doublewords of
+/// four left out).
 pub fn code_written(start: *const u8, length: usize) {
-    let start = start as u64 & !7;
+    let start = start as u64 & !(FLUSH_STRIDE - 1);
     let end = start + length as u64;
     let mut at = start;
     while at < end {
         // SAFETY: an instruction-cache synchronisation; touches nothing.
         unsafe { asm!("flush {}", in(reg) at, options(nostack, preserves_flags)) };
-        at += 32;
+        at += FLUSH_STRIDE;
     }
 }
+
+/// What one `flush` covers: a doubleword (SPARC V9, FLUSH).
+const FLUSH_STRIDE: u64 = 8;
 
 /// A page added where there was none: the TLB never holds "nothing
 /// here" (a miss is not remembered), so nothing to forget - but a

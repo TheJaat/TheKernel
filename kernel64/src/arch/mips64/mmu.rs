@@ -319,8 +319,11 @@ pub fn flush_pages(pages: &[u64]) {
 
 /// Instructions were written to memory: MIPS's instruction cache does
 /// not see data stores, so each line is synchronised (`synci`, release
-/// 2), between two `sync`s. The line size is the CPU's (`rdhwr $1`,
-/// SYNCI_Step); 0 means no caches to keep in step.
+/// 2), between two `sync`s, and then an instruction hazard barrier
+/// (`jr.hb`, ports-64-jit-1): what this CPU fetches next is fetched
+/// after the lines were dropped. The line size is the CPU's (`rdhwr $1`,
+/// SYNCI_Step); 0 means no caches to keep in step. This CPU's caches
+/// only: `code_written_everywhere` for every CPU's.
 pub fn code_written(start: *const u8, length: usize) {
     let step: u64;
     // SAFETY: reading a hardware register, allowed in kernel mode.
@@ -338,6 +341,70 @@ pub fn code_written(start: *const u8, length: usize) {
             }
         }
         asm!("sync", options(nostack, preserves_flags));
+        hazard_barrier();
+    }
+}
+
+/// An instruction hazard barrier (release 2's `jr.hb`, as Linux's
+/// `instruction_hazard`): a jump to the next instruction that clears
+/// every hazard, the instruction fetch's included.
+///
+/// # Safety
+/// Kernel mode; touches nothing but t9 ($25), a scratch register.
+unsafe fn hazard_barrier() {
+    // SAFETY: the caller's promise; a jump to the label just after it.
+    unsafe {
+        asm!(
+            ".set push",
+            ".set noreorder",
+            ".set noat",
+            ".set mips64r2",
+            "dla $25, 2f",
+            "jr.hb $25",
+            "nop",
+            "2:",
+            ".set pop",
+            out("$25") _,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Code was written and made runnable: every other CPU running drops
+/// its whole instruction cache (`instruction_cache_dropped`) and answers
+/// before this returns (smp.rs's CODE request, loongson3-virt; Malta has
+/// one CPU). `synci` reaches only its own CPU's instruction cache on the
+/// cores here, so a JIT's code run on another CPU after MEMORY_PROTECT
+/// could otherwise be stale lines; the data cache lines are written back
+/// already (this CPU's `synci`, `code_written`). Called with no lock
+/// held: a CPU spinning on a lock with interrupts off never answers.
+pub fn code_written_on_others() {
+    super::smp::code_on_others();
+}
+
+/// This CPU's whole instruction cache dropped, by index - Index
+/// Invalidate I over every set and way of Config1's geometry
+/// (`kernel64::mips64::instruction_cache`), from ckseg0 (unmapped, so
+/// no TLB entry is needed) - then a `sync` and an instruction hazard
+/// barrier. For the other CPUs' half of code made at run time.
+pub fn instruction_cache_dropped() {
+    let config1: u64;
+    // SAFETY: reading a CP0 register, allowed in kernel mode.
+    unsafe { asm!(".set push", ".set noat", "mfc0 {}, $16, 1", ".set pop", out(reg) config1, options(nomem, nostack, preserves_flags)) };
+    if let Some((line, size)) = kernel64::mips64::instruction_cache(config1 as u32) {
+        let base = kernel64::mips64::KERNEL_WINDOW;
+        let mut at = base;
+        while at < base + size {
+            // SAFETY: an index operation on this CPU's instruction cache:
+            // it reads and writes no memory.
+            unsafe { asm!(".set push", ".set noat", ".set mips64r2", "cache 0x00, 0({})", ".set pop", in(reg) at, options(nostack, preserves_flags)) };
+            at += line;
+        }
+    }
+    // SAFETY: a barrier, and a jump to the next instruction.
+    unsafe {
+        asm!("sync", options(nostack, preserves_flags));
+        hazard_barrier();
     }
 }
 
