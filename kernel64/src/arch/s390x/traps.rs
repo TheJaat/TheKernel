@@ -101,6 +101,10 @@ impl Frame {
         self.half(lowcore::EXTERNAL_CODE)
     }
 
+    pub fn external_parameter(&self) -> u32 {
+        self.word(lowcore::EXTERNAL_PARAMETER)
+    }
+
     pub fn program_code(&self) -> u16 {
         self.half(lowcore::PROGRAM_CODE)
     }
@@ -425,7 +429,7 @@ extern "C" fn trap(frame: &mut Frame) {
         class::EXTERNAL => {
             // The profiler's sample (K140), as on the other CPUs.
             crate::tracing::point(abi::trace::kind::SAMPLE, frame.address);
-            super::external(frame.external_code());
+            super::external(frame.external_code(), frame.external_parameter());
             if frame.from_program() {
                 crate::signals::on_return(frame);
             }

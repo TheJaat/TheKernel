@@ -6,8 +6,8 @@
 //! (traps.rs), the MMU (mmu.rs, paging.rs's `Format::S390x`), the TOD
 //! clock and the clock comparator, context switches, threads, programs
 //! (the problem state, `svc 0`, their faults and signals) - on one CPU;
-//! switching off through QEMU's disabled-wait convention. Not yet:
-//! devices (the channel subsystem, virtio-ccw), the other CPUs. Where
+//! devices on the channel subsystem (css.rs, k172-3); switching off
+//! through QEMU's disabled-wait convention. Not yet: the other CPUs. Where
 //! the shared kernel asks for those, the answers here say "not yet"
 //! rather than pretend.
 //!
@@ -21,6 +21,7 @@
 
 pub mod context;
 mod controller;
+pub mod css;
 pub mod energy;
 mod entry;
 pub mod mmu;
@@ -29,7 +30,7 @@ pub mod mmu;
 /// nothing is scanned.
 #[path = "../aarch64/pci.rs"]
 pub mod pci;
-mod sclp;
+pub mod sclp;
 pub mod smp;
 pub mod spec;
 pub mod thermal;
@@ -358,20 +359,23 @@ pub unsafe fn init_interrupts() -> Interrupts {
 
 static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
 
-/// No device interrupts yet: always 0.
+/// The subchannels' I/O interruptions taken (css.rs).
 pub fn device_interrupts() -> u64 {
-    0
+    css::interrupts_taken()
 }
 
-/// An external interruption, by its code: the clock comparator's, or one
-/// nothing asked for. Then the scheduler may take the CPU
-/// (`interrupt_done`), as on the other CPUs.
-fn external(code: u16) {
+/// An external interruption, by its code: the clock comparator's, the
+/// SCLP's service signal (k172-3: a request answered, or console input
+/// waiting - `parameter`'s low bit), or one nothing asked for. Then the
+/// scheduler may take the CPU (`interrupt_done`), as on the other CPUs.
+fn external(code: u16, parameter: u32) {
     let timer = code == external::CLOCK_COMPARATOR;
     crate::interrupts::handler_entered_for(if timer { kernel64::irqtime::Source::Timer } else { kernel64::irqtime::Source::Other });
     crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(code));
     if timer {
         timer::on_interrupt();
+    } else if code == external::SERVICE_SIGNAL {
+        sclp::service_signal(parameter);
     } else {
         UNEXPECTED.fetch_add(1, Ordering::Relaxed);
         kprintln!("[irq] unexpected external interruption, code {code:#x}");
@@ -380,12 +384,18 @@ fn external(code: u16) {
     crate::interrupts::interrupt_done();
 }
 
-/// An I/O interruption: none is asked for yet (no subchannel is
-/// enabled).
+/// An I/O interruption: a subchannel's (css.rs), its status taken and
+/// its device's line fired. Then the scheduler may take the CPU, as
+/// after an external one.
 fn io(subchannel: u32, parameter: u32) {
     crate::interrupts::handler_entered_for(kernel64::irqtime::Source::Other);
-    UNEXPECTED.fetch_add(1, Ordering::Relaxed);
-    kprintln!("[irq] unexpected I/O interruption, subchannel {subchannel:#x}, parameter {parameter:#x}");
+    crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(subchannel));
+    if kernel64::s390x::css::is_subchannel_id(subchannel) {
+        css::interrupt(subchannel);
+    } else {
+        UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+        kprintln!("[irq] unexpected I/O interruption, subchannel {subchannel:#x}, parameter {parameter:#x}");
+    }
     crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();
 }
