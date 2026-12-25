@@ -44,7 +44,7 @@ fn words() -> [u64; 2] {
 /// (bit 0 'a', bit 25 'z'). Programs are built for rv64gc and the kernel
 /// keeps their F and D registers (context.rs): I, M, A, F, D and C.
 /// Linux gives no AT_HWCAP2 here.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn words() -> [u64; 2] {
     let letter = |c: u8| 1u64 << (c - b'a');
     [b"imafdc".iter().fold(0, |word, &c| word | letter(c)), 0]
@@ -97,4 +97,15 @@ fn words() -> [u64; 2] {
     const ARCH_2_07: u64 = 0x8000_0000;
     const ARCH_3_00: u64 = 0x0080_0000;
     [FEATURE_64 | HAS_ALTIVEC | HAS_FPU | HAS_MMU | TRUE_LE | ARCH_2_06 | HAS_VSX, ARCH_2_07 | ARCH_3_00]
+}
+
+/// ARMv7-A (K175, k175-armv7-1): Linux's ARM bits for what every
+/// ARMv7-A with a VFPv3 has and the kernel keeps - HALF (1), THUMB (2),
+/// FAST_MULT (4), VFP (6), EDSP (7), VFPv3 (13), TLS (15, TPIDRURO),
+/// LPAE (20) - and VFPD32 (19) where the switch keeps d16-d31. Not NEON
+/// or IDIV, which the kernel has not asked the CPU about yet.
+#[cfg(target_arch = "arm")]
+fn words() -> [u64; 2] {
+    let bits = [1, 2, 4, 6, 7, 13, 15, 20].iter().fold(0u64, |word, bit| word | 1 << bit);
+    [bits | u64::from(crate::arch::context::d32()) << 19, 0]
 }

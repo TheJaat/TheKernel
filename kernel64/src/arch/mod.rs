@@ -78,12 +78,12 @@ pub use self::aarch64::fault_tests;
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::id_registers;
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 mod riscv64;
 
 // RISC-V 64 (K169): as far as the port has come - every hart, user mode
 // in the kernel (no programs built for it yet).
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub use self::riscv64::{
     breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts, device_tree,
     disable_interrupts, dma_sync, enable_interrupts, frame_pointer, goldfish_seconds, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
@@ -92,10 +92,10 @@ pub use self::riscv64::{
 
 // The idle loop's halt (K?-cpu2-idle, `sched-13`): a line of its own,
 // as for the other two CPUs.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub use self::riscv64::halt_masked;
 
-#[cfg(all(target_arch = "riscv64", feature = "fault-tests"))]
+#[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), feature = "fault-tests"))]
 pub use self::riscv64::fault_tests;
 
 #[cfg(target_arch = "loongarch64")]
@@ -163,6 +163,19 @@ pub use self::x86::{
     set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
     multiboot_info, multiboot_magic, no_execute,
 };
+#[cfg(target_arch = "arm")]
+mod arm;
+
+// ARMv7-A (K175, k175-armv7-1): one CPU, the GICv2 and the generic
+// timer, programs by `svc`. AArch64's list but its debug registers, ID
+// registers, PCI wiring and the PL031 setter's partners.
+#[cfg(target_arch = "arm")]
+pub use self::arm::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, pl031_seconds, pl031_set, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
+};
+
 // k175-5b-1: the PC's drivers by path (platform.rs and the CMOS clock),
 // the checks of interrupts and switches, and the TSC by x86_64's names.
 #[cfg(target_arch = "x86")]

@@ -48,8 +48,12 @@ const VECTORS: usize = 8;
 #[cfg(target_arch = "aarch64")]
 const VECTORS: usize = 32;
 /// RISC-V (K169): f0-f31, 64 bits each - the second word of each stays 0.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const VECTORS: usize = 32;
+/// ARMv7-A (K175, k175-armv7-1): d0-d31 as 16 pairs (q0-q15). A VFP
+/// with 16 d registers only would keep half: the Cortex-A15 has 32.
+#[cfg(target_arch = "arm")]
+const VECTORS: usize = 16;
 
 #[cfg(not(target_arch = "s390x"))]
 fn vectors() -> usize {
@@ -75,7 +79,10 @@ const RESET: [u64; 2] = [0x1F80, 0x037F];
 const RESET: [u64; 2] = [0, 0];
 /// RISC-V: fcsr 0 (round to nearest, no flag), as the kernel sets it
 /// when a thread first uses the registers.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+const RESET: [u64; 2] = [0, 0];
+/// ARMv7-A: FPSCR 0, as context.rs's first frame has it.
+#[cfg(target_arch = "arm")]
 const RESET: [u64; 2] = [0, 0];
 /// s390x: an FPC of 0, as a thread's record starts.
 #[cfg(target_arch = "s390x")]
@@ -97,9 +104,17 @@ fn values(seed: u64) -> State {
     let control = [seed << 22, seed];
     // RISC-V: fcsr - the rounding mode in bits 5-7 (1 toward zero, 2
     // down) and a flag of its own in bits 0-4; one register only.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     let control = [(seed << 5) | seed, 0];
-    #[cfg(target_arch = "riscv64")]
+    // ARMv7-A: FPSCR - the rounding mode in bits 22-23, as AArch64's
+    // FPCR, and the cumulative flags in bits 0-4, as its FPSR.
+    #[cfg(target_arch = "arm")]
+    let control = [(seed << 22) | seed, 0];
+    #[cfg(target_arch = "arm")]
+    for r in v.iter_mut().skip(VECTORS) {
+        *r = [0, 0];
+    }
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     for r in v.iter_mut() {
         r[1] = 0;
     }
@@ -267,11 +282,72 @@ selftest_fpu_store:
 "#
 );
 
+// ARMv7-A (K175): d0-d31 and FPSCR, assembled with the VFP allowed here
+// only (the kernel is soft float), d16-d31 only where the CPU has them
+// (context.rs's VFP_D32).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .arm
+    .fpu    vfpv3
+    .global selftest_fpu_load
+selftest_fpu_load:
+    vldmia  r0, {{d0-d15}}
+    ldr     r1, =VFP_D32
+    ldr     r1, [r1]
+    add     r2, r0, #128
+    cmp     r1, #0
+    vldmiane r2, {{d16-d31}}
+    ldr     r1, [r0, #512]
+    vmsr    fpscr, r1
+    bx      lr
+
+    .global selftest_fpu_store
+selftest_fpu_store:
+    vstmia  r0, {{d0-d15}}
+    ldr     r1, =VFP_D32
+    ldr     r1, [r1]
+    add     r2, r0, #128
+    cmp     r1, #0
+    vstmiane r2, {{d16-d31}}
+    vmrs    r1, fpscr
+    mov     r2, #0
+    str     r1, [r0, #512]
+    str     r2, [r0, #516]
+    str     r2, [r0, #520]
+    str     r2, [r0, #524]
+    bx      lr
+    .ltorg
+"#
+);
+
 // RISC-V (K169): the kernel is built without F and D (riscv64imac), so
 // these are assembled with D allowed here only, as arch/riscv64/context.rs
 // does for the switch's own save.
+// fcsr's word: `ld`/`sd` on RV64, `lw`/`sw` on RV32 (K175) - the low half
+// of State's control, its high half zero.
 #[cfg(target_arch = "riscv64")]
-core::arch::global_asm!(
+macro_rules! fcsr_word {
+    (load) => {
+        "ld"
+    };
+    (store) => {
+        "sd"
+    };
+}
+#[cfg(target_arch = "riscv32")]
+macro_rules! fcsr_word {
+    (load) => {
+        "lw"
+    };
+    (store) => {
+        "sw"
+    };
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+core::arch::global_asm!(concat!(
     r#"
     .section .text
     .option push
@@ -310,7 +386,7 @@ selftest_fpu_load:
     fld f29, 464(a0)
     fld f30, 480(a0)
     fld f31, 496(a0)
-    ld t0, 512(a0)
+    "#, fcsr_word!(load), r#" t0, 512(a0)
     fscsr t0
     ret
 
@@ -349,11 +425,11 @@ selftest_fpu_store:
     fsd f30, 480(a0)
     fsd f31, 496(a0)
     frcsr t0
-    sd t0, 512(a0)
+    "#, fcsr_word!(store), r#" t0, 512(a0)
     ret
     .option pop
 "#
-);
+));
 
 // s390x (K172, k172-6): the State's layout is the switch's own area
 // (kernel64::s390x::fp_area): v_n at 16 * n, the FPC at 512. The kernel
@@ -441,7 +517,7 @@ fn load(state: &State) {
     // RISC-V: a thread's registers are off (sstatus.FS) until it first
     // uses them, and the kernel's own code has no trap that turns them
     // on as a program's has: on, zeroed, here (a no-op once on).
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     arch::context::fp_first_use();
     // SAFETY: reads the State it is given, and writes only the FP and
     // vector registers, which the kernel never uses.
@@ -451,7 +527,7 @@ fn load(state: &State) {
 fn store() -> State {
     let mut state = State { v: [[0; 2]; 32], control: [0; 2] };
     // RISC-V: as in `load`.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     arch::context::fp_first_use();
     // SAFETY: writes only into `state`.
     unsafe { selftest_fpu_store(&mut state) };
@@ -480,7 +556,7 @@ pub fn fpu() {
             // the first thread had filled them when this one was made.
             // On RISC-V, first: off (FS), so that nothing it runs could
             // read the hart's registers as the last thread left them.
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
             assert!(arch::context::fp_first_use(), "a new thread's FP registers are not off (thread {me})");
             let start = store();
             assert_eq!(start, reset, "a new thread's FP registers are not the reset state (thread {me})");

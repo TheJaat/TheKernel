@@ -16,8 +16,12 @@
 //! init, with COM1 as the terminal (`start_init`): the services and the
 //! shell. With `noinit` on the command line the machine is switched off
 //! after the checks instead, through the FADT's PM1 registers; with
-//! `stay`, the boot thread ends and the idle thread keeps the CPU. The
-//! other CPUs are still to come.
+//! `stay`, the boot thread ends and the idle thread keeps the CPU.
+//! k175-7: the PCI functions handed to init (`devices::offer`, as on
+//! x86_64: the disk, the network card), and the power service's ACPI
+//! controls (`power::offer`); the other CPUs (arch/x86/smp.rs: a 32-bit
+//! trampoline through a page below 1 MiB, kept out of the allocator
+//! here), and the checks of several CPUs (`selftest::smp`).
 
 use core::arch::asm;
 use core::cell::RefCell;
@@ -59,13 +63,14 @@ impl Loader {
 #[no_mangle]
 pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     arch::init_early_console();
+    // From here on, a CPU fault is a message rather than a reset - and
+    // FS is the boot CPU's block (k175-7), which the console's locks may
+    // ask for, so before the first line.
+    arch::init_cpu();
 
     kprintln!();
     kprintln!("Hello from TheTaaJ!");
     kprintln!("32-bit kernel on i686, kernel_main at {:p}", kernel_main as *const ());
-
-    // From here on, a CPU fault is a message rather than a reset.
-    arch::init_cpu();
     kprintln!("[cpu] GDT, TSS and IDT loaded");
     arch::breakpoint();
     kprintln!("[cpu] resumed after the breakpoint - exceptions round-trip");
@@ -84,12 +89,16 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     };
 
     // Memory: the kernel's own tables, the frames of low memory, the
-    // heap. The first page (the real-mode interrupt table and the BIOS's
-    // data, whose word at 0x40E says where the EBDA is) kept too: the
-    // RSDP is looked for there after.
+    // heap. The first MiB kept out whole, as on x86_64 (k175-7): the
+    // real-mode interrupt table and the BIOS's data (whose word at 0x40E
+    // says where the EBDA is: the RSDP is looked for there after), and
+    // the page the other CPUs start in, picked first - not page 0, not
+    // the loader's structures.
     kprintln!();
     let [a, b, c] = loader.taken.clone();
-    mm::init(&mm::BootMemory { regions: &loader.regions[..loader.count], taken: [0..0x1000, a, b, c], also_mapped: [0..0, 0..0] });
+    let regions = &loader.regions[..loader.count];
+    mm::pick_low_page(regions, &[0..0x1000, a.clone(), b.clone(), c.clone()]);
+    mm::init(&mm::BootMemory { regions, taken: [0..MIB, a, b, c], also_mapped: [0..0, 0..0] });
 
     logtap::start();
     selftest::run();
@@ -118,8 +127,10 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     selftest::timer();
     arch::selftest_interrupts();
 
+    // The other CPUs (k175-7), one after another.
     kprintln!();
-    arch::smp::report(cpus);
+    // SAFETY: once, on the boot CPU, after platform::init; no process yet.
+    unsafe { arch::smp::start(&madt) };
     arch::spec::init(None);
 
     // Threads: this code becomes thread 1, "boot"; thread 0 idles.
@@ -127,8 +138,15 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     threads::init();
     selftest::threads();
     arch::smp::release();
+    selftest::smp();
     selftest::wakeups();
     idle_a_second();
+    // i686-test's panic boot (k175-7): the panic path with every CPU
+    // running - the others stopped by their NMI, the backtrace walked
+    // through ebp's 4-byte records.
+    if loader.command_line().split(' ').any(|word| word == "panic") {
+        panic_on_purpose();
+    }
 
     // The first programs (k175-5b-2): user mode's checks, the same as
     // every CPU's (`programs::USER_CHECK`); IPC, files and kill, as
@@ -138,6 +156,12 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     selftest::ipc();
     selftest::files();
     selftest::kill();
+    // High memory with programs in it (k175-8): i686-test's memory
+    // boots, with 3 and 8 GiB.
+    // `hmem`: as many as fit; `hmem=N`: N at most.
+    if let Some(word) = loader.command_line().split(' ').find(|word| *word == "hmem" || word.starts_with("hmem=")) {
+        selftest::high_memory_programs(word.strip_prefix("hmem=").and_then(|n| n.parse().ok()));
+    }
 
     kprintln!();
     let words = || loader.command_line().split(' ');
@@ -152,7 +176,7 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
         threads::exit()
     }
     // The system (k175-5b-2): keeper and init, as on every machine.
-    if !start_init(loader.command_line()) {
+    if !start_init(loader.command_line(), &firmware, rsdp.unwrap_or(0)) {
         kprintln!("[kernel] switching the machine off");
         power_off()
     }
@@ -167,10 +191,14 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
 ///   2  COM1's interrupt line (ISA IRQ 4, the driver's: the kernel
 ///      writes its log polling, platform.rs)
 ///   3  COM1's eight ports, 0x3F8-0x3FF
-///   4  the channel of devices: the command line only, so far
+///   4  the channel of devices: the command line, then every PCI
+///      function (k175-7: `devices::offer`, as on x86_64 - the disk,
+///      the network card, the display), the power service's ACPI
+///      controls (`power::offer`, the FADT's ports and the AML), the
+///      log, the trace rings and the linker handle
 ///   5  the system handle
 /// False, and a line saying why, if IRQ 4 has no line.
-fn start_init(command_line: &str) -> bool {
+fn start_init(command_line: &str, firmware: &Firmware, rsdp: u64) -> bool {
     use alloc::sync::Arc;
     use alloc::vec;
 
@@ -192,6 +220,16 @@ fn start_init(command_line: &str) -> bool {
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
     }
+    // Every PCI function (k175-7), as on x86_64: init picks the
+    // drivers. No IOMMU on i686, so `enable` only opens the gate for
+    // bus mastering. DMA memory is the frame allocator's low memory
+    // (below 1.25 GiB; high memory is programs' pages only, k175-8), so
+    // every device can reach it.
+    crate::devices::offer(&to_init);
+    if crate::iommu::enable() {
+        kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+    }
+    crate::power::offer(&to_init, rsdp, firmware);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
@@ -210,6 +248,14 @@ fn start_init(command_line: &str) -> bool {
     process::set_essential(&keeper);
     let _ = Arc::clone(&keeper);
     true
+}
+
+/// A panic, asked for on the command line: a function of its own, so the
+/// backtrace has a caller to name above it (kernel_main).
+#[inline(never)]
+fn panic_on_purpose() -> ! {
+    kprintln!("[kernel] i686: a panic on purpose (the command line says panic)");
+    panic!("on purpose, as the command line asked")
 }
 
 /// What `_start` turned on, read back from the CPU.
@@ -319,7 +365,7 @@ fn read_loader(address: u32) -> Option<Loader> {
     }
     let low = W32.low_memory.unwrap_or(0);
     kprintln!(
-        "[boot] {} MiB usable; {} MiB of it in low memory (below {} MiB, k175-4), {} MiB above it, left out",
+        "[boot] {} MiB usable; {} MiB of it in low memory (below {} MiB, k175-4), {} MiB above it, high memory (k175-8)",
         usable / MIB,
         kept / MIB,
         low / MIB,

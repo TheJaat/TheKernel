@@ -35,6 +35,10 @@
 /// time (the C library's `time` and `gettimeofday`).
 pub const TICKS_PER_SECOND: u64 = 100;
 
+/// 64-bit atomics through locks, for RV32 (K175): the libcalls' work,
+/// shared by the kernel and the programs.
+pub mod atomic64;
+
 /// The system log's ring, shared by the kernel and the log service
 /// (TheTaaJ K136).
 pub mod log;

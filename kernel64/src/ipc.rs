@@ -2664,13 +2664,13 @@ pub fn clock_set(system: Handle, value: u64, how: u64) -> Result<u64, Error> {
     let seconds = nanoseconds / 1_000_000_000;
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let (rtc, name) = (crate::arch::cmos::set(seconds), "the CMOS clock");
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let (rtc, name) = (crate::arch::pl031_set(seconds), "the PL031");
     // RISC-V (K169): the Goldfish clock is read at boot, not set yet.
     // LoongArch (K170): its `virt`'s clock (LS7A's RTC) is not read yet.
     // (i686, K175: the PC's CMOS clock, as x86_64's - k175-5b-1.)
     // s390x (K172): the TOD clock is the machine's; not set yet.
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x", target_arch = "powerpc64"))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x", target_arch = "powerpc64"))]
     let (rtc, name) = (None::<u64>, "no real-time clock that the kernel sets");
     let moved = nanoseconds as i128 - was as i128;
     kprintln!(

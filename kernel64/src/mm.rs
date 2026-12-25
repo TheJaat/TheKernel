@@ -54,7 +54,7 @@ use kernel64::memory::ahead::{Ahead, AHEAD};
 use kernel64::memory::frame::FrameAllocator;
 use heap::{magazines, Heap};
 use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
-use kernel64::memory::windows::Windows;
+use kernel64::memory::windows::{SlotMmu, Temporary, Windows};
 use kernel64::paging::{FrameSource, Flags, PageSize, PageTables};
 use kernel64::acpi::PhysicalMemory;
 
@@ -70,6 +70,10 @@ const WINDOWS: Windows = kernel64::memory::windows::NATIVE;
 /// Where the kernel is linked to run (linker.ld, linker-aarch64.ld).
 pub const KERNEL_WINDOW: u64 = WINDOWS.kernel_window;
 pub const DIRECT_MAP: u64 = WINDOWS.direct_map;
+/// What a physical address gains in the direct map: DIRECT_MAP, less
+/// the RAM's base where the map starts at one (ARMv7-A, k175-armv7-2;
+/// RV32, whose direct map is its RAM where it is: 0).
+pub const PHYSICAL_OFFSET: u64 = WINDOWS.physical_offset();
 pub const HEAP_START: u64 = WINDOWS.heap;
 /// Kernel thread stacks, one slot each (see KernelStack).
 pub const STACKS_START: u64 = WINDOWS.stacks;
@@ -96,6 +100,7 @@ const _: () = assert!(
         && HEAP_MAX == 256 * MIB
         && WINDOWS.stacks_size == GIB
         && WINDOWS.low_memory.is_none()
+        && PHYSICAL_OFFSET == DIRECT_MAP
 );
 
 pub static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
@@ -147,8 +152,9 @@ pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
     let frames = frames.as_mut().expect("memory not initialised");
     let result = f(frames);
     // Under the level now: said at once, not at the next tick (K50).
-    // Programs' frames are all taken through here.
-    crate::pressure::note(frames.free_frames(), frames.reserve());
+    // Programs' frames are all taken through here. Low memory's count
+    // too: on 32 bits it runs out on its own (k175-9).
+    crate::pressure::note(frames.free_frames(), frames.free_low_frames(), frames.reserve());
     result
 }
 
@@ -182,7 +188,9 @@ pub fn program_frame() -> Option<PhysAddr> {
     if cache.count == 0 {
         with_frames(|frames| {
             while cache.count < CPU_FRAMES {
-                let Some(frame) = frames.allocate_for_program() else { break };
+                // High memory first (k175-8): every user of these frames
+                // reaches their contents through `with_page`.
+                let Some(frame) = frames.allocate_anywhere_for_program() else { break };
                 let at = cache.count;
                 cache.frames[at] = frame.as_u64();
                 cache.count += 1;
@@ -231,9 +239,8 @@ pub fn zeroed_program_frame() -> Option<PhysAddr> {
     } else {
         program_frame()?
     };
-    // SAFETY: a fresh frame, through the direct map. Zeroed: what its
-    // last owner left there must not be seen.
-    unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    // Zeroed: what its last owner left there must not be seen.
+    zero_page(frame);
     if AHEAD > 0 {
         AHEAD_MISSES.fetch_add(1, Ordering::Relaxed);
     }
@@ -297,8 +304,7 @@ pub fn zero_one_ahead() -> bool {
         return false;
     }
     let Some(frame) = program_frame() else { return false };
-    // SAFETY: as in `zeroed_program_frame`.
-    unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    zero_page(frame);
     let kept = ZERO_AHEAD[cpu].lock().put(frame.as_u64());
     match kept {
         Ok(()) => {
@@ -326,6 +332,157 @@ pub fn zero_ahead_counts() -> (u64, u64) {
 
 fn mmu_cpu() -> usize {
     crate::arch::cpu()
+}
+
+// ---- high memory: temporary mappings (K175, k175-8) -----------------------
+
+/// The temporary window's slots (memory::windows): 16 for each CPU. On 64
+/// bits nothing is out of the direct map's reach, and they are never used.
+const TEMPORARY: Temporary = kernel64::memory::windows::TEMPORARY_32;
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(kernel64::smp::MAX_CPUS <= TEMPORARY.cpus);
+// Sv32: every slot in one table's first 1024 entries (k175-rv32-2).
+#[cfg(target_arch = "riscv32")]
+const _: () = assert!(TEMPORARY.tables() == 1 && TEMPORARY.pages() <= 1024 && TEMPORARY.base % (4 << 20) == 0);
+
+/// The tables of the slots' entries (physical; low memory), made by
+/// `prepare_temporary` before the switch.
+static TEMPORARY_TABLES: [AtomicU64; TEMPORARY.tables()] = [const { AtomicU64::new(0) }; TEMPORARY.tables()];
+/// A slot's entry for frame 0: a frame's is this with its address in.
+static SLOT_ENTRY: AtomicU64 = AtomicU64::new(0);
+/// Slots each CPU has in use now.
+static SLOT_DEPTH: [AtomicUsize; kernel64::smp::MAX_CPUS] = [const { AtomicUsize::new(0) }; kernel64::smp::MAX_CPUS];
+/// Temporary mappings made since boot, for the self-test's line.
+static TEMPORARY_USES: AtomicU64 = AtomicU64::new(0);
+
+fn prepare_temporary(tables: &mut PageTables, frames: &mut FrameAllocator) {
+    assert!(TEMPORARY.fits(&WINDOWS));
+    for (n, table) in TEMPORARY_TABLES.iter().enumerate() {
+        let virt = VirtAddr::new(TEMPORARY.base + n as u64 * kernel64::memory::windows::BIG);
+        let frame = tables.leaf_table(virt, frames).unwrap_or_else(|error| panic!("the temporary mappings' table at {virt:?}: {error:?}"));
+        table.store(frame.as_u64(), Ordering::Relaxed);
+    }
+    // Writable, never executable; not global on the PC (its i686 has no
+    // global pages), global on ARMv7 as its other kernel pages (k175-9):
+    // either way a slot's translation is forgotten on its CPU when the
+    // mapping goes (TLBIMVAA forgets a global one too).
+    #[cfg(not(target_arch = "arm"))]
+    let flags = Flags::WRITABLE | no_execute();
+    #[cfg(target_arch = "arm")]
+    let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
+    let entry = tables.page_entry(PhysAddr::new(0), flags);
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        let sample = PhysAddr::new(0xF_FFFF_F000);
+        assert_eq!(tables.page_entry(sample, flags), entry | sample.as_u64(), "a slot's entry is not its frame's address added in");
+    }
+    // Sv32 (k175-rv32-2): the frame's number goes in at bit 10, as
+    // `riscv32::pte::entry` puts it; 34-bit physical addresses.
+    #[cfg(target_arch = "riscv32")]
+    {
+        let sample = PhysAddr::new(0x3_FFFF_F000);
+        assert_eq!(
+            u64::from(kernel64::riscv32::pte::entry(sample.as_u64(), entry as u32)),
+            tables.page_entry(sample, flags),
+            "a slot's Sv32 entry is not the template with its frame's number in"
+        );
+    }
+    SLOT_ENTRY.store(entry, Ordering::Relaxed);
+}
+
+/// The kernel's side of `Windows::with_frame`: the slots' entries,
+/// written into the tables `prepare_temporary` made, and this CPU's TLB.
+struct KernelSlots;
+
+impl SlotMmu for KernelSlots {
+    fn cpu(&self) -> usize {
+        crate::arch::cpu()
+    }
+    fn depth(&self, cpu: usize) -> &AtomicUsize {
+        &SLOT_DEPTH[cpu]
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    fn set_entry(&self, virt: u64, frame: Option<u64>) {
+        let (table, index) = TEMPORARY.table_and_entry(virt);
+        let table = TEMPORARY_TABLES[table].load(Ordering::Relaxed);
+        let value = frame.map_or(0, |frame| SLOT_ENTRY.load(Ordering::Relaxed) | frame);
+        // SAFETY: the table is a frame of low memory, through the direct
+        // map; the entry is this CPU's slot's, which nothing else writes.
+        // One 8-byte store: a 32-bit CPU's page walk never sees half an
+        // entry.
+        let entry = unsafe { &*(phys_to_virt(PhysAddr::new(table)).as_mut_ptr::<u64>().add(index) as *const AtomicU64) };
+        entry.store(value, Ordering::Release);
+        // ARMv7 (k175-9): the walk sees the entry only after a barrier
+        // (the PC's walk sees the store as it is).
+        #[cfg(target_arch = "arm")]
+        if frame.is_some() {
+            mmu::commit_mappings();
+        }
+    }
+    /// Sv32 (k175-rv32-2): four-byte entries, 1024 to a table of 4 MiB.
+    /// The slots' 2 MiB is the first half of one such table (a const
+    /// assert below), so `table_and_entry`'s (0, n) is its entry n. A
+    /// mapping is followed by `sfence.vma` for the page on this hart: the
+    /// privileged specification lets a hart's walk miss a written entry
+    /// until it has fenced (without Svvptc), even one that was invalid.
+    #[cfg(target_arch = "riscv32")]
+    fn set_entry(&self, virt: u64, frame: Option<u64>) {
+        use core::sync::atomic::AtomicU32;
+        let (table, index) = TEMPORARY.table_and_entry(virt);
+        let table = TEMPORARY_TABLES[table].load(Ordering::Relaxed);
+        let value = frame.map_or(0, |frame| kernel64::riscv32::pte::entry(frame, SLOT_ENTRY.load(Ordering::Relaxed) as u32));
+        // SAFETY: as above; one four-byte store, the whole entry.
+        let entry = unsafe { &*(phys_to_virt(PhysAddr::new(table)).as_mut_ptr::<u32>().add(index) as *const AtomicU32) };
+        entry.store(value, Ordering::Release);
+        if frame.is_some() {
+            mmu::flush(virt);
+        }
+    }
+    fn forget_local(&self, virt: u64) {
+        // This CPU's TLB alone: invlpg on the PC; on ARMv7 TLBIMVAA, not
+        // `flush`'s TLBIMVAAIS to every CPU (k175-9).
+        #[cfg(not(target_arch = "arm"))]
+        mmu::flush(virt);
+        #[cfg(target_arch = "arm")]
+        mmu::flush_here(virt);
+    }
+}
+
+/// Runs `work` with a pointer to physical `physical` (and the rest of its
+/// page): through the direct map where it reaches - every frame on 64
+/// bits, low memory on 32 - else through a temporary mapping of the page
+/// in one of this CPU's slots, interrupts off while `work` runs
+/// (k175-8). The pointer is good for that page alone, and only inside
+/// `work`; `work` must not sleep, switch threads or take a page fault.
+pub fn with_page<R>(physical: PhysAddr, work: impl FnOnce(*mut u8) -> R) -> R {
+    if WINDOWS.reaches(physical.as_u64()) {
+        return work(phys_to_virt(physical).as_mut_ptr::<u8>());
+    }
+    assert!(SLOT_ENTRY.load(Ordering::Relaxed) != 0, "a temporary mapping before memory is set up");
+    let were = crate::arch::disable_interrupts();
+    TEMPORARY_USES.fetch_add(1, Ordering::Relaxed);
+    let result = WINDOWS.with_frame(&TEMPORARY, &KernelSlots, physical.as_u64(), |virt| work(virt as usize as *mut u8));
+    crate::arch::restore_interrupts(were);
+    result
+}
+
+/// Temporary mappings made since boot (k175-8).
+pub fn temporary_uses() -> u64 {
+    TEMPORARY_USES.load(Ordering::Relaxed)
+}
+
+/// Fills the frame at `frame` with zeros, wherever it is.
+pub fn zero_page(frame: PhysAddr) {
+    // SAFETY: a whole page, the caller's to write.
+    with_page(frame, |page| unsafe { page.write_bytes(0, PAGE_SIZE as usize) });
+}
+
+/// Copies frame `from` into frame `to`, wherever they are (two slots
+/// where both are high memory).
+pub fn copy_page(from: PhysAddr, to: PhysAddr) {
+    // SAFETY: two whole pages, `to` the caller's to write; different
+    // frames, so the pointers never overlap.
+    with_page(from, |source| with_page(to, |target| unsafe { target.copy_from_nonoverlapping(source, PAGE_SIZE as usize) }));
 }
 
 /// The frame allocator as a `FrameSource` that takes its lock only when
@@ -478,14 +635,20 @@ pub fn pick_low_page(regions: &[MemoryRegion], still_read: &[Range<u64>]) {
 /// direct map and no other way.
 pub fn init(memory: &BootMemory) {
     let regions = memory.regions;
-    // On 32 bits only low memory (K175, memory::windows): what the direct
-    // map holds. A frame above it could not be reached, so the allocator
-    // never has one. On 64 bits `low_part` changes nothing.
-    let all_usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
-    let usable = || all_usable().filter_map(|r| WINDOWS.low_part(r));
-    let left_out = WINDOWS.above_low_memory(all_usable());
-    if left_out > 0 {
-        kprintln!("[memory] {} MiB above low memory ({} MiB) left out: no high memory yet", left_out / MIB, WINDOWS.direct_map_size / MIB);
+    // On 32 bits the direct map holds low memory only (K175,
+    // memory::windows); the RAM above it is high memory (k175-8): the
+    // allocator has it too, for programs' pages only, and the kernel
+    // reaches it through temporary mappings (`with_page`). On 64 bits
+    // `low_part` changes nothing and there is no high memory.
+    let usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
+    let low_usable = || usable().filter_map(|r| WINDOWS.low_part(r));
+    let high = WINDOWS.above_low_memory(usable());
+    if high > 0 {
+        kprintln!(
+            "[memory] {} MiB above low memory ({} MiB): high memory, for programs' pages, reached through temporary mappings",
+            high / MIB,
+            WINDOWS.direct_map_size / MIB
+        );
     }
     let unusable = || regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length);
     // What can be read and written before the switch, at its physical
@@ -506,8 +669,9 @@ pub fn init(memory: &BootMemory) {
     // by any name but "usable".
     let occupied = || memory.taken.iter().cloned().chain(core::iter::once(kernel.clone())).chain(unusable());
 
+    // In low memory: the direct map has to reach it after the switch.
     let bitmap_address =
-        find_free_space_avoiding(usable().filter_map(|r| inside(&r, &reach)), occupied, bitmap_bytes, PAGE_SIZE, u64::MAX)
+        find_free_space_avoiding(low_usable().filter_map(|r| inside(&r, &reach)), occupied, bitmap_bytes, PAGE_SIZE, u64::MAX)
             .expect("no room for the frame bitmap");
     let bitmap_range = bitmap_address..bitmap_address + bitmap_bytes;
 
@@ -516,13 +680,16 @@ pub fn init(memory: &BootMemory) {
     // at its physical address right now.
     let bitmap = unsafe { core::slice::from_raw_parts_mut(bitmap_address as *mut u64, words) };
     let mut frames = FrameAllocator::new(bitmap, frame_count);
+    if let Some(low) = WINDOWS.low_memory {
+        frames.set_low_limit((low / PAGE_SIZE) as usize);
+    }
     let reserve_occupied = |frames: &mut FrameAllocator| {
         for range in occupied().chain(core::iter::once(bitmap_range.clone())) {
             frames.reserve_range(PhysAddr::new(range.start), PhysAddr::new(range.end));
         }
     };
-    // The first go: only the memory in reach.
-    for range in usable().filter_map(|r| inside(&r, &reach)) {
+    // The first go: only the low memory in reach.
+    for range in low_usable().filter_map(|r| inside(&r, &reach)) {
         frames.free_range(PhysAddr::new(range.start), PhysAddr::new(range.end));
     }
     reserve_occupied(&mut frames);
@@ -574,6 +741,13 @@ pub fn init(memory: &BootMemory) {
         map_image(&mut tables, &mut frames);
     }
 
+    // The temporary mappings' tables (k175-8), made now so that they are
+    // in every process's kernel half and a slot's entry is written
+    // without a walk.
+    if WINDOWS.temporary_size > 0 {
+        prepare_temporary(&mut tables, &mut frames);
+    }
+
     // Devices the kernel is already using (its console, where that is
     // a device with registers) stay where they are.
     mmu::map_early_devices(&mut tables, &mut frames);
@@ -584,13 +758,17 @@ pub fn init(memory: &BootMemory) {
     tables.fill_kernel_slots(&mut frames).expect("no frames for the kernel's top-level slots");
 
     // The second go: the tables are built, so the memory out of reach
-    // can join. Then everything occupied is marked again - a region
-    // that is not usable may lie over memory just freed. (Frames taken
-    // for tables are not touched by either: they are in the reach,
-    // which this go leaves alone, and marking a used frame used
-    // changes nothing.)
-    for range in usable().flat_map(|r| outside(&r, &reach)) {
+    // can join, and high memory (k175-8). Then everything occupied is
+    // marked again - a region that is not usable may lie over memory
+    // just freed. (Frames taken for tables are not touched by either:
+    // they are in the reach, which this go leaves alone, and marking a
+    // used frame used changes nothing.)
+    for range in low_usable().flat_map(|r| outside(&r, &reach)) {
         frames.free_range(PhysAddr::new(range.start), PhysAddr::new(range.end));
+    }
+    let high_start = frames.low_limit() as u64 * PAGE_SIZE;
+    for range in usable().filter(|r| r.end > high_start) {
+        frames.free_range(PhysAddr::new(range.start.max(high_start)), PhysAddr::new(range.end));
     }
     reserve_occupied(&mut frames);
     BOOT_FREE_FRAMES.store(frames.free_frames() as u64, Ordering::Relaxed);
@@ -598,8 +776,9 @@ pub fn init(memory: &BootMemory) {
     let whole = |r: &core::ops::Range<u64>| (r.end / PAGE_SIZE).saturating_sub(r.start.div_ceil(PAGE_SIZE));
     MEMORY_FRAMES.store(usable().map(|r| whole(&r)).sum(), Ordering::Relaxed);
     // The kernel's reserve (K85): frames programs cannot take, so that
-    // the heap and page tables always find some.
-    frames.set_reserve(kernel_reserve(frames.free_frames()));
+    // the heap and page tables always find some - of low memory, the
+    // only memory those can have.
+    frames.set_reserve(kernel_reserve(frames.free_low_frames()));
     kprintln!(
         "[memory] {} frames free of {} ({} MiB), bitmap {} KiB at {:#x}",
         frames.free_frames(),
@@ -608,6 +787,16 @@ pub fn init(memory: &BootMemory) {
         bitmap_bytes / 1024,
         bitmap_address
     );
+    if frames.free_low_frames() != frames.free_frames() {
+        let high = frames.free_frames() - frames.free_low_frames();
+        kprintln!(
+            "[memory] {} of them low memory ({} MiB, the direct map's), {} high memory ({} MiB, programs' pages)",
+            frames.free_low_frames(),
+            frames.free_low_frames() as u64 * PAGE_SIZE / MIB,
+            high,
+            high as u64 * PAGE_SIZE / MIB
+        );
+    }
     kprintln!("[memory] the kernel's reserve: {} frames ({} KiB) programs cannot take", frames.reserve(), frames.reserve() as u64 * PAGE_SIZE / 1024);
 
     // ---- 3. switch -------------------------------------------------------
@@ -620,8 +809,8 @@ pub fn init(memory: &BootMemory) {
     // and `regions` are dead.
     unsafe {
         mmu::install_kernel_tables(root.as_u64(), nx);
-        set_physical_offset(DIRECT_MAP);
-        tables.set_offset(DIRECT_MAP);
+        set_physical_offset(PHYSICAL_OFFSET);
+        tables.set_offset(PHYSICAL_OFFSET);
         let bitmap = phys_to_virt(PhysAddr::new(bitmap_address)).as_mut_ptr::<u64>();
         frames.relocate(core::slice::from_raw_parts_mut(bitmap, words));
     }
@@ -924,6 +1113,11 @@ impl PhysicalMemory for DirectMap {
             return true;
         }
         let Some(end) = address.checked_add(buffer.len() as u64) else { return false };
+        // Only what the direct map can hold (32 bits: low memory, k175-8);
+        // the caller reads the rest some other way.
+        if !WINDOWS.reaches(end - 1) {
+            return false;
+        }
         let mapped = with_memory(|tables, _| {
             (align_down(address, PAGE_SIZE)..end)
                 .step_by(PAGE_SIZE as usize)
@@ -1072,7 +1266,7 @@ pub fn kernel_reserve(free_at_boot: usize) -> usize {
 /// OutOfMemory before it has taken anything; one let through finds,
 /// within the reserve's other half, what it needs.
 pub fn kernel_room() -> bool {
-    with_frames(|frames| frames.free_frames() > frames.reserve() / 2)
+    with_frames(|frames| frames.free_low_frames() > frames.reserve() / 2)
 }
 
 pub fn boot_free_frames() -> u64 {

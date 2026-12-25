@@ -38,11 +38,14 @@ const _: () = assert!(PAGE_SIZE >= abi::PAGE_SIZE_MIN && PAGE_SIZE.is_power_of_t
 ///
 /// s390x (K172) is the exception: its page tables hold 256 entries, so
 /// its big page - a segment entry's - is 1 MiB, order 8 (paging.rs's
-/// `Format::S390x`).
-#[cfg(not(target_arch = "s390x"))]
+/// `Format::S390x`). On RV32 (K175) a table's entries are 4 bytes
+/// (Sv32): 1024 pages, 4 MiB, order 10.
+#[cfg(not(any(target_arch = "s390x", target_arch = "riscv32")))]
 pub const BIG_PAGE_ORDER: u32 = PAGE_SIZE.trailing_zeros() - 3;
 #[cfg(target_arch = "s390x")]
 pub const BIG_PAGE_ORDER: u32 = 8;
+#[cfg(target_arch = "riscv32")]
+pub const BIG_PAGE_ORDER: u32 = PAGE_SIZE.trailing_zeros() - 2;
 pub const BIG_PAGE_FRAMES: u64 = 1 << BIG_PAGE_ORDER;
 pub const BIG_PAGE_SIZE: u64 = PAGE_SIZE * BIG_PAGE_FRAMES;
 
@@ -128,7 +131,14 @@ pub fn physical_offset() -> u64 {
 }
 
 /// The virtual address at which the kernel can reach physical `address`.
+///
+/// On 32 bits only low memory has one (K175, k175-8): a frame of high
+/// memory is reached through `memory::windows`'s temporary mappings
+/// (the kernel's `mm::with_page`), and asking here for one is a bug - an
+/// address that would read some other memory - so it stops the kernel.
 pub fn phys_to_virt(address: PhysAddr) -> VirtAddr {
+    #[cfg(target_pointer_width = "32")]
+    assert!(super::windows::NATIVE.reaches(address.as_u64()), "phys_to_virt({:#x}): high memory has no direct mapping", address.as_u64());
     VirtAddr::new(address.as_u64().wrapping_add(physical_offset()))
 }
 
@@ -152,7 +162,7 @@ mod tests {
     }
 }
 
-// KERNEL_PAGE for the linker scripts of AArch64, RISC-V 64, LoongArch64, MIPS64 and i686
+// KERNEL_PAGE for the linker scripts of AArch64, RISC-V 64, LoongArch64, MIPS64, i686, ARMv7-A and RV32
 // (`. = ALIGN(KERNEL_PAGE)` between the image's parts, which mm.rs maps
 // page by page with their own permissions): PAGE_SIZE itself, an absolute
 // symbol the linker reads - one value, chosen once, by the features above.
@@ -160,5 +170,5 @@ mod tests {
 // chose it again from the features and passed it as --defsym; a build
 // script is gone because cargo hashes the builder's `rustc -vV` host line
 // into the kernel's crate hashes (TheTaaJ's buildrs-1 journal entry).
-#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "s390x", target_arch = "powerpc64")))]
+#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "arm", target_arch = "s390x", target_arch = "powerpc64")))]
 core::arch::global_asm!(".globl KERNEL_PAGE", ".set KERNEL_PAGE, {page}", page = const PAGE_SIZE);
