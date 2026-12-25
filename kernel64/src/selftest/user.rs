@@ -122,11 +122,19 @@ fn aslr() {
         kprintln!("[selftest] aslr: off - one program loaded 8 times, all in one place, its code at {:#x}", layouts[0].2);
         return;
     }
+    // The memory's base in the first quarter of the mapping area, the
+    // code in the program area: on 64 bits the numbers as they were; on
+    // 32 bits (K175) abi's areas for that width (k175-4).
+    #[cfg(target_pointer_width = "64")]
+    let (base_range, entry_range) = (0x0000_1000_0000_0000..0x0000_2800_0000_0000, 0x1_0000_0000..0x101_0000_0000);
+    #[cfg(target_pointer_width = "32")]
+    let (base_range, entry_range) =
+        (abi::MAPPING_AREA.start..abi::MAPPING_AREA.start + (abi::MAPPING_AREA.end - abi::MAPPING_AREA.start) / 4, abi::PROGRAM_AREA);
     for &(stack, base, entry) in &layouts {
         assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
         assert!((abi::stack::TOP - (64 << 20)..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
-        assert!((0x0000_1000_0000_0000..0x0000_2800_0000_0000).contains(&base), "ASLR: a memory base out of range: {base:#x}");
-        assert!((0x1_0000_0000..0x101_0000_0000).contains(&entry), "ASLR: code out of its range: {entry:#x}");
+        assert!(base_range.contains(&base), "ASLR: a memory base out of range: {base:#x}");
+        assert!(entry_range.contains(&entry), "ASLR: code out of its range: {entry:#x}");
     }
     assert!(stacks > 1 && bases > 1 && entries > 1, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
     kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");

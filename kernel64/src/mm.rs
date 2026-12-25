@@ -8,7 +8,10 @@
 //!
 //!   1. places the frame bitmap, using the memory map
 //!   2. builds the kernel's own page tables, replacing the ones it was
-//!      started on (the loader's, or its own first rough ones):
+//!      started on (the loader's, or its own first rough ones). The
+//!      64-bit layout (the 32-bit one, the 2 GiB / 2 GiB split, is in
+//!      `kernel64::memory::windows`, where both are described and
+//!      tested; the constants below are its `NATIVE`):
 //!
 //! ```text
 //!        0x0000_0000_0000_0000  lower half: nothing (for user space).
@@ -51,7 +54,8 @@ use kernel64::memory::ahead::{Ahead, AHEAD};
 use kernel64::memory::frame::FrameAllocator;
 use heap::{magazines, Heap};
 use kernel64::memory::layout::{find_free_space, find_free_space_avoiding, inside, outside};
-use kernel64::paging::{FrameSource, Flags, MapError, PageSize, PageTables};
+use kernel64::memory::windows::Windows;
+use kernel64::paging::{FrameSource, Flags, PageSize, PageTables};
 use kernel64::acpi::PhysicalMemory;
 
 use crate::arch::mmu;
@@ -60,35 +64,37 @@ use crate::irqlock::IrqLock;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
+/// The kernel's windows for this address width (K175, k175-4).
+const WINDOWS: Windows = kernel64::memory::windows::NATIVE;
+
 /// Where the kernel is linked to run (linker.ld, linker-aarch64.ld).
-pub const KERNEL_WINDOW: u64 = 0xFFFF_FFFF_8000_0000;
-#[cfg(not(target_arch = "mips64"))]
-pub const DIRECT_MAP: u64 = 0xFFFF_8000_0000_0000;
-#[cfg(not(target_arch = "mips64"))]
-pub const HEAP_START: u64 = 0xFFFF_C000_0000_0000;
+pub const KERNEL_WINDOW: u64 = WINDOWS.kernel_window;
+pub const DIRECT_MAP: u64 = WINDOWS.direct_map;
+pub const HEAP_START: u64 = WINDOWS.heap;
 /// Kernel thread stacks, one slot each (see KernelStack).
-#[cfg(not(target_arch = "mips64"))]
-pub const STACKS_START: u64 = 0xFFFF_D800_0000_0000;
+pub const STACKS_START: u64 = WINDOWS.stacks;
 /// Device registers, mapped uncached, one after another.
-#[cfg(not(target_arch = "mips64"))]
-pub const MMIO_START: u64 = 0xFFFF_E000_0000_0000;
-// MIPS64 (K173): the architecture fixes the kernel's half - addresses
-// above 2^47 with the top bits set are no addresses there. The direct
-// map is xkphys's cached window (no TLB, no tables used: the ones
-// map_direct writes are never walked), the rest xkseg at the same low
-// 48 bits as above (kernel64::mips64's layout).
-#[cfg(target_arch = "mips64")]
-pub const DIRECT_MAP: u64 = kernel64::mips64::CACHED_PHYSICAL;
-#[cfg(target_arch = "mips64")]
-pub const HEAP_START: u64 = kernel64::mips64::KERNEL_MAPPED | 0xC000_0000_0000;
-#[cfg(target_arch = "mips64")]
-pub const STACKS_START: u64 = kernel64::mips64::KERNEL_MAPPED | 0xD800_0000_0000;
-#[cfg(target_arch = "mips64")]
-pub const MMIO_START: u64 = kernel64::mips64::KERNEL_MAPPED | 0xE000_0000_0000;
-const MMIO_SIZE: u64 = GIB;
+pub const MMIO_START: u64 = WINDOWS.mmio;
+const MMIO_SIZE: u64 = WINDOWS.mmio_size;
 const HEAP_INITIAL: u64 = MIB;
 const HEAP_GROWTH: u64 = MIB;
-const HEAP_MAX: u64 = 256 * MIB;
+const HEAP_MAX: u64 = WINDOWS.heap_size;
+
+// The 64-bit kernels' places, as they were before the windows were made
+// per width: a change to any of them is a change to every 64-bit boot.
+// (MIPS64's, K173, are `windows::WMIPS`: the same low 48 bits.)
+#[cfg(all(target_pointer_width = "64", not(target_arch = "mips64")))]
+const _: () = assert!(
+    KERNEL_WINDOW == 0xFFFF_FFFF_8000_0000
+        && DIRECT_MAP == 0xFFFF_8000_0000_0000
+        && HEAP_START == 0xFFFF_C000_0000_0000
+        && STACKS_START == 0xFFFF_D800_0000_0000
+        && MMIO_START == 0xFFFF_E000_0000_0000
+        && MMIO_SIZE == GIB
+        && HEAP_MAX == 256 * MIB
+        && WINDOWS.stacks_size == GIB
+        && WINDOWS.low_memory.is_none()
+);
 
 pub static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
 pub static TABLES: IrqLock<Option<PageTables>> = IrqLock::new(None);
@@ -386,15 +392,10 @@ pub fn with_memory<R>(f: impl FnOnce(&mut PageTables, &mut FrameAllocator) -> R)
 }
 
 /// Maps `range` (physical) into the direct map, rounded out to 2 MiB
-/// steps, skipping what is mapped already.
-///
-/// With 4 KiB pages every step is one big page. With AArch64's 16 or
-/// 64 KiB pages (K205) a big page is 32 or 512 MiB: rounding out to
-/// that would map up to 512 MiB that is not this memory - a device's
-/// registers, as ordinary cached memory, which the CPU may read ahead
-/// at any time. So the range is still rounded to 2 MiB, as it always
-/// was, and inside it a big page goes wherever one fits whole, pages
-/// everywhere else.
+/// steps, skipping what is mapped already: `Windows::map_direct`
+/// (kernel64::memory::windows, where the host tests it), read/write,
+/// global, never executable - and never the boot stack's guard page,
+/// which on 32 bits is in the direct map with the image.
 fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range<u64>) {
     // MIPS64 (K173): the direct map is xkphys, which the CPU never
     // translates - and its address's low 48 bits are the physical
@@ -403,40 +404,8 @@ fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range
     if cfg!(target_arch = "mips64") {
         return;
     }
-    const STEP: u64 = 2 * 1024 * 1024;
-    let big = PageSize::Size2M.bytes();
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
-    let end = align_up(range.end, STEP);
-    let mut physical = align_down(range.start, STEP);
-    while physical < end {
-        let virt = VirtAddr::new(DIRECT_MAP + physical);
-        if physical % big == 0 && physical + big <= end {
-            match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
-                Ok(()) => {
-                    physical += big;
-                    continue;
-                }
-                // A big page there already: done. A table of pages
-                // (an earlier range's edge): fill it, below.
-                Err(MapError::AlreadyMapped) if tables.translate(virt).map(|t| t.page_size) == Some(big) => {
-                    physical += big;
-                    continue;
-                }
-                Err(MapError::AlreadyMapped) => {}
-                Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
-            }
-        }
-        // Pages, to the next big page's boundary or the end.
-        let stop = align_up(physical + 1, big).min(end);
-        while physical < stop {
-            let virt = VirtAddr::new(DIRECT_MAP + physical);
-            match tables.map(virt, PhysAddr::new(physical), PageSize::Size4K, flags, frames) {
-                Ok(()) | Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => {}
-                Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
-            }
-            physical += PAGE_SIZE;
-        }
-    }
+    WINDOWS.map_direct(tables, frames, range, flags, kernel_layout().stack_guard);
 }
 
 /// Maps the kernel image pages in `range` with `flags`, leaving out the
@@ -498,7 +467,15 @@ pub fn pick_low_page(regions: &[MemoryRegion], still_read: &[Range<u64>]) {
 /// direct map and no other way.
 pub fn init(memory: &BootMemory) {
     let regions = memory.regions;
-    let usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
+    // On 32 bits only low memory (K175, memory::windows): what the direct
+    // map holds. A frame above it could not be reached, so the allocator
+    // never has one. On 64 bits `low_part` changes nothing.
+    let all_usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
+    let usable = || all_usable().filter_map(|r| WINDOWS.low_part(r));
+    let left_out = WINDOWS.above_low_memory(all_usable());
+    if left_out > 0 {
+        kprintln!("[memory] {} MiB above low memory ({} MiB) left out: no high memory yet", left_out / MIB, WINDOWS.direct_map_size / MIB);
+    }
     let unusable = || regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length);
     // What can be read and written before the switch, at its physical
     // address.
@@ -557,6 +534,19 @@ pub fn init(memory: &BootMemory) {
     // each new table can be written at its physical address (offset 0).
     let mut tables = unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table");
 
+    let map_image = |tables: &mut PageTables, frames: &mut FrameAllocator| {
+        map_kernel(tables, frames, layout.text.clone(), Flags::NONE);
+        map_kernel(tables, frames, layout.rodata.clone(), no_execute());
+        map_kernel(tables, frames, layout.data.clone(), Flags::WRITABLE | no_execute());
+    };
+    // On 32 bits the image is in the direct map (K175, k175-4): its
+    // parts first, each with its own permissions, and the direct map
+    // around them, which leaves their pages as they are. On 64 bits,
+    // the image's own window after the direct map, as always.
+    if WINDOWS.image_in_direct_map() {
+        map_image(&mut tables, &mut frames);
+    }
+
     for region in regions {
         let interesting = region.is_usable()
             || region.kind == MEMORY_ACPI_RECLAIMABLE
@@ -569,9 +559,9 @@ pub fn init(memory: &BootMemory) {
         map_direct(&mut tables, &mut frames, range.clone());
     }
 
-    map_kernel(&mut tables, &mut frames, layout.text.clone(), Flags::NONE);
-    map_kernel(&mut tables, &mut frames, layout.rodata.clone(), no_execute());
-    map_kernel(&mut tables, &mut frames, layout.data.clone(), Flags::WRITABLE | no_execute());
+    if !WINDOWS.image_in_direct_map() {
+        map_image(&mut tables, &mut frames);
+    }
 
     // Devices the kernel is already using (its console, where that is
     // a device with registers) stay where they are.
@@ -961,7 +951,7 @@ impl PhysicalMemory for DirectMap {
 /// pages, K205): a guard page and at least one page of stack. A power
 /// of two, which the AArch64 vectors rely on (vectors.rs).
 pub const STACK_SLOT: u64 = if 2 * PAGE_SIZE > 64 * 1024 { 2 * PAGE_SIZE } else { 64 * 1024 };
-const STACK_SLOTS: u64 = (1 << 30) / STACK_SLOT; // 1 GiB of address space
+const STACK_SLOTS: u64 = WINDOWS.stacks_size / STACK_SLOT; // 1 GiB of address space (128 MiB on 32 bits)
 const STACK_PAGES: u64 = STACK_SLOT / PAGE_SIZE - 1;
 /// The bytes of a kernel stack below its top, all mapped.
 pub const STACK_BYTES: u64 = STACK_PAGES * PAGE_SIZE;

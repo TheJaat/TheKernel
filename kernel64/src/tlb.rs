@@ -201,6 +201,11 @@ mod x86 {
 #[cfg(target_arch = "x86_64")]
 pub use x86::{answer, shootdown};
 
+/// TLB_VECTOR on i686 (k175-5b-1, x86_64's platform.rs by path): one CPU
+/// so far, so nobody asks it to forget.
+#[cfg(target_arch = "x86")]
+pub fn answer() {}
+
 /// The kernel took the pages `start..end` (virtual) out of its own map
 /// (K85, the heap giving back): every CPU forgets them before their
 /// frames go back. x86_64: each CPU forgets everything (`shootdown_kernel`).
@@ -230,7 +235,7 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// address space. LoongArch (K170) the same: `invtlb` is this CPU's
 /// alone, and its `forget_everywhere` says how far it reaches. MIPS64
 /// (K173) too: `tlbwi` is this CPU's alone.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
@@ -287,8 +292,9 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
 }
 
 /// LoongArch (K170), MIPS64 (K173): no address-space tags yet - every
-/// running CPU forgets the pages (its `forget_everywhere`).
-#[cfg(any(target_arch = "loongarch64", target_arch = "mips64"))]
+/// running CPU forgets the pages (its `forget_everywhere`). i686 (K175)
+/// the same, on its one CPU until k175-5b-2.
+#[cfg(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
 }

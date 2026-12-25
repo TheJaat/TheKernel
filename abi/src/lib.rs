@@ -1626,15 +1626,31 @@ pub const SIGNAL_STACK_MIN: u64 = 4096;
 /// pthread_getattr_np reads it from here): it ends just below `TOP`, and
 /// is `DEFAULT` bytes, or what the program's PT_GNU_STACK header asks
 /// for - at least `MIN` and at most `MAX`, rounded up to whole pages.
+///
+/// `TOP` and `MAX` are per address width (K175, k175-4), as `USER_END`
+/// is: a program built for a 32-bit CPU reads the 32-bit ones.
 pub mod stack {
+    #[cfg(target_pointer_width = "64")]
     pub const TOP: u64 = 0x0000_7FFF_FFFF_0000;
+    /// 32 bits: 64 KiB below `USER_END` (0x8000_0000).
+    #[cfg(target_pointer_width = "32")]
+    pub const TOP: u64 = 0x7FFF_0000;
     /// The least stack a program gets when it asks for one: 64 KiB.
     pub const MIN: u64 = 64 << 10;
     /// The stack a program gets when it does not ask: 8 MiB, as on Linux.
     pub const DEFAULT: u64 = 8 << 20;
     /// The most stack a program may ask for: 1 GiB - of address space;
     /// only the pages it touches take memory.
+    #[cfg(target_pointer_width = "64")]
     pub const MAX: u64 = 1 << 30;
+    /// 32 bits: 128 MiB, so that the lowest stack - `TOP` lowered by
+    /// all of `SHIFT_MAX`, then `MAX` deep - still ends above
+    /// `MAPPING_AREA` (a test below says so).
+    #[cfg(target_pointer_width = "32")]
+    pub const MAX: u64 = 128 << 20;
+    /// How far below `TOP` ASLR (K25, the kernel's process.rs) may move
+    /// a new process's stack: 64 MiB, on every width.
+    pub const SHIFT_MAX: u64 = 64 << 20;
 
     /// The stack a program whose PT_GNU_STACK header says `wanted`
     /// bytes (0: no header, or no size) gets; None above MAX.
@@ -1661,6 +1677,20 @@ pub mod stack {
             assert_eq!(size(MAX), Some(MAX));
             assert_eq!(size(MAX + 1), None, "too much");
             assert!(TOP % 4096 == 0 && TOP - MAX > 0);
+        }
+
+        #[test]
+        fn the_stack_stays_above_the_mapping_area() {
+            for (top, max, mappings) in [
+                (0x0000_7FFF_FFFF_0000u64, 1u64 << 30, crate::layout::W64.mapping_area),
+                (0x7FFF_0000, 128 << 20, crate::layout::W32.mapping_area),
+            ] {
+                // The lowest stack, with its guard page under it.
+                let lowest = top - SHIFT_MAX - max - 4096;
+                assert!(lowest >= mappings.end, "{top:#x}: a stack down to {lowest:#x} reaches the mapping area's end {:#x}", mappings.end);
+            }
+            assert_eq!(TOP, crate::layout::NATIVE.stack_top);
+            assert_eq!(MAX, crate::layout::NATIVE.stack_max);
         }
     }
 }
@@ -1817,6 +1847,20 @@ pub mod signal {
 
     pub const CONTEXT_SIZE: usize = 36 * 8;
     const _: () = assert!(core::mem::size_of::<Context>() == CONTEXT_SIZE && CONTEXT_SIZE % 16 == 0);
+    // The same place for every field on 32 bits as on 64 (K175): checked
+    // by every build, so building abi for i686, whose u64 is aligned to
+    // 4, proves it (`make check-i686`). Only the size and the places are
+    // the ABI; the alignment differs (4 on i686) and the kernel puts the
+    // context at a 16-byte boundary anyway.
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(offset_of!(Context, registers) == 0);
+        assert!(offset_of!(Context, sp) == 31 * 8);
+        assert!(offset_of!(Context, pc) == 32 * 8);
+        assert!(offset_of!(Context, flags) == 33 * 8);
+        assert!(offset_of!(Context, signal) == 34 * 8);
+        assert!(offset_of!(Context, reserved) == 35 * 8);
+    };
 
     /// How far below the interrupted stack pointer the context goes:
     /// x86_64's "red zone", 128 bytes a function may use below its stack
@@ -1871,6 +1915,19 @@ pub mod signal {
 
     pub const INFO_SIZE: usize = 32;
     const _: () = assert!(core::mem::size_of::<Info>() == INFO_SIZE && INFO_SIZE % 16 == 0);
+    // As Context's (K175). `status` follows four 4-byte fields, so it is
+    // at 16 whether an i64 is aligned to 8 or, on i686, to 4; a field
+    // added before it that is not a multiple of 8 would move it on one
+    // and not the other, and stop this build.
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(offset_of!(Info, signal) == 0);
+        assert!(offset_of!(Info, code) == 4);
+        assert!(offset_of!(Info, pid) == 8);
+        assert!(offset_of!(Info, uid) == 12);
+        assert!(offset_of!(Info, status) == 16);
+        assert!(offset_of!(Info, value) == 24);
+    };
 
     /// si_code's values, Linux's numbers.
     pub mod code {
@@ -2025,6 +2082,31 @@ pub mod signal {
             // The layout C sees: sp right after the 31 registers, then pc.
             assert_eq!(&bytes[31 * 8..32 * 8], &0x7fff_0000u64.to_le_bytes());
             assert_eq!(&bytes[32 * 8..33 * 8], &0x40_1234u64.to_le_bytes());
+        }
+
+        /// K175: the structures as they lie in memory are their encodings,
+        /// byte for byte - so a 32-bit program, whose layouts the build's
+        /// offset assertions pin to these, reads what the kernel wrote.
+        #[test]
+        fn the_memory_image_is_the_encoding() {
+            extern crate std;
+            let mut context = Context::zeroed();
+            for (n, register) in context.registers.iter_mut().enumerate() {
+                *register = 0x0101_0101_0101_0101 * (n as u64 + 1);
+            }
+            (context.sp, context.pc, context.flags, context.signal, context.reserved) = (32, 33, 34, 35, 36);
+            // SAFETY: Context is repr(C), all u64s: no padding to read.
+            let image = unsafe { core::slice::from_raw_parts((&raw const context).cast::<u8>(), CONTEXT_SIZE) };
+            assert_eq!(image, &context.to_bytes()[..]);
+
+            let info = Info { signal: 17, code: -6, pid: 0x0102_0304, uid: 5, status: -1, value: 0x1122_3344_5566_7788 };
+            // SAFETY: Info is repr(C) with no padding (the offsets above).
+            let image = unsafe { core::slice::from_raw_parts((&raw const info).cast::<u8>(), INFO_SIZE) };
+            let mut expected = std::vec::Vec::new();
+            for field in [&17u32.to_le_bytes()[..], &(-6i32).to_le_bytes(), &0x0102_0304u32.to_le_bytes(), &5u32.to_le_bytes(), &(-1i64).to_le_bytes(), &0x1122_3344_5566_7788u64.to_le_bytes()] {
+                expected.extend_from_slice(field);
+            }
+            assert_eq!(image, &expected[..]);
         }
 
         #[test]
@@ -3242,7 +3324,29 @@ pub fn encode(result: Result<u64, Error>) -> u64 {
     }
 }
 
-/// Unpacks RAX.
+/// How many arguments a system call has, after its number.
+pub const ARGUMENTS: usize = 6;
+
+/// A system call's arguments as a block in memory: how a 32-bit CPU
+/// passes them (K175), having too few registers for six u64s and a
+/// number. The number goes in one register, the block's address in
+/// another, and the answer - the same u64 as on a 64-bit CPU - comes
+/// back in a pair:
+///
+/// ```text
+///              instruction   number   the block's address   answer
+///   i686       int 0x80      eax      ebx                   edx:eax
+///   ARMv7      svc #0        r7       r0                    r1:r0
+///   RV32       ecall         a7       a0                    a1:a0
+/// ```
+///
+/// The kernel copies the block in and calls the same dispatch as the
+/// 64-bit CPUs, which take the six in registers. One ABI for both
+/// widths: every argument is a u64 either way, a pointer zero-extended.
+pub type Arguments = [u64; ARGUMENTS];
+const _: () = assert!(core::mem::size_of::<Arguments>() == 48);
+
+/// Unpacks RAX (on a 32-bit CPU, the register pair as one u64).
 pub fn decode(raw: u64) -> Result<u64, Error> {
     let signed = raw as i64;
     if signed < 0 {
@@ -3256,7 +3360,143 @@ pub fn decode(raw: u64) -> Result<u64, Error> {
 pub const DEBUG_WRITE_MAX: u64 = 4096;
 
 /// The highest user address + 1: the lower half of the address space.
+/// On a 32-bit CPU (K175's 2 GiB / 2 GiB split) 2 GiB: programs below
+/// 0x8000_0000, the kernel above.
+#[cfg(target_pointer_width = "64")]
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
+#[cfg(target_pointer_width = "32")]
+pub const USER_END: u64 = 0x8000_0000;
+
+/// Where memory objects are mapped and reserved memory is put (the
+/// kernel's process.rs): far from the program and from the stack. Per
+/// address width, as `USER_END`.
+pub const MAPPING_AREA: core::ops::Range<u64> = layout::NATIVE.mapping_area;
+/// Where position-independent programs go (K25, the kernel's
+/// process.rs): below the mapping area, far from a fixed program's
+/// 4 MiB. Per address width, as `USER_END`.
+pub const PROGRAM_AREA: core::ops::Range<u64> = layout::NATIVE.program_area;
+
+/// A program's address space, per address width (K175, k175-4): the
+/// values `USER_END`, `stack::TOP`, `stack::MAX`, `MAPPING_AREA` and
+/// `PROGRAM_AREA` are this width's. Both widths' are here, whatever the
+/// CPU built for, so a host test checks the 32-bit one too.
+///
+/// ```text
+///                 64 bits                          32 bits
+///   lowest        0x1_0000 (the kernel's elf.rs)   0x1_0000
+///   fixed program from 4 MiB                       from 4 MiB
+///   programs      0x1_0000_0000..0x101_0000_0000   0x0040_0000..0x3FF0_0000
+///   mappings      0x1000_0000_0000..0x7000_0000_0000  0x4000_0000..0x7000_0000
+///   stack top     0x7FFF_FFFF_0000 (1 GiB at most) 0x7FFF_0000 (128 MiB at most)
+///   user end      0x8000_0000_0000                 0x8000_0000
+/// ```
+pub mod layout {
+    use core::ops::Range;
+
+    pub struct UserLayout {
+        pub user_end: u64,
+        pub stack_top: u64,
+        pub stack_max: u64,
+        pub mapping_area: Range<u64>,
+        pub program_area: Range<u64>,
+    }
+
+    pub const W64: UserLayout = UserLayout {
+        user_end: 0x0000_8000_0000_0000,
+        stack_top: 0x0000_7FFF_FFFF_0000,
+        stack_max: 1 << 30,
+        mapping_area: 0x0000_1000_0000_0000..0x0000_7000_0000_0000,
+        program_area: 0x1_0000_0000..0x101_0000_0000,
+    };
+
+    /// The 2 GiB of a 32-bit program. Position-independent programs
+    /// from 4 MiB to just under 1 GiB, with a 1 MiB gap under the
+    /// mapping area: the kernel places a program below
+    /// `MAPPING_AREA.start` less a page, so the area must end below
+    /// that, or a program put at its very top would not load.
+    pub const W32: UserLayout = UserLayout {
+        user_end: 0x8000_0000,
+        stack_top: 0x7FFF_0000,
+        stack_max: 128 << 20,
+        mapping_area: 0x4000_0000..0x7000_0000,
+        program_area: 0x0040_0000..0x3FF0_0000,
+    };
+
+    #[cfg(target_pointer_width = "64")]
+    pub const NATIVE: UserLayout = W64;
+    #[cfg(target_pointer_width = "32")]
+    pub const NATIVE: UserLayout = W32;
+
+    /// What both layouts must be; checked at every build (so a 32-bit
+    /// build checks the 32-bit one) and by the host tests.
+    pub const fn sound(l: &UserLayout, top: u64) -> bool {
+        const LOWEST: u64 = 0x1_0000; // the kernel's elf::LOWEST_ADDRESS
+        const GAP: u64 = 1 << 20; // more than the biggest page (64 KiB)
+        LOWEST < l.program_area.start
+            && l.program_area.start < l.program_area.end
+            && l.program_area.end + GAP <= l.mapping_area.start
+            && l.mapping_area.start < l.mapping_area.end
+            && l.mapping_area.end + super::stack::SHIFT_MAX + l.stack_max + 4096 <= l.stack_top
+            && l.stack_top < l.user_end
+            && l.user_end <= top
+            && l.stack_top % 65536 == 0
+            && l.program_area.start % (2 << 20) == 0
+            && l.mapping_area.start % (2 << 20) == 0
+            && l.mapping_area.end % (2 << 20) == 0
+    }
+
+    const _: () = assert!(sound(&W64, 0x0000_8000_0000_0000));
+    const _: () = assert!(sound(&W32, 0x8000_0000));
+    const _: () = assert!(NATIVE.user_end == super::USER_END && NATIVE.stack_top == super::stack::TOP);
+    const _: () = assert!(NATIVE.stack_max == super::stack::MAX);
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_64_bit_layout_is_as_it_was() {
+            // The values before k175-4, written out again.
+            assert_eq!(W64.user_end, 0x0000_8000_0000_0000);
+            assert_eq!(W64.stack_top, 0x0000_7FFF_FFFF_0000);
+            assert_eq!(W64.stack_max, 1 << 30);
+            assert_eq!(W64.mapping_area, 0x0000_1000_0000_0000..0x0000_7000_0000_0000);
+            assert_eq!(W64.program_area, 0x1_0000_0000..0x101_0000_0000);
+            assert_eq!(super::super::USER_END, W64.user_end, "the host is 64-bit");
+            assert_eq!(super::super::MAPPING_AREA, W64.mapping_area);
+            assert_eq!(super::super::PROGRAM_AREA, W64.program_area);
+        }
+
+        #[test]
+        fn the_32_bit_layout_fits_below_2_gib() {
+            assert_eq!(W32.user_end, 0x8000_0000);
+            for a in [&W32.program_area, &W32.mapping_area] {
+                assert!(a.end <= W32.stack_top && a.end <= u64::from(u32::MAX), "{a:#x?}");
+            }
+            assert!(W32.program_area.end <= W32.mapping_area.start - 4096);
+            // A program as big as the kernel's elf::MEMORY_MAX (1 GiB)
+            // does not fit: the area is 1019 MiB.
+            assert_eq!(W32.program_area.end - W32.program_area.start, 1019 << 20);
+            assert!(sound(&W32, 0x8000_0000) && sound(&W64, 0x0000_8000_0000_0000));
+        }
+
+        #[test]
+        fn soundness_catches_overlaps() {
+            let bad = |f: fn(&mut UserLayout)| {
+                let mut l = UserLayout { mapping_area: W32.mapping_area.clone(), program_area: W32.program_area.clone(), ..W32 };
+                f(&mut l);
+                !sound(&l, 0x8000_0000)
+            };
+            assert!(bad(|l| l.program_area.end = l.mapping_area.start), "no gap under the mappings");
+            assert!(bad(|l| l.mapping_area.end = 0x7400_0000), "mappings into the stack");
+            assert!(bad(|l| l.stack_max = 256 << 20), "a stack into the mappings");
+            assert!(bad(|l| l.user_end = 0x8000_1000), "past the kernel's half");
+            assert!(bad(|l| l.stack_top = 0x7FFF_8000), "the top not 64 KiB aligned");
+            assert!(bad(|l| l.program_area.start = 0x1_0000), "programs at the lowest address");
+            assert!(bad(|l| l.stack_top = l.user_end), "the stack top at the end");
+        }
+    }
+}
 
 /// Exit code the kernel records for a process it killed for a fault.
 pub const KILLED: i64 = -1000;

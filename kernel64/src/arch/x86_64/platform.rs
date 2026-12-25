@@ -221,8 +221,11 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         }
         // COM1: ISA IRQ 4, for its transmit interrupt (K22). The port
         // asks for it only while programs' output waits (console.rs).
+        // Not on the 32-bit PC (K175, k175-5b-2): there COM1 is the
+        // terminal, its IRQ 4 the serial driver's, as the PL011's
+        // interrupt is on AArch64, and the kernel writes polling.
         let route = madt.isa_route(4);
-        if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)) {
+        if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)).filter(|_| kernel_isa(4)) {
             io.route(route.gsi, SERIAL_VECTOR, route.polarity, route.trigger, cpu as u8);
             report.serial_gsi = Some(route.gsi);
             crate::console::transmit_by_interrupt();
@@ -469,6 +472,8 @@ pub fn handle_interrupt(vector: u8) {
         }
         // Returns once the machine is back from S3 and this CPU started
         // again; then the thread it interrupted goes on.
+        // (Not on i686, which has no S3 yet: there unexpected.)
+        #[cfg(target_arch = "x86_64")]
         PARK_VECTOR => {
             apic::end_of_interrupt();
             // Not timed: the machine's sleep is nobody's interrupt time.
@@ -502,6 +507,13 @@ fn source_of(vector: u8) -> kernel64::irqtime::Source {
     }
 }
 
+/// The ISA interrupts the kernel keeps: the keyboard's (1), the mouse's
+/// (12) and COM1's (4, K22) - but COM1's not on the 32-bit PC, where the
+/// serial driver has it (K175, k175-5b-2).
+fn kernel_isa(irq: u8) -> bool {
+    matches!(irq, 1 | 12) || (irq == 4 && cfg!(target_arch = "x86_64"))
+}
+
 /// A line for ISA interrupt `irq`, wherever the MADT says it arrives,
 /// with its polarity and trigger (K15: the SCI, which is level-
 /// triggered and active low on most PCs, high on QEMU's). Switched off
@@ -511,7 +523,7 @@ fn source_of(vector: u8) -> kernel64::irqtime::Source {
 /// line is left.
 pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
     // The keyboard's, the mouse's and COM1's (K22) are the kernel's.
-    if matches!(irq, 1 | 4 | 12) {
+    if kernel_isa(irq) {
         return None;
     }
     let route = *ISA_ROUTES.lock().get(usize::from(irq))?;
@@ -622,7 +634,7 @@ pub fn wire_gsi(gsi: u32, level: bool, active_low: bool) -> Option<&'static inte
         return Some(line);
     }
     // The keyboard's, the mouse's and COM1's GSIs are the kernel's.
-    let kept = ISA_ROUTES.lock().iter().enumerate().any(|(irq, route)| matches!(irq, 1 | 4 | 12) && route.gsi == gsi);
+    let kept = ISA_ROUTES.lock().iter().enumerate().any(|(irq, route)| kernel_isa(irq as u8) && route.gsi == gsi);
     if kept {
         return None;
     }

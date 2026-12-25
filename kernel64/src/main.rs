@@ -35,6 +35,9 @@
 // MIPS64 (K173) likewise; and MIPS's `asm!` is not stable yet.
 #![cfg_attr(target_arch = "mips64", allow(dead_code, unused_imports, unused_variables))]
 #![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+// i686 (K175) is at its first slice (k175-5a): the CPU's tables and the
+// console, no memory manager yet - most of the shared modules unused.
+#![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -83,6 +86,8 @@ mod boot_riscv64;
 mod boot_loongarch64;
 #[cfg(target_arch = "mips64")]
 mod boot_mips64;
+#[cfg(target_arch = "x86")]
+mod boot_i686;
 mod programs;
 mod random;
 mod selftest;
@@ -94,10 +99,10 @@ mod threads;
 mod spaces;
 mod tlb;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 use alloc::string::String;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 use kernel64::acpi::{Acpi, IoApic, Madt};
 #[cfg(target_arch = "x86_64")]
 use kernel64::bootinfo::BootInfo;
@@ -188,7 +193,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
 
     // Interrupts: find the controllers, set them up, switch on.
     kprintln!();
-    let madt = read_madt(info.acpi_rsdp);
+    let madt = read_madt(&mm::DirectMap, info.acpi_rsdp);
     // The DMAR's word on the x2APIC (sched-27), before the APICs' mode
     // is chosen.
     #[cfg(target_arch = "x86_64")]
@@ -1092,22 +1097,23 @@ fn check_big_image() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 /// Reads the MADT, or - with no usable ACPI - assumes the standard PC
 /// layout: one CPU, the local APIC and one I/O APIC at their
-/// architectural default addresses, no overrides.
-fn read_madt(rsdp: u64) -> Madt {
-    let memory = mm::DirectMap;
-    let found = match Acpi::new(&memory, rsdp) {
+/// architectural default addresses, no overrides. Through `memory`:
+/// the direct map on x86_64; on i686 also tables above low memory
+/// (boot_i686.rs, k175-5b-1).
+pub(crate) fn read_madt(memory: &impl kernel64::acpi::PhysicalMemory, rsdp: u64) -> Madt {
+    let found = match Acpi::new(memory, rsdp) {
         Ok(acpi) => {
             let mut names = String::new();
-            for signature in acpi.signatures(&memory) {
+            for signature in acpi.signatures(memory) {
                 names.push_str(core::str::from_utf8(&signature).unwrap_or("????"));
                 names.push(' ');
             }
             kprintln!("[acpi] revision {}, OEM {:?}, tables: {names}", acpi.revision,
                 core::str::from_utf8(&acpi.oem).unwrap_or("?").trim_end());
-            acpi.find(&memory, b"APIC").and_then(|table| Madt::parse(&table))
+            acpi.find(memory, b"APIC").and_then(|table| Madt::parse(&table))
         }
         Err(error) => Err(error),
     };
@@ -1187,8 +1193,8 @@ fn report_irq() {
     kprintln!("[irq] the interrupt controller: {}; the timer: {}", arch::interrupt_controller().name(), arch::timer().name());
 }
 
-#[cfg(target_arch = "x86_64")]
-fn report_platform(p: &arch::platform::Report) {
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub(crate) fn report_platform(p: &arch::platform::Report) {
     kprintln!("[irq] local APIC id {}; legacy PICs remapped and masked", p.cpu_apic_id);
     for &(id, address, gsi_base, inputs) in &p.io_apics {
         kprintln!("[irq] I/O APIC {id} at {address:#x}: GSIs {gsi_base}-{}", gsi_base + inputs - 1);
@@ -1644,3 +1650,5 @@ const _: &[u8] = include_bytes!("../linker-riscv64.ld");
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 #[cfg(target_arch = "mips64")]
 const _: &[u8] = include_bytes!("../linker-mips64el.ld");
+#[cfg(target_arch = "x86")]
+const _: &[u8] = include_bytes!("../linker-i686.ld");

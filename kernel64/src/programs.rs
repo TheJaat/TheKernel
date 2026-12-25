@@ -66,6 +66,20 @@ macro_rules! program {
     ($name:literal) => { &[] };
 }
 
+/// i686 (K175, k175-5b-2): every program, as on RISC-V - from the i686
+/// build's own target directory, built by `make user-i686` (which
+/// `kernel-i686` runs first) for targets/i686-unknown-none-hardfloat.json.
+#[cfg(target_arch = "x86")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/i686-unknown-none-hardfloat/release/",
+            $name
+        ))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
@@ -241,6 +255,10 @@ pub static EDU: &[u8] = program!("edu");
 pub static VCONSOLE: &[u8] = program!("vconsole");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
+/// i686 (K175): `gs`, whose i686 case has nothing to test and says so -
+/// in the user check as the PC's is.
+#[cfg(target_arch = "x86")]
+pub static GS: &[u8] = program!("gs");
 
 /// AArch64 and RISC-V: it checks registers by name.
 #[cfg(not(target_arch = "x86_64"))]
@@ -250,6 +268,11 @@ pub static REGS: &[u8] = program!("regs");
 /// Makefile's `kernel-riscv64` into build/c-riscv64.
 #[cfg(target_arch = "riscv64")]
 pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv64/ctls"));
+/// i686's first C program (k175-5b-2): the same check, of the
+/// thread-locals through GS. Built by the Makefile's `ctls-i686` into
+/// build/c-i686.
+#[cfg(target_arch = "x86")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-i686/ctls"));
 /// AArch64 and RISC-V, so far: the disk driver's test. (The PC's disk
 /// holds the system's files, and is tested by using them.)
 #[cfg(not(target_arch = "x86_64"))]
@@ -310,6 +333,22 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
     ("regs", REGS, 0),
+];
+
+/// i686 (K175, k175-5b-2): AArch64's checks but `regs` (not written for
+/// i686), with `gs`, whose i686 case says there is no `swapgs` to test
+/// and ends with 0, and ctls (the C library's thread-locals through GS),
+/// as RISC-V's.
+#[cfg(target_arch = "x86")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("gs", GS, 0),
+    ("ctls", CTLS, 0),
 ];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.
