@@ -334,9 +334,19 @@ pub fn joined() -> bool {
 
 /// An interrupt on a CPU not in the scheduler yet (mod.rs's
 /// `interrupt`): only IP6 is let in there, and an IPI then only ends its
-/// `wait` (`wait_until`) - or stops it.
+/// `wait` (`wait_until`) - or stops it. A FORGET or CODE is answered
+/// here too (ports-64-jit-1, from review): a started CPU counts among
+/// the others from the moment it is started, and its asker waits, with
+/// interrupts off, until it answers - before, the bit was taken and
+/// dropped, and the asker waited for ever.
 pub fn early_interrupt() {
     let bits = loongson::ipi_take();
+    if bits & ipi::FORGET != 0 {
+        answer_forget();
+    }
+    if bits & ipi::CODE != 0 {
+        answer_code();
+    }
     if bits & ipi::STOP != 0 && stopping() {
         super::halt_forever();
     }
