@@ -394,6 +394,16 @@ impl Process {
             mm::with_page(physical, |there| unsafe {
                 if write {
                     core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), there, chunk);
+                    // Code written through another address than the
+                    // program's (ports-64-jit-1, from review): the bytes'
+                    // data cache lines to where instructions are fetched
+                    // from, and the instruction caches told - AArch64's
+                    // DC CVAU and IC IALLUIS, ARMv7's DCCMVAU and
+                    // ICIALLUIS, PowerPC64's dcbst and icbi, MIPS64's
+                    // synci (this CPU's; the others below), SPARC64's
+                    // flush. Nothing on the PC; RISC-V's fence.i below.
+                    #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
+                    mmu::code_written(there, chunk);
                 } else {
                     core::ptr::copy_nonoverlapping(there, bytes[done..].as_mut_ptr(), chunk);
                 }
@@ -407,12 +417,11 @@ impl Process {
             mmu::commit_mappings();
             crate::tlb::shootdown(self, 0..u64::MAX);
         }
-        // Code written through another address than the program's: on
-        // AArch64 the instruction cache must forget what it held.
-        #[cfg(target_arch = "aarch64")]
+        // MIPS64's synci above was this CPU's own: every other CPU drops
+        // its instruction cache, with no lock held (ports-64-jit-1).
+        #[cfg(target_arch = "mips64")]
         if write {
-            // SAFETY: cache maintenance only.
-            unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+            mmu::code_written_on_others();
         }
         // On RISC-V (K169) every hart's instruction fetches must be told,
         // with `fence.i` here and the SBI's on the others: a debugger's
@@ -467,6 +476,14 @@ impl Process {
             // A fresh frame and the shared one, either of them perhaps
             // high memory (k175-8); nothing else refers to the fresh one.
             mm::copy_page(shared.align_down(PAGE_SIZE), frame);
+            // A copy of code, written as data through the kernel's
+            // mapping (ports-64-jit-1, from review): its cache lines to
+            // where instructions are fetched from before it is mapped to
+            // be run - the bytes the debugger writes next are only part
+            // of the page.
+            if !flags.contains(Flags::NO_EXECUTE) {
+                mm::with_page(frame, |copy| mmu::code_written(copy, PAGE_SIZE as usize));
+            }
             tables.unmap(page);
             mmu::flush(page.as_u64());
             // The page's tables are there (it was mapped): this takes no
