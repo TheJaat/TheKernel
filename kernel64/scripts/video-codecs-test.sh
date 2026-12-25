@@ -1,7 +1,8 @@
 #!/bin/sh
-# video-codecs-test.sh - H.264 and VP9 films on TheTaaJ (K236,
-# k236-video-1): vplay, FFmpeg 9.1's own decoders (ports/ffmpeg),
-# decodes films the host made, frame for frame as the host does.
+# video-codecs-test.sh - films on TheTaaJ (K236, k236-video-1 and -2):
+# vplay, FFmpeg 9.1's own decoders (ports/ffmpeg), decodes films the
+# host made, frame for frame as the host does, and plays them with their
+# sound, the sound's clock the master.
 #
 # The films are made here, at test time, by the host's FFmpeg with x264
 # and libvpx (tools/host-ffmpeg.sh; FFMPEG names another), from its
@@ -13,6 +14,14 @@
 #   speed.mp4, speed.webm   the first two's settings, 10 s, for the speed
 #   screen.webm    640x360, 4 s of one colour, (40, 120, 220), VP9: shown
 #                  in vplay's window, and found on QEMU's screen
+# and with sound (k236-video-2), each a sine tone of its own:
+#   sound-aac.mp4     640x360 H.264 High, 6 s, AAC 48 kHz stereo, 440 Hz
+#   sound-opus.webm   320x180 VP9, 3 s, Opus 48 kHz stereo, 660 Hz
+#   sound-vorbis.mkv  320x180 H.264 Main, 3 s, Vorbis 44.1 kHz stereo, 880 Hz
+#   test-clip.avi     tools/make-test-avi.py's: 160x120 Motion JPEG (4:4:4,
+#                     full range), 3 s, PCM 22050 Hz mono, 440 Hz - what
+#                     `video` plays (video64-test), played by vplay too
+#   seek.webm         320x180 VP9, 30 s, a keyframe a second, Opus, 550 Hz
 # The host's FFmpeg says each film's frames' MD5s (`-f framemd5`, its own
 # decoders; and for VP9 libvpx's decoder too, which must agree), and
 # how fast it decodes the speed films with as many threads as the
@@ -20,12 +29,28 @@
 #
 # On TheTaaJ `vplay -c FILE` decodes each film and prints each frame's
 # MD5, which must be the host's, frame for frame, and as many; `vplay
-# -c -q` decodes the speed films and says how fast. On x86_64 `vplay
-# h264-high.mp4` then plays it in a window on the desktop, to the end,
-# every frame shown or passed over by its time; and `vplay screen.webm`
-# plays while QEMU's screen is taken: its colour must be there, a
-# 640x360 rectangle of it (within 12 a channel: the encoder's loss and
-# YUV's rounding both ways).
+# -c -q` decodes the speed films and says how fast. The sound films'
+# sound is decoded too: as many samples as the host's FFmpeg gives, and
+# the same MD5 of them - or, for the floating-point decoders (AAC, Opus,
+# Vorbis) when the guest's CPU takes other SIMD paths than the host's,
+# the same peak within 2 and loudness (rms) within 0.5%.
+#
+# On x86_64, with QEMU's Intel HD Audio card writing what it plays to
+# LOG.wav: `vplay h264-high.mp4` plays it in a window on the desktop, to
+# the end, every frame shown or passed over by its time; `vplay
+# screen.webm` plays while QEMU's screen is taken: its colour must be
+# there, a 640x360 rectangle of it (within 12 a channel: the encoder's
+# loss and YUV's rounding both ways). Then the four sound films play
+# with their sound: each to its end, every frame shown or passed over,
+# its sound all sent, the frames shown within 40 ms of the sound's clock
+# (on average and at most), and the sound ending within 40 ms of the
+# frames' time: the card's own drain, against the last frame's time,
+# less the 60 ms the driver's drain waits for the codec's buffer. An
+# underrun is said, not failed (the card's and the host's load). The
+# recording must have each film's tone for most of its length
+# (wav-tones.py). seek.webm plays, Right goes on ten
+# seconds (to the keyframe at or before: between 1 s before and the
+# target), Left back, space pauses and plays again, Escape stops.
 #
 #   usage: video-codecs-test.sh ARCH IMAGE DISK LOG VPLAY
 #
@@ -45,7 +70,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 
 fail() {
-    echo "FAIL: $1 (log: $LOG)"
+    echo "FAIL: $1 (log: $LOG$([ "$ARCH" = x86_64 ] && echo ", $LOG.wav, $LOG.tones"))"
     exit 1
 }
 keys() {
@@ -84,6 +109,25 @@ VP9="-c:v libvpx-vp9 -profile:v 0 -b:v 600k -deadline good -cpu-used 4 -g 25 -ro
 "$FFMPEG" -nostdin -hide_banner -loglevel error -f lavfi -i "color=c=0x2878dc:size=640x360:rate=25:duration=4" \
     -pix_fmt yuv420p -threads 1 $VP9 -fflags +bitexact -flags:v +bitexact -y "$WORK/screen.webm" \
     || fail "the host's FFmpeg could not make screen.webm"
+# With sound: testsrc2 and a sine tone, FFmpeg's own AAC, Opus and
+# Vorbis encoders (the last two its "experimental" ones: -strict -2).
+sound_film() { # sound_film NAME SECONDS SIZE HZ RATE VIDEO-AND-SOUND-OPTIONS...
+    film=$1 seconds=$2 size=$3 hz=$4 rate=$5
+    shift 5
+    "$FFMPEG" -nostdin -hide_banner -loglevel error -f lavfi -i "testsrc2=size=$size:rate=25:duration=$seconds" \
+        -f lavfi -i "sine=frequency=$hz:sample_rate=$rate:duration=$seconds" \
+        -pix_fmt yuv420p -threads 1 "$@" -ac 2 -fflags +bitexact -flags:v +bitexact -flags:a +bitexact -y "$WORK/$film" \
+        || fail "the host's FFmpeg could not make $film"
+}
+# shellcheck disable=SC2086 # the options are words
+{
+    sound_film sound-aac.mp4 6 640x360 440 48000 $H264_HIGH -c:a aac -b:a 128k
+    sound_film sound-opus.webm 3 320x180 660 48000 $VP9 -c:a opus -strict -2 -b:a 96k
+    sound_film sound-vorbis.mkv 3 320x180 880 44100 -c:v libx264 -profile:v main -g 25 -x264-params threads=1 -c:a vorbis -strict -2
+    sound_film seek.webm 30 320x180 550 48000 $VP9 -c:a opus -strict -2 -b:a 64k
+}
+python3 -I "$ROOT/tools/make-test-avi.py" "$WORK/test-clip.avi" > /dev/null || fail "tools/make-test-avi.py could not make test-clip.avi"
+SOUND_FILMS="sound-aac.mp4 sound-opus.webm sound-vorbis.mkv test-clip.avi"
 
 # The host's frames: MD5 by MD5, in decoding order (passthrough: no
 # frame dropped or doubled to keep a rate).
@@ -98,6 +142,12 @@ host_md5 h264-high.mp4 "$WORK/h264-high.mp4.want"
 host_md5 vp9.webm "$WORK/vp9.webm.want"
 host_md5 h264-main.mkv "$WORK/h264-main.mkv.want"
 host_md5 vp9.webm "$WORK/vp9.webm.libvpx" -c:v libvpx-vp9
+for film in $SOUND_FILMS; do
+    host_md5 "$film" "$WORK/$film.want"
+    # The host's sound, 16-bit as decoded: samples, MD5, peak, rms.
+    "$FFMPEG" -nostdin -hide_banner -loglevel error -i "$WORK/$film" -map 0:a:0 -f s16le - > "$WORK/$film.pcm" \
+        || fail "the host's FFmpeg could not decode $film's sound"
+done
 cmp -s "$WORK/vp9.webm.want" "$WORK/vp9.webm.libvpx" || fail "the host's FFmpeg and libvpx do not decode vp9.webm alike"
 # The host's speed, 2 threads as the machine has 2 CPUs: frames over
 # the real time -benchmark gives.
@@ -119,7 +169,7 @@ rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 8192 > /dev/null && truncate -s 32M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
 put bin/vplay "$VPLAY"
-for film in h264-high.mp4 vp9.webm h264-main.mkv speed.mp4 speed.webm screen.webm; do
+for film in h264-high.mp4 vp9.webm h264-main.mkv speed.mp4 speed.webm screen.webm $SOUND_FILMS seek.webm; do
     put "$film" "$WORK/$film"
 done
 
@@ -128,13 +178,26 @@ steps="$steps $(keys 'vplay -c vp9.webm') ret ~~"
 steps="$steps $(keys 'vplay -c h264-main.mkv') ret ~~"
 steps="$steps $(keys 'vplay -c -q speed.mp4') ret ~~"
 steps="$steps $(keys 'vplay -c -q speed.webm') ret ~~"
+for film in $SOUND_FILMS; do
+    steps="$steps $(keys "vplay -c $film") ret ~~"
+done
 if [ "$ARCH" = x86_64 ]; then
     # `== end ==` first: the film's window, once open, takes the keys.
     steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'vplay h264-high.mp4 &') ret see~~:h264-high.mp4:,played,to,the,end"
     # The screen taken twice once the first frame is shown, while
     # screen.webm plays its 4 s.
     steps="$steps $(keys 'vplay screen.webm &') ret see~~:screen.webm:,the,first,frame,shown"
-    steps="$steps !screendump,$LOG.ppm !info,status !info,status !screendump,$LOG.2.ppm see~~:screen.webm:,played,to,the,end ~"
+    steps="$steps !screendump,$LOG.ppm !info,status !info,status !screendump,$LOG.2.ppm see~~:screen.webm:,played,to,the,end"
+    # The sound films, one after another, each to its end.
+    for film in $SOUND_FILMS; do
+        steps="$steps $(keys "vplay $film &") ret see~~:$film:,played,to,the,end"
+    done
+    # Seeking: Right once the sound's clock is measured, Left once the
+    # frame after it is shown; a pause; Escape.
+    steps="$steps $(keys 'vplay seek.webm &') ret see~~:seek.webm:,the,sound's,clock right"
+    steps="$steps next~~:seek.webm:,the,first,frame,after,the,seek left"
+    steps="$steps next~~:seek.webm:,the,first,frame,after,the,seek spc next:seek.webm:,paused spc"
+    steps="$steps next:seek.webm:,playing,again see:seek.webm:,the,first,frame,shown esc see:seek.webm:,stopped ~"
 else
     steps="$steps $(keys 'echo == end ==') ret ~"
 fi
@@ -144,7 +207,9 @@ if [ "$ARCH" = aarch64 ]; then
     KEYS="$steps" SLOTS=2 QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
         "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 300
 else
-    DISK="$DISK" SMP=2 KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 180
+    rm -f "$LOG.wav" "$LOG.tones"
+    SOUND="-audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
+    DISK="$DISK" SMP=2 KEYS="$steps" QEMU_ARGS="$SOUND" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 300
 fi
 
 sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$LOG" > "$LOG.text"
@@ -166,6 +231,36 @@ for film in h264-high.mp4 vp9.webm h264-main.mkv; do
         fail "frame $frame of $film is not the host's (all: $WORK/$film.got, $WORK/$film.want)"
     }
     echo "video-codecs: $film: all $got frames as the host's FFmpeg decodes them$([ "$film" = vp9.webm ] && echo ' (and libvpx)')"
+done
+# The sound films: their frames as above, and their sound as the host's.
+for film in $SOUND_FILMS; do
+    grep -aoE "\[vplay\] $film: frame [0-9]+ md5 [0-9a-f]{32}" "$LOG.text" | sed -E 's/.* md5 //' > "$WORK/$film.got"
+    cmp -s "$WORK/$film.got" "$WORK/$film.want" \
+        || fail "vplay's frames of $film are not the host's ($(wc -l < "$WORK/$film.got") of $(wc -l < "$WORK/$film.want"); $WORK/$film.got, $WORK/$film.want)"
+    line=$(grep -aoE "\[vplay\] $film: sound decoded: [0-9]+ samples, md5 [0-9a-f]{32}, peak [0-9]+, rms [0-9.]+" "$LOG.text" | head -1)
+    [ -n "$line" ] || fail "vplay did not decode $film's sound"
+    verdict=$(python3 -I - "$WORK/$film.pcm" "$line" "$(case $film in *.avi) echo 1 ;; *) echo 2 ;; esac)" <<'PY'
+import hashlib, re, struct, sys
+data = open(sys.argv[1], "rb").read()
+channels = int(sys.argv[3])
+m = re.search(r"sound decoded: (\d+) samples, md5 ([0-9a-f]{32}), peak (\d+), rms ([0-9.]+)", sys.argv[2])
+samples, md5, peak, rms = int(m.group(1)), m.group(2), int(m.group(3)), float(m.group(4))
+values = struct.unpack("<%dh" % (len(data) // 2), data)
+want_samples = len(values) // channels
+want_peak = max(abs(v) for v in values)
+want_rms = (sum(v * v for v in values) / len(values)) ** 0.5
+if samples != want_samples:
+    print(f"FAIL {samples} samples, the host {want_samples}")
+elif md5 == hashlib.md5(data).hexdigest():
+    print(f"{samples} samples, every one the host's")
+elif abs(peak - want_peak) <= 2 and abs(rms - want_rms) <= want_rms * 0.005:
+    print(f"{samples} samples as the host's; peak {peak} (host {want_peak}), rms {rms:.1f} (host {want_rms:.1f})")
+else:
+    print(f"FAIL peak {peak} rms {rms:.1f}, the host's {want_peak} and {want_rms:.1f}")
+PY
+)
+    case $verdict in FAIL*|"") fail "$film's sound is not the host's: ${verdict#FAIL }" ;; esac
+    echo "video-codecs: $film: all $(wc -l < "$WORK/$film.got") frames as the host's; its sound $verdict"
 done
 for film in speed.mp4 speed.webm; do
     line=$(grep -aoE "\[vplay\] $film: [0-9]+ frames, md5 of all [0-9a-f]{32}, decoded in [0-9]+ ms: [0-9.]+ frames a second" "$LOG.text" | head -1)
@@ -229,5 +324,75 @@ PY
     done
     [ -n "$found" ] || fail "screen.webm's colour is not on the screen as a 640x360 rectangle ($LOG.ppm, $LOG.2.ppm)"
     echo "video-codecs: screen.webm on QEMU's screen: $found"
+
+    # The sound films played with their sound, in step.
+    grep -aE '\[vplay\].*(no sound card|would not start|refused the sound)' "$LOG.text" && fail "vplay played without sound"
+    for film in $SOUND_FILMS; do
+        frames=$(wc -l < "$WORK/$film.want")
+        said "\[vplay\] $film: sound: " "vplay found no sound in $film"
+        said "\[vplay\] $film: the sound's clock: [0-9.]+ ms ahead of the ear" "vplay's sound clock was not measured for $film"
+        line=$(grep -aoE "\[vplay\] $film: played to the end: [0-9]+ frames shown, [0-9]+ passed over" "$LOG.text" | head -1)
+        [ -n "$line" ] || fail "vplay did not play $film to the end"
+        shown=$(echo "$line" | sed -E 's/.*: ([0-9]+) frames shown, ([0-9]+) passed over/\1/')
+        passed=$(echo "$line" | sed -E 's/.*: ([0-9]+) frames shown, ([0-9]+) passed over/\2/')
+        [ $((shown + passed)) -eq "$frames" ] || fail "vplay went through $((shown + passed)) frames of $film, not its $frames ($line)"
+        [ "$shown" -ge $((frames / 2)) ] || fail "vplay showed fewer than half of $film's frames ($line)"
+        samples=$(($(wc -c < "$WORK/$film.pcm") / 2 / $(case $film in *.avi) echo 1 ;; *) echo 2 ;; esac)))
+        played=$(grep -aoE "\[vplay\] $film: sound played: [0-9]+ samples \([0-9]+ ms\) at [0-9]+ Hz, [a-z]+ underrun" "$LOG.text" | head -1)
+        [ -n "$played" ] || fail "vplay did not say that $film's sound was played"
+        echo "$played" | grep -q "played: $samples samples" || fail "vplay sent other than $film's $samples samples ($played)"
+        # An underrun is the card's (K239's driver and mixer) and this
+        # host's load, not the film's: said, not failed.
+        echo "$played" | grep -q ", no underrun" || echo "video-codecs: $film: the card ran dry (an underrun) while it played"
+        step=$(grep -aoE "\[vplay\] $film: in step with the sound: .*" "$LOG.text" | head -1)
+        [ -n "$step" ] || fail "vplay did not measure $film against its sound"
+        echo "$step" | python3 -I -c '
+import re, sys
+m = re.search(r"([0-9.]+) ms from it on average, ([0-9.]+) ms at most \((\d+) frames\); the sound ended (-?[0-9.]+) ms", sys.stdin.read())
+average, most, ended = float(m.group(1)), float(m.group(2)), float(m.group(4))
+# The drain is answered once the codec'"'"'s buffer has played out after
+# the ring (user/src/bin/audio.rs: CODEC_BUFFER, 8192 bytes - 43 ms of
+# 16-bit stereo at 48 kHz, waited as 6 ticks, 60 ms): the sound ended
+# within 40 ms of the frames'"'"' time if the drain came within 40 ms of
+# that wait.
+sys.exit(0 if average < 40 and most < 40 and -40 < ended < 40 + 60 else 1)
+' || fail "$film did not keep in step with its sound within 40 ms ($step)"
+        echo "video-codecs: $film played with its sound: $shown frames shown, $passed passed over; ${step#*in step with the sound: }"
+    done
+    # The recording: each film's tone, for most of its length.
+    [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
+    python3 -I "$HERE/wav-tones.py" "$LOG.wav" > "$LOG.tones" 2>&1 || fail "the recording could not be read"
+    python3 -I - "$LOG.tones" <<'PY' || fail "the recording does not have every film's tone for most of its length (see $LOG.tones)"
+import re, sys
+tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
+# 440 Hz: sound-aac.mp4's 6 s and test-clip.avi's 3 s; 660, 880: 3 s each.
+want = {440: 7200, 660: 2400, 880: 2400}
+heard = {hz: sum(ms for ms, h in tones if abs(h - hz) <= hz * 0.05) for hz in want}
+print("heard:", ", ".join(f"{hz} Hz {heard[hz]} ms" for hz in want))
+sys.exit(0 if all(heard[hz] >= want[hz] for hz in want) else 1)
+PY
+    echo "video-codecs: the recording: $(python3 -I - "$LOG.tones" <<'PY'
+import re, sys
+tones = [tuple(map(int, m)) for m in re.findall(r"tone at \d+ ms: (\d+) ms, (\d+) Hz", open(sys.argv[1]).read())]
+print(", ".join(f"{hz} Hz for {sum(ms for ms, h in tones if abs(h - hz) <= hz * 0.05)} ms" for hz in (440, 660, 880)))
+PY
+)"
+
+    # Seeking, pausing, stopping.
+    to=$(grep -aoE '\[vplay\] seek\.webm: to [0-9]+ ms' "$LOG.text" | sed -E 's/.* to ([0-9]+) ms/\1/')
+    at=$(grep -aoE '\[vplay\] seek\.webm: the first frame after the seek: [0-9]+ ms' "$LOG.text" | sed -E 's/.*: ([0-9]+) ms/\1/')
+    [ "$(echo "$to" | wc -w)" -eq 2 ] && [ "$(echo "$at" | wc -w)" -eq 2 ] || fail "vplay did not go on and back in seek.webm (to: $to; at: $at)"
+    set -- $to
+    right=$1 left=$2
+    set -- $at
+    right_at=$1 left_at=$2
+    [ "$right" -ge 10000 ] && [ "$right" -le 13000 ] || fail "Right went to $right ms, not ten seconds on"
+    [ "$right_at" -le "$right" ] && [ "$right_at" -gt $((right - 1000)) ] || fail "Right's first frame was at $right_at ms, not the keyframe at or before $right"
+    [ "$left" -ge $((right_at - 10000 - 200)) ] && [ "$left" -le $((right_at - 10000 + 3000)) ] || fail "Left went to $left ms, not ten seconds back from $right_at"
+    [ "$left_at" -le "$left" ] && [ "$left_at" -gt $((left - 1000)) ] || fail "Left's first frame was at $left_at ms, not the keyframe at or before $left"
+    said '\[vplay\] seek\.webm: paused at [0-9]+ ms' "vplay did not pause seek.webm"
+    said '\[vplay\] seek\.webm: playing again' "vplay did not play seek.webm again"
+    said '\[vplay\] seek\.webm: stopped: ' "Escape did not stop seek.webm"
+    echo "video-codecs: seek.webm: Right to $right ms (from the keyframe at $right_at ms), Left to $left ms (from $left_at ms), paused, played again, stopped"
 fi
 exit 0
