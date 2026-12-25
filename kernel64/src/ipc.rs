@@ -501,9 +501,9 @@ fn words_from_user<const N: usize>(pointer: u64) -> Result<[u64; N], Error> {
     // SAFETY: `words` is this frame's, N * 8 bytes the kernel may write,
     // for the whole call.
     unsafe { process::copy_from_user_to(pointer, words.as_mut_ptr().cast::<u8>(), N * 8)? };
-    for word in &mut words {
-        *word = u64::from_le(*word);
-    }
+    // In the CPU's own order, as every word of a program's memory the
+    // kernel reads or writes (the program has a plain `[u64; N]`): the
+    // same bytes on the little-endian CPUs, and right on s390x (K172).
     Ok(words)
 }
 
@@ -528,9 +528,7 @@ fn handle_numbers(pointer: u64, count: u64) -> Result<[Handle; CARRIED_MAX], Err
         // SAFETY: as in `words_from_user`: count * 8 bytes of `numbers`.
         unsafe { process::copy_from_user_to(pointer, numbers.as_mut_ptr().cast::<u8>(), count * 8)? };
     }
-    for number in &mut numbers {
-        *number = u64::from_le(*number);
-    }
+    // In the CPU's own order (`words_from_user`).
     Ok(numbers)
 }
 
@@ -545,11 +543,11 @@ fn travelling<'a>(table: &'a kernel64::cap::CapTable<Object>, numbers: &'a [Hand
 
 fn handles_from_user(pointer: u64, count: u64) -> Result<Vec<Handle>, Error> {
     let bytes = process::copy_from_user(pointer, count * 8)?;
-    Ok(bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect())
+    Ok(bytes.as_chunks::<8>().0.iter().map(|b| u64::from_ne_bytes(*b)).collect())
 }
 
 fn handles_to_bytes(handles: &[Handle]) -> Vec<u8> {
-    handles.iter().flat_map(|h| h.to_le_bytes()).collect()
+    handles.iter().flat_map(|h| h.to_ne_bytes()).collect()
 }
 
 pub fn create(out: u64) -> Result<u64, Error> {
@@ -963,13 +961,13 @@ pub fn call_reply(handle: Handle, request: u64, reply: Handle) -> Result<u64, Er
     // cannot be put back (the program unmapped it meanwhile) still says
     // sent - its handles leaked, never closed by a caller that thinks
     // they are still its own, when they may name new ones by then.
-    process::copy_to_user(sent_at, &1u64.to_le_bytes())?;
+    process::copy_to_user(sent_at, &1u64.to_ne_bytes())?;
     crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::LOOKED_UP);
     // A call's request lends its priority (K65), and so its server is
     // woken onto this CPU (K192), as `call`'s is.
     let priority = crate::threads::running_priority();
     if let Err(error) = send_lending(handle, words[0], words[1], words[2], words[3], priority, Some((&process, &end)), false) {
-        let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
+        let _ = process::copy_to_user(sent_at, &0u64.to_ne_bytes());
         return Err(error);
     }
     let deadline = (words[8] != abi::wait::FOREVER).then_some(words[8]);
@@ -994,7 +992,7 @@ pub fn reply_receive(handle: Handle, request: u64, reply_end: Handle) -> Result<
         ((reply_end != 0).then(|| channel(reply_end, rights::SEND)), channel(handle, rights::RECEIVE))
     };
     let refused = |error: Error| {
-        let _ = process::copy_to_user(sent_at, &0u64.to_le_bytes());
+        let _ = process::copy_to_user(sent_at, &0u64.to_ne_bytes());
         Err(error)
     };
     let answer_to = match answer_to {
@@ -1186,7 +1184,7 @@ fn receive_serving(
                         if let Some(installed) = installed {
                             let mut bytes = [0u8; CARRIED_MAX * 8];
                             for (n, number) in installed.numbers[..count].iter().enumerate() {
-                                bytes[n * 8..n * 8 + 8].copy_from_slice(&number.to_le_bytes());
+                                bytes[n * 8..n * 8 + 8].copy_from_slice(&number.to_ne_bytes());
                             }
                             // Written last, as a queued receive does. A page
                             // that needs waiting for (a frame, its pager)
@@ -1255,7 +1253,7 @@ fn receive_serving(
         let mut numbers = [0u8; CARRIED_MAX * 8];
         for (n, (object, rights)) in message.handles.into_iter().enumerate() {
             let number = table.insert(object, rights).expect("room checked");
-            numbers[n * 8..n * 8 + 8].copy_from_slice(&number.to_le_bytes());
+            numbers[n * 8..n * 8 + 8].copy_from_slice(&number.to_ne_bytes());
         }
         drop(table);
         // Served at its sender's priority, if that is more important
@@ -1965,7 +1963,7 @@ pub fn wait_events(handles: u64, count: u64, out: u64, options: u64) -> Result<u
             Told::Event(index, words) => {
                 let mut bytes = [0u8; 8 * OUT_WORDS];
                 for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-                    slot.copy_from_slice(&word.to_le_bytes());
+                    slot.copy_from_slice(&word.to_ne_bytes());
                 }
                 process::copy_to_user(out, &bytes)?;
                 return Ok(index as u64);
@@ -2019,7 +2017,7 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
         .enumerate()
         .find_map(|(n, p)| p.exit_code().map(|c| (n, c)))
         .expect("one has ended");
-    process::copy_to_user(code, &exit_code.to_le_bytes())?;
+    process::copy_to_user(code, &exit_code.to_ne_bytes())?;
     Ok(index as u64)
 }
 
@@ -2161,7 +2159,7 @@ pub fn memory_compose(pieces: u64, count: u64) -> Result<u64, Error> {
     {
         let handles = process.handles.lock();
         for piece in bytes.as_chunks::<24>().0 {
-            let word = |at: usize| u64::from_le_bytes(piece[at..at + 8].try_into().unwrap_or([0; 8]));
+            let word = |at: usize| u64::from_ne_bytes(piece[at..at + 8].try_into().unwrap_or([0; 8]));
             // READ on every source: the caller composes only what it
             // could map and read itself.
             let object = match handles.get(word(0), Rights(rights::READ))? {
@@ -2738,7 +2736,7 @@ fn require_system(handle: Handle) -> Result<(), Error> {
 }
 
 fn words_to_bytes(words: &[u64]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    words.iter().flat_map(|w| w.to_ne_bytes()).collect()
 }
 
 pub fn system_info(system: Handle, out: u64) -> Result<u64, Error> {
@@ -2764,7 +2762,7 @@ pub fn system_info(system: Handle, out: u64) -> Result<u64, Error> {
     // The longer reply (K282 step 2) if the reader asks for it in the
     // first word of `out`, with the room it has; old readers zero it.
     let asked = process::copy_from_user(out, 8)?;
-    let first = u64::from_le_bytes(asked[..8].try_into().unwrap_or([0; 8]));
+    let first = u64::from_ne_bytes(asked[..8].try_into().unwrap_or([0; 8]));
     let mut words = info.to_words().to_vec();
     // With IRQ_SOURCES_ASK (irq-time-3), the same and then the time by
     // kind, summed over every CPU there is - not only those the room
@@ -2819,7 +2817,7 @@ pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error>
     // The longer reply (idle-stats-1) if the reader asks for it in the
     // first word of `out`, with the room it has; old readers zero it.
     let asked = process::copy_from_user(out, 8)?;
-    let first = u64::from_le_bytes(asked[..8].try_into().unwrap_or([0; 8]));
+    let first = u64::from_ne_bytes(asked[..8].try_into().unwrap_or([0; 8]));
     let mut words = crate::energies::info().to_vec();
     if first & abi::energy::IDLE_ASK_MASK == abi::energy::IDLE_ASK {
         let room = (first & 0xFFFF_FFFF) as usize;
@@ -3875,7 +3873,7 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
     };
     let refused = |error: Error| {
         if reply_end != 0 {
-            let _ = process::copy_to_user(at(word::SENT), &0u64.to_le_bytes());
+            let _ = process::copy_to_user(at(word::SENT), &0u64.to_ne_bytes());
         }
         Err(error)
     };
@@ -3914,8 +3912,8 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
     };
     // The key and "key only", together (KEY and FLAGS are neighbours).
     let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&key.to_le_bytes());
-    out[8..].copy_from_slice(&word::KEY_ONLY.to_le_bytes());
+    out[..8].copy_from_slice(&key.to_ne_bytes());
+    out[8..].copy_from_slice(&word::KEY_ONLY.to_ne_bytes());
     process::copy_to_user(at(word::KEY), &out)?;
     // The take: only through the handle the key was bound with, if it is
     // still that end here, with RECEIVE.
@@ -3928,7 +3926,7 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
     let end = Arc::clone(&bound);
     // "Taken" first: once the message is out of the channel nothing may
     // fail between it and the program's knowing.
-    process::copy_to_user(at(word::FLAGS), &word::TAKEN.to_le_bytes())?;
+    process::copy_to_user(at(word::FLAGS), &word::TAKEN.to_ne_bytes())?;
     let [buffer, capacity, handles, handle_capacity] = [0, 1, 2, 3].map(|n| words[word::RECEIVE + n]);
     // No wait: the deadline is now. Whatever stops the take - nothing
     // there after all, a closed peer, a buffer too small, too little room
@@ -3947,7 +3945,7 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
             Err(Error::Interrupted)
         }
         kernel64::portreply::AfterTake::KeyOnly => {
-            process::copy_to_user(at(word::FLAGS), &word::KEY_ONLY.to_le_bytes())?;
+            process::copy_to_user(at(word::FLAGS), &word::KEY_ONLY.to_ne_bytes())?;
             Ok(0)
         }
     }
@@ -3964,7 +3962,7 @@ pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Resul
     loop {
         let taken = port.take(capacity as usize);
         if !taken.is_empty() {
-            let bytes: Vec<u8> = taken.iter().flat_map(|k| k.to_le_bytes()).collect();
+            let bytes: Vec<u8> = taken.iter().flat_map(|k| k.to_ne_bytes()).collect();
             process::copy_to_user(keys, &bytes)?;
             return Ok(taken.len() as u64);
         }

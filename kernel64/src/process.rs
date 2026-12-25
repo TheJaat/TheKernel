@@ -2942,8 +2942,8 @@ pub fn prepare(loaded: Loaded, requester: &Arc<Process>, handles: Vec<(Object, R
             // before the program's first instruction.
             stop_if_killed();
             let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&parked.blocked.load(Ordering::Acquire).to_le_bytes());
-            bytes[8..].copy_from_slice(&parked.ignored.load(Ordering::Acquire).to_le_bytes());
+            bytes[..8].copy_from_slice(&parked.blocked.load(Ordering::Acquire).to_ne_bytes());
+            bytes[8..].copy_from_slice(&parked.ignored.load(Ordering::Acquire).to_ne_bytes());
             drop(parked);
             // Into its own stack (this thread runs in the new address
             // space); a page refused - the limit - ends it, as a program

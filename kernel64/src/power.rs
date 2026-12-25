@@ -310,7 +310,7 @@ pub fn suspend(handle: kernel64::cap::Handle, types: u64, out: u64) -> Result<u6
         match result {
             Ok(slept) => {
                 kprintln!("[acpi] suspend: awake after {slept} s; interrupts, timer and PCI put back");
-                crate::process::copy_to_user(out, &slept.to_le_bytes())?;
+                crate::process::copy_to_user(out, &slept.to_ne_bytes())?;
                 Ok(abi::hibernate::RESUMED)
             }
             Err(why) => {
