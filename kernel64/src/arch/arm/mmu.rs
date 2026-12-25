@@ -150,19 +150,29 @@ pub unsafe fn install_kernel_tables(root: u64, _no_execute: bool) {
     forget_all();
 }
 
-/// Nothing to do: `install_kernel_tables` left the boot tables.
+/// A started CPU's TTBR0 from the boot tables (which it came up in,
+/// smp.rs) to the empty table, and what its TLB holds of them
+/// forgotten (TLBIALL, this CPU only). On the boot CPU
+/// `install_kernel_tables` did it.
 ///
 /// # Safety
-/// None needed.
-pub unsafe fn low_half_off() {}
+/// The caller runs in the kernel's half.
+pub unsafe fn low_half_off() {
+    set_ttbr0(empty_root());
+    // SAFETY: drops this CPU's TLB entries only.
+    unsafe { asm!("mcr p15, 0, {0}, c8, c7, 0", "dsb nsh", "isb", in(reg) 0u32, options(nostack, preserves_flags)) };
+}
 
-/// The kernel's half from `root`.
+/// The kernel's own threads' space: TTBR1 holds the kernel's tree for
+/// good, so only the low half goes - the empty table in TTBR0, so that
+/// no program's tables stay live under a kernel thread (they may be
+/// freed while it runs).
 ///
 /// # Safety
-/// `root` must be a well-formed tree that maps the kernel as the
-/// current one does.
+/// `root` must be the kernel's tree.
 pub unsafe fn activate(root: u64) {
-    set_ttbr1(root);
+    debug_assert_eq!(root, mm::kernel_root());
+    set_ttbr0(empty_root());
     forget_all();
 }
 

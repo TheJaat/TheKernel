@@ -346,6 +346,60 @@ pub mod user {
     }
 }
 
+/// The other CPUs (k175-armv7-2): what the boot CPU hands a CPU it
+/// starts with PSCI's CPU_ON, and how a GICv2 software interrupt names
+/// the CPUs it goes to.
+pub mod smp {
+    use crate::smp::CpuSet;
+
+    /// What `secondary_start` (arch/arm/entry.rs) reads, with its MMU
+    /// off, from the physical address CPU_ON gave it in r0: 32-bit words
+    /// at these offsets.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Start {
+        /// TTBR0 while the MMU comes on: the boot tables, whose identity
+        /// of the RAM's first 256 MiB holds the code that does it.
+        pub boot_root: u32,
+        /// TTBR1: the kernel's root plus `TTBR1_OFFSET`.
+        pub kernel_root: u32,
+        /// The top of the CPU's own stack (a kernel address).
+        pub stack_top: u32,
+        /// The kernel's number for the CPU (TPIDRPRW, `arch::cpu()`).
+        pub index: u32,
+    }
+
+    pub const BOOT_ROOT: usize = core::mem::offset_of!(Start, boot_root);
+    pub const KERNEL_ROOT: usize = core::mem::offset_of!(Start, kernel_root);
+    pub const STACK_TOP: usize = core::mem::offset_of!(Start, stack_top);
+    pub const INDEX: usize = core::mem::offset_of!(Start, index);
+
+    impl Start {
+        /// The words for CPU `index`: None if a root is not a page below
+        /// 4 GiB (the entry loads only TTBRx's low word) or the stack
+        /// is not in the kernel's half, 8-byte aligned.
+        pub fn new(boot_root: u64, kernel_root: u64, stack_top: u64, index: usize) -> Option<Start> {
+            let page = |root: u64| root < 1 << 32 && root.is_multiple_of(4096);
+            let stack = (0x8000_0000..=0xFFFF_FFFF).contains(&stack_top) && stack_top.is_multiple_of(8);
+            (page(boot_root) && page(kernel_root) && stack && index < crate::smp::MAX_CPUS).then(|| Start {
+                boot_root: boot_root as u32,
+                kernel_root: (kernel_root + super::TTBR1_OFFSET) as u32,
+                stack_top: stack_top as u32,
+                index: index as u32,
+            })
+        }
+    }
+
+    /// A GICv2 software interrupt's target list (GICD_SGIR bits 23-16)
+    /// for the CPUs in `cpus` among the started ones: each CPU's own bit
+    /// (`targets[cpu]`, what its banked GICD_ITARGETSR0 reads) or'ed.
+    /// Only the first 8 CPU interfaces can be named; a CPU past them or
+    /// not started is left out.
+    pub fn target_list(targets: &[u8], cpus: &CpuSet) -> u8 {
+        targets.iter().enumerate().filter(|&(cpu, _)| cpus.contains(cpu)).fold(0, |list, (_, &bit)| list | bit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +546,31 @@ mod tests {
         assert_eq!(directory[0], 0x4000_0701);
         assert_eq!(directory[early::RAM_BLOCKS - 1], 0x4FE0_0701);
         assert!(directory[early::RAM_BLOCKS..].iter().all(|&e| e == 0));
+    }
+
+    #[test]
+    fn a_started_cpu_reads_four_words() {
+        assert_eq!((smp::BOOT_ROOT, smp::KERNEL_ROOT, smp::STACK_TOP, smp::INDEX), (0, 4, 8, 12));
+        assert_eq!(core::mem::size_of::<smp::Start>(), 16);
+        let start = smp::Start::new(0x4021_3000, 0x412b_a000, 0xE001_0000, 3).unwrap();
+        assert_eq!(start, smp::Start { boot_root: 0x4021_3000, kernel_root: 0x412b_a010, stack_top: 0xE001_0000, index: 3 });
+        assert_eq!(smp::Start::new(0x4021_3800, 0x412b_a000, 0xE001_0000, 1), None, "a root off a page");
+        assert_eq!(smp::Start::new(0x4021_3000, 0x1_0000_0000, 0xE001_0000, 1), None, "a root above 4 GiB");
+        assert_eq!(smp::Start::new(0x4021_3000, 0x412b_a000, 0x7FFF_FFF8, 1), None, "a stack in the programs' half");
+        assert_eq!(smp::Start::new(0x4021_3000, 0x412b_a000, 0xE001_0004, 1), None, "a stack off 8 bytes");
+        assert_eq!(smp::Start::new(0x4021_3000, 0x412b_a000, 0xE001_0000, crate::smp::MAX_CPUS), None);
+    }
+
+    #[test]
+    fn a_software_interrupt_names_each_cpu_by_its_own_bit() {
+        use crate::smp::CpuSet;
+        let targets = [1u8, 2, 4, 8];
+        assert_eq!(smp::target_list(&targets, &CpuSet::ALL), 0x0F);
+        assert_eq!(smp::target_list(&targets, &CpuSet::one(2)), 0x04);
+        assert_eq!(smp::target_list(&targets, &CpuSet::ALL.without(0)), 0x0E);
+        assert_eq!(smp::target_list(&targets[..2], &CpuSet::one(3)), 0, "a CPU not started");
+        assert_eq!(smp::target_list(&[0x10, 0x01], &CpuSet::one(0)), 0x10, "the GIC's numbering, not the kernel's");
+        assert_eq!(smp::target_list(&targets, &CpuSet::EMPTY), 0);
     }
 
     #[test]

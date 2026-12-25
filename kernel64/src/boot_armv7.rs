@@ -107,7 +107,7 @@ pub extern "C" fn kernel_main(r2: u32) -> ! {
     let handed = crate::mmio_devices::hand_out(&devices);
 
     kprintln!();
-    // SAFETY: once, on the only CPU, interrupts still masked.
+    // SAFETY: once, on the boot CPU, interrupts still masked.
     let threads_run = match unsafe { arch::init_interrupts(&machine) } {
         Some(found) => {
             kprintln!("[irq] {}: {} interrupt numbers, the devices' all off", arch::interrupt_controller().name(), found.lines);
@@ -132,6 +132,7 @@ pub extern "C" fn kernel_main(r2: u32) -> ! {
             threads::init();
             selftest::threads();
             arch::smp::release();
+            selftest::smp();
             selftest::wakeups();
             selftest::pressure();
 

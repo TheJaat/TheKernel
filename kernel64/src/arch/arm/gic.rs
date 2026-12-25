@@ -7,9 +7,13 @@
 //!
 //! Set up as AArch64's: every interrupt off but those asked for, all at
 //! one priority, all as IRQ (group 0 here: no security extension, so
-//! everything is the one group), devices' sent to the boot CPU.
+//! everything is the one group), devices' sent to the boot CPU. Each
+//! CPU sets up its own side (`init_here`, k175-armv7-2) and notes its
+//! bit for software interrupts, which name CPUs by those bits.
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering};
+
+use kernel64::smp::{CpuSet, MAX_CPUS};
 
 use kernel64::devicetree::InterruptController;
 use kernel64::gic::{self, cpu_interface, distributor, Kind};
@@ -19,8 +23,9 @@ use crate::mm;
 static DISTRIBUTOR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 static INTERFACE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 static LINES: AtomicU32 = AtomicU32::new(0);
-/// The boot CPU's bit in TARGETS bytes and software interrupts' lists.
-static TARGET: AtomicU8 = AtomicU8::new(0);
+/// Each CPU's bit in TARGETS bytes and software interrupts' lists, by
+/// the kernel's number for it: what its banked GICD_ITARGETSR0 reads.
+static TARGETS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
 
 /// # Safety
 /// `base + at` must be a register of the mapped controller.
@@ -72,29 +77,32 @@ pub unsafe fn init(found: &InterruptController) -> Option<u32> {
         for id in (32..lines).step_by(4) {
             write(dist, distributor::PRIORITY + id as usize, u32::from_ne_bytes([gic::PRIORITY; 4]));
         }
-        // This CPU's bit: TARGETS of an interrupt private to it reads as
-        // its own (any of the first 32 - SGI 0's byte).
-        let target = (read(dist, distributor::TARGETS) & 0xFF) as u8;
-        TARGET.store(if target == 0 { 1 } else { target }, Ordering::Relaxed);
+        init_here(super::cpu());
+        let target = TARGETS[super::cpu()].load(Ordering::Relaxed);
         for id in (32..lines).step_by(4) {
-            write(dist, distributor::TARGETS + id as usize, u32::from_ne_bytes([TARGET.load(Ordering::Relaxed); 4]));
+            write(dist, distributor::TARGETS + id as usize, u32::from_ne_bytes([target; 4]));
         }
         write(dist, distributor::CONTROL, distributor::ENABLE);
-        init_here();
         Some(lines)
     }
 }
 
-/// This CPU's side: its private interrupts off but SGIs, at the one
-/// priority; every priority let through; the interface on.
+/// This CPU's side: its bit noted (TARGETS of an interrupt private to
+/// it reads as its own - SGI 0's byte); its private interrupts off but
+/// SGIs, at the one priority; every priority let through; the interface
+/// on.
 ///
 /// # Safety
-/// After `init`, on this CPU, interrupts masked.
-pub unsafe fn init_here() {
+/// After `init` maps the controller (the boot CPU's own call is from
+/// `init`), on CPU `cpu`, interrupts masked.
+pub unsafe fn init_here(cpu: usize) {
     let dist = DISTRIBUTOR.load(Ordering::Relaxed);
     let interface = INTERFACE.load(Ordering::Relaxed);
     // SAFETY: mapped by `init`; this CPU's banked registers.
     unsafe {
+        let target = (read(dist, distributor::TARGETS) & 0xFF) as u8;
+        // A uniprocessor GIC may read 0: then the one CPU is bit 0.
+        TARGETS[cpu].store(if target == 0 { 1 } else { target }, Ordering::Relaxed);
         write(dist, distributor::CLEAR_ENABLE, 0xFFFF_0000);
         write(dist, distributor::SET_ENABLE, 0x0000_FFFF);
         for id in (0..32).step_by(4) {
@@ -150,13 +158,20 @@ pub fn end(raw: u32) {
     unsafe { write(interface, cpu_interface::END, raw) };
 }
 
-/// Software interrupt `id` to this CPU (one CPU so far): the scheduler's
-/// poke to itself.
-pub fn send_software(id: u32) {
+/// Software interrupt `id` to the started CPUs in `cpus` (by the
+/// kernel's numbers): the scheduler's poke, or the word to stop.
+pub fn send_software(cpus: &CpuSet, id: u32) {
     let dist = DISTRIBUTOR.load(Ordering::Relaxed);
-    if dist.is_null() {
+    let started = super::smp::started();
+    let targets: [u8; MAX_CPUS] = core::array::from_fn(|cpu| if cpu < started { TARGETS[cpu].load(Ordering::Relaxed) } else { 0 });
+    let list = kernel64::armv7::smp::target_list(&targets, cpus);
+    if dist.is_null() || list == 0 {
         return;
     }
-    // SAFETY: the distributor's software interrupt register.
-    unsafe { write(dist, distributor::SOFTWARE, gic::software_v2(TARGET.load(Ordering::Relaxed), id)) };
+    // SAFETY: the distributor's software interrupt register. The
+    // barrier: what the poke is about is written before it arrives.
+    unsafe {
+        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+        write(dist, distributor::SOFTWARE, gic::software_v2(list, id));
+    }
 }

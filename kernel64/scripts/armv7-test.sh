@@ -12,13 +12,21 @@
 #           CPU, exceptions, interrupts, threads, the FP state - and the
 #           programs' (user mode, IPC, files, kill); then PSCI switches
 #           the machine off, which ends QEMU
+#   checks-smp2  the same on two CPUs (k175-armv7-2): the second started
+#           by PSCI's CPU_ON, both counting under one lock, threads on
+#           both at once (selftest::smp)
 #   disk    the same with a virtio disk: blk drives it from user mode,
 #           through its GIC line, and blkcheck checks it - twice - on an
 #           image of a known pattern, which must then be as the test
 #           leaves it
-#   init    no `noinit`: keeper and init start, with the PL011's driver
-#           and the shell; a command is typed at the prompt, through
-#           QEMU's serial line, and its answer must come back
+#   disk-smp4  the disk boot on four CPUs
+#   init    no `noinit`, on two CPUs: keeper and init start, with the
+#           PL011's driver and the shell; a command is typed at the
+#           prompt, through QEMU's serial line, and its answer must come
+#           back
+#
+# Every boot has 1 GiB of RAM, all of it in the direct map since
+# k175-armv7-2 (its base at the RAM's, 1 GiB).
 set -eu
 
 KERNEL=$1
@@ -93,11 +101,30 @@ CHECK
         return
     fi
     check_bad "$log.text" "$name" || { failed=1; return; }
+    # All of the 1 GiB for the frame allocator: the frames from 0 to its
+    # end, over 1000 MiB of them free (k175-armv7-2).
+    grep -qE '^\[memory\] [0-9]+ frames free of 524288 \(1[0-9]{3} MiB\)' "$log.text" \
+        || { echo "armv7-test: $name: not all of the 1 GiB is in use"; failed=1; return; }
     # The programs' faults, each by the kind the CPU reported.
     for want in "permission fault, reading" "permission fault, writing" "undefined instruction at" "translation fault, reading"; do
         grep -qF "$want" "$log.text" || { echo "armv7-test: $name: missing: $want"; failed=1; return; }
     done
-    if [ "$name" = disk ]; then
+    case "$name" in
+    *smp*)
+        cpus=$(echo "$name" | sed 's/.*smp//')
+        for want in "[smp] $cpus CPUs awake:" "started by the firmware (PSCI 1.1 CPU_ON, asked by hvc)" \
+            "[smp] counting together: $cpus CPUs reached ${cpus}00000 of ${cpus}00000 with a lock" \
+            "[smp] $cpus CPUs run threads: each has its own timer and idle thread" \
+            "[selftest] smp: threads ran on all $cpus CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked"; do
+            grep -qF "$want" "$log.text" || { echo "armv7-test: $name: missing: $want"; failed=1; return; }
+        done
+        ;;
+    *)
+        grep -qF "[smp] 1 CPU: no others to start" "$log.text" || { echo "armv7-test: $name: more than one CPU started"; failed=1; return; }
+        grep -qF "[selftest] smp: 1 CPU;" "$log.text" || { echo "armv7-test: $name: no smp check"; failed=1; return; }
+        ;;
+    esac
+    if [ "${name%-smp*}" = disk ]; then
         for want in "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
             "[selftest] disk: blk and blkcheck, twice on one device - every check passed;"; do
             grep -qF "$want" "$log.text" || { echo "armv7-test: $name: missing: $want"; failed=1; return; }
@@ -126,7 +153,7 @@ init_boot() {
     rm -f "$keys"
     mkfifo "$keys"
     trap '' PIPE
-    $QEMU -kernel "$KERNEL" < "$keys" > "$log" 2>&1 &
+    $QEMU -smp 2 -kernel "$KERNEL" < "$keys" > "$log" 2>&1 &
     qemu=$!
     exec 3> "$keys"
     waited=0
@@ -147,7 +174,8 @@ init_boot() {
     wait $qemu 2>/dev/null || true
     rm -f "$keys"
     tr -d '\r' < "$log" > "$log.text"
-    for want in "[kernel] serial port at 0x9000000, interrupt 33 (level): handed to init, for a driver" \
+    for want in "[smp] 2 CPUs run threads" \
+        "[kernel] serial port at 0x9000000, interrupt 33 (level): handed to init, for a driver" \
         "[shell] ready" \
         "taaj:/> "; do
         grep -qF "$want" "$log.text" || { echo "armv7-test: init: missing: $want - see $log"; failed=1; return; }
@@ -158,8 +186,11 @@ init_boot() {
 }
 
 boot checks
+boot checks-smp2 -smp 2
 "$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
 boot disk -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
+"$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
+boot disk-smp4 -smp 4 -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
 init_boot
 
 if [ $failed -ne 0 ]; then

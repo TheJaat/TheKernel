@@ -26,6 +26,12 @@ pub const VERSION: u64 = 0x8400_0000;
 /// parts that are a name), x2 is the physical address it begins to run
 /// at, x3 a number it finds in x0 when it does.
 pub const CPU_ON: u64 = 0xC400_0003;
+/// CPU_ON, the 32-bit form (SMC32, k175-armv7-2): r1 the CPU's name, r2
+/// where it begins, r3 the number it finds in r0 - for ARMv7-A, whose
+/// firmware calls are all 32-bit ones.
+pub const CPU_ON_32: u64 = 0x8400_0003;
+/// AFFINITY_INFO, the 32-bit form.
+pub const AFFINITY_INFO_32: u64 = 0x8400_0004;
 /// CPU_OFF: switch off the CPU that calls it (K256). Returns only if
 /// the firmware refuses (DENIED, or NOT_SUPPORTED from one that lacks
 /// it); then the CPU is as it was.
@@ -219,6 +225,17 @@ mod tests {
         assert_eq!(on_again(0xFFFF_FFFC), OnAgain::NotOffYet);
         assert_eq!(on_again(-3i64 as u64), OnAgain::Refused(Refusal::Denied));
         assert_eq!(on_again(-2i64 as u64), OnAgain::Refused(Refusal::InvalidParameters));
+    }
+
+    #[test]
+    fn the_32_bit_calls_are_the_64_bit_ones_without_the_64_bit_flag() {
+        // SMCCC: bit 30 says SMC64; the rest of the number is the same.
+        assert_eq!(CPU_ON_32, CPU_ON & !(1 << 30));
+        assert_eq!(AFFINITY_INFO_32, AFFINITY_INFO & !(1 << 30));
+        assert_eq!(CPU_ON_32, 0x8400_0003);
+        // A 32-bit MPIDR's name: Aff2-Aff0, not the MP (31) or U (30) bits.
+        assert_eq!(name(0x8000_0102), 0x102);
+        assert_eq!(name(0xC000_0003), 3);
     }
 
     #[test]

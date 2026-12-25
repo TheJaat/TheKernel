@@ -37,9 +37,9 @@ impl InterruptController for Gic {
         gic::enable(source);
     }
 
-    fn send(&self, _cpus: kernel64::smp::CpuSet, what: CrossCpu) {
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
         match what {
-            CrossCpu::Reschedule => gic::send_software(kernel64::gic::SOFTWARE_RESCHEDULE),
+            CrossCpu::Reschedule => gic::send_software(&cpus, kernel64::gic::SOFTWARE_RESCHEDULE),
             // The inner shareable TLB operations reach every CPU.
             CrossCpu::FlushTlb => {}
         }

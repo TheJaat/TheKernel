@@ -6,7 +6,8 @@
 //! descriptors and the 2/2 split (entry.rs, mmu.rs), the PL011 console
 //! (AArch64's driver, by path), exceptions (vectors.rs), the GICv2 and
 //! the generic timer, context switches with the VFP registers, system
-//! calls by `svc`. One CPU.
+//! calls by `svc`; the other CPUs by PSCI (smp.rs, k175-armv7-2), each
+//! knowing its number from TPIDRPRW.
 //!
 //! The kernel runs in supervisor mode (PL1); QEMU starts it there, with
 //! PSCI answered by QEMU itself through `hvc` (or `smc`, as the tree
@@ -80,9 +81,10 @@ pub fn console_fill(_next: impl FnMut() -> Option<u8>) -> usize {
     0
 }
 
-/// The VFP on, for programs (context.rs).
+/// The VFP on, for programs (context.rs); the other CPUs' own call is
+/// in smp.rs.
 pub fn init_cpu() {
-    // SAFETY: once, on the only CPU, before any program.
+    // SAFETY: once, on the boot CPU, before any program.
     unsafe { context::enable_fpu() };
 }
 
@@ -127,9 +129,13 @@ pub fn frame_pointer() -> u64 {
     u64::from(frame)
 }
 
-/// This CPU's number: 0, the only one so far.
+/// This CPU's number: TPIDRPRW, which only the kernel can read and
+/// which `_start` (0) and `secondary_start` (the boot CPU's count) set.
 pub fn cpu() -> usize {
-    0
+    let number: u32;
+    // SAFETY: reading a register that holds only what was put in it.
+    unsafe { asm!("mrc p15, 0, {}, c13, c0, 4", out(reg) number, options(nomem, nostack, preserves_flags)) };
+    number as usize
 }
 
 pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
@@ -205,13 +211,15 @@ pub mod syscall {
     /// good measure, as AArch64's and RISC-V's).
     pub const ENTRY_STACK_GAP: u64 = 16;
 
-    static KERNEL_STACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// Each CPU's running thread's kernel stack, by CPU.
+    static KERNEL_STACK: [core::sync::atomic::AtomicU64; kernel64::smp::MAX_CPUS] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; kernel64::smp::MAX_CPUS];
 
     /// The kernel stack this thread's traps land on. Nothing to load:
     /// a program's trap finds sp_svc at the top of it (vectors.rs);
-    /// kept for `enter_user`.
+    /// kept, for this CPU, for `enter_user`.
     pub fn set_kernel_stack(top: u64) {
-        KERNEL_STACK.store(top, core::sync::atomic::Ordering::Relaxed);
+        KERNEL_STACK[super::cpu()].store(top, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Drops to user mode at `entry` (Thumb if its low bit is set),
@@ -225,7 +233,7 @@ pub mod syscall {
     /// kernel stack.
     pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
         debug_assert!(!step, "ARMv7 cannot single-step a program yet");
-        let top = KERNEL_STACK.load(core::sync::atomic::Ordering::Relaxed);
+        let top = KERNEL_STACK[super::cpu()].load(core::sync::atomic::Ordering::Relaxed);
         assert!(top != 0, "a program started on a thread without a kernel stack of its own");
         // SAFETY: TPIDRURO, the thread's pointer (THREAD_CREATE's, or 0).
         unsafe { super::context::load_thread_pointer(crate::threads::pointer()) };
