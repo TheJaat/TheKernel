@@ -451,6 +451,11 @@ fn from_program(frame: &mut Frame) {
     if code::is_page_fault(which) {
         match crate::process::fault_in(frame.badvaddr, code::is_write(which)) {
             crate::process::Fault::Filled => {
+                // The pair as the refill wrote it may still be in the TLB,
+                // invalid: kept under this process's ASID since the page
+                // was mapped by someone else (k173-5) - forgotten, so the
+                // refill reads the tables again.
+                super::mmu::flush(frame.badvaddr);
                 crate::signals::on_return(frame);
                 return;
             }
