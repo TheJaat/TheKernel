@@ -85,7 +85,10 @@ pub mod call {
     pub const HANDLE_CLOSE: u64 = 9;
     /// handle_duplicate(handle, rights) - a second handle to the same
     /// object, with `rights`, which must be a subset of the original's.
-    /// Needs DUPLICATE.
+    /// Needs DUPLICATE. A swap object's copy without READ - its pager's -
+    /// does not keep the object alive (swap-restart-1): the object goes
+    /// with the last handle that can read it and its last mapping, and
+    /// the pager's calls on it then fail with PeerClosed.
     pub const HANDLE_DUPLICATE: u64 = 10;
     /// interrupt_wait(handle) - waits until the interrupt has fired;
     /// returns how many times it did since the last wait. Needs RECEIVE.
@@ -409,8 +412,10 @@ pub mod call {
     /// meeting). Nothing in the list is trusted: see `robust`.
     pub const ROBUST_LIST_SET: u64 = 89;
     /// memory_pressure() - a handle, for OBJECT_WAIT, that is ready while
-    /// memory is running low: free frames under twice what the kernel
-    /// keeps for itself, before the calls that allocate are refused. A
+    /// memory is running low: free frames under the swap level, where
+    /// the kernel starts sending pages to their pagers (three times what
+    /// it keeps for itself on most machines; twice until swap-stall-1),
+    /// before the calls that allocate are refused. A
     /// program with a cache gives some back. It stays ready while memory
     /// is low (K86, TheTaaJ memory-1).
     pub const MEMORY_PRESSURE: u64 = 52;
@@ -803,6 +808,54 @@ pub mod call {
     /// what that wait returns; the wait also ends, Interrupted, as soon
     /// as a signal of `set` is held pending, so the caller takes again.
     pub const SIGNAL_TAKE: u64 = 105;
+    /// THROTTLE_STATES(system, table, count, limit) (K157,
+    /// tstates-apply-1): the CPUs' throttling states (T-states: on-demand
+    /// clock modulation), on the system handle **with POWER** (the power
+    /// service's, from the firmware's `_TSS`). `table` is `count` (at
+    /// most abi::throttle::ENTRIES_MAX) entries of
+    /// abi::throttle::ENTRY_BYTES, the full clock first; `limit` (the
+    /// firmware's `_TPC`) is the state every CPU runs at, an index into
+    /// it - its control value written to IA32_CLOCK_MODULATION by each
+    /// CPU at its next tick. The kernel checks every entry against the
+    /// CPU (Intel's clock modulation, CPUID leaf 1 EDX bit 22; no
+    /// hypervisor; each control value a duty cycle the CPU takes, and
+    /// within half a step of the share the entry says) and takes the
+    /// whole table or none: InvalidArgument for a table it refuses,
+    /// NotFound on a CPU it cannot modulate. Returns the entries taken.
+    /// `count` 0: no table, every CPU back at the full clock (if a table
+    /// was ever taken; otherwise the MSR is left as the firmware set
+    /// it). x86 only (UnknownCall elsewhere). 106.
+    pub const THROTTLE_STATES: u64 = 106;
+    /// port_reply_receive(port, request, reply_end) - a server's answer,
+    /// and its wait on a port (K251, k251-port-1): channel_reply_receive
+    /// for a server that waits on many channels at once. In order, as
+    /// these calls would one after another: the answer sent on
+    /// `reply_end` (SEND; 0: none) as channel_send; the key the request
+    /// names armed again (`port_request::REARM`; the port's SEND), as
+    /// port_bind of that key once more to the same end would; the wait
+    /// on `port` (RECEIVE) for one ready key, as port_wait with room for
+    /// one; then, if the key was bound READY and the handle it was bound
+    /// with is still that same end in this process, with RECEIVE, its
+    /// message taken into the request's buffers as a channel_receive
+    /// with no wait would take it. `request` points at
+    /// PORT_REPLY_RECEIVE_REQUEST_WORDS u64s (`port_request` says each).
+    /// A send that fails writes 0 in the "sent" word and returns its
+    /// error, as channel_reply_receive's; an arming refused (no such
+    /// key: NotFound) returns its error after the answer went. Returns
+    /// as channel_receive when the message was taken (`port_request::
+    /// TAKEN` in the request's status word), else 0 with the key alone
+    /// (`port_request::KEY`): what the program then does is what it did
+    /// after port_wait - a receive of its own, which says why there was
+    /// no message to take (a closed peer, a buffer too small, another
+    /// thread was first). The answer wakes its caller as a send's does;
+    /// the message taken lends its sender's priority (K65), as a
+    /// receive's. Only through the handle the key was bound with, still
+    /// naming that end in this process (RECEIVE to take, the right
+    /// port_bind wanted to arm again); otherwise the key alone, or the
+    /// arming refused. Interrupted after the take's own test: the key
+    /// armed again, nothing taken. (107: 106 is THROTTLE_STATES, on
+    /// tstates-apply-1, K157.)
+    pub const PORT_REPLY_RECEIVE: u64 = 107;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -925,7 +978,7 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = SIGNAL_TAKE;
+    pub const LAST: u64 = PORT_REPLY_RECEIVE;
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1019,6 +1072,24 @@ pub mod perf {
     /// PERF_STATES' answer where the CPU chooses its own speed: this
     /// bit, and the ratio made HWP's maximum in the low byte.
     pub const HWP: u64 = 1 << 32;
+}
+
+/// THROTTLE_STATES' table (K157, tstates-apply-1): an entry per state,
+/// 16 bytes, little-endian - the share of the clock in percent (u32,
+/// 1-100), the value written to IA32_CLOCK_MODULATION for it (u32: bit
+/// 4 enables modulation, the duty cycle in bits 3:1 in eighths, or 3:0
+/// in sixteenths with the extended duty cycle), the worst transition
+/// latency in microseconds (u32), the power in milliwatts (u32, 0 if
+/// not known). The full clock (100, 0) first, shares strictly falling.
+/// No state set through a port: a `_PTC` in System I/O, or none (the
+/// processor block's P_CNT), is the power service's to refuse.
+pub mod throttle {
+    pub const ENTRIES_MAX: usize = 16;
+    pub const ENTRY_BYTES: usize = 16;
+    /// The longest transition latency taken: 10 ms.
+    pub const LATENCY_MAX_US: u32 = 10_000;
+    /// IA32_CLOCK_MODULATION's enable bit.
+    pub const CONTROL_ENABLE: u32 = 1 << 4;
 }
 
 /// ENERGY_INFO's answer (K247): words. The source (SOURCE_*), why there
@@ -1172,6 +1243,18 @@ pub mod pager {
     pub const ZERO: u64 = 2;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
+    /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
+    /// gives back unasked (K288: it cannot keep it - the disk full):
+    /// the number of STOREs of that page the pager has read, wrapping
+    /// at 2^16, plus one. The kernel takes the bytes only if no later
+    /// STORE of the page was sent and the page is not there - they are
+    /// then its latest - and answers 0; else 1, and nothing changes (the
+    /// later STORE's bytes are on their way, or the page is there).
+    /// OutOfMemory: not taken (the maker's limit, no frame) - kept by
+    /// the pager. 0 in the fourth word: an answer to a FILL, as before.
+    pub fn give_back_word(stores: u16) -> u64 {
+        u64::from(stores) + 1
+    }
 
     /// (kind, key, offset) of a message, if it is one.
     pub fn decode(message: &[u8]) -> Option<(u8, u64, u64)> {
@@ -2880,6 +2963,35 @@ pub const CALL_REPLY_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 /// channel_call's, and the word the kernel writes 0 to if the answer was
 /// not sent.
 pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
+/// The u64s port_reply_receive's request is made of (K251,
+/// k251-port-1): `port_request` names them.
+pub const PORT_REPLY_RECEIVE_REQUEST_WORDS: usize = 12;
+/// port_reply_receive's request, word by word.
+pub mod port_request {
+    /// The answer: its data, length, handles' numbers and count, as
+    /// channel_call's request's first four.
+    pub const ANSWER: usize = 0;
+    /// The buffer for the next request, its capacity, and where its
+    /// handles' numbers go and how many may, as channel_call's next four.
+    pub const RECEIVE: usize = 4;
+    /// The port wait's deadline: a tick count, or wait::FOREVER.
+    pub const DEADLINE: usize = 8;
+    /// 1 from the program; 0 from the kernel if the answer was not sent
+    /// (its handles still the program's). As channel_reply_receive's.
+    pub const SENT: usize = 9;
+    /// In: the key to arm again, with REARM in FLAGS. Out: the key the
+    /// wait handed out.
+    pub const KEY: usize = 10;
+    /// In: REARM or 0. Out: TAKEN or KEY_ONLY.
+    pub const FLAGS: usize = 11;
+    /// In FLAGS: arm the key in KEY again before the wait.
+    pub const REARM: u64 = 1;
+    /// Out in FLAGS: the key's message was taken into the buffers; the
+    /// call returned as channel_receive does.
+    pub const TAKEN: u64 = 0;
+    /// Out in FLAGS: the key alone, nothing taken; the call returned 0.
+    pub const KEY_ONLY: u64 = 1;
+}
 /// Most handles in one message.
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
@@ -4569,6 +4681,15 @@ pub mod power {
     /// root ports; with none on the way, exactly ROUTE's answer after
     /// device::PIN_AT_ROOT.
     pub const ROUTE_PATH: u8 = 13;
+    /// To power, number 14 (i2c-hid-1, K220): "which HID-over-I2C
+    /// devices does the firmware describe?" - I2C_HID alone, with one
+    /// handle: the channel the answer goes on (power closes it after).
+    /// Sent on "power.watch", which init passes on as it passes WATCH.
+    /// The answer: `devices::i2c_hid::encode`'s bytes - each touchpad's
+    /// controller (PCI device and function), address, speed, HID
+    /// descriptor register, GPIO pin and the controller's SCL counts; a
+    /// count of 0 where there are none (or no ACPI).
+    pub const I2C_HID: u8 = 14;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
@@ -5981,6 +6102,119 @@ pub mod audio {
     pub const VOLUME_GET: u8 = 11;
     pub const VOLUME_ALL: u8 = 0;
     pub const VOLUME_STREAM: u8 = 1;
+    /// The delay from a sample's arrival to its being heard (K239,
+    /// k239-lead-1): reply payload a `Latency`, `Latency::BYTES` long -
+    /// of the sound playing now, else of the last one. Answered by the
+    /// driver; the audio service passes it on. (Drivers from before it:
+    /// BAD_REQUEST.) Said by the `soundlag` command.
+    pub const LATENCY: u8 = 12;
+
+    /// LATENCY's answer. Times in microseconds.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Latency {
+        /// A sound is playing now: the numbers are of it; else of the
+        /// last one (all zero if there was none).
+        pub playing: bool,
+        /// How far ahead of the card the driver keeps the sound now.
+        pub lead: u32,
+        /// The longest that lead was in the sound (it grows after an
+        /// underrun, and steps back after steady playing).
+        pub lead_most: u32,
+        /// Underruns in the sound: the card caught up with what was fed.
+        pub underruns: u32,
+        /// How far ahead of the card the sound was as each piece of it
+        /// was taken: the least, the most and the average, and of how
+        /// many pieces (`ahead_count`, 0: none measured).
+        pub ahead_least: u32,
+        pub ahead_most: u32,
+        pub ahead_average: u32,
+        pub ahead_count: u32,
+    }
+
+    impl Latency {
+        pub const BYTES: usize = 29;
+
+        pub fn encode(&self) -> [u8; Latency::BYTES] {
+            let mut out = [0u8; Latency::BYTES];
+            out[0] = u8::from(self.playing);
+            let words = [self.lead, self.lead_most, self.underruns, self.ahead_least, self.ahead_most, self.ahead_average, self.ahead_count];
+            for (n, word) in words.iter().enumerate() {
+                out[1 + 4 * n..5 + 4 * n].copy_from_slice(&word.to_le_bytes());
+            }
+            out
+        }
+
+        /// Read untrusted (the answer is the driver's): exactly
+        /// `BYTES`, the first 0 or 1, the least not past the average nor
+        /// the average past the most when any were measured, all zero
+        /// when none were, and the lead not past its longest.
+        pub fn decode(bytes: &[u8]) -> Option<Latency> {
+            if bytes.len() != Latency::BYTES || bytes[0] > 1 {
+                return None;
+            }
+            let word = |n: usize| u32::from_le_bytes([bytes[1 + 4 * n], bytes[2 + 4 * n], bytes[3 + 4 * n], bytes[4 + 4 * n]]);
+            let l = Latency {
+                playing: bytes[0] == 1,
+                lead: word(0),
+                lead_most: word(1),
+                underruns: word(2),
+                ahead_least: word(3),
+                ahead_most: word(4),
+                ahead_average: word(5),
+                ahead_count: word(6),
+            };
+            let measured = if l.ahead_count == 0 {
+                l.ahead_least == 0 && l.ahead_most == 0 && l.ahead_average == 0
+            } else {
+                l.ahead_least <= l.ahead_average && l.ahead_average <= l.ahead_most
+            };
+            (measured && l.lead <= l.lead_most).then_some(l)
+        }
+    }
+
+    #[cfg(test)]
+    mod latency_tests {
+        use super::Latency;
+
+        fn some() -> Latency {
+            Latency { playing: true, lead: 10_000, lead_most: 30_000, underruns: 2, ahead_least: 4_000, ahead_most: 11_000, ahead_average: 8_000, ahead_count: 97 }
+        }
+
+        #[test]
+        fn a_latency_is_read_back_as_written() {
+            for l in [some(), Latency::default(), Latency { playing: false, ..some() }, Latency { lead: u32::MAX, lead_most: u32::MAX, ..some() }] {
+                let bytes = l.encode();
+                assert_eq!(Latency::decode(&bytes), Some(l));
+            }
+            let bytes = some().encode();
+            assert_eq!(bytes[0], 1);
+            assert_eq!(&bytes[1..5], &10_000u32.to_le_bytes());
+            assert_eq!(&bytes[25..29], &97u32.to_le_bytes());
+        }
+
+        #[test]
+        fn what_is_not_a_latency_is_refused() {
+            let bytes = some().encode();
+            assert_eq!(Latency::decode(&bytes[..28]), None, "short");
+            let mut long = [0u8; 30];
+            long[..29].copy_from_slice(&bytes);
+            assert_eq!(Latency::decode(&long), None, "long");
+            let mut flag = bytes;
+            flag[0] = 2;
+            assert_eq!(Latency::decode(&flag), None, "playing is 0 or 1");
+            for bad in [
+                Latency { lead: 30_001, ..some() },
+                Latency { ahead_least: 8_001, ..some() },
+                Latency { ahead_average: 11_001, ..some() },
+                Latency { ahead_count: 0, ..some() },
+                Latency { ahead_count: 0, ahead_least: 0, ahead_average: 0, ..some() },
+            ] {
+                assert_eq!(Latency::decode(&bad.encode()), None, "{bad:?}");
+            }
+            let none = Latency { ahead_count: 0, ahead_least: 0, ahead_average: 0, ahead_most: 0, ..some() };
+            assert_eq!(Latency::decode(&none.encode()), Some(none), "nothing measured");
+        }
+    }
 
     /// The setting the whole sound's volume is kept in (K237,
     /// volume-kept-1): settingsd's `audio.volume`, `LEVEL` or `LEVEL
