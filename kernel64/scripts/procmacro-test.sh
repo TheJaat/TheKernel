@@ -22,6 +22,33 @@
 #                    no build-code: rustc cannot load the macro (dlopen's
 #                    EPERM, said by rustc)
 #
+# With CARGO in the environment (cargo for TheTaaJ, tools/build-cargo.sh;
+# k261-cargo-1, `make cargo-procmacro64-test`), cargo too - run by name,
+# its manifest saying `carries build-code` (the user's choice: cargo
+# holds it without using it and hands it only to the rustc it starts):
+#
+#   cargo build      in /app: hello_derive (a path dependency, the same
+#                    derive) built by rustc, then app's build script -
+#                    which uses the derive itself, compiled by rustc with
+#                    build-code - and app. The build script, run by cargo,
+#                    starts rustc on a crate using the derive: that rustc
+#                    has the build script's names, so no build-code, and
+#                    must fail saying so (a build script never gets the
+#                    right, nor carries it: else this rustc, the signed
+#                    one, would have been handed it)
+#   target/.../app   "hello: ...: Point", "build script: ...: BuildScript"
+#                    and "build script's rustc: refused: ...build-code"
+#   cargo build      in /serde_app: serde with its derive, and syn, quote,
+#                    proc-macro2 and unicode-ident, from a local mirror
+#                    (tools/cargo-mirror.py of the release's vendored
+#                    crates, MIRROR_FROM) - their build scripts run
+#   target/.../serde_app
+#                    "serde: Point { x: 1, y: 2 }", deserialized by the
+#                    derived Deserialize
+#   with programs cargo build --target-dir t2
+#                    cargo given no build-code to carry: its rustc cannot
+#                    load hello_derive, and says it needs build-code
+#
 #   usage: procmacro-test.sh IMAGE DISK LOG RUSTC STD_DIR LLD LIB_DIR
 #
 # RUSTC is the dynamic rustc, STD_DIR its std for x86_64-unknown-taaj
@@ -128,6 +155,189 @@ put "lib/rustlib/$TARGET/lib/library_note.o" "$LIB_DIR/library_note.o"
 put src/derive.rs "$WORK/src/derive.rs"
 put src/main.rs "$WORK/src/main.rs"
 
+# cargo (k261-cargo-1): two projects, and a mirror of crates.
+CARGO=${CARGO:-}
+if [ -n "$CARGO" ]; then
+    MIRROR_FROM=${MIRROR_FROM:-$ROOT/host-tools/rustc-1.100.0/vendor}
+    SERDE="serde-1.0.228 serde_core-1.0.228 serde_derive-1.0.228 syn-2.0.118 quote-1.0.46 proc-macro2-1.0.106 unicode-ident-1.0.24"
+    [ -f "$CARGO" ] || fail "no $CARGO"
+    mirror_dirs=
+    for crate in $SERDE; do
+        [ -f "$MIRROR_FROM/$crate/Cargo.toml" ] || fail "no $crate in $MIRROR_FROM"
+        mirror_dirs="$mirror_dirs $MIRROR_FROM/$crate"
+    done
+    # shellcheck disable=SC2086
+    python3 -I "$ROOT/tools/cargo-mirror.py" "$WORK/mirror" $mirror_dirs > "$WORK/mirror.out" 2>&1 \
+        || fail "cargo-mirror.py did not make the mirror: $(cat "$WORK/mirror.out")"
+    mkdir -p "$WORK/app/src" "$WORK/app/hello_derive/src" "$WORK/serde_app/src"
+    cat > "$WORK/app/Cargo.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hello_derive = { path = "hello_derive" }
+
+[build-dependencies]
+hello_derive = { path = "hello_derive" }
+EOF
+    cat > "$WORK/app/hello_derive/Cargo.toml" <<'EOF'
+[package]
+name = "hello_derive"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+EOF
+    cp "$WORK/src/derive.rs" "$WORK/app/hello_derive/src/lib.rs"
+    cat > "$WORK/app/src/main.rs" <<'EOF'
+extern crate hello_derive;
+use hello_derive::Hello;
+
+#[derive(Hello)]
+#[allow(dead_code)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    println!("hello: {}", Point::hello());
+    println!("build script: {}", env!("BUILD_SCRIPT_SAYS"));
+    println!("build script's rustc: {}", env!("BUILD_SCRIPT_RUSTC"));
+}
+EOF
+    # The build script: arbitrary code cargo runs. It uses the derive
+    # (compiled by cargo's rustc, which may load it), then tries what any
+    # build script could: rustc on a crate using the macro. Its rustc has
+    # its names - never build-code - and must say so.
+    cat > "$WORK/app/build.rs" <<'EOF'
+// `extern crate`: rustc says why a crate named so did not load.
+extern crate hello_derive;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(hello_derive::Hello)]
+struct BuildScript;
+
+/// A file named libhello_derive-*.so under `dir`, at any depth.
+fn find(dir: &Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if name.starts_with("libhello_derive-") && name.ends_with(".so") && path.is_file() {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(found) = find(&path) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The derive cargo built, somewhere under target/debug (cargo 1.100
+/// keeps a crate's files in build/NAME/HASH/out).
+fn derive_library(out: &Path) -> PathBuf {
+    let target = out.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "target")).expect("OUT_DIR is under target/");
+    find(&target.join("debug")).unwrap_or_else(|| panic!("no libhello_derive-*.so under {}", target.display()))
+}
+
+fn main() {
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let rustc = std::env::var("RUSTC").expect("RUSTC");
+    let library = derive_library(&out);
+    let probe = out.join("probe.rs");
+    std::fs::write(&probe, "extern crate hello_derive;\n#[derive(hello_derive::Hello)]\npub struct Probe;\n").expect("probe.rs");
+    let ran = Command::new(&rustc)
+        .args(["--edition", "2021", "--crate-type", "lib", "--emit", "metadata", "--crate-name", "probe"])
+        .arg("--extern")
+        .arg(format!("hello_derive={}", library.display()))
+        .arg("-o")
+        .arg(out.join("libprobe.rmeta"))
+        .arg(&probe)
+        .output()
+        .expect("rustc started");
+    let said = String::from_utf8_lossy(&ran.stderr);
+    if ran.status.success() {
+        panic!("the build script's rustc loaded the proc-macro: the build script had build-code");
+    }
+    let why = said.lines().find(|line| line.contains("build-code")).unwrap_or_else(|| panic!("the build script's rustc failed, not for build-code: {said}"));
+    println!("cargo:rustc-env=BUILD_SCRIPT_SAYS={}", BuildScript::hello());
+    println!("cargo:rustc-env=BUILD_SCRIPT_RUSTC=refused: {}", why.trim());
+    println!("cargo:rerun-if-changed=build.rs");
+}
+EOF
+    cat > "$WORK/serde_app/Cargo.toml" <<'EOF'
+[package]
+name = "serde_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+EOF
+    cat > "$WORK/serde_app/src/main.rs" <<'EOF'
+use serde::de::value::{Error, MapDeserializer};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn serializable<T: Serialize>(_: &T) {}
+
+fn main() {
+    let fields = vec![("x", 1), ("y", 2)];
+    let point = Point::deserialize(MapDeserializer::<_, Error>::new(fields.into_iter())).expect("a Point");
+    serializable(&point);
+    assert_eq!(point, Point { x: 1, y: 2 });
+    println!("serde: {point:?}");
+}
+EOF
+    # For every project: crates.io is the mirror; the linker, and where
+    # libc.so, libunwind.so and libc_nonshared.a lie (-L native: rustc
+    # looks for its post-link objects there too) - for every link, a
+    # program's, a build script's and a proc-macro's: without --target
+    # cargo gives a project's flags to what runs inside its build too.
+    # Programs and build scripts are linked with libc.so (-crt-static),
+    # as the proc-macros are: a static one needs the system's linker
+    # script (libunwind's __eh_frame_start and the rest are its), which
+    # would leave a proc-macro - a library - no dynamic section; and
+    # cargo has no stable way to give the two different flags.
+    cat > "$WORK/config.toml" <<EOF
+[source.crates-io]
+replace-with = "mirror"
+[source.mirror]
+local-registry = "/lib/crates"
+
+[target.$TARGET]
+linker = "/lib/rustlib/$TARGET/bin/rust-lld"
+rustflags = ["-L", "native=/lib", "-C", "target-feature=-crt-static"]
+EOF
+    put_tree() { # put_tree FROM TO: a host directory, all of it
+        for dir in $(cd "$1" && find . -type d | sort); do
+            dir=${dir#./}
+            [ "$dir" = . ] && dir=
+            directory "$2${dir:+/$dir}"
+        done
+        for file in $(cd "$1" && find . -type f | sort); do
+            put "$2/${file#./}" "$1/${file#./}"
+        done
+    }
+    directory .cargo
+    put .cargo/config.toml "$WORK/config.toml"
+    put bin/cargo "$CARGO"
+    put_tree "$WORK/mirror" lib/crates
+    put_tree "$WORK/app" app
+    put_tree "$WORK/serde_app" serde_app
+fi
+
 LINK="-C linker=/lib/rustlib/$TARGET/bin/rust-lld -L native=/lib"
 MACRO="rustc --edition 2021 --crate-type proc-macro --crate-name hello_derive $LINK -o /target/libhello_derive.so src/derive.rs"
 PROGRAM="--edition 2021 --crate-name hello $LINK -C link-arg=-T/lib/cxx.ld --extern hello_derive=/target/libhello_derive.so -o /target/hello src/main.rs"
@@ -141,10 +351,21 @@ steps="$(step version 'rustc -vV')"
 steps="$steps $(step macro "$MACRO")"
 steps="$steps $(step program "rustc $PROGRAM" 'target/hello')"
 steps="$steps $(step denied "with files rustc $PROGRAM")"
+if [ -n "$CARGO" ]; then
+    APP=target/debug
+    # A build waited for up to nine minutes (syn, compiled on TheTaaJ).
+    WAIT="~~ ~~ ~~ ~~ ~~ ~~"
+    steps="$steps $(keys 'cd /app') ret ~ $(step cargo 'cargo -V' 'cargo build --offline' "$APP/app")"
+    steps="$steps $(keys 'cd /serde_app') ret ~ $(step serde 'cargo build --offline' "$APP/serde_app")"
+    steps="$steps $(keys 'cd /app') ret ~ $(step nocarry 'with programs cargo build --offline --target-dir t2')"
+fi
 steps="$steps $(keys 'echo == end ==') ret ~"
 
+# cargo's builds - serde's syn among them - take minutes more.
+SECONDS_MAX=900
+[ -z "$CARGO" ] || SECONDS_MAX=2400
 echo "Booting x86_64: rustc builds and uses a proc-macro there (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err"
+DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" "$SECONDS_MAX" > /dev/null 2> "$LOG.err"
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -160,10 +381,37 @@ has version '\[imaged\] linked /bin/rustc with .*libc\.so' "imaged did not link 
 "$TFSTOOL" ls "$DISK" target 2> /dev/null | grep -q 'libhello_derive\.so' || fail "rustc made no /target/libhello_derive.so: $(part macro | grep -a 'error' | head -3)"
 has program '\[imaged\] linked the unsigned file libhello_derive\.so for a running process' "imaged did not link the unsigned macro for rustc: $(part program | grep -a 'imaged\|error' | head -3)"
 has program '^hello: derived by a proc-macro on TheTaaJ: Point$' "the program using the derive did not run: $(part program | grep -a 'error\|hello' | head -3)"
-[ "$(grep -ac '"rustc" exited with code 0$' "$WORK/log")" = 3 ] || fail "rustc did not end with 0 for -vV, the macro and the program"
+[ -n "$CARGO" ] || [ "$(grep -ac '"rustc" exited with code 0$' "$WORK/log")" = 3 ] || fail "rustc did not end with 0 for -vV, the macro and the program"
 has denied 'dlopen failed: .*build-code' "rustc without build-code did not say the macro needs it: $(part denied | grep -a 'error' | head -3)"
 part denied | grep -aq 'linked the unsigned file' && fail "the macro was loaded without build-code"
-grep -aE '"(rustc|rust-lld|hello)" killed' "$WORK/log" && fail "rustc, lld or the program was killed"
+if [ -n "$CARGO" ]; then
+    grep -aq 'panicked at' "$WORK/log" && fail "a program panicked: $(grep -a -A1 'panicked at' "$WORK/log" | head -4)"
+    has cargo '^cargo 1\.100\.0' "cargo -V did not say 1.100.0"
+    # cargo given build-code to carry, by its manifest - under the name
+    # it cannot look up; rustc handed it, the build script not.
+    has cargo '\[registry\] shell gave cargo: .*carried\.build-code=build-code' "the shell did not give cargo build-code to carry: $(part cargo | grep -a 'registry\] shell gave' | head -2)"
+    has cargo 'cargo gave rustc: .*build-code=carried\.build-code' "cargo did not hand build-code to rustc: $(part cargo | grep -a 'cargo gave' | head -3)"
+    part cargo | grep -a 'cargo gave build-script' | grep -aq 'build-code' && fail "cargo gave its build script build-code: $(part cargo | grep -a 'cargo gave build-script' | head -2)"
+    part cargo | grep -aq 'cargo gave build-script' || fail "cargo started no build script (or not in its own namespace)"
+    has cargo 'Compiling hello_derive v0\.1\.0 \(/app/hello_derive\)' "cargo did not compile hello_derive: $(part cargo | grep -a 'error' | head -3)"
+    has cargo 'Compiling app v0\.1\.0 \(/app\)' "cargo did not compile app: $(part cargo | grep -a 'error' | head -5)"
+    has cargo 'Finished `dev` profile' "cargo build did not finish: $(part cargo | grep -a 'error\|panicked' | head -5)"
+    has cargo '\[imaged\] linked the unsigned file libhello_derive-[0-9a-f]*\.so for a running process' "imaged did not link hello_derive for cargo's rustc"
+    has cargo '^hello: derived by a proc-macro on TheTaaJ: Point$' "app, using the derive, did not run: $(part cargo | grep -a '^hello\|error' | head -3)"
+    has cargo '^build script: derived by a proc-macro on TheTaaJ: BuildScript$' "the build script did not use the derive"
+    has cargo "^build script's rustc: refused: .*build-code" "the build script's rustc was not refused the macro for want of build-code: $(part cargo | grep -a 'build script' | head -3)"
+    has serde 'Compiling serde_derive v1\.0\.228' "cargo did not compile serde_derive from the mirror: $(part serde | grep -a 'error' | head -5)"
+    has serde 'Compiling syn v2\.' "cargo did not compile syn from the mirror"
+    has serde 'Compiling serde_app v0\.1\.0 \(/serde_app\)' "cargo did not compile serde_app: $(part serde | grep -a 'error' | head -5)"
+    has serde 'Finished `dev` profile' "the serde build did not finish: $(part serde | grep -a 'error\|panicked' | head -5)"
+    has serde '\[imaged\] linked the unsigned file libserde_derive-[0-9a-f]*\.so for a running process' "imaged did not link serde_derive for rustc"
+    has serde '^serde: Point \{ x: 1, y: 2 \}$' "serde_app did not run: $(part serde | grep -a 'serde\|error' | head -3)"
+    has nocarry 'dlopen failed: .*build-code' "cargo with nothing to carry: rustc did not say the macro needs build-code: $(part nocarry | grep -a 'error' | head -3)"
+    part nocarry | grep -aq 'linked the unsigned file' && fail "a macro was loaded by cargo's rustc with nothing carried"
+    part nocarry | grep -aq 'Finished `dev` profile' && fail "cargo with nothing to carry finished a build that needs a macro"
+fi
+grep -aE '"(rustc|rust-lld|hello|cargo|app|serde_app|build-script-build)" killed' "$WORK/log" && fail "rustc, lld, cargo or a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 part program | grep -a 'imaged\] linked' | sed 's/^/procmacro-test: /'
 echo "x86_64: rustc on TheTaaJ built a proc-macro, loaded it into itself through build-code (unsigned), and the program using it ran; without build-code, refused"
+[ -z "$CARGO" ] || echo "x86_64: cargo carried build-code to its rustc alone: a derive crate and serde_derive (syn, quote, from a mirror) built and ran; its build script's rustc was refused the macro; cargo given nothing to carry, refused"

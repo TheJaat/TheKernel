@@ -61,6 +61,11 @@
 #                  (linked with libc.so), which loads it by its path;
 #                  liblate.so's copy at /target is refused (a signed
 #                  library's name)
+#   codecarry      a carried name (k261-cargo-1, the user's choice for
+#                  cargo): in /bin, signed, linked with libc.so, its
+#                  manifest says `carries build-code` as cargo's does; with
+#                  codecheck again as /bin/rustc, signed - the one program
+#                  build-code is handed to
 #
 # and MAPLATE, in the environment (a Rust program): PROCESS_MAP_IMAGE
 # refuses every image imaged did not mark - its own start image, a
@@ -92,6 +97,12 @@
 #                  imagedask's LoadFile on "imaged" refused by imaged;
 #                  and codecheck typed by name: the shell starts a
 #                  dynamic program from imaged's image (no names)
+#   codecarry, echo >> /bin/rustc, codecarry unsigned
+#                  the carrier's own dlopen refused (EPERM); /codecheck,
+#                  which it starts, given no build-code; the signed
+#                  /bin/rustc given it, and loading the library - and
+#                  once /bin/rustc is no longer as /bin/signed says,
+#                  given nothing
 #   with programs sh -c dynnice
 #                  dynnice (linked with libc.so) at nice 7 and under 64
 #                  MiB starts itself linked again: the child runs at nice
@@ -131,7 +142,7 @@ LIBC_VERSION=${LIBC_VERSION#libc-}
 C_DIR=$(cd "$C_DIR" && pwd) || { echo "imaged-test: no C build directory" >&2; exit 1; }
 [ -f "$LIBC_PKG" ] || fail "no $LIBC_PKG (make libc-package64 or libc-package-aarch64)"
 [ -f "$BUILD_PUB" ] || fail "no $BUILD_PUB"
-for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/dynnice dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so dynamic/liblatetlsuse.so dynamic/codecheck dynamic/libunsigned.so codeload; do
+for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/dynnice dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so dynamic/liblatetlsuse.so dynamic/codecheck dynamic/libunsigned.so dynamic/codecarry codeload; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
 case $ARCH in
@@ -229,7 +240,13 @@ put bin/sh "$SH"
 # codeload too (k261-macros-2): its manifest's build-code is given only
 # to a signed program in /bin.
 put bin/codeload "$C_DIR/codeload"
-"$PKGTOOL" sign-bin "$WORK/signed" --key "$WORK/trusted.seed" "$SH" "$C_DIR/codeload" > /dev/null || fail "cannot sign sh and codeload"
+# codecarry, and codecheck as /bin/rustc (k261-cargo-1): a carried name
+# goes only to the signed program at the one path it is handed to. The
+# list names a program by its file's name: codecheck's copy is "rustc".
+put bin/codecarry "$C_DIR/dynamic/codecarry"
+cp "$C_DIR/dynamic/codecheck" "$WORK/rustc"
+put bin/rustc "$WORK/rustc"
+"$PKGTOOL" sign-bin "$WORK/signed" --key "$WORK/trusted.seed" "$SH" "$C_DIR/codeload" "$C_DIR/dynamic/codecarry" "$WORK/rustc" > /dev/null || fail "cannot sign sh, codeload, codecarry and rustc"
 put bin/signed "$WORK/signed"
 put imagedask "$IMAGEDASK"
 put chello "$CHELLO"
@@ -271,6 +288,7 @@ steps="$steps $(keys 'echo == dlopen ==') ret ~ $(keys 'with programs sh -c dlop
 steps="$steps $(keys 'echo == maplate ==') ret ~ $(keys 'with programs maplate') ret ~~"
 steps="$steps $(keys 'echo == nice ==') ret ~ $(keys 'with programs sh -c dynnice') ret ~~"
 steps="$steps $(keys 'echo == code ==') ret ~ $(keys 'codeload') ret ~~ $(keys 'with programs codeload deny') ret ~~ $(keys 'codecheck deny') ret ~~"
+steps="$steps $(keys 'echo == carry ==') ret ~ $(keys 'codecarry') ret ~~ $(keys 'echo changed >> /bin/rustc') ret ~ $(keys 'codecarry unsigned') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
 steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
@@ -377,6 +395,15 @@ has code '^codecheck: without build-code an unsigned library is refused$' "an un
 has code '^\[init\] started codecheck for the shell' "the shell did not start codecheck, a dynamic program, by name: $(part code | grep -a 'codecheck' | tail -3)"
 [ "$(part code | grep -ac '^codecheck: [0-9]* checks, all passed$')" -eq 3 ] || fail "codecheck did not pass its three runs: $(part code | grep -a 'WRONG\|codeload' | head -3)"
 part code | grep -aq 'linked the unsigned file libunsigned.so.*' && [ "$(part code | grep -ac 'linked the unsigned file')" -eq 1 ] || fail "the unsigned library was linked more than once (or never)"
+# k261-cargo-1: a carried name. The carrier cannot use it; what it
+# starts gets it only as the signed /bin/rustc - once, the first run: the
+# second /bin/rustc is no longer as /bin/signed says.
+has carry '^codecarry: carried, not used: .*build-code' "the carrier's own dlopen was not refused for want of build-code: $(part carry | grep -a '^code' | head -3)"
+has carry '^codecarry: build-code handed to the signed /bin/rustc alone$' "build-code was not handed to the signed /bin/rustc alone: $(part carry | grep -a 'WRONG\|^code' | head -4)"
+has carry '^codecarry: an unsigned /bin/rustc is given nothing carried$' "an unsigned /bin/rustc was given build-code: $(part carry | grep -a 'WRONG\|^code' | head -4)"
+[ "$(part carry | grep -ac '^codecarry: all passed$')" -eq 2 ] || fail "codecarry did not pass its two runs: $(part carry | grep -a 'WRONG' | head -3)"
+[ "$(part carry | grep -ac '^codecheck: without build-code an unsigned library is refused$')" -eq 3 ] || fail "codecheck was not refused three times in the carrier's runs"
+[ "$(part carry | grep -ac 'linked the unsigned file libunsigned.so')" -eq 1 ] || fail "the carrier's runs linked the unsigned library other than once: $(part carry | grep -a 'unsigned file' | head -3)"
 # A linked program's child, through imaged's image made the spawner's
 # own (libc's `mine`): the spawner's nice and limit, not imaged's.
 has nice '^dynnice: child at nice 7 under 64 MiB$' "a linked program's child did not run at its spawner's nice 7 under its 64 MiB: $(part nice | grep -a '^dynnice' | head -2)"
@@ -396,7 +423,7 @@ part timed | grep -aq '\[imaged\] linked /dchello' && fail "imaged linked dchell
 # The timings are for the journal: printed, not judged.
 part timed | grep -a 'spawn times:\|\[imaged\]' | sed 's/^/imaged-test: /'
 part spawned | grep -aq '\[imaged\] prepared /chello$' && fail "posix_spawn asked imaged about a static program"
-grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate|dynnice|codeload|codecheck)" killed' "$WORK/log" && fail "a program was killed"
+grep -aE '"(imaged|imagedask|sh|chello[a-z-]*|dchello|clib|dclib|dynhello|dlopentest|maplate|dynnice|codeload|codecheck|codecarry|rustc)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -a '\] sh is not signed' "$WORK/log" && fail "sh, in /bin and signed, was refused its manifest (K106)"
 
