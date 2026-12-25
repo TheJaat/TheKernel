@@ -61,6 +61,26 @@ impl Charge {
     pub fn take(account: &alloc::sync::Arc<Account>, kind: Object, count: u64) -> Option<Charge> {
         account.charge_object(kind, count).then(|| Charge { account: alloc::sync::Arc::clone(account), kind, count })
     }
+
+    /// Whether two messages' charges are one payer's (pipe-capacity-1):
+    /// the same account's and kind, or neither charged - so one message
+    /// can be joined to the other, its charge `absorb`ed.
+    pub fn same_payer(a: &Option<Charge>, b: &Option<Charge>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(&a.account, &b.account) && a.kind == b.kind,
+            _ => false,
+        }
+    }
+
+    /// `other`'s count held by this charge from now on, and given back
+    /// with it: a message joined to another (pipe-capacity-1). The same
+    /// payer's only (`same_payer`).
+    pub fn absorb(&mut self, mut other: Charge) {
+        debug_assert!(alloc::sync::Arc::ptr_eq(&self.account, &other.account) && self.kind == other.kind);
+        self.count += other.count;
+        other.count = 0; // given back with this one, not now
+    }
 }
 
 impl Drop for Charge {
