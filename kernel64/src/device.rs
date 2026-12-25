@@ -292,6 +292,18 @@ impl Device {
     /// its one. Only a display controller (PCI class 3): no other device
     /// needs a buffer bigger than DMA_PAGES_MAX.
     fn dma_pieces(&self, pages: u64) -> Result<(MemoryObject, Vec<(u64, u64)>), Error> {
+        self.dma_pieces_with(pages, |address, physical, run| {
+            let mapped = crate::iommu::map_own(address, physical, run);
+            if mapped == crate::iommu::Own::Refused {
+                kprintln!("[iommu] {address}: its screens' memory could not be mapped for it - not given");
+            }
+            mapped
+        })
+    }
+
+    /// `dma_pieces`, each run mapped by `map` (`iommu::map_own`, a refusal
+    /// said; the selftest's refuses one, k221-rest-2).
+    fn dma_pieces_with(&self, pages: u64, mut map: impl FnMut(kernel64::pci::Address, u64, u64) -> crate::iommu::Own) -> Result<(MemoryObject, Vec<(u64, u64)>), Error> {
         let address = match self.bus {
             Bus::Pci(address) => address,
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -326,17 +338,63 @@ impl Device {
         // before, a GPU behind them could not reach its screens).
         // Only the runs mapped are taken back when the memory goes: one
         // `map_own` refused (k221-rest-1) left nothing of its own there.
+        // And one refused fails the whole ask (k221-rest-2): its device
+        // addresses are then another mapping's - a client's page lent
+        // there by DMA_MAP, whose window is in physical memory's
+        // addresses - or nothing, and a driver handed the run would
+        // point the device at them. The runs mapped are taken back and
+        // the budget given back by the grant, as the memory goes here.
         // (Only runs mapped for real are kept: with nothing translating
         // the device there is nothing to take back, k221-rest-2.)
+        let mut refused = false;
         for &(physical, run) in &runs {
-            match crate::iommu::map_own(address, physical, run) {
+            match if refused { crate::iommu::Own::Refused } else { map(address, physical, run) } {
                 crate::iommu::Own::Mapped => held.push((physical, run)),
                 crate::iommu::Own::Untranslated => {}
-                crate::iommu::Own::Refused => kprintln!("[iommu] {address}: its screens' memory could not be mapped for it"),
+                crate::iommu::Own::Refused => refused = true,
             }
         }
         memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held }));
+        if refused {
+            drop(memory);
+            return Err(Error::OutOfMemory);
+        }
         Ok((memory, runs))
+    }
+
+    /// A device's DMA memory in its IOMMU domain (k221-rest-2): mapped
+    /// for it one to one, writable, while the memory lives; out of the
+    /// domain, and its pages back in the budget, once freed
+    /// (`DmaGrant`); and a refused mapping gives no memory and keeps no
+    /// budget. Run once per PCI function a unit translates, before its
+    /// driver has anything. Ok(false) if nothing translates it.
+    pub fn dma_selftest(&self) -> Result<bool, &'static str> {
+        let Bus::Pci(address) = self.bus else { return Ok(false) };
+        if crate::iommu::translate(address, 0).is_none() {
+            return Ok(false);
+        }
+        let before = self.dma_pages.load(Ordering::Acquire);
+        let (memory, physical) = self.dma(1).map_err(|_| "a page could not be had")?;
+        if crate::iommu::translate(address, physical) != Some(Some((physical, true))) {
+            return Err("its memory was not mapped for it, one to one and writable");
+        }
+        if self.dma_pages.load(Ordering::Acquire) != before + 1 {
+            return Err("its page was not counted in the budget");
+        }
+        drop(memory);
+        if crate::iommu::translate(address, physical) != Some(None) {
+            return Err("its memory was still mapped for it after it was freed");
+        }
+        if self.dma_pages.load(Ordering::Acquire) != before {
+            return Err("its page was still counted after it was freed");
+        }
+        if self.dma_with(1, |_, _, _| crate::iommu::Own::Refused).is_ok() {
+            return Err("memory was given though its mapping was refused");
+        }
+        if self.dma_pages.load(Ordering::Acquire) != before {
+            return Err("a refused mapping's page was still counted");
+        }
+        Ok(true)
     }
 
     /// Asks for a quarter of the screens' budget nine times, freeing
@@ -353,15 +411,51 @@ impl Device {
             }
             drop(memory);
         }
-        match self.screen_pages.load(Ordering::Acquire) {
-            0 => Ok(TIMES),
-            _ => Err("pages still counted after every object was freed"),
+        if self.screen_pages.load(Ordering::Acquire) != 0 {
+            return Err("pages still counted after every object was freed");
         }
+        // A run refused (k221-rest-2): the second, the first mapped - the
+        // whole ask fails, the first run is taken back and nothing is
+        // counted. (A quarter of the budget is four runs or more.)
+        let mut calls = 0;
+        let mut first = None;
+        let refused = self.dma_pieces_with(op::SCREENS_PAGES_MAX / 4, |address, physical, run| {
+            calls += 1;
+            if calls > 1 {
+                return crate::iommu::Own::Refused;
+            }
+            first = Some(physical);
+            crate::iommu::map_own(address, physical, run)
+        });
+        if refused.is_ok() {
+            return Err("screens were given though a run's mapping was refused");
+        }
+        if self.screen_pages.load(Ordering::Acquire) != 0 {
+            return Err("a refused ask's pages were still counted");
+        }
+        if let (Bus::Pci(address), Some(physical)) = (self.bus, first) {
+            if crate::iommu::translate(address, physical).is_some_and(|to| to.is_some()) {
+                return Err("a refused ask's first run was still mapped for it");
+            }
+        }
+        Ok(TIMES)
     }
 
     /// Contiguous memory for it to DMA to, and where it is - mapped for
     /// it, one to one, in the IOMMU if there is one (K27).
     fn dma(&self, pages: u64) -> Result<(MemoryObject, u64), Error> {
+        self.dma_with(pages, |address, physical, pages| {
+            let mapped = crate::iommu::map_own(address, physical, pages);
+            if mapped == crate::iommu::Own::Refused {
+                kprintln!("[iommu] {address}: its DMA memory could not be mapped for it - not given");
+            }
+            mapped
+        })
+    }
+
+    /// `dma`, mapped by `map` (`iommu::map_own`, a refusal said; the
+    /// selftest's refuses, k221-rest-2).
+    fn dma_with(&self, pages: u64, map: impl FnOnce(kernel64::pci::Address, u64, u64) -> crate::iommu::Own) -> Result<(MemoryObject, u64), Error> {
         if pages == 0 || pages > op::DMA_PAGES_MAX {
             return Err(Error::InvalidArgument);
         }
@@ -392,15 +486,20 @@ impl Device {
         // `map_own` left nothing of its own in the domain.
         // Kept for taking back only if mapped for real (k221-rest-2: not
         // when nothing translates the device).
-        let mapped = function.filter(|&address| match crate::iommu::map_own(address, physical, pages) {
-            crate::iommu::Own::Mapped => true,
-            crate::iommu::Own::Untranslated => false,
-            crate::iommu::Own::Refused => {
-                kprintln!("[iommu] {address}: its DMA memory could not be mapped for it");
-                false
-            }
-        });
+        let own = function.map(|address| (address, map(address, physical, pages)));
+        let refused = own.filter(|o| o.1 == crate::iommu::Own::Refused);
+        let mapped = own.filter(|o| o.1 == crate::iommu::Own::Mapped).map(|o| o.0);
         memory.hold_until_freed(alloc::boxed::Box::new(DmaGrant { budget: Arc::clone(&self.dma_pages), pages, address: mapped, physical }));
+        // Refused, the memory is not given (k221-rest-2): the device's
+        // addresses `physical..` are then another mapping's - a client's
+        // page lent there by DMA_MAP, whose window is in physical
+        // memory's addresses - or nothing, and the driver would point
+        // the device at them. Freed here, its budget given back by the
+        // grant.
+        if refused.is_some() {
+            drop(memory);
+            return Err(Error::OutOfMemory);
+        }
         Ok((memory, physical))
     }
 }

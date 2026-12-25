@@ -138,6 +138,7 @@ pub fn offer(to_init: &Object) {
     let mut config = Config;
     let devices = bus::scan(&mut config);
     let mut handed = 0;
+    let mut checked = 0;
     for d in &devices {
         kprintln!(
             "[pci] {} {:04x}:{:04x} class {:02x}.{:02x}.{:02x}",
@@ -175,9 +176,21 @@ pub fn offer(to_init: &Object) {
         // memory is freed (K232): checked here, before its driver asks.
         if d.class == 3 {
             match device.screens_selftest() {
-                Ok(times) => kprintln!("[selftest] {}: its screens' memory, a quarter of the budget {times} times, each given back when freed", d.address),
+                Ok(times) => kprintln!(
+                    "[selftest] {}: its screens' memory, a quarter of the budget {times} times, each given back when freed; an ask with a run's mapping refused given nothing",
+                    d.address
+                ),
                 Err(why) => kprintln!("[selftest] {}: FAILED: its screens' memory: {why}", d.address),
             }
+        }
+        // Its DMA memory in its IOMMU domain while it lives, out of it
+        // once freed, and none given when its mapping is refused
+        // (k221-rest-2): checked here, before its driver asks. Said once
+        // for all (below), and for each that fails.
+        match device.dma_selftest() {
+            Ok(true) => checked += 1,
+            Ok(false) => {}
+            Err(why) => kprintln!("[selftest] {}: FAILED: its DMA memory in the IOMMU: {why}", d.address),
         }
         OFFERED.lock().push((info, Arc::clone(&device)));
         let handle = Object::Device(device);
@@ -185,6 +198,9 @@ pub fn offer(to_init: &Object) {
             Ok(()) => handed += 1,
             Err(error) => kprintln!("[pci] {}: could not hand it to init: {error:?}", d.address),
         }
+    }
+    if checked > 0 {
+        kprintln!("[selftest] DMA memory of {checked} function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused");
     }
     kprintln!("[pci] {handed} of {} functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory", devices.len());
 }

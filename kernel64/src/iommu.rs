@@ -504,6 +504,19 @@ pub fn unmap_own(address: Address, physical: u64, pages: u64) {
     take_back_own(state, address, physical, pages);
 }
 
+/// Where function `address`'s DMA to `at` goes, and whether it may write
+/// there (None: nothing mapped) - its tables read as its unit reads
+/// them. None (outer) if nothing translates it. For the kernel's
+/// selftests (k221-rest-2, `Device::dma_selftest`).
+pub fn translate(address: Address, at: u64) -> Option<Option<(u64, bool)>> {
+    let mut held = STATE.lock();
+    let state = held.as_mut()?;
+    let unit = state.domain(address)?.unit;
+    let coherent = state.units[unit].coherent();
+    let domain = state.domain(address)?;
+    Some(domain.tables.translate(&Frames { coherent }, at))
+}
+
 fn take_back_own(state: &mut State, address: Address, physical: u64, pages: u64) {
     let Some(domain) = state.domain(address) else { return };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
