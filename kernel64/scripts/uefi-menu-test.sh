@@ -123,7 +123,7 @@ edited 6 "spc d e b u g esc spc x" "recovery x" "Escape (the line given back as 
 edited 7 "ctrl-a s a f e spc ctrl-e spc o n e" "safe recovery one" "Ctrl+A (home), typed, Ctrl+E (end), typed"
 edited 8 "left left left left ctrl-k" "reco" "four Left, then Ctrl+K (to the end)"
 edited 9 "left left ctrl-u" "ry" "two Left, then Ctrl+U (to the start)"
-edited 10 "home x end y left delete" "xrecovery" "Home, typed, End, typed, Left, Delete"
+edited 10 "home x end z left delete" "xrecovery" "Home, typed, End, typed, Left, Delete (the z after the cursor, not the y before it)"
 # Ctrl+U at the end empties the line: the kernel is given none at all.
 boot 11 "e 2 ctrl-u ret" "memory map"
 grep -q "^  booting Recovery$" "$OUT/boot-11.log.text" || fail "Ctrl+U: the recovery entry did not boot"
