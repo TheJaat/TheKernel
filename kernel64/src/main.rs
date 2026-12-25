@@ -32,6 +32,8 @@
 #![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
 // LoongArch64 (K170) is at its first step: one CPU, no programs.
 #![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
+// s390x (K172) likewise: one CPU, no devices.
+#![cfg_attr(target_arch = "s390x", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -78,6 +80,8 @@ mod mmio_devices;
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
 mod boot_loongarch64;
+#[cfg(target_arch = "s390x")]
+mod boot_s390x;
 mod programs;
 mod random;
 mod selftest;
@@ -1637,3 +1641,5 @@ const _: &[u8] = include_bytes!("../linker-aarch64.ld");
 const _: &[u8] = include_bytes!("../linker-riscv64.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
+#[cfg(target_arch = "s390x")]
+const _: &[u8] = include_bytes!("../linker-s390x.ld");

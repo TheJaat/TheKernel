@@ -57,3 +57,11 @@ fn words() -> [u64; 2] {
 fn words() -> [u64; 2] {
     [1, 0]
 }
+
+/// s390x: Linux's HWCAP_S390 bits for what every program here is built
+/// for (z10, k172-1): ZARCH (2), STFLE (4), LDISP (16), EIMM (32), and
+/// HIGH_GPRS (512) - the 64-bit registers are whole. No vectors.
+#[cfg(target_arch = "s390x")]
+fn words() -> [u64; 2] {
+    [2 | 4 | 16 | 32 | 512, 0]
+}

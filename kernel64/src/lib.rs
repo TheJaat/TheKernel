@@ -58,6 +58,7 @@ pub mod robust;
 pub mod slew;
 pub mod riscv64;
 pub mod loongarch64;
+pub mod s390x;
 pub mod rtc;
 pub mod sched;
 pub mod sigqueue;

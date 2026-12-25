@@ -43,6 +43,23 @@ macro_rules! program {
     };
 }
 
+/// s390x (K172, k172-2): every program `make user-s390x` builds (k172-1),
+/// from its own target directory - but `debug` and `stepee`, which are
+/// not built for s390x yet (no s390x half of the debugger, K142): empty,
+/// as LoongArch's.
+#[cfg(target_arch = "s390x")]
+macro_rules! program {
+    ("debug") => {
+        &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/s390x-cc/s390x-unknown-none/release/", $name))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
@@ -276,6 +293,18 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 /// LoongArch64 (K170): none yet.
 #[cfg(target_arch = "loongarch64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+
+/// s390x's first programs (K172, k172-2): AArch64's checks but `regs`
+/// (whose registers are each CPU's own, and have no s390x half yet).
+#[cfg(target_arch = "s390x")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.
 #[cfg(target_arch = "riscv64")]

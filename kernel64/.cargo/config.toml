@@ -102,6 +102,21 @@ rustflags = [
     "-C", "link-arg=-Tlinker-loongarch64.ld",
 ]
 
+# s390x (K172): `cargo build --target s390x-unknown-none-softfloat`
+# (Rust's own bare-metal target: big-endian, soft float, static, z10),
+# with core and alloc built from rust-src (`make kernel-s390x`: no
+# ready-built library is shipped for it). The default code model finds
+# everything within 4 GiB of the code (`larl`), which works in the top
+# 2 GiB.
+[target.s390x-unknown-none-softfloat]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-s390x.ld",
+]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../../Cargo.toml).
 # No unwinding: there is nothing to unwind into. A panic prints and halts.
