@@ -2688,12 +2688,27 @@ pub mod stream {
     }
 
     /// On a shell's keys, from its terminal in a raw mode (J85): LITERAL,
-    /// then one key - Ctrl+C or Ctrl+D - that is a key for the program
-    /// reading, not what it would be alone: SIGINT (the shell sends it
-    /// for "\x03") or the end of the input ("\x04"). The shell, which
+    /// then one key - Ctrl+C or Ctrl+D, and since k45-tty-1 Ctrl+\ and
+    /// Ctrl+Z - that is a key for the program reading, not what it would
+    /// be alone: one of the words below (SIGINT for "\x03", the end of
+    /// the input for "\x04", ...). The shell, which
     /// hands the keys on, takes the mark off (`as_typed`). Not typed: a
     /// key's bytes never begin with a zero byte followed by "key".
     pub const LITERAL: &[u8] = b"\0key\0";
+
+    /// The shell's words on its keys (K45, k45-tty-1): each sent alone by
+    /// the terminal for whichever key `display::MODE`'s characters say -
+    /// SIGINT, SIGQUIT and SIGTSTP for the foreground job, and the end of
+    /// the input. A key with one of these bytes that is not the job's
+    /// (in a raw mode, or with the job's key changed) comes LITERAL.
+    pub const INTERRUPT: u8 = 0x03;
+    pub const QUIT: u8 = 0x1c;
+    pub const SUSPEND: u8 = 0x1a;
+    pub const END: u8 = 0x04;
+    /// Whether `byte` alone would be taken for one of the words.
+    pub fn is_word(byte: u8) -> bool {
+        matches!(byte, INTERRUPT | QUIT | SUSPEND | END)
+    }
 
     /// On a shell's keys, from its terminal (K185, winch-1): the
     /// terminal's size changed - RESIZED, then the new columns and rows,
@@ -3647,6 +3662,75 @@ pub mod display {
     pub const MODE_PASTE: u8 = 8;
     /// A terminal's mode when it starts: all three, as a Unix terminal's.
     pub const MODE_DEFAULT: u8 = MODE_CANONICAL | MODE_ECHO | MODE_SIGNALS;
+
+    /// MODE's long form (K45, k45-tty-1): the mode byte, then termios's
+    /// special characters (`c_cc`) - CHARS bytes, in the order of the
+    /// CHAR_* indices: the keys that interrupt, quit and suspend (with
+    /// MODE_SIGNALS), that erase a character, the line and a word, and
+    /// that end the input (with MODE_CANONICAL), then VMIN and VTIME.
+    /// A C program's tcsetattr sends it. A character DISABLED
+    /// (`_POSIX_VDISABLE`) is no key's: that job is off. The short form,
+    /// `[MODE, mode]` alone, is the mode with CHARS_DEFAULT - what the
+    /// shell sends to put the terminal back after a job, so a program
+    /// that changed its keys and ended leaves them as they were.
+    ///
+    /// The terminal turns a signal key into the shell's word for it -
+    /// "\x03" SIGINT, "\x1c" SIGQUIT, "\x1a" SIGTSTP, each sent alone
+    /// (`stream::INTERRUPT`, `QUIT`, `SUSPEND`) - whatever key it is,
+    /// and an end-of-input key into "\x04" (`stream::END`). VMIN and
+    /// VTIME are kept by the terminal but timed by the reader (libc's
+    /// read): the terminal sends each key as it comes in a raw mode, and
+    /// only the reader knows when its read began.
+    pub const CHARS: usize = 9;
+    pub const CHAR_INTR: usize = 0;
+    pub const CHAR_QUIT: usize = 1;
+    pub const CHAR_ERASE: usize = 2;
+    pub const CHAR_KILL: usize = 3;
+    pub const CHAR_EOF: usize = 4;
+    pub const CHAR_SUSP: usize = 5;
+    pub const CHAR_WERASE: usize = 6;
+    pub const CHAR_MIN: usize = 7;
+    pub const CHAR_TIME: usize = 8;
+    /// A special character that is off (POSIX's `_POSIX_VDISABLE`,
+    /// '\0' in TheTaaJ's termios.h): no key is it.
+    pub const DISABLED: u8 = 0;
+    /// The characters a terminal starts with, as Linux's: Ctrl+C, Ctrl+\,
+    /// DEL, Ctrl+U, Ctrl+D, Ctrl+Z, Ctrl+W; VMIN 1, VTIME 0.
+    pub const CHARS_DEFAULT: [u8; CHARS] = [0x03, 0x1c, 0x7f, 0x15, 0x04, 0x1a, 0x17, 1, 0];
+    /// The long form's size.
+    pub const MODE_LONG: usize = 2 + CHARS;
+
+    /// MODE's long form: `mode` and `chars`.
+    pub fn mode_message(mode: u8, chars: &[u8; CHARS]) -> [u8; MODE_LONG] {
+        let mut message = [0u8; MODE_LONG];
+        message[0] = MODE;
+        message[1] = mode;
+        message[2..].copy_from_slice(chars);
+        message
+    }
+
+    /// Whether a reader in `mode` with `chars` times its reads (VMIN,
+    /// VTIME), and by what: None in the canonical mode, and for VMIN 1
+    /// with VTIME 0 - a read as always, a key when one comes.
+    pub fn timed_read(mode: u8, chars: &[u8; CHARS]) -> Option<(u8, u8)> {
+        let (min, time) = (chars[CHAR_MIN], chars[CHAR_TIME]);
+        (mode & MODE_CANONICAL == 0 && (min, time) != (1, 0)).then_some((min, time))
+    }
+
+    /// The mode and the characters a MODE message says - the short form's
+    /// characters CHARS_DEFAULT; None if it is not a MODE message of
+    /// either size.
+    pub fn mode_of_message(message: &[u8]) -> Option<(u8, [u8; CHARS])> {
+        match message {
+            [MODE, mode] => Some((*mode, CHARS_DEFAULT)),
+            [MODE, mode, chars @ ..] if chars.len() == CHARS => {
+                let mut kept = [0u8; CHARS];
+                kept.copy_from_slice(chars);
+                Some((*mode, kept))
+            }
+            _ => None,
+        }
+    }
 
     /// Nothing follows (K?-line-discipline): the reader of the keys waits
     /// for the next piece - a line, or in a raw mode a key. Until it
@@ -7744,6 +7828,43 @@ mod tests {
         assert_eq!(size_of_answer(&size_answer(300, 2)), Some((300, 2)));
         assert_eq!(size_of_answer(&answer[..4]), None);
         assert_eq!(size_of_answer(&[SIZE + 1, 81, 0, 31, 0]), None);
+    }
+
+    /// k45-tty-1: MODE's long form carries the characters; the short
+    /// form means the defaults; any other size is not MODE.
+    #[test]
+    fn a_mode_message_carries_its_characters() {
+        use crate::display::{mode_message, mode_of_message, CHARS, CHARS_DEFAULT, CHAR_INTR, CHAR_TIME, MODE, MODE_DEFAULT, MODE_LONG};
+        let mut chars = CHARS_DEFAULT;
+        chars[CHAR_INTR] = 0x18;
+        chars[CHAR_TIME] = 5;
+        let message = mode_message(MODE_DEFAULT, &chars);
+        assert_eq!(message.len(), MODE_LONG);
+        assert_eq!(message[..2], [MODE, MODE_DEFAULT]);
+        assert_eq!(mode_of_message(&message), Some((MODE_DEFAULT, chars)));
+        assert_eq!(mode_of_message(&[MODE, 0]), Some((0, CHARS_DEFAULT)));
+        assert_eq!(mode_of_message(&message[..MODE_LONG - 1]), None);
+        let mut longer = [0u8; MODE_LONG + 1];
+        longer[..MODE_LONG].copy_from_slice(&message);
+        assert_eq!(mode_of_message(&longer), None, "a MODE message one byte too long");
+        assert_eq!(mode_of_message(&[MODE]), None);
+        let mut other = message;
+        other[0] = MODE + 1;
+        assert_eq!(mode_of_message(&other), None);
+        assert_eq!(CHARS_DEFAULT.len(), CHARS);
+        // Reads are timed outside the canonical mode, unless VMIN 1 VTIME 0.
+        use crate::display::{timed_read, CHAR_MIN, MODE_CANONICAL, MODE_SIGNALS};
+        assert_eq!(timed_read(MODE_DEFAULT, &chars), None);
+        assert_eq!(timed_read(MODE_SIGNALS, &chars), Some((1, 5)));
+        assert_eq!(timed_read(0, &CHARS_DEFAULT), None);
+        let mut polled = CHARS_DEFAULT;
+        polled[CHAR_MIN] = 0;
+        assert_eq!(timed_read(0, &polled), Some((0, 0)));
+        assert_eq!(timed_read(MODE_CANONICAL, &polled), None);
+        // The words are what the default keys are.
+        use crate::stream::{is_word, END, INTERRUPT, QUIT, SUSPEND};
+        assert_eq!([CHARS_DEFAULT[0], CHARS_DEFAULT[1], CHARS_DEFAULT[5], CHARS_DEFAULT[4]], [INTERRUPT, QUIT, SUSPEND, END]);
+        assert!(is_word(0x03) && is_word(0x1c) && is_word(0x1a) && is_word(0x04) && !is_word(0x18) && !is_word(b'a'));
     }
 
     #[test]
