@@ -1,8 +1,8 @@
 //! MIPS64's interrupt controller and timer, as `arch::irq` asks for
 //! them (K173). The controller is Malta's i8259 pair (k173-4; on the
 //! CPU's line IP2, i8259.rs): wired lines, numbered as the PC's ISA
-//! IRQs - the serial port's is 4. No messages: nothing on Malta's PCI
-//! is driven yet, and the GT-64120 has no MSI.
+//! IRQs - the serial port's is 4, the PCI pins' 10 and 11 (k173-6). No
+//! messages: the GT-64120 has no MSI.
 
 use super::{i8259, timer};
 use crate::arch::irq::{CrossCpu, InterruptController, Timer};

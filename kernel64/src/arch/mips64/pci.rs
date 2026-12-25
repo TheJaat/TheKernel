@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel64::mips64::gt64120 as gt;
+use kernel64::mips64::piix4;
 use kernel64::pci::{self, Address, ConfigSpace, Device, Window};
 use kernel64::sync::SpinLock;
 
@@ -58,6 +59,7 @@ pub fn init() -> bool {
     *MEMORY.lock() = Some(Window::new(gt::MEMORY_START, gt::MEMORY_START, gt::MEMORY_SIZE));
     *IO.lock() = Some(Window::new(gt::FIRST_PORT, gt::PORT_ZERO + gt::FIRST_PORT, gt::LAST_PORT - gt::FIRST_PORT));
     REGISTERS.store(registers, Ordering::Release);
+    route_pins();
     kprintln!(
         "[pci] the GT-64120's bus 0: configuration through its registers at {:#x}; memory window {:#x}+{:#x} opened, ports at {:#x}; devices coherent (QEMU)",
         gt::REGISTERS,
@@ -66,6 +68,46 @@ pub fn init() -> bool {
         gt::PORT_ZERO
     );
     true
+}
+
+/// The PCI pins to the i8259 pair (k173-6): PIRQA-D routed by the
+/// PIIX4 to IRQ 10 and 11 (kernel64::mips64::piix4), which the ELCR makes
+/// level-triggered. QEMU's boot code routes them so too, as YAMON does;
+/// the kernel sets them itself rather than count on it.
+fn route_pins() {
+    let piix4 = Address { bus: 0, device: piix4::DEVICE, function: 0 };
+    for (n, irq) in piix4::ROUTE.iter().enumerate() {
+        Config.write8(piix4, piix4::PIRQ_ROUTE + n as u8, *irq);
+    }
+    let port = |at: u64| (kernel64::mips64::UNCACHED_WINDOW + kernel64::mips64::ISA_IO + at) as *mut u8;
+    // SAFETY: the PIIX4's two ELCR ports, through the ISA window,
+    // uncached; the kernel is their only user.
+    unsafe {
+        let (master, slave) = piix4::elcr(port(piix4::ELCR_MASTER).read_volatile(), port(piix4::ELCR_SLAVE).read_volatile());
+        port(piix4::ELCR_MASTER).write_volatile(master);
+        port(piix4::ELCR_SLAVE).write_volatile(slave);
+    }
+    kprintln!(
+        "[pci] the PIIX4's PIRQA-D to IRQ {}, {}, {}, {}, level-triggered (ELCR {:#04x} {:#04x})",
+        piix4::ROUTE[0],
+        piix4::ROUTE[1],
+        piix4::ROUTE[2],
+        piix4::ROUTE[3],
+        // SAFETY: as above; a read has no side effect.
+        unsafe { port(piix4::ELCR_MASTER).read_volatile() },
+        unsafe { port(piix4::ELCR_SLAVE).read_volatile() }
+    );
+}
+
+/// Where a function's pin arrives (K14's route, as `abi::device::route`
+/// says it): its slot's PIRQ's IRQ, level-triggered, active low. None
+/// for a function with no pin.
+pub fn route(config: &mut Config, address: Address) -> Option<(u32, bool, bool)> {
+    if address.bus != 0 {
+        return None;
+    }
+    let pin = config.read8(address, pci::INTERRUPT_PIN);
+    piix4::irq(address.device, pin).map(|irq| (u32::from(irq), true, true))
 }
 
 /// Whether the bus's devices see the CPU's caches: QEMU's do.
@@ -108,16 +150,23 @@ impl ConfigSpace for Config {
         unsafe { Self::data(registers, address, offset).write_volatile(value) };
     }
 
-    // The narrow writes: a byte or half-word at its own lane of the data
-    // register, which the controller carries with its byte enables.
+    // The narrow writes (k173-6): the data register takes only whole
+    // words (a byte or half-word store is a bus error - QEMU's
+    // controller says so, and the GT-64120's manual), so the word is
+    // read, the lanes changed, and written back - as Linux does for
+    // this controller. A write-1-to-clear bit elsewhere in the word is
+    // written with what it read: the trait's warning holds here, as on
+    // Linux's Malta. Under one hold of the lock, so that nothing comes
+    // between the read and the write.
     fn write8(&mut self, address: Address, offset: u8, value: u8) {
         let registers = REGISTERS.load(Ordering::Acquire);
         if registers == 0 || address.bus != 0 {
             return;
         }
         let _one = CONFIG.lock();
-        // SAFETY: inside the data register.
-        unsafe { (Self::data(registers, address, offset) as *mut u8).add(usize::from(offset & 3)).write_volatile(value) };
+        let data = Self::data(registers, address, offset);
+        // SAFETY: the data register, a word at a time.
+        unsafe { data.write_volatile(gt::merge(data.read_volatile(), offset, 1, u32::from(value))) };
     }
 
     fn write16(&mut self, address: Address, offset: u8, value: u16) {
@@ -126,8 +175,9 @@ impl ConfigSpace for Config {
             return;
         }
         let _one = CONFIG.lock();
+        let data = Self::data(registers, address, offset);
         // SAFETY: as write8; `offset` is even (device.rs checks).
-        unsafe { (Self::data(registers, address, offset) as *mut u8).add(usize::from(offset & 2)).cast::<u16>().write_volatile(value) };
+        unsafe { data.write_volatile(gt::merge(data.read_volatile(), offset, 2, u32::from(value))) };
     }
 }
 

@@ -10,7 +10,7 @@
 //! `syscall`, faults, `rdhwr` for the thread pointer, the FPU on first
 //! use). Device interrupts through Malta's i8259 pair (k173-4: the serial
 //! port's, for init's terminal). PCI behind the GT-64120 (k173-5: a
-//! virtio disk, polled).
+//! virtio disk; k173-6: its pin through the PIIX4's routing).
 //!
 //! The kernel runs in kernel mode with no firmware under it: QEMU's
 //! boot code jumps to the kernel and is done.
@@ -551,7 +551,9 @@ pub mod fault_tests {
     }
 }
 
-/// A line for a PCI pin wired to `gsi` (K14): not here, as on LoongArch.
-pub fn wire_pci(_gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
-    None
+/// A line for a PCI pin wired to `gsi` (K14; k173-6): `gsi` is the
+/// i8259 line pci.rs routed the pin to, level-triggered in the ELCR.
+pub fn wire_pci(gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    use crate::arch::irq::InterruptController;
+    controller::CONTROLLER.wired(gsi, false)
 }

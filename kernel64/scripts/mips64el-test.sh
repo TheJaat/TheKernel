@@ -28,7 +28,8 @@
 #          runs until told otherwise, and nothing here may tell it.
 #          With DISK (k173-5): the disk on Malta's PCI bus, behind the
 #          GT-64120, its registers in the memory window the kernel
-#          opens - blk drives it polled, fs mounts it, `source
+#          opens - blk drives it on its pin (k173-6: INTA# through the
+#          PIIX4's PIRQB to IRQ 10, level), fs mounts it, `source
 #          welcome` runs its line and `diskhello`, a program only the
 #          disk has, runs from it.
 set -eu
@@ -161,6 +162,9 @@ init_boot() {
     grep -q "^mips says hello" "$log.text" || { echo "mips64el-test: init: the shell did not answer what was typed - see $log"; failed=1; return; }
     if [ -n "$DISK" ]; then
         for want in "[pci] the GT-64120's bus 0" \
+            "[pci] the PIIX4's PIRQA-D to IRQ 10, 10, 11, 11, level-triggered" \
+            "[pci] 00:13.0: pin INTA# wired to GSI 10 (level, active low)" \
+            "its pin's interrupts (wired)" \
             "[fs] ready: TaajFS on the disk"; do
             grep -qF "$want" "$log.text" || { echo "mips64el-test: init: missing: $want - see $log"; failed=1; return; }
         done

@@ -463,6 +463,65 @@ pub mod i8259 {
     }
 }
 
+/// Malta's PCI pins (k173-6): the four PCI interrupt lines, PIRQA-D,
+/// reach the i8259 pair through the PIIX4's routing registers, and the
+/// board wires each slot's pins to them (`pirq`). Linux and YAMON route
+/// A and B to IRQ 10, C and D to 11; the kernel does the same, and makes
+/// those two lines level-triggered in the ELCR - a PCI pin is a level,
+/// shared, and an edge would be lost while another device holds it up.
+pub mod piix4 {
+    /// The PIIX4's ISA bridge, bus 0's device 10, function 0; its four
+    /// routing registers (PIRQRC[A:D]), each an IRQ in bits 3-0 and
+    /// bit 7 set to route nothing.
+    pub const DEVICE: u8 = 10;
+    pub const PIRQ_ROUTE: u8 = 0x60;
+    pub const NOT_ROUTED: u8 = 0x80;
+    /// The IRQ each of PIRQA-D is routed to.
+    pub const ROUTE: [u8; 4] = [10, 10, 11, 11];
+    /// The two edge/level control registers (the master's, the slave's):
+    /// a set bit makes that IRQ level-triggered.
+    pub const ELCR_MASTER: u64 = 0x4D0;
+    pub const ELCR_SLAVE: u64 = 0x4D1;
+
+    /// Which PIRQ (0-3: A-D) `pin` (1-4: INTA#-INTD#) of bus 0's `slot`
+    /// is wired to, as Malta's board does it: the PIIX4's USB (slot 10)
+    /// to D, the on-board Ethernet (11) to B, the audio (12) to C; the
+    /// four PCI slots (18-21) rotated, a slot's INTA# on its own PIRQ;
+    /// anything else straight through. None for no pin.
+    pub const fn pirq(slot: u8, pin: u8) -> Option<u8> {
+        if pin == 0 || pin > 4 {
+            return None;
+        }
+        Some(match slot {
+            10 => 3,
+            11 => 1,
+            12 => 2,
+            18..=21 => (slot - 18 + pin - 1) & 3,
+            _ => pin - 1,
+        })
+    }
+
+    /// The IRQ `slot`'s `pin` arrives on, once routed.
+    pub const fn irq(slot: u8, pin: u8) -> Option<u8> {
+        match pirq(slot, pin) {
+            Some(pirq) => Some(ROUTE[pirq as usize]),
+            None => None,
+        }
+    }
+
+    /// The ELCR pair with ROUTE's lines level-triggered as well as what
+    /// `master` and `slave` had: (master's byte, slave's byte).
+    pub const fn elcr(master: u8, slave: u8) -> (u8, u8) {
+        let mut bits = (master as u16) | (slave as u16) << 8;
+        let mut i = 0;
+        while i < ROUTE.len() {
+            bits |= 1 << ROUTE[i];
+            i += 1;
+        }
+        (bits as u8, (bits >> 8) as u8)
+    }
+}
+
 /// Malta's PCI bus (k173-5): the GT-64120 system controller is its host
 /// bridge. Configuration cycles through its two registers, as a PC's
 /// 0xCF8/0xCFC; its windows put the bus's ports and memory in the CPU's
@@ -513,6 +572,15 @@ pub mod gt64120 {
         ((start >> 21) as u32, ((start + size - 1) >> 21) as u32)
     }
 
+    /// A configuration word with `width` bytes (1 or 2) at `offset`'s
+    /// lanes replaced by `value`: the data register takes only words, so
+    /// a narrow write is the word read, merged, and written (k173-6).
+    pub const fn merge(word: u32, offset: u8, width: u8, value: u32) -> u32 {
+        let shift = (offset & (4 - width)) as u32 * 8;
+        let mask = if width == 1 { 0xFF } else { 0xFFFF };
+        (word & !(mask << shift)) | (value & mask) << shift
+    }
+
     /// Whether `device` on bus 0 is the board's own.
     pub fn is_board_device(device: u8) -> bool {
         BOARD_DEVICES.contains(&device)
@@ -544,6 +612,46 @@ mod tests {
         assert_eq!(index(0x0000_7FFF_FFFF_0000, 4), 0xFF, "the user stack's top: the low half");
         assert_eq!(index(0x40_0000, 2), 2);
         assert_eq!(index(0x40_3000, 1), 3);
+    }
+
+    #[test]
+    fn a_narrow_configuration_write_is_a_word_merged() {
+        let word = 0x8080_8080;
+        assert_eq!(gt64120::merge(word, 0x60, 1, 10), 0x8080_800A);
+        assert_eq!(gt64120::merge(word, 0x61, 1, 10), 0x8080_0A80);
+        assert_eq!(gt64120::merge(word, 0x63, 1, 0x1FF), 0xFF80_8080, "a byte's value: its low eight bits");
+        assert_eq!(gt64120::merge(word, 0x60, 1, 0x1FF), 0x8080_80FF, "nothing of the value past its width reaches the next lane");
+        assert_eq!(gt64120::merge(word, 0x04, 2, 0x1_0001), 0x8080_0001);
+        assert_eq!(gt64120::merge(word, 0x04, 2, 0x0547), 0x8080_0547);
+        assert_eq!(gt64120::merge(word, 0x06, 2, 0xFFFF), 0xFFFF_8080);
+        assert_eq!(gt64120::merge(word, 0x07, 2, 0x1234), 0x1234_8080, "a half-word at its even lanes");
+        assert_eq!(gt64120::merge(0, 0x3D, 1, 1), 0x0000_0100);
+    }
+
+    #[test]
+    fn the_pci_pins_are_routed() {
+        // QEMU's malta_pci_slot_get_pirq, and the board's.
+        assert_eq!(piix4::pirq(19, 1), Some(1), "slot 19 (00:13.0), the test's disk: INTA# on PIRQB");
+        assert_eq!(piix4::pirq(18, 1), Some(0));
+        assert_eq!(piix4::pirq(18, 4), Some(3));
+        assert_eq!(piix4::pirq(21, 1), Some(3));
+        assert_eq!(piix4::pirq(21, 2), Some(0), "rotated past D back to A");
+        assert_eq!(piix4::pirq(10, 4), Some(3));
+        assert_eq!(piix4::pirq(11, 1), Some(1));
+        assert_eq!(piix4::pirq(12, 1), Some(2));
+        assert_eq!(piix4::pirq(5, 3), Some(2), "straight through");
+        assert_eq!(piix4::pirq(19, 0), None);
+        assert_eq!(piix4::pirq(19, 5), None);
+        assert_eq!(piix4::irq(19, 1), Some(10));
+        assert_eq!(piix4::irq(18, 3), Some(11));
+        assert_eq!(piix4::irq(20, 2), Some(11), "slot 20's INTB#: PIRQD");
+        assert_eq!(piix4::irq(19, 0), None);
+        for irq in piix4::ROUTE {
+            assert!(i8259::is_device_line(u32::from(irq)) && irq >= 8, "on the slave, a device line");
+        }
+        // IRQ 10 and 11 are the slave's bits 2 and 3; the master's left.
+        assert_eq!(piix4::elcr(0, 0), (0, 0x0C));
+        assert_eq!(piix4::elcr(0x20, 0x01), (0x20, 0x0D));
     }
 
     #[test]

@@ -172,9 +172,10 @@ pub fn offer(to_init: &Object) {
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
         // A bus with no firmware tables to say where a pin arrives
-        // (sun4u's; k173-6): the kernel knows the board's wiring, and
-        // routes the pin itself, as the power service does from ACPI.
-        #[cfg(target_arch = "sparc64")]
+        // (Malta's, sun4u's; k173-6): the kernel knows the board's
+        // wiring, and routes the pin itself, as the power service does
+        // from ACPI.
+        #[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
         if let Some((gsi, level, active_low)) = bus::route(&mut config, d.address) {
             let _ = device.set_route(abi::device::route(gsi, level, active_low));
         }
