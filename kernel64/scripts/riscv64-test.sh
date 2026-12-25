@@ -125,7 +125,7 @@ CHECK
         || { echo "riscv64-test: $name: no switch kept what the TLB held, or a tag was not given back"; failed=1; return; }
     # The disk check: only the disk boot has one (rv-devices-1).
     if [ "$name" = disk ]; then
-        for want in "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
+        for want in "[blkcheck] 393 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
             "[selftest] disk: blk and blkcheck, twice on one device - every check passed;"; do
             grep -qF "$want" "$log.text" || { echo "riscv64-test: $name: missing: $want"; failed=1; return; }
         done
