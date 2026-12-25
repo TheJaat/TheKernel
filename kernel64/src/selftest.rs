@@ -27,7 +27,10 @@ use crate::{interrupts, mm, threads};
 mod fpu;
 mod system;
 mod user;
-pub use system::{console_cost, pressure, serial, shootdown, smp, wakeups};
+pub use system::{console_cost, pressure, serial, smp, wakeups};
+// Written for any CPU; only RV32's boot runs it so far (k175-rv32-2).
+#[cfg_attr(not(target_arch = "riscv32"), allow(unused_imports))]
+pub use system::shootdown;
 pub use user::{debugger, files, ipc, kill, user};
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
 pub use user::disk;
@@ -230,12 +233,10 @@ fn low_memory_pressure() {
     let (high_free, level) = mm::with_frames(|frames| (frames.free_frames() - frames.free_low_frames(), swap_level(frames.reserve())));
     let mut head = 0u64;
     let mut taken = 0usize;
-    let mut turned_at = None;
-    loop {
+    let (low, total, reserve) = loop {
         let (low, total, reserve) = mm::with_frames(|frames| (frames.free_low_frames(), frames.free_frames(), frames.reserve()));
         if crate::pressure::ready() {
-            turned_at = Some((low, total, reserve));
-            break;
+            break (low, total, reserve);
         }
         assert!(low >= level, "low memory at {low} frames, under the level {level}, and no pressure");
         let frame = mm::with_frames(|frames| frames.allocate()).expect("low memory ran out before the level");
@@ -245,8 +246,7 @@ fn low_memory_pressure() {
         unsafe { phys_to_virt(frame).as_mut_ptr::<u64>().write(head) };
         head = frame.as_u64();
         taken += 1;
-    }
-    let (low, total, reserve) = turned_at.expect("the loop ends with pressure");
+    };
     assert!(low < level, "pressure with low memory above the level");
     assert!(!short(total, reserve), "all free memory was short too: high memory was not free");
     assert!(crate::pressure::check(), "the tick's look found no pressure with low memory under the level");

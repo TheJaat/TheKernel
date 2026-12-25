@@ -32,7 +32,8 @@
 #           zeroed through temporary mappings - Sv32 entries in this
 #           hart's slots -, the top frame, above 4 GiB with 3 GiB);
 #           copies of hmemcheck (k175-8's) filling more than the direct
-#           map holds with 3 GiB
+#           map holds with 3 GiB; low memory filled by the kernel's frames
+#           turning the pressure signal on with high memory free (k175-9)
 #   init    no `noinit`: keeper and init start, with the 16550's driver
 #           and the shell; a command is typed at the prompt, through
 #           QEMU's serial line, and its answer must come back
@@ -223,6 +224,8 @@ if not m or int(m.group(1), 16) < top - (64 << 20):
     print(f"  the top of memory not reached through temporary mappings: {m and m.group(0)}"); sys.exit(1)
 if "[selftest] high memory: 64 frames above the direct map" not in text:
     print("  no high memory self-test"); sys.exit(1)
+if not re.search(r"\[selftest\] low memory: \d+ frames of it taken by the kernel, .* MiB of high memory free: the pressure signal turned on; given back, off", text):
+    print("  low memory filled, and no pressure (k175-9)"); sys.exit(1)
 m = re.search(r"\[selftest\] high memory: (\d+) hmemcheck processes of 640 MiB at once, .*all exited 0; (\d+) MiB in use at the most \(the direct map holds 1280 MiB\)", text)
 # 3 GiB: more than the direct map; 2 GiB: two of them, 1280 MiB, more
 # than the low memory left free - high memory's pages in use either way.
