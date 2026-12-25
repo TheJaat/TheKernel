@@ -1066,6 +1066,9 @@ pub mod job_terminal {
                 | startup::STDERR | startup::KEYBOARD | startup::SCREEN | startup::DESCRIPTORS | startup::LOG | startup::GROUP | startup::EXEC;
             assert_eq!(others & (startup::BACKGROUND | startup::TOSTOP), 0);
             assert!(startup::TOSTOP < 1 << 15, "below init::SHELL, in Run's u16");
+            // Bit 11 is j82-shell-1's ERROR_ELSEWHERE (found in review):
+            // never one of these two.
+            assert_eq!((startup::BACKGROUND | startup::TOSTOP) & 1 << 11, 0, "bit 11 is ERROR_ELSEWHERE's");
         }
     }
 }
@@ -2353,8 +2356,11 @@ pub mod startup {
     /// on - so that it cannot write a line before its shell could set
     /// the word. No handle. In init's start request's flags too (bits 8
     /// to 15 are for such bits, `init::Run`), passed on as they are.
-    pub const BACKGROUND: u64 = 1 << 11;
-    pub const TOSTOP: u64 = 1 << 12;
+    /// Bits 12 and 13, not 11: bit 11 is ERROR_ELSEWHERE, standard error
+    /// not the screen (J82, branch j82-shell-1, not merged when this was
+    /// written) - left unused here so that the two meet cleanly at merge.
+    pub const BACKGROUND: u64 = 1 << 12;
+    pub const TOSTOP: u64 = 1 << 13;
 
     /// The abi::job_terminal word the startup flags `argument` give.
     pub fn job_terminal(argument: u64) -> u64 {
