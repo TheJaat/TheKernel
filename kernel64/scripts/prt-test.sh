@@ -104,6 +104,15 @@ grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$LOG.cl
 grep -aE '^\[init\] (card|blk|disk)[a-z0-9.]* .*giving up' "$LOG.clean" && fail "init gave the card's or the disk's driver up"
 grep -aE '^\[init\] usb .*giving up' "$LOG.clean" && fail "init gave usb up"
 grep -aE "own _PRT|routes [0-9]+ PCI pins itself" "$LOG.clean" && fail "a bridge _PRT was said in a q35 that has none"
+# K13 (k13-pci-1): power reads the windows init made on the ICH9's LPC
+# bridge, and the firmware's interrupt links (LNKA-LNKH: _STA and _CRS
+# read PIRQA-H through a PCI_Config region) are served through them -
+# reads only: OVMF has set every link, so no _SRS writes.
+has '^\[power\] PCI_Config: a configuration window on 00:1f\.0, 0x60-0x63$' "power did not take the window on the LPC bridge's PIRQA-D"
+has '^\[power\] PCI_Config: a configuration window on 00:1f\.0, 0x68-0x6b$' "power did not take the window on the LPC bridge's PIRQE-H"
+has "^\[power\] PCI_Config: [1-9][0-9]* reads and [0-9]+ writes served through the configuration windows" \
+    "the firmware's PCI_Config reads were not served through the windows"
+grep -aE '^\[power\] PCI_Config: .*refused' "$LOG.clean" && fail "power refused a PCI_Config access of QEMU's q35 firmware"
 
 MODERN="$LOG.modern"
 echo "Booting a q35 with a modern-only virtio disk, a virtio GPU and a modern-only virtio card, all without MSI-X, behind a PCI bridge (log: $MODERN)..."
