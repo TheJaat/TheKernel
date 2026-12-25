@@ -33,7 +33,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use kernel64::memory::addr::PhysAddr;
+use kernel64::memory::addr::{PhysAddr, PAGE_SIZE};
 use kernel64::sync::SpinLock;
 
 use crate::memory_object::MemoryObject;
@@ -54,10 +54,20 @@ static SAID: AtomicU64 = AtomicU64::new(0);
 static STORED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Pages taken at most in one go: a system call's return is not held up
-/// for long.
-const BATCH: usize = 64;
-/// Frames above the pressure level a reclaim aims for.
-const ABOVE: usize = 256;
+/// for long. 256 KiB, in the kernel's pages (64 of 4 KiB, 16 of 16 KiB,
+/// 4 of 64 KiB): it was 64 pages whatever their size, and with 64 KiB
+/// pages one go sent 4 MiB of STOREs - each its own kernel message -
+/// into a pager's queue at once (k161-pagesize-2).
+const BATCH: usize = pages_of(256 << 10);
+/// Frames above the pressure level a reclaim aims for: 1 MiB (256
+/// pages of 4 KiB; it was 256 pages, 16 MiB at 64 KiB).
+const ABOVE: usize = pages_of(1 << 20);
+
+/// `bytes` in the kernel's pages, at least one.
+const fn pages_of(bytes: u64) -> usize {
+    let pages = (bytes / PAGE_SIZE) as usize;
+    if pages > 0 { pages } else { 1 }
+}
 
 /// A paged object is made (MEMORY_PAGED).
 pub fn paged_made(object: &Arc<MemoryObject>) {

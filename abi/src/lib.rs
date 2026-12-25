@@ -1620,7 +1620,9 @@ pub const SIGNAL_STACK_MIN: u64 = 4096;
 /// A program's main stack (the kernel's elf.rs and process.rs; libc's
 /// pthread_getattr_np reads it from here): it ends just below `TOP`, and
 /// is `DEFAULT` bytes, or what the program's PT_GNU_STACK header asks
-/// for - at least `MIN` and at most `MAX`, rounded up to whole pages.
+/// for - at least `MIN` and at most `MAX`, rounded up to whole pages:
+/// `size` rounds to the smallest page; the kernel and libc then round
+/// that up to the machine's page (k161-pagesize-2).
 pub mod stack {
     pub const TOP: u64 = 0x0000_7FFF_FFFF_0000;
     /// The least stack a program gets when it asks for one: 64 KiB.
@@ -4863,7 +4865,7 @@ pub struct MmioDeviceInfo {
     pub version: u32,
     /// Where the registers are in physical memory, and how many bytes.
     /// The registers handle maps whole pages, so in the mapping they
-    /// begin `registers % 4096` bytes in.
+    /// begin `offset_in_page(page_size)` bytes in.
     pub registers: u64,
     pub registers_size: u32,
     /// As in `PciDeviceInfo`.
@@ -4877,9 +4879,16 @@ pub struct MmioDeviceInfo {
 impl MmioDeviceInfo {
     pub const SIZE: usize = 37;
 
-    /// Where the registers begin in a mapping of the registers handle.
-    pub const fn offset_in_page(&self) -> usize {
-        (self.registers % 4096) as usize
+    /// Where the registers begin in a mapping of the registers handle:
+    /// the kernel maps the machine's page they are in, so the offset is
+    /// in that page - `page_size` is the program's `taaj::page_size()`.
+    /// It was `% 4096`: with 16 KiB pages QEMU's virt places at
+    /// 0xa003e00 are 0x3e00 into their page, not 0xe00, and blk read
+    /// another place's registers (k161-pagesize-2). A `page_size` that
+    /// is no power of two is the smallest page's (`page_size_from`'s rule).
+    pub const fn offset_in_page(&self, page_size: u64) -> usize {
+        let page = if page_size.is_power_of_two() { page_size } else { PAGE_SIZE_MIN };
+        (self.registers & (page - 1)) as usize
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -7695,7 +7704,16 @@ mod tests {
         };
         let bytes = info.to_bytes();
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes), Some(info));
-        assert_eq!(info.offset_in_page(), 0xe00);
+        assert_eq!(info.offset_in_page(4096), 0xe00);
+        // In the machine's page: 16 and 64 KiB (k161-pagesize-2).
+        assert_eq!(info.offset_in_page(16384), 0x3e00);
+        assert_eq!(info.offset_in_page(65536), 0x3e00);
+        let high = MmioDeviceInfo { registers: 0x0a01_7200, ..info };
+        assert_eq!(high.offset_in_page(4096), 0x200);
+        assert_eq!(high.offset_in_page(16384), 0x3200);
+        assert_eq!(high.offset_in_page(65536), 0x7200);
+        assert_eq!(high.offset_in_page(0), 0x200);
+        assert_eq!(high.offset_in_page(12288), 0x200);
         // A wrong length is no description at all - and a PCI one is a
         // wrong length, which is how a driver tells the two apart.
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes[..36]), None);

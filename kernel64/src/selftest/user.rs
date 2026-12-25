@@ -339,10 +339,17 @@ pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device:
     // the queue and headers, then 128 KiB for each of the 8 requests blk
     // has in flight at most (K10) - so that blkcheck's requests sent
     // together are in flight together here too.
+    // The table's pages are 4 KiB ones (its layouts are worked out when
+    // built); the kernel's may be 16 or 64 KiB, so the bytes are asked
+    // for in those, rounded up, as init does (`devices::in_pages_of`).
+    // Taken as the kernel's own pages they were 4 or 16 times the memory,
+    // contiguous (k161-pagesize-2).
     const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
+    const BLK_DMA_BYTES: u64 = BLK_DMA_PAGES * 4096;
+    let pages = BLK_DMA_BYTES.div_ceil(kernel64::memory::addr::PAGE_SIZE);
     // The same device object init will be handed: one interrupt line.
     let device = ipc::Object::Device(alloc::sync::Arc::clone(device));
-    let (dma, dma_physical) = MemoryObject::contiguous(BLK_DMA_PAGES).expect("contiguous memory for the disk's DMA");
+    let (dma, dma_physical) = MemoryObject::contiguous(pages).expect("contiguous memory for the disk's DMA");
     let info = abi::MmioDeviceInfo { dma_physical, dma_size: dma.size(), ..*described };
     let dma = ipc::Object::Memory(alloc::sync::Arc::new(dma));
     let run = || {

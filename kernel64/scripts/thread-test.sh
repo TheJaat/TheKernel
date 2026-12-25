@@ -103,8 +103,11 @@ has rust "^threadcheck: a server is lent its client.s priority, all passed\$" "t
 has rust '"threadcheck" exited with code 0' "threadcheck did not exit with code 0"
 has rust '^threadcheck: a futex word met through two mappings of one object, all passed \(K211\)$' "threadcheck: a shared futex was not met through two mappings (K211)"
 # cow-race-1: a read of a page of the program's own data while another
-# thread's write copied it killed the program ("not mapped").
-has rust "^threadcheck: 64 pages of the program's own data copied on write while 3 threads read them \([0-9]+ rounds\), all passed \(cow-race-1\)\$" "threadcheck: a read during a copy on write was not run again (cow-race-1)"
+# thread's write copied it killed the program ("not mapped"). The pages
+# are the machine's: 64 blocks of 4 KiB are 64 pages at 4 KiB, 16-17 at
+# 16 KiB, 4-5 at 64 KiB (PAGE_KIB, k161-pagesize-2).
+case "${PAGE_KIB:-4}" in 16) COW_PAGES='1[67]' ;; 64) COW_PAGES='[45]' ;; *) COW_PAGES=64 ;; esac
+has rust "^threadcheck: $COW_PAGES pages of the program's own data \\(64 blocks of 4 KiB\\) copied on write while 3 threads read them \([0-9]+ rounds\), all passed \(cow-race-1\)\$" "threadcheck: a read during a copy on write was not run again (cow-race-1)"
 # unmap-walk-1: a page only read (the zero page) given back and written is
 # read as written by a thread on another CPU - every CPU forgot it.
 has rust "^threadcheck: a page given back while only read, then written, is read as written on another CPU \(200 rounds\), all passed \(unmap-walk-1\)\$" "threadcheck: another CPU read the zero page after a discarded page was written (unmap-walk-1)"

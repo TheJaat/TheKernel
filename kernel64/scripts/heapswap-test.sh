@@ -112,14 +112,20 @@ has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
 grep -aE '^heapswapc?: .*WRONG' "$LOG.text" && fail "a heap's pages or blocks came back wrong"
+# The pages counted are the machine's (PAGE_KIB, given by the Makefile's
+# A64_PAGES; k161-pagesize-2): 32 MiB is 8192 of 4 KiB, 2048 of 16, 512
+# of 64; 160 MiB five times that.
+PAGE_KIB=${PAGE_KIB:-4}
+TOUCH_PAGES=$((32 * 1024 / PAGE_KIB))
+PRESSURE_PAGES=$((160 * 1024 / PAGE_KIB))
 # A `reserve` run's heap may hold one swap piece: swap is on by default
 # (swap-default-1), and the program's start grows its heap before
 # heapswap turns it off. Its block, made after, is reserved memory.
-[ "$(grep -acE '^heapswap: touch \(reserve\): 8192 pages, [0-9]+ ns a page; .* [01] swap pieces, [1-9][0-9]* reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+[ "$(grep -acE "^heapswap: touch \(reserve\): $TOUCH_PAGES pages, [0-9]+ ns a page; .* [01] swap pieces, [1-9][0-9]* reserved regions; every page as written\$" "$LOG.text")" -eq 2 ] \
     || fail "reserved memory was not touched twice as asked"
 # The swapped heap's pages are counted against the program (its own swap
 # objects), not swapd: 32 MiB touched, 32 MiB more.
-[ "$(grep -acE '^heapswap: touch \(swap\): 8192 pages, [0-9]+ ns a page; 3[2-9] MiB more counted against heapswap; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+[ "$(grep -acE "^heapswap: touch \(swap\): $TOUCH_PAGES pages, [0-9]+ ns a page; 3[2-9] MiB more counted against heapswap; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written\$" "$LOG.text")" -eq 2 ] \
     || fail "the heap was not made of swap pieces counted against its program"
 [ "$(grep -acE '^heapswap: malloc \(reserve\): 200000 blocks made and given back, [0-9]+ ns each; [01] swap pieces, [1-9][0-9]* reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
     || fail "the malloc runs on reserved memory did not end well"
@@ -152,7 +158,7 @@ has '(^|> )heapswap: limit: [0-9]+ KiB, [0-9]+ KiB used; touching 256 pages of a
 has '"heapswap" killed: out of memory - [0-9]+ MiB used, its limit is [0-9]+ MiB' \
     "a swap object's page touched past the limit did not end its toucher (supply-limit-1; 1136's hang)"
 grep -aqE '(^|> )heapswap: limit: WRONG' "$LOG.text" && fail "a swap object's pages were touched past the limit"
-has '^heapswap: pressure: 160 MiB of heap: 40960 pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' \
+has "^heapswap: pressure: 160 MiB of heap: $PRESSURE_PAGES pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written\$" \
     "160 MiB of heap was not read back as written from swap pieces"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
     "no heap page was sent to swapd"
@@ -160,7 +166,7 @@ has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 "$TFSTOOL" get "$DISK" var/swap > "$LOG.swap" 2>/dev/null || fail "no /var/swap on the disk after the boot"
-pages=$(($(wc -c < "$LOG.swap") / 4096))
+pages=$(($(wc -c < "$LOG.swap") / (PAGE_KIB * 1024)))
 rm -f "$LOG.swap"
 [ "$pages" -gt 0 ] || fail "/var/swap is empty: no heap page was written to it"
 grep -a '^heapswap: \|\[memory\] memory short' "$LOG.text" | tail -9
