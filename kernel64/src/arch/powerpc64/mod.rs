@@ -8,10 +8,11 @@
 //! vty, H_PUT_TERM_CHAR), interrupts (traps.rs), the radix MMU (mmu.rs,
 //! paging.rs's `Format::Radix`), the timebase and the decrementer,
 //! context switches, threads, programs (the problem state, `sc`, their
-//! faults and signals, their FP/VMX/VSX registers on first use) - on one
-//! CPU; switching off through RTAS. XICS takes the interrupts (an IPI to
-//! itself is the boot's check). Not yet: devices (the pseries's VIO and
-//! PCI), the other CPUs, XIVE. Where the shared kernel asks for those,
+//! faults and signals, their FP/VMX/VSX registers on first use);
+//! switching off through RTAS. XICS takes the interrupts (an IPI to
+//! itself is the boot's check). Since k171-2 the vty's input and the PCI
+//! host bridge; since k171-3 the other CPUs (smp.rs: RTAS's start-cpu,
+//! XICS IPIs, each CPU its own PID and decrementer). Not yet: XIVE. Where the shared kernel asks for those,
 //! the answers here say "not yet" rather than pretend.
 //!
 //! The kernel runs in supervisor state (MSR[PR] clear, [HV] the
@@ -352,11 +353,13 @@ fn decrementer() {
 }
 
 /// An external interrupt: asked of XICS (H_XIRR) until none is left,
-/// each ended (H_EOI). An IPI's source is cleared first (H_IPI back to
-/// "none", 0xFF); any other source is one nothing asked for.
+/// each ended (H_EOI). An IPI's source is cleared first (H_IPI to this
+/// CPU's own server back to "none", 0xFF), and once ended it is a poke
+/// (smp.rs); any other source is one nothing asked for.
 fn external() {
     crate::interrupts::handler_entered_for(kernel64::irqtime::Source::Other);
-    let server = u64::from(firmware::said().server);
+    let server = smp::server(cpu());
+    let mut poked = false;
     loop {
         let (result, [xirr, ..]) = hv::call(hcall::XIRR, [0; 6]);
         let source = (xirr & 0xFF_FFFF) as u32;
@@ -367,6 +370,7 @@ fn external() {
         if source == hcall::XICS_IPI {
             hv::call(hcall::IPI, [server, hcall::XICS_ALL, 0, 0, 0, 0]);
             IPIS.fetch_add(1, Ordering::Relaxed);
+            poked = true;
         } else if vty::is_source(source) {
             DEVICE.fetch_add(1, Ordering::Relaxed);
             vty::interrupt();
@@ -375,6 +379,9 @@ fn external() {
             kprintln!("[irq] unexpected interrupt from XICS source {source:#x}");
         }
         hv::call(hcall::EOI, [xirr, 0, 0, 0, 0, 0]);
+    }
+    if poked {
+        smp::ipi_arrived();
     }
     crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();

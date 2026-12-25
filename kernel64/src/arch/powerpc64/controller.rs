@@ -2,7 +2,8 @@
 //! The interrupt controller is the partition's XICS, reached through
 //! hcalls (H_CPPR, H_XIRR, H_EOI, H_IPI: mod.rs's `external`) - `cas`
 //! asked for no XIVE. A CPU's IPI is taken (the boot's self-test sends
-//! one to itself), and since k171-2 the vty's source, turned on through
+//! one to itself; since k171-3 one CPU pokes another), and since k171-2
+//! the vty's source, turned on through
 //! RTAS (vty.rs) for the console's input. A PCI pin or message is not
 //! routed yet - its drivers poll - so `wired` and `message` refuse, and
 //! the name says so.
@@ -32,8 +33,14 @@ impl InterruptController for Xics {
 
     fn rearm(&self, _source: u32) {}
 
-    /// One CPU only, for now: nobody to send to.
-    fn send(&self, _cpus: kernel64::smp::CpuSet, _what: CrossCpu) {}
+    /// A poke is an IPI (H_IPI, smp.rs). A translation to forget needs
+    /// none: `tlbie` already reached every CPU (mmu.rs).
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
+        match what {
+            CrossCpu::Reschedule => super::smp::poke(cpus),
+            CrossCpu::FlushTlb => {}
+        }
+    }
 }
 
 impl Timer for Decrementer {

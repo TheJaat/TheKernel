@@ -353,6 +353,8 @@ pub mod hcall {
     /// least favoured priority (every priority let in).
     pub const XICS_IPI: u32 = 2;
     pub const XICS_ALL: u64 = 0xFF;
+    /// H_IPI's MFRR for "send": the most favoured priority (0xFF clears).
+    pub const XICS_SEND: u64 = 0;
 }
 
 /// Up to 16 bytes for H_PUT_TERM_CHAR: two registers, the first byte in
@@ -681,6 +683,72 @@ pub mod elfv2 {
     }
 }
 
+/// The other CPUs (k171-3): starting one through RTAS, and the PID its
+/// programs run under.
+///
+/// A CPU of the partition the firmware did not start waits stopped
+/// until RTAS's `start-cpu` (PAPR 7.3.10.2), which takes three cells:
+/// the CPU's id (its node's `reg`), the real address it begins at, and
+/// what it finds in r3. It begins in real mode, big-endian, 64-bit
+/// (QEMU's rtas_start_cpu: MSR = SF | ME), with the partition's LPCR -
+/// the radix tree and the process table already the partition's, the
+/// interrupts' byte order and AIL as H_SET_MODE left them.
+///
+/// Every CPU has its own PID for quadrant 0: entry 1 + n of the process
+/// table is CPU n's, rewritten when that CPU switches address space.
+/// One shared PID would need one shared entry, which two CPUs running
+/// two programs cannot both own.
+pub mod smp {
+    use core::ops::Range;
+
+    /// The most CPUs with a PID: the process table's 256 entries less the
+    /// kernel's (entry 0).
+    pub const MOST: usize = 255;
+
+    /// The PID - process table entry - CPU `cpu`'s programs run under.
+    pub const fn user_pid(cpu: usize) -> u64 {
+        1 + cpu as u64
+    }
+
+    /// The PIDs of CPUs 0 to `running - 1`: those a changed mapping of a
+    /// program's must be forgotten under (each CPU's own: a program's
+    /// threads on several CPUs are known to each under its PID).
+    pub const fn user_pids(running: usize) -> Range<u64> {
+        let running = if running == 0 { 1 } else if running > MOST { MOST } else { running };
+        user_pid(0)..user_pid(running)
+    }
+
+    /// query-cpu-stopped-state's answers: the CPU's state.
+    pub mod state {
+        pub const STOPPED: u32 = 0;
+        pub const STOPPING: u32 = 1;
+        pub const RUNNING: u32 = 2;
+    }
+
+    /// `start-cpu`'s three inputs: the CPU's id, where it begins - a real
+    /// address, word-aligned, which a cell holds - and its r3. None if
+    /// the address or r3 does not fit a cell, or is not an instruction's.
+    pub fn start_inputs(id: u32, entry: u64, r3: u64) -> Option<[u32; 3]> {
+        if entry == 0 || entry % 4 != 0 || entry > u64::from(u32::MAX) || r3 > u64::from(u32::MAX) {
+            return None;
+        }
+        Some([id, entry as u32, r3 as u32])
+    }
+
+    /// The CPUs to start, by the firmware's order of them (`ids`, each
+    /// a `reg`): every one but the boot CPU, at most `most` of them, each
+    /// with the kernel's number it will have (1, 2, ...) and its index in
+    /// `ids`. An id seen twice is started once.
+    pub fn to_start(ids: &[u32], boot: u32, most: usize) -> impl Iterator<Item = (usize, usize, u32)> + '_ {
+        ids.iter()
+            .enumerate()
+            .filter(move |&(at, &id)| id != boot && !ids[..at].contains(&id))
+            .take(most.min(MOST - 1))
+            .enumerate()
+            .map(|(n, (at, &id))| (n + 1, at, id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +774,37 @@ mod tests {
         assert_eq!(r1 + FRAME_HEADER, at);
         assert_eq!(r1 % 16, 0);
         assert_eq!(FRAME_HEADER % 16, 0);
+    }
+
+    #[test]
+    fn other_cpus_and_their_pids() {
+        use smp::*;
+        // Each CPU its own entry; the kernel's (0) never a program's.
+        assert_eq!(user_pid(0), 1);
+        assert_eq!(user_pid(3), 4);
+        assert_eq!(user_pids(1), 1..2);
+        assert_eq!(user_pids(4), 1..5);
+        assert_eq!(user_pids(0), 1..2, "the boot CPU always runs");
+        assert_eq!(user_pids(1000), 1..256, "no PID past the table");
+        assert!(user_pid(MOST - 1) < 256);
+        // start-cpu's cells.
+        assert_eq!(start_inputs(2, 0x40_1000, 2), Some([2, 0x40_1000, 2]));
+        assert_eq!(start_inputs(1, 0x40_1002, 1), None, "not an instruction's address");
+        assert_eq!(start_inputs(1, 0, 1), None);
+        assert_eq!(start_inputs(1, 1 << 32, 1), None, "past a cell");
+        assert_eq!(start_inputs(1, 0x40_0000, 1 << 32), None);
+        // Which to start: all but the boot CPU, numbered from 1, in order.
+        let ids = [0, 1, 2, 3];
+        let started: alloc::vec::Vec<_> = to_start(&ids, 0, 16).collect();
+        assert_eq!(started, [(1, 1, 1), (2, 2, 2), (3, 3, 3)]);
+        // The boot CPU not first; an id twice; a cap.
+        let ids = [8, 0, 16, 8, 24];
+        let started: alloc::vec::Vec<_> = to_start(&ids, 16, 16).collect();
+        assert_eq!(started, [(1, 0, 8), (2, 1, 0), (3, 4, 24)]);
+        assert_eq!(to_start(&ids, 16, 2).count(), 2);
+        assert_eq!(to_start(&ids, 16, 0).count(), 0);
+        assert_eq!(to_start(&[5], 5, 16).count(), 0, "only the boot CPU");
+        assert_eq!(state::RUNNING, 2);
     }
 
     #[test]

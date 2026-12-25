@@ -70,6 +70,19 @@ pub unsafe fn init(hz: u64) -> bool {
     true
 }
 
+/// A started CPU's decrementer (k171-3), ticking from now on, as the
+/// boot CPU's from `init`.
+///
+/// # Safety
+/// Once per started CPU, on it, with interrupts masked, after `init`.
+pub unsafe fn start_here() {
+    let first = counter() + INTERVAL.load(Ordering::Relaxed);
+    let cpu = super::cpu();
+    NEXT_TICK[cpu].store(first, Ordering::Relaxed);
+    ARMED[cpu].store(first, Ordering::Relaxed);
+    set_compare(first);
+}
+
 fn set_decrementer(value: u32) {
     // SAFETY: this CPU's own decrementer.
     unsafe { asm!("mtdec {}", in(reg) u64::from(value), options(nomem, nostack, preserves_flags)) };

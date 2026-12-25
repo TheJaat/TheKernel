@@ -12,16 +12,20 @@
 # The kernel asks the firmware what it needs, has it agree to radix
 # (`ibm,client-architecture-support`) and quiesces it; then runs its
 # checks - interrupts, its radix tree, the decrementer, an IPI through
-# XICS, threads, on one CPU; the first programs (user mode, IPC, files,
+# XICS, threads; the other CPUs (k171-3); the first programs (user mode, IPC, files,
 # kill: `make user-ppc64le`'s, built in) - and switches the machine off
 # through RTAS, which ends QEMU.
 #
 # The boots (each but init with `noinit` on the command line):
 #   plain     POWER9, one CPU, 512 MiB
-#   smp2      two CPUs: the second is left in the firmware's hold, and
-#             the kernel says so
+#   smp2      two CPUs (k171-3): the second started by RTAS's start-cpu,
+#             with its own stack, PID and decrementer; both count
+#             together under a lock, the second sees a remap the first
+#             made (tlbie, no IPI), both run threads (selftest smp) and
+#             poke each other by XICS IPIs
+#   smp4      four CPUs and 1 GiB: the same with three started
 #   big       1 GiB and a command line
-#   init      (k171-2) no `noinit`: init, the services, the serial
+#   init      (k171-2) no `noinit`, two CPUs (k171-3): init, the services, the serial
 #             driver on the vty's input (its XICS source) and the shell;
 #             a command is typed at the prompt and must be answered.
 #             With DISK, a TaajFS image on a virtio-blk-pci disk behind
@@ -111,7 +115,28 @@ CHECK
         return
     fi
     case $name in
-    smp2) grep -qF "[smp] 1 more CPU(s) in the firmware's hold: left there" "$log.text" || { echo "ppc64le-test: $name: the second CPU was not named"; failed=1; return; } ;;
+    smp2 | smp4)
+        cpus=${name#smp}
+        others=$((cpus - 1))
+        n=1
+        while [ $n -lt "$cpus" ]; do
+            grep -qF "[smp] CPU $n awake: server $n, PID $((n + 1)), translation on" "$log.text" || { echo "ppc64le-test: $name: CPU $n did not arrive"; failed=1; return; }
+            n=$((n + 1))
+        done
+        for want in "[smp] $cpus CPUs awake: CPU 1 (id 1, server 1)" \
+            "started by RTAS's start-cpu, each with its own stack and PID" \
+            "[smp] counting together: $cpus CPUs reached ${cpus}00000 of ${cpus}00000 with a lock" \
+            "[smp] remap: $others other CPU(s) read" \
+            "[smp] $cpus CPUs run threads: each has its own decrementer and idle thread" \
+            "[selftest] smp: threads ran on all $cpus CPUs at once" \
+            "[selftest] wake-ups: a thread woken by a busy CPU ran on an idle one"; do
+            grep -qF "$want" "$log.text" || { echo "ppc64le-test: $name: missing: $want"; failed=1; return; }
+        done
+        if grep -qF "FAILED" "$log.text"; then
+            echo "ppc64le-test: $name: a check says FAILED"
+            failed=1
+            return
+        fi ;;
     big)
         grep -qF "[firmware] memory 1024 MiB" "$log.text" || { echo "ppc64le-test: $name: not 1 GiB of memory"; failed=1; return; }
         grep -qF "[firmware] command line: noinit quiet=no" "$log.text" || { echo "ppc64le-test: $name: the command line was not read"; failed=1; return; } ;;
@@ -121,6 +146,7 @@ CHECK
 
 boot plain 512M -append noinit
 boot smp2 512M -smp 2 -append noinit
+boot smp4 1G -smp 4 -append noinit
 boot big 1G -append "noinit quiet=no"
 
 init_boot() {
@@ -134,7 +160,7 @@ init_boot() {
         cp "$DISK" "$OUT/init.img"
         set -- -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0
     fi
-    timeout -k 10 600 "$QEMU" -M pseries -cpu power9 -m 512M -nographic -nodefaults -serial mon:stdio -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    timeout -k 10 600 "$QEMU" -M pseries -cpu power9 -m 512M -smp 2 -nographic -nodefaults -serial mon:stdio -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
     qemu=$!
     exec 3> "$keys"
     # type TEXT WANT SECONDS: types TEXT and Enter, a key at a time, and

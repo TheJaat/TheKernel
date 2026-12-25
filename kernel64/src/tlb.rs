@@ -317,8 +317,10 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
     crate::arch::restore_interrupts(were_enabled);
 }
 
-/// s390x (K172): one CPU so far - this one forgets (its
-/// `forget_everywhere`). PowerPC64 (K171) the same.
+/// s390x (K172): this one forgets (its `forget_everywhere`). PowerPC64
+/// (K171, k171-3): `forget_everywhere` is `tlbie` under every running
+/// CPU's PID, which reaches every CPU and is waited for (`tlbsync;
+/// ptesync`) - a shootdown without an IPI, as AArch64's `tlbi ...is`.
 #[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);

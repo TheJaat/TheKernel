@@ -4,11 +4,18 @@
 //! The CPU finds a tree through the process table, registered with the
 //! hypervisor at boot (H_REGISTER_PROC_TBL, `register`): entry 0 is the
 //! kernel's tree, for quadrant 3 (0xC000...); entry PIDR a program's,
-//! for quadrant 0. PIDR is always 1 here, and entry 1 is rewritten at
-//! every switch of address space - no tags yet: the TLB forgets PID 1's
-//! translations each time. With no program, entry 1 is an empty tree
+//! for quadrant 0. Each CPU has its own PID (k171-3: 1 + its number,
+//! kernel64::ppc64::smp::user_pid), and its entry is rewritten at every
+//! switch of address space on that CPU - no tags yet: the CPU forgets
+//! its PID's translations each time, with `tlbiel`, as only it ever
+//! runs under that PID. With no program, the entry is an empty tree
 //! (`EMPTY_ROOT`), so that the kernel's low addresses - address 0 among
 //! them - translate to nothing.
+//!
+//! A program's mapping taken away is forgotten by `tlbie` under every
+//! running CPU's PID: `tlbie` reaches every CPU of the partition (GTSE),
+//! and `tlbsync; ptesync` waits until all have done it - so no IPI is
+//! needed for a TLB shootdown here, as on AArch64 (tlb.rs).
 //!
 //! Before the kernel's tree, the CPU runs with translation off, where an
 //! address's top four bits are ignored: so the first tables and the
@@ -29,12 +36,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_SIZE, PAGE_SIZE};
 use kernel64::memory::frame::FrameAllocator;
 use kernel64::paging::{Flags, PageSize, PageTables};
-use kernel64::ppc64::{hcall, index, leaf, msr, process_entry, tlbie, translatable, KERNEL_BASE, LEVEL_BITS, RELOCATED_VECTORS, ROOT_BITS};
+use kernel64::ppc64::{hcall, index, leaf, msr, process_entry, tlbie, tlbiel, translatable, KERNEL_BASE, LEVEL_BITS, RELOCATED_VECTORS, ROOT_BITS};
 
 use crate::mm;
 
-/// The PID programs run under: always 1 (its entry rewritten per space).
-const USER_PID: u64 = 1;
+/// The PID this CPU's programs run under (k171-3: each CPU its own,
+/// its entry rewritten per space).
+fn user_pid() -> u64 {
+    kernel64::ppc64::smp::user_pid(super::cpu())
+}
 
 /// The process table: 4 KiB (the smallest, 256 entries of two
 /// doublewords), big-endian like the trees.
@@ -104,16 +114,36 @@ fn invalidate(rb: u64, rs: u64, ric: u32) {
     }
 }
 
-/// Everything of `pid` forgotten: its translations and the walk's cache.
+/// Everything of `pid` forgotten, on every CPU: its translations and
+/// the walk's cache.
 fn forget_pid(pid: u64) {
     let (rb, rs) = kernel64::ppc64::tlbiel_pid(pid);
     invalidate(rb, rs, 2);
 }
 
-/// The PID whose tree translates `virt`: 0 for quadrant 3, the
-/// program's for quadrant 0.
-fn pid_of(virt: u64) -> u64 {
-    if virt >> 62 == 3 { 0 } else { USER_PID }
+/// Everything of `pid` forgotten on this CPU only (`tlbiel`): a CPU's
+/// own PID, which no other CPU runs under.
+fn forget_pid_here(pid: u64) {
+    let (rb, rs) = kernel64::ppc64::tlbiel_pid(pid);
+    ptesync();
+    // SAFETY: only discards remembered translations.
+    unsafe { asm!(".long {i}", "ptesync", i = const tlbiel(4, 5, 2, 1, 1), in("r4") rb, in("r5") rs, options(nostack, preserves_flags)) };
+}
+
+/// The PIDs a translation of `virt` may be remembered under: 0 for
+/// quadrant 3 (the kernel's, the same on every CPU), and for quadrant 0
+/// every started CPU's own - a program's threads may run on any of them.
+fn pids_of(virt: u64) -> core::ops::Range<u64> {
+    if virt >> 62 == 3 {
+        0..1
+    } else {
+        kernel64::ppc64::smp::user_pids(super::smp::running())
+    }
+}
+
+/// The PID whose tree translates `virt` on this CPU.
+fn pid_here(virt: u64) -> u64 {
+    if virt >> 62 == 3 { 0 } else { user_pid() }
 }
 
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
@@ -163,20 +193,20 @@ pub fn map_early_devices(tables: &mut PageTables, frames: &mut FrameAllocator) {
 }
 
 /// Makes the tree at physical `root` the kernel's (process table entry
-/// 0), an empty one PID 1's, and turns translation on.
+/// 0), an empty one this CPU's PID's, and turns translation on.
 ///
 /// # Safety
 /// The tree must map everything the kernel uses from here on, where it
 /// is now - the image, the boot stack, the direct map, the vectors.
 pub unsafe fn install_kernel_tables(root: u64, _no_execute: bool) {
     set_entry(0, root);
-    set_entry(USER_PID, physical(&raw const EMPTY_ROOT));
+    set_entry(user_pid(), physical(&raw const EMPTY_ROOT));
     ptesync();
     // SAFETY: PIDR names the entry quadrant 0 uses; nothing translates
     // yet.
-    unsafe { asm!("mtspr 48, {}", "isync", in(reg) USER_PID, options(nostack, preserves_flags)) };
+    unsafe { asm!("mtspr 48, {}", "isync", in(reg) user_pid(), options(nostack, preserves_flags)) };
     forget_pid(0);
-    forget_pid(USER_PID);
+    forget_pid(user_pid());
     let now: u64;
     // SAFETY: reads the MSR.
     unsafe { asm!("mfmsr {}", out(reg) now, options(nomem, nostack, preserves_flags)) };
@@ -200,7 +230,8 @@ pub unsafe fn activate(root: u64) {
     forget_pid(0);
 }
 
-/// No address-space tags yet: every switch forgets PID 1's translations.
+/// No address-space tags yet: every switch forgets this CPU's PID's
+/// translations.
 pub fn tags_on() -> bool {
     false
 }
@@ -211,8 +242,16 @@ pub fn tags_on() -> bool {
 /// # Safety
 /// The tree must be a process's.
 pub unsafe fn activate_space(root: u64, _tag: u16, _forget: bool, _user_root: u64) {
-    set_entry(USER_PID, if root == 0 { physical(&raw const EMPTY_ROOT) } else { root });
-    forget_pid(USER_PID);
+    let pid = user_pid();
+    set_entry(pid, if root == 0 { physical(&raw const EMPTY_ROOT) } else { root });
+    forget_pid_here(pid);
+}
+
+/// CPU `cpu`'s PID given the empty tree, before it starts (smp.rs): the
+/// started CPU turns translation on under it.
+pub fn prepare_cpu(cpu: usize) {
+    set_entry(kernel64::ppc64::smp::user_pid(cpu), physical(&raw const EMPTY_ROOT));
+    ptesync();
 }
 
 pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
@@ -220,7 +259,7 @@ pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
 }
 
 pub fn forget_tag(_tag: u16) {
-    forget_pid(USER_PID);
+    forget_pid_here(user_pid());
 }
 
 pub fn flush_pages(pages: &[u64]) {
@@ -267,7 +306,7 @@ const PAGE_BY_PAGE: u64 = 64;
 /// This CPU (and every other: `tlbie`) forgets `start..end`.
 pub fn forget_everywhere(start: u64, end: u64) {
     if end.saturating_sub(start) / PAGE_SIZE > PAGE_BY_PAGE {
-        forget_pid(pid_of(start));
+        pids_of(start).for_each(forget_pid);
         return;
     }
     let mut page = start & !(PAGE_SIZE - 1);
@@ -280,10 +319,13 @@ pub fn forget_everywhere(start: u64, end: u64) {
 /// The translation of `virt` forgotten: as a 4 KiB page and as a 2 MiB
 /// one (`tlbie`'s AP field says the size; which one the TLB holds
 /// depends on the leaf).
+/// Under every PID it may be remembered under (`pids_of`).
 pub fn flush(virt: u64) {
-    let rs = pid_of(virt) << 32;
-    invalidate(virt & !(PAGE_SIZE - 1), rs, 0);
-    invalidate((virt & !(BIG_PAGE_SIZE - 1)) | 1 << 5, rs, 0);
+    for pid in pids_of(virt) {
+        let rs = pid << 32;
+        invalidate(virt & !(PAGE_SIZE - 1), rs, 0);
+        invalidate((virt & !(BIG_PAGE_SIZE - 1)) | 1 << 5, rs, 0);
+    }
 }
 
 /// What `virt` translates to for the kernel, reading or writing: the
@@ -294,7 +336,7 @@ pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
     if !translatable(virt) {
         return None;
     }
-    let mut table = entry_root(pid_of(virt));
+    let mut table = entry_root(pid_here(virt));
     if table == 0 {
         return None;
     }
