@@ -22,16 +22,39 @@
 #   pkg add /classic2.pkg refused: only hybrid signatures now
 #   pkg list              what is in use
 #
+# A package's own programs, started by name from /system/bin (J99's
+# last part, j99-system-1). Each is a copy of /bin's cat under a name
+# of its own, so what it prints shows what it was given:
+#
+#   pkg add /pcat.pkg     pcat 1.0.0: bin/pcat, manifest "uses files from
+#                         files.look, uses packages", and share/pcat/says
+#   pcat /system/share/pcat/says   run from /system/bin, its bytes checked
+#                         against its package's signed hash: it reads its
+#                         own file, so it was given its manifest's names
+#   pca<Tab> /system/share/pcat/says   Tab completes a /system/bin name
+#   type pcat             "pcat is /system/bin/pcat"
+#   pkg add /pshadow.pkg  pshadow 1.0.0: bin/pkg (cat under /bin's pkg's
+#                         name) and bin/pbad, whose manifest asks for mnt
+#   pkg list              /bin's pkg still: a package cannot take a name
+#                         the system has (it lists pshadow, which a cat
+#                         could not)
+#   type pkg              "pkg is /bin/pkg"
+#   pbad /system/share/pcat/says   started with no names, and said why: a
+#                         package's program is never given mnt - so it
+#                         cannot read the file
+#
 # The test's key is hybrid (pkgtool's keys are, since pkgsig-pq-1): every
 # package but the classic ones is signed with Ed25519 and ML-DSA-65.
 #
-#   usage: packages-test.sh ISO A64_IMAGE DISK LOG PKG PKGCHECK A64_PKG A64_PKGCHECK
+#   usage: packages-test.sh ISO A64_IMAGE DISK LOG PKG PKGCHECK A64_PKG A64_PKGCHECK CAT A64_CAT
 
 set -u
 ISO=$1
 A64_IMAGE=$2
 DISK=$3
 LOG=$4
+CAT=$9
+A64_CAT=${10}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -76,9 +99,22 @@ rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
     size=$(stat -c %s broken.pkg)
     printf 'X' | dd of=broken.pkg bs=1 seek=$((size - 3411 - 2)) conv=notrunc 2> /dev/null || exit 1
     printf 'base 1.0.0\nbroken 1.0.0\n' > active
+    # A package's programs (J99): cat, for each CPU, under other names.
+    printf 'pcat read its own file\n' > says
+    printf 'uses files from files.look\nuses packages\n' > pcat.manifest
+    printf 'uses files from files.look\nuses packages\nuses mnt\n' > pbad.manifest
+    for arch in x86_64 aarch64; do
+        if [ $arch = x86_64 ]; then cat=$CAT; else cat=$A64_CAT; fi
+        "$PKGTOOL" pack pcat-$arch.pkg --key trusted.seed --name pcat --version 1.0.0 --manifest pcat.manifest \
+            --dir bin --file bin/pcat="$cat" --file share/pcat/says=says || exit 1
+        # One package, one manifest: pbad's names are the package's, so
+        # bin/pkg (a cat by /bin's pkg's name) and bin/pbad share them.
+        "$PKGTOOL" pack pshadow-$arch.pkg --key trusted.seed --name pshadow --version 1.0.0 --summary "a cat by the name pkg" --manifest pbad.manifest \
+            --dir bin --file bin/pkg="$cat" --file bin/pbad="$cat" || exit 1
+    done
 ) > "$WORK/make.log" 2>&1 || fail "cannot make the packages (see $WORK/make.log)"
 
-disk() { # disk FILE PKG PKGCHECK
+disk() { # disk FILE PKG PKGCHECK ARCH
     rm -f "$1"
     "$TFSTOOL" mkfs "$1" 2048 > /dev/null && truncate -s 8M "$1" || fail "cannot make $1"
     for dir in bin packages packages/trusted; do
@@ -88,7 +124,8 @@ disk() { # disk FILE PKG PKGCHECK
         "packages/trusted/half.pub=$WORK/half.pub" "packages/trusted/old.pub=$WORK/old.pub" \
         "downgraded.pkg=$WORK/downgraded.pkg" "classic.pkg=$WORK/classic.pkg" "classic2.pkg=$WORK/classic2.pkg" \
         "packages/active=$WORK/active" "packages/base-1.0.0.pkg=$WORK/base.pkg" "packages/broken-1.0.0.pkg=$WORK/broken.pkg" \
-        "hello1.pkg=$WORK/hello1.pkg" "hello2.pkg=$WORK/hello2.pkg" "needy.pkg=$WORK/needy.pkg" "forged.pkg=$WORK/forged.pkg"; do
+        "hello1.pkg=$WORK/hello1.pkg" "hello2.pkg=$WORK/hello2.pkg" "needy.pkg=$WORK/needy.pkg" "forged.pkg=$WORK/forged.pkg" \
+        "pcat.pkg=$WORK/pcat-$4.pkg" "pshadow.pkg=$WORK/pshadow-$4.pkg"; do
         "$TFSTOOL" put "$1" "${pair%%=*}" "${pair#*=}" > /dev/null || fail "cannot put ${pair%%=*} on $1"
     done
     # Its programs signed by the key it trusts (K106, k106-2): the shell
@@ -103,11 +140,18 @@ long() { echo "$(keys "$1") ret ~~"; }
 KEYS="see~~:in,use,at,/system $(long 'pkgcheck base') $(line 'pkg add /needy.pkg') $(line 'pkg add /forged.pkg') $(line 'pkg add /downgraded.pkg')"
 KEYS="$KEYS $(line 'pkg add /hello1.pkg') $(long 'pkgcheck one') $(line 'pkg add /hello2.pkg') $(long 'pkgcheck two')"
 KEYS="$KEYS $(line 'pkg remove hello') $(long 'pkgcheck gone') $(line 'pkg add /classic.pkg') $(line 'echo hybrid > /packages/policy')"
-KEYS="$KEYS $(line 'pkg add /classic2.pkg') $(line 'pkg list') $(line 'echo == end ==')"
+KEYS="$KEYS $(line 'pkg add /classic2.pkg') $(line 'pkg list')"
+# A package's programs (J99, j99-system-1).
+# pkg is done when the list is written; the service shows the new set a
+# little later (it watches /packages), and says so: waited for.
+SHOWN="next~~:in,use,at,/system"
+KEYS="$KEYS $(line 'pkg add /pcat.pkg') $SHOWN $(line 'pcat /system/share/pcat/says') $(keys 'pca') tab $(line ' /system/share/pcat/says')"
+KEYS="$KEYS $(line 'type pcat') $(line 'pkg add /pshadow.pkg') $SHOWN $(line 'pkg list') $(line 'type pkg') $(line 'pbad /system/share/pcat/says')"
+KEYS="$KEYS $(line 'echo == end ==')"
 
 echo "Booting x86_64 and AArch64 to check packagefs (logs: $LOG.*)..."
-disk "$DISK.x86_64" "$5" "$6"
-disk "$DISK.aarch64" "$7" "$8"
+disk "$DISK.x86_64" "$5" "$6" x86_64
+disk "$DISK.aarch64" "$7" "$8" aarch64
 DISK="$DISK.x86_64" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64" 150 > /dev/null 2>&1
 KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK.aarch64,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
     "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64" 400 > /dev/null 2>&1
@@ -129,6 +173,14 @@ pkg: classic 1.0.0 in use
 pkg: /classic2.pkg: signed with Ed25519 alone, and hybrid signatures are required
 base 1.0.0  the base package
 classic 1.0.0
+pkg: pcat 1.0.0 in use
+pcat read its own file
+pcat read its own file
+pcat is /system/bin/pcat
+pkg: pshadow 1.0.0 in use
+pshadow 1.0.0  a cat by the name pkg
+pkg is /bin/pkg
+pbad: not signed (the manifest of its package asks for "mnt", which no program from a package is given): started with no names
 == end =='
 ANYWHERE='[packages] broken 1.0.0: not used: its signature does not check
 [packages] in use at /system: base 1.0.0, hello 1.0.0
@@ -155,6 +207,12 @@ for arch in x86_64 aarch64; do
         [ -n "$found" ] || { echo "FAIL: $arch: never saw \"$want\" after line $at (log: $log)"; exit 1; }
         at=$found
     done || exit 1
+    # A package's program: started from /system/bin, signed by its
+    # package, both times (typed, and completed by Tab); pkg never.
+    [ "$(grep -ac '\[shell\] pcat: /system/bin/pcat, signed by its package' "$log")" -ge 2 ] ||
+        fail "$arch: pcat was not started twice from /system/bin, signed by its package (log: $log)"
+    grep -aq '\[shell\] pkg: /system/bin/pkg' "$log" && fail "$arch: a package's bin/pkg was started in place of /bin's (log: $log)"
+    grep -aq '\[shell\] pbad: /system/bin/pbad, signed' "$log" && fail "$arch: pbad was given its manifest's names, mnt among them (log: $log)"
     echo "packagefs ($arch): checked at boot, added, replaced, removed, refused twice; hybrid signatures, a downgrade refused, Ed25519 alone under each policy"
 done
 for arch in x86_64 aarch64; do
