@@ -1,9 +1,10 @@
 #!/bin/sh
-# bt-sim-test.sh - Bluetooth keyboards end to end without a radio
-# (TheTaaJ K219, bt-sim-1, bt-classic-hid-1, bt-classic-again-1). QEMU has no Bluetooth
-# device; the kernel's command line word `btsim` starts btsim, a
-# simulated radio, in usbbt's place. Behind it are two LE keyboards and
-# two classic ones (bluetooth::sim):
+# bt-sim-test.sh - Bluetooth keyboards and a headset end to end without a
+# radio (TheTaaJ K219, bt-sim-1, bt-classic-hid-1, bt-classic-again-1,
+# k219-a2dp-1, k219-reconnect-1). QEMU has no Bluetooth device; the kernel's command line
+# word `btsim` starts btsim, a simulated radio, in usbbt's place. Behind
+# it are two LE keyboards, two classic ones and a headset
+# (bluetooth::sim):
 #
 #   C2:54:61:61:4A:01  shows a passkey (DisplayOnly); once paired and
 #                      its notifications on, types `echo bt-typed-ok`;
@@ -23,6 +24,10 @@
 #   00:54:61:61:4A:04  classic, Just Works only; once encrypted, opens
 #                      its own interrupt channel to the host and types
 #                      `echo bt-classic-justworks-typed` - refused
+#   00:54:61:61:4A:05  a headset (class: audio), Just Works; an A2DP sink
+#                      (SBC) that decodes what it is sent and says so;
+#                      bonded, when the radio is reset under its link
+#                      (btd started again), pages the host a second later
 #
 # Everything but the radio is the real code: btd's HCI, L2CAP, the
 # security manager (LE Secure Connections, passkey entry), the bonds,
@@ -86,8 +91,46 @@
 #   bt bonds                               both, read back
 #
 # Then, from the host: /var/bluetooth/bonds is a sealed table of one LE
-# and one classic bond (8 + 56 + 24 bytes, and the seal's 40), not the
+# and one classic bond (8 + 56 + 28 bytes, and the seal's 40), not the
 # table itself.
+#
+# The headset (k219-a2dp-1), last:
+#
+#   bt scan 3                              finds it, its class audio
+#   bt pair 00:54:61:61:4A:05 classic      Just Works (enough: AVDTP needs
+#                                          encryption); btd runs A2DP's
+#                                          source: AVDTP's stream agreed
+#                                          (SBC 48 kHz joint stereo,
+#                                          bitpool 53), opened
+#   bt present                             before the pairing, PRESENT
+#                                          (abi::audio, K240's) on
+#                                          bluetooth.audio: no headset (0);
+#                                          after it, a headset ready (1)
+#                                          (k219-present-1)
+#   bt play 2                              two seconds of 440 Hz on
+#                                          "bluetooth.audio", the headset's
+#                                          sound card: started, sent at
+#                                          the clock's pace, all 750 SBC
+#                                          frames heard by the headset, at
+#                                          the tone's level; suspended
+#                                          when over
+#
+# The headset back (k219-reconnect-1), with no search:
+#
+#   service restart btd                    a new btd reads the bonds back
+#                                          (the LE keyboard back types
+#                                          bt-again-ok, awaited first),
+#                                          the headset's with its class of
+#                                          device (bond format 3); the
+#                                          headset pages it and is taken
+#                                          (its page's class audio),
+#                                          secured with its bond, and
+#                                          served as bluetooth.audio again
+#                                          - not taken for a keyboard (it
+#                                          was, before: btd knew a headset
+#                                          only from a search)
+#   bt bonds                               the headset's bond, ", audio"
+#   bt play 2                              heard again, every frame
 
 set -u
 ISO_DIR=$1
@@ -105,6 +148,7 @@ KEYBOARD=C2:54:61:61:4A:01
 JUST_WORKS=C2:54:61:61:4A:02
 CLASSIC=00:54:61:61:4A:03
 CLASSIC_JW=00:54:61:61:4A:04
+HEADSET=00:54:61:61:4A:05
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -156,7 +200,16 @@ $(step 'bt bonds')\
 $(keys 'keyring unlock < /pass') ret see~~:keyring:,unlocked see~~:[btd],bonds,kept,in $(keys 'rm /pass') ret ~ \
 $(keys 'service restart btd') ret see~~:[btd],bonds,loaded,from \
 next~~:a,bonded,device,is,back next~~:[shell],ran,\"echo,bt-again-ok\" \
-$(step 'bt bonds')"
+$(step 'bt bonds')\
+$(step 'bt scan 3')\
+$(step 'bt present')\
+$(keys "bt pair $HEADSET classic") ret see~~:bluetooth.audio,plays,on,it ~ \
+$(step 'bt present')\
+$(keys 'bt play 2') ret ~~ next~~:the,headset,suspended \
+$(keys 'service restart btd') ret next~~:[btd],bonds,loaded,from \
+next~~:[shell],ran,\"echo,bt-again-ok\" next~~:bluetooth.audio,plays,on,it ~ \
+$(step 'bt bonds')\
+$(keys 'bt play 2') ret ~~ next~~:the,headset,suspended"
 
 echo "Booting with btsim (log: $LOG)..."
 rm -f "$LOG" "$LOG.text"
@@ -236,7 +289,7 @@ said "^\[btsim\] classic keyboard $CLASSIC_JW: typing its line" "the classic Jus
 grep -aq "^\[btsim\] classic keyboard $CLASSIC_JW: the host asked for PSM 0x001[13]" "$LOG.text" && fail "btd asked a Just Works keyboard for a HID channel"
 grep -aq 'classic-justworks' "$LOG.text" && fail "what the classic Just Works keyboard typed reached the shell"
 said "^$CLASSIC classic, protected against a man in the middle$" "bt bonds did not list the classic keyboard as protected"
-grep -aq "^$CLASSIC_JW classic" "$LOG.text" && fail "bt bonds still lists the classic Just Works keyboard"
+grep -aq "^$CLASSIC_JW classic, " "$LOG.text" && fail "bt bonds still lists the classic Just Works keyboard"
 # Across boots (bt-keyring-1): waited for the ring, said once; kept once
 # it was unlocked; read back by a new btd; the keyboard back with its
 # bond, never paired again.
@@ -253,11 +306,50 @@ said '\[btd\] bonds loaded from /var/bluetooth/bonds: 1 LE, 1 classic$' "the res
 grep -aq '\[btd\] \(bonds: \|.*set aside\|no keyring.bluetooth\|no file service\)' "$LOG.text" && fail "btd's bonds failed (see the log)"
 grep -aq 'bt-sim-passphrase' "$LOG.text" && fail "the passphrase is in the log"
 "$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "/pass was not removed"
+# The headset (k219-a2dp-1): found as audio, paired with Just Works and
+# kept (a headset has no keys: encryption is what AVDTP asks), A2DP's
+# stream agreed and opened, the tone played on bluetooth.audio, every
+# frame heard at its level, suspended when over.
+said "^$HEADSET classic( -?[0-9]+ dBm)?( \"TaaJ headset\")?( \(.*\))?$" "bt scan did not find the headset"
+said "^\[btd\] link 0x[0-9a-f]+: paired with $HEADSET classic \(Just Works: not protected against a man in the middle\); bonded" "the headset did not pair"
+said "^\[btd\] link 0x[0-9a-f]+: $HEADSET is an audio device: A2DP, its stream being agreed" "btd did not take the headset for an audio device"
+grep -aq "^\[btd\] $HEADSET classic: its Just Works bond forgotten" "$LOG.text" && fail "btd forgot the headset's bond (taken for a keyboard)"
+said "^\[btsim\] headset $HEADSET: AVDTP Configured" "the headset was not configured"
+said "^\[btsim\] headset $HEADSET: AVDTP Opened" "the headset's stream was not opened"
+said "^\[btd\] link 0x[0-9a-f]+: the headset $HEADSET is ready \(A2DP, SBC 48000 Hz, joint stereo, 16 blocks, 8 subbands, bitpool 53, MTU 672\)" "btd did not say the headset's stream is ready"
+# PRESENT (k219-present-1): 0 before the headset, 1 once it is ready.
+[ "$(grep -acE '^bt: present: ' "$LOG.text")" -eq 2 ] || fail "bt present did not answer twice"
+[ "$(grep -aE '^bt: present: ' "$LOG.text" | tr '\n' ';')" = "bt: present: no headset;bt: present: a headset is ready;" ] || fail "PRESENT was not 0 before the headset and 1 once it was ready"
+said "^bt: Bluetooth headset $HEADSET \(A2DP\): SBC, 48000 Hz, joint stereo, bitpool 53" "bt play did not find the headset's card"
+said "^\[btd\] bluetooth.audio: playing 48000 Hz, 2 channel\(s\), 16-bit, made 48000 Hz on the headset" "the card did not start"
+said "^\[btsim\] headset $HEADSET: AVDTP Started" "the headset's stream was not started"
+said "^\[btsim\] headset $HEADSET: heard 750 SBC frames \(0 packets lost, 0 not read\), level 5[0-9]{3}$" "the headset did not hear all of the tone, at its level"
+said "^\[btd\] bluetooth.audio: played 384000 bytes" "the card did not play it all"
+said "^bt: played a 440 Hz tone for 2 s" "bt play did not finish"
+said "^\[btsim\] headset $HEADSET: AVDTP Suspended" "the headset was not suspended when the sound was over"
+grep -aq "a classic keyboard .*$HEADSET\|$HEADSET.*HID" "$LOG.text" && fail "the headset was taken for a keyboard"
+said '\[btd\] bonds kept in /var/bluetooth/bonds: 1 LE, 2 classic, sealed by the keyring$' "btd did not keep the headset's bond"
 "$TFSTOOL" get "$DISK" var/bluetooth/bonds > "$WORK/bonds" 2> /dev/null || fail "no /var/bluetooth/bonds on the disk"
-[ "$(stat -c %s "$WORK/bonds")" -eq $((8 + 56 + 24 + 40)) ] || fail "/var/bluetooth/bonds is $(stat -c %s "$WORK/bonds") bytes, not one LE and one classic bond sealed (128)"
+[ "$(stat -c %s "$WORK/bonds")" -eq $((8 + 56 + 2 * 28 + 40)) ] || fail "/var/bluetooth/bonds is $(stat -c %s "$WORK/bonds") bytes, not one LE and two classic bonds sealed, bond format 3 (160)"
 grep -aq 'TBB' "$WORK/bonds" && fail "/var/bluetooth/bonds holds the table itself, not sealed"
 "$TFSTOOL" get "$DISK" var/bluetooth/bonds.new > /dev/null 2>&1 && fail "bonds.new was left on the disk"
 rm -rf "$WORK"
+# The headset back after btd started again (k219-reconnect-1): its bond
+# read back with its class, its page taken, served as a headset - with
+# no search since (one `bt scan` in the whole test).
+count() { grep -acE "$1" "$LOG.text"; }
+[ "$(count '\[btd\] bonds loaded from /var/bluetooth/bonds: 1 LE, 2 classic$')" -eq 1 ] || fail "the second restarted btd did not read the headset's bond back"
+[ "$(count '\[shell\] ran "bt scan')" -eq 1 ] || fail "bt scan ran more than once: the headset was searched for again"
+said "^\[btsim\] headset $HEADSET: pages the host$" "the headset did not page the restarted btd"
+said "^\[btd\] link 0x[0-9a-f]+: $HEADSET classic is back \(it connected to this host\): securing it with its bond" "the restarted btd did not take the headset's page"
+said "^\[btsim\] headset $HEADSET: back on link 0x[0-9a-f]+, authenticated with its bond's key" "the headset did not come back with its bond"
+said "^\[btd\] link 0x[0-9a-f]+: $HEADSET classic connected, encrypted with its bond \(Just Works: not protected against a man in the middle\)" "the headset was not secured with its bond"
+[ "$(count "^\[btd\] link 0x[0-9a-f]+: $HEADSET is an audio device: A2DP")" -eq 2 ] || fail "the restarted btd did not take the headset back for an audio device"
+[ "$(count "^\[btd\] link 0x[0-9a-f]+: the headset $HEADSET is ready \(A2DP, SBC 48000 Hz")" -eq 2 ] || fail "the headset's stream was not ready again"
+said "^$HEADSET classic, Just Works: not protected against a man in the middle, audio$" "bt bonds did not list the headset's bond as audio"
+[ "$(count "^\[btsim\] headset $HEADSET: heard 750 SBC frames \(0 packets lost, 0 not read\), level 5[0-9]{3}$")" -eq 2 ] || fail "the headset back did not hear all of the tone"
+[ "$(count '^bt: played a 440 Hz tone for 2 s')" -eq 2 ] || fail "the second bt play did not finish"
+[ "$(count "^\[btsim\] headset $HEADSET: AVDTP Suspended")" -ge 2 ] || fail "the headset back was not suspended when the sound was over"
 
 grep -a '^\[btsim\]\|^\[btd\]' "$LOG.text" | grep -v "$JUST_WORKS\|$CLASSIC_JW" | head -60
-echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed, away and back by itself with its bond, typed again; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed; kept sealed once the ring was unlocked, read back by a restarted btd, the keyboard back with its bond"
+echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed, away and back by itself with its bond, typed again; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed; kept sealed once the ring was unlocked, read back by a restarted btd, the keyboard back with its bond; a headset found as audio, not present before it is paired, paired with Just Works, its A2DP stream agreed and opened, present, a tone played on bluetooth.audio and every SBC frame heard, suspended when over; btd started again, the headset back by itself with its bond and its class, a headset again with no search, every frame heard again"
