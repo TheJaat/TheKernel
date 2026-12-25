@@ -32,11 +32,11 @@ pub mod smp;
 pub mod spec;
 pub mod thermal;
 pub mod timer;
-/// The hardware watchdog (K223): none yet, as on AArch64 - the same
-/// stubs. A hung CPU is still found and reported (`kernel/watchdog.rs`);
+/// The hardware watchdog (K223): none yet - the stubs AArch64 had
+/// until k223-arm-1 (`arch/watchdog_none.rs`). A hung CPU is still found and reported (`kernel/watchdog.rs`);
 /// the machine then stays stopped. (Added at night-b17's merge of
 /// watchdog-1, which came before the LoongArch port.)
-#[path = "../aarch64/watchdog.rs"]
+#[path = "../watchdog_none.rs"]
 pub mod watchdog;
 mod traps;
 /// QEMU `virt`'s serial port is a 16550, as RISC-V's: the same driver.

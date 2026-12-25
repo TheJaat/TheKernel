@@ -485,8 +485,41 @@ fn fault_address() -> u64 {
 
 /// Called by the assembly above for every exception, with the number
 /// of the vector slot (0 to 15) and what was saved.
+///
+/// With pseudo-NMIs (k223-arm-1, `pnmi.rs`) the masks are set here on
+/// the way in and put back on the way out. The CPU set PSTATE.I on
+/// taking the exception, and the assembly has saved ELR and SPSR in the
+/// frame, so a nested exception from here on loses nothing. PMR is not
+/// in SPSR: it is kept in this function's frame - the thread's own
+/// stack - so a thread switched away inside the handler gets its own
+/// back, whatever the thread that switched to it left.
 #[no_mangle]
 extern "C" fn exception(vector: u64, frame: &mut Frame) {
+    if !super::pnmi::on() {
+        return handle(vector, frame);
+    }
+    let entry_pmr = super::pnmi::read_pmr();
+    match kernel64::pnmi::entry(vector, entry_pmr) {
+        // Interrupts were off by priority: only an NMI can have come, and
+        // the interrupted code may hold any lock. PSTATE.I stays set; PMR
+        // is not touched, so it is as it was on the way out.
+        kernel64::pnmi::Entry::NmiOnly => return super::nmi(frame),
+        // Interrupts were on: `interrupt` acknowledges each with PMR as it
+        // is - an acknowledgement under PMR_OFF would find nothing - and
+        // only then masks by priority and clears PSTATE.I, so an NMI can
+        // preempt the handler and a hang inside it is still found.
+        // A synchronous exception: PSTATE.I as the CPU set it, until the
+        // handler turns interrupts on (a system call does at once) -
+        // ESR_EL1 and FAR_EL1 are read with nothing able to come between.
+        kernel64::pnmi::Entry::Irq | kernel64::pnmi::Entry::Other => {}
+    }
+    handle(vector, frame);
+    // A program always runs with interrupts on (`exit_pmr`).
+    super::pnmi::leaving(kernel64::pnmi::exit_pmr(entry_pmr, frame.spsr & 0xF == 0));
+}
+
+/// `exception`'s work, whichever masks are used.
+fn handle(vector: u64, frame: &mut Frame) {
     if vector == STACK_RAN_OUT {
         stack_ran_out(frame);
     }
@@ -495,7 +528,7 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
         // The profiler's sample (K140): where the interrupt found this
         // CPU - at every interrupt here, which is mostly the timer's.
         crate::tracing::point(abi::trace::kind::SAMPLE, frame.elr);
-        super::interrupt();
+        super::interrupt(frame);
         // About to return to a program - possibly long after the
         // interrupt, if it took the CPU away. A program that never
         // makes a system call still passes here on every timer tick:

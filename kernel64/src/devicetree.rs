@@ -578,6 +578,10 @@ pub struct Machine<'a> {
     /// ARM's IOMMU, an SMMUv3 ("arm,smmu-v3", K221), if there is one:
     /// QEMU's `virt` with `iommu=smmuv3` puts one before its PCI bus.
     pub smmu: Option<Range>,
+    /// ARM's SBSA generic watchdog ("arm,sbsa-gwdt", K223): its control
+    /// frame, then its refresh frame - the binding's order, as Linux's
+    /// `sbsa_gwdt` reads them. QEMU's `sbsa-ref` has one; `virt` has not.
+    pub sbsa_watchdog: Option<(Range, Range)>,
     pub nodes: usize,
     pub deepest: usize,
     /// What only a RISC-V machine's tree says (K169): its timer's rate,
@@ -1026,6 +1030,13 @@ impl<'a> Machine<'a> {
 
             if node.is_compatible("arm,gic-v3-its") && machine.its.is_none() {
                 machine.its = node.reg().next().filter(|range| range.size > 0);
+            }
+
+            if node.is_compatible("arm,sbsa-gwdt") && node.direct && machine.sbsa_watchdog.is_none() {
+                let mut frames = node.reg().filter(|range| range.size > 0);
+                if let (Some(control), Some(refresh)) = (frames.next(), frames.next()) {
+                    machine.sbsa_watchdog = Some((control, refresh));
+                }
             }
 
             if node.is_compatible("arm,pl031") && node.direct && machine.rtc.is_none() {
@@ -2188,6 +2199,39 @@ pub(crate) mod tests {
         assert_eq!(imsic.files.base, 0x2800_0000);
         assert_eq!(crate::riscviommu::Files::of(&imsic.files), crate::riscviommu::Files { pattern: 0x2_8000, mask: 0b11 });
         assert_eq!(Machine::read(&Tree::new(VIRT_SMMU).unwrap()).riscv.iommu, None);
+    }
+
+    /// ARM's SBSA generic watchdog (K223, k223-arm-1): as sbsa-ref places
+    /// it (control frame 0x5001_1000, refresh frame 0x5001_0000), the
+    /// control frame first as the binding has it. One with a single frame
+    /// is not one, and a disabled one is not used.
+    #[test]
+    fn the_sbsa_watchdogs_two_frames_are_found_in_the_bindings_order() {
+        let tree = |status: &str, frames: &[u32]| {
+            Builder::new()
+                .begin("")
+                .cells("#address-cells", &[1])
+                .cells("#size-cells", &[1])
+                .begin("watchdog@50011000")
+                .text("compatible", &["arm,sbsa-gwdt"])
+                .text("status", &[status])
+                .cells("reg", frames)
+                .end()
+                .end()
+                .blob()
+        };
+        let blob = tree("okay", &[0x5001_1000, 0x1000, 0x5001_0000, 0x1000]);
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(
+            machine.sbsa_watchdog,
+            Some((Range { start: 0x5001_1000, size: 0x1000 }, Range { start: 0x5001_0000, size: 0x1000 }))
+        );
+        let blob = tree("okay", &[0x5001_1000, 0x1000]);
+        assert_eq!(Machine::read(&Tree::new(&blob).unwrap()).sbsa_watchdog, None, "one frame");
+        let blob = tree("disabled", &[0x5001_1000, 0x1000, 0x5001_0000, 0x1000]);
+        assert_eq!(Machine::read(&Tree::new(&blob).unwrap()).sbsa_watchdog, None, "disabled");
+        // QEMU's virt has none.
+        assert_eq!(Machine::read(&Tree::new(VIRT).unwrap()).sbsa_watchdog, None);
     }
 
     #[test]

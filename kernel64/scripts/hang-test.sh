@@ -157,10 +157,10 @@ has "${LINE}crash +crit +\*\*\* KERNEL HUNG: CPU [0-9]+ " "log -s crash did not 
 [ "$(text | grep -acE '^Hello from TheTaaJ')" -eq 2 ] || fail "not two boots: the machine was reset once more, or not at all"
 }
 
-# nmi-watchdog-1 programs Intel's architectural counters only (AMD's own
-# are not done): on an AMD host the guest's counters are AMD's, the
-# watchdog rightly says "no performance-counter NMI", and this boot would
-# fail for a reason the test is not about - so it is skipped, said.
+# nmi-watchdog-1 programs Intel's architectural counters, and k223-arm-1
+# AMD's own (PERF_CTL0/PERF_CTR0, or the core counters from family 15h):
+# KVM on an AMD host gives the guest AMD's. Not yet booted on an AMD host
+# (MaK-WSL is Intel): the first AMD run is that proof.
 ALL_CPUS=no
 if [ "${TAAJ_ACCEL:-tcg}" = kvm ]; then
     # And the host's own counters must be there: under WSL2 the host is
@@ -172,8 +172,13 @@ if [ "${TAAJ_ACCEL:-tcg}" = kvm ]; then
         echo "Every CPU hung at once: skipped - the host's CPU shows no architectural performance counters (arch_perfmon; WSL2 hides them), so the NMI watchdog has none (nmi-watchdog-1)."
     elif grep -q '^vendor_id[[:space:]]*:[[:space:]]*GenuineIntel' /proc/cpuinfo; then
         ALL_CPUS=yes
+    # AMD's the same way: its counters shown to the host as perfctr_core
+    # (family 15h on) - a host that hides them (a hypervisor of its own)
+    # would give the guest none, and the TCO would reset it for ever.
+    elif grep -q '^vendor_id[[:space:]]*:[[:space:]]*AuthenticAMD' /proc/cpuinfo && grep -qw perfctr_core /proc/cpuinfo; then
+        ALL_CPUS=yes
     else
-        echo "Every CPU hung at once: skipped - the host is not Intel, and the NMI watchdog uses Intel's counters only (nmi-watchdog-1)."
+        echo "Every CPU hung at once: skipped - the host shows neither Intel's architectural counters nor AMD's core counters (arch_perfmon, perfctr_core), so the NMI watchdog has none."
     fi
 fi
 if [ "$ALL_CPUS" = yes ]; then

@@ -14,7 +14,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kernel64::bootinfo::{BootInfo, MEMORY_LOADER, MEMORY_USABLE};
 use kernel64::pci::{Address, ConfigSpace};
 use kernel64::hangs::{ich9, pmu, tco_steps, HARDWARE_MS, TCO_STEP_MS};
@@ -325,20 +325,25 @@ pub fn reset_now_if_no_hardware() {
 // NMI when it overflows (kernel64's `hangs::pmu`): the kernel's
 // `watchdog::on_nmi` then looks at that CPU's own beat. Set up on each
 // CPU at its first tick once watching has begun (`nmi_arm_here`), and
-// again after a sleep. Only Intel's architectural counters (CPUID leaf
-// 0xA) - AMD's own are not used yet; under TCG there are none.
+// again after a sleep. Intel's architectural counters (CPUID leaf 0xA),
+// or AMD's own (k223-arm-1: `pmu::amd`, chosen by CPUID); under TCG there
+// are none.
 
-const IA32_PMC0: u32 = 0xC1;
-const IA32_PERFEVTSEL0: u32 = 0x186;
-const IA32_PERF_GLOBAL_CTRL: u32 = 0x38F;
-/// IA32_PERF_GLOBAL_OVF_CTRL (version 2-3; GLOBAL_STATUS_RESET, the same
-/// address, from 4): bit 0 clears counter 0's overflow in the status.
-const IA32_PERF_GLOBAL_OVF_CTRL: u32 = 0x390;
+/// How the counter NMI is named in the log (the kernel's `watchdog.rs`).
+pub const NMI_WHAT: &str = "performance-counter NMI";
+pub const NMI_EVERY: &str = "each CPU's performance counter raises an NMI";
 
-/// The counters' version (0: none, or not looked at yet) and width, and
-/// the value each counter is set to - decided once by `nmi_plan`.
-static NMI_VERSION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Planned (`nmi_plan`): the counter below is there and used.
+static NMI_PLANNED: AtomicBool = AtomicBool::new(false);
+/// The counter `nmi_plan` chose (`pmu::Counter`), kept as atomics: read
+/// in NMIs, where no lock may be taken.
+static NMI_CONTROL: AtomicU32 = AtomicU32::new(0);
+static NMI_COUNTER: AtomicU32 = AtomicU32::new(0);
+static NMI_EVENT: AtomicU64 = AtomicU64::new(0);
 static NMI_WIDTH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// The global control and status-clear MSRs (`pmu::Global`), 0 if none.
+static NMI_GLOBAL_CONTROL: AtomicU32 = AtomicU32::new(0);
+static NMI_GLOBAL_CLEAR: AtomicU32 = AtomicU32::new(0);
 static NMI_PRELOAD: AtomicU64 = AtomicU64::new(0);
 /// Per CPU: its counter is set and its NMI on.
 static NMI_ARMED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
@@ -346,31 +351,66 @@ static NMI_ARMED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MA
 /// is judged.
 static NMI_HELD: AtomicBool = AtomicBool::new(false);
 
-/// Looks at the CPU's counters, once, on the first CPU: how often each
-/// CPU's NMI will come, in ms, or why there will be none.
-pub fn nmi_plan() -> Result<u64, &'static str> {
+/// The counter to use: Intel's architectural counter 0, or AMD's
+/// (k223-arm-1) - or why there is none.
+fn nmi_counter_choice() -> Result<pmu::Counter, &'static str> {
     use core::arch::x86_64::__cpuid;
     // CPUID is always there on x86_64 (and safe to call).
     let leaf0 = __cpuid(0);
+    if pmu::amd::is_amd(leaf0.ebx, leaf0.edx, leaf0.ecx) {
+        // AMD has no leaf 0xA: its core counters are always there (the
+        // legacy four since the K7), the leaves say which MSRs.
+        let max_extended = __cpuid(0x8000_0000).eax;
+        let ext_ecx = if max_extended >= 0x8000_0001 { __cpuid(0x8000_0001).ecx } else { 0 };
+        let perfmon_eax = if max_extended >= 0x8000_0022 { __cpuid(0x8000_0022).eax } else { 0 };
+        let counter = pmu::amd::choose(max_extended, ext_ecx, perfmon_eax);
+        // A hypervisor that offers no counters (KVM with its PMU off)
+        // still answers the MSRs - reads 0, writes dropped - so the count
+        // is written and read back, counting stopped, before it is used.
+        // SAFETY: AMD's counter MSRs exist on every AMD x86_64 CPU (the
+        // legacy ones since the K7; the core ones where 0x8000_0001 said
+        // so); this CPU's, counting stopped first.
+        let kept = unsafe {
+            super::mmu::write_msr(counter.control, 0);
+            super::mmu::write_msr(counter.counter, 0x5A5A);
+            let kept = super::mmu::read_msr(counter.counter) == 0x5A5A;
+            super::mmu::write_msr(counter.counter, 0);
+            kept
+        };
+        return if kept { Ok(counter) } else { Err("AMD's performance counters keep nothing written to them (none offered by the hypervisor)") };
+    }
     if leaf0.eax < 0xA {
         return Err("the CPU describes no performance counters (CPUID leaf 0xA)");
     }
     // Leaf 0xA is within the maximum leaf.
     let leaf = __cpuid(0xA);
     let arch = pmu::decode(leaf.eax, leaf.ebx).map_err(|missing| match missing {
-        pmu::Missing::NoCounters => "no architectural performance counters (an emulated CPU, an AMD one, or none offered by the hypervisor)",
+        pmu::Missing::NoCounters => "no architectural performance counters (an emulated CPU, or none offered by the hypervisor)",
         pmu::Missing::NoGeneral => "no general performance counter",
         pmu::Missing::NoCycles => "the counters do not count cycles",
         pmu::Missing::Width => "the counters' width is not as described",
     })?;
+    Ok(pmu::intel(arch))
+}
+
+/// Looks at the CPU's counters, once, on the first CPU: how often each
+/// CPU's NMI will come, in ms, or why there will be none.
+pub fn nmi_plan() -> Result<u64, &'static str> {
+    let counter = nmi_counter_choice()?;
     let tsc_hz = super::platform::tsc_hz();
     if tsc_hz == 0 {
         return Err("the TSC's rate is not known");
     }
-    let period = pmu::period(tsc_hz, pmu::NMI_MS, arch.width);
-    NMI_WIDTH.store(arch.width, Ordering::Relaxed);
-    NMI_PRELOAD.store(pmu::preload(period, arch.width), Ordering::Relaxed);
-    NMI_VERSION.store(arch.version, Ordering::Release);
+    let period = pmu::period_for(&counter, tsc_hz, pmu::NMI_MS);
+    let (global_control, global_clear) = counter.global.registers().unwrap_or((0, 0));
+    NMI_CONTROL.store(counter.control, Ordering::Relaxed);
+    NMI_COUNTER.store(counter.counter, Ordering::Relaxed);
+    NMI_EVENT.store(counter.event, Ordering::Relaxed);
+    NMI_WIDTH.store(counter.width, Ordering::Relaxed);
+    NMI_GLOBAL_CONTROL.store(global_control, Ordering::Relaxed);
+    NMI_GLOBAL_CLEAR.store(global_clear, Ordering::Relaxed);
+    NMI_PRELOAD.store(pmu::preload(period, counter.width), Ordering::Relaxed);
+    NMI_PLANNED.store(true, Ordering::Release);
     Ok(pmu::period_ms(period, tsc_hz))
 }
 
@@ -378,25 +418,27 @@ pub fn nmi_plan() -> Result<u64, &'static str> {
 /// not on yet: a load and nothing more at every later tick. In the timer
 /// interrupt (interrupts off), on the CPU `cpu`.
 pub fn nmi_arm_here(cpu: usize) {
-    let version = NMI_VERSION.load(Ordering::Acquire);
     let Some(armed) = NMI_ARMED.get(cpu) else { return };
-    if version == 0 || armed.load(Ordering::Relaxed) {
+    if !NMI_PLANNED.load(Ordering::Acquire) || armed.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: the architectural counter MSRs, there because CPUID leaf
-    // 0xA said version >= 1 with a general counter (`nmi_plan`); this
-    // CPU's own, with its interrupts off. Counter 0 is used by nothing
-    // else in the kernel. Stopped before it is set, started last.
+    let (control, counter) = (NMI_CONTROL.load(Ordering::Relaxed), NMI_COUNTER.load(Ordering::Relaxed));
+    let (global, clear) = (NMI_GLOBAL_CONTROL.load(Ordering::Relaxed), NMI_GLOBAL_CLEAR.load(Ordering::Relaxed));
+    // SAFETY: the counter MSRs `nmi_plan` found (Intel's leaf 0xA said
+    // version >= 1 with a general counter; AMD's are always there, and
+    // kept what was written); this CPU's own, with its interrupts off.
+    // Counter 0 is used by nothing else in the kernel. Stopped before it
+    // is set, started last.
     unsafe {
-        super::mmu::write_msr(IA32_PERFEVTSEL0, 0);
-        super::mmu::write_msr(IA32_PMC0, NMI_PRELOAD.load(Ordering::Relaxed));
+        super::mmu::write_msr(control, 0);
+        super::mmu::write_msr(counter, NMI_PRELOAD.load(Ordering::Relaxed));
         super::apic::performance_nmi();
-        if version >= 2 {
-            super::mmu::write_msr(IA32_PERF_GLOBAL_OVF_CTRL, 1);
-            let control = super::mmu::read_msr(IA32_PERF_GLOBAL_CTRL);
-            super::mmu::write_msr(IA32_PERF_GLOBAL_CTRL, control | 1);
+        if global != 0 {
+            super::mmu::write_msr(clear, 1);
+            let now = super::mmu::read_msr(global);
+            super::mmu::write_msr(global, now | 1);
         }
-        super::mmu::write_msr(IA32_PERFEVTSEL0, pmu::CYCLES_EVENT);
+        super::mmu::write_msr(control, NMI_EVENT.load(Ordering::Relaxed));
     }
     armed.store(true, Ordering::Relaxed);
 }
@@ -406,24 +448,25 @@ pub fn nmi_arm_here(cpu: usize) {
 /// `enter` on, the restore's own tables map neither this kernel's IDT
 /// nor its NMI handler, and `cli` does not hold an NMI back - a counter
 /// overflowing while the image is copied (at most 2^31 cycles, about
-/// 0.7 s) would fault on the IDT, then double-fault, and reset the
-/// machine with the hibernated session lost. Interrupts off, on the one
-/// CPU a restore runs on. Nothing if this CPU's counter was never set.
+/// 0.7 s, on Intel; 2 s of them on AMD) would fault on the IDT, then
+/// double-fault, and reset the machine with the hibernated session lost.
+/// Interrupts off, on the one CPU a restore runs on. Nothing if this
+/// CPU's counter was never set.
 pub fn nmi_off_here(cpu: usize) {
-    let version = NMI_VERSION.load(Ordering::Acquire);
     let Some(armed) = NMI_ARMED.get(cpu) else { return };
-    if version == 0 || !armed.load(Ordering::Relaxed) {
+    if !NMI_PLANNED.load(Ordering::Acquire) || !armed.load(Ordering::Relaxed) {
         return;
     }
+    let (global, clear) = (NMI_GLOBAL_CONTROL.load(Ordering::Relaxed), NMI_GLOBAL_CLEAR.load(Ordering::Relaxed));
     // SAFETY: the counter MSRs and the APIC entry `nmi_arm_here` set on
-    // this CPU (CPUID leaf 0xA said they are there); stopped first, so
-    // no overflow can come while the entry is being masked.
+    // this CPU; stopped first, so no overflow can come while the entry is
+    // being masked.
     unsafe {
-        super::mmu::write_msr(IA32_PERFEVTSEL0, 0);
-        if version >= 2 {
-            let control = super::mmu::read_msr(IA32_PERF_GLOBAL_CTRL);
-            super::mmu::write_msr(IA32_PERF_GLOBAL_CTRL, control & !1);
-            super::mmu::write_msr(IA32_PERF_GLOBAL_OVF_CTRL, 1);
+        super::mmu::write_msr(NMI_CONTROL.load(Ordering::Relaxed), 0);
+        if global != 0 {
+            let now = super::mmu::read_msr(global);
+            super::mmu::write_msr(global, now & !1);
+            super::mmu::write_msr(clear, 1);
         }
     }
     super::apic::performance_masked();
@@ -460,18 +503,19 @@ pub fn nmi_counter(cpu: usize) -> bool {
     if !NMI_ARMED.get(cpu).is_some_and(|armed| armed.load(Ordering::Relaxed)) {
         return false;
     }
-    let width = NMI_WIDTH.load(Ordering::Relaxed);
+    let counter = NMI_COUNTER.load(Ordering::Relaxed);
     // SAFETY: this CPU's counter, set by `nmi_arm_here` (as there).
-    let value = unsafe { super::mmu::read_msr(IA32_PMC0) };
-    if !pmu::overflowed(value, width) {
+    let value = unsafe { super::mmu::read_msr(counter) };
+    if !pmu::overflowed(value, NMI_WIDTH.load(Ordering::Relaxed)) {
         return false;
     }
+    let clear = NMI_GLOBAL_CLEAR.load(Ordering::Relaxed);
     // SAFETY: as in `nmi_arm_here`. Set again before the entry is
     // unmasked, so the next NMI is a whole period away.
     unsafe {
-        super::mmu::write_msr(IA32_PMC0, NMI_PRELOAD.load(Ordering::Relaxed));
-        if NMI_VERSION.load(Ordering::Relaxed) >= 2 {
-            super::mmu::write_msr(IA32_PERF_GLOBAL_OVF_CTRL, 1);
+        super::mmu::write_msr(counter, NMI_PRELOAD.load(Ordering::Relaxed));
+        if clear != 0 {
+            super::mmu::write_msr(clear, 1);
         }
     }
     super::apic::performance_nmi();
