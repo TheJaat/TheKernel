@@ -289,7 +289,7 @@ fn heap() {
 /// calibrated separately against the PIT; on AArch64 the CPU's
 /// counter).
 pub fn timer() {
-    use kernel64::tickwindow::{ms_down, ms_up, Bracket, Ran, Rate, RateWindow, TickWindow};
+    use kernel64::tickwindow::{ms_down, ms_up, share_over, share_within, Bracket, Ran, Rate, RateWindow, TickWindow, Wait};
     // The interrupts themselves, not the ticks: the tick count is worked
     // out from the counter (clock.rs), and measuring it with the counter
     // would measure nothing.
@@ -305,21 +305,26 @@ pub fn timer() {
     // the last is held to the old, generous bounds.
     const TIMER_TRIES: usize = 20;
     let limit = tsc_hz * 4 * expected / 1000;
-    // First the timer seen to interrupt at all, by spinning: a timer
-    // never armed fails here, where waiting would wait for ever. Only
-    // the time this CPU ran counts (gaps of a quarter period or more
-    // are the host's: it has stopped one for 31 s). Then one more
-    // waited for, as before; the windows are spun.
+    // First the timer seen to interrupt at all, then once more, by
+    // spinning: a timer never armed fails at the first, and one that
+    // stops after one interrupt at the second, where waiting (`wfi`,
+    // `hlt`) would wait for ever (tick-window-2). Only the time this CPU
+    // ran counts (gaps of a quarter period or more are the host's: it
+    // has stopped one for 31 s), with a backstop in the counter's time
+    // for a CPU that hardly runs at all. The windows are spun too.
     arch::enable_interrupts();
-    let first = interrupts::timer_interrupts();
-    let mut ran = Ran::new(arch::clock(), tsc_hz, interrupts::HZ);
-    while interrupts::timer_interrupts() == first {
-        let run = ran.look(arch::clock());
-        assert!(run < limit, "no timer interrupt came in {} ms that this CPU ran with interrupts on", ms_down(run, tsc_hz));
-        core::hint::spin_loop();
+    for which in ["first", "second"] {
+        let seen = interrupts::timer_interrupts();
+        let mut ran = Ran::new(arch::clock(), tsc_hz, interrupts::HZ);
+        while interrupts::timer_interrupts() == seen {
+            match ran.wait(arch::clock(), limit) {
+                Wait::Going => core::hint::spin_loop(),
+                Wait::Ran => panic!("no {which} timer interrupt came in {} ms that this CPU ran with interrupts on", ms_down(ran.ran, tsc_hz)),
+                Wait::Backstop => panic!("no {which} timer interrupt came: {}", ran.backstop_said()),
+            }
+        }
     }
-    arch::wait_for_interrupt();
-    let (mut tries, mut longest_stop) = (0, 0);
+    let (mut tries, mut stopped_windows, mut delayed_windows, mut longest_stop) = (0, 0, 0, 0);
     let (window, start, end) = loop {
         tries += 1;
         let mut start = None;
@@ -351,17 +356,43 @@ pub fn timer() {
             ),
             // Said once, after: a line printed now would be written out
             // by the next windows' tick handlers, and spoil them too.
-            Rate::Stopped if tries < TIMER_TRIES => longest_stop = longest_stop.max(window.longest_gap),
-            Rate::Stopped => {
+            // Held back (tick-window-2): an interrupt came late with the
+            // CPU running - TCG's APIC timer is delivered by QEMU's main
+            // loop - and the other spacings kept the rate.
+            rate @ (Rate::Stopped | Rate::Delayed) if tries < TIMER_TRIES => {
+                if rate == Rate::Stopped {
+                    stopped_windows += 1;
+                    longest_stop = longest_stop.max(window.longest_gap);
+                } else {
+                    delayed_windows += 1;
+                }
+            }
+            rate @ (Rate::Stopped | Rate::Delayed) => {
+                if rate == Rate::Stopped {
+                    stopped_windows += 1;
+                } else {
+                    delayed_windows += 1;
+                }
                 let rate_ok = window.interrupts >= 10 && ms >= expected / 2 && ms <= expected * 3;
-                assert!(rate_ok, "{} timer interrupts in {ms} ms, expected 10 in {expected}: the host stopped this CPU in each of {tries} tries", window.interrupts);
-                kprintln!("[selftest] timer: this CPU was stopped in each of {tries} windows; the last held to {}-{} ms", expected / 2, expected * 3);
+                assert!(
+                    rate_ok,
+                    "{} timer interrupts in {ms} ms, expected 10 in {expected}: in each of {tries} tries the host stopped this CPU ({stopped_windows}) or held an interrupt back ({delayed_windows})",
+                    window.interrupts
+                );
+                kprintln!(
+                    "[selftest] timer: in each of {tries} windows the host stopped this CPU ({stopped_windows}) or held an interrupt back ({delayed_windows}); the last held to {}-{} ms",
+                    expected / 2,
+                    expected * 3
+                );
                 break (window, start, end);
             }
         }
     };
-    if tries > 1 && tries < TIMER_TRIES {
-        kprintln!("[selftest] timer: {} windows set aside: the host stopped this CPU in them, for up to {} ms (a busy host)", tries - 1, ms_up(longest_stop, tsc_hz));
+    if stopped_windows > 0 && tries < TIMER_TRIES {
+        kprintln!("[selftest] timer: {stopped_windows} windows set aside: the host stopped this CPU in them, for up to {} ms (a busy host)", ms_up(longest_stop, tsc_hz));
+    }
+    if delayed_windows > 0 && tries < TIMER_TRIES {
+        kprintln!("[selftest] timer: {delayed_windows} windows set aside: an interrupt in each came over 1.5 periods late while this CPU ran (a busy host delivering them)");
     }
     let ms = ms_down(window.steps, tsc_hz);
     // And the clock: the ticks it counted across the window, held to the
@@ -371,7 +402,11 @@ pub fn timer() {
     // reading to after the second: a stop between a reading and its
     // timing could fail a true count.
     let (Some((start_ticks, start)), Some((ticks, end))) = (start, end) else {
-        panic!("the timer self-test's window had no tick readings ({} interrupts)", window.interrupts);
+        panic!(
+            "the timer self-test's window has no tick reading at its {}: {} interrupts came after the line-up, not 10",
+            if start.is_none() { "start" } else { "end" },
+            window.interrupts
+        );
     };
     let counted = ticks - start_ticks;
     let allowed = TickWindow::new(start, end, tsc_hz, interrupts::HZ, !crate::clock::started());
@@ -444,39 +479,61 @@ pub fn timer() {
         kprintln!("[selftest] interrupt time: not timed - the clock has not started (irq-time-1)");
         return;
     }
-    // Waited for by this CPU's own time (tick-window-1, `tickwindow::Ran`),
-    // and the share judged only from a window the host did not stop this
-    // CPU in: a stop inside a handler is counted as the handler's time,
-    // and could make it most of the window. Up to IRQ_TRIES windows; if
-    // the host stopped every one, the share is said and not judged.
+    // Waited for by this CPU's own time (tick-window-1, `tickwindow::Ran`,
+    // with its backstop). A stop inside a handler is counted as the
+    // handler's time, and could make it most of the window; so the share
+    // is judged with the time the CPU was away (gaps of a quarter period
+    // or more) taken out of both sides, which no stop can fail
+    // (tick-window-2, `tickwindow::share_within`). Up to IRQ_TRIES
+    // windows, for one the host did not stop at all. If it stopped every
+    // one: a handler slow enough to be away a quarter period at a time is
+    // taken out with the host, so the share as measured is held too, and
+    // fails only if it is over three quarters in every window - a stop
+    // inside a handler, large enough for that, is not in IRQ_TRIES
+    // windows in a row; a handler that slow, or a clock left open, is.
     const IRQ_TRIES: usize = 10;
     let irq = &interrupts::IRQ_TIME[arch::cpu()];
     let counted = |now: u64| irq.total() + irq.pending(now);
     let half_second = tsc_hz / 2;
-    let mut tries = 0;
-    let (came, spent, elapsed, judged) = loop {
+    let ns = |steps: u64| u64::try_from(u128::from(steps) * 1_000_000_000 / u128::from(tsc_hz)).unwrap_or(u64::MAX);
+    let (mut tries, mut over_every_time) = (0, true);
+    let (came, spent, elapsed, every_one_stopped) = loop {
         tries += 1;
         let start = crate::clock::monotonic();
         let (before, interrupts_before) = (counted(start), interrupts::timer_interrupts());
         let mut ran = Ran::new(arch::clock(), tsc_hz, interrupts::HZ);
-        while interrupts::timer_interrupts() - interrupts_before < 5 && ran.look(arch::clock()) < half_second {
+        let mut waited = Wait::Going;
+        while interrupts::timer_interrupts() - interrupts_before < 5 && waited == Wait::Going {
+            waited = ran.wait(arch::clock(), half_second);
             core::hint::spin_loop();
         }
         let now = crate::clock::monotonic();
         let (came, spent, elapsed) = (interrupts::timer_interrupts() - interrupts_before, counted(now) - before, now - start);
+        assert!(waited != Wait::Backstop || came >= 5, "interrupt time: only {came} timer interrupts: {}", ran.backstop_said());
         assert!(came >= 5, "interrupt time: only {came} timer interrupts in {} ms that this CPU ran", ms_down(ran.ran, tsc_hz));
+        let away = ns(ran.away);
+        assert!(
+            share_within(spent, elapsed, away),
+            "interrupt time: {} us of {} us counted as in handlers, {} us of it with this CPU away - a clock left open",
+            spent / 1000,
+            elapsed / 1000,
+            away / 1000
+        );
         if !ran.stopped() {
-            break (came, spent, elapsed, true);
-        }
-        if tries == IRQ_TRIES {
             break (came, spent, elapsed, false);
+        }
+        over_every_time &= share_over(spent, elapsed);
+        if tries == IRQ_TRIES {
+            break (came, spent, elapsed, true);
         }
     };
     assert!(spent > 0, "interrupt time: {came} timer interrupts, and no time counted in their handlers");
-    if judged {
-        assert!(spent < elapsed / 4 * 3, "interrupt time: {} us of {} us counted as in handlers - a clock left open", spent / 1000, elapsed / 1000);
-    } else {
-        kprintln!("[selftest] interrupt time: the host stopped this CPU in each of {IRQ_TRIES} windows - the handlers' share not judged");
+    if every_one_stopped {
+        assert!(
+            !over_every_time,
+            "interrupt time: the handlers took over three quarters of each of {IRQ_TRIES} windows, this CPU away a quarter period at a time in each - a handler that slow, or a clock left open"
+        );
+        kprintln!("[selftest] interrupt time: this CPU was away a quarter period or more in each of {IRQ_TRIES} windows - the handlers' share judged with that time out");
     }
     kprintln!("[selftest] interrupt time: {came} timer interrupts in {} us, {} us in their handlers - the CPU's, not the thread's (irq-time-1)", elapsed / 1000, spent / 1000);
 
@@ -493,9 +550,12 @@ pub fn timer() {
     let (total_before, split_before) = sample();
     let timer_before = interrupts::timer_interrupts();
     let mut ran = Ran::new(arch::clock(), tsc_hz, interrupts::HZ);
-    while interrupts::timer_interrupts() - timer_before < 3 && ran.look(arch::clock()) < half_second {
+    let mut waited = Wait::Going;
+    while interrupts::timer_interrupts() - timer_before < 3 && waited == Wait::Going {
+        waited = ran.wait(arch::clock(), half_second);
         core::hint::spin_loop();
     }
+    assert!(waited != Wait::Backstop, "interrupt time by kind: {} of 3 timer interrupts came: {}", interrupts::timer_interrupts() - timer_before, ran.backstop_said());
     let (total_after, split_after) = sample();
     let grew: [u64; kernel64::irqtime::Source::COUNT] = core::array::from_fn(|i| split_after[i] - split_before[i]);
     let timer = grew[kernel64::irqtime::Source::Timer as usize];
@@ -568,10 +628,15 @@ pub fn threads() {
         threads::spawn("spinner", move || {
             // Two seconds of its own time (tick-window-1): a host that
             // stops the machine for longer is not a missing preemption.
+            // With the backstop (tick-window-2): a thread that hardly
+            // runs at all is said, not spun on for ever.
             let mut ran = kernel64::tickwindow::Ran::new(arch::clock(), arch::clock_hz(), interrupts::HZ);
             while !stop.load(Ordering::Relaxed) {
-                assert!(ran.look(arch::clock()) < 2 * arch::clock_hz(), "the spinning thread was never preempted");
-                core::hint::spin_loop();
+                match ran.wait(arch::clock(), 2 * arch::clock_hz()) {
+                    kernel64::tickwindow::Wait::Going => core::hint::spin_loop(),
+                    kernel64::tickwindow::Wait::Ran => panic!("the spinning thread was never preempted"),
+                    kernel64::tickwindow::Wait::Backstop => panic!("the spinning thread was not let go: {}", ran.backstop_said()),
+                }
             }
         })
     };

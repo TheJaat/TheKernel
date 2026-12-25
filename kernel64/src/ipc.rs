@@ -3655,8 +3655,32 @@ impl Port {
         Some((binding.end.upgrade()?, binding.handle))
     }
 
-    /// Up to `capacity` keys whose channels are ready now, each disarmed.
-    fn take(&self, capacity: usize) -> Vec<u64> {
+    /// `handout` of `key` given back: its waiter could not be told of it
+    /// (the words for it not writable after all). Armed again, and
+    /// queued if its end is ready - only if that hand-out is still the
+    /// key's last and it was not armed since (`portkeys::Keys::give_back`):
+    /// otherwise the key would stay disarmed with nobody holding it, until
+    /// bound again (tick-window-2).
+    fn give_back(&self, key: u64, handout: kernel64::portkeys::Handout) {
+        let (end, what) = {
+            let mut state = self.state.lock();
+            if !state.give_back(key, handout) {
+                return;
+            }
+            let Some(binding) = state.get(key) else { return };
+            (binding.end.clone(), binding.what)
+        };
+        // Closed meanwhile: `take` lets the binding go at its next pop.
+        let Some(end) = end.upgrade() else { return };
+        let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
+        if ready {
+            self.post(key);
+        }
+    }
+
+    /// Up to `capacity` keys whose channels are ready now, each disarmed,
+    /// with its hand-out (for `give_back`).
+    fn take(&self, capacity: usize) -> Vec<(u64, kernel64::portkeys::Handout)> {
         let mut taken = Vec::new();
         loop {
             // A key at a time: its channel is asked without the port's
@@ -3688,8 +3712,8 @@ impl Port {
             // (a post meanwhile queued it again) and it is still bound
             // so: one key, one waiter (reply-match-1).
             let still = |binding: &Binding| core::ptr::eq(binding.end.as_ptr(), at) && binding.what == what;
-            if self.state.lock().claim(key, still) {
-                taken.push(key);
+            if let Some(handout) = self.state.lock().claim(key, still) {
+                taken.push((key, handout));
             }
         }
         taken
@@ -3890,9 +3914,9 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
     }
     // The wait: port_wait's, for one key.
     let deadline = (words[word::DEADLINE] != abi::wait::FOREVER).then_some(words[word::DEADLINE]);
-    let key = loop {
-        if let Some(&key) = waits_on.take(1).first() {
-            break key;
+    let (key, handout) = loop {
+        if let Some(&taken) = waits_on.take(1).first() {
+            break taken;
         }
         match wait_until(&[&waits_on.waiters], deadline, || !waits_on.has_pending()) {
             crate::threads::Waited::Done => {}
@@ -3900,11 +3924,17 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
             crate::threads::Waited::TimedOut => return Err(Error::TimedOut),
         }
     };
+    // A word that cannot be written after all (unmapped by another
+    // thread since the check) fails the call, and the key goes back,
+    // armed as it was: nobody was told of it (tick-window-2).
+    let told = |index: usize, bytes: &[u8]| {
+        process::copy_to_user(at(index), bytes).inspect_err(|_| waits_on.give_back(key, handout))
+    };
     // The key and "key only", together (KEY and FLAGS are neighbours).
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&key.to_le_bytes());
     out[8..].copy_from_slice(&word::KEY_ONLY.to_le_bytes());
-    process::copy_to_user(at(word::KEY), &out)?;
+    told(word::KEY, &out)?;
     // The take: only through the handle the key was bound with, if it is
     // still that end here, with RECEIVE.
     let Some((bound, handle)) = waits_on.bound_ready(key) else { return Ok(0) };
@@ -3916,7 +3946,7 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
     let end = Arc::clone(&bound);
     // "Taken" first: once the message is out of the channel nothing may
     // fail between it and the program's knowing.
-    process::copy_to_user(at(word::FLAGS), &word::TAKEN.to_le_bytes())?;
+    told(word::FLAGS, &word::TAKEN.to_le_bytes())?;
     let [buffer, capacity, handles, handle_capacity] = [0, 1, 2, 3].map(|n| words[word::RECEIVE + n]);
     // No wait: the deadline is now. Whatever stops the take - nothing
     // there after all, a closed peer, a buffer too small, too little room
@@ -3931,11 +3961,11 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
         // wait took it, so that what the program never heard of is not
         // lost with it.
         kernel64::portreply::AfterTake::Interrupted => {
-            let _ = waits_on.arm_bound(key, bound, abi::wait::READY);
+            waits_on.give_back(key, handout);
             Err(Error::Interrupted)
         }
         kernel64::portreply::AfterTake::KeyOnly => {
-            process::copy_to_user(at(word::FLAGS), &word::KEY_ONLY.to_le_bytes())?;
+            told(word::FLAGS, &word::KEY_ONLY.to_le_bytes())?;
             Ok(0)
         }
     }
@@ -3952,8 +3982,16 @@ pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Resul
     loop {
         let taken = port.take(capacity as usize);
         if !taken.is_empty() {
-            let bytes: Vec<u8> = taken.iter().flat_map(|k| k.to_le_bytes()).collect();
-            process::copy_to_user(keys, &bytes)?;
+            let bytes: Vec<u8> = taken.iter().flat_map(|(key, _)| key.to_le_bytes()).collect();
+            // Not writable after all (unmapped by another thread since
+            // the check): the call fails and every key goes back, armed
+            // as it was - nobody was told of them (tick-window-2).
+            if let Err(error) = process::copy_to_user(keys, &bytes) {
+                for &(key, handout) in &taken {
+                    port.give_back(key, handout);
+                }
+                return Err(error);
+            }
             return Ok(taken.len() as u64);
         }
         match wait_until(&[&port.waiters], deadline, || !port.has_pending()) {

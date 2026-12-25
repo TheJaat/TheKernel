@@ -382,20 +382,6 @@ pub fn halt_masked() {
     unsafe { asm!("wfi", options(nostack, preserves_flags)) };
 }
 
-/// Lets interrupts in and sleeps until one is pending; it is taken at
-/// once on waking.
-///
-/// An interrupt that arrives between the two instructions is taken
-/// there, and `wfi` then sleeps until the next. Not for the idle loop:
-/// whatever that interrupt did after the loop last looked would wait
-/// for the next one - and with the ticks stopped (K72) there may be
-/// none (K?-cpu2-idle). The idle loop uses `halt_masked`.
-pub fn wait_for_interrupt() {
-    // SAFETY: clears the I mask bit, as `enable_interrupts` does; wfi
-    // touches no memory and changes no register.
-    unsafe { asm!("msr daifclr, #2", "wfi", options(nomem, nostack, preserves_flags)) };
-}
-
 /// What `init_interrupts` set up, for the kernel to say.
 pub struct Interrupts {
     pub version: u8,

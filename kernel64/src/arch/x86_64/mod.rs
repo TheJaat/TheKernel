@@ -157,14 +157,6 @@ pub fn enable_interrupts() {
     unsafe { asm!("sti", options(nomem, nostack)) };
 }
 
-/// Enables interrupts and sleeps until one arrives. `sti` takes effect
-/// only after the NEXT instruction, so no interrupt can slip in between
-/// the two and leave `hlt` waiting for a second one.
-pub fn wait_for_interrupt() {
-    // SAFETY: as for enable_interrupts.
-    unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
-}
-
 /// The idle loop's halt (`Scheduler::idle_round`), called with
 /// interrupts masked: the same `sti; hlt`, so one already pending is
 /// taken in the halt, which then ends. Not `nomem`: whatever the idle

@@ -352,7 +352,12 @@ pub fn fpu() {
                     assert!(got == mine, "thread {me}'s FP registers changed across a switch: {:?} became {:?}", (mine.v[0], mine.control), (got.v[0], got.control));
                     seen[me].fetch_add(1, Ordering::SeqCst);
                 }
-                assert!(ran.look(arch::clock()) < 5 * arch::clock_hz(), "the FP threads were not switched {SWITCHES} times in 5 s: {:?}", (seen[0].load(Ordering::SeqCst), seen[1].load(Ordering::SeqCst)));
+                // With the backstop (tick-window-2): a thread that hardly
+                // runs at all is said, not spun on for ever.
+                let waited = ran.wait(arch::clock(), 5 * arch::clock_hz());
+                let switched = || (seen[0].load(Ordering::SeqCst), seen[1].load(Ordering::SeqCst));
+                assert!(waited != kernel64::tickwindow::Wait::Ran, "the FP threads were not switched {SWITCHES} times in 5 s: {:?}", switched());
+                assert!(waited != kernel64::tickwindow::Wait::Backstop, "the FP threads were not switched {SWITCHES} times: {:?}; {}", switched(), ran.backstop_said());
                 core::hint::spin_loop();
             }
             assert!(store() == mine, "thread {me}'s FP registers changed at the end");

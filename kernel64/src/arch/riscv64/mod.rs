@@ -304,12 +304,6 @@ pub fn halt_masked() {
     unsafe { asm!("wfi", options(nostack, preserves_flags)) };
 }
 
-/// Lets interrupts in and sleeps until one is pending.
-pub fn wait_for_interrupt() {
-    // SAFETY: sets SIE, as `enable_interrupts`; wfi only waits.
-    unsafe { asm!("csrsi sstatus, 2", "wfi", options(nomem, nostack, preserves_flags)) };
-}
-
 /// What `init_interrupts` set up, for the kernel to say.
 pub struct Interrupts {
     pub lines: u32,

@@ -284,13 +284,6 @@ pub fn halt_masked() {
     unsafe { asm!("idle 0", options(nostack, preserves_flags)) };
 }
 
-/// Lets interrupts in and sleeps until one is pending.
-pub fn wait_for_interrupt() {
-    enable_interrupts();
-    // SAFETY: idle only waits.
-    unsafe { asm!("idle 0", options(nomem, nostack, preserves_flags)) };
-}
-
 /// What `init_interrupts` set up, for the kernel to say.
 pub struct Interrupts {
     pub timer_hz: u64,
