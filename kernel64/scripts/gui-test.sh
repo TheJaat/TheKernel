@@ -200,8 +200,11 @@ steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,clo
 # program mapping itself is gone through by the click above, nothing
 # typed). Each line looked for is one not seen before: a `see` takes any
 # earlier line.
-steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:settings,-,chosen,terminal"
-steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:settings,-,chosen,counter esc see:menu,closed"
+# The empty search's list ends "settings" or "settings, Notes" - the
+# notes package's entry (k275-capi-1), if /system/apps was read by
+# then: only the end of the line is looked for.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:,-,chosen,terminal"
+steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:,-,chosen,counter esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -343,6 +346,40 @@ if [ "$ARCH" = x86_64 ]; then
     steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
     steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
 fi
+
+# A C program's window (K275, k275-capi-1): notes, written in C on
+# libtaajui (taaj/ui.h), started from the panel menu - its entry,
+# apps/notes.entry, is the notes package's (the Makefile's put-notes:
+# the program in /bin, its entry in a package in use), so this is also
+# k275-menu-1's path for an installed app's entry: /system/apps read as
+# the menu opens, the search finding "Notes", Enter starting it.
+# Windows open 32 pixels apart after the display's restart (calc at
+# (200, 150)): notes, 520x340, at (264, 214) on the PC (after view),
+# (232, 182) on AArch64; its content 1 right and 23 down. Its first
+# focus is the list of notes; Tab, then "shop" and Enter in the title
+# field make a third note and move to its text; "milk", Enter, "eggs"
+# there. Keypad Enter: "ret" is the script's for a shell line. The
+# sketch, a drawing area at (216, 252) of the content (notes says so,
+# and gui::ui's host test lays the same window out), pressed at
+# (100, 40) of it: marked magenta there. Ctrl+S, which no widget takes,
+# goes to the window's KEY handler: the notes' titles. Two pictures
+# (the frame may follow its log line), then Escape closes it.
+if [ "$ARCH" = aarch64 ]; then NOTES_X=232; NOTES_Y=182; else NOTES_X=264; NOTES_Y=214; fi
+SKETCH_X=$((NOTES_X + 1 + 216))
+SKETCH_Y=$((NOTES_Y + 23 + 252))
+# On the PC, view (above) still holds the terminal's shell, which the
+# menu's start goes through: Escape ends it first.
+[ "$ARCH" = x86_64 ] && steps="$steps esc see:[view],closed"
+steps="$steps ctrl-esc see:menu,opened $(keys 'notes') see:\"notes\":,Notes,-,chosen,Notes ret see:menu:,start,notes see:[notes],window,open"
+steps="$steps tab $(keys 'shop') kp_enter see:[notes],new,note,3:,shop"
+steps="$steps $(keys 'milk') kp_enter $(keys 'eggs') see:[notes],note,3,has,2,lines,and,8,chars"
+# The PC's arrow is in the middle again since the display's crash (go
+# above still counts from where it was before: its first run here
+# clicked at (386, 402), not on the sketch).
+[ "$ARCH" = x86_64 ] && X=512 && Y=384
+go $((SKETCH_X + 100)) $((SKETCH_Y + 40)); steps="$steps $MOVES $(click) see:[notes],sketch,pressed,at,x,100,y,40"
+steps="$steps ctrl-s see:[notes],3,notes:,Welcome,/,Ideas,/,shop see:[notes],kept,3,notes !screendump,$LOG.notes.ppm !screendump,$LOG.notes-b.ppm"
+steps="$steps esc see:[notes],closed"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -554,7 +591,10 @@ said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "th
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
-said '\[display\] menu search "": terminal, counter, calc, fileman, settings - chosen counter' "Down did not choose the next program in the menu (K233)"
+# Notes, the notes package's entry (k275-capi-1), after the system's
+# five - if the menu had read /system/apps by then: a read not answered
+# in a fifth of a second leaves the five until a later opening.
+said '\[display\] menu search "": terminal, counter, calc, fileman, settings(, Notes)? - chosen counter' "Down did not choose the next program in the menu (K233)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
@@ -697,6 +737,35 @@ if back > 30000:
     sys.exit("%d desk pixels still not as before after the wallpaper was taken away" % back)
 ' "$LOG.wall-0.ppm" "$LOG.wall-0b.ppm" "$LOG.wall-1.ppm" "$LOG.wall-1b.ppm" "$LOG.wall-2.ppm" "$LOG.wall-2b.ppm" || fail "the wallpaper was not drawn, or not taken away (K231)"
 fi
+
+# notes, the C program on libtaajui (k275-capi-1): every step said, and
+# the sketch on the screen - the mark where it was pressed (3 pixels up
+# and left of the pointer's tip, clear of the arrow), a bar for the first
+# line ("milk": 4 characters, 32 pixels), the paper away from both.
+said '\[display\] menu: [0-9]+ entries, 1 from /system/apps' "the notes package's menu entry was not read from /system/apps (k275-menu-1, k275-capi-1)"
+said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
+said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
+said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
+said '\[notes\] libtaajui 1\.0' "notes did not start (K275)"
+said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
+said '\[notes\] new note 3: shop' "Enter in notes' title field made no note (K275)"
+said '\[notes\] note 3 has 2 lines and 8 chars' "what was typed did not reach notes' text (K275)"
+said '\[notes\] sketch pressed at x 100 y 40' "the press on notes' sketch did not reach it, in its own place (K275)"
+said '\[notes\] 3 notes: Welcome / Ideas / shop' "Ctrl+S did not reach notes' window (K275)"
+said '\[notes\] kept 3 notes' "notes' timer did not run (K275)"
+said '\[notes\] window closed' "notes' window was not destroyed by Escape (K275)"
+said '\[notes\] closed \(ok\)' "notes did not end cleanly (K275)"
+grep -aq '\[notes\].*FAILED' "$LOG" && fail "notes: $(grep -a '\[notes\].*FAILED' "$LOG" | head -1)"
+grep -aq 'libtaajui panic' "$LOG" && fail "libtaajui panicked: $(grep -a 'libtaajui panic' "$LOG" | head -1)"
+notes_pixels() {
+    python3 -I "$HERE/check-pixels.py" "$1" \
+        "$((SKETCH_X + 97)),$((SKETCH_Y + 37))=FF00FF:the mark where the sketch was pressed" \
+        "$((SKETCH_X + 20)),$((SKETCH_Y + 10))=4CAF50:the bar of the note's first line" \
+        "$((SKETCH_X + 280)),$((SKETCH_Y + 70))=16324F:the sketch's paper"
+}
+notes_pixels "$LOG.notes.ppm" > "$LOG.notes.check" 2>&1 || notes_pixels "$LOG.notes-b.ppm" > "$LOG.notes.check" 2>&1 ||
+    fail "notes' sketch is not on the screen as it drew it (K275): $(cat "$LOG.notes.check")"
+echo "notes: $(grep -ac '\[notes\]' "$LOG") lines, its sketch on the screen as drawn"
 
 # The input method (K234), the software rasteriser's demo (K230) and the
 # reader of local pages (K235), on x86_64 (the state machine is the same
