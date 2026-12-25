@@ -21,8 +21,11 @@ const SLOTS: usize = 4096;
 
 /// The rings, once made; null before (and if there was no memory).
 static TRACE: AtomicPtr<Trace> = AtomicPtr::new(core::ptr::null_mut());
-/// Each CPU's next event number.
-static NEXT: [AtomicU64; kernel64::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; kernel64::smp::MAX_CPUS];
+/// Each CPU's next event number, on a line of its own (k252-wake-2): in
+/// one array, every event written on one CPU took the line from the
+/// others, and `trace -w` measured that as the kernel's own time.
+static NEXT: [kernel64::smp::Padded<AtomicU64>; kernel64::smp::MAX_CPUS] =
+    [const { kernel64::smp::Padded::new(AtomicU64::new(0)) }; kernel64::smp::MAX_CPUS];
 
 /// A trace point: `kind` (abi::trace::kind) happened, with `value`.
 #[inline]

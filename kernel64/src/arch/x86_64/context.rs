@@ -258,6 +258,13 @@ extern "C" {
     static thread_trampoline: u8;
 }
 
+/// How many bytes `switch_context` reads from a stack pointer it loads:
+/// the register block, the word above it and the six registers with the
+/// return address - for `threads` to ask for them early (k252-wake-2).
+pub fn switch_frame_bytes() -> usize {
+    AREA.load(Ordering::Relaxed) as usize + 64 + 8 * 8
+}
+
 /// Saves the current thread's stack pointer to `*save` and resumes the
 /// thread whose stack pointer is `load`. Returns when something switches
 /// back to this thread. `skip` is not used here: the vector registers

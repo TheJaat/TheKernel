@@ -21,7 +21,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use kernel64::smp::MAX_CPUS;
+use kernel64::smp::{Padded, MAX_CPUS};
 
 use kernel64::acpi::Madt;
 
@@ -259,9 +259,14 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
 static TICK_TSC: AtomicU64 = AtomicU64::new(0);
 /// Per CPU: when its next tick is due, and what its timer is set for
 /// now (that tick, or a sleeper's time before it). Only that CPU writes
-/// them, with interrupts off.
-static NEXT_TICK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static ARMED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// them, with interrupts off - on a cache line of their own
+/// (k252-wake-2): in two arrays by CPU, every CPU's tick wrote lines its
+/// neighbours' next switch read (`resume_ticks`).
+struct Timer {
+    next_tick: AtomicU64,
+    armed: AtomicU64,
+}
+static TIMER: [Padded<Timer>; MAX_CPUS] = [const { Padded::new(Timer { next_tick: AtomicU64::new(0), armed: AtomicU64::new(0) }) }; MAX_CPUS];
 
 /// Sets this CPU's timer to interrupt when the time-stamp counter reads
 /// `at` (at once if that is past).
@@ -319,8 +324,8 @@ pub fn rearm_this_cpu() {
 pub fn start_timer_here() {
     let cpu = super::cpu();
     let first = super::tsc() + TICK_TSC.load(Ordering::Relaxed);
-    NEXT_TICK[cpu].store(first, Ordering::Relaxed);
-    ARMED[cpu].store(first, Ordering::Relaxed);
+    TIMER[cpu].next_tick.store(first, Ordering::Relaxed);
+    TIMER[cpu].armed.store(first, Ordering::Relaxed);
     apic::start_timer(TIMER_VECTOR);
     set_timer_at(first);
 }
@@ -330,9 +335,9 @@ pub fn start_timer_here() {
 /// it sooner if one is due before (`timer_wake_by`).
 fn on_timer() {
     let cpu = super::cpu();
-    let (ticks, next) = kernel64::gic::after_interrupt(NEXT_TICK[cpu].load(Ordering::Relaxed), super::tsc(), TICK_TSC.load(Ordering::Relaxed));
-    NEXT_TICK[cpu].store(next, Ordering::Relaxed);
-    ARMED[cpu].store(next, Ordering::Relaxed);
+    let (ticks, next) = kernel64::gic::after_interrupt(TIMER[cpu].next_tick.load(Ordering::Relaxed), super::tsc(), TICK_TSC.load(Ordering::Relaxed));
+    TIMER[cpu].next_tick.store(next, Ordering::Relaxed);
+    TIMER[cpu].armed.store(next, Ordering::Relaxed);
     if next == NO_TICK {
         apic::stop_timer(); // ticks stopped (K72): a sleeper's, no tick
     } else {
@@ -347,7 +352,7 @@ fn on_timer() {
     }
 }
 
-/// No tick is due: a stopped CPU's NEXT_TICK (K72). An interrupt then
+/// No tick is due: a stopped CPU's `next_tick` (K72). An interrupt then
 /// is early - a sleeper's - and counts no tick.
 const NO_TICK: u64 = u64::MAX;
 
@@ -356,8 +361,8 @@ const NO_TICK: u64 = u64::MAX;
 /// A one-shot APIC timer given a count of 0 stops.
 pub fn stop_ticks() {
     let cpu = super::cpu();
-    NEXT_TICK[cpu].store(NO_TICK, Ordering::Relaxed);
-    ARMED[cpu].store(NO_TICK, Ordering::Relaxed);
+    TIMER[cpu].next_tick.store(NO_TICK, Ordering::Relaxed);
+    TIMER[cpu].armed.store(NO_TICK, Ordering::Relaxed);
     apic::stop_timer();
 }
 
@@ -366,7 +371,7 @@ pub fn stop_ticks() {
 /// for; u64::MAX if neither (an idle CPU with no sleeper). For the idle
 /// loop's choice of state (idle-loop-1). With interrupts off.
 pub fn time_to_timer_us() -> u64 {
-    let armed = ARMED[super::cpu()].load(Ordering::Relaxed);
+    let armed = TIMER[super::cpu()].armed.load(Ordering::Relaxed);
     if armed == NO_TICK {
         return u64::MAX;
     }
@@ -379,13 +384,13 @@ pub fn time_to_timer_us() -> u64 {
 /// sooner for a sleeper.
 pub fn resume_ticks() {
     let cpu = super::cpu();
-    if NEXT_TICK[cpu].load(Ordering::Relaxed) != NO_TICK {
+    if TIMER[cpu].next_tick.load(Ordering::Relaxed) != NO_TICK {
         return;
     }
     let next = super::tsc() + TICK_TSC.load(Ordering::Relaxed);
-    NEXT_TICK[cpu].store(next, Ordering::Relaxed);
-    if next < ARMED[cpu].load(Ordering::Relaxed) {
-        ARMED[cpu].store(next, Ordering::Relaxed);
+    TIMER[cpu].next_tick.store(next, Ordering::Relaxed);
+    if next < TIMER[cpu].armed.load(Ordering::Relaxed) {
+        TIMER[cpu].armed.store(next, Ordering::Relaxed);
         set_timer_at(next);
     }
 }
@@ -395,8 +400,8 @@ pub fn resume_ticks() {
 /// interrupts off.
 pub fn timer_wake_by(at: u64) {
     let cpu = super::cpu();
-    if at < ARMED[cpu].load(Ordering::Relaxed) {
-        ARMED[cpu].store(at, Ordering::Relaxed);
+    if at < TIMER[cpu].armed.load(Ordering::Relaxed) {
+        TIMER[cpu].armed.store(at, Ordering::Relaxed);
         set_timer_at(at);
     }
 }

@@ -70,8 +70,8 @@ pub fn user() {
     use core::sync::atomic::Ordering::Relaxed;
     kprintln!(
         "[selftest] spaces: every TLB tag given back; {} switches kept what the TLB held, {} forgot it{}",
-        crate::spaces::KEPT.load(Relaxed),
-        crate::spaces::FORGOT.load(Relaxed),
+        crate::spaces::kept(),
+        crate::spaces::forgot(),
         if crate::arch::mmu::tags_on() { "" } else { " (no PCIDs on this CPU: every switch forgets)" }
     );
     // spawn-6: how many of the page faults so far found a frame zeroed
