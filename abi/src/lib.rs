@@ -1226,7 +1226,11 @@ pub mod image {
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
 /// and the page's offset (u64), little-endian; a STORE then has the
-/// page's bytes.
+/// page's bytes, a FORGET its pages' counts (K291).
+///
+/// Kinds are added, never changed: a pager skips a kind it does not
+/// know (swapd always has), so a newer kernel's messages never trouble
+/// an older pager - it only misses what they tell it.
 pub mod pager {
     /// A page is wanted: answer with MEMORY_SUPPLY.
     pub const FILL: u8 = 1;
@@ -1241,6 +1245,24 @@ pub mod pager {
     /// it. MEMORY_DISCARD of a writable mapping of one drops its pages,
     /// zero again at their next touch. A heap made of swap.
     pub const ZERO: u64 = 2;
+    /// Pages of a SWAP object dropped by MEMORY_DISCARD (K291): the
+    /// pager may forget its copies of them. The header's offset is the
+    /// first page's; then, for each page in order, two bytes (u16,
+    /// little-endian): the number of STOREs of that page the kernel had
+    /// sent when it was discarded, wrapping at 2^16 - the count
+    /// `give_back_word` speaks of. A pager that has read exactly that
+    /// many STOREs of the page holds only bytes from before the discard,
+    /// and drops them; one that has read more holds a later STORE's
+    /// bytes - the page written again after the discard, and sent before
+    /// this message - and keeps them. Never more than FORGET_PAGES_MAX
+    /// pages, so a FORGET is never bigger than a STORE of a 4 KiB page:
+    /// every pager reads it whole. Sent only for a run of pages one of
+    /// which had ever been sent in a STORE; never waited for - a full
+    /// channel drops it, and the copies are forgotten when the pager's
+    /// object goes (swapd: when its session ends).
+    pub const FORGET: u8 = 3;
+    /// The most pages one FORGET names: two bytes each, 4096 bytes.
+    pub const FORGET_PAGES_MAX: usize = 2048;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
     /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
@@ -1261,6 +1283,18 @@ pub mod pager {
         let header = message.get(..HEADER)?;
         let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or([0; 8]));
         Some((header[0], word(1), word(9)))
+    }
+
+    /// A FORGET's (key, first page's offset, the pages' STORE counts in
+    /// order), if `message` is one: at least one page, at most
+    /// FORGET_PAGES_MAX, two bytes each.
+    pub fn forgotten(message: &[u8]) -> Option<(u64, u64, impl Iterator<Item = u16> + '_)> {
+        let (kind, key, offset) = decode(message)?;
+        let counts = &message[HEADER..];
+        if kind != FORGET || counts.is_empty() || counts.len() % 2 != 0 || counts.len() / 2 > FORGET_PAGES_MAX {
+            return None;
+        }
+        Some((key, offset, counts.chunks_exact(2).map(|count| u16::from_le_bytes([count[0], count[1]]))))
     }
 
     /// A message's header.
@@ -7056,6 +7090,32 @@ pub mod net {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_forget_round_trips_and_a_wrong_one_is_none() {
+        // no_std: std asked for by name, as the other tests do.
+        extern crate std;
+        use crate::pager::{encode, forgotten, FORGET, FORGET_PAGES_MAX, HEADER, STORE};
+        let mut message = [0u8; HEADER + 2 * FORGET_PAGES_MAX + 2];
+        message[..HEADER].copy_from_slice(&encode(FORGET, 0x1122_3344_5566_7788, 0x5000));
+        for (i, count) in message[HEADER..].chunks_exact_mut(2).enumerate() {
+            count.copy_from_slice(&((i as u16).wrapping_mul(257)).to_le_bytes());
+        }
+        let (key, offset, counts) = forgotten(&message[..HEADER + 6]).unwrap();
+        assert_eq!((key, offset), (0x1122_3344_5566_7788, 0x5000));
+        assert_eq!(counts.collect::<std::vec::Vec<u16>>(), [0, 257, 514]);
+        // The most pages, and no more: as big as a 4 KiB page's STORE.
+        assert_eq!(forgotten(&message[..HEADER + 2 * FORGET_PAGES_MAX]).unwrap().2.count(), FORGET_PAGES_MAX);
+        assert_eq!(HEADER + 2 * FORGET_PAGES_MAX, HEADER + 4096);
+        assert!(forgotten(&message).is_none(), "one page too many");
+        assert!(forgotten(&message[..HEADER]).is_none(), "no page");
+        assert!(forgotten(&message[..HEADER + 3]).is_none(), "half a count");
+        assert!(forgotten(&message[..HEADER - 1]).is_none(), "no header");
+        message[0] = STORE;
+        assert!(forgotten(&message[..HEADER + 2]).is_none(), "another kind");
+        // An older pager's decode still reads the header, and skips the kind.
+        assert_eq!(crate::pager::decode(&message[..HEADER + 2]).map(|m| m.0), Some(STORE));
+    }
+
     #[test]
     fn a_pci_route_round_trips() {
         use crate::device::{at_root, at_root_of, route, route_of};
