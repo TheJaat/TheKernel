@@ -70,6 +70,9 @@ const WINDOWS: Windows = kernel64::memory::windows::NATIVE;
 /// Where the kernel is linked to run (linker.ld, linker-aarch64.ld).
 pub const KERNEL_WINDOW: u64 = WINDOWS.kernel_window;
 pub const DIRECT_MAP: u64 = WINDOWS.direct_map;
+/// What a physical address gains in the direct map: DIRECT_MAP, less
+/// the RAM's base where the map starts at one (ARMv7-A, k175-armv7-2).
+pub const PHYSICAL_OFFSET: u64 = WINDOWS.physical_offset();
 pub const HEAP_START: u64 = WINDOWS.heap;
 /// Kernel thread stacks, one slot each (see KernelStack).
 pub const STACKS_START: u64 = WINDOWS.stacks;
@@ -93,6 +96,7 @@ const _: () = assert!(
         && HEAP_MAX == 256 * MIB
         && WINDOWS.stacks_size == GIB
         && WINDOWS.low_memory.is_none()
+        && PHYSICAL_OFFSET == DIRECT_MAP
 );
 
 pub static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
@@ -731,8 +735,8 @@ pub fn init(memory: &BootMemory) {
     // and `regions` are dead.
     unsafe {
         mmu::install_kernel_tables(root.as_u64(), nx);
-        set_physical_offset(DIRECT_MAP);
-        tables.set_offset(DIRECT_MAP);
+        set_physical_offset(PHYSICAL_OFFSET);
+        tables.set_offset(PHYSICAL_OFFSET);
         let bitmap = phys_to_virt(PhysAddr::new(bitmap_address)).as_mut_ptr::<u64>();
         frames.relocate(core::slice::from_raw_parts_mut(bitmap, words));
     }

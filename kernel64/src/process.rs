@@ -2229,7 +2229,7 @@ fn load_from(
 
     // SAFETY: frames are reached through the direct map.
     let mut tables = mm::with_memory(|kernel, frames| unsafe {
-        PageTables::new_user(frames, mm::DIRECT_MAP, kernel)
+        PageTables::new_user(frames, mm::PHYSICAL_OFFSET, kernel)
     })
     .ok_or(LoadError::OutOfMemory)?;
     // Its table for user mode, if the kernel keeps its tables from

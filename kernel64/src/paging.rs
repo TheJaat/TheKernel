@@ -187,6 +187,9 @@ mod a64 {
     /// (K205) the low ones are not part of the address (with 64 KiB and
     /// 52-bit addresses, bits 12-15 hold bits 48-51 - not used here).
     pub const ADDRESS_MASK: u64 = 0x0000_FFFF_FFFF_F000 & !(super::PAGE_SIZE - 1);
+    /// ARMv7's long descriptors (LPAE): a 40-bit output address, bits
+    /// 12-39, with 4 KiB pages only.
+    pub const LPAE_ADDRESS_MASK: u64 = 0x0000_00FF_FFFF_F000;
 }
 
 /// Whether RISC-V entries may say what kind of memory a page is (the
@@ -337,6 +340,26 @@ pub enum Format {
     /// With the 2/2 split (K175's decision) the kernel's half is root
     /// entries 2 and 3, from 0x8000_0000.
     X86Pae,
+    /// ARMv7-A with LPAE, the long-descriptor format (K175, k175-armv7-1):
+    /// 32-bit virtual addresses over three levels of 8-byte entries, the
+    /// tree PAE's shape - a first level of 4 (bits 31-30), then 512 and
+    /// 512, a level-2 block of 2 MiB. The entries are AArch64's
+    /// VMSAv8-64 descriptors (the long-descriptor format is their
+    /// origin): VALID and TABLE_OR_PAGE, AttrIndx into MAIR0, AP[2:1],
+    /// SH, AF, nG, PXN at 53, the OS's bits from 55; the output address is
+    /// 40 bits (12-39). One difference: bit 54 is XN, execute-never for
+    /// everyone, where AArch64's (with two privilege levels) is UXN, for
+    /// programs only - so the kernel's code has neither bit, not UXN.
+    ///
+    /// Two roots, as AArch64's (`shares_kernel_root` false): with the
+    /// 2/2 split TTBCR's T0SZ and T1SZ are both 1, so TTBR0 translates
+    /// 0..0x8000_0000 and TTBR1 0x8000_0000 up, each from a first level of
+    /// 2 entries indexed by bit 30. The tree here indexes its root by bits
+    /// 31-30, so a program's tree uses its root's entries 0 and 1 (TTBR0
+    /// at the root) and the kernel's tree entries 2 and 3
+    /// (`kernel_slots`): TTBR1 holds the kernel root's address plus 16,
+    /// where entry 2 is - the 16-byte alignment T1SZ 1 asks for.
+    ArmLpae,
 }
 
 impl Format {
@@ -351,6 +374,8 @@ impl Format {
         Format::LoongArch
     } else if cfg!(target_arch = "x86") {
         Format::X86Pae
+    } else if cfg!(target_arch = "arm") {
+        Format::ArmLpae
     } else {
         Format::X86_64
     };
@@ -387,7 +412,7 @@ impl Format {
     /// Sv48, Sv57; 32 with PAE.
     pub const fn va_bits(self) -> u32 {
         match self {
-            Format::X86Pae => 32,
+            Format::X86Pae | Format::ArmLpae => 32,
             Format::Sv39 => 39,
             Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch => 48,
             Format::X86_64La57 | Format::Sv57 => 57,
@@ -424,7 +449,7 @@ impl Format {
     /// are the sign - the upper half - and not out of range.
     pub const fn limit(self) -> Option<u64> {
         match self {
-            Format::X86Pae => Some(1 << self.va_bits()),
+            Format::X86Pae | Format::ArmLpae => Some(1 << self.va_bits()),
             _ => None,
         }
     }
@@ -458,17 +483,18 @@ impl Format {
     /// PAE's root of 4, entries 2 and 3, from 0x8000_0000 (the 2/2
     /// split). A format with a second root register for the kernel
     /// (`shares_kernel_root` false) has a lower root that is all
-    /// programs'; there the bound stays a full table's half, as it was.
+    /// programs'; there the bound stays a full table's half, as it was -
+    /// but for a 32-bit one (LPAE), whose root is PAE's four entries.
     fn kernel_slots(self) -> core::ops::Range<usize> {
-        let n = if self.shares_kernel_root() { self.root_entries() } else { self.entries() };
+        let n = if self.shares_kernel_root() || self.limit().is_some() { self.root_entries() } else { self.entries() };
         n / 2..n
     }
 
     /// Whether every address space has the kernel's half in its own
-    /// root. Not on AArch64 nor LoongArch: a second root register holds
-    /// the kernel's (TTBR1, PGDH).
+    /// root. Not on AArch64, LoongArch nor ARMv7 with LPAE: a second root
+    /// register holds the kernel's (TTBR1, PGDH, TTBR1).
     fn shares_kernel_root(self) -> bool {
-        !matches!(self, Format::AArch64 | Format::LoongArch)
+        !matches!(self, Format::AArch64 | Format::LoongArch | Format::ArmLpae)
     }
 
     fn is_x86(self) -> bool {
@@ -485,7 +511,7 @@ impl Format {
     fn is_table(self, entry: u64) -> bool {
         match self {
             Format::X86_64 | Format::X86_64La57 | Format::X86Pae => entry & Flags::HUGE.bits() == 0,
-            Format::AArch64 => entry & a64::TABLE_OR_PAGE != 0,
+            Format::AArch64 | Format::ArmLpae => entry & a64::TABLE_OR_PAGE != 0,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => entry & (rv::READ | rv::WRITE | rv::EXECUTE) == 0,
             Format::LoongArch => entry & la::BIG == 0,
         }
@@ -497,6 +523,7 @@ impl Format {
         match self {
             Format::X86_64 | Format::X86_64La57 | Format::X86Pae => entry & ADDRESS_MASK,
             Format::AArch64 => entry & a64::ADDRESS_MASK,
+            Format::ArmLpae => entry & a64::LPAE_ADDRESS_MASK,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => ((entry >> rv::PPN_SHIFT) & rv::PPN_MASK) << 12,
             Format::LoongArch => entry & la::ADDRESS_MASK,
         }
@@ -518,8 +545,9 @@ impl Format {
                 }
                 frame.as_u64() | flags.bits()
             }
-            // An AArch64 table entry restricts nothing unless asked to.
-            Format::AArch64 => frame.as_u64() | a64::VALID | a64::TABLE_OR_PAGE,
+            // An AArch64 table entry restricts nothing unless asked to;
+            // nor an LPAE one (its APTable, XNTable and PXNTable left 0).
+            Format::AArch64 | Format::ArmLpae => frame.as_u64() | a64::VALID | a64::TABLE_OR_PAGE,
             // Nor a RISC-V one: R, W, X clear say "a table", and U must
             // be clear above the leaf.
             Format::Sv39 | Format::Sv48 | Format::Sv57 => (frame.as_u64() >> 12) << rv::PPN_SHIFT | rv::VALID,
@@ -549,7 +577,7 @@ impl Format {
                 let flags = (flags.without(Flags::HUGE) | Flags::PRESENT | huge).bits();
                 phys.as_u64() | (flags & FLAG_MASK)
             }
-            Format::AArch64 => {
+            Format::AArch64 | Format::ArmLpae => {
                 let user = flags.contains(Flags::USER);
                 let mut entry = phys.as_u64() | a64::VALID | a64::ACCESSED;
                 if size == PageSize::Size4K {
@@ -577,10 +605,14 @@ impl Format {
                 // Execution is allowed to at most one side: a page the
                 // kernel may run is never runnable by programs, and the
                 // kernel never runs a program's page.
+                // (ARMv7's bit 54 is XN, for the kernel too: its code
+                // goes without it - programs cannot reach a kernel page.)
                 entry |= if flags.contains(Flags::NO_EXECUTE) {
                     a64::NO_KERNEL_EXECUTE | a64::NO_USER_EXECUTE
                 } else if user {
                     a64::NO_KERNEL_EXECUTE
+                } else if self == Format::ArmLpae {
+                    0
                 } else {
                     a64::NO_USER_EXECUTE
                 };
@@ -659,7 +691,7 @@ impl Format {
     fn flags(self, entry: u64, big: bool) -> Flags {
         match self {
             Format::X86_64 | Format::X86_64La57 | Format::X86Pae => Flags(entry & FLAG_MASK),
-            Format::AArch64 => {
+            Format::AArch64 | Format::ArmLpae => {
                 let user = entry & a64::USER != 0;
                 let mut flags = Flags::PRESENT;
                 if big {
@@ -1807,7 +1839,7 @@ mod tests {
 
     // ---- K162: trees of other shapes ---------------------------------
 
-    const SHAPES: [Format; 8] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::X86Pae];
+    const SHAPES: [Format; 9] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::X86Pae, Format::ArmLpae];
 
     /// An address every 64-bit shape can hold: under 2^38, so below
     /// Sv39's top.
@@ -2102,7 +2134,7 @@ mod tests {
         assert_eq!(PAE.kernel_slots(), 2..4);
         // The 64-bit shapes: a root of 512 (with 4 KiB pages), no limit,
         // the kernel's slots the upper 256, as before.
-        for format in SHAPES.into_iter().filter(|&f| f != PAE) {
+        for format in SHAPES.into_iter().filter(|&f| f.limit().is_none()) {
             assert_eq!((format.root_entries(), format.limit()), (512, None), "{format:?}");
             assert!(format.holds(VirtAddr::new(u64::MAX)));
             assert_eq!(format.kernel_slots(), 256..512, "{format:?}");
@@ -2320,5 +2352,178 @@ mod tests {
         // HUGE in a PDPT entry is reserved: not a walk the CPU would make.
         tables.table(tables.root)[1] = 0x4000_0000 | (Flags::PRESENT | Flags::HUGE).bits();
         assert_eq!(tables.translate(VirtAddr::new(1 << 30)), None);
+    }
+
+    // ---- K175: ARMv7-A with LPAE (k175-armv7-1) ----------------------
+
+    const LPAE: Format = Format::ArmLpae;
+
+    #[test]
+    fn lpae_is_paes_shape_with_a_root_register_for_each_half() {
+        assert_eq!((LPAE.va_bits(), LPAE.levels(), LPAE.index_bits()), (32, 3, 9));
+        assert_eq!((LPAE.root_entries(), LPAE.entries()), (4, 512));
+        assert_eq!((LPAE.covers(1), LPAE.covers(2), LPAE.covers(3)), (PAGE_SIZE, 2 << 20, 1 << 30));
+        assert_eq!(LPAE.limit(), Some(1 << 32));
+        let virt = VirtAddr::new(0xC060_3000);
+        assert_eq!((LPAE.index(virt, 3), LPAE.index(virt, 2), LPAE.index(virt, 1)), (3, 3, 3));
+        let virt = VirtAddr::new(0x7FFF_F000);
+        assert_eq!((LPAE.index(virt, 3), LPAE.index(virt, 2), LPAE.index(virt, 1)), (1, 511, 511));
+        assert!(LPAE.holds(VirtAddr::new(0xFFFF_FFFF)) && !LPAE.holds(VirtAddr::new(1 << 32)));
+        // The kernel's half is the root's entries 2 and 3 - a second root
+        // register's (TTBR1), not copied into programs' roots.
+        assert_eq!(LPAE.kernel_slots(), 2..4);
+        assert!(!LPAE.shares_kernel_root());
+        // TTBR1 points at entry 2: 16 bytes into the kernel's root.
+        assert_eq!(LPAE.kernel_slots().start as u64 * 8, crate::armv7::TTBR1_OFFSET);
+    }
+
+    #[test]
+    fn lpae_entries_are_aarch64s_descriptors() {
+        // The same bits as AArch64's for everything but the kernel's code
+        // (below): every page programs may run or nobody may.
+        let flag_sets = [
+            Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE,
+            Flags::USER | Flags::WRITABLE | Flags::OWNED,
+            Flags::USER | Flags::NO_EXECUTE,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH,
+        ];
+        for flags in flag_sets {
+            let mut bits = Vec::new();
+            for format in [Format::AArch64, LPAE] {
+                let (mut memory, mut tables) = setup_in(16, format);
+                let small = VirtAddr::new(0x1234_5000);
+                let big = VirtAddr::new(0x4000_0000);
+                tables.map(small, PhysAddr::new(0x7000), PageSize::Size4K, flags, &mut memory).unwrap();
+                tables.map(big, PhysAddr::new(0x4000_0000), PageSize::Size2M, flags, &mut memory).unwrap();
+                bits.push((leaf_bits(&tables, small), leaf_bits(&tables, big)));
+            }
+            assert_eq!(bits[0], bits[1], "{flags:?}");
+        }
+        // By the manual's bits (ARM DDI 0406C, B3.6.1-2): a kernel data
+        // page - page, AF, inner shareable, PXN and XN, global, AP 00.
+        let (mut memory, mut tables) = setup_in(16, LPAE);
+        let at = |n: u64| VirtAddr::new(0x8000_0000 + n * PAGE_SIZE);
+        tables.map(at(0), PhysAddr::new(0x7000), PageSize::Size4K, RW | Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, at(0)), 3 << 53 | 0x7000 | 0x703);
+        // Kernel code: neither XN nor PXN - ARMv7's XN (bit 54) is
+        // everyone's, not AArch64's UXN - and read-only (AP[2]).
+        tables.map(at(1), PhysAddr::new(0x8000), PageSize::Size4K, Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, at(1)), 0x8000 | 0x783);
+        let (mut memory64, mut tables64) = setup_in(16, Format::AArch64);
+        tables64.map(at(1), PhysAddr::new(0x8000), PageSize::Size4K, Flags::GLOBAL, &mut memory64).unwrap();
+        assert_eq!(leaf_bits(&tables64, at(1)), 1 << 54 | 0x8000 | 0x783, "AArch64's kernel code has UXN");
+        assert!(!tables.translate(at(1)).unwrap().flags.contains(Flags::NO_EXECUTE), "kernel code reads back executable");
+        // A program's code: AP[1] (user), not global, PXN only.
+        tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(0x9000), PageSize::Size4K, Flags::USER, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, VirtAddr::new(0x40_0000)), 1 << 53 | 0x9000 | 0xFC3);
+        // A device: AttrIndx 1 (MAIR0's second byte).
+        tables.map(at(2), PhysAddr::new(0x0900_0000), PageSize::Size4K, RW | Flags::NO_CACHE | Flags::WRITE_THROUGH, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, at(2)) & 0b111 << 2, 1 << 2);
+        // A 2 MiB block at level 2: bit 1 clear.
+        tables.map(VirtAddr::new(0xC000_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW | Flags::GLOBAL, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, VirtAddr::new(0xC000_0000)), 3 << 53 | 0x4000_0000 | 0x701);
+    }
+
+    #[test]
+    fn lpae_table_entries_restrict_nothing() {
+        let (mut memory, mut tables) = setup_in(16, LPAE);
+        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(0x7000), PageSize::Size4K, owned, &mut memory).unwrap();
+        let root = tables.table(tables.root);
+        // Valid and a table, the address; APTable, XNTable, PXNTable and
+        // NSTable (bits 59-63) clear, at both levels above the page.
+        assert_eq!(root[0] & !LPAE_ADDRESS, 0b11);
+        let directory = tables.table(PhysAddr::new(root[0] & LPAE_ADDRESS));
+        assert_eq!(directory[2] & !LPAE_ADDRESS, 0b11);
+        assert!(root[1..].iter().all(|&e| e == 0));
+    }
+
+    /// The long descriptors' output address: bits 12-39.
+    const LPAE_ADDRESS: u64 = 0x0000_00FF_FFFF_F000;
+
+    #[test]
+    fn lpae_addresses_are_40_bits() {
+        let (mut memory, mut tables) = setup_in(16, LPAE);
+        let virt = VirtAddr::new(0x1000_0000);
+        // The highest frame LPAE can name: kept whole.
+        tables.map(virt, PhysAddr::new(0xFF_FFFF_F000), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(tables.translate(virt.add(0x12)).unwrap().physical, PhysAddr::new(0xFF_FFFF_F012));
+        // Bits 40-47 of a descriptor are not address on ARMv7 (AArch64's
+        // are): an entry with them set reads as the 40-bit address.
+        let (_memory, tables) = setup_in(4, LPAE);
+        let entry = 1 << 44 | 0x5000 | 0b11;
+        assert_eq!(LPAE.address(entry), 0x5000);
+        assert_eq!(Format::AArch64.address(entry), 1 << 44 | 0x5000);
+        drop(tables);
+    }
+
+    #[test]
+    fn lpae_programs_and_the_kernel_have_roots_of_their_own() {
+        let (mut memory, mut kernel) = setup_in(64, LPAE);
+        // Nothing to fill: the kernel's root is never copied.
+        kernel.fill_kernel_slots(&mut memory).unwrap();
+        assert_eq!(memory.used(), 1);
+        let base = memory.base;
+        kernel.map(VirtAddr::new(0x8000_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW, &mut memory).unwrap();
+        kernel.map(VirtAddr::new(0xE000_1000), PhysAddr::new(0x7000), PageSize::Size4K, RW, &mut memory).unwrap();
+        let root = kernel.table(kernel.root);
+        // 0x8000_0000 is TTBR1's first entry (the root's 2), 0xE000_0000
+        // its second (the root's 3).
+        assert!(root[2] & 1 == 1 && root[3] & 1 == 1 && root[0] == 0 && root[1] == 0);
+        let kernel_used = memory.used();
+        // SAFETY: as in setup.
+        let mut user = unsafe { PageTables::new_user(&mut memory, base, &kernel) }.unwrap();
+        assert_eq!(memory.used(), kernel_used + 1, "a program's root, empty");
+        assert!(user.translate(VirtAddr::new(0x8000_0000)).is_none(), "the kernel's half is TTBR1's, not in the program's root");
+        let owned = Flags::USER | Flags::WRITABLE | Flags::OWNED;
+        for virt in [0x40_0000u64, 0x4000_0000, 0x7FFF_F000] {
+            let frame = memory.allocate_frame().unwrap();
+            user.map(VirtAddr::new(virt), frame, PageSize::Size4K, owned, &mut memory).unwrap();
+        }
+        let root = user.table(user.root);
+        assert!(root[0] & 1 == 1 && root[1] & 1 == 1 && root[2] == 0 && root[3] == 0);
+        user.destroy(&mut memory);
+        assert_eq!(memory.used(), kernel_used, "all the program's back, the kernel's kept");
+        assert!(kernel.translate(VirtAddr::new(0xE000_1000)).is_some());
+    }
+
+    #[test]
+    fn lpae_addresses_end_at_4_gib() {
+        let (mut memory, mut tables) = setup_in(16, LPAE);
+        let last = VirtAddr::new(0xFFFF_F000);
+        tables.map(last, PhysAddr::new(0x7000), PageSize::Size4K, RW, &mut memory).unwrap();
+        for alias in [1u64 << 32, 0x1_FFFF_F000, 0xFFFF_FFFF_FFFF_F000] {
+            let alias = VirtAddr::new(alias);
+            assert_eq!(tables.translate(alias), None, "{alias:?}");
+            assert_eq!(tables.map(alias, PhysAddr::new(0x8000), PageSize::Size4K, RW, &mut memory), Err(MapError::OutOfRange));
+        }
+        assert_eq!(tables.next_present(VirtAddr::new(0), VirtAddr::new(u64::MAX)), Some(last));
+        assert_eq!(tables.next_present(last.add(PAGE_SIZE), VirtAddr::new(u64::MAX)), None);
+    }
+
+    #[test]
+    fn lpae_flags_read_back_as_they_were_asked_for() {
+        let (mut memory, mut tables) = setup_in(64, LPAE);
+        let sets = [
+            Flags::GLOBAL,
+            Flags::WRITABLE | Flags::GLOBAL,
+            Flags::NO_EXECUTE | Flags::GLOBAL,
+            Flags::USER,
+            Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH | Flags::GLOBAL,
+        ];
+        for (n, &asked) in sets.iter().enumerate() {
+            let virt = VirtAddr::new(0x1000_0000 + n as u64 * PAGE_SIZE);
+            tables.map(virt, PhysAddr::new(0x9000), PageSize::Size4K, asked, &mut memory).unwrap();
+            let read = tables.translate(virt).unwrap();
+            assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
+        }
+        let big = VirtAddr::new(0x2000_0000);
+        tables.map(big, PhysAddr::new(0x4000_0000), PageSize::Size2M, RW | Flags::GLOBAL, &mut memory).unwrap();
+        let t = tables.translate(big.add(0x1_2345)).unwrap();
+        assert_eq!((t.physical, t.page_size), (PhysAddr::new(0x4001_2345), 2 << 20));
+        assert_eq!(t.flags, RW | Flags::GLOBAL | Flags::PRESENT | Flags::HUGE);
     }
 }

@@ -57,6 +57,20 @@ macro_rules! program {
     };
 }
 
+/// ARMv7-A (K175, k175-armv7-1): every program, from the ARMv7 build's
+/// target directory, built by `make user-armv7` (which `kernel-armv7`
+/// runs first) for Rust's armv7a-none-eabihf.
+#[cfg(target_arch = "arm")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/armv7a-none-eabihf/release/",
+            $name
+        ))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
@@ -253,6 +267,12 @@ pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..
 /// build/c-i686.
 #[cfg(target_arch = "x86")]
 pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-i686/ctls"));
+/// ARMv7's first C program (k175-armv7-2): the same check, of the
+/// thread-locals through TPIDRURO (clang's `mrc p15, 0, rN, c13, c0,
+/// 3`), which the switch loads (arch/arm/context.rs). Built by the
+/// Makefile's `cprogs-armv7` into build/c-armv7.
+#[cfg(target_arch = "arm")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-armv7/ctls"));
 /// AArch64 and RISC-V, so far: the disk driver's test. (The PC's disk
 /// holds the system's files, and is tested by using them.)
 #[cfg(not(target_arch = "x86_64"))]
@@ -316,6 +336,20 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
     ("gs", GS, 0),
+    ("ctls", CTLS, 0),
+];
+
+/// ARMv7-A's first programs (K175, k175-armv7-1): AArch64's checks but
+/// `regs` (not written for ARMv7 yet); and ctls, the first C program
+/// (k175-armv7-2), as RISC-V's and i686's.
+#[cfg(target_arch = "arm")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
     ("ctls", CTLS, 0),
 ];
 
