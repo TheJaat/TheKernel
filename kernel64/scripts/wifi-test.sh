@@ -97,12 +97,34 @@
 # ones; `since wlan started` keeps them. The access point's SA Queries
 # under the keys of the connection lost are said unreadable, not forged.
 #
+# k218-eap-1: an Enterprise network, TheTaaJ-eap on channel 9 (802.1X,
+# EAP-TLS with TLS 1.3; its server's certificates tls/tests/certs' test
+# chain, server name taaj.test; its client CA their root). The CA and
+# the client chain are files the host puts on the disk; the client
+# certificate's Ed25519 key is imported into the ring as wifi.eap.ann and
+# signed with in keyd:
+#
+#   wifi enterprise ... /eap-other-ca.der ...
+#                                          refused: the server's
+#                                          certificate is not signed by
+#                                          the CA pinned
+#   wifi enterprise ... other.test ...     refused: not the server name
+#                                          pinned
+#   wifi enterprise ... (no client cert)   refused by the network: it
+#                                          requires a client certificate
+#   keyring import sign wifi.eap.ann /eap.key
+#   wifi enterprise TheTaaJ-eap ann@taaj.test taaj.test /eap-ca.der
+#     /eap-chain.der wifi.eap.ann          joined: EAP-TLS, the PMK from
+#                                          its MSK, the 4-way handshake;
+#                                          DHCP 192.168.53.20, ping
+#
 #   niccheck stall nic.wlan                wlan made to hang: init's
 #                                          watchdog stops it, another
 #                                          answers
 #
 # Then: neither passphrase is anywhere in the serial log or the system
-# log on the disk, nor in the clear in /var/wifi/networks.
+# log on the disk, nor in the clear in /var/wifi/networks; nor the
+# client certificate's key.
 
 set -u
 ISO_DIR=$1
@@ -118,6 +140,9 @@ WRONG=not-the-passphrase
 CARD=02:54:61:61:4a:01
 # The system ring's passphrase, for this test's disk alone.
 RING=wifi-sim-ring-passphrase
+# The Enterprise network's certificates (k218-eap-1): TLS's test ones.
+CERTS=$ROOT/tls/tests/certs
+EAP="wifi enterprise TheTaaJ-eap ann@taaj.test"
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -154,6 +179,16 @@ printf '%s\n' "$RING" > "$WORK/pass"
 "$TFSTOOL" put "$DISK" wrong.psk "$WORK/wrong.psk" > /dev/null || fail "cannot put the wrong passphrase's file on the disk"
 "$TFSTOOL" put "$DISK" pass "$WORK/pass" > /dev/null || fail "cannot put the ring's passphrase's file on the disk"
 rm -f "$WORK/right.psk" "$WORK/wrong.psk" "$WORK/pass"
+# The Enterprise network's: its CA (DER), another CA, the client's chain
+# (PEM: its certificate, then the intermediate) and its key's seed.
+cat "$CERTS/ed-client.pem" > "$WORK/eap-chain.pem"
+openssl x509 -inform der -in "$CERTS/intermediate.der" >> "$WORK/eap-chain.pem" 2>/dev/null || fail "cannot write the client chain"
+"$TFSTOOL" put "$DISK" eap-ca.der "$CERTS/root.der" > /dev/null || fail "cannot put the Enterprise network's CA on the disk"
+"$TFSTOOL" put "$DISK" eap-other-ca.der "$CERTS/ec-root.der" > /dev/null || fail "cannot put another CA on the disk"
+"$TFSTOOL" put "$DISK" eap-chain.pem "$WORK/eap-chain.pem" > /dev/null || fail "cannot put the client chain on the disk"
+"$TFSTOOL" put "$DISK" eap.key "$CERTS/ed-client.seed" > /dev/null || fail "cannot put the client key on the disk"
+rm -f "$WORK/eap-chain.pem"
+EAP_KEY=$(od -An -tx1 "$CERTS/ed-client.seed" | tr -d ' \n')
 
 KEYS="see~~:this,machine,is see~~:a,simulated,Wi-Fi,card $(keys 'cd bin') ret ~ \
 $(step 'wifi status')\
@@ -204,18 +239,26 @@ $(step 'ping 192.168.51.1 2')\
 $(step 'wifi status')\
 $(keys 'wifi sim forge-beacon TheTaaJ-sim3') ret next~~:did,not,check,under,the,BIGTK \
 $(step 'wifi status')\
+$(keys "$EAP taaj.test /eap-other-ca.der /eap-chain.pem wifi.eap.ann") ret ~~ \
+$(keys "$EAP other.test /eap-ca.der /eap-chain.pem wifi.eap.ann") ret ~~ \
+$(keys "$EAP taaj.test /eap-ca.der") ret ~~ \
+$(step 'keyring import sign wifi.eap.ann /eap.key')$(step 'rm /eap.key')\
+$(keys "$EAP taaj.test /eap-ca.der /eap-chain.pem wifi.eap.ann") ret ~~ next~~:is,192.168.53.20 \
+$(step 'ping 192.168.53.1 2')\
+$(step 'wifi status')\
 $(keys 'niccheck stall nic.wlan') ret next~~:another,answers ~ \
 $(step 'rm /right.psk')$(step 'rm /wrong.psk')"
 
 echo "Booting with wifisim (log: $LOG)..."
 rm -f "$LOG" "$LOG.text"
-DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 360
+DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 420
 tr -d '\r' < "$LOG" > "$LOG.text"
 
 said "^\[wlan\] a simulated Wi-Fi card $CARD \(wifisim\): its access points \"TheTaaJ-sim\" 02:54:61:61:4a:a0 on channel 6, WPA2-Personal, and \"TheTaaJ-sim3\" 02:54:61:61:4a:a3 on channel 11, WPA3-Personal, 802\.11w required; and \"TheTaaJ-open\" 02:54:61:61:4a:a1 on channel 1, open \(not encrypted\)" "wlan did not say its simulated card and access points"
+said '^\[wlan\] and "TheTaaJ-eap" 02:54:61:61:4a:a5 on channel 9, WPA2/WPA3-Enterprise \(EAP-TLS\): its server taaj\.test' "wlan did not say its Enterprise access point"
 said "^\[net\] a Wi-Fi station $CARD - its link is down" "the network service did not take the Wi-Fi station as a card"
 said '^not connected' "wifi status did not say not connected before a join"
-said '^3 networks found' "the scan did not find three networks"
+said '^4 networks found' "the scan did not find four networks"
 said '^TheTaaJ-open +02:54:61:61:4a:a1  channel  1   -54 dBm  open  NOT ENCRYPTED: anyone nearby can read what is sent' "the scan did not show TheTaaJ-open as open and not encrypted"
 said '^TheTaaJ-sim +02:54:61:61:4a:a0  channel  6   -42 dBm  WPA2-Personal' "the scan did not show TheTaaJ-sim on channel 6, WPA2-Personal"
 said '^TheTaaJ-sim3 +02:54:61:61:4a:a3  channel 11   -48 dBm  WPA3-Personal' "the scan did not show TheTaaJ-sim3 on channel 11, WPA3-Personal"
@@ -290,7 +333,7 @@ said '^2 sent to 192\.168\.52\.1, 2 answered' "pings through the open network we
 # back with the PMKSA cached.
 said '^\[wlan\] and a second access point of "TheTaaJ-sim3" 02:54:61:61:4a:a4 on channel 3 \(the same network behind it, for roaming\): out of range' "wlan did not say the second access point of TheTaaJ-sim3"
 said '\[wlan\] simulated: 02:54:61:61:4a:a4 heard at -45 dBm' "wifi sim signal did not bring the second access point in"
-said '^4 networks found' "a scan while connected did not find four networks"
+said '^5 networks found' "a scan while connected did not find five networks"
 [ "$(grep -acE '^TheTaaJ-sim3 +02:54:61:61:4a:a4  channel  3   -45 dBm  WPA3-Personal' "$LOG.text")" -ge 1 ] || fail "the scan while connected did not list the second access point"
 said "\[wlan\] TheTaaJ-sim3's access point is heard at -[0-9]+ dBm: scanning for a stronger one of it, connected" "wlan did not scan by itself when the access point weakened"
 said '\[wlan\] roaming from 02:54:61:61:4a:a3 \(-[0-9]+ dBm\) to 02:54:61:61:4a:a4 on channel 3 \(-45 dBm\)' "wlan did not roam to the stronger access point"
@@ -313,6 +356,23 @@ said '^beacons: 1 forged or replayed dropped' "wifi status did not count the for
 said '^since wlan started: [0-9]+ frames sent and [0-9]+ received under CCMP, [0-9]+ dropped; 1 management frames and 0 beacons forged or replayed dropped, 1 SA queries' "wifi status did not keep the totals since wlan started"
 said '\[wlan\] [0-9]+ protected management frames? from the access point could not be read: no keys with it yet' "wlan did not say the access point's SA Queries under the old keys were unreadable"
 said '\[wlan\] the join asked failed: TheTaaJ-sim, the network left, will be joined again' "a failed hand join did not go back to the network it left"
+# k218-eap-1: the Enterprise network - refused for the wrong CA, the
+# wrong server name and no client certificate, each said; joined with
+# the certificate, its key in keyd; DHCP and pings through it.
+said '^TheTaaJ-eap +02:54:61:61:4a:a5  channel  9  +-[0-9]+ dBm  WPA2-Enterprise' "the scan did not show TheTaaJ-eap, WPA2-Enterprise"
+said '^\[wlan\] joining TheTaaJ-eap, an Enterprise network \(EAP-TLS\) as ann@taaj\.test, its server taaj\.test pinned' "wlan did not say it joins the Enterprise network"
+said '^wifi: refused: the network.s server certificate is not signed by the CA pinned for it' "a server certificate of another CA was not refused"
+said '^wifi: refused: the network.s server certificate is not for the server name pinned for it' "a server certificate for another name was not refused"
+said '^wifi: the network requires a client certificate, and none it takes was given' "a join without a client certificate was not refused clearly"
+said '^keyring: imported wifi\.eap\.ann, a sign key, from /eap\.key' "the client certificate's key was not imported"
+said '^connected: TheTaaJ-eap ' "the Enterprise network was not joined with the client certificate"
+said '^\[wlan\] joined TheTaaJ-eap \(02:54:61:61:4a:a5\) on channel 9, WPA2-Enterprise: the link is up' "wlan did not say it joined the Enterprise network"
+said "^\[net\] the Wi-Fi station $CARD is 192\.168\.53\.20/24" "DHCP over the Enterprise network gave no address"
+said '^2 sent to 192\.168\.53\.1, 2 answered' "pings through the Enterprise network were not answered"
+[ "$(grep -ac '^\[wlan\] joined TheTaaJ-eap ' "$LOG.text")" -eq 1 ] || fail "an Enterprise join that should have been refused connected"
+# The key is opened only to sign, once the server is the one pinned:
+# never for the server of another CA or name.
+[ "$(grep -ac "^\[wlan\] the client certificate's key wifi\.eap\.ann could not be used: no key by that name" "$LOG.text")" -eq 0 ] || fail "the client certificate's key was asked for a server not pinned"
 # Init's watchdog: wlan made to hang is stopped and started again.
 said '\[niccheck\] stall: the driver was stopped, and another answers' "init's watchdog did not replace a hung wlan"
 [ "$(grep -ac '^\[wlan\] a simulated Wi-Fi card' "$LOG.text")" -ge 3 ] || fail "wlan was not started again after it hung"
@@ -324,6 +384,8 @@ said '^\[net\] this machine is 10\.0\.2\.15/24' "the wired card lost its address
 grep -aq -e "$RIGHT" -e "$WRONG" -e "$RING" "$LOG.text" && fail "a passphrase is in the serial log"
 "$TFSTOOL" get "$DISK" var/log/system.log > "$WORK/system.log" 2>/dev/null || fail "no system log on the disk"
 grep -aq -e "$RIGHT" -e "$WRONG" -e "$RING" "$WORK/system.log" && fail "a passphrase is in the system log"
+grep -aiq -e "$EAP_KEY" "$LOG.text" "$WORK/system.log" && fail "the client certificate's key is in a log"
+"$TFSTOOL" get "$DISK" eap.key > /dev/null 2>&1 && fail "the client key's file was not removed"
 "$TFSTOOL" get "$DISK" right.psk > /dev/null 2>&1 && fail "the passphrase's file was not removed"
 "$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the ring's passphrase's file was not removed"
 # The table on the disk: sealed - neither the passphrase nor the table's
@@ -334,5 +396,5 @@ grep -aq -e "$RIGHT" -e "TWN" -e "TheTaaJ-sim3" "$WORK/networks" && fail "/var/w
 "$TFSTOOL" get "$DISK" var/wifi/networks.new > /dev/null 2>&1 && fail "/var/wifi/networks.new was left"
 rm -rf "$WORK"
 
-grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^[23] sent\|^tcpsend: |\|^management\|^\[niccheck\]' "$LOG.text"
-echo "wifi-test: scanned three networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; counters per connection; a failed hand join back to the network left; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
+grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^keyring: imported\|^[23] sent\|^tcpsend: |\|^management\|^\[niccheck\]' "$LOG.text"
+echo "wifi-test: scanned four networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; counters per connection; a failed hand join back to the network left; an Enterprise network (EAP-TLS) refused for the wrong CA, the wrong server name and no client certificate, joined with the certificate, its key signing in keyd, DHCP and pings through it; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
