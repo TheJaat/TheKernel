@@ -26,7 +26,9 @@
 #   plain     the machine as QEMU makes it (one CPU, TCG's "max" model:
 #             no 1 MiB pages, execute protection on; its default network
 #             card on subchannel 0, no disk)
-#   smp2      two CPUs: the second is left stopped, and says so
+#   smp2      two CPUs: the second started by sigp with a prefix area of
+#             its own (k172-4), counting together with the first, both
+#             running threads (selftest smp) and poking each other
 #   disk      a virtio-blk-ccw disk (disk-pattern.py's image): blk and
 #             blkcheck on it, and the image read back from outside
 #   init      the checks, then keeper and init with the serial driver on
@@ -119,7 +121,14 @@ CHECK
         return
     fi
     case $name in
-    smp2) grep -qF "[smp] 1 more CPU(s) configured: left stopped" "$log.text" || { echo "s390x-test: $name: the second CPU was not named"; failed=1; return; } ;;
+    smp2)
+        for want in "[smp] CPU 1 awake: CPU address 1" \
+            "[smp] 2 CPUs awake: CPU 1 (address 1, lowcore at" \
+            "[smp] counting together: 2 CPUs reached 200000 of 200000 with a lock" \
+            "[smp] 2 CPUs run threads" \
+            "[selftest] smp: threads ran on all 2 CPUs at once"; do
+            grep -qF "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
+        done ;;
     esac
     # The disk check: only the disk boot has a disk.
     if [ "$name" = disk ]; then

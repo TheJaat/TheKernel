@@ -5,11 +5,12 @@
 //! a console (the SCLP's VT220 console, sclp.rs), interruptions
 //! (traps.rs), the MMU (mmu.rs, paging.rs's `Format::S390x`), the TOD
 //! clock and the clock comparator, context switches, threads, programs
-//! (the problem state, `svc 0`, their faults and signals) - on one CPU;
-//! devices on the channel subsystem (css.rs, k172-3); switching off
-//! through QEMU's disabled-wait convention. Not yet: the other CPUs. Where
-//! the shared kernel asks for those, the answers here say "not yet"
-//! rather than pretend.
+//! (the problem state, `svc 0`, their faults and signals); devices on
+//! the channel subsystem (css.rs, k172-3); the other CPUs, started by
+//! `sigp` with prefix areas of their own and poked by emergency signals
+//! (smp.rs, k172-4); switching off through QEMU's disabled-wait
+//! convention. Where the shared kernel asks for what is not done yet,
+//! the answers here say "not yet" rather than pretend.
 //!
 //! The kernel runs in the supervisor state with translation on through
 //! the home space (control register 13, the kernel's tree); a program
@@ -376,6 +377,8 @@ fn external(code: u16, parameter: u32) {
         timer::on_interrupt();
     } else if code == external::SERVICE_SIGNAL {
         sclp::service_signal(parameter);
+    } else if code == external::EMERGENCY_SIGNAL {
+        smp::emergency_signal();
     } else {
         UNEXPECTED.fetch_add(1, Ordering::Relaxed);
         kprintln!("[irq] unexpected external interruption, code {code:#x}");

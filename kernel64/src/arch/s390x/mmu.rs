@@ -12,7 +12,9 @@
 //!
 //! The TLB keeps only valid translations, each tagged with the tree it
 //! came from; a change to a valid entry needs a purge, which here is
-//! this CPU's whole TLB (`ptlb`) - one CPU runs so far.
+//! the whole TLB: this CPU's (`ptlb`) while it runs alone, every CPU's
+//! once others run (k172-4: `csp` with its purge bit, which returns once
+//! all have purged, as Linux's `__tlb_flush_global`).
 
 use core::arch::asm;
 use core::ops::Range;
@@ -93,6 +95,32 @@ fn purge() {
     unsafe { asm!("ptlb", options(nostack, preserves_flags)) };
 }
 
+/// Every running CPU forgets every translation: this one alone while no
+/// other runs.
+fn purge_everywhere() {
+    if !super::smp::others_running() {
+        purge();
+        return;
+    }
+    let word = core::sync::atomic::AtomicU32::new(0);
+    // SAFETY: compares the word (0) with r2's low half and swaps in r3's
+    // (0): unchanged; the address's low bit asks every CPU's TLB purged.
+    unsafe {
+        asm!(
+            "csp %r2, {address}",
+            address = in(reg) word.as_ptr() as u64 | 1,
+            inout("r2") 0u64 => _,
+            in("r3") 0u64,
+            options(nostack),
+        )
+    };
+}
+
+/// The kernel's tree's element, for a CPU being started (smp.rs).
+pub fn kernel_asce() -> u64 {
+    KERNEL_ASCE.load(Ordering::Relaxed)
+}
+
 /// The kernel's tree, for the primary space when no program runs: the
 /// kernel's root, its element.
 static KERNEL_ASCE: AtomicU64 = AtomicU64::new(0);
@@ -162,9 +190,10 @@ pub fn forget_tag(_tag: u16) {
     purge();
 }
 
-/// Each of `pages` forgotten (long-unmap-4): the TLB once, whole.
+/// Each of `pages` forgotten (long-unmap-4): the TLB once, whole, on
+/// every CPU.
 pub fn flush_pages(_pages: &[u64]) {
-    purge();
+    purge_everywhere();
 }
 
 /// Instructions were written to memory: a serializing instruction makes
@@ -182,10 +211,9 @@ pub fn user_page_added(_page: u64) {}
 /// Mappings were added: nothing, as `user_page_added`.
 pub fn commit_mappings() {}
 
-/// This CPU forgets what it remembered of `start..end` (the only CPU
-/// running, until several are started): all of it.
+/// Every CPU forgets what it remembered of `start..end`: all of it.
 pub fn forget_everywhere(_start: u64, _end: u64) {
-    purge();
+    purge_everywhere();
 }
 
 /// What `virt` translates to for the kernel, as the CPU says (`lrag`,
@@ -239,10 +267,10 @@ fn writable(virt: u64) -> Option<bool> {
     None
 }
 
-/// Makes this CPU forget the translation of the page at `virt`: the
-/// whole TLB (one CPU; `ipte` would need the entry still valid).
+/// Makes the CPUs forget the translation of the page at `virt`: the
+/// whole TLB, every CPU's (`ipte` would need the entry still valid).
 pub fn flush(_virt: u64) {
-    purge();
+    purge_everywhere();
 }
 
 /// An address nothing else uses (2 MiB above the one selftest.rs has).
