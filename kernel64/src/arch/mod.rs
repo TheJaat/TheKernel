@@ -19,6 +19,41 @@
 pub const SKIP_SAVE: u64 = 1;
 pub const SKIP_LOAD: u64 = 2;
 
+/// Asks the CPU to start bringing the cache line at `address` in, and
+/// goes on at once (k252-wake-2): a woken thread's way touches records
+/// that are seldom in this CPU's caches - its own, its stack, its
+/// process's - and loaded one after the other, each miss waited for in
+/// turn; asked for early, they come in together while other work goes
+/// on. Only a hint: nothing is read, any address will do (neither x86's
+/// `prefetcht0` nor AArch64's `prfm` faults), and the CPUs without one
+/// here do nothing.
+#[inline(always)]
+pub fn prefetch(address: *const u8) {
+    // SAFETY: a hint only: no memory is read or written, and no address
+    // makes it fault.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("prefetcht0 [{}]", in(reg) address, options(nostack, preserves_flags, readonly))
+    };
+    // SAFETY: as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{}]", in(reg) address, options(nostack, preserves_flags, readonly))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = address;
+}
+
+/// `prefetch` of every 64-byte line of `bytes` from `start`.
+#[inline(always)]
+pub fn prefetch_range(start: *const u8, bytes: usize) {
+    let mut offset = 0;
+    while offset < bytes {
+        prefetch(start.wrapping_add(offset));
+        offset += 64;
+    }
+}
+
 // The interrupt controller and the timer, behind one interface (K165):
 // each CPU's `interrupt_controller()` and `timer()` give them.
 pub mod irq;

@@ -111,6 +111,16 @@ impl Drop for ObjectMapping {
 
 const RUNNING: i64 = i64::MIN;
 
+/// A process's counts its threads add to as they run (`Process::counts`).
+struct Counts {
+    /// The CPU time its threads have used, in nanoseconds: added to by
+    /// threads.rs when one of them leaves a CPU and at every tick
+    /// (clock::PROCESS_CPU, journal entry 114).
+    cpu_ns: AtomicU64,
+    /// Its threads' waits that ended in a wake-up (K247).
+    wakeups: AtomicU64,
+}
+
 pub struct Process {
     pub pid: u64,
     pub name: String,
@@ -132,12 +142,11 @@ pub struct Process {
     /// it, if one did. The exit code is published before the state goes
     /// to Ended (see `end_current`).
     link: kernel64::exec::Link<Process>,
-    /// The CPU time its threads have used, in nanoseconds: added to by
-    /// threads.rs when one of them leaves a CPU and at every tick
-    /// (clock::PROCESS_CPU, journal entry 114).
-    cpu_ns: AtomicU64,
-    /// Its threads' waits that ended in a wake-up (K247).
-    wakeups: AtomicU64,
+    /// The two counts its threads add to at their switches, on a line of
+    /// their own (k252-wake-2): beside the fields a switch to it reads -
+    /// its tables, its tag, its state - each add by one thread's CPU made
+    /// the next switch to another of its threads, on another CPU, miss.
+    counts: kernel64::smp::Padded<Counts>,
     /// Scheduling (journal entry 124): the priority its new threads get,
     /// the CPUs they may run on, and its ceiling - the most important
     /// priority it may give itself, its threads or a process it started.
@@ -218,6 +227,11 @@ pub struct Process {
     /// The I/O ports it may use directly; loaded into the TSS whenever
     /// it runs. Granted for the life of the process.
     pub io_ports: IrqLock<PortBitmap>,
+    /// Whether `io_ports` allows any port: set, under its lock, by the
+    /// first grant, and never cleared. A switch to a process without
+    /// (nearly every one) loads the empty bitmap without taking the
+    /// lock, on a line its other threads' CPUs write (k252-wake-2).
+    io_ports_any: AtomicBool,
     /// Where its ports are mapped, on a machine whose ports are memory
     /// (AArch64, K207): 64 KiB, port `p` at `start + p`, only the pages
     /// of the ports it was allowed mapped. With the object, to tell the
@@ -492,7 +506,7 @@ impl Process {
     }
 
     pub fn cpu_ns(&self) -> u64 {
-        self.cpu_ns.load(Ordering::Relaxed)
+        self.counts.cpu_ns.load(Ordering::Relaxed)
     }
 
     /// The priority its new threads get.
@@ -584,17 +598,43 @@ impl Process {
 
     /// Counts a wait of one of its threads that ended in a wake-up
     /// (threads.rs): what `top` weighs beside CPU time (K247).
+    /// The lines a switch to one of its threads reads, and the way back
+    /// to its program after - its tables and tag, its I/O ports' flag,
+    /// its counts, its kill and signal flags - asked for ahead
+    /// (k252-wake-2, `arch::prefetch`). Nothing is read.
+    pub fn prefetch_for_switch(&self) {
+        use crate::arch::prefetch;
+        prefetch((&raw const self.root).cast());
+        prefetch((&raw const self.space).cast());
+        prefetch((&raw const self.io_ports_any).cast());
+        prefetch((&raw const self.counts).cast());
+        prefetch((&raw const self.kill_requested).cast());
+        prefetch((&raw const self.signals_pending).cast());
+        prefetch((&raw const self.exec_stopping).cast());
+    }
+
+    /// Whether any I/O port was granted (`io_ports_any`).
+    pub fn has_io_ports(&self) -> bool {
+        self.io_ports_any.load(Ordering::Acquire)
+    }
+
+    /// The first grant of a port made (`io_ports_any`): with
+    /// `io_ports` held, after the bitmap changed.
+    pub fn granted_io_ports(&self) {
+        self.io_ports_any.store(true, Ordering::Release);
+    }
+
     pub fn add_wakeup(&self) {
-        self.wakeups.fetch_add(1, Ordering::Relaxed);
+        self.counts.wakeups.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn wakeups(&self) -> u64 {
-        self.wakeups.load(Ordering::Relaxed)
+        self.counts.wakeups.load(Ordering::Relaxed)
     }
 
     /// Counts `nanoseconds` more of CPU time (threads.rs, under its lock).
     pub fn add_cpu(&self, nanoseconds: u64) {
-        self.cpu_ns.fetch_add(nanoseconds, Ordering::Relaxed);
+        self.counts.cpu_ns.fetch_add(nanoseconds, Ordering::Relaxed);
     }
 
     /// The exit code, once the process has ended (J57): the end of the
@@ -2385,8 +2425,7 @@ fn load_from(
         // A record prepared for an exec (J57) is Prepared until the swap:
         // not listed, nothing begins on it.
         link: if load_as.is_some() { kernel64::exec::Link::prepared() } else { kernel64::exec::Link::new() },
-        cpu_ns: AtomicU64::new(0),
-        wakeups: AtomicU64::new(0),
+        counts: kernel64::smp::Padded::new(Counts { cpu_ns: AtomicU64::new(0), wakeups: AtomicU64::new(0) }),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
         sched_affinity: IrqLock::new(kernel64::smp::CpuSet::ALL),
         // The first program, the one the kernel loads itself, is init:
@@ -2416,6 +2455,7 @@ fn load_from(
         interrupts_asked: AtomicUsize::new(0),
         handles: IrqLock::new(CapTable::new(abi::HANDLES_MAX)),
         io_ports: IrqLock::new(PortBitmap::NONE),
+        io_ports_any: AtomicBool::new(false),
         ports: IrqLock::new(None),
         mappings: IrqLock::new(mappings),
         stack: stack_top - image.stack..stack_top,
@@ -3024,7 +3064,7 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     old.close_all_handles();
     let cpu = old.cpu_ns();
     old.cpu_handed.store(cpu, Ordering::Release);
-    new.cpu_ns.store(cpu, Ordering::Relaxed);
+    new.counts.cpu_ns.store(cpu, Ordering::Relaxed);
     // The process's, and its new main thread's, made at prepare with
     // the new record's own (threads take theirs when made).
     new.set_sched_ceiling(old.sched_ceiling());
@@ -3479,6 +3519,16 @@ fn kill_with(target: &Arc<Process>, code: i64) {
 /// Ends the current process if a kill was asked for. Called only where
 /// the thread is about to return to user mode.
 pub fn stop_if_killed() {
+    // Every system call's way out comes here, and nearly always neither
+    // is asked: both looked at first through a borrow, not a clone of
+    // the process's `Arc`, whose count all its threads' CPUs write
+    // (k252-wake-2). Either flag set, the full look below, as before.
+    let asked = threads::with_current_process(|process| {
+        process.is_some_and(|process| process.exec_stopping.load(Ordering::Acquire) || process.kill_requested())
+    });
+    if !asked {
+        return;
+    }
     // An exec stopping the other threads (J57): this one leaves, quietly
     // - no end of the process, whose exec goes on. Out of its record's
     // list first, which the exec waits on; the reference dropped before
@@ -3745,6 +3795,16 @@ pub fn take_signal() -> Option<(abi::signal::Info, u64)> {
     // Not on a thread that refuses them (SIGNALS_REFUSE): left pending
     // for the next of the process's other threads on its way back.
     if !crate::threads::takes_signals() {
+        return None;
+    }
+    // Nothing pending (nearly every return): no clone of the process's
+    // `Arc` and no lock of its infos, both on lines its other threads'
+    // CPUs write at their own returns (k252-wake-2). The bits change
+    // only under that lock: a signal whose bit is not seen here was sent
+    // after this look, as one sent after the lock was let go would have
+    // been, and is taken at the next return - the sender interrupts a
+    // thread running elsewhere.
+    if threads::with_current_process(|process| process.is_none_or(|process| process.signals_pending.load(Ordering::Acquire) == 0)) {
         return None;
     }
     let process = current()?;

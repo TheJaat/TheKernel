@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use kernel64::acpi::{Polarity, Trigger};
+use kernel64::smp::Padded;
 
 use super::pit;
 
@@ -231,7 +232,10 @@ pub fn end_of_interrupt() {
 /// register is a VM exit - about 10,400 cycles (3.6 us) on this PC's
 /// nested KVM, measured in the sched-28 journal - and every interrupt
 /// paid one: each tick, each device interrupt, each cross-CPU poke.
-static PV_EOI: [AtomicU32; kernel64::smp::MAX_CPUS] = [const { AtomicU32::new(0) }; kernel64::smp::MAX_CPUS];
+/// Each word on a cache line of its own (k252-wake-2): KVM sets a CPU's
+/// as it injects, and the CPU clears it at the end - sixteen CPUs' words
+/// to a line, each such write took the line from the others.
+static PV_EOI: [Padded<AtomicU32>; kernel64::smp::MAX_CPUS] = [const { Padded::new(AtomicU32::new(0)) }; kernel64::smp::MAX_CPUS];
 /// Bit 0 of a CPU's word: KVM injected an interrupt whose end may be
 /// this bit cleared.
 const PV_EOI_PENDING: u32 = 1;

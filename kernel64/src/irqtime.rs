@@ -82,7 +82,11 @@ impl Source {
 /// `the_kinds_are_named_as_the_abi_lists_them`).
 const _: () = assert!(abi::irq_source::NAMES.len() == Source::COUNT);
 
-/// One CPU's interrupt clock.
+/// One CPU's interrupt clock. On a cache line of its own (K252,
+/// k252-wake-2): 104 bytes, it shared lines with its neighbours in the
+/// array by CPU, and every interrupt's entry and end on one CPU wrote a
+/// line the next CPU's interrupt then missed.
+#[repr(align(64))]
 pub struct IrqClock {
     /// Handlers running on this CPU now, nested ones too (an exception
     /// in a handler, a non-maskable interrupt). Only the outermost is
@@ -224,6 +228,14 @@ impl Default for IrqClock {
 #[cfg(test)]
 mod tests {
     use super::{IrqClock, Source};
+
+    /// k252-wake-2: each CPU's clock starts a cache line, and no two
+    /// share one - every interrupt writes its CPU's.
+    #[test]
+    fn each_cpus_clock_is_on_lines_of_its_own() {
+        assert_eq!(core::mem::align_of::<IrqClock>(), 64);
+        assert_eq!(core::mem::size_of::<IrqClock>() % 64, 0);
+    }
 
     #[test]
     fn the_kinds_are_named_as_the_abi_lists_them() {
