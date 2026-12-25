@@ -312,6 +312,8 @@ pub const fn translatable(address: u64) -> bool {
 pub mod hcall {
     pub const SUCCESS: i64 = 0;
     pub const BUSY: i64 = 1;
+    /// An argument the call does not take (H_PARAMETER).
+    pub const PARAMETER: i64 = -4;
     pub const GET_TERM_CHAR: u64 = 0x54;
     pub const PUT_TERM_CHAR: u64 = 0x58;
     pub const EOI: u64 = 0x64;
@@ -321,6 +323,15 @@ pub mod hcall {
     /// Waits for an interrupt, with MSR[EE] set: the idle loop's.
     pub const CEDE: u64 = 0xE0;
     pub const SET_MODE: u64 = 0x31C;
+    /// A TCE table's entry (k171-2): H_PUT_TCE writes one, H_STUFF_TCE
+    /// the same value into a run, H_GET_TCE reads one back.
+    pub const PUT_TCE: u64 = 0x20;
+    pub const GET_TCE: u64 = 0x1C;
+    pub const STUFF_TCE: u64 = 0x138;
+    /// A virtual I/O device's interrupt on or off (its mode: 1 on):
+    /// the vty's, for the console's input (k171-2).
+    pub const VIO_SIGNAL: u64 = 0x104;
+    pub const VIO_SIGNAL_ON: u64 = 1;
     pub const REGISTER_PROC_TBL: u64 = 0x37C;
 
     /// H_SET_MODE's resources: where interrupts go with translation on
@@ -459,6 +470,187 @@ pub fn rtas_power_off(token: u32) -> [u32; 6] {
     [token.to_be(), 2u32.to_be(), 1u32.to_be(), 0, 0, 0]
 }
 
+/// The most cells an RTAS block here holds: the token, the counts, and
+/// up to 13 inputs and outputs together.
+pub const RTAS_CELLS: usize = 16;
+
+/// Any RTAS call's argument block (PAPR 7.2.8), as `rtas_power_off`'s:
+/// the token, how many inputs and outputs, the inputs, room for the
+/// outputs, all big-endian. None if it would not fit.
+pub fn rtas_block(token: u32, inputs: &[u32], outputs: usize) -> Option<[u32; RTAS_CELLS]> {
+    if 3 + inputs.len() + outputs > RTAS_CELLS {
+        return None;
+    }
+    let mut block = [0u32; RTAS_CELLS];
+    block[0] = token.to_be();
+    block[1] = (inputs.len() as u32).to_be();
+    block[2] = (outputs as u32).to_be();
+    for (slot, &input) in block[3..].iter_mut().zip(inputs) {
+        *slot = input.to_be();
+    }
+    Some(block)
+}
+
+/// The outputs RTAS wrote into a block made by `rtas_block` with
+/// `inputs` inputs: the first is the call's status.
+pub fn rtas_outputs(block: &[u32; RTAS_CELLS], inputs: usize, outputs: &mut [u32]) {
+    for (output, &cell) in outputs.iter_mut().zip(&block[(3 + inputs).min(RTAS_CELLS)..]) {
+        *output = u32::from_be(cell);
+    }
+}
+
+/// RTAS's answers (PAPR 7.2.8): 0 done, -1 a hardware error, -2 busy
+/// (call again), 990x "wait 10^x ms, then call again", -3 bad arguments.
+pub mod rtas {
+    pub const DONE: i32 = 0;
+    pub const BUSY: i32 = -2;
+
+    /// Whether a status asks for the same call again.
+    pub const fn again(status: i32) -> bool {
+        status == BUSY || (status >= 9900 && status <= 9905)
+    }
+}
+
+/// The partition's DMA through the host bridge's TCE table (k171-2).
+///
+/// On pseries a PCI device never reaches memory by its physical address:
+/// its PHB translates every DMA address through a table of translation
+/// control entries (TCEs), one per 4 KiB page of the PHB's DMA window,
+/// which the hypervisor keeps and the partition fills by hcalls
+/// (H_PUT_TCE, H_STUFF_TCE). An entry names a page and whether the
+/// device may read it, write it, or both; an empty entry (0) refuses
+/// both. The table is the PHB's: every function behind it shares it -
+/// one partitionable endpoint (PE) per PHB, as QEMU's spapr makes it.
+///
+/// The kernel maps a page one to one (its DMA address is its physical
+/// address), as iommu.rs does on every other machine, so a driver is told
+/// the physical address whatever the bus: a page beyond the window's end
+/// cannot be given to a device this way.
+pub mod tce {
+    /// A TCE's page: 4 KiB in the default (32-bit) window.
+    pub const PAGE: u64 = 4096;
+    /// The device may read the page (DMA from memory)...
+    pub const READ: u64 = 1;
+    /// ...and write it (DMA to memory).
+    pub const WRITE: u64 = 2;
+
+    /// The entry for `physical`'s page: its address and what the device
+    /// may do there - or 0, the empty entry, if it may do nothing.
+    pub const fn entry(physical: u64, read: bool, write: bool) -> u64 {
+        if !read && !write {
+            return 0;
+        }
+        (physical & !(PAGE - 1)) | if read { READ } else { 0 } | if write { WRITE } else { 0 }
+    }
+
+    /// A PHB's DMA window, from its `ibm,dma-window` property: the
+    /// table's logical I/O bus number (LIOBN), and the DMA addresses the
+    /// window covers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Window {
+        pub liobn: u32,
+        pub base: u64,
+        pub size: u64,
+    }
+
+    impl Window {
+        /// The property: the LIOBN (one cell), the window's start
+        /// (`address_cells`, `ibm,#dma-address-cells`) and its size
+        /// (`size_cells`). None if it is not that long, or the numbers
+        /// do not fit 64 bits, or the window is empty.
+        pub fn parse(bytes: &[u8], address_cells: usize, size_cells: usize) -> Option<Window> {
+            if address_cells == 0 || address_cells > 2 || size_cells == 0 || size_cells > 2 || bytes.len() != 4 * (1 + address_cells + size_cells) {
+                return None;
+            }
+            // No allocation: this runs before the kernel has a heap
+            // (firmware.rs, while the firmware is still asked).
+            let number = |from: &[u8]| from.chunks_exact(4).fold(0u64, |value, c| value << 32 | u64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]])));
+            let liobn = number(&bytes[..4]) as u32;
+            let base = number(&bytes[4..4 + 4 * address_cells]);
+            let size = number(&bytes[4 + 4 * address_cells..]);
+            (size != 0 && base.checked_add(size).is_some()).then_some(Window { liobn, base, size })
+        }
+
+        /// Whether `pages` pages from `physical` lie inside the window
+        /// one to one (as DMA addresses equal to their physical ones).
+        pub fn holds(&self, physical: u64, pages: u64) -> bool {
+            let Some(length) = pages.checked_mul(PAGE) else { return false };
+            let Some(end) = physical.checked_add(length) else { return false };
+            physical % PAGE == 0 && pages > 0 && physical >= self.base && end <= self.base + self.size
+        }
+
+        /// How many entries the table has.
+        pub const fn entries(&self) -> u64 {
+            self.size / PAGE
+        }
+    }
+}
+
+/// The spapr PCI host bridge (PHB, k171-2): its configuration space is
+/// reached through RTAS (`ibm,read-pci-config`, `ibm,write-pci-config`),
+/// not memory, and its windows are its `ranges` property's.
+pub mod phb {
+    /// The configuration address RTAS takes (PAPR 7.3.4): the register's
+    /// low byte, the bus, the device and function, and the extended
+    /// register number (PCI Express's offsets above 255) in bits 28-31.
+    pub const fn config_address(bus: u8, device: u8, function: u8, offset: u16) -> u32 {
+        ((offset as u32 & 0xF00) << 20) | (bus as u32) << 16 | ((device as u32 & 0x1F) << 3 | function as u32 & 7) << 8 | (offset as u32 & 0xFF)
+    }
+
+    /// What a window of the bridge holds: the space code of its PCI
+    /// address's first cell (bits 24-25).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Space {
+        Configuration,
+        Io,
+        Memory32,
+        Memory64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Range {
+        pub space: Space,
+        pub prefetchable: bool,
+        /// Where it starts on the bus, and in the CPU's (the root's)
+        /// addresses, and how big.
+        pub pci: u64,
+        pub cpu: u64,
+        pub size: u64,
+    }
+
+    /// The bridge's `ranges`: entries of the PCI address (three cells),
+    /// the parent's address (`parent_cells`, two on pseries) and the
+    /// size (two cells). Up to `N` of them; an entry that does not parse
+    /// ends the list.
+    pub fn ranges<const N: usize>(bytes: &[u8], parent_cells: usize) -> ([Option<Range>; N], usize) {
+        let mut found = [None; N];
+        let mut count = 0;
+        if parent_cells == 0 || parent_cells > 2 {
+            return (found, 0);
+        }
+        let entry = 4 * (3 + parent_cells + 2);
+        for chunk in bytes.chunks_exact(entry) {
+            if count == N {
+                break;
+            }
+            let cell = |at: usize| u64::from(u32::from_be_bytes([chunk[4 * at], chunk[4 * at + 1], chunk[4 * at + 2], chunk[4 * at + 3]]));
+            let high = cell(0);
+            let space = match (high >> 24) & 3 {
+                0 => Space::Configuration,
+                1 => Space::Io,
+                2 => Space::Memory32,
+                _ => Space::Memory64,
+            };
+            let pci = cell(1) << 32 | cell(2);
+            let cpu = (0..parent_cells).fold(0u64, |value, n| value << 32 | cell(3 + n));
+            let size = cell(3 + parent_cells) << 32 | cell(4 + parent_cells);
+            found[count] = Some(Range { space, prefetchable: high & 0x4000_0000 != 0, pci, cpu, size });
+            count += 1;
+        }
+        (found, count)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +778,94 @@ mod tests {
         assert_eq!(first_range(&reg[..12]), None);
         assert_eq!(rtas_power_off(0x2003)[0], 0x2003u32.to_be());
         assert_eq!(rtas_power_off(0x2003)[1..3], [2u32.to_be(), 1u32.to_be()]);
+    }
+
+    #[test]
+    fn hcall_numbers_are_papr_s() {
+        // Linux's arch/powerpc/include/asm/hvcall.h.
+        assert_eq!((hcall::GET_TERM_CHAR, hcall::PUT_TERM_CHAR), (0x54, 0x58));
+        assert_eq!((hcall::PUT_TCE, hcall::GET_TCE, hcall::STUFF_TCE), (0x20, 0x1C, 0x138));
+        assert_eq!(hcall::VIO_SIGNAL, 0x104);
+        assert_eq!((hcall::EOI, hcall::CPPR, hcall::IPI, hcall::XIRR, hcall::CEDE), (0x64, 0x68, 0x6C, 0x74, 0xE0));
+    }
+
+    #[test]
+    fn rtas_blocks_for_any_call() {
+        // ibm,read-pci-config: four inputs, two outputs.
+        let mut block = rtas_block(0x2010, &[0x0810, 4, 0x0800_0000, 0x2000_0000], 2).unwrap();
+        assert_eq!(block[..7], [0x2010u32.to_be(), 4u32.to_be(), 2u32.to_be(), 0x0810u32.to_be(), 4u32.to_be(), 0x0800_0000u32.to_be(), 0x2000_0000u32.to_be()]);
+        assert_eq!(block[7..9], [0, 0], "room for the outputs, empty");
+        // What RTAS writes back: the status, then the value.
+        block[7] = 0u32.to_be();
+        block[8] = 0x1001_1af4u32.to_be();
+        let mut out = [9u32; 2];
+        rtas_outputs(&block, 4, &mut out);
+        assert_eq!(out, [0, 0x1001_1af4]);
+        assert!(rtas_block(1, &[0; 12], 2).is_none(), "17 cells do not fit");
+        assert!(rtas_block(1, &[0; 12], 1).is_some());
+        assert_eq!(rtas_block(0x2003, &[0, 0], 1).unwrap()[..6], rtas_power_off(0x2003));
+        assert!(rtas::again(rtas::BUSY) && rtas::again(9900) && rtas::again(9905));
+        assert!(!rtas::again(rtas::DONE) && !rtas::again(-1) && !rtas::again(9906) && !rtas::again(-3));
+    }
+
+    #[test]
+    fn tce_entries_and_windows() {
+        assert_eq!(tce::entry(0x4b000, true, true), 0x4b003);
+        assert_eq!(tce::entry(0x4b123, true, false), 0x4b001, "the page, not the byte");
+        assert_eq!(tce::entry(0x4b000, false, true), 0x4b002);
+        assert_eq!(tce::entry(0x4b000, false, false), 0, "an entry that refuses both is empty");
+        // QEMU's spapr PHB: LIOBN 0x80000000, a 1 GiB window at 0, two and
+        // two cells (ibm,#dma-address-cells, ibm,#dma-size-cells).
+        let qemu = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0];
+        let window = tce::Window::parse(&qemu, 2, 2).unwrap();
+        assert_eq!(window, tce::Window { liobn: 0x8000_0000, base: 0, size: 0x4000_0000 });
+        assert_eq!(window.entries(), 262_144);
+        assert!(tce::Window::parse(&qemu, 3, 2).is_none(), "a length that does not match the cells");
+        assert!(tce::Window::parse(&qemu[..16], 2, 2).is_none());
+        let empty = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(tce::Window::parse(&empty, 2, 2).is_none(), "an empty window");
+        let high = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0x10, 0, 0];
+        assert_eq!(tce::Window::parse(&high, 2, 1), Some(tce::Window { liobn: 1, base: 1 << 32, size: 0x10_0000 }));
+        // One to one: inside, whole pages only.
+        assert!(window.holds(0, 1) && window.holds(0x3FFF_F000, 1) && window.holds(0x1000_0000, 0x1000));
+        assert!(!window.holds(0x3FFF_F000, 2), "past the end");
+        assert!(!window.holds(0x4000_0000, 1));
+        assert!(!window.holds(0x1001, 1), "not a page's start");
+        assert!(!window.holds(0x1000, 0), "nothing");
+        assert!(!window.holds(u64::MAX & !0xFFF, 2), "no wrapping");
+        let up = tce::Window { liobn: 1, base: 1 << 32, size: 0x10_0000 };
+        assert!(!up.holds(0, 1) && up.holds(1 << 32, 256) && !up.holds(1 << 32, 257));
+    }
+
+    #[test]
+    fn phb_configuration_and_windows() {
+        // Linux's rtas_config_addr (arch/powerpc/kernel/rtas_pci.c).
+        assert_eq!(phb::config_address(0, 0, 0, 0), 0);
+        assert_eq!(phb::config_address(0, 1, 0, 0x10), 0x0810);
+        assert_eq!(phb::config_address(2, 31, 7, 0xFF), 0x0002_FFFF);
+        assert_eq!(phb::config_address(0, 0, 0, 0x104), 0x1000_0004, "an extended register");
+        assert_eq!(phb::config_address(0, 0, 1, 0xF00), 0xF000_0100);
+        // QEMU's spapr PHB 0: I/O, 32-bit and 64-bit memory.
+        let mut bytes = alloc::vec::Vec::new();
+        for (high, pci, cpu, size) in [
+            (0x0100_0000u32, 0u64, 0x2000_0000_0000u64, 0x1_0000u64),
+            (0x0200_0000, 0x8000_0000, 0x2000_8000_0000, 0x8000_0000),
+            (0x4300_0000, 0x2100_0000_0000, 0x2100_0000_0000, 0x100_0000_0000),
+        ] {
+            bytes.extend_from_slice(&high.to_be_bytes());
+            bytes.extend_from_slice(&pci.to_be_bytes());
+            bytes.extend_from_slice(&cpu.to_be_bytes());
+            bytes.extend_from_slice(&size.to_be_bytes());
+        }
+        let (ranges, count) = phb::ranges::<4>(&bytes, 2);
+        assert_eq!(count, 3);
+        assert_eq!(ranges[0], Some(phb::Range { space: phb::Space::Io, prefetchable: false, pci: 0, cpu: 0x2000_0000_0000, size: 0x1_0000 }));
+        assert_eq!(ranges[1].unwrap().space, phb::Space::Memory32);
+        assert_eq!(ranges[1].unwrap().cpu, 0x2000_8000_0000);
+        assert_eq!(ranges[2], Some(phb::Range { space: phb::Space::Memory64, prefetchable: true, pci: 0x2100_0000_0000, cpu: 0x2100_0000_0000, size: 0x100_0000_0000 }));
+        assert_eq!(ranges[3], None);
+        assert_eq!(phb::ranges::<2>(&bytes, 2).1, 2, "no more than room for");
+        assert_eq!(phb::ranges::<4>(&bytes, 0).1, 0);
+        assert_eq!(phb::ranges::<4>(&bytes[..20], 2).1, 0, "a part of an entry is none");
     }
 }

@@ -192,7 +192,7 @@ mod powerpc64;
 pub use self::powerpc64::{
     breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts,
     disable_interrupts, dma_sync, enable_interrupts, firmware, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, init_results, interrupt_controller, mmu, pci, report, restore_interrupts,
-    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog, rtas, vty,
 };
 
 #[cfg(all(target_arch = "powerpc64", feature = "fault-tests"))]

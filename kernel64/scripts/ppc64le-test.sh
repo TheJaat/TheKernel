@@ -2,7 +2,7 @@
 # ppc64le-test.sh - boots the PowerPC64 little-endian kernel (K171,
 # k171-kernel-1) in QEMU's pseries machine, and checks what it says.
 #
-#   usage: ppc64le-test.sh ELF OUT
+#   usage: ppc64le-test.sh ELF OUT [DISK]
 #
 # ELF is the kernel `make kernel-ppc64le` builds: QEMU's `-kernel` loads
 # an ELF file at physical 4 MiB, and SLOF - pseries's firmware - jumps to
@@ -16,15 +16,25 @@
 # kill: `make user-ppc64le`'s, built in) - and switches the machine off
 # through RTAS, which ends QEMU.
 #
-# The boots:
+# The boots (each but init with `noinit` on the command line):
 #   plain     POWER9, one CPU, 512 MiB
 #   smp2      two CPUs: the second is left in the firmware's hold, and
 #             the kernel says so
 #   big       1 GiB and a command line
+#   init      (k171-2) no `noinit`: init, the services, the serial
+#             driver on the vty's input (its XICS source) and the shell;
+#             a command is typed at the prompt and must be answered.
+#             With DISK, a TaajFS image on a virtio-blk-pci disk behind
+#             the PCI host bridge - configuration through RTAS, DMA
+#             through the bridge's TCE table: blk drives it, fs mounts
+#             it, and `ls`, `cat welcome` and `diskhello` (a program only
+#             the disk has, exiting 42) run from it. Then QEMU is
+#             stopped: nothing in the system switches it off.
 set -eu
 
 ELF=$1
 OUT=$2
+DISK=${3:-}
 QEMU=${QEMU:-qemu-system-ppc64}
 mkdir -p "$OUT"
 
@@ -57,7 +67,10 @@ timebase 512000000 Hz
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started
 [cpu] programs'"'"' FP, VMX and VSX registers: made theirs on first use
-[kernel] PowerPC64: the checks done
+[pci] host bridge BUID
+[tce] DMA window: LIOBN
+[selftest] TCE: DMA address
+[kernel] PowerPC64: the checks done; no init (the command line says noinit)
 [kernel] switching the machine off'
 
 failed=0
@@ -104,9 +117,79 @@ CHECK
     echo "ppc64le-test: $name passed"
 }
 
-boot plain 512M
-boot smp2 512M -smp 2
+boot plain 512M -append noinit
+boot smp2 512M -smp 2 -append noinit
 boot big 1G -append "noinit quiet=no"
+
+init_boot() {
+    log=$OUT/init.log
+    rm -f "$log" "$log.text"
+    keys=$OUT/init.keys
+    rm -f "$keys"
+    mkfifo "$keys"
+    set --
+    if [ -n "$DISK" ]; then
+        cp "$DISK" "$OUT/init.img"
+        set -- -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0
+    fi
+    timeout -k 10 600 "$QEMU" -M pseries -cpu power9 -m 512M -nographic -nodefaults -serial mon:stdio -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    qemu=$!
+    exec 3> "$keys"
+    # type TEXT WANT SECONDS: types TEXT and Enter, a key at a time, and
+    # waits for a line starting with WANT (an extended regex).
+    type_and_wait() {
+        printf '%s\n' "$1" | fold -w1 | while IFS= read -r key; do printf '%s' "$key" >&3; sleep 0.05; done
+        printf '\r' >&3
+        waited=0
+        until grep -aEq "$2" "$log" 2>/dev/null || [ $waited -ge "$3" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    }
+    waited=0
+    until grep -aq "taaj:/> " "$log" 2>/dev/null || [ $waited -ge 400 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    type_and_wait 'echo power says hello' '^power says hello' 30
+    if [ -n "$DISK" ]; then
+        type_and_wait 'ls' 'welcome' 30
+        type_and_wait 'cat welcome' '^Hello from the disk' 30
+        type_and_wait 'diskhello' 'diskhello"? exited with code 42' 60
+    fi
+    exec 3>&-
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    rm -f "$keys" "$OUT/init.img"
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "[kernel] the hypervisor's vty: its input on XICS source" \
+        "[kernel] idle - the services take it from here" \
+        "[serial] serial port ready: keys in, text out" \
+        "taaj:/> "; do
+        grep -qF "$want" "$log.text" || { echo "ppc64le-test: init: missing: $want - see $log"; failed=1; return; }
+    done
+    grep -q "^power says hello" "$log.text" || { echo "ppc64le-test: init: the shell did not answer what was typed - see $log"; failed=1; return; }
+    if [ -n "$DISK" ]; then
+        for want in "[pci] host bridge BUID" \
+            "[selftest] TCE: DMA address" \
+            "[fs] ready: TaajFS on the disk"; do
+            grep -qF "$want" "$log.text" || { echo "ppc64le-test: init: missing: $want - see $log"; failed=1; return; }
+        done
+        grep -q "^\[blk\] virtio disk at 00:0[0-9a-f].0, the modern interface" "$log.text" || { echo "ppc64le-test: init: blk did not take the PCI disk - see $log"; failed=1; return; }
+        grep -q "^Hello from the disk" "$log.text" || { echo "ppc64le-test: init: cat welcome did not show the disk's file - see $log"; failed=1; return; }
+        grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "ppc64le-test: init: diskhello, the disk's program, did not run - see $log"; failed=1; return; }
+    fi
+    for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do
+        if grep -qF "$bad" "$log.text"; then
+            echo "ppc64le-test: init: the kernel says \"$bad\" - see $log"
+            failed=1
+            return
+        fi
+    done
+    echo "ppc64le-test: init passed"
+}
+init_boot
 
 if [ $failed -ne 0 ]; then
     exit 1

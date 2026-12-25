@@ -22,12 +22,28 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use kernel64::ppc64::{architecture_vector, cell, CAS_VECTOR_SIZE, KERNEL_BASE};
+use kernel64::ppc64::{architecture_vector, cell, phb, tce, CAS_VECTOR_SIZE, KERNEL_BASE};
 
 use super::entry::of_call;
 
 /// The most memory ranges kept.
 pub const MEMORY_RANGES: usize = 8;
+
+/// The most CPUs named (k171-2: their ids and interrupt servers).
+pub const CPUS_NAMED: usize = 16;
+
+/// The most windows of the PCI host bridge kept.
+pub const PHB_RANGES: usize = 4;
+
+/// The first PCI host bridge (k171-2): its number for RTAS (the BUID,
+/// its `reg`), its buses, its windows, and its DMA window's TCE table.
+#[derive(Clone, Copy)]
+pub struct Bridge {
+    pub buid: u64,
+    pub buses: (u8, u8),
+    pub ranges: [Option<phb::Range>; PHB_RANGES],
+    pub dma: Option<tce::Window>,
+}
 
 /// RTAS's buffer: room for what QEMU's needs (0x82c bytes) many times
 /// over, page-aligned.
@@ -56,6 +72,21 @@ pub struct Firmware {
     pub cas: i64,
     /// The processor version register.
     pub pvr: u32,
+    /// The vty's interrupt source (XICS), from its `interrupts` (0: none).
+    pub terminal_interrupt: u32,
+    /// RTAS's tokens for the calls k171-2 makes (0: not offered).
+    pub read_pci_config: u32,
+    pub write_pci_config: u32,
+    pub set_xive: u32,
+    pub int_on: u32,
+    pub start_cpu: u32,
+    pub query_cpu_stopped: u32,
+    /// Each CPU's id (`reg`, what start-cpu takes) and interrupt server,
+    /// in the order the firmware lists them; the first is the boot CPU's.
+    pub cpu_ids: [u32; CPUS_NAMED],
+    pub cpu_servers: [u32; CPUS_NAMED],
+    /// The first PCI host bridge, if there is one.
+    pub bridge: Option<Bridge>,
 }
 
 impl Firmware {
@@ -75,6 +106,16 @@ impl Firmware {
         reboot: 0,
         cas: -1,
         pvr: 0,
+        terminal_interrupt: 0,
+        read_pci_config: 0,
+        write_pci_config: 0,
+        set_xive: 0,
+        int_on: 0,
+        start_cpu: 0,
+        query_cpu_stopped: 0,
+        cpu_ids: [0; CPUS_NAMED],
+        cpu_servers: [0; CPUS_NAMED],
+        bridge: None,
     };
 
     pub fn command_line(&self) -> Option<&str> {
@@ -212,6 +253,8 @@ pub unsafe fn gather(entry: u64) -> &'static Firmware {
                 if let Some(reg) = property_u32(package[0], b"reg\0") {
                     said.terminal = u64::from(reg);
                 }
+                // Its interrupt (k171-2): the first cell of `interrupts`.
+                said.terminal_interrupt = property_u32(package[0], b"interrupts\0").unwrap_or(0);
             }
         }
         if let Some(n) = getprop(chosen, b"bootargs\0", &mut said.command_line) {
@@ -249,9 +292,15 @@ pub unsafe fn gather(entry: u64) -> &'static Firmware {
         let mut node = walk(b"child\0", cpus);
         while let Some(this) = node {
             if is(this, b"cpu") {
+                let id = property_u32(this, b"reg\0").unwrap_or(0);
+                let server = property_u32(this, b"ibm,ppc-interrupt-server#s\0").unwrap_or(id);
                 if said.cpus == 0 {
                     said.timebase_hz = property_u32(this, b"timebase-frequency\0").map_or(0, u64::from);
-                    said.server = property_u32(this, b"ibm,ppc-interrupt-server#s\0").or_else(|| property_u32(this, b"reg\0")).unwrap_or(0);
+                    said.server = server;
+                }
+                if usize::from(said.cpus) < CPUS_NAMED {
+                    said.cpu_ids[usize::from(said.cpus)] = id;
+                    said.cpu_servers[usize::from(said.cpus)] = server;
                 }
                 said.cpus += 1;
             }
@@ -271,6 +320,12 @@ pub unsafe fn gather(entry: u64) -> &'static Firmware {
         let size = property_u32(rtas, b"rtas-size\0").unwrap_or(0) as usize;
         said.power_off = property_u32(rtas, b"power-off\0").unwrap_or(0);
         said.reboot = property_u32(rtas, b"system-reboot\0").unwrap_or(0);
+        said.read_pci_config = property_u32(rtas, b"ibm,read-pci-config\0").unwrap_or(0);
+        said.write_pci_config = property_u32(rtas, b"ibm,write-pci-config\0").unwrap_or(0);
+        said.set_xive = property_u32(rtas, b"ibm,set-xive\0").unwrap_or(0);
+        said.int_on = property_u32(rtas, b"ibm,int-on\0").unwrap_or(0);
+        said.start_cpu = property_u32(rtas, b"start-cpu\0").unwrap_or(0);
+        said.query_cpu_stopped = property_u32(rtas, b"query-cpu-stopped-state\0").unwrap_or(0);
         if size != 0 && size <= RTAS_ROOM {
             if let Some(handle) = open(b"/rtas\0") {
                 let base = physical(RTAS.0.get() as *const u8);
@@ -285,7 +340,42 @@ pub unsafe fn gather(entry: u64) -> &'static Firmware {
         }
     }
 
+    // The first PCI host bridge (k171-2), after `cas`: the root's first
+    // child of type "pci".
+    said.bridge = bridge();
+
     call(b"quiesce\0", &[], &mut []);
     ENTRY.store(0, Ordering::Relaxed);
     said
+}
+
+/// The first child of the root of type "pci" - spapr's host bridge -
+/// and what the kernel needs of it: its BUID (`reg`), `bus-range`,
+/// `ranges` (in the root's address cells) and `ibm,dma-window` (with
+/// `ibm,#dma-address-cells` and `ibm,#dma-size-cells`, or the node's own
+/// cell sizes if it has none).
+fn bridge() -> Option<Bridge> {
+    let root = walk(b"peer\0", 0)?;
+    let root_cells = property_u32(root, b"#address-cells\0").unwrap_or(2) as usize;
+    let mut node = walk(b"child\0", root);
+    while let Some(this) = node {
+        if is(this, b"pci") {
+            let mut bytes = [0u8; 256];
+            let n = getprop(this, b"reg\0", &mut bytes)?;
+            let buid = bytes[..n.min(4 * root_cells)].chunks_exact(4).fold(0u64, |value, c| value << 32 | u64::from(cell(c).unwrap_or(0)));
+            let buses = match getprop(this, b"bus-range\0", &mut bytes) {
+                Some(8) => (cell(&bytes[..4]).unwrap_or(0) as u8, cell(&bytes[4..]).unwrap_or(0) as u8),
+                _ => (0, 0),
+            };
+            let n = getprop(this, b"ranges\0", &mut bytes).unwrap_or(0);
+            let (ranges, _) = phb::ranges::<PHB_RANGES>(&bytes[..n], root_cells);
+            let address_cells = property_u32(this, b"ibm,#dma-address-cells\0").or_else(|| property_u32(this, b"#address-cells\0")).unwrap_or(3) as usize;
+            let size_cells = property_u32(this, b"ibm,#dma-size-cells\0").or_else(|| property_u32(this, b"#size-cells\0")).unwrap_or(2) as usize;
+            let n = getprop(this, b"ibm,dma-window\0", &mut bytes).unwrap_or(0);
+            let dma = tce::Window::parse(&bytes[..n], address_cells, size_cells);
+            return Some(Bridge { buid, buses, ranges, dma });
+        }
+        node = walk(b"peer\0", this);
+    }
+    None
 }

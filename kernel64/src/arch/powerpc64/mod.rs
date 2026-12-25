@@ -27,16 +27,16 @@ mod entry;
 pub mod firmware;
 mod hv;
 pub mod mmu;
-/// PCI Express through ECAM: AArch64's code, as LoongArch uses it. No
-/// host bridge is named here yet (pseries's PCI host bridges are PAPR's,
-/// reached through RTAS), so nothing is scanned.
-#[path = "../aarch64/pci.rs"]
+/// The PCI host bridge, PAPR's (k171-2): configuration through RTAS,
+/// DMA through its TCE table.
 pub mod pci;
+pub mod rtas;
 pub mod smp;
 pub mod spec;
 pub mod thermal;
 pub mod timer;
 mod traps;
+pub mod vty;
 /// The hardware watchdog (K223): none, as on AArch64 - the same stubs.
 #[path = "../aarch64/watchdog.rs"]
 pub mod watchdog;
@@ -216,6 +216,11 @@ pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
 }
 
 pub fn timer_stop_ticks() {
+    // A console polled from the tick (vty.rs, when its interrupt was
+    // refused) needs the tick while idle too.
+    if vty::polled() {
+        return;
+    }
     timer::stop_ticks();
     // No ticks, no beats: not watched while idle (K223).
     crate::watchdog::quiet();
@@ -326,10 +331,11 @@ pub unsafe fn init_interrupts(timebase_hz: u64) -> Option<Interrupts> {
 
 static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
 static IPIS: AtomicU64 = AtomicU64::new(0);
+static DEVICE: AtomicU64 = AtomicU64::new(0);
 
-/// No device interrupts yet: always 0.
+/// Device interrupts taken: the vty's (k171-2).
 pub fn device_interrupts() -> u64 {
-    0
+    DEVICE.load(Ordering::Relaxed)
 }
 
 /// The decrementer's interrupt. Then the scheduler may take the CPU
@@ -338,6 +344,9 @@ fn decrementer() {
     crate::interrupts::handler_entered_for(kernel64::irqtime::Source::Timer);
     crate::tracing::point(abi::trace::kind::INTERRUPT, kernel64::ppc64::vector::DECREMENTER);
     timer::on_interrupt();
+    if cpu() == 0 {
+        vty::poll();
+    }
     crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();
 }
@@ -358,6 +367,9 @@ fn external() {
         if source == hcall::XICS_IPI {
             hv::call(hcall::IPI, [server, hcall::XICS_ALL, 0, 0, 0, 0]);
             IPIS.fetch_add(1, Ordering::Relaxed);
+        } else if vty::is_source(source) {
+            DEVICE.fetch_add(1, Ordering::Relaxed);
+            vty::interrupt();
         } else {
             UNEXPECTED.fetch_add(1, Ordering::Relaxed);
             kprintln!("[irq] unexpected interrupt from XICS source {source:#x}");

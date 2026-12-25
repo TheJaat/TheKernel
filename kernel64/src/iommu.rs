@@ -1,7 +1,10 @@
 //! The IOMMU (K27, K221): each PCI function's DMA confined to the
 //! memory the kernel gave it - on a PC with Intel's VT-d (one unit or
 //! several) or AMD-Vi, on an ARM machine with an SMMUv3, and on a
-//! RISC-V machine with its IOMMU (rv-iommu-1).
+//! RISC-V machine with its IOMMU (rv-iommu-1). On pseries (k171-2) the
+//! PCI host bridge's TCE table does it, for all its functions at once
+//! (arch/powerpc64/pci.rs): `map_own` and `enable` go there; `map` (K80)
+//! answers "none", so drivers use their DMA memory.
 //!
 //! Without one, a device can write any byte of memory, and its driver -
 //! a program in ring 3, which the kernel otherwise confines - can make
@@ -493,6 +496,14 @@ pub fn allow_message(address: Address, at: u64) -> bool {
 /// Function `address`'s own DMA memory (`Device::dma`): mapped one to
 /// one, for good. True if nothing translates it.
 pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
+    // pseries (k171-2): the PHB's TCE table, which every DMA goes
+    // through - one to one, as here.
+    #[cfg(target_arch = "powerpc64")]
+    {
+        let _ = address;
+        return crate::arch::pci::map_own(physical, pages);
+    }
+    #[allow(unreachable_code)]
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return true };
     let Some(domain) = state.domain(address) else { return true };
@@ -549,6 +560,14 @@ pub fn unmap(address: Address, at: u64, pages: u64) {
 /// Translation on, on every unit: from now on a device reaches only
 /// what is mapped for it. False if there is no unit, or one would not.
 pub fn enable() -> bool {
+    // pseries (k171-2): the TCE table translates from the start; it was
+    // emptied at boot (arch/powerpc64/pci.rs).
+    #[cfg(target_arch = "powerpc64")]
+    {
+        crate::devices::iommu_decided();
+        return crate::arch::pci::translating();
+    }
+    #[allow(unreachable_code)]
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return false };
     let mut all = true;

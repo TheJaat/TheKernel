@@ -1,10 +1,11 @@
 //! PowerPC64's interrupts and timer, as `arch::irq` asks for them (K171).
 //! The interrupt controller is the partition's XICS, reached through
 //! hcalls (H_CPPR, H_XIRR, H_EOI, H_IPI: mod.rs's `external`) - `cas`
-//! asked for no XIVE. No device is driven by interrupt yet (no virtio
-//! driver for the pseries's VIO or PCI), so every device line and
-//! message is refused, and the name says so; a CPU's IPI is what is
-//! taken, the boot's self-test sending one to itself.
+//! asked for no XIVE. A CPU's IPI is taken (the boot's self-test sends
+//! one to itself), and since k171-2 the vty's source, turned on through
+//! RTAS (vty.rs) for the console's input. A PCI pin or message is not
+//! routed yet - its drivers poll - so `wired` and `message` refuse, and
+//! the name says so.
 
 use super::timer;
 use crate::arch::irq::{CrossCpu, InterruptController, Timer};
@@ -18,7 +19,7 @@ pub static TIMER: Decrementer = Decrementer;
 
 impl InterruptController for Xics {
     fn name(&self) -> &'static str {
-        "XICS through the hypervisor (no device lines yet)"
+        "XICS through the hypervisor (the vty's source; no PCI lines yet)"
     }
 
     fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {

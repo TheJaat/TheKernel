@@ -4,8 +4,10 @@
 //! The same steps as s390x's (boot_s390x.rs): what the firmware says,
 //! asked first and once (arch/powerpc64/firmware.rs) - after which the
 //! firmware is quiesced - then the console, interrupts, memory, the
-//! self-tests, the timer, threads, the first programs. Then the machine
-//! is switched off (RTAS): no devices yet.
+//! self-tests, the timer, threads, the first programs. Then (k171-2)
+//! the PCI host bridge's devices and init with the shell on the vty -
+//! or, with `noinit` on the command line, the machine is switched off
+//! (RTAS).
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_USABLE};
 use kernel64::ppc64::{KERNEL_BASE, LOAD_ADDRESS};
@@ -107,8 +109,107 @@ extern "C" fn kernel_main(client_interface: u64) -> ! {
         arch::context::first_uses()
     );
 
+    // The PCI host bridge (k171-2): its windows, its configuration
+    // space through RTAS, its TCE table emptied - every DMA of its
+    // devices goes through it.
     kprintln!();
-    kprintln!("[kernel] PowerPC64: the checks done; no devices on this machine yet");
+    match arch::pci::init() {
+        Some(found) => {
+            let bridge = found.bridge;
+            kprintln!("[pci] host bridge BUID {:#x}, buses {}-{}: configuration through RTAS", bridge.buid, bridge.buses.0, bridge.buses.1);
+            for range in bridge.ranges.iter().flatten() {
+                kprintln!("[pci] window {:?}{}: bus {:#x}, CPU {:#x}, {} MiB", range.space, if range.prefetchable { " prefetchable" } else { "" }, range.pci, range.cpu, range.size >> 20);
+            }
+            match (bridge.dma, found.tce_cleared) {
+                (Some(window), Ok(entries)) => {
+                    kprintln!("[tce] DMA window: LIOBN {:#x}, {:#x}+{:#x}: {entries} entries emptied - a device reaches nothing until given memory", window.liobn, window.base, window.size);
+                    arch::pci::selftest_tce();
+                }
+                (Some(window), Err(result)) => kprintln!("[tce] DMA window LIOBN {:#x}: H_STUFF_TCE answered {result} - devices get no DMA", window.liobn),
+                (None, _) => kprintln!("[tce] the host bridge names no DMA window - devices get no DMA"),
+            }
+        }
+        None => kprintln!("[pci] no PCI host bridge (or RTAS has no configuration calls)"),
+    }
+
+    // Then init, and what it starts - the serial driver on the vty's
+    // input for a terminal, the file service, the shell - as on s390x
+    // (k171-2). Unless the command line says `noinit`: the checks' boots
+    // end here, switching the machine off, so that QEMU ends by itself.
+    let noinit = said.command_line().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
+    if !noinit && start_init(said.command_line()) {
+        crate::idle()
+    }
+    kprintln!();
+    if noinit {
+        kprintln!("[kernel] PowerPC64: the checks done; no init (the command line says noinit)");
+    } else {
+        kprintln!("[kernel] PowerPC64: the checks done; init could not be started");
+    }
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
+}
+
+/// Starts keeper, which starts init, with init's handles as on s390x:
+///   1  the launcher
+///   2  the console's input line (the vty's, arch/powerpc64/vty.rs)
+///   3  the console's device handle, where a serial port's registers are
+///      elsewhere: the serial driver reads the bytes typed through it
+///      (abi::device::CONSOLE_READ) and writes through the kernel's log,
+///      which is the same vty
+///   4  the channel of devices: the PCI functions behind the host
+///      bridge, each with its device handle; the command line, the log,
+///      the trace rings and the linker
+///   5  the system handle
+/// False, and why said, if there is no line for the console.
+fn start_init(command_line: Option<&str>) -> bool {
+    use crate::ipc::{self, Object};
+    use alloc::sync::Arc;
+    use kernel64::cap::Rights;
+
+    let Some((line, how)) = arch::vty::start_input() else {
+        kprintln!("[kernel] no device line left for the vty's input: no terminal, and so no init");
+        return false;
+    };
+    match how {
+        arch::vty::How::Interrupt(source) => {
+            kprintln!("[kernel] the hypervisor's vty: its input on XICS source {source:#x}, handed to init, for a driver")
+        }
+        arch::vty::How::Polled(why) => kprintln!("[kernel] the hypervisor's vty: its input polled from the tick ({why}), handed to init, for a driver"),
+    }
+    let console = Arc::new(crate::device::Device::new(crate::device::Bus::Console, true));
+
+    let (from_kernel, to_init) = ipc::boot_channel();
+    // The command line, as the PC's kernel gives it: init reads
+    // "recovery" from it.
+    if let Some(line) = command_line {
+        let mut message = b"cmdline".to_vec();
+        message.extend_from_slice(&line.as_bytes()[..line.len().min(abi::COMMAND_LINE_MAX)]);
+        if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
+            kprintln!("[kernel] the command line could not be handed to init: {error:?}");
+        }
+    }
+    if arch::pci::present() {
+        crate::devices::offer(&to_init);
+        if crate::iommu::enable() {
+            kprintln!("[iommu] translation on: each device reaches only the memory given to it");
+        }
+    }
+    crate::logtap::offer(&to_init);
+    crate::tracing::offer(&to_init);
+    ipc::offer_linker(&to_init);
+    drop(to_init); // what was sent stays readable; the kernel keeps nothing
+
+    let handles = alloc::vec![
+        (Object::Launcher, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER)),
+        (Object::Interrupt(line.hold().expect("a new line has room for a holder")), Rights::ALL),
+        (Object::Device(console), Rights::ALL),
+        (from_kernel, Rights(abi::rights::RECEIVE)),
+        (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
+    ];
+    crate::alarms::start();
+    crate::watchdog::start();
+    let (keeper, _) = crate::process::spawn_system("keeper", crate::programs::KEEPER, handles).expect("starting keeper");
+    crate::process::set_essential(&keeper);
+    true
 }
