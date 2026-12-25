@@ -413,6 +413,17 @@ if [ -n "${EXPECT:-}" ]; then
         grep -qE "$pattern" "$LOG" || fail "no output matching \"$pattern\""
     done
     IFS=$old_ifs
+    # The terminal's crash (TERMINAL_KEYS, k271-crash-1): tab two's shell
+    # is kept through it - left with init, taken back by the new
+    # terminal - so the line typed there after the crash is the same
+    # shell process's as the one typed before. (A new shell, as before
+    # k271-crash-1, is another process.) Where those keys are not typed
+    # (aarch64-keys-test), neither line is there.
+    kept_before=$(grep -aoE '\[shell\] line: "echo kept in a tab" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tail -1)
+    kept_after=$(grep -aoE '\[shell\] line: "echo same shell" \(process [0-9]+\)' "$LOG" | grep -oE '[0-9]+\)$' | tail -1)
+    if [ -n "$kept_before$kept_after" ] && [ "$kept_before" != "$kept_after" ]; then
+        fail "tab two's shell was not kept through the terminal's crash: process ${kept_before%)} before, ${kept_after%)} after (k271-crash-1)"
+    fi
     # `ps` is typed before any program is run and again after the last:
     # the same processes, threads and channels both times, or running a
     # program left something behind - a handle the shell or init forgot.

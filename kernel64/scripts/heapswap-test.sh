@@ -146,8 +146,8 @@ has '^heapswap: deaf: the heap waited [0-9]+ ticks for a swapd that never answer
 has '^heapswap: hostile: [0-9]+ more sessions then FULL, LiveMemory refused; swapd answered every step and served the others$' \
     "swapd did not stand up to a hostile program"
 has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
-has '^heapswap: zero: 256 pages touched, 0 asked of the pager, (25[6-9]|26[0-4]) counted; 128 of 128 discarded given back; ZERO alone refused; every page zeros at its first touch, as written, and zeros again once discarded$' \
-    "a ZERO object's pages were asked of the pager, not counted, not given back by a discard, or not zeros (k208-zero-1)"
+has '^heapswap: zero: 256 pages touched, 0 asked of the pager, [0-8] counted when read first, (25[6-9]|26[0-4]) once written; 128 of 128 discarded given back; ZERO alone refused; every page zeros at its first touch, as written, and zeros again once discarded; a second mapping read first saw every write$' \
+    "a ZERO object's pages were asked of the pager, counted when only read (K92), not counted once written, not given back by a discard, not zeros, or a mapping read first kept the zero page after a write (k92-objects-1)"
 has '(^|> )heapswap: limit: [0-9]+ KiB, [0-9]+ KiB used; touching 256 pages of a swap object$' "heapswap limit did not start"
 has '"heapswap" killed: out of memory - [0-9]+ MiB used, its limit is [0-9]+ MiB' \
     "a swap object's page touched past the limit did not end its toucher (supply-limit-1; 1136's hang)"

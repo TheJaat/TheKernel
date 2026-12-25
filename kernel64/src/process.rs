@@ -1157,7 +1157,9 @@ fn discard_paged(process: &Arc<Process>, start: u64, length: u64) -> Option<Resu
         // short (a kill, a signal) ends the discard there, Interrupted:
         // the pages before it are discarded, this one and those after
         // are not.
-        if !paged.changed.wait_while(|| matches!(paged.page(n), crate::memory_object::Page::Evicting(_))) {
+        // A page being filled (Filling, K92) is waited out too: its
+        // filler is taking the zero page out of every mapping, and ends.
+        if !paged.changed.wait_while(|| matches!(paged.page(n), crate::memory_object::Page::Evicting(_) | crate::memory_object::Page::Filling(_))) {
             if let Some(account) = object.account() {
                 account.uncharge(freed);
             }
@@ -1270,7 +1272,7 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
             return fault;
         }
     }
-    if let Some(fault) = paged_fault(&process, address) {
+    if let Some(fault) = paged_fault(&process, address, write) {
         return fault;
     }
     let mut shoot = false;
@@ -1366,6 +1368,14 @@ fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
 /// a private copy (OWNED) is the process's own, and stays. Every CPU
 /// forgets it before this returns.
 pub fn unmap_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64, n: u64, frame: PhysAddr) {
+    take_out_paged(process, object, start, n, |physical, owned| physical == frame && !owned);
+}
+
+/// `unmap_paged`'s work: the entry for page `n` of `process`'s mapping of
+/// `object` at `start` taken out if the mapping is still there and
+/// `which` (the frame the entry names, whether it is OWNED) says so;
+/// every CPU of the process told before this returns.
+fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64, n: u64, which: impl Fn(PhysAddr, bool) -> bool) {
     let page = start + n * PAGE_SIZE;
     let taken = {
         let mappings = process.mappings.lock();
@@ -1376,7 +1386,7 @@ pub fn unmap_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u6
         let mut tables = process.tables.lock();
         let Some(tables) = tables.as_mut() else { return };
         match tables.translate(VirtAddr::new(page)) {
-            Some(translation) if translation.physical == frame && !translation.flags.contains(Flags::OWNED) => {
+            Some(translation) if which(translation.physical.align_down(PAGE_SIZE), translation.flags.contains(Flags::OWNED)) => {
                 tables.unmap(VirtAddr::new(page));
                 mmu::flush(page);
                 true
@@ -1389,22 +1399,75 @@ pub fn unmap_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u6
     }
 }
 
+/// A fill's step 2 and 3 (K92, k92-objects-1; `kernel64::memory::paged`
+/// says why, in this order): page `n` of `object` is Filling, its frame
+/// not shown to anyone; the shared zero page is taken out of every
+/// mapping of the page - looked at now, after the page became Filling,
+/// so any mapping that showed the zero page for it is among them (it was
+/// noted before it mapped anything, and mapped the zero page while the
+/// page was Fresh, under the pages lock) - every CPU told for each
+/// (`take_out_paged`), and only then is the page Present. Without this
+/// a process that read the page first would go on reading zeros where
+/// another wrote, with no fault to tell it.
+fn zero_page_out(object: &Arc<MemoryObject>, n: u64) {
+    let Some(paged) = object.pager() else { return };
+    let zero = mm::zero_frame();
+    let (mappings, _) = paged.mappings();
+    for (holder, start) in &mappings {
+        take_out_paged(holder, object, *start, n, |physical, owned| kernel64::memory::paged::takes_out(physical, owned, zero));
+    }
+    paged.end_fill(n);
+    ZERO_PAGE_WRITES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Reads of ZERO objects' pages never written that were shown the zero
+/// page (K92, k92-objects-1), and first writes that then took it out of
+/// the mappings: what the design asked a boot to count, said now and then
+/// (`zero_page_said`).
+static ZERO_PAGE_READS: AtomicU64 = AtomicU64::new(0);
+static ZERO_PAGE_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// On the log at the first read shown the zero page, then every 65536.
+fn zero_page_said(reads: u64) {
+    if reads == 1 || reads.is_multiple_of(65536) {
+        kprintln!(
+            "[memory] K92: {} reads of unwritten pages of memory objects shown the zero page, {} first writes after one",
+            reads,
+            ZERO_PAGE_WRITES.load(Ordering::Relaxed)
+        );
+    }
+}
+
 /// A touch of a page of a paged object's mapping (K88): mapped if the
 /// page is there; if not, the pager asked (once) and the thread waits
-/// for its answer. None if `address` is in no paged mapping. The page
+/// for its answer. None if `address` is in no paged mapping.
+/// A read of a ZERO object's page never written maps the shared zero
+/// page (K92); a write that is the object's (`write`, in a writable
+/// shared mapping) gives it a frame of its own (`zero_page_out`). The page
 /// is mapped under the object's pages' lock, so an eviction (K89) cannot
 /// take it between the look and the mapping - it waits for the lock,
 /// then takes the page out of this mapping too.
-fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
-    let (object, start, flags) = {
+fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Fault> {
+    let (object, start, flags, writes) = {
         let mappings = process.mappings.lock();
         match mappings.find(address) {
             Some((range, Mapping::Object(mapping))) if mapping.object.pager().is_some() => {
+                // A write where the mapping allows none (READ_ONLY): the
+                // program broke a rule (k92-objects-1, bug 2). This said
+                // Filled - the page was there - and the write faulted
+                // again at once, for ever, the program never stopped.
+                // A private mapping's write is allowed: its copy
+                // (`copy_on_write`) comes before this.
+                if write && !mapping.writable && !mapping.private {
+                    return Some(Fault::NotOurs);
+                }
                 let mut flags = Flags::USER | mm::no_execute() | mapping.object.cache;
                 if mapping.writable && !mapping.private {
                     flags |= Flags::WRITABLE;
                 }
-                (Arc::clone(&mapping.object), range.start, flags)
+                // The object's write, which a Fresh page's zero page must
+                // not answer (K92): a private mapping's is its copy's.
+                (Arc::clone(&mapping.object), range.start, flags, write && mapping.writable && !mapping.private)
             }
             _ => return None,
         }
@@ -1413,8 +1476,9 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
     let page = address & !(PAGE_SIZE - 1);
     let n = (page - start) / PAGE_SIZE;
     let mut asked_before = false;
+    use kernel64::memory::paged::{Entry, Touch};
     loop {
-        {
+        let touch = {
             let mappings = process.mappings.lock();
             // The same mapping still (another thread may have unmapped it).
             match mappings.find(address) {
@@ -1424,29 +1488,61 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             let mut tables = process.tables.lock();
             let tables = tables.as_mut()?;
             // The page's number comes from the faulting address, which
-            // the program chose: masked (K278), so a wrong guess of the
-            // bound does not follow an entry past the end.
-            let mapped = paged.with_pages(|pages| match kernel64::nospec::get(pages, n as usize) {
-                Some(crate::memory_object::Page::Present(frame)) => {
-                    if tables.translate(VirtAddr::new(page)).is_none() {
-                        let done = mm::with_frames(|frames| tables.map(VirtAddr::new(page), *frame, PageSize::Size4K, flags, frames));
-                        return Some(done.is_ok());
+            // the program chose: masked (K278, in `Pages::touch`), so a
+            // wrong guess of the bound does not follow an entry past the
+            // end. What the entry is now decides with the page's state
+            // (`kernel64::memory::paged`, host-tested).
+            let zero = mm::zero_frame();
+            let found = tables.translate(VirtAddr::new(page)).map(|translation| translation.physical.align_down(PAGE_SIZE));
+            let (touch, done) = paged.with_pages(|pages| {
+                let touch = pages.touch(n, writes, Entry::of(found, zero));
+                let done = match touch {
+                    Touch::Map(frame) => mm::with_frames(|frames| tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames)).is_ok(),
+                    // Never WRITABLE, never OWNED (`flags` has no OWNED):
+                    // a write faults, and nothing frees it (K92).
+                    Touch::MapZero => {
+                        let flags = flags.without(Flags::WRITABLE).without(Flags::OWNED);
+                        mm::with_frames(|frames| tables.map(VirtAddr::new(page), zero, PageSize::Size4K, flags, frames)).is_ok()
                     }
-                    Some(true)
-                }
-                _ => None,
+                    // The zero page where the page is there (not met while
+                    // `zero_page_out`'s order holds): replaced, every CPU
+                    // told below, after the locks.
+                    Touch::Replace(frame) => {
+                        tables.unmap(VirtAddr::new(page));
+                        mmu::flush(page);
+                        // Its tables are there: this takes no frame.
+                        let _ = mm::with_frames(|frames| tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames));
+                        mmu::commit_mappings();
+                        true
+                    }
+                    Touch::Done | Touch::Later => true,
+                };
+                (touch, done)
             });
-            match mapped {
-                Some(true) => {
-                    // A page where there was none: on RISC-V only this
-                    // hart is fenced; another that remembered it missing
-                    // takes one spurious fault (rv-fill-fence-1).
-                    mmu::user_page_added(page);
-                    return Some(Fault::Filled);
-                }
-                Some(false) => return Some(Fault::NoMemory),
-                None => {}
+            if !done {
+                return Some(Fault::NoMemory); // no frame for a page table
             }
+            if matches!(touch, Touch::Map(_) | Touch::MapZero) {
+                // A page where there was none: on RISC-V only this hart
+                // is fenced; another that remembered it missing takes
+                // one spurious fault (rv-fill-fence-1).
+                mmu::user_page_added(page);
+            }
+            touch
+        };
+        // The locks let go.
+        match touch {
+            Touch::Map(_) | Touch::Done => return Some(Fault::Filled),
+            Touch::MapZero => {
+                zero_page_said(ZERO_PAGE_READS.fetch_add(1, Ordering::Relaxed) + 1);
+                return Some(Fault::Filled);
+            }
+            // Every CPU of the process forgets the zero page there.
+            Touch::Replace(_) => {
+                crate::tlb::shootdown(process, page..page + PAGE_SIZE);
+                return Some(Fault::Filled);
+            }
+            Touch::Later => {}
         }
         // Never stored (a ZERO object's, K208): zeroed here, counted
         // against the object's maker, and mapped at the next look.
@@ -1531,7 +1627,14 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
                 crate::reclaim::note_stalled(seen);
             }
             match paged.fill_zero(n, object.account()) {
-                Ok(()) => continue,
+                // Read first somewhere (K92): the zero page out of every
+                // mapping before the frame is shown, then mapped at the
+                // next look.
+                Ok(crate::memory_object::Fill::TakeOut) => {
+                    zero_page_out(&object, n);
+                    continue;
+                }
+                Ok(_) => continue,
                 Err(crate::memory_object::ZeroRefused::OverLimit) => {
                     let account = object.account();
                     return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
@@ -1578,8 +1681,8 @@ fn paged_fault(process: &Arc<Process>, address: u64) -> Option<Fault> {
             // No pager to ask: the touch is a fault.
             Err(_) => return Some(Fault::NotOurs),
         }
-        use crate::memory_object::Page;
-        if !paged.changed.wait_while(|| matches!(paged.page(n), Page::Asked | Page::Evicting(_))) {
+        // Asked, Evicting, or Filling (K92): each ends, and wakes.
+        if !paged.changed.wait_while(|| paged.page(n).waited()) {
             // A kill or a signal: the instruction runs again after it.
             return Some(Fault::Filled);
         }
@@ -3809,7 +3912,7 @@ fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl
     // the pager may have to be asked, and asking waits.
     if pager && crate::reclaim::any_paged() {
         for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
-            match paged_fault(&process, page) {
+            match paged_fault(&process, page, write) {
                 Some(Fault::NoMemory) => return Err(Refused::NoFrame),
                 // Its pager cannot give it back (K294): the call fails,
                 // as for an address that cannot be read - here, where it
