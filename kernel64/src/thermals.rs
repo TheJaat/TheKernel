@@ -30,6 +30,10 @@ static PACKAGE_READING: AtomicU8 = AtomicU8::new(0);
 static LAST: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Each sensor's warnings, and the package's (the last).
 static WATCHES: [IrqLock<Watch>; MAX_CPUS + 1] = [const { IrqLock::new(Watch::new()) }; MAX_CPUS + 1];
+/// AMD's sensor and the brand's Tctl offset (m7-power-1, K243): read
+/// by CPU 0 once a second, as the package's.
+#[cfg(target_arch = "x86_64")]
+static AMD: IrqLock<Option<(thermal::AmdSensor, u8)>> = IrqLock::new(None);
 
 /// Which sensors there are, found once on the boot CPU (every CPU of a
 /// machine has the same).
@@ -38,15 +42,27 @@ pub fn init() {
     CORE.store(found.core, Ordering::Relaxed);
     PACKAGE.store(found.package, Ordering::Relaxed);
     TJ_MAX.store(found.tj_max, Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    if let Some((sensor, offset)) = found.amd {
+        *AMD.lock() = Some((sensor, offset));
+        let at = match sensor {
+            thermal::AmdSensor::Northbridge => alloc::string::String::from("the northbridge's register"),
+            thermal::AmdSensor::Smn { address, .. } => alloc::format!("SMN {address:#x}"),
+        };
+        kprintln!("[thermal] AMD's sensor ({at}), the package's temperature; Tctl offset {offset} °C; a warning from {} °C", found.tj_max.saturating_sub(thermal::WARN_BELOW));
+        return;
+    }
     if found.core {
         kprintln!("[thermal] a sensor in each core{}; TjMax {} °C; a warning from {} °C", if found.package { " and the package" } else { "" }, found.tj_max, found.tj_max.saturating_sub(thermal::WARN_BELOW));
     } else {
-        kprintln!("[thermal] no temperature sensor this kernel can read (CPUID leaf 6, Intel only)");
+        kprintln!("[thermal] no temperature sensor this kernel can read (CPUID leaf 6 on Intel; AMD's from family 10h, through AMD's own bridge)");
     }
 }
 
 /// At each timer tick, on every CPU: its sensor read, once a second.
 pub fn on_tick(now: u64) {
+    #[cfg(target_arch = "x86_64")]
+    amd_tick(now);
     if !CORE.load(Ordering::Relaxed) {
         return;
     }
@@ -70,6 +86,23 @@ pub fn on_tick(now: u64) {
     }
 }
 
+/// AMD's package reading (m7-power-1): CPU 0, once a second.
+#[cfg(target_arch = "x86_64")]
+fn amd_tick(now: u64) {
+    let Some((sensor, offset)) = *AMD.lock() else { return };
+    if arch::cpu() != 0 || now < LAST[0].load(Ordering::Relaxed) + crate::interrupts::HZ {
+        return;
+    }
+    LAST[0].store(now, Ordering::Relaxed);
+    let range = matches!(sensor, thermal::AmdSensor::Smn { range: true, .. });
+    let celsius = thermal::amd_celsius(arch::thermal::amd_value(sensor), range, offset);
+    PACKAGE_READING.store(celsius.max(1), Ordering::Relaxed);
+    let limit = TJ_MAX.load(Ordering::Relaxed);
+    // AMD's register has no critical bit: at the limit is said as hot.
+    let said = WATCHES[MAX_CPUS].lock().see(thermal::Reading { celsius, critical: false, throttling: false }, limit);
+    say(said, "the CPU package", None, celsius, limit);
+}
+
 fn say(said: Said, what: &str, cpu: Option<usize>, celsius: u8, tj_max: u8) {
     let n = cpu.map(|c| alloc::format!(" {c}")).unwrap_or_default();
     match said {
@@ -85,6 +118,10 @@ fn say(said: Said, what: &str, cpu: Option<usize>, celsius: u8, tj_max: u8) {
 pub fn info(header: &mut [u64; abi::thermal::HEADER_WORDS], cpus: &mut [u64]) -> usize {
     let core = CORE.load(Ordering::Relaxed);
     header[0] = if core { abi::thermal::SENSOR_INTEL } else { abi::thermal::SENSOR_NONE };
+    #[cfg(target_arch = "x86_64")]
+    if AMD.lock().is_some() {
+        header[0] = abi::thermal::SENSOR_AMD;
+    }
     header[1] = u64::from(TJ_MAX.load(Ordering::Relaxed));
     header[2] = u64::from(PACKAGE_READING.load(Ordering::Relaxed));
     header[3] = u64::from(TJ_MAX.load(Ordering::Relaxed).saturating_sub(thermal::WARN_BELOW));

@@ -137,7 +137,7 @@ for machine in pc q35; do
     # force on power.profile, init passes it to nvme as `options` - or,
     # if nvme is not running yet, keeps it for its next start. Matched
     # anywhere in a line: it may come on a typed echo's line.
-    logged $machine '\[power\] disks: the balanced profile.s choices \(nvme\.apst=100000 ahci\.lpm=med_power_with_dipm\) sent to init$' \
+    logged $machine '\[power\] disks: the balanced profile.s choices \(nvme\.apst=100000 ahci\.lpm=med_power_with_dipm ahci\.standby=120\) sent to init$' \
         "power did not send the profile on power.profile"
     # The line main's init prints (K246, device-idle-2): device-idle-init-1's
     # own init half, whose words this checked, was dropped in m7-1 as a

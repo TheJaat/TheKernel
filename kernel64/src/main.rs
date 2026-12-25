@@ -553,6 +553,18 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     if let Some(disk) = boot_disk {
         kprintln!("  boot disk      {disk}");
     }
+    // The tree's thermal zones (m7-power-1, K243 on ARM): each said -
+    // its sensor, trips and cooling devices. No sensor driver reads
+    // them yet (kernel64::dtthermal's note); QEMU's virt has none.
+    if let Some(Ok(tree)) = &tree {
+        let zones = kernel64::dtthermal::zones(tree);
+        if zones.is_empty() {
+            kprintln!("[thermal] the device tree has no thermal zones");
+        }
+        for zone in &zones {
+            kprintln!("[thermal] device tree zone {} - no driver reads its sensor yet", zone.describe());
+        }
+    }
     // Its TaajFS volume id (usb-volid-1): a property of its own, 16
     // bytes, which a kernel of before passes over.
     let boot_volume = tree
