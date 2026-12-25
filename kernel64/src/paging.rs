@@ -1568,7 +1568,10 @@ impl PageTables {
     }
 
     /// The table at physical address `frame`: of `Format::entries`,
-    /// what every table holds but s390x's last level's (`table_at`).
+    /// what every table holds but s390x's last level's and PowerPC64's
+    /// root (`table_at`, which the kernel's own code asks with the
+    /// level) - for the tests' looks at Sv32's tables.
+    #[cfg(test)]
     fn table(&self, frame: PhysAddr) -> Table<'_> {
         self.table_at(frame, 2)
     }
