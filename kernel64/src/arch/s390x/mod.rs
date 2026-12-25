@@ -6,8 +6,8 @@
 //! (traps.rs), the MMU (mmu.rs, paging.rs's `Format::S390x`), the TOD
 //! clock and the clock comparator, context switches, threads, programs
 //! (the problem state, `svc 0`, their faults and signals) - on one CPU;
-//! switching off through QEMU's disabled-wait convention. Not yet:
-//! devices (the channel subsystem, virtio-ccw), the other CPUs. Where
+//! devices on the channel subsystem (css.rs, k172-3); switching off
+//! through QEMU's disabled-wait convention. Not yet: the other CPUs. Where
 //! the shared kernel asks for those, the answers here say "not yet"
 //! rather than pretend.
 //!
@@ -21,6 +21,7 @@
 
 pub mod context;
 mod controller;
+pub mod css;
 pub mod energy;
 mod entry;
 pub mod mmu;
@@ -358,9 +359,9 @@ pub unsafe fn init_interrupts() -> Interrupts {
 
 static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
 
-/// No device interrupts yet: always 0.
+/// The subchannels' I/O interruptions taken (css.rs).
 pub fn device_interrupts() -> u64 {
-    0
+    css::interrupts_taken()
 }
 
 /// An external interruption, by its code: the clock comparator's, or one
@@ -380,12 +381,18 @@ fn external(code: u16) {
     crate::interrupts::interrupt_done();
 }
 
-/// An I/O interruption: none is asked for yet (no subchannel is
-/// enabled).
+/// An I/O interruption: a subchannel's (css.rs), its status taken and
+/// its device's line fired. Then the scheduler may take the CPU, as
+/// after an external one.
 fn io(subchannel: u32, parameter: u32) {
     crate::interrupts::handler_entered_for(kernel64::irqtime::Source::Other);
-    UNEXPECTED.fetch_add(1, Ordering::Relaxed);
-    kprintln!("[irq] unexpected I/O interruption, subchannel {subchannel:#x}, parameter {parameter:#x}");
+    crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(subchannel));
+    if kernel64::s390x::css::is_subchannel_id(subchannel) {
+        css::interrupt(subchannel);
+    } else {
+        UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+        kprintln!("[irq] unexpected I/O interruption, subchannel {subchannel:#x}, parameter {parameter:#x}");
+    }
     crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();
 }

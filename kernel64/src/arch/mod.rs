@@ -118,11 +118,12 @@ pub use self::loongarch64::fault_tests;
 mod s390x;
 
 // s390x (K172): the console, interruptions, its own tables, the clock
-// comparator, threads and programs, on one CPU; no devices yet. No device
-// tree: the SCLP describes the machine (`machine_info`).
+// comparator, threads and programs, on one CPU; the channel subsystem's
+// devices (css, k172-3). No device tree: the SCLP describes the machine
+// (`machine_info`).
 #[cfg(target_arch = "s390x")]
 pub use self::s390x::{
-    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts,
+    breakpoint, clock, css, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts,
     disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, machine_info, mmu, pci, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
 };

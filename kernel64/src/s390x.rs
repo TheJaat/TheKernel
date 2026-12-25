@@ -38,6 +38,10 @@ pub const BOOT_REACH: u64 = 128 << 20;
 /// which never map it.
 pub const LOWCORE_SIZE: u64 = 8 * 1024;
 
+/// The channel subsystem: subchannels, channel programs, their status
+/// (k172-3).
+pub mod css;
+
 /// The PSW's first doubleword (the mask). The second is the address.
 pub mod psw {
     /// Program event recording.

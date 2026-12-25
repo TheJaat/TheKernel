@@ -16,14 +16,24 @@
 # switches the machine off (a disabled wait at QEMU's address for that),
 # which ends QEMU.
 #
+# Then the channel subsystem (k172-3): every subchannel with a device
+# is enabled and asked what it is (Sense ID); a virtio disk is driven by
+# blk, in user mode, over virtio-ccw - channel commands through its
+# device handle, its I/O interruptions as its line - and checked by
+# blkcheck, twice.
+#
 # The boots:
 #   plain     the machine as QEMU makes it (one CPU, TCG's "max" model:
-#             no 1 MiB pages, execute protection on)
+#             no 1 MiB pages, execute protection on; its default network
+#             card on subchannel 0, no disk)
 #   smp2      two CPUs: the second is left stopped, and says so
+#   disk      a virtio-blk-ccw disk (disk-pattern.py's image): blk and
+#             blkcheck on it, and the image read back from outside
 set -eu
 
 ELF=$1
 OUT=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
 QEMU=${QEMU_S390X:-qemu-system-s390x}
 mkdir -p "$OUT"
 
@@ -51,6 +61,9 @@ EXPECT='Hello from TheTaaJ!
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started
+[css] subchannel 0x0000: device 0.0.0000, virtio kind 1
+subchannel(s) with a device, each enabled in interruption subclass 3
+[selftest] disk: 
 [kernel] s390x: the checks done
 [kernel] switching the machine off'
 
@@ -91,11 +104,32 @@ CHECK
     case $name in
     smp2) grep -qF "[smp] 1 more CPU(s) configured: left stopped" "$log.text" || { echo "s390x-test: $name: the second CPU was not named"; failed=1; return; } ;;
     esac
+    # The disk check: only the disk boot has a disk.
+    if [ "$name" = disk ]; then
+        for want in "[css] subchannel 0x0001: device 0.0.0001, virtio kind 2" \
+            "[blk] virtio disk on subchannel 0x10001 (device 0.0.0001), revision 1: 6143 sectors" \
+            "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
+            "[selftest] disk: blk and blkcheck, twice on one device - every check passed;"; do
+            grep -qF "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
+        done
+        if ! "$HERE/disk-pattern.py" check "$OUT/disk.img" 6143 written > /dev/null 2>&1; then
+            echo "s390x-test: $name: the disk image is not what the test should have left"
+            failed=1
+            return
+        fi
+    elif ! grep -qF "[selftest] disk: no block device a driver exists for - not run" "$log.text" || grep -q "^\[blk\]" "$log.text"; then
+        echo "s390x-test: $name: a disk check where there is no disk"
+        failed=1
+        return
+    fi
     echo "s390x-test: $name passed"
 }
 
 boot plain
 boot smp2 -smp 2
+"$HERE/disk-pattern.py" make "$OUT/disk.img" 6143
+boot disk -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-ccw,drive=d0
+rm -f "$OUT/disk.img"
 
 if [ $failed -ne 0 ]; then
     exit 1

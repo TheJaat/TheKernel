@@ -3,14 +3,19 @@
 //!
 //! The same steps as LoongArch's (boot_loongarch64.rs), as far as this
 //! port goes: the console, interruptions, memory, the self-tests, the
-//! timer, threads, the first programs. Then the machine is switched off:
-//! no devices (the channel subsystem) yet. There is no device tree: the
-//! SCLP says how much memory there is and how many CPUs.
+//! timer, threads, the first programs, the channel subsystem's devices
+//! (k172-3: a virtio disk driven by blk over virtio-ccw). Then the
+//! machine is switched off. There is no device tree: the SCLP says how
+//! much memory there is and how many CPUs.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_USABLE};
 use kernel64::s390x::{KERNEL_WINDOW, LOWCORE_SIZE, TEXT_OFFSET};
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
+
+/// virtio's number for a block device (a virtio-ccw control unit's
+/// model says the kind).
+const VIRTIO_BLOCK: u32 = 2;
 
 #[no_mangle]
 extern "C" fn kernel_main(loaded_at: u64) -> ! {
@@ -88,8 +93,16 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
     selftest::files();
     selftest::kill();
 
+    // The channel subsystem (k172-3): every subchannel with a device,
+    // each handed out with a device handle - first to the disk check,
+    // a driver in user mode (blk over virtio-ccw) with the device found.
     kprintln!();
-    kprintln!("[kernel] s390x: the checks done; no devices on this machine yet");
+    let found = arch::css::find();
+    let handed = arch::css::hand_out(&found);
+    selftest::disk(handed.iter().find(|(info, _)| info.device == VIRTIO_BLOCK));
+
+    kprintln!();
+    kprintln!("[kernel] s390x: the checks done");
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
 }

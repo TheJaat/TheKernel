@@ -1,10 +1,9 @@
 //! s390x's interrupts and timer, as `arch::irq` asks for them (K172).
 //! There is no interrupt controller to program: a device interrupts
 //! through the channel subsystem (an I/O interruption naming its
-//! subchannel), and other CPUs by `sigp`. No device is driven by
-//! interrupt yet (virtio-ccw is the next step), so every device line and
-//! message is refused - a driver that asks polls, or gives up, as on a
-//! machine without that line - and the name says so.
+//! subchannel), and other CPUs by `sigp`. A subchannel's line is given
+//! through its device handle (css.rs, k172-3), never by number: there
+//! are no wired numbers or messages, so those are refused here.
 
 use super::timer;
 use crate::arch::irq::{CrossCpu, InterruptController, Timer};
@@ -18,7 +17,7 @@ pub static TIMER: ClockComparator = ClockComparator;
 
 impl InterruptController for ChannelSubsystem {
     fn name(&self) -> &'static str {
-        "the channel subsystem (no device lines yet)"
+        "the channel subsystem (a line per subchannel, through its device handle)"
     }
 
     fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {
