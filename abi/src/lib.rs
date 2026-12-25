@@ -930,7 +930,10 @@ pub mod call {
     /// `count` (at most abi::perf::ENTRIES_MAX) entries of
     /// abi::perf::ENTRY_BYTES, fastest first; `limit` (the firmware's
     /// `_PPC`) is the fastest entry allowed, an index into it; `domain`
-    /// is abi::perf::ALL_CPUS (per-domain tables are a later step).
+    /// is abi::perf::ALL_CPUS (each CPU its own speed), or
+    /// abi::perf::SHARED (m7-power-1: every CPU at the fastest any CPU
+    /// wants - the firmware's `_PSD` coordinates by software); per-domain
+    /// tables are a later step.
     /// The kernel checks every entry against the CPU (Intel's EIST, no
     /// hypervisor, each ratio inside MSR_PLATFORM_INFO's range) and
     /// takes the whole table or none: InvalidArgument for a table it
@@ -1065,6 +1068,11 @@ pub mod idle {
 /// power service's to refuse, and there is no field for it.
 pub mod perf {
     pub const ALL_CPUS: u64 = u64::MAX;
+    /// PERF_STATES' `domain` for one speed shared by every CPU (K157's
+    /// `_PSD`, m7-power-1): each CPU's governor still chooses, and every
+    /// CPU runs at the fastest choice - what a software-coordinated
+    /// domain (SW_ALL, SW_ANY) needs, for any grouping of the CPUs.
+    pub const SHARED: u64 = u64::MAX - 1;
     pub const ENTRIES_MAX: usize = 16;
     pub const ENTRY_BYTES: usize = 16;
     /// The longest transition latency taken: 10 ms.

@@ -25,6 +25,11 @@
 #           and (tstates-apply-1) four T-states in its _TSS with _PTC
 #           and _TPC 1 (--tss 1): handed to the kernel, which refuses
 #           them in a virtual machine, so _TPC's 75 % stays a speed cap;
+#           and (m7-power-1, K157) its _CPC (--cpc 1: CPPC revision 3)
+#           read and said, and its _PSD (--psd 1: domain 0, SW_ALL, 2
+#           processors, which only it names) said as a software domain
+#           whose count disagrees - the table offered for one shared
+#           speed, still refused by the kernel here (no EIST in QEMU);
 #   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
@@ -99,7 +104,7 @@ python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the
 python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 --backlight 1 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
-python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
+python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 --cpc 1 --psd 1 || fail "the C-states SSDT could not be made"
 python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.tznotify.aml" --tmp 50 --crt 100 --psv 60 --tz-notify 3,62 || fail "the notifying zone's SSDT could not be made"
@@ -150,6 +155,12 @@ fi
 # (a method) read and said - nothing handed to the kernel yet.
 has "$LOG.3" '^\[power\] P-states of \\_SB_\.CPX0: 2400 MHz 35000 mW, 1800 MHz 20000 mW, 800 MHz 6000 mW \(10 us\); control the CPU.s MSRs; _PPC 1: up to 1800 MHz$' "the processor's _PSS was not read"
 has "$LOG.3" '^\[power\] P-states: [0-9]+ of [0-9]+ processors have no _PSS$' "QEMU's processors (no _PSS) were not counted"
+# m7-power-1 (K157): CPPC's _CPC read and said; the _PSD's software
+# domain said, and its count (2) against the one processor naming it.
+has "$LOG.3" '\[power\] CPPC of \\_SB_\.CPX0: performance 8-40 \(nominal 30, lowest nonlinear 12\), 800-4000 MHz \(nominal 3000 MHz\); desired, minimum and maximum through the CPU.s MSRs; autonomous selection on$' "the processor's _CPC was not read"
+has "$LOG.3" '\[power\] CPPC: [0-9]+ of [0-9]+ processors have no _CPC$' "QEMU's processors (no _CPC) were not counted"
+has "$LOG.3" '\[power\] P-states: _PSD domain 0: 2 processors by its count, 1 name it - taken as coordinated by software$' "the _PSD domain's count was not checked"
+has "$LOG.3" '\[power\] P-states: domain 0: SW_ALL, 1 processor \(\\_SB_\.CPX0\) - coordinated by software$' "the software-coordinated _PSD domain was not said"
 # pss-2: the table handed to the kernel, which refuses it in QEMU (no
 # EIST; a hypervisor) - checked, and said by both.
 has "$LOG.3" '^\[perf\] a table refused: this CPU.s speed is not set through IA32_PERF_CTL here' "the kernel did not check the P-state table against the CPU"
