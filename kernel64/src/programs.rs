@@ -46,7 +46,9 @@ macro_rules! program {
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
-#[cfg(target_arch = "loongarch64")]
+/// i686 (K175) the same until k175-5b starts programs (k175-6 builds
+/// them).
+#[cfg(any(target_arch = "loongarch64", target_arch = "x86"))]
 macro_rules! program {
     ($name:literal) => {
         &[]
@@ -273,8 +275,8 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("regs", REGS, 0),
 ];
 
-/// LoongArch64 (K170): none yet.
-#[cfg(target_arch = "loongarch64")]
+/// LoongArch64 (K170) and i686 (K175): none yet.
+#[cfg(any(target_arch = "loongarch64", target_arch = "x86"))]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.

@@ -229,7 +229,7 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// they have). Every running hart: the kernel's pages are in every
 /// address space. LoongArch (K170) the same: `invtlb` is this CPU's
 /// alone, and its `forget_everywhere` says how far it reaches.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "x86"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
@@ -286,8 +286,9 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
 }
 
 /// LoongArch (K170): no address-space tags yet - every running CPU
-/// forgets the pages (its `forget_everywhere`).
-#[cfg(target_arch = "loongarch64")]
+/// forgets the pages (its `forget_everywhere`). i686 (K175) the same,
+/// on its one CPU until k175-5b.
+#[cfg(any(target_arch = "loongarch64", target_arch = "x86"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
 }

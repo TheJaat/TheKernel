@@ -32,6 +32,9 @@
 #![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
 // LoongArch64 (K170) is at its first step: one CPU, no programs.
 #![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
+// i686 (K175) is at its first slice (k175-5a): the CPU's tables and the
+// console, no memory manager yet - most of the shared modules unused.
+#![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -78,6 +81,8 @@ mod mmio_devices;
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
 mod boot_loongarch64;
+#[cfg(target_arch = "x86")]
+mod boot_i686;
 mod programs;
 mod random;
 mod selftest;
@@ -1637,3 +1642,5 @@ const _: &[u8] = include_bytes!("../linker-aarch64.ld");
 const _: &[u8] = include_bytes!("../linker-riscv64.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
+#[cfg(target_arch = "x86")]
+const _: &[u8] = include_bytes!("../linker-i686.ld");

@@ -223,10 +223,10 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// RISC-V and LoongArch: nothing said of the CPU yet beyond `arch` and
-/// the count (RISC-V's ID registers are machine mode's; LoongArch's
-/// CPUCFG is for the port's next step).
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+/// RISC-V, LoongArch and i686: nothing said of the CPU yet beyond `arch`
+/// and the count (RISC-V's ID registers are machine mode's; LoongArch's
+/// CPUCFG is for the port's next step; i686's CPUID is k175-5b's).
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "x86"))]
 fn cpu(_text: &mut String) {}
 
 /// The AArch64 CPU, from MIDR_EL1: who made it and which part.
