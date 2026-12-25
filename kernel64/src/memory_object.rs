@@ -28,6 +28,16 @@
 //! of a program, its pager, the first time it is touched, and may be
 //! dropped again when memory runs low (K89) - after the pager has been
 //! given its bytes, for a swap object (E5). Its pages are in `Paged`.
+//!
+//! A clean paged object (J29 part 2, `abi::pager::CLEAN`) is a file's
+//! bytes as they were when it was made: sealed from the start, its pages
+//! counted against nobody and given back first when memory runs low,
+//! since its pager - the file service - fills them again as they were.
+//! A program can be started from one: its read-only pages are then the
+//! object's, read in only when first touched (`process::file_fault`).
+//! Made another program's own by MEMORY_COMPOSE (its maker's limit and
+//! priority for what is started from it), it is an alias: an object of
+//! no frames of its own that is the clean object whole (`alias`).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -68,6 +78,9 @@ pub struct Paged {
     pub swap: bool,
     /// Pages never stored are zero-filled here, not asked for (K208).
     pub zero: bool,
+    /// A clean object (J29 part 2, `abi::pager::CLEAN`): a file's bytes,
+    /// sealed from the start, counted against nobody.
+    pub clean: bool,
     /// Woken when a page arrives or an eviction ends.
     pub changed: WaitQueue,
     /// Where it is mapped: (process, start), for an eviction to take a
@@ -282,6 +295,57 @@ impl Paged {
         }
         self.changed.wake_all();
         Ok(GiveBack::Taken)
+    }
+
+    /// Copies `out.len()` bytes of page `n`, from `within` on, into
+    /// `out` - the pager asked for the page first if it is not there,
+    /// and waited for (J29 part 2: the kernel reading a program file that
+    /// is a paged object, to load it). Never with a lock held: it may
+    /// wait. The bytes are copied under the pages' lock, so an eviction
+    /// cannot free the frame meanwhile. Interrupted if the wait was cut
+    /// short (a kill, a signal); PeerClosed if the pager is gone;
+    /// OutOfMemory if the page was refused at its maker's limit; BadAddress if
+    /// the pager said it cannot be had (K294).
+    pub fn read_page(&self, n: u64, within: usize, out: &mut [u8], account: Option<&Arc<Account>>) -> Result<(), abi::Error> {
+        if n >= self.pages() || within + out.len() > PAGE_SIZE as usize {
+            return Err(abi::Error::InvalidArgument);
+        }
+        loop {
+            let copied = self.with_pages(|pages| match pages.get(n as usize).copied() {
+                Some(Page::Present(frame)) => {
+                    // SAFETY: the page's frame, through the direct map;
+                    // the pages' lock keeps it the page's while it is
+                    // read, and `within + out.len()` stays inside it.
+                    let page = unsafe { core::slice::from_raw_parts(phys_to_virt(frame).as_ptr::<u8>(), PAGE_SIZE as usize) };
+                    out.copy_from_slice(&page[within..within + out.len()]);
+                    true
+                }
+                _ => false,
+            });
+            if copied {
+                return Ok(());
+            }
+            if self.take_refusal(n, account) {
+                return Err(abi::Error::OutOfMemory);
+            }
+            if self.take_loss(n) {
+                return Err(abi::Error::BadAddress);
+            }
+            match self.ask(n) {
+                Ok(()) => {}
+                // Its channel full: asked again in a moment.
+                Err(abi::Error::QueueFull) => {
+                    if !crate::threads::sleep(1) {
+                        return Err(abi::Error::Interrupted);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            if !self.changed.wait_while(|| self.page(n).waited()) {
+                return Err(abi::Error::Interrupted);
+            }
+        }
     }
 
     /// Notes a mapping of the object at `start` in `process`.
@@ -705,8 +769,9 @@ impl MemoryObject {
 
     /// A paged object of `pages` pages, none there yet (K88): asked of
     /// the pager through `pager` as they are touched. None if the list
-    /// of its pages has no room.
-    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool) -> Option<MemoryObject> {
+    /// of its pages has no room. A `clean` one (J29 part 2) is sealed
+    /// from the start.
+    pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool, clean: bool) -> Option<MemoryObject> {
         // A swap object's STORE counts (K288): two bytes a page.
         let mut stores = Vec::new();
         if swap {
@@ -720,6 +785,7 @@ impl MemoryObject {
             key,
             swap,
             zero,
+            clean,
             changed: WaitQueue::new(),
             mapped: IrqLock::new(Vec::new()),
             mapped_count: AtomicU64::new(0),
@@ -732,8 +798,10 @@ impl MemoryObject {
             cache: Flags::NONE,
             account: None,
             maker_priority: None,
-            writers: AtomicU64::new(0),
-            sealable: false,
+            // Clean (J29 part 2): sealed now, so never mapped writable -
+            // every page is as its pager gave it.
+            writers: AtomicU64::new(if clean { SEALED } else { 0 }),
+            sealable: clean,
             paged: Some(Box::new(paged)),
             on_free: None,
             parts: Vec::new(),
@@ -754,6 +822,30 @@ impl MemoryObject {
     pub fn composed(pieces: &[(Arc<MemoryObject>, u64, u64)]) -> Result<MemoryObject, abi::Error> {
         if pieces.is_empty() || pieces.len() > Self::PIECES_MAX {
             return Err(abi::Error::InvalidArgument);
+        }
+        // A clean paged object whole, alone (J29 part 2): an alias of it
+        // (`alias`) - no frames to take, they come as they are touched.
+        if let [(object, 0, pages)] = pieces {
+            if let Some(clean) = object.clean_object() {
+                if *pages != clean.size() / PAGE_SIZE {
+                    return Err(abi::Error::InvalidArgument);
+                }
+                let mut parts = Vec::new();
+                parts.try_reserve_exact(1).map_err(|_| abi::Error::OutOfMemory)?;
+                parts.push(Arc::clone(clean));
+                return Ok(MemoryObject {
+                    frames: Vec::new(),
+                    owned: true,
+                    cache: Flags::NONE,
+                    account: None,
+                    maker_priority: None,
+                    writers: AtomicU64::new(SEALED),
+                    sealable: true,
+                    paged: None,
+                    parts,
+                    on_free: None,
+                });
+            }
         }
         let mut total = 0u64;
         for (object, first, pages) in pieces {
@@ -799,9 +891,62 @@ impl MemoryObject {
         self.account = Some(account);
     }
 
-    /// Its pages and pager, if it is a paged object (K88).
+    /// Its pages and pager, if it is a paged object (K88) - or an alias
+    /// of a clean one (J29 part 2), whose pages and pager are that
+    /// object's: whatever refuses a paged object refuses an alias too.
     pub fn pager(&self) -> Option<&Paged> {
-        self.paged.as_deref()
+        self.paged.as_deref().or_else(|| self.alias().and_then(|clean| clean.paged.as_deref()))
+    }
+
+    /// The clean paged object an alias is (J29 part 2): a composed object
+    /// of no frames of its own, made of that object whole.
+    fn alias(&self) -> Option<&Arc<MemoryObject>> {
+        if !self.frames.is_empty() || self.paged.is_some() {
+            return None;
+        }
+        self.parts.first().filter(|part| part.paged.is_some())
+    }
+
+    /// The clean paged object (J29 part 2) this one is - itself, given
+    /// as `this`, or the one it is an alias of: what a program started
+    /// from it reads its file's pages from, as they are touched.
+    pub fn clean_of(this: &Arc<MemoryObject>) -> Option<Arc<MemoryObject>> {
+        if this.paged.as_deref().is_some_and(|paged| paged.clean) {
+            return Some(Arc::clone(this));
+        }
+        this.alias().cloned()
+    }
+
+    /// `clean_of` without the Arc: the clean object, if this is one, or
+    /// an alias of one.
+    fn clean_object<'a>(self: &'a Arc<Self>) -> Option<&'a Arc<MemoryObject>> {
+        if self.paged.as_deref().is_some_and(|paged| paged.clean) {
+            return Some(self);
+        }
+        self.alias()
+    }
+
+    /// Whether it is a clean paged object, or an alias of one (J29 part
+    /// 2): a program file the kernel may start a program from.
+    pub fn is_clean(&self) -> bool {
+        self.pager().is_some_and(|paged| paged.clean)
+    }
+
+    /// Copies `out.len()` bytes from `offset` of a paged object (or an
+    /// alias) into `out`, asking its pager for each page not there and
+    /// waiting (`Paged::read_page`). Never with a lock held.
+    pub fn read_paged(&self, offset: u64, out: &mut [u8]) -> Result<(), abi::Error> {
+        let paged = self.pager().ok_or(abi::Error::InvalidArgument)?;
+        let account = self.alias().map_or(self.account.as_ref(), |clean| clean.account.as_ref());
+        let mut done = 0;
+        while done < out.len() {
+            let at = offset + done as u64;
+            let within = (at % PAGE_SIZE) as usize;
+            let n = (PAGE_SIZE as usize - within).min(out.len() - done);
+            paged.read_page(at / PAGE_SIZE, within, &mut out[done..done + n], account)?;
+            done += n;
+        }
+        Ok(())
     }
 
     /// Counts its pages against `account` from now on - they were
@@ -858,6 +1003,11 @@ impl MemoryObject {
     /// what was marked never changes after. InvalidArgument if it is not
     /// sealed. Marking twice is not an error.
     pub fn mark_linked(&self) -> Result<(), abi::Error> {
+        // Not a paged object, nor an alias (J29 part 2): a late image is
+        // mapped from its frames (`process::map_image`).
+        if self.pager().is_some() {
+            return Err(abi::Error::InvalidArgument);
+        }
         self.writers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n & SEALED != 0).then_some(n | LINKED))
             .map(|_| ())
@@ -911,9 +1061,10 @@ impl MemoryObject {
     }
 
     pub fn size(&self) -> u64 {
-        match &self.paged {
-            Some(paged) => paged.size,
-            None => self.frames.len() as u64 * PAGE_SIZE,
+        match (&self.paged, self.alias()) {
+            (Some(paged), _) => paged.size,
+            (None, Some(clean)) => clean.size(),
+            (None, None) => self.frames.len() as u64 * PAGE_SIZE,
         }
     }
 }
@@ -925,6 +1076,15 @@ impl kernel64::elf::Source for MemoryObject {
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) {
+        // A paged object, or an alias (J29 part 2): through its pager.
+        // A page that cannot be had reads as zeros here; the loader reads
+        // such a file through `process::PagedFile`, which tells it so.
+        if self.pager().is_some() {
+            if self.read_paged(offset, out).is_err() {
+                out.fill(0);
+            }
+            return;
+        }
         let mut done = 0;
         while done < out.len() {
             let at = offset + done as u64;

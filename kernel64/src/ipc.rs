@@ -1297,7 +1297,9 @@ pub fn duplicate(handle: Handle, rights: u64) -> Result<u64, Error> {
 /// changed.
 fn held_as(object: &Object, rights: Rights) -> Object {
     match object {
-        Object::Memory(memory) if !rights.contains(Rights(rights::READ)) && memory.pager().is_some_and(|paged| paged.swap) => {
+        // A clean object's too (J29 part 2): the file service supplies
+        // its pages through such a handle, which does not keep it alive.
+        Object::Memory(memory) if !rights.contains(Rights(rights::READ)) && memory.pager().is_some_and(|paged| paged.swap || paged.clean) => {
             Object::PagerMemory(Arc::downgrade(memory))
         }
         other => other.clone(),
@@ -1498,7 +1500,9 @@ fn spawn_from(
                 Object::Memory(object) => Arc::clone(object),
                 _ => return Err(Error::WrongType),
             };
-            if !object.owned() || object.pager().is_some() || object.size() > abi::PROGRAM_IMAGE_MAX {
+            // A paged object only if clean (J29 part 2), or an alias of
+            // one: sealed, its pages read as they are touched.
+            if !object.owned() || (object.pager().is_some() && !object.is_clean()) || object.size() > abi::PROGRAM_IMAGE_MAX {
                 return Err(Error::InvalidArgument);
             }
             let program = name.ok_or(Error::InvalidArgument)?;
@@ -1554,6 +1558,9 @@ fn spawn_from(
     //    this process's own thread changes it, and it is here.
     let loaded = loaded.map_err(|error| match error {
         process::LoadError::Elf(_) => Error::NotExecutable,
+        // A paged program file's page that could not be read (J29 part
+        // 2): its pager's answer, or the wait cut short.
+        process::LoadError::Unread(error) => error,
         process::LoadError::OutOfMemory => Error::OutOfMemory,
         process::LoadError::OverLimit => {
             kprintln!(
@@ -2137,9 +2144,16 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
 pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
-    let known = abi::pager::SWAP | abi::pager::ZERO;
+    let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN;
     // ZERO only with SWAP (K208): a clean object's pages are its pager's.
-    if size == 0 || size > abi::MEMORY_MAX || flags & !known != 0 || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0) {
+    // CLEAN alone (J29 part 2).
+    let clean = flags & abi::pager::CLEAN != 0;
+    if size == 0
+        || size > abi::MEMORY_MAX
+        || flags & !known != 0
+        || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0)
+        || (clean && flags != abi::pager::CLEAN)
+    {
         return Err(Error::InvalidArgument);
     }
     let process = me()?;
@@ -2151,9 +2165,15 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0).ok_or(Error::OutOfMemory)?;
-    // Its pages are counted against its maker as they arrive.
-    object.charged_to(Arc::clone(&process.account));
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0, clean).ok_or(Error::OutOfMemory)?;
+    // Its pages are counted against its maker as they arrive - but a
+    // clean object's against nobody (J29 part 2): sealed, every page is
+    // as its pager gave it, and reclaim gives those back first (K89),
+    // whoever maps them; they are the file service's cache of a file,
+    // not its memory.
+    if !clean {
+        object.charged_to(Arc::clone(&process.account));
+    }
     object.made_at(process.sched_priority());
     let object = Arc::new(object);
     crate::reclaim::paged_made(&object);
@@ -2206,6 +2226,10 @@ pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
+    // An alias of a clean paged object (J29 part 2) maps that object:
+    // its pages, and its record of where it is mapped, are that one's -
+    // what an eviction takes them out of.
+    let object = MemoryObject::clean_of(&object).unwrap_or(object);
     process::map_memory(&object, writable, private)
 }
 
