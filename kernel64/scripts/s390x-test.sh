@@ -92,7 +92,8 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] threads: sleep(5) took
 [selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their
-[selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli and memro were killed
+[selftest] user: hello exited 42, spin, heapcheck and regscheck exited 0, peek, cli and memro were killed
+[selftest] jit: a program'"'"'s page writable and runnable refused (S390x); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; a serialisation only (z/Architecture'"'"'s fetches follow stores); nothing leaked
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started

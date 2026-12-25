@@ -164,7 +164,7 @@ extern "C" fn kernel_main(client_interface: u64) -> ! {
 ///      which is the same vty
 ///   4  the channel of devices: the PCI functions behind the host
 ///      bridge, each with its device handle; the command line, the log,
-///      the trace rings and the linker
+///      the trace rings, the linker and the jit handle
 ///   5  the system handle
 /// False, and why said, if there is no line for the console.
 fn start_init(command_line: Option<&str>) -> bool {
@@ -203,6 +203,10 @@ fn start_init(command_line: Option<&str>) -> bool {
     crate::logtap::offer(&to_init);
     crate::tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    // The jit handle (jit-1), as on every other machine
+    // (ports-64-jit-1): init serves it to the programs whose manifest
+    // says `uses jit`.
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     let handles = alloc::vec![

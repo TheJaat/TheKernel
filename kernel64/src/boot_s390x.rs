@@ -151,7 +151,7 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
 ///      which is the same console
 ///   4  the channel of devices: each virtio device on a subchannel, as
 ///      `css::hand_out` describes it, with its device handle; the log,
-///      the trace rings and the linker
+///      the trace rings, the linker and the jit handle
 ///   5  the system handle
 /// False, and why said, if the console takes no input.
 fn start_init(devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device::Device>)>) -> bool {
@@ -181,6 +181,10 @@ fn start_init(devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<cr
     crate::logtap::offer(&to_init);
     crate::tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    // The jit handle (jit-1), as on every other machine
+    // (ports-64-jit-1): init serves it to the programs whose manifest
+    // says `uses jit`.
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     let handles = alloc::vec![

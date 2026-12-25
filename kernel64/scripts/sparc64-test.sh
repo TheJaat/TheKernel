@@ -59,7 +59,8 @@ EXPECT='Hello from TheTaaJ!
 [selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
 [hello] hello from user mode! I am process 1, running in user mode
 [regs] SPARC64: 32 FP registers (%f0-%f62) through 5 sleeps, the FPU turned on by the first: none changed
-[selftest] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
+[selftest] user: hello exited 42, spin, heapcheck, regs and regscheck exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
+[selftest] jit: no NX on this CPU: no page can be kept from running, W^X not held by the tables (Sparc); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; each page flushed a doubleword at a time (flush); nothing leaked
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started

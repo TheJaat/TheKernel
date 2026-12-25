@@ -74,7 +74,8 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] threads: sleep(5) took
 [hello] hello from user mode! I am process 1, running in user mode
-[selftest] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
+[selftest] user: hello exited 42, spin, heapcheck, regs and regscheck exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
+[selftest] jit: no NX on this CPU: no page can be kept from running, W^X not held by the tables (Mips); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; each page'"'"'s lines synchronised (synci) and a hazard barrier (jr.hb); 0 other CPU(s) dropped their instruction caches on an IPI; nothing leaked
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started
@@ -108,7 +109,8 @@ EXPECT_LOONGSON='Hello from TheTaaJ!
 [selftest] smp: threads ran on all @CPUS@ CPUs at once
 [smp] the TLB on every CPU: a page read on
 [hello] hello from user mode! I am process 1, running in user mode
-[selftest] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
+[selftest] user: hello exited 42, spin, heapcheck, regs and regscheck exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
+[selftest] jit: no NX on this CPU: no page can be kept from running, W^X not held by the tables (Mips); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; each page'"'"'s lines synchronised (synci) and a hazard barrier (jr.hb); @OTHERS@ other CPU(s) dropped their instruction caches on an IPI; nothing leaked
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started
@@ -161,7 +163,7 @@ CHECK
 
 boot plain "$EXPECT" "-M malta -cpu Loongson-3A1000 -m 256M" -append noinit
 for cpus in 2 4; do
-    boot "loongson$cpus" "$(printf '%s' "$EXPECT_LOONGSON" | sed "s/@CPUS@/$cpus/g")" "$LOONGSON" -smp $cpus -append noinit
+    boot "loongson$cpus" "$(printf '%s' "$EXPECT_LOONGSON" | sed "s/@CPUS@/$cpus/g; s/@OTHERS@/$((cpus - 1))/g")" "$LOONGSON" -smp $cpus -append noinit
 done
 
 # init_boot NAME BOARD MACHINE QEMU-ARGUMENTS...: BOARD malta or loongson.

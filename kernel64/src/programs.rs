@@ -341,12 +341,30 @@ pub static GS: &[u8] = program!("gs");
 
 /// Code made at run time behind the jit handle (jit-1), checked by the
 /// kernel's own self-test where the boots have no disk of C programs
-/// for jitcheck (ports-32-jit-1: selftest's `jit`).
-#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+/// for jitcheck (ports-32-jit-1: selftest's `jit`; ports-64-jit-1: the
+/// 64-bit ports' too).
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64"
+))]
 pub static JITRUN: &[u8] = program!("jitrun");
 /// K251's register messages through the 32-bit CPUs' argument block
-/// (ports-32-jit-1): in their user check, where no ipcbench runs.
-#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+/// (ports-32-jit-1), and in the 64-bit ports' registers (ports-64-jit-1):
+/// in their user check, where no ipcbench runs.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64"
+))]
 pub static REGSCHECK: &[u8] = program!("regscheck");
 
 /// AArch64 and RISC-V: it checks registers by name.
@@ -423,7 +441,8 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 #[cfg(target_arch = "loongarch64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
 
-/// SPARC64's first programs (K173, k173-5): MIPS64's checks.
+/// SPARC64's first programs (K173, k173-5): MIPS64's checks (with
+/// regscheck, ports-64-jit-1: K251's register messages in %o1-%o5).
 #[cfg(target_arch = "sparc64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("hello", HELLO, 42),
@@ -433,9 +452,11 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
     ("regs", REGS, 0),
+    ("regscheck", REGSCHECK, 0),
 ];
 
-/// MIPS64's first programs (K173): AArch64's checks.
+/// MIPS64's first programs (K173): AArch64's checks (with regscheck,
+/// ports-64-jit-1: K251's register messages in a1-a5).
 #[cfg(target_arch = "mips64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("hello", HELLO, 42),
@@ -445,10 +466,12 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
     ("regs", REGS, 0),
+    ("regscheck", REGSCHECK, 0),
 ];
 
 /// s390x's first programs (K172, k172-2): AArch64's checks but `regs`
-/// (whose registers are each CPU's own, and have no s390x half yet).
+/// (whose registers are each CPU's own, and have no s390x half yet);
+/// regscheck (ports-64-jit-1): K251's register messages in r3-r7.
 #[cfg(target_arch = "s390x")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("hello", HELLO, 42),
@@ -457,10 +480,12 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("memro", MEMRO, abi::KILLED),
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
+    ("regscheck", REGSCHECK, 0),
 ];
 
 /// PowerPC64's first programs (K171): s390x's - AArch64's checks but
-/// `regs`, which has no PowerPC half yet.
+/// `regs`, which has no PowerPC half yet; regscheck (ports-64-jit-1):
+/// K251's register messages in r4-r8.
 #[cfg(target_arch = "powerpc64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("hello", HELLO, 42),
@@ -469,6 +494,7 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("memro", MEMRO, abi::KILLED),
     ("spin", SPIN, 0),
     ("heapcheck", HEAPCHECK, 0),
+    ("regscheck", REGSCHECK, 0),
 ];
 
 /// i686 (K175, k175-5b-2): AArch64's checks but `regs` (not written for

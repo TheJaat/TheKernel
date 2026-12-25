@@ -72,7 +72,8 @@ timebase 512000000 Hz
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] XICS: an IPI to server 0 waited while masked, then arrived once
 [selftest] threads: sleep(5) took
-[selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli and memro were killed
+[selftest] user: hello exited 42, spin, heapcheck and regscheck exited 0, peek, cli and memro were killed
+[selftest] jit: a program'"'"'s page writable and runnable refused (Radix); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; each page'"'"'s data cache lines stored (dcbst) and instruction cache lines dropped on every CPU (icbi), then isync; nothing leaked
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started

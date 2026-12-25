@@ -92,7 +92,15 @@ pub fn user() {
         kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
     }
     aslr();
-    #[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "mips64",
+        target_arch = "sparc64"
+    ))]
     jit();
 }
 
@@ -107,9 +115,23 @@ pub fn user() {
 /// are made right on the way to code (`process::code_cache_steps`):
 /// once per page on ARMv7 (DCCMVAU, then ICIALLUIS and BPIALLIS), once
 /// per call on RV32 (`fence.i` here and the SBI's on the other harts)
-/// and on i686 (nothing to do: the PC's fetches follow writes). Twice,
-/// and nothing may be left.
-#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+/// and on i686 (nothing to do: the PC's fetches follow writes). The
+/// 64-bit ports (ports-64-jit-1), whose boots run no jitcheck either:
+/// once per page on PowerPC64 (dcbst, sync, icbi, isync), MIPS64
+/// (synci and a hazard barrier; then each other CPU drops its
+/// instruction cache on an IPI, once a call) and SPARC64 (flush every
+/// 8 bytes), once per call on s390x (a
+/// serialisation: no cache instruction to give). Twice, and nothing may
+/// be left.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64"
+))]
 fn jit() {
     use crate::ipc::Object;
     use crate::{process, programs};
@@ -143,24 +165,45 @@ fn jit() {
         assert_eq!(jitrun.exit_code(), Some(0), "jitrun failed, with the jit handle: {with_jit} (the code is the failed check's)");
     };
     let steps = process::code_cache_steps();
+    #[cfg(target_arch = "mips64")]
+    let synced = crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed);
     run(true);
     run(false);
-    // Two pages made code: one step each on ARMv7, one a call elsewhere.
+    // Two pages made code: one step each on ARMv7, PowerPC64, MIPS64 and
+    // SPARC64, one a call elsewhere.
     let made = process::code_cache_steps() - steps;
     assert_eq!(made, 2, "the instruction caches were not made right for each piece of code");
+    // MIPS64: every other CPU's instruction cache dropped too, once a
+    // call (`synci` is each CPU's own).
+    #[cfg(target_arch = "mips64")]
+    let others = {
+        let others = crate::arch::smp::started().len() as u64 - 1;
+        let synced = crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed) - synced;
+        assert_eq!(synced, 2 * others, "code was made without every other CPU's instruction cache dropped");
+        others
+    };
     threads::yield_now();
     let frames = mm::unused_frames();
     run(true);
     run(false);
     threads::yield_now();
     assert_eq!(mm::unused_frames(), frames, "jitrun leaked frames");
+    #[cfg(not(target_arch = "mips64"))]
     let how = if cfg!(target_arch = "arm") {
         "each page's data cache cleaned (DCCMVAU) and the instruction caches dropped (ICIALLUIS)"
     } else if cfg!(target_arch = "riscv32") {
         "fence.i here and on the other harts (the SBI's)"
+    } else if cfg!(target_arch = "powerpc64") {
+        "each page's data cache lines stored (dcbst) and instruction cache lines dropped on every CPU (icbi), then isync"
+    } else if cfg!(target_arch = "sparc64") {
+        "each page flushed a doubleword at a time (flush)"
+    } else if cfg!(target_arch = "s390x") {
+        "a serialisation only (z/Architecture's fetches follow stores)"
     } else {
         "no instruction-cache step (the PC's fetches follow writes)"
     };
+    #[cfg(target_arch = "mips64")]
+    let how = alloc::format!("each page's lines synchronised (synci) and a hazard barrier (jr.hb); {others} other CPU(s) dropped their instruction caches on an IPI");
     let tables = if nx {
         "a program's page writable and runnable refused"
     } else {
